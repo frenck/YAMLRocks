@@ -995,8 +995,17 @@ impl<'input> Decoder<'input> {
                 // (no preceding SequenceStart), so build it here. Only in a
                 // mapping-value position: elsewhere a bare `SequenceEntry` is a
                 // sibling of an enclosing sequence and falls through below.
-                let sequence = self.decode_block_sequence(events)?;
-                Value::Sequence(sequence)
+                let sequence = Value::Sequence(self.decode_block_sequence(events)?);
+
+                // A tag before it (`k: !Sub\n- a`) belongs to this sequence,
+                // exactly as on the indented spelling, so a custom tag wraps it
+                // here too or a tag handler would never see it.
+                match &current_tag {
+                    Some(tag) if is_custom_tag(tag) => {
+                        Value::Tagged(tag.clone(), Box::new(sequence))
+                    }
+                    _ => sequence,
+                }
             }
 
             // A bare `Key` here means an empty value followed by a sibling key
@@ -1445,6 +1454,44 @@ mod tests {
             Value::Mapping(vec![(s("k"), Value::Sequence(vec![s("a"), s("b")]))])
         );
         assert_eq!(items[1], Value::Mapping(vec![(s("k2"), s("v"))]));
+    }
+
+    #[test]
+    fn tag_on_sequence_at_key_indent_is_kept() {
+        // A custom tag before a sequence written at its key's own column
+        // (CloudFormation style `!Sub` over a list) must wrap the sequence,
+        // exactly like the indented spelling does.
+        let tagged = |tag: &str| {
+            Value::Tagged(
+                tag.to_owned(),
+                Box::new(Value::Sequence(vec![s("a"), s("b")])),
+            )
+        };
+        for (indentless, indented) in [
+            ("k: !t\n- a\n- b\n", "k: !t\n  - a\n  - b\n"),
+            ("k: !t &x\n- a\n- b\n", "k: !t &x\n  - a\n  - b\n"),
+            ("k: &x !t\n- a\n- b\n", "k: &x !t\n  - a\n  - b\n"),
+            ("k: !t # c\n\n- a\n- b\n", "k: !t # c\n\n  - a\n  - b\n"),
+        ] {
+            assert_eq!(decode(indentless), decode(indented), "{indentless:?}");
+            assert_eq!(
+                decode(indentless),
+                vec![Value::Mapping(vec![(s("k"), tagged("!t"))])],
+                "{indentless:?}"
+            );
+        }
+
+        // The anchor binds the tagged sequence, so an alias repeats the tag.
+        assert_eq!(
+            decode("k: !t &x\n- a\n- b\nj: *x\n"),
+            vec![Value::Mapping(vec![
+                (s("k"), tagged("!t")),
+                (s("j"), tagged("!t")),
+            ])]
+        );
+
+        // A core-schema tag is applied, not wrapped, on either spelling.
+        assert_eq!(decode("k: !!seq\n- a\n"), decode("k: !!seq\n  - a\n"));
     }
 
     #[test]

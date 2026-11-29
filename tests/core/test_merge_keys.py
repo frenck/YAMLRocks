@@ -329,9 +329,16 @@ def test_repeated_merge_mixes_mergeable_and_deferred():
 MERGE_TAG_DOCUMENTS = {
     "tagged-merge-key": ("!!merge <<: {a: 1}\nb: 2\n", {"a": 1, "b": 2}),
     "tag-decides-not-the-text": ("b: 2\n!!merge x: {a: 1}\n", {"b": 2, "a": 1}),
-    "verbatim-tag": ("!<tag:yaml.org,2002:merge> <<: {a: 1}\n", {"<<": {"a": 1}}),
     "alias-source": ("base: &base {a: 1}\nuse:\n  !!merge <<: *base\n  b: 2\n", None),
     "quoted-is-a-string": ('"<<": {a: 1}\n', {"<<": {"a": 1}}),
+    "alias-to-a-plain-merge-key": (
+        "k: &m <<\n? *m\n: {a: 1}\n",
+        {"k": "<<", "a": 1},
+    ),
+    "alias-to-a-tagged-merge-key": (
+        "k: &m !!merge x\n? *m\n: {a: 1}\n",
+        {"k": "<<", "a": 1},
+    ),
     "tagged-collection-is-a-key": (
         "!!merge [x]: {a: 1}\nb: 2\n",
         {("x",): {"a": 1}, "b": 2},

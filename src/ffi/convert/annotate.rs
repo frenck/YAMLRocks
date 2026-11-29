@@ -258,7 +258,7 @@ fn annotate_node_cached_inner(
             });
             let obj = Bound::new(py, init)?;
             let dict = obj.as_any().cast::<PyDict>()?;
-            let has_merge = mapping_has_merge_key(pairs);
+            let has_merge = mapping_has_merge_key(pairs, anchors);
             let mut preserved_merge = false;
             for (key, val) in pairs {
                 let py_val = annotate_node_cached(
@@ -274,7 +274,7 @@ fn annotate_node_cached_inner(
                 // Apply a `<<` merge like the fast path, so annotated data reads
                 // the same as `loads()`. The merged-in entries keep their own
                 // annotations (they come from the source mapping's nodes).
-                if has_merge && is_ast_merge_key(key) {
+                if has_merge && is_ast_merge_key(key, anchors) {
                     if let Some(preserve) = merge_converted_into(dict, py_val.bind(py))? {
                         let py_key = annotate_node_cached(
                             py,
@@ -524,12 +524,12 @@ fn node_to_python_with_tags_cached_inner(
         }
         YamlNodeKind::Mapping(pairs) => {
             let dict = PyDict::new(py);
-            let has_merge = mapping_has_merge_key(pairs);
+            let has_merge = mapping_has_merge_key(pairs, anchors);
             let mut preserved_merge = false;
             for (key, val) in pairs {
                 let py_val =
                     node_to_python_with_tags_cached(py, val, schema, tags, anchors, cache)?;
-                if has_merge && is_ast_merge_key(key) {
+                if has_merge && is_ast_merge_key(key, anchors) {
                     if let Some(preserve) = merge_converted_into(&dict, py_val.bind(py))? {
                         let py_key =
                             node_to_python_with_tags_cached(py, key, schema, tags, anchors, cache)?;

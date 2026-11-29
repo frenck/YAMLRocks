@@ -505,7 +505,7 @@ pub mod fuzz {
         /// The data a mapping key holds. A merge key becomes the decoder's
         /// merge marker, so the merge pass treats it as the decoder's would.
         fn key(&mut self, key: &YamlNode) -> crate::decode::Value<'static> {
-            if crate::roundtrip::value::is_ast_merge_key(key) {
+            if crate::roundtrip::value::is_ast_merge_key(key, self.anchors) {
                 self.saw_merge = true;
                 return crate::decode::merge::merge_key_marker();
             }
@@ -1094,6 +1094,18 @@ mod tests {
         // Found by this target once no data class was left to hide it. A
         // `!!merge` tag on a collection key does not make it a merge key.
         for input in ["!!merge { 1:}:\na: b 2\n", "!!merge [x]: {a: 1}\nb: 2\n"] {
+            crate::fuzz::reader_differential(input);
+        }
+    }
+
+    #[test]
+    fn reader_differential_agrees_on_an_alias_to_a_merge_key() {
+        // An alias key is the node it refers to, so `? *m` merges when `&m`
+        // anchors a merge key, written plain or by tag.
+        for input in [
+            "k: &m <<\n? *m\n: {a: 1}\n",
+            "k: &m !!merge x\n? *m\n: {a: 1}\n",
+        ] {
             crate::fuzz::reader_differential(input);
         }
     }

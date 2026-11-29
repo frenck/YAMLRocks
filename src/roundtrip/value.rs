@@ -163,12 +163,12 @@ fn node_to_python_cached_inner(
         }
         YamlNodeKind::Mapping(pairs) => {
             let dict = PyDict::new(py);
-            if mapping_has_merge_key(pairs) {
+            if mapping_has_merge_key(pairs, anchors) {
                 let mut preserved_merge = false;
                 for (key, val) in pairs {
                     let py_val =
                         node_to_python_cached(py, val, schema, resolve_timestamps, anchors, cache);
-                    if is_ast_merge_key(key) {
+                    if is_ast_merge_key(key, anchors) {
                         // Fold the merge value's keys in, keeping any explicit
                         // key already set. A non-mergeable value stays under the
                         // literal `<<`, as the fast path preserves it.
@@ -227,16 +227,28 @@ fn node_to_python_cached_inner(
     obj
 }
 
-/// Whether a mapping-key node is a real YAML merge key (`<<`): a *plain* `<<`
-/// scalar (a quoted `"<<"` is a literal string key), or a scalar or empty node
-/// whose tag resolves to `!!merge`. Mirrors the fast-path resolver's merge
-/// detection so the AST-based conversions (round-trip `to_dict`, includes,
-/// annotated) apply merges identically to `loads()`.
+/// Whether a mapping key is a real YAML merge key (`<<`), as written or
+/// through an alias: `? *m` is a merge key when `&m` anchors one. The fast
+/// decoder copies the anchored node, merge marker and all, so the AST-based
+/// conversions (round-trip `to_dict`, includes, annotated) follow the alias to
+/// apply merges identically to `loads()`.
+pub(crate) fn is_ast_merge_key(key: &YamlNode, anchors: &AnchorMap<'_>) -> bool {
+    match &key.kind {
+        YamlNodeKind::Alias(_) => anchors
+            .resolve(key)
+            .is_some_and(|(_, target)| is_written_merge_key(target)),
+        _ => is_written_merge_key(key),
+    }
+}
+
+/// Whether the node itself spells a merge key: a *plain* `<<` scalar (a quoted
+/// `"<<"` is a literal string key), or a scalar or empty node whose tag
+/// resolves to `!!merge`. Mirrors the fast-path resolver's merge detection.
 ///
 /// A collection is never a merge key, whatever its tag: `!!merge {a: 1}: x` is
 /// an ordinary (if odd) mapping key, and reading it as a merge would drop the
 /// key's own content without a word.
-pub(crate) fn is_ast_merge_key(key: &YamlNode) -> bool {
+pub(crate) fn is_written_merge_key(key: &YamlNode) -> bool {
     match (&key.kind, key.resolved_tag()) {
         (YamlNodeKind::Scalar(..) | YamlNodeKind::Null, Some(tag)) => {
             matches!(tag, "!!merge" | "tag:yaml.org,2002:merge")
@@ -249,8 +261,11 @@ pub(crate) fn is_ast_merge_key(key: &YamlNode) -> bool {
 /// Whether any key in a mapping's pairs is a merge key, so the hot no-merge path
 /// stays a plain insert loop and only mappings that actually carry `<<` pay for
 /// the merge-aware handling.
-pub(crate) fn mapping_has_merge_key(pairs: &[(YamlNode, YamlNode)]) -> bool {
-    pairs.iter().any(|(k, _)| is_ast_merge_key(k))
+pub(crate) fn mapping_has_merge_key(
+    pairs: &[(YamlNode, YamlNode)],
+    anchors: &AnchorMap<'_>,
+) -> bool {
+    pairs.iter().any(|(key, _)| is_ast_merge_key(key, anchors))
 }
 
 /// Merge an already-converted `<<` value into `dict`, inserting only keys not
@@ -365,7 +380,7 @@ pub(crate) fn store_preserved_merge<'py>(
 /// key overwrites the `<<` slot, so a later preserved `<<` does not collect into
 /// real data.
 pub(crate) fn is_literal_merge_key_text(key: &YamlNode) -> bool {
-    matches!(&key.kind, YamlNodeKind::Scalar(text, _) if text == "<<") && !is_ast_merge_key(key)
+    matches!(&key.kind, YamlNodeKind::Scalar(text, _) if text == "<<") && !is_written_merge_key(key)
 }
 
 /// Whether a mapping-key node is (or, for an alias, resolves to) a collection.

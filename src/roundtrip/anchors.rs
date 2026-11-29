@@ -327,6 +327,34 @@ const MAX_ALIAS_DEPTH: usize = 100;
 /// `MAX_NODES`, because a round-trip `YamlNode` is much heavier than a `Value`.
 const MAX_ALIAS_NODES: usize = 1_000_000;
 
+/// What one round of alias expansion may still spend, and whether it ran out.
+pub(crate) struct ExpansionLimits {
+    /// Nodes the expansion may still produce; starts at [`MAX_ALIAS_NODES`].
+    nodes_left: usize,
+    /// Set once a node was replaced by a null because a limit was reached.
+    cut_short: bool,
+}
+
+impl ExpansionLimits {
+    pub(crate) fn new() -> Self {
+        Self {
+            nodes_left: MAX_ALIAS_NODES,
+            cut_short: false,
+        }
+    }
+
+    /// Account for one more node, `depth` alias hops deep. `false` when the
+    /// hop limit or the node budget is used up: the caller writes a null.
+    fn allow(&mut self, depth: usize) -> bool {
+        if depth > MAX_ALIAS_DEPTH || self.nodes_left == 0 {
+            self.cut_short = true;
+            return false;
+        }
+        self.nodes_left -= 1;
+        true
+    }
+}
+
 /// One anchor definition's position among all definitions an [`AnchorIndex`]
 /// found, in the order their content completes. Only meaningful for the index
 /// (or [`AnchorMap`]) that handed it out.
@@ -565,6 +593,9 @@ pub struct AnchorMap<'a> {
     /// which for a redefined name does not say which definition it is.
     /// Addresses are stable: `expanded` is never changed after it is built.
     redefined_copies: HashMap<*const YamlNode, DefinitionId>,
+    /// Whether an alias limit cut an expansion short. See
+    /// [`AnchorMap::expansions_are_whole`].
+    cut_short: bool,
 }
 
 impl AnchorMap<'_> {
@@ -595,6 +626,15 @@ impl AnchorMap<'_> {
         self.redefined_copies.get(&node_address(node)).copied()
     }
 
+    /// Whether every expansion holds the whole value of its definition. An
+    /// expansion that ran into the hop limit or the node budget has a null
+    /// where content belongs. It is still what an alias reads as, but it must
+    /// not be shared as the object of its definition: the definition itself,
+    /// converted from the document, is whole.
+    pub(crate) fn expansions_are_whole(&self) -> bool {
+        !self.cut_short
+    }
+
     /// Give up the expanded definitions, so a caller can drop them without
     /// recursing (they can be as deep as the document).
     pub(crate) fn into_expanded(self) -> Vec<YamlNode> {
@@ -608,17 +648,19 @@ impl AnchorMap<'_> {
 /// breaks any cycle, so the expanded values never contain aliases.
 pub fn build_anchor_map(nodes: &[YamlNode]) -> AnchorMap<'_> {
     let index = AnchorIndex::build(nodes);
-    // One budget shared across all definitions: a bomb cannot escape it by
-    // spreading its expansion over many anchors.
-    let mut budget = MAX_ALIAS_NODES;
+    // One set of limits shared across all definitions: a bomb cannot escape
+    // the node budget by spreading its expansion over many anchors.
+    let mut limits = ExpansionLimits::new();
     let expanded = index
         .definitions
         .iter()
-        .map(|definition| expand_aliases(definition, &index, 0, &mut budget))
+        .map(|definition| expand_aliases(definition, &index, 0, &mut limits))
         .collect::<Vec<_>>();
 
+    // A cut expansion has a null where its definition has content, so no copy
+    // in it can be trusted to be its definition. Nothing is recorded then.
     let mut redefined_copies = HashMap::new();
-    if !index.redefined.is_empty() {
+    if !index.redefined.is_empty() && !limits.cut_short {
         for (definition, expansion) in index.definitions.iter().zip(&expanded) {
             record_redefined_copies(definition, expansion, &index, &mut redefined_copies);
         }
@@ -627,69 +669,47 @@ pub fn build_anchor_map(nodes: &[YamlNode]) -> AnchorMap<'_> {
         index,
         expanded,
         redefined_copies,
+        cut_short: limits.cut_short,
     }
 }
 
-/// Record every node of `expansion` that is a complete copy of a redefined
-/// name's definition. `original` is the node `expansion` was expanded from; the
-/// two have the same shape, except that an alias in the original stands where
-/// the copy of its definition sits in the expansion.
-///
-/// An expansion cut short by the alias limits holds a null where the original
-/// has content. Such a copy, and every copy around it, is not the value of its
-/// definition and must not be shared as if it were. So the walk returns whether
-/// `expansion` is complete, and records nothing that is not.
+/// Record every node of `expansion` that is a copy of a redefined name's
+/// definition. `original` is the node `expansion` was expanded from, and no
+/// limit cut the expansion short. So the two have the same shape, except that
+/// an alias in the original stands where the copy of its definition sits in
+/// the expansion.
 fn record_redefined_copies(
     original: &YamlNode,
     expansion: &YamlNode,
     index: &AnchorIndex<'_>,
     copies: &mut HashMap<*const YamlNode, DefinitionId>,
-) -> bool {
+) {
     // Recurses once per nesting level over attacker-controlled depth.
     crate::stack::guard(|| {
         if let YamlNodeKind::Alias(_) = &original.kind {
-            return match index.target(original) {
-                Some(target) => record_redefined_copies(target, expansion, index, copies),
-                // An alias without a definition expands to a null by design.
-                None => true,
-            };
+            if let Some(target) = index.target(original) {
+                record_redefined_copies(target, expansion, index, copies);
+            }
+            return;
+        }
+        if let Some(&id) = index.redefinitions.get(&node_address(original)) {
+            copies.insert(node_address(expansion), id);
         }
 
-        let complete = match (&original.kind, &expansion.kind) {
-            (YamlNodeKind::Mapping(pairs), YamlNodeKind::Mapping(copied))
-                if pairs.len() == copied.len() =>
-            {
-                let mut complete = true;
+        match (&original.kind, &expansion.kind) {
+            (YamlNodeKind::Mapping(pairs), YamlNodeKind::Mapping(copied)) => {
                 for ((key, value), (copied_key, copied_value)) in pairs.iter().zip(copied) {
-                    complete &= record_redefined_copies(key, copied_key, index, copies);
-                    complete &= record_redefined_copies(value, copied_value, index, copies);
+                    record_redefined_copies(key, copied_key, index, copies);
+                    record_redefined_copies(value, copied_value, index, copies);
                 }
-                complete
             }
-            (YamlNodeKind::Sequence(items), YamlNodeKind::Sequence(copied))
-                if items.len() == copied.len() =>
-            {
-                let mut complete = true;
+            (YamlNodeKind::Sequence(items), YamlNodeKind::Sequence(copied)) => {
                 for (item, copied_item) in items.iter().zip(copied) {
-                    complete &= record_redefined_copies(item, copied_item, index, copies);
+                    record_redefined_copies(item, copied_item, index, copies);
                 }
-                complete
             }
-            (YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_), _) => false,
-            // The null a cut leaves behind carries no tag, so a tagged empty
-            // node (`!!str` reads as an empty string) is told apart from it.
-            (original_kind, copied_kind) => {
-                std::mem::discriminant(original_kind) == std::mem::discriminant(copied_kind)
-                    && original.tag == expansion.tag
-            }
-        };
-
-        if complete {
-            if let Some(&id) = index.redefinitions.get(&node_address(original)) {
-                copies.insert(node_address(expansion), id);
-            }
+            _ => {}
         }
-        complete
     })
 }
 
@@ -717,32 +737,32 @@ pub(crate) fn collect_anchor_refs<'a>(
 }
 
 /// Clone `node` with every alias replaced by an expansion of the definition it
-/// refers to, as `refs` resolves it. `depth` counts alias hops and `budget` the
-/// total nodes produced; see [`MAX_ALIAS_DEPTH`] and [`MAX_ALIAS_NODES`].
+/// refers to, as `refs` resolves it. `depth` counts alias hops; `limits`
+/// bounds the hops and the total nodes produced, see [`MAX_ALIAS_DEPTH`] and
+/// [`MAX_ALIAS_NODES`].
 pub(crate) fn expand_aliases(
     node: &YamlNode,
     refs: &AnchorIndex<'_>,
     depth: usize,
-    budget: &mut usize,
+    limits: &mut ExpansionLimits,
 ) -> YamlNode {
-    crate::stack::guard(|| expand_aliases_inner(node, refs, depth, budget))
+    crate::stack::guard(|| expand_aliases_inner(node, refs, depth, limits))
 }
 
 fn expand_aliases_inner(
     node: &YamlNode,
     refs: &AnchorIndex<'_>,
     depth: usize,
-    budget: &mut usize,
+    limits: &mut ExpansionLimits,
 ) -> YamlNode {
-    // `depth` (alias hops) fast-fails a pure cycle; `budget` (a total node count)
-    // bounds an alias bomb. See [`MAX_ALIAS_DEPTH`] and [`MAX_ALIAS_NODES`].
-    if depth > MAX_ALIAS_DEPTH || *budget == 0 {
+    // The hop limit fast-fails a pure cycle; the node budget bounds an alias
+    // bomb.
+    if !limits.allow(depth) {
         return YamlNode::new(YamlNodeKind::Null, node.span);
     }
-    *budget -= 1;
     match &node.kind {
         YamlNodeKind::Alias(_) => match refs.target(node) {
-            Some(target) => expand_aliases(target, refs, depth + 1, budget),
+            Some(target) => expand_aliases(target, refs, depth + 1, limits),
             None => YamlNode::new(YamlNodeKind::Null, node.span),
         },
         YamlNodeKind::Mapping(pairs) => {
@@ -750,8 +770,8 @@ fn expand_aliases_inner(
                 .iter()
                 .map(|(k, v)| {
                     (
-                        expand_aliases(k, refs, depth, budget),
-                        expand_aliases(v, refs, depth, budget),
+                        expand_aliases(k, refs, depth, limits),
+                        expand_aliases(v, refs, depth, limits),
                     )
                 })
                 .collect();
@@ -762,7 +782,7 @@ fn expand_aliases_inner(
         YamlNodeKind::Sequence(items) => {
             let resolved = items
                 .iter()
-                .map(|item| expand_aliases(item, refs, depth, budget))
+                .map(|item| expand_aliases(item, refs, depth, limits))
                 .collect();
             let mut out = YamlNode::new(YamlNodeKind::Sequence(resolved), node.span);
             out.tag = node.tag.clone();
@@ -777,7 +797,7 @@ mod tests {
     use super::{
         alias_paths_of, alias_target_path, build_anchor_map, collect_alias_paths,
         collect_anchor_paths, detached_clone, expand_aliases, find_anchor_path, path_precedes,
-        resolve_path, AnchorIndex, PathSeg, MAX_ALIAS_NODES,
+        resolve_path, AnchorIndex, ExpansionLimits, PathSeg,
     };
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
     use crate::roundtrip::composer::compose;
@@ -986,9 +1006,9 @@ mod tests {
             },
         );
         let refs = AnchorIndex::default();
-        let mut budget = MAX_ALIAS_NODES;
+        let mut limits = ExpansionLimits::new();
         assert!(matches!(
-            expand_aliases(&alias, &refs, 0, &mut budget).kind,
+            expand_aliases(&alias, &refs, 0, &mut limits).kind,
             YamlNodeKind::Null
         ));
     }

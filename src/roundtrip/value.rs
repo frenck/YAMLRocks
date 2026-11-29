@@ -115,7 +115,9 @@ fn node_to_python_cached_inner(
         // redefined name. Record the object here, so the next alias of this
         // definition gets the same instance.
         let obj = node_to_python_cached(py, target, schema, resolve_timestamps, anchors, cache);
-        cache.insert(definition, obj.clone_ref(py));
+        if anchors.expansions_are_whole() {
+            cache.insert(definition, obj.clone_ref(py));
+        }
         return obj;
     }
 

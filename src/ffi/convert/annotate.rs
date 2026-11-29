@@ -206,7 +206,9 @@ fn annotate_node_cached_inner(
             annotate_numbers,
             cache,
         )?;
-        cache.insert(definition, obj.clone_ref(py));
+        if anchors.expansions_are_whole() {
+            cache.insert(definition, obj.clone_ref(py));
+        }
         return Ok(obj);
     }
 
@@ -499,7 +501,9 @@ fn node_to_python_with_tags_cached_inner(
         // See `annotate_node_cached_inner`: record the fallback object under its
         // definition, so a tag handler runs once per definition.
         let obj = node_to_python_with_tags_cached(py, target, schema, tags, anchors, cache)?;
-        cache.insert(definition, obj.clone_ref(py));
+        if anchors.expansions_are_whole() {
+            cache.insert(definition, obj.clone_ref(py));
+        }
         return Ok(obj);
     }
 

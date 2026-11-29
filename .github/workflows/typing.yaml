@@ -3,7 +3,10 @@ name: Typing
 
 # yamllint disable-line rule:truthy
 on:
+  # Branches are tested through their pull request; a push run on top of it
+  # would only run the same jobs twice and queue behind each other.
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

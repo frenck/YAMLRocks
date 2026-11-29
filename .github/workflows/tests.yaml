@@ -101,11 +101,14 @@ jobs:
     name: Real-world configs (multi-ecosystem)
     runs-on: ubuntu-latest
     steps:
-      - name: ⤵️ Check out code (with config submodules)
+      - name: ⤵️ Check out code from GitHub
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          submodules: true
+      - name: ⤵️ Check out the config submodules
+        # Not through actions/checkout: it fetches the ~100 corpus submodules
+        # one after another. Fetching them in parallel finishes much sooner.
+        run: git submodule update --init --depth 1 --jobs 16
       - name: 🏗 Set up uv and Python
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:

@@ -2374,6 +2374,15 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
         .adopt_position_from(std::mem::take(&mut target.comments));
     new_val.anchor = target.anchor.take();
     new_val.tag = target.tag.take();
+    // A null under the tag it keeps has one spelling that reads back as
+    // itself: the tag alone (`key: !t`). With a token after it (`!t null`,
+    // `!t ~`) it reads as that text under the tag. So it is no longer a null
+    // for the document's null style to spell, but exactly what loading
+    // `key: !t` gives, and the emitter writes it that way in every position:
+    // after a comment, inside a flow collection, in any null style.
+    if new_val.tag.is_some() && matches!(new_val.kind, YamlNodeKind::Null) {
+        new_val.synthetic = false;
+    }
     // Set only on a document root: the empty documents around it belong to
     // the stream, so replacing the root's value keeps them.
     new_val.empty_documents = target.empty_documents.take();

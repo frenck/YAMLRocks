@@ -294,17 +294,18 @@ def test_annotated_tag_handler_runs_once_for_a_definition_inside_a_copy() -> Non
 
 
 @pytest.mark.parametrize(
-    ("definition", "links"),
-    [("[1]", 101), ("[*w]", 100)],
-    ids=["copy_is_the_cut", "cut_inside_the_copy"],
+    ("definition", "links", "expected"),
+    [("[1]", 101, [1]), ("[*w]", 100, [1]), ("!!str", 101, "")],
+    ids=["copy_is_the_cut", "cut_inside_the_copy", "tagged_empty_copy_is_the_cut"],
 )
 def test_copy_cut_short_by_the_alias_limit_is_not_shared(
-    definition: str, links: int
+    definition: str, links: int, expected: Any
 ) -> None:
     """A definition truncated deep in an alias chain still reads whole directly."""
     chain = "c0: &c0 [*x]\n" + "".join(
         f"c{i}: &c{i} [*c{i - 1}]\n" for i in range(1, links)
     )
     src = f"w: &w 1\nfirst: &x {definition}\n{chain}z: [*c{links - 1}, *x]\nlater: &x [2]\n"
+    assert yamlrocks.loads(src)["z"][1] == expected
     _, direct = yamlrocks.loads(src, option=RT)["z"].to_dict()
-    assert direct == [1]
+    assert direct == expected

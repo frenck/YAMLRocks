@@ -676,8 +676,11 @@ fn record_redefined_copies(
                 complete
             }
             (YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_), _) => false,
+            // The null a cut leaves behind carries no tag, so a tagged empty
+            // node (`!!str` reads as an empty string) is told apart from it.
             (original_kind, copied_kind) => {
                 std::mem::discriminant(original_kind) == std::mem::discriminant(copied_kind)
+                    && original.tag == expansion.tag
             }
         };
 

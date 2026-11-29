@@ -100,9 +100,10 @@ fn mark_include_boundaries(node: &mut YamlNode, files: &HashSet<u32>) {
 fn upgrade_node(node: &mut YamlNode, schema: Schema) {
     match &mut node.kind {
         YamlNodeKind::Scalar(text, style) => {
-            // Only plain scalars are schema-ambiguous; quoted/block scalars are
-            // always strings in both schemas.
-            if *style != ScalarStyle::Plain {
+            // An untagged quoted or block scalar is a string in both schemas.
+            // An explicit tag types it whatever its style (`!!bool 'yes'` is
+            // true under 1.1), so a tagged one is checked like a plain one.
+            if *style != ScalarStyle::Plain && node.tag.is_none() {
                 return;
             }
             let tag = node.tag.as_ref().map(NodeTag::resolved);

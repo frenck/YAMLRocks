@@ -5,18 +5,84 @@
 //! back at an earlier anchor, detaching an alias into an independent deep copy,
 //! and building the anchor map that the AST-to-Python conversion expands aliases
 //! against.
+//!
+//! YAML lets a document define the same anchor name more than once. An alias
+//! then means the nearest definition *before* it in document order, so a name
+//! alone cannot say which node an alias refers to. [`AnchorIndex`] answers that
+//! per alias, and every read path resolves aliases through it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
 use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
 
 use super::document::{child_ref, resolve_path, scalar_eq, PathSeg};
 
+/// The path of the definition the alias at `path` refers to: the nearest
+/// `&name` before it in document order. `None` when `path` is not an alias,
+/// its anchor is undefined, or the definition sits somewhere a path cannot
+/// address (inside a complex key).
 pub(crate) fn alias_target_path(roots: &[YamlNode], path: &[PathSeg]) -> Option<Vec<PathSeg>> {
-    match &resolve_path(roots, path)?.kind {
-        YamlNodeKind::Alias(name) => find_anchor_path(roots, name),
-        _ => None,
+    let alias = resolve_path(roots, path)?;
+    let YamlNodeKind::Alias(name) = &alias.kind else {
+        return None;
+    };
+    let root = roots.first()?;
+    let target = nearest_definition(root, alias, name)?;
+    node_path(root, target)
+}
+
+/// The node defining `&name` that `alias` refers to: the last definition whose
+/// content completes before the alias is reached in document order.
+fn nearest_definition<'a>(
+    root: &'a YamlNode,
+    alias: &YamlNode,
+    name: &str,
+) -> Option<&'a YamlNode> {
+    let mut latest = None;
+    let reached = walk_anchor_events(root, &mut |event| match event {
+        AnchorEvent::Alias(node, _) if std::ptr::eq(node, alias) => ControlFlow::Break(()),
+        AnchorEvent::Defined(node, defined) if defined == name => {
+            latest = Some(node);
+            ControlFlow::Continue(())
+        }
+        _ => ControlFlow::Continue(()),
+    });
+    // An alias that is not part of `root` has no definition there.
+    if reached.is_break() {
+        latest
+    } else {
+        None
     }
+}
+
+/// The path from `root` to the node `target` (compared by identity), or `None`
+/// when no addressable position holds it.
+fn node_path(root: &YamlNode, target: &YamlNode) -> Option<Vec<PathSeg>> {
+    let mut found = None;
+    walk_node_path(root, target, &mut Vec::new(), &mut found);
+    found
+}
+
+fn walk_node_path(
+    node: &YamlNode,
+    target: &YamlNode,
+    prefix: &mut Vec<PathSeg>,
+    found: &mut Option<Vec<PathSeg>>,
+) {
+    // Recurses once per nesting level over attacker-controlled depth.
+    crate::stack::guard(|| {
+        if found.is_some() {
+            return;
+        }
+        if std::ptr::eq(node, target) {
+            *found = Some(prefix.clone());
+            return;
+        }
+        for_each_child(node, prefix, &mut |child, p| {
+            walk_node_path(child, target, p, found)
+        });
+    })
 }
 
 /// Whether path `a` strictly precedes path `b` in document (emission) order.
@@ -113,6 +179,29 @@ pub(crate) fn collect_anchor_paths(
     });
 }
 
+/// The path of every alias in `root` that refers to the definition `anchored`,
+/// in document order. A later redefinition of the same name takes over from
+/// there on, so its aliases are not counted here.
+pub(crate) fn alias_paths_of(root: &YamlNode, anchored: &YamlNode) -> Vec<Vec<PathSeg>> {
+    let Some(name) = anchored.anchor.as_deref() else {
+        return Vec::new();
+    };
+    let mut aliases = Vec::new();
+    collect_alias_paths(root, name, &mut Vec::new(), &mut aliases);
+
+    // The common case, one definition per name, needs no ordering walk at all.
+    let index = AnchorIndex::build(std::slice::from_ref(root));
+    if !index.is_redefined(name) {
+        return aliases;
+    }
+    aliases.retain(|path| {
+        resolve_path(std::slice::from_ref(root), path)
+            .and_then(|alias| index.target(alias))
+            .is_some_and(|target| std::ptr::eq(target, anchored))
+    });
+    aliases
+}
+
 /// Collect the path of every `*name` alias referencing `name` in `node`.
 pub(crate) fn collect_alias_paths(
     node: &YamlNode,
@@ -169,15 +258,16 @@ pub(crate) fn for_each_child(
 
 /// Deep-clone `node` into an independent subtree: anchors stripped and inner
 /// aliases expanded to copies of their targets, but styles and comments kept.
-/// Used by `YAMLRocksNode.detach`. `refs` maps anchor names to their (real) nodes.
-pub(crate) fn detached_clone(node: &YamlNode, refs: &HashMap<String, &YamlNode>) -> YamlNode {
+/// Used by `YAMLRocksNode.detach`. `refs` resolves each alias to its (real)
+/// definition node.
+pub(crate) fn detached_clone(node: &YamlNode, refs: &AnchorIndex<'_>) -> YamlNode {
     let mut budget = MAX_ALIAS_NODES;
     detached_clone_budgeted(node, refs, 0, &mut budget)
 }
 
 fn detached_clone_budgeted(
     node: &YamlNode,
-    refs: &HashMap<String, &YamlNode>,
+    refs: &AnchorIndex<'_>,
     depth: usize,
     budget: &mut usize,
 ) -> YamlNode {
@@ -186,7 +276,7 @@ fn detached_clone_budgeted(
 
 fn detached_clone_budgeted_inner(
     node: &YamlNode,
-    refs: &HashMap<String, &YamlNode>,
+    refs: &AnchorIndex<'_>,
     depth: usize,
     budget: &mut usize,
 ) -> YamlNode {
@@ -199,7 +289,7 @@ fn detached_clone_budgeted_inner(
     }
     *budget -= 1;
     let kind = match &node.kind {
-        YamlNodeKind::Alias(name) => match refs.get(name) {
+        YamlNodeKind::Alias(_) => match refs.target(node) {
             Some(target) => return detached_clone_budgeted(target, refs, depth + 1, budget),
             None => YamlNodeKind::Null,
         },
@@ -242,21 +332,296 @@ const MAX_ALIAS_DEPTH: usize = 100;
 /// `MAX_NODES`, because a round-trip `YamlNode` is much heavier than a `Value`.
 const MAX_ALIAS_NODES: usize = 1_000_000;
 
-/// Collect every `&anchor` in `nodes` to an alias-free clone of its node, so
-/// `*alias` access resolves to the value it refers to (instead of `None`).
-/// Aliases inside the anchored nodes are expanded too, which also breaks any
-/// cycle, so the returned values never contain aliases.
-pub fn build_anchor_map(nodes: &[YamlNode]) -> HashMap<String, YamlNode> {
-    let mut refs: HashMap<String, &YamlNode> = HashMap::new();
-    for node in nodes {
-        collect_anchor_refs(node, &mut refs);
+/// One anchor definition's position among all definitions an [`AnchorIndex`]
+/// found, in the order their content completes. Only meaningful for the index
+/// (or [`AnchorMap`]) that handed it out.
+pub(crate) type DefinitionId = usize;
+
+/// The address a node is told apart by. Two live nodes never share one.
+fn node_address(node: &YamlNode) -> *const YamlNode {
+    node
+}
+
+/// One step of a document-order walk over anchors and aliases.
+enum AnchorEvent<'a> {
+    /// An alias node, `*name`.
+    Alias(&'a YamlNode, &'a str),
+    /// A node carrying `&name`, reported once all of its content has been
+    /// walked. An alias inside the node therefore still means an earlier
+    /// definition, as it does for the composer and the fast path
+    /// (`a: &x 1` then `b: &x [*x]` makes `b` a list holding `1`).
+    Defined(&'a YamlNode, &'a str),
+}
+
+/// Walk `node` in document order, a mapping key before its value, reporting
+/// every alias and every completed anchor definition to `visit`. Complex keys
+/// are walked too: an anchor defined inside one is still a definition. `visit`
+/// stops the walk early by returning `Break`.
+fn walk_anchor_events<'a, F>(node: &'a YamlNode, visit: &mut F) -> ControlFlow<()>
+where
+    F: FnMut(AnchorEvent<'a>) -> ControlFlow<()>,
+{
+    walk_anchor_events_at(node, visit, 0)
+}
+
+/// How many nesting levels [`walk_anchor_events`] descends between two stack
+/// checks. One level is a small frame, so this many stay far inside the
+/// headroom a check guarantees, while the walk (run on every `doc[key]`) skips
+/// the check on almost every node.
+const LEVELS_PER_STACK_CHECK: usize = 16;
+
+fn walk_anchor_events_at<'a, F>(node: &'a YamlNode, visit: &mut F, depth: usize) -> ControlFlow<()>
+where
+    F: FnMut(AnchorEvent<'a>) -> ControlFlow<()>,
+{
+    // Recurses once per nesting level over attacker-controlled depth.
+    if depth.is_multiple_of(LEVELS_PER_STACK_CHECK) {
+        return crate::stack::guard(|| walk_anchor_step(node, visit, depth));
     }
-    // One budget shared across all anchors: a bomb cannot escape it by spreading
-    // its expansion over many anchors.
+    walk_anchor_step(node, visit, depth)
+}
+
+fn walk_anchor_step<'a, F>(node: &'a YamlNode, visit: &mut F, depth: usize) -> ControlFlow<()>
+where
+    F: FnMut(AnchorEvent<'a>) -> ControlFlow<()>,
+{
+    match &node.kind {
+        YamlNodeKind::Alias(name) => visit(AnchorEvent::Alias(node, name))?,
+        YamlNodeKind::Mapping(pairs) => {
+            for (key, value) in pairs {
+                walk_anchor_events_at(key, visit, depth + 1)?;
+                walk_anchor_events_at(value, visit, depth + 1)?;
+            }
+        }
+        YamlNodeKind::Sequence(items) => {
+            for item in items {
+                walk_anchor_events_at(item, visit, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    if let Some(name) = &node.anchor {
+        visit(AnchorEvent::Defined(node, name))?;
+    }
+    ControlFlow::Continue(())
+}
+
+/// Collect every anchored node under `node`, each once its content has been
+/// walked: the order [`walk_anchor_events`] reports definitions in.
+///
+/// This is the whole cost of an [`AnchorIndex`] for a document that defines
+/// every name once, and it runs on every `doc[key]`. So it is a plain walk of
+/// its own, without the event callback the ordering walk needs, and it is
+/// inlined so that a scalar, which is most nodes, costs no call.
+#[inline]
+fn collect_definitions<'a>(node: &'a YamlNode, definitions: &mut Vec<&'a YamlNode>, depth: usize) {
+    if matches!(
+        node.kind,
+        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
+    ) {
+        collect_definitions_in(node, definitions, depth);
+    }
+    if node.anchor.is_some() {
+        definitions.push(node);
+    }
+}
+
+/// Collect the definitions among the children of the collection `node`.
+fn collect_definitions_in<'a>(
+    node: &'a YamlNode,
+    definitions: &mut Vec<&'a YamlNode>,
+    depth: usize,
+) {
+    with_stack_check(depth, || match &node.kind {
+        YamlNodeKind::Mapping(pairs) => {
+            for (key, value) in pairs {
+                collect_definitions(key, definitions, depth + 1);
+                collect_definitions(value, definitions, depth + 1);
+            }
+        }
+        YamlNodeKind::Sequence(items) => {
+            for item in items {
+                collect_definitions(item, definitions, depth + 1);
+            }
+        }
+        _ => {}
+    });
+}
+
+/// Run `descend`, the walk into one collection's children at nesting level
+/// `depth`, checking the stack on every [`LEVELS_PER_STACK_CHECK`]th level.
+#[inline]
+fn with_stack_check(depth: usize, descend: impl FnOnce()) {
+    // Recurses once per nesting level over attacker-controlled depth.
+    if depth.is_multiple_of(LEVELS_PER_STACK_CHECK) {
+        crate::stack::guard(descend);
+    } else {
+        descend();
+    }
+}
+
+/// Which anchor definition each alias in a set of document roots refers to.
+///
+/// An alias means the nearest definition of its name before it in document
+/// order. Most documents define every name once, and then the name alone
+/// decides; a name lookup is all that common case costs. Only when some name
+/// is defined again does the index walk the roots a second time, recording for
+/// each alias of a redefined name the definition in effect where it stands.
+/// Anchors never reach across a document boundary, so that walk starts afresh
+/// at every root.
+///
+/// Nodes are told apart by address. The index borrows the tree for `'a`, so
+/// the tree cannot change or move while the index lives, and every recorded
+/// address keeps naming the node it was taken from.
+#[derive(Default)]
+pub(crate) struct AnchorIndex<'a> {
+    /// Every anchored node, by [`DefinitionId`].
+    definitions: Vec<&'a YamlNode>,
+    /// Names defined exactly once, to that definition.
+    unique: HashMap<&'a str, DefinitionId>,
+    /// Names defined more than once.
+    redefined: HashSet<&'a str>,
+    /// Each alias of a redefined name, to the definition it refers to.
+    alias_targets: HashMap<*const YamlNode, DefinitionId>,
+    /// Each node defining a redefined name, to its own definition.
+    redefinitions: HashMap<*const YamlNode, DefinitionId>,
+}
+
+impl<'a> AnchorIndex<'a> {
+    /// Index every anchor definition and alias in `roots`.
+    pub(crate) fn build(roots: &'a [YamlNode]) -> Self {
+        let mut index = AnchorIndex::default();
+        for root in roots {
+            collect_definitions(root, &mut index.definitions, 0);
+        }
+        for (id, definition) in index.definitions.iter().enumerate() {
+            let name = definition.anchor.as_deref().unwrap_or_default();
+            if index.unique.insert(name, id).is_some() {
+                index.redefined.insert(name);
+            }
+        }
+
+        if !index.redefined.is_empty() {
+            let redefined = &index.redefined;
+            index.unique.retain(|name, _| !redefined.contains(name));
+            index.resolve_redefined(roots);
+        }
+        index
+    }
+
+    /// Record, for every alias of a redefined name, the definition it refers
+    /// to. Walks in the same order as [`collect_definitions`], so counting the
+    /// definitions again reproduces their ids.
+    fn resolve_redefined(&mut self, roots: &'a [YamlNode]) {
+        let mut next_id: DefinitionId = 0;
+        for root in roots {
+            let mut in_effect: HashMap<&str, DefinitionId> = HashMap::new();
+            let _ = walk_anchor_events(root, &mut |event| {
+                match event {
+                    AnchorEvent::Defined(node, name) => {
+                        if self.redefined.contains(name) {
+                            self.redefinitions.insert(node_address(node), next_id);
+                            in_effect.insert(name, next_id);
+                        }
+                        next_id += 1;
+                    }
+                    AnchorEvent::Alias(node, name) => {
+                        if let Some(&id) = in_effect.get(name) {
+                            self.alias_targets.insert(node_address(node), id);
+                        }
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+        }
+    }
+
+    /// The definition the alias node `alias` refers to, or `None` when it is
+    /// not an alias or no definition of its name precedes it.
+    pub(crate) fn resolve(&self, alias: &YamlNode) -> Option<DefinitionId> {
+        let YamlNodeKind::Alias(name) = &alias.kind else {
+            return None;
+        };
+        if let Some(&id) = self.unique.get(name.as_str()) {
+            return Some(id);
+        }
+        self.alias_targets.get(&node_address(alias)).copied()
+    }
+
+    /// The definition `node` itself is, when it carries an anchor. A clone of
+    /// a definition counts for a name defined once (it holds the same value),
+    /// but not for a redefined one, where only the original node is known.
+    pub(crate) fn definition_of(&self, node: &YamlNode) -> Option<DefinitionId> {
+        let name = node.anchor.as_deref()?;
+        if let Some(&id) = self.unique.get(name) {
+            return Some(id);
+        }
+        self.redefinitions.get(&node_address(node)).copied()
+    }
+
+    /// The defining node the alias node `alias` refers to.
+    pub(crate) fn target(&self, alias: &YamlNode) -> Option<&'a YamlNode> {
+        self.resolve(alias).map(|id| self.definitions[id])
+    }
+
+    /// Whether `name` is defined more than once in the indexed roots.
+    pub(crate) fn is_redefined(&self, name: &str) -> bool {
+        self.redefined.contains(name)
+    }
+}
+
+/// Every anchor definition of a document expanded to an alias-free clone,
+/// together with which definition each alias refers to. The AST-to-Python
+/// conversions resolve `*alias` nodes against it, so an alias reads as the
+/// value of the nearest `&anchor` before it.
+#[derive(Default)]
+pub struct AnchorMap<'a> {
+    index: AnchorIndex<'a>,
+    /// The expansion of every definition in `index`, by [`DefinitionId`].
+    expanded: Vec<YamlNode>,
+}
+
+impl AnchorMap<'_> {
+    /// A map with no anchors, for converting a node outside any document.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// The definition the alias node `alias` refers to, and that definition's
+    /// alias-free expansion.
+    pub(crate) fn resolve(&self, alias: &YamlNode) -> Option<(DefinitionId, &YamlNode)> {
+        let id = self.index.resolve(alias)?;
+        Some((id, &self.expanded[id]))
+    }
+
+    /// The definition `node` itself is, when it carries an anchor. See
+    /// [`AnchorIndex::definition_of`].
+    pub(crate) fn definition_of(&self, node: &YamlNode) -> Option<DefinitionId> {
+        self.index.definition_of(node)
+    }
+
+    /// Give up the expanded definitions, so a caller can drop them without
+    /// recursing (they can be as deep as the document).
+    pub(crate) fn into_expanded(self) -> Vec<YamlNode> {
+        self.expanded
+    }
+}
+
+/// Collect every `&anchor` definition in `nodes` to an alias-free clone of its
+/// node, so `*alias` access resolves to the value it refers to (instead of
+/// `None`). Aliases inside the anchored nodes are expanded too, which also
+/// breaks any cycle, so the expanded values never contain aliases.
+pub fn build_anchor_map(nodes: &[YamlNode]) -> AnchorMap<'_> {
+    let index = AnchorIndex::build(nodes);
+    // One budget shared across all definitions: a bomb cannot escape it by
+    // spreading its expansion over many anchors.
     let mut budget = MAX_ALIAS_NODES;
-    refs.iter()
-        .map(|(name, node)| (name.clone(), expand_aliases(node, &refs, 0, &mut budget)))
-        .collect()
+    let expanded = index
+        .definitions
+        .iter()
+        .map(|definition| expand_aliases(definition, &index, 0, &mut budget))
+        .collect();
+    AnchorMap { index, expanded }
 }
 
 pub(crate) fn collect_anchor_refs<'a>(
@@ -282,9 +647,12 @@ pub(crate) fn collect_anchor_refs<'a>(
     }
 }
 
+/// Clone `node` with every alias replaced by an expansion of the definition it
+/// refers to, as `refs` resolves it. `depth` counts alias hops and `budget` the
+/// total nodes produced; see [`MAX_ALIAS_DEPTH`] and [`MAX_ALIAS_NODES`].
 pub(crate) fn expand_aliases(
     node: &YamlNode,
-    refs: &HashMap<String, &YamlNode>,
+    refs: &AnchorIndex<'_>,
     depth: usize,
     budget: &mut usize,
 ) -> YamlNode {
@@ -293,7 +661,7 @@ pub(crate) fn expand_aliases(
 
 fn expand_aliases_inner(
     node: &YamlNode,
-    refs: &HashMap<String, &YamlNode>,
+    refs: &AnchorIndex<'_>,
     depth: usize,
     budget: &mut usize,
 ) -> YamlNode {
@@ -304,7 +672,7 @@ fn expand_aliases_inner(
     }
     *budget -= 1;
     match &node.kind {
-        YamlNodeKind::Alias(name) => match refs.get(name) {
+        YamlNodeKind::Alias(_) => match refs.target(node) {
             Some(target) => expand_aliases(target, refs, depth + 1, budget),
             None => YamlNode::new(YamlNodeKind::Null, node.span),
         },
@@ -338,14 +706,13 @@ fn expand_aliases_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        alias_target_path, build_anchor_map, collect_alias_paths, collect_anchor_paths,
-        collect_anchor_refs, detached_clone, expand_aliases, find_anchor_path, path_precedes,
-        PathSeg, MAX_ALIAS_NODES,
+        alias_paths_of, alias_target_path, build_anchor_map, collect_alias_paths,
+        collect_anchor_paths, detached_clone, expand_aliases, find_anchor_path, path_precedes,
+        resolve_path, AnchorIndex, PathSeg, MAX_ALIAS_NODES,
     };
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
     use crate::roundtrip::composer::compose;
     use crate::scanner::Span;
-    use std::collections::HashMap;
 
     fn roots(src: &str) -> Vec<YamlNode> {
         compose(src).expect("valid YAML")
@@ -353,12 +720,80 @@ mod tests {
     fn key(name: &str) -> PathSeg {
         PathSeg::Key(name.to_owned())
     }
+    fn at<'a>(roots: &'a [YamlNode], path: &[PathSeg]) -> &'a YamlNode {
+        resolve_path(roots, path).expect("path resolves")
+    }
+    fn scalar_text(node: &YamlNode) -> &str {
+        match &node.kind {
+            YamlNodeKind::Scalar(text, _) => text,
+            other => panic!("expected a scalar, got {other:?}"),
+        }
+    }
 
     #[test]
     fn build_anchor_map_expands_anchored_values() {
-        let map = build_anchor_map(&roots("base: &x\n  k: 1\nuse: *x\n"));
-        assert!(map.contains_key("x"));
-        assert!(matches!(map["x"].kind, YamlNodeKind::Mapping(_)));
+        let r = roots("base: &x\n  k: 1\nuse: *x\n");
+        let map = build_anchor_map(&r);
+        let (_, expanded) = map.resolve(at(&r, &[key("use")])).expect("alias resolves");
+        assert!(matches!(expanded.kind, YamlNodeKind::Mapping(_)));
+    }
+
+    #[test]
+    fn redefined_anchor_resolves_to_the_nearest_preceding_definition() {
+        let r = roots("a: &x 1\nb: *x\nc: &x 2\nd: *x\n");
+        let index = AnchorIndex::build(&r);
+        assert!(index.is_redefined("x"));
+        let target = |name: &str| scalar_text(index.target(at(&r, &[key(name)])).unwrap());
+        assert_eq!(target("b"), "1");
+        assert_eq!(target("d"), "2");
+
+        // The expanded map agrees, and tells the two definitions apart.
+        let map = build_anchor_map(&r);
+        let (first, one) = map.resolve(at(&r, &[key("b")])).unwrap();
+        let (second, two) = map.resolve(at(&r, &[key("d")])).unwrap();
+        assert_ne!(first, second);
+        assert_eq!((scalar_text(one), scalar_text(two)), ("1", "2"));
+        assert_eq!(map.definition_of(at(&r, &[key("c")])), Some(second));
+    }
+
+    #[test]
+    fn alias_inside_a_redefinition_means_the_earlier_definition() {
+        // `b` is not defined until its content is complete, so its `*x` is `a`.
+        let r = roots("a: &x 1\nb: &x [*x]\nc: *x\n");
+        let index = AnchorIndex::build(&r);
+        let inner = at(&r, &[key("b"), PathSeg::Index(0)]);
+        assert_eq!(scalar_text(index.target(inner).unwrap()), "1");
+        let outer = index.target(at(&r, &[key("c")])).unwrap();
+        assert!(matches!(outer.kind, YamlNodeKind::Sequence(_)));
+    }
+
+    #[test]
+    fn redefined_anchors_stay_within_their_document() {
+        let r = roots("a: &x 1\nb: *x\n---\nc: &x 2\nd: *x\n");
+        let index = AnchorIndex::build(&r);
+        let b = resolve_path(&r[..1], &[key("b")]).unwrap();
+        let d = resolve_path(&r[1..], &[key("d")]).unwrap();
+        assert_eq!(scalar_text(index.target(b).unwrap()), "1");
+        assert_eq!(scalar_text(index.target(d).unwrap()), "2");
+    }
+
+    #[test]
+    fn alias_target_path_and_aliases_follow_redefinitions() {
+        let r = roots("&x a: 1\nb: *x\n&x c: 2\nd: *x\n");
+        let key_node = |name: &str| PathSeg::KeyNode(name.to_owned());
+        assert_eq!(
+            alias_target_path(&r, &[key("b")]),
+            Some(vec![key_node("a")])
+        );
+        assert_eq!(
+            alias_target_path(&r, &[key("d")]),
+            Some(vec![key_node("c")])
+        );
+
+        let first = at(&r, &[key_node("a")]);
+        let second = at(&r, &[key_node("c")]);
+        assert_eq!(alias_paths_of(&r[0], first), vec![vec![key("b")]]);
+        assert_eq!(alias_paths_of(&r[0], second), vec![vec![key("d")]]);
     }
 
     #[test]
@@ -378,12 +813,13 @@ mod tests {
         let mut aliases = Vec::new();
         collect_alias_paths(&r[0], "x", &mut Vec::new(), &mut aliases);
         assert_eq!(aliases.len(), 2); // `use` and `also`
+        assert_eq!(alias_paths_of(&r[0], at(&r, &[key("base")])), aliases);
     }
 
     #[test]
     fn collects_an_anchor_on_a_mapping_key() {
         // An anchor on a key (`&k key: value`) is discovered and addressable,
-        // mirroring `collect_anchor_refs`, which already sees key anchors.
+        // mirroring `AnchorIndex`, which sees key anchors too.
         let r = roots("&kanchor key: value\nother: &vanchor 1\n");
         let mut anchors = Vec::new();
         collect_anchor_paths(&r[0], &mut Vec::new(), &mut anchors);
@@ -397,7 +833,10 @@ mod tests {
     #[test]
     fn alias_target_path_points_at_the_anchor() {
         let r = roots("base: &x 1\nuse: *x\n");
-        assert!(alias_target_path(&r, &[key("use")]).is_some());
+        assert_eq!(
+            alias_target_path(&r, &[key("use")]),
+            Some(vec![key("base")])
+        );
         // A non-alias path has no target.
         assert!(alias_target_path(&r, &[key("base")]).is_none());
     }
@@ -412,21 +851,23 @@ mod tests {
     #[test]
     fn detached_clone_resolves_inner_aliases() {
         let r = roots("base: &x 1\nuse: *x\n");
-        let mut refs = HashMap::new();
-        for node in &r {
-            collect_anchor_refs(node, &mut refs);
-        }
-        let YamlNodeKind::Mapping(pairs) = &r[0].kind else {
-            panic!("mapping");
-        };
-        let use_val = &pairs
-            .iter()
-            .find(|(k, _)| matches!(&k.kind, YamlNodeKind::Scalar(s, _) if s == "use"))
-            .unwrap()
-            .1;
+        let refs = AnchorIndex::build(&r);
+        let use_val = at(&r, &[key("use")]);
         assert!(matches!(use_val.kind, YamlNodeKind::Alias(_)));
         let cloned = detached_clone(use_val, &refs);
-        assert!(matches!(cloned.kind, YamlNodeKind::Scalar(..))); // resolved to `1`
+        assert_eq!(scalar_text(&cloned), "1");
+    }
+
+    #[test]
+    fn detached_clone_expands_an_inner_alias_to_its_own_definition() {
+        // `y` holds `*x` from before `x` was redefined; detaching `*y` keeps that.
+        let r = roots("a: &x 1\ny: &y [*x]\nc: &x 2\nd: *y\n");
+        let refs = AnchorIndex::build(&r);
+        let cloned = detached_clone(at(&r, &[key("d")]), &refs);
+        let YamlNodeKind::Sequence(items) = &cloned.kind else {
+            panic!("expected a sequence");
+        };
+        assert_eq!(scalar_text(&items[0]), "1");
     }
 
     #[test]
@@ -456,8 +897,9 @@ mod tests {
             zero,
         );
         node.anchor = Some("x".to_owned());
-        let map = build_anchor_map(&[node]);
-        assert!(map.contains_key("x"));
+        let map = build_anchor_map(std::slice::from_ref(&node));
+        assert_eq!(map.definition_of(&node), Some(0));
+        assert_eq!(map.into_expanded().len(), 1);
 
         // And the composer refuses the same structure from a document.
         assert!(compose("a: &x\n  self: *x\n").is_err());
@@ -474,7 +916,7 @@ mod tests {
                 offset: 0,
             },
         );
-        let refs: HashMap<String, &YamlNode> = HashMap::new();
+        let refs = AnchorIndex::default();
         let mut budget = MAX_ALIAS_NODES;
         assert!(matches!(
             expand_aliases(&alias, &refs, 0, &mut budget).kind,

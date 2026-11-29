@@ -1,10 +1,9 @@
 //! Immutable, bulk snapshots of parsed nodes for host-side transformations.
 
-use std::collections::HashMap;
-
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
+use super::anchors::AnchorMap;
 use super::ast::{YamlNode, YamlNodeKind};
 use super::document::{
     head_comment_text, head_scope_of_first_key, head_scope_of_item, node_style_name, HeadScope,
@@ -124,7 +123,7 @@ impl Walk<'_> {
                         node,
                         self.schema,
                         self.resolve_timestamps,
-                        &HashMap::new(),
+                        &AnchorMap::empty(),
                     ),
                 ),
             };

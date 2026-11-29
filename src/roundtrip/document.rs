@@ -2302,13 +2302,13 @@ fn replace_in_document(
         return Ok(());
     }
 
-    let before = dangling_alias_names(std::slice::from_ref(document_root));
+    let before = dangling_alias_counts(std::slice::from_ref(document_root));
     let target = locate(document_root).ok_or_else(stale)?;
     let old = target.clone();
     replace_keeping_metadata(target, new_val);
 
-    let after = dangling_alias_names(std::slice::from_ref(document_root));
-    let Some(name) = after.difference(&before).next().cloned() else {
+    let after = dangling_alias_counts(std::slice::from_ref(document_root));
+    let Some(name) = newly_dangling_alias(&before, &after) else {
         return Ok(());
     };
     *locate(document_root).ok_or_else(stale)? = old;
@@ -2505,38 +2505,54 @@ fn document_has_aliases(nodes: &[YamlNode]) -> bool {
     !aliases.is_empty()
 }
 
-/// The set of `*alias` names that no longer resolve to an `&anchor` in the
-/// document. The delete guard compares this set before and after a delete so
-/// only a *newly* orphaned alias blocks the operation: the round-trip/compose
-/// path does not validate alias targets at load time, so a document may already
-/// carry a dangling alias, and an unrelated delete must not be blamed for it.
+/// How many `*alias` nodes of each name do not resolve to an `&anchor` in the
+/// document. The delete and replace guards compare this before and after an
+/// edit, so only a *newly* orphaned alias blocks it. Loading rejects an unknown
+/// alias, but an earlier edit can leave one behind (renaming an anchor does),
+/// and an unrelated edit must not be blamed for it.
+///
+/// It counts the aliases and does not just name them, so an alias that was
+/// already dangling cannot hide a second one of the same name that the edit
+/// orphans.
 ///
 /// An alias resolves only to an anchor written before it, so the walk goes in
 /// document order. An anchor that is only redefined later (`a: &x 1`, `b: *x`,
 /// `c: &x 2`, with `a` gone) leaves the alias dangling all the same.
-fn dangling_alias_names(nodes: &[YamlNode]) -> std::collections::HashSet<String> {
+fn dangling_alias_counts(nodes: &[YamlNode]) -> HashMap<String, usize> {
     let mut defined = std::collections::HashSet::new();
-    let mut dangling = std::collections::HashSet::new();
+    let mut dangling = HashMap::new();
     for node in nodes {
         collect_dangling_aliases(node, &mut defined, &mut dangling);
     }
     dangling
 }
 
+/// The name of an alias that dangles in `after` and did not in `before`: a name
+/// with more dangling aliases than it had.
+fn newly_dangling_alias(
+    before: &HashMap<String, usize>,
+    after: &HashMap<String, usize>,
+) -> Option<String> {
+    after
+        .iter()
+        .find(|(name, count)| **count > before.get(*name).copied().unwrap_or(0))
+        .map(|(name, _)| name.clone())
+}
+
 /// Walk `node` in document order: record each anchor in `defined` once its
-/// node is complete, and each alias with no anchor defined before it in
+/// node is complete, and count each alias with no anchor defined before it in
 /// `dangling`.
 fn collect_dangling_aliases(
     node: &YamlNode,
     defined: &mut std::collections::HashSet<String>,
-    dangling: &mut std::collections::HashSet<String>,
+    dangling: &mut HashMap<String, usize>,
 ) {
     // Grow the native stack on demand: this recurses once per nesting level of
     // the document. See [`crate::stack`].
     crate::stack::guard(|| {
         match &node.kind {
             YamlNodeKind::Alias(name) if !defined.contains(name) => {
-                dangling.insert(name.clone());
+                *dangling.entry(name.clone()).or_default() += 1;
             }
             YamlNodeKind::Mapping(pairs) => {
                 for (key, value) in pairs {
@@ -2615,7 +2631,7 @@ fn del_child(
     // delete leaves a *newly* dangling `*alias`. Aliases never reach across
     // documents, so this document is the whole of what to check.
     let snapshot = document_has_aliases(std::slice::from_ref(document_root)).then(|| {
-        let before = dangling_alias_names(std::slice::from_ref(document_root));
+        let before = dangling_alias_counts(std::slice::from_ref(document_root));
         (document_root.clone(), before)
     });
     let node = descend_mut(document_root, inner).ok_or_else(stale)?;
@@ -2683,9 +2699,8 @@ fn del_child(
     node.mark_modified();
 
     if let Some((snapshot, before)) = snapshot {
-        let after = dangling_alias_names(std::slice::from_ref(document_root));
-        if let Some(name) = after.difference(&before).next() {
-            let name = name.clone();
+        let after = dangling_alias_counts(std::slice::from_ref(document_root));
+        if let Some(name) = newly_dangling_alias(&before, &after) {
             *document_root = snapshot;
             return Err(dangling_alias_error("deleting", &name));
         }

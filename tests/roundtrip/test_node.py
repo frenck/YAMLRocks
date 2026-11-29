@@ -857,3 +857,24 @@ def test_block_scalar_comment_goes_on_its_header_line(source, expected):
     assert out == expected
     assert yamlrocks.loads(out) == yamlrocks.loads(source)
     assert yaml.safe_load(out) == yaml.safe_load(source)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(lambda doc: doc.__setitem__("a", 2), id="replace"),
+        pytest.param(lambda doc: doc.__delitem__("a"), id="delete"),
+    ],
+)
+def test_an_alias_already_dangling_does_not_hide_a_new_one(edit):
+    """An edit that orphans an alias is refused even when another of that name already dangles."""
+    doc = load(b"p: &x 0\nbad: *x\na: {c: &x 1}\nb: *x\n")
+    # Dropping the first definition leaves `bad` without an anchor before it.
+    doc.node["p"].anchor = None
+    before = doc.to_yaml()
+    assert before == b"p: 0\nbad: *x\na: {c: &x 1}\nb: *x\n"
+
+    with pytest.raises(ValueError, match="would remove anchor '&x'"):
+        edit(doc)
+
+    assert doc.to_yaml() == before

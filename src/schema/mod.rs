@@ -291,13 +291,11 @@ fn merge_node_into(
     }
 }
 
-/// Whether a mapping key is a real merge key: a *plain* `<<` scalar (a quoted
-/// `"<<"` is a literal string), or a node whose tag resolves to `!!merge`.
+/// Whether a mapping key is a real merge key, by the one rule the AST-based
+/// conversions share. Aliases are expanded before validation, so the key is
+/// read as written.
 fn is_merge_key_node(key: &YamlNode, _yaml_11: bool) -> bool {
-    if let Some(tag) = key.resolved_tag() {
-        return matches!(tag, "!!merge" | "tag:yaml.org,2002:merge");
-    }
-    matches!(&key.kind, YamlNodeKind::Scalar(text, ScalarStyle::Plain) if text == "<<")
+    crate::roundtrip::value::is_written_merge_key(key)
 }
 
 /// A signature of a mapping key that matches the decoder's, so merge dedup here

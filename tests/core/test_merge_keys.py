@@ -324,3 +324,46 @@ def test_repeated_merge_mixes_mergeable_and_deferred():
         "<<": "<a>",
         "p": 1,
     }
+
+
+MERGE_TAG_DOCUMENTS = {
+    "tagged-merge-key": ("!!merge <<: {a: 1}\nb: 2\n", {"a": 1, "b": 2}),
+    "tag-decides-not-the-text": ("b: 2\n!!merge x: {a: 1}\n", {"b": 2, "a": 1}),
+    "alias-source": ("base: &base {a: 1}\nuse:\n  !!merge <<: *base\n  b: 2\n", None),
+    "quoted-is-a-string": ('"<<": {a: 1}\n', {"<<": {"a": 1}}),
+    "alias-to-a-plain-merge-key": (
+        "k: &m <<\n? *m\n: {a: 1}\n",
+        {"k": "<<", "a": 1},
+    ),
+    "alias-to-a-tagged-merge-key": (
+        "k: &m !!merge x\n? *m\n: {a: 1}\n",
+        {"k": "<<", "a": 1},
+    ),
+    "alias-to-a-quoted-key-takes-the-slot": (
+        'q: &q "<<"\n<<: first\n? *q\n: explicit\n<<: second\n',
+        {"q": "<<", "<<": "explicit"},
+    ),
+    "tagged-collection-is-a-key": (
+        "!!merge [x]: {a: 1}\nb: 2\n",
+        {("x",): {"a": 1}, "b": 2},
+    ),
+}
+
+
+@pytest.mark.parametrize("name", MERGE_TAG_DOCUMENTS)
+def test_merge_tag_merges_under_yaml_1_2_on_every_load_path(name):
+    """An explicit ``!!merge`` key merges under YAML 1.2, as a plain ``<<`` does."""
+    src, expected = MERGE_TAG_DOCUMENTS[name]
+    if expected is None:
+        expected = {"base": {"a": 1}, "use": {"a": 1, "b": 2}}
+
+    assert yamlrocks.loads(src) == expected
+    assert yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP).to_dict() == expected
+    assert yamlrocks.loads(src, option=yamlrocks.OPT_ANNOTATED) == expected
+
+
+def test_merge_tag_merges_alike_under_both_schemas():
+    """``!!merge`` reads the same with a ``%YAML 1.1`` directive and without one."""
+    body = "!!merge <<: {a: 1}\nb: 2\n"
+
+    assert yamlrocks.loads(body) == yamlrocks.loads("%YAML 1.1\n---\n" + body)

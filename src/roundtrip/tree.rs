@@ -8,7 +8,7 @@ use super::ast::{YamlNode, YamlNodeKind};
 use super::document::{
     head_comment_text, head_scope_of_first_key, head_scope_of_item, node_style_name, HeadScope,
 };
-use super::value::{is_ast_merge_key, node_to_python_with};
+use super::value::{is_written_merge_key, node_to_python_with};
 use crate::resolver::Schema;
 
 /// An owned node snapshot. Collections contain child snapshots rather than
@@ -139,7 +139,7 @@ impl Walk<'_> {
                     comment_before,
                     comment_after: (!node.comments.foot.is_empty())
                         .then(|| node.comments.foot.join("\n")),
-                    is_merge_key: is_ast_merge_key(node),
+                    is_merge_key: is_written_merge_key(node),
                 },
             )
         })

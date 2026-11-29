@@ -174,6 +174,10 @@ fn classify_tagged(value: &str, tag: &str) -> ScalarKind {
             Some(float) => ScalarKind::Float(float),
             None => ScalarKind::Str,
         },
+        // Merge keys are not part of the 1.2 core schema, but a plain `<<` is
+        // honoured here as an extension (see `classify_plain_12`). The explicit
+        // tag says the same thing more plainly, so it merges too.
+        "!!merge" | "tag:yaml.org,2002:merge" => ScalarKind::Merge,
         _ => ScalarKind::Str,
     }
 }

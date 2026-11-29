@@ -895,7 +895,7 @@ impl<'input> Decoder<'input> {
                     ScalarKind::BigInt => Value::String(Cow::Borrowed("")),
                     ScalarKind::Float(f) => Value::Float(f),
                     ScalarKind::Str => Value::String(Cow::Borrowed("")),
-                    // An empty node tagged `!!merge` (1.1) is a merge marker, so
+                    // An empty node tagged `!!merge` is a merge marker, so
                     // record it for the merge post-pass just like the plain `<<`.
                     ScalarKind::Merge => {
                         self.saw_merge = true;

@@ -300,13 +300,16 @@ fn annotate_node_cached_inner(
                 // A collection key cannot be an (unhashable) annotated container;
                 // render it as a hashable tuple (of tuples), matching the fast path.
                 let py_key = if key_is_collection(key, anchors) {
+                    // With a cache of its own: a key is converted plain, and a
+                    // plain object must not stand in for a definition that is
+                    // annotated or handed to a tag handler elsewhere.
                     node_to_python_key(
                         py,
                         key,
                         schema,
                         schema == Schema::Yaml11PyYaml,
                         anchors,
-                        cache,
+                        &mut ObjectCache::new(),
                     )
                 } else {
                     annotate_node_cached(
@@ -536,13 +539,16 @@ fn node_to_python_with_tags_cached_inner(
                     continue;
                 }
                 let py_key = if key_is_collection(key, anchors) {
+                    // With a cache of its own: a key is converted plain, and a
+                    // plain object must not stand in for a definition that is
+                    // annotated or handed to a tag handler elsewhere.
                     node_to_python_key(
                         py,
                         key,
                         schema,
                         schema == Schema::Yaml11PyYaml,
                         anchors,
-                        cache,
+                        &mut ObjectCache::new(),
                     )
                 } else {
                     node_to_python_with_tags_cached(py, key, schema, tags, anchors, cache)?

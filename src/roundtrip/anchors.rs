@@ -12,7 +12,6 @@
 //! per alias, and every read path resolves aliases through it.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::ControlFlow;
 
 use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
 
@@ -24,36 +23,12 @@ use super::document::{child_ref, resolve_path, scalar_eq, PathSeg};
 /// address (inside a complex key).
 pub(crate) fn alias_target_path(roots: &[YamlNode], path: &[PathSeg]) -> Option<Vec<PathSeg>> {
     let alias = resolve_path(roots, path)?;
-    let YamlNodeKind::Alias(name) = &alias.kind else {
+    if !matches!(alias.kind, YamlNodeKind::Alias(_)) {
         return None;
-    };
-    let root = roots.first()?;
-    let target = nearest_definition(root, alias, name)?;
-    node_path(root, target)
-}
-
-/// The node defining `&name` that `alias` refers to: the last definition whose
-/// content completes before the alias is reached in document order.
-fn nearest_definition<'a>(
-    root: &'a YamlNode,
-    alias: &YamlNode,
-    name: &str,
-) -> Option<&'a YamlNode> {
-    let mut latest = None;
-    let reached = walk_anchor_events(root, &mut |event| match event {
-        AnchorEvent::Alias(node, _) if std::ptr::eq(node, alias) => ControlFlow::Break(()),
-        AnchorEvent::Defined(node, defined) if defined == name => {
-            latest = Some(node);
-            ControlFlow::Continue(())
-        }
-        _ => ControlFlow::Continue(()),
-    });
-    // An alias that is not part of `root` has no definition there.
-    if reached.is_break() {
-        latest
-    } else {
-        None
     }
+    let root = roots.first()?;
+    let target = AnchorIndex::build(std::slice::from_ref(root)).target(alias)?;
+    node_path(root, target)
 }
 
 /// The path from `root` to the node `target` (compared by identity), or `None`
@@ -373,57 +348,37 @@ enum AnchorEvent<'a> {
     Defined(&'a YamlNode, &'a str),
 }
 
-/// Walk `node` in document order, a mapping key before its value, reporting
-/// every alias and every completed anchor definition to `visit`. Complex keys
-/// are walked too: an anchor defined inside one is still a definition. `visit`
-/// stops the walk early by returning `Break`.
-fn walk_anchor_events<'a, F>(node: &'a YamlNode, visit: &mut F) -> ControlFlow<()>
-where
-    F: FnMut(AnchorEvent<'a>) -> ControlFlow<()>,
-{
-    walk_anchor_events_at(node, visit, 0)
-}
-
-/// How many nesting levels [`walk_anchor_events`] descends between two stack
-/// checks. One level is a small frame, so this many stay far inside the
-/// headroom a check guarantees, while the walk (run on every `doc[key]`) skips
-/// the check on almost every node.
+/// How many nesting levels the anchor walks descend between two stack checks.
+/// One level is a small frame, so this many stay far inside the headroom a
+/// check guarantees, while a walk (one runs on every `doc[key]`) skips the
+/// check on almost every node.
 const LEVELS_PER_STACK_CHECK: usize = 16;
 
-fn walk_anchor_events_at<'a, F>(node: &'a YamlNode, visit: &mut F, depth: usize) -> ControlFlow<()>
+/// Walk `node` in document order, a mapping key before its value, reporting
+/// every alias and every completed anchor definition to `visit`. Complex keys
+/// are walked too: an anchor defined inside one is still a definition.
+fn walk_anchor_events<'a, F>(node: &'a YamlNode, visit: &mut F, depth: usize)
 where
-    F: FnMut(AnchorEvent<'a>) -> ControlFlow<()>,
-{
-    // Recurses once per nesting level over attacker-controlled depth.
-    if depth.is_multiple_of(LEVELS_PER_STACK_CHECK) {
-        return crate::stack::guard(|| walk_anchor_step(node, visit, depth));
-    }
-    walk_anchor_step(node, visit, depth)
-}
-
-fn walk_anchor_step<'a, F>(node: &'a YamlNode, visit: &mut F, depth: usize) -> ControlFlow<()>
-where
-    F: FnMut(AnchorEvent<'a>) -> ControlFlow<()>,
+    F: FnMut(AnchorEvent<'a>),
 {
     match &node.kind {
-        YamlNodeKind::Alias(name) => visit(AnchorEvent::Alias(node, name))?,
-        YamlNodeKind::Mapping(pairs) => {
+        YamlNodeKind::Alias(name) => visit(AnchorEvent::Alias(node, name)),
+        YamlNodeKind::Mapping(pairs) => with_stack_check(depth, || {
             for (key, value) in pairs {
-                walk_anchor_events_at(key, visit, depth + 1)?;
-                walk_anchor_events_at(value, visit, depth + 1)?;
+                walk_anchor_events(key, visit, depth + 1);
+                walk_anchor_events(value, visit, depth + 1);
             }
-        }
-        YamlNodeKind::Sequence(items) => {
+        }),
+        YamlNodeKind::Sequence(items) => with_stack_check(depth, || {
             for item in items {
-                walk_anchor_events_at(item, visit, depth + 1)?;
+                walk_anchor_events(item, visit, depth + 1);
             }
-        }
+        }),
         _ => {}
     }
     if let Some(name) = &node.anchor {
-        visit(AnchorEvent::Defined(node, name))?;
+        visit(AnchorEvent::Defined(node, name));
     }
-    ControlFlow::Continue(())
 }
 
 /// Collect every anchored node under `node`, each once its content has been
@@ -532,27 +487,33 @@ impl<'a> AnchorIndex<'a> {
     /// Record, for every alias of a redefined name, the definition it refers
     /// to. Walks in the same order as [`collect_definitions`], so counting the
     /// definitions again reproduces their ids.
+    ///
+    /// An `!include` grafts another file's nodes into the tree, and an anchor
+    /// belongs to the file it is written in. So the definition in effect is
+    /// kept per file: an included file that reuses a name neither takes over
+    /// the including file's aliases nor sees its definitions.
     fn resolve_redefined(&mut self, roots: &'a [YamlNode]) {
         let mut next_id: DefinitionId = 0;
         for root in roots {
-            let mut in_effect: HashMap<&str, DefinitionId> = HashMap::new();
-            let _ = walk_anchor_events(root, &mut |event| {
-                match event {
+            let mut in_effect: HashMap<(u32, &str), DefinitionId> = HashMap::new();
+            walk_anchor_events(
+                root,
+                &mut |event| match event {
                     AnchorEvent::Defined(node, name) => {
                         if self.redefined.contains(name) {
                             self.redefinitions.insert(node_address(node), next_id);
-                            in_effect.insert(name, next_id);
+                            in_effect.insert((node.span.file_id, name), next_id);
                         }
                         next_id += 1;
                     }
                     AnchorEvent::Alias(node, name) => {
-                        if let Some(&id) = in_effect.get(name) {
+                        if let Some(&id) = in_effect.get(&(node.span.file_id, name)) {
                             self.alias_targets.insert(node_address(node), id);
                         }
                     }
-                }
-                ControlFlow::Continue(())
-            });
+                },
+                0,
+            );
         }
     }
 

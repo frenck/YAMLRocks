@@ -236,3 +236,34 @@ def test_cursor_aliases_with_many_aliases_per_definition() -> None:
     doc = yamlrocks.loads(f"a: &x 1\n{first}b: &x 2\n{second}", option=RT)
     assert [alias.line for alias in doc.node["a"].aliases] == list(range(2, 52))
     assert [alias.line for alias in doc.node["b"].aliases] == list(range(53, 103))
+
+
+def test_included_file_does_not_take_over_the_parents_anchor(tmp_path: Any) -> None:
+    """An anchor name reused in an included file stays inside that file."""
+    (tmp_path / "sub.yaml").write_text("c: &x 2\nd: *x\n")
+    path = tmp_path / "main.yaml"
+    path.write_text("a: &x 1\nsub: !include sub.yaml\nb: *x\n")
+    expected = {"a": 1, "sub": {"c": 2, "d": 2}, "b": 1}
+
+    assert yamlrocks.load(path, option=yamlrocks.OPT_INCLUDES) == expected
+    doc = yamlrocks.load(path, option=yamlrocks.OPT_INCLUDES | RT)
+    assert doc.to_dict() == expected
+    assert doc["b"] == 1
+    assert doc["sub"]["d"] == 2
+    assert doc.node["b"].target.value == 1
+    assert doc.node["sub"]["d"].target.value == 2
+
+
+def test_annotated_anchored_key_is_still_tag_handled_after_a_complex_key() -> None:
+    """A complex key that aliases an anchored key does not replace its object."""
+    calls: list[Any] = []
+
+    def handler(tag: str, value: Any) -> Any:
+        calls.append(value)
+        return str(value).upper()
+
+    src = "&x !t foo:\n  ? [*x]\n  : 1\nother: *x\n"
+    data = yamlrocks.loads(src, option=yamlrocks.OPT_ANNOTATED, tag_handler=handler)
+    assert list(data) == ["FOO", "other"]
+    assert data["other"] == "FOO"
+    assert calls == ["foo"]

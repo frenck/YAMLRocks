@@ -238,8 +238,24 @@ impl IncludeResolver {
             // around the root belong to this stream, not to the value, so they
             // move over to whatever the root resolves to.
             let empty_documents = node.empty_documents.take();
+            let directives = std::mem::take(&mut node.directives);
+            let explicit_start = node.explicit_start;
             let mut root = self.resolve_node(node, &[])?;
             root.empty_documents = empty_documents;
+
+            // So do the root's `%YAML` and `%TAG` directives and its `---`:
+            // without them a `!e!secret` root is written back with a handle
+            // nothing defines. A root that is one included file is the
+            // exception. It is that file's own root, and carries that file's
+            // directives for its write-back.
+            let is_one_included_file = root
+                .source
+                .as_ref()
+                .is_some_and(|source| source.target_file_id.is_some());
+            if !is_one_included_file {
+                root.directives = directives;
+                root.explicit_start = explicit_start;
+            }
             resolved.push(root);
         }
         Ok(resolved)

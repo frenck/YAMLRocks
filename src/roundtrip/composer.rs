@@ -364,6 +364,18 @@ fn collect_node_divergences(node: &YamlNode, schema: Schema, out: &mut Vec<Strin
 /// becomes a `dict`. The plain merge key `<<` keeps the `s:<<` signature its
 /// caller special-cases.
 fn key_signature(node: &YamlNode, schema: Schema) -> String {
+    let untagged = untagged_key_signature(node, schema);
+
+    // A custom tag is part of the key: `!a 5` and `!b 5` are two keys, as they
+    // are for the fast decoder, which keeps the tag around the value.
+    match node.resolved_tag() {
+        Some(tag) if crate::decode::is_custom_tag(tag) => format!("t:{tag}:{untagged}"),
+        _ => untagged,
+    }
+}
+
+/// [`key_signature`] of the node's value alone, without a custom tag on it.
+fn untagged_key_signature(node: &YamlNode, schema: Schema) -> String {
     match &node.kind {
         YamlNodeKind::Null => "null".to_owned(),
         YamlNodeKind::Scalar(text, style) => {

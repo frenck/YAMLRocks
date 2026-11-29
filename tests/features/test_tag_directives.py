@@ -324,3 +324,65 @@ def test_a_secret_tag_that_expands_elsewhere_is_not_a_secret(include_dir):
     )
 
     assert data == {"a": ("handled", "tag:example.com,2000:secret", "password")}
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        pytest.param(
+            "%TAG !e! !\n--- !e!env_var YAMLROCKS_TAG_DIRECTIVE_TEST\n", id="handle"
+        ),
+        pytest.param(
+            "%YAML 1.2\n--- !env_var YAMLROCKS_TAG_DIRECTIVE_TEST\n",
+            id="yaml-directive",
+        ),
+    ],
+)
+def test_a_resolved_root_is_written_back_with_its_directives(src, monkeypatch):
+    """A root replaced by ``!env_var`` keeps the document's directives and ``---``."""
+    monkeypatch.setenv("YAMLROCKS_TAG_DIRECTIVE_TEST", "from-env")
+    option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_ENV_VAR
+    doc = yamlrocks.loads(src, option=option)
+    # Setting the comment it already has marks the root modified, so the
+    # emitter writes it instead of replaying the source.
+    doc.node.comment = doc.node.comment
+    out = doc.to_yaml()
+
+    assert out.startswith(src.split("---")[0].encode() + b"---")
+    assert yamlrocks.loads(out, option=yamlrocks.OPT_ENV_VAR) == "from-env"
+
+
+def test_a_directory_include_root_is_written_back_with_its_directives(include_dir):
+    """A root replaced by a directory include keeps the document's ``%TAG`` line."""
+    (include_dir / "parts").mkdir()
+    (include_dir / "parts" / "a.yaml").write_text("k: 1\n")
+    path = include_dir / "root.yaml"
+    path.write_text("%TAG !e! !\n--- !e!include_dir_named parts\n")
+    option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES
+    doc = yamlrocks.load(path, option=option)
+    doc.node.comment = doc.node.comment
+
+    assert doc.to_yaml() == b"%TAG !e! !\n---\n!e!include_dir_named parts\n"
+
+
+@pytest.mark.parametrize(
+    ("src", "is_duplicate"),
+    [
+        pytest.param(
+            "%TAG !! tag:example.com,2000:\n---\n!!int 5: a\n!!str 5: b\n",
+            False,
+            id="handle-redefined",
+        ),
+        pytest.param("!foo 5: a\n!bar 5: b\n", False, id="two-custom-tags"),
+        pytest.param("!foo 5: a\n!foo 5: b\n", True, id="same-custom-tag"),
+    ],
+)
+def test_duplicate_key_check_counts_a_custom_tag_as_part_of_the_key(src, is_duplicate):
+    """Keys that differ only by a custom tag are two keys on every load path."""
+    strict = yamlrocks.OPT_DUPLICATE_KEYS_ERROR
+    for option in (0, yamlrocks.OPT_ROUND_TRIP, yamlrocks.OPT_ANNOTATED):
+        if is_duplicate:
+            with pytest.raises(yamlrocks.YAMLRocksDecodeError):
+                yamlrocks.loads(src, option=option | strict)
+        else:
+            yamlrocks.loads(src, option=option | strict)

@@ -2344,6 +2344,17 @@ fn set_child(
     }
 }
 
+/// The node that opens a container's first entry, where the emitter reads the
+/// blank lines above that entry: a mapping's first key, or a sequence's first
+/// item.
+fn first_entry(kind: &mut YamlNodeKind) -> Option<&mut YamlNode> {
+    match kind {
+        YamlNodeKind::Mapping(pairs) => pairs.first_mut().map(|(key, _)| key),
+        YamlNodeKind::Sequence(items) => items.first_mut(),
+        _ => None,
+    }
+}
+
 /// `node`, marked as modified so the document re-emits it.
 fn marked_modified(mut node: YamlNode) -> YamlNode {
     node.mark_modified();
@@ -2351,21 +2362,13 @@ fn marked_modified(mut node: YamlNode) -> YamlNode {
 }
 
 /// Replace `target` with `new_val`, keeping the metadata attached to the
-/// position rather than to the value: its comments, anchor, and tag. An edit
-/// then does not silently drop nearby comments or markup.
+/// position rather than to the value: its blank lines and comments, anchor,
+/// and tag. An edit then does not silently drop nearby spacing, comments or
+/// markup. [`Comments::adopt_position_from`] says which trivia moves over.
 fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
-    new_val.comments.head = std::mem::take(&mut target.comments.head);
-    new_val.comments.inline = target.comments.inline.take();
-    // Keep the alignment padding around the value so an edit preserves the
-    // author's layout: the gap between the key's `:` and the value, and the
-    // run of spaces before an inline `#`.
-    new_val.comments.value_pad = target.comments.value_pad;
-    new_val.comments.inline_spaces = target.comments.inline_spaces;
-    // Where that comment sits travels with it. Dropping this would move a
-    // `key: # note` comment after the new value, and for a sequence item
-    // would strand the head comments written below its dash.
-    new_val.comments.inline_before_value = target.comments.inline_before_value;
-    new_val.comments.foot = std::mem::take(&mut target.comments.foot);
+    new_val
+        .comments
+        .adopt_position_from(std::mem::take(&mut target.comments));
     new_val.anchor = target.anchor.take();
     new_val.tag = target.tag.take();
     // Set only on a document root: the empty documents around it belong to
@@ -2493,6 +2496,18 @@ fn del_child(
         (document_root.clone(), before)
     });
     let node = descend_mut(document_root, inner).ok_or_else(stale)?;
+    let leading_blank_lines = first_entry(&mut node.kind).map(|entry| entry.comments.blank_before);
+    let removes_first = match (&node.kind, &removal) {
+        (YamlNodeKind::Mapping(pairs), Removal::Text(text)) => {
+            pairs.first().is_some_and(|(key_node, _)| {
+                key_reads_as(key_node, text, target.schema, target.resolve_timestamps)
+            })
+        }
+        (_, Removal::Pairs(positions)) => positions.first() == Some(&0),
+        (_, Removal::Item(index)) => *index == 0,
+        _ => false,
+    };
+
     match (&mut node.kind, removal) {
         (YamlNodeKind::Mapping(pairs), Removal::Text(text)) => {
             let before = pairs.len();
@@ -2526,6 +2541,18 @@ fn del_child(
         }
         _ => return Err(stale()),
     }
+
+    // The entry that moves up to first place takes over the spacing the old
+    // first entry had. Its own blank lines separated it from the entry that is
+    // gone; kept, they would open the container (or the document) with a blank
+    // line the author never wrote there.
+    if removes_first {
+        if let (Some(blank_lines), Some(entry)) = (leading_blank_lines, first_entry(&mut node.kind))
+        {
+            entry.comments.blank_before = blank_lines;
+        }
+    }
+
     // Mark the container modified so the document re-emits from the AST instead of
     // replaying its original source bytes verbatim (those still contain the removed
     // entry, see `to_yaml`/`nodes_modified`). Re-emission walks the pairs/items and

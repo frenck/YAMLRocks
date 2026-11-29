@@ -15,6 +15,11 @@
 //! overwritten, not traversed, and the write stays in the tree. The rename is
 //! also atomic, so a concurrent reader sees either the old file or the new one,
 //! never a half-written one.
+//!
+//! The rename swaps in a new file, which would also swap in new permissions. A
+//! `secrets.yaml` kept at `0600` would come back readable by everyone the umask
+//! allows. So on Unix the new file takes over the permission bits of the regular
+//! file it replaces, and it is created private until it has them.
 
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -27,7 +32,8 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Write `bytes` to `path` atomically and without following a symlink at `path`.
 ///
 /// Writes to a temporary sibling file and renames it over `path`. See the module
-/// docs for why this is the safe write for include write-back.
+/// docs for why this is the safe write for include write-back. On Unix the
+/// permission bits of an existing regular file at `path` are kept.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -47,17 +53,14 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // a symlink, so the staged content is never written through one. The temp
     // must share the directory (and thus the filesystem) so the later rename is a
     // cheap atomic metadata operation, not a cross-device copy.
+    let kept_mode = existing_mode(path);
     let pid = std::process::id();
     let (tmp_path, mut file) = loop {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let mut name = file_name.to_os_string();
         name.push(format!(".yamlrocks-tmp.{pid}.{counter}"));
         let candidate: PathBuf = dir.join(name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        match create_staging_file(&candidate, kept_mode.is_some()) {
             Ok(file) => break (candidate, file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -66,12 +69,72 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
     // Write the content, then move it into place. On any failure remove the
     // temporary file so a partial write never lingers next to the real one.
-    let staged = file.write_all(bytes).and_then(|()| file.flush());
+    let staged = file
+        .write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| apply_mode(&file, kept_mode));
     drop(file);
     if let Err(e) = staged.and_then(|()| std::fs::rename(&tmp_path, path)) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
+    Ok(())
+}
+
+/// The permission bits of the regular file at `path`, which the file that
+/// replaces it takes over. `None` when there is nothing to keep: no file yet, or
+/// a symlink (never followed, its target is not ours to copy from), or a
+/// platform without Unix permissions.
+#[cfg(unix)]
+fn existing_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    // Read, write and execute bits only: setuid, setgid and sticky are not
+    // carried over to a file with new content.
+    Some(metadata.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn existing_mode(_path: &Path) -> Option<u32> {
+    None
+}
+
+/// Create the temporary file at `candidate`, failing if the name is taken.
+/// `private` creates it readable and writable by the owner only: it will take
+/// over an existing file's permissions, and until then its content must not be
+/// more exposed than that file may be.
+fn create_staging_file(candidate: &Path, private: bool) -> io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+
+    options.open(candidate)
+}
+
+/// Give the staged `file` the permission bits `mode`, when there are any to keep.
+#[cfg(unix)]
+fn apply_mode(file: &std::fs::File, mode: Option<u32>) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    match mode {
+        Some(mode) => file.set_permissions(std::fs::Permissions::from_mode(mode)),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_mode(_file: &std::fs::File, _mode: Option<u32>) -> io::Result<()> {
     Ok(())
 }
 
@@ -113,6 +176,31 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(fs::read(&target).unwrap(), b"new: data\n");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Overwriting a file keeps its permission bits, so a private file stays
+    /// private and an executable one stays executable.
+    #[test]
+    #[cfg(unix)]
+    fn keeps_the_mode_of_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("yamlrocks-safeio-mode-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("secrets.yaml");
+
+        for mode in [0o600, 0o640, 0o755] {
+            fs::write(&target, b"old\n").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(mode)).unwrap();
+
+            atomic_write(&target, b"new\n").unwrap();
+
+            assert_eq!(fs::read(&target).unwrap(), b"new\n");
+            let kept = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(kept, mode, "mode {mode:o} came back as {kept:o}");
+        }
         fs::remove_dir_all(&dir).ok();
     }
 }

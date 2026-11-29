@@ -427,10 +427,8 @@ pub mod fuzz {
         for (document, (expected, root)) in decoded.iter().zip(roots).enumerate() {
             let composed = match composed_data(root, DecoderRules::default()) {
                 ComposedData::Data(value) => value,
-                ComposedData::AliasesCutShort => continue,
-                ComposedData::TooLarge => panic!(
-                    "the composer's document {document} expands past the decoder's node limit\n  input:    {input:?}"
-                ),
+                // Nothing faithful to compare in either case; see the variants.
+                ComposedData::AliasesCutShort | ComposedData::TooLarge => continue,
             };
             if values_equiv(expected, &composed) {
                 continue;
@@ -469,14 +467,18 @@ pub mod fuzz {
         /// are lower than the decoder's by design, so there is nothing
         /// faithful to compare.
         AliasesCutShort,
-        /// The data grew past the decoder's own node limit, which a document
-        /// the decoder accepted cannot do. A disagreement, reported without
-        /// printing a tree that large.
+        /// The data grew past [`MAX_COMPOSED_NODES`], the cap on what this
+        /// target builds for one document. Not a disagreement: the cap counts
+        /// every node, while the decoder's limit counts only the copies an
+        /// alias makes, so a document the decoder accepts can be larger.
         TooLarge,
     }
 
-    /// The decoder's limit on the nodes one document may expand to, so
-    /// materializing a composed document is bounded the same way.
+    /// How many nodes this target builds for one composed document before it
+    /// gives up on comparing it. It only bounds the target's own memory. The
+    /// number is the decoder's node limit, but the two count differently (see
+    /// [`ComposedData::TooLarge`]), so reaching it says nothing about the
+    /// readers.
     const MAX_COMPOSED_NODES: usize = 10_000_000;
 
     /// Read a composed document root into the decoder's `Value` type, the way
@@ -524,6 +526,15 @@ pub mod fuzz {
     /// `decoder_rules` is the default (none) when comparing; see
     /// [`DecoderRules`].
     fn composed_data(root: &YamlNode, decoder_rules: DecoderRules) -> ComposedData {
+        composed_data_capped(root, decoder_rules, MAX_COMPOSED_NODES)
+    }
+
+    /// [`composed_data`], building at most `node_cap` nodes.
+    fn composed_data_capped(
+        root: &YamlNode,
+        decoder_rules: DecoderRules,
+        node_cap: usize,
+    ) -> ComposedData {
         let anchors = build_anchor_map(std::slice::from_ref(root));
         let mut reader = ComposedReader {
             anchors: &anchors,
@@ -533,7 +544,7 @@ pub mod fuzz {
                 .iter()
                 .filter_map(|directive| crate::decode::tag_directive_handle(directive))
                 .collect(),
-            nodes_left: MAX_COMPOSED_NODES,
+            nodes_left: node_cap,
             saw_merge: false,
             aliases_cut_short: false,
         };
@@ -559,7 +570,7 @@ pub mod fuzz {
         /// The `%TAG` handles of the document, to name a tag as the decoder
         /// does.
         tag_handles: std::collections::HashMap<String, String>,
-        /// Nodes the walk may still produce. See [`MAX_COMPOSED_NODES`].
+        /// Nodes the walk may still produce, out of the cap it was given.
         nodes_left: usize,
         /// Whether a merge key turned up, so the merge pass has work to do.
         saw_merge: bool,
@@ -943,6 +954,30 @@ pub mod fuzz {
             }
             (Tagged(tx, vx), Tagged(ty, vy)) => tx == ty && values_equiv(vx, vy),
             _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{composed_data_capped, ComposedData, DecoderRules};
+        use crate::roundtrip::composer::compose_all;
+
+        #[test]
+        fn a_document_past_the_node_cap_is_too_large_to_compare() {
+            // The cap counts every node, the decoder's limit only alias
+            // copies, so a document the decoder accepts can pass the cap.
+            // Reaching it must read as "too large", never as data.
+            let roots = compose_all("[a, b, c]\n", Default::default()).unwrap();
+            let rules = DecoderRules::default();
+
+            assert!(matches!(
+                composed_data_capped(&roots[0], rules, 2),
+                ComposedData::TooLarge
+            ));
+            assert!(matches!(
+                composed_data_capped(&roots[0], rules, 100),
+                ComposedData::Data(_)
+            ));
         }
     }
 }

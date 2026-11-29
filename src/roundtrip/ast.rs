@@ -321,6 +321,46 @@ impl HeadComment {
 }
 
 impl Comments {
+    /// Take over the trivia of `replaced`, the node this one replaces in its
+    /// mapping or sequence slot, so the edit changes the value's text and
+    /// nothing around it.
+    ///
+    /// Each field is decided on purpose, and the destructuring below lists them
+    /// all, so a new field fails to compile here until someone decides for it:
+    ///
+    /// - The surroundings of the slot are inherited: the blank lines above it,
+    ///   its comments before, inline and after, the run of spaces before that
+    ///   inline comment (so its column stays put), whether that comment sits on
+    ///   the introducer line (`key: # note`), and the gap between the `:` or `-`
+    ///   and the value. None of these is part of the value's own text.
+    /// - What describes the old value's own text is not: its verbatim source
+    ///   (`raw`), which would replay the old value, and the compact `- - 1`
+    ///   layout of an old nested sequence. The new value is laid out as any
+    ///   value added by an edit is.
+    /// - The modified flag is the caller's to set.
+    pub fn adopt_position_from(&mut self, replaced: Comments) {
+        let Comments {
+            blank_before,
+            head,
+            inline,
+            inline_spaces,
+            inline_before_value,
+            value_pad,
+            compact: _,
+            raw: _,
+            foot,
+            modified: _,
+        } = replaced;
+
+        self.blank_before = blank_before;
+        self.head = head;
+        self.inline = inline;
+        self.inline_spaces = inline_spaces;
+        self.inline_before_value = inline_before_value;
+        self.value_pad = value_pad;
+        self.foot = foot;
+    }
+
     /// The head comments written above this node's introducer (a sequence `-`).
     /// Everything, for a node whose introducer carries no comment of its own.
     pub fn head_above_introducer(&self) -> impl Iterator<Item = &str> {
@@ -436,6 +476,42 @@ mod tests {
             comments.head_below_introducer().collect::<Vec<_>>(),
             ["below", "further"]
         );
+    }
+
+    #[test]
+    fn a_replacement_adopts_the_trivia_of_its_position() {
+        let replaced = Comments {
+            blank_before: 2,
+            head: vec![HeadComment::above("section")],
+            inline: Some("note".to_owned()),
+            inline_spaces: 4,
+            inline_before_value: true,
+            value_pad: 3,
+            compact: true,
+            raw: Some("|\n  old\n".to_owned()),
+            foot: vec!["after".to_owned()],
+            modified: false,
+        };
+        let mut replacement = Comments {
+            raw: Some("new".to_owned()),
+            modified: true,
+            ..Default::default()
+        };
+        replacement.adopt_position_from(replaced);
+
+        // The surroundings of the slot carry over.
+        assert_eq!(replacement.blank_before, 2);
+        assert_eq!(replacement.head[0].text.as_ref(), "section");
+        assert_eq!(replacement.inline.as_deref(), Some("note"));
+        assert_eq!(replacement.inline_spaces, 4);
+        assert!(replacement.inline_before_value);
+        assert_eq!(replacement.value_pad, 3);
+        assert_eq!(replacement.foot, ["after"]);
+
+        // The old value's own text does not, and the replacement keeps its own.
+        assert!(!replacement.compact);
+        assert_eq!(replacement.raw.as_deref(), Some("new"));
+        assert!(replacement.modified);
     }
 
     #[test]

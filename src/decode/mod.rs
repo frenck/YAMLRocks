@@ -315,7 +315,7 @@ fn validate_directive(text: &str, span: Span) -> Result<bool, DecodeError> {
 
 /// Extract the (handle, prefix) a `%TAG` directive defines, if the text is a
 /// well-formed `%TAG` directive. Returns `None` for any other directive.
-fn tag_directive_handle(text: &str) -> Option<(String, String)> {
+pub(crate) fn tag_directive_handle(text: &str) -> Option<(String, String)> {
     let mut parts = text.split_whitespace();
     if parts.next() != Some("TAG") {
         return None;
@@ -333,7 +333,7 @@ fn tag_directive_handle(text: &str) -> Option<(String, String)> {
 /// The named handle a node tag uses (`!name!suffix` -> `!name!`), if any. The
 /// default primary (`!`) and secondary (`!!`) handles and verbatim tags
 /// (`!<...>`) are always resolvable and return `None`.
-fn named_tag_handle(tag: &str) -> Option<&str> {
+pub(crate) fn named_tag_handle(tag: &str) -> Option<&str> {
     let rest = tag.strip_prefix('!')?;
     // `!!...` is the secondary handle; `!<...>` is verbatim; neither is a named
     // handle needing a `%TAG` definition.

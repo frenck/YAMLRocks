@@ -63,6 +63,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "reader_differential"
+path = "fuzz_targets/reader_differential.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "include"
 path = "fuzz_targets/include.rs"
 test = false

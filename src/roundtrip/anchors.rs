@@ -560,6 +560,11 @@ pub struct AnchorMap<'a> {
     index: AnchorIndex<'a>,
     /// The expansion of every definition in `index`, by [`DefinitionId`].
     expanded: Vec<YamlNode>,
+    /// Each node inside `expanded` that is a copy of a redefined name's
+    /// definition, to that definition. A copy carries at most the anchor name,
+    /// which for a redefined name does not say which definition it is.
+    /// Addresses are stable: `expanded` is never changed after it is built.
+    redefined_copies: HashMap<*const YamlNode, DefinitionId>,
 }
 
 impl AnchorMap<'_> {
@@ -575,10 +580,19 @@ impl AnchorMap<'_> {
         Some((id, &self.expanded[id]))
     }
 
-    /// The definition `node` itself is, when it carries an anchor. See
-    /// [`AnchorIndex::definition_of`].
+    /// The definition `node` itself is. `node` is a node of the document or of
+    /// an expansion this map holds. A copy of a redefined name's definition
+    /// inside an expansion is that definition too, so converting it yields the
+    /// one object every alias of the definition shares.
     pub(crate) fn definition_of(&self, node: &YamlNode) -> Option<DefinitionId> {
-        self.index.definition_of(node)
+        if let Some(id) = self.index.definition_of(node) {
+            return Some(id);
+        }
+        // Empty unless a name is redefined, so the common case stops here.
+        if self.redefined_copies.is_empty() {
+            return None;
+        }
+        self.redefined_copies.get(&node_address(node)).copied()
     }
 
     /// Give up the expanded definitions, so a caller can drop them without
@@ -601,8 +615,64 @@ pub fn build_anchor_map(nodes: &[YamlNode]) -> AnchorMap<'_> {
         .definitions
         .iter()
         .map(|definition| expand_aliases(definition, &index, 0, &mut budget))
-        .collect();
-    AnchorMap { index, expanded }
+        .collect::<Vec<_>>();
+
+    let mut redefined_copies = HashMap::new();
+    if !index.redefined.is_empty() {
+        for (definition, expansion) in index.definitions.iter().zip(&expanded) {
+            record_redefined_copies(definition, expansion, &index, &mut redefined_copies);
+        }
+    }
+    AnchorMap {
+        index,
+        expanded,
+        redefined_copies,
+    }
+}
+
+/// Record every node of `expansion` that is a copy of a redefined name's
+/// definition. `original` is the node `expansion` was expanded from; the two
+/// have the same shape, except that an alias in the original stands where the
+/// copy of its definition sits in the expansion.
+fn record_redefined_copies(
+    original: &YamlNode,
+    expansion: &YamlNode,
+    index: &AnchorIndex<'_>,
+    copies: &mut HashMap<*const YamlNode, DefinitionId>,
+) {
+    // Recurses once per nesting level over attacker-controlled depth.
+    crate::stack::guard(|| {
+        if let YamlNodeKind::Alias(_) = &original.kind {
+            if let Some(target) = index.target(original) {
+                record_redefined_copies(target, expansion, index, copies);
+            }
+            return;
+        }
+        if let Some(&id) = index.redefinitions.get(&node_address(original)) {
+            copies.insert(node_address(expansion), id);
+        }
+
+        // An expansion cut short by the alias limits holds a null where the
+        // original has content. The shapes differ there, and the walk stops.
+        match (&original.kind, &expansion.kind) {
+            (YamlNodeKind::Mapping(pairs), YamlNodeKind::Mapping(copied))
+                if pairs.len() == copied.len() =>
+            {
+                for ((key, value), (copied_key, copied_value)) in pairs.iter().zip(copied) {
+                    record_redefined_copies(key, copied_key, index, copies);
+                    record_redefined_copies(value, copied_value, index, copies);
+                }
+            }
+            (YamlNodeKind::Sequence(items), YamlNodeKind::Sequence(copied))
+                if items.len() == copied.len() =>
+            {
+                for (item, copied_item) in items.iter().zip(copied) {
+                    record_redefined_copies(item, copied_item, index, copies);
+                }
+            }
+            _ => {}
+        }
+    })
 }
 
 pub(crate) fn collect_anchor_refs<'a>(

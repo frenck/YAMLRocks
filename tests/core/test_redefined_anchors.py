@@ -267,3 +267,27 @@ def test_annotated_anchored_key_is_still_tag_handled_after_a_complex_key() -> No
     assert list(data) == ["FOO", "other"]
     assert data["other"] == "FOO"
     assert calls == ["foo"]
+
+
+def test_definition_copied_into_an_expansion_keeps_its_identity() -> None:
+    """A redefined anchor inside another anchor's copy is still one object."""
+    src = "a: &x [1]\nb: &x [2]\ny: &y [*x]\nz: [*y, *x]\n"
+    inner, direct = yamlrocks.loads(src, option=RT)["z"].to_dict()
+    assert inner == [[2]]
+    assert inner[0] is direct
+
+
+def test_annotated_tag_handler_runs_once_for_a_definition_inside_a_copy() -> None:
+    """A tagged definition reached through an outer alias and its own is handled once."""
+    calls: list[Any] = []
+
+    def handler(tag: str, value: Any) -> Any:
+        calls.append(value)
+        return f"{value}-{len(calls)}"
+
+    src = "? &y [&x !t foo]\n: [*y, *x]\nlater: &x bar\n"
+    data = yamlrocks.loads(src, option=yamlrocks.OPT_ANNOTATED, tag_handler=handler)
+    ((_, (through_y, direct)), _) = data.items()
+    assert calls == ["foo"]
+    assert through_y == ["foo-1"]
+    assert direct == "foo-1"

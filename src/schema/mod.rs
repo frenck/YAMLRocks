@@ -21,10 +21,9 @@ mod directive;
 
 pub use directive::schema_ref;
 
-use std::collections::HashMap;
-
 use crate::decode::Value;
 use crate::resolver::ResolvedValue;
+use crate::roundtrip::anchors::AnchorIndex;
 use crate::roundtrip::{YamlNode, YamlNodeKind};
 use crate::scanner::{ScalarStyle, Span};
 
@@ -93,8 +92,7 @@ pub fn validate(node: &YamlNode, schema: &Value, yaml_11: bool) -> Vec<SchemaErr
     // Resolve anchors/aliases up front so an aliased node validates as the value
     // it actually refers to, matching fast-path `loads()`. Without this, every
     // alias would look like `null` to the validator.
-    let mut anchors = HashMap::new();
-    collect_anchors(node, &mut anchors);
+    let anchors = AnchorIndex::build(std::slice::from_ref(node));
     let mut budget = MAX_ALIAS_NODES;
     let mut resolved = expand_aliases(node, &anchors, 0, &mut budget);
     // Apply `<<` merge keys so the validator sees the same mapping `loads()`
@@ -116,42 +114,16 @@ pub fn validate(node: &YamlNode, schema: &Value, yaml_11: bool) -> Vec<SchemaErr
     errors
 }
 
-/// Collect every `&anchor` in the tree to its node, so aliases can be expanded.
-fn collect_anchors<'a>(node: &'a YamlNode, anchors: &mut HashMap<String, &'a YamlNode>) {
-    // Grow the native stack on demand so a deeply nested document cannot overflow
-    // a small thread stack during the walk. See [`crate::stack`].
-    crate::stack::guard(|| collect_anchors_inner(node, anchors))
-}
-
-fn collect_anchors_inner<'a>(node: &'a YamlNode, anchors: &mut HashMap<String, &'a YamlNode>) {
-    if let Some(name) = &node.anchor {
-        anchors.entry(name.clone()).or_insert(node);
-    }
-    match &node.kind {
-        YamlNodeKind::Mapping(pairs) => {
-            for (key, val) in pairs {
-                collect_anchors(key, anchors);
-                collect_anchors(val, anchors);
-            }
-        }
-        YamlNodeKind::Sequence(items) => {
-            for item in items {
-                collect_anchors(item, anchors);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Clone the tree, replacing each `*alias` with the node its anchor names so
-/// the validator sees concrete values. `depth` counts only alias hops and
-/// fast-fails a pure cycle; `budget` is a total node count shared across the
-/// whole tree and is the real bound against an alias bomb. Unknown aliases,
+/// Clone the tree, replacing each `*alias` with the definition it refers to (the
+/// nearest `&anchor` of its name before it) so the validator sees concrete
+/// values. `depth` counts only alias hops and fast-fails a pure cycle; `budget`
+/// is a total node count shared across the whole tree and is the real bound
+/// against an alias bomb. Unknown aliases,
 /// chains past [`MAX_ALIAS_DEPTH`], and expansions past [`MAX_ALIAS_NODES`]
 /// become null rather than recursing forever or exhausting memory.
 fn expand_aliases(
     node: &YamlNode,
-    anchors: &HashMap<String, &YamlNode>,
+    anchors: &AnchorIndex<'_>,
     depth: usize,
     budget: &mut usize,
 ) -> YamlNode {
@@ -163,7 +135,7 @@ fn expand_aliases(
 
 fn expand_aliases_inner(
     node: &YamlNode,
-    anchors: &HashMap<String, &YamlNode>,
+    anchors: &AnchorIndex<'_>,
     depth: usize,
     budget: &mut usize,
 ) -> YamlNode {
@@ -172,7 +144,7 @@ fn expand_aliases_inner(
     }
     *budget -= 1;
     match &node.kind {
-        YamlNodeKind::Alias(name) => match anchors.get(name) {
+        YamlNodeKind::Alias(_) => match anchors.target(node) {
             Some(target) => {
                 let mut resolved = expand_aliases(target, anchors, depth + 1, budget);
                 resolved.span = node.span;

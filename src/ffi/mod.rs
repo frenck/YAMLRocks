@@ -568,7 +568,7 @@ pub fn loads_all(
             // The anchor map's expanded nodes can be as deep as the document;
             // drop them iteratively so a deeply nested one cannot overflow the
             // stack on teardown. See [`crate::stack`].
-            for (_, expanded) in anchors {
+            for expanded in anchors.into_expanded() {
                 crate::stack::drop_node_tree(expanded);
             }
         }

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use pyo3::prelude::*;
@@ -6,6 +5,7 @@ use pyo3::types::{PyDict, PyFloat, PyList};
 
 use crate::ffi::types::{YAMLRocksAnnotatedDict, YAMLRocksAnnotatedList};
 use crate::resolver::{ResolvedValue, Schema};
+use crate::roundtrip::anchors::AnchorMap;
 use crate::roundtrip::value::{
     is_ast_merge_key, is_literal_merge_key_text, key_is_collection, mapping_has_merge_key,
     merge_converted_into, node_to_python_cached, node_to_python_key, store_preserved_merge,
@@ -126,7 +126,7 @@ pub fn annotate_node(
     paths: &[String],
     schema: Schema,
     tags: TagPolicy<'_, '_>,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
     annotate_numbers: bool,
 ) -> PyResult<Py<PyAny>> {
     let mut cache = ObjectCache::new();
@@ -149,7 +149,7 @@ fn annotate_node_cached(
     paths: &[String],
     schema: Schema,
     tags: TagPolicy<'_, '_>,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
     annotate_numbers: bool,
     cache: &mut ObjectCache,
 ) -> PyResult<Py<PyAny>> {
@@ -178,30 +178,46 @@ fn annotate_node_cached_inner(
     paths: &[String],
     schema: Schema,
     tags: TagPolicy<'_, '_>,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
     annotate_numbers: bool,
     cache: &mut ObjectCache,
 ) -> PyResult<Py<PyAny>> {
     // An alias resolves to its anchor's existing object (the same instance),
-    // never a fresh one. The cache is populated by the time a valid alias is
-    // reached; the anchor map is a defensive fallback for invalid forward refs.
-    if let YamlNodeKind::Alias(name) = &node.kind {
-        if let Some(obj) = cache.get(name) {
+    // never a fresh one. The cache usually holds it by the time the alias is
+    // reached; the expanded definition is the fallback for when it does not (a
+    // value converted before its key, or an invalid forward reference).
+    if let YamlNodeKind::Alias(_) = &node.kind {
+        let Some((definition, target)) = anchors.resolve(node) else {
+            return Ok(py.None());
+        };
+        if let Some(obj) = cache.get(&definition) {
             return Ok(obj.clone_ref(py));
         }
-        return match anchors.get(name) {
-            Some(target) => annotate_node_cached(
-                py,
-                target,
-                paths,
-                schema,
-                tags,
-                anchors,
-                annotate_numbers,
-                cache,
-            ),
-            None => Ok(py.None()),
-        };
+        // The expansion is a clone, which `definition_of` does not recognise for a
+        // redefined name. Record the object here, so the next alias of this
+        // definition gets the same instance and a tag handler runs once.
+        let obj = annotate_node_cached(
+            py,
+            target,
+            paths,
+            schema,
+            tags,
+            anchors,
+            annotate_numbers,
+            cache,
+        )?;
+        cache.insert(definition, obj.clone_ref(py));
+        return Ok(obj);
+    }
+
+    // A definition an alias already converted (a key anchored after the value
+    // that refers to it) is that same object, not a second one.
+    // Unless an alias limit cut its expansion short: what the alias left behind
+    // may then be truncated, and the definition is built whole instead.
+    let definition = anchors.definition_of(node);
+    let reusable = definition.filter(|&id| anchors.expansion_is_whole(id));
+    if let Some(obj) = reusable.and_then(|id| cache.get(&id)) {
+        return Ok(obj.clone_ref(py));
     }
 
     // Borrow the file path and provenance tags: the scalar branch only needs a
@@ -287,13 +303,16 @@ fn annotate_node_cached_inner(
                 // A collection key cannot be an (unhashable) annotated container;
                 // render it as a hashable tuple (of tuples), matching the fast path.
                 let py_key = if key_is_collection(key, anchors) {
+                    // With a cache of its own: a key is converted plain, and a
+                    // plain object must not stand in for a definition that is
+                    // annotated or handed to a tag handler elsewhere.
                     node_to_python_key(
                         py,
                         key,
                         schema,
                         schema == Schema::Yaml11PyYaml,
                         anchors,
-                        cache,
+                        &mut ObjectCache::new(),
                     )
                 } else {
                     annotate_node_cached(
@@ -429,8 +448,8 @@ fn annotate_node_cached_inner(
 
     let obj = apply_tag_policy(py, node, obj, tags)?;
     // Record this anchor's object so a later alias yields the same instance.
-    if let Some(name) = &node.anchor {
-        cache.insert(name.clone(), obj.clone_ref(py));
+    if let Some(definition) = definition {
+        cache.insert(definition, obj.clone_ref(py));
     }
     Ok(obj)
 }
@@ -443,7 +462,7 @@ pub fn node_to_python_with_tags(
     node: &YamlNode,
     schema: Schema,
     tags: TagPolicy<'_, '_>,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
 ) -> PyResult<Py<PyAny>> {
     let mut cache = ObjectCache::new();
     node_to_python_with_tags_cached(py, node, schema, tags, anchors, &mut cache)
@@ -454,7 +473,7 @@ fn node_to_python_with_tags_cached(
     node: &YamlNode,
     schema: Schema,
     tags: TagPolicy<'_, '_>,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
     cache: &mut ObjectCache,
 ) -> PyResult<Py<PyAny>> {
     // Grow the native stack on demand so a deeply nested tree cannot overflow a
@@ -470,19 +489,27 @@ fn node_to_python_with_tags_cached_inner(
     node: &YamlNode,
     schema: Schema,
     tags: TagPolicy<'_, '_>,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
     cache: &mut ObjectCache,
 ) -> PyResult<Py<PyAny>> {
-    if let YamlNodeKind::Alias(name) = &node.kind {
-        if let Some(obj) = cache.get(name) {
+    if let YamlNodeKind::Alias(_) = &node.kind {
+        let Some((definition, target)) = anchors.resolve(node) else {
+            return Ok(py.None());
+        };
+        if let Some(obj) = cache.get(&definition) {
             return Ok(obj.clone_ref(py));
         }
-        return match anchors.get(name) {
-            Some(target) => {
-                node_to_python_with_tags_cached(py, target, schema, tags, anchors, cache)
-            }
-            None => Ok(py.None()),
-        };
+        // See `annotate_node_cached_inner`: record the fallback object under its
+        // definition, so a tag handler runs once per definition.
+        let obj = node_to_python_with_tags_cached(py, target, schema, tags, anchors, cache)?;
+        cache.insert(definition, obj.clone_ref(py));
+        return Ok(obj);
+    }
+
+    let definition = anchors.definition_of(node);
+    let reusable = definition.filter(|&id| anchors.expansion_is_whole(id));
+    if let Some(obj) = reusable.and_then(|id| cache.get(&id)) {
+        return Ok(obj.clone_ref(py));
     }
 
     let obj = match &node.kind {
@@ -516,13 +543,16 @@ fn node_to_python_with_tags_cached_inner(
                     continue;
                 }
                 let py_key = if key_is_collection(key, anchors) {
+                    // With a cache of its own: a key is converted plain, and a
+                    // plain object must not stand in for a definition that is
+                    // annotated or handed to a tag handler elsewhere.
                     node_to_python_key(
                         py,
                         key,
                         schema,
                         schema == Schema::Yaml11PyYaml,
                         anchors,
-                        cache,
+                        &mut ObjectCache::new(),
                     )
                 } else {
                     node_to_python_with_tags_cached(py, key, schema, tags, anchors, cache)?
@@ -547,8 +577,8 @@ fn node_to_python_with_tags_cached_inner(
     };
 
     let obj = apply_tag_policy(py, node, obj, tags)?;
-    if let Some(name) = &node.anchor {
-        cache.insert(name.clone(), obj.clone_ref(py));
+    if let Some(definition) = definition {
+        cache.insert(definition, obj.clone_ref(py));
     }
     Ok(obj)
 }

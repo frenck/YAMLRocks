@@ -11,6 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyList, PyString, PyTuple};
 
 use crate::resolver::{ResolvedValue, Schema};
+use crate::roundtrip::anchors::{AnchorMap, DefinitionId};
 use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
 use crate::scanner::ScalarStyle;
 
@@ -22,17 +23,18 @@ pub fn node_to_python_with(
     node: &YamlNode,
     schema: Schema,
     resolve_timestamps: bool,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
 ) -> Py<PyAny> {
     let mut cache = HashMap::new();
     node_to_python_cached(py, node, schema, resolve_timestamps, anchors, &mut cache)
 }
 
-/// A per-conversion cache from anchor name to the single Python object built for
-/// the anchored node. Sharing this across a whole-document walk makes every
-/// `*alias` resolve to the *same* Python object as its `&anchor`, matching
-/// PyYAML (so `d['base'] is d['ref']`), instead of an independent copy.
-pub(crate) type ObjectCache = HashMap<String, Py<PyAny>>;
+/// A per-conversion cache from anchor definition to the single Python object
+/// built for the anchored node. Sharing this across a whole-document walk makes
+/// every `*alias` resolve to the *same* Python object as its `&anchor`, matching
+/// PyYAML (so `d['base'] is d['ref']`), instead of an independent copy. Keyed by
+/// definition rather than name, because a redefined name has several.
+pub(crate) type ObjectCache = HashMap<DefinitionId, Py<PyAny>>;
 
 /// Resolve a scalar node to a Python object, honoring timestamp resolution. When
 /// `resolve_timestamps` is set (`OPT_TIMESTAMPS`, or `OPT_PYYAML_COMPAT` which
@@ -70,17 +72,17 @@ fn resolved_to_py(py: Python<'_>, resolved: ResolvedValue) -> Py<PyAny> {
 }
 
 /// Resolve a node to a Python value, sharing object identity across aliases via
-/// `cache`. An `&anchor`'s converted object is recorded under its name; a later
-/// `*alias` returns that same object (a new reference to it). Because a valid
-/// YAML alias can only reference an earlier anchor, the cache is always
-/// populated by the time the alias is reached; the `anchors` map is a defensive
-/// fallback for the (invalid) forward-reference case.
+/// `cache`. An `&anchor`'s converted object is recorded under its definition; a
+/// later `*alias` of that definition returns that same object (a new reference
+/// to it). When the definition was not converted in this walk (it lies outside
+/// the converted subtree, or is a key converted after its own value), the alias
+/// converts the definition's expansion from `anchors` instead.
 pub(crate) fn node_to_python_cached(
     py: Python<'_>,
     node: &YamlNode,
     schema: Schema,
     resolve_timestamps: bool,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
     cache: &mut ObjectCache,
 ) -> Py<PyAny> {
     // Grow the native stack on demand so converting a deeply nested document
@@ -96,21 +98,35 @@ fn node_to_python_cached_inner(
     node: &YamlNode,
     schema: Schema,
     resolve_timestamps: bool,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
     cache: &mut ObjectCache,
 ) -> Py<PyAny> {
     // An alias is a reference to an existing object, never a new one, so resolve
-    // it (cache first, anchor-map fallback) and return without caching.
-    if let YamlNodeKind::Alias(name) = &node.kind {
-        if let Some(obj) = cache.get(name) {
+    // it to its definition (that definition's cached object first, its expansion
+    // as the fallback) and return without caching.
+    if let YamlNodeKind::Alias(_) = &node.kind {
+        let Some((definition, target)) = anchors.resolve(node) else {
+            return py.None();
+        };
+        if let Some(obj) = cache.get(&definition) {
             return obj.clone_ref(py);
         }
-        return match anchors.get(name) {
-            Some(target) => {
-                node_to_python_cached(py, target, schema, resolve_timestamps, anchors, cache)
-            }
-            None => py.None(),
-        };
+        // The expansion is a clone, which `definition_of` does not recognise for a
+        // redefined name. Record the object here, so the next alias of this
+        // definition gets the same instance.
+        let obj = node_to_python_cached(py, target, schema, resolve_timestamps, anchors, cache);
+        cache.insert(definition, obj.clone_ref(py));
+        return obj;
+    }
+
+    // A definition an alias already converted (a key anchored after the value
+    // that refers to it) is that same object, not a second one.
+    // Unless an alias limit cut its expansion short: what the alias left behind
+    // may then be truncated, and the definition is built whole instead.
+    let definition = anchors.definition_of(node);
+    let reusable = definition.filter(|&id| anchors.expansion_is_whole(id));
+    if let Some(obj) = reusable.and_then(|id| cache.get(&id)) {
+        return obj.clone_ref(py);
     }
 
     let obj = match &node.kind {
@@ -205,8 +221,8 @@ fn node_to_python_cached_inner(
     };
 
     // Record this anchor's object so a later alias yields the same instance.
-    if let Some(name) = &node.anchor {
-        cache.insert(name.clone(), obj.clone_ref(py));
+    if let Some(definition) = definition {
+        cache.insert(definition, obj.clone_ref(py));
     }
     obj
 }
@@ -349,10 +365,10 @@ pub(crate) fn is_literal_merge_key_text(key: &YamlNode) -> bool {
 /// Such a key is unhashable as a plain Python container and must be routed
 /// through [`node_to_python_key`] rather than the ordinary (annotated)
 /// conversion, which would build an unhashable `dict`/`list` and fail.
-pub(crate) fn key_is_collection(node: &YamlNode, anchors: &HashMap<String, YamlNode>) -> bool {
+pub(crate) fn key_is_collection(node: &YamlNode, anchors: &AnchorMap<'_>) -> bool {
     match &node.kind {
         YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_) => true,
-        YamlNodeKind::Alias(name) => anchors.get(name).is_some_and(|t| {
+        YamlNodeKind::Alias(_) => anchors.resolve(node).is_some_and(|(_, t)| {
             matches!(t.kind, YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_))
         }),
         _ => false,
@@ -371,14 +387,14 @@ pub(crate) fn node_to_python_key(
     node: &YamlNode,
     schema: Schema,
     resolve_timestamps: bool,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
     cache: &mut ObjectCache,
 ) -> Py<PyAny> {
     match &node.kind {
         // A `*alias` key resolves to its target, then becomes hashable like any
         // other key. The anchor map holds alias-free clones, so this terminates.
-        YamlNodeKind::Alias(name) => match anchors.get(name) {
-            Some(target) => {
+        YamlNodeKind::Alias(_) => match anchors.resolve(node) {
+            Some((_, target)) => {
                 node_to_python_key(py, target, schema, resolve_timestamps, anchors, cache)
             }
             None => py.None(),

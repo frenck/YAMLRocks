@@ -16,8 +16,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
 
 use super::anchors::{
-    alias_target_path, build_anchor_map, collect_alias_paths, collect_anchor_paths,
-    collect_anchor_refs, detached_clone, find_anchor_path, path_precedes,
+    alias_paths_of, alias_target_path, build_anchor_map, collect_anchor_paths, collect_anchor_refs,
+    detached_clone, find_anchor_path, path_precedes, AnchorIndex, AnchorMap,
 };
 use super::ast::{EmptyDocuments, HeadComment, NodeStyle, YamlNode, YamlNodeKind};
 use super::emit;
@@ -1341,17 +1341,15 @@ impl YAMLRocksNode {
     fn target(&self, py: Python<'_>) -> PyResult<Option<Py<YAMLRocksNode>>> {
         let doc = read_document(self.root.bind(py))?;
         let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        let node = split.node().ok_or_else(stale_node)?;
-        if let YamlNodeKind::Alias(name) = &node.kind {
-            if let Some(inner) = find_anchor_path(split.document, name) {
-                return Ok(Some(Py::new(
-                    py,
-                    YAMLRocksNode {
-                        root: self.root.clone_ref(py),
-                        path: split.path_to(inner),
-                    },
-                )?));
-            }
+        split.node().ok_or_else(stale_node)?;
+        if let Some(inner) = alias_target_path(split.document, split.inner) {
+            return Ok(Some(Py::new(
+                py,
+                YAMLRocksNode {
+                    root: self.root.clone_ref(py),
+                    path: split.path_to(inner),
+                },
+            )?));
         }
         Ok(None)
     }
@@ -1363,10 +1361,10 @@ impl YAMLRocksNode {
         let doc = read_document(self.root.bind(py))?;
         let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
         let node = split.node().ok_or_else(stale_node)?;
-        let mut paths: Vec<Vec<PathSeg>> = Vec::new();
-        if let (Some(name), Some(root)) = (&node.anchor, split.document.first()) {
-            collect_alias_paths(root, name, &mut Vec::new(), &mut paths);
-        }
+        let paths = match split.document.first() {
+            Some(root) => alias_paths_of(root, node),
+            None => Vec::new(),
+        };
         paths
             .into_iter()
             .map(|inner| {
@@ -1399,11 +1397,8 @@ impl YAMLRocksNode {
             }
         };
         // The alias refers to an anchor of its own document.
-        let mut refs: HashMap<String, &YamlNode> = HashMap::new();
-        for root in document {
-            collect_anchor_refs(root, &mut refs);
-        }
-        let target = refs.get(&name).ok_or_else(|| {
+        let refs = AnchorIndex::build(document);
+        let target = refs.target(node).ok_or_else(|| {
             pyo3::exceptions::PyKeyError::new_err(format!("alias *{name} has no anchor to detach"))
         })?;
         let mut clone = detached_clone(target, &refs);
@@ -1947,7 +1942,7 @@ impl<'k> KeyLookup<'k> {
             return Self::Text(text);
         }
         // A scalar key never resolves an alias, so no anchor map is needed.
-        let no_anchors = HashMap::new();
+        let no_anchors = AnchorMap::empty();
         let keys = pairs
             .iter()
             .enumerate()
@@ -2168,7 +2163,7 @@ fn wrap_node(
     root: &Bound<'_, YAMLRocksDocument>,
     path: Vec<PathSeg>,
     node: &YamlNode,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
     schema: Schema,
     resolve_timestamps: bool,
 ) -> PyResult<Py<PyAny>> {
@@ -2182,8 +2177,10 @@ fn wrap_node(
         }
         // An alias cannot resolve to a live view: it has no path of its own, so
         // we follow it to its anchor and return a plain snapshot instead.
-        YamlNodeKind::Alias(name) => match anchors.get(name) {
-            Some(target) => wrap_node(py, root, path, target, anchors, schema, resolve_timestamps),
+        YamlNodeKind::Alias(_) => match anchors.resolve(node) {
+            Some((_, target)) => {
+                wrap_node(py, root, path, target, anchors, schema, resolve_timestamps)
+            }
             None => Ok(py.None()),
         },
         _ => Ok(node_to_python_with(
@@ -2583,7 +2580,7 @@ fn node_contains(node: &YamlNode, key: &Bound<'_, PyAny>) -> bool {
 fn node_keys(
     py: Python<'_>,
     node: &YamlNode,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
     schema: Schema,
     resolve_timestamps: bool,
 ) -> PyResult<Py<PyAny>> {
@@ -2611,7 +2608,7 @@ fn distinct_keys<'py>(
     py: Python<'py>,
     pairs: &[(YamlNode, YamlNode)],
     schema: Schema,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
     resolve_timestamps: bool,
 ) -> PyResult<Bound<'py, PyList>> {
     let list = PyList::empty(py);
@@ -2640,7 +2637,7 @@ fn container_len(
     py: Python<'_>,
     node: &YamlNode,
     schema: Schema,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
     resolve_timestamps: bool,
 ) -> PyResult<usize> {
     Ok(match &node.kind {
@@ -2783,7 +2780,7 @@ fn collect_leaves(
     node: &YamlNode,
     path: &mut Vec<Py<PyAny>>,
     out: &mut Vec<(Vec<Py<PyAny>>, Py<PyAny>)>,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
     schema: Schema,
     resolve_timestamps: bool,
 ) -> PyResult<()> {
@@ -2799,7 +2796,7 @@ fn collect_leaves_inner(
     node: &YamlNode,
     path: &mut Vec<Py<PyAny>>,
     out: &mut Vec<(Vec<Py<PyAny>>, Py<PyAny>)>,
-    anchors: &HashMap<String, YamlNode>,
+    anchors: &AnchorMap<'_>,
     schema: Schema,
     resolve_timestamps: bool,
 ) -> PyResult<()> {

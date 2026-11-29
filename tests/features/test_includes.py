@@ -657,11 +657,13 @@ CHAINS = {
 def _write_files(tmp_path, files):
     for name, text in files.items():
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / name).write_text(text)
+        # Bytes, so the text is the same on every platform: `write_text` turns
+        # each newline into CRLF on Windows.
+        (tmp_path / name).write_bytes(text.encode())
 
 
 def _read_files(tmp_path, files):
-    return {name: (tmp_path / name).read_text() for name in files}
+    return {name: (tmp_path / name).read_bytes().decode() for name in files}
 
 
 def _includes_map(doc):
@@ -760,6 +762,45 @@ def test_chain_included_twice_rejects_an_edit_to_one_occurrence(tmp_path):
         yamlrocks.YAMLRocksDecodeError, match=r"leaf\.yaml.*more than once"
     ):
         yamlrocks.dump_includes_map(doc)
+
+
+def test_save_refuses_two_different_edits_to_one_shared_leaf(tmp_path):
+    """``save()`` writes nothing when two chains edit the leaf they share differently."""
+    files = {
+        "root.yaml": "a: !include one.yaml\nb: !include two.yaml\n",
+        "one.yaml": "!include leaf.yaml\n",
+        "two.yaml": "!include leaf.yaml\n",
+        "leaf.yaml": "x: 1\n",
+    }
+    _write_files(tmp_path, files)
+
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["x"] = 2
+    doc["b"]["x"] = 3
+    with pytest.raises(
+        yamlrocks.YAMLRocksDecodeError, match=r"leaf\.yaml.*more than once"
+    ):
+        doc.save()
+
+    assert _read_files(tmp_path, files) == files
+
+
+def test_save_writes_a_shared_leaf_once_when_its_edits_agree(tmp_path):
+    """``save()`` writes a leaf two chains share once when both hold the same edit."""
+    files = {
+        "root.yaml": "a: !include one.yaml\nb: !include two.yaml\n",
+        "one.yaml": "!include leaf.yaml\n",
+        "two.yaml": "!include leaf.yaml\n",
+        "leaf.yaml": "x: 1\n",
+    }
+    _write_files(tmp_path, files)
+
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["x"] = 2
+    doc["b"]["x"] = 2
+
+    assert doc.save() == [str(tmp_path / "leaf.yaml")]
+    assert _read_files(tmp_path, files) == {**files, "leaf.yaml": "x: 2\n"}
 
 
 @pytest.mark.parametrize(

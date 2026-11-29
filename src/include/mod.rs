@@ -895,25 +895,54 @@ pub fn compute_include_changes(
             // occurrences re-emit to different bytes (one was edited, the other
             // not, or both edited differently), there is no single correct content
             // to write: refuse rather than silently dropping one edit.
-            if let Some(existing) = changes.get(path) {
-                if *existing != bytes {
-                    return Err(IncludeError {
-                        kind: IncludeErrorKind::Invalid,
-                        message: format!(
-                            "'{}' is included more than once with conflicting edits; \
-                             write-back cannot store two different versions of one file",
-                            path.display()
-                        ),
-                        path: path.clone(),
-                        include_stack: Vec::new(),
-                        span: None,
-                    });
-                }
+            if changes.get(path).is_some_and(|existing| *existing != bytes) {
+                return Err(conflicting_edits(path));
             }
             changes.insert(path.clone(), bytes);
         }
     }
     Ok(changes)
+}
+
+/// The included files whose own content changed, each with its new contents,
+/// in document order: what `YAMLRocksDocument.save` writes.
+///
+/// A file included more than once is written once. When two of its edited
+/// occurrences differ there is no single content to write, and writing one
+/// after the other would drop an edit without a word, so that is an error
+/// before anything is written. An edit to one occurrence alone is written.
+pub fn compute_changed_include_changes(
+    nodes: &[YamlNode],
+    file_map: &[PathBuf],
+) -> Result<Vec<(PathBuf, Vec<u8>)>, IncludeError> {
+    let mut changes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for (file_id, bytes) in crate::roundtrip::emit::collect_changed_include_changes(nodes) {
+        let Some(path) = file_map.get(file_id as usize) else {
+            continue;
+        };
+
+        match changes.iter().find(|(written, _)| written == path) {
+            Some((_, existing)) if *existing != bytes => return Err(conflicting_edits(path)),
+            Some(_) => {}
+            None => changes.push((path.clone(), bytes)),
+        }
+    }
+    Ok(changes)
+}
+
+/// The error for a file whose occurrences would be written back differently.
+fn conflicting_edits(path: &Path) -> IncludeError {
+    IncludeError {
+        kind: IncludeErrorKind::Invalid,
+        message: format!(
+            "'{}' is included more than once with conflicting edits; \
+             write-back cannot store two different versions of one file",
+            path.display()
+        ),
+        path: path.to_path_buf(),
+        include_stack: Vec::new(),
+        span: None,
+    }
 }
 
 /// What kind of include-resolution failure occurred, so the FFI layer can raise

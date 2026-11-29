@@ -665,6 +665,82 @@ def test_alias_to_ancestor_rejected_as_cycle():
         doc.node["root"]["child"].make_alias("r")
 
 
+@pytest.mark.parametrize(
+    ("src", "assign"),
+    [
+        pytest.param(
+            b"a:\n  c: &x 1\nb: *x\n",
+            lambda doc: doc.__setitem__("a", 2),
+            id="mapping-value",
+        ),
+        pytest.param(
+            b"a:\n  b: [&x 1]\nc: *x\n",
+            lambda doc: doc["a"].__setitem__("b", 2),
+            id="nested-through-a-view",
+        ),
+        pytest.param(
+            b"- [&x 1]\n- *x\n", lambda doc: doc.__setitem__(0, 2), id="sequence-item"
+        ),
+        pytest.param(
+            b"a:\n  c: &x 1\nb: *x\n",
+            lambda doc: setattr(doc.node["a"], "value", 2),
+            id="node-value",
+        ),
+        pytest.param(
+            b"a: {k: &x 1}\nb: *x\nc: &x 2\n",
+            lambda doc: doc.__setitem__("a", 2),
+            id="only-redefined-after-the-alias",
+        ),
+    ],
+)
+def test_replacing_an_anchor_still_aliased_is_refused(src, assign):
+    """Replacing a value that holds an anchor an alias still uses is refused and undone."""
+    doc = load(src)
+    with pytest.raises(
+        ValueError, match="replacing this node would remove anchor '&x'"
+    ):
+        assign(doc)
+
+    assert doc.to_yaml() == src
+    assert yamlrocks.loads(doc.to_yaml()) == yamlrocks.loads(src)
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        pytest.param(b"a: &x 1\nb: *x\nc: &x 2\n", id="redefined-after-the-alias"),
+        pytest.param(b"a: &x 1\nb: &x [*x]\n", id="redefined-around-the-alias"),
+    ],
+)
+def test_deleting_an_anchor_only_redefined_after_its_alias_is_refused(src):
+    """Deleting an anchor is refused when no other definition comes before the alias."""
+    doc = load(src)
+    with pytest.raises(ValueError, match="deleting this node would remove anchor '&x'"):
+        del doc["a"]
+
+    assert doc.to_yaml() == src
+
+
+@pytest.mark.parametrize(
+    ("src", "expected"),
+    [
+        pytest.param(b"a: &x 1\nb: *x\n", b"a: &x 2\nb: *x\n", id="own-anchor-stays"),
+        pytest.param(b"a: {c: &x 1, d: *x}\n", b"a: 2\n", id="alias-goes-too"),
+        pytest.param(
+            b"a: {c: &x 1}\nb: &x 3\nc: *x\n", b"a: 2\nb: &x 3\nc: *x\n", id="redefined"
+        ),
+    ],
+)
+def test_replacing_an_anchor_no_alias_needs_is_allowed(src, expected):
+    """Replacing a value whose anchors no remaining alias needs goes through and reloads."""
+    doc = load(src)
+    doc["a"] = 2
+    out = doc.to_yaml()
+
+    assert out == expected
+    assert yamlrocks.loads(out) == doc.to_dict()
+
+
 def test_make_alias_replaces_value():
     """make_alias replaces the node's current value with the alias."""
     doc = load(b"base: &b\n  x: 1\nother:\n  y: 2\n")
@@ -781,3 +857,24 @@ def test_block_scalar_comment_goes_on_its_header_line(source, expected):
     assert out == expected
     assert yamlrocks.loads(out) == yamlrocks.loads(source)
     assert yaml.safe_load(out) == yaml.safe_load(source)
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(lambda doc: doc.__setitem__("a", 2), id="replace"),
+        pytest.param(lambda doc: doc.__delitem__("a"), id="delete"),
+    ],
+)
+def test_an_alias_already_dangling_does_not_hide_a_new_one(edit):
+    """An edit that orphans an alias is refused even when another of that name already dangles."""
+    doc = load(b"p: &x 0\nbad: *x\na: {c: &x 1}\nb: *x\n")
+    # Dropping the first definition leaves `bad` without an anchor before it.
+    doc.node["p"].anchor = None
+    before = doc.to_yaml()
+    assert before == b"p: 0\nbad: *x\na: {c: &x 1}\nb: *x\n"
+
+    with pytest.raises(ValueError, match="would remove anchor '&x'"):
+        edit(doc)
+
+    assert doc.to_yaml() == before

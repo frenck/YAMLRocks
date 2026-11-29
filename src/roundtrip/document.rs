@@ -16,8 +16,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
 
 use super::anchors::{
-    alias_paths_of, alias_target_path, build_anchor_map, collect_anchor_paths, collect_anchor_refs,
-    detached_clone, find_anchor_path, path_precedes, AnchorIndex, AnchorMap,
+    alias_paths_of, alias_target_path, build_anchor_map, collect_anchor_paths, detached_clone,
+    find_anchor_path, path_precedes, AnchorIndex, AnchorMap,
 };
 use super::ast::{EmptyDocuments, HeadComment, NodeStyle, YamlNode, YamlNodeKind};
 use super::emit;
@@ -1000,9 +1000,11 @@ impl YAMLRocksNode {
         let new_val = python_to_node(py, value, target)?;
 
         let mut doc = write_unchanged(root, revision)?;
-        let node = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
-        replace_keeping_metadata(node, new_val);
-        Ok(())
+        let (document_root, steps) =
+            split_document_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
+        replace_in_document(document_root, new_val, stale_node, |root| {
+            descend_mut(root, steps)
+        })
     }
 
     /// The node's 1-based source line.
@@ -2256,17 +2258,79 @@ enum MappingSlot<'k> {
     Add(Box<YamlNode>),
 }
 
-/// Replace the value of the pair at `position`, which the caller found in this
-/// same tree.
+/// Replace the value of the pair at `position` of the mapping `steps` below
+/// `document_root` addresses, which the caller found in this same tree.
 fn replace_entry(
-    pairs: &mut [(YamlNode, YamlNode)],
+    document_root: &mut YamlNode,
+    steps: &[PathSeg],
     position: usize,
     new_val: YamlNode,
     stale: fn() -> PyErr,
 ) -> PyResult<()> {
-    let (_, target) = pairs.get_mut(position).ok_or_else(stale)?;
+    replace_in_document(
+        document_root,
+        new_val,
+        stale,
+        |root| match &mut descend_mut(root, steps)?.kind {
+            YamlNodeKind::Mapping(pairs) => pairs.get_mut(position).map(|(_, value)| value),
+            _ => None,
+        },
+    )
+}
+
+/// Replace the node `locate` finds below `document_root` with `new_val`,
+/// keeping its position's metadata (see [`replace_keeping_metadata`]).
+///
+/// The old value takes the anchors written inside it along. When an alias
+/// still refers to one of them, with no other definition before it, the
+/// document would emit a `*name` with no `&name` and no longer load. So the
+/// replacement is undone and refused, as a delete is. The old value's own
+/// anchor stays on the position and is not at risk.
+///
+/// Only an old value with an anchor below its own position pays for the
+/// document-wide check; replacing a scalar costs one look at its kind.
+/// `locate` runs once more on that rare path, and again to undo.
+fn replace_in_document(
+    document_root: &mut YamlNode,
+    new_val: YamlNode,
+    stale: fn() -> PyErr,
+    locate: impl for<'a> Fn(&'a mut YamlNode) -> Option<&'a mut YamlNode>,
+) -> PyResult<()> {
+    let target = locate(document_root).ok_or_else(stale)?;
+    if !holds_nested_anchor(target) {
+        replace_keeping_metadata(target, new_val);
+        return Ok(());
+    }
+
+    let before = dangling_alias_counts(std::slice::from_ref(document_root));
+    let target = locate(document_root).ok_or_else(stale)?;
+    let old = target.clone();
     replace_keeping_metadata(target, new_val);
-    Ok(())
+
+    let after = dangling_alias_counts(std::slice::from_ref(document_root));
+    let Some(name) = newly_dangling_alias(&before, &after) else {
+        return Ok(());
+    };
+    *locate(document_root).ok_or_else(stale)? = old;
+    Err(dangling_alias_error("replacing", &name))
+}
+
+/// Whether an anchor is written anywhere below `node` itself.
+fn holds_nested_anchor(node: &YamlNode) -> bool {
+    // Grow the native stack on demand: the old value is as deep as the input
+    // nests. See [`crate::stack`].
+    crate::stack::guard(|| match &node.kind {
+        YamlNodeKind::Mapping(pairs) => pairs.iter().any(|(key, value)| {
+            key.anchor.is_some()
+                || value.anchor.is_some()
+                || holds_nested_anchor(key)
+                || holds_nested_anchor(value)
+        }),
+        YamlNodeKind::Sequence(items) => items
+            .iter()
+            .any(|item| item.anchor.is_some() || holds_nested_anchor(item)),
+        _ => false,
+    })
 }
 
 /// Write `container[key] = value` for the container at `path` of `root`.
@@ -2303,12 +2367,16 @@ fn set_child(
             };
 
             let mut doc = write_unchanged(root, revision)?;
-            let pairs = match resolve_path_mut(&mut doc.nodes, path).map(|node| &mut node.kind) {
+            let (document_root, steps) =
+                split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
+            let pairs = match descend_mut(document_root, steps).map(|node| &mut node.kind) {
                 Some(YamlNodeKind::Mapping(pairs)) => pairs,
                 _ => return Err(stale()),
             };
             match slot {
-                MappingSlot::Replace(position) => replace_entry(pairs, position, new_val, stale),
+                MappingSlot::Replace(position) => {
+                    replace_entry(document_root, steps, position, new_val, stale)
+                }
                 MappingSlot::Add(new_key) => {
                     pairs.push((marked_modified(*new_key), marked_modified(new_val)));
                     Ok(())
@@ -2316,7 +2384,7 @@ fn set_child(
                 MappingSlot::Text(text) => match pairs.iter().rposition(|(key_node, _)| {
                     key_reads_as(key_node, text, target.schema, target.resolve_timestamps)
                 }) {
-                    Some(position) => replace_entry(pairs, position, new_val, stale),
+                    Some(position) => replace_entry(document_root, steps, position, new_val, stale),
                     None => {
                         // A string that needs quoting under the schema is
                         // quoted, so the key reads back as the string it is.
@@ -2336,12 +2404,17 @@ fn set_child(
             let new_val = python_to_node(py, value, target)?;
 
             let mut doc = write_unchanged(root, revision)?;
-            let item = match resolve_path_mut(&mut doc.nodes, path).map(|node| &mut node.kind) {
-                Some(YamlNodeKind::Sequence(items)) => items.get_mut(index),
-                _ => None,
-            };
-            replace_keeping_metadata(item.ok_or_else(stale)?, new_val);
-            Ok(())
+            let (document_root, steps) =
+                split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
+            replace_in_document(
+                document_root,
+                new_val,
+                stale,
+                |root| match &mut descend_mut(root, steps)?.kind {
+                    YamlNodeKind::Sequence(items) => items.get_mut(index),
+                    _ => None,
+                },
+            )
         }
         Container::Leaf => Err(not_a_container()),
     }
@@ -2432,29 +2505,83 @@ fn document_has_aliases(nodes: &[YamlNode]) -> bool {
     !aliases.is_empty()
 }
 
-/// The set of `*alias` names that no longer resolve to an `&anchor` anywhere in
-/// the document. The delete guard compares this set before and after a delete so
-/// only a *newly* orphaned alias blocks the operation: the round-trip/compose
-/// path does not validate alias targets at load time, so a document may already
-/// carry a dangling alias, and an unrelated delete must not be blamed for it.
-fn dangling_alias_names(nodes: &[YamlNode]) -> std::collections::HashSet<String> {
-    let mut anchors = HashMap::new();
+/// How many `*alias` nodes of each name do not resolve to an `&anchor` in the
+/// document. The delete and replace guards compare this before and after an
+/// edit, so only a *newly* orphaned alias blocks it. Loading rejects an unknown
+/// alias, but an earlier edit can leave one behind (renaming an anchor does),
+/// and an unrelated edit must not be blamed for it.
+///
+/// It counts the aliases and does not just name them, so an alias that was
+/// already dangling cannot hide a second one of the same name that the edit
+/// orphans.
+///
+/// An alias resolves only to an anchor written before it, so the walk goes in
+/// document order. An anchor that is only redefined later (`a: &x 1`, `b: *x`,
+/// `c: &x 2`, with `a` gone) leaves the alias dangling all the same.
+fn dangling_alias_counts(nodes: &[YamlNode]) -> HashMap<String, usize> {
+    let mut defined = std::collections::HashSet::new();
+    let mut dangling = HashMap::new();
     for node in nodes {
-        collect_anchor_refs(node, &mut anchors);
+        collect_dangling_aliases(node, &mut defined, &mut dangling);
     }
-    let mut aliases = std::collections::HashSet::new();
-    for node in nodes {
-        collect_alias_names(node, &mut aliases);
-    }
-    aliases.retain(|name| !anchors.contains_key(name));
-    aliases
+    dangling
 }
 
-/// The error raised when a delete would orphan an alias (leave a `*name` with no
-/// `&name`), which would emit YAML that no longer parses.
-fn dangling_alias_error(name: &str) -> PyErr {
+/// The name of an alias that dangles in `after` and did not in `before`: a name
+/// with more dangling aliases than it had.
+fn newly_dangling_alias(
+    before: &HashMap<String, usize>,
+    after: &HashMap<String, usize>,
+) -> Option<String> {
+    after
+        .iter()
+        .find(|(name, count)| **count > before.get(*name).copied().unwrap_or(0))
+        .map(|(name, _)| name.clone())
+}
+
+/// Walk `node` in document order: record each anchor in `defined` once its
+/// node is complete, and count each alias with no anchor defined before it in
+/// `dangling`.
+fn collect_dangling_aliases(
+    node: &YamlNode,
+    defined: &mut std::collections::HashSet<String>,
+    dangling: &mut HashMap<String, usize>,
+) {
+    // Grow the native stack on demand: this recurses once per nesting level of
+    // the document. See [`crate::stack`].
+    crate::stack::guard(|| {
+        match &node.kind {
+            YamlNodeKind::Alias(name) if !defined.contains(name) => {
+                *dangling.entry(name.clone()).or_default() += 1;
+            }
+            YamlNodeKind::Mapping(pairs) => {
+                for (key, value) in pairs {
+                    collect_dangling_aliases(key, defined, dangling);
+                    collect_dangling_aliases(value, defined, dangling);
+                }
+            }
+            YamlNodeKind::Sequence(items) => {
+                for item in items {
+                    collect_dangling_aliases(item, defined, dangling);
+                }
+            }
+            _ => {}
+        }
+
+        // A node's anchor names it only once it is complete: an alias inside
+        // it (`&v [*v]`) refers to an earlier `&v`, if there is one.
+        if let Some(name) = &node.anchor {
+            defined.insert(name.clone());
+        }
+    });
+}
+
+/// The error raised when a delete or a replacement (`action`, as in
+/// "deleting") would orphan an alias (leave a `*name` with no `&name`), which
+/// would emit YAML that no longer parses.
+fn dangling_alias_error(action: &str, name: &str) -> PyErr {
     pyo3::exceptions::PyValueError::new_err(format!(
-        "deleting this node would remove anchor '&{name}', still referenced by an \
+        "{action} this node would remove anchor '&{name}', still referenced by an \
          alias '*{name}' elsewhere; the result would not re-parse. Remove or \
          rewrite the alias first."
     ))
@@ -2504,7 +2631,7 @@ fn del_child(
     // delete leaves a *newly* dangling `*alias`. Aliases never reach across
     // documents, so this document is the whole of what to check.
     let snapshot = document_has_aliases(std::slice::from_ref(document_root)).then(|| {
-        let before = dangling_alias_names(std::slice::from_ref(document_root));
+        let before = dangling_alias_counts(std::slice::from_ref(document_root));
         (document_root.clone(), before)
     });
     let node = descend_mut(document_root, inner).ok_or_else(stale)?;
@@ -2572,11 +2699,10 @@ fn del_child(
     node.mark_modified();
 
     if let Some((snapshot, before)) = snapshot {
-        let after = dangling_alias_names(std::slice::from_ref(document_root));
-        if let Some(name) = after.difference(&before).next() {
-            let name = name.clone();
+        let after = dangling_alias_counts(std::slice::from_ref(document_root));
+        if let Some(name) = newly_dangling_alias(&before, &after) {
             *document_root = snapshot;
-            return Err(dangling_alias_error(&name));
+            return Err(dangling_alias_error("deleting", &name));
         }
     }
     Ok(())

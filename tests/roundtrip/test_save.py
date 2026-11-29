@@ -104,3 +104,38 @@ def test_dump_no_target_non_document_raises():
     """dump() without a target raises for a non-YAMLRocksDocument object."""
     with pytest.raises(TypeError):
         yamlrocks.dump({"a": 1})
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_save_keeps_the_permissions_of_the_files_it_rewrites(config):
+    """save() leaves a private root file and a private include private."""
+    tmp_path, root = config
+    automations = tmp_path / "automations.yaml"
+    root.chmod(0o600)
+    automations.chmod(0o640)
+
+    doc = yamlrocks.load(root, option=RT_INC)
+    doc["name"] = "Away"
+    doc["automation"][0]["trigger"] = "sunset"
+    assert sorted(os.path.basename(p) for p in doc.save()) == [
+        "automations.yaml",
+        "configuration.yaml",
+    ]
+
+    assert root.stat().st_mode & 0o777 == 0o600
+    assert automations.stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_dump_includes_keeps_the_permissions_of_the_files_it_rewrites(config):
+    """dump_includes() leaves a private included file private, as save() does."""
+    tmp_path, root = config
+    automations = tmp_path / "automations.yaml"
+    automations.chmod(0o600)
+
+    doc = yamlrocks.load(root, option=RT_INC)
+    doc["automation"][0]["trigger"] = "sunset"
+    yamlrocks.dump_includes(doc)
+
+    assert "sunset" in automations.read_text()
+    assert automations.stat().st_mode & 0o777 == 0o600

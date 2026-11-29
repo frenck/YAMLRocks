@@ -156,3 +156,52 @@ def test_assigned_none_still_follows_the_null_style(option: int, token: str) -> 
     doc["a"] = None
 
     assert doc.to_yaml() == f"a:{token}\nk: !t\n".encode()
+
+
+# A `None` assigned where a tag sits keeps the tag, so the position holds a
+# tagged empty node, exactly what loading `k: !t` gives. Written with a token
+# after the tag (`!t null`, `!t ~`), it would reload as that text.
+ASSIGNED_UNDER_A_TAG = [
+    pytest.param(
+        "k: !t x # note\n", ["k"], "k: !t # note\n", id="mapping-value-comment"
+    ),
+    pytest.param("- !t x # note\n", [0], "- !t # note\n", id="sequence-item-comment"),
+    pytest.param(
+        "k: !!str x  # note\n", ["k"], "k: !!str  # note\n", id="core-tag-comment"
+    ),
+    pytest.param(
+        "k: !t &a x # note\n", ["k"], "k: !t &a # note\n", id="anchor-comment"
+    ),
+    pytest.param("f: [!t x, b]\n", ["f", 0], "f: [!t , b]\n", id="flow-sequence"),
+    pytest.param("f: {k: !t x}\n", ["f", "k"], "f: {k: !t }\n", id="flow-mapping"),
+    pytest.param("k: !t x\n", ["k"], "k: !t\n", id="mapping-value"),
+]
+
+
+@pytest.mark.parametrize("option", NULL_STYLES)
+@pytest.mark.parametrize(("src", "path", "expected"), ASSIGNED_UNDER_A_TAG)
+def test_none_assigned_under_a_tag_reloads_as_the_tagged_empty_node(
+    src: str, path: list[str | int], expected: str, option: int
+) -> None:
+    """``None`` assigned to a tagged position is written as the tag alone in every null style."""
+    doc = yamlrocks.loads(src, option=RT | option)
+    parent: Any = doc
+    for step in path[:-1]:
+        parent = parent[step]
+    parent[path[-1]] = None
+    out = doc.to_yaml()
+
+    assert out == expected.encode()
+    assert_same_data(expected, out)
+    assert yamlrocks.loads(out) == doc.to_dict()
+    assert yamlrocks.loads(out, option=RT).to_dict() == doc.to_dict()
+
+
+def test_none_assigned_to_a_tagged_value_through_its_node() -> None:
+    """Setting ``node.value = None`` on a tagged value writes the tag alone, not ``!t null``."""
+    doc = yamlrocks.loads("k: !t x # note\n", option=RT | yamlrocks.OPT_NULL_AS_KEYWORD)
+    doc.node["k"].value = None
+    out = doc.to_yaml()
+
+    assert out == b"k: !t # note\n"
+    assert yamlrocks.loads(out) == doc.to_dict() == {"k": ""}

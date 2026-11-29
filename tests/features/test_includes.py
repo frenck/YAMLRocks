@@ -597,3 +597,229 @@ def test_reject_complex_keys_fires_inside_an_included_file(tmp_path):
     with pytest.raises(yamlrocks.YAMLRocksComplexKeyError) as err:
         yamlrocks.load(str(tmp_path / "c.yaml"), option=opt)
     assert err.value.file.endswith("bad.yaml")
+
+
+# -- Include chains: a file whose root is itself a directive -------------------
+#
+# `a: !include mid.yaml` where `mid.yaml` is just `!include leaf.yaml`. The
+# content belongs to `leaf.yaml`; `mid.yaml` holds only the directive. Every
+# file keeps its own text: an edit lands in the leaf, and a file that is only a
+# directive stays that directive.
+
+CHAINS = {
+    "two files": (
+        {
+            "root.yaml": "a: !include mid.yaml\n",
+            "mid.yaml": "!include leaf.yaml\n",
+            "leaf.yaml": "x: 1\n",
+        },
+        ("a",),
+    ),
+    "three files": (
+        {
+            "root.yaml": "a: !include one.yaml\n",
+            "one.yaml": "!include two.yaml\n",
+            "two.yaml": "!include leaf.yaml\n",
+            "leaf.yaml": "x: 1\n",
+        },
+        ("a",),
+    ),
+    "headers, comments and empty documents": (
+        {
+            "root.yaml": "a: !include mid.yaml\n",
+            "mid.yaml": (
+                "%YAML 1.2\n%TAG !e! !\n---\n# head\n"
+                "!e!include leaf.yaml # inline\n# foot\n...\n---\n...\n"
+            ),
+            "leaf.yaml": "%YAML 1.2\n---\n# leaf\nx: 1 # one\n",
+        },
+        ("a",),
+    ),
+    "root file is a chain": (
+        {
+            "root.yaml": "!include mid.yaml\n",
+            "mid.yaml": "!include leaf.yaml\n",
+            "leaf.yaml": "x: 1\n",
+        },
+        (),
+    ),
+    "sequence item": (
+        {
+            "root.yaml": "a:\n- !include mid.yaml\n- 2\n",
+            "mid.yaml": "!include leaf.yaml\n",
+            "leaf.yaml": "x: 1\n",
+        },
+        ("a", 0),
+    ),
+}
+
+
+def _write_files(tmp_path, files):
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+
+
+def _read_files(tmp_path, files):
+    return {name: (tmp_path / name).read_text() for name in files}
+
+
+def _includes_map(doc):
+    changes = yamlrocks.dump_includes_map(doc)
+    return {os.path.basename(path): text.decode() for path, text in changes.items()}
+
+
+def _at(data, path):
+    for step in path:
+        data = data[step]
+    return data
+
+
+@pytest.mark.parametrize("shape", CHAINS)
+def test_unmodified_include_chain_writes_back_every_file_verbatim(tmp_path, shape):
+    """An unmodified include chain writes every file back byte for byte."""
+    files, _ = CHAINS[shape]
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    included = {name: text for name, text in files.items() if name != "root.yaml"}
+    assert _includes_map(doc) == included
+    assert doc.to_yaml().decode() == files["root.yaml"]
+    assert doc.save() == []
+    assert _read_files(tmp_path, files) == files
+
+
+@pytest.mark.parametrize("shape", CHAINS)
+def test_edit_behind_an_include_chain_lands_in_the_leaf(tmp_path, shape):
+    """An edit behind an include chain is written to the file that holds it."""
+    files, path = CHAINS[shape]
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    _at(doc, path)["x"] = 2
+
+    expected = {**files, "leaf.yaml": files["leaf.yaml"].replace("x: 1", "x: 2")}
+    included = {name: text for name, text in expected.items() if name != "root.yaml"}
+    assert _includes_map(doc) == included
+
+    written = {os.path.basename(path) for path in doc.save()}
+    assert "leaf.yaml" in written
+    assert not written & {"mid.yaml", "one.yaml", "two.yaml"}
+    assert _read_files(tmp_path, files) == expected
+
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert _at(reloaded.to_dict(), path) == {"x": 2}
+
+
+def test_dump_includes_writes_an_edit_behind_a_chain_to_the_leaf(tmp_path):
+    """dump_includes() writes an edit behind a chain to the leaf, not the middle."""
+    files, _ = CHAINS["two files"]
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["x"] = 2
+
+    yamlrocks.dump_includes(doc)
+    assert _read_files(tmp_path, files) == {**files, "leaf.yaml": "x: 2\n"}
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"root.yaml": "a: !include leaf.yaml\n", "leaf.yaml": "x: 1\n"},
+        CHAINS["two files"][0],
+    ],
+    ids=["single include", "include chain"],
+)
+def test_replacing_an_included_value_rewrites_the_parent_file(tmp_path, files):
+    """Replacing a whole included value lands in the parent file, chain or not."""
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"] = {"y": 1}
+
+    assert _includes_map(doc) == {}
+    assert [os.path.basename(path) for path in doc.save()] == ["root.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": "a:\n  y: 1\n"}
+
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": {"y": 1}}
+
+
+def test_chain_included_twice_rejects_an_edit_to_one_occurrence(tmp_path):
+    """A chain included twice refuses an edit to one occurrence, as one file does."""
+    files = {
+        "root.yaml": "a: !include mid.yaml\nb: !include mid.yaml\n",
+        "mid.yaml": "!include leaf.yaml\n",
+        "leaf.yaml": "x: 1\n",
+    }
+    _write_files(tmp_path, files)
+
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert _includes_map(doc) == {"mid.yaml": files["mid.yaml"], "leaf.yaml": "x: 1\n"}
+
+    doc["a"]["x"] = 2
+    with pytest.raises(
+        yamlrocks.YAMLRocksDecodeError, match=r"leaf\.yaml.*more than once"
+    ):
+        yamlrocks.dump_includes_map(doc)
+
+
+@pytest.mark.parametrize(
+    ("mid", "extra", "option", "expected"),
+    [
+        (
+            "!secret pw\n",
+            {"secrets.yaml": "pw: hunter2\n"},
+            yamlrocks.OPT_SECRETS,
+            "hunter2",
+        ),
+        ("!env_var YAMLROCKS_CHAIN fallback\n", {}, yamlrocks.OPT_ENV_VAR, "fallback"),
+        ("!include_dir_named d\n", {"d/one.yaml": "x: 1\n"}, 0, {"one": {"x": 1}}),
+    ],
+    ids=["secret", "env_var", "include_dir_named"],
+)
+def test_included_file_whose_root_is_another_directive_writes_back_verbatim(
+    tmp_path, monkeypatch, mid, extra, option, expected
+):
+    """An included file whose root is another kind of directive stays verbatim."""
+    monkeypatch.delenv("YAMLROCKS_CHAIN", raising=False)
+    files = {"root.yaml": "a: !include mid.yaml\n", "mid.yaml": mid, **extra}
+    _write_files(tmp_path, files)
+
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC | option)
+    assert doc.to_dict() == {"a": expected}
+    assert _includes_map(doc) == {"mid.yaml": mid}
+    assert doc.save() == []
+    assert _read_files(tmp_path, files) == files
+
+
+def test_editing_a_directory_behind_an_include_keeps_the_directive(tmp_path):
+    """An edit inside an !include_dir_named behind an !include keeps the middle file."""
+    files = {
+        "root.yaml": "a: !include mid.yaml\n",
+        "mid.yaml": "!include_dir_named d\n",
+        "d/one.yaml": "x: 1\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["one"]["x"] = 2
+
+    # The middle file holds only the directive, so the edit is not written
+    # into it. As for a directory include in the root file, the edit has no
+    # single file to land in.
+    assert _includes_map(doc) == {"mid.yaml": files["mid.yaml"]}
+    doc.save()
+    assert _read_files(tmp_path, files) == files
+
+
+def test_upgrade_behind_an_include_chain_rewrites_the_leaf(tmp_path):
+    """OPT_UPGRADE_1_1 rewrites a 1.1 scalar behind a chain in the leaf file."""
+    files = {**CHAINS["two files"][0], "leaf.yaml": "x: yes\n"}
+    _write_files(tmp_path, files)
+    option = RT_INC | yamlrocks.OPT_UPGRADE_1_1
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=option)
+
+    assert _includes_map(doc) == {
+        "mid.yaml": files["mid.yaml"],
+        "leaf.yaml": "x: true\n",
+    }
+    doc.save()
+    assert _read_files(tmp_path, files) == {**files, "leaf.yaml": "x: true\n"}

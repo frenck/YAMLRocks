@@ -366,6 +366,14 @@ impl IncludeResolver {
             // annotatedyaml (a missing value is configuration absence, not null).
             YamlNode::new(YamlNodeKind::Mapping(Vec::new()), node.span)
         };
+
+        // A file whose root is a directive of its own (`!include leaf.yaml`)
+        // resolved to a node that already carries that directive. It belongs
+        // to this file, so it moves to this file's stream rather than being
+        // overwritten: otherwise write-back puts the content here and never
+        // reaches the file it came from.
+        let root_directive = resolved.source.take();
+
         // Remember the directive so it can be rewritten into its parent file.
         resolved.source = Some(IncludeSource {
             tag: directive_tag(node, "!include"),
@@ -376,6 +384,7 @@ impl IncludeResolver {
                 file_empty_documents,
                 file_directives,
                 file_explicit_start,
+                root_directive,
             ),
         });
         Ok(resolved)
@@ -1005,5 +1014,50 @@ mod tests {
     #[test]
     fn preserves_absolute_root() {
         assert_eq!(norm("/srv/./config/app.yaml"), "/srv/config/app.yaml");
+    }
+
+    /// A file that is only a directive renders from the tree as that directive,
+    /// with its own header, when there is no cached source to replay: the
+    /// content behind it renders into the file that holds it.
+    #[test]
+    fn include_chain_renders_each_file_from_the_tree() {
+        use super::{IncludeResolver, ResolveTags};
+        use crate::roundtrip::emit::collect_include_changes;
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("yamlrocks-chain-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("mid.yaml"), "%YAML 1.2\n---\n!include leaf.yaml\n").unwrap();
+        fs::write(dir.join("leaf.yaml"), "x: 1\n").unwrap();
+
+        let tags = ResolveTags {
+            includes: true,
+            secrets: false,
+            env_var: false,
+        };
+        let mut resolver = IncludeResolver::new(&dir, tags);
+        let nodes = resolver.load_str("a: !include mid.yaml\n", None).unwrap();
+        let (file_map, _) = resolver.into_parts();
+
+        let written: Vec<(String, String)> = collect_include_changes(&nodes, &[])
+            .into_iter()
+            .map(|(file_id, bytes)| {
+                let path = &file_map[file_id as usize];
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, String::from_utf8(bytes).unwrap())
+            })
+            .collect();
+        fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(
+            written,
+            [
+                (
+                    "mid.yaml".to_owned(),
+                    "%YAML 1.2\n---\n!include leaf.yaml\n".to_owned()
+                ),
+                ("leaf.yaml".to_owned(), "x: 1\n".to_owned()),
+            ]
+        );
     }
 }

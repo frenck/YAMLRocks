@@ -67,15 +67,17 @@ fn parses_strictly(source: &str) -> bool {
     Parser::new(source).parse_all().is_ok()
 }
 
-/// Mark each include boundary whose target file is in `files` as modified. The
+/// Mark each include boundary whose content file is in `files` as modified. The
 /// boundary owns its file, so this re-emits that file and leaves the rest alone.
+/// Behind a chain of includes the content sits in the last file, not in the
+/// one the boundary's own directive names.
 fn mark_include_boundaries(node: &mut YamlNode, files: &HashSet<u32>) {
     // Recurses once per nesting level over attacker-controlled depth.
     crate::stack::guard(|| {
         let target = node
             .source
             .as_ref()
-            .and_then(|source| source.target_file_id);
+            .and_then(|source| source.content_source().target_file_id);
         if target.is_some_and(|file_id| files.contains(&file_id)) {
             node.mark_modified();
         }

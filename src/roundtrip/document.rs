@@ -311,6 +311,9 @@ impl YAMLRocksDocument {
         self.nodes.len() == 1 && node_contains(&self.nodes[0], key)
     }
 
+    /// The value at `key`, or `default` (`None` unless given) when there is no
+    /// such entry. Mirrors `dict.get`.
+    #[pyo3(signature = (key, default=None))]
     fn get(
         slf: &Bound<'_, Self>,
         key: &Bound<'_, PyAny>,
@@ -831,6 +834,9 @@ impl YAMLRocksDocumentView {
         Ok(node_contains(node, key))
     }
 
+    /// The value at `key`, or `default` (`None` unless given) when there is no
+    /// such entry. Mirrors `dict.get`.
+    #[pyo3(signature = (key, default=None))]
     fn get(
         &self,
         py: Python<'_>,

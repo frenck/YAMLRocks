@@ -540,6 +540,11 @@ Creation is validated so it can never emit a broken document:
 - `make_alias` requires the anchor to **already exist and appear earlier** in the
   document; a missing or forward reference raises `ValueError`, because YAML
   resolves an alias only to a prior anchor.
+- Deleting an anchored node, or replacing a value with an anchor inside it,
+  raises `ValueError` while an alias still uses that anchor, and leaves the
+  document as it was: the alias would have nothing left to point at. Rewrite or
+  `detach()` the alias first. Replacing the anchored value itself is fine, since
+  the anchor stays on its position.
 
 Set `anchor` to `None` to remove an anchor. To break an existing alias into an
 independent copy instead, use [`detach()`](#detaching-an-alias).

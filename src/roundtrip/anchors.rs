@@ -723,29 +723,6 @@ fn record_redefined_copies(
     })
 }
 
-pub(crate) fn collect_anchor_refs<'a>(
-    node: &'a YamlNode,
-    refs: &mut HashMap<String, &'a YamlNode>,
-) {
-    if let Some(name) = &node.anchor {
-        refs.entry(name.clone()).or_insert(node);
-    }
-    match &node.kind {
-        YamlNodeKind::Mapping(pairs) => {
-            for (k, v) in pairs {
-                collect_anchor_refs(k, refs);
-                collect_anchor_refs(v, refs);
-            }
-        }
-        YamlNodeKind::Sequence(items) => {
-            for item in items {
-                collect_anchor_refs(item, refs);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Clone `node` with every alias replaced by an expansion of the definition it
 /// refers to, as `refs` resolves it. `depth` counts alias hops; `limits`
 /// bounds the hops and the total nodes produced, see [`MAX_ALIAS_DEPTH`] and

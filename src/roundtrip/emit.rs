@@ -2377,7 +2377,7 @@ mod tests {
     fn synthetic_tagged_null_follows_the_null_style() {
         let doc = |style| {
             let mut value = synthetic_null();
-            value.tag = Some("!t".to_owned());
+            value.tag = Some("!t".into());
             let root = YamlNode::new(
                 YamlNodeKind::Mapping(vec![(scalar("k"), value)]),
                 Span::default(),
@@ -2503,7 +2503,7 @@ mod tests {
 
         let mut synthetic = scalar("k");
         synthetic.synthetic = true;
-        synthetic.tag = Some("!t".to_owned());
+        synthetic.tag = Some("!t".into());
         assert!(super::key_needs_explicit(&synthetic, false));
         assert!(!super::key_needs_explicit(&synthetic, true));
     }

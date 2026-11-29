@@ -35,7 +35,7 @@ use crate::ffi::convert::{
 };
 use crate::ffi::YAMLRocksTag;
 use crate::resolver::{ScalarKind, Schema};
-use crate::roundtrip::ast::{HeadComment, NodeStyle, YamlNode, YamlNodeKind};
+use crate::roundtrip::ast::{HeadComment, NodeStyle, NodeTag, YamlNode, YamlNodeKind};
 use crate::roundtrip::document::{inline_comment_text, renders_foot, split_comment_lines};
 use crate::roundtrip::value::assigned_string_style;
 use crate::scanner::{ScalarStyle, Span};
@@ -961,7 +961,7 @@ impl Lower<'_, '_, '_> {
                 self.seen.remove(&id);
             }
         }
-        node.tag = Some(tag);
+        node.tag = Some(tag.into());
         Ok(node)
     }
 
@@ -1088,7 +1088,7 @@ impl Lower<'_, '_, '_> {
             }
             V::Tagged(tag, inner) => {
                 let mut node = self.value_to_node(*inner, in_flow);
-                node.tag = Some(tag);
+                node.tag = Some(tag.into());
                 node
             }
         }
@@ -1306,7 +1306,7 @@ fn synthetic(kind: YamlNodeKind, style: NodeStyle, tag: Option<String>) -> YamlN
     let mut node = YamlNode::new(kind, Span::default());
     node.synthetic = true;
     node.style = style;
-    node.tag = tag;
+    node.tag = tag.map(NodeTag::from);
     node
 }
 

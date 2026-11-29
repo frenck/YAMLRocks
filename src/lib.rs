@@ -283,12 +283,6 @@ pub mod fuzz {
         /// composer's consumers (`is_ast_merge_key`) merge it, as every
         /// reader does under 1.1.
         MergeTagUnderYaml12,
-        /// A tag whose handle a `%TAG` directive redefines (`%TAG !!
-        /// tag:example.com,2000:` and then `!!int 5`). The decoder resolves
-        /// the scalar by the tag it expands to, here a custom one, so the
-        /// string `5`. The composer's consumers resolve it by its spelling,
-        /// so the core int `5`.
-        TagResolvedAsWritten,
     }
 
     /// Name the known class a disagreement belongs to, or `None` when it is a
@@ -359,45 +353,25 @@ pub mod fuzz {
     /// Name the known class that explains why the composed `root` holds other
     /// data than `decoded`, or `None`.
     ///
-    /// The composed document is read again with the decoder's rules switched
-    /// on, one at a time and then together, since one document can show both
-    /// gaps. A class explains the difference only when the whole document then
-    /// agrees. Data that already agrees has no gap to name, so a fixed reader
-    /// gets `None` and fails the test of its class.
+    /// The composed document is read again with the decoder's merge-key rule
+    /// switched on. The class explains the difference only when the whole
+    /// document then agrees. Data that already agrees has no gap to name, so
+    /// a fixed reader gets `None` and fails the test of its class.
     fn known_data_gap(
         decoded: &crate::decode::Value<'_>,
         root: &YamlNode,
     ) -> Option<KnownReaderGap> {
-        let agrees = |rules: DecoderRules| {
+        let agrees = |merge_keys: MergeKeys| {
             matches!(
-                composed_data(root, rules),
+                composed_data(root, merge_keys),
                 ComposedData::Data(value) if values_equiv(decoded, &value)
             )
         };
-        if agrees(DecoderRules::default()) {
+        if agrees(MergeKeys::AsComposed) {
             return None;
         }
 
-        let merge_keys = DecoderRules {
-            untagged_merge_keys: true,
-            ..DecoderRules::default()
-        };
-        let tags = DecoderRules {
-            expanded_tags: true,
-            ..DecoderRules::default()
-        };
-        let both = DecoderRules {
-            untagged_merge_keys: true,
-            expanded_tags: true,
-        };
-        // A document that needs both rules is named by the first.
-        [
-            (merge_keys, KnownReaderGap::MergeTagUnderYaml12),
-            (tags, KnownReaderGap::TagResolvedAsWritten),
-            (both, KnownReaderGap::MergeTagUnderYaml12),
-        ]
-        .into_iter()
-        .find_map(|(rules, class)| agrees(rules).then_some(class))
+        agrees(MergeKeys::UntaggedOnly).then_some(KnownReaderGap::MergeTagUnderYaml12)
     }
 
     /// Whether any line of `input` is a `%TAG` directive for `handle`.
@@ -425,7 +399,7 @@ pub mod fuzz {
         );
 
         for (document, (expected, root)) in decoded.iter().zip(roots).enumerate() {
-            let composed = match composed_data(root, DecoderRules::default()) {
+            let composed = match composed_data(root, MergeKeys::AsComposed) {
                 ComposedData::Data(value) => value,
                 // Nothing faithful to compare in either case; see the variants.
                 ComposedData::AliasesCutShort | ComposedData::TooLarge => continue,
@@ -445,18 +419,17 @@ pub mod fuzz {
         }
     }
 
-    /// The rules the decoder follows and the composer's consumers do not.
-    /// [`composed_data`] switches one on only to recognize the known class it
-    /// names, never to compare: a comparison runs with none (the default).
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    struct DecoderRules {
-        /// Under the 1.2 schema, only an untagged plain `<<` is a merge key;
-        /// a `!!merge` tag is ignored. See
+    /// Which mapping keys [`composed_data`] reads as merge keys. A comparison
+    /// always reads them as composed; the decoder's rule is switched on only
+    /// to recognize the known class it names.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MergeKeys {
+        /// By the composer side's own rule (`is_ast_merge_key`).
+        AsComposed,
+        /// By the decoder's rule under the 1.2 schema: only an untagged plain
+        /// `<<` is a merge key, and a `!!merge` tag is ignored. See
         /// [`KnownReaderGap::MergeTagUnderYaml12`].
-        untagged_merge_keys: bool,
-        /// A scalar resolves by the tag its `%TAG` handle expands to, not by
-        /// its spelling. See [`KnownReaderGap::TagResolvedAsWritten`].
-        expanded_tags: bool,
+        UntaggedOnly,
     }
 
     /// What [`composed_data`] made of a composed document.
@@ -491,9 +464,9 @@ pub mod fuzz {
     ///
     /// What it compares, under the YAML 1.2 core schema:
     ///
-    /// - Scalar typing, through the same resolver with the node's own tag, as
-    ///   `node_to_python` resolves it. A tagged empty node resolves its tag
-    ///   against empty content, as both readers do.
+    /// - Scalar typing, through the same resolver with the tag the node
+    ///   resolves to, as `node_to_python` resolves it. A tagged empty node
+    ///   resolves its tag against empty content, as both readers do.
     /// - Key order and duplicate keys: every pair is kept in source order, as
     ///   the decoder keeps it. Last-wins for a repeated key happens later, in
     ///   the Python layer, for both readers alike.
@@ -503,11 +476,10 @@ pub mod fuzz {
     ///   side's own rule (`is_ast_merge_key`); the merge itself then runs
     ///   through the decoder's `apply_merge_keys`. So this compares where the
     ///   readers see a merge, not two merge implementations.
-    /// - Custom tags, which the decoder keeps as `Value::Tagged`. The composer
-    ///   records a tag as written, so it is expanded here against the
-    ///   document's `%TAG` directives with the decoder's rules, the way the
-    ///   decoder names it. This compares which tag a node carries, not how the
-    ///   two spell it.
+    /// - Custom tags, which the decoder keeps as `Value::Tagged`, named by
+    ///   what they resolve to under the document's `%TAG` directives, as the
+    ///   decoder names them. This compares which tag a node carries, not how
+    ///   the source spells it.
     ///
     /// What it leaves out by design:
     ///
@@ -523,27 +495,21 @@ pub mod fuzz {
     ///
     /// [`AnchorMap`]: crate::roundtrip::anchors::AnchorMap
     ///
-    /// `decoder_rules` is the default (none) when comparing; see
-    /// [`DecoderRules`].
-    fn composed_data(root: &YamlNode, decoder_rules: DecoderRules) -> ComposedData {
-        composed_data_capped(root, decoder_rules, MAX_COMPOSED_NODES)
+    /// `merge_keys` is [`MergeKeys::AsComposed`] when comparing.
+    fn composed_data(root: &YamlNode, merge_keys: MergeKeys) -> ComposedData {
+        composed_data_capped(root, merge_keys, MAX_COMPOSED_NODES)
     }
 
     /// [`composed_data`], building at most `node_cap` nodes.
     fn composed_data_capped(
         root: &YamlNode,
-        decoder_rules: DecoderRules,
+        merge_keys: MergeKeys,
         node_cap: usize,
     ) -> ComposedData {
         let anchors = build_anchor_map(std::slice::from_ref(root));
         let mut reader = ComposedReader {
             anchors: &anchors,
-            decoder_rules,
-            tag_handles: root
-                .directives
-                .iter()
-                .filter_map(|directive| crate::decode::tag_directive_handle(directive))
-                .collect(),
+            merge_keys,
             nodes_left: node_cap,
             saw_merge: false,
             aliases_cut_short: false,
@@ -566,10 +532,7 @@ pub mod fuzz {
     /// The walk behind [`composed_data`], with what it learns on the way.
     struct ComposedReader<'a> {
         anchors: &'a AnchorMap<'a>,
-        decoder_rules: DecoderRules,
-        /// The `%TAG` handles of the document, to name a tag as the decoder
-        /// does.
-        tag_handles: std::collections::HashMap<String, String>,
+        merge_keys: MergeKeys,
         /// Nodes the walk may still produce, out of the cap it was given.
         nodes_left: usize,
         /// Whether a merge key turned up, so the merge pass has work to do.
@@ -592,19 +555,17 @@ pub mod fuzz {
 
                 let value = match &node.kind {
                     YamlNodeKind::Alias(_) => return self.alias(node),
-                    YamlNodeKind::Null => match self.resolution_tag(node) {
+                    YamlNodeKind::Null => match node.resolved_tag() {
                         Some(tag) => resolved(Schema::Yaml12.resolve(
                             "",
                             crate::scanner::ScalarStyle::Plain,
-                            Some(&tag),
+                            Some(tag),
                         )),
                         None => Value::Null,
                     },
-                    YamlNodeKind::Scalar(text, style) => resolved(Schema::Yaml12.resolve(
-                        text,
-                        *style,
-                        self.resolution_tag(node).as_deref(),
-                    )),
+                    YamlNodeKind::Scalar(text, style) => {
+                        resolved(Schema::Yaml12.resolve(text, *style, node.resolved_tag()))
+                    }
                     YamlNodeKind::Sequence(items) => {
                         Value::Sequence(items.iter().map(|item| self.value(item)).collect())
                     }
@@ -619,23 +580,11 @@ pub mod fuzz {
             })
         }
 
-        /// The tag a scalar of `node` resolves by: as written, as
-        /// `node_to_python` takes it, unless the decoder's `expanded_tags`
-        /// rule is switched on.
-        fn resolution_tag(&self, node: &YamlNode) -> Option<String> {
-            let tag = node.tag.as_deref()?;
-            Some(if self.decoder_rules.expanded_tags {
-                expand_tag(tag, &self.tag_handles)
-            } else {
-                tag.to_owned()
-            })
-        }
-
         /// The data a mapping key holds. A merge key becomes the decoder's
         /// merge marker, so the merge pass treats it as the decoder's would.
         fn key(&mut self, key: &YamlNode) -> crate::decode::Value<'static> {
             let is_merge_key = crate::roundtrip::value::is_ast_merge_key(key)
-                && (key.tag.is_none() || !self.decoder_rules.untagged_merge_keys);
+                && (key.tag.is_none() || self.merge_keys == MergeKeys::AsComposed);
             if is_merge_key {
                 self.saw_merge = true;
                 return crate::decode::merge::merge_key_marker();
@@ -658,51 +607,21 @@ pub mod fuzz {
             self.value(target)
         }
 
-        /// Wrap `value` in the tag `node` carries when it is a custom one, as
-        /// the decoder keeps it. A core tag is already reflected in the value.
+        /// Wrap `value` in the tag `node` resolves to when it is a custom one,
+        /// as the decoder keeps it. A core tag is already reflected in the
+        /// value.
         fn with_custom_tag(
             &self,
             node: &YamlNode,
             value: crate::decode::Value<'static>,
         ) -> crate::decode::Value<'static> {
-            let Some(tag) = node.tag.as_deref() else {
-                return value;
-            };
-
-            let tag = expand_tag(tag, &self.tag_handles);
-            if crate::decode::is_custom_tag(&tag) {
-                crate::decode::Value::Tagged(tag, Box::new(value))
-            } else {
-                value
+            match node.resolved_tag() {
+                Some(tag) if crate::decode::is_custom_tag(tag) => {
+                    crate::decode::Value::Tagged(tag.to_owned(), Box::new(value))
+                }
+                _ => value,
             }
         }
-    }
-
-    /// Expand a tag as written against a document's `%TAG` handles, by the
-    /// same rules as the decoder's own `expand_tag`: a verbatim `!<...>` tag
-    /// stays as is, `!!` defaults to the core prefix, and a named or primary
-    /// handle expands only when a directive defines it.
-    fn expand_tag(tag: &str, handles: &std::collections::HashMap<String, String>) -> String {
-        if tag.starts_with("!<") {
-            return tag.to_owned();
-        }
-        if let Some(suffix) = tag.strip_prefix("!!") {
-            return match handles.get("!!") {
-                Some(prefix) => format!("{prefix}{suffix}"),
-                None => format!("tag:yaml.org,2002:{suffix}"),
-            };
-        }
-        if let Some(handle) = crate::decode::named_tag_handle(tag) {
-            if let Some(prefix) = handles.get(handle) {
-                return format!("{prefix}{}", &tag[handle.len()..]);
-            }
-        }
-        if let Some(suffix) = tag.strip_prefix('!') {
-            if let Some(prefix) = handles.get("!") {
-                return format!("{prefix}{suffix}");
-            }
-        }
-        tag.to_owned()
     }
 
     /// A resolved scalar as the decoder's `Value`.
@@ -959,7 +878,7 @@ pub mod fuzz {
 
     #[cfg(test)]
     mod tests {
-        use super::{composed_data_capped, ComposedData, DecoderRules};
+        use super::{composed_data_capped, ComposedData, MergeKeys};
         use crate::roundtrip::composer::compose_all;
 
         #[test]
@@ -968,14 +887,14 @@ pub mod fuzz {
             // copies, so a document the decoder accepts can pass the cap.
             // Reaching it must read as "too large", never as data.
             let roots = compose_all("[a, b, c]\n", Default::default()).unwrap();
-            let rules = DecoderRules::default();
+            let merge_keys = MergeKeys::AsComposed;
 
             assert!(matches!(
-                composed_data_capped(&roots[0], rules, 2),
+                composed_data_capped(&roots[0], merge_keys, 2),
                 ComposedData::TooLarge
             ));
             assert!(matches!(
-                composed_data_capped(&roots[0], rules, 100),
+                composed_data_capped(&roots[0], merge_keys, 100),
                 ComposedData::Data(_)
             ));
         }
@@ -1261,10 +1180,10 @@ mod tests {
     }
 
     #[test]
-    fn known_reader_gap_tolerates_a_tag_resolved_as_written() {
-        // Found by this target. With its handle redefined, `!!int` is a custom
-        // tag and `!int` the core int one; the decoder resolves by that, the
-        // composer side by the spelling.
+    fn reader_differential_agrees_on_a_tag_whose_handle_a_directive_redefines() {
+        // Found by this target, and closed. With its handle redefined, `!!int`
+        // is a custom tag and `!int` or `!e!int` the core int one. Both readers
+        // resolve a tag by what it expands to, not by its spelling.
         use crate::decode::Value;
         use std::borrow::Cow;
 
@@ -1275,22 +1194,12 @@ mod tests {
         for (input, expected) in [
             ("%TAG !! tag:example.com,2000:\n--- !!int 5\n", custom),
             ("%TAG ! tag:yaml.org,2002:\n--- !int 5\n", Value::Int(5)),
+            ("%TAG !e! tag:yaml.org,2002:\n--- !e!int 5\n", Value::Int(5)),
         ] {
             let decoded =
                 crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
                     .unwrap();
             assert_eq!(decoded, [expected], "{input:?}");
-
-            let roots = crate::roundtrip::composer::compose_all(input, Default::default()).unwrap();
-            let disagreement = crate::fuzz::Disagreement::DataDiffers {
-                decoded: &decoded[0],
-                root: &roots[0],
-            };
-            assert_eq!(
-                crate::fuzz::known_reader_gap(input, disagreement),
-                Some(crate::fuzz::KnownReaderGap::TagResolvedAsWritten),
-                "{input:?}"
-            );
 
             crate::fuzz::reader_differential(input);
         }
@@ -1314,9 +1223,9 @@ mod tests {
     }
 
     #[test]
-    fn reader_differential_tolerates_both_data_gaps_in_one_document() {
-        // The `!!merge` key needs one decoder rule and the `!int` scalar the
-        // other, so neither alone makes the document agree.
+    fn known_reader_gap_names_a_merge_tag_beside_an_expanded_tag() {
+        // The `!int` scalar resolves alike in both readers, so the `!!merge`
+        // key alone explains the difference, and its class names it.
         let input = "%TAG ! tag:yaml.org,2002:\n---\n!!merge <<: {a: 1}\nn: !int 5\n";
         let decoded =
             crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
@@ -1327,7 +1236,10 @@ mod tests {
             root: &roots[0],
         };
 
-        assert!(crate::fuzz::known_reader_gap(input, disagreement).is_some());
+        assert_eq!(
+            crate::fuzz::known_reader_gap(input, disagreement),
+            Some(crate::fuzz::KnownReaderGap::MergeTagUnderYaml12)
+        );
         crate::fuzz::reader_differential(input);
     }
 

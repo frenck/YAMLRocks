@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
 use crate::roundtrip::composer::compose_with_file_id;
 
-use super::{scalar_text, IncludeError, IncludeErrorKind, IncludeResolver};
+use super::{directive_tag, scalar_text, IncludeError, IncludeErrorKind, IncludeResolver};
 
 impl IncludeResolver {
     /// Resolve `!secret NAME` by searching `secrets.yaml` from the requesting
@@ -53,7 +53,7 @@ impl IncludeResolver {
                 let mut resolved = value.clone();
                 resolved.span = node.span;
                 resolved.source = Some(IncludeSource {
-                    tag: "!secret".to_owned(),
+                    tag: directive_tag(node, "!secret"),
                     target: name,
                     target_file_id: None,
                     empty_documents: None,
@@ -182,7 +182,7 @@ impl IncludeResolver {
 /// to reject a `!secret` appearing inside a `secrets.yaml` file, where secrets
 /// are plain data and must not reference one another.
 fn contains_secret_tag(node: &YamlNode) -> bool {
-    if node.tag.as_deref() == Some("!secret") {
+    if node.resolved_tag() == Some("!secret") {
         return true;
     }
     match &node.kind {

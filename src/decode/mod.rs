@@ -345,6 +345,55 @@ pub(crate) fn named_tag_handle(tag: &str) -> Option<&str> {
     Some(&tag[..end + 2])
 }
 
+/// The `%TAG` handles one document defines (`!`, `!!` or `!name!`), each to
+/// the prefix it expands to. A handle is in scope for that document only.
+pub(crate) type TagHandles = HashMap<String, String>;
+
+/// The handles a document's directives define, from the directive texts
+/// without their leading `%` (`TAG !e! tag:example.com,2000:`). Anything that
+/// is not a well-formed `%TAG` directive is skipped.
+pub(crate) fn tag_handles_of(directives: &[String]) -> TagHandles {
+    directives
+        .iter()
+        .filter_map(|directive| tag_directive_handle(directive))
+        .collect()
+}
+
+/// Expand a tag as written against its document's `%TAG` handles, giving the
+/// tag it names. This is the one rule both readers resolve a tag by.
+///
+/// The secondary handle `!!` expands to `tag:yaml.org,2002:` unless a
+/// directive redefines it, so `!!int` is the core int tag normally but an
+/// application tag under `%TAG !! tag:example.com,2000:`. A named handle
+/// (`!e!int`) and the primary handle (`!int`) expand only when a directive
+/// defines them. A verbatim `!<...>` tag, and anything no directive applies
+/// to, comes back unchanged.
+pub(crate) fn expand_tag(tag: &str, handles: &TagHandles) -> String {
+    // Verbatim tags are already resolved.
+    if tag.starts_with("!<") {
+        return tag.to_owned();
+    }
+    if let Some(suffix) = tag.strip_prefix("!!") {
+        return match handles.get("!!") {
+            Some(prefix) => format!("{prefix}{suffix}"),
+            None => format!("tag:yaml.org,2002:{suffix}"),
+        };
+    }
+    if let Some(handle) = named_tag_handle(tag) {
+        if let Some(prefix) = handles.get(handle) {
+            let suffix = &tag[handle.len()..];
+            return format!("{prefix}{suffix}");
+        }
+    }
+    // A primary `!foo` tag expands only if `!` was redefined.
+    if let Some(suffix) = tag.strip_prefix('!') {
+        if let Some(prefix) = handles.get("!") {
+            return format!("{prefix}{suffix}");
+        }
+    }
+    tag.to_owned()
+}
+
 struct Decoder<'input> {
     /// The scalar-resolution schema (1.2, 1.1, or 1.1-PyYAML).
     schema: Schema,
@@ -380,7 +429,7 @@ struct Decoder<'input> {
     /// document boundary, since a directive applies only to the document it
     /// introduces. Used both to expand shorthand tags and to reject undefined
     /// named handles.
-    tag_handles: HashMap<String, String>,
+    tag_handles: TagHandles,
     /// Whether a merge key (`<<`) was produced anywhere in the stream. The merge
     /// post-pass walks the whole value tree, so skip it entirely when no document
     /// used a merge key, which is the common case.
@@ -801,7 +850,7 @@ impl<'input> Decoder<'input> {
                             });
                         }
                     }
-                    current_tag = Some(self.expand_tag(tag));
+                    current_tag = Some(expand_tag(tag, &self.tag_handles));
                     self.pos += 1;
                 }
                 EventKind::Anchor(name) => {
@@ -1058,38 +1107,6 @@ impl<'input> Decoder<'input> {
         }
 
         Ok(Some(value))
-    }
-
-    /// Expand a shorthand tag against this document's `%TAG` handles. The
-    /// secondary handle `!!` defaults to `tag:yaml.org,2002:` unless redefined,
-    /// so `!!int` becomes the core int tag normally but an application tag when
-    /// a `%TAG !! ...` directive is in scope. A verbatim `!<...>` tag, and a
-    /// primary or local `!foo` tag that no directive redefines, are returned
-    /// unchanged.
-    fn expand_tag(&self, tag: &str) -> String {
-        // Verbatim tags are already resolved.
-        if tag.starts_with("!<") {
-            return tag.to_owned();
-        }
-        if let Some(suffix) = tag.strip_prefix("!!") {
-            return match self.tag_handles.get("!!") {
-                Some(prefix) => format!("{prefix}{suffix}"),
-                None => format!("tag:yaml.org,2002:{suffix}"),
-            };
-        }
-        if let Some(handle) = named_tag_handle(tag) {
-            if let Some(prefix) = self.tag_handles.get(handle) {
-                let suffix = &tag[handle.len()..];
-                return format!("{prefix}{suffix}");
-            }
-        }
-        // A primary `!foo` tag expands only if `!` was redefined.
-        if let Some(suffix) = tag.strip_prefix('!') {
-            if let Some(prefix) = self.tag_handles.get("!") {
-                return format!("{prefix}{suffix}");
-            }
-        }
-        tag.to_owned()
     }
 
     /// Reject a block collection sitting in mapping-key position, delegating the

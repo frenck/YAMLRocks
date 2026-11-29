@@ -1288,7 +1288,7 @@ impl YAMLRocksNode {
     fn tag(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let doc = read_document(self.root.bind(py))?;
         let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        Ok(node.tag.clone())
+        Ok(node.tag.as_deref().map(str::to_owned))
     }
 
     /// The config/custom tag that produced this node (`!secret`, `!env_var`,
@@ -1990,18 +1990,23 @@ fn key_reads_as(key_node: &YamlNode, text: &str, schema: Schema, resolve_timesta
     let YamlNodeKind::Scalar(lexeme, style) = &key_node.kind else {
         return false;
     };
-    let tag = key_node.tag.as_deref();
+    // Only a string spelled `text`, or a merge key when `text` is `<<`, can
+    // match, so any other spelling is out before the scalar is resolved. A
+    // lookup scans every key, which makes this the common case by far.
+    if lexeme != text && text != "<<" {
+        return false;
+    }
     // A timestamp reads as a `date` or `datetime`, which never equals a `str`.
     // The parser only accepts what `datetime` can represent, so this agrees
     // with the conversion `to_dict()` does.
     if resolve_timestamps
         && *style == ScalarStyle::Plain
-        && tag.is_none()
+        && key_node.tag.is_none()
         && crate::resolver::timestamp::parse(lexeme).is_some()
     {
         return false;
     }
-    match schema.classify(lexeme, *style, tag) {
+    match schema.classify(lexeme, *style, key_node.resolved_tag()) {
         ScalarKind::Str => lexeme == text,
         ScalarKind::Merge => text == "<<",
         _ => false,

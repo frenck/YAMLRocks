@@ -292,10 +292,10 @@ fn merge_node_into(
 }
 
 /// Whether a mapping key is a real merge key: a *plain* `<<` scalar (a quoted
-/// `"<<"` is a literal string), or a node carrying an explicit `!!merge` tag.
+/// `"<<"` is a literal string), or a node whose tag resolves to `!!merge`.
 fn is_merge_key_node(key: &YamlNode, _yaml_11: bool) -> bool {
-    if let Some(tag) = &key.tag {
-        return matches!(tag.as_str(), "!!merge" | "tag:yaml.org,2002:merge");
+    if let Some(tag) = key.resolved_tag() {
+        return matches!(tag, "!!merge" | "tag:yaml.org,2002:merge");
     }
     matches!(&key.kind, YamlNodeKind::Scalar(text, ScalarStyle::Plain) if text == "<<")
 }
@@ -960,7 +960,7 @@ fn resolve(node: &YamlNode, yaml_11: bool) -> Value<'static> {
             let resolved = crate::resolver::Schema::new(yaml_11, false).resolve(
                 text,
                 *style,
-                node.tag.as_deref(),
+                node.resolved_tag(),
             );
             match resolved {
                 ResolvedValue::Null => Value::Null,

@@ -22,7 +22,10 @@ pub struct YamlNode {
     /// [`end_line`](Self::end_line).
     pub end_column: u32,
     pub anchor: Option<String>,
-    pub tag: Option<String>,
+    /// The node's tag. Reading it as a `str` gives the tag as written, which
+    /// is what emission and `node.tag` show; a data decision goes by
+    /// [`resolved_tag`](Self::resolved_tag) instead. See [`NodeTag`].
+    pub tag: Option<NodeTag>,
     pub comments: Comments,
     pub style: NodeStyle,
     /// If this node was produced by resolving an `!include` directive, records
@@ -94,8 +97,17 @@ impl YamlNode {
     }
 
     pub fn with_tag(mut self, tag: Option<String>) -> Self {
-        self.tag = tag;
+        self.tag = tag.map(NodeTag::from);
         self
+    }
+
+    /// The tag this node resolves by: what its tag expands to under its
+    /// document's `%TAG` directives. Scalar typing, custom-tag dispatch, merge
+    /// keys and the include family all decide by this, so a redefined handle
+    /// (`%TAG !! tag:example.com,2000:` and then `!!int 5`) reads the way the
+    /// fast decoder reads it.
+    pub fn resolved_tag(&self) -> Option<&str> {
+        self.tag.as_ref().map(NodeTag::resolved)
     }
 
     pub fn with_comments(mut self, comments: Comments) -> Self {
@@ -159,14 +171,16 @@ impl YamlNode {
     /// priority; otherwise the node's own *custom* application tag (`!mytag`).
     /// Returns `None` for an untagged node and for core `!!type` tags, which are
     /// type coercion already reflected in the value rather than provenance.
+    ///
+    /// Either way it names the tag the node resolves by, the one a tag handler
+    /// sees, so the `is_include`/`is_secret`/`is_env_var` predicates over it
+    /// agree with what resolution did.
     pub fn source_tag(&self) -> Option<&str> {
         if let Some(source) = &self.source {
-            return Some(&source.tag);
+            return Some(source.tag.resolved());
         }
-        match self.tag.as_deref() {
-            Some(tag) if crate::decode::is_custom_tag(tag) => Some(tag),
-            _ => None,
-        }
+        self.resolved_tag()
+            .filter(|tag| crate::decode::is_custom_tag(tag))
     }
 
     /// The argument of the config directive that produced this node: the secret
@@ -387,12 +401,107 @@ pub enum NodeStyle {
     Flow,
 }
 
+/// A node's tag, both as written and as it resolves.
+///
+/// A `%TAG` directive can redefine what a handle expands to, so one spelling
+/// can name different tags in different documents: `!!int` is the core int
+/// tag, unless the document says `%TAG !! tag:example.com,2000:`. Emission
+/// and `node.tag` go by the [`written`](Self::written) form, so a round trip
+/// keeps the author's spelling. Data decisions go by the
+/// [`resolved`](Self::resolved) one, as the fast decoder does.
+///
+/// The composer expands a tag only in a document that has `%TAG` directives,
+/// and keeps the expansion only when it differs from the spelling. Every
+/// other tag resolves as written, which every consumer already reads right:
+/// without a directive, `!!int` and `tag:yaml.org,2002:int` are the same tag.
+///
+/// Both forms share one allocation (the written tag, then the expansion when
+/// there is one), so an `Option<NodeTag>` is as small as the `Option<String>`
+/// it replaces on a node type built for every value in a document.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NodeTag {
+    text: Box<str>,
+    written_len: usize,
+}
+
+impl NodeTag {
+    /// The tag as written, resolved against `handles`, the `%TAG` handles of
+    /// the document it sits in.
+    pub fn resolving(written: String, handles: &crate::decode::TagHandles) -> Self {
+        if handles.is_empty() {
+            return Self::from(written);
+        }
+
+        let expanded = crate::decode::expand_tag(&written, handles);
+        if expanded == written {
+            return Self::from(written);
+        }
+        Self {
+            written_len: written.len(),
+            text: (written + &expanded).into_boxed_str(),
+        }
+    }
+
+    /// The tag as the source spells it (`!!int`, `!e!foo`, `!<tag:x>`).
+    pub fn written(&self) -> &str {
+        &self.text[..self.written_len]
+    }
+
+    /// The tag this one names once its document's `%TAG` directives apply.
+    /// The written form when no directive changes it.
+    pub fn resolved(&self) -> &str {
+        // Without an expansion the whole text is the written tag. Checked
+        // first, since that is nearly every tag.
+        if self.written_len == self.text.len() {
+            return &self.text;
+        }
+        &self.text[self.written_len..]
+    }
+}
+
+/// A tag that no directive expands: it resolves as written.
+impl From<String> for NodeTag {
+    fn from(written: String) -> Self {
+        Self {
+            written_len: written.len(),
+            text: written.into_boxed_str(),
+        }
+    }
+}
+
+impl From<&str> for NodeTag {
+    fn from(written: &str) -> Self {
+        Self::from(written.to_owned())
+    }
+}
+
+/// Reading a tag as a `str` reads it as written, the form every place that
+/// shows or emits a tag wants.
+impl std::ops::Deref for NodeTag {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.written()
+    }
+}
+
+impl std::fmt::Debug for NodeTag {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.resolved() == self.written() {
+            return self.written().fmt(formatter);
+        }
+        write!(formatter, "{:?} ({:?})", self.written(), self.resolved())
+    }
+}
+
 /// Records the `!include`-style directive that produced a resolved node, so the
 /// directive can be re-emitted into its original file during write-back.
 #[derive(Debug, Clone)]
 pub struct IncludeSource {
-    /// The include tag, e.g. `!include` or `!include_dir_list`.
-    pub tag: String,
+    /// The include tag, such as `!include` or `!include_dir_list`. It resolves to
+    /// the directive's name; written, it keeps the source's spelling for
+    /// write-back.
+    pub tag: NodeTag,
     /// The argument of the directive, e.g. `automations.yaml`.
     pub target: String,
     /// The `file_id` of the file the resolved content was loaded from. For

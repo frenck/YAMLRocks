@@ -134,7 +134,7 @@ fn node_to_python_cached_inner(
         // error, and so on), so resolve the tag against empty content the way the
         // fast decoder does. An untagged null, or a tag that resolves to null,
         // stays `None`.
-        YamlNodeKind::Null => match node.tag.as_deref() {
+        YamlNodeKind::Null => match node.resolved_tag() {
             Some(tag) => resolved_to_py(py, schema.resolve("", ScalarStyle::Plain, Some(tag))),
             None => py.None(),
         },
@@ -142,7 +142,7 @@ fn node_to_python_cached_inner(
             py,
             value,
             *style,
-            node.tag.as_deref(),
+            node.resolved_tag(),
             schema,
             resolve_timestamps,
         ),
@@ -228,13 +228,13 @@ fn node_to_python_cached_inner(
 }
 
 /// Whether a mapping-key node is a real YAML merge key (`<<`): a *plain* `<<`
-/// scalar (a quoted `"<<"` is a literal string key), or a node carrying an
-/// explicit `!!merge` tag. Mirrors the fast-path resolver's merge detection so
+/// scalar (a quoted `"<<"` is a literal string key), or a node whose tag
+/// resolves to `!!merge`. Mirrors the fast-path resolver's merge detection so
 /// the AST-based conversions (round-trip `to_dict`, includes, annotated) apply
 /// merges identically to `loads()`.
 pub(crate) fn is_ast_merge_key(key: &YamlNode) -> bool {
-    if let Some(tag) = &key.tag {
-        return matches!(tag.as_str(), "!!merge" | "tag:yaml.org,2002:merge");
+    if let Some(tag) = key.resolved_tag() {
+        return matches!(tag, "!!merge" | "tag:yaml.org,2002:merge");
     }
     matches!(&key.kind, YamlNodeKind::Scalar(text, ScalarStyle::Plain) if text == "<<")
 }

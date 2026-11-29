@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 
+use crate::decode::{tag_handles_of, TagHandles};
 use crate::parser::{Event, EventKind, ParseOptions, Parser};
 use crate::resolver::{ResolvedValue, Schema};
 use crate::scanner::{Comment, ScalarStyle, ScanError, Span};
 
 use super::ast::{
-    Comments, EmptyDocument, EmptyDocuments, HeadComment, NodeStyle, YamlNode, YamlNodeKind,
+    Comments, EmptyDocument, EmptyDocuments, HeadComment, NodeStyle, NodeTag, YamlNode,
+    YamlNodeKind,
 };
 
 /// Compose a YAML string into a rich AST that preserves all structure,
@@ -330,7 +332,7 @@ fn collect_node_divergences(node: &YamlNode, schema: Schema, out: &mut Vec<Strin
     match &node.kind {
         YamlNodeKind::Scalar(text, style) => {
             if let Some((t11, t12)) =
-                crate::resolver::yaml_11_divergence(schema, text, *style, node.tag.as_deref())
+                crate::resolver::yaml_11_divergence(schema, text, *style, node.resolved_tag())
             {
                 out.push(format!(
                     "YAML 1.1 syntax '{text}' resolves as {t11} in 1.1 but {t12} in 1.2 \
@@ -365,7 +367,7 @@ fn key_signature(node: &YamlNode, schema: Schema) -> String {
     match &node.kind {
         YamlNodeKind::Null => "null".to_owned(),
         YamlNodeKind::Scalar(text, style) => {
-            let resolved = schema.resolve(text, *style, node.tag.as_deref());
+            let resolved = schema.resolve(text, *style, node.resolved_tag());
             match resolved {
                 ResolvedValue::Null => "null".to_owned(),
                 // Python: `True == 1`, `False == 0`, so a bool collides with the
@@ -858,6 +860,10 @@ struct Composer<'input> {
     /// (an unknown or forward reference), matching the fast decoder and PyYAML.
     /// Anchors do not cross documents, so this is cleared at each document start.
     anchors_seen: HashSet<String>,
+    /// The `%TAG` handles of the document being composed, so each tag records
+    /// what it resolves to (see [`NodeTag`]). Empty for a document without
+    /// `%TAG` directives, the common case, which then expands nothing.
+    tag_handles: TagHandles,
     /// The `(line, column)` of every block sequence `-` whose item begins on a
     /// *later* line, the only shape where a comment can sit between the two
     /// (`- # note`). Comment attachment uses it to tell such a comment from a
@@ -894,6 +900,7 @@ impl<'input> Composer<'input> {
             pending_comments: Vec::new(),
             depth: 0,
             anchors_seen: HashSet::new(),
+            tag_handles: TagHandles::new(),
             dash_positions: HashSet::new(),
             document_starts: Vec::new(),
             empty_document_ranges: Vec::new(),
@@ -1003,8 +1010,9 @@ impl<'input> Composer<'input> {
                     let document_start = directive_start.take().unwrap_or(marker_span.offset);
                     self.pos += 1;
                     // Anchors are document-scoped: a `*alias` cannot reach an
-                    // `&anchor` from an earlier document.
+                    // `&anchor` from an earlier document. So are `%TAG` handles.
                     self.anchors_seen.clear();
+                    self.tag_handles = tag_handles_of(&pending_directives);
                     if let Some(mut node) = self.compose_node(events, false)? {
                         // An explicit `---` produces this event; record it so the
                         // marker is preserved on re-emission.
@@ -1079,8 +1087,10 @@ impl<'input> Composer<'input> {
                         .take()
                         .unwrap_or(events[self.pos].span.offset);
                     // A document with no leading `---` still starts fresh: its
-                    // anchors must not leak from a previous document.
+                    // anchors and `%TAG` handles must not leak from a previous
+                    // document.
                     self.anchors_seen.clear();
+                    self.tag_handles = tag_handles_of(&pending_directives);
                     if let Some(mut node) = self.compose_node(events, false)? {
                         // The parser requires a `---` after any directive, so a
                         // document reaching this arm normally has none pending.
@@ -1309,7 +1319,7 @@ impl<'input> Composer<'input> {
             self.anchors_seen.insert(name.clone());
         }
         node.anchor = anchor;
-        node.tag = tag;
+        node.tag = tag.map(|tag| NodeTag::resolving(tag, &self.tag_handles));
         node.comments = comments;
 
         // Record the node's exact source end. A scalar event carries its own end;

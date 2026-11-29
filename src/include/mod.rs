@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::parser::ParseOptions;
-use crate::roundtrip::ast::{EmptyDocuments, IncludeSource, YamlNode, YamlNodeKind};
+use crate::roundtrip::ast::{EmptyDocuments, IncludeSource, NodeTag, YamlNode, YamlNodeKind};
 use crate::roundtrip::composer::compose_with_file_id;
 use crate::scanner::{ScalarStyle, Span};
 
@@ -263,8 +263,8 @@ impl IncludeResolver {
     ) -> Result<YamlNode, IncludeError> {
         // Expand the application tags whose flag is enabled. A disabled tag
         // falls through and is left intact (handled later as a custom tag).
-        if let Some(ref tag) = node.tag {
-            match tag.as_str() {
+        if let Some(tag) = node.resolved_tag() {
+            match tag {
                 "!include" if self.tags.includes => return self.resolve_include(&node, stack),
                 "!include_dir_named" if self.tags.includes => {
                     return self.resolve_include_dir_named(&node, stack)
@@ -350,7 +350,7 @@ impl IncludeResolver {
         };
         // Remember the directive so it can be rewritten into its parent file.
         resolved.source = Some(IncludeSource {
-            tag: "!include".to_owned(),
+            tag: directive_tag(node, "!include"),
             target: filename,
             target_file_id: Some(file_id),
             // The included file's own empty documents, replayed when that file
@@ -399,7 +399,7 @@ impl IncludeResolver {
 
         let mut result = YamlNode::new(YamlNodeKind::Mapping(pairs), node.span);
         result.source = Some(IncludeSource {
-            tag: "!include_dir_named".to_owned(),
+            tag: directive_tag(node, "!include_dir_named"),
             target: dirname,
             target_file_id: None,
             empty_documents: None,
@@ -436,7 +436,7 @@ impl IncludeResolver {
 
         let mut result = YamlNode::new(YamlNodeKind::Sequence(items), node.span);
         result.source = Some(IncludeSource {
-            tag: "!include_dir_list".to_owned(),
+            tag: directive_tag(node, "!include_dir_list"),
             target: dirname,
             target_file_id: None,
             empty_documents: None,
@@ -562,7 +562,7 @@ impl IncludeResolver {
             result
         };
         merged_node.source = Some(IncludeSource {
-            tag: "!include_dir_merge_named".to_owned(),
+            tag: directive_tag(node, "!include_dir_merge_named"),
             target: dirname,
             target_file_id: None,
             empty_documents: None,
@@ -592,7 +592,7 @@ impl IncludeResolver {
             result
         };
         merged_node.source = Some(IncludeSource {
-            tag: "!include_dir_merge_list".to_owned(),
+            tag: directive_tag(node, "!include_dir_merge_list"),
             target: dirname,
             target_file_id: None,
             empty_documents: None,
@@ -828,6 +828,14 @@ fn lexical_normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// The tag of the directive `node` holds, for the [`IncludeSource`] that
+/// records it: the source's own spelling, which resolves to `name`, so
+/// write-back keeps a `!e!include` written that way. Resolution only reaches
+/// a directive through its tag, so `name` is a fallback that never applies.
+fn directive_tag(node: &YamlNode, name: &str) -> NodeTag {
+    node.tag.clone().unwrap_or_else(|| NodeTag::from(name))
 }
 
 /// Extract the scalar text of a node (the argument of an include directive).

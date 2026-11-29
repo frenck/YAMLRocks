@@ -13,7 +13,7 @@ use crate::parser::Parser;
 use crate::resolver::{ResolvedValue, Schema};
 use crate::scanner::ScalarStyle;
 
-use super::ast::{YamlNode, YamlNodeKind};
+use super::ast::{NodeTag, YamlNode, YamlNodeKind};
 
 /// Rewrite 1.1-only scalar spellings to canonical 1.2 across the document.
 /// `schema` is the 1.1 reading schema (spec or PyYAML), so under PyYAML-compat
@@ -105,7 +105,7 @@ fn upgrade_node(node: &mut YamlNode, schema: Schema) {
             if *style != ScalarStyle::Plain {
                 return;
             }
-            let tag = node.tag.as_deref();
+            let tag = node.tag.as_ref().map(NodeTag::resolved);
             let v11 = schema.resolve(text, *style, tag);
             let v12 = Schema::Yaml12.resolve(text, *style, tag);
             if v11 != v12 {

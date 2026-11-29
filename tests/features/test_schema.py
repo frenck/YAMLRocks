@@ -742,3 +742,29 @@ def test_numeric_checks_handle_yaml_1_1_underscore_big_ints():
             option=opt,
             schema={"minimum": 99999999999999999999999},
         )
+
+
+@pytest.mark.parametrize(
+    ("src", "valid_type"),
+    [
+        pytest.param("a: !!str\n", "string", id="str-tag"),
+        pytest.param("a: !custom\n", "string", id="custom-tag"),
+        pytest.param(
+            "%TAG !! tag:example.com,2000:\n---\na: !!null\n",
+            "string",
+            id="handle-redefined",
+        ),
+        pytest.param("a: !!null\n", "null", id="null-tag"),
+        pytest.param("a:\n", "null", id="untagged"),
+    ],
+)
+def test_a_tagged_empty_value_validates_as_what_it_loads_as(src, valid_type):
+    """An empty value under a tag is checked as the value loading gives it."""
+    other_type = "null" if valid_type == "string" else "string"
+    for option in (0, yamlrocks.OPT_ROUND_TRIP):
+        schema = {"type": "object", "properties": {"a": {"type": valid_type}}}
+        yamlrocks.loads(src, option=option, schema=schema)
+
+        schema["properties"]["a"]["type"] = other_type
+        with pytest.raises(yamlrocks.YAMLRocksDecodeError):
+            yamlrocks.loads(src, option=option, schema=schema)

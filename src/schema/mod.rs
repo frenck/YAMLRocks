@@ -292,10 +292,10 @@ fn merge_node_into(
 }
 
 /// Whether a mapping key is a real merge key: a *plain* `<<` scalar (a quoted
-/// `"<<"` is a literal string), or a node carrying an explicit `!!merge` tag.
+/// `"<<"` is a literal string), or a node whose tag resolves to `!!merge`.
 fn is_merge_key_node(key: &YamlNode, _yaml_11: bool) -> bool {
-    if let Some(tag) = &key.tag {
-        return matches!(tag.as_str(), "!!merge" | "tag:yaml.org,2002:merge");
+    if let Some(tag) = key.resolved_tag() {
+        return matches!(tag, "!!merge" | "tag:yaml.org,2002:merge");
     }
     matches!(&key.kind, YamlNodeKind::Scalar(text, ScalarStyle::Plain) if text == "<<")
 }
@@ -954,26 +954,24 @@ fn check_combinators(
 /// validation uses the spec schema (1.1 or 1.2); the PyYAML-compat bool variant
 /// is a parse-time interop concern and does not affect type validation here.
 fn resolve(node: &YamlNode, yaml_11: bool) -> Value<'static> {
-    match &node.kind {
-        YamlNodeKind::Null => Value::Null,
-        YamlNodeKind::Scalar(text, style) => {
-            let resolved = crate::resolver::Schema::new(yaml_11, false).resolve(
-                text,
-                *style,
-                node.tag.as_deref(),
-            );
-            match resolved {
-                ResolvedValue::Null => Value::Null,
-                ResolvedValue::Bool(b) => Value::Bool(b),
-                ResolvedValue::Int(i) => Value::Int(i),
-                ResolvedValue::BigInt(s) => Value::BigInt(s.into()),
-                ResolvedValue::Float(f) => Value::Float(f),
-                ResolvedValue::String(s) => Value::String(s.into()),
-            }
-        }
-        YamlNodeKind::Sequence(_) => Value::Sequence(Vec::new()),
-        YamlNodeKind::Mapping(_) => Value::Mapping(Vec::new()),
-        YamlNodeKind::Alias(_) => Value::Null,
+    let (text, style) = match &node.kind {
+        YamlNodeKind::Scalar(text, style) => (text.as_str(), *style),
+        // An empty node under a tag resolves that tag against empty content,
+        // as loading does: `key: !!str` is the empty string, not null.
+        YamlNodeKind::Null if node.tag.is_some() => ("", crate::scanner::ScalarStyle::Plain),
+        YamlNodeKind::Null | YamlNodeKind::Alias(_) => return Value::Null,
+        YamlNodeKind::Sequence(_) => return Value::Sequence(Vec::new()),
+        YamlNodeKind::Mapping(_) => return Value::Mapping(Vec::new()),
+    };
+
+    let schema = crate::resolver::Schema::new(yaml_11, false);
+    match schema.resolve(text, style, node.resolved_tag()) {
+        ResolvedValue::Null => Value::Null,
+        ResolvedValue::Bool(b) => Value::Bool(b),
+        ResolvedValue::Int(i) => Value::Int(i),
+        ResolvedValue::BigInt(s) => Value::BigInt(s.into()),
+        ResolvedValue::Float(f) => Value::Float(f),
+        ResolvedValue::String(s) => Value::String(s.into()),
     }
 }
 

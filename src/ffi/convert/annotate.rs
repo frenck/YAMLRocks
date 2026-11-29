@@ -378,7 +378,7 @@ fn annotate_node_cached_inner(
                     return crate::ffi::convert::timestamp_to_py(py, &ts);
                 }
             }
-            let resolved = schema.resolve(value, *style, node.tag.as_deref());
+            let resolved = schema.resolve(value, *style, node.resolved_tag());
             match resolved {
                 ResolvedValue::String(s) => annotated_str(
                     py,
@@ -590,8 +590,7 @@ fn apply_tag_policy(
     tags: TagPolicy<'_, '_>,
 ) -> PyResult<Py<PyAny>> {
     let Some(tag) = node
-        .tag
-        .as_deref()
+        .resolved_tag()
         .filter(|tag| crate::decode::is_custom_tag(tag))
     else {
         return Ok(obj);

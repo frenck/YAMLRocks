@@ -1478,14 +1478,20 @@ impl RoundTripEmitter {
 
 /// Emit a resolved include node's *content* (ignoring its own boundary marker)
 /// as a standalone document, used to write the file the include points to.
-/// The empty documents around it are that file's own, kept on its include
-/// source; the ones on the node belong to the stream that includes it.
+/// The empty documents, directives and `---` around it are that file's own,
+/// kept on its include source; the ones on the node belong to the stream that
+/// includes it.
 fn emit_include_target(node: &YamlNode) -> Vec<u8> {
     let mut content = node.clone();
-    content.empty_documents = content
+    let file_stream = content
         .source
         .take()
-        .and_then(|source| source.empty_documents);
+        .and_then(|source| source.file_stream)
+        .map(|stream| *stream)
+        .unwrap_or_default();
+    content.empty_documents = file_stream.empty_documents;
+    content.directives = file_stream.directives;
+    content.explicit_start = file_stream.explicit_start;
     emit_roundtrip(&content)
 }
 
@@ -2377,7 +2383,7 @@ mod tests {
     fn synthetic_tagged_null_follows_the_null_style() {
         let doc = |style| {
             let mut value = synthetic_null();
-            value.tag = Some("!t".to_owned());
+            value.tag = Some("!t".into());
             let root = YamlNode::new(
                 YamlNodeKind::Mapping(vec![(scalar("k"), value)]),
                 Span::default(),
@@ -2503,7 +2509,7 @@ mod tests {
 
         let mut synthetic = scalar("k");
         synthetic.synthetic = true;
-        synthetic.tag = Some("!t".to_owned());
+        synthetic.tag = Some("!t".into());
         assert!(super::key_needs_explicit(&synthetic, false));
         assert!(!super::key_needs_explicit(&synthetic, true));
     }

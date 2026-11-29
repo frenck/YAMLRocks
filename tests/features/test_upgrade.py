@@ -216,3 +216,28 @@ def test_upgrade_keeps_a_multiline_single_quoted_scalar_loadable():
     out = yamlrocks.upgrade(b"a: yes\nr:\n  - 'a\n\n    b'\n")
     assert out == STAMP + b"a: true\nr:\n  - 'a\n\n    b'\n"
     assert yamlrocks.loads(out) == {"a": True, "r": ["a\nb"]}
+
+
+def test_upgrade_rewrites_a_quoted_scalar_that_a_tag_types():
+    """A quoted scalar under an explicit tag keeps its 1.1 value after the upgrade."""
+    for src in (
+        b"%YAML 1.1\n---\na: !!bool 'yes'\n",
+        b"%YAML 1.1\n%TAG !e! tag:yaml.org,2002:\n---\na: !e!bool 'yes'\n",
+    ):
+        doc = yamlrocks.loads(
+            src, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_UPGRADE_1_1
+        )
+        out = doc.to_yaml()
+
+        assert out.startswith(b"%YAML 1.2\n")
+        assert yamlrocks.loads(out) == yamlrocks.loads(src) == {"a": True}
+
+
+def test_upgrade_leaves_an_untagged_quoted_scalar_alone():
+    """A quoted scalar without a tag is a string in both schemas and is not rewritten."""
+    src = b"%YAML 1.1\n---\na: 'yes'\nb: !!str 'yes'\n"
+    doc = yamlrocks.loads(
+        src, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_UPGRADE_1_1
+    )
+
+    assert doc.to_yaml() == b"%YAML 1.2\n---\na: 'yes'\nb: !!str 'yes'\n"

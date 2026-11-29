@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
 use crate::scanner::ScalarStyle;
 
-use super::{scalar_text, IncludeError, IncludeErrorKind, IncludeResolver};
+use super::{directive_tag, scalar_text, IncludeError, IncludeErrorKind, IncludeResolver};
 
 impl IncludeResolver {
     /// Resolve `!env_var NAME [default words]`: returns the environment
@@ -62,10 +62,10 @@ impl IncludeResolver {
             node.span,
         );
         resolved.source = Some(IncludeSource {
-            tag: "!env_var".to_owned(),
+            tag: directive_tag(node, "!env_var"),
             target: text,
             target_file_id: None,
-            empty_documents: None,
+            file_stream: None,
         });
         Ok(resolved)
     }

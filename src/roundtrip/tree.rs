@@ -133,7 +133,7 @@ impl Walk<'_> {
                     kind,
                     value,
                     style: node_style_name(node),
-                    tag: node.tag.clone(),
+                    tag: node.tag.as_deref().map(str::to_owned),
                     anchor: node.anchor.clone(),
                     comment: node.comments.inline.clone(),
                     comment_before,

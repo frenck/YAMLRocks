@@ -22,8 +22,9 @@ pub mod fuzz {
     use crate::encode::{encode, EmitOptions, NullStyle};
     use crate::parser::ParseOptions;
     use crate::resolver::Schema;
+    use crate::roundtrip::anchors::{build_anchor_map, AnchorMap};
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
-    use crate::roundtrip::composer::{compose, compose_stream_with, ComposedStream};
+    use crate::roundtrip::composer::{compose, compose_all, compose_stream_with, ComposedStream};
     use crate::roundtrip::emit::{emit_roundtrip_all_with, emit_stream_with};
 
     /// Run arbitrary text through the full scanner → parser → composer pipeline.
@@ -185,6 +186,539 @@ pub mod fuzz {
         bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         })
+    }
+
+    /// Reader differential: the fast decoder (behind `loads`) and the
+    /// round-trip composer (behind `OPT_ROUND_TRIP`, `OPT_ANNOTATED`, includes,
+    /// secrets and env-var loads) each read the parser's event stream on their
+    /// own, and must agree on it. Either both accept the input or both reject
+    /// it. When both accept, they hold as many documents, each with the same
+    /// data.
+    ///
+    /// The composer builds a tree, not data, so [`composed_data`] reads each
+    /// composed document the way the composer's consumers do (`to_dict`, the
+    /// annotated path), into the decoder's own `Value` type. What that covers,
+    /// and what it leaves out on purpose, is listed there.
+    ///
+    /// The readers are known to disagree in a few ways. Those classes, and only
+    /// those, pass through [`known_reader_gap`]. Every other disagreement
+    /// panics, in either direction.
+    pub fn reader_differential(input: &str) {
+        let decoded = decode_with(input, Schema::Yaml12, false, false);
+        let composed = compose_all(input, ParseOptions::for_schema(Schema::Yaml12));
+
+        match (decoded, composed) {
+            (Ok(documents), Ok(roots)) => check_same_data(input, &documents, &roots),
+            (Err(_), Err(_)) => {}
+            // Not a disagreement: the decoder expands aliases as it reads and
+            // gives up past its node limit, while the composer keeps an alias
+            // as a node and only its consumers expand it, under limits of
+            // their own. So the composer accepts every such document.
+            (Err(error), Ok(_)) if is_node_limit_error(&error) => {}
+            (Err(error), Ok(roots)) => {
+                assert!(
+                    known_reader_gap(input, Disagreement::DecoderRejects(&error)).is_some(),
+                    "the composer accepts YAML the decoder rejects\n  input:    {input:?}\n  decoder:  {error}\n  composer: {} document(s)",
+                    roots.len()
+                );
+            }
+            (Ok(documents), Err(error)) => panic!(
+                "the decoder accepts YAML the composer rejects\n  input:    {input:?}\n  decoder:  {} document(s)\n  composer: {error}",
+                documents.len()
+            ),
+        }
+    }
+
+    /// Whether `error` is the decoder refusing a document that expands past its
+    /// node limit (an alias bomb). The decoder has one error kind for every
+    /// rejection, so the message is what names it; a test pins it.
+    pub(crate) fn is_node_limit_error(error: &crate::decode::DecodeError) -> bool {
+        error.message == "document expands to too many nodes (possible alias bomb)"
+    }
+
+    /// One way the two readers disagree on an input, as handed to
+    /// [`known_reader_gap`].
+    pub(crate) enum Disagreement<'a> {
+        /// The decoder rejects the input with this error; the composer
+        /// accepts it.
+        DecoderRejects(&'a crate::decode::DecodeError),
+        /// Both accept the input, and the composed document `root` holds other
+        /// data than the decoder's `decoded`.
+        DataDiffers {
+            decoded: &'a crate::decode::Value<'a>,
+            root: &'a YamlNode,
+        },
+    }
+
+    /// A known, tracked way the readers disagree. See [`known_reader_gap`].
+    ///
+    /// The first three were known before this target existed (the YAML test
+    /// suite pins them in `ACCEPTED_INVALID_CASES`). The rest are what the
+    /// target found on top.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum KnownReaderGap {
+        /// A `%YAML` directive that is malformed (`%YAML 1.2 foo`,
+        /// `%YAML 1.1#...`), repeated, or not followed by a `---` document.
+        /// The composer accepts it.
+        YamlDirective,
+        /// A `%TAG` handle used in a later document than the one whose
+        /// directive defines it. A handle is in scope for one document only.
+        /// The composer accepts it.
+        TagHandleOutOfScope,
+        /// Content after a complete root node with no document marker between
+        /// them (`- a\nb: c`). The composer reads it as a second document.
+        TrailingContent,
+        /// A run of directives opened by a `%TAG` or reserved directive (not
+        /// `%YAML`) with no `---` document after it (`%TAG ! x:\n`, `%FOO\n`).
+        /// The composer accepts it.
+        DanglingDirective,
+        /// A named tag handle (`!e!x`) that no `%TAG` directive in the whole
+        /// input defines. The composer accepts it.
+        UndefinedTagHandle,
+        /// Two `%TAG` directives for the same handle before one document. The
+        /// composer accepts them.
+        DuplicateTagDirective,
+        /// A mapping key tagged `!!merge` (`!!merge <<: {a: 1}`). Under the
+        /// 1.2 schema the decoder reads it as a plain string key, while the
+        /// composer's consumers (`is_ast_merge_key`) merge it, as every
+        /// reader does under 1.1.
+        MergeTagUnderYaml12,
+        /// A tag whose handle a `%TAG` directive redefines (`%TAG !!
+        /// tag:example.com,2000:` and then `!!int 5`). The decoder resolves
+        /// the scalar by the tag it expands to, here a custom one, so the
+        /// string `5`. The composer's consumers resolve it by its spelling,
+        /// so the core int `5`.
+        TagResolvedAsWritten,
+    }
+
+    /// Name the known class a disagreement belongs to, or `None` when it is a
+    /// new finding.
+    ///
+    /// The decoder reports every rejection here as [`DecodeErrorKind::Parse`],
+    /// so its message is the only thing that tells them apart. Each match is
+    /// on the exact message (plus the input, where a message alone would let
+    /// more through than the class covers), and each class has a test pinning
+    /// both the message and the gap, so neither a reworded error nor a fixed
+    /// reader goes unnoticed. A data disagreement is a known class only when
+    /// the class's rule, applied on the composer side, explains it in full.
+    ///
+    /// Route A, a stream validator both readers share, is expected to close
+    /// every class that is a rejection. This function, its enum, and their
+    /// tests are then meant to shrink to the data classes, or go.
+    ///
+    /// [`DecodeErrorKind::Parse`]: crate::decode::DecodeErrorKind::Parse
+    pub(crate) fn known_reader_gap(
+        input: &str,
+        disagreement: Disagreement<'_>,
+    ) -> Option<KnownReaderGap> {
+        use crate::decode::DecodeErrorKind;
+
+        let error = match disagreement {
+            Disagreement::DecoderRejects(error) if error.kind == DecodeErrorKind::Parse => error,
+            Disagreement::DecoderRejects(_) => return None,
+            Disagreement::DataDiffers { decoded, root } => {
+                return known_data_gap(decoded, root);
+            }
+        };
+
+        let message = error.message.as_str();
+        match message {
+            "invalid %YAML directive" | "duplicate %YAML directive" => {
+                Some(KnownReaderGap::YamlDirective)
+            }
+            // The same message covers any directive run without a `---` after
+            // it. The error points at the start of the run, which tells the
+            // `%YAML` case apart from the rest.
+            "directive must be followed by a document start (---)" => {
+                let opened_by_yaml = input
+                    .get(error.span.offset..)
+                    .is_some_and(|run| run.starts_with("%YAML"));
+                Some(if opened_by_yaml {
+                    KnownReaderGap::YamlDirective
+                } else {
+                    KnownReaderGap::DanglingDirective
+                })
+            }
+            "trailing content after document" => Some(KnownReaderGap::TrailingContent),
+            _ if message.starts_with("duplicate %TAG directive for handle '") => {
+                Some(KnownReaderGap::DuplicateTagDirective)
+            }
+            _ => {
+                // A handle defined for an earlier document is out of scope; one
+                // no `%TAG` line defines anywhere was never in scope at all.
+                let handle = message.strip_prefix("undefined tag handle: ")?;
+                Some(if declares_tag_handle(input, handle) {
+                    KnownReaderGap::TagHandleOutOfScope
+                } else {
+                    KnownReaderGap::UndefinedTagHandle
+                })
+            }
+        }
+    }
+
+    /// Name the known class that explains why the composed `root` holds other
+    /// data than `decoded`, or `None`.
+    ///
+    /// The composed document is read again with the decoder's rules switched
+    /// on, one at a time and then together, since one document can show both
+    /// gaps. A class explains the difference only when the whole document then
+    /// agrees. Data that already agrees has no gap to name, so a fixed reader
+    /// gets `None` and fails the test of its class.
+    fn known_data_gap(
+        decoded: &crate::decode::Value<'_>,
+        root: &YamlNode,
+    ) -> Option<KnownReaderGap> {
+        let agrees = |rules: DecoderRules| {
+            matches!(
+                composed_data(root, rules),
+                ComposedData::Data(value) if values_equiv(decoded, &value)
+            )
+        };
+        if agrees(DecoderRules::default()) {
+            return None;
+        }
+
+        let merge_keys = DecoderRules {
+            untagged_merge_keys: true,
+            ..DecoderRules::default()
+        };
+        let tags = DecoderRules {
+            expanded_tags: true,
+            ..DecoderRules::default()
+        };
+        let both = DecoderRules {
+            untagged_merge_keys: true,
+            expanded_tags: true,
+        };
+        // A document that needs both rules is named by the first.
+        [
+            (merge_keys, KnownReaderGap::MergeTagUnderYaml12),
+            (tags, KnownReaderGap::TagResolvedAsWritten),
+            (both, KnownReaderGap::MergeTagUnderYaml12),
+        ]
+        .into_iter()
+        .find_map(|(rules, class)| agrees(rules).then_some(class))
+    }
+
+    /// Whether any line of `input` is a `%TAG` directive for `handle`.
+    fn declares_tag_handle(input: &str, handle: &str) -> bool {
+        input.split(['\n', '\r']).any(|line| {
+            line.strip_prefix("%TAG")
+                .filter(|rest| rest.starts_with([' ', '\t']))
+                .and_then(|rest| rest.split_whitespace().next())
+                == Some(handle)
+        })
+    }
+
+    /// Assert the composed `roots` hold what the decoder read into `decoded`:
+    /// as many documents, each with the same data, unless a known class
+    /// explains the difference.
+    pub(crate) fn check_same_data(
+        input: &str,
+        decoded: &[crate::decode::Value<'_>],
+        roots: &[YamlNode],
+    ) {
+        assert_eq!(
+            decoded.len(),
+            roots.len(),
+            "the readers disagree on the number of documents\n  input:    {input:?}\n  decoder:  {decoded:?}"
+        );
+
+        for (document, (expected, root)) in decoded.iter().zip(roots).enumerate() {
+            let composed = match composed_data(root, DecoderRules::default()) {
+                ComposedData::Data(value) => value,
+                // Nothing faithful to compare in either case; see the variants.
+                ComposedData::AliasesCutShort | ComposedData::TooLarge => continue,
+            };
+            if values_equiv(expected, &composed) {
+                continue;
+            }
+
+            let disagreement = Disagreement::DataDiffers {
+                decoded: expected,
+                root,
+            };
+            assert!(
+                known_reader_gap(input, disagreement).is_some(),
+                "the readers disagree on the data of document {document}\n  input:    {input:?}\n  decoder:  {expected:?}\n  composer: {composed:?}"
+            );
+        }
+    }
+
+    /// The rules the decoder follows and the composer's consumers do not.
+    /// [`composed_data`] switches one on only to recognize the known class it
+    /// names, never to compare: a comparison runs with none (the default).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct DecoderRules {
+        /// Under the 1.2 schema, only an untagged plain `<<` is a merge key;
+        /// a `!!merge` tag is ignored. See
+        /// [`KnownReaderGap::MergeTagUnderYaml12`].
+        untagged_merge_keys: bool,
+        /// A scalar resolves by the tag its `%TAG` handle expands to, not by
+        /// its spelling. See [`KnownReaderGap::TagResolvedAsWritten`].
+        expanded_tags: bool,
+    }
+
+    /// What [`composed_data`] made of a composed document.
+    enum ComposedData {
+        /// The document's data, comparable with the decoder's.
+        Data(crate::decode::Value<'static>),
+        /// An alias expansion hit the round-trip path's alias limits, which
+        /// are lower than the decoder's by design, so there is nothing
+        /// faithful to compare.
+        AliasesCutShort,
+        /// The data grew past [`MAX_COMPOSED_NODES`], the cap on what this
+        /// target builds for one document. Not a disagreement: the cap counts
+        /// every node, while the decoder's limit counts only the copies an
+        /// alias makes, so a document the decoder accepts can be larger.
+        TooLarge,
+    }
+
+    /// How many nodes this target builds for one composed document before it
+    /// gives up on comparing it. It only bounds the target's own memory. The
+    /// number is the decoder's node limit, but the two count differently (see
+    /// [`ComposedData::TooLarge`]), so reaching it says nothing about the
+    /// readers.
+    const MAX_COMPOSED_NODES: usize = 10_000_000;
+
+    /// Read a composed document root into the decoder's `Value` type, the way
+    /// the composer's consumers read it into Python (`node_to_python` behind
+    /// `to_dict` and the round-trip snapshot, and the annotated path), so the
+    /// two readers' data can be compared without the Python layer. No such
+    /// Rust-only route exists in the crate: those consumers build Python
+    /// objects, and the schema validator's `resolve_deep` drops collection tags
+    /// and the value of a tagged empty node.
+    ///
+    /// What it compares, under the YAML 1.2 core schema:
+    ///
+    /// - Scalar typing, through the same resolver with the node's own tag, as
+    ///   `node_to_python` resolves it. A tagged empty node resolves its tag
+    ///   against empty content, as both readers do.
+    /// - Key order and duplicate keys: every pair is kept in source order, as
+    ///   the decoder keeps it. Last-wins for a repeated key happens later, in
+    ///   the Python layer, for both readers alike.
+    /// - Aliases, expanded through the round-trip [`AnchorMap`], the one
+    ///   `to_dict` and the annotated path use.
+    /// - Merge keys: which keys are merge keys is decided by the composer
+    ///   side's own rule (`is_ast_merge_key`); the merge itself then runs
+    ///   through the decoder's `apply_merge_keys`. So this compares where the
+    ///   readers see a merge, not two merge implementations.
+    /// - Custom tags, which the decoder keeps as `Value::Tagged`. The composer
+    ///   records a tag as written, so it is expanded here against the
+    ///   document's `%TAG` directives with the decoder's rules, the way the
+    ///   decoder names it. This compares which tag a node carries, not how the
+    ///   two spell it.
+    ///
+    /// What it leaves out by design:
+    ///
+    /// - Expansions past the round-trip alias limits (one million nodes, a
+    ///   hundred alias hops), which sit below the decoder's ten million on
+    ///   purpose: a `YamlNode` is much heavier than a `Value`. See
+    ///   `MAX_ALIAS_NODES` in `src/roundtrip/anchors.rs`. Such a document is
+    ///   not compared ([`ComposedData::AliasesCutShort`]).
+    /// - The schema a `%YAML 1.1` directive selects. Both readers take the
+    ///   schema from their caller; picking it from the directive is the FFI
+    ///   layer's job (`leading_yaml_version`), so both run under 1.2 here.
+    /// - Timestamps, comments, styles and spans: not data, or off by default.
+    ///
+    /// [`AnchorMap`]: crate::roundtrip::anchors::AnchorMap
+    ///
+    /// `decoder_rules` is the default (none) when comparing; see
+    /// [`DecoderRules`].
+    fn composed_data(root: &YamlNode, decoder_rules: DecoderRules) -> ComposedData {
+        composed_data_capped(root, decoder_rules, MAX_COMPOSED_NODES)
+    }
+
+    /// [`composed_data`], building at most `node_cap` nodes.
+    fn composed_data_capped(
+        root: &YamlNode,
+        decoder_rules: DecoderRules,
+        node_cap: usize,
+    ) -> ComposedData {
+        let anchors = build_anchor_map(std::slice::from_ref(root));
+        let mut reader = ComposedReader {
+            anchors: &anchors,
+            decoder_rules,
+            tag_handles: root
+                .directives
+                .iter()
+                .filter_map(|directive| crate::decode::tag_directive_handle(directive))
+                .collect(),
+            nodes_left: node_cap,
+            saw_merge: false,
+            aliases_cut_short: false,
+        };
+
+        let mut value = reader.value(root);
+        if reader.aliases_cut_short {
+            return ComposedData::AliasesCutShort;
+        }
+        if reader.nodes_left == 0 {
+            return ComposedData::TooLarge;
+        }
+
+        if reader.saw_merge {
+            crate::decode::merge::apply_merge_keys(&mut value);
+        }
+        ComposedData::Data(value)
+    }
+
+    /// The walk behind [`composed_data`], with what it learns on the way.
+    struct ComposedReader<'a> {
+        anchors: &'a AnchorMap<'a>,
+        decoder_rules: DecoderRules,
+        /// The `%TAG` handles of the document, to name a tag as the decoder
+        /// does.
+        tag_handles: std::collections::HashMap<String, String>,
+        /// Nodes the walk may still produce, out of the cap it was given.
+        nodes_left: usize,
+        /// Whether a merge key turned up, so the merge pass has work to do.
+        saw_merge: bool,
+        /// Whether an alias read an expansion the alias limits cut short.
+        aliases_cut_short: bool,
+    }
+
+    impl ComposedReader<'_> {
+        /// The data `node` holds.
+        fn value(&mut self, node: &YamlNode) -> crate::decode::Value<'static> {
+            use crate::decode::Value;
+
+            // As deep as the input nests, or deeper through aliases.
+            crate::stack::guard(|| {
+                if self.nodes_left == 0 {
+                    return Value::Null;
+                }
+                self.nodes_left -= 1;
+
+                let value = match &node.kind {
+                    YamlNodeKind::Alias(_) => return self.alias(node),
+                    YamlNodeKind::Null => match self.resolution_tag(node) {
+                        Some(tag) => resolved(Schema::Yaml12.resolve(
+                            "",
+                            crate::scanner::ScalarStyle::Plain,
+                            Some(&tag),
+                        )),
+                        None => Value::Null,
+                    },
+                    YamlNodeKind::Scalar(text, style) => resolved(Schema::Yaml12.resolve(
+                        text,
+                        *style,
+                        self.resolution_tag(node).as_deref(),
+                    )),
+                    YamlNodeKind::Sequence(items) => {
+                        Value::Sequence(items.iter().map(|item| self.value(item)).collect())
+                    }
+                    YamlNodeKind::Mapping(pairs) => Value::Mapping(
+                        pairs
+                            .iter()
+                            .map(|(key, value)| (self.key(key), self.value(value)))
+                            .collect(),
+                    ),
+                };
+                self.with_custom_tag(node, value)
+            })
+        }
+
+        /// The tag a scalar of `node` resolves by: as written, as
+        /// `node_to_python` takes it, unless the decoder's `expanded_tags`
+        /// rule is switched on.
+        fn resolution_tag(&self, node: &YamlNode) -> Option<String> {
+            let tag = node.tag.as_deref()?;
+            Some(if self.decoder_rules.expanded_tags {
+                expand_tag(tag, &self.tag_handles)
+            } else {
+                tag.to_owned()
+            })
+        }
+
+        /// The data a mapping key holds. A merge key becomes the decoder's
+        /// merge marker, so the merge pass treats it as the decoder's would.
+        fn key(&mut self, key: &YamlNode) -> crate::decode::Value<'static> {
+            let is_merge_key = crate::roundtrip::value::is_ast_merge_key(key)
+                && (key.tag.is_none() || !self.decoder_rules.untagged_merge_keys);
+            if is_merge_key {
+                self.saw_merge = true;
+                return crate::decode::merge::merge_key_marker();
+            }
+            self.value(key)
+        }
+
+        /// The data an alias refers to: its definition's expansion. A node
+        /// inside that expansion is alias-free.
+        fn alias(&mut self, alias: &YamlNode) -> crate::decode::Value<'static> {
+            // The composer rejects an alias to no anchor, so this holds.
+            let Some((definition, target)) = self.anchors.resolve(alias) else {
+                return crate::decode::Value::Null;
+            };
+            if !self.anchors.expansion_is_whole(definition) {
+                self.aliases_cut_short = true;
+            }
+            // The alias itself is no node of its own: its target counts.
+            self.nodes_left += 1;
+            self.value(target)
+        }
+
+        /// Wrap `value` in the tag `node` carries when it is a custom one, as
+        /// the decoder keeps it. A core tag is already reflected in the value.
+        fn with_custom_tag(
+            &self,
+            node: &YamlNode,
+            value: crate::decode::Value<'static>,
+        ) -> crate::decode::Value<'static> {
+            let Some(tag) = node.tag.as_deref() else {
+                return value;
+            };
+
+            let tag = expand_tag(tag, &self.tag_handles);
+            if crate::decode::is_custom_tag(&tag) {
+                crate::decode::Value::Tagged(tag, Box::new(value))
+            } else {
+                value
+            }
+        }
+    }
+
+    /// Expand a tag as written against a document's `%TAG` handles, by the
+    /// same rules as the decoder's own `expand_tag`: a verbatim `!<...>` tag
+    /// stays as is, `!!` defaults to the core prefix, and a named or primary
+    /// handle expands only when a directive defines it.
+    fn expand_tag(tag: &str, handles: &std::collections::HashMap<String, String>) -> String {
+        if tag.starts_with("!<") {
+            return tag.to_owned();
+        }
+        if let Some(suffix) = tag.strip_prefix("!!") {
+            return match handles.get("!!") {
+                Some(prefix) => format!("{prefix}{suffix}"),
+                None => format!("tag:yaml.org,2002:{suffix}"),
+            };
+        }
+        if let Some(handle) = crate::decode::named_tag_handle(tag) {
+            if let Some(prefix) = handles.get(handle) {
+                return format!("{prefix}{}", &tag[handle.len()..]);
+            }
+        }
+        if let Some(suffix) = tag.strip_prefix('!') {
+            if let Some(prefix) = handles.get("!") {
+                return format!("{prefix}{suffix}");
+            }
+        }
+        tag.to_owned()
+    }
+
+    /// A resolved scalar as the decoder's `Value`.
+    fn resolved(value: crate::resolver::ResolvedValue) -> crate::decode::Value<'static> {
+        use crate::decode::Value;
+        use crate::resolver::ResolvedValue;
+        use std::borrow::Cow;
+
+        match value {
+            ResolvedValue::Null => Value::Null,
+            ResolvedValue::Bool(boolean) => Value::Bool(boolean),
+            ResolvedValue::Int(int) => Value::Int(int),
+            ResolvedValue::BigInt(digits) => Value::BigInt(Cow::Owned(digits)),
+            ResolvedValue::Float(float) => Value::Float(float),
+            ResolvedValue::String(text) => Value::String(Cow::Owned(text)),
+        }
     }
 
     /// Differential: the fast decoder and the fast emitter must agree on the
@@ -422,6 +956,30 @@ pub mod fuzz {
             _ => false,
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{composed_data_capped, ComposedData, DecoderRules};
+        use crate::roundtrip::composer::compose_all;
+
+        #[test]
+        fn a_document_past_the_node_cap_is_too_large_to_compare() {
+            // The cap counts every node, the decoder's limit only alias
+            // copies, so a document the decoder accepts can pass the cap.
+            // Reaching it must read as "too large", never as data.
+            let roots = compose_all("[a, b, c]\n", Default::default()).unwrap();
+            let rules = DecoderRules::default();
+
+            assert!(matches!(
+                composed_data_capped(&roots[0], rules, 2),
+                ComposedData::TooLarge
+            ));
+            assert!(matches!(
+                composed_data_capped(&roots[0], rules, 100),
+                ComposedData::Data(_)
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -550,6 +1108,322 @@ mod tests {
         for path in inputs {
             if let Ok(input) = std::fs::read_to_string(&path) {
                 crate::fuzz::roundtrip_differential(&input);
+            }
+        }
+    }
+
+    #[test]
+    fn reader_differential_agrees_on_data() {
+        // Both readers accept these, and the comparison has to see the same
+        // data through every feature that shapes it.
+        for input in [
+            "a: 1\nb: [true, null, 1.5, .nan, 0x1F, 123456789012345678901234567890]\n",
+            "base: &b {x: 1, y: 2}\nuse:\n  <<: *b\n  y: 3\n",
+            "<<: [{a: 1}, {a: 2, b: 2}]\n\"<<\": literal\n",
+            "<<: 5\n",
+            "a: &x [1, 2]\nb: *x\nc: &x three\nd: *x\n",
+            "k: !custom 5\nl: !custom {a: 1}\nm: !!str 7\nn: !!int 0o17\n",
+            "%TAG !e! tag:example.com,2000:\n--- !e!point {x: 1}\n",
+            "- !!str\n- !custom\n- &a\n- *a\n",
+            "a: 1\na: 2\n",
+            "? [a, b]\n: c\n? {d: e}\n: f\n",
+            "---\n---\na: 1\n--- !<tag:example.com,2000:t> x\n...\n",
+        ] {
+            crate::fuzz::reader_differential(input);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "the readers disagree on the data of document 0")]
+    fn reader_differential_reports_different_data() {
+        // The comparison is not vacuous: two documents that differ in one
+        // scalar are a finding.
+        let decoded =
+            crate::decode::decode_with("a: 1\n", crate::resolver::Schema::Yaml12, false, false)
+                .unwrap();
+        let composed =
+            crate::roundtrip::composer::compose_all("a: 2\n", Default::default()).unwrap();
+        crate::fuzz::check_same_data("a: 1\n", &decoded, &composed);
+    }
+
+    #[test]
+    fn known_reader_gap_tolerates_a_malformed_yaml_directive() {
+        // Known before this target: 9MMA, B63P, H7TQ, MUS6/00, SF5V.
+        use crate::fuzz::KnownReaderGap::YamlDirective;
+        let dangling = "directive must be followed by a document start (---)";
+        assert_known_leniency("%YAML 1.2\n", YamlDirective, dangling);
+        assert_known_leniency("%YAML 1.2\n...\n", YamlDirective, dangling);
+        assert_known_leniency(
+            "%YAML 1.2 foo\n---\n",
+            YamlDirective,
+            "invalid %YAML directive",
+        );
+        assert_known_leniency(
+            "%YAML 1.1#x\n---\n",
+            YamlDirective,
+            "invalid %YAML directive",
+        );
+        assert_known_leniency(
+            "%YAML 1.2\n%YAML 1.2\n---\n",
+            YamlDirective,
+            "duplicate %YAML directive",
+        );
+    }
+
+    #[test]
+    fn known_reader_gap_tolerates_a_tag_handle_out_of_scope() {
+        // Known before this target: QLJ7.
+        assert_known_leniency(
+            "%TAG !e! tag:example.com,2000:\n--- !e!a 1\n--- !e!b 2\n",
+            crate::fuzz::KnownReaderGap::TagHandleOutOfScope,
+            "undefined tag handle: !e!",
+        );
+    }
+
+    #[test]
+    fn known_reader_gap_tolerates_trailing_content() {
+        // Known before this target: BD7L, TD5N, BS4K, GT5M, KS4U.
+        use crate::fuzz::KnownReaderGap::TrailingContent;
+        let message = "trailing content after document";
+        assert_known_leniency("- a\nb: c\n", TrailingContent, message);
+        assert_known_leniency("a # note\nb\n", TrailingContent, message);
+        assert_known_leniency("[a]\nb\n", TrailingContent, message);
+    }
+
+    #[test]
+    fn known_reader_gap_tolerates_a_dangling_directive() {
+        // Found by this target.
+        use crate::fuzz::KnownReaderGap::DanglingDirective;
+        let message = "directive must be followed by a document start (---)";
+        assert_known_leniency(
+            "%TAG !e! tag:example.com,2000:\n",
+            DanglingDirective,
+            message,
+        );
+        assert_known_leniency("%FOO\n", DanglingDirective, message);
+        assert_known_leniency("a\n...\n%FOO\n", DanglingDirective, message);
+    }
+
+    #[test]
+    fn known_reader_gap_tolerates_an_undefined_tag_handle() {
+        // Found by this target.
+        assert_known_leniency(
+            "!e!x a\n",
+            crate::fuzz::KnownReaderGap::UndefinedTagHandle,
+            "undefined tag handle: !e!",
+        );
+    }
+
+    #[test]
+    fn known_reader_gap_tolerates_a_duplicate_tag_directive() {
+        // Found by this target.
+        assert_known_leniency(
+            "%TAG !e! tag:a:\n%TAG !e! tag:b:\n--- !e!x 1\n",
+            crate::fuzz::KnownReaderGap::DuplicateTagDirective,
+            "duplicate %TAG directive for handle '!e!'",
+        );
+    }
+
+    #[test]
+    fn known_reader_gap_tolerates_a_merge_tag_under_yaml_1_2() {
+        // Found by this target. The decoder keeps a `!!merge` key under 1.2 as
+        // the string `<<`; the composer side merges it.
+        use crate::decode::Value;
+
+        for input in ["!!merge <<: {a: 1}\n", "b: 2\n!!merge x: {a: 1}\n"] {
+            let decoded =
+                crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
+                    .unwrap();
+            let Value::Mapping(pairs) = &decoded[0] else {
+                panic!("{input:?} decodes to a mapping");
+            };
+            assert!(
+                pairs
+                    .iter()
+                    .any(|(_, value)| matches!(value, Value::Mapping(_))),
+                "the decoder no longer keeps the `!!merge` key of {input:?} as data, so the \
+                 MergeTagUnderYaml12 allowance can go"
+            );
+
+            let roots = crate::roundtrip::composer::compose_all(input, Default::default()).unwrap();
+            let disagreement = crate::fuzz::Disagreement::DataDiffers {
+                decoded: &decoded[0],
+                root: &roots[0],
+            };
+            assert_eq!(
+                crate::fuzz::known_reader_gap(input, disagreement),
+                Some(crate::fuzz::KnownReaderGap::MergeTagUnderYaml12),
+                "{input:?}"
+            );
+
+            crate::fuzz::reader_differential(input);
+        }
+    }
+
+    #[test]
+    fn known_reader_gap_tolerates_a_tag_resolved_as_written() {
+        // Found by this target. With its handle redefined, `!!int` is a custom
+        // tag and `!int` the core int one; the decoder resolves by that, the
+        // composer side by the spelling.
+        use crate::decode::Value;
+        use std::borrow::Cow;
+
+        let custom = Value::Tagged(
+            "tag:example.com,2000:int".to_owned(),
+            Box::new(Value::String(Cow::Borrowed("5"))),
+        );
+        for (input, expected) in [
+            ("%TAG !! tag:example.com,2000:\n--- !!int 5\n", custom),
+            ("%TAG ! tag:yaml.org,2002:\n--- !int 5\n", Value::Int(5)),
+        ] {
+            let decoded =
+                crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
+                    .unwrap();
+            assert_eq!(decoded, [expected], "{input:?}");
+
+            let roots = crate::roundtrip::composer::compose_all(input, Default::default()).unwrap();
+            let disagreement = crate::fuzz::Disagreement::DataDiffers {
+                decoded: &decoded[0],
+                root: &roots[0],
+            };
+            assert_eq!(
+                crate::fuzz::known_reader_gap(input, disagreement),
+                Some(crate::fuzz::KnownReaderGap::TagResolvedAsWritten),
+                "{input:?}"
+            );
+
+            crate::fuzz::reader_differential(input);
+        }
+    }
+
+    #[test]
+    fn known_reader_gap_names_nothing_when_the_data_agrees() {
+        // A data class explains a difference. Without one there is nothing to
+        // name, which is what makes the class tests fail once a gap is closed.
+        let input = "a: 1\nb: [x, y]\n";
+        let decoded =
+            crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
+                .unwrap();
+        let roots = crate::roundtrip::composer::compose_all(input, Default::default()).unwrap();
+        let disagreement = crate::fuzz::Disagreement::DataDiffers {
+            decoded: &decoded[0],
+            root: &roots[0],
+        };
+
+        assert_eq!(crate::fuzz::known_reader_gap(input, disagreement), None);
+    }
+
+    #[test]
+    fn reader_differential_tolerates_both_data_gaps_in_one_document() {
+        // The `!!merge` key needs one decoder rule and the `!int` scalar the
+        // other, so neither alone makes the document agree.
+        let input = "%TAG ! tag:yaml.org,2002:\n---\n!!merge <<: {a: 1}\nn: !int 5\n";
+        let decoded =
+            crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
+                .unwrap();
+        let roots = crate::roundtrip::composer::compose_all(input, Default::default()).unwrap();
+        let disagreement = crate::fuzz::Disagreement::DataDiffers {
+            decoded: &decoded[0],
+            root: &roots[0],
+        };
+
+        assert!(crate::fuzz::known_reader_gap(input, disagreement).is_some());
+        crate::fuzz::reader_differential(input);
+    }
+
+    #[test]
+    fn reader_differential_leaves_the_decoders_node_limit_alone() {
+        // Nine levels of ten aliases expand to a billion nodes. The decoder
+        // gives up at its node limit; the composer keeps the aliases as nodes
+        // and accepts. That is by design, not a disagreement.
+        let mut input = String::from("a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n");
+        for level in 1..9 {
+            let aliases = vec![format!("*a{}", level - 1); 10].join(", ");
+            input.push_str(&format!("a{level}: &a{level} [{aliases}]\n"));
+        }
+
+        let error =
+            crate::decode::decode_with(&input, crate::resolver::Schema::Yaml12, false, false)
+                .unwrap_err();
+        assert!(
+            crate::fuzz::is_node_limit_error(&error),
+            "the decoder words its node limit differently now: {}",
+            error.message
+        );
+        assert!(crate::roundtrip::composer::compose_all(&input, Default::default()).is_ok());
+
+        crate::fuzz::reader_differential(&input);
+    }
+
+    #[test]
+    fn known_reader_gap_names_no_other_error() {
+        // A decoder error outside the known classes is never tolerated, even
+        // where the composer happens to reject the input too.
+        for input in ["*a\n", "[a\n", "a: 1\n a: 2\n", "&a &b c\n"] {
+            let error =
+                crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
+                    .expect_err("the decoder rejects it");
+            assert_eq!(
+                crate::fuzz::known_reader_gap(
+                    input,
+                    crate::fuzz::Disagreement::DecoderRejects(&error)
+                ),
+                None,
+                "{input:?}: {}",
+                error.message
+            );
+        }
+
+        // A duplicate key is its own error kind, never a known class.
+        let error = crate::decode::decode_with(
+            "a: 1\na: 2\n",
+            crate::resolver::Schema::Yaml12,
+            true,
+            false,
+        )
+        .expect_err("a duplicate key is an error under the flag");
+        assert_eq!(
+            crate::fuzz::known_reader_gap("", crate::fuzz::Disagreement::DecoderRejects(&error)),
+            None
+        );
+    }
+
+    /// Assert `input` is still a gap of `class`: the decoder rejects it with
+    /// exactly `message`, the composer accepts it, and the reader differential
+    /// lets it through. A reworded message, or a composer that now rejects the
+    /// input, fails here, so the allowance is narrowed or deleted with it.
+    fn assert_known_leniency(input: &str, class: crate::fuzz::KnownReaderGap, message: &str) {
+        let error =
+            crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
+                .expect_err("the decoder rejects it");
+        assert_eq!(error.message, message, "{input:?}");
+        assert_eq!(
+            crate::fuzz::known_reader_gap(input, crate::fuzz::Disagreement::DecoderRejects(&error)),
+            Some(class),
+            "{input:?}"
+        );
+
+        let composed = crate::roundtrip::composer::compose_all(input, Default::default());
+        assert!(
+            composed.is_ok(),
+            "the composer now rejects {input:?}, so the {class:?} allowance can go"
+        );
+
+        crate::fuzz::reader_differential(input);
+    }
+
+    #[test]
+    fn reader_differential_holds_over_the_suite_and_the_corpus() {
+        // Every YAML test suite input (when the submodule is checked out) and
+        // every file of the curated corpus.
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+        let mut inputs = Vec::new();
+        collect_yaml_inputs(&data.join("yaml_test_suite/cases"), &mut inputs);
+        collect_yaml_inputs(&data.join("corpus"), &mut inputs);
+
+        for path in inputs {
+            if let Ok(input) = std::fs::read_to_string(&path) {
+                crate::fuzz::reader_differential(&input);
             }
         }
     }

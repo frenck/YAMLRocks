@@ -129,7 +129,8 @@ codspeed:
     uv run --no-sync pytest bench --codspeed
 
 # Fuzz a target; optional seconds time-box and target, e.g. `just fuzz 60` or
-# `just fuzz 60 differential` (targets: parse, decode, roundtrip, differential).
+# `just fuzz 60 differential` (targets: every file in fuzz/fuzz_targets/, such
+# as parse, decode, roundtrip, differential, reader_differential).
 fuzz seconds="" target="parse":
     #!/usr/bin/env bash
     set -euo pipefail

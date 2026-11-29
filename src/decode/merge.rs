@@ -20,7 +20,7 @@ pub(super) const MERGE_TAG: &str = "tag:yaml.org,2002:merge";
 
 /// The `Value` a real (plain) `<<` merge key decodes to: the tagged marker, not a
 /// bare `String("<<")` (which a quoted `"<<"` also produces).
-pub(super) fn merge_key_marker() -> Value<'static> {
+pub(crate) fn merge_key_marker() -> Value<'static> {
     Value::Tagged(MERGE_TAG.to_owned(), Box::new(literal_merge_key()))
 }
 
@@ -86,7 +86,7 @@ fn write_key_sig(out: &mut String, value: &Value<'_>) {
 /// Resolve YAML merge keys (`<<`) in place, matching PyYAML/ruamel behavior:
 /// the mapping(s) referenced by a `<<` key are merged in, with explicitly
 /// written keys taking precedence and earlier merges winning over later ones.
-pub(super) fn apply_merge_keys(value: &mut Value<'_>) {
+pub(crate) fn apply_merge_keys(value: &mut Value<'_>) {
     // Grow the native stack on demand so walking a deeply nested tree (bounded by
     // `MAX_DEPTH`) cannot overflow a small thread stack. See [`crate::stack`].
     crate::stack::guard(|| apply_merge_keys_inner(value))

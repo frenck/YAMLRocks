@@ -161,6 +161,7 @@ under `fuzz/`:
 | `differential`           | `loads(dumps(loads(x)))` must equal `loads(x)`                      | never silently corrupt data                    |
 | `differential_options`   | the same, under a matrix of non-default emit options                | never silently corrupt data                    |
 | `roundtrip_differential` | compose → emit → `loads`, unmodified and with scalars modified      | never silently corrupt data                    |
+| `reader_differential`    | the fast decoder and the round-trip composer read the same input    | accept and reject alike; read the same data    |
 | `include`                | `!include`/`!include_dir_*`/`!secret`/`!env_var` over a temp tree   | never panic/hang; no read escapes the base dir |
 
 ```bash
@@ -195,6 +196,15 @@ assertion on top of never crashing: a resolved `!include` or `!secret` path can
 never escape the configured base directory, so a traversal or a symlink swap is
 caught as a confinement error rather than a read outside the tree.
 
+`reader_differential` holds the two readers to each other. The fast decoder
+behind `loads` and the round-trip composer behind `OPT_ROUND_TRIP`,
+`OPT_ANNOTATED`, includes, secrets and env vars each read the event stream on
+their own. Both must accept an input or both reject it, and when both accept,
+every document must hold the same data. A few gaps between them are known and
+tracked: `known_reader_gap` in `src/lib.rs` names each one, with a test that
+fails once the gap closes, so the allowance goes with it. Any other
+disagreement is a finding.
+
 [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/) builds every
 target, fuzzes the ones a pull request's code change reaches for a few minutes,
 and runs a longer batch every day (see
@@ -204,7 +214,8 @@ automatically). A `parse`, `decode`, `roundtrip`, or `include` crash is an engin
 bug (it may reject malformed input with an error, but must never panic or hang);
 a `differential`, `differential_options`, or `roundtrip_differential` failure is
 a correctness bug (a document that does not survive a `dumps`/`loads` or a
-re-emit/`loads` round-trip).
+re-emit/`loads` round-trip), and a `reader_differential` failure is one too (the
+same input reads differently depending on the load path).
 
 ## Code quality
 

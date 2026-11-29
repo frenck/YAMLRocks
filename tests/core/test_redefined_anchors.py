@@ -309,4 +309,3 @@ def test_copy_cut_short_by_the_alias_limit_is_not_shared(
     assert yamlrocks.loads(src)["z"][1] == expected
     _, direct = yamlrocks.loads(src, option=RT)["z"].to_dict()
     assert direct == expected
-

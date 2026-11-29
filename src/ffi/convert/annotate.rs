@@ -329,7 +329,7 @@ fn annotate_node_cached_inner(
                 dict.set_item(py_key, py_val)?;
                 // An explicit `"<<"` overwrote the preserved slot; it is plain
                 // data now, so later merges must not collect into it.
-                if preserved_merge && is_literal_merge_key_text(key) {
+                if preserved_merge && is_literal_merge_key_text(key, anchors) {
                     preserved_merge = false;
                 }
             }
@@ -560,7 +560,7 @@ fn node_to_python_with_tags_cached_inner(
                 dict.set_item(py_key, py_val)?;
                 // An explicit `"<<"` overwrote the preserved slot; it is plain
                 // data now, so later merges must not collect into it.
-                if preserved_merge && is_literal_merge_key_text(key) {
+                if preserved_merge && is_literal_merge_key_text(key, anchors) {
                     preserved_merge = false;
                 }
             }

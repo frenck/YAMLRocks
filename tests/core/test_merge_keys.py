@@ -339,6 +339,10 @@ MERGE_TAG_DOCUMENTS = {
         "k: &m !!merge x\n? *m\n: {a: 1}\n",
         {"k": "<<", "a": 1},
     ),
+    "alias-to-a-quoted-key-takes-the-slot": (
+        'q: &q "<<"\n<<: first\n? *q\n: explicit\n<<: second\n',
+        {"q": "<<", "<<": "explicit"},
+    ),
     "tagged-collection-is-a-key": (
         "!!merge [x]: {a: 1}\nb: 2\n",
         {("x",): {"a": 1}, "b": 2},

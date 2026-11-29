@@ -200,7 +200,7 @@ fn node_to_python_cached_inner(
                         .unwrap();
                         // An explicit `"<<"` overwrote the preserved slot; it is
                         // plain data now, so later merges must not collect into it.
-                        if preserved_merge && is_literal_merge_key_text(key) {
+                        if preserved_merge && is_literal_merge_key_text(key, anchors) {
                             preserved_merge = false;
                         }
                     }
@@ -233,11 +233,15 @@ fn node_to_python_cached_inner(
 /// conversions (round-trip `to_dict`, includes, annotated) follow the alias to
 /// apply merges identically to `loads()`.
 pub(crate) fn is_ast_merge_key(key: &YamlNode, anchors: &AnchorMap<'_>) -> bool {
+    key_as_written(key, anchors).is_some_and(is_written_merge_key)
+}
+
+/// The node a mapping key stands for: the key itself, or for an alias key the
+/// node it refers to. `None` for an alias that refers to nothing.
+fn key_as_written<'a>(key: &'a YamlNode, anchors: &'a AnchorMap<'_>) -> Option<&'a YamlNode> {
     match &key.kind {
-        YamlNodeKind::Alias(_) => anchors
-            .resolve(key)
-            .is_some_and(|(_, target)| is_written_merge_key(target)),
-        _ => is_written_merge_key(key),
+        YamlNodeKind::Alias(_) => anchors.resolve(key).map(|(_, target)| target),
+        _ => Some(key),
     }
 }
 
@@ -376,11 +380,14 @@ pub(crate) fn store_preserved_merge<'py>(
 
 /// Whether a mapping-key node is a literal `"<<"` (a quoted scalar whose text is
 /// `<<`), as opposed to a plain `<<` merge directive (which [`is_ast_merge_key`]
-/// catches). Used to clear the preserved-merge slot flag when such an explicit
+/// catches). An alias key is read as the node it refers to, as it is there. Used to clear the preserved-merge slot flag when such an explicit
 /// key overwrites the `<<` slot, so a later preserved `<<` does not collect into
 /// real data.
-pub(crate) fn is_literal_merge_key_text(key: &YamlNode) -> bool {
-    matches!(&key.kind, YamlNodeKind::Scalar(text, _) if text == "<<") && !is_written_merge_key(key)
+pub(crate) fn is_literal_merge_key_text(key: &YamlNode, anchors: &AnchorMap<'_>) -> bool {
+    key_as_written(key, anchors).is_some_and(|key| {
+        matches!(&key.kind, YamlNodeKind::Scalar(text, _) if text == "<<")
+            && !is_written_merge_key(key)
+    })
 }
 
 /// Whether a mapping-key node is (or, for an alias, resolves to) a collection.

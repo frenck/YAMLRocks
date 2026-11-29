@@ -797,3 +797,22 @@ def test_assign_cyclic_structure_raises_not_crashes():
     d["self"] = d
     with pytest.raises(ValueError, match="deeply nested"):
         doc["x"] = d
+
+
+def test_get_default_is_optional_on_a_document():
+    """`doc.get(key)` works without a default and returns `None` for a miss."""
+    doc = yamlrocks.loads(b"a: 1\n", option=RT)
+    assert doc.get("a") == 1
+    assert doc.get("missing") is None
+    assert doc.get("missing", default=0) == 0
+    assert doc.get(key="a", default=0) == 1
+
+
+def test_get_default_is_optional_on_a_view():
+    """`view.get(key)` works without a default, on a mapping and on a sequence."""
+    doc = yamlrocks.loads(b"m: {a: 1}\nl: [x]\n", option=RT)
+    assert doc["m"].get("a") == 1
+    assert doc["m"].get("missing") is None
+    assert doc["m"].get("missing", default=0) == 0
+    assert doc["l"].get(0) == "x"
+    assert doc["l"].get(5) is None

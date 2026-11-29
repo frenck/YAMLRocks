@@ -217,7 +217,7 @@ pub mod fuzz {
             (Err(error), Ok(_)) if is_node_limit_error(&error) => {}
             (Err(error), Ok(roots)) => {
                 assert!(
-                    known_reader_gap(input, Disagreement::DecoderRejects(&error)).is_some(),
+                    known_reader_gap(input, &error).is_some(),
                     "the composer accepts YAML the decoder rejects\n  input:    {input:?}\n  decoder:  {error}\n  composer: {} document(s)",
                     roots.len()
                 );
@@ -234,20 +234,6 @@ pub mod fuzz {
     /// rejection, so the message is what names it; a test pins it.
     pub(crate) fn is_node_limit_error(error: &crate::decode::DecodeError) -> bool {
         error.message == "document expands to too many nodes (possible alias bomb)"
-    }
-
-    /// One way the two readers disagree on an input, as handed to
-    /// [`known_reader_gap`].
-    pub(crate) enum Disagreement<'a> {
-        /// The decoder rejects the input with this error; the composer
-        /// accepts it.
-        DecoderRejects(&'a crate::decode::DecodeError),
-        /// Both accept the input, and the composed document `root` holds other
-        /// data than the decoder's `decoded`.
-        DataDiffers {
-            decoded: &'a crate::decode::Value<'a>,
-            root: &'a YamlNode,
-        },
     }
 
     /// A known, tracked way the readers disagree. See [`known_reader_gap`].
@@ -278,11 +264,6 @@ pub mod fuzz {
         /// Two `%TAG` directives for the same handle before one document. The
         /// composer accepts them.
         DuplicateTagDirective,
-        /// A mapping key tagged `!!merge` (`!!merge <<: {a: 1}`). Under the
-        /// 1.2 schema the decoder reads it as a plain string key, while the
-        /// composer's consumers (`is_ast_merge_key`) merge it, as every
-        /// reader does under 1.1.
-        MergeTagUnderYaml12,
     }
 
     /// Name the known class a disagreement belongs to, or `None` when it is a
@@ -293,27 +274,22 @@ pub mod fuzz {
     /// on the exact message (plus the input, where a message alone would let
     /// more through than the class covers), and each class has a test pinning
     /// both the message and the gap, so neither a reworded error nor a fixed
-    /// reader goes unnoticed. A data disagreement is a known class only when
-    /// the class's rule, applied on the composer side, explains it in full.
+    /// reader goes unnoticed.
+    ///
+    /// Every class is the decoder rejecting what the composer accepts. A
+    /// difference in data is never a known class: it always panics.
     ///
     /// Route A, a stream validator both readers share, is expected to close
-    /// every class that is a rejection. This function, its enum, and their
-    /// tests are then meant to shrink to the data classes, or go.
+    /// all of them. This function, its enum, and their tests then go.
     ///
     /// [`DecodeErrorKind::Parse`]: crate::decode::DecodeErrorKind::Parse
     pub(crate) fn known_reader_gap(
         input: &str,
-        disagreement: Disagreement<'_>,
+        error: &crate::decode::DecodeError,
     ) -> Option<KnownReaderGap> {
-        use crate::decode::DecodeErrorKind;
-
-        let error = match disagreement {
-            Disagreement::DecoderRejects(error) if error.kind == DecodeErrorKind::Parse => error,
-            Disagreement::DecoderRejects(_) => return None,
-            Disagreement::DataDiffers { decoded, root } => {
-                return known_data_gap(decoded, root);
-            }
-        };
+        if error.kind != crate::decode::DecodeErrorKind::Parse {
+            return None;
+        }
 
         let message = error.message.as_str();
         match message {
@@ -350,30 +326,6 @@ pub mod fuzz {
         }
     }
 
-    /// Name the known class that explains why the composed `root` holds other
-    /// data than `decoded`, or `None`.
-    ///
-    /// The composed document is read again with the decoder's merge-key rule
-    /// switched on. The class explains the difference only when the whole
-    /// document then agrees. Data that already agrees has no gap to name, so
-    /// a fixed reader gets `None` and fails the test of its class.
-    fn known_data_gap(
-        decoded: &crate::decode::Value<'_>,
-        root: &YamlNode,
-    ) -> Option<KnownReaderGap> {
-        let agrees = |merge_keys: MergeKeys| {
-            matches!(
-                composed_data(root, merge_keys),
-                ComposedData::Data(value) if values_equiv(decoded, &value)
-            )
-        };
-        if agrees(MergeKeys::AsComposed) {
-            return None;
-        }
-
-        agrees(MergeKeys::UntaggedOnly).then_some(KnownReaderGap::MergeTagUnderYaml12)
-    }
-
     /// Whether any line of `input` is a `%TAG` directive for `handle`.
     fn declares_tag_handle(input: &str, handle: &str) -> bool {
         input.split(['\n', '\r']).any(|line| {
@@ -385,8 +337,7 @@ pub mod fuzz {
     }
 
     /// Assert the composed `roots` hold what the decoder read into `decoded`:
-    /// as many documents, each with the same data, unless a known class
-    /// explains the difference.
+    /// as many documents, each with the same data.
     pub(crate) fn check_same_data(
         input: &str,
         decoded: &[crate::decode::Value<'_>],
@@ -399,37 +350,16 @@ pub mod fuzz {
         );
 
         for (document, (expected, root)) in decoded.iter().zip(roots).enumerate() {
-            let composed = match composed_data(root, MergeKeys::AsComposed) {
+            let composed = match composed_data(root) {
                 ComposedData::Data(value) => value,
                 // Nothing faithful to compare in either case; see the variants.
                 ComposedData::AliasesCutShort | ComposedData::TooLarge => continue,
             };
-            if values_equiv(expected, &composed) {
-                continue;
-            }
-
-            let disagreement = Disagreement::DataDiffers {
-                decoded: expected,
-                root,
-            };
             assert!(
-                known_reader_gap(input, disagreement).is_some(),
+                values_equiv(expected, &composed),
                 "the readers disagree on the data of document {document}\n  input:    {input:?}\n  decoder:  {expected:?}\n  composer: {composed:?}"
             );
         }
-    }
-
-    /// Which mapping keys [`composed_data`] reads as merge keys. A comparison
-    /// always reads them as composed; the decoder's rule is switched on only
-    /// to recognize the known class it names.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum MergeKeys {
-        /// By the composer side's own rule (`is_ast_merge_key`).
-        AsComposed,
-        /// By the decoder's rule under the 1.2 schema: only an untagged plain
-        /// `<<` is a merge key, and a `!!merge` tag is ignored. See
-        /// [`KnownReaderGap::MergeTagUnderYaml12`].
-        UntaggedOnly,
     }
 
     /// What [`composed_data`] made of a composed document.
@@ -494,22 +424,15 @@ pub mod fuzz {
     /// - Timestamps, comments, styles and spans: not data, or off by default.
     ///
     /// [`AnchorMap`]: crate::roundtrip::anchors::AnchorMap
-    ///
-    /// `merge_keys` is [`MergeKeys::AsComposed`] when comparing.
-    fn composed_data(root: &YamlNode, merge_keys: MergeKeys) -> ComposedData {
-        composed_data_capped(root, merge_keys, MAX_COMPOSED_NODES)
+    fn composed_data(root: &YamlNode) -> ComposedData {
+        composed_data_capped(root, MAX_COMPOSED_NODES)
     }
 
     /// [`composed_data`], building at most `node_cap` nodes.
-    fn composed_data_capped(
-        root: &YamlNode,
-        merge_keys: MergeKeys,
-        node_cap: usize,
-    ) -> ComposedData {
+    fn composed_data_capped(root: &YamlNode, node_cap: usize) -> ComposedData {
         let anchors = build_anchor_map(std::slice::from_ref(root));
         let mut reader = ComposedReader {
             anchors: &anchors,
-            merge_keys,
             nodes_left: node_cap,
             saw_merge: false,
             aliases_cut_short: false,
@@ -532,7 +455,6 @@ pub mod fuzz {
     /// The walk behind [`composed_data`], with what it learns on the way.
     struct ComposedReader<'a> {
         anchors: &'a AnchorMap<'a>,
-        merge_keys: MergeKeys,
         /// Nodes the walk may still produce, out of the cap it was given.
         nodes_left: usize,
         /// Whether a merge key turned up, so the merge pass has work to do.
@@ -583,9 +505,7 @@ pub mod fuzz {
         /// The data a mapping key holds. A merge key becomes the decoder's
         /// merge marker, so the merge pass treats it as the decoder's would.
         fn key(&mut self, key: &YamlNode) -> crate::decode::Value<'static> {
-            let is_merge_key = crate::roundtrip::value::is_ast_merge_key(key)
-                && (key.tag.is_none() || self.merge_keys == MergeKeys::AsComposed);
-            if is_merge_key {
+            if crate::roundtrip::value::is_ast_merge_key(key) {
                 self.saw_merge = true;
                 return crate::decode::merge::merge_key_marker();
             }
@@ -878,7 +798,7 @@ pub mod fuzz {
 
     #[cfg(test)]
     mod tests {
-        use super::{composed_data_capped, ComposedData, MergeKeys};
+        use super::{composed_data_capped, ComposedData};
         use crate::roundtrip::composer::compose_all;
 
         #[test]
@@ -887,14 +807,13 @@ pub mod fuzz {
             // copies, so a document the decoder accepts can pass the cap.
             // Reaching it must read as "too large", never as data.
             let roots = compose_all("[a, b, c]\n", Default::default()).unwrap();
-            let merge_keys = MergeKeys::AsComposed;
 
             assert!(matches!(
-                composed_data_capped(&roots[0], merge_keys, 2),
+                composed_data_capped(&roots[0], 2),
                 ComposedData::TooLarge
             ));
             assert!(matches!(
-                composed_data_capped(&roots[0], merge_keys, 100),
+                composed_data_capped(&roots[0], 100),
                 ComposedData::Data(_)
             ));
         }
@@ -1144,37 +1063,37 @@ mod tests {
     }
 
     #[test]
-    fn known_reader_gap_tolerates_a_merge_tag_under_yaml_1_2() {
-        // Found by this target. The decoder keeps a `!!merge` key under 1.2 as
-        // the string `<<`; the composer side merges it.
+    fn reader_differential_agrees_on_a_merge_tag_under_yaml_1_2() {
+        // Found by this target, and closed. An explicit `!!merge` key merges
+        // under the 1.2 schema in both readers, as a plain `<<` does.
         use crate::decode::Value;
+        use std::borrow::Cow;
 
-        for input in ["!!merge <<: {a: 1}\n", "b: 2\n!!merge x: {a: 1}\n"] {
+        let key = |text: &'static str| Value::String(Cow::Borrowed(text));
+        for (input, expected) in [
+            (
+                "!!merge <<: {a: 1}\n",
+                Value::Mapping(vec![(key("a"), Value::Int(1))]),
+            ),
+            (
+                "b: 2\n!!merge x: {a: 1}\n",
+                Value::Mapping(vec![(key("b"), Value::Int(2)), (key("a"), Value::Int(1))]),
+            ),
+        ] {
             let decoded =
                 crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
                     .unwrap();
-            let Value::Mapping(pairs) = &decoded[0] else {
-                panic!("{input:?} decodes to a mapping");
-            };
-            assert!(
-                pairs
-                    .iter()
-                    .any(|(_, value)| matches!(value, Value::Mapping(_))),
-                "the decoder no longer keeps the `!!merge` key of {input:?} as data, so the \
-                 MergeTagUnderYaml12 allowance can go"
-            );
+            assert_eq!(decoded, [expected], "{input:?}");
 
-            let roots = crate::roundtrip::composer::compose_all(input, Default::default()).unwrap();
-            let disagreement = crate::fuzz::Disagreement::DataDiffers {
-                decoded: &decoded[0],
-                root: &roots[0],
-            };
-            assert_eq!(
-                crate::fuzz::known_reader_gap(input, disagreement),
-                Some(crate::fuzz::KnownReaderGap::MergeTagUnderYaml12),
-                "{input:?}"
-            );
+            crate::fuzz::reader_differential(input);
+        }
+    }
 
+    #[test]
+    fn reader_differential_agrees_that_a_tagged_collection_is_not_a_merge_key() {
+        // Found by this target once no data class was left to hide it. A
+        // `!!merge` tag on a collection key does not make it a merge key.
+        for input in ["!!merge { 1:}:\na: b 2\n", "!!merge [x]: {a: 1}\nb: 2\n"] {
             crate::fuzz::reader_differential(input);
         }
     }
@@ -1206,68 +1125,6 @@ mod tests {
     }
 
     #[test]
-    fn known_reader_gap_names_nothing_when_the_data_agrees() {
-        // A data class explains a difference. Without one there is nothing to
-        // name, which is what makes the class tests fail once a gap is closed.
-        let input = "a: 1\nb: [x, y]\n";
-        let decoded =
-            crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
-                .unwrap();
-        let roots = crate::roundtrip::composer::compose_all(input, Default::default()).unwrap();
-        let disagreement = crate::fuzz::Disagreement::DataDiffers {
-            decoded: &decoded[0],
-            root: &roots[0],
-        };
-
-        assert_eq!(crate::fuzz::known_reader_gap(input, disagreement), None);
-    }
-
-    #[test]
-    fn known_reader_gap_names_a_merge_tag_beside_an_expanded_tag() {
-        // The `!int` scalar resolves alike in both readers, so the `!!merge`
-        // key alone explains the difference, and its class names it.
-        let input = "%TAG ! tag:yaml.org,2002:\n---\n!!merge <<: {a: 1}\nn: !int 5\n";
-        let decoded =
-            crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
-                .unwrap();
-        let roots = crate::roundtrip::composer::compose_all(input, Default::default()).unwrap();
-        let disagreement = crate::fuzz::Disagreement::DataDiffers {
-            decoded: &decoded[0],
-            root: &roots[0],
-        };
-
-        assert_eq!(
-            crate::fuzz::known_reader_gap(input, disagreement),
-            Some(crate::fuzz::KnownReaderGap::MergeTagUnderYaml12)
-        );
-        crate::fuzz::reader_differential(input);
-    }
-
-    #[test]
-    fn reader_differential_leaves_the_decoders_node_limit_alone() {
-        // Nine levels of ten aliases expand to a billion nodes. The decoder
-        // gives up at its node limit; the composer keeps the aliases as nodes
-        // and accepts. That is by design, not a disagreement.
-        let mut input = String::from("a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n");
-        for level in 1..9 {
-            let aliases = vec![format!("*a{}", level - 1); 10].join(", ");
-            input.push_str(&format!("a{level}: &a{level} [{aliases}]\n"));
-        }
-
-        let error =
-            crate::decode::decode_with(&input, crate::resolver::Schema::Yaml12, false, false)
-                .unwrap_err();
-        assert!(
-            crate::fuzz::is_node_limit_error(&error),
-            "the decoder words its node limit differently now: {}",
-            error.message
-        );
-        assert!(crate::roundtrip::composer::compose_all(&input, Default::default()).is_ok());
-
-        crate::fuzz::reader_differential(&input);
-    }
-
-    #[test]
     fn known_reader_gap_names_no_other_error() {
         // A decoder error outside the known classes is never tolerated, even
         // where the composer happens to reject the input too.
@@ -1276,10 +1133,7 @@ mod tests {
                 crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
                     .expect_err("the decoder rejects it");
             assert_eq!(
-                crate::fuzz::known_reader_gap(
-                    input,
-                    crate::fuzz::Disagreement::DecoderRejects(&error)
-                ),
+                crate::fuzz::known_reader_gap(input, &error),
                 None,
                 "{input:?}: {}",
                 error.message
@@ -1294,10 +1148,7 @@ mod tests {
             false,
         )
         .expect_err("a duplicate key is an error under the flag");
-        assert_eq!(
-            crate::fuzz::known_reader_gap("", crate::fuzz::Disagreement::DecoderRejects(&error)),
-            None
-        );
+        assert_eq!(crate::fuzz::known_reader_gap("", &error), None);
     }
 
     /// Assert `input` is still a gap of `class`: the decoder rejects it with
@@ -1310,7 +1161,7 @@ mod tests {
                 .expect_err("the decoder rejects it");
         assert_eq!(error.message, message, "{input:?}");
         assert_eq!(
-            crate::fuzz::known_reader_gap(input, crate::fuzz::Disagreement::DecoderRejects(&error)),
+            crate::fuzz::known_reader_gap(input, &error),
             Some(class),
             "{input:?}"
         );

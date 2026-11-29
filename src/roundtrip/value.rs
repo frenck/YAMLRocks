@@ -228,15 +228,22 @@ fn node_to_python_cached_inner(
 }
 
 /// Whether a mapping-key node is a real YAML merge key (`<<`): a *plain* `<<`
-/// scalar (a quoted `"<<"` is a literal string key), or a node whose tag
-/// resolves to `!!merge`. Mirrors the fast-path resolver's merge detection so
-/// the AST-based conversions (round-trip `to_dict`, includes, annotated) apply
-/// merges identically to `loads()`.
+/// scalar (a quoted `"<<"` is a literal string key), or a scalar or empty node
+/// whose tag resolves to `!!merge`. Mirrors the fast-path resolver's merge
+/// detection so the AST-based conversions (round-trip `to_dict`, includes,
+/// annotated) apply merges identically to `loads()`.
+///
+/// A collection is never a merge key, whatever its tag: `!!merge {a: 1}: x` is
+/// an ordinary (if odd) mapping key, and reading it as a merge would drop the
+/// key's own content without a word.
 pub(crate) fn is_ast_merge_key(key: &YamlNode) -> bool {
-    if let Some(tag) = key.resolved_tag() {
-        return matches!(tag, "!!merge" | "tag:yaml.org,2002:merge");
+    match (&key.kind, key.resolved_tag()) {
+        (YamlNodeKind::Scalar(..) | YamlNodeKind::Null, Some(tag)) => {
+            matches!(tag, "!!merge" | "tag:yaml.org,2002:merge")
+        }
+        (YamlNodeKind::Scalar(text, ScalarStyle::Plain), None) => text == "<<",
+        _ => false,
     }
-    matches!(&key.kind, YamlNodeKind::Scalar(text, ScalarStyle::Plain) if text == "<<")
 }
 
 /// Whether any key in a mapping's pairs is a merge key, so the hot no-merge path

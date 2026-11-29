@@ -628,9 +628,10 @@ impl AnchorMap<'_> {
 
     /// Whether every expansion holds the whole value of its definition. An
     /// expansion that ran into the hop limit or the node budget has a null
-    /// where content belongs. It is still what an alias reads as, but it must
-    /// not be shared as the object of its definition: the definition itself,
-    /// converted from the document, is whole.
+    /// where content belongs. An alias still reads as that, and aliases still
+    /// share the object built from it, so a bomb is converted once. But a
+    /// definition converted from the document is whole, and must then be
+    /// built on its own instead of reusing what an alias left in the cache.
     pub(crate) fn expansions_are_whole(&self) -> bool {
         !self.cut_short
     }

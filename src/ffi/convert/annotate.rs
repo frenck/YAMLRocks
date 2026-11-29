@@ -206,16 +206,17 @@ fn annotate_node_cached_inner(
             annotate_numbers,
             cache,
         )?;
-        if anchors.expansions_are_whole() {
-            cache.insert(definition, obj.clone_ref(py));
-        }
+        cache.insert(definition, obj.clone_ref(py));
         return Ok(obj);
     }
 
     // A definition an alias already converted (a key anchored after the value
     // that refers to it) is that same object, not a second one.
+    // Unless an alias limit cut an expansion short: what the alias left behind
+    // may then be truncated, and the definition is built whole instead.
     let definition = anchors.definition_of(node);
-    if let Some(obj) = definition.and_then(|id| cache.get(&id)) {
+    let reusable = definition.filter(|_| anchors.expansions_are_whole());
+    if let Some(obj) = reusable.and_then(|id| cache.get(&id)) {
         return Ok(obj.clone_ref(py));
     }
 
@@ -501,14 +502,13 @@ fn node_to_python_with_tags_cached_inner(
         // See `annotate_node_cached_inner`: record the fallback object under its
         // definition, so a tag handler runs once per definition.
         let obj = node_to_python_with_tags_cached(py, target, schema, tags, anchors, cache)?;
-        if anchors.expansions_are_whole() {
-            cache.insert(definition, obj.clone_ref(py));
-        }
+        cache.insert(definition, obj.clone_ref(py));
         return Ok(obj);
     }
 
     let definition = anchors.definition_of(node);
-    if let Some(obj) = definition.and_then(|id| cache.get(&id)) {
+    let reusable = definition.filter(|_| anchors.expansions_are_whole());
+    if let Some(obj) = reusable.and_then(|id| cache.get(&id)) {
         return Ok(obj.clone_ref(py));
     }
 

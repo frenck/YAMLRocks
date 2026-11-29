@@ -115,16 +115,17 @@ fn node_to_python_cached_inner(
         // redefined name. Record the object here, so the next alias of this
         // definition gets the same instance.
         let obj = node_to_python_cached(py, target, schema, resolve_timestamps, anchors, cache);
-        if anchors.expansions_are_whole() {
-            cache.insert(definition, obj.clone_ref(py));
-        }
+        cache.insert(definition, obj.clone_ref(py));
         return obj;
     }
 
     // A definition an alias already converted (a key anchored after the value
     // that refers to it) is that same object, not a second one.
+    // Unless an alias limit cut an expansion short: what the alias left behind
+    // may then be truncated, and the definition is built whole instead.
     let definition = anchors.definition_of(node);
-    if let Some(obj) = definition.and_then(|id| cache.get(&id)) {
+    let reusable = definition.filter(|_| anchors.expansions_are_whole());
+    if let Some(obj) = reusable.and_then(|id| cache.get(&id)) {
         return obj.clone_ref(py);
     }
 

@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::parser::ParseOptions;
-use crate::roundtrip::ast::{EmptyDocuments, IncludeSource, NodeTag, YamlNode, YamlNodeKind};
+use crate::roundtrip::ast::{
+    EmptyDocuments, IncludeSource, IncludedStream, NodeTag, YamlNode, YamlNodeKind,
+};
 use crate::roundtrip::composer::compose_with_file_id;
 use crate::scanner::{ScalarStyle, Span};
 
@@ -245,17 +247,10 @@ impl IncludeResolver {
 
             // So do the root's `%YAML` and `%TAG` directives and its `---`:
             // without them a `!e!secret` root is written back with a handle
-            // nothing defines. A root that is one included file is the
-            // exception. It is that file's own root, and carries that file's
-            // directives for its write-back.
-            let is_one_included_file = root
-                .source
-                .as_ref()
-                .is_some_and(|source| source.target_file_id.is_some());
-            if !is_one_included_file {
-                root.directives = directives;
-                root.explicit_start = explicit_start;
-            }
+            // nothing defines. An included file's own are on its include
+            // source, so they do not collide.
+            root.directives = directives;
+            root.explicit_start = explicit_start;
             resolved.push(root);
         }
         Ok(resolved)
@@ -357,7 +352,14 @@ impl IncludeResolver {
         let mut new_stack = stack.to_vec();
         new_stack.push((include_path, node.span.line));
 
-        let mut resolved = if let Some(first) = nodes.into_iter().next() {
+        // The file's directives and its `---` belong to the file's own stream,
+        // like its empty documents. They move to the include source, so the
+        // resolved node is free to carry those of the stream it lands in.
+        let mut file_directives = Vec::new();
+        let mut file_explicit_start = false;
+        let mut resolved = if let Some(mut first) = nodes.into_iter().next() {
+            file_directives = std::mem::take(&mut first.directives);
+            file_explicit_start = std::mem::take(&mut first.explicit_start);
             self.resolve_node(first, &new_stack)?
         } else {
             // An empty included file normalizes to an empty mapping, matching
@@ -369,9 +371,12 @@ impl IncludeResolver {
             tag: directive_tag(node, "!include"),
             target: filename,
             target_file_id: Some(file_id),
-            // The included file's own empty documents, replayed when that file
-            // is written back.
-            empty_documents: file_empty_documents,
+            // Replayed when the included file itself is written back.
+            file_stream: IncludedStream::of(
+                file_empty_documents,
+                file_directives,
+                file_explicit_start,
+            ),
         });
         Ok(resolved)
     }
@@ -418,7 +423,7 @@ impl IncludeResolver {
             tag: directive_tag(node, "!include_dir_named"),
             target: dirname,
             target_file_id: None,
-            empty_documents: None,
+            file_stream: None,
         });
         Ok(result)
     }
@@ -455,7 +460,7 @@ impl IncludeResolver {
             tag: directive_tag(node, "!include_dir_list"),
             target: dirname,
             target_file_id: None,
-            empty_documents: None,
+            file_stream: None,
         });
         Ok(result)
     }
@@ -581,7 +586,7 @@ impl IncludeResolver {
             tag: directive_tag(node, "!include_dir_merge_named"),
             target: dirname,
             target_file_id: None,
-            empty_documents: None,
+            file_stream: None,
         });
         Ok(merged_node)
     }
@@ -611,7 +616,7 @@ impl IncludeResolver {
             tag: directive_tag(node, "!include_dir_merge_list"),
             target: dirname,
             target_file_id: None,
-            empty_documents: None,
+            file_stream: None,
         });
         Ok(merged_node)
     }

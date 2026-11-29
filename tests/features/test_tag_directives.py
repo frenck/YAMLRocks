@@ -386,3 +386,49 @@ def test_duplicate_key_check_counts_a_custom_tag_as_part_of_the_key(src, is_dupl
                 yamlrocks.loads(src, option=option | strict)
         else:
             yamlrocks.loads(src, option=option | strict)
+
+
+@pytest.mark.parametrize(
+    ("root", "child", "root_after", "child_after"),
+    [
+        pytest.param(
+            "%TAG !e! !\n---\n!e!include part.yaml\n",
+            "x: 1\n",
+            b"%TAG !e! !\n---\n!e!include part.yaml\n",
+            b"x: 2\n",
+            id="root-has-a-tag-directive",
+        ),
+        pytest.param(
+            "!include part.yaml\n",
+            "%YAML 1.2\n---\nx: 1\n",
+            b"!include part.yaml\n",
+            b"%YAML 1.2\n---\nx: 2\n",
+            id="included-file-has-a-header",
+        ),
+        pytest.param(
+            "%TAG !e! !\n---\n!e!include part.yaml\n",
+            "%YAML 1.2\n---\nx: 1\n",
+            b"%TAG !e! !\n---\n!e!include part.yaml\n",
+            b"%YAML 1.2\n---\nx: 2\n",
+            id="both-have-a-header",
+        ),
+    ],
+)
+def test_a_root_include_keeps_each_files_own_header(
+    include_dir, root, child, root_after, child_after
+):
+    """Editing through a root ``!include`` writes each file back with its own directives."""
+    part = include_dir / "part.yaml"
+    part.write_text(child)
+    path = include_dir / "root.yaml"
+    path.write_text(root)
+    option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES
+    doc = yamlrocks.load(path, option=option)
+    doc["x"] = 2
+
+    assert doc.to_yaml() == root_after
+    assert yamlrocks.dump_includes_map(doc) == {str(part): child_after}
+
+    part.write_bytes(child_after)
+    path.write_bytes(root_after)
+    assert yamlrocks.load(path, option=yamlrocks.OPT_INCLUDES) == {"x": 2}

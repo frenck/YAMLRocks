@@ -507,11 +507,50 @@ pub struct IncludeSource {
     /// The `file_id` of the file the resolved content was loaded from. For
     /// directory includes (which span multiple files) this is `None`.
     pub target_file_id: Option<u32>,
-    /// The empty documents around the included file's root, in that file's
-    /// own stream. Kept here rather than on the node, whose
-    /// [`YamlNode::empty_documents`] belong to the stream the node sits in, so
-    /// they are replayed only when the included file itself is written back.
+    /// What the included file's own stream holds around its root, when there
+    /// is any of it. See [`IncludedStream`].
+    pub file_stream: Option<Box<IncludedStream>>,
+}
+
+/// The parts of an included file's stream that sit around its root: the empty
+/// documents, the `%YAML` and `%TAG` directives, and the `---` that opens it.
+///
+/// A root node carries these for the stream it sits in. An included root sits
+/// in the including stream, so its own file's parts are kept here, on its
+/// include source, and are put back only when that file is written back. At
+/// the root of the including file the two would otherwise fight over the same
+/// fields: `--- !include other.yaml` has a `---` of its own, and so may
+/// `other.yaml`.
+///
+/// Boxed on the source, so a node pays one pointer for it, and only an include
+/// whose file has any of these allocates.
+#[derive(Debug, Clone, Default)]
+pub struct IncludedStream {
+    /// The empty documents around the file's root.
     pub empty_documents: Option<Box<EmptyDocuments>>,
+    /// The file's directives, as [`YamlNode::directives`] holds them.
+    pub directives: Vec<String>,
+    /// Whether the file opens its root with a `---`.
+    pub explicit_start: bool,
+}
+
+impl IncludedStream {
+    /// The stream parts of an included file, or `None` when it has none to
+    /// keep: the usual file, which is just its root.
+    pub fn of(
+        empty_documents: Option<Box<EmptyDocuments>>,
+        directives: Vec<String>,
+        explicit_start: bool,
+    ) -> Option<Box<Self>> {
+        if empty_documents.is_none() && directives.is_empty() && !explicit_start {
+            return None;
+        }
+        Some(Box::new(Self {
+            empty_documents,
+            directives,
+            explicit_start,
+        }))
+    }
 }
 
 #[cfg(test)]

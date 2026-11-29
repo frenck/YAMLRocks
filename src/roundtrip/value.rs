@@ -121,10 +121,10 @@ fn node_to_python_cached_inner(
 
     // A definition an alias already converted (a key anchored after the value
     // that refers to it) is that same object, not a second one.
-    // Unless an alias limit cut an expansion short: what the alias left behind
+    // Unless an alias limit cut its expansion short: what the alias left behind
     // may then be truncated, and the definition is built whole instead.
     let definition = anchors.definition_of(node);
-    let reusable = definition.filter(|_| anchors.expansions_are_whole());
+    let reusable = definition.filter(|&id| anchors.expansion_is_whole(id));
     if let Some(obj) = reusable.and_then(|id| cache.get(&id)) {
         return obj.clone_ref(py);
     }

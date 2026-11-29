@@ -309,3 +309,15 @@ def test_copy_cut_short_by_the_alias_limit_is_not_shared(
     assert yamlrocks.loads(src)["z"][1] == expected
     _, direct = yamlrocks.loads(src, option=RT)["z"].to_dict()
     assert direct == expected
+
+
+def test_an_unrelated_deep_chain_does_not_stop_sharing() -> None:
+    """A chain past the alias limit elsewhere leaves other definitions shared."""
+    chain = "c0: &c0 [1]\n" + "".join(
+        f"c{i}: &c{i} [*c{i - 1}]\n" for i in range(1, 103)
+    )
+    src = f"a: &x [1]\nb: &x [2]\ny: &y [*x]\nz: [*y, *x, *x]\n{chain}"
+    inner, first, second = yamlrocks.loads(src, option=RT)["z"].to_dict()
+    assert first == [2]
+    assert first is second
+    assert inner[0] is first

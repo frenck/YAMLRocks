@@ -591,11 +591,12 @@ pub struct AnchorMap<'a> {
     /// Each node inside `expanded` that is a copy of a redefined name's
     /// definition, to that definition. A copy carries at most the anchor name,
     /// which for a redefined name does not say which definition it is.
-    /// Addresses are stable: `expanded` is never changed after it is built.
+    /// Addresses are stable: `expanded` is filled to its reserved size and
+    /// never changed after that.
     redefined_copies: HashMap<*const YamlNode, DefinitionId>,
-    /// Whether an alias limit cut an expansion short. See
-    /// [`AnchorMap::expansions_are_whole`].
-    cut_short: bool,
+    /// Whether an alias limit cut the expansion of each definition short, by
+    /// [`DefinitionId`]. See [`AnchorMap::expansion_is_whole`].
+    cut_short: Vec<bool>,
 }
 
 impl AnchorMap<'_> {
@@ -626,14 +627,14 @@ impl AnchorMap<'_> {
         self.redefined_copies.get(&node_address(node)).copied()
     }
 
-    /// Whether every expansion holds the whole value of its definition. An
+    /// Whether the expansion of `definition` holds its whole value. An
     /// expansion that ran into the hop limit or the node budget has a null
     /// where content belongs. An alias still reads as that, and aliases still
-    /// share the object built from it, so a bomb is converted once. But a
+    /// share the object built from it, so a bomb is converted once. But the
     /// definition converted from the document is whole, and must then be
     /// built on its own instead of reusing what an alias left in the cache.
-    pub(crate) fn expansions_are_whole(&self) -> bool {
-        !self.cut_short
+    pub(crate) fn expansion_is_whole(&self, definition: DefinitionId) -> bool {
+        !self.cut_short[definition]
     }
 
     /// Give up the expanded definitions, so a caller can drop them without
@@ -652,17 +653,25 @@ pub fn build_anchor_map(nodes: &[YamlNode]) -> AnchorMap<'_> {
     // One set of limits shared across all definitions: a bomb cannot escape
     // the node budget by spreading its expansion over many anchors.
     let mut limits = ExpansionLimits::new();
-    let expanded = index
-        .definitions
-        .iter()
-        .map(|definition| expand_aliases(definition, &index, 0, &mut limits))
-        .collect::<Vec<_>>();
+    let mut expanded = Vec::with_capacity(index.definitions.len());
+    let mut cut_short = Vec::with_capacity(index.definitions.len());
+    for definition in &index.definitions {
+        limits.cut_short = false;
+        expanded.push(expand_aliases(definition, &index, 0, &mut limits));
+        cut_short.push(limits.cut_short);
+    }
 
     // A cut expansion has a null where its definition has content, so no copy
-    // in it can be trusted to be its definition. Nothing is recorded then.
+    // in it can be trusted to be its definition. A whole one is walked.
     let mut redefined_copies = HashMap::new();
-    if !index.redefined.is_empty() && !limits.cut_short {
-        for (definition, expansion) in index.definitions.iter().zip(&expanded) {
+    if !index.redefined.is_empty() {
+        let whole = index
+            .definitions
+            .iter()
+            .zip(&expanded)
+            .zip(&cut_short)
+            .filter(|(_, cut)| !**cut);
+        for ((definition, expansion), _) in whole {
             record_redefined_copies(definition, expansion, &index, &mut redefined_copies);
         }
     }
@@ -670,13 +679,13 @@ pub fn build_anchor_map(nodes: &[YamlNode]) -> AnchorMap<'_> {
         index,
         expanded,
         redefined_copies,
-        cut_short: limits.cut_short,
+        cut_short,
     }
 }
 
 /// Record every node of `expansion` that is a copy of a redefined name's
 /// definition. `original` is the node `expansion` was expanded from, and no
-/// limit cut the expansion short. So the two have the same shape, except that
+/// limit cut this expansion short. So the two have the same shape, except that
 /// an alias in the original stands where the copy of its definition sits in
 /// the expansion.
 fn record_redefined_copies(

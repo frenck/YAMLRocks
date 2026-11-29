@@ -53,7 +53,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // a symlink, so the staged content is never written through one. The temp
     // must share the directory (and thus the filesystem) so the later rename is a
     // cheap atomic metadata operation, not a cross-device copy.
-    let kept_mode = existing_mode(path);
+    let kept_mode = existing_mode(path)?;
     let pid = std::process::id();
     let (tmp_path, mut file) = loop {
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -85,22 +85,30 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// replaces it takes over. `None` when there is nothing to keep: no file yet, or
 /// a symlink (never followed, its target is not ours to copy from), or a
 /// platform without Unix permissions.
+///
+/// Only a missing file counts as "no file yet". Any other failure to look at
+/// the target is returned: guessing default permissions there could replace a
+/// private file with a readable one.
 #[cfg(unix)]
-fn existing_mode(path: &Path) -> Option<u32> {
+fn existing_mode(path: &Path) -> io::Result<Option<u32>> {
     use std::os::unix::fs::PermissionsExt;
 
-    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     if !metadata.file_type().is_file() {
-        return None;
+        return Ok(None);
     }
     // Read, write and execute bits only: setuid, setgid and sticky are not
     // carried over to a file with new content.
-    Some(metadata.permissions().mode() & 0o777)
+    Ok(Some(metadata.permissions().mode() & 0o777))
 }
 
 #[cfg(not(unix))]
-fn existing_mode(_path: &Path) -> Option<u32> {
-    None
+fn existing_mode(_path: &Path) -> io::Result<Option<u32>> {
+    Ok(None)
 }
 
 /// Create the temporary file at `candidate`, failing if the name is taken.

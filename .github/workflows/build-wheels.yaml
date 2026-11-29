@@ -11,10 +11,10 @@ name: Build wheels
 #
 # Native legs (Linux x86_64, Windows, macOS) build the wheel with maturin and
 # then install that exact wheel and run the suite against it, split by CPython
-# version so each job's interpreter matches the wheel it tests. The cross/
-# emulated legs (other Linux arches, musllinux) run only when `full` is true and
-# are built under QEMU; the testable ones run the suite against the wheel in an
-# emulated container.
+# version so each job's interpreter matches the wheel it tests. The other Linux
+# arches and musllinux run only when `full` is true. aarch64 builds and tests
+# natively on an Arm runner; armv7 and ppc64le run the suite against the wheel
+# in a QEMU-emulated container.
 
 # yamllint disable-line rule:truthy
 on:
@@ -205,20 +205,25 @@ jobs:
           name: wheels-macos-${{ matrix.platform.target }}-cp${{ matrix.python }}
           path: dist
 
-  # Cross-built Linux arches. Only runs on the full matrix. Every wheel is
-  # tested: aarch64/armv7/ppc64le install the built wheel and run the suite in an
-  # emulated container (the x86_64 host cannot import them), while i686 runs the
-  # suite in a 32-bit container natively on the x86_64 host (no QEMU needed).
+  # The other Linux arches. Only runs on the full matrix. Every wheel is tested:
+  # aarch64 natively on an Arm runner, armv7/ppc64le by installing the built
+  # wheel and running the suite in an emulated container (the x86_64 host cannot
+  # import them), and i686 in a 32-bit container natively on the x86_64 host (no
+  # QEMU needed).
   linux-cross:
-    name: Linux ${{ matrix.target }} (emulated)
+    name: Linux ${{ matrix.target }}
     if: inputs.full
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        target: [aarch64, armv7, ppc64le]
+        target: [armv7, ppc64le]
         runner: [ubuntu-26.04]
         include:
+          # Native Arm runner, no QEMU. Under emulation this leg ran the suite
+          # for eight minutes and was the slowest job of the whole run.
+          - target: aarch64
+            runner: ubuntu-26.04-arm
           # i686 builds in the CentOS 7 based manylinux2014 image, where
           # maturin-action installs libatomic with yum. Since the move to
           # ubuntu-26.04 runners, that container cannot resolve vault.centos.org
@@ -237,6 +242,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: matrix.target == 'aarch64'
       - name: 🏗 Set package version from release tag
         if: inputs.release-tag != ''
         shell: bash
@@ -250,15 +257,19 @@ jobs:
           # aarch64 also builds the free-threaded wheels (cp314t, cp315t): it is
           # the only 64-bit arch here, and free-threaded CPython exists only on
           # 64-bit. armv7 and ppc64le have no free-threaded build. The
-          # free-threaded wheels are build-only (shipped, not run): a free-threaded
-          # interpreter is not readily available in the emulated container, and
-          # free-threaded runtime behaviour is already exercised natively on x86_64.
+          # free-threaded wheels are build-only (shipped, not run), as
+          # free-threaded runtime behaviour is already exercised on x86_64.
           args: "--release --locked --out dist --interpreter '3.12 3.13 3.14 3.15${{ matrix.target == 'aarch64' && ' 3.14t 3.15t' || '' }}'"
           manylinux: auto
+      - name: 🧪 Test the built wheel (aarch64, native)
+        # The Arm runner imports the wheel directly, so this is the same test
+        # the native legs run, against the cp314 wheel for the job's CPython.
+        if: matrix.target == 'aarch64'
+        shell: bash
+        run: bash .github/scripts/test_wheel.sh
       - name: 🧪 Test the built wheel under emulation
-        # aarch64/armv7/ppc64le install the manylinux wheel and run the full
-        # suite in an emulated container (i686 is handled natively in the next
-        # step instead, no QEMU needed for 32-bit on an x86_64 host).
+        # armv7/ppc64le install the manylinux wheel and run the full suite in an
+        # emulated container (aarch64 and i686 are tested natively instead).
         #
         # This runs against the container's default CPython (one version), not
         # all three that were built. That is deliberate: the purpose here is to
@@ -274,7 +285,7 @@ jobs:
         # available in-container. The suite does not import these at collection
         # time, so latest is fine for an arch smoke. (The old tests-arch.yaml did
         # the same.)
-        if: matrix.target != 'x86'
+        if: matrix.target == 'armv7' || matrix.target == 'ppc64le'
         uses: uraimo/run-on-arch-action@9893a0f995e5148dcc313ba661820f3992cffcc1 # v3.3
         with:
           arch: ${{ matrix.target }}
@@ -317,15 +328,16 @@ jobs:
 
   # musllinux (Alpine) wheels. Only on the full matrix. Importing a musl wheel
   # needs a musl runtime, so every shipped musl wheel is installed and the suite
-  # is run against it under Alpine: x86_64 natively, aarch64 and armv7 in an
-  # emulated Alpine container. musllinux i686 is the one wheel that stays
-  # build-only: unlike manylinux i686 (tested natively above), pyyaml ships no
-  # musllinux i686 wheel, so a test container would have to compile it under a
-  # 32-bit musl toolchain.
+  # is run against it under Alpine: x86_64 and aarch64 natively (aarch64 on an
+  # Arm runner), armv7 in an emulated Alpine container. musllinux i686 is the
+  # one wheel that stays build-only: unlike manylinux i686 (tested natively
+  # above), pyyaml ships no musllinux i686 wheel, so a test container would have
+  # to compile it under a 32-bit musl toolchain.
   musllinux:
     name: musllinux ${{ matrix.target }}
     if: inputs.full
-    runs-on: ubuntu-26.04
+    # aarch64 on an Arm runner, so its suite runs natively instead of under QEMU.
+    runs-on: ${{ matrix.target == 'aarch64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
     strategy:
       fail-fast: false
       matrix:
@@ -359,16 +371,18 @@ jobs:
           # free-threaded runtime behaviour is exercised natively on x86_64.
           args: "--release --locked --out dist --interpreter '3.12 3.13 3.14 3.15${{ (matrix.target == 'x86_64' || matrix.target == 'aarch64') && ' 3.14t 3.15t' || '' }}'"
           manylinux: musllinux_1_2
-      - name: 🧪 Test the built wheel on Alpine (musl, native x86_64)
-        # Native musl runtime, no emulation. Tests the image's CPython (one
-        # version) for the same reason as the emulated legs: arch/libc behaviour
-        # is version-independent and every version is covered by the native legs.
+      - name: 🧪 Test the built wheel on Alpine (musl, native)
+        # Native musl runtime, no emulation; the image is multi-arch, so the
+        # aarch64 job on the Arm runner pulls its arm64 variant. Tests the
+        # image's CPython (one version) for the same reason as the emulated
+        # legs: arch/libc behaviour is version-independent and every version is
+        # covered by the native legs.
         # python:3.15-alpine, pinned by digest (Renovate keeps it current). Both
         # pip installs are pinned for OpenSSF Scorecard: the test deps via a
         # hash-pinned requirements file (the same versions the native legs use),
         # and the wheel by its built .whl path (Scorecard exempts a .whl file; a
         # bare package name would be flagged as unpinned).
-        if: matrix.target == 'x86_64'
+        if: matrix.target == 'x86_64' || matrix.target == 'aarch64'
         shell: bash
         run: |
           docker run --rm -v "${PWD}:/io" -w /io \
@@ -381,7 +395,7 @@ jobs:
               pytest -q
             '
       - name: 🧪 Test the built wheel on Alpine (musl, emulated)
-        # aarch64/armv7 musl wheels run the suite in an emulated Alpine container.
+        # armv7 musl wheels run the suite in an emulated Alpine container.
         # pyyaml comes from Alpine's py3-yaml (a prebuilt musl package) so nothing
         # has to compile under QEMU; pytest is pure Python via pip. Installs into
         # the system interpreter (--break-system-packages) since Alpine marks it
@@ -397,7 +411,7 @@ jobs:
         # apk py3-yaml, rather than the digest-pinned python:alpine image, is
         # deliberate: it gives a prebuilt musl pyyaml and avoids compiling it
         # under QEMU on armv7.
-        if: matrix.target == 'aarch64' || matrix.target == 'armv7'
+        if: matrix.target == 'armv7'
         uses: uraimo/run-on-arch-action@9893a0f995e5148dcc313ba661820f3992cffcc1 # v3.3
         with:
           arch: ${{ matrix.target }}

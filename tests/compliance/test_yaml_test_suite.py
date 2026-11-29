@@ -18,7 +18,15 @@ filesystem markers, with no recorded baseline of known failures:
 A multi-document input is checked both ways: ``loads`` resolves the first
 document (matched against the first canonical value), and ``loads_all`` resolves
 the whole stream (matched value-for-value against every canonical value), so a
-regression in document 2 or later cannot hide. A regression simply fails the
+regression in document 2 or later cannot hide.
+
+The other load paths (round-trip, annotated, includes, secrets, env-var, the
+``loads_all`` variants, PyYAML compat) do not all share the fast decoder, so a
+matrix runs each of them against every case too: an invalid case must be
+rejected, a valid one must load to its canonical JSON. The pairs a path gets
+wrong today are listed below as strict expected failures.
+
+A regression simply fails the
 relevant assertion, which is the point; a spec-valid construct yamlrocks ever
 chooses not to support would be marked with an explicit ``pytest.mark.xfail``
 here, not hidden in a baseline file.
@@ -29,6 +37,8 @@ from __future__ import annotations
 import json
 import math
 import pathlib
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 
@@ -69,6 +79,7 @@ JSON_IDS = [
     for c, cid in zip(CASES, CASE_IDS, strict=True)
     if cid not in _ERROR_IDS and (c / "in.json").exists()
 ]
+_JSON_ID_SET = set(JSON_IDS)
 
 
 def case_bytes(case_id: str) -> bytes:
@@ -122,6 +133,136 @@ def canonical_json_all(case_id: str) -> list:
             return values
         value, index = decoder.raw_decode(text, index)
         values.append(value)
+
+
+def _load_from_file(option: int) -> Callable[[bytes, pathlib.Path], Any]:
+    """A loader that writes the case to disk and loads it with ``load(path)``."""
+
+    def load(source: bytes, tmp_path: pathlib.Path) -> Any:
+        path = tmp_path / "in.yaml"
+        path.write_bytes(source)
+        return yamlrocks.load(path, option=option)
+
+    return load
+
+
+# The load paths beyond plain ``loads``. They do not all share one grammar
+# implementation: the round-trip composer and the tag-resolving AST path take a
+# different route through the reader than the fast decoder, so each one is run
+# against the whole suite. Plain ``loads`` keeps its own tests above.
+LOAD_PATHS: dict[str, Callable[[bytes, pathlib.Path], Any]] = {
+    "loads_all": lambda source, _: yamlrocks.loads_all(source),
+    "round_trip": lambda source, _: yamlrocks.loads(
+        source, option=yamlrocks.OPT_ROUND_TRIP
+    ),
+    "round_trip_all": lambda source, _: yamlrocks.loads_all(
+        source, option=yamlrocks.OPT_ROUND_TRIP
+    ),
+    "annotated": lambda source, _: yamlrocks.loads(
+        source, option=yamlrocks.OPT_ANNOTATED
+    ),
+    "annotated_all": lambda source, _: yamlrocks.loads_all(
+        source, option=yamlrocks.OPT_ANNOTATED
+    ),
+    "secrets": lambda source, tmp_path: yamlrocks.loads(
+        source, option=yamlrocks.OPT_SECRETS, include_dir=tmp_path
+    ),
+    "env_var": lambda source, _: yamlrocks.loads(source, option=yamlrocks.OPT_ENV_VAR),
+    "includes": _load_from_file(yamlrocks.OPT_INCLUDES),
+    "includes_round_trip": _load_from_file(
+        yamlrocks.OPT_INCLUDES | yamlrocks.OPT_ROUND_TRIP
+    ),
+    "includes_annotated": _load_from_file(
+        yamlrocks.OPT_INCLUDES | yamlrocks.OPT_ANNOTATED
+    ),
+    # PyYAML compat rejects a second document and reads with the 1.1 schema, so
+    # it only takes part in the invalid-case matrix.
+    "pyyaml_compat": lambda source, _: yamlrocks.loads(
+        source, option=yamlrocks.OPT_PYYAML_COMPAT
+    ),
+}
+# The paths that return one value per document rather than the first one.
+STREAM_PATHS = {"loads_all", "round_trip_all", "annotated_all"}
+# The paths whose data the valid-case matrix compares to the canonical JSON.
+# Plain ``loads_all`` already has its own canonical JSON test above.
+VALID_PATHS = sorted(set(LOAD_PATHS) - {"loads_all", "pyyaml_compat"})
+
+# Invalid cases a path accepts today: (case id, paths, reason). These are the
+# composer-based paths, which skip the stream-level checks the fast decoder
+# makes. The shared stream validator (Route A) is expected to empty this list.
+# The tests run these pairs as strict expected failures, so a pair that starts
+# being rejected fails until its entry is removed: the list can only shrink.
+_COMPOSER_PATHS = (
+    "env_var",
+    "includes",
+    "includes_round_trip",
+    "round_trip",
+    "round_trip_all",
+    "secrets",
+)
+ACCEPTED_INVALID_CASES: list[tuple[str, tuple[str, ...], str]] = [
+    ("9MMA", _COMPOSER_PATHS, "a %YAML directive with no document after it"),
+    ("B63P", _COMPOSER_PATHS, "a %YAML directive followed by ... and no document"),
+    ("BD7L", _COMPOSER_PATHS, "a mapping after a top-level sequence"),
+    ("BS4K", _COMPOSER_PATHS, "a second plain scalar line after a comment"),
+    ("GT5M", _COMPOSER_PATHS, "a lone anchor line inside a top-level sequence"),
+    ("H7TQ", _COMPOSER_PATHS, "extra words on a %YAML directive"),
+    ("KS4U", _COMPOSER_PATHS, "a scalar after a closed flow sequence"),
+    ("MUS6/00", _COMPOSER_PATHS, "a comment glued to a %YAML directive version"),
+    ("QLJ7", _COMPOSER_PATHS, "a %TAG handle used past the document defining it"),
+    ("SF5V", _COMPOSER_PATHS, "a duplicate %YAML directive"),
+    ("TD5N", _COMPOSER_PATHS, "a scalar after a top-level sequence"),
+]
+
+# Invalid cases a path accepts by documented design, so they stay. This list is
+# not for Route A: ``OPT_PYYAML_COMPAT`` accepts unindented flow content on
+# purpose, the way PyYAML does (see the options reference).
+DOCUMENTED_LENIENT_CASES: list[tuple[str, tuple[str, ...], str]] = [
+    ("9C9N", ("pyyaml_compat",), "unindented flow sequence, accepted like PyYAML"),
+    ("VJP3/00", ("pyyaml_compat",), "unindented flow mapping, accepted like PyYAML"),
+]
+
+_EXPECTED_ACCEPTED = {
+    (case_id, path): reason
+    for case_id, paths, reason in ACCEPTED_INVALID_CASES + DOCUMENTED_LENIENT_CASES
+    for path in paths
+}
+
+
+def _error_matrix() -> list:
+    """Every (path, invalid case) pair, with the known accepted ones marked."""
+    params = []
+    for path in LOAD_PATHS:
+        for case_id in ERROR_IDS:
+            marks = []
+            if reason := _EXPECTED_ACCEPTED.get((case_id, path)):
+                # A missing rejection fails inside ``pytest.raises`` with
+                # ``Failed``; any other exception is a new bug, not this one.
+                marks.append(
+                    pytest.mark.xfail(
+                        strict=True, raises=pytest.fail.Exception, reason=reason
+                    )
+                )
+            params.append(
+                pytest.param(path, case_id, marks=marks, id=f"{path}:{case_id}")
+            )
+    return params
+
+
+def _valid_matrix() -> list:
+    """Every (path, valid case) pair the valid-case matrix exercises."""
+    return [
+        pytest.param(path, case_id, id=f"{path}:{case_id}")
+        for path in VALID_PATHS
+        for case_id in VALID_IDS
+    ]
+
+
+def _plain(value: Any) -> Any:
+    """A loaded value as plain data: a round-trip document becomes its snapshot."""
+    if isinstance(value, yamlrocks.YAMLRocksDocument):
+        return value.to_dict()
+    return value
 
 
 @pytest.mark.parametrize("case_id", VALID_IDS)
@@ -179,6 +320,60 @@ def test_error_case_is_rejected(case_id):
     """
     with pytest.raises(yamlrocks.YAMLRocksDecodeError):
         yamlrocks.loads(case_bytes(case_id))
+
+
+@pytest.mark.parametrize(("path", "case_id"), _error_matrix())
+def test_error_case_is_rejected_on_every_load_path(path, case_id, tmp_path):
+    """Every invalid case is rejected with a decode error on every load path."""
+    with pytest.raises(yamlrocks.YAMLRocksDecodeError):
+        LOAD_PATHS[path](case_bytes(case_id), tmp_path)
+
+
+@pytest.mark.parametrize(("path", "case_id"), _valid_matrix())
+def test_valid_case_loads_on_every_load_path(path, case_id, tmp_path):
+    """Every valid case loads on every load path, to its canonical JSON if any.
+
+    A stream path is compared document by document. A round-trip ``loads`` of a
+    multi-document stream reads as a list of its non-empty documents, a shape
+    the canonical JSON cannot express, so its data is left to ``round_trip_all``.
+    """
+    value = LOAD_PATHS[path](case_bytes(case_id), tmp_path)
+    if case_id not in _JSON_ID_SET:
+        return
+
+    if path in STREAM_PATHS:
+        got = [_plain(document) for document in value]
+        want = canonical_json_all(case_id)
+        assert len(got) == len(want), (
+            f"{case_id}: loaded {len(got)} documents, canonical JSON has {len(want)}"
+        )
+        assert all(yaml_equal(g, w) for g, w in zip(got, want, strict=True)), (
+            f"{case_id} does not match its canonical JSON on {path}"
+        )
+        return
+
+    if isinstance(value, yamlrocks.YAMLRocksDocument):
+        if len(canonical_json_all(case_id)) != 1:
+            return
+        # A stream of only empty documents reads as ``[]`` through
+        # ``to_dict()``, by design (tests/roundtrip/test_empty_documents.py).
+        if canonical_json(case_id) is None and value.to_dict() == []:
+            return
+
+    assert yaml_equal(_plain(value), canonical_json(case_id)), (
+        f"{case_id} does not match its canonical JSON on {path}"
+    )
+
+
+def test_expected_failure_lists_name_real_pairs():
+    """Every listed pair names a real invalid case and a real load path."""
+    for case_id, path in _EXPECTED_ACCEPTED:
+        assert case_id in _ERROR_IDS, f"{case_id} is not an invalid suite case"
+        assert path in LOAD_PATHS, f"{path} is not a load path"
+
+    for entries in (ACCEPTED_INVALID_CASES, DOCUMENTED_LENIENT_CASES):
+        case_ids = [case_id for case_id, _, _ in entries]
+        assert case_ids == sorted(set(case_ids)), "keep the list sorted and unique"
 
 
 def test_suite_is_fully_checked_out():

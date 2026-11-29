@@ -194,3 +194,45 @@ def test_include_load_resolves_the_nearest_definition(tmp_path: Any) -> None:
     option = yamlrocks.OPT_INCLUDES | RT
     assert yamlrocks.load(path, option=option)["d"] == 2
     assert yamlrocks.load(path, option=yamlrocks.OPT_INCLUDES) == yamlrocks.loads(src)
+
+
+def test_aliases_read_on_their_own_share_one_object() -> None:
+    """Two aliases of a redefined anchor, read without it, are one object."""
+    src = "a: &x [1]\nb: &x [2]\nc: [*x, *x]\n"
+    first, second = yamlrocks.loads(src, option=RT)["c"].to_dict()
+    assert first == [2]
+    assert first is second
+
+
+def test_annotated_aliases_before_their_key_share_one_object() -> None:
+    """Aliases converted before the key they refer to are that key's one object."""
+    src = "a: &x first\nm: {&x second: [*x, *x]}\nc: *x\n"
+    data = yamlrocks.loads(src, option=yamlrocks.OPT_ANNOTATED)
+    (key,) = data["m"]
+    first, second = data["m"][key]
+    assert first is second
+    assert first is key
+    assert data["c"] is key
+
+
+def test_annotated_tag_handler_runs_once_for_a_redefined_key() -> None:
+    """A tagged key reached first through its aliases is handled once."""
+    calls: list[Any] = []
+
+    def handler(tag: str, value: Any) -> Any:
+        calls.append(value)
+        return value
+
+    src = "a: &x first\nm: {&x !t second: [*x, *x]}\nc: *x\n"
+    data = yamlrocks.loads(src, option=yamlrocks.OPT_ANNOTATED, tag_handler=handler)
+    assert data == {"a": "first", "m": {"second": ["second", "second"]}, "c": "second"}
+    assert calls == ["second"]
+
+
+def test_cursor_aliases_with_many_aliases_per_definition() -> None:
+    """Each definition lists exactly its own aliases, in document order."""
+    first = "".join(f"p{i}: *x\n" for i in range(50))
+    second = "".join(f"q{i}: *x\n" for i in range(50))
+    doc = yamlrocks.loads(f"a: &x 1\n{first}b: &x 2\n{second}", option=RT)
+    assert [alias.line for alias in doc.node["a"].aliases] == list(range(2, 52))
+    assert [alias.line for alias in doc.node["b"].aliases] == list(range(53, 103))

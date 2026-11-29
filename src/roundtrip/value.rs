@@ -111,7 +111,19 @@ fn node_to_python_cached_inner(
         if let Some(obj) = cache.get(&definition) {
             return obj.clone_ref(py);
         }
-        return node_to_python_cached(py, target, schema, resolve_timestamps, anchors, cache);
+        // The expansion is a clone, which `definition_of` does not recognise for a
+        // redefined name. Record the object here, so the next alias of this
+        // definition gets the same instance.
+        let obj = node_to_python_cached(py, target, schema, resolve_timestamps, anchors, cache);
+        cache.insert(definition, obj.clone_ref(py));
+        return obj;
+    }
+
+    // A definition an alias already converted (a key anchored after the value
+    // that refers to it) is that same object, not a second one.
+    let definition = anchors.definition_of(node);
+    if let Some(obj) = definition.and_then(|id| cache.get(&id)) {
+        return obj.clone_ref(py);
     }
 
     let obj = match &node.kind {
@@ -206,7 +218,7 @@ fn node_to_python_cached_inner(
     };
 
     // Record this anchor's object so a later alias yields the same instance.
-    if let Some(definition) = anchors.definition_of(node) {
+    if let Some(definition) = definition {
         cache.insert(definition, obj.clone_ref(py));
     }
     obj

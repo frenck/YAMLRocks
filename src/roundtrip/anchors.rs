@@ -187,19 +187,39 @@ pub(crate) fn alias_paths_of(root: &YamlNode, anchored: &YamlNode) -> Vec<Vec<Pa
         return Vec::new();
     };
     let mut aliases = Vec::new();
-    collect_alias_paths(root, name, &mut Vec::new(), &mut aliases);
 
     // The common case, one definition per name, needs no ordering walk at all.
     let index = AnchorIndex::build(std::slice::from_ref(root));
     if !index.is_redefined(name) {
+        collect_alias_paths(root, name, &mut Vec::new(), &mut aliases);
         return aliases;
     }
-    aliases.retain(|path| {
-        resolve_path(std::slice::from_ref(root), path)
-            .and_then(|alias| index.target(alias))
-            .is_some_and(|target| std::ptr::eq(target, anchored))
-    });
+    collect_alias_paths_to(root, anchored, &index, &mut Vec::new(), &mut aliases);
     aliases
+}
+
+/// Collect the path of every alias in `node` that `index` resolves to the
+/// definition `anchored`. Each alias is judged as the walk meets it, so a path
+/// is never looked up again.
+fn collect_alias_paths_to(
+    node: &YamlNode,
+    anchored: &YamlNode,
+    index: &AnchorIndex<'_>,
+    prefix: &mut Vec<PathSeg>,
+    out: &mut Vec<Vec<PathSeg>>,
+) {
+    if let YamlNodeKind::Alias(_) = &node.kind {
+        if index
+            .target(node)
+            .is_some_and(|target| std::ptr::eq(target, anchored))
+        {
+            out.push(prefix.clone());
+        }
+        return;
+    }
+    for_each_child(node, prefix, &mut |child, p| {
+        collect_alias_paths_to(child, anchored, index, p, out)
+    });
 }
 
 /// Collect the path of every `*name` alias referencing `name` in `node`.

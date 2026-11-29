@@ -193,7 +193,10 @@ fn annotate_node_cached_inner(
         if let Some(obj) = cache.get(&definition) {
             return Ok(obj.clone_ref(py));
         }
-        return annotate_node_cached(
+        // The expansion is a clone, which `definition_of` does not recognise for a
+        // redefined name. Record the object here, so the next alias of this
+        // definition gets the same instance and a tag handler runs once.
+        let obj = annotate_node_cached(
             py,
             target,
             paths,
@@ -202,7 +205,16 @@ fn annotate_node_cached_inner(
             anchors,
             annotate_numbers,
             cache,
-        );
+        )?;
+        cache.insert(definition, obj.clone_ref(py));
+        return Ok(obj);
+    }
+
+    // A definition an alias already converted (a key anchored after the value
+    // that refers to it) is that same object, not a second one.
+    let definition = anchors.definition_of(node);
+    if let Some(obj) = definition.and_then(|id| cache.get(&id)) {
+        return Ok(obj.clone_ref(py));
     }
 
     // Borrow the file path and provenance tags: the scalar branch only needs a
@@ -430,7 +442,7 @@ fn annotate_node_cached_inner(
 
     let obj = apply_tag_policy(py, node, obj, tags)?;
     // Record this anchor's object so a later alias yields the same instance.
-    if let Some(definition) = anchors.definition_of(node) {
+    if let Some(definition) = definition {
         cache.insert(definition, obj.clone_ref(py));
     }
     Ok(obj)
@@ -481,7 +493,16 @@ fn node_to_python_with_tags_cached_inner(
         if let Some(obj) = cache.get(&definition) {
             return Ok(obj.clone_ref(py));
         }
-        return node_to_python_with_tags_cached(py, target, schema, tags, anchors, cache);
+        // See `annotate_node_cached_inner`: record the fallback object under its
+        // definition, so a tag handler runs once per definition.
+        let obj = node_to_python_with_tags_cached(py, target, schema, tags, anchors, cache)?;
+        cache.insert(definition, obj.clone_ref(py));
+        return Ok(obj);
+    }
+
+    let definition = anchors.definition_of(node);
+    if let Some(obj) = definition.and_then(|id| cache.get(&id)) {
+        return Ok(obj.clone_ref(py));
     }
 
     let obj = match &node.kind {
@@ -546,7 +567,7 @@ fn node_to_python_with_tags_cached_inner(
     };
 
     let obj = apply_tag_policy(py, node, obj, tags)?;
-    if let Some(definition) = anchors.definition_of(node) {
+    if let Some(definition) = definition {
         cache.insert(definition, obj.clone_ref(py));
     }
     Ok(obj)

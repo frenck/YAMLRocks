@@ -375,6 +375,9 @@ def test_a_directory_include_root_is_written_back_with_its_directives(include_di
         ),
         pytest.param("!foo 5: a\n!bar 5: b\n", False, id="two-custom-tags"),
         pytest.param("!foo 5: a\n!foo 5: b\n", True, id="same-custom-tag"),
+        pytest.param(
+            "!foo:s a: one\n!foo s:a: two\n", False, id="colon-in-tag-and-value"
+        ),
     ],
 )
 def test_duplicate_key_check_counts_a_custom_tag_as_part_of_the_key(src, is_duplicate):

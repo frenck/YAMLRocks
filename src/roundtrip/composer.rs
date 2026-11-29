@@ -369,7 +369,11 @@ fn key_signature(node: &YamlNode, schema: Schema) -> String {
     // A custom tag is part of the key: `!a 5` and `!b 5` are two keys, as they
     // are for the fast decoder, which keeps the tag around the value.
     match node.resolved_tag() {
-        Some(tag) if crate::decode::is_custom_tag(tag) => format!("t:{tag}:{untagged}"),
+        // The length marks where the tag ends: a tag and a value can both
+        // hold a `:`, and `!a:s b` must not read as `!a` around `s:b`.
+        Some(tag) if crate::decode::is_custom_tag(tag) => {
+            format!("t:{}:{tag}:{untagged}", tag.len())
+        }
         _ => untagged,
     }
 }

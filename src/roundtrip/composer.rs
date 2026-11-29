@@ -248,7 +248,7 @@ fn check_node_duplicate_keys_inner(node: &YamlNode, schema: Schema) -> Result<()
             let mut seen: HashSet<String> = HashSet::with_capacity(pairs.len());
             for (key, val) in pairs {
                 let signature = key_signature(key, schema);
-                if signature != "s:<<" && !seen.insert(signature) {
+                if signature != MERGE_KEY_SIGNATURE && !seen.insert(signature) {
                     return Err(ScanError::new(
                         format!("duplicate mapping key: {}", key_display(key)),
                         key.span,
@@ -295,7 +295,7 @@ fn collect_node_duplicate_keys_inner(node: &YamlNode, schema: Schema, out: &mut 
             let mut seen: HashSet<String> = HashSet::with_capacity(pairs.len());
             for (key, val) in pairs {
                 let signature = key_signature(key, schema);
-                if signature != "s:<<" && !seen.insert(signature) {
+                if signature != MERGE_KEY_SIGNATURE && !seen.insert(signature) {
                     out.push(format!(
                         "duplicate mapping key '{}' at line {}, column {}; keeping the last value",
                         key_display(key),
@@ -357,12 +357,16 @@ fn collect_node_divergences(node: &YamlNode, schema: Schema, out: &mut Vec<Strin
     }
 }
 
+/// The [`key_signature`] of the string `<<`. A mapping may repeat a merge key,
+/// so the duplicate-key check lets this one through.
+const MERGE_KEY_SIGNATURE: &str = "s:2:<<";
+
 /// A canonical, type-tagged signature for a mapping key so equal keys collide
 /// and differently-typed keys (`1` vs `"1"`) do not. Numeric keys collapse the
 /// way Python's `dict` does (`1`, `1.0`, and `True` are one key), so the
 /// duplicate-key check catches a collision that only appears once the mapping
-/// becomes a `dict`. The plain merge key `<<` keeps the `s:<<` signature its
-/// caller special-cases.
+/// becomes a `dict`. The plain merge key `<<` has the signature
+/// [`MERGE_KEY_SIGNATURE`], which its callers exempt.
 fn key_signature(node: &YamlNode, schema: Schema) -> String {
     let untagged = untagged_key_signature(node, schema);
 
@@ -401,7 +405,9 @@ fn untagged_key_signature(node: &YamlNode, schema: Schema) -> String {
                         format!("f:{}", f.to_bits())
                     }
                 }
-                ResolvedValue::String(s) => format!("s:{s}"),
+                // The length marks where the string ends, so one inside a
+                // collection key cannot run into the next item's signature.
+                ResolvedValue::String(s) => format!("s:{}:{s}", s.len()),
             }
         }
         YamlNodeKind::Sequence(items) => {

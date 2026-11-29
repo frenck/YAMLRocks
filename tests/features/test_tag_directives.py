@@ -378,6 +378,19 @@ def test_a_directory_include_root_is_written_back_with_its_directives(include_di
         pytest.param(
             "!foo:s a: one\n!foo s:a: two\n", False, id="colon-in-tag-and-value"
         ),
+        pytest.param(
+            "? [!foo 'a,t:4:!bar:s:1:b']\n: one\n? [!foo a, !bar b]\n: two\n",
+            False,
+            id="signature-text-inside-a-collection-key",
+        ),
+        pytest.param(
+            "? [a, b]\n: one\n? ['a,s:1:b']\n: two\n",
+            False,
+            id="untagged-collection-keys",
+        ),
+        pytest.param(
+            "? [a, b]\n: one\n? [a, b]\n: two\n", True, id="same-collection-key"
+        ),
     ],
 )
 def test_duplicate_key_check_counts_a_custom_tag_as_part_of_the_key(src, is_duplicate):

@@ -291,3 +291,20 @@ def test_annotated_tag_handler_runs_once_for_a_definition_inside_a_copy() -> Non
     assert calls == ["foo"]
     assert through_y == ["foo-1"]
     assert direct == "foo-1"
+
+
+@pytest.mark.parametrize(
+    ("definition", "links"),
+    [("[1]", 101), ("[*w]", 100)],
+    ids=["copy_is_the_cut", "cut_inside_the_copy"],
+)
+def test_copy_cut_short_by_the_alias_limit_is_not_shared(
+    definition: str, links: int
+) -> None:
+    """A definition truncated deep in an alias chain still reads whole directly."""
+    chain = "c0: &c0 [*x]\n" + "".join(
+        f"c{i}: &c{i} [*c{i - 1}]\n" for i in range(1, links)
+    )
+    src = f"w: &w 1\nfirst: &x {definition}\n{chain}z: [*c{links - 1}, *x]\nlater: &x [2]\n"
+    _, direct = yamlrocks.loads(src, option=RT)["z"].to_dict()
+    assert direct == [1]

@@ -630,48 +630,63 @@ pub fn build_anchor_map(nodes: &[YamlNode]) -> AnchorMap<'_> {
     }
 }
 
-/// Record every node of `expansion` that is a copy of a redefined name's
-/// definition. `original` is the node `expansion` was expanded from; the two
-/// have the same shape, except that an alias in the original stands where the
-/// copy of its definition sits in the expansion.
+/// Record every node of `expansion` that is a complete copy of a redefined
+/// name's definition. `original` is the node `expansion` was expanded from; the
+/// two have the same shape, except that an alias in the original stands where
+/// the copy of its definition sits in the expansion.
+///
+/// An expansion cut short by the alias limits holds a null where the original
+/// has content. Such a copy, and every copy around it, is not the value of its
+/// definition and must not be shared as if it were. So the walk returns whether
+/// `expansion` is complete, and records nothing that is not.
 fn record_redefined_copies(
     original: &YamlNode,
     expansion: &YamlNode,
     index: &AnchorIndex<'_>,
     copies: &mut HashMap<*const YamlNode, DefinitionId>,
-) {
+) -> bool {
     // Recurses once per nesting level over attacker-controlled depth.
     crate::stack::guard(|| {
         if let YamlNodeKind::Alias(_) = &original.kind {
-            if let Some(target) = index.target(original) {
-                record_redefined_copies(target, expansion, index, copies);
-            }
-            return;
-        }
-        if let Some(&id) = index.redefinitions.get(&node_address(original)) {
-            copies.insert(node_address(expansion), id);
+            return match index.target(original) {
+                Some(target) => record_redefined_copies(target, expansion, index, copies),
+                // An alias without a definition expands to a null by design.
+                None => true,
+            };
         }
 
-        // An expansion cut short by the alias limits holds a null where the
-        // original has content. The shapes differ there, and the walk stops.
-        match (&original.kind, &expansion.kind) {
+        let complete = match (&original.kind, &expansion.kind) {
             (YamlNodeKind::Mapping(pairs), YamlNodeKind::Mapping(copied))
                 if pairs.len() == copied.len() =>
             {
+                let mut complete = true;
                 for ((key, value), (copied_key, copied_value)) in pairs.iter().zip(copied) {
-                    record_redefined_copies(key, copied_key, index, copies);
-                    record_redefined_copies(value, copied_value, index, copies);
+                    complete &= record_redefined_copies(key, copied_key, index, copies);
+                    complete &= record_redefined_copies(value, copied_value, index, copies);
                 }
+                complete
             }
             (YamlNodeKind::Sequence(items), YamlNodeKind::Sequence(copied))
                 if items.len() == copied.len() =>
             {
+                let mut complete = true;
                 for (item, copied_item) in items.iter().zip(copied) {
-                    record_redefined_copies(item, copied_item, index, copies);
+                    complete &= record_redefined_copies(item, copied_item, index, copies);
                 }
+                complete
             }
-            _ => {}
+            (YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_), _) => false,
+            (original_kind, copied_kind) => {
+                std::mem::discriminant(original_kind) == std::mem::discriminant(copied_kind)
+            }
+        };
+
+        if complete {
+            if let Some(&id) = index.redefinitions.get(&node_address(original)) {
+                copies.insert(node_address(expansion), id);
+            }
         }
+        complete
     })
 }
 

@@ -21,6 +21,15 @@ Two kinds of test run:
   source, so they are byte-for-byte). A repo whose graph references uncommitted
   files (secrets, generated credentials) is a strict xfail.
 
+An unmodified document re-emits from its cached source, which never runs the
+emitter. So both kinds also have a **from the tree** twin
+(`test_reemits_from_tree`, `test_ha_include_graph_reemits_from_tree`) that
+renders every file from the parsed tree through a private hook. That output must
+read back as the same data, and must be byte-for-byte unless the file is listed
+in `reemit_baseline.txt`, a sorted burn-down list: a listed file that becomes
+byte-identical fails the suite until its line is removed. Files whose data the
+re-emit changes are real bugs, kept as strict xfails in the test module.
+
 ## Structure
 
 Configs are pulled in as **git submodules**, kept apart from the test code in the

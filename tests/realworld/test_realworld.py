@@ -12,6 +12,10 @@ It asserts the two guarantees that matter most for adoption:
 2. **It round-trips byte-for-byte.** An unmodified round-trip ``YAMLRocksDocument``
    re-emits its source exactly. This is the project's core promise, exercised
    against thousands of files that humans actually wrote and ship.
+3. **The emitter keeps it.** An unmodified document answers (2) from its cached
+   source, so each file is also rendered from its tree, through a private
+   hook. That must read back as the same data, and be byte-for-byte unless the
+   file is on the ``reemit_baseline.txt`` burn-down list.
 
 Each file is its own parametrized test, with an id of ``ecosystem/repo/path``, so
 a failure names the exact file and you can select an ecosystem with, e.g.,
@@ -35,6 +39,7 @@ import pathlib
 
 import pytest
 
+import reemit
 import yamlrocks
 
 pytestmark = pytest.mark.realworld
@@ -558,6 +563,74 @@ KNOWN_INVALID.update(
     )
 )
 
+# -- Re-emitting from the tree -------------------------------------------------
+
+#: The files that read back as the same data but not byte-for-byte when an
+#: unmodified document is rendered from its tree rather than its cached source.
+#: A burn-down list, see the header of the file.
+REEMIT_BASELINE = pathlib.Path(__file__).with_name("reemit_baseline.txt")
+
+_ONLY_EMPTY_DOCUMENTS = (
+    "a stream of only empty documents (a bare `---`, or comments) re-emits as "
+    "nothing, so its empty document is lost"
+)
+
+#: Files whose tree re-emit does not read back as the same data: real bugs,
+#: listed with what goes wrong. Each is a strict xfail, so a fix fails the suite
+#: until its entry is removed.
+REEMIT_CHANGES_DATA: dict[str, str] = dict.fromkeys(
+    (
+        "ansible/dev-sec-hardening/roles/apache_hardening/vars/main.yml",
+        "ansible/dev-sec-hardening/roles/windows_hardening/tasks/account.yml",
+        "ansible/dev-sec-hardening/roles/windows_hardening/tasks/user_rights.yml",
+        "ansible/geerlingguy-docker/vars/main.yml",
+        "ansible/prometheus-community/roles/process_exporter/molecule/default/molecule.yml",
+        "cloudfoundry/bosh-deployment/azure/use-managed-disks.yml",
+        "cloudfoundry/bosh-deployment/bosh-lite-grootfs.yml",
+        "cloudfoundry/bosh-deployment/bosh-lite-runc.yml",
+        "cloudfoundry/bosh-deployment/experimental/dns-addon-with-api-certificates.yml",
+        "cloudfoundry/bosh-deployment/local-dns.yml",
+        "cloudfoundry/bosh-deployment/misc/blobstore-tls.yml",
+        "cloudfoundry/cf-deployment/operations/experimental/add-cflinuxfs5.yml",
+        "home-assistant/bachya/hass/settings/conf/panel-iframe.yaml",  # codespell:ignore hass
+        "home-assistant/bachya/hass/settings/scenes.yaml",  # codespell:ignore hass
+        "home-assistant/basnijholt/includes/timers.yaml",
+        "home-assistant/frenck/secrets.fake.yaml",
+        "kubernetes/kubespray/inventory/sample/group_vars/all/containerd.yml",
+        "kubernetes/kubespray/inventory/sample/group_vars/all/offline.yml",
+        "kubernetes/kubespray/inventory/sample/group_vars/k8s_cluster/k8s-net-custom-cni.yml",
+        "kubernetes/kubespray/roles/container-engine/containerd/handlers/reset.yml",
+    ),
+    _ONLY_EMPTY_DOCUMENTS,
+)
+
+#: Files the round-trip composer accepts but the data comparison cannot read,
+#: because the fast decoder rightly rejects them. Strict xfails as well.
+REEMIT_SOURCE_UNREADABLE: dict[str, str] = {
+    "ansible/dev-sec-hardening/roles/windows_hardening/templates/security_policy.inf.yml": (
+        "an INI file (`[Unicode]` then `Unicode=yes`): a scalar after a closed "
+        "flow sequence, which only the round-trip composer accepts (test-suite "
+        "case KS4U)"
+    ),
+}
+
+#: Included files whose write-back from the tree reads back as different data,
+#: by ``ecosystem/repo/path``. The include-graph test asserts each still does,
+#: so a fix shows up as a failure that removes the entry.
+INCLUDE_REEMIT_CHANGES_DATA: dict[str, str] = {
+    **dict.fromkeys(
+        (
+            "home-assistant/bahnburner/configuration/device_tracker.yaml",
+            "home-assistant/bahnburner/configuration/lock.yaml",
+            "home-assistant/bahnburner/configuration/logbook.yaml",
+            "home-assistant/bahnburner/configuration/recorder.yaml",
+        ),
+        "an included file without content (blank or only comments) is read as "
+        "an empty mapping, so it writes back as `{}`",
+    ),
+    "home-assistant/basnijholt/includes/timers.yaml": _ONLY_EMPTY_DOCUMENTS,
+}
+
 
 def _is_chart_template(path: pathlib.Path) -> bool:
     """Whether ``path`` is a Helm chart *template*, not a YAML document.
@@ -647,6 +720,94 @@ else:
         # OPT_ROUND_TRIP always yields a YAMLRocksDocument; narrow the loads() union.
         assert isinstance(doc, yamlrocks.YAMLRocksDocument)
         assert doc.to_yaml() == raw
+
+    # -- Re-emitting from the tree: the emitter, not the cache -----------------
+
+    _REEMIT_DIFFERENT = reemit.read_baseline(REEMIT_BASELINE)
+
+    def _reemit_params() -> list:
+        """Every file that parses, with the known re-emit bugs marked."""
+        out = []
+        for path in _FILES:
+            rel = _rel(path)
+            if rel in KNOWN_INVALID:
+                continue
+
+            marks = []
+            if rel in REEMIT_CHANGES_DATA:
+                marks.append(
+                    pytest.mark.xfail(
+                        reason=REEMIT_CHANGES_DATA[rel],
+                        strict=True,
+                        raises=AssertionError,
+                    )
+                )
+            elif rel in REEMIT_SOURCE_UNREADABLE:
+                marks.append(
+                    pytest.mark.xfail(
+                        reason=REEMIT_SOURCE_UNREADABLE[rel],
+                        strict=True,
+                        raises=yamlrocks.YAMLRocksDecodeError,
+                    )
+                )
+            out.append(pytest.param(path, id=rel, marks=marks))
+        return out
+
+    @pytest.mark.parametrize("path", _reemit_params())
+    def test_reemits_from_tree(path: pathlib.Path) -> None:
+        """A real config file rendered from its tree reads back the same, byte-for-byte unless baselined."""
+        raw = path.read_bytes()
+        doc = yamlrocks.loads(raw, option=yamlrocks.OPT_ROUND_TRIP)
+        assert isinstance(doc, yamlrocks.YAMLRocksDocument)
+
+        rel = _rel(path)
+        emitted = reemit.emit_from_tree(doc)
+
+        # A known data bug is judged on its data alone, so a fix shows up.
+        if rel in REEMIT_CHANGES_DATA or rel in REEMIT_SOURCE_UNREADABLE:
+            reemit.assert_same_data(raw, emitted, name=rel)
+            return
+
+        reemit.assert_reemitted(
+            raw,
+            emitted,
+            known_different=rel in _REEMIT_DIFFERENT,
+            name=rel,
+            baseline=REEMIT_BASELINE,
+        )
+
+    def _checked_out(rel: str) -> bool:
+        """Whether the part of the corpus that holds ``rel`` is checked out.
+
+        A submodule that is not checked out is an empty directory, nested ones
+        included: CI fetches the corpus without recursing into them. So the
+        deepest directory on the path that exists has to hold something.
+        """
+        existing = REPOS_DIR.joinpath(*rel.split("/"))
+        while not existing.exists():
+            existing = existing.parent
+        return existing.is_file() or any(existing.iterdir())
+
+    def test_reemit_lists_name_checked_out_files() -> None:
+        """The re-emit lists are sorted, disjoint, and name files of the corpus."""
+        entries = REEMIT_BASELINE.read_text(encoding="utf-8").splitlines()
+        listed = [line for line in entries if line and not line.startswith("#")]
+        assert listed == sorted(set(listed)), "keep the baseline sorted and unique"
+
+        known_bugs = set(REEMIT_CHANGES_DATA) | set(REEMIT_SOURCE_UNREADABLE)
+        assert not _REEMIT_DIFFERENT & known_bugs, (
+            "a file whose data changes is an expected failure, not a baseline entry"
+        )
+
+        # A repo that is not checked out cannot vouch for its entries, but one
+        # that is must still hold every file it lists.
+        discovered = {_rel(path) for path in _FILES}
+        stale = [
+            rel
+            for rel in sorted(_REEMIT_DIFFERENT | known_bugs)
+            if rel not in discovered and _checked_out(rel)
+        ]
+        assert not stale, f"listed files that are not in the corpus: {stale}"
 
     # -- PyYAML compatibility: flow collections closed at the block indent -----
 
@@ -751,3 +912,38 @@ else:
         assert doc.to_yaml() == cfg.read_bytes()
         for path_str, emitted in yamlrocks.dump_includes_map(doc).items():
             assert emitted == pathlib.Path(path_str).read_bytes(), path_str
+
+    @pytest.mark.parametrize("repo", _ha_config_params())
+    def test_ha_include_graph_reemits_from_tree(repo: pathlib.Path) -> None:
+        """Every file of a Home Assistant include graph, written back from the tree, reads back the same."""
+        cfg = repo / "configuration.yaml"
+        doc = yamlrocks.load(
+            str(cfg), option=yamlrocks.OPT_INCLUDES | yamlrocks.OPT_ROUND_TRIP
+        )
+        assert isinstance(doc, yamlrocks.YAMLRocksDocument)
+
+        written = {
+            str(cfg): reemit.emit_from_tree(doc),
+            **reemit.emit_includes_from_tree(doc),
+        }
+        for path_str, emitted in written.items():
+            path = pathlib.Path(path_str)
+            rel = _rel(path)
+            raw = path.read_bytes()
+
+            if rel in INCLUDE_REEMIT_CHANGES_DATA:
+                assert reemit.data_of(emitted) != reemit.data_of(raw), (
+                    f"{rel} now writes back as the same data; "
+                    "remove it from INCLUDE_REEMIT_CHANGES_DATA"
+                )
+                continue
+
+            # An included file renders the same way on its own, so the
+            # standalone baseline covers it.
+            reemit.assert_reemitted(
+                raw,
+                emitted,
+                known_different=rel in _REEMIT_DIFFERENT,
+                name=rel,
+                baseline=REEMIT_BASELINE,
+            )

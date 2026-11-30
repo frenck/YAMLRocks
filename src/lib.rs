@@ -1241,6 +1241,10 @@ fn _yamlrocks(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ffi::yaml_version, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::dump_includes, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::dump_includes_map, m)?)?;
+    // Private test hooks that skip the cached source of an unmodified
+    // round-trip document, so the test suite exercises the emitter.
+    m.add_function(wrap_pyfunction!(ffi::dumps_from_tree, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::dump_includes_map_from_tree, m)?)?;
 
     // Registered in the same grouped order as their definitions in `ffi`.
     // Reading: schema and YAML version.

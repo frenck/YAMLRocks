@@ -12,6 +12,10 @@ serialization:
 * fast-path dump stability: ``loads(dumps(x)) == x``
 * round-trip semantic stability: re-parsing a round-tripped document yields the
   same Python object as the original.
+
+An unmodified document re-emits from its cached source, so the byte-for-byte
+check is repeated with the document rendered from its tree, which runs the
+round-trip emitter.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ import pprint
 
 import pytest
 
+import reemit
 import yamlrocks
 
 CORPUS = sorted(
@@ -81,3 +86,12 @@ def test_roundtrip_byte_identical(path):
     raw = path.read_bytes()
     doc = yamlrocks.loads(raw, option=yamlrocks.OPT_ROUND_TRIP)
     assert doc.to_yaml() == raw
+
+
+@pytest.mark.parametrize("path", CORPUS, ids=CORPUS_IDS)
+def test_roundtrip_byte_identical_from_tree(path):
+    """An unmodified document rendered from its tree reproduces the source exactly."""
+    # `to_yaml` above answers from the cached source; this runs the emitter.
+    raw = path.read_bytes()
+    doc = yamlrocks.loads(raw, option=yamlrocks.OPT_ROUND_TRIP)
+    assert reemit.emit_from_tree(doc) == raw

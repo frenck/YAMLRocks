@@ -1673,8 +1673,8 @@ def test_a_directive_in_a_flow_collection_keeps_no_comment_of_its_file(tmp_path)
     ids=["mapping value", "sequence item"],
 )
 def test_a_block_directive_keeps_no_comment_of_its_file(tmp_path, root, edit, edited):
-    """The included file's comments stay in that file, not after a block directive."""
-    files = {"root.yaml": root, "leaf.yaml": "v # inline\n"}
+    """The included file's comments stay in that file, not around a block directive."""
+    files = {"root.yaml": root, "leaf.yaml": "\n# head\nv # inline\n# foot\n"}
     _write_files(tmp_path, files)
     doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
     key, value = edit

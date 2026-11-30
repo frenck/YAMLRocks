@@ -791,7 +791,7 @@ impl RoundTripEmitter {
 
     fn emit_block_sequence(&mut self, items: &[YamlNode], indent: usize) {
         for item in items {
-            self.emit_blank_before(&item.comments);
+            self.emit_blank_before(written_comments(item));
             self.emit_head_above_dash(item, indent);
             self.write_indent(indent);
             self.emit_sequence_item_body(item, indent);
@@ -803,12 +803,13 @@ impl RoundTripEmitter {
     /// *below* that dash instead, where the author wrote them, so they are left
     /// to [`emit_head_below_dash`](Self::emit_head_below_dash).
     fn emit_head_above_dash(&mut self, item: &YamlNode, indent: usize) {
-        if item.comments.inline_before_value {
-            for comment in item.comments.head_above_introducer() {
+        let comments = written_comments(item);
+        if comments.inline_before_value {
+            for comment in comments.head_above_introducer() {
                 self.emit_comment_line(comment, indent);
             }
         } else {
-            self.emit_head(&item.comments, indent);
+            self.emit_head(comments, indent);
         }
     }
 
@@ -829,7 +830,7 @@ impl RoundTripEmitter {
     fn emit_block_sequence_after_dash(&mut self, items: &[YamlNode], indent: usize) {
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
-                self.emit_blank_before(&item.comments);
+                self.emit_blank_before(written_comments(item));
                 self.emit_head_above_dash(item, indent);
                 self.write_indent(indent);
             }

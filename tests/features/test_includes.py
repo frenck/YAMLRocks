@@ -1470,9 +1470,11 @@ def test_a_kept_nested_directory_directive_gains_no_header(tmp_path):
 @pytest.mark.parametrize(
     "target",
     [
+        # Every name here is a valid file name on Windows too, which rules
+        # out `:` and `*`.
         '"x #1.yaml"',
-        "'a: b.yaml'",
-        '"*star.yaml"',
+        "'- dash.yaml'",
+        '"@at.yaml"',
         "'&amp.yaml'",
         "'!bang.yaml'",
         "plain.yaml",

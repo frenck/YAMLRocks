@@ -23,8 +23,9 @@ regression in document 2 or later cannot hide.
 The other load paths (round-trip, annotated, includes, secrets, env-var, the
 ``loads_all`` variants, PyYAML compat) do not all share the fast decoder, so a
 matrix runs each of them against every case too: an invalid case must be
-rejected, a valid one must load to its canonical JSON. The pairs a path gets
-wrong today are listed below as strict expected failures.
+rejected, a valid one must load to its canonical JSON. The only pairs that
+differ are the ones a path accepts by design, listed below as strict expected
+failures.
 
 A regression simply fails the
 relevant assertion, which is the point; a spec-valid construct yamlrocks ever
@@ -188,36 +189,11 @@ STREAM_PATHS = {"loads_all", "round_trip_all", "annotated_all"}
 # Plain ``loads_all`` already has its own canonical JSON test above.
 VALID_PATHS = sorted(set(LOAD_PATHS) - {"loads_all", "pyyaml_compat"})
 
-# Invalid cases a path accepts today: (case id, paths, reason). These are the
-# composer-based paths, which skip the stream-level checks the fast decoder
-# makes. The shared stream validator (Route A) is expected to empty this list.
-# The tests run these pairs as strict expected failures, so a pair that starts
-# being rejected fails until its entry is removed: the list can only shrink.
-_COMPOSER_PATHS = (
-    "env_var",
-    "includes",
-    "includes_round_trip",
-    "round_trip",
-    "round_trip_all",
-    "secrets",
-)
-ACCEPTED_INVALID_CASES: list[tuple[str, tuple[str, ...], str]] = [
-    ("9MMA", _COMPOSER_PATHS, "a %YAML directive with no document after it"),
-    ("B63P", _COMPOSER_PATHS, "a %YAML directive followed by ... and no document"),
-    ("BD7L", _COMPOSER_PATHS, "a mapping after a top-level sequence"),
-    ("BS4K", _COMPOSER_PATHS, "a second plain scalar line after a comment"),
-    ("GT5M", _COMPOSER_PATHS, "a lone anchor line inside a top-level sequence"),
-    ("H7TQ", _COMPOSER_PATHS, "extra words on a %YAML directive"),
-    ("KS4U", _COMPOSER_PATHS, "a scalar after a closed flow sequence"),
-    ("MUS6/00", _COMPOSER_PATHS, "a comment glued to a %YAML directive version"),
-    ("QLJ7", _COMPOSER_PATHS, "a %TAG handle used past the document defining it"),
-    ("SF5V", _COMPOSER_PATHS, "a duplicate %YAML directive"),
-    ("TD5N", _COMPOSER_PATHS, "a scalar after a top-level sequence"),
-]
-
-# Invalid cases a path accepts by documented design, so they stay. This list is
-# not for Route A: ``OPT_PYYAML_COMPAT`` accepts unindented flow content on
-# purpose, the way PyYAML does (see the options reference).
+# Invalid cases a path accepts by documented design, so they stay:
+# ``OPT_PYYAML_COMPAT`` accepts unindented flow content on purpose, the way
+# PyYAML does (see the options reference). The tests run these pairs as strict
+# expected failures, so a pair that starts being rejected fails until its entry
+# is removed.
 DOCUMENTED_LENIENT_CASES: list[tuple[str, tuple[str, ...], str]] = [
     ("9C9N", ("pyyaml_compat",), "unindented flow sequence, accepted like PyYAML"),
     ("VJP3/00", ("pyyaml_compat",), "unindented flow mapping, accepted like PyYAML"),
@@ -225,7 +201,7 @@ DOCUMENTED_LENIENT_CASES: list[tuple[str, tuple[str, ...], str]] = [
 
 _EXPECTED_ACCEPTED = {
     (case_id, path): reason
-    for case_id, paths, reason in ACCEPTED_INVALID_CASES + DOCUMENTED_LENIENT_CASES
+    for case_id, paths, reason in DOCUMENTED_LENIENT_CASES
     for path in paths
 }
 
@@ -441,9 +417,8 @@ def test_expected_failure_lists_name_real_pairs():
         assert case_id in _ERROR_IDS, f"{case_id} is not an invalid suite case"
         assert path in LOAD_PATHS, f"{path} is not a load path"
 
-    for entries in (ACCEPTED_INVALID_CASES, DOCUMENTED_LENIENT_CASES):
-        case_ids = [case_id for case_id, _, _ in entries]
-        assert case_ids == sorted(set(case_ids)), "keep the list sorted and unique"
+    case_ids = [case_id for case_id, _, _ in DOCUMENTED_LENIENT_CASES]
+    assert case_ids == sorted(set(case_ids)), "keep the list sorted and unique"
 
 
 def test_suite_is_fully_checked_out():

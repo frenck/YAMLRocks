@@ -171,8 +171,7 @@ _different_ data (a mis-quoted string re-resolving to a bool, a float losing
 precision). That shows up as wrong values, not a panic, so only comparing the
 two trees surfaces it. `reader_differential` compares the two readers
 themselves: `loads` and the round-trip path must accept and reject the same
-input, and read the same data from it, apart from a few known gaps the target
-names one by one.
+input, and read the same data from it.
 [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/) builds every
 target, fuzzes the ones a pull request's code change reaches for a few minutes,
 and runs a longer batch every day. A `parse`/`decode`/`roundtrip` crash is a

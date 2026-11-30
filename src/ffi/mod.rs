@@ -532,8 +532,8 @@ pub fn loads_all(
     // rich AST rather than the fast-path `Value` tree. Empty `---` documents are
     // kept (as null) so the document count matches the fast path and PyYAML.
     if annotated {
-        // Reject exactly what the default path rejects (the lenient composer
-        // would otherwise annotate a malformed structure); see `loads_via_ast`.
+        // Reject exactly what the default path rejects, with its message; see
+        // `loads_via_ast`.
         py.detach(|| decode::decode_with(&input, yaml_schema, false, reject_complex_keys))
             .map_err(|e| errors::decode_error(py, &e, None))?;
         let nodes = composer::compose_all(&input, ParseOptions::for_schema(yaml_schema))
@@ -1297,14 +1297,13 @@ fn loads_via_ast(
     single_document: bool,
     missing: &MissingPolicies<'_>,
 ) -> PyResult<Py<PyAny>> {
-    // Annotated mode must reject exactly what the default (fast) path rejects:
-    // the round-trip composer is deliberately lenient (it preserves bytes over
-    // enforcing grammar), so without this gate an invalid document would be
-    // silently annotated into a malformed structure. Validate the document's
-    // structure through the same decoder the default path uses and surface its
-    // error verbatim (same message, same line/column). The decoder touches no
-    // Python objects, so run it with the GIL released. Round-trip and pure
-    // tag-resolution loads stay lenient and skip this.
+    // Annotated mode must reject exactly what the default (fast) path rejects.
+    // The composer shares the stream-level rules with the decoder (see
+    // `parser::validate`), but the rest of the grammar it reads on its own, so
+    // validate the document through the same decoder the default path uses and
+    // surface its error verbatim (same message, same line/column). The decoder
+    // touches no Python objects, so run it with the GIL released. Round-trip
+    // and pure tag-resolution loads rely on the composer alone and skip this.
     //
     // The gate also runs for a tag-only load when `OPT_REJECT_COMPLEX_KEYS` is
     // set, so a rejected complex key surfaces the same located error there too.
@@ -1385,12 +1384,12 @@ fn loads_via_ast(
     };
 
     // The root gate above validates the root document, but the round-trip
-    // composer that resolves `!include`d files is lenient, so a structurally
-    // invalid included file would slip through and only blow up later during
-    // Python conversion (with no source location). Validate each included file
-    // through the same decoder, so its structural error surfaces as the same
-    // `YAMLRocksParseError` it would raise as a root document, with `.file` set to
-    // that file. Index 0 is the root, already validated; skip it.
+    // composer resolves `!include`d files, so a structurally invalid included
+    // file the composer reads differently would slip through and only blow up
+    // later during Python conversion (with no source location). Validate each
+    // included file through the same decoder, so its structural error surfaces
+    // as the same `YAMLRocksParseError` it would raise as a root document, with
+    // `.file` set to that file. Index 0 is the root, already validated; skip it.
     if annotated || convert.reject_complex_keys {
         for (path, source) in file_map.iter().zip(&file_sources).skip(1) {
             if let Some(content) = source {

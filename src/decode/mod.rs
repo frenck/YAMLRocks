@@ -3,9 +3,10 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) mod merge;
 
+use crate::parser::validate::{self, MAX_DEPTH};
 use crate::parser::{Event, EventKind, ParseOptions, Parser};
 use crate::resolver::{ScalarKind, Schema};
-use crate::scanner::{ScalarStyle, Span};
+use crate::scanner::{ScalarStyle, ScanError, Span};
 use merge::{apply_merge_keys, is_merge_key};
 
 /// Decode YAML input into a nested Rust value tree.
@@ -65,11 +66,7 @@ pub fn decode_collecting(
     let mut events = match parser.parse_all() {
         Ok(events) => events,
         Err(e) => {
-            let scan_error = DecodeError {
-                kind: DecodeErrorKind::Parse,
-                message: e.message,
-                span: e.span,
-            };
+            let scan_error = DecodeError::from(e);
             return Err(if single_document {
                 extra_document_before(input, schema, scan_error)
             } else {
@@ -271,47 +268,22 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Maximum nesting depth, to bound recursion and prevent a stack overflow from
-/// pathological input such as `[[[[...`.
-const MAX_DEPTH: usize = 1000;
+/// A scanner, parser or stream-rule error is malformed YAML.
+impl From<ScanError> for DecodeError {
+    fn from(error: ScanError) -> Self {
+        Self {
+            kind: DecodeErrorKind::Parse,
+            message: error.message,
+            span: error.span,
+        }
+    }
+}
 
 /// Maximum number of value nodes a single document may expand to. Bounds alias
 /// expansion ("billion laughs") so untrusted input cannot exhaust memory. Ten
 /// million nodes is far more than any real document yet caps memory at a few
 /// hundred megabytes.
 const MAX_NODES: usize = 10_000_000;
-
-/// Validate a directive's text, returning whether it is a `%YAML` directive.
-///
-/// `%YAML` must name exactly one `major.minor` version and nothing more. `%TAG`
-/// and reserved (unknown) directives are accepted, since the spec says an unknown
-/// directive is ignored with a warning, not an error.
-fn validate_directive(text: &str, span: Span) -> Result<bool, DecodeError> {
-    // A directive line may end with a comment (a whitespace-separated token
-    // starting with `#`); it is not part of the directive itself.
-    let mut parts = text.split_whitespace().take_while(|p| !p.starts_with('#'));
-    if parts.next() != Some("YAML") {
-        return Ok(false);
-    }
-    let valid_version = parts.next().is_some_and(|v| {
-        let mut segments = v.split('.');
-        let major = segments.next();
-        let minor = segments.next();
-        let is_num = |s: Option<&str>| {
-            s.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        };
-        is_num(major) && is_num(minor) && segments.next().is_none()
-    });
-    // No version, a malformed one, or trailing content is all invalid.
-    if !valid_version || parts.next().is_some() {
-        return Err(DecodeError {
-            kind: DecodeErrorKind::Parse,
-            message: "invalid %YAML directive".to_owned(),
-            span,
-        });
-    }
-    Ok(true)
-}
 
 /// Extract the (handle, prefix) a `%TAG` directive defines, if the text is a
 /// well-formed `%TAG` directive. Returns `None` for any other directive.
@@ -348,16 +320,6 @@ pub(crate) fn named_tag_handle(tag: &str) -> Option<&str> {
 /// The `%TAG` handles one document defines (`!`, `!!` or `!name!`), each to
 /// the prefix it expands to. A handle is in scope for that document only.
 pub(crate) type TagHandles = HashMap<String, String>;
-
-/// The handles a document's directives define, from the directive texts
-/// without their leading `%` (`TAG !e! tag:example.com,2000:`). Anything that
-/// is not a well-formed `%TAG` directive is skipped.
-pub(crate) fn tag_handles_of(directives: &[String]) -> TagHandles {
-    directives
-        .iter()
-        .filter_map(|directive| tag_directive_handle(directive))
-        .collect()
-}
 
 /// Expand a tag as written against its document's `%TAG` handles, giving the
 /// tag it names. This is the one rule both readers resolve a tag by.
@@ -599,12 +561,6 @@ impl<'input> Decoder<'input> {
         events: &mut [Event<'input>],
     ) -> Result<Vec<Value<'input>>, DecodeError> {
         let mut documents = Vec::new();
-        // A directive is only meaningful at the start of the stream or right
-        // after a `...` document-end. A `%` that the scanner tokenizes inside
-        // document content (e.g. a plain/block scalar line beginning with `%`)
-        // appears here while this is false and is left untouched, not validated.
-        let mut directives_allowed = true;
-
         while self.pos < events.len() {
             let event = &events[self.pos];
             match &event.kind {
@@ -616,7 +572,6 @@ impl<'input> Decoder<'input> {
                 }
                 EventKind::DocumentEnd => {
                     self.pos += 1;
-                    directives_allowed = true;
                 }
                 EventKind::DocumentStart => {
                     self.reject_another_document(&documents, event.span)?;
@@ -628,8 +583,7 @@ impl<'input> Decoder<'input> {
                     // frontmatter-plus-empty-config).
                     let value = self.decode_node(events, false)?.unwrap_or(Value::Null);
                     documents.push(value);
-                    self.expect_document_boundary(events)?;
-                    directives_allowed = false;
+                    validate::expect_document_boundary(events, self.pos)?;
                     // A `%TAG` handle goes out of scope at the document's end.
                     self.tag_handles.clear();
                     // Anchors do not span documents: an `&a` defined in one
@@ -637,76 +591,20 @@ impl<'input> Decoder<'input> {
                     // Clearing here turns such a cross-document reference into the
                     // "unknown alias" error it should be (matching the spec).
                     self.anchors.clear();
-                    // Skip DocumentEnd if present; it re-permits directives.
+                    // Skip DocumentEnd if present.
                     if self.pos < events.len()
                         && matches!(events[self.pos].kind, EventKind::DocumentEnd)
                     {
                         self.pos += 1;
-                        directives_allowed = true;
-                    }
-                }
-                EventKind::Directive(_) if directives_allowed => {
-                    let run_span = event.span;
-                    // A directive run opens the next document, so that is where
-                    // a single-document load reports the extra one.
-                    self.reject_another_document(&documents, run_span)?;
-                    let mut seen_yaml = false;
-                    while self.pos < events.len() {
-                        let EventKind::Directive(text) = &events[self.pos].kind else {
-                            break;
-                        };
-                        let span = events[self.pos].span;
-                        if validate_directive(text, span)? {
-                            if seen_yaml {
-                                return Err(DecodeError {
-                                    kind: DecodeErrorKind::Parse,
-                                    message: "duplicate %YAML directive".to_owned(),
-                                    span,
-                                });
-                            }
-                            seen_yaml = true;
-                        } else if let Some((handle, prefix)) = tag_directive_handle(text) {
-                            // A `%TAG` handle is in scope only for the document
-                            // this run introduces, and may be declared at most
-                            // once per document (like `%YAML`); a repeat is an
-                            // error, not a silent last-wins override.
-                            if self.tag_handles.contains_key(&handle) {
-                                return Err(DecodeError {
-                                    kind: DecodeErrorKind::Parse,
-                                    message: format!(
-                                        "duplicate %TAG directive for handle '{handle}'"
-                                    ),
-                                    span,
-                                });
-                            }
-                            self.tag_handles.insert(handle, prefix);
-                        }
-                        self.pos += 1;
-                    }
-                    // A directive applies to the document it introduces, which
-                    // must begin with an explicit `---` marker.
-                    if self.pos >= events.len()
-                        || !matches!(events[self.pos].kind, EventKind::DocumentStart)
-                    {
-                        return Err(DecodeError {
-                            kind: DecodeErrorKind::Parse,
-                            message: "directive must be followed by a document start (---)"
-                                .to_owned(),
-                            span: run_span,
-                        });
                     }
                 }
                 EventKind::Directive(_) => {
-                    // A directive reached here means `directives_allowed` is
-                    // false: it follows document content with no intervening
-                    // `...` document-end marker, which is invalid.
-                    return Err(DecodeError {
-                        kind: DecodeErrorKind::Parse,
-                        message: "a directive must be at the start of the stream or follow a \
-                                  document-end marker (...)"
-                            .to_owned(),
-                        span: event.span,
-                    });
+                    // A directive run opens the next document, so that is where
+                    // a single-document load reports the extra one.
+                    self.reject_another_document(&documents, event.span)?;
+                    let run = validate::directive_run(events, self.pos)?;
+                    self.tag_handles = run.tag_handles;
+                    self.pos = run.end;
                 }
                 _ => {
                     // Implicit document.
@@ -719,9 +617,8 @@ impl<'input> Decoder<'input> {
                     }
                     if let Some(value) = self.decode_node(events, false)? {
                         documents.push(value);
-                        self.expect_document_boundary(events)?;
+                        validate::expect_document_boundary(events, self.pos)?;
                     }
-                    directives_allowed = false;
                     self.tag_handles.clear();
                     // Anchors do not span documents (same as the explicit `---`
                     // arm above): an `&a` in this implicit document must not be
@@ -759,26 +656,6 @@ impl<'input> Decoder<'input> {
         })
     }
 
-    /// After a document's root node, only the end of the stream or a document
-    /// marker (`---`, `...`, or a directive) may follow. Anything else is a
-    /// second root node with no separator (trailing content), which is an error.
-    fn expect_document_boundary(&self, events: &[Event<'input>]) -> Result<(), DecodeError> {
-        let Some(event) = events.get(self.pos) else {
-            return Ok(());
-        };
-        match &event.kind {
-            EventKind::StreamEnd
-            | EventKind::DocumentStart
-            | EventKind::DocumentEnd
-            | EventKind::Directive(_) => Ok(()),
-            _ => Err(DecodeError {
-                kind: DecodeErrorKind::Parse,
-                message: "trailing content after document".to_owned(),
-                span: event.span,
-            }),
-        }
-    }
-
     /// Decode a node, enforcing the recursion-depth limit around the actual work
     /// in [`decode_node_inner`]. `allow_indentless_seq` is set only when the node
     /// sits in a mapping-value position, where a block sequence may be written at
@@ -797,11 +674,7 @@ impl<'input> Decoder<'input> {
         if self.depth > MAX_DEPTH {
             let span = events.get(self.pos).map(|e| e.span).unwrap_or_default();
             self.depth -= 1;
-            return Err(DecodeError {
-                kind: DecodeErrorKind::Parse,
-                message: format!("maximum nesting depth ({MAX_DEPTH}) exceeded"),
-                span,
-            });
+            return Err(validate::nesting_too_deep(span).into());
         }
         // Grow the native stack if it is running low, so deeply nested input
         // (bounded above by `MAX_DEPTH`) cannot overflow a small thread stack
@@ -839,17 +712,7 @@ impl<'input> Decoder<'input> {
             }
             match &events[self.pos].kind {
                 EventKind::Tag(tag) => {
-                    // A named tag handle must be defined by a `%TAG` directive
-                    // in this document (`!prefix!A` with no `%TAG !prefix!`).
-                    if let Some(handle) = named_tag_handle(tag) {
-                        if !self.tag_handles.contains_key(handle) {
-                            return Err(DecodeError {
-                                kind: DecodeErrorKind::Parse,
-                                message: format!("undefined tag handle: {handle}"),
-                                span: events[self.pos].span,
-                            });
-                        }
-                    }
+                    validate::check_tag_handle(tag, &self.tag_handles, events[self.pos].span)?;
                     current_tag = Some(expand_tag(tag, &self.tag_handles));
                     self.pos += 1;
                 }
@@ -857,11 +720,7 @@ impl<'input> Decoder<'input> {
                     // A node can carry only one anchor; two consumed here (with
                     // no intervening node) is invalid (`&a\n&b value`).
                     if current_anchor.is_some() {
-                        return Err(DecodeError {
-                            kind: DecodeErrorKind::Parse,
-                            message: "a node cannot have two anchors".to_owned(),
-                            span: events[self.pos].span,
-                        });
+                        return Err(validate::two_anchors(events[self.pos].span).into());
                     }
                     current_anchor = Some(name.clone());
                     self.pos += 1;
@@ -1016,11 +875,7 @@ impl<'input> Decoder<'input> {
                 // An alias is a bare reference; it cannot carry its own anchor
                 // or tag (`&b *a` / `!t *a` are invalid).
                 if current_anchor.is_some() || current_tag.is_some() {
-                    return Err(DecodeError {
-                        kind: DecodeErrorKind::Parse,
-                        message: "an alias node cannot have an anchor or tag".to_owned(),
-                        span,
-                    });
+                    return Err(validate::alias_with_properties(span).into());
                 }
                 self.pos += 1;
                 // Measure the expansion *before* cloning, so a "billion laughs"

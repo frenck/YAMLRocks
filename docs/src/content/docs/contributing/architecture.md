@@ -41,6 +41,14 @@ mapping / sequence / scalar / alias start and end), each carrying a span. The
 event type lives in `event.rs`. Events are deliberately low-level and shared by
 both back ends, so neither has to re-walk tokens.
 
+The stream-level rules both back ends enforce live in `validate.rs`: the shape
+of a `%YAML` directive, at most one `%YAML` and one `%TAG` per handle, a `---`
+after every directive run, no content after a complete document without a
+marker, tag handles in scope for their own document only, one anchor per node,
+no properties on an alias, and the nesting depth cap. Each back end calls them
+as its own walk reaches the construct, so a document that breaks one is
+rejected the same way, with the same message and position, on every load path.
+
 ### Resolver (`src/resolver/`)
 
 The only component that differs between YAML 1.1 and 1.2. A `Resolver` trait has
@@ -137,8 +145,8 @@ than a path-only message.
 
 Untrusted input is bounded at several points (see [security](/reference/security/)):
 
-- **Nesting depth** is capped at `MAX_DEPTH = 1000` in both the fast-path decoder
-  (`src/decode/mod.rs`) and the round-trip composer (`src/roundtrip/composer.rs`),
+- **Nesting depth** is capped at `MAX_DEPTH = 1000` (`src/parser/validate.rs`),
+  enforced by both the fast-path decoder and the round-trip composer,
   preventing stack exhaustion from deeply nested input.
 - **Alias expansion** is bounded by a node budget, `MAX_NODES = 10_000_000` in
   `src/decode/mod.rs`. Expansion is measured before an alias is cloned, so a

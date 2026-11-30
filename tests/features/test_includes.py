@@ -1595,3 +1595,207 @@ def test_a_file_without_a_root_keeps_its_text_when_it_gets_content(
     assert _read_files(tmp_path, files) == {**files, file: after}
     reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
     assert _at(reloaded.to_dict(), path) == {"k": 1}
+
+
+FLOW_DIRECTIVES = {
+    "mapping value": (
+        "a: {x: !include leaf.yaml, y: 1}\n",
+        ("a", "y"),
+        "a: {x: !include leaf.yaml, y: 2}\n",
+        {"a": {"x": {"k": 1}, "y": 2}},
+    ),
+    "sequence item": (
+        "a: [!include leaf.yaml, 1]\n",
+        ("a", 1),
+        "a: [!include leaf.yaml, 2]\n",
+        {"a": [{"k": 1}, 2]},
+    ),
+    "nested in a block sequence": (
+        "- [1, !include leaf.yaml]\n",
+        (0, 0),
+        "- [2, !include leaf.yaml]\n",
+        [[2, {"k": 1}]],
+    ),
+    "beside a commented entry": (
+        "a: {\n  # above\n  x: !include leaf.yaml,\n  y: 1 # note\n  }\n",
+        ("a", "y"),
+        "a: {\n    # above\n    x: !include leaf.yaml,\n    y: 2 # note\n  }\n",
+        {"a": {"x": {"k": 1}, "y": 2}},
+    ),
+    "beside a commented item": (
+        "a: [\n  !include leaf.yaml,\n  1 # note\n  ]\n",
+        ("a", 1),
+        "a: [\n    !include leaf.yaml,\n    2 # note\n  ]\n",
+        {"a": [{"k": 1}, 2]},
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", FLOW_DIRECTIVES)
+def test_a_directive_in_a_flow_collection_survives_an_edit(tmp_path, shape):
+    """An include in a flow collection stays a directive when its file is rewritten."""
+    root, path, edited, data = FLOW_DIRECTIVES[shape]
+    files = {"root.yaml": root, "leaf.yaml": "k: 1\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    _at(doc, path[:-1])[path[-1]] = 2
+
+    assert doc.to_yaml().decode() == edited
+    assert _saved(doc) == ["root.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == data
+
+
+def test_a_directive_in_a_flow_collection_keeps_no_comment_of_its_file(tmp_path):
+    """The included file's comments stay in that file, not around the flow directive."""
+    files = {
+        "root.yaml": "a: [!include leaf.yaml, 1]\n",
+        "leaf.yaml": "# head\nv # inline\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"][1] = 2
+
+    edited = "a: [!include leaf.yaml, 2]\n"
+    assert _saved(doc) == ["root.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": ["v", 2]}
+
+
+@pytest.mark.parametrize(
+    ("root", "edit", "edited"),
+    [
+        ("a: !include leaf.yaml\nb: 1\n", ("b", 2), "a: !include leaf.yaml\nb: 2\n"),
+        ("- !include leaf.yaml\n- 1\n", (1, 2), "- !include leaf.yaml\n- 2\n"),
+    ],
+    ids=["mapping value", "sequence item"],
+)
+def test_a_block_directive_keeps_no_comment_of_its_file(tmp_path, root, edit, edited):
+    """The included file's comments stay in that file, not around a block directive."""
+    files = {"root.yaml": root, "leaf.yaml": "\n# head\nv # inline\n# foot\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    key, value = edit
+    doc[key] = value
+
+    assert _saved(doc) == ["root.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
+
+
+def test_a_root_directive_keeps_no_comment_of_its_file(tmp_path):
+    """A root that is a directive leaves the included file's comments in that file."""
+    files = {
+        "root.yaml": "!include leaf.yaml\n",
+        "leaf.yaml": "# head\nk: 1 # inline\n# foot\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["k"] = 2
+
+    assert doc.to_yaml().decode() == "!include leaf.yaml\n"
+    doc.save()
+    edited = "# head\nk: 2 # inline\n# foot\n"
+    assert _read_files(tmp_path, files) == {**files, "leaf.yaml": edited}
+
+
+def test_every_directive_in_a_flow_collection_keeps_its_target(tmp_path, monkeypatch):
+    """!include, !secret, !env_var and !include_dir_* in a flow collection keep their target."""
+    monkeypatch.delenv("YAMLROCKS_UNSET", raising=False)
+    root = (
+        "a: {i: !include \"leaf #1.yaml\", s: !secret 'p: w', "
+        "e: !env_var \"YAMLROCKS_UNSET x #y\", d: !include_dir_named 'd #1', z: 1}\n"
+        "b: [!include_dir_list d, !include_dir_merge_list d, "
+        "!include_dir_merge_named n, 1]\n"
+    )
+    files = {
+        "root.yaml": root,
+        "leaf #1.yaml": "k: 1\n",
+        "secrets.yaml": "'p: w': s\n",
+        "d #1/one.yaml": "x: 1\n",
+        "d/one.yaml": "[1]\n",
+        "n/one.yaml": "y: 1\n",
+    }
+    _write_files(tmp_path, files)
+    option = RT_INC | yamlrocks.OPT_SECRETS | yamlrocks.OPT_ENV_VAR
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=option)
+    doc["a"]["z"] = 2
+    doc["b"][3] = 2
+
+    edited = root.replace("z: 1", "z: 2").replace(", 1]", ", 2]")
+    assert doc.to_yaml().decode() == edited
+    assert _saved(doc) == ["root.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=option)
+    assert reloaded.to_dict() == {
+        "a": {"i": {"k": 1}, "s": "s", "e": "x #y", "d": {"one": {"x": 1}}, "z": 2},
+        "b": [[[1]], [1], {"y": 1}, 2],
+    }
+
+
+def test_a_flow_directive_in_an_included_file_survives_an_edit(tmp_path):
+    """An included file holding a directive in a flow mapping keeps it when rewritten."""
+    files = {
+        "root.yaml": "a: !include mid.yaml\n",
+        "mid.yaml": "{x: !include leaf.yaml, y: 1}\n",
+        "leaf.yaml": "k: 1\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["y"] = 2
+
+    edited = "{x: !include leaf.yaml, y: 2}\n"
+    assert _saved(doc) == ["mid.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "mid.yaml": edited}
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": {"x": {"k": 1}, "y": 2}}
+
+
+def test_a_flow_directive_in_a_directory_member_survives_an_edit(tmp_path):
+    """A directory member holding a directive in a flow sequence keeps it when rewritten."""
+    files = {
+        "root.yaml": "a: !include_dir_named d\n",
+        "d/m.yaml": "[!include ../leaf.yaml, 1]\n",
+        "leaf.yaml": "k: 1\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["m"][1] = 2
+
+    edited = "[!include ../leaf.yaml, 2]\n"
+    assert _saved(doc) == ["m.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "d/m.yaml": edited}
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": {"m": [{"k": 1}, 2]}}
+
+
+def test_an_edit_behind_a_flow_directive_goes_to_its_file(tmp_path):
+    """An edit to content a flow directive read lands in that file, the directive stays."""
+    files = {
+        "root.yaml": "a: {x: !include leaf.yaml, y: 1}\n",
+        "leaf.yaml": "k: 1\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["x"]["k"] = 2
+
+    assert doc.to_yaml().decode() == files["root.yaml"]
+    assert _saved(doc) == ["leaf.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "leaf.yaml": "k: 2\n"}
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": {"x": {"k": 2}, "y": 1}}
+
+
+def test_an_unedited_flow_directive_reemits_byte_for_byte(tmp_path):
+    """A flow collection holding directives and comments re-emits unchanged when unedited."""
+    root = "a: {x: !include leaf.yaml,   y: 1} # note\nb: [ !include 'leaf.yaml' ,2 ]\n"
+    files = {"root.yaml": root, "leaf.yaml": "k: 1\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    assert doc.to_yaml().decode() == root
+    assert _saved(doc) == []
+    assert _read_files(tmp_path, files) == files
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": {"x": {"k": 1}, "y": 1}, "b": [{"k": 1}, 2]}

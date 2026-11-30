@@ -1132,7 +1132,10 @@ def test_a_directory_edit_no_file_can_store_is_refused(
     doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
     edit(doc)
 
-    expected = rf"directory '[^']*d' \({tag}\) {re.escape(message)}"
+    # The message names the directory as it resolved, so match it exactly: a
+    # pattern for "any path" breaks on a base directory with a quote in it.
+    directory = os.path.realpath(tmp_path / "d")
+    expected = re.escape(f"directory '{directory}' ({tag}) {message}")
     with pytest.raises(yamlrocks.YAMLRocksIncludeError, match=expected):
         yamlrocks.dump_includes_map(doc)
     with pytest.raises(yamlrocks.YAMLRocksIncludeError, match=expected):
@@ -1336,3 +1339,129 @@ def test_a_file_reached_twice_writes_one_agreeing_edit(tmp_path):
 
     assert _saved(doc) == ["one.yaml"]
     assert _read_files(tmp_path, files) == {**files, "d/one.yaml": "x: 2\n"}
+
+
+# The later documents of a file that is read only for its first one (`!include`
+# and the named directory forms). The last one includes a file that does not
+# exist: it is never resolved, so it cannot fail the load.
+LATER_DOCUMENTS = (
+    "# head\nx: 1 # one\n---\n# second\ny: 2 # two\n"
+    "...\n%YAML 1.2\n---\nz: !include missing.yaml\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("root", "file", "path"),
+    [
+        ("a: !include f.yaml\n", "f.yaml", ("a",)),
+        ("a: !include_dir_named d\n", "d/f.yaml", ("a", "f")),
+        ("a: !include_dir_merge_named d\n", "d/f.yaml", ("a",)),
+    ],
+    ids=["include", "named", "merge_named"],
+)
+def test_an_edit_keeps_the_later_documents_of_its_file(tmp_path, root, file, path):
+    """An edit to a file read for its first document keeps the documents after it."""
+    files = {"root.yaml": root, file: LATER_DOCUMENTS}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert _at(doc.to_dict(), path) == {"x": 1}
+    assert _includes_map(doc) == {"f.yaml": LATER_DOCUMENTS}
+
+    _at(doc, path)["x"] = 5
+    edited = LATER_DOCUMENTS.replace("x: 1", "x: 5")
+    assert _saved(doc) == ["f.yaml"]
+    assert _read_files(tmp_path, files) == {**files, file: edited}
+
+
+@pytest.mark.parametrize(
+    ("member", "index", "expected"),
+    [
+        ("---\n# keep\n---\nsolo\n---\n", 0, "---\n# keep\n---\n"),
+        ("- 1\n---\n# keep\n---\nsolo\n---\n- 3\n", 1, "- 1\n---\n# keep\n---\n- 3\n"),
+    ],
+    ids=["only document", "between documents"],
+)
+def test_removing_a_document_keeps_the_empty_documents_around_it(
+    tmp_path, member, index, expected
+):
+    """Removing a !include_dir_merge_list document keeps the empty documents next to it."""
+    files = {"root.yaml": "a: !include_dir_merge_list d\n", "d/one.yaml": member}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    del doc["a"][index]
+    remaining = doc.to_dict()
+
+    assert _saved(doc) == ["one.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "d/one.yaml": expected}
+    assert yamlrocks.load(tmp_path / "root.yaml", option=RT_INC).to_dict() == remaining
+
+
+@pytest.mark.parametrize(
+    "between",
+    [
+        {"d/f.yaml": "!include_dir_merge_named ../e\n"},
+        {"d/f.yaml": "!include ../x.yaml\n", "x.yaml": "!include_dir_merge_named e\n"},
+    ],
+    ids=["directory", "include of a directory"],
+)
+def test_removing_a_key_reaches_a_directory_behind_a_merged_member(tmp_path, between):
+    """Removing a key held by a directory behind a merged member rewrites its file."""
+    files = {
+        "root.yaml": "a: !include_dir_merge_named d\n",
+        **between,
+        "e/g.yaml": "k: 1\nm: 2\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    del doc["a"]["k"]
+
+    assert _saved(doc) == ["g.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "e/g.yaml": "m: 2\n"}
+
+
+@pytest.mark.parametrize("value", [[1, 2], []], ids=["sequence", "empty sequence"])
+def test_a_merged_document_replaced_by_a_sequence_stays_one_item(tmp_path, value):
+    """A !include_dir_merge_list document replaced by a sequence reloads as one item."""
+    files = {
+        "root.yaml": "a: !include_dir_merge_list d\n",
+        "d/1.yaml": "- 0\n",
+        "d/2.yaml": "solo\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"][1] = value
+    assert doc.to_dict() == {"a": [0, value]}
+
+    assert _saved(doc) == ["2.yaml"]
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": [0, value]}
+
+
+def test_a_kept_directory_directive_keeps_its_document_header(tmp_path):
+    """A replaced document root keeps the %TAG and --- its directory directive needs."""
+    root = "%TAG !e! !\n---\n!e!include_dir_named d\n"
+    _write_files(tmp_path, {"root.yaml": root, "d/one.yaml": "x: 1\n"})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc.node.value = {"q": 1}
+
+    assert doc.to_yaml().decode() == root
+
+
+def test_a_kept_directory_directive_keeps_its_header_in_a_stream(tmp_path):
+    """A replaced document of a stream keeps the header its directory directive needs."""
+    root = "k: 0\n...\n%TAG !e! !\n---\n!e!include_dir_list d\n"
+    _write_files(tmp_path, {"root.yaml": root, "d/one.yaml": "x: 1\n"})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc[1] = [5]
+
+    assert doc.to_yaml().decode() == root
+
+
+def test_a_kept_nested_directory_directive_gains_no_header(tmp_path):
+    """A nested directory directive kept on replacement adds no header to the document."""
+    root = "k: !include_dir_named d\n"
+    _write_files(tmp_path, {"root.yaml": root, "d/one.yaml": "x: 1\n"})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["k"] = {"q": 1}
+
+    assert doc.to_yaml().decode() == root

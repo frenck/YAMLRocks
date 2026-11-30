@@ -355,7 +355,8 @@ impl IncludeResolver {
         // file's own stream. They move to the include source, so the resolved
         // node is free to carry those of the stream it lands in.
         let mut file_stream = IncludedStream::default();
-        let mut resolved = if let Some(mut first) = nodes.into_iter().next() {
+        let mut roots = nodes.into_iter();
+        let mut resolved = if let Some(mut first) = roots.next() {
             file_stream = IncludedStream::take_from(&mut first);
             self.resolve_node(first, &new_stack)?
         } else {
@@ -363,6 +364,10 @@ impl IncludeResolver {
             // annotatedyaml (a missing value is configuration absence, not null).
             YamlNode::new(YamlNodeKind::Mapping(Vec::new()), node.span)
         };
+
+        // Only the first document is read. The rest are kept as written, so
+        // writing the file back does not lose them.
+        file_stream.later_documents = roots.collect();
 
         // A file whose root is a directive of its own (`!include leaf.yaml`)
         // resolved to a node that already carries that directive. It belongs
@@ -480,11 +485,16 @@ impl IncludeResolver {
                 let mut new_stack = stack.to_vec();
                 new_stack.push((file_path.clone(), node.span.line));
 
-                let wanted = if every_document { nodes.len() } else { 1 };
+                let mut roots = nodes.into_iter();
                 let mut documents = Vec::new();
-                for mut root in nodes.into_iter().take(wanted) {
+                while let Some(mut root) = roots.next() {
                     // Taken before resolving, which may replace the root.
-                    let stream = IncludedStream::take_from(&mut root);
+                    let mut stream = IncludedStream::take_from(&mut root);
+                    if !every_document {
+                        // The rest are kept as written, as `!include` keeps
+                        // them, so writing the file back does not lose them.
+                        stream.later_documents = roots.by_ref().collect();
+                    }
                     documents.push((self.resolve_node(root, &new_stack)?, stream));
                 }
 

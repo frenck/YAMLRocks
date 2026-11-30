@@ -2493,6 +2493,12 @@ fn keep_directory_include(target: &mut YamlNode, replacement: &mut YamlNode) {
 
     directory.note_replaced();
     replacement.source = target.source.take();
+
+    // On a document root the directive keeps the header it was written
+    // under: its tag can need a `%TAG` handle (`!e!include_dir_named d`), and
+    // a directive needs its `---`. A nested node has neither to move.
+    replacement.directives = std::mem::take(&mut target.directives);
+    replacement.explicit_start = target.explicit_start;
 }
 
 /// Note on the directory include that read `container`, if one did, that an

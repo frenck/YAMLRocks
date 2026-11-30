@@ -602,6 +602,13 @@ pub struct IncludedStream {
     pub explicit_start: bool,
     /// The directive that is the file's root, when its root is one.
     pub root_directive: Option<IncludeSource>,
+    /// The file's documents after the one that was read, as composed. An
+    /// `!include` reads only the first document, but writing the file back
+    /// from the tree must not lose the rest. They are never resolved: a
+    /// directive in them is kept as written, and one that would not resolve
+    /// cannot fail the load. Each keeps its own directives, `---` and empty
+    /// documents, so the stream writer puts them back as they were.
+    pub later_documents: Vec<YamlNode>,
 }
 
 impl IncludedStream {
@@ -613,6 +620,7 @@ impl IncludedStream {
             directives: std::mem::take(&mut root.directives),
             explicit_start: std::mem::take(&mut root.explicit_start),
             root_directive: None,
+            later_documents: Vec::new(),
         }
     }
 
@@ -623,6 +631,7 @@ impl IncludedStream {
             && self.directives.is_empty()
             && !self.explicit_start
             && self.root_directive.is_none()
+            && self.later_documents.is_empty()
     }
 }
 
@@ -744,7 +753,7 @@ impl IncludedDirectory {
         for document in documents {
             let entries = document.layout.entry_count();
             if position < entries {
-                document.layout.remove_entry();
+                document.layout.remove_entry(position);
                 return;
             }
             position -= entries;
@@ -817,13 +826,25 @@ impl DocumentLayout {
         }
     }
 
-    /// Take one entry off the document.
-    fn remove_entry(&mut self) {
+    /// Take the entry at `position`, counted within this document, off it.
+    fn remove_entry(&mut self, position: usize) {
         match self {
             Self::Whole => *self = Self::Removed,
             Self::Merged { shell, entries } => {
                 *entries -= 1;
                 shell.mark_modified();
+
+                // When the document's root is a directory include, directly or
+                // behind `!include`, the entry really sits in one of that
+                // directory's files: its record has to follow too, so that file
+                // is the one rewritten.
+                let inner = shell
+                    .source
+                    .as_mut()
+                    .and_then(IncludeSource::content_directory_mut);
+                if let Some(directory) = inner {
+                    directory.note_removed(&[position]);
+                }
             }
             Self::Removed => {}
         }

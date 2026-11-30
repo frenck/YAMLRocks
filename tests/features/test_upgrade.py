@@ -316,3 +316,36 @@ def test_pyyaml_compat_upgrade_normalizes_a_lenient_directory_member(tmp_path, t
     assert {os.path.basename(path) for path in doc.save()} == {"one.yaml"}
     reloaded = yamlrocks.load(tmp_path / "root.yaml", option=yamlrocks.OPT_INCLUDES)
     assert reloaded == {"a": expected}
+
+
+@pytest.mark.parametrize(
+    "between",
+    [
+        {"d/f.yaml": "!include_dir_merge_named ../e\n"},
+        {"d/f.yaml": "!include ../x.yaml\n", "x.yaml": "!include_dir_merge_named e\n"},
+    ],
+    ids=["directory", "include of a directory"],
+)
+def test_pyyaml_compat_upgrade_reaches_a_directory_behind_a_merged_member(
+    tmp_path, between
+):
+    """An upgrade rewrites a lenient file of a directory behind a merged member."""
+    files = {
+        "root.yaml": "a: !include_dir_merge_named d\n",
+        **between,
+        "e/g.yaml": "values: [\n  'a'\n]\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(text.encode())
+    option = (
+        yamlrocks.OPT_PYYAML_COMPAT
+        | yamlrocks.OPT_ROUND_TRIP
+        | yamlrocks.OPT_INCLUDES
+        | yamlrocks.OPT_UPGRADE_1_1
+    )
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=option)
+
+    assert {os.path.basename(path) for path in doc.save()} == {"g.yaml"}
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=yamlrocks.OPT_INCLUDES)
+    assert reloaded == {"a": {"values": ["a"]}}

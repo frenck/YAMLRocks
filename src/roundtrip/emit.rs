@@ -151,13 +151,6 @@ enum StreamEnd {
     ClosedDocument,
 }
 
-/// Emit a single document, with the empty documents it carries, in the default
-/// null style (`null` keyword). Used by include write-back, where there is no
-/// document-level style to thread.
-pub fn emit_roundtrip(node: &YamlNode) -> Vec<u8> {
-    emit_roundtrip_all_with(std::slice::from_ref(node), NullStyle::Null)
-}
-
 /// Dump-shaping options for a *synthetic* tree emitted through the round-trip
 /// emitter (the `dumps(represent=...)` path). They only affect edited-in nodes
 /// with no source layout to preserve, so the fidelity guarantee for loaded
@@ -1519,14 +1512,12 @@ impl IncludedFile<'_> {
     fn emit(&self) -> Vec<u8> {
         match self {
             Self::Directive { stream, inner } => {
-                let mut root = directive_root(inner);
-                apply_stream(&mut root, *stream);
-                emit_roundtrip(&root)
+                let roots = file_roots(directive_root(inner), *stream);
+                emit_roundtrip_all_with(&roots, NullStyle::Null)
             }
             Self::Content { content, stream } => {
-                let mut root = content.to_root();
-                apply_stream(&mut root, *stream);
-                emit_roundtrip(&root)
+                let roots = file_roots(content.to_root(), *stream);
+                emit_roundtrip_all_with(&roots, NullStyle::Null)
             }
             Self::Member(file) => file.emit(),
         }
@@ -1650,6 +1641,8 @@ impl<'a> Entries<'a> {
 /// content that came from it.
 #[derive(Clone, Copy)]
 struct MemberFile<'a> {
+    /// Which directive read the directory.
+    form: DirectoryForm,
     member: &'a DirectoryMember,
     entries: Entries<'a>,
 }
@@ -1684,28 +1677,72 @@ impl<'a> MemberFile<'a> {
     /// The file rendered from the tree, every document with its own stream
     /// parts around it.
     fn emit(self) -> Vec<u8> {
-        let roots: Vec<YamlNode> = self
-            .documents()
-            .filter_map(|(document, entries)| {
-                let mut root = match &document.layout {
-                    DocumentLayout::Whole => {
-                        let root = entries.single();
-                        match &root.source {
-                            Some(directive) => directive_root(directive),
-                            None => root.clone(),
-                        }
+        let mut roots: Vec<YamlNode> = Vec::new();
+        // The empty documents around a removed document were not removed with
+        // it: they go before the next document, or after the last one.
+        let mut carried: Vec<EmptyDocument> = Vec::new();
+
+        for (document, entries) in self.documents() {
+            let Some(root) = self.document_root(document, entries) else {
+                if let Some(empty) = document.stream.empty_documents.as_deref() {
+                    carried.extend(empty.before.iter().cloned());
+                    carried.extend(empty.after.iter().cloned());
+                }
+                continue;
+            };
+
+            let mut document_roots = file_roots(root, Some(&document.stream));
+            if !carried.is_empty() {
+                let empty = document_roots[0]
+                    .empty_documents
+                    .get_or_insert_with(Default::default);
+                empty.before.splice(0..0, carried.drain(..));
+            }
+            roots.extend(document_roots);
+        }
+
+        if let Some(last) = roots.last_mut() {
+            let empty = last.empty_documents.get_or_insert_with(Default::default);
+            empty.after.append(&mut carried);
+        }
+
+        // With no document left, the stream is only its empty documents.
+        let stream = ComposedStream {
+            roots,
+            empty_documents: carried,
+            leading_bom: false,
+        };
+        emit_stream_with(&stream, NullStyle::Null)
+    }
+
+    /// The root `document` is written as, holding `entries`, or `None` for a
+    /// document whose entry was removed.
+    fn document_root(self, document: &MemberDocument, entries: Entries<'_>) -> Option<YamlNode> {
+        let root = match &document.layout {
+            DocumentLayout::Whole => {
+                let entry = entries.single();
+                match &entry.source {
+                    Some(directive) => directive_root(directive),
+                    // A `_merge_list` flattens a document that is a sequence
+                    // into its items. An entry replaced by a sequence is still
+                    // one entry, so it is written as the one item of a
+                    // sequence, or it would come back as several, or none.
+                    None if self.form == DirectoryForm::MergeList
+                        && matches!(entry.kind, YamlNodeKind::Sequence(_)) =>
+                    {
+                        let item = vec![entry.clone()];
+                        YamlNode::new(YamlNodeKind::Sequence(item), Span::default())
                     }
-                    DocumentLayout::Merged { shell, .. } => match &shell.source {
-                        Some(directive) => directive_root(directive),
-                        None => entries.in_root(shell),
-                    },
-                    DocumentLayout::Removed => return None,
-                };
-                apply_stream(&mut root, Some(&document.stream));
-                Some(root)
-            })
-            .collect();
-        emit_roundtrip_all_with(&roots, NullStyle::Null)
+                    None => entry.clone(),
+                }
+            }
+            DocumentLayout::Merged { shell, .. } => match &shell.source {
+                Some(directive) => directive_root(directive),
+                None => entries.in_root(shell),
+            },
+            DocumentLayout::Removed => return None,
+        };
+        Some(root)
     }
 }
 
@@ -1721,6 +1758,18 @@ fn directive_root(source: &IncludeSource) -> YamlNode {
         included: None,
     });
     root
+}
+
+/// The roots a file is written as: `root`, with the file's own stream parts
+/// around it, then the file's later documents, which were never read.
+fn file_roots(mut root: YamlNode, stream: Option<&IncludedStream>) -> Vec<YamlNode> {
+    apply_stream(&mut root, stream);
+
+    let mut roots = vec![root];
+    if let Some(stream) = stream {
+        roots.extend(stream.later_documents.iter().cloned());
+    }
+    roots
 }
 
 /// Give `root` a file's own stream parts, so it emits as that file's root.
@@ -1892,6 +1941,7 @@ fn visit_directory<'a>(
         rest = after;
 
         let file = MemberFile {
+            form: directory.form,
             member,
             entries: own,
         };

@@ -14,7 +14,9 @@ use crate::parser::Parser;
 use crate::resolver::{ResolvedValue, Schema};
 use crate::scanner::ScalarStyle;
 
-use super::ast::{DocumentLayout, IncludeSource, NodeTag, YamlNode, YamlNodeKind};
+use super::ast::{
+    DocumentLayout, IncludeSource, IncludedDirectory, NodeTag, YamlNode, YamlNodeKind,
+};
 
 /// Rewrite 1.1-only scalar spellings to canonical 1.2 across the document.
 /// `schema` is the 1.1 reading schema (spec or PyYAML), so under PyYAML-compat
@@ -118,21 +120,37 @@ fn mark_directory_entries(node: &mut YamlNode, files: &HashSet<u32>) {
         return;
     };
 
-    let mut position = 0;
+    mark_member_entries(directory, kind, 0, files);
+}
+
+/// Mark the entries of `kind` that `directory` took from a file in `files`,
+/// its entries starting at `offset`.
+fn mark_member_entries(
+    directory: &IncludedDirectory,
+    kind: &mut YamlNodeKind,
+    offset: usize,
+    files: &HashSet<u32>,
+) {
+    let mut position = offset;
     for member in &directory.members {
         for document in &member.documents {
             let entries = document.layout.entry_count();
 
-            // Behind a document whose root is a directive, the entries are
-            // the content of the file at the end of its chain.
-            let content_file = match &document.layout {
-                DocumentLayout::Merged { shell, .. } => shell
-                    .source
-                    .as_ref()
-                    .map_or(Some(member.file_id), |directive| {
-                        directive.content_source().target_file_id
-                    }),
-                DocumentLayout::Whole | DocumentLayout::Removed => Some(member.file_id),
+            // Behind a merged document whose root is a directive, the entries
+            // are the content of what the directive includes: one file, or a
+            // directory of its own that attributes them further.
+            let directive = match &document.layout {
+                DocumentLayout::Merged { shell, .. } => shell.source.as_ref(),
+                DocumentLayout::Whole | DocumentLayout::Removed => None,
+            };
+            let content_file = match directive.map(IncludeSource::content_source) {
+                Some(content) => {
+                    if let Some(inner) = content.directory() {
+                        mark_member_entries(inner, kind, position, files);
+                    }
+                    content.target_file_id
+                }
+                None => Some(member.file_id),
             };
             if content_file.is_some_and(|file_id| files.contains(&file_id)) {
                 mark_entries(kind, position..position + entries);

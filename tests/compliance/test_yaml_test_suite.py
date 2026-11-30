@@ -351,9 +351,16 @@ def test_valid_case_reemits_from_tree(case_id):
     """A valid case rendered from its tree reads back the same, byte-for-byte unless baselined."""
     inp = case_bytes(case_id)
     doc = yamlrocks.loads(inp, option=yamlrocks.OPT_ROUND_TRIP)
+    emitted = reemit.emit_from_tree(doc)
+
+    # A known data bug is judged on its data alone, so a fix shows up.
+    if case_id in REEMIT_CHANGES_DATA:
+        reemit.assert_same_data(inp, emitted, name=case_id)
+        return
+
     reemit.assert_reemitted(
         inp,
-        reemit.emit_from_tree(doc),
+        emitted,
         known_different=case_id in _REEMIT_DIFFERENT,
         name=case_id,
         baseline=REEMIT_BASELINE,

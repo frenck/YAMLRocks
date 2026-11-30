@@ -761,13 +761,32 @@ else:
         assert isinstance(doc, yamlrocks.YAMLRocksDocument)
 
         rel = _rel(path)
+        emitted = reemit.emit_from_tree(doc)
+
+        # A known data bug is judged on its data alone, so a fix shows up.
+        if rel in REEMIT_CHANGES_DATA or rel in REEMIT_SOURCE_UNREADABLE:
+            reemit.assert_same_data(raw, emitted, name=rel)
+            return
+
         reemit.assert_reemitted(
             raw,
-            reemit.emit_from_tree(doc),
+            emitted,
             known_different=rel in _REEMIT_DIFFERENT,
             name=rel,
             baseline=REEMIT_BASELINE,
         )
+
+    def _checked_out(rel: str) -> bool:
+        """Whether the part of the corpus that holds ``rel`` is checked out.
+
+        A submodule that is not checked out is an empty directory, nested ones
+        included: CI fetches the corpus without recursing into them. So the
+        deepest directory on the path that exists has to hold something.
+        """
+        existing = REPOS_DIR.joinpath(*rel.split("/"))
+        while not existing.exists():
+            existing = existing.parent
+        return existing.is_file() or any(existing.iterdir())
 
     def test_reemit_lists_name_checked_out_files() -> None:
         """The re-emit lists are sorted, disjoint, and name files of the corpus."""
@@ -786,8 +805,7 @@ else:
         stale = [
             rel
             for rel in sorted(_REEMIT_DIFFERENT | known_bugs)
-            if rel not in discovered
-            and any(REPOS_DIR.joinpath(*rel.split("/")[:2]).iterdir())
+            if rel not in discovered and _checked_out(rel)
         ]
         assert not stale, f"listed files that are not in the corpus: {stale}"
 

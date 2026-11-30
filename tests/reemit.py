@@ -52,6 +52,11 @@ def _comparable(value: Any) -> Any:
     if isinstance(value, list):
         return ("seq", [_comparable(item) for item in value])
 
+    # A collection used as a mapping key reads back as a tuple, whose items
+    # need the same treatment, or `[true]` and `[1]` as keys would compare equal.
+    if isinstance(value, tuple):
+        return ("tuple", [_comparable(item) for item in value])
+
     # NaN is never equal to itself, so it gets a stand-in that is.
     if isinstance(value, float) and math.isnan(value):
         return ("float", "nan")
@@ -63,6 +68,18 @@ def read_baseline(path: pathlib.Path) -> set[str]:
     """The entries of a baseline file: one per line, ``#`` comments ignored."""
     lines = path.read_text(encoding="utf-8").splitlines()
     return {line.strip() for line in lines if line.strip() and not line.startswith("#")}
+
+
+def assert_same_data(source: bytes, emitted: bytes, *, name: str) -> None:
+    """Check that a tree re-emit of ``source`` reads back as the same data.
+
+    Only the data, not the bytes: a known data bug is an expected failure on
+    this alone, so a fix that restores the data shows up as an unexpected pass
+    even when the bytes still differ.
+    """
+    assert data_of(emitted) == data_of(source), (
+        f"{name}: the tree re-emit reads back as different data"
+    )
 
 
 def assert_reemitted(
@@ -89,9 +106,7 @@ def assert_reemitted(
 
     # Identical bytes read back the same by definition, so only a re-emit that
     # differs pays for reading both. Most of a large corpus does not.
-    assert data_of(emitted) == data_of(source), (
-        f"{name}: the tree re-emit reads back as different data"
-    )
+    assert_same_data(source, emitted, name=name)
     assert known_different, (
         f"{name} no longer re-emits byte-for-byte from the tree "
         f"(listed in {baseline.name} only if that is accepted)"

@@ -1,5 +1,5 @@
 pub(crate) mod convert;
-mod errors;
+pub(crate) mod errors;
 mod represent;
 mod types;
 

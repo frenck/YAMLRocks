@@ -512,8 +512,29 @@ pub struct IncludeSource {
     pub file_stream: Option<Box<IncludedStream>>,
 }
 
+impl IncludeSource {
+    /// The directive the target file holds as its root, when that root is a
+    /// directive itself: `!include leaf.yaml` as the whole of the file this
+    /// source includes. The node's content then belongs to a file further
+    /// down the chain.
+    pub fn root_directive(&self) -> Option<&IncludeSource> {
+        self.file_stream.as_ref()?.root_directive.as_ref()
+    }
+
+    /// The last directive along the chain that starts here: the one whose
+    /// target holds the node's content. For a plain include, that is `self`.
+    pub fn content_source(&self) -> &IncludeSource {
+        let mut source = self;
+        while let Some(inner) = source.root_directive() {
+            source = inner;
+        }
+        source
+    }
+}
+
 /// The parts of an included file's stream that sit around its root: the empty
 /// documents, the `%YAML` and `%TAG` directives, and the `---` that opens it.
+/// When the file's root is itself a directive, that directive is kept here too.
 ///
 /// A root node carries these for the stream it sits in. An included root sits
 /// in the including stream, so its own file's parts are kept here, on its
@@ -521,6 +542,12 @@ pub struct IncludeSource {
 /// the root of the including file the two would otherwise fight over the same
 /// fields: `--- !include other.yaml` has a `---` of its own, and so may
 /// `other.yaml`.
+///
+/// A file whose root is a directive (`!include leaf.yaml`) resolves to the
+/// content of another file, and a node has room for one include source. The
+/// outer one stays on the node, so the including file keeps its directive;
+/// the inner one is kept here, so this file is written back as the directive
+/// it is and the content lands in the file that holds it.
 ///
 /// Boxed on the source, so a node pays one pointer for it, and only an include
 /// whose file has any of these allocates.
@@ -532,6 +559,8 @@ pub struct IncludedStream {
     pub directives: Vec<String>,
     /// Whether the file opens its root with a `---`.
     pub explicit_start: bool,
+    /// The directive that is the file's root, when its root is one.
+    pub root_directive: Option<IncludeSource>,
 }
 
 impl IncludedStream {
@@ -541,14 +570,20 @@ impl IncludedStream {
         empty_documents: Option<Box<EmptyDocuments>>,
         directives: Vec<String>,
         explicit_start: bool,
+        root_directive: Option<IncludeSource>,
     ) -> Option<Box<Self>> {
-        if empty_documents.is_none() && directives.is_empty() && !explicit_start {
+        if empty_documents.is_none()
+            && directives.is_empty()
+            && !explicit_start
+            && root_directive.is_none()
+        {
             return None;
         }
         Some(Box::new(Self {
             empty_documents,
             directives,
             explicit_start,
+            root_directive,
         }))
     }
 }

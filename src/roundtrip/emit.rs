@@ -9,7 +9,7 @@
 use super::ast::{Comments, EmptyDocument, IncludeSource, NodeStyle, YamlNode, YamlNodeKind};
 use super::composer::ComposedStream;
 use crate::encode::NullStyle;
-use crate::scanner::ScalarStyle;
+use crate::scanner::{ScalarStyle, Span};
 
 /// Indentation step (spaces per nesting level) for emitted block structures.
 const STEP: usize = 2;
@@ -1476,23 +1476,78 @@ impl RoundTripEmitter {
     }
 }
 
+/// One file an include boundary writes back. A node behind a chain of
+/// includes (`a: !include mid.yaml`, where `mid.yaml` is `!include
+/// leaf.yaml`) has one file per link: each file before the last holds only
+/// the next directive, and the last holds the node's content.
+enum IncludedFile<'a> {
+    /// A file whose root is the directive `inner`; `source` is the directive
+    /// that includes this file.
+    Directive {
+        source: &'a IncludeSource,
+        inner: &'a IncludeSource,
+    },
+    /// The file `source` includes, which holds `node`'s content.
+    Content {
+        node: &'a YamlNode,
+        source: &'a IncludeSource,
+    },
+}
+
+impl IncludedFile<'_> {
+    /// Whether this file's own text changed. A directive file never does: an
+    /// edit to the content belongs to the file that holds it, and replacing
+    /// the node drops the whole chain from the tree.
+    fn modified(&self) -> bool {
+        match self {
+            Self::Directive { .. } => false,
+            Self::Content { node, .. } => local_modified(node),
+        }
+    }
+
+    /// The file rendered from the tree.
+    fn emit(&self) -> Vec<u8> {
+        match self {
+            Self::Directive { source, inner } => emit_include_directive(source, inner),
+            Self::Content { node, source } => emit_include_target(node, source),
+        }
+    }
+}
+
 /// Emit a resolved include node's *content* (ignoring its own boundary marker)
-/// as a standalone document, used to write the file the include points to.
+/// as a standalone document, used to write the file `source` points to.
 /// The empty documents, directives and `---` around it are that file's own,
 /// kept on its include source; the ones on the node belong to the stream that
 /// includes it.
-fn emit_include_target(node: &YamlNode) -> Vec<u8> {
+fn emit_include_target(node: &YamlNode, source: &IncludeSource) -> Vec<u8> {
     let mut content = node.clone();
-    let file_stream = content
-        .source
-        .take()
-        .and_then(|source| source.file_stream)
-        .map(|stream| *stream)
-        .unwrap_or_default();
-    content.empty_documents = file_stream.empty_documents;
-    content.directives = file_stream.directives;
-    content.explicit_start = file_stream.explicit_start;
+    content.source = None;
+    apply_file_stream(&mut content, source);
     emit_roundtrip(&content)
+}
+
+/// Emit the file `source` points to when its root is the directive `inner`,
+/// with that file's own directives, `---` and empty documents around it.
+fn emit_include_directive(source: &IncludeSource, inner: &IncludeSource) -> Vec<u8> {
+    let mut root = YamlNode::new(YamlNodeKind::Null, Span::default());
+    root.source = Some(inner.clone());
+    apply_file_stream(&mut root, source);
+    emit_roundtrip(&root)
+}
+
+/// Give `root` the stream parts of the file `source` includes, so it emits as
+/// that file's root.
+fn apply_file_stream(root: &mut YamlNode, source: &IncludeSource) {
+    let Some(stream) = source.file_stream.as_deref() else {
+        root.empty_documents = None;
+        root.directives = Vec::new();
+        root.explicit_start = false;
+        return;
+    };
+
+    root.empty_documents = stream.empty_documents.clone();
+    root.directives = stream.directives.clone();
+    root.explicit_start = stream.explicit_start;
 }
 
 /// Walk a resolved include tree and produce `(target_file_id, file_bytes)` for
@@ -1511,11 +1566,11 @@ pub fn collect_include_changes(
 ) -> Vec<(u32, Vec<u8>)> {
     let mut out = Vec::new();
     for node in nodes {
-        walk_boundaries(node, &mut |boundary, file_id| {
+        walk_boundaries(node, &mut |file, file_id| {
             let cached = file_sources.get(file_id as usize).and_then(Option::as_ref);
             let bytes = match cached {
-                Some(src) if !local_modified(boundary) => src.clone().into_bytes(),
-                _ => emit_include_target(boundary),
+                Some(src) if !file.modified() => src.clone().into_bytes(),
+                _ => file.emit(),
             };
             out.push((file_id, bytes));
         });
@@ -1529,30 +1584,28 @@ pub fn collect_include_changes(
 pub fn collect_changed_include_changes(nodes: &[YamlNode]) -> Vec<(u32, Vec<u8>)> {
     let mut out = Vec::new();
     for node in nodes {
-        walk_boundaries(node, &mut |boundary, file_id| {
-            if local_modified(boundary) {
-                out.push((file_id, emit_include_target(boundary)));
+        walk_boundaries(node, &mut |file, file_id| {
+            if file.modified() {
+                out.push((file_id, file.emit()));
             }
         });
     }
     out
 }
 
-/// Walk the AST in document order and invoke `visit` for every include boundary
-/// (a node whose source targets another file), passing the node and its
-/// `file_id`. Shared by the two write-back collectors above, which differ only
-/// in what they do at each boundary.
-fn walk_boundaries(node: &YamlNode, visit: &mut impl FnMut(&YamlNode, u32)) {
+/// Walk the AST in document order and invoke `visit` for every file an include
+/// boundary (a node whose source targets another file) writes back, passing
+/// the file and its `file_id`. Shared by the two write-back collectors above,
+/// which differ only in what they do at each file.
+fn walk_boundaries(node: &YamlNode, visit: &mut impl FnMut(IncludedFile<'_>, u32)) {
     // Grow the native stack on demand: this recurses once per nesting level over
     // attacker-controlled AST depth. See [`crate::stack`].
     crate::stack::guard(|| walk_boundaries_inner(node, visit))
 }
 
-fn walk_boundaries_inner(node: &YamlNode, visit: &mut impl FnMut(&YamlNode, u32)) {
+fn walk_boundaries_inner(node: &YamlNode, visit: &mut impl FnMut(IncludedFile<'_>, u32)) {
     if let Some(ref source) = node.source {
-        if let Some(file_id) = source.target_file_id {
-            visit(node, file_id);
-        }
+        visit_include_chain(node, source, visit);
     }
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
@@ -1567,6 +1620,27 @@ fn walk_boundaries_inner(node: &YamlNode, visit: &mut impl FnMut(&YamlNode, u32)
             }
         }
         _ => {}
+    }
+}
+
+/// Visit each file along the include chain that starts at `source`, from the
+/// file the parent includes down to the one that holds `node`'s content. A
+/// chain stops at a directive that targets no single file (a `!secret`, an
+/// `!env_var` or an `!include_dir_*`): there is no file to write its content
+/// into.
+fn visit_include_chain<'a>(
+    node: &'a YamlNode,
+    mut source: &'a IncludeSource,
+    visit: &mut impl FnMut(IncludedFile<'a>, u32),
+) {
+    while let Some(file_id) = source.target_file_id {
+        let Some(inner) = source.root_directive() else {
+            visit(IncludedFile::Content { node, source }, file_id);
+            return;
+        };
+
+        visit(IncludedFile::Directive { source, inner }, file_id);
+        source = inner;
     }
 }
 

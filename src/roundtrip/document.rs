@@ -376,11 +376,12 @@ impl YAMLRocksDocument {
         let mut written: Vec<String> = Vec::new();
 
         // 1. Included files whose own content changed.
-        for (file_id, bytes) in emit::collect_changed_include_changes(&self.nodes) {
-            if let Some(target) = self.file_map.get(file_id as usize) {
-                write_file(target, &bytes)?;
-                written.push(target.to_string_lossy().into_owned());
-            }
+        //    Conflicting edits to one file are refused before any write.
+        let changed = crate::include::compute_changed_include_changes(&self.nodes, &self.file_map)
+            .map_err(|error| crate::ffi::errors::include_error(py, &error))?;
+        for (target, bytes) in changed {
+            write_file(&target, &bytes)?;
+            written.push(target.to_string_lossy().into_owned());
         }
 
         // 2. The root file: written when an explicit path is given, or when

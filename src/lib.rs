@@ -202,7 +202,9 @@ pub mod fuzz {
     ///
     /// The stream-level rules both readers enforce are shared (see
     /// [`crate::parser::validate`]), so any disagreement panics, in either
-    /// direction.
+    /// direction, with one exception: the decoder refusing an alias bomb at
+    /// its node limit, which the composer accepts (see
+    /// [`is_node_limit_error`]).
     pub fn reader_differential(input: &str) {
         let decoded = decode_with(input, Schema::Yaml12, false, false);
         let composed = compose_all(input, ParseOptions::for_schema(Schema::Yaml12));

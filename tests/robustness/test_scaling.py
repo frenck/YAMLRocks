@@ -1,0 +1,389 @@
+"""Complexity guards: time must grow in step with the input.
+
+Every other test feeds small documents, so an accidentally quadratic loop in
+the scanner, parser, composer or emitter passes them all and only shows up when
+a user loads a big file. These guards grow one input shape eightfold and fail
+when the time grows much faster than that.
+
+The guards measure wall-clock time, which means nothing on an emulated,
+instrumented or heavily shared machine. They only run when
+``YAMLROCKS_SCALING_GUARDS=1`` is set, which CI does on one native Linux leg
+(see ``build-wheels.yaml``). Run them locally with::
+
+    YAMLROCKS_SCALING_GUARDS=1 just test tests/robustness/test_scaling.py -s
+
+The shapes that are quadratic today are kept here as strict expected failures,
+so the day one is fixed, its test flips to passing and the marker has to go.
+
+Every test runs under the suite-wide memory cap from ``conftest.py``; the
+largest input stays below a few megabytes.
+"""
+
+from __future__ import annotations
+
+import functools
+import gc
+import os
+import time
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+import yamlrocks
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("YAMLROCKS_SCALING_GUARDS") != "1",
+    reason="timing guard, set YAMLROCKS_SCALING_GUARDS=1 to run it",
+)
+
+#: How much larger the large input is than the small one.
+GROWTH = 8
+
+#: The highest time ratio that still counts as linear. Linear work grows about
+#: 8x and quadratic work about 64x; 8 ** 1.5 (about 22.6) sits halfway between
+#: them on a log scale. Linear shapes measure 8 to 18 (above 8 because the large
+#: input falls out of the CPU caches); the known quadratics measure 33 and up.
+MAX_RATIO = GROWTH**1.5
+
+#: Timed runs per size; the fastest one counts, since noise only ever adds time.
+#: The small input gets more: its runs are cheap, and a scheduler hiccup of a
+#: millisecond is a large share of them.
+SMALL_RUNS = 7
+LARGE_RUNS = 3
+
+#: Full measurements before a guard gives up. A noisy neighbor can spoil one
+#: measurement, it rarely spoils three in a row; a quadratic fails all of them.
+ATTEMPTS = 3
+
+
+def _fastest_run(operation: Callable[[Any], object], data: Any, runs: int) -> float:
+    """Return the fastest of ``runs`` timed runs of ``operation(data)``, in seconds."""
+    timings = []
+    for _ in range(runs):
+        start = time.perf_counter()
+        operation(data)
+        timings.append(time.perf_counter() - start)
+
+    return min(timings)
+
+
+def measure_growth(
+    build: Callable[[int], Any],
+    operation: Callable[[Any], object],
+    size: int,
+) -> float:
+    """Return how many times slower ``operation`` gets on an input ``GROWTH`` times larger.
+
+    ``build(size)`` makes the input and ``operation`` is the work being timed.
+    The small input runs once first to warm up the code paths and the
+    allocator, then each size takes its fastest of several runs. The cyclic
+    garbage collector is off while timing: its passes scale with the whole
+    Python heap, not with the work under test, and make the ratio jitter.
+
+    For a linear shape, pick ``size`` so the small run takes a few milliseconds;
+    below that, timer resolution and cache effects dominate the ratio.
+    """
+    small = build(size)
+    large = build(size * GROWTH)
+    operation(small)
+
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        small_time = _fastest_run(operation, small, SMALL_RUNS)
+        large_time = _fastest_run(operation, large, LARGE_RUNS)
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+    return large_time / small_time
+
+
+def assert_scales_linearly(
+    build: Callable[[int], Any],
+    operation: Callable[[Any], object],
+    size: int,
+) -> None:
+    """Fail when ``operation`` grows clearly faster than its input, on every attempt."""
+    ratios = []
+    for _ in range(ATTEMPTS):
+        ratio = measure_growth(build, operation, size)
+        ratios.append(ratio)
+        if ratio < MAX_RATIO:
+            break
+
+    # Visible with `-s`, and in the captured output when a guard fails.
+    print(f"time ratios for {GROWTH}x input: {', '.join(f'{r:.1f}' for r in ratios)}")
+    assert min(ratios) < MAX_RATIO, (
+        f"{GROWTH}x the input took {min(ratios):.1f}x the time at best "
+        f"(limit {MAX_RATIO:.1f}, attempts {[round(r, 1) for r in ratios]}); "
+        "this looks superlinear"
+    )
+
+
+# -- Input shapes --------------------------------------------------------------
+#
+# Each takes a count and returns a document whose length grows linearly with
+# it. Deep block nesting is missing on purpose: its indentation already makes
+# the document grow with the square of the depth.
+
+
+def records(count: int) -> bytes:
+    """A block mapping of small nested records, the shape of most config files."""
+    return b"".join(
+        b"record_%d:\n  name: host %d\n  port: %d\n  enabled: true\n  tags: [a, b]\n"
+        % (index, index, 8000 + index)
+        for index in range(count)
+    )
+
+
+def block_sequence(count: int) -> bytes:
+    """A long block sequence of plain scalars, one per line."""
+    return b"".join(b"- item number %d\n" % index for index in range(count))
+
+
+def multi_line_plain_scalar(count: int) -> bytes:
+    """One plain scalar folded over many lines."""
+    return b"text: first\n" + b"".join(
+        b"  word %d word\n" % index for index in range(count)
+    )
+
+
+def block_scalars(count: int) -> bytes:
+    """Many literal and folded block scalars of a few lines each."""
+    return b"".join(
+        b"literal_%d: |\n  line one %d\n  line two\n  line three\n"
+        b"folded_%d: >\n  some folded\n  text %d\n" % (index, index, index, index)
+        for index in range(count)
+    )
+
+
+def comments(count: int) -> bytes:
+    """A mapping with a comment line above and a trailing comment on every key."""
+    return b"".join(
+        b"# about key %d\nkey_%d: value  # trailing %d\n" % (index, index, index)
+        for index in range(count)
+    )
+
+
+def anchors_and_aliases(count: int) -> bytes:
+    """Many anchors, each referenced by an alias right after it."""
+    return b"".join(
+        b"source_%d: &anchor_%d {x: %d, y: text}\ncopy_%d: *anchor_%d\n"
+        % (index, index, index, index, index)
+        for index in range(count)
+    )
+
+
+def merge_keys(count: int) -> bytes:
+    """Many mappings that each merge the same base mapping."""
+    base = b"base: &base\n  a: 1\n  b: two\n  c: [3]\n"
+    return base + b"".join(
+        b"entry_%d:\n  <<: *base\n  own: %d\n" % (index, index)
+        for index in range(count)
+    )
+
+
+def documents(count: int) -> bytes:
+    """A stream of many small documents."""
+    return b"".join(
+        b"---\nname: document %d\nitems: [1, 2]\n" % index for index in range(count)
+    )
+
+
+def deep_flow_nesting(depth: int, copies: int = 25) -> bytes:
+    """A block sequence of ``copies`` flow sequences, each nested ``depth`` levels deep.
+
+    The parser refuses more than 1000 levels, so the large input (eight times
+    ``depth``, plus the outer sequence) needs ``depth`` of 124 or less.
+    """
+    return b"".join(b"- " + b"[" * depth + b"]" * depth + b"\n" for _ in range(copies))
+
+
+def long_flow_sequence(count: int) -> bytes:
+    """One flow sequence on a single line, like minified JSON."""
+    return b"[" + b", ".join(b"%d" % index for index in range(count)) + b"]\n"
+
+
+def long_flow_mapping(count: int) -> bytes:
+    """One flow mapping on a single line, like minified JSON."""
+    return (
+        b"{"
+        + b", ".join(b"k%d: %d" % (index, index) for index in range(count))
+        + b"}\n"
+    )
+
+
+def big_hex_integer(digits: int) -> bytes:
+    """A single hexadecimal integer with many digits."""
+    return b"0x" + b"f" * digits + b"\n"
+
+
+def python_records(count: int) -> dict[str, Any]:
+    """A Python dict of small nested records, the input for ``dumps``."""
+    return {
+        f"record_{index}": {
+            "name": f"host {index}",
+            "port": 8000 + index,
+            "tags": ["a", "b"],
+        }
+        for index in range(count)
+    }
+
+
+# -- Load paths ----------------------------------------------------------------
+
+
+def fast_load(data: bytes) -> object:
+    """The fast path: events straight to Python objects."""
+    return yamlrocks.loads(data)
+
+
+def round_trip_load(data: bytes) -> object:
+    """The round-trip path: the full AST behind a document."""
+    return yamlrocks.loads(data, option=yamlrocks.OPT_ROUND_TRIP)
+
+
+def annotated_load(data: bytes) -> object:
+    """The annotated path: Python objects that carry their source positions."""
+    return yamlrocks.loads(data, option=yamlrocks.OPT_ANNOTATED)
+
+
+def edit_and_render(data: bytes) -> object:
+    """Load for round-trip, edit, and render the edited tree back to YAML."""
+    document = yamlrocks.loads(data, option=yamlrocks.OPT_ROUND_TRIP)
+    document["added_by_the_guard"] = "edited"
+    return document.to_yaml()
+
+
+def unique_items_validation(data: bytes) -> object:
+    """Load while validating a schema that demands unique array items."""
+    return yamlrocks.loads(data, schema={"type": "array", "uniqueItems": True})
+
+
+# -- Guards for shapes that are linear today -----------------------------------
+
+# Sizes are the small input; the large one is eight times that. They put the
+# small run at roughly 5 to 15 milliseconds on a laptop.
+LINEAR_CASES = [
+    pytest.param(records, fast_load, 2500, id="loads-records"),
+    pytest.param(block_sequence, fast_load, 10000, id="loads-block-sequence"),
+    pytest.param(
+        multi_line_plain_scalar, fast_load, 20000, id="loads-multi-line-plain"
+    ),
+    pytest.param(block_scalars, fast_load, 2500, id="loads-block-scalars"),
+    pytest.param(comments, fast_load, 10000, id="loads-comments"),
+    pytest.param(anchors_and_aliases, fast_load, 1500, id="loads-anchors"),
+    pytest.param(merge_keys, fast_load, 2500, id="loads-merge-keys"),
+    pytest.param(
+        functools.partial(deep_flow_nesting, copies=200),
+        fast_load,
+        100,
+        id="loads-deep-flow",
+    ),
+    pytest.param(documents, yamlrocks.loads_all, 2000, id="loads_all-documents"),
+    pytest.param(python_records, yamlrocks.dumps, 2000, id="dumps-records"),
+    pytest.param(records, round_trip_load, 1000, id="round-trip-records"),
+    pytest.param(
+        block_sequence, round_trip_load, 10000, id="round-trip-block-sequence"
+    ),
+    pytest.param(
+        multi_line_plain_scalar,
+        round_trip_load,
+        20000,
+        id="round-trip-multi-line-plain",
+    ),
+    pytest.param(comments, round_trip_load, 2500, id="round-trip-comments"),
+    pytest.param(anchors_and_aliases, round_trip_load, 1000, id="round-trip-anchors"),
+    pytest.param(records, annotated_load, 500, id="annotated-records"),
+    pytest.param(merge_keys, annotated_load, 1000, id="annotated-merge-keys"),
+    pytest.param(block_scalars, annotated_load, 1000, id="annotated-block-scalars"),
+    pytest.param(records, edit_and_render, 1000, id="edited-to_yaml-records"),
+    pytest.param(comments, edit_and_render, 2500, id="edited-to_yaml-comments"),
+]
+
+
+@pytest.mark.parametrize(("build", "operation", "size"), LINEAR_CASES)
+def test_time_grows_linearly(build, operation, size):
+    """Eight times the input costs about eight times the time, not sixty-four."""
+    assert_scales_linearly(build, operation, size)
+
+
+# -- Known quadratics ----------------------------------------------------------
+#
+# Measured superlinear today. Each one is a strict expected failure: it must
+# fail on the ratio assertion (any other exception is a real failure), and once
+# the cause is fixed it passes, which fails the run until the marker is removed.
+
+
+def _known_quadratic(reason: str) -> pytest.MarkDecorator:
+    """Mark a case as quadratic today, failing on the ratio assertion only."""
+    return pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)
+
+
+_LONG_LINE = _known_quadratic(
+    "Composer::end_position (src/roundtrip/composer.rs) counts characters from "
+    "the start of the line for every node"
+)
+_DEEP_NESTING = _known_quadratic(
+    "YamlNode::end (src/roundtrip/ast.rs) recurses to the last descendant for every node"
+)
+
+# Quadratic work grows 64x here, so these sizes are kept small: the large run
+# stays around a tenth of a second.
+#
+# The long line and deep nesting cases are just as quadratic under
+# OPT_ANNOTATED (and the includes, schema and upgrade paths), which compose the
+# same rich AST. They are left out on purpose: building the annotated Python
+# objects adds so much linear work that at these sizes the ratio lands near the
+# limit, and one round-trip case per cause already flips when the fix lands.
+QUADRATIC_CASES = [
+    pytest.param(
+        long_flow_sequence,
+        round_trip_load,
+        2000,
+        id="round-trip-long-flow-sequence",
+        marks=_LONG_LINE,
+    ),
+    pytest.param(
+        long_flow_mapping,
+        round_trip_load,
+        1000,
+        id="round-trip-long-flow-mapping",
+        marks=_LONG_LINE,
+    ),
+    pytest.param(
+        deep_flow_nesting,
+        round_trip_load,
+        120,
+        id="round-trip-deep-flow",
+        marks=_DEEP_NESTING,
+    ),
+    pytest.param(
+        big_hex_integer,
+        fast_load,
+        500,
+        id="loads-big-hex-integer",
+        marks=_known_quadratic(
+            "radix_to_decimal (src/resolver/mod.rs) converts the digits to decimal "
+            "in quadratic time"
+        ),
+    ),
+    pytest.param(
+        block_sequence,
+        unique_items_validation,
+        250,
+        id="schema-unique-items",
+        marks=_known_quadratic(
+            "the uniqueItems check in check_array (src/schema/mod.rs) compares "
+            "every pair of items"
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize(("build", "operation", "size"), QUADRATIC_CASES)
+def test_known_quadratic(build, operation, size):
+    """A known quadratic shape still grows superlinearly, until it is fixed."""
+    assert_scales_linearly(build, operation, size)

@@ -1774,8 +1774,19 @@ impl<'a> MemberFile<'a> {
                     None if self.form == DirectoryForm::MergeList
                         && matches!(entry.kind, YamlNodeKind::Sequence(_)) =>
                     {
-                        let item = vec![entry.clone()];
-                        YamlNode::new(YamlNodeKind::Sequence(item), Span::default())
+                        let mut item = entry.clone();
+
+                        // The comments above and below the document belong to
+                        // the file's root, which is now the wrapper. On the
+                        // item they would be lost, as an empty one is written
+                        // inline, where a foot comment has no place.
+                        let mut wrapper = YamlNode::new(YamlNodeKind::Null, Span::default());
+                        wrapper.comments.blank_before = item.comments.blank_before;
+                        wrapper.comments.head = std::mem::take(&mut item.comments.head);
+                        wrapper.comments.foot = std::mem::take(&mut item.comments.foot);
+                        wrapper.comments.modified = true;
+                        wrapper.kind = YamlNodeKind::Sequence(vec![item]);
+                        wrapper
                     }
                     None => entry.clone(),
                 }

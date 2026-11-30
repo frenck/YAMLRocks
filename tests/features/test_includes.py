@@ -1437,6 +1437,31 @@ def test_a_merged_document_replaced_by_a_sequence_stays_one_item(tmp_path, value
     assert reloaded.to_dict() == {"a": [0, value]}
 
 
+@pytest.mark.parametrize(
+    ("value", "written"),
+    [([1, 2], "-\n  - 1\n  - 2\n"), ([], "- []\n")],
+    ids=["sequence", "empty sequence"],
+)
+def test_a_merged_document_replaced_by_a_sequence_keeps_its_comments(
+    tmp_path, value, written
+):
+    """A merged document replaced by a sequence keeps the comments around it."""
+    files = {
+        "root.yaml": "a: !include_dir_merge_list d\n",
+        "d/one.yaml": "# head\nsolo\n# keep\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"][0] = value
+
+    assert _saved(doc) == ["one.yaml"]
+    edited = f"# head\n{written}# keep\n"
+    assert _read_files(tmp_path, files) == {**files, "d/one.yaml": edited}
+
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": [value]}
+
+
 def test_a_kept_directory_directive_keeps_its_document_header(tmp_path):
     """A replaced document root keeps the %TAG and --- its directory directive needs."""
     root = "%TAG !e! !\n---\n!e!include_dir_named d\n"

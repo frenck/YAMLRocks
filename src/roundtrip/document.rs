@@ -668,10 +668,26 @@ impl YAMLRocksDocument {
     /// The serialized bytes of the root document (verbatim when unmodified),
     /// stamped with a `%YAML 1.2` directive when the document was upgraded.
     fn root_bytes(&self) -> Vec<u8> {
-        let mut bytes = match &self.source {
+        let bytes = match &self.source {
             Some(source) if !nodes_modified(&self.nodes) => source.as_bytes().to_vec(),
             _ => self.emit_nodes(),
         };
+        self.stamped(bytes)
+    }
+
+    /// The serialized bytes of the root document, always rendered from the
+    /// tree, even when it is unmodified and its cached source would do.
+    ///
+    /// The test suite uses this to run the round-trip emitter over documents
+    /// that `to_yaml` would answer from the cache, so a fidelity regression in
+    /// the composer or the emitter cannot hide behind it.
+    pub fn root_bytes_from_tree(&self) -> Vec<u8> {
+        self.stamped(self.emit_nodes())
+    }
+
+    /// `bytes`, stamped with a `%YAML 1.2` directive when the document was
+    /// upgraded.
+    fn stamped(&self, mut bytes: Vec<u8>) -> Vec<u8> {
         if self.upgraded {
             stamp_yaml_1_2(&mut bytes);
         }

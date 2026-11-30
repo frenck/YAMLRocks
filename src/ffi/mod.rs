@@ -831,7 +831,7 @@ pub fn dump_includes(
     // when it was loaded). `include_dir` is optional and ignored (it does not
     // rebase writes), so it is accepted only for call-site symmetry with `load`.
     let _ = include_dir;
-    let changes = get_include_changes(py, doc)?;
+    let changes = get_include_changes(py, doc, &doc.file_sources)?;
     for (path, content) in changes {
         // Atomic, symlink-safe write: a tracked source file swapped for a symlink
         // between load and write-back must not redirect the write out of the tree.
@@ -844,7 +844,40 @@ pub fn dump_includes(
 #[pyfunction]
 #[pyo3(signature = (doc, /))]
 pub fn dump_includes_map(py: Python<'_>, doc: &YAMLRocksDocument) -> PyResult<Py<PyAny>> {
-    let changes = get_include_changes(py, doc)?;
+    let changes = get_include_changes(py, doc, &doc.file_sources)?;
+    include_changes_to_dict(py, changes)
+}
+
+/// Private test hook: `dumps(doc)` for a round-trip document, but rendered
+/// from the tree even when the document is unmodified.
+///
+/// An unmodified document normally re-emits its cached source, so a test that
+/// asserts byte-for-byte fidelity on it never reaches the emitter. This makes
+/// it run the emitter. Not part of the public API.
+#[pyfunction]
+#[pyo3(name = "_dumps_from_tree", signature = (doc, /))]
+pub fn dumps_from_tree(py: Python<'_>, doc: &YAMLRocksDocument) -> Py<PyAny> {
+    PyBytes::new(py, &doc.root_bytes_from_tree())
+        .into_any()
+        .unbind()
+}
+
+/// Private test hook: `dump_includes_map(doc)`, but with every included file
+/// rendered from the tree, even one whose content is unmodified and whose
+/// cached source would otherwise come back. Not part of the public API.
+#[pyfunction]
+#[pyo3(name = "_dump_includes_map_from_tree", signature = (doc, /))]
+pub fn dump_includes_map_from_tree(py: Python<'_>, doc: &YAMLRocksDocument) -> PyResult<Py<PyAny>> {
+    // With no cached sources to fall back on, every file is emitted.
+    let changes = get_include_changes(py, doc, &[])?;
+    include_changes_to_dict(py, changes)
+}
+
+/// The write-back `changes` as a Python dict of path string to bytes.
+fn include_changes_to_dict(
+    py: Python<'_>,
+    changes: HashMap<PathBuf, Vec<u8>>,
+) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     for (path, content) in changes {
         dict.set_item(path.to_string_lossy().as_ref(), PyBytes::new(py, &content))?;
@@ -1420,18 +1453,20 @@ fn loads_via_ast(
 }
 
 /// Re-emit each source file touched by an include-aware document, returning the
-/// new bytes keyed by path. Errors if the document was not loaded with
-/// `OPT_INCLUDES`, since there is then no file map to write back to.
+/// new bytes keyed by path. An unmodified file with a cached source in
+/// `file_sources` comes back as that source. Errors if the document was not
+/// loaded with `OPT_INCLUDES`, since there is then no file map to write back to.
 fn get_include_changes(
     py: Python<'_>,
     doc: &YAMLRocksDocument,
+    file_sources: &[Option<String>],
 ) -> PyResult<HashMap<PathBuf, Vec<u8>>> {
     if doc.file_map.is_empty() {
         return Err(PyValueError::new_err(
             "document was not loaded with OPT_INCLUDES; nothing to write back",
         ));
     }
-    crate::include::compute_include_changes(&doc.nodes, &doc.file_map, &doc.file_sources)
+    crate::include::compute_include_changes(&doc.nodes, &doc.file_map, file_sources)
         .map_err(|e| errors::include_error(py, &e))
 }
 

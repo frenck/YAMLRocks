@@ -42,6 +42,7 @@ from typing import Any
 
 import pytest
 
+import reemit
 import yamlrocks
 
 SUITE_DIR = pathlib.Path(__file__).resolve().parents[1] / "data" / "yaml_test_suite"
@@ -307,6 +308,68 @@ def test_valid_case_round_trips_byte_identical(case_id):
     inp = case_bytes(case_id)
     emitted = yamlrocks.loads(inp, option=yamlrocks.OPT_ROUND_TRIP).to_yaml()
     assert emitted == inp, f"{case_id} no longer round-trips byte-for-byte"
+
+
+# The byte-for-byte test above passes through the cached source of the
+# unmodified document. The tree re-emit below runs the emitter on every valid
+# case. The cases it renders differently but to the same data are on a
+# burn-down baseline (one id per line); the ones whose data it changes are real
+# bugs, listed here as strict expected failures with what goes wrong.
+REEMIT_BASELINE = pathlib.Path(__file__).with_name(
+    "yaml_test_suite_reemit_baseline.txt"
+)
+_REEMIT_DIFFERENT = reemit.read_baseline(REEMIT_BASELINE)
+_ONLY_EMPTY_DOCUMENTS = (
+    "a stream of only empty documents re-emits as nothing, so its documents are lost"
+)
+REEMIT_CHANGES_DATA: dict[str, str] = {
+    "6XDY": _ONLY_EMPTY_DOCUMENTS,
+    "DK95/07": _ONLY_EMPTY_DOCUMENTS,
+    "MUS6/02": _ONLY_EMPTY_DOCUMENTS,
+    "MUS6/03": _ONLY_EMPTY_DOCUMENTS,
+    "MUS6/04": _ONLY_EMPTY_DOCUMENTS,
+    "MUS6/05": _ONLY_EMPTY_DOCUMENTS,
+    "MUS6/06": _ONLY_EMPTY_DOCUMENTS,
+}
+
+
+def _reemit_params() -> list:
+    """Every valid case, with the ones whose data the re-emit changes marked."""
+    params = []
+    for case_id in VALID_IDS:
+        marks = []
+        if reason := REEMIT_CHANGES_DATA.get(case_id):
+            marks.append(
+                pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)
+            )
+        params.append(pytest.param(case_id, marks=marks, id=case_id))
+    return params
+
+
+@pytest.mark.parametrize("case_id", _reemit_params())
+def test_valid_case_reemits_from_tree(case_id):
+    """A valid case rendered from its tree reads back the same, byte-for-byte unless baselined."""
+    inp = case_bytes(case_id)
+    doc = yamlrocks.loads(inp, option=yamlrocks.OPT_ROUND_TRIP)
+    reemit.assert_reemitted(
+        inp,
+        reemit.emit_from_tree(doc),
+        known_different=case_id in _REEMIT_DIFFERENT,
+        name=case_id,
+        baseline=REEMIT_BASELINE,
+    )
+
+
+def test_reemit_lists_name_valid_cases():
+    """The re-emit baseline and expected failures name valid cases, sorted."""
+    entries = REEMIT_BASELINE.read_text(encoding="utf-8").splitlines()
+    listed = [line for line in entries if line and not line.startswith("#")]
+    assert listed == sorted(set(listed)), "keep the baseline sorted and unique"
+    assert _REEMIT_DIFFERENT.issubset(VALID_IDS)
+    assert set(REEMIT_CHANGES_DATA).issubset(VALID_IDS)
+    assert not _REEMIT_DIFFERENT & set(REEMIT_CHANGES_DATA), (
+        "a case that changes data is an expected failure, not a baseline entry"
+    )
 
 
 @pytest.mark.parametrize("case_id", ERROR_IDS)

@@ -7,13 +7,14 @@
 //! not need changing.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use crate::emit_util::canonical_float;
 use crate::parser::Parser;
 use crate::resolver::{ResolvedValue, Schema};
 use crate::scanner::ScalarStyle;
 
-use super::ast::{NodeTag, YamlNode, YamlNodeKind};
+use super::ast::{DocumentLayout, IncludeSource, NodeTag, YamlNode, YamlNodeKind};
 
 /// Rewrite 1.1-only scalar spellings to canonical 1.2 across the document.
 /// `schema` is the 1.1 reading schema (spec or PyYAML), so under PyYAML-compat
@@ -81,6 +82,7 @@ fn mark_include_boundaries(node: &mut YamlNode, files: &HashSet<u32>) {
         if target.is_some_and(|file_id| files.contains(&file_id)) {
             node.mark_modified();
         }
+        mark_directory_entries(node, files);
 
         match &mut node.kind {
             YamlNodeKind::Mapping(pairs) => {
@@ -97,6 +99,70 @@ fn mark_include_boundaries(node: &mut YamlNode, files: &HashSet<u32>) {
             _ => {}
         }
     });
+}
+
+/// Mark the entries a directory include took from a file in `files` as
+/// modified, so that file is rewritten. A directory's content comes from many
+/// files, so it has no single boundary to mark: the entries are attributed to
+/// their files by position, as write-back attributes them.
+///
+/// A value that is an include boundary of its own is left alone. Marking it
+/// would rewrite the file it includes, which is not the lenient one.
+fn mark_directory_entries(node: &mut YamlNode, files: &HashSet<u32>) {
+    let YamlNode { source, kind, .. } = node;
+    let Some(directory) = source
+        .as_ref()
+        .map(IncludeSource::content_source)
+        .and_then(IncludeSource::directory)
+    else {
+        return;
+    };
+
+    let mut position = 0;
+    for member in &directory.members {
+        for document in &member.documents {
+            let entries = document.layout.entry_count();
+
+            // Behind a document whose root is a directive, the entries are
+            // the content of the file at the end of its chain.
+            let content_file = match &document.layout {
+                DocumentLayout::Merged { shell, .. } => shell
+                    .source
+                    .as_ref()
+                    .map_or(Some(member.file_id), |directive| {
+                        directive.content_source().target_file_id
+                    }),
+                DocumentLayout::Whole | DocumentLayout::Removed => Some(member.file_id),
+            };
+            if content_file.is_some_and(|file_id| files.contains(&file_id)) {
+                mark_entries(kind, position..position + entries);
+            }
+
+            position += entries;
+        }
+    }
+}
+
+/// Mark the entries of `kind` in `range` as modified.
+fn mark_entries(kind: &mut YamlNodeKind, range: Range<usize>) {
+    match kind {
+        YamlNodeKind::Mapping(pairs) => {
+            for (key, value) in pairs.get_mut(range).unwrap_or_default() {
+                key.mark_modified();
+                if value.source.is_none() {
+                    value.mark_modified();
+                }
+            }
+        }
+        YamlNodeKind::Sequence(items) => {
+            for item in items.get_mut(range).unwrap_or_default() {
+                if item.source.is_none() {
+                    item.mark_modified();
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn upgrade_node(node: &mut YamlNode, schema: Schema) {

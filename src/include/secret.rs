@@ -56,7 +56,7 @@ impl IncludeResolver {
                     tag: directive_tag(node, "!secret"),
                     target: name,
                     target_file_id: None,
-                    file_stream: None,
+                    included: None,
                 });
                 return Ok(resolved);
             }

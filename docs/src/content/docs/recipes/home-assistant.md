@@ -236,6 +236,10 @@ they were. This makes UI-driven editing safe: a tool can load the whole resolved
 config, let the user change any value, and persist it without rewriting unrelated
 files or stripping comments.
 
+The same holds for a file read through one of the `!include_dir_*` directives.
+[Directory includes](/guides/includes/#directory-includes) lists the few edits
+that have no single file to go to, which are refused rather than guessed.
+
 :::tip[Preview before writing]
 To see what would change without touching disk, use
 `yamlrocks.dump_includes_map(doc)`, which returns a `{path: new_bytes}` dict of just

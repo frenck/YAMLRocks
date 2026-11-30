@@ -3,9 +3,11 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::parser::ParseOptions;
 use crate::roundtrip::ast::{
-    EmptyDocuments, IncludeSource, IncludedStream, NodeTag, YamlNode, YamlNodeKind,
+    DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout, IncludeSource, Included,
+    IncludedDirectory, IncludedStream, MemberDocument, NodeTag, YamlNode, YamlNodeKind,
 };
 use crate::roundtrip::composer::compose_with_file_id;
+use crate::roundtrip::emit::UnstorableEdit;
 use crate::scanner::{ScalarStyle, Span};
 
 // `!env_var` and `!secret` are two distinct, independently gated tag features;
@@ -343,23 +345,18 @@ impl IncludeResolver {
             });
         }
 
-        let IncludedFile {
-            file_id,
-            nodes,
-            empty_documents: file_empty_documents,
-        } = self.read_and_compose(&include_path, &filename, stack)?;
+        let IncludedFile { file_id, nodes } =
+            self.read_and_compose(&include_path, &filename, stack)?;
 
         let mut new_stack = stack.to_vec();
         new_stack.push((include_path, node.span.line));
 
-        // The file's directives and its `---` belong to the file's own stream,
-        // like its empty documents. They move to the include source, so the
-        // resolved node is free to carry those of the stream it lands in.
-        let mut file_directives = Vec::new();
-        let mut file_explicit_start = false;
+        // The file's empty documents, directives and `---` belong to the
+        // file's own stream. They move to the include source, so the resolved
+        // node is free to carry those of the stream it lands in.
+        let mut file_stream = IncludedStream::default();
         let mut resolved = if let Some(mut first) = nodes.into_iter().next() {
-            file_directives = std::mem::take(&mut first.directives);
-            file_explicit_start = std::mem::take(&mut first.explicit_start);
+            file_stream = IncludedStream::take_from(&mut first);
             self.resolve_node(first, &new_stack)?
         } else {
             // An empty included file normalizes to an empty mapping, matching
@@ -372,7 +369,7 @@ impl IncludeResolver {
         // to this file, so it moves to this file's stream rather than being
         // overwritten: otherwise write-back puts the content here and never
         // reaches the file it came from.
-        let root_directive = resolved.source.take();
+        file_stream.root_directive = resolved.source.take();
 
         // Remember the directive so it can be rewritten into its parent file.
         resolved.source = Some(IncludeSource {
@@ -380,12 +377,7 @@ impl IncludeResolver {
             target: filename,
             target_file_id: Some(file_id),
             // Replayed when the included file itself is written back.
-            file_stream: IncludedStream::of(
-                file_empty_documents,
-                file_directives,
-                file_explicit_start,
-                root_directive,
-            ),
+            included: Included::file(file_stream),
         });
         Ok(resolved)
     }
@@ -395,46 +387,38 @@ impl IncludeResolver {
         node: &YamlNode,
         stack: &[(PathBuf, u32)],
     ) -> Result<YamlNode, IncludeError> {
-        let dirname = self.scalar_arg(node, "!include_dir_named", stack)?;
-
-        self.check_include_depth(node.span, stack)?;
-        let dir_path = self.resolve_path(&dirname, node.span, stack)?;
+        let (directory, files) = self.read_directory(node, DirectoryForm::Named, stack)?;
         let mut pairs = Vec::new();
+        let mut members = Vec::new();
 
-        if dir_path.is_dir() {
-            for (stem, path) in self.collect_dir_files(&dir_path, node.span, stack)? {
-                let IncludedFile { file_id, nodes, .. } =
-                    self.read_and_compose(&path, &path.to_string_lossy(), stack)?;
+        for file in files {
+            // An empty file contributes an empty mapping, matching the single
+            // `!include` normalization rather than a bare null.
+            let (value, stream) = file.documents.into_iter().next().unwrap_or_else(|| {
+                let empty = YamlNode::new(YamlNodeKind::Mapping(Vec::new()), node.span);
+                (empty, IncludedStream::default())
+            });
 
-                let mut new_stack = stack.to_vec();
-                new_stack.push((path.clone(), node.span.line));
-                // Resolve nested `!include`/`!secret`/`!env_var` so a directory
-                // include behaves like a plain `!include` of each file. An empty
-                // file contributes an empty mapping, matching the single
-                // `!include` normalization rather than a bare null.
-                let val = if let Some(first) = nodes.into_iter().next() {
-                    self.resolve_node(first, &new_stack)?
-                } else {
-                    YamlNode::new(YamlNodeKind::Mapping(Vec::new()), node.span)
-                };
+            // Annotate the synthetic stem key with the included file's own
+            // location (its line 1), not the `!include_dir_named` directive
+            // site, so an error in the file is attributed to the file.
+            let key_span = Span::new(file.file_id, 0, 0, 0);
+            let key = YamlNode::new(
+                YamlNodeKind::Scalar(file.stem, ScalarStyle::Plain),
+                key_span,
+            );
+            pairs.push((key, value));
 
-                // Annotate the synthetic stem key with the included file's own
-                // location (its line 1), not the `!include_dir_named` directive
-                // site, so an error in the file is attributed to the file.
-                let key_span = Span::new(file_id, 0, 0, 0);
-                let key = YamlNode::new(YamlNodeKind::Scalar(stem, ScalarStyle::Plain), key_span);
-                pairs.push((key, val));
-            }
+            members.push(DirectoryMember {
+                file_id: file.file_id,
+                documents: vec![MemberDocument {
+                    stream,
+                    layout: DocumentLayout::Whole,
+                }],
+            });
         }
 
-        let mut result = YamlNode::new(YamlNodeKind::Mapping(pairs), node.span);
-        result.source = Some(IncludeSource {
-            tag: directive_tag(node, "!include_dir_named"),
-            target: dirname,
-            target_file_id: None,
-            file_stream: None,
-        });
-        Ok(result)
+        Ok(directory.into_node(node, YamlNodeKind::Mapping(pairs), members))
     }
 
     fn resolve_include_dir_list(
@@ -442,36 +426,82 @@ impl IncludeResolver {
         node: &YamlNode,
         stack: &[(PathBuf, u32)],
     ) -> Result<YamlNode, IncludeError> {
-        let dirname = self.scalar_arg(node, "!include_dir_list", stack)?;
+        let (directory, files) = self.read_directory(node, DirectoryForm::List, stack)?;
+        let mut items = Vec::new();
+        let mut members = Vec::new();
+
+        // Every document of every file is one item. An empty file has none,
+        // so it contributes nothing to the list (matching annotatedyaml).
+        for file in files {
+            let mut documents = Vec::new();
+            for (root, stream) in file.documents {
+                items.push(root);
+                documents.push(MemberDocument {
+                    stream,
+                    layout: DocumentLayout::Whole,
+                });
+            }
+
+            members.push(DirectoryMember {
+                file_id: file.file_id,
+                documents,
+            });
+        }
+
+        Ok(directory.into_node(node, YamlNodeKind::Sequence(items), members))
+    }
+
+    /// Read the files in the directory a `!include_dir_*` directive names,
+    /// each resolved as an `!include` of it would be: nested `!include`,
+    /// `!secret` and `!env_var` directives inside it are expanded too.
+    ///
+    /// The list forms read every document of a file. The named forms read the
+    /// first, as `!include` does, so a later document that would not resolve
+    /// cannot fail the load.
+    fn read_directory(
+        &mut self,
+        node: &YamlNode,
+        form: DirectoryForm,
+        stack: &[(PathBuf, u32)],
+    ) -> Result<(DirectoryTarget, Vec<DirectoryFile>), IncludeError> {
+        let dirname = self.scalar_arg(node, form.directive(), stack)?;
 
         self.check_include_depth(node.span, stack)?;
-        let dir_path = self.resolve_path(&dirname, node.span, stack)?;
-        let mut items = Vec::new();
+        let path = self.resolve_path(&dirname, node.span, stack)?;
+        let mut files = Vec::new();
 
-        if dir_path.is_dir() {
-            for (_, path) in self.collect_dir_files(&dir_path, node.span, stack)? {
-                let IncludedFile { nodes, .. } =
-                    self.read_and_compose(&path, &path.to_string_lossy(), stack)?;
+        if path.is_dir() {
+            let every_document = matches!(form, DirectoryForm::List | DirectoryForm::MergeList);
+
+            for (stem, file_path) in self.collect_dir_files(&path, node.span, stack)? {
+                let IncludedFile { file_id, nodes } =
+                    self.read_and_compose(&file_path, &file_path.to_string_lossy(), stack)?;
 
                 let mut new_stack = stack.to_vec();
-                new_stack.push((path.clone(), node.span.line));
-                // Resolve nested directives in each listed file, as `!include`
-                // does for a single file. An empty file yields no nodes and so
-                // contributes nothing to the list (matching annotatedyaml).
-                for n in nodes {
-                    items.push(self.resolve_node(n, &new_stack)?);
+                new_stack.push((file_path.clone(), node.span.line));
+
+                let wanted = if every_document { nodes.len() } else { 1 };
+                let mut documents = Vec::new();
+                for mut root in nodes.into_iter().take(wanted) {
+                    // Taken before resolving, which may replace the root.
+                    let stream = IncludedStream::take_from(&mut root);
+                    documents.push((self.resolve_node(root, &new_stack)?, stream));
                 }
+
+                files.push(DirectoryFile {
+                    stem,
+                    file_id,
+                    documents,
+                });
             }
         }
 
-        let mut result = YamlNode::new(YamlNodeKind::Sequence(items), node.span);
-        result.source = Some(IncludeSource {
-            tag: directive_tag(node, "!include_dir_list"),
-            target: dirname,
-            target_file_id: None,
-            file_stream: None,
-        });
-        Ok(result)
+        let target = DirectoryTarget {
+            form,
+            dirname,
+            path,
+        };
+        Ok((target, files))
     }
 
     /// Enumerate the YAML files a `!include_dir_*` tag should load from `dir`,
@@ -577,27 +607,33 @@ impl IncludeResolver {
         node: &YamlNode,
         stack: &[(PathBuf, u32)],
     ) -> Result<YamlNode, IncludeError> {
-        let dirname = scalar_text(node).unwrap_or_default();
-        let result = self.resolve_include_dir_named(node, stack)?;
-        // Merge all per-file mappings into one.
-        let mut merged_node = if let YamlNodeKind::Mapping(pairs) = result.kind {
-            let mut merged = Vec::new();
-            for (_, val) in pairs {
-                if let YamlNodeKind::Mapping(inner_pairs) = val.kind {
-                    merged.extend(inner_pairs);
-                }
-            }
-            YamlNode::new(YamlNodeKind::Mapping(merged), node.span)
-        } else {
-            result
-        };
-        merged_node.source = Some(IncludeSource {
-            tag: directive_tag(node, "!include_dir_merge_named"),
-            target: dirname,
-            target_file_id: None,
-            file_stream: None,
-        });
-        Ok(merged_node)
+        let (directory, files) = self.read_directory(node, DirectoryForm::MergeNamed, stack)?;
+        let mut pairs = Vec::new();
+        let mut members = Vec::new();
+
+        for file in files {
+            // Only a file whose root is a mapping has pairs to merge. Any
+            // other file contributes nothing, so nothing is written back to it.
+            let Some((mut root, stream)) = file.documents.into_iter().next() else {
+                continue;
+            };
+            let YamlNodeKind::Mapping(file_pairs) = &mut root.kind else {
+                continue;
+            };
+
+            let file_pairs = std::mem::take(file_pairs);
+            let layout = DocumentLayout::Merged {
+                entries: file_pairs.len(),
+                shell: Box::new(root),
+            };
+            members.push(DirectoryMember {
+                file_id: file.file_id,
+                documents: vec![MemberDocument { stream, layout }],
+            });
+            pairs.extend(file_pairs);
+        }
+
+        Ok(directory.into_node(node, YamlNodeKind::Mapping(pairs), members))
     }
 
     fn resolve_include_dir_merge_list(
@@ -605,29 +641,37 @@ impl IncludeResolver {
         node: &YamlNode,
         stack: &[(PathBuf, u32)],
     ) -> Result<YamlNode, IncludeError> {
-        let dirname = scalar_text(node).unwrap_or_default();
-        let result = self.resolve_include_dir_list(node, stack)?;
-        // Flatten: if items are themselves sequences, merge them.
-        let mut merged_node = if let YamlNodeKind::Sequence(items) = result.kind {
-            let mut merged = Vec::new();
-            for item in items {
-                if let YamlNodeKind::Sequence(inner) = item.kind {
-                    merged.extend(inner);
+        let (directory, files) = self.read_directory(node, DirectoryForm::MergeList, stack)?;
+        let mut items = Vec::new();
+        let mut members = Vec::new();
+
+        // A document that is a sequence contributes its items; any other
+        // document is one item itself.
+        for file in files {
+            let mut documents = Vec::new();
+            for (mut root, stream) in file.documents {
+                let layout = if let YamlNodeKind::Sequence(file_items) = &mut root.kind {
+                    let file_items = std::mem::take(file_items);
+                    let layout = DocumentLayout::Merged {
+                        entries: file_items.len(),
+                        shell: Box::new(root),
+                    };
+                    items.extend(file_items);
+                    layout
                 } else {
-                    merged.push(item);
-                }
+                    items.push(root);
+                    DocumentLayout::Whole
+                };
+                documents.push(MemberDocument { stream, layout });
             }
-            YamlNode::new(YamlNodeKind::Sequence(merged), node.span)
-        } else {
-            result
-        };
-        merged_node.source = Some(IncludeSource {
-            tag: directive_tag(node, "!include_dir_merge_list"),
-            target: dirname,
-            target_file_id: None,
-            file_stream: None,
-        });
-        Ok(merged_node)
+
+            members.push(DirectoryMember {
+                file_id: file.file_id,
+                documents,
+            });
+        }
+
+        Ok(directory.into_node(node, YamlNodeKind::Sequence(items), members))
     }
 
     /// Reject an include chain that has grown past [`MAX_INCLUDE_DEPTH`], even if
@@ -792,32 +836,16 @@ impl IncludeResolver {
             span: None,
         })?;
         let file_id = self.register_file(path.to_path_buf(), Some(content.clone()));
-        let mut nodes =
-            compose_with_file_id(&content, file_id, self.parse_options).map_err(|e| {
-                IncludeError {
-                    kind: IncludeErrorKind::Parse,
-                    message: e.message,
-                    path: path.to_path_buf(),
-                    include_stack: stack.to_vec(),
-                    span: Some(e.span),
-                }
-            })?;
-        // An included root becomes a value inside the including document, so the
-        // empty documents of its own file's stream must not travel with it: the
-        // including stream would replay them as documents of its own. Those
-        // around the first root are handed back separately, for a single
-        // `!include` to replay when it writes the file back.
-        let empty_documents = nodes
-            .first_mut()
-            .and_then(|first| first.empty_documents.take());
-        for node in &mut nodes {
-            node.empty_documents = None;
-        }
-        Ok(IncludedFile {
-            file_id,
-            nodes,
-            empty_documents,
-        })
+        let nodes = compose_with_file_id(&content, file_id, self.parse_options).map_err(|e| {
+            IncludeError {
+                kind: IncludeErrorKind::Parse,
+                message: e.message,
+                path: path.to_path_buf(),
+                include_stack: stack.to_vec(),
+                span: Some(e.span),
+            }
+        })?;
+        Ok(IncludedFile { file_id, nodes })
     }
 
     /// Extract the non-empty string argument of an include tag, or a structured
@@ -888,8 +916,11 @@ pub fn compute_include_changes(
     file_map: &[PathBuf],
     file_sources: &[Option<String>],
 ) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
+    let collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
+        .map_err(|edit| unstorable_edit(&edit))?;
+
     let mut changes: HashMap<PathBuf, Vec<u8>> = HashMap::new();
-    for (file_id, bytes) in crate::roundtrip::emit::collect_include_changes(nodes, file_sources) {
+    for (file_id, bytes) in collected {
         if let Some(path) = file_map.get(file_id as usize) {
             // The same physical file can be included more than once. If two of its
             // occurrences re-emit to different bytes (one was edited, the other
@@ -920,7 +951,9 @@ pub fn compute_changed_include_changes(
     // files looks an occurrence up without scanning them all.
     let mut position: HashMap<&Path, usize> = HashMap::new();
 
-    for (file_id, bytes) in crate::roundtrip::emit::collect_changed_include_changes(nodes) {
+    let collected = crate::roundtrip::emit::collect_changed_include_changes(nodes)
+        .map_err(|edit| unstorable_edit(&edit))?;
+    for (file_id, bytes) in collected {
         let Some(path) = file_map.get(file_id as usize) else {
             continue;
         };
@@ -952,6 +985,51 @@ fn conflicting_edits(path: &Path) -> IncludeError {
     }
 }
 
+/// The error for an edit to a directory include's content that none of the
+/// files it read can store.
+fn unstorable_edit(edit: &UnstorableEdit) -> IncludeError {
+    let (what, consequence) = match (edit.change, edit.form) {
+        (DirectoryChange::Added, DirectoryForm::Named) => (
+            "has a key that none of its files holds",
+            "cannot create a file for it",
+        ),
+        (DirectoryChange::Removed, DirectoryForm::Named) => {
+            ("lost a key", "cannot delete the file it came from")
+        }
+        (DirectoryChange::Added | DirectoryChange::Removed, DirectoryForm::List) => (
+            "had an item added or removed",
+            "cannot tell which file holds which document anymore",
+        ),
+        (DirectoryChange::Added, DirectoryForm::MergeNamed) => (
+            "has a key that none of its files holds",
+            "cannot choose a file for it",
+        ),
+        (DirectoryChange::Added, DirectoryForm::MergeList) => (
+            "has an item that none of its files holds",
+            "cannot choose a file for it",
+        ),
+        // A merge form takes a removed entry off the file it came from instead
+        // of recording `Removed`, so that pairing never happens.
+        (DirectoryChange::Replaced, _)
+        | (DirectoryChange::Removed, DirectoryForm::MergeNamed | DirectoryForm::MergeList) => (
+            "was replaced as a whole",
+            "cannot split the new value over its files",
+        ),
+    };
+
+    IncludeError {
+        kind: IncludeErrorKind::Invalid,
+        message: format!(
+            "the directory '{}' ({}) {what}; write-back {consequence}",
+            edit.path.display(),
+            edit.form.directive(),
+        ),
+        path: edit.path.clone(),
+        include_stack: Vec::new(),
+        span: None,
+    }
+}
+
 /// What kind of include-resolution failure occurred, so the FFI layer can raise
 /// a precise Python exception (e.g. a missing file versus an escape attempt).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -978,14 +1056,65 @@ pub enum IncludeErrorKind {
 }
 
 /// A file read for an include, composed to its document roots.
+///
+/// An included root becomes a value inside the including document, so the
+/// parts of its own file's stream around it (its empty documents, directives
+/// and `---`) must not travel with it: the including stream would replay them
+/// as its own. Whoever uses a root moves them off it with
+/// [`IncludedStream::take_from`], to replay when the file is written back.
 struct IncludedFile {
     /// The id the file was registered under, for write-back.
     file_id: u32,
-    /// The file's document roots, without the empty documents of its stream.
+    /// The file's document roots, each still holding its stream parts.
     nodes: Vec<YamlNode>,
-    /// The empty documents around the first root, which a single `!include`
-    /// replays when it writes the file back.
-    empty_documents: Option<Box<EmptyDocuments>>,
+}
+
+/// The directory a `!include_dir_*` directive names.
+struct DirectoryTarget {
+    form: DirectoryForm,
+    /// The directive's argument, as written.
+    dirname: String,
+    /// The directory it resolved to.
+    path: PathBuf,
+}
+
+impl DirectoryTarget {
+    /// The node the directive resolves to: `content`, recording the directive
+    /// and which entries of the content came from which of `members`, so an
+    /// edit is written back to the file it belongs to.
+    fn into_node(
+        self,
+        directive: &YamlNode,
+        content: YamlNodeKind,
+        members: Vec<DirectoryMember>,
+    ) -> YamlNode {
+        let directory = IncludedDirectory {
+            form: self.form,
+            path: self.path,
+            members,
+            change: None,
+        };
+
+        let mut node = YamlNode::new(content, directive.span);
+        node.source = Some(IncludeSource {
+            tag: directive_tag(directive, self.form.directive()),
+            target: self.dirname,
+            target_file_id: None,
+            included: Some(Box::new(Included::Directory(directory))),
+        });
+        node
+    }
+}
+
+/// One file in a directory a `!include_dir_*` directive read.
+struct DirectoryFile {
+    /// The file's name without its extension: its key in the `_named` forms.
+    stem: String,
+    /// The id the file was registered under, for write-back.
+    file_id: u32,
+    /// The documents that were read, each resolved, with the stream parts
+    /// that sat around it.
+    documents: Vec<(YamlNode, IncludedStream)>,
 }
 
 /// Error during include resolution.
@@ -1076,6 +1205,7 @@ mod tests {
         let (file_map, _) = resolver.into_parts();
 
         let written: Vec<(String, String)> = collect_include_changes(&nodes, &[])
+            .unwrap()
             .into_iter()
             .map(|(file_id, bytes)| {
                 let path = &file_map[file_id as usize];

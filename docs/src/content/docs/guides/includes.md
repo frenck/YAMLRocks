@@ -267,6 +267,61 @@ never rewritten. That keeps timestamps stable, diffs small, and version control
 quiet, even across a configuration split over hundreds of files.
 :::
 
+### Directory includes
+
+The files an `!include_dir_*` directive reads are written back the same way. An
+edit inside the content of one of them lands in that file, which keeps its
+comments and its own `%YAML`, `%TAG` and `---` lines. The other files in the
+directory are left alone.
+
+```python
+import os
+import tempfile
+import yamlrocks
+
+config = tempfile.mkdtemp()
+os.mkdir(os.path.join(config, "lights"))
+
+with open(os.path.join(config, "configuration.yaml"), "wb") as handle:
+    handle.write(b"light: !include_dir_named lights\n")
+with open(os.path.join(config, "lights", "kitchen.yaml"), "wb") as handle:
+    handle.write(b"# Above the counter\nbrightness: 80\n")
+with open(os.path.join(config, "lights", "porch.yaml"), "wb") as handle:
+    handle.write(b"brightness: 40\n")
+
+doc = yamlrocks.load(
+    os.path.join(config, "configuration.yaml"),
+    option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES,
+)
+doc["light"]["kitchen"]["brightness"] = 100
+
+written = doc.save()
+# ['.../lights/kitchen.yaml']
+
+assert [os.path.basename(path) for path in written] == ["kitchen.yaml"]
+assert open(os.path.join(config, "lights", "kitchen.yaml"), "rb").read() == (
+    b"# Above the counter\nbrightness: 100\n"
+)
+```
+
+What a file holds of the directory's content depends on the directive:
+
+| Directive                  | Each file holds          | What rewrites the file                             |
+| -------------------------- | ------------------------ | -------------------------------------------------- |
+| `!include_dir_named`       | the value under its stem | an edit inside the value, or replacing it          |
+| `!include_dir_list`        | one entry per document   | an edit inside one of its entries                  |
+| `!include_dir_merge_named` | the keys of its mapping  | an edit inside one of its keys, or removing one    |
+| `!include_dir_merge_list`  | the entries of its list  | an edit inside one of its entries, or removing one |
+
+Some edits have no single file to go to. A key added to or removed from an
+`!include_dir_named` directory would mean creating or deleting a file. An entry
+added to or removed from an `!include_dir_list` would move documents between
+files. A key or entry added to a merged directory could go into any of its files.
+And a directory value replaced as a whole cannot be split over its files. YAMLRocks
+does not guess: `save()`, `dump_includes()` and `dump_includes_map()` raise
+`YAMLRocksIncludeError`, naming the directory, before anything is written. The
+root document still emits the directive, so `to_yaml()` keeps working.
+
 ## A note on absolute paths
 
 Real Home Assistant configurations live under a fixed root such as `/config`. The

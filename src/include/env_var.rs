@@ -65,7 +65,7 @@ impl IncludeResolver {
             tag: directive_tag(node, "!env_var"),
             target: text,
             target_file_id: None,
-            file_stream: None,
+            included: None,
         });
         Ok(resolved)
     }

@@ -6,7 +6,13 @@
 //! lines above a node, inline comments trail a value on the same line, and foot
 //! comments follow a node after a blank line.
 
-use super::ast::{Comments, EmptyDocument, IncludeSource, NodeStyle, YamlNode, YamlNodeKind};
+use std::path::PathBuf;
+
+use super::ast::{
+    Comments, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout, EmptyDocument,
+    IncludeSource, IncludedDirectory, IncludedStream, MemberDocument, NodeStyle, YamlNode,
+    YamlNodeKind,
+};
 use super::composer::ComposedStream;
 use crate::encode::NullStyle;
 use crate::scanner::{ScalarStyle, Span};
@@ -1479,19 +1485,22 @@ impl RoundTripEmitter {
 /// One file an include boundary writes back. A node behind a chain of
 /// includes (`a: !include mid.yaml`, where `mid.yaml` is `!include
 /// leaf.yaml`) has one file per link: each file before the last holds only
-/// the next directive, and the last holds the node's content.
+/// the next directive, and the last holds the node's content. A directory
+/// include writes back each file it read.
 enum IncludedFile<'a> {
-    /// A file whose root is the directive `inner`; `source` is the directive
-    /// that includes this file.
+    /// A file whose root is the directive `inner`, with its own stream parts
+    /// in `stream`.
     Directive {
-        source: &'a IncludeSource,
+        stream: Option<&'a IncludedStream>,
         inner: &'a IncludeSource,
     },
-    /// The file `source` includes, which holds `node`'s content.
+    /// A file that holds `content`, with its own stream parts in `stream`.
     Content {
-        node: &'a YamlNode,
-        source: &'a IncludeSource,
+        content: FileContent<'a>,
+        stream: Option<&'a IncludedStream>,
     },
+    /// A file a directory include read.
+    Member(MemberFile<'a>),
 }
 
 impl IncludedFile<'_> {
@@ -1501,44 +1510,222 @@ impl IncludedFile<'_> {
     fn modified(&self) -> bool {
         match self {
             Self::Directive { .. } => false,
-            Self::Content { node, .. } => local_modified(node),
+            Self::Content { content, .. } => content.modified(),
+            Self::Member(file) => file.modified(),
         }
     }
 
     /// The file rendered from the tree.
     fn emit(&self) -> Vec<u8> {
         match self {
-            Self::Directive { source, inner } => emit_include_directive(source, inner),
-            Self::Content { node, source } => emit_include_target(node, source),
+            Self::Directive { stream, inner } => {
+                let mut root = directive_root(inner);
+                apply_stream(&mut root, *stream);
+                emit_roundtrip(&root)
+            }
+            Self::Content { content, stream } => {
+                let mut root = content.to_root();
+                apply_stream(&mut root, *stream);
+                emit_roundtrip(&root)
+            }
+            Self::Member(file) => file.emit(),
         }
     }
 }
 
-/// Emit a resolved include node's *content* (ignoring its own boundary marker)
-/// as a standalone document, used to write the file `source` points to.
-/// The empty documents, directives and `---` around it are that file's own,
-/// kept on its include source; the ones on the node belong to the stream that
-/// includes it.
-fn emit_include_target(node: &YamlNode, source: &IncludeSource) -> Vec<u8> {
-    let mut content = node.clone();
-    content.source = None;
-    apply_file_stream(&mut content, source);
-    emit_roundtrip(&content)
+/// What a file that holds content holds.
+#[derive(Clone, Copy)]
+enum FileContent<'a> {
+    /// A node of the tree, as an `!include` resolved it.
+    Node(&'a YamlNode),
+    /// The entries a merge directory took from the file's root; `shell` is
+    /// that root without them.
+    Merged {
+        shell: &'a YamlNode,
+        entries: Entries<'a>,
+    },
 }
 
-/// Emit the file `source` points to when its root is the directive `inner`,
-/// with that file's own directives, `---` and empty documents around it.
-fn emit_include_directive(source: &IncludeSource, inner: &IncludeSource) -> Vec<u8> {
+impl<'a> FileContent<'a> {
+    fn modified(self) -> bool {
+        match self {
+            Self::Node(node) => local_modified(node),
+            Self::Merged { shell, entries } => shell.comments.modified || entries.modified(),
+        }
+    }
+
+    /// The file's root. The directive that includes the file is left off:
+    /// it belongs to the file that includes this one.
+    fn to_root(self) -> YamlNode {
+        let mut root = match self {
+            Self::Node(node) => node.clone(),
+            Self::Merged { shell, entries, .. } => entries.in_root(shell),
+        };
+        root.source = None;
+        root
+    }
+
+    /// The entries of the content, for the directory include it is the
+    /// content of.
+    fn entries(self) -> Option<Entries<'a>> {
+        match self {
+            Self::Node(node) => Entries::of(node),
+            Self::Merged { entries, .. } => Some(entries),
+        }
+    }
+}
+
+/// A run of entries of a mapping or a sequence: its pairs or its items.
+#[derive(Clone, Copy)]
+enum Entries<'a> {
+    Pairs(&'a [(YamlNode, YamlNode)]),
+    Items(&'a [YamlNode]),
+}
+
+impl<'a> Entries<'a> {
+    /// The entries of `node`, when it is a mapping or a sequence.
+    fn of(node: &'a YamlNode) -> Option<Self> {
+        match &node.kind {
+            YamlNodeKind::Mapping(pairs) => Some(Self::Pairs(pairs)),
+            YamlNodeKind::Sequence(items) => Some(Self::Items(items)),
+            _ => None,
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            Self::Pairs(pairs) => pairs.len(),
+            Self::Items(items) => items.len(),
+        }
+    }
+
+    /// The first `count` entries, and the ones after them.
+    fn split_at(self, count: usize) -> (Self, Self) {
+        match self {
+            Self::Pairs(pairs) => {
+                let (own, rest) = pairs.split_at(count);
+                (Self::Pairs(own), Self::Pairs(rest))
+            }
+            Self::Items(items) => {
+                let (own, rest) = items.split_at(count);
+                (Self::Items(own), Self::Items(rest))
+            }
+        }
+    }
+
+    /// The node a single entry stands for: a pair's value, or the item.
+    fn single(self) -> &'a YamlNode {
+        match self {
+            Self::Pairs(pairs) => &pairs[0].1,
+            Self::Items(items) => &items[0],
+        }
+    }
+
+    /// Whether an entry changed in the file it sits in. A value that is an
+    /// include boundary owns its own file, so a change inside it does not
+    /// count.
+    fn modified(self) -> bool {
+        match self {
+            Self::Pairs(pairs) => pairs.iter().any(|(key, value)| {
+                local_modified(key) || (value.source.is_none() && local_modified(value))
+            }),
+            Self::Items(items) => items
+                .iter()
+                .any(|item| item.source.is_none() && local_modified(item)),
+        }
+    }
+
+    /// `shell`, holding these entries.
+    fn in_root(self, shell: &YamlNode) -> YamlNode {
+        let mut root = shell.clone();
+        root.kind = match self {
+            Self::Pairs(pairs) => YamlNodeKind::Mapping(pairs.to_vec()),
+            Self::Items(items) => YamlNodeKind::Sequence(items.to_vec()),
+        };
+        root
+    }
+}
+
+/// A file a directory include read, with the entries of the directory's
+/// content that came from it.
+#[derive(Clone, Copy)]
+struct MemberFile<'a> {
+    member: &'a DirectoryMember,
+    entries: Entries<'a>,
+}
+
+impl<'a> MemberFile<'a> {
+    /// The file's documents, each with the entries that came from it.
+    fn documents(self) -> impl Iterator<Item = (&'a MemberDocument, Entries<'a>)> {
+        let mut rest = self.entries;
+        self.member.documents.iter().map(move |document| {
+            let (own, after) = rest.split_at(document.layout.entry_count());
+            rest = after;
+            (document, own)
+        })
+    }
+
+    /// Whether the file's own text changed. A document that is a directive
+    /// does not change: its content belongs to the file it includes.
+    fn modified(self) -> bool {
+        self.documents()
+            .any(|(document, entries)| match &document.layout {
+                DocumentLayout::Whole => {
+                    let root = entries.single();
+                    root.source.is_none() && local_modified(root)
+                }
+                DocumentLayout::Merged { shell, .. } => {
+                    shell.source.is_none() && FileContent::Merged { shell, entries }.modified()
+                }
+                DocumentLayout::Removed => true,
+            })
+    }
+
+    /// The file rendered from the tree, every document with its own stream
+    /// parts around it.
+    fn emit(self) -> Vec<u8> {
+        let roots: Vec<YamlNode> = self
+            .documents()
+            .filter_map(|(document, entries)| {
+                let mut root = match &document.layout {
+                    DocumentLayout::Whole => {
+                        let root = entries.single();
+                        match &root.source {
+                            Some(directive) => directive_root(directive),
+                            None => root.clone(),
+                        }
+                    }
+                    DocumentLayout::Merged { shell, .. } => match &shell.source {
+                        Some(directive) => directive_root(directive),
+                        None => entries.in_root(shell),
+                    },
+                    DocumentLayout::Removed => return None,
+                };
+                apply_stream(&mut root, Some(&document.stream));
+                Some(root)
+            })
+            .collect();
+        emit_roundtrip_all_with(&roots, NullStyle::Null)
+    }
+}
+
+/// A document root that is only the directive `source`, as a file whose root
+/// is a directive holds it. The resolved node's comments and properties are
+/// not taken along: they are the content's, which another file holds.
+fn directive_root(source: &IncludeSource) -> YamlNode {
     let mut root = YamlNode::new(YamlNodeKind::Null, Span::default());
-    root.source = Some(inner.clone());
-    apply_file_stream(&mut root, source);
-    emit_roundtrip(&root)
+    root.source = Some(IncludeSource {
+        tag: source.tag.clone(),
+        target: source.target.clone(),
+        target_file_id: source.target_file_id,
+        included: None,
+    });
+    root
 }
 
-/// Give `root` the stream parts of the file `source` includes, so it emits as
-/// that file's root.
-fn apply_file_stream(root: &mut YamlNode, source: &IncludeSource) {
-    let Some(stream) = source.file_stream.as_deref() else {
+/// Give `root` a file's own stream parts, so it emits as that file's root.
+fn apply_stream(root: &mut YamlNode, stream: Option<&IncludedStream>) {
+    let Some(stream) = stream else {
         root.empty_documents = None;
         root.directives = Vec::new();
         root.explicit_start = false;
@@ -1550,20 +1737,35 @@ fn apply_file_stream(root: &mut YamlNode, source: &IncludeSource) {
     root.explicit_start = stream.explicit_start;
 }
 
+/// An edit to a directory include's content that none of the files it read
+/// can store, so write-back refuses it rather than dropping it.
+#[derive(Debug)]
+pub struct UnstorableEdit {
+    /// Which directive read the directory.
+    pub form: DirectoryForm,
+    /// The directory.
+    pub path: PathBuf,
+    /// What happened to the content.
+    pub change: DirectoryChange,
+}
+
 /// Walk a resolved include tree and produce `(target_file_id, file_bytes)` for
-/// every `!include` boundary that maps to a single file. Nested includes within
-/// each file are restored to their directive form.
+/// every file an include boundary writes back. Nested includes within each
+/// file are restored to their directive form.
 ///
-/// A boundary whose own content is unmodified re-emits **verbatim** from its
+/// A file whose own content is unmodified re-emits **verbatim** from its
 /// cached original source (`file_sources`, indexed by `file_id`), so an
 /// untouched included file is reproduced byte-for-byte, exactly as the root
-/// document does. Only a boundary whose content actually changed is re-rendered
+/// document does. Only a file whose content actually changed is re-rendered
 /// from the AST. This keeps writing back a split configuration from reflowing
 /// files the edit never touched.
+///
+/// Fails on an edit to a directory include's content that none of its files
+/// can store.
 pub fn collect_include_changes(
     nodes: &[YamlNode],
     file_sources: &[Option<String>],
-) -> Vec<(u32, Vec<u8>)> {
+) -> Result<Vec<(u32, Vec<u8>)>, UnstorableEdit> {
     let mut out = Vec::new();
     for node in nodes {
         walk_boundaries(node, &mut |file, file_id| {
@@ -1573,92 +1775,163 @@ pub fn collect_include_changes(
                 _ => file.emit(),
             };
             out.push((file_id, bytes));
-        });
+        })?;
     }
-    out
+    Ok(out)
 }
 
 /// Like [`collect_include_changes`], but only emits include files whose own
 /// content was modified (ignoring changes that belong to deeper includes).
 /// Used by `YAMLRocksDocument.save` to write back just the changed files.
-pub fn collect_changed_include_changes(nodes: &[YamlNode]) -> Vec<(u32, Vec<u8>)> {
+pub fn collect_changed_include_changes(
+    nodes: &[YamlNode],
+) -> Result<Vec<(u32, Vec<u8>)>, UnstorableEdit> {
     let mut out = Vec::new();
     for node in nodes {
         walk_boundaries(node, &mut |file, file_id| {
             if file.modified() {
                 out.push((file_id, file.emit()));
             }
-        });
+        })?;
     }
-    out
+    Ok(out)
 }
 
 /// Walk the AST in document order and invoke `visit` for every file an include
 /// boundary (a node whose source targets another file) writes back, passing
 /// the file and its `file_id`. Shared by the two write-back collectors above,
 /// which differ only in what they do at each file.
-fn walk_boundaries(node: &YamlNode, visit: &mut impl FnMut(IncludedFile<'_>, u32)) {
+fn walk_boundaries(
+    node: &YamlNode,
+    visit: &mut impl FnMut(IncludedFile<'_>, u32),
+) -> Result<(), UnstorableEdit> {
     // Grow the native stack on demand: this recurses once per nesting level over
     // attacker-controlled AST depth. See [`crate::stack`].
     crate::stack::guard(|| walk_boundaries_inner(node, visit))
 }
 
-fn walk_boundaries_inner(node: &YamlNode, visit: &mut impl FnMut(IncludedFile<'_>, u32)) {
+fn walk_boundaries_inner(
+    node: &YamlNode,
+    visit: &mut impl FnMut(IncludedFile<'_>, u32),
+) -> Result<(), UnstorableEdit> {
     if let Some(ref source) = node.source {
-        visit_include_chain(node, source, visit);
+        visit_include_chain(FileContent::Node(node), source, visit)?;
     }
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
             for (key, val) in pairs {
-                walk_boundaries(key, visit);
-                walk_boundaries(val, visit);
+                walk_boundaries(key, visit)?;
+                walk_boundaries(val, visit)?;
             }
         }
         YamlNodeKind::Sequence(items) => {
             for item in items {
-                walk_boundaries(item, visit);
+                walk_boundaries(item, visit)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Visit each file along the include chain that starts at `source`, from the
-/// file the parent includes down to the one that holds `node`'s content. A
-/// chain stops at a directive that targets no single file (a `!secret`, an
-/// `!env_var` or an `!include_dir_*`): there is no file to write its content
-/// into.
+/// file the parent includes down to the one that holds `content`. A chain
+/// that ends at a directory include goes on to every file the directory read.
+/// One that ends at a `!secret` or an `!env_var` has no file to write its
+/// content into.
 fn visit_include_chain<'a>(
-    node: &'a YamlNode,
+    content: FileContent<'a>,
     mut source: &'a IncludeSource,
     visit: &mut impl FnMut(IncludedFile<'a>, u32),
-) {
-    while let Some(file_id) = source.target_file_id {
-        let Some(inner) = source.root_directive() else {
-            visit(IncludedFile::Content { node, source }, file_id);
-            return;
+) -> Result<(), UnstorableEdit> {
+    loop {
+        let Some(file_id) = source.target_file_id else {
+            if let Some(directory) = source.directory() {
+                visit_directory(content.entries(), directory, visit)?;
+            }
+            return Ok(());
         };
 
-        visit(IncludedFile::Directive { source, inner }, file_id);
+        let stream = source.file_stream();
+        let Some(inner) = source.root_directive() else {
+            visit(IncludedFile::Content { content, stream }, file_id);
+            return Ok(());
+        };
+
+        visit(IncludedFile::Directive { stream, inner }, file_id);
         source = inner;
     }
+}
+
+/// Visit each file a directory include read, with the run of `entries` (the
+/// directory's content) that came from it.
+///
+/// Fails when an edit left the content with entries none of the files can
+/// store. The edits that do are recorded on the directory as they happen; an
+/// edit that went around that record (turning the content into an alias, say)
+/// shows as entries that no longer line up with the files.
+fn visit_directory<'a>(
+    entries: Option<Entries<'a>>,
+    directory: &'a IncludedDirectory,
+    visit: &mut impl FnMut(IncludedFile<'a>, u32),
+) -> Result<(), UnstorableEdit> {
+    let unstorable = |change| UnstorableEdit {
+        form: directory.form,
+        path: directory.path.clone(),
+        change,
+    };
+    if let Some(change) = directory.change {
+        return Err(unstorable(change));
+    }
+    let Some(mut rest) = entries.filter(|entries| lines_up(*entries, directory)) else {
+        return Err(unstorable(DirectoryChange::Replaced));
+    };
+
+    for member in &directory.members {
+        let (own, after) = rest.split_at(member.entry_count());
+        rest = after;
+
+        let file = MemberFile {
+            member,
+            entries: own,
+        };
+        visit(IncludedFile::Member(file), member.file_id);
+
+        // A document whose root is a directive holds none of the entries
+        // itself: they are the content of the file at the end of its chain.
+        for (document, entries) in file.documents() {
+            let DocumentLayout::Merged { shell, .. } = &document.layout else {
+                continue;
+            };
+            if let Some(directive) = &shell.source {
+                let content = FileContent::Merged { shell, entries };
+                visit_include_chain(content, directive, visit)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `entries` are what the files `directory` read account for: pairs
+/// for the named forms, items for the list forms, as many as the files hold.
+fn lines_up(entries: Entries<'_>, directory: &IncludedDirectory) -> bool {
+    let kind_matches = matches!(
+        (entries, directory.form),
+        (
+            Entries::Pairs(_),
+            DirectoryForm::Named | DirectoryForm::MergeNamed
+        ) | (
+            Entries::Items(_),
+            DirectoryForm::List | DirectoryForm::MergeList
+        )
+    );
+    kind_matches && entries.len() == directory.entry_count()
 }
 
 /// Whether a node's *own* file content was modified, that is, a modification that
 /// is not delegated to a nested include boundary (which owns its own file).
 pub fn local_modified(node: &YamlNode) -> bool {
-    if node.comments.modified {
-        return true;
-    }
-    match &node.kind {
-        YamlNodeKind::Mapping(pairs) => pairs
-            .iter()
-            .any(|(k, v)| local_modified(k) || (v.source.is_none() && local_modified(v))),
-        YamlNodeKind::Sequence(items) => items
-            .iter()
-            .any(|it| it.source.is_none() && local_modified(it)),
-        _ => false,
-    }
+    node.comments.modified || Entries::of(node).is_some_and(Entries::modified)
 }
 
 /// Whether `node` is a loaded null that carries a tag or an anchor: one the

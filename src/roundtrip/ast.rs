@@ -507,18 +507,56 @@ pub struct IncludeSource {
     /// The `file_id` of the file the resolved content was loaded from. For
     /// directory includes (which span multiple files) this is `None`.
     pub target_file_id: Option<u32>,
-    /// What the included file's own stream holds around its root, when there
-    /// is any of it. See [`IncludedStream`].
-    pub file_stream: Option<Box<IncludedStream>>,
+    /// What the directive read besides the node's content, when there is any
+    /// of it: an included file's own stream parts, or the files a directory
+    /// include read. See [`Included`].
+    pub included: Option<Box<Included>>,
 }
 
 impl IncludeSource {
+    /// The parts of the included file's stream around its root, when this
+    /// source includes a single file that has any. See [`IncludedStream`].
+    pub fn file_stream(&self) -> Option<&IncludedStream> {
+        match self.included.as_deref()? {
+            Included::File(stream) => Some(stream),
+            Included::Directory(_) => None,
+        }
+    }
+
+    /// The files this source read, when it is a directory include.
+    pub fn directory(&self) -> Option<&IncludedDirectory> {
+        match self.included.as_deref()? {
+            Included::Directory(directory) => Some(directory),
+            Included::File(_) => None,
+        }
+    }
+
+    /// The files this source read, to keep up to date as the directory's
+    /// content is edited. See [`directory`](Self::directory).
+    pub fn directory_mut(&mut self) -> Option<&mut IncludedDirectory> {
+        match self.included.as_deref_mut()? {
+            Included::Directory(directory) => Some(directory),
+            Included::File(_) => None,
+        }
+    }
+
+    /// The directory include that read the node's content: this source
+    /// itself, or the one at the end of its chain (`!include mid.yaml`, where
+    /// `mid.yaml` is `!include_dir_named d`). See
+    /// [`content_source`](Self::content_source).
+    pub fn content_directory_mut(&mut self) -> Option<&mut IncludedDirectory> {
+        match self.included.as_deref_mut()? {
+            Included::Directory(directory) => Some(directory),
+            Included::File(stream) => stream.root_directive.as_mut()?.content_directory_mut(),
+        }
+    }
+
     /// The directive the target file holds as its root, when that root is a
     /// directive itself: `!include leaf.yaml` as the whole of the file this
     /// source includes. The node's content then belongs to a file further
     /// down the chain.
     pub fn root_directive(&self) -> Option<&IncludeSource> {
-        self.file_stream.as_ref()?.root_directive.as_ref()
+        self.file_stream()?.root_directive.as_ref()
     }
 
     /// The last directive along the chain that starts here: the one whose
@@ -549,8 +587,11 @@ impl IncludeSource {
 /// the inner one is kept here, so this file is written back as the directive
 /// it is and the content lands in the file that holds it.
 ///
-/// Boxed on the source, so a node pays one pointer for it, and only an include
-/// whose file has any of these allocates.
+/// Kept on the source behind one box, so a node pays one pointer for it, and
+/// only an include whose file has any of these allocates.
+///
+/// A file a directory include read keeps the same parts for each of its
+/// documents, on its [`MemberDocument`]s.
 #[derive(Debug, Clone, Default)]
 pub struct IncludedStream {
     /// The empty documents around the file's root.
@@ -564,28 +605,241 @@ pub struct IncludedStream {
 }
 
 impl IncludedStream {
-    /// The stream parts of an included file, or `None` when it has none to
-    /// keep: the usual file, which is just its root.
-    pub fn of(
-        empty_documents: Option<Box<EmptyDocuments>>,
-        directives: Vec<String>,
-        explicit_start: bool,
-        root_directive: Option<IncludeSource>,
-    ) -> Option<Box<Self>> {
-        if empty_documents.is_none()
-            && directives.is_empty()
-            && !explicit_start
-            && root_directive.is_none()
-        {
+    /// Move the stream parts off `root`, a document root of an included file.
+    /// They belong to that file, not to the stream the root is included into.
+    pub fn take_from(root: &mut YamlNode) -> Self {
+        Self {
+            empty_documents: root.empty_documents.take(),
+            directives: std::mem::take(&mut root.directives),
+            explicit_start: std::mem::take(&mut root.explicit_start),
+            root_directive: None,
+        }
+    }
+
+    /// Whether there is nothing to keep: the usual file, which is just its
+    /// root.
+    pub fn is_empty(&self) -> bool {
+        self.empty_documents.is_none()
+            && self.directives.is_empty()
+            && !self.explicit_start
+            && self.root_directive.is_none()
+    }
+}
+
+/// What an include directive read besides the node's content. See
+/// [`IncludeSource::included`].
+#[derive(Debug, Clone)]
+pub enum Included {
+    /// The stream parts of the one file an `!include` read.
+    File(IncludedStream),
+    /// The files an `!include_dir_*` directive read.
+    Directory(IncludedDirectory),
+}
+
+impl Included {
+    /// The record for an included file with these stream parts, or `None`
+    /// when it has none to keep.
+    pub fn file(stream: IncludedStream) -> Option<Box<Self>> {
+        if stream.is_empty() {
             return None;
         }
-        Some(Box::new(Self {
-            empty_documents,
-            directives,
-            explicit_start,
-            root_directive,
-        }))
+        Some(Box::new(Self::File(stream)))
     }
+}
+
+/// The four `!include_dir_*` directives, which differ in how the documents of
+/// their files become the directory's content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryForm {
+    /// `!include_dir_named`: a mapping from each file's stem to its root.
+    Named,
+    /// `!include_dir_list`: a sequence of every document of every file.
+    List,
+    /// `!include_dir_merge_named`: the pairs of every file's root mapping.
+    MergeNamed,
+    /// `!include_dir_merge_list`: the items of every document's sequence, or
+    /// the document itself when it is not a sequence.
+    MergeList,
+}
+
+impl DirectoryForm {
+    /// The directive's name, as error messages show it.
+    pub fn directive(self) -> &'static str {
+        match self {
+            Self::Named => "!include_dir_named",
+            Self::List => "!include_dir_list",
+            Self::MergeNamed => "!include_dir_merge_named",
+            Self::MergeList => "!include_dir_merge_list",
+        }
+    }
+}
+
+/// The files a directory include read, and which entries of the directory's
+/// content came from each.
+///
+/// The content is one mapping or sequence built from several files, and a
+/// node has room for one include source, so the boundaries between the files
+/// are kept here. The entries (a mapping's pairs, a sequence's items) are
+/// attributed by position: each member owns the next run of them, in the
+/// order the files were read. Edits keep that true. A removed entry is taken
+/// off its member's count, and an edit that leaves an entry with no file to
+/// go to is recorded in [`change`](Self::change), which write-back refuses.
+#[derive(Debug, Clone)]
+pub struct IncludedDirectory {
+    /// Which directive read the directory.
+    pub form: DirectoryForm,
+    /// The directory, as it was resolved, for error messages.
+    pub path: std::path::PathBuf,
+    /// The files that were read, in the order their entries appear.
+    pub members: Vec<DirectoryMember>,
+    /// The first edit that cannot be written back to one of the files, when
+    /// there was one.
+    pub change: Option<DirectoryChange>,
+}
+
+impl IncludedDirectory {
+    /// How many entries of the directory's content the members hold.
+    pub fn entry_count(&self) -> usize {
+        self.members.iter().map(DirectoryMember::entry_count).sum()
+    }
+
+    /// Note that an entry was added to the directory's content. No file holds
+    /// it, so the content can no longer be written back.
+    pub fn note_added(&mut self) {
+        self.change.get_or_insert(DirectoryChange::Added);
+    }
+
+    /// Note that the whole of the directory's content was replaced.
+    pub fn note_replaced(&mut self) {
+        self.change.get_or_insert(DirectoryChange::Replaced);
+    }
+
+    /// Note that the entries at `positions`, in ascending order, were removed
+    /// from the directory's content.
+    ///
+    /// The merge forms rewrite the file an entry came from without it. For
+    /// `_named` and `_list` an entry is a whole file or document, so removing
+    /// one would mean deleting a file or reshuffling documents between files.
+    pub fn note_removed(&mut self, positions: &[usize]) {
+        match self.form {
+            DirectoryForm::Named | DirectoryForm::List => {
+                self.change.get_or_insert(DirectoryChange::Removed);
+            }
+            DirectoryForm::MergeNamed | DirectoryForm::MergeList => {
+                // From the back, so each position still counts the entries
+                // before it as they were.
+                for &position in positions.iter().rev() {
+                    self.remove_entry(position);
+                }
+            }
+        }
+    }
+
+    /// Take the entry at `position` off the document that holds it.
+    fn remove_entry(&mut self, mut position: usize) {
+        let documents = self
+            .members
+            .iter_mut()
+            .flat_map(|member| member.documents.iter_mut());
+        for document in documents {
+            let entries = document.layout.entry_count();
+            if position < entries {
+                document.layout.remove_entry();
+                return;
+            }
+            position -= entries;
+        }
+    }
+}
+
+/// One file a directory include read.
+#[derive(Debug, Clone)]
+pub struct DirectoryMember {
+    /// The id the file was registered under, for write-back.
+    pub file_id: u32,
+    /// The file's documents that went into the directory's content, in file
+    /// order. The `_named` forms take only the first, as `!include` does; an
+    /// empty file has none.
+    pub documents: Vec<MemberDocument>,
+}
+
+impl DirectoryMember {
+    /// How many entries of the directory's content this file holds.
+    pub fn entry_count(&self) -> usize {
+        self.documents
+            .iter()
+            .map(|document| document.layout.entry_count())
+            .sum()
+    }
+}
+
+/// One document of a file a directory include read.
+#[derive(Debug, Clone)]
+pub struct MemberDocument {
+    /// The document's own `%YAML`/`%TAG` directives, `---` and the empty
+    /// documents around it.
+    pub stream: IncludedStream,
+    /// How the document became entries of the directory's content.
+    pub layout: DocumentLayout,
+}
+
+/// How one document of a file became entries of a directory's content.
+#[derive(Debug, Clone)]
+pub enum DocumentLayout {
+    /// The document's root is one entry: the value under a `_named` key, an
+    /// item of a `_list`, or a `_merge_list` document that is no sequence.
+    Whole,
+    /// The entries of the document's root went into the merged content: the
+    /// pairs of a `_merge_named` mapping, the items of a `_merge_list`
+    /// sequence.
+    Merged {
+        /// The document's root without its entries, kept for its comments,
+        /// style and properties, and for the directive it is when the file's
+        /// root is one: the entries then come from the file that directive
+        /// includes. Marked modified when the file changes other than in an
+        /// entry, like when an entry is removed.
+        shell: Box<YamlNode>,
+        /// How many of the entries are still there.
+        entries: usize,
+    },
+    /// A [`Whole`](Self::Whole) document whose entry was removed from a
+    /// `_merge_list`. The file is written back without the document.
+    Removed,
+}
+
+impl DocumentLayout {
+    /// How many entries of the directory's content the document holds.
+    pub fn entry_count(&self) -> usize {
+        match self {
+            Self::Whole => 1,
+            Self::Merged { entries, .. } => *entries,
+            Self::Removed => 0,
+        }
+    }
+
+    /// Take one entry off the document.
+    fn remove_entry(&mut self) {
+        match self {
+            Self::Whole => *self = Self::Removed,
+            Self::Merged { shell, entries } => {
+                *entries -= 1;
+                shell.mark_modified();
+            }
+            Self::Removed => {}
+        }
+    }
+}
+
+/// An edit to a directory's content that none of its files can store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryChange {
+    /// An entry was added: it would need a file of its own, or a choice of
+    /// which file to go in.
+    Added,
+    /// A whole file or document was removed (`_named`, `_list`).
+    Removed,
+    /// The whole content was replaced.
+    Replaced,
 }
 
 #[cfg(test)]
@@ -702,5 +956,14 @@ mod tests {
         let mut node = YamlNode::new(YamlNodeKind::Null, span());
         node.mark_modified();
         assert!(node.comments.modified);
+    }
+
+    /// A document holds one node per value, so the node's size is the memory
+    /// cost of the round-trip tree. What only some nodes need lives behind a
+    /// box, like the files a directory include read.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_node_stays_its_size() {
+        assert_eq!(std::mem::size_of::<YamlNode>(), 336);
     }
 }

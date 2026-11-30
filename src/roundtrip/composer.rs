@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
-use crate::decode::{tag_handles_of, TagHandles};
+use crate::decode::TagHandles;
+use crate::parser::validate::{self, MAX_DEPTH};
 use crate::parser::{Event, EventKind, ParseOptions, Parser};
 use crate::resolver::{ResolvedValue, Schema};
 use crate::scanner::{Comment, ScalarStyle, ScanError, Span};
@@ -824,10 +825,6 @@ fn visit_for_comments_inner(
     }
 }
 
-/// Maximum nesting depth for the round-trip composer, bounding recursion the
-/// same way the fast-path decoder does.
-const MAX_DEPTH: usize = 1000;
-
 /// The byte offset at which each source line begins, for turning a byte offset
 /// into an `(line, column)` pair. Line breaks are counted exactly as the scanner's
 /// reader counts them: `\r\n` and `\r` are single breaks, and a leading BOM is not
@@ -1018,6 +1015,9 @@ impl<'input> Composer<'input> {
         // hand them over so re-emission can replay them.
         let mut pending_directives: Vec<String> = Vec::new();
         let mut directive_start = None;
+        // The `%TAG` handles of the pending directives, for the document they
+        // introduce.
+        let mut pending_tag_handles = TagHandles::new();
         // Empty documents that are not kept as null nodes, since the last root.
         // The next root carries them, or the last root when they end the stream.
         let mut empty_run: Vec<PendingEmptyDocument> = Vec::new();
@@ -1034,8 +1034,10 @@ impl<'input> Composer<'input> {
                     // Anchors are document-scoped: a `*alias` cannot reach an
                     // `&anchor` from an earlier document. So are `%TAG` handles.
                     self.anchors_seen.clear();
-                    self.tag_handles = tag_handles_of(&pending_directives);
-                    if let Some(mut node) = self.compose_node(events, false)? {
+                    self.tag_handles = std::mem::take(&mut pending_tag_handles);
+                    let root = self.compose_node(events, false)?;
+                    validate::expect_document_boundary(events, self.pos)?;
+                    if let Some(mut node) = root {
                         // An explicit `---` produces this event; record it so the
                         // marker is preserved on re-emission.
                         node.explicit_start = true;
@@ -1081,8 +1083,7 @@ impl<'input> Composer<'input> {
                                 && matches!(events[self.pos].kind, EventKind::DocumentEnd),
                         });
                         // Its directives are replayed with its text; clear them
-                        // so a `%TAG` scoped to it cannot leak onto the next
-                        // document.
+                        // so the next document does not replay them as well.
                         pending_directives.clear();
                     }
                     if self.pos < events.len()
@@ -1091,10 +1092,19 @@ impl<'input> Composer<'input> {
                         self.pos += 1;
                     }
                 }
-                EventKind::Directive(text) => {
-                    directive_start.get_or_insert(events[self.pos].span.offset);
-                    pending_directives.push(text.clone());
-                    self.pos += 1;
+                EventKind::Directive(_) => {
+                    // The whole run at once: it is checked as one, and ends at
+                    // the `---` of the document it introduces.
+                    let run = validate::directive_run(events, self.pos)?;
+                    directive_start = Some(events[self.pos].span.offset);
+                    pending_directives.extend(events[self.pos..run.end].iter().filter_map(
+                        |event| match &event.kind {
+                            EventKind::Directive(text) => Some(text.clone()),
+                            _ => None,
+                        },
+                    ));
+                    pending_tag_handles = run.tag_handles;
+                    self.pos = run.end;
                 }
                 // A further `...` after an empty document still closes it.
                 EventKind::DocumentEnd if !empty_run.is_empty() => {
@@ -1104,24 +1114,17 @@ impl<'input> Composer<'input> {
                     self.pos += 1;
                 }
                 _ => {
+                    // A directive run always ends at a `---`, so a document
+                    // without one has no directives and starts at its first
+                    // event.
                     let start_pos = self.pos;
-                    let document_start = directive_start
-                        .take()
-                        .unwrap_or(events[self.pos].span.offset);
-                    // A document with no leading `---` still starts fresh: its
-                    // anchors and `%TAG` handles must not leak from a previous
-                    // document.
+                    let document_start = events[self.pos].span.offset;
+                    // It still starts fresh: its anchors and `%TAG` handles must
+                    // not leak from a previous document.
                     self.anchors_seen.clear();
-                    self.tag_handles = tag_handles_of(&pending_directives);
+                    self.tag_handles.clear();
                     if let Some(mut node) = self.compose_node(events, false)? {
-                        // The parser requires a `---` after any directive, so a
-                        // document reaching this arm normally has none pending.
-                        // Attach and mark explicit defensively: emitting the
-                        // directives without their `---` would be invalid YAML.
-                        node.directives = std::mem::take(&mut pending_directives);
-                        if !node.directives.is_empty() {
-                            node.explicit_start = true;
-                        }
+                        validate::expect_document_boundary(events, self.pos)?;
                         // A root without a `---` starts at its first event, which
                         // can sit past the line's indentation, an anchor or tag,
                         // or a key (`  &a key: v`). The root re-emits that whole
@@ -1136,8 +1139,8 @@ impl<'input> Composer<'input> {
                         });
                         documents.push(node);
                     }
-                    // Force progress past a bare terminator (e.g. a leading
-                    // `...`) so the stream loop always terminates.
+                    // Force progress past a stray terminator so the stream loop
+                    // always terminates.
                     if self.pos <= start_pos {
                         self.pos += 1;
                     }
@@ -1178,10 +1181,7 @@ impl<'input> Composer<'input> {
         if self.depth > MAX_DEPTH {
             let span = events.get(self.pos).map(|e| e.span).unwrap_or_default();
             self.depth -= 1;
-            return Err(ScanError::new(
-                format!("maximum nesting depth ({MAX_DEPTH}) exceeded"),
-                span,
-            ));
+            return Err(validate::nesting_too_deep(span));
         }
         // Grow the native stack if it is running low, so deeply nested input
         // (bounded above by `MAX_DEPTH`) cannot overflow a small thread stack
@@ -1207,6 +1207,7 @@ impl<'input> Composer<'input> {
             }
             match &events[self.pos].kind {
                 EventKind::Tag(tag) => {
+                    validate::check_tag_handle(tag, &self.tag_handles, events[self.pos].span)?;
                     self.pending_tag = Some(tag.clone());
                     self.pos += 1;
                 }
@@ -1214,10 +1215,7 @@ impl<'input> Composer<'input> {
                     // A node can carry only one anchor; a second with no
                     // intervening node (`&a\n&b value`) is invalid.
                     if self.pending_anchor.is_some() {
-                        return Err(ScanError::new(
-                            "a node cannot have two anchors".to_owned(),
-                            events[self.pos].span,
-                        ));
+                        return Err(validate::two_anchors(events[self.pos].span));
                     }
                     self.pending_anchor = Some(name.clone());
                     self.pos += 1;
@@ -1280,10 +1278,7 @@ impl<'input> Composer<'input> {
                 // reference is an error, not a silent null). Mirrors the fast
                 // decoder and PyYAML.
                 if anchor.is_some() || tag.is_some() {
-                    return Err(ScanError::new(
-                        "an alias node cannot have an anchor or tag".to_owned(),
-                        span,
-                    ));
+                    return Err(validate::alias_with_properties(span));
                 }
                 if !self.anchors_seen.contains(name) {
                     return Err(ScanError::new(format!("unknown alias: *{name}"), span));

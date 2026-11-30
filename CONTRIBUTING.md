@@ -200,10 +200,11 @@ caught as a confinement error rather than a read outside the tree.
 behind `loads` and the round-trip composer behind `OPT_ROUND_TRIP`,
 `OPT_ANNOTATED`, includes, secrets and env vars each read the event stream on
 their own. Both must accept an input or both reject it, and when both accept,
-every document must hold the same data. A few gaps between them are known and
-tracked: `known_reader_gap` in `src/lib.rs` names each one, with a test that
-fails once the gap closes, so the allowance goes with it. Any other
-disagreement is a finding.
+every document must hold the same data. The stream-level rules both readers
+enforce are shared (`src/parser/validate.rs`), so any disagreement is a
+finding, with one exception: an alias bomb. The decoder expands aliases as it
+reads and gives up past its node limit, while the composer keeps an alias as a
+reference, so it accepts that document.
 
 [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/) builds every
 target, fuzzes the ones a pull request's code change reaches for a few minutes,

@@ -200,9 +200,11 @@ pub mod fuzz {
     /// annotated path), into the decoder's own `Value` type. What that covers,
     /// and what it leaves out on purpose, is listed there.
     ///
-    /// The readers are known to disagree in a few ways. Those classes, and only
-    /// those, pass through [`known_reader_gap`]. Every other disagreement
-    /// panics, in either direction.
+    /// The stream-level rules both readers enforce are shared (see
+    /// [`crate::parser::validate`]), so any disagreement panics, in either
+    /// direction, with one exception: the decoder refusing an alias bomb at
+    /// its node limit, which the composer accepts (see
+    /// [`is_node_limit_error`]).
     pub fn reader_differential(input: &str) {
         let decoded = decode_with(input, Schema::Yaml12, false, false);
         let composed = compose_all(input, ParseOptions::for_schema(Schema::Yaml12));
@@ -215,13 +217,10 @@ pub mod fuzz {
             // as a node and only its consumers expand it, under limits of
             // their own. So the composer accepts every such document.
             (Err(error), Ok(_)) if is_node_limit_error(&error) => {}
-            (Err(error), Ok(roots)) => {
-                assert!(
-                    known_reader_gap(input, &error).is_some(),
-                    "the composer accepts YAML the decoder rejects\n  input:    {input:?}\n  decoder:  {error}\n  composer: {} document(s)",
-                    roots.len()
-                );
-            }
+            (Err(error), Ok(roots)) => panic!(
+                "the composer accepts YAML the decoder rejects\n  input:    {input:?}\n  decoder:  {error}\n  composer: {} document(s)",
+                roots.len()
+            ),
             (Ok(documents), Err(error)) => panic!(
                 "the decoder accepts YAML the composer rejects\n  input:    {input:?}\n  decoder:  {} document(s)\n  composer: {error}",
                 documents.len()
@@ -234,106 +233,6 @@ pub mod fuzz {
     /// rejection, so the message is what names it; a test pins it.
     pub(crate) fn is_node_limit_error(error: &crate::decode::DecodeError) -> bool {
         error.message == "document expands to too many nodes (possible alias bomb)"
-    }
-
-    /// A known, tracked way the readers disagree. See [`known_reader_gap`].
-    ///
-    /// The first three were known before this target existed (the YAML test
-    /// suite pins them in `ACCEPTED_INVALID_CASES`). The rest are what the
-    /// target found on top.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum KnownReaderGap {
-        /// A `%YAML` directive that is malformed (`%YAML 1.2 foo`,
-        /// `%YAML 1.1#...`), repeated, or not followed by a `---` document.
-        /// The composer accepts it.
-        YamlDirective,
-        /// A `%TAG` handle used in a later document than the one whose
-        /// directive defines it. A handle is in scope for one document only.
-        /// The composer accepts it.
-        TagHandleOutOfScope,
-        /// Content after a complete root node with no document marker between
-        /// them (`- a\nb: c`). The composer reads it as a second document.
-        TrailingContent,
-        /// A run of directives opened by a `%TAG` or reserved directive (not
-        /// `%YAML`) with no `---` document after it (`%TAG ! x:\n`, `%FOO\n`).
-        /// The composer accepts it.
-        DanglingDirective,
-        /// A named tag handle (`!e!x`) that no `%TAG` directive in the whole
-        /// input defines. The composer accepts it.
-        UndefinedTagHandle,
-        /// Two `%TAG` directives for the same handle before one document. The
-        /// composer accepts them.
-        DuplicateTagDirective,
-    }
-
-    /// Name the known class a disagreement belongs to, or `None` when it is a
-    /// new finding.
-    ///
-    /// The decoder reports every rejection here as [`DecodeErrorKind::Parse`],
-    /// so its message is the only thing that tells them apart. Each match is
-    /// on the exact message (plus the input, where a message alone would let
-    /// more through than the class covers), and each class has a test pinning
-    /// both the message and the gap, so neither a reworded error nor a fixed
-    /// reader goes unnoticed.
-    ///
-    /// Every class is the decoder rejecting what the composer accepts. A
-    /// difference in data is never a known class: it always panics.
-    ///
-    /// Route A, a stream validator both readers share, is expected to close
-    /// all of them. This function, its enum, and their tests then go.
-    ///
-    /// [`DecodeErrorKind::Parse`]: crate::decode::DecodeErrorKind::Parse
-    pub(crate) fn known_reader_gap(
-        input: &str,
-        error: &crate::decode::DecodeError,
-    ) -> Option<KnownReaderGap> {
-        if error.kind != crate::decode::DecodeErrorKind::Parse {
-            return None;
-        }
-
-        let message = error.message.as_str();
-        match message {
-            "invalid %YAML directive" | "duplicate %YAML directive" => {
-                Some(KnownReaderGap::YamlDirective)
-            }
-            // The same message covers any directive run without a `---` after
-            // it. The error points at the start of the run, which tells the
-            // `%YAML` case apart from the rest.
-            "directive must be followed by a document start (---)" => {
-                let opened_by_yaml = input
-                    .get(error.span.offset..)
-                    .is_some_and(|run| run.starts_with("%YAML"));
-                Some(if opened_by_yaml {
-                    KnownReaderGap::YamlDirective
-                } else {
-                    KnownReaderGap::DanglingDirective
-                })
-            }
-            "trailing content after document" => Some(KnownReaderGap::TrailingContent),
-            _ if message.starts_with("duplicate %TAG directive for handle '") => {
-                Some(KnownReaderGap::DuplicateTagDirective)
-            }
-            _ => {
-                // A handle defined for an earlier document is out of scope; one
-                // no `%TAG` line defines anywhere was never in scope at all.
-                let handle = message.strip_prefix("undefined tag handle: ")?;
-                Some(if declares_tag_handle(input, handle) {
-                    KnownReaderGap::TagHandleOutOfScope
-                } else {
-                    KnownReaderGap::UndefinedTagHandle
-                })
-            }
-        }
-    }
-
-    /// Whether any line of `input` is a `%TAG` directive for `handle`.
-    fn declares_tag_handle(input: &str, handle: &str) -> bool {
-        input.split(['\n', '\r']).any(|line| {
-            line.strip_prefix("%TAG")
-                .filter(|rest| rest.starts_with([' ', '\t']))
-                .and_then(|rest| rest.split_whitespace().next())
-                == Some(handle)
-        })
     }
 
     /// Assert the composed `roots` hold what the decoder read into `decoded`:
@@ -985,81 +884,124 @@ mod tests {
     }
 
     #[test]
-    fn known_reader_gap_tolerates_a_malformed_yaml_directive() {
-        // Known before this target: 9MMA, B63P, H7TQ, MUS6/00, SF5V.
-        use crate::fuzz::KnownReaderGap::YamlDirective;
-        let dangling = "directive must be followed by a document start (---)";
-        assert_known_leniency("%YAML 1.2\n", YamlDirective, dangling);
-        assert_known_leniency("%YAML 1.2\n...\n", YamlDirective, dangling);
-        assert_known_leniency(
-            "%YAML 1.2 foo\n---\n",
-            YamlDirective,
-            "invalid %YAML directive",
-        );
-        assert_known_leniency(
-            "%YAML 1.1#x\n---\n",
-            YamlDirective,
-            "invalid %YAML directive",
-        );
-        assert_known_leniency(
-            "%YAML 1.2\n%YAML 1.2\n---\n",
-            YamlDirective,
-            "duplicate %YAML directive",
-        );
-    }
+    fn readers_reject_a_broken_stream_rule_alike() {
+        // Each was once a class the composer accepted and the decoder did not.
+        // With the rules shared, both readers reject each input with the same
+        // message at the same position, on every composer entry point.
+        use crate::roundtrip::composer::{
+            compose_all, compose_all_with_source, compose_stream_with, compose_with_file_id,
+        };
 
-    #[test]
-    fn known_reader_gap_tolerates_a_tag_handle_out_of_scope() {
-        // Known before this target: QLJ7.
-        assert_known_leniency(
-            "%TAG !e! tag:example.com,2000:\n--- !e!a 1\n--- !e!b 2\n",
-            crate::fuzz::KnownReaderGap::TagHandleOutOfScope,
-            "undefined tag handle: !e!",
-        );
-    }
+        for (input, message, line, column) in [
+            // A malformed, repeated or dangling `%YAML` (9MMA, B63P, H7TQ,
+            // MUS6/00, SF5V).
+            (
+                "%YAML 1.2\n",
+                "directive must be followed by a document start (---)",
+                0,
+                0,
+            ),
+            (
+                "%YAML 1.2\n...\n",
+                "directive must be followed by a document start (---)",
+                0,
+                0,
+            ),
+            ("%YAML 1.2 foo\n---\n", "invalid %YAML directive", 0, 0),
+            ("%YAML 1.1#x\n---\n", "invalid %YAML directive", 0, 0),
+            (
+                "%YAML 1.2\n%YAML 1.2\n---\n",
+                "duplicate %YAML directive",
+                1,
+                0,
+            ),
+            // A run of other directives with no document after it.
+            (
+                "%TAG !e! tag:example.com,2000:\n",
+                "directive must be followed by a document start (---)",
+                0,
+                0,
+            ),
+            (
+                "%FOO\n",
+                "directive must be followed by a document start (---)",
+                0,
+                0,
+            ),
+            (
+                "a\n...\n%FOO\n",
+                "directive must be followed by a document start (---)",
+                2,
+                0,
+            ),
+            // A `%TAG` handle used past its document (QLJ7), or never defined.
+            (
+                "%TAG !e! tag:example.com,2000:\n--- !e!a 1\n--- !e!b 2\n",
+                "undefined tag handle: !e!",
+                2,
+                4,
+            ),
+            ("!e!x a\n", "undefined tag handle: !e!", 0, 0),
+            (
+                "%TAG !e! tag:a:\n%TAG !e! tag:b:\n--- !e!x 1\n",
+                "duplicate %TAG directive for handle '!e!'",
+                1,
+                0,
+            ),
+            // Content after a complete root (BD7L, TD5N, BS4K, GT5M, KS4U).
+            ("- a\nb: c\n", "trailing content after document", 1, 0),
+            ("a # note\nb\n", "trailing content after document", 1, 0),
+            ("[a]\nb\n", "trailing content after document", 1, 0),
+            ("--- [a]\nb\n", "trailing content after document", 1, 0),
+            ("[a]\n: v\n", "trailing content after document", 1, 0),
+            // A directive after document content with no `...` before it, which
+            // the scanner already rejects for both readers.
+            (
+                "{a: 1}\n%FOO\n---\nb\n",
+                "a directive must start the stream or follow a document-end marker (...)",
+                1,
+                0,
+            ),
+        ] {
+            let decoded =
+                crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
+                    .expect_err("the decoder rejects it");
+            assert_eq!(
+                (
+                    decoded.message.as_str(),
+                    decoded.span.line,
+                    decoded.span.column
+                ),
+                (message, line, column),
+                "decoder, {input:?}"
+            );
 
-    #[test]
-    fn known_reader_gap_tolerates_trailing_content() {
-        // Known before this target: BD7L, TD5N, BS4K, GT5M, KS4U.
-        use crate::fuzz::KnownReaderGap::TrailingContent;
-        let message = "trailing content after document";
-        assert_known_leniency("- a\nb: c\n", TrailingContent, message);
-        assert_known_leniency("a # note\nb\n", TrailingContent, message);
-        assert_known_leniency("[a]\nb\n", TrailingContent, message);
-    }
+            let options = crate::parser::ParseOptions::default();
+            for (entry_point, composed) in [
+                ("compose_all", compose_all(input, options).map(|_| ())),
+                (
+                    "compose_stream_with",
+                    compose_stream_with(input, options).map(|_| ()),
+                ),
+                (
+                    "compose_all_with_source",
+                    compose_all_with_source(input, options).map(|_| ()),
+                ),
+                (
+                    "compose_with_file_id",
+                    compose_with_file_id(input, 1, options).map(|_| ()),
+                ),
+            ] {
+                let error = composed.expect_err("the composer rejects it");
+                assert_eq!(
+                    (error.message.as_str(), error.span.line, error.span.column),
+                    (message, line, column),
+                    "{entry_point}, {input:?}"
+                );
+            }
 
-    #[test]
-    fn known_reader_gap_tolerates_a_dangling_directive() {
-        // Found by this target.
-        use crate::fuzz::KnownReaderGap::DanglingDirective;
-        let message = "directive must be followed by a document start (---)";
-        assert_known_leniency(
-            "%TAG !e! tag:example.com,2000:\n",
-            DanglingDirective,
-            message,
-        );
-        assert_known_leniency("%FOO\n", DanglingDirective, message);
-        assert_known_leniency("a\n...\n%FOO\n", DanglingDirective, message);
-    }
-
-    #[test]
-    fn known_reader_gap_tolerates_an_undefined_tag_handle() {
-        // Found by this target.
-        assert_known_leniency(
-            "!e!x a\n",
-            crate::fuzz::KnownReaderGap::UndefinedTagHandle,
-            "undefined tag handle: !e!",
-        );
-    }
-
-    #[test]
-    fn known_reader_gap_tolerates_a_duplicate_tag_directive() {
-        // Found by this target.
-        assert_known_leniency(
-            "%TAG !e! tag:a:\n%TAG !e! tag:b:\n--- !e!x 1\n",
-            crate::fuzz::KnownReaderGap::DuplicateTagDirective,
-            "duplicate %TAG directive for handle '!e!'",
-        );
+            crate::fuzz::reader_differential(input);
+        }
     }
 
     #[test]
@@ -1134,57 +1076,6 @@ mod tests {
 
             crate::fuzz::reader_differential(input);
         }
-    }
-
-    #[test]
-    fn known_reader_gap_names_no_other_error() {
-        // A decoder error outside the known classes is never tolerated, even
-        // where the composer happens to reject the input too.
-        for input in ["*a\n", "[a\n", "a: 1\n a: 2\n", "&a &b c\n"] {
-            let error =
-                crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
-                    .expect_err("the decoder rejects it");
-            assert_eq!(
-                crate::fuzz::known_reader_gap(input, &error),
-                None,
-                "{input:?}: {}",
-                error.message
-            );
-        }
-
-        // A duplicate key is its own error kind, never a known class.
-        let error = crate::decode::decode_with(
-            "a: 1\na: 2\n",
-            crate::resolver::Schema::Yaml12,
-            true,
-            false,
-        )
-        .expect_err("a duplicate key is an error under the flag");
-        assert_eq!(crate::fuzz::known_reader_gap("", &error), None);
-    }
-
-    /// Assert `input` is still a gap of `class`: the decoder rejects it with
-    /// exactly `message`, the composer accepts it, and the reader differential
-    /// lets it through. A reworded message, or a composer that now rejects the
-    /// input, fails here, so the allowance is narrowed or deleted with it.
-    fn assert_known_leniency(input: &str, class: crate::fuzz::KnownReaderGap, message: &str) {
-        let error =
-            crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
-                .expect_err("the decoder rejects it");
-        assert_eq!(error.message, message, "{input:?}");
-        assert_eq!(
-            crate::fuzz::known_reader_gap(input, &error),
-            Some(class),
-            "{input:?}"
-        );
-
-        let composed = crate::roundtrip::composer::compose_all(input, Default::default());
-        assert!(
-            composed.is_ok(),
-            "the composer now rejects {input:?}, so the {class:?} allowance can go"
-        );
-
-        crate::fuzz::reader_differential(input);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use super::anchors::{
     alias_paths_of, alias_target_path, build_anchor_map, collect_anchor_paths, detached_clone,
     find_anchor_path, path_precedes, AnchorIndex, AnchorMap,
 };
-use super::ast::{EmptyDocuments, HeadComment, NodeStyle, YamlNode, YamlNodeKind};
+use super::ast::{EmptyDocuments, HeadComment, IncludeSource, NodeStyle, YamlNode, YamlNodeKind};
 use super::emit;
 use super::emit::{emit_roundtrip_all_with, emit_roundtrip_with};
 use super::value::{
@@ -276,6 +276,7 @@ impl YAMLRocksDocument {
         // The empty documents around a root belong to the stream, not to
         // the value being replaced.
         new_root.empty_documents = node.empty_documents.take();
+        keep_directory_include(node, &mut new_root);
         *node = new_root;
         node.mark_modified();
         Ok(())
@@ -2375,9 +2376,9 @@ fn set_child(
             let mut doc = write_unchanged(root, revision)?;
             let (document_root, steps) =
                 split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
-            let pairs = match descend_mut(document_root, steps).map(|node| &mut node.kind) {
-                Some(YamlNodeKind::Mapping(pairs)) => pairs,
-                _ => return Err(stale()),
+            let container = descend_mut(document_root, steps).ok_or_else(stale)?;
+            let YamlNodeKind::Mapping(pairs) = &mut container.kind else {
+                return Err(stale());
             };
             match slot {
                 MappingSlot::Replace(position) => {
@@ -2385,6 +2386,7 @@ fn set_child(
                 }
                 MappingSlot::Add(new_key) => {
                     pairs.push((marked_modified(*new_key), marked_modified(new_val)));
+                    note_entry_added(container);
                     Ok(())
                 }
                 MappingSlot::Text(text) => match pairs.iter().rposition(|(key_node, _)| {
@@ -2397,6 +2399,7 @@ fn set_child(
                         let new_key =
                             assigned_scalar(ResolvedValue::String(text.to_owned()), target);
                         pairs.push((marked_modified(new_key), marked_modified(new_val)));
+                        note_entry_added(container);
                         Ok(())
                     }
                 },
@@ -2465,8 +2468,49 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
     // Set only on a document root: the empty documents around it belong to
     // the stream, so replacing the root's value keeps them.
     new_val.empty_documents = target.empty_documents.take();
+    keep_directory_include(target, &mut new_val);
     new_val.mark_modified();
     *target = new_val;
+}
+
+/// Keep a directory include on the position when `target`, its content, is
+/// replaced by `replacement`. The new value cannot be split over the files the
+/// directory read, and dropping the directive would quietly cut them loose
+/// from the document, so it stays, marked replaced: write-back refuses it and
+/// the root keeps its directive.
+///
+/// Only a directory directive written at the position itself stays. A value
+/// behind `!include mid.yaml` is replaced as any included value is: the new
+/// value goes into the file that holds that line.
+fn keep_directory_include(target: &mut YamlNode, replacement: &mut YamlNode) {
+    let Some(directory) = target
+        .source
+        .as_mut()
+        .and_then(IncludeSource::directory_mut)
+    else {
+        return;
+    };
+
+    directory.note_replaced();
+    replacement.source = target.source.take();
+
+    // On a document root the directive keeps the header it was written
+    // under: its tag can need a `%TAG` handle (`!e!include_dir_named d`), and
+    // a directive needs its `---`. A nested node has neither to move.
+    replacement.directives = std::mem::take(&mut target.directives);
+    replacement.explicit_start = target.explicit_start;
+}
+
+/// Note on the directory include that read `container`, if one did, that an
+/// entry was added to its content.
+fn note_entry_added(container: &mut YamlNode) {
+    if let Some(directory) = container
+        .source
+        .as_mut()
+        .and_then(IncludeSource::content_directory_mut)
+    {
+        directory.note_added();
+    }
 }
 
 /// The error for writing into, or deleting from, a scalar.
@@ -2653,38 +2697,47 @@ fn del_child(
         _ => false,
     };
 
-    match (&mut node.kind, removal) {
+    let removed = match (&mut node.kind, removal) {
         (YamlNodeKind::Mapping(pairs), Removal::Text(text)) => {
-            let before = pairs.len();
-            pairs.retain(|(key_node, _)| {
-                !key_reads_as(key_node, text, target.schema, target.resolve_timestamps)
-            });
-            if pairs.len() == before {
+            let positions: Vec<usize> = pairs
+                .iter()
+                .enumerate()
+                .filter(|(_, (key_node, _))| {
+                    key_reads_as(key_node, text, target.schema, target.resolve_timestamps)
+                })
+                .map(|(position, _)| position)
+                .collect();
+            if positions.is_empty() {
                 return Err(pyo3::exceptions::PyKeyError::new_err(key.clone().unbind()));
             }
+            remove_pairs(pairs, &positions);
+            positions
         }
         (YamlNodeKind::Mapping(pairs), Removal::Pairs(positions)) => {
             if positions.is_empty() {
                 return Err(pyo3::exceptions::PyKeyError::new_err(key.clone().unbind()));
             }
-            // One pass over the pairs, however many duplicates go. The removed
-            // pairs carry their own comments away; the surrounding pairs keep
-            // theirs.
-            let mut doomed = positions.into_iter().peekable();
-            let mut position = 0;
-            pairs.retain(|_| {
-                let removed = doomed.next_if_eq(&position).is_some();
-                position += 1;
-                !removed
-            });
+            remove_pairs(pairs, &positions);
+            positions
         }
         (YamlNodeKind::Sequence(items), Removal::Item(index)) => {
             if index >= items.len() {
                 return Err(index_out_of_range());
             }
             items.remove(index);
+            vec![index]
         }
         _ => return Err(stale()),
+    };
+
+    // A directory include's content keeps track of which file each entry
+    // came from, so an edit is written back to the right one.
+    if let Some(directory) = node
+        .source
+        .as_mut()
+        .and_then(IncludeSource::content_directory_mut)
+    {
+        directory.note_removed(&removed);
     }
 
     // The entry that moves up to first place takes over the spacing the old
@@ -2712,6 +2765,19 @@ fn del_child(
         }
     }
     Ok(())
+}
+
+/// Remove the pairs at `positions`, in ascending order, in one pass however
+/// many duplicates go. The removed pairs carry their own comments away; the
+/// surrounding pairs keep theirs.
+fn remove_pairs(pairs: &mut Vec<(YamlNode, YamlNode)>, positions: &[usize]) {
+    let mut doomed = positions.iter().peekable();
+    let mut position = 0;
+    pairs.retain(|_| {
+        let removed = doomed.next_if_eq(&&position).is_some();
+        position += 1;
+        !removed
+    });
 }
 
 fn node_contains(node: &YamlNode, key: &Bound<'_, PyAny>) -> bool {

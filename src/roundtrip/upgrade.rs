@@ -7,13 +7,18 @@
 //! not need changing.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use crate::emit_util::canonical_float;
 use crate::parser::Parser;
 use crate::resolver::{ResolvedValue, Schema};
 use crate::scanner::ScalarStyle;
 
-use super::ast::{NodeTag, YamlNode, YamlNodeKind};
+use super::ast::{
+    DocumentLayout, IncludeSource, Included, IncludedDirectory, IncludedStream, NodeTag, YamlNode,
+    YamlNodeKind,
+};
+use super::emit::local_modified;
 
 /// Rewrite 1.1-only scalar spellings to canonical 1.2 across the document.
 /// `schema` is the 1.1 reading schema (spec or PyYAML), so under PyYAML-compat
@@ -21,6 +26,22 @@ use super::ast::{NodeTag, YamlNode, YamlNodeKind};
 pub fn upgrade_to_yaml_1_2(nodes: &mut [YamlNode], schema: Schema) {
     for node in nodes {
         upgrade_node(node, schema);
+        for_each_included_stream(node, &mut |_, stream| {
+            upgrade_later_documents(stream, schema);
+        });
+    }
+}
+
+/// Upgrade the later documents of an included file (see
+/// [`IncludedStream::later_documents`]). They are not part of the tree, but
+/// they are written back with the file, so the file is rewritten when one
+/// of them changed.
+fn upgrade_later_documents(stream: &mut IncludedStream, schema: Schema) {
+    for document in &mut stream.later_documents {
+        upgrade_node(document, schema);
+        if local_modified(document) {
+            stream.rewrite = true;
+        }
     }
 }
 
@@ -60,6 +81,81 @@ pub fn mark_lenient_only_files_modified(
 
     for node in nodes {
         mark_include_boundaries(node, &lenient_files);
+
+        // The lenient layout can sit in a document no node of the tree holds:
+        // a later document, or a file whose root is a directive. The file's
+        // own record asks for the rewrite then.
+        for_each_included_stream(node, &mut |file_id, stream| {
+            if lenient_files.contains(&file_id) {
+                stream.rewrite = true;
+                stream
+                    .later_documents
+                    .iter_mut()
+                    .for_each(YamlNode::mark_modified);
+            }
+        });
+    }
+}
+
+/// Call `visit` with the stream record of every file included below `node`,
+/// and the `file_id` of the file it belongs to: along each include chain,
+/// for every file a directory read, and behind a merged document whose root
+/// is a directive.
+fn for_each_included_stream(node: &mut YamlNode, visit: &mut impl FnMut(u32, &mut IncludedStream)) {
+    // Recurses once per nesting level over attacker-controlled depth.
+    crate::stack::guard(|| {
+        if let Some(source) = &mut node.source {
+            visit_source_streams(source, visit);
+        }
+
+        match &mut node.kind {
+            YamlNodeKind::Mapping(pairs) => {
+                for (key, value) in pairs {
+                    for_each_included_stream(key, visit);
+                    for_each_included_stream(value, visit);
+                }
+            }
+            YamlNodeKind::Sequence(items) => {
+                for item in items {
+                    for_each_included_stream(item, visit);
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Call `visit` with the stream records `source` holds. See
+/// [`for_each_included_stream`].
+fn visit_source_streams(
+    source: &mut IncludeSource,
+    visit: &mut impl FnMut(u32, &mut IncludedStream),
+) {
+    let file_id = source.target_file();
+    match source.included.as_deref_mut() {
+        Some(Included::File(stream)) => {
+            if let Some(file_id) = file_id {
+                visit(file_id, stream);
+            }
+            if let Some(inner) = &mut stream.root_directive {
+                visit_source_streams(inner, visit);
+            }
+        }
+        Some(Included::Directory(directory)) => {
+            for member in &mut directory.members {
+                for document in &mut member.documents {
+                    visit(member.file_id, &mut document.stream);
+
+                    let DocumentLayout::Merged { shell, .. } = &mut document.layout else {
+                        continue;
+                    };
+                    if let Some(directive) = &mut shell.source {
+                        visit_source_streams(directive, visit);
+                    }
+                }
+            }
+        }
+        None => {}
     }
 }
 
@@ -77,10 +173,11 @@ fn mark_include_boundaries(node: &mut YamlNode, files: &HashSet<u32>) {
         let target = node
             .source
             .as_ref()
-            .and_then(|source| source.content_source().target_file_id);
+            .and_then(|source| source.content_source().target_file());
         if target.is_some_and(|file_id| files.contains(&file_id)) {
             node.mark_modified();
         }
+        mark_directory_entries(node, files);
 
         match &mut node.kind {
             YamlNodeKind::Mapping(pairs) => {
@@ -97,6 +194,86 @@ fn mark_include_boundaries(node: &mut YamlNode, files: &HashSet<u32>) {
             _ => {}
         }
     });
+}
+
+/// Mark the entries a directory include took from a file in `files` as
+/// modified, so that file is rewritten. A directory's content comes from many
+/// files, so it has no single boundary to mark: the entries are attributed to
+/// their files by position, as write-back attributes them.
+///
+/// A value that is an include boundary of its own is left alone. Marking it
+/// would rewrite the file it includes, which is not the lenient one.
+fn mark_directory_entries(node: &mut YamlNode, files: &HashSet<u32>) {
+    let YamlNode { source, kind, .. } = node;
+    let Some(directory) = source
+        .as_ref()
+        .map(IncludeSource::content_source)
+        .and_then(IncludeSource::directory)
+    else {
+        return;
+    };
+
+    mark_member_entries(directory, kind, 0, files);
+}
+
+/// Mark the entries of `kind` that `directory` took from a file in `files`,
+/// its entries starting at `offset`.
+fn mark_member_entries(
+    directory: &IncludedDirectory,
+    kind: &mut YamlNodeKind,
+    offset: usize,
+    files: &HashSet<u32>,
+) {
+    let mut position = offset;
+    for member in &directory.members {
+        for document in &member.documents {
+            let entries = document.layout.entry_count();
+
+            // Behind a merged document whose root is a directive, the entries
+            // are the content of what the directive includes: one file, or a
+            // directory of its own that attributes them further.
+            let directive = match &document.layout {
+                DocumentLayout::Merged { shell, .. } => shell.source.as_ref(),
+                DocumentLayout::Whole | DocumentLayout::Removed => None,
+            };
+            let content_file = match directive.map(IncludeSource::content_source) {
+                Some(content) => {
+                    if let Some(inner) = content.directory() {
+                        mark_member_entries(inner, kind, position, files);
+                    }
+                    content.target_file()
+                }
+                None => Some(member.file_id),
+            };
+            if content_file.is_some_and(|file_id| files.contains(&file_id)) {
+                mark_entries(kind, position..position + entries);
+            }
+
+            position += entries;
+        }
+    }
+}
+
+/// Mark the entries of `kind` in `range` as modified.
+fn mark_entries(kind: &mut YamlNodeKind, range: Range<usize>) {
+    match kind {
+        YamlNodeKind::Mapping(pairs) => {
+            for (key, value) in pairs.get_mut(range).unwrap_or_default() {
+                key.mark_modified();
+                if value.source.is_none() {
+                    value.mark_modified();
+                }
+            }
+        }
+        YamlNodeKind::Sequence(items) => {
+            for item in items.get_mut(range).unwrap_or_default() {
+                if item.source.is_none() {
+                    item.mark_modified();
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn upgrade_node(node: &mut YamlNode, schema: Schema) {

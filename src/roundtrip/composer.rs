@@ -1766,7 +1766,7 @@ mod tests {
         };
         assert_eq!(items.len(), 1, "the empty entry survives as one null");
         assert!(matches!(items[0].kind, YamlNodeKind::Null));
-        let out = crate::roundtrip::emit::emit_roundtrip(&r);
+        let out = crate::roundtrip::emit::emit_roundtrip_with(&r, crate::encode::NullStyle::Null);
         assert_eq!(out, src.as_bytes(), "re-emits byte-for-byte");
     }
 
@@ -1789,7 +1789,7 @@ mod tests {
         assert_eq!(items.len(), 2, "the empty entry survives as a null");
         assert!(matches!(items[1].kind, YamlNodeKind::Null));
 
-        let out = crate::roundtrip::emit::emit_roundtrip(&r);
+        let out = crate::roundtrip::emit::emit_roundtrip_with(&r, crate::encode::NullStyle::Null);
         assert_eq!(out, src.as_bytes(), "re-emits byte-for-byte");
     }
 
@@ -1802,7 +1802,8 @@ mod tests {
 
         // And it round-trips byte-for-byte (the emitter restores the mark).
         let src = "\u{feff}name: value\n";
-        let out = crate::roundtrip::emit::emit_roundtrip(&root(src));
+        let out =
+            crate::roundtrip::emit::emit_roundtrip_with(&root(src), crate::encode::NullStyle::Null);
         assert_eq!(out, src.as_bytes());
 
         // No BOM means no flag and no emitted mark.

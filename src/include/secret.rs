@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
 use crate::roundtrip::composer::compose_with_file_id;
 
-use super::{directive_tag, scalar_text, IncludeError, IncludeErrorKind, IncludeResolver};
+use super::{
+    directive_tag, scalar_text, target_style, IncludeError, IncludeErrorKind, IncludeResolver,
+};
 
 impl IncludeResolver {
     /// Resolve `!secret NAME` by searching `secrets.yaml` from the requesting
@@ -55,8 +57,9 @@ impl IncludeResolver {
                 resolved.source = Some(IncludeSource {
                     tag: directive_tag(node, "!secret"),
                     target: name,
+                    target_style: target_style(node),
                     target_file_id: None,
-                    file_stream: None,
+                    included: None,
                 });
                 return Ok(resolved);
             }

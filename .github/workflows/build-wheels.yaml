@@ -91,6 +91,12 @@ jobs:
           manylinux: auto
       - name: 🧪 Test the built wheel
         shell: bash
+        env:
+          # The complexity guards in tests/robustness/test_scaling.py time the
+          # library, which only means something on a fast native machine. One
+          # GIL leg here runs them on every pull request; everywhere else
+          # (emulated, musl, instrumented, free-threaded) they skip.
+          YAMLROCKS_SCALING_GUARDS: ${{ matrix.python == '3.14' && '1' || '' }}
         run: bash .github/scripts/test_wheel.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

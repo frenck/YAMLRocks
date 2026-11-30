@@ -1465,3 +1465,106 @@ def test_a_kept_nested_directory_directive_gains_no_header(tmp_path):
     doc["k"] = {"q": 1}
 
     assert doc.to_yaml().decode() == root
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        '"x #1.yaml"',
+        "'a: b.yaml'",
+        '"*star.yaml"',
+        "'&amp.yaml'",
+        "'!bang.yaml'",
+        "plain.yaml",
+    ],
+)
+def test_a_rewritten_directive_keeps_how_its_target_is_written(tmp_path, target):
+    """A directive written back keeps its target's quotes, or its plain spelling."""
+    name = yamlrocks.loads(f"k: {target}\n".encode())["k"]
+    root = f"a: !include {target}\nb: 1\n"
+    _write_files(tmp_path, {"root.yaml": root, name: "v: 1\n"})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["b"] = 2
+
+    assert doc.to_yaml().decode() == root.replace("b: 1", "b: 2")
+    assert _saved(doc) == ["root.yaml"]
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": {"v": 1}, "b": 2}
+
+
+def test_secret_env_var_and_directory_targets_keep_their_quotes(tmp_path, monkeypatch):
+    """!secret, !env_var and !include_dir_* keep a quoted target when written back."""
+    monkeypatch.delenv("YAMLROCKS_UNSET", raising=False)
+    root = (
+        "a: !secret 'p: w'\n"
+        'b: !env_var "YAMLROCKS_UNSET x #y"\n'
+        "c: !include_dir_named 'd #1'\n"
+        "z: 1\n"
+    )
+    files = {
+        "root.yaml": root,
+        "secrets.yaml": "'p: w': s\n",
+        "d #1/one.yaml": "x: 1\n",
+    }
+    _write_files(tmp_path, files)
+    option = RT_INC | yamlrocks.OPT_SECRETS | yamlrocks.OPT_ENV_VAR
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=option)
+    doc["z"] = 2
+
+    assert doc.to_yaml().decode() == root.replace("z: 1", "z: 2")
+    assert _saved(doc) == ["root.yaml"]
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=option)
+    assert reloaded.to_dict() == {"a": "s", "b": "x #y", "c": {"one": {"x": 1}}, "z": 2}
+
+
+def test_a_directory_member_keeps_its_quoted_directive(tmp_path):
+    """A member rewritten for an edit keeps the quotes of its own directive's target."""
+    files = {
+        "root.yaml": "a: !include_dir_list d\n",
+        "d/m.yaml": '!include "../leaf #1.yaml"\n---\ny: 1\n',
+        "leaf #1.yaml": "v: 1\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"][1]["y"] = 2
+
+    edited = '!include "../leaf #1.yaml"\n---\ny: 2\n'
+    assert _saved(doc) == ["m.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "d/m.yaml": edited}
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": [{"v": 1}, {"y": 2}]}
+
+
+@pytest.mark.parametrize(
+    ("root", "file", "path", "before", "after"),
+    [
+        (
+            "a: !include e.yaml\n",
+            "e.yaml",
+            ("a",),
+            "# keep\n",
+            "# keep\nk: 1\n",
+        ),
+        (
+            "a: !include_dir_named d\n",
+            "d/e.yaml",
+            ("a", "e"),
+            "%YAML 1.2\n---\n# keep\n---\n",
+            "%YAML 1.2\n---\n# keep\n---\nk: 1\n",
+        ),
+    ],
+    ids=["include", "named"],
+)
+def test_a_file_without_a_root_keeps_its_text_when_it_gets_content(
+    tmp_path, root, file, path, before, after
+):
+    """A file with no document root keeps its comments and headers when content goes in."""
+    files = {"root.yaml": root, file: before}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    _at(doc, path)["k"] = 1
+
+    assert _saved(doc) == ["e.yaml"]
+    assert _read_files(tmp_path, files) == {**files, file: after}
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert _at(reloaded.to_dict(), path) == {"k": 1}

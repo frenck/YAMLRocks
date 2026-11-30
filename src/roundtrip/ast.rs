@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use crate::scanner::{ScalarStyle, Span};
 
 /// A rich YAML node that preserves all structural information for round-tripping.
@@ -504,9 +506,18 @@ pub struct IncludeSource {
     pub tag: NodeTag,
     /// The argument of the directive, e.g. `automations.yaml`.
     pub target: String,
+    /// How the argument was written: plain, or in quotes. A directive written
+    /// back keeps it, so it reads as the same target: `!include "x #1.yaml"`
+    /// without its quotes would end at the `#`.
+    pub target_style: ScalarStyle,
     /// The `file_id` of the file the resolved content was loaded from. For
-    /// directory includes (which span multiple files) this is `None`.
-    pub target_file_id: Option<u32>,
+    /// directory includes (which span multiple files) this is `None`. See
+    /// [`target_file`](Self::target_file).
+    ///
+    /// An include never targets the root file, which is `file_id` 0, so the
+    /// id is nonzero. That niche keeps the source the size it was with
+    /// [`target_style`](Self::target_style) next to it.
+    pub target_file_id: Option<NonZeroU32>,
     /// What the directive read besides the node's content, when there is any
     /// of it: an included file's own stream parts, or the files a directory
     /// include read. See [`Included`].
@@ -514,6 +525,12 @@ pub struct IncludeSource {
 }
 
 impl IncludeSource {
+    /// The `file_id` of the file the resolved content was loaded from, when
+    /// the directive includes a single file.
+    pub fn target_file(&self) -> Option<u32> {
+        self.target_file_id.map(NonZeroU32::get)
+    }
+
     /// The parts of the included file's stream around its root, when this
     /// source includes a single file that has any. See [`IncludedStream`].
     pub fn file_stream(&self) -> Option<&IncludedStream> {
@@ -609,6 +626,15 @@ pub struct IncludedStream {
     /// cannot fail the load. Each keeps its own directives, `---` and empty
     /// documents, so the stream writer puts them back as they were.
     pub later_documents: Vec<YamlNode>,
+    /// The whole text of a file that holds no document root: only comments,
+    /// directives or empty documents, none of which has a node to keep it.
+    /// Content written into the file goes after it, so the file keeps every
+    /// byte it had. Empty for a file with a root.
+    pub rootless_text: String,
+    /// Whether the file is written back although no edit reached its content,
+    /// like when the YAML 1.1 upgrade rewrote one of its later documents, or
+    /// its layout only the lenient reader accepts.
+    pub rewrite: bool,
 }
 
 impl IncludedStream {
@@ -619,8 +645,7 @@ impl IncludedStream {
             empty_documents: root.empty_documents.take(),
             directives: std::mem::take(&mut root.directives),
             explicit_start: std::mem::take(&mut root.explicit_start),
-            root_directive: None,
-            later_documents: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -632,6 +657,7 @@ impl IncludedStream {
             && !self.explicit_start
             && self.root_directive.is_none()
             && self.later_documents.is_empty()
+            && self.rootless_text.is_empty()
     }
 }
 

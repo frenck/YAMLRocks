@@ -1464,10 +1464,12 @@ impl RoundTripEmitter {
     }
 
     /// Emit an include directive in value position, e.g. `!include foo.yaml`.
+    /// The target keeps the style it was written in, so a quoted one stays
+    /// quoted: `!include "x #1.yaml"` reads as `x` without its quotes.
     fn emit_directive(&mut self, source: &IncludeSource) {
         self.buf.extend_from_slice(source.tag.as_bytes());
         self.buf.push(b' ');
-        self.buf.extend_from_slice(source.target.as_bytes());
+        self.emit_scalar(&source.target, source.target_style, false);
     }
 
     fn write_indent(&mut self, indent: usize) {
@@ -1497,13 +1499,15 @@ enum IncludedFile<'a> {
 }
 
 impl IncludedFile<'_> {
-    /// Whether this file's own text changed. A directive file never does: an
-    /// edit to the content belongs to the file that holds it, and replacing
-    /// the node drops the whole chain from the tree.
+    /// Whether this file's own text changed. An edit never changes a
+    /// directive file: an edit to the content belongs to the file that holds
+    /// it, and replacing the node drops the whole chain from the tree. Only a
+    /// rewrite of the file itself does, like the YAML 1.1 upgrade of one of its
+    /// later documents.
     fn modified(&self) -> bool {
         match self {
-            Self::Directive { .. } => false,
-            Self::Content { content, .. } => content.modified(),
+            Self::Directive { stream, .. } => rewritten(*stream),
+            Self::Content { content, stream } => content.modified() || rewritten(*stream),
             Self::Member(file) => file.modified(),
         }
     }
@@ -1513,15 +1517,45 @@ impl IncludedFile<'_> {
         match self {
             Self::Directive { stream, inner } => {
                 let roots = file_roots(directive_root(inner), *stream);
-                emit_roundtrip_all_with(&roots, NullStyle::Null)
+                emit_file(&roots, *stream)
             }
             Self::Content { content, stream } => {
                 let roots = file_roots(content.to_root(), *stream);
-                emit_roundtrip_all_with(&roots, NullStyle::Null)
+                emit_file(&roots, *stream)
             }
             Self::Member(file) => file.emit(),
         }
     }
+}
+
+/// Whether a file's stream record asks for the file to be written back
+/// whatever its content. See [`IncludedStream::rewrite`].
+fn rewritten(stream: Option<&IncludedStream>) -> bool {
+    stream.is_some_and(|stream| stream.rewrite)
+}
+
+/// The text of a file written from `roots`, after the text of a file that
+/// held no root, if it was one (see [`IncludedStream::rootless_text`]).
+fn emit_file(roots: &[YamlNode], stream: Option<&IncludedStream>) -> Vec<u8> {
+    let rootless_text = stream.map_or("", |stream| &stream.rootless_text);
+    after_rootless_text(
+        rootless_text,
+        emit_roundtrip_all_with(roots, NullStyle::Null),
+    )
+}
+
+/// `emitted` after `rootless_text`, on a line of its own.
+fn after_rootless_text(rootless_text: &str, emitted: Vec<u8>) -> Vec<u8> {
+    if rootless_text.is_empty() {
+        return emitted;
+    }
+
+    let mut bytes = rootless_text.as_bytes().to_vec();
+    if !bytes.ends_with(b"\n") && !bytes.ends_with(b"\r") {
+        bytes.push(b'\n');
+    }
+    bytes.extend(emitted);
+    bytes
 }
 
 /// What a file that holds content holds.
@@ -1661,17 +1695,19 @@ impl<'a> MemberFile<'a> {
     /// Whether the file's own text changed. A document that is a directive
     /// does not change: its content belongs to the file it includes.
     fn modified(self) -> bool {
-        self.documents()
-            .any(|(document, entries)| match &document.layout {
-                DocumentLayout::Whole => {
-                    let root = entries.single();
-                    root.source.is_none() && local_modified(root)
+        self.documents().any(|(document, entries)| {
+            document.stream.rewrite
+                || match &document.layout {
+                    DocumentLayout::Whole => {
+                        let root = entries.single();
+                        root.source.is_none() && local_modified(root)
+                    }
+                    DocumentLayout::Merged { shell, .. } => {
+                        shell.source.is_none() && FileContent::Merged { shell, entries }.modified()
+                    }
+                    DocumentLayout::Removed => true,
                 }
-                DocumentLayout::Merged { shell, .. } => {
-                    shell.source.is_none() && FileContent::Merged { shell, entries }.modified()
-                }
-                DocumentLayout::Removed => true,
-            })
+        })
     }
 
     /// The file rendered from the tree, every document with its own stream
@@ -1712,7 +1748,15 @@ impl<'a> MemberFile<'a> {
             empty_documents: carried,
             leading_bom: false,
         };
-        emit_stream_with(&stream, NullStyle::Null)
+
+        // Only an empty `_named` file has root-less text: its one document is
+        // the empty mapping it stands for.
+        let rootless_text = self
+            .member
+            .documents
+            .first()
+            .map_or("", |document| &document.stream.rootless_text);
+        after_rootless_text(rootless_text, emit_stream_with(&stream, NullStyle::Null))
     }
 
     /// The root `document` is written as, holding `entries`, or `None` for a
@@ -1754,6 +1798,7 @@ fn directive_root(source: &IncludeSource) -> YamlNode {
     root.source = Some(IncludeSource {
         tag: source.tag.clone(),
         target: source.target.clone(),
+        target_style: source.target_style,
         target_file_id: source.target_file_id,
         included: None,
     });
@@ -1894,7 +1939,7 @@ fn visit_include_chain<'a>(
     visit: &mut impl FnMut(IncludedFile<'a>, u32),
 ) -> Result<(), UnstorableEdit> {
     loop {
-        let Some(file_id) = source.target_file_id else {
+        let Some(file_id) = source.target_file() else {
             if let Some(directory) = source.directory() {
                 visit_directory(content.entries(), directory, visit)?;
             }

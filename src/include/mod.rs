@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 
 use crate::parser::ParseOptions;
@@ -345,8 +346,11 @@ impl IncludeResolver {
             });
         }
 
-        let IncludedFile { file_id, nodes } =
-            self.read_and_compose(&include_path, &filename, stack)?;
+        let IncludedFile {
+            file_id,
+            nodes,
+            rootless_text,
+        } = self.read_and_compose(&include_path, &filename, stack)?;
 
         let mut new_stack = stack.to_vec();
         new_stack.push((include_path, node.span.line));
@@ -354,7 +358,10 @@ impl IncludeResolver {
         // The file's empty documents, directives and `---` belong to the
         // file's own stream. They move to the include source, so the resolved
         // node is free to carry those of the stream it lands in.
-        let mut file_stream = IncludedStream::default();
+        let mut file_stream = IncludedStream {
+            rootless_text,
+            ..IncludedStream::default()
+        };
         let mut roots = nodes.into_iter();
         let mut resolved = if let Some(mut first) = roots.next() {
             file_stream = IncludedStream::take_from(&mut first);
@@ -380,7 +387,8 @@ impl IncludeResolver {
         resolved.source = Some(IncludeSource {
             tag: directive_tag(node, "!include"),
             target: filename,
-            target_file_id: Some(file_id),
+            target_style: target_style(node),
+            target_file_id: NonZeroU32::new(file_id),
             // Replayed when the included file itself is written back.
             included: Included::file(file_stream),
         });
@@ -399,9 +407,14 @@ impl IncludeResolver {
         for file in files {
             // An empty file contributes an empty mapping, matching the single
             // `!include` normalization rather than a bare null.
+            let rootless_text = file.rootless_text;
             let (value, stream) = file.documents.into_iter().next().unwrap_or_else(|| {
                 let empty = YamlNode::new(YamlNodeKind::Mapping(Vec::new()), node.span);
-                (empty, IncludedStream::default())
+                let stream = IncludedStream {
+                    rootless_text,
+                    ..IncludedStream::default()
+                };
+                (empty, stream)
             });
 
             // Annotate the synthetic stem key with the included file's own
@@ -479,8 +492,11 @@ impl IncludeResolver {
             let every_document = matches!(form, DirectoryForm::List | DirectoryForm::MergeList);
 
             for (stem, file_path) in self.collect_dir_files(&path, node.span, stack)? {
-                let IncludedFile { file_id, nodes } =
-                    self.read_and_compose(&file_path, &file_path.to_string_lossy(), stack)?;
+                let IncludedFile {
+                    file_id,
+                    nodes,
+                    rootless_text,
+                } = self.read_and_compose(&file_path, &file_path.to_string_lossy(), stack)?;
 
                 let mut new_stack = stack.to_vec();
                 new_stack.push((file_path.clone(), node.span.line));
@@ -502,6 +518,7 @@ impl IncludeResolver {
                     stem,
                     file_id,
                     documents,
+                    rootless_text,
                 });
             }
         }
@@ -509,6 +526,7 @@ impl IncludeResolver {
         let target = DirectoryTarget {
             form,
             dirname,
+            target_style: target_style(node),
             path,
         };
         Ok((target, files))
@@ -855,7 +873,18 @@ impl IncludeResolver {
                 span: Some(e.span),
             }
         })?;
-        Ok(IncludedFile { file_id, nodes })
+        // A file without a root has nothing of its own in the tree, so its
+        // text is kept whole to write new content after.
+        let rootless_text = if nodes.is_empty() {
+            content
+        } else {
+            String::new()
+        };
+        Ok(IncludedFile {
+            file_id,
+            nodes,
+            rootless_text,
+        })
     }
 
     /// Extract the non-empty string argument of an include tag, or a structured
@@ -904,6 +933,15 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 /// a directive through its tag, so `name` is a fallback that never applies.
 fn directive_tag(node: &YamlNode, name: &str) -> NodeTag {
     node.tag.clone().unwrap_or_else(|| NodeTag::from(name))
+}
+
+/// How the argument of the directive `node` holds is written, for the
+/// [`IncludeSource`] that records it, so write-back spells it the same way.
+fn target_style(node: &YamlNode) -> ScalarStyle {
+    match node.kind {
+        YamlNodeKind::Scalar(_, style) => style,
+        _ => ScalarStyle::Plain,
+    }
 }
 
 /// Extract the scalar text of a node (the argument of an include directive).
@@ -1077,6 +1115,9 @@ struct IncludedFile {
     file_id: u32,
     /// The file's document roots, each still holding its stream parts.
     nodes: Vec<YamlNode>,
+    /// The file's text, when it holds no document root. See
+    /// [`IncludedStream::rootless_text`].
+    rootless_text: String,
 }
 
 /// The directory a `!include_dir_*` directive names.
@@ -1084,6 +1125,8 @@ struct DirectoryTarget {
     form: DirectoryForm,
     /// The directive's argument, as written.
     dirname: String,
+    /// How the argument is written. See [`IncludeSource::target_style`].
+    target_style: ScalarStyle,
     /// The directory it resolved to.
     path: PathBuf,
 }
@@ -1109,6 +1152,7 @@ impl DirectoryTarget {
         node.source = Some(IncludeSource {
             tag: directive_tag(directive, self.form.directive()),
             target: self.dirname,
+            target_style: self.target_style,
             target_file_id: None,
             included: Some(Box::new(Included::Directory(directory))),
         });
@@ -1125,6 +1169,9 @@ struct DirectoryFile {
     /// The documents that were read, each resolved, with the stream parts
     /// that sat around it.
     documents: Vec<(YamlNode, IncludedStream)>,
+    /// The file's text, when it holds no document root. See
+    /// [`IncludedStream::rootless_text`].
+    rootless_text: String,
 }
 
 /// Error during include resolution.

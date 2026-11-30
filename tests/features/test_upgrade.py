@@ -349,3 +349,64 @@ def test_pyyaml_compat_upgrade_reaches_a_directory_behind_a_merged_member(
     assert {os.path.basename(path) for path in doc.save()} == {"g.yaml"}
     reloaded = yamlrocks.load(tmp_path / "root.yaml", option=yamlrocks.OPT_INCLUDES)
     assert reloaded == {"a": {"values": ["a"]}}
+
+
+LATER_DOCUMENT_ROOTS = {
+    "include": ("a: !include f.yaml\n", "f.yaml"),
+    "named": ("a: !include_dir_named d\n", "d/f.yaml"),
+    "merge_named": ("a: !include_dir_merge_named d\n", "d/f.yaml"),
+}
+
+
+@pytest.mark.parametrize(
+    ("later", "upgraded", "option"),
+    [
+        ("on: yes\n", "true: true\n", 0),
+        ("values: [\n  'a'\n]\n", "values: ['a']\n", yamlrocks.OPT_PYYAML_COMPAT),
+    ],
+    ids=["1.1 scalars", "lenient layout"],
+)
+@pytest.mark.parametrize("shape", LATER_DOCUMENT_ROOTS)
+def test_upgrade_rewrites_a_later_document_of_an_included_file(
+    tmp_path, shape, later, upgraded, option
+):
+    """The 1.1 upgrade rewrites a later document of an included file, which then reads strictly."""
+    root, file = LATER_DOCUMENT_ROOTS[shape]
+    (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "root.yaml").write_bytes(root.encode())
+    (tmp_path / file).write_bytes(f"z: 1\n---\n{later}".encode())
+    option |= (
+        yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_UPGRADE_1_1
+    )
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=option)
+
+    assert {os.path.basename(path) for path in doc.save()} == {"f.yaml"}
+    written = (tmp_path / file).read_bytes()
+    assert written == f"z: 1\n---\n{upgraded}".encode()
+    assert len(yamlrocks.loads_all(written)) == 2
+
+
+def test_upgrade_rewrites_a_lenient_later_document_behind_a_directive(tmp_path):
+    """A lenient later document of a member whose root is an !include is rewritten."""
+    files = {
+        "root.yaml": "a: !include_dir_named d\n",
+        "d/m.yaml": "!include ../leaf.yaml\n---\nvalues: [\n  'a'\n]\n",
+        "leaf.yaml": "x: 1\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(text.encode())
+    option = (
+        yamlrocks.OPT_PYYAML_COMPAT
+        | yamlrocks.OPT_ROUND_TRIP
+        | yamlrocks.OPT_INCLUDES
+        | yamlrocks.OPT_UPGRADE_1_1
+    )
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=option)
+
+    assert {os.path.basename(path) for path in doc.save()} == {"m.yaml"}
+    written = (tmp_path / "d" / "m.yaml").read_bytes()
+    assert written == b"!include ../leaf.yaml\n---\nvalues: ['a']\n"
+    assert len(yamlrocks.loads_all(written)) == 2
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=yamlrocks.OPT_INCLUDES)
+    assert reloaded == {"a": {"m": {"x": 1}}}

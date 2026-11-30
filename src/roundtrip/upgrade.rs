@@ -15,8 +15,10 @@ use crate::resolver::{ResolvedValue, Schema};
 use crate::scanner::ScalarStyle;
 
 use super::ast::{
-    DocumentLayout, IncludeSource, IncludedDirectory, NodeTag, YamlNode, YamlNodeKind,
+    DocumentLayout, IncludeSource, Included, IncludedDirectory, IncludedStream, NodeTag, YamlNode,
+    YamlNodeKind,
 };
+use super::emit::local_modified;
 
 /// Rewrite 1.1-only scalar spellings to canonical 1.2 across the document.
 /// `schema` is the 1.1 reading schema (spec or PyYAML), so under PyYAML-compat
@@ -24,6 +26,22 @@ use super::ast::{
 pub fn upgrade_to_yaml_1_2(nodes: &mut [YamlNode], schema: Schema) {
     for node in nodes {
         upgrade_node(node, schema);
+        for_each_included_stream(node, &mut |_, stream| {
+            upgrade_later_documents(stream, schema);
+        });
+    }
+}
+
+/// Upgrade the later documents of an included file (see
+/// [`IncludedStream::later_documents`]). They are not part of the tree, but
+/// they are written back with the file, so the file is rewritten when one
+/// of them changed.
+fn upgrade_later_documents(stream: &mut IncludedStream, schema: Schema) {
+    for document in &mut stream.later_documents {
+        upgrade_node(document, schema);
+        if local_modified(document) {
+            stream.rewrite = true;
+        }
     }
 }
 
@@ -63,6 +81,81 @@ pub fn mark_lenient_only_files_modified(
 
     for node in nodes {
         mark_include_boundaries(node, &lenient_files);
+
+        // The lenient layout can sit in a document no node of the tree holds:
+        // a later document, or a file whose root is a directive. The file's
+        // own record asks for the rewrite then.
+        for_each_included_stream(node, &mut |file_id, stream| {
+            if lenient_files.contains(&file_id) {
+                stream.rewrite = true;
+                stream
+                    .later_documents
+                    .iter_mut()
+                    .for_each(YamlNode::mark_modified);
+            }
+        });
+    }
+}
+
+/// Call `visit` with the stream record of every file included below `node`,
+/// and the `file_id` of the file it belongs to: along each include chain,
+/// for every file a directory read, and behind a merged document whose root
+/// is a directive.
+fn for_each_included_stream(node: &mut YamlNode, visit: &mut impl FnMut(u32, &mut IncludedStream)) {
+    // Recurses once per nesting level over attacker-controlled depth.
+    crate::stack::guard(|| {
+        if let Some(source) = &mut node.source {
+            visit_source_streams(source, visit);
+        }
+
+        match &mut node.kind {
+            YamlNodeKind::Mapping(pairs) => {
+                for (key, value) in pairs {
+                    for_each_included_stream(key, visit);
+                    for_each_included_stream(value, visit);
+                }
+            }
+            YamlNodeKind::Sequence(items) => {
+                for item in items {
+                    for_each_included_stream(item, visit);
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Call `visit` with the stream records `source` holds. See
+/// [`for_each_included_stream`].
+fn visit_source_streams(
+    source: &mut IncludeSource,
+    visit: &mut impl FnMut(u32, &mut IncludedStream),
+) {
+    let file_id = source.target_file();
+    match source.included.as_deref_mut() {
+        Some(Included::File(stream)) => {
+            if let Some(file_id) = file_id {
+                visit(file_id, stream);
+            }
+            if let Some(inner) = &mut stream.root_directive {
+                visit_source_streams(inner, visit);
+            }
+        }
+        Some(Included::Directory(directory)) => {
+            for member in &mut directory.members {
+                for document in &mut member.documents {
+                    visit(member.file_id, &mut document.stream);
+
+                    let DocumentLayout::Merged { shell, .. } = &mut document.layout else {
+                        continue;
+                    };
+                    if let Some(directive) = &mut shell.source {
+                        visit_source_streams(directive, visit);
+                    }
+                }
+            }
+        }
+        None => {}
     }
 }
 
@@ -80,7 +173,7 @@ fn mark_include_boundaries(node: &mut YamlNode, files: &HashSet<u32>) {
         let target = node
             .source
             .as_ref()
-            .and_then(|source| source.content_source().target_file_id);
+            .and_then(|source| source.content_source().target_file());
         if target.is_some_and(|file_id| files.contains(&file_id)) {
             node.mark_modified();
         }
@@ -148,7 +241,7 @@ fn mark_member_entries(
                     if let Some(inner) = content.directory() {
                         mark_member_entries(inner, kind, position, files);
                     }
-                    content.target_file_id
+                    content.target_file()
                 }
                 None => Some(member.file_id),
             };

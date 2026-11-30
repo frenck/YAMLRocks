@@ -7,6 +7,7 @@
 //! comments follow a node after a blank line.
 
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use super::ast::{
     Comments, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout, EmptyDocument,
@@ -404,12 +405,12 @@ impl RoundTripEmitter {
         if node.explicit_start {
             self.buf.extend_from_slice(b"---\n");
         }
-        self.emit_head(&node.comments, 0);
+        self.emit_head(written_comments(node), 0);
         if let Some(ref source) = node.source {
             self.emit_directive(source);
-            self.emit_inline_comment(&node.comments);
+            self.emit_inline_comment(written_comments(node));
             self.buf.push(b'\n');
-            self.emit_foot(&node.comments, 0);
+            self.emit_foot(written_comments(node), 0);
             return StreamEnd::OpenDocument;
         }
         // A synthetic (dump-path) root block collection that carries a tag emits
@@ -638,7 +639,7 @@ impl RoundTripEmitter {
         if let Some(ref source) = val.source {
             self.buf.push(b' ');
             self.emit_directive(source);
-            self.emit_inline_comment(&val.comments);
+            self.emit_inline_comment(written_comments(val));
             self.buf.push(b'\n');
             return;
         }
@@ -851,7 +852,7 @@ impl RoundTripEmitter {
         if let Some(ref source) = item.source {
             self.buf.push(b' ');
             self.emit_directive(source);
-            self.emit_inline_comment(&item.comments);
+            self.emit_inline_comment(written_comments(item));
             self.buf.push(b'\n');
             return;
         }
@@ -1270,8 +1271,7 @@ impl RoundTripEmitter {
             if i > 0 {
                 self.emit_flow_separator(indent);
             }
-            self.emit_anchor_tag(item);
-            self.emit_inline_content(item, indent);
+            self.emit_flow_node(item, indent);
         }
         self.flow_depth -= 1;
         self.buf.push(b']');
@@ -1293,11 +1293,23 @@ impl RoundTripEmitter {
             }
             self.emit_flow_key(key, indent);
             self.buf.push(b' ');
-            self.emit_anchor_tag(val);
-            self.emit_inline_content(val, indent);
+            self.emit_flow_node(val, indent);
         }
         self.flow_depth -= 1;
         self.buf.push(b'}');
+    }
+
+    /// Write a flow sequence item or flow mapping value with its properties.
+    /// One an include directive resolved to is written as that directive, as
+    /// in a block position: its content lives in the file the directive reads.
+    fn emit_flow_node(&mut self, node: &YamlNode, indent: usize) {
+        if let Some(ref source) = node.source {
+            self.emit_directive(source);
+            return;
+        }
+
+        self.emit_anchor_tag(node);
+        self.emit_inline_content(node, indent);
     }
 
     /// Write a flow mapping key and its `:`. A key the author wrote with `?`
@@ -1318,14 +1330,13 @@ impl RoundTripEmitter {
         self.flow_depth += 1;
         let child_indent = indent + self.step();
         for (index, item) in items.iter().enumerate() {
-            self.emit_head(&item.comments, child_indent);
+            self.emit_head(written_comments(item), child_indent);
             self.write_indent(child_indent);
-            self.emit_anchor_tag(item);
-            self.emit_inline_content(item, child_indent);
+            self.emit_flow_node(item, child_indent);
             if index + 1 < items.len() {
                 self.buf.push(b',');
             }
-            self.emit_inline_comment(&item.comments);
+            self.emit_inline_comment(written_comments(item));
             self.buf.push(b'\n');
         }
         self.flow_depth -= 1;
@@ -1342,16 +1353,15 @@ impl RoundTripEmitter {
         let child_indent = indent + self.step();
         for (index, (key, value)) in pairs.iter().enumerate() {
             self.emit_head(&key.comments, child_indent);
-            self.emit_head(&value.comments, child_indent);
+            self.emit_head(written_comments(value), child_indent);
             self.write_indent(child_indent);
             self.emit_flow_key(key, child_indent);
             self.buf.push(b' ');
-            self.emit_anchor_tag(value);
-            self.emit_inline_content(value, child_indent);
+            self.emit_flow_node(value, child_indent);
             if index + 1 < pairs.len() {
                 self.buf.push(b',');
             }
-            self.emit_inline_comment(&value.comments);
+            self.emit_inline_comment(written_comments(value));
             self.buf.push(b'\n');
         }
         self.flow_depth -= 1;
@@ -2265,9 +2275,21 @@ fn block_header_keeps(raw: &str) -> bool {
 }
 
 fn node_has_comments(node: &YamlNode) -> bool {
-    !node.comments.head.is_empty()
-        || node.comments.inline.is_some()
-        || !node.comments.foot.is_empty()
+    let comments = written_comments(node);
+    !comments.head.is_empty() || comments.inline.is_some() || !comments.foot.is_empty()
+}
+
+/// The comments a node carries in the file being written. A node an include
+/// directive resolved to holds the comments of the file it was read from:
+/// they are written back with that file, so here it has none.
+fn written_comments(node: &YamlNode) -> &Comments {
+    static NONE: LazyLock<Comments> = LazyLock::new(Comments::default);
+
+    if node.source.is_some() {
+        &NONE
+    } else {
+        &node.comments
+    }
 }
 
 #[cfg(test)]

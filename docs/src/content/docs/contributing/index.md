@@ -173,7 +173,9 @@ two trees surfaces it. `reader_differential` compares the two readers
 themselves: `loads` and the round-trip path must accept and reject the same
 input, and read the same data from it. The one allowed difference is an alias
 bomb, which `loads` refuses at its node limit while the round-trip path keeps
-each alias as a reference.
+each alias as a reference. Under the decoder's data rules, as an annotated load
+reads, the composer must reject exactly what `loads` rejects, with the same
+error at the same position, alias bombs included.
 [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/) builds every
 target, fuzzes the ones a pull request's code change reaches for a few minutes,
 and runs a longer batch every day. A `parse`/`decode`/`roundtrip` crash is a

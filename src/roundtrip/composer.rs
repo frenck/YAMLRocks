@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::decode::TagHandles;
+use crate::decode::{DecodeError, TagHandles};
 use crate::parser::validate::{self, MAX_DEPTH};
 use crate::parser::{Event, EventKind, ParseOptions, Parser};
 use crate::resolver::{ResolvedValue, Schema};
@@ -10,6 +10,7 @@ use super::ast::{
     Comments, EmptyDocument, EmptyDocuments, HeadComment, NodeStyle, NodeTag, YamlNode,
     YamlNodeKind,
 };
+use super::data_rules::{DataReading, DataRules};
 
 /// Compose a YAML string into a rich AST that preserves all structure,
 /// including comments reattached to their nearest nodes.
@@ -52,7 +53,9 @@ pub fn compose_stream_with(
     let mut parser = Parser::new(input).with_options(options);
     let (events, mut comments) = parser.parse_all_with_comments()?;
     let mut composer = Composer::new(input);
-    let mut roots = composer.compose_stream(&events, false)?;
+    let mut roots = composer
+        .compose_stream(&events, false)
+        .map_err(grammar_error)?;
     retain_node_comments(&mut comments, &composer.empty_document_ranges);
     attach_comments(
         &mut roots,
@@ -129,9 +132,29 @@ fn mark_leading_bom(nodes: &mut [YamlNode], had_bom: bool) {
 /// verbatim text (see [`EmptyDocuments`]), so the document's API sees only the
 /// documents with content while a re-emit keeps every one.
 pub fn compose_all(input: &str, options: ParseOptions) -> Result<Vec<YamlNode>, ScanError> {
+    compose_all_reading(input, options, None).map_err(grammar_error)
+}
+
+/// Like [`compose_all`], holding every document to the decoder's data `rules`
+/// (see [`DataRules`]), for a load that hands the documents over as data. An
+/// error is the one the decoder reports for the same input, kind included.
+pub fn compose_all_data(
+    input: &str,
+    options: ParseOptions,
+    rules: DataRules,
+) -> Result<Vec<YamlNode>, DecodeError> {
+    compose_all_reading(input, options, Some(DataReading::new(rules)))
+}
+
+fn compose_all_reading(
+    input: &str,
+    options: ParseOptions,
+    data: Option<DataReading>,
+) -> Result<Vec<YamlNode>, DecodeError> {
     let mut parser = Parser::new(input).with_options(options);
     let (events, comments) = parser.parse_all_with_comments()?;
     let mut composer = Composer::new(input);
+    composer.data = data;
     let mut nodes = composer.compose_stream(&events, true)?;
     attach_comments(
         &mut nodes,
@@ -153,7 +176,9 @@ pub fn compose_all_with_source(
     let mut parser = Parser::new(input).with_options(options);
     let (events, comments) = parser.parse_all_with_comments()?;
     let mut composer = Composer::new(input);
-    let mut nodes = composer.compose_stream(&events, true)?;
+    let mut nodes = composer
+        .compose_stream(&events, true)
+        .map_err(grammar_error)?;
     attach_comments(
         &mut nodes,
         &comments,
@@ -207,9 +232,30 @@ pub fn compose_with_file_id(
     file_id: u32,
     options: ParseOptions,
 ) -> Result<Vec<YamlNode>, ScanError> {
+    compose_file_reading(input, file_id, options, None).map_err(grammar_error)
+}
+
+/// Like [`compose_with`], holding the document to the decoder's data `rules`
+/// (see [`DataRules`]), for a load that hands it over as data. An error is the
+/// one the decoder reports for the same input, kind included.
+pub fn compose_data(
+    input: &str,
+    options: ParseOptions,
+    rules: DataRules,
+) -> Result<Vec<YamlNode>, DecodeError> {
+    compose_file_reading(input, 0, options, Some(DataReading::new(rules)))
+}
+
+fn compose_file_reading(
+    input: &str,
+    file_id: u32,
+    options: ParseOptions,
+    data: Option<DataReading>,
+) -> Result<Vec<YamlNode>, DecodeError> {
     let mut parser = Parser::new_with_file_id(input, file_id).with_options(options);
     let (events, mut comments) = parser.parse_all_with_comments()?;
     let mut composer = Composer::new(input);
+    composer.data = data;
     let mut nodes = composer.compose_stream(&events, false)?;
     retain_node_comments(&mut comments, &composer.empty_document_ranges);
     attach_comments(
@@ -221,6 +267,12 @@ pub fn compose_with_file_id(
     );
     mark_leading_bom(&mut nodes, parser.had_bom());
     Ok(nodes)
+}
+
+/// A composer error as the grammar error it is. Only a read under
+/// [`DataRules`] reports any other kind, so a plain composition loses nothing.
+fn grammar_error(error: DecodeError) -> ScanError {
+    ScanError::new(error.message, error.span)
 }
 
 /// Reject any block/flow mapping in the composed AST that repeats a key, the
@@ -898,6 +950,10 @@ struct Composer<'input> {
     /// The empty documents of a stream that turned out to have no root to
     /// carry them (see [`ComposedStream`]).
     rootless_empty_documents: Vec<EmptyDocument>,
+    /// The decoder's data rules, for a load that hands the documents over as
+    /// data. `None` for a round-trip document, which keeps aliases and complex
+    /// keys as written.
+    data: Option<DataReading>,
 }
 
 /// An empty document whose end is not known yet: it runs until the next
@@ -924,6 +980,7 @@ impl<'input> Composer<'input> {
             document_starts: Vec::new(),
             empty_document_ranges: Vec::new(),
             rootless_empty_documents: Vec::new(),
+            data: None,
         }
     }
 
@@ -1004,11 +1061,29 @@ impl<'input> Composer<'input> {
         (line as u32, column as u32)
     }
 
+    /// Start a new document: anchors do not cross a document boundary, so a
+    /// `*alias` cannot reach an `&anchor` from an earlier one.
+    fn start_document(&mut self) {
+        self.anchors_seen.clear();
+        if let Some(data) = &mut self.data {
+            data.start_document();
+        }
+    }
+
+    /// Hold the mapping key `key`, whose entry starts at `span`, to the data
+    /// rules. Called once its value is composed, where the decoder checks it.
+    fn check_key(&self, key: &YamlNode, span: Span) -> Result<(), DecodeError> {
+        match &self.data {
+            Some(data) => data.check_key(key, span),
+            None => Ok(()),
+        }
+    }
+
     fn compose_stream(
         &mut self,
         events: &[Event],
         keep_empty: bool,
-    ) -> Result<Vec<YamlNode>, ScanError> {
+    ) -> Result<Vec<YamlNode>, DecodeError> {
         let mut documents = Vec::new();
         // Directives (`%YAML`/`%TAG`) appear before the `---` of the document
         // they introduce; collect them until that document's node exists, then
@@ -1033,7 +1108,7 @@ impl<'input> Composer<'input> {
                     self.pos += 1;
                     // Anchors are document-scoped: a `*alias` cannot reach an
                     // `&anchor` from an earlier document. So are `%TAG` handles.
-                    self.anchors_seen.clear();
+                    self.start_document();
                     self.tag_handles = std::mem::take(&mut pending_tag_handles);
                     let root = self.compose_node(events, false)?;
                     validate::expect_document_boundary(events, self.pos)?;
@@ -1121,7 +1196,7 @@ impl<'input> Composer<'input> {
                     let document_start = events[self.pos].span.offset;
                     // It still starts fresh: its anchors and `%TAG` handles must
                     // not leak from a previous document.
-                    self.anchors_seen.clear();
+                    self.start_document();
                     self.tag_handles.clear();
                     if let Some(mut node) = self.compose_node(events, false)? {
                         validate::expect_document_boundary(events, self.pos)?;
@@ -1176,12 +1251,12 @@ impl<'input> Composer<'input> {
         &mut self,
         events: &[Event],
         allow_indentless_seq: bool,
-    ) -> Result<Option<YamlNode>, ScanError> {
+    ) -> Result<Option<YamlNode>, DecodeError> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             let span = events.get(self.pos).map(|e| e.span).unwrap_or_default();
             self.depth -= 1;
-            return Err(validate::nesting_too_deep(span));
+            return Err(validate::nesting_too_deep(span).into());
         }
         // Grow the native stack if it is running low, so deeply nested input
         // (bounded above by `MAX_DEPTH`) cannot overflow a small thread stack
@@ -1195,7 +1270,7 @@ impl<'input> Composer<'input> {
         &mut self,
         events: &[Event],
         allow_indentless_seq: bool,
-    ) -> Result<Option<YamlNode>, ScanError> {
+    ) -> Result<Option<YamlNode>, DecodeError> {
         if self.pos >= events.len() {
             return Ok(None);
         }
@@ -1215,7 +1290,7 @@ impl<'input> Composer<'input> {
                     // A node can carry only one anchor; a second with no
                     // intervening node (`&a\n&b value`) is invalid.
                     if self.pending_anchor.is_some() {
-                        return Err(validate::two_anchors(events[self.pos].span));
+                        return Err(validate::two_anchors(events[self.pos].span).into());
                     }
                     self.pending_anchor = Some(name.clone());
                     self.pos += 1;
@@ -1278,10 +1353,13 @@ impl<'input> Composer<'input> {
                 // reference is an error, not a silent null). Mirrors the fast
                 // decoder and PyYAML.
                 if anchor.is_some() || tag.is_some() {
-                    return Err(validate::alias_with_properties(span));
+                    return Err(validate::alias_with_properties(span).into());
                 }
                 if !self.anchors_seen.contains(name) {
-                    return Err(ScanError::new(format!("unknown alias: *{name}"), span));
+                    return Err(ScanError::new(format!("unknown alias: *{name}"), span).into());
+                }
+                if let Some(data) = &mut self.data {
+                    data.read_alias(name, span)?;
                 }
                 self.pos += 1;
                 YamlNode::new(YamlNodeKind::Alias(name.clone()), span)
@@ -1338,6 +1416,10 @@ impl<'input> Composer<'input> {
         node.anchor = anchor;
         node.tag = tag.map(|tag| NodeTag::resolving(tag, &self.tag_handles));
         node.comments = comments;
+        // The data rules measure the node with its tag, so record it after.
+        if let (Some(name), Some(data)) = (&node.anchor, &mut self.data) {
+            data.define_anchor(name, &node);
+        }
 
         // Record the node's exact source end. A scalar event carries its own end;
         // a collection spans to the furthest end of any child (matching the
@@ -1398,7 +1480,7 @@ impl<'input> Composer<'input> {
         &mut self,
         events: &[Event],
         flow: bool,
-    ) -> Result<Vec<(YamlNode, YamlNode)>, ScanError> {
+    ) -> Result<Vec<(YamlNode, YamlNode)>, DecodeError> {
         let mut pairs = Vec::new();
 
         loop {
@@ -1415,6 +1497,7 @@ impl<'input> Composer<'input> {
                 }
                 EventKind::Key { explicit } => {
                     let explicit = *explicit;
+                    let key_span = events[self.pos].span;
                     self.pos += 1;
                     let mut key = self
                         .compose_node(events, false)?
@@ -1429,6 +1512,7 @@ impl<'input> Composer<'input> {
                     let val = self
                         .compose_node(events, true)?
                         .unwrap_or_else(|| YamlNode::new(YamlNodeKind::Null, Span::default()));
+                    self.check_key(&key, key_span)?;
                     pairs.push((key, val));
                 }
                 EventKind::StreamEnd | EventKind::DocumentEnd | EventKind::DocumentStart => {
@@ -1450,7 +1534,8 @@ impl<'input> Composer<'input> {
                         return Err(ScanError::new(
                             crate::parser::BLOCK_COLLECTION_KEY_MESSAGE,
                             span,
-                        ));
+                        )
+                        .into());
                     }
                     let key = match self.compose_node(events, false)? {
                         Some(node) => node,
@@ -1475,10 +1560,9 @@ impl<'input> Composer<'input> {
                         // A bare key in a block mapping must be followed by `:`;
                         // its absence is mis-indented content, rejected by the fast
                         // decoder and PyYAML alike.
-                        return Err(ScanError::new(
-                            crate::parser::MISSING_COLON_MESSAGE,
-                            key_span,
-                        ));
+                        return Err(
+                            ScanError::new(crate::parser::MISSING_COLON_MESSAGE, key_span).into(),
+                        );
                     }
                     // A flow-mapping entry with a key but no `:` (`{a, b}`) has a
                     // null value; composing one here would wrongly absorb the next
@@ -1489,6 +1573,7 @@ impl<'input> Composer<'input> {
                     } else {
                         YamlNode::new(YamlNodeKind::Null, Span::default())
                     };
+                    self.check_key(&key, key_span)?;
                     pairs.push((key, val));
                     // Guard against a stuck cursor (e.g. trailing terminators).
                     if self.pos <= start_pos {
@@ -1505,7 +1590,7 @@ impl<'input> Composer<'input> {
         &mut self,
         events: &[Event],
         flow: bool,
-    ) -> Result<Vec<YamlNode>, ScanError> {
+    ) -> Result<Vec<YamlNode>, DecodeError> {
         let mut items = Vec::new();
 
         loop {
@@ -1570,7 +1655,7 @@ impl<'input> Composer<'input> {
         &mut self,
         events: &[Event],
         flow: bool,
-    ) -> Result<Option<YamlNode>, ScanError> {
+    ) -> Result<Option<YamlNode>, DecodeError> {
         let null = |span| YamlNode::new(YamlNodeKind::Null, span);
 
         // An explicit `Key` marker (`[a: b]`, `[? a : b]`) opens a single-pair
@@ -1591,6 +1676,7 @@ impl<'input> Composer<'input> {
             let val = self
                 .compose_node(events, false)?
                 .unwrap_or_else(|| null(pair_span));
+            self.check_key(&key, pair_span)?;
             return Ok(Some(
                 YamlNode::new(YamlNodeKind::Mapping(vec![(key, val)]), pair_span)
                     .with_style(NodeStyle::Flow),
@@ -1615,6 +1701,9 @@ impl<'input> Composer<'input> {
             ));
         }
 
+        // The decoder reports a complex key here at the key's first event, which
+        // is its anchor or tag when it has one, not the node itself.
+        let key_span = events.get(self.pos).map(|e| e.span).unwrap_or_default();
         let Some(key) = self.compose_node(events, false)? else {
             return Ok(None);
         };
@@ -1626,6 +1715,7 @@ impl<'input> Composer<'input> {
             let val = self
                 .compose_node(events, false)?
                 .unwrap_or_else(|| null(pair_span));
+            self.check_key(&key, key_span)?;
             return Ok(Some(
                 YamlNode::new(YamlNodeKind::Mapping(vec![(key, val)]), pair_span)
                     .with_style(NodeStyle::Flow),
@@ -1652,7 +1742,7 @@ impl<'input> Composer<'input> {
         &mut self,
         events: &[Event],
         dash_span: Span,
-    ) -> Result<Option<YamlNode>, ScanError> {
+    ) -> Result<Option<YamlNode>, DecodeError> {
         if self.pos < events.len()
             && matches!(
                 events[self.pos].kind,
@@ -1669,7 +1759,7 @@ impl<'input> Composer<'input> {
         self.compose_node(events, false)
     }
 
-    fn compose_block_sequence(&mut self, events: &[Event]) -> Result<Vec<YamlNode>, ScanError> {
+    fn compose_block_sequence(&mut self, events: &[Event]) -> Result<Vec<YamlNode>, DecodeError> {
         let mut items = Vec::new();
 
         loop {

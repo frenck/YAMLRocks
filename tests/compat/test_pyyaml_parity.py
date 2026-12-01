@@ -152,8 +152,8 @@ _STREAMS = [
     "",
 ]
 
-# The fast path, the AST path behind its strict gate (annotated, or tags with
-# OPT_REJECT_COMPLEX_KEYS), and the ungated tag-resolving AST path each decide
+# The fast path, the AST path under the decoder's data rules (annotated, or tags
+# with OPT_REJECT_COMPLEX_KEYS), and the plain tag-resolving AST path each reach
 # this on their own, so check every one.
 _COMPAT_LOAD_MODES = {
     "default": yamlrocks.OPT_PYYAML_COMPAT,

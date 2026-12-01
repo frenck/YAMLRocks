@@ -17,9 +17,12 @@
 //!
 //! Each reader calls these at the point its own walk reaches the construct, so
 //! no rule costs a second pass over the events. What stays with the readers is
-//! what needs their state: unknown aliases (the anchor table), duplicate and
-//! complex keys, and the single-document rule of `OPT_PYYAML_COMPAT` (decided
-//! by the decoder for every load path). Where a directive may stand (at the
+//! what needs their state: unknown aliases (the anchor table), duplicate keys,
+//! the rules on the data a document holds (the alias expansion budget and
+//! complex keys, which the composer applies through
+//! [`crate::roundtrip::data_rules`] for a load that wants them), and the
+//! single-document rule of `OPT_PYYAML_COMPAT` (decided by the decoder for
+//! every load path). Where a directive may stand (at the
 //! start of the stream or after `...`) is the scanner's rule, so no event
 //! stream breaks it.
 

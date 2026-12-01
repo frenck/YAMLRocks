@@ -16,6 +16,7 @@ use crate::encode::{self, EmitOptions, NullStyle};
 use crate::include::{IncludeResolver, ResolveTags};
 use crate::parser::ParseOptions;
 use crate::resolver::Schema;
+use crate::roundtrip::data_rules::DataRules;
 use crate::roundtrip::document::{read_document, YAMLRocksDocument, YAMLRocksDocumentView};
 use crate::roundtrip::{composer, YamlNode};
 
@@ -532,12 +533,15 @@ pub fn loads_all(
     // rich AST rather than the fast-path `Value` tree. Empty `---` documents are
     // kept (as null) so the document count matches the fast path and PyYAML.
     if annotated {
-        // Reject exactly what the default path rejects, with its message; see
+        // Reject exactly what the default path rejects, with its message, by
+        // holding every document to the decoder's data rules; see
         // `loads_via_ast`.
-        py.detach(|| decode::decode_with(&input, yaml_schema, false, reject_complex_keys))
-            .map_err(|e| errors::decode_error(py, &e, None))?;
-        let nodes = composer::compose_all(&input, ParseOptions::for_schema(yaml_schema))
-            .map_err(|e| errors::parse_error(py, &e, None))?;
+        let rules = DataRules {
+            reject_complex_keys,
+        };
+        let nodes =
+            composer::compose_all_data(&input, ParseOptions::for_schema(yaml_schema), rules)
+                .map_err(|e| errors::decode_error(py, &e, None))?;
         if dup_error {
             composer::check_duplicate_keys(&nodes, yaml_schema)
                 .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
@@ -1297,48 +1301,32 @@ fn loads_via_ast(
     single_document: bool,
     missing: &MissingPolicies<'_>,
 ) -> PyResult<Py<PyAny>> {
-    // Annotated mode must reject exactly what the default (fast) path rejects.
-    // The composer shares the stream-level rules with the decoder (see
-    // `parser::validate`), but the rest of the grammar it reads on its own, so
-    // validate the document through the same decoder the default path uses and
-    // surface its error verbatim (same message, same line/column). The decoder
-    // touches no Python objects, so run it with the GIL released. Round-trip
-    // and pure tag-resolution loads rely on the composer alone and skip this.
-    //
-    // The gate also runs for a tag-only load when `OPT_REJECT_COMPLEX_KEYS` is
-    // set, so a rejected complex key surfaces the same located error there too.
-    //
-    // The gate applies the single-document rule as well (see `loads`), so a
-    // second document is reported as such, the way the fast path reports it,
-    // before any error inside that document gets a chance to win.
-    let strict_gate = annotated || convert.reject_complex_keys;
-    if strict_gate {
-        py.detach(|| {
-            decode::decode_collecting(
-                input,
-                convert.yaml_schema,
-                false,
-                convert.reject_complex_keys,
-                false,
-                single_document,
-                decode::WarnOptions::default(),
-            )
-        })
-        .map_err(|e| errors::decode_error(py, &e, None))?;
-    }
+    // Annotated mode must reject exactly what the default (fast) path rejects,
+    // with the same error at the same position, and so must a tag-resolving
+    // load that rejects complex keys. The composer shares the grammar and the
+    // stream rules with the decoder; for such a load it also holds the root
+    // document to the decoder's data rules (the alias expansion budget, and
+    // complex keys when rejected), reporting the decoder's own errors. Round-trip
+    // and plain tag-resolution loads keep aliases and complex keys as written.
+    let data_rules = (annotated || convert.reject_complex_keys).then_some(DataRules {
+        reject_complex_keys: convert.reject_complex_keys,
+    });
 
-    // Without the gate, the single-document rule still has to be checked. The
-    // composer keeps no marker positions and drops an empty trailing document,
-    // so it cannot tell; the decoder can. Only its extra-document verdict counts
-    // here: any other error it hits belongs to the strict gate, which this path
-    // deliberately does not run unless asked to.
-    if !strict_gate && single_document && decode::has_document_marker(input) {
+    // The single-document rule (see `loads`) needs the decoder: the composer
+    // keeps no marker positions and drops an empty trailing document, so it
+    // cannot tell. A stream without a document marker holds one document, so
+    // only a stream with one pays for the check. Only the extra-document
+    // verdict counts here: an error the decoder hits before the second document
+    // starts is the composer's to report, and under the data rules it reports
+    // the same one. The decoder checks complex keys when the load rejects
+    // them, so a rejected key in the first document still wins over the second.
+    if single_document && decode::has_document_marker(input) {
         let checked = py.detach(|| {
             decode::decode_collecting(
                 input,
                 convert.yaml_schema,
                 false,
-                false,
+                convert.reject_complex_keys,
                 false,
                 true,
                 decode::WarnOptions::default(),
@@ -1359,9 +1347,17 @@ fn loads_via_ast(
             .with_parse_options(parse_options)
             .with_collect_missing_secrets(missing.secret.collect())
             .with_collect_missing_env_vars(missing.env_var.collect());
-        let nodes = resolver
-            .load_str(input, root_path)
-            .map_err(|e| errors::include_error(py, &e))?;
+        let resolved = match data_rules {
+            // Under the data rules the root is composed here, so its error is
+            // the decoder's, reported like `loads` reports it (no `.file`).
+            Some(rules) => {
+                let roots = composer::compose_data(input, parse_options, rules)
+                    .map_err(|e| errors::decode_error(py, &e, None))?;
+                resolver.load_composed(input, root_path, roots)
+            }
+            None => resolver.load_str(input, root_path),
+        };
+        let nodes = resolved.map_err(|e| errors::include_error(py, &e))?;
         // Surface any non-fatal diagnostics gathered during resolution.
         for warning in resolver.take_warnings() {
             errors::log_warning(py, &warning);
@@ -1370,8 +1366,12 @@ fn loads_via_ast(
         let (file_map, file_sources) = resolver.into_parts();
         (nodes, file_map, file_sources)
     } else {
-        let nodes = composer::compose_with(input, parse_options)
-            .map_err(|e| errors::parse_error(py, &e, None))?;
+        let nodes = match data_rules {
+            Some(rules) => composer::compose_data(input, parse_options, rules)
+                .map_err(|e| errors::decode_error(py, &e, None))?,
+            None => composer::compose_with(input, parse_options)
+                .map_err(|e| errors::parse_error(py, &e, None))?,
+        };
         // Register the root document's path (from `load(path)`, passed as
         // `root_path`) so annotated nodes report `__file__` even without
         // `!include` resolution. The composer stamps root nodes with file_id 0,
@@ -1383,14 +1383,13 @@ fn loads_via_ast(
         }
     };
 
-    // The root gate above validates the root document, but the round-trip
-    // composer resolves `!include`d files, so a structurally invalid included
-    // file the composer reads differently would slip through and only blow up
-    // later during Python conversion (with no source location). Validate each
-    // included file through the same decoder, so its structural error surfaces
-    // as the same `YAMLRocksParseError` it would raise as a root document, with
-    // `.file` set to that file. Index 0 is the root, already validated; skip it.
-    if annotated || convert.reject_complex_keys {
+    // The data rules above apply to the root document only. An included file
+    // is composed while its include resolves, and goes through the same
+    // decoder once every include has resolved, so an alias bomb or a rejected
+    // complex key in it surfaces as the error it would raise as a root
+    // document, with `.file` set to that file, and only after any resolution
+    // error. Index 0 is the root, already checked; skip it.
+    if data_rules.is_some() {
         for (path, source) in file_map.iter().zip(&file_sources).skip(1) {
             if let Some(content) = source {
                 decode::decode_with(

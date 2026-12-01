@@ -204,7 +204,11 @@ every document must hold the same data. The stream-level rules both readers
 enforce are shared (`src/parser/validate.rs`), so any disagreement is a
 finding, with one exception: an alias bomb. The decoder expands aliases as it
 reads and gives up past its node limit, while the composer keeps an alias as a
-reference, so it accepts that document.
+reference, so it accepts that document. The target also composes every input
+under the decoder's data rules (`src/roundtrip/data_rules.rs`), the way an
+annotated load does, with complex keys allowed and rejected. There the
+exception goes: the composer must reject exactly what the decoder rejects, with
+the same error kind, message and position.
 
 [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/) builds every
 target, fuzzes the ones a pull request's code change reaches for a few minutes,

@@ -24,7 +24,10 @@ pub mod fuzz {
     use crate::resolver::Schema;
     use crate::roundtrip::anchors::{build_anchor_map, AnchorMap};
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
-    use crate::roundtrip::composer::{compose, compose_all, compose_stream_with, ComposedStream};
+    use crate::roundtrip::composer::{
+        compose, compose_all, compose_all_data, compose_stream_with, ComposedStream,
+    };
+    use crate::roundtrip::data_rules::DataRules;
     use crate::roundtrip::emit::{emit_roundtrip_all_with, emit_stream_with};
 
     /// Run arbitrary text through the full scanner → parser → composer pipeline.
@@ -203,9 +206,18 @@ pub mod fuzz {
     /// The stream-level rules both readers enforce are shared (see
     /// [`crate::parser::validate`]), so any disagreement panics, in either
     /// direction, with one exception: the decoder refusing an alias bomb at
-    /// its node limit, which the composer accepts (see
+    /// its node limit, which the plain composer accepts (see
     /// [`is_node_limit_error`]).
+    ///
+    /// Composed under the decoder's data rules, as an annotated load composes
+    /// (see [`DataRules`]), the composer has no exception left: it must reject
+    /// exactly what the decoder rejects, with the same error at the same
+    /// position, with complex keys allowed and rejected alike.
     pub fn reader_differential(input: &str) {
+        for reject_complex_keys in [false, true] {
+            check_same_verdict_under_data_rules(input, reject_complex_keys);
+        }
+
         let decoded = decode_with(input, Schema::Yaml12, false, false);
         let composed = compose_all(input, ParseOptions::for_schema(Schema::Yaml12));
 
@@ -223,6 +235,37 @@ pub mod fuzz {
             ),
             (Ok(documents), Err(error)) => panic!(
                 "the decoder accepts YAML the composer rejects\n  input:    {input:?}\n  decoder:  {} document(s)\n  composer: {error}",
+                documents.len()
+            ),
+        }
+    }
+
+    /// Assert the composer, under the decoder's data rules, accepts what the
+    /// decoder accepts and rejects the rest with the decoder's own error: the
+    /// same kind and message at the same position.
+    fn check_same_verdict_under_data_rules(input: &str, reject_complex_keys: bool) {
+        let decoded = decode_with(input, Schema::Yaml12, false, reject_complex_keys);
+        let rules = DataRules {
+            reject_complex_keys,
+        };
+        let composed = compose_all_data(input, ParseOptions::for_schema(Schema::Yaml12), rules);
+
+        match (decoded, composed) {
+            (Ok(_), Ok(_)) => {}
+            (Err(decoded), Err(composed)) => assert!(
+                decoded.kind == composed.kind
+                    && decoded.message == composed.message
+                    && decoded.span == composed.span,
+                "the readers reject with different errors under the data rules\n  input:    {input:?}\n  complex keys rejected: {reject_complex_keys}\n  decoder:  {:?} {decoded}\n  composer: {:?} {composed}",
+                decoded.kind,
+                composed.kind,
+            ),
+            (Err(error), Ok(roots)) => panic!(
+                "the composer accepts under the data rules what the decoder rejects\n  input:    {input:?}\n  complex keys rejected: {reject_complex_keys}\n  decoder:  {error}\n  composer: {} document(s)",
+                roots.len()
+            ),
+            (Ok(documents), Err(error)) => panic!(
+                "the decoder accepts what the composer rejects under the data rules\n  input:    {input:?}\n  complex keys rejected: {reject_complex_keys}\n  decoder:  {} document(s)\n  composer: {error}",
                 documents.len()
             ),
         }
@@ -1000,6 +1043,160 @@ mod tests {
                 );
             }
 
+            crate::fuzz::reader_differential(input);
+        }
+    }
+
+    /// A billion laughs: `levels` anchors, each a flow sequence of `width`
+    /// aliases to the one before.
+    fn alias_bomb(levels: usize, width: usize) -> String {
+        let mut input = String::from("a0: &a0 lol\n");
+        for level in 1..=levels {
+            let aliases = vec![format!("*a{}", level - 1); width].join(", ");
+            input.push_str(&format!("a{level}: &a{level} [{aliases}]\n"));
+        }
+        input
+    }
+
+    #[test]
+    fn readers_refuse_an_alias_bomb_alike_under_the_data_rules() {
+        // The plain composer keeps each alias as a reference and accepts these;
+        // under the data rules it refuses them at the alias where the decoder
+        // does, before anything is expanded.
+        use crate::roundtrip::composer::{compose_all_data, compose_data};
+        use crate::roundtrip::data_rules::DataRules;
+
+        let in_a_key = alias_bomb(9, 9) + "? *a9\n: v\n";
+        let in_a_second_document = String::from("ok: 1\n---\n") + &alias_bomb(9, 9);
+        let doubling = (1..=40).fold(String::from("l0: &l0 {x: 1}\n"), |input, level| {
+            input
+                + &format!(
+                    "l{level}: &l{level} {{a: *l{}, b: *l{}}}\n",
+                    level - 1,
+                    level - 1
+                )
+        });
+        for input in [alias_bomb(9, 9), in_a_key, in_a_second_document, doubling] {
+            let decoded =
+                crate::decode::decode_with(&input, crate::resolver::Schema::Yaml12, false, false)
+                    .expect_err("the decoder refuses it");
+            assert!(crate::fuzz::is_node_limit_error(&decoded), "{input:?}");
+
+            let options = crate::parser::ParseOptions::default();
+            let rules = DataRules::default();
+            for composed in [
+                compose_data(&input, options, rules).map(|_| ()),
+                compose_all_data(&input, options, rules).map(|_| ()),
+            ] {
+                let error = composed.expect_err("the composer refuses it");
+                assert_eq!(
+                    (error.kind, error.message.as_str(), error.span),
+                    (decoded.kind, decoded.message.as_str(), decoded.span),
+                    "{input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn readers_draw_the_alias_budget_at_the_same_node() {
+        // The decoder accepts an expansion of exactly `MAX_NODES` and refuses
+        // one node more, so the composer must count every node the decoder
+        // counts. This one counts a custom tag (a node of its own in the
+        // decoder's value) and an alias whose name is defined again inside the
+        // same anchored node (the alias keeps meaning the first definition).
+        // Padded with plain scalars, so few aliases reach the budget.
+        let padding = 9_990;
+        let unit = format!("u: &u [*x, &x !t [1, 2], *x{}]\n", ", 0".repeat(padding));
+        // The first `*x` charges 1, the second 4 (`!t`, its sequence, and two
+        // scalars), and the anchored sequence `u` holds 1 + 1 + 4 + 4 nodes and
+        // its padding.
+        let (charged, unit_nodes) = (1 + 4, 10 + padding);
+        let aliases = (crate::decode::MAX_NODES - charged) / unit_nodes;
+        let ones = crate::decode::MAX_NODES - charged - aliases * unit_nodes;
+
+        let stream = |extra: usize| {
+            // `*o` charges a single node; `x` holds four by the end of `u`.
+            let mut input = String::from("x: &x 1\no: &o 1\n");
+            input.push_str(&unit);
+            input.push_str("all:\n");
+            input.push_str(&"- *u\n".repeat(aliases));
+            input.push_str(&"- *o\n".repeat(ones + extra));
+            input
+        };
+
+        let at_the_budget = stream(0);
+        crate::decode::decode_with(
+            &at_the_budget,
+            crate::resolver::Schema::Yaml12,
+            false,
+            false,
+        )
+        .expect("the decoder accepts exactly the budget");
+        crate::fuzz::reader_differential(&at_the_budget);
+
+        let past_the_budget = stream(1);
+        crate::decode::decode_with(
+            &past_the_budget,
+            crate::resolver::Schema::Yaml12,
+            false,
+            false,
+        )
+        .expect_err("the decoder refuses one node more");
+        crate::fuzz::reader_differential(&past_the_budget);
+    }
+
+    #[test]
+    fn readers_refuse_a_complex_key_alike_under_the_data_rules() {
+        // The decoder judges a key by the value it reads: an alias stands for
+        // what its anchor held when the alias was read, and a custom tag makes
+        // a tagged value, which passes. The error points at the key's first
+        // event, its anchor or tag when it has one.
+        use crate::decode::DecodeErrorKind;
+        use crate::roundtrip::composer::compose_data;
+        use crate::roundtrip::data_rules::DataRules;
+
+        for (input, rejected_at) in [
+            ("{a: 1}: b\n", Some((0, 0))),
+            ("a: 1\n? [1, 2]\n: v\n", Some((1, 0))),
+            ("[{a: 1}: v]\n", Some((0, 1))),
+            ("[&x {a: 1}: v]\n", Some((0, 1))),
+            ("[? [1] : v]\n", Some((0, 1))),
+            ("a: &a [1]\n? *a\n: v\n", Some((1, 0))),
+            ("a: &a [1]\n? *a\n: &a 1\n", Some((1, 0))),
+            ("a: &a 1\n? *a\n: &a [1]\n", None),
+            ("!!map {a: 1}: v\n", Some((0, 0))),
+            ("!t {a: 1}: v\n", None),
+            ("a: &a !t [1]\n? *a\n: v\n", None),
+            (
+                "%TAG !e! tag:yaml.org,2002:\n--- {!e!map {a: 1}: v}\n",
+                Some((1, 5)),
+            ),
+            ("a: 1\n", None),
+        ] {
+            let options = crate::parser::ParseOptions::default();
+            let rejected = DataRules {
+                reject_complex_keys: true,
+            };
+            let composed = compose_data(input, options, rejected);
+            match rejected_at {
+                Some((line, column)) => {
+                    let error = composed.expect_err(input);
+                    assert_eq!(error.kind, DecodeErrorKind::ComplexKey, "{input:?}");
+                    assert_eq!(
+                        (error.span.line, error.span.column),
+                        (line, column),
+                        "{input:?}"
+                    );
+                }
+                None => assert!(composed.is_ok(), "{input:?}: {composed:?}"),
+            }
+
+            // Allowed, every complex key composes.
+            assert!(
+                compose_data(input, options, DataRules::default()).is_ok(),
+                "{input:?}"
+            );
             crate::fuzz::reader_differential(input);
         }
     }

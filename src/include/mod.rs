@@ -35,6 +35,9 @@ const MAX_INCLUDE_DEPTH: usize = 50;
 /// second.
 const MAX_INCLUDE_EXPANSIONS: usize = 10_000;
 
+/// The `file_id` of the root document: the first file a load registers.
+pub const ROOT_FILE_ID: u32 = 0;
+
 /// Which application tag families the resolver should expand. Each tag crosses
 /// a different trust boundary (`!include` reads files, `!secret` reads a secrets
 /// file, `!env_var` reads the process environment), so each is opt-in on its
@@ -218,24 +221,52 @@ impl IncludeResolver {
         content: &str,
         root_path: Option<PathBuf>,
     ) -> Result<Vec<YamlNode>, IncludeError> {
-        // Register the root document under its real path when the caller knows
-        // it (e.g. `load(path)`), so root nodes report that path and includes in
-        // the root resolve relative to its own directory. When there is no path
-        // (in-memory `loads(bytes)`), fall back to a placeholder *inside* the
-        // base directory so includes still resolve relative to `base_dir`.
+        let root = self.register_root(content, root_path);
+        let nodes =
+            compose_with_file_id(content, ROOT_FILE_ID, self.parse_options).map_err(|e| {
+                IncludeError {
+                    kind: IncludeErrorKind::Parse,
+                    message: e.message,
+                    path: root,
+                    include_stack: Vec::new(),
+                    span: Some(e.span),
+                }
+            })?;
+
+        self.resolve_roots(nodes)
+    }
+
+    /// Like [`load_str`](Self::load_str), for a root document the caller has
+    /// already composed from `content` itself, under rules of its own (such as
+    /// the decoder's data rules of an annotated load). Its nodes must carry the
+    /// root's `file_id`, [`ROOT_FILE_ID`], which a plain composition does.
+    pub fn load_composed(
+        &mut self,
+        content: &str,
+        root_path: Option<PathBuf>,
+        nodes: Vec<YamlNode>,
+    ) -> Result<Vec<YamlNode>, IncludeError> {
+        self.register_root(content, root_path);
+        self.resolve_roots(nodes)
+    }
+
+    /// Register the root document under its real path when the caller knows
+    /// it (for example `load(path)`), so root nodes report that path and
+    /// includes in the root resolve relative to its own directory. When there is
+    /// no path (in-memory `loads(bytes)`), fall back to a placeholder *inside*
+    /// the base directory so includes still resolve relative to `base_dir`.
+    fn register_root(&mut self, content: &str, root_path: Option<PathBuf>) -> PathBuf {
         let root = root_path.unwrap_or_else(|| self.base_dir.join("<root>"));
         let file_id = self.register_file(root.clone(), Some(content.to_owned()));
+        debug_assert_eq!(
+            file_id, ROOT_FILE_ID,
+            "the root is the first file a load registers"
+        );
+        root
+    }
 
-        let nodes = compose_with_file_id(content, file_id, self.parse_options).map_err(|e| {
-            IncludeError {
-                kind: IncludeErrorKind::Parse,
-                message: e.message,
-                path: root.clone(),
-                include_stack: Vec::new(),
-                span: Some(e.span),
-            }
-        })?;
-
+    /// Resolve the tags of the root document's composed `nodes`.
+    fn resolve_roots(&mut self, nodes: Vec<YamlNode>) -> Result<Vec<YamlNode>, IncludeError> {
         let mut resolved = Vec::new();
         for mut node in nodes {
             // Resolving a tag on a root (`!include`, `!secret`, `!env_var`)

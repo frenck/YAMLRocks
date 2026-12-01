@@ -447,6 +447,59 @@ def test_reject_flag_works_on_annotated_and_tag_paths():
             yamlrocks.loads(b"{a: 1}: b\n", option=option)
 
 
+@pytest.mark.parametrize(
+    ("src", "line", "column"),
+    [
+        (b"a: &a [1]\n? *a\n: v\n", 2, 1),  # an alias to a sequence
+        (b"a: &a [1]\n? *a\n: &a 1\n", 2, 1),  # the anchor redefined after it
+        (b"[&x {a: 1}: v]\n", 1, 2),  # reported at the key's anchor
+        (b"!!map {a: 1}: v\n", 1, 1),  # a core tag keeps it a mapping
+        (b"ok: 1\n---\n{a: 1}: v\n", 3, 1),  # in a later document
+    ],
+)
+def test_reject_flag_on_annotated_path_matches_loads(src, line, column):
+    """The annotated path rejects the complex keys loads rejects, at the same place."""
+    for option in (
+        REJECT,
+        REJECT | yamlrocks.OPT_ANNOTATED,
+        REJECT | yamlrocks.OPT_SECRETS,
+    ):
+        with pytest.raises(yamlrocks.YAMLRocksComplexKeyError) as err:
+            yamlrocks.loads(src, option=option)
+        assert (err.value.line, err.value.column, err.value.file) == (
+            line,
+            column,
+            None,
+        )
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        b"!t {a: 1}: v\n",  # a custom tag makes it a tagged value
+        b"a: &a !t [1]\n? *a\n: v\n",  # so does an alias to one
+        b"a: &a 1\n? *a\n: &a [1]\n",  # the alias read a scalar
+    ],
+)
+def test_reject_flag_on_annotated_path_lets_through_what_loads_does(src):
+    """Keys loads lets through under the flag are not rejected on the annotated path."""
+
+    def name_the_tag(tag, value):
+        return tag
+
+    for option in (REJECT, REJECT | yamlrocks.OPT_ANNOTATED):
+        assert yamlrocks.loads(src, option=option, tag_handler=name_the_tag)
+
+
+def test_reject_flag_on_a_tag_path_reports_a_root_error_like_loads(tmp_path):
+    """A malformed root on a tag-resolving load with the flag carries no file, as with loads."""
+    option = REJECT | yamlrocks.OPT_SECRETS
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as err:
+        yamlrocks.loads(b"a: *missing\n", option=option, include_dir=tmp_path)
+    assert str(err.value) == "unknown alias: *missing at line 1, column 4"
+    assert err.value.file is None
+
+
 def test_reject_flag_leaves_scalar_keys_alone():
     """Scalar keys (incl. an embedded template) are unaffected by the flag."""
     assert yamlrocks.loads(b"k: v\n", option=REJECT) == {"k": "v"}

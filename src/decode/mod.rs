@@ -282,8 +282,29 @@ impl From<ScanError> for DecodeError {
 /// Maximum number of value nodes a single document may expand to. Bounds alias
 /// expansion ("billion laughs") so untrusted input cannot exhaust memory. Ten
 /// million nodes is far more than any real document yet caps memory at a few
-/// hundred megabytes.
-const MAX_NODES: usize = 10_000_000;
+/// hundred megabytes. The composer holds a document it reads as data to the
+/// same budget (see `roundtrip::data_rules`).
+pub(crate) const MAX_NODES: usize = 10_000_000;
+
+/// The error for a stream whose aliases expand past [`MAX_NODES`].
+pub(crate) fn too_many_nodes(span: Span) -> DecodeError {
+    DecodeError {
+        kind: DecodeErrorKind::Parse,
+        message: "document expands to too many nodes (possible alias bomb)".to_owned(),
+        span,
+    }
+}
+
+/// The error for a collection used as a mapping key under
+/// `OPT_REJECT_COMPLEX_KEYS`. `collection` names it: "a mapping" or "a
+/// sequence".
+pub(crate) fn complex_key(collection: &str, span: Span) -> DecodeError {
+    DecodeError {
+        kind: DecodeErrorKind::ComplexKey,
+        message: format!("complex mapping key ({collection} used as a key)"),
+        span,
+    }
+}
 
 /// Extract the (handle, prefix) a `%TAG` directive defines, if the text is a
 /// well-formed `%TAG` directive. Returns `None` for any other directive.
@@ -535,11 +556,7 @@ impl<'input> Decoder<'input> {
             Value::Sequence(_) => "a sequence",
             _ => return Ok(()),
         };
-        Err(DecodeError {
-            kind: DecodeErrorKind::ComplexKey,
-            message: format!("complex mapping key ({kind} used as a key)"),
-            span,
-        })
+        Err(complex_key(kind, span))
     }
 
     /// Account for `count` newly created nodes, erroring if the budget is
@@ -547,11 +564,7 @@ impl<'input> Decoder<'input> {
     fn charge_nodes(&mut self, count: usize, span: Span) -> Result<(), DecodeError> {
         self.nodes = self.nodes.saturating_add(count);
         if self.nodes > MAX_NODES {
-            return Err(DecodeError {
-                kind: DecodeErrorKind::Parse,
-                message: "document expands to too many nodes (possible alias bomb)".to_owned(),
-                span,
-            });
+            return Err(too_many_nodes(span));
         }
         Ok(())
     }

@@ -667,6 +667,39 @@ def test_alias_that_would_orphan_another_alias_rejected():
     assert doc["c"] == 1
 
 
+@pytest.mark.parametrize(
+    ("src", "edit"),
+    [
+        pytest.param(
+            b"b: &y 2\np: &x 0\na: &x [*x]\nc: *x\n",
+            lambda doc: doc.node["a"].make_alias("y"),
+            id="make_alias",
+        ),
+        pytest.param(
+            b"p: &x 0\na: &x [*x]\nc: *x\n",
+            lambda doc: doc.__delitem__("a"),
+            id="delete",
+        ),
+        pytest.param(
+            b"p: &x 0\na: {k: &x [*x]}\nc: *x\n",
+            lambda doc: doc.__setitem__("a", 1),
+            id="replace",
+        ),
+    ],
+)
+def test_a_dangling_alias_going_away_does_not_hide_an_orphaned_one(src, edit):
+    """An edit that removes a dangling alias along with the anchor a survivor needs is refused."""
+    doc = load(src)
+    # Dropping the first definition leaves the alias inside `a` dangling.
+    doc.node["p"].anchor = None
+    before = doc.to_yaml()
+
+    with pytest.raises(ValueError, match="would remove anchor '&x'"):
+        edit(doc)
+
+    assert doc.to_yaml() == before
+
+
 def test_alias_to_ancestor_rejected_as_cycle():
     """An alias cannot point at its own ancestor: that is a cycle, since the
     anchored container holds the alias that would re-insert it forever."""

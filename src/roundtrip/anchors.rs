@@ -346,18 +346,52 @@ fn node_address(node: &YamlNode) -> *const YamlNode {
     node
 }
 
-/// One step of a document-order walk over anchors and aliases.
+/// Where an anchor name is in effect: one document of one file. A file a
+/// directory include read can hold several documents, and anchors never reach
+/// from one into the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AnchorScope {
+    /// The `file_id` of the file.
+    file_id: u32,
+    /// The document's position among those the file holds.
+    document: u32,
+}
+
+impl AnchorScope {
+    /// The scope of the node written in the file `file_id`, inside a node in
+    /// `outer`. Content stays in the document it is in, unless it comes from
+    /// another file, whose own (first) document it is in.
+    fn of_file(file_id: u32, outer: AnchorScope) -> Self {
+        if file_id == outer.file_id {
+            return outer;
+        }
+        Self {
+            file_id,
+            document: 0,
+        }
+    }
+
+    /// The scope of a document root, or of content with nothing around it.
+    fn root(node: &YamlNode) -> Self {
+        Self {
+            file_id: node.span.file_id,
+            document: 0,
+        }
+    }
+}
+
+/// One step of a document-order walk over anchors and aliases. Each carries
+/// the [`AnchorScope`] the node is written in.
 enum AnchorEvent<'a> {
     /// An alias node, `*name`.
-    Alias(&'a YamlNode, &'a str),
+    Alias(&'a YamlNode, &'a str, AnchorScope),
     /// A node carrying `&name`, reported once all of its content has been
     /// walked. An alias inside the node therefore still means an earlier
     /// definition, as it does for the composer and the fast path
     /// (`a: &x 1` then `b: &x [*x]` makes `b` a list holding `1`).
     ///
-    /// The `u32` is the `file_id` of the file the `&name` is written in. See
-    /// [`anchor_file`].
-    Defined(&'a YamlNode, &'a str, u32),
+    /// The scope is that of the `&name`, see [`anchor_file`].
+    Defined(&'a YamlNode, &'a str, AnchorScope),
 }
 
 /// How many nesting levels the anchor walks descend between two stack checks.
@@ -370,35 +404,40 @@ const LEVELS_PER_STACK_CHECK: usize = 16;
 /// every alias and every completed anchor definition to `visit`. Complex keys
 /// are walked too: an anchor defined inside one is still a definition.
 ///
-/// `written_in` is the `file_id` of the file `node` is written in.
-fn walk_anchor_events<'a, F>(node: &'a YamlNode, written_in: u32, visit: &mut F, depth: usize)
-where
+/// `written_in` is the scope `node` is written in.
+fn walk_anchor_events<'a, F>(
+    node: &'a YamlNode,
+    written_in: AnchorScope,
+    visit: &mut F,
+    depth: usize,
+) where
     F: FnMut(AnchorEvent<'a>),
 {
     match &node.kind {
-        YamlNodeKind::Alias(name) => visit(AnchorEvent::Alias(node, name)),
+        YamlNodeKind::Alias(name) => visit(AnchorEvent::Alias(
+            node,
+            name,
+            AnchorScope::of_file(node.span.file_id, written_in),
+        )),
         YamlNodeKind::Mapping(pairs) => with_stack_check(depth, || {
-            let entry_files = EntryFiles::of(node, pairs.len());
+            let entry_scopes = EntryScopes::of(node, pairs.len(), written_in);
             for (position, (key, value)) in pairs.iter().enumerate() {
-                let written_in = entry_files.get(position);
+                let written_in = entry_scopes.get(position);
                 walk_anchor_events(key, written_in, visit, depth + 1);
                 walk_anchor_events(value, written_in, visit, depth + 1);
             }
         }),
         YamlNodeKind::Sequence(items) => with_stack_check(depth, || {
-            let entry_files = EntryFiles::of(node, items.len());
+            let entry_scopes = EntryScopes::of(node, items.len(), written_in);
             for (position, item) in items.iter().enumerate() {
-                walk_anchor_events(item, entry_files.get(position), visit, depth + 1);
+                walk_anchor_events(item, entry_scopes.get(position), visit, depth + 1);
             }
         }),
         _ => {}
     }
     if let Some(name) = &node.anchor {
-        visit(AnchorEvent::Defined(
-            node,
-            name,
-            anchor_file(node, written_in),
-        ));
+        let scope = AnchorScope::of_file(anchor_file(node, written_in.file_id), written_in);
+        visit(AnchorEvent::Defined(node, name, scope));
     }
 }
 
@@ -416,13 +455,16 @@ fn anchor_file(node: &YamlNode, written_in: u32) -> u32 {
     }
 }
 
-/// How many `*alias` nodes of each name, in each file, do not resolve to an
-/// `&anchor` in the document `root`. Keyed by the `file_id` of the file the
-/// aliases are written in, and their name. The delete and replace guards
-/// compare this before and after an edit, so only a *newly* orphaned alias
-/// blocks it. Loading rejects an unknown alias, but an earlier edit can leave
-/// one behind (renaming an anchor does), and an unrelated edit must not be
-/// blamed for it.
+/// How many `*alias` nodes of each name, in each scope, do not resolve to an
+/// `&anchor` in the document `root`. Keyed by the [`AnchorScope`] the aliases
+/// are written in, and their name. The delete and replace guards compare this
+/// before and after an edit, so only a *newly* orphaned alias blocks it.
+/// Loading rejects an unknown alias, but an earlier edit can leave one behind
+/// (renaming an anchor does), and an unrelated edit must not be blamed for it.
+///
+/// The aliases in `skipped` are not counted. A guard skips those inside what
+/// the edit removes, on both sides: an alias that dangled there and goes away
+/// with it must not make up for a survivor the edit orphans.
 ///
 /// It counts the aliases and does not just name them, so an alias that was
 /// already dangling cannot hide a second one of the same name that the edit
@@ -433,28 +475,52 @@ fn anchor_file(node: &YamlNode, written_in: u32) -> u32 {
 /// `c: &x 2`, with `a` gone) leaves the alias dangling all the same. An
 /// anchor only names its node once the node's content is complete, so an alias
 /// inside it (`&v [*v]`) needs an earlier `&v`. And an alias resolves only to
-/// an anchor written in its own file: a same-named anchor in another file does
-/// not keep it from dangling.
-pub(crate) fn dangling_alias_counts(root: &YamlNode) -> HashMap<(u32, String), usize> {
-    let mut defined: HashSet<(u32, &str)> = HashSet::new();
+/// an anchor in its own scope: a same-named anchor in another file, or in
+/// another document of its file, does not keep it from dangling.
+pub(crate) fn dangling_alias_counts(
+    root: &YamlNode,
+    skipped: &HashSet<*const YamlNode>,
+) -> HashMap<(AnchorScope, String), usize> {
+    let mut defined: HashSet<(AnchorScope, &str)> = HashSet::new();
     let mut dangling = HashMap::new();
     walk_anchor_events(
         root,
-        root.span.file_id,
+        AnchorScope::root(root),
         &mut |event| match event {
-            AnchorEvent::Defined(_, name, file_id) => {
-                defined.insert((file_id, name));
+            AnchorEvent::Defined(_, name, scope) => {
+                defined.insert((scope, name));
             }
-            AnchorEvent::Alias(node, name) => {
-                let file_id = node.span.file_id;
-                if !defined.contains(&(file_id, name)) {
-                    *dangling.entry((file_id, name.to_owned())).or_default() += 1;
+            AnchorEvent::Alias(node, name, scope) => {
+                if !defined.contains(&(scope, name)) && !skipped.contains(&node_address(node)) {
+                    *dangling.entry((scope, name.to_owned())).or_default() += 1;
                 }
             }
         },
         0,
     );
     dangling
+}
+
+/// Add the address of every alias node in `node`, itself included, to
+/// `aliases`: what [`dangling_alias_counts`] is to skip when `node` is removed.
+pub(crate) fn collect_alias_addresses(node: &YamlNode, aliases: &mut HashSet<*const YamlNode>) {
+    crate::stack::guard(|| match &node.kind {
+        YamlNodeKind::Alias(_) => {
+            aliases.insert(node_address(node));
+        }
+        YamlNodeKind::Mapping(pairs) => {
+            for (key, value) in pairs {
+                collect_alias_addresses(key, aliases);
+                collect_alias_addresses(value, aliases);
+            }
+        }
+        YamlNodeKind::Sequence(items) => {
+            for item in items {
+                collect_alias_addresses(item, aliases);
+            }
+        }
+        _ => {}
+    });
 }
 
 /// The `file_id` of the file the entry at `position` of the collection
@@ -469,80 +535,104 @@ pub(crate) fn entry_file(container: &YamlNode, position: usize) -> u32 {
     if position >= entries {
         return container.span.file_id;
     }
-    EntryFiles::of(container, entries).get(position)
+    EntryScopes::of(container, entries, AnchorScope::root(container))
+        .get(position)
+        .file_id
 }
 
-/// Which file each entry of a collection is written in.
-enum EntryFiles {
+/// Which scope each entry of a collection is written in.
+enum EntryScopes {
     /// All of them are written where the collection's content is.
-    One(u32),
+    One(AnchorScope),
     /// The collection is the content of a directory include, so its entries
-    /// come from the files the directory read: by position, the `file_id` of
-    /// the file each one is written in.
-    Each(Vec<u32>),
+    /// come from the files, and the documents of those, the directory read:
+    /// by position, the scope each one is written in.
+    Each(Vec<AnchorScope>),
 }
 
-impl EntryFiles {
-    /// The files the `entries` entries of the collection `node` are written
-    /// in.
+impl EntryScopes {
+    /// The scopes the `entries` entries of the collection `node`, written in
+    /// `written_in`, are written in.
     ///
     /// Content an edit left no longer lining up with a directory's files
     /// (an entry added, or the whole replaced) cannot be written back to them
     /// anyway. Its entries then read as written where the directive is, which
     /// is all the content's own span says.
-    fn of(node: &YamlNode, entries: usize) -> Self {
+    fn of(node: &YamlNode, entries: usize, written_in: AnchorScope) -> Self {
+        let around = Self::One(AnchorScope::of_file(node.span.file_id, written_in));
         let directory = node
             .source
             .as_ref()
             .and_then(|source| source.content_source().directory())
             .filter(|directory| directory.change.is_none() && directory.entry_count() == entries);
         let Some(directory) = directory else {
-            return Self::One(node.span.file_id);
+            return around;
         };
 
-        let mut files = Vec::with_capacity(entries);
-        directory_entry_files(directory, &mut files);
-        if files.len() != entries {
-            return Self::One(node.span.file_id);
+        let mut scopes = Vec::with_capacity(entries);
+        directory_entry_scopes(directory, &mut scopes);
+        if scopes.len() != entries {
+            return around;
         }
-        Self::Each(files)
+        Self::Each(scopes)
     }
 
-    /// The file the entry at `position` is written in.
-    fn get(&self, position: usize) -> u32 {
+    /// The scope the entry at `position` is written in.
+    fn get(&self, position: usize) -> AnchorScope {
         match self {
-            Self::One(file_id) => *file_id,
-            Self::Each(file_ids) => file_ids[position],
+            Self::One(scope) => *scope,
+            Self::Each(scopes) => scopes[position],
         }
     }
 }
 
-/// Push the file each entry of `directory`'s content is written in, in entry
-/// order. A member's entries are written in the member file, unless the file's
-/// root is a directive whose entries were merged in: they are then written in
-/// the file at the end of that directive's chain, or, when that is a
-/// directory, in its members in turn.
-fn directory_entry_files(directory: &IncludedDirectory, files: &mut Vec<u32>) {
+/// Push the scope each entry of `directory`'s content is written in, in entry
+/// order. A member's entries are written in the member file, in the document
+/// they come from, unless that document's root is a directive whose entries
+/// were merged in: they are then written in the file at the end of that
+/// directive's chain, or, when that is a directory, in its members in turn.
+fn directory_entry_scopes(directory: &IncludedDirectory, scopes: &mut Vec<AnchorScope>) {
     for member in &directory.members {
-        for document in &member.documents {
-            let count = document.layout.entry_count();
-            let directive = match &document.layout {
+        for (document, member_document) in (0..).zip(&member.documents) {
+            let count = member_document.layout.entry_count();
+            let directive = match &member_document.layout {
                 DocumentLayout::Merged { shell, .. } => shell.source.as_ref(),
                 DocumentLayout::Whole | DocumentLayout::Removed => None,
             };
             let content = directive.map(IncludeSource::content_source);
 
-            match content.and_then(|source| source.directory()) {
-                Some(nested) => directory_entry_files(nested, files),
-                None => {
-                    let file = content
-                        .and_then(IncludeSource::target_file)
-                        .unwrap_or(member.file_id);
-                    files.extend(std::iter::repeat_n(file, count));
-                }
+            if let Some(nested) = content.and_then(|source| source.directory()) {
+                directory_entry_scopes(nested, scopes);
+                continue;
             }
+            let scope = match content.and_then(IncludeSource::target_file) {
+                Some(file_id) => AnchorScope {
+                    file_id,
+                    document: 0,
+                },
+                None => AnchorScope {
+                    file_id: member.file_id,
+                    document,
+                },
+            };
+            scopes.extend(std::iter::repeat_n(scope, count));
         }
     }
+}
+
+/// Whether `node`, a collection, is the content of a directory include that
+/// read more than one document from a file. Its entries then share a file but
+/// not a scope, which a node's span alone cannot tell apart.
+fn reads_documents_sharing_a_file(node: &YamlNode) -> bool {
+    node.source
+        .as_ref()
+        .and_then(|source| source.content_source().directory())
+        .is_some_and(|directory| {
+            directory
+                .members
+                .iter()
+                .any(|member| member.documents.len() > 1)
+        })
 }
 
 /// Collect every anchored node under `node`, each once its content has been
@@ -553,7 +643,7 @@ fn directory_entry_files(directory: &IncludedDirectory, files: &mut Vec<u32>) {
 /// its own, without the event callback the ordering walk needs, and it is
 /// inlined so that a scalar, which is most nodes, costs no call.
 #[inline]
-fn collect_definitions<'a>(node: &'a YamlNode, definitions: &mut Vec<&'a YamlNode>, depth: usize) {
+fn collect_definitions<'a>(node: &'a YamlNode, definitions: &mut Definitions<'a>, depth: usize) {
     if matches!(
         node.kind,
         YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
@@ -561,16 +651,28 @@ fn collect_definitions<'a>(node: &'a YamlNode, definitions: &mut Vec<&'a YamlNod
         collect_definitions_in(node, definitions, depth);
     }
     if node.anchor.is_some() {
-        definitions.push(node);
+        definitions.nodes.push(node);
     }
 }
 
+/// What [`collect_definitions`] finds.
+#[derive(Default)]
+struct Definitions<'a> {
+    /// Every anchored node, in the order the walk completes them.
+    nodes: Vec<&'a YamlNode>,
+    /// Whether some included file put more than one document into the tree.
+    /// See [`reads_documents_sharing_a_file`].
+    documents_share_a_file: bool,
+}
+
 /// Collect the definitions among the children of the collection `node`.
-fn collect_definitions_in<'a>(
-    node: &'a YamlNode,
-    definitions: &mut Vec<&'a YamlNode>,
-    depth: usize,
-) {
+fn collect_definitions_in<'a>(node: &'a YamlNode, definitions: &mut Definitions<'a>, depth: usize) {
+    // Only a collection can be what a directory include read, so a scalar,
+    // which is most nodes, never pays for this look.
+    if node.source.is_some() && reads_documents_sharing_a_file(node) {
+        definitions.documents_share_a_file = true;
+    }
+
     with_stack_check(depth, || match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
             for (key, value) in pairs {
@@ -602,14 +704,16 @@ fn with_stack_check(depth: usize, descend: impl FnOnce()) {
 /// Which anchor definition each alias in a set of document roots refers to.
 ///
 /// An alias means the nearest definition of its name before it in document
-/// order, in the file the alias is written in. Most documents define every
-/// name once, and then the name and the file decide; a name lookup and one
-/// compare is all that common case costs. Only when some name is defined
-/// again, or on an include directive (whose anchor is written in a file only
-/// the walk knows), does the index walk the roots a second time, recording for
-/// each alias of such a name the definition in effect where it stands.
-/// Anchors never reach across a document boundary, so that walk starts afresh
-/// at every root.
+/// order, in the [`AnchorScope`] the alias is written in: its document of its
+/// file. Most documents define every name once, and then the name and the
+/// file decide; a name lookup and one compare is all that common case costs.
+/// Only when the file alone does not decide does the index walk the roots a
+/// second time, recording for each alias of such a name the definition in
+/// effect where it stands. That is a name defined again, one defined on an
+/// include directive (whose anchor is written in a file only the walk knows),
+/// and every name once an included file holds more than one document. Anchors
+/// never reach across a document boundary, so that walk starts afresh at
+/// every root.
 ///
 /// Nodes are told apart by address. The index borrows the tree for `'a`, so
 /// the tree cannot change or move while the index lives, and every recorded
@@ -621,8 +725,9 @@ pub(crate) struct AnchorIndex<'a> {
     /// Names defined exactly once, to that definition and the `file_id` of
     /// the file it is written in.
     unique: HashMap<&'a str, (DefinitionId, u32)>,
-    /// Names the ordering walk resolves: those defined more than once, and
-    /// those defined on an include directive.
+    /// Names the ordering walk resolves: those defined more than once, those
+    /// defined on an include directive, and all of them when an included file
+    /// holds more than one document.
     redefined: HashSet<&'a str>,
     /// Each alias of a redefined name, to the definition it refers to.
     alias_targets: HashMap<*const YamlNode, DefinitionId>,
@@ -633,10 +738,14 @@ pub(crate) struct AnchorIndex<'a> {
 impl<'a> AnchorIndex<'a> {
     /// Index every anchor definition and alias in `roots`.
     pub(crate) fn build(roots: &'a [YamlNode]) -> Self {
-        let mut index = AnchorIndex::default();
+        let mut definitions = Definitions::default();
         for root in roots {
-            collect_definitions(root, &mut index.definitions, 0);
+            collect_definitions(root, &mut definitions, 0);
         }
+        let mut index = AnchorIndex {
+            definitions: definitions.nodes,
+            ..AnchorIndex::default()
+        };
         for (id, definition) in index.definitions.iter().enumerate() {
             let name = definition.anchor.as_deref().unwrap_or_default();
             let file_id = definition.span.file_id;
@@ -644,7 +753,7 @@ impl<'a> AnchorIndex<'a> {
             // directive, not in the one its span is from (see
             // [`anchor_file`]). Only the walk knows which file that is.
             let defined_again = index.unique.insert(name, (id, file_id)).is_some();
-            if defined_again || definition.source.is_some() {
+            if defined_again || definition.source.is_some() || definitions.documents_share_a_file {
                 index.redefined.insert(name);
             }
         }
@@ -662,26 +771,28 @@ impl<'a> AnchorIndex<'a> {
     /// definitions again reproduces their ids.
     ///
     /// An `!include` grafts another file's nodes into the tree, and an anchor
-    /// belongs to the file it is written in. So the definition in effect is
-    /// kept per file: an included file that reuses a name neither takes over
-    /// the including file's aliases nor sees its definitions.
+    /// belongs to the document of the file it is written in. So the
+    /// definition in effect is kept per [`AnchorScope`]: an included file that
+    /// reuses a name neither takes over the including file's aliases nor sees
+    /// its definitions, and neither does a later document of a file a
+    /// directory include read.
     fn resolve_redefined(&mut self, roots: &'a [YamlNode]) {
         let mut next_id: DefinitionId = 0;
         for root in roots {
-            let mut in_effect: HashMap<(u32, &str), DefinitionId> = HashMap::new();
+            let mut in_effect: HashMap<(AnchorScope, &str), DefinitionId> = HashMap::new();
             walk_anchor_events(
                 root,
-                root.span.file_id,
+                AnchorScope::root(root),
                 &mut |event| match event {
-                    AnchorEvent::Defined(node, name, file_id) => {
+                    AnchorEvent::Defined(node, name, scope) => {
                         if self.redefined.contains(name) {
                             self.redefinitions.insert(node_address(node), next_id);
-                            in_effect.insert((file_id, name), next_id);
+                            in_effect.insert((scope, name), next_id);
                         }
                         next_id += 1;
                     }
-                    AnchorEvent::Alias(node, name) => {
-                        if let Some(&id) = in_effect.get(&(node.span.file_id, name)) {
+                    AnchorEvent::Alias(node, name, scope) => {
+                        if let Some(&id) = in_effect.get(&(scope, name)) {
                             self.alias_targets.insert(node_address(node), id);
                         }
                     }
@@ -692,7 +803,7 @@ impl<'a> AnchorIndex<'a> {
     }
 
     /// The definition the alias node `alias` refers to, or `None` when it is
-    /// not an alias or no definition of its name precedes it in its file.
+    /// not an alias or no definition of its name precedes it in its scope.
     pub(crate) fn resolve(&self, alias: &YamlNode) -> Option<DefinitionId> {
         let YamlNodeKind::Alias(name) = &alias.kind else {
             return None;
@@ -722,7 +833,8 @@ impl<'a> AnchorIndex<'a> {
     }
 
     /// Whether the ordering walk resolves `name`: it is defined more than once
-    /// in the indexed roots, or on an include directive.
+    /// in the indexed roots, or on an include directive, or an included file
+    /// holds more than one document.
     #[cfg(test)]
     fn is_redefined(&self, name: &str) -> bool {
         self.redefined.contains(name)

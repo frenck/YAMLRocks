@@ -16,9 +16,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
 
 use super::anchors::{
-    alias_paths_of, alias_target_path, build_anchor_map, collect_anchor_paths,
-    dangling_alias_counts, detached_clone, entry_file, find_anchor_path, path_precedes,
-    AnchorIndex, AnchorMap,
+    alias_paths_of, alias_target_path, build_anchor_map, collect_alias_addresses,
+    collect_anchor_paths, dangling_alias_counts, detached_clone, entry_file, find_anchor_path,
+    path_precedes, AnchorIndex, AnchorMap, AnchorScope,
 };
 use super::ast::{
     Comments, EmptyDocument, EmptyDocuments, HeadComment, IncludeSource, NodeStyle, YamlNode,
@@ -1362,13 +1362,16 @@ impl YAMLRocksNode {
         }
 
         // The checks above go by the document, but an anchor is scoped to the
-        // file it is written in. So make the alias, and undo it when it does
-        // not resolve in its own file, or when the anchor the node loses was
-        // what another alias still needs.
+        // document of the file it is written in. So make the alias, and undo
+        // it when it does not resolve there, or when the anchor or content the
+        // node loses was what another alias still needs.
         let (document_root, steps) =
             split_document_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
-        let before = dangling_alias_counts(document_root);
         let position_file = file_at(document_root, steps);
+        let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
+        let replaced = alias_addresses(node);
+        let before = dangling_alias_counts(document_root, &replaced);
+
         let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
         let old_kind = std::mem::replace(&mut node.kind, YamlNodeKind::Alias(name.clone()));
         let old_anchor = node.anchor.take(); // a node cannot be both an alias and an anchor
@@ -1379,19 +1382,33 @@ impl YAMLRocksNode {
             node.span.file_id = file_id;
         }
 
-        let after = dangling_alias_counts(document_root);
-        if let Some(dangling) = newly_dangling_alias(&before, &after) {
+        let new_alias = alias_addresses(descend_mut(document_root, steps).ok_or_else(stale_node)?);
+        let after = dangling_alias_counts(document_root, &new_alias);
+        let orphaned = newly_dangling_alias(&before, &after);
+        let resolves = {
+            let document_root = &*document_root;
+            let alias = steps
+                .iter()
+                .try_fold(document_root, child_ref)
+                .ok_or_else(stale_node)?;
+            AnchorIndex::build(std::slice::from_ref(document_root))
+                .resolve(alias)
+                .is_some()
+        };
+        if orphaned.is_some() || !resolves {
             let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
             node.kind = old_kind;
             node.anchor = old_anchor;
             node.span.file_id = old_file;
-            if dangling == name {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "no anchor '&{name}' is defined before this node in the file it is \
-                     written in"
-                )));
-            }
-            return Err(dangling_alias_error("replacing", &dangling));
+        }
+        if let Some(orphaned) = orphaned {
+            return Err(dangling_alias_error("replacing", &orphaned));
+        }
+        if !resolves {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "no anchor '&{name}' is defined before this node in the document and file it \
+                 is written in"
+            )));
         }
 
         let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
@@ -1526,6 +1543,10 @@ impl YAMLRocksNode {
             pyo3::exceptions::PyKeyError::new_err(format!("alias *{name} has no anchor to detach"))
         })?;
         let mut clone = detached_clone(target, &refs);
+        // The copy is written where the alias is, whichever file the
+        // definition came from: an anchor set on it, or an alias made inside
+        // it, belongs to that file.
+        place_in_file(&mut clone, node.span.file_id);
         clone.mark_modified();
         let slot = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
         *slot = clone;
@@ -2423,12 +2444,18 @@ fn replace_in_document(
         return Ok(());
     }
 
-    let before = dangling_alias_counts(document_root);
+    // The old value's aliases go with it, and the new value's are new, so
+    // each count leaves out the aliases in the value at the position (see
+    // [`dangling_alias_counts`]): only the ones around it are compared.
+    let replaced = alias_addresses(target);
+    let before = dangling_alias_counts(document_root, &replaced);
     let target = locate(document_root).ok_or_else(stale)?;
     let old = target.clone();
     replace_keeping_metadata(target, new_val);
 
-    let after = dangling_alias_counts(document_root);
+    let target = locate(document_root).ok_or_else(stale)?;
+    let replacing = alias_addresses(target);
+    let after = dangling_alias_counts(document_root, &replacing);
     let Some(name) = newly_dangling_alias(&before, &after) else {
         return Ok(());
     };
@@ -2760,11 +2787,19 @@ fn document_has_aliases(nodes: &[YamlNode]) -> bool {
     !aliases.is_empty()
 }
 
+/// The address of every alias node in `node`, itself included: the aliases a
+/// guard leaves out of its count when `node` is removed or replaced.
+fn alias_addresses(node: &YamlNode) -> std::collections::HashSet<*const YamlNode> {
+    let mut aliases = std::collections::HashSet::new();
+    collect_alias_addresses(node, &mut aliases);
+    aliases
+}
+
 /// The name of an alias that dangles in `after` and did not in `before`: a name
-/// with more dangling aliases in some file than it had.
+/// with more dangling aliases in some scope than it had.
 fn newly_dangling_alias(
-    before: &HashMap<(u32, String), usize>,
-    after: &HashMap<(u32, String), usize>,
+    before: &HashMap<(AnchorScope, String), usize>,
+    after: &HashMap<(AnchorScope, String), usize>,
 ) -> Option<String> {
     after
         .iter()
@@ -2823,13 +2858,11 @@ fn del_child(
     let mut doc = write_unchanged(root, revision)?;
     let (document_root, inner) = split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
     // Guard against orphaning an alias: if the document has aliases, snapshot
-    // the tree and the aliases already dangling, delete, then roll back if the
-    // delete leaves a *newly* dangling `*alias`. Aliases never reach across
-    // documents, so this document is the whole of what to check.
-    let snapshot = document_has_aliases(std::slice::from_ref(document_root)).then(|| {
-        let before = dangling_alias_counts(document_root);
-        (document_root.clone(), before)
-    });
+    // the tree, delete, then roll back if the delete leaves a *newly* dangling
+    // `*alias`. Aliases never reach across documents, so this document is the
+    // whole of what to check.
+    let snapshot =
+        document_has_aliases(std::slice::from_ref(document_root)).then(|| document_root.clone());
     let node = descend_mut(document_root, inner).ok_or_else(stale)?;
     let leading_blank_lines =
         first_entry(&mut node.kind).map(|entry| place_comments_mut(entry).blank_before);
@@ -2904,14 +2937,41 @@ fn del_child(
     // emits each surviving node's own comments, so the rest stays comment-preserving.
     node.mark_modified();
 
-    if let Some((snapshot, before)) = snapshot {
-        let after = dangling_alias_counts(document_root);
+    if let Some(snapshot) = snapshot {
+        // The aliases dangling before, counted on the snapshot without those
+        // in the removed entries: their going away must not make up for a
+        // survivor the delete orphans.
+        let mut removed_aliases = std::collections::HashSet::new();
+        if let Some(container) = inner.iter().try_fold(&snapshot, child_ref) {
+            for entry in removed_entries(container, &removed) {
+                collect_alias_addresses(entry, &mut removed_aliases);
+            }
+        }
+        let before = dangling_alias_counts(&snapshot, &removed_aliases);
+        let after = dangling_alias_counts(document_root, &std::collections::HashSet::new());
         if let Some(name) = newly_dangling_alias(&before, &after) {
             *document_root = snapshot;
             return Err(dangling_alias_error("deleting", &name));
         }
     }
     Ok(())
+}
+
+/// The nodes of the entries at `positions` of the collection `container`: the
+/// key and value of a mapping's pairs, a sequence's items.
+fn removed_entries<'a>(container: &'a YamlNode, positions: &[usize]) -> Vec<&'a YamlNode> {
+    match &container.kind {
+        YamlNodeKind::Mapping(pairs) => positions
+            .iter()
+            .filter_map(|&position| pairs.get(position))
+            .flat_map(|(key, value)| [key, value])
+            .collect(),
+        YamlNodeKind::Sequence(items) => positions
+            .iter()
+            .filter_map(|&position| items.get(position))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Remove the pairs at `positions`, in ascending order, in one pass however

@@ -295,18 +295,7 @@ REEMIT_BASELINE = pathlib.Path(__file__).with_name(
     "yaml_test_suite_reemit_baseline.txt"
 )
 _REEMIT_DIFFERENT = reemit.read_baseline(REEMIT_BASELINE)
-_ONLY_EMPTY_DOCUMENTS = (
-    "a stream of only empty documents re-emits as nothing, so its documents are lost"
-)
-REEMIT_CHANGES_DATA: dict[str, str] = {
-    "6XDY": _ONLY_EMPTY_DOCUMENTS,
-    "DK95/07": _ONLY_EMPTY_DOCUMENTS,
-    "MUS6/02": _ONLY_EMPTY_DOCUMENTS,
-    "MUS6/03": _ONLY_EMPTY_DOCUMENTS,
-    "MUS6/04": _ONLY_EMPTY_DOCUMENTS,
-    "MUS6/05": _ONLY_EMPTY_DOCUMENTS,
-    "MUS6/06": _ONLY_EMPTY_DOCUMENTS,
-}
+REEMIT_CHANGES_DATA: dict[str, str] = {}
 
 
 def _reemit_params() -> list:

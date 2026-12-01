@@ -217,8 +217,9 @@ pub fn is_include_tag(tag: Option<&str>) -> bool {
 /// it, and with it the stream's document count, the moment the stream is
 /// rebuilt from the tree. The root that follows a run of empty documents
 /// carries that run instead, and the last root also carries any that end the
-/// stream. A stream that holds only empty documents has no root to carry them;
-/// it always re-emits from its cached source, since there is nothing to edit.
+/// stream. A stream that holds only empty documents has no root to carry them,
+/// so the stream keeps them itself (see `ComposedStream`), and so does the
+/// round-trip document composed from it.
 #[derive(Debug, Clone, Default)]
 pub struct EmptyDocuments {
     /// The empty documents directly before this root, in source order.

@@ -87,16 +87,30 @@ pub fn emit_stream_with(stream: &ComposedStream, null_style: NullStyle) -> Vec<u
     if !stream.roots.is_empty() {
         return emit_roundtrip_all_with(&stream.roots, null_style);
     }
-    if stream.empty_documents.is_empty() {
-        return Vec::new();
+
+    emit_rootless_stream(&stream.empty_documents, stream.leading_bom)
+}
+
+/// Emit a stream that has no root, only `empty_documents` (see
+/// [`ComposedStream`]), behind a byte order mark when `leading_bom` says the
+/// source had one. Their verbatim text holds nothing to render a null in, so
+/// no null style is needed.
+pub fn emit_rootless_stream(empty_documents: &[EmptyDocument], leading_bom: bool) -> Vec<u8> {
+    // A stream of nothing but a byte order mark still has that mark.
+    if empty_documents.is_empty() {
+        return if leading_bom {
+            BOM.to_vec()
+        } else {
+            Vec::new()
+        };
     }
 
-    let mut emitter = RoundTripEmitter::new(null_style, DumpConfig::default());
-    if stream.leading_bom {
+    let mut emitter = RoundTripEmitter::new(NullStyle::default(), DumpConfig::default());
+    if leading_bom {
         emitter.buf.extend_from_slice(BOM);
     }
     let mut stream_end = StreamEnd::Nothing;
-    for document in &stream.empty_documents {
+    for document in empty_documents {
         stream_end = emitter.emit_empty_document(document, stream_end);
     }
     emitter.finish()

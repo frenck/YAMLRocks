@@ -570,39 +570,10 @@ KNOWN_INVALID.update(
 #: A burn-down list, see the header of the file.
 REEMIT_BASELINE = pathlib.Path(__file__).with_name("reemit_baseline.txt")
 
-_ONLY_EMPTY_DOCUMENTS = (
-    "a stream of only empty documents (a bare `---`, or comments) re-emits as "
-    "nothing, so its empty document is lost"
-)
-
 #: Files whose tree re-emit does not read back as the same data: real bugs,
 #: listed with what goes wrong. Each is a strict xfail, so a fix fails the suite
 #: until its entry is removed.
-REEMIT_CHANGES_DATA: dict[str, str] = dict.fromkeys(
-    (
-        "ansible/dev-sec-hardening/roles/apache_hardening/vars/main.yml",
-        "ansible/dev-sec-hardening/roles/windows_hardening/tasks/account.yml",
-        "ansible/dev-sec-hardening/roles/windows_hardening/tasks/user_rights.yml",
-        "ansible/geerlingguy-docker/vars/main.yml",
-        "ansible/prometheus-community/roles/process_exporter/molecule/default/molecule.yml",
-        "cloudfoundry/bosh-deployment/azure/use-managed-disks.yml",
-        "cloudfoundry/bosh-deployment/bosh-lite-grootfs.yml",
-        "cloudfoundry/bosh-deployment/bosh-lite-runc.yml",
-        "cloudfoundry/bosh-deployment/experimental/dns-addon-with-api-certificates.yml",
-        "cloudfoundry/bosh-deployment/local-dns.yml",
-        "cloudfoundry/bosh-deployment/misc/blobstore-tls.yml",
-        "cloudfoundry/cf-deployment/operations/experimental/add-cflinuxfs5.yml",
-        "home-assistant/bachya/hass/settings/conf/panel-iframe.yaml",  # codespell:ignore hass
-        "home-assistant/bachya/hass/settings/scenes.yaml",  # codespell:ignore hass
-        "home-assistant/basnijholt/includes/timers.yaml",
-        "home-assistant/frenck/secrets.fake.yaml",
-        "kubernetes/kubespray/inventory/sample/group_vars/all/containerd.yml",
-        "kubernetes/kubespray/inventory/sample/group_vars/all/offline.yml",
-        "kubernetes/kubespray/inventory/sample/group_vars/k8s_cluster/k8s-net-custom-cni.yml",
-        "kubernetes/kubespray/roles/container-engine/containerd/handlers/reset.yml",
-    ),
-    _ONLY_EMPTY_DOCUMENTS,
-)
+REEMIT_CHANGES_DATA: dict[str, str] = {}
 
 #: Files the round-trip composer accepts but the data comparison cannot read,
 #: because the fast decoder rightly rejects them. Strict xfails as well.

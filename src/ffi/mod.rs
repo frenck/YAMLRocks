@@ -1244,6 +1244,18 @@ fn loads_roundtrip(
         (nodes, Vec::new(), Vec::new())
     };
 
+    // A stream of only empty documents (`---\n`, `--- # note\n`) has no root
+    // to carry them, and the roots are all either branch above hands back. The
+    // document keeps them itself, so its tree still holds every document. Such
+    // a stream is nothing but markers, directives and comments, so composing it
+    // once more costs next to nothing, and a stream with a root never pays.
+    let rootless = if nodes.is_empty() {
+        composer::compose_stream_with(input, parse_options)
+            .map_err(|e| errors::parse_error(py, &e, None))?
+    } else {
+        composer::ComposedStream::default()
+    };
+
     // Round-trip intentionally returns a `YAMLRocksDocument` even for empty or
     // comment-only input: the fast and annotated paths drop to `None` because
     // there is no value, but round-trip must keep the source and comments so it
@@ -1274,6 +1286,7 @@ fn loads_roundtrip(
     let emit_schema = if upgrade { Schema::Yaml12 } else { yaml_schema };
     let doc = YAMLRocksDocument::with_file_map(nodes, file_map, file_sources)
         .with_source(input.to_owned())
+        .with_rootless_stream(rootless.empty_documents, rootless.leading_bom)
         .with_null_style(null_style)
         .with_double_quotes(double_quotes)
         .with_upgraded(upgrade)

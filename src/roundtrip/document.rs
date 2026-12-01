@@ -20,10 +20,11 @@ use super::anchors::{
     find_anchor_path, path_precedes, AnchorIndex, AnchorMap,
 };
 use super::ast::{
-    Comments, EmptyDocuments, HeadComment, IncludeSource, NodeStyle, YamlNode, YamlNodeKind,
+    Comments, EmptyDocument, EmptyDocuments, HeadComment, IncludeSource, NodeStyle, YamlNode,
+    YamlNodeKind,
 };
 use super::emit;
-use super::emit::{emit_roundtrip_all_with, emit_roundtrip_with};
+use super::emit::{emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with};
 use super::value::{
     assigned_scalar, node_to_python_key, node_to_python_with, python_to_node, ObjectCache,
     ScalarTarget,
@@ -142,6 +143,15 @@ pub struct YAMLRocksDocument {
     /// modified flags track, so [`root_bytes`](Self::root_bytes) asks this
     /// instead of looking at every directive on each call.
     directive_edited: bool,
+    /// The empty documents of a stream without a single root, which has no
+    /// root to carry them (see [`ComposedStream`]). Always empty when there
+    /// are roots.
+    ///
+    /// [`ComposedStream`]: super::composer::ComposedStream
+    rootless_empty_documents: Vec<EmptyDocument>,
+    /// Whether a stream without a root started with a byte order mark. A root
+    /// records that itself ([`YamlNode::leading_bom`]).
+    rootless_leading_bom: bool,
 }
 
 /// Borrow a round-trip document for reading.
@@ -610,6 +620,8 @@ impl YAMLRocksDocument {
             resolve_timestamps: false,
             revision: 0,
             directive_edited: false,
+            rootless_empty_documents: Vec::new(),
+            rootless_leading_bom: false,
         }
     }
 
@@ -633,11 +645,26 @@ impl YAMLRocksDocument {
             resolve_timestamps: false,
             revision: 0,
             directive_edited: false,
+            rootless_empty_documents: Vec::new(),
+            rootless_leading_bom: false,
         }
     }
 
     pub fn with_source(mut self, source: String) -> Self {
         self.source = Some(source);
+        self
+    }
+
+    /// Keep the empty documents of a stream that has no root, and whether it
+    /// started with a byte order mark, so the stream re-emits from the tree
+    /// with every document its source had.
+    pub fn with_rootless_stream(
+        mut self,
+        empty_documents: Vec<EmptyDocument>,
+        leading_bom: bool,
+    ) -> Self {
+        self.rootless_empty_documents = empty_documents;
+        self.rootless_leading_bom = leading_bom;
         self
     }
 
@@ -728,6 +755,10 @@ impl YAMLRocksDocument {
     /// Always as a stream, even for one root: the empty documents around it
     /// are part of the stream, not of the root.
     fn emit_nodes(&self) -> Vec<u8> {
+        if self.nodes.is_empty() {
+            return emit_rootless_stream(&self.rootless_empty_documents, self.rootless_leading_bom);
+        }
+
         emit_roundtrip_all_with(&self.nodes, self.null_style)
     }
 }

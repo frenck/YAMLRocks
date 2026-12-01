@@ -2,6 +2,7 @@
 
 import pytest
 
+import reemit
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -324,3 +325,56 @@ def test_resolved_root_keeps_its_streams_empty_documents(
     assert b"part note" not in output
     for marker in markers:
         assert marker in output
+
+
+ROOTLESS_STREAMS = [
+    b"---",
+    b"---\n",
+    b"---\n---\n",
+    b"--- # note\n",
+    b"# head\n---\n",
+    b"---\n# only a comment\n",
+    b"---\n...\n",
+    b"---\n# c\n...\n---\n",
+    b"%YAML 1.2\n---\n",
+    b"---\n...\n%YAML 1.2\n---\n...\n",
+    b"--- \n",
+    b"---  \n--- \n",
+    b"---\r\n",
+    b"---\r\n---\r\n",
+    b"\xef\xbb\xbf---\n",
+    b"\xef\xbb\xbf# head\n---\n# tail\n",
+]
+
+
+@pytest.mark.parametrize("source", ROOTLESS_STREAMS)
+@pytest.mark.parametrize("option", [RT, INCLUDES], ids=["plain", "includes"])
+def test_stream_without_a_root_reemits_from_the_tree(source, option, include_dir):
+    """A stream of only empty documents rendered from its tree is its source again."""
+    doc = yamlrocks.loads(source, option=option, include_dir=str(include_dir))
+
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize("source", ROOTLESS_STREAMS)
+def test_upgraded_stream_without_a_root_reemits_from_the_tree(source):
+    """An upgraded stream of only empty documents renders from its tree as `to_yaml` does."""
+    doc = yamlrocks.loads(source, option=RT | yamlrocks.OPT_UPGRADE_1_1)
+
+    output = reemit.emit_from_tree(doc)
+
+    assert output == doc.to_yaml()
+    assert yamlrocks.loads_all(output) == yamlrocks.loads_all(source)
+
+
+def test_saved_stream_without_a_root_keeps_its_documents(tmp_path):
+    """`save()` writes a stream of only empty documents back as it was."""
+    source = b"# timers\n---\n# none yet\n"
+    path = tmp_path / "timers.yaml"
+    path.write_bytes(source)
+    doc = yamlrocks.load(str(path), option=INCLUDES)
+
+    doc.save(str(tmp_path / "copy.yaml"))
+
+    assert (tmp_path / "copy.yaml").read_bytes() == source
+    assert reemit.emit_from_tree(doc) == source

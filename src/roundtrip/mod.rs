@@ -1,6 +1,7 @@
 pub(crate) mod anchors;
 pub mod ast;
 pub mod composer;
+pub mod data_rules;
 pub mod document;
 pub mod emit;
 pub mod tree;

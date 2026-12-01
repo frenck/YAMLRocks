@@ -80,6 +80,14 @@ and `document.rs` backs the Python `YAMLRocksDocument`/`YAMLRocksDocumentView` t
 document returns its original source verbatim; only changed nodes are
 re-rendered. `upgrade.rs` implements `yamlrocks.upgrade()` on top of this AST.
 
+The composer also serves `OPT_ANNOTATED`, which needs the source spans the
+`Value` tree omits but hands the document over as data, so it must reject what
+`loads` rejects. Besides the shared grammar and stream rules, it then holds the
+document to the decoder's data rules (`data_rules.rs`): the alias expansion
+budget, and complex keys under `OPT_REJECT_COMPLEX_KEYS`. They are checked as
+the composer's walk reaches each alias and key, so the error is the decoder's,
+at the same position, without decoding the input a second time.
+
 ## Zero-copy scalar borrowing
 
 Scalars are borrowed from the input buffer wherever possible. The scanner returns
@@ -150,7 +158,9 @@ Untrusted input is bounded at several points (see [security](/reference/security
   preventing stack exhaustion from deeply nested input.
 - **Alias expansion** is bounded by a node budget, `MAX_NODES = 10_000_000` in
   `src/decode/mod.rs`. Expansion is measured before an alias is cloned, so a
-  "billion laughs" document is rejected instead of exhausting memory.
+  "billion laughs" document is rejected instead of exhausting memory. An
+  annotated load charges the same budget as the composer reads each alias
+  (`src/roundtrip/data_rules.rs`), and refuses the same documents.
 - **Include cycles** are rejected in `src/include/mod.rs`.
 - **No arbitrary object construction**: tags never instantiate Python objects.
   Unknown tags keep their underlying scalar unless a `tag_handler` or

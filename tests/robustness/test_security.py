@@ -70,6 +70,90 @@ def test_billion_laughs_is_rejected():
         yamlrocks.loads(_alias_bomb(width=10, depth=10))
 
 
+# Alias bombs on the paths that read through the composer and hand the result
+# over as data. They must be refused like `loads` refuses them: the same class
+# and message, at the same alias. Each entry is the input and the 1-based line
+# and column `loads` reports.
+_LAUGHS = _alias_bomb(width=9, depth=10).decode()
+_DOUBLING = "l0: &l0 {x: 1}\n" + "".join(
+    f"l{i}: &l{i} {{a: *l{i - 1}, b: *l{i - 1}}}\n" for i in range(1, 41)
+)
+_DATA_PATH_BOMBS = {
+    "billion laughs": (_LAUGHS, 8, 10),
+    "doubling mappings": (_DOUBLING, 21, 24),
+    # A wide anchor, so the budget trips after some ten thousand aliases: the
+    # composer builds each alias as a node before it is charged, and a narrow
+    # anchor would need a million of them, which runs into the memory cap.
+    "wide and shallow": (
+        "b: &b [" + ", ".join(["1"] * 1000) + "]\nrefs:\n" + "- *b\n" * 20_000,
+        9_993,
+        3,
+    ),
+    # The same on one line, where finding each alias's column must not mean
+    # counting the line from its start.
+    "on one line": (
+        "b: &b ["
+        + ", ".join(["1"] * 1000)
+        + "]\nrefs: ["
+        + ", ".join(["*b"] * 20_000)
+        + "]\n",
+        2,
+        39_968,
+    ),
+    "in a mapping key": (_LAUGHS + "? *a9\n: v\n", 8, 10),
+    "in a second document": ("ok: 1\n---\n" + _LAUGHS, 10, 10),
+}
+_DATA_PATH_OPTIONS = {
+    "annotated": yamlrocks.OPT_ANNOTATED,
+    "annotated, complex keys rejected": yamlrocks.OPT_ANNOTATED
+    | yamlrocks.OPT_REJECT_COMPLEX_KEYS,
+    "annotated, duplicate keys rejected": yamlrocks.OPT_ANNOTATED
+    | yamlrocks.OPT_DUPLICATE_KEYS_ERROR,
+    "secrets, complex keys rejected": yamlrocks.OPT_SECRETS
+    | yamlrocks.OPT_REJECT_COMPLEX_KEYS,
+}
+
+
+@pytest.mark.parametrize("bomb", _DATA_PATH_BOMBS)
+@pytest.mark.parametrize("option", _DATA_PATH_OPTIONS)
+def test_alias_bomb_is_refused_on_the_annotated_path_like_loads(bomb, option, tmp_path):
+    """An alias bomb on an annotated or strict tag load raises the error loads raises, at the same alias."""
+    source, line, column = _DATA_PATH_BOMBS[bomb]
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as err:
+        yamlrocks.loads(source, option=_DATA_PATH_OPTIONS[option], include_dir=tmp_path)
+    assert str(err.value) == (
+        "document expands to too many nodes (possible alias bomb) "
+        f"at line {line}, column {column}"
+    )
+    assert (err.value.line, err.value.column, err.value.file) == (line, column, None)
+
+
+@pytest.mark.parametrize("bomb", ["billion laughs", "doubling mappings"])
+def test_alias_bomb_is_refused_by_annotated_loads_all(bomb):
+    """loads_all in annotated mode refuses an alias bomb at the alias loads names."""
+    source, line, column = _DATA_PATH_BOMBS[bomb]
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as err:
+        yamlrocks.loads_all(source, option=yamlrocks.OPT_ANNOTATED)
+    assert (err.value.line, err.value.column) == (line, column)
+
+
+def test_compat_reports_the_second_document_before_a_bomb_in_it():
+    """Under PyYAML compat the second document is the error, not the bomb inside it."""
+    source = _DATA_PATH_BOMBS["in a second document"][0]
+    option = yamlrocks.OPT_ANNOTATED | yamlrocks.OPT_PYYAML_COMPAT
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match="single document") as err:
+        yamlrocks.loads(source, option=option)
+    assert (err.value.line, err.value.column) == (2, 1)
+
+
+def test_annotated_aliases_below_the_budget_still_share_one_object():
+    """Heavy but legitimate aliasing loads in annotated mode, each alias the anchor's object."""
+    source = _alias_bomb(width=10, depth=6).decode()
+    data = yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED)
+    assert data == yamlrocks.loads(source)
+    assert data["a5"][0] is data["a4"]
+
+
 def test_modest_aliases_still_work():
     """Reasonable, non-pathological alias use is unaffected by the guard."""
     src = b"base: &b {x: 1, y: 2}\nuse1: *b\nuse2: *b\nuse3: *b\n"

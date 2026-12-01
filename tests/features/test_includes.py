@@ -7,6 +7,7 @@ import re
 
 import pytest
 
+import reemit
 import yamlrocks
 
 RT_INC = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES
@@ -992,6 +993,75 @@ def test_an_empty_named_file_takes_an_edit(tmp_path):
 
     assert _saved(doc) == ["empty.yaml"]
     assert _read_files(tmp_path, files) == {**files, "d/empty.yaml": "k: 1\n"}
+
+
+# -- Included files without content --------------------------------------------
+#
+# A file with no document root reads as an empty mapping through an include.
+# Written back, it must stay without a root: a `{}` reads the same through the
+# include, but turns a file that reads as nothing on its own into a mapping.
+
+#: Files that hold no document root.
+ROOTLESS_FILES = {
+    "empty": "",
+    "only a newline": "\n",
+    "only a comment": "# nothing here yet\n",
+}
+
+#: The ways a rootless file is included: the root file, the included file's
+#: name, and the path to the empty mapping it reads as.
+ROOTLESS_INCLUDES = {
+    "mapping value": ("a: !include e.yaml\n", "e.yaml", ("a",)),
+    "sequence item": ("- !include e.yaml\n- 2\n", "e.yaml", (0,)),
+    "named directory": ("a: !include_dir_named d\n", "d/e.yaml", ("a", "e")),
+}
+
+
+@pytest.mark.parametrize("include", ROOTLESS_INCLUDES)
+@pytest.mark.parametrize("text", ROOTLESS_FILES)
+def test_a_rootless_file_renders_from_the_tree_as_it_was(tmp_path, text, include):
+    """An included file without a root renders from the tree as its own text, without a `{}`."""
+    root, name, _ = ROOTLESS_INCLUDES[include]
+    files = {"root.yaml": root, name: ROOTLESS_FILES[text]}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    rendered = reemit.emit_includes_from_tree(doc)
+    assert {os.path.basename(path): data for path, data in rendered.items()} == {
+        "e.yaml": files[name].encode()
+    }
+
+
+@pytest.mark.parametrize("include", ROOTLESS_INCLUDES)
+@pytest.mark.parametrize("text", ROOTLESS_FILES)
+def test_an_undone_edit_leaves_a_rootless_file_as_it_was(tmp_path, text, include):
+    """An edit undone inside a file without a root writes the file back as it was."""
+    root, name, path = ROOTLESS_INCLUDES[include]
+    files = {"root.yaml": root, name: ROOTLESS_FILES[text]}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    _at(doc, path)["k"] = 1
+    del _at(doc, path)["k"]
+
+    assert _includes_map(doc) == {"e.yaml": files[name]}
+    yamlrocks.dump_includes(doc)
+    assert _read_files(tmp_path, files) == files
+    assert _saved(doc) == ["e.yaml"]
+    assert _read_files(tmp_path, files) == files
+    assert yamlrocks.loads((tmp_path / name).read_bytes()) is None
+
+
+@pytest.mark.parametrize("text", ROOTLESS_FILES)
+def test_an_edit_lands_after_the_text_of_a_rootless_file(tmp_path, text):
+    """A key written into a file without a root goes after the text it had."""
+    files = {"root.yaml": "a: !include e.yaml\n", "e.yaml": ROOTLESS_FILES[text]}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["k"] = 1
+
+    assert _saved(doc) == ["e.yaml"]
+    edited = ROOTLESS_FILES[text] + "k: 1\n"
+    assert _read_files(tmp_path, files) == {**files, "e.yaml": edited}
 
 
 def test_removing_a_merged_key_rewrites_the_file_it_came_from(tmp_path):

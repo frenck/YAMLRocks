@@ -1528,11 +1528,11 @@ impl IncludedFile<'_> {
         match self {
             Self::Directive { stream, inner } => {
                 let roots = file_roots(directive_root(inner), *stream);
-                emit_file(&roots, *stream)
+                emit_file(roots, *stream)
             }
             Self::Content { content, stream } => {
                 let roots = file_roots(content.to_root(), *stream);
-                emit_file(&roots, *stream)
+                emit_file(roots, *stream)
             }
             Self::Member(file) => file.emit(),
         }
@@ -1547,26 +1547,51 @@ fn rewritten(stream: Option<&IncludedStream>) -> bool {
 
 /// The text of a file written from `roots`, after the text of a file that
 /// held no root, if it was one (see [`IncludedStream::rootless_text`]).
-fn emit_file(roots: &[YamlNode], stream: Option<&IncludedStream>) -> Vec<u8> {
-    let rootless_text = stream.map_or("", |stream| &stream.rootless_text);
-    after_rootless_text(
-        rootless_text,
-        emit_roundtrip_all_with(roots, NullStyle::Null),
-    )
+fn emit_file(roots: Vec<YamlNode>, stream: Option<&IncludedStream>) -> Vec<u8> {
+    let rootless_text = stream.and_then(|stream| stream.rootless_text.as_deref());
+    after_rootless_text(rootless_text, roots, |roots| {
+        emit_roundtrip_all_with(&roots, NullStyle::Null)
+    })
 }
 
-/// `emitted` after `rootless_text`, on a line of its own.
-fn after_rootless_text(rootless_text: &str, emitted: Vec<u8>) -> Vec<u8> {
-    if rootless_text.is_empty() {
-        return emitted;
+/// The text of a file written as `roots` by `emit`, after `rootless_text`
+/// on a line of its own when the file held no root.
+///
+/// Such a file reads as an empty mapping. While its content still is one, the
+/// file is written as just its own text: a `{}` after it would read the same
+/// through the include, but turn a file that read as nothing into one that
+/// reads as a mapping.
+fn after_rootless_text(
+    rootless_text: Option<&str>,
+    roots: Vec<YamlNode>,
+    emit: impl FnOnce(Vec<YamlNode>) -> Vec<u8>,
+) -> Vec<u8> {
+    let Some(rootless_text) = rootless_text else {
+        return emit(roots);
+    };
+
+    if matches!(roots.as_slice(), [root] if is_bare_empty_mapping(root)) {
+        return rootless_text.as_bytes().to_vec();
     }
 
     let mut bytes = rootless_text.as_bytes().to_vec();
-    if !bytes.ends_with(b"\n") && !bytes.ends_with(b"\r") {
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") && !bytes.ends_with(b"\r") {
         bytes.push(b'\n');
     }
-    bytes.extend(emitted);
+    bytes.extend(emit(roots));
     bytes
+}
+
+/// Whether `node` is an empty mapping with nothing else to write: no tag, no
+/// anchor and no comments.
+fn is_bare_empty_mapping(node: &YamlNode) -> bool {
+    let comments = &node.comments;
+    matches!(&node.kind, YamlNodeKind::Mapping(pairs) if pairs.is_empty())
+        && node.tag.is_none()
+        && node.anchor.is_none()
+        && comments.head.is_empty()
+        && comments.inline.is_none()
+        && comments.foot.is_empty()
 }
 
 /// What a file that holds content holds.
@@ -1753,21 +1778,23 @@ impl<'a> MemberFile<'a> {
             empty.after.append(&mut carried);
         }
 
-        // With no document left, the stream is only its empty documents.
-        let stream = ComposedStream {
-            roots,
-            empty_documents: carried,
-            leading_bom: false,
-        };
-
         // Only an empty `_named` file has root-less text: its one document is
         // the empty mapping it stands for.
         let rootless_text = self
             .member
             .documents
             .first()
-            .map_or("", |document| &document.stream.rootless_text);
-        after_rootless_text(rootless_text, emit_stream_with(&stream, NullStyle::Null))
+            .and_then(|document| document.stream.rootless_text.as_deref());
+
+        after_rootless_text(rootless_text, roots, |roots| {
+            // With no document left, the stream is only its empty documents.
+            let stream = ComposedStream {
+                roots,
+                empty_documents: carried,
+                leading_bom: false,
+            };
+            emit_stream_with(&stream, NullStyle::Null)
+        })
     }
 
     /// The root `document` is written as, holding `entries`, or `None` for a

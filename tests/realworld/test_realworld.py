@@ -617,19 +617,7 @@ REEMIT_SOURCE_UNREADABLE: dict[str, str] = {
 #: Included files whose write-back from the tree reads back as different data,
 #: by ``ecosystem/repo/path``. The include-graph test asserts each still does,
 #: so a fix shows up as a failure that removes the entry.
-INCLUDE_REEMIT_CHANGES_DATA: dict[str, str] = {
-    **dict.fromkeys(
-        (
-            "home-assistant/bahnburner/configuration/device_tracker.yaml",
-            "home-assistant/bahnburner/configuration/lock.yaml",
-            "home-assistant/bahnburner/configuration/logbook.yaml",
-            "home-assistant/bahnburner/configuration/recorder.yaml",
-        ),
-        "an included file without content (blank or only comments) is read as "
-        "an empty mapping, so it writes back as `{}`",
-    ),
-    "home-assistant/basnijholt/includes/timers.yaml": _ONLY_EMPTY_DOCUMENTS,
-}
+INCLUDE_REEMIT_CHANGES_DATA: dict[str, str] = {}
 
 
 def _is_chart_template(path: pathlib.Path) -> bool:
@@ -939,7 +927,12 @@ else:
                 continue
 
             # An included file renders the same way on its own, so the
-            # standalone baseline covers it.
+            # standalone baseline covers it. Not the other way around: a file
+            # without a root keeps its text through an include, where on its
+            # own it does not, so matching here leaves its entry in place.
+            if emitted == raw:
+                continue
+
             reemit.assert_reemitted(
                 raw,
                 emitted,

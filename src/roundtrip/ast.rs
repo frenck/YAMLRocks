@@ -629,8 +629,9 @@ pub struct IncludedStream {
     /// The whole text of a file that holds no document root: only comments,
     /// directives or empty documents, none of which has a node to keep it.
     /// Content written into the file goes after it, so the file keeps every
-    /// byte it had. Empty for a file with a root.
-    pub rootless_text: String,
+    /// byte it had. `None` for a file with a root, and `Some` even for an
+    /// empty file, which has no text but no root either.
+    pub rootless_text: Option<String>,
     /// Whether the file is written back although no edit reached its content,
     /// like when the YAML 1.1 upgrade rewrote one of its later documents, or
     /// its layout only the lenient reader accepts.
@@ -657,7 +658,7 @@ impl IncludedStream {
             && !self.explicit_start
             && self.root_directive.is_none()
             && self.later_documents.is_empty()
-            && self.rootless_text.is_empty()
+            && self.rootless_text.is_none()
     }
 }
 

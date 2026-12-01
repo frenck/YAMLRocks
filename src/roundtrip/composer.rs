@@ -1442,7 +1442,21 @@ impl<'input> Composer<'input> {
         // Exact end line/column, derived from the exact end byte offset. Unlike
         // `YamlNode::end`, this is correct for quoted and escaped scalars (it
         // lands past the closing quote, not at the unescaped value's length).
-        let (end_line, end_column) = self.end_position(node.end_offset);
+        //
+        // An alias ends where it starts, a position the scanner already placed.
+        // Taking that position skips counting the line from its start, which on
+        // one long line of aliases (an alias bomb written as one flow sequence)
+        // would cost the line's length per alias.
+        let (end_line, end_column) = if matches!(node.kind, YamlNodeKind::Alias(_)) {
+            debug_assert_eq!(
+                (span.line, span.column),
+                self.end_position(span.offset),
+                "the scanner and the composer place a position alike"
+            );
+            (span.line, span.column)
+        } else {
+            self.end_position(node.end_offset)
+        };
         node.end_line = end_line;
         node.end_column = end_column;
 

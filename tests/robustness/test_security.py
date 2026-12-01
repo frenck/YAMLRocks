@@ -89,6 +89,17 @@ _DATA_PATH_BOMBS = {
         9_993,
         3,
     ),
+    # The same on one line, where finding each alias's column must not mean
+    # counting the line from its start.
+    "on one line": (
+        "b: &b ["
+        + ", ".join(["1"] * 1000)
+        + "]\nrefs: ["
+        + ", ".join(["*b"] * 20_000)
+        + "]\n",
+        2,
+        39_968,
+    ),
     "in a mapping key": (_LAUGHS + "? *a9\n: v\n", 8, 10),
     "in a second document": ("ok: 1\n---\n" + _LAUGHS, 10, 10),
 }

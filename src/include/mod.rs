@@ -4,8 +4,8 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::parser::ParseOptions;
 use crate::roundtrip::ast::{
-    DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout, IncludeSource, Included,
-    IncludedDirectory, IncludedStream, MemberDocument, NodeTag, YamlNode, YamlNodeKind,
+    Comments, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout, IncludeSource,
+    Included, IncludedDirectory, IncludedStream, MemberDocument, NodeTag, YamlNode, YamlNodeKind,
 };
 use crate::roundtrip::composer::compose_with_file_id;
 use crate::roundtrip::emit::UnstorableEdit;
@@ -417,11 +417,12 @@ impl IncludeResolver {
         // Remember the directive so it can be rewritten into its parent file.
         resolved.source = Some(IncludeSource {
             tag: directive_tag(node, "!include"),
-            target: filename,
+            target: filename.into_boxed_str(),
             target_style: target_style(node),
             target_file_id: NonZeroU32::new(file_id),
             // Replayed when the included file itself is written back.
             included: Included::file(file_stream),
+            comments: directive_comments(node),
         });
         Ok(resolved)
     }
@@ -971,6 +972,22 @@ fn target_style(node: &YamlNode) -> ScalarStyle {
     }
 }
 
+/// The comments around the directive `node` holds, for the [`IncludeSource`]
+/// that records it. The resolved node carries the comments of its content,
+/// so these would be lost with the directive's own node. Only the trivia of
+/// the directive's place is kept, the same that an edit replacing a value
+/// keeps; `None` when there is none of it.
+fn directive_comments(node: &YamlNode) -> Option<Box<Comments>> {
+    let mut comments = Comments::default();
+    comments.adopt_position_from(node.comments.clone());
+
+    let has_any = comments.blank_before > 0
+        || !comments.head.is_empty()
+        || comments.inline.is_some()
+        || !comments.foot.is_empty();
+    has_any.then(|| Box::new(comments))
+}
+
 /// Extract the scalar text of a node (the argument of an include directive).
 fn scalar_text(node: &YamlNode) -> Option<String> {
     match &node.kind {
@@ -1178,10 +1195,11 @@ impl DirectoryTarget {
         let mut node = YamlNode::new(content, directive.span);
         node.source = Some(IncludeSource {
             tag: directive_tag(directive, self.form.directive()),
-            target: self.dirname,
+            target: self.dirname.into_boxed_str(),
             target_style: self.target_style,
             target_file_id: None,
             included: Some(Box::new(Included::Directory(directory))),
+            comments: directive_comments(directive),
         });
         node
     }

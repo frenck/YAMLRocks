@@ -2467,9 +2467,14 @@ fn marked_modified(mut node: YamlNode) -> YamlNode {
 /// and tag. An edit then does not silently drop nearby spacing, comments or
 /// markup. [`Comments::adopt_position_from`] says which trivia moves over.
 fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
-    new_val
-        .comments
-        .adopt_position_from(std::mem::take(&mut target.comments));
+    // A value an include directive resolved to carries the comments of the
+    // file it was read from. The position's own are the directive's: those
+    // around `!include x.yaml` here, which the new value takes over.
+    let position_comments = match &target.source {
+        Some(source) => source.comments.as_deref().cloned().unwrap_or_default(),
+        None => std::mem::take(&mut target.comments),
+    };
+    new_val.comments.adopt_position_from(position_comments);
     new_val.anchor = target.anchor.take();
     new_val.tag = target.tag.take();
     // A null under the tag it keeps has one spelling that reads back as

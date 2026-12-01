@@ -191,7 +191,7 @@ impl YamlNode {
     /// (an inline scalar, or a custom tag, whose content is the value itself).
     /// Pairs with [`source_tag`](Self::source_tag) to reconstruct the directive.
     pub fn source_target(&self) -> Option<&str> {
-        self.source.as_ref().map(|source| source.target.as_str())
+        self.source.as_ref().map(|source| &*source.target)
     }
 }
 
@@ -504,8 +504,10 @@ pub struct IncludeSource {
     /// the directive's name; written, it keeps the source's spelling for
     /// write-back.
     pub tag: NodeTag,
-    /// The argument of the directive, e.g. `automations.yaml`.
-    pub target: String,
+    /// The argument of the directive, such as `automations.yaml`. A boxed
+    /// `str` rather than a `String`: it never grows, and the word it saves
+    /// pays for [`comments`](Self::comments) without growing the node.
+    pub target: Box<str>,
     /// How the argument was written: plain, or in quotes. A directive written
     /// back keeps it, so it reads as the same target: `!include "x #1.yaml"`
     /// without its quotes would end at the `#`.
@@ -522,6 +524,12 @@ pub struct IncludeSource {
     /// of it: an included file's own stream parts, or the files a directory
     /// include read. See [`Included`].
     pub included: Option<Box<Included>>,
+    /// The comments around the directive in the file that holds it, such as
+    /// `# note` in `a: !include x.yaml  # note`. The node's own
+    /// [`comments`](YamlNode::comments) are those of its content, which the
+    /// included file holds, so the directive's are kept here, apart. `None`
+    /// for the usual directive, which has none, so it allocates nothing.
+    pub comments: Option<Box<Comments>>,
 }
 
 impl IncludeSource {

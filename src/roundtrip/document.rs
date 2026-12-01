@@ -16,7 +16,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
 
 use super::anchors::{
-    alias_paths_of, alias_target_path, build_anchor_map, collect_alias_addresses,
+    alias_paths_of, alias_resolves, alias_target_path, build_anchor_map, collect_alias_addresses,
     collect_anchor_paths, dangling_alias_counts, detached_clone, entry_file, find_anchor_path,
     path_precedes, AnchorIndex, AnchorMap, AnchorScope,
 };
@@ -1346,16 +1346,13 @@ impl YAMLRocksNode {
                 "no anchor '&{name}' is defined in this document"
             ))
         })?;
-        // The alias cannot reference its own ancestor (or itself): the anchored
-        // node contains the alias, so expanding it would re-insert that container
-        // forever. `path_precedes` treats an ancestor as preceding its
-        // descendant, so this case must be rejected explicitly.
-        if split.inner.starts_with(&anchor_path) {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "anchor '&{name}' contains the alias that would reference it, which is a cycle"
-            )));
-        }
-        if !path_precedes(split.document, &anchor_path, split.inner) {
+        // `path_precedes` treats an ancestor as preceding its descendant, so an
+        // anchored ancestor passes this check. Whether the alias would refer to
+        // it, a cycle, is left to the scoped check below: the first definition
+        // in the document need not be the one in the alias's file.
+        if !split.inner.starts_with(&anchor_path)
+            && !path_precedes(split.document, &anchor_path, split.inner)
+        {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "anchor '&{name}' must be defined before the alias that references it"
             )));
@@ -1387,9 +1384,7 @@ impl YAMLRocksNode {
         let new_alias = alias_addresses(alias);
         let after = dangling_alias_counts(document_root, &new_alias);
         let orphaned = newly_dangling_alias(&before, &after);
-        let resolves = AnchorIndex::build(std::slice::from_ref(&*document_root))
-            .resolve(alias)
-            .is_some();
+        let resolves = alias_resolves(document_root, alias);
 
         let node = slot.get_mut(document_root).ok_or_else(stale_node)?;
         if orphaned.is_some() || !resolves {
@@ -1401,6 +1396,15 @@ impl YAMLRocksNode {
             return Err(dangling_alias_error("replacing", &orphaned));
         }
         if !resolves {
+            // An anchor completes only after its content, so an alias inside
+            // the anchored node can never mean it: expanding it would re-insert
+            // that container forever.
+            if anchored_ancestor(document_root, steps, &name) {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "anchor '&{name}' contains the alias that would reference it, which is a \
+                     cycle"
+                )));
+            }
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "no anchor '&{name}' is defined before this node in the document and file it \
                  is written in"
@@ -1979,6 +1983,26 @@ fn resolve_path_mut<'a>(roots: &'a mut [YamlNode], path: &[PathSeg]) -> Option<&
 /// Follow `steps` down from `node`.
 fn descend<'a>(node: &'a YamlNode, steps: &[PathSeg]) -> Option<&'a YamlNode> {
     steps.iter().try_fold(node, child_ref)
+}
+
+/// Whether the node at `steps` below `document_root`, or one of the nodes
+/// holding it, carries the anchor `name` in the file the node is written in:
+/// an alias there of `name` would be inside what it refers to.
+fn anchored_ancestor(document_root: &YamlNode, steps: &[PathSeg], name: &str) -> bool {
+    let Some(node) = descend(document_root, steps) else {
+        return false;
+    };
+    let file_id = node.span.file_id;
+
+    (0..=steps.len()).any(|depth| {
+        descend(document_root, &steps[..depth]).is_some_and(|ancestor| {
+            // The anchor on an include directive is written where the
+            // directive is, not in the file its content comes from.
+            ancestor.source.is_none()
+                && ancestor.span.file_id == file_id
+                && ancestor.anchor.as_deref() == Some(name)
+        })
+    })
 }
 
 /// Where the node at some steps below a document root sits, pinned down

@@ -2473,6 +2473,19 @@ def test_an_alias_does_not_reach_an_earlier_document_of_a_nested_directory(tmp_p
     assert doc["l"].unwrap() == [1, 1, 2, None]
 
 
+def test_an_alias_in_an_included_file_means_its_own_anchor_not_the_directives(tmp_path):
+    """An alias made in an included file uses that file's anchor, not the one on its directive."""
+    files = {"root.yaml": "inc: &x !include inc.yaml\n", "inc.yaml": "a: &x 1\nb: 2\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    doc.node["inc"]["b"].make_alias("x")
+
+    assert doc["inc"]["b"] == 1
+    doc.save()
+    assert (tmp_path / "inc.yaml").read_text() == "a: &x 1\nb: *x\n"
+
+
 def test_an_alias_is_not_made_to_an_anchor_in_an_earlier_document(tmp_path):
     """An alias cannot be made to an anchor only an earlier document of its file defines."""
     member = "- &x 1\n---\n- 2\n"

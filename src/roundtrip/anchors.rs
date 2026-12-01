@@ -501,6 +501,32 @@ pub(crate) fn dangling_alias_counts(
     dangling
 }
 
+/// Whether the alias node `alias` in the document `root` resolves: an anchor
+/// of its name is defined before it, in its own scope. Unlike the
+/// [`AnchorIndex`] shortcut for a name defined once, this goes by document
+/// order, so an alias inside the very node it names does not resolve.
+pub(crate) fn alias_resolves(root: &YamlNode, alias: &YamlNode) -> bool {
+    let target = node_address(alias);
+    let mut defined: HashSet<(AnchorScope, &str)> = HashSet::new();
+    let mut resolves = false;
+    walk_anchor_events(
+        root,
+        AnchorScope::root(root),
+        &mut |event| match event {
+            AnchorEvent::Defined(_, name, scope) => {
+                defined.insert((scope, name));
+            }
+            AnchorEvent::Alias(node, name, scope) => {
+                if node_address(node) == target {
+                    resolves = defined.contains(&(scope, name));
+                }
+            }
+        },
+        0,
+    );
+    resolves
+}
+
 /// Add the address of every alias node in `node`, itself included, to
 /// `aliases`: what [`dangling_alias_counts`] is to skip when `node` is removed.
 pub(crate) fn collect_alias_addresses(node: &YamlNode, aliases: &mut HashSet<*const YamlNode>) {

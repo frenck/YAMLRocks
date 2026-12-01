@@ -160,17 +160,14 @@ pub(crate) fn collect_anchor_paths(
 /// in document order. A later redefinition of the same name takes over from
 /// there on, so its aliases are not counted here.
 pub(crate) fn alias_paths_of(root: &YamlNode, anchored: &YamlNode) -> Vec<Vec<PathSeg>> {
-    let Some(name) = anchored.anchor.as_deref() else {
+    if anchored.anchor.is_none() {
         return Vec::new();
-    };
+    }
     let mut aliases = Vec::new();
 
-    // The common case, one definition per name, needs no ordering walk at all.
+    // Even a name defined once is not enough to go by: an alias of that name
+    // written in another file does not refer to it. So each alias is judged.
     let index = AnchorIndex::build(std::slice::from_ref(root));
-    if !index.is_redefined(name) {
-        collect_alias_paths(root, name, &mut Vec::new(), &mut aliases);
-        return aliases;
-    }
     collect_alias_paths_to(root, anchored, &index, &mut Vec::new(), &mut aliases);
     aliases
 }
@@ -196,24 +193,6 @@ fn collect_alias_paths_to(
     }
     for_each_child(node, prefix, &mut |child, p| {
         collect_alias_paths_to(child, anchored, index, p, out)
-    });
-}
-
-/// Collect the path of every `*name` alias referencing `name` in `node`.
-pub(crate) fn collect_alias_paths(
-    node: &YamlNode,
-    name: &str,
-    prefix: &mut Vec<PathSeg>,
-    out: &mut Vec<Vec<PathSeg>>,
-) {
-    if let YamlNodeKind::Alias(n) = &node.kind {
-        if n == name {
-            out.push(prefix.clone());
-        }
-        return;
-    }
-    for_each_child(node, prefix, &mut |child, p| {
-        collect_alias_paths(child, name, p, out)
     });
 }
 
@@ -437,6 +416,62 @@ fn anchor_file(node: &YamlNode, written_in: u32) -> u32 {
     }
 }
 
+/// How many `*alias` nodes of each name, in each file, do not resolve to an
+/// `&anchor` in the document `root`. Keyed by the `file_id` of the file the
+/// aliases are written in, and their name. The delete and replace guards
+/// compare this before and after an edit, so only a *newly* orphaned alias
+/// blocks it. Loading rejects an unknown alias, but an earlier edit can leave
+/// one behind (renaming an anchor does), and an unrelated edit must not be
+/// blamed for it.
+///
+/// It counts the aliases and does not just name them, so an alias that was
+/// already dangling cannot hide a second one of the same name that the edit
+/// orphans.
+///
+/// An alias resolves only to an anchor written before it, so the walk goes in
+/// document order. An anchor that is only redefined later (`a: &x 1`, `b: *x`,
+/// `c: &x 2`, with `a` gone) leaves the alias dangling all the same. An
+/// anchor only names its node once the node's content is complete, so an alias
+/// inside it (`&v [*v]`) needs an earlier `&v`. And an alias resolves only to
+/// an anchor written in its own file: a same-named anchor in another file does
+/// not keep it from dangling.
+pub(crate) fn dangling_alias_counts(root: &YamlNode) -> HashMap<(u32, String), usize> {
+    let mut defined: HashSet<(u32, &str)> = HashSet::new();
+    let mut dangling = HashMap::new();
+    walk_anchor_events(
+        root,
+        root.span.file_id,
+        &mut |event| match event {
+            AnchorEvent::Defined(_, name, file_id) => {
+                defined.insert((file_id, name));
+            }
+            AnchorEvent::Alias(node, name) => {
+                let file_id = node.span.file_id;
+                if !defined.contains(&(file_id, name)) {
+                    *dangling.entry((file_id, name.to_owned())).or_default() += 1;
+                }
+            }
+        },
+        0,
+    );
+    dangling
+}
+
+/// The `file_id` of the file the entry at `position` of the collection
+/// `container` is written in. An entry not (or no longer) lining up with the
+/// files a directory include read is written where the collection is.
+pub(crate) fn entry_file(container: &YamlNode, position: usize) -> u32 {
+    let entries = match &container.kind {
+        YamlNodeKind::Mapping(pairs) => pairs.len(),
+        YamlNodeKind::Sequence(items) => items.len(),
+        _ => return container.span.file_id,
+    };
+    if position >= entries {
+        return container.span.file_id;
+    }
+    EntryFiles::of(container, entries).get(position)
+}
+
 /// Which file each entry of a collection is written in.
 enum EntryFiles {
     /// All of them are written where the collection's content is.
@@ -567,10 +602,12 @@ fn with_stack_check(depth: usize, descend: impl FnOnce()) {
 /// Which anchor definition each alias in a set of document roots refers to.
 ///
 /// An alias means the nearest definition of its name before it in document
-/// order. Most documents define every name once, and then the name alone
-/// decides; a name lookup is all that common case costs. Only when some name
-/// is defined again does the index walk the roots a second time, recording for
-/// each alias of a redefined name the definition in effect where it stands.
+/// order, in the file the alias is written in. Most documents define every
+/// name once, and then the name and the file decide; a name lookup and one
+/// compare is all that common case costs. Only when some name is defined
+/// again, or on an include directive (whose anchor is written in a file only
+/// the walk knows), does the index walk the roots a second time, recording for
+/// each alias of such a name the definition in effect where it stands.
 /// Anchors never reach across a document boundary, so that walk starts afresh
 /// at every root.
 ///
@@ -581,9 +618,11 @@ fn with_stack_check(depth: usize, descend: impl FnOnce()) {
 pub(crate) struct AnchorIndex<'a> {
     /// Every anchored node, by [`DefinitionId`].
     definitions: Vec<&'a YamlNode>,
-    /// Names defined exactly once, to that definition.
-    unique: HashMap<&'a str, DefinitionId>,
-    /// Names defined more than once.
+    /// Names defined exactly once, to that definition and the `file_id` of
+    /// the file it is written in.
+    unique: HashMap<&'a str, (DefinitionId, u32)>,
+    /// Names the ordering walk resolves: those defined more than once, and
+    /// those defined on an include directive.
     redefined: HashSet<&'a str>,
     /// Each alias of a redefined name, to the definition it refers to.
     alias_targets: HashMap<*const YamlNode, DefinitionId>,
@@ -600,7 +639,12 @@ impl<'a> AnchorIndex<'a> {
         }
         for (id, definition) in index.definitions.iter().enumerate() {
             let name = definition.anchor.as_deref().unwrap_or_default();
-            if index.unique.insert(name, id).is_some() {
+            let file_id = definition.span.file_id;
+            // The anchor on a directive is written in the file holding the
+            // directive, not in the one its span is from (see
+            // [`anchor_file`]). Only the walk knows which file that is.
+            let defined_again = index.unique.insert(name, (id, file_id)).is_some();
+            if defined_again || definition.source.is_some() {
                 index.redefined.insert(name);
             }
         }
@@ -648,13 +692,15 @@ impl<'a> AnchorIndex<'a> {
     }
 
     /// The definition the alias node `alias` refers to, or `None` when it is
-    /// not an alias or no definition of its name precedes it.
+    /// not an alias or no definition of its name precedes it in its file.
     pub(crate) fn resolve(&self, alias: &YamlNode) -> Option<DefinitionId> {
         let YamlNodeKind::Alias(name) = &alias.kind else {
             return None;
         };
-        if let Some(&id) = self.unique.get(name.as_str()) {
-            return Some(id);
+        if let Some(&(id, file_id)) = self.unique.get(name.as_str()) {
+            // The only definition of the name, written in another file, is
+            // as good as none: anchors are scoped to the file.
+            return (alias.span.file_id == file_id).then_some(id);
         }
         self.alias_targets.get(&node_address(alias)).copied()
     }
@@ -664,7 +710,7 @@ impl<'a> AnchorIndex<'a> {
     /// but not for a redefined one, where only the original node is known.
     pub(crate) fn definition_of(&self, node: &YamlNode) -> Option<DefinitionId> {
         let name = node.anchor.as_deref()?;
-        if let Some(&id) = self.unique.get(name) {
+        if let Some(&(id, _)) = self.unique.get(name) {
             return Some(id);
         }
         self.redefinitions.get(&node_address(node)).copied()
@@ -675,8 +721,10 @@ impl<'a> AnchorIndex<'a> {
         self.resolve(alias).map(|id| self.definitions[id])
     }
 
-    /// Whether `name` is defined more than once in the indexed roots.
-    pub(crate) fn is_redefined(&self, name: &str) -> bool {
+    /// Whether the ordering walk resolves `name`: it is defined more than once
+    /// in the indexed roots, or on an include directive.
+    #[cfg(test)]
+    fn is_redefined(&self, name: &str) -> bool {
         self.redefined.contains(name)
     }
 }
@@ -884,9 +932,9 @@ fn expand_aliases_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        alias_paths_of, alias_target_path, build_anchor_map, collect_alias_paths,
-        collect_anchor_paths, detached_clone, expand_aliases, find_anchor_path, path_precedes,
-        resolve_path, AnchorIndex, ExpansionLimits, PathSeg,
+        alias_paths_of, alias_target_path, build_anchor_map, collect_anchor_paths, detached_clone,
+        expand_aliases, find_anchor_path, path_precedes, resolve_path, AnchorIndex,
+        ExpansionLimits, PathSeg,
     };
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
     use crate::roundtrip::composer::compose;
@@ -945,6 +993,48 @@ mod tests {
         assert!(matches!(outer.kind, YamlNodeKind::Sequence(_)));
     }
 
+    /// Mark the node at `path` of the first document as written in the file
+    /// `file_id`, as an `!include` would have.
+    fn move_to_file(roots: &mut [YamlNode], path: &[PathSeg], file_id: u32) {
+        let YamlNodeKind::Mapping(pairs) = &mut roots[0].kind else {
+            panic!("expected a mapping root");
+        };
+        let [PathSeg::Key(name)] = path else {
+            panic!("expected a single key");
+        };
+        let (_, value) = pairs
+            .iter_mut()
+            .find(|(key, _)| scalar_text(key) == name)
+            .expect("key present");
+        value.span.file_id = file_id;
+    }
+
+    #[test]
+    fn a_name_defined_once_does_not_reach_another_file() {
+        let mut r = roots("value: &a 5\nref: *a\n");
+        move_to_file(&mut r, &[key("ref")], 1);
+
+        let index = AnchorIndex::build(&r);
+        assert!(index.target(at(&r, &[key("ref")])).is_none());
+        assert!(build_anchor_map(&r)
+            .resolve(at(&r, &[key("ref")]))
+            .is_none());
+        assert!(alias_paths_of(&r[0], at(&r, &[key("value")])).is_empty());
+    }
+
+    #[test]
+    fn a_name_defined_once_resolves_within_its_file() {
+        let mut r = roots("value: &a 5\nref: *a\n");
+        move_to_file(&mut r, &[key("value")], 1);
+        move_to_file(&mut r, &[key("ref")], 1);
+
+        let index = AnchorIndex::build(&r);
+        assert_eq!(
+            scalar_text(index.target(at(&r, &[key("ref")])).unwrap()),
+            "5"
+        );
+    }
+
     #[test]
     fn redefined_anchors_stay_within_their_document() {
         let r = roots("a: &x 1\nb: *x\n---\nc: &x 2\nd: *x\n");
@@ -988,10 +1078,10 @@ mod tests {
         collect_anchor_paths(&r[0], &mut Vec::new(), &mut anchors);
         assert!(anchors.iter().any(|(name, _)| name == "x"));
 
-        let mut aliases = Vec::new();
-        collect_alias_paths(&r[0], "x", &mut Vec::new(), &mut aliases);
-        assert_eq!(aliases.len(), 2); // `use` and `also`
-        assert_eq!(alias_paths_of(&r[0], at(&r, &[key("base")])), aliases);
+        assert_eq!(
+            alias_paths_of(&r[0], at(&r, &[key("base")])),
+            vec![vec![key("use")], vec![key("also")]]
+        );
     }
 
     #[test]

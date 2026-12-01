@@ -16,8 +16,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
 
 use super::anchors::{
-    alias_paths_of, alias_target_path, build_anchor_map, collect_anchor_paths, detached_clone,
-    find_anchor_path, path_precedes, AnchorIndex, AnchorMap,
+    alias_paths_of, alias_target_path, build_anchor_map, collect_anchor_paths,
+    dangling_alias_counts, detached_clone, entry_file, find_anchor_path, path_precedes,
+    AnchorIndex, AnchorMap,
 };
 use super::ast::{
     Comments, EmptyDocument, EmptyDocuments, HeadComment, IncludeSource, NodeStyle, YamlNode,
@@ -1066,11 +1067,14 @@ impl YAMLRocksNode {
         // Converting the value runs its own Python code, which may read this
         // document (or copy it, when the value is a view of it), so it happens
         // with no borrow held.
-        let new_val = python_to_node(py, value, target)?;
+        let mut new_val = python_to_node(py, value, target)?;
 
         let mut doc = write_unchanged(root, revision)?;
         let (document_root, steps) =
             split_document_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
+        if let Some(file_id) = file_at(document_root, steps) {
+            place_in_file(&mut new_val, file_id);
+        }
         replace_in_document(document_root, new_val, stale_node, |root| {
             descend_mut(root, steps)
         })
@@ -1356,9 +1360,41 @@ impl YAMLRocksNode {
                 "anchor '&{name}' must be defined before the alias that references it"
             )));
         }
-        let node = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
-        node.kind = YamlNodeKind::Alias(name);
-        node.anchor = None; // a node cannot be both an alias and an anchor
+
+        // The checks above go by the document, but an anchor is scoped to the
+        // file it is written in. So make the alias, and undo it when it does
+        // not resolve in its own file, or when the anchor the node loses was
+        // what another alias still needs.
+        let (document_root, steps) =
+            split_document_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
+        let before = dangling_alias_counts(document_root);
+        let position_file = file_at(document_root, steps);
+        let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
+        let old_kind = std::mem::replace(&mut node.kind, YamlNodeKind::Alias(name.clone()));
+        let old_anchor = node.anchor.take(); // a node cannot be both an alias and an anchor
+        let old_file = node.span.file_id;
+        // The span of a value an include directive resolved to is in the file
+        // the directive read. The alias is written where the directive is.
+        if let (Some(_), Some(file_id)) = (&node.source, position_file) {
+            node.span.file_id = file_id;
+        }
+
+        let after = dangling_alias_counts(document_root);
+        if let Some(dangling) = newly_dangling_alias(&before, &after) {
+            let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
+            node.kind = old_kind;
+            node.anchor = old_anchor;
+            node.span.file_id = old_file;
+            if dangling == name {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "no anchor '&{name}' is defined before this node in the file it is \
+                     written in"
+                )));
+            }
+            return Err(dangling_alias_error("replacing", &dangling));
+        }
+
+        let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
         node.mark_modified();
         Ok(())
     }
@@ -2387,12 +2423,12 @@ fn replace_in_document(
         return Ok(());
     }
 
-    let before = dangling_alias_counts(std::slice::from_ref(document_root));
+    let before = dangling_alias_counts(document_root);
     let target = locate(document_root).ok_or_else(stale)?;
     let old = target.clone();
     replace_keeping_metadata(target, new_val);
 
-    let after = dangling_alias_counts(std::slice::from_ref(document_root));
+    let after = dangling_alias_counts(document_root);
     let Some(name) = newly_dangling_alias(&before, &after) else {
         return Ok(());
     };
@@ -2439,7 +2475,7 @@ fn set_child(
 
     match container {
         Container::Mapping(lookup) => {
-            let new_val = python_to_node(py, value, target)?;
+            let mut new_val = python_to_node(py, value, target)?;
             let slot = match lookup {
                 KeyLookup::Text(text) => MappingSlot::Text(text),
                 KeyLookup::Object(keys) => match last_equal(py, &keys, key)? {
@@ -2460,17 +2496,22 @@ fn set_child(
             };
             match slot {
                 MappingSlot::Replace(position) => {
+                    place_in_file(&mut new_val, entry_file(container, position));
                     replace_entry(document_root, steps, position, new_val, stale)
                 }
                 MappingSlot::Add(new_key) => {
                     pairs.push((marked_modified(*new_key), marked_modified(new_val)));
                     note_entry_added(container);
+                    place_added_entry_in_file(container);
                     Ok(())
                 }
                 MappingSlot::Text(text) => match pairs.iter().rposition(|(key_node, _)| {
                     key_reads_as(key_node, text, target.schema, target.resolve_timestamps)
                 }) {
-                    Some(position) => replace_entry(document_root, steps, position, new_val, stale),
+                    Some(position) => {
+                        place_in_file(&mut new_val, entry_file(container, position));
+                        replace_entry(document_root, steps, position, new_val, stale)
+                    }
                     None => {
                         // A string that needs quoting under the schema is
                         // quoted, so the key reads back as the string it is.
@@ -2478,6 +2519,7 @@ fn set_child(
                             assigned_scalar(ResolvedValue::String(text.to_owned()), target);
                         pairs.push((marked_modified(new_key), marked_modified(new_val)));
                         note_entry_added(container);
+                        place_added_entry_in_file(container);
                         Ok(())
                     }
                 },
@@ -2488,11 +2530,13 @@ fn set_child(
             if index >= len {
                 return Err(index_out_of_range());
             }
-            let new_val = python_to_node(py, value, target)?;
+            let mut new_val = python_to_node(py, value, target)?;
 
             let mut doc = write_unchanged(root, revision)?;
             let (document_root, steps) =
                 split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
+            let container = descend_mut(document_root, steps).ok_or_else(stale)?;
+            place_in_file(&mut new_val, entry_file(container, index));
             replace_in_document(
                 document_root,
                 new_val,
@@ -2533,6 +2577,66 @@ fn place_comments_mut(node: &mut YamlNode) -> &mut Comments {
 fn marked_modified(mut node: YamlNode) -> YamlNode {
     node.mark_modified();
     node
+}
+
+/// Record that `value`, built from Python for an edit, is written in the file
+/// `file_id`: every node of it, since an alias can later be made of any of
+/// them. A value built from Python starts out in the root file, and an anchor
+/// or alias is scoped to the file it is written in. Left there, a value
+/// assigned in an included file would take over the root file's anchor
+/// instead of its own file's.
+fn place_in_file(value: &mut YamlNode, file_id: u32) {
+    // Grow the native stack on demand: a value is as deep as the Python object
+    // it was built from. See [`crate::stack`].
+    crate::stack::guard(|| {
+        value.span.file_id = file_id;
+        match &mut value.kind {
+            YamlNodeKind::Mapping(pairs) => {
+                for (key, entry) in pairs {
+                    place_in_file(key, file_id);
+                    place_in_file(entry, file_id);
+                }
+            }
+            YamlNodeKind::Sequence(items) => {
+                for item in items {
+                    place_in_file(item, file_id);
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Record the file the entry just added to `container`, its last, is written
+/// in. See [`place_in_file`].
+fn place_added_entry_in_file(container: &mut YamlNode) {
+    let YamlNodeKind::Mapping(pairs) = &container.kind else {
+        return;
+    };
+    let file_id = entry_file(container, pairs.len().saturating_sub(1));
+
+    if let YamlNodeKind::Mapping(pairs) = &mut container.kind {
+        if let Some((key, value)) = pairs.last_mut() {
+            place_in_file(key, file_id);
+            place_in_file(value, file_id);
+        }
+    }
+}
+
+/// The `file_id` of the file the node at `steps` below `document_root` is
+/// written in: the file of the entry holding it in its parent. `None` for the
+/// document root itself, or a path that does not lead anywhere.
+fn file_at(document_root: &YamlNode, steps: &[PathSeg]) -> Option<u32> {
+    let (last, parent_steps) = steps.split_last()?;
+    let parent = parent_steps.iter().try_fold(document_root, child_ref)?;
+    let position = match (&parent.kind, last) {
+        (YamlNodeKind::Mapping(pairs), PathSeg::Key(text) | PathSeg::KeyNode(text)) => {
+            pairs.iter().rposition(|(key, _)| scalar_eq(key, text))?
+        }
+        (YamlNodeKind::Sequence(_), PathSeg::Index(index)) => *index,
+        _ => return None,
+    };
+    Some(entry_file(parent, position))
 }
 
 /// Replace `target` with `new_val`, keeping the metadata attached to the
@@ -2656,75 +2760,16 @@ fn document_has_aliases(nodes: &[YamlNode]) -> bool {
     !aliases.is_empty()
 }
 
-/// How many `*alias` nodes of each name do not resolve to an `&anchor` in the
-/// document. The delete and replace guards compare this before and after an
-/// edit, so only a *newly* orphaned alias blocks it. Loading rejects an unknown
-/// alias, but an earlier edit can leave one behind (renaming an anchor does),
-/// and an unrelated edit must not be blamed for it.
-///
-/// It counts the aliases and does not just name them, so an alias that was
-/// already dangling cannot hide a second one of the same name that the edit
-/// orphans.
-///
-/// An alias resolves only to an anchor written before it, so the walk goes in
-/// document order. An anchor that is only redefined later (`a: &x 1`, `b: *x`,
-/// `c: &x 2`, with `a` gone) leaves the alias dangling all the same.
-fn dangling_alias_counts(nodes: &[YamlNode]) -> HashMap<String, usize> {
-    let mut defined = std::collections::HashSet::new();
-    let mut dangling = HashMap::new();
-    for node in nodes {
-        collect_dangling_aliases(node, &mut defined, &mut dangling);
-    }
-    dangling
-}
-
 /// The name of an alias that dangles in `after` and did not in `before`: a name
-/// with more dangling aliases than it had.
+/// with more dangling aliases in some file than it had.
 fn newly_dangling_alias(
-    before: &HashMap<String, usize>,
-    after: &HashMap<String, usize>,
+    before: &HashMap<(u32, String), usize>,
+    after: &HashMap<(u32, String), usize>,
 ) -> Option<String> {
     after
         .iter()
-        .find(|(name, count)| **count > before.get(*name).copied().unwrap_or(0))
-        .map(|(name, _)| name.clone())
-}
-
-/// Walk `node` in document order: record each anchor in `defined` once its
-/// node is complete, and count each alias with no anchor defined before it in
-/// `dangling`.
-fn collect_dangling_aliases(
-    node: &YamlNode,
-    defined: &mut std::collections::HashSet<String>,
-    dangling: &mut HashMap<String, usize>,
-) {
-    // Grow the native stack on demand: this recurses once per nesting level of
-    // the document. See [`crate::stack`].
-    crate::stack::guard(|| {
-        match &node.kind {
-            YamlNodeKind::Alias(name) if !defined.contains(name) => {
-                *dangling.entry(name.clone()).or_default() += 1;
-            }
-            YamlNodeKind::Mapping(pairs) => {
-                for (key, value) in pairs {
-                    collect_dangling_aliases(key, defined, dangling);
-                    collect_dangling_aliases(value, defined, dangling);
-                }
-            }
-            YamlNodeKind::Sequence(items) => {
-                for item in items {
-                    collect_dangling_aliases(item, defined, dangling);
-                }
-            }
-            _ => {}
-        }
-
-        // A node's anchor names it only once it is complete: an alias inside
-        // it (`&v [*v]`) refers to an earlier `&v`, if there is one.
-        if let Some(name) = &node.anchor {
-            defined.insert(name.clone());
-        }
-    });
+        .find(|(alias, count)| **count > before.get(*alias).copied().unwrap_or(0))
+        .map(|((_, name), _)| name.clone())
 }
 
 /// The error raised when a delete or a replacement (`action`, as in
@@ -2782,7 +2827,7 @@ fn del_child(
     // delete leaves a *newly* dangling `*alias`. Aliases never reach across
     // documents, so this document is the whole of what to check.
     let snapshot = document_has_aliases(std::slice::from_ref(document_root)).then(|| {
-        let before = dangling_alias_counts(std::slice::from_ref(document_root));
+        let before = dangling_alias_counts(document_root);
         (document_root.clone(), before)
     });
     let node = descend_mut(document_root, inner).ok_or_else(stale)?;
@@ -2860,7 +2905,7 @@ fn del_child(
     node.mark_modified();
 
     if let Some((snapshot, before)) = snapshot {
-        let after = dangling_alias_counts(std::slice::from_ref(document_root));
+        let after = dangling_alias_counts(document_root);
         if let Some(name) = newly_dangling_alias(&before, &after) {
             *document_root = snapshot;
             return Err(dangling_alias_error("deleting", &name));

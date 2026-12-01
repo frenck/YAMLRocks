@@ -657,6 +657,16 @@ def test_alias_forward_reference_rejected():
         doc.node["first"].make_alias("s")  # first comes before second
 
 
+def test_alias_that_would_orphan_another_alias_rejected():
+    """Making an alias of an anchored node is refused while another alias still needs that anchor."""
+    src = b"b: &y 2\na: &x 1\nc: *x\n"
+    doc = load(src)
+    with pytest.raises(ValueError, match="would remove anchor '&x'"):
+        doc.node["a"].make_alias("y")
+    assert doc.to_yaml() == src
+    assert doc["c"] == 1
+
+
 def test_alias_to_ancestor_rejected_as_cycle():
     """An alias cannot point at its own ancestor: that is a cycle, since the
     anchored container holds the alias that would re-insert it forever."""

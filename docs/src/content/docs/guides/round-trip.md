@@ -533,6 +533,11 @@ print(doc.to_yaml().decode())
 # prod: *d
 ```
 
+An alias carries no properties of its own, so `make_alias` drops the node's
+anchor and tag: `prod: !custom 5` becomes `prod: *d`, not `prod: !custom *d`
+(which YAML rejects). The target keeps its own anchor and tag.
+Comments and blank lines stay where they are.
+
 Creation is validated so it can never emit a broken document:
 
 - An anchor name must be **unique**. Assigning a name already used by another

@@ -1336,9 +1336,24 @@ impl YAMLRocksNode {
     /// its current value. The anchor must already be defined **earlier in the
     /// document** (YAML resolves an alias to a prior anchor), so this can never
     /// produce a dangling or forward reference. Use it after marking the target
-    /// with `anchor = "name"`.
+    /// with `anchor = "name"`. A node written as a directive (`!include*`,
+    /// `!secret`, `!env_var`) is refused: replace or remove the directive first.
     fn make_alias(&self, py: Python<'_>, name: String) -> PyResult<()> {
         let mut doc = write_document(self.root.bind(py))?;
+
+        // A directive's value is written elsewhere: in the file an include
+        // read, or as the argument of `!secret`/`!env_var`. Write-back puts an
+        // alias there, where it either means another file's anchor or breaks
+        // the tag, so the directive has to go before the node can be an alias.
+        let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
+        if let Some(source) = &node.source {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "this node is written as a '{}' directive; replace or remove the directive \
+                 before making it an alias",
+                source.tag.resolved()
+            )));
+        }
+
         // An alias can only refer to an anchor of its own document.
         let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
         let anchor_path = find_anchor_path(split.document, &name).ok_or_else(|| {
@@ -1364,7 +1379,6 @@ impl YAMLRocksNode {
         // node loses was what another alias still needs.
         let (document_root, steps) =
             split_document_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
-        let position_file = file_at(document_root, steps);
         let slot = PinnedSlot::of(document_root, steps).ok_or_else(stale_node)?;
         let node = slot.get(document_root).ok_or_else(stale_node)?;
         let replaced = alias_addresses(node);
@@ -1373,12 +1387,6 @@ impl YAMLRocksNode {
         let node = slot.get_mut(document_root).ok_or_else(stale_node)?;
         let old_kind = std::mem::replace(&mut node.kind, YamlNodeKind::Alias(name.clone()));
         let old_anchor = node.anchor.take(); // a node cannot be both an alias and an anchor
-        let old_file = node.span.file_id;
-        // The span of a value an include directive resolved to is in the file
-        // the directive read. The alias is written where the directive is.
-        if let (Some(_), Some(file_id)) = (&node.source, position_file) {
-            node.span.file_id = file_id;
-        }
 
         let alias = slot.get(document_root).ok_or_else(stale_node)?;
         let new_alias = alias_addresses(alias);
@@ -1390,7 +1398,6 @@ impl YAMLRocksNode {
         if orphaned.is_some() || !resolves {
             node.kind = old_kind;
             node.anchor = old_anchor;
-            node.span.file_id = old_file;
         }
         if let Some(orphaned) = orphaned {
             return Err(dangling_alias_error("replacing", &orphaned));

@@ -1133,10 +1133,6 @@ def _replace_directory(doc):
     doc["a"] = doc.to_dict()["a"]
 
 
-def _alias_directory(doc):
-    doc.node["a"].make_alias("anchor")
-
-
 @pytest.mark.parametrize(
     ("tag", "files", "edit", "message"),
     [
@@ -1179,7 +1175,7 @@ def _alias_directory(doc):
         (
             "!include_dir_list",
             {"d/one.yaml": "x: 1\n"},
-            _alias_directory,
+            _replace_directory,
             "was replaced as a whole; write-back cannot split the new value",
         ),
     ],
@@ -1190,7 +1186,7 @@ def _alias_directory(doc):
         "merge_named key added",
         "named replaced",
         "merge_list replaced",
-        "list made an alias",
+        "list replaced",
     ],
 )
 def test_a_directory_edit_no_file_can_store_is_refused(
@@ -2541,6 +2537,72 @@ def test_an_alias_made_on_a_value_added_to_an_included_file_reads_that_file(tmp_
 
     assert doc["inc"]["b"].unwrap() == [1]
     assert doc.node["inc"]["b"][0].file == str(tmp_path / "inc.yaml")
+
+
+# A directive the anchor `&x` precedes, the files it reads, and its tag. Each
+# writes its value somewhere an alias made in its place cannot go.
+ALIASED_DIRECTIVES = {
+    "include": (
+        "inc: !include inc.yaml\n",
+        {"inc.yaml": "k: 1\n"},
+        "!include",
+    ),
+    "empty include": ("inc: !include inc.yaml\n", {"inc.yaml": ""}, "!include"),
+    "include chain": (
+        "inc: !include inc.yaml\n",
+        {"inc.yaml": "!include leaf.yaml\n", "leaf.yaml": "k: 1\n"},
+        "!include",
+    ),
+    "directory include": (
+        "inc: !include_dir_named d\n",
+        {"d/m.yaml": "k: 1\n"},
+        "!include_dir_named",
+    ),
+    "secret": ("inc: !secret pw\n", {"secrets.yaml": "pw: hunter2\n"}, "!secret"),
+    "env var": ("inc: !env_var YAMLROCKS_ALIASED\n", {}, "!env_var"),
+}
+
+
+@pytest.mark.parametrize(
+    ("root", "included", "tag"),
+    ALIASED_DIRECTIVES.values(),
+    ids=ALIASED_DIRECTIVES.keys(),
+)
+def test_an_alias_is_not_made_on_a_directive(
+    tmp_path, monkeypatch, root, included, tag
+):
+    """make_alias on a directive raises and leaves the document and its files as they were."""
+    monkeypatch.setenv("YAMLROCKS_ALIASED", "value")
+    files = {"root.yaml": f"a: &x 1\n{root}", **included}
+    _write_files(tmp_path, files)
+    option = RT_INC | yamlrocks.OPT_SECRETS | yamlrocks.OPT_ENV_VAR
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=option)
+    value = doc.to_dict()["inc"]
+
+    with pytest.raises(ValueError, match=rf"written as a '{tag}' directive"):
+        doc.node["inc"].make_alias("x")
+
+    assert doc.to_dict()["inc"] == value
+    assert doc.node["inc"].source_tag == tag
+    assert doc.to_yaml().decode() == files["root.yaml"]
+    doc.save()
+    assert _read_files(tmp_path, files) == files
+
+
+def test_an_alias_is_made_on_a_member_of_a_merged_directory(tmp_path):
+    """A merged directory's entry is content of its member file, so it can become an alias."""
+    files = {
+        "root.yaml": "a: &x 0\ninc: !include_dir_merge_named d\n",
+        "d/m.yaml": "k: &x 1\nj: 2\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    doc.node["inc"]["j"].make_alias("x")
+
+    assert doc["inc"].unwrap() == {"k": 1, "j": 1}
+    doc.save()
+    assert _read_files(tmp_path, files) == {**files, "d/m.yaml": "k: &x 1\nj: *x\n"}
 
 
 def test_an_anchor_set_on_an_included_value_goes_with_its_directive(tmp_path):

@@ -437,6 +437,15 @@ def test_upgrade_leaves_a_stream_without_documents_unchanged(source):
 
 
 @pytest.mark.parametrize("source", STREAMS_WITHOUT_DOCUMENTS)
+def test_reformatting_upgrade_keeps_a_stream_without_documents_empty(source):
+    """`upgrade(preserve_comments=False)` adds no document to a stream without one."""
+    output = yamlrocks.upgrade(source, preserve_comments=False)
+
+    assert output == b""
+    assert yamlrocks.loads_all(output) == []
+
+
+@pytest.mark.parametrize("source", STREAMS_WITHOUT_DOCUMENTS)
 def test_upgrade_save_leaves_a_stream_without_documents_unchanged(tmp_path, source):
     """`save()` of an upgraded stream with no documents writes it back unstamped."""
     path = tmp_path / "config.yaml"
@@ -454,3 +463,7 @@ def test_upgrade_stamps_a_stream_of_one_empty_document():
 
     assert output == STAMP
     assert yamlrocks.loads_all(output) == [None]
+
+    reformatted = yamlrocks.upgrade(b"---\n", preserve_comments=False)
+
+    assert yamlrocks.loads_all(reformatted) == [None]

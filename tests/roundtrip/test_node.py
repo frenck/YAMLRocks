@@ -657,6 +657,65 @@ def test_alias_forward_reference_rejected():
         doc.node["first"].make_alias("s")  # first comes before second
 
 
+def test_alias_made_of_an_anchored_mapping_key():
+    """A mapping key, found by its text, can be made an alias, and a refusal leaves it intact."""
+    doc = load(b"a: &x 1\n&y b: 2\nc: *y\n")
+
+    with pytest.raises(ValueError, match="would remove anchor '&y'"):
+        doc.anchors["y"].make_alias("x")
+
+    assert doc.to_yaml() == b"a: &x 1\n&y b: 2\nc: *y\n"
+    assert set(doc.anchors) == {"x", "y"}
+
+    doc = load(b"a: &x 1\n&y b: 2\n")
+    doc.anchors["y"].make_alias("x")
+
+    assert doc.to_yaml() == b"a: &x 1\n*x : 2\n"
+
+
+def test_alias_that_would_orphan_another_alias_rejected():
+    """Making an alias of an anchored node is refused while another alias still needs that anchor."""
+    src = b"b: &y 2\na: &x 1\nc: *x\n"
+    doc = load(src)
+    with pytest.raises(ValueError, match="would remove anchor '&x'"):
+        doc.node["a"].make_alias("y")
+    assert doc.to_yaml() == src
+    assert doc["c"] == 1
+
+
+@pytest.mark.parametrize(
+    ("src", "edit"),
+    [
+        pytest.param(
+            b"b: &y 2\np: &x 0\na: &x [*x]\nc: *x\n",
+            lambda doc: doc.node["a"].make_alias("y"),
+            id="make_alias",
+        ),
+        pytest.param(
+            b"p: &x 0\na: &x [*x]\nc: *x\n",
+            lambda doc: doc.__delitem__("a"),
+            id="delete",
+        ),
+        pytest.param(
+            b"p: &x 0\na: {k: &x [*x]}\nc: *x\n",
+            lambda doc: doc.__setitem__("a", 1),
+            id="replace",
+        ),
+    ],
+)
+def test_a_dangling_alias_going_away_does_not_hide_an_orphaned_one(src, edit):
+    """An edit that removes a dangling alias along with the anchor a survivor needs is refused."""
+    doc = load(src)
+    # Dropping the first definition leaves the alias inside `a` dangling.
+    doc.node["p"].anchor = None
+    before = doc.to_yaml()
+
+    with pytest.raises(ValueError, match="would remove anchor '&x'"):
+        edit(doc)
+
+    assert doc.to_yaml() == before
+
+
 def test_alias_to_ancestor_rejected_as_cycle():
     """An alias cannot point at its own ancestor: that is a cycle, since the
     anchored container holds the alias that would re-insert it forever."""

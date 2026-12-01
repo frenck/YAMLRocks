@@ -2271,6 +2271,278 @@ def test_deleting_an_anchored_directive_its_alias_needs_is_refused(
     assert doc.to_yaml().decode() == root
 
 
+def test_deleting_an_anchor_a_same_named_one_in_another_file_does_not_cover(tmp_path):
+    """Deleting an anchor its own file still aliases is refused, whatever other files define."""
+    root = "nested: !include child.yaml\nvalue: &a 5\nref: *a\n"
+    _write_files(tmp_path, {"root.yaml": root, "child.yaml": "x: &a 1\n"})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    with pytest.raises(ValueError, match=r"anchor '&a', still referenced by an alias"):
+        del doc["value"]
+    assert doc["ref"] == 5
+    assert doc.to_yaml().decode() == root
+
+
+def test_deleting_an_included_anchor_its_own_file_aliases_is_refused(tmp_path):
+    """Deleting an anchor in an included file that file still aliases is refused."""
+    child = "x: &a 1\ny: *a\n"
+    files = {
+        "root.yaml": "value: &a 5\nnested: !include child.yaml\n",
+        "child.yaml": child,
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    with pytest.raises(ValueError, match=r"anchor '&a', still referenced by an alias"):
+        del doc["nested"]["x"]
+    assert doc["nested"]["y"] == 1
+
+
+def test_deleting_an_included_anchor_only_another_file_aliases_is_allowed(tmp_path):
+    """Deleting an anchor in an included file is allowed when only another file aliases its name."""
+    root = "value: &a 5\nref: *a\nnested: !include child.yaml\n"
+    _write_files(tmp_path, {"root.yaml": root, "child.yaml": "x: &a 1\ny: 2\n"})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    del doc["nested"]["x"]
+
+    assert doc["ref"] == 5
+    assert _saved(doc) == ["child.yaml"]
+    assert (tmp_path / "child.yaml").read_text() == "y: 2\n"
+
+
+def test_an_alias_does_not_reach_an_anchor_in_another_file(tmp_path):
+    """An alias cannot be made to an anchor that only another file defines."""
+    root = "value: &a 5\nnested: !include child.yaml\n"
+    _write_files(tmp_path, {"root.yaml": root, "child.yaml": "x: 1\ny: 0\n"})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    with pytest.raises(ValueError, match=r"anchor '&a'"):
+        doc.node["nested"]["y"].make_alias("a")
+    assert doc["nested"]["y"] == 0
+    assert doc.to_yaml().decode() == root
+
+
+def test_an_alias_left_without_its_files_anchor_reads_as_undefined(tmp_path):
+    """An alias whose own file lost its anchor reads as undefined, not as another file's anchor."""
+    root = "value: &a 5\nnested: !include child.yaml\n"
+    _write_files(tmp_path, {"root.yaml": root, "child.yaml": "x: &a 1\ny: *a\n"})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    # Renaming an anchor may leave its aliases dangling, as in a single file.
+    doc.node["nested"]["x"].anchor = "b"
+
+    assert doc["nested"]["y"] is None
+    assert doc.node["nested"]["y"].target is None
+    assert doc.node["value"].aliases == []
+
+
+@pytest.mark.parametrize(
+    ("included", "files"),
+    [
+        ("a: &x 1\nb: *x\n", {}),
+        ("a: &x !include leaf.yaml\nb: *x\n", {"leaf.yaml": "7\n"}),
+    ],
+    ids=["plain value", "directive"],
+)
+@pytest.mark.parametrize("through", ["item", "node value"])
+def test_a_value_assigned_in_an_included_file_takes_over_its_anchor(
+    tmp_path, included, files, through
+):
+    """A value replacing an anchored one in an included file is what that file's aliases read."""
+    root = "outside: &x 0\ninc: !include inc.yaml\n"
+    _write_files(tmp_path, {"root.yaml": root, "inc.yaml": included, **files})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    if through == "item":
+        doc["inc"]["a"] = 5
+    else:
+        doc.node["inc"]["a"].value = 5
+
+    assert doc["inc"]["b"] == 5
+    assert doc["outside"] == 0
+    assert doc.node["inc"]["a"].file == str(tmp_path / "inc.yaml")
+    doc.save()
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"outside": 0, "inc": {"a": 5, "b": 5}}
+
+
+def test_an_item_assigned_in_an_included_sequence_takes_over_its_anchor(tmp_path):
+    """A sequence item replacing an anchored one in an included file is what its aliases read."""
+    root = "outside: &x 0\ninc: !include inc.yaml\n"
+    _write_files(tmp_path, {"root.yaml": root, "inc.yaml": "- &x 1\n- *x\n"})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    doc["inc"][0] = 5
+
+    assert doc["inc"].unwrap() == [5, 5]
+    assert doc["outside"] == 0
+
+
+def test_a_value_assigned_in_a_merged_directory_takes_over_its_members_anchor(tmp_path):
+    """A value replacing an anchored one a merged directory read is what its member's aliases read."""
+    files = {
+        "root.yaml": "outside: &x 0\nm: !include_dir_merge_named d\n",
+        "d/one.yaml": "a: &x 1\nb: *x\n",
+        "d/two.yaml": "c: &x 2\ne: *x\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    doc["m"]["a"] = 5
+    doc["m"]["c"] = 6
+
+    assert doc["m"].unwrap() == {"a": 5, "b": 5, "c": 6, "e": 6}
+    assert doc.node["m"]["c"].file == str(tmp_path / "d" / "two.yaml")
+
+
+# A directory member holding two documents that each define `&x` and alias
+# it: the directive, the member, the path from the content to the second
+# document's anchor, and the content once that anchor is renamed.
+MULTI_DOCUMENT_MEMBERS = [
+    pytest.param(
+        "!include_dir_merge_list",
+        "- &x 1\n- *x\n---\n- &x 2\n- *x\n",
+        [2],
+        [1, 1, 2, None],
+        id="merge_list",
+    ),
+    pytest.param(
+        "!include_dir_list",
+        "a: &x 1\nb: *x\n---\na: &x 2\nb: *x\n",
+        [1, "a"],
+        [{"a": 1, "b": 1}, {"a": 2, "b": None}],
+        id="list",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("tag", "member", "anchored", "renamed"), MULTI_DOCUMENT_MEMBERS
+)
+def test_deleting_an_anchor_a_documents_alias_needs_is_refused(
+    tmp_path, tag, member, anchored, renamed
+):
+    """An anchor in one document of a directory member does not cover an alias in the next."""
+    _write_files(tmp_path, {"root.yaml": f"l: {tag} d\n", "d/m.yaml": member})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    *container, last = anchored
+    view = doc["l"]
+    for step in container:
+        view = view[step]
+
+    with pytest.raises(ValueError, match=r"anchor '&x', still referenced by an alias"):
+        del view[last]
+    assert (
+        doc["l"].unwrap()
+        == yamlrocks.load(tmp_path / "root.yaml", option=yamlrocks.OPT_INCLUDES)["l"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("tag", "member", "anchored", "renamed"), MULTI_DOCUMENT_MEMBERS
+)
+def test_an_alias_does_not_reach_an_anchor_in_an_earlier_document(
+    tmp_path, tag, member, anchored, renamed
+):
+    """An alias whose document lost its anchor reads as undefined, not as the previous document's."""
+    _write_files(tmp_path, {"root.yaml": f"l: {tag} d\n", "d/m.yaml": member})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    node = doc.node["l"]
+    for step in anchored:
+        node = node[step]
+
+    # Renaming an anchor may leave its aliases dangling, as in a single file.
+    node.anchor = "y"
+
+    assert doc["l"].unwrap() == renamed
+
+
+def test_removing_a_directory_entry_keeps_the_documents_left_apart(tmp_path):
+    """Removing an entry of a directory list leaves the other documents of its file in their own scopes."""
+    member = "a: &x 1\nb: *x\n---\na: &x 2\nb: *x\n---\nz: 0\n"
+    _write_files(
+        tmp_path, {"root.yaml": "l: !include_dir_list d\n", "d/m.yaml": member}
+    )
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc.node["l"][1]["a"].anchor = "y"
+
+    del doc["l"][2]
+
+    assert doc["l"].unwrap() == [{"a": 1, "b": 1}, {"a": 2, "b": None}]
+
+
+def test_an_alias_does_not_reach_an_earlier_document_of_a_nested_directory(tmp_path):
+    """A directory merged in through another one keeps its members' documents apart too."""
+    files = {
+        "root.yaml": "l: !include_dir_merge_list outer\n",
+        "outer/m.yaml": "!include_dir_merge_list ../inner\n",
+        "inner/a.yaml": "- &x 1\n- *x\n---\n- &x 2\n- *x\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    doc.node["l"][2].anchor = "y"
+
+    assert doc["l"].unwrap() == [1, 1, 2, None]
+
+
+def test_an_alias_in_an_included_file_means_its_own_anchor_not_the_directives(tmp_path):
+    """An alias made in an included file uses that file's anchor, not the one on its directive."""
+    files = {"root.yaml": "inc: &x !include inc.yaml\n", "inc.yaml": "a: &x 1\nb: 2\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    doc.node["inc"]["b"].make_alias("x")
+
+    assert doc["inc"]["b"] == 1
+    doc.save()
+    assert (tmp_path / "inc.yaml").read_text() == "a: &x 1\nb: *x\n"
+
+
+def test_an_alias_is_not_made_to_an_anchor_in_an_earlier_document(tmp_path):
+    """An alias cannot be made to an anchor only an earlier document of its file defines."""
+    member = "- &x 1\n---\n- 2\n"
+    _write_files(
+        tmp_path, {"root.yaml": "l: !include_dir_merge_list d\n", "d/m.yaml": member}
+    )
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    with pytest.raises(ValueError, match=r"no anchor '&x'"):
+        doc.node["l"][1].make_alias("x")
+    assert doc["l"].unwrap() == [1, 2]
+
+
+def test_a_detached_copy_of_an_included_value_is_written_where_the_alias_is(tmp_path):
+    """A detached copy of an included value belongs to the alias's file, so its anchor is usable."""
+    root = "a: &a !include child.yaml\nb: *a\nc: 0\n"
+    _write_files(tmp_path, {"root.yaml": root, "child.yaml": "k: 1\n"})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    doc.node["b"].detach()
+    doc.node["b"].anchor = "copy"
+    doc.node["c"].make_alias("copy")
+
+    assert doc["c"].unwrap() == {"k": 1}
+    assert doc.node["b"]["k"].file == str(tmp_path / "root.yaml")
+    assert doc.to_yaml().decode() == (
+        "a: &a !include child.yaml\nb: &copy\n  k: 1\nc: *copy\n"
+    )
+
+
+def test_an_alias_made_on_a_value_added_to_an_included_file_reads_that_file(tmp_path):
+    """An alias made on a value added to an included file means that file's anchor."""
+    root = "outside: &x 0\ninc: !include inc.yaml\n"
+    _write_files(tmp_path, {"root.yaml": root, "inc.yaml": "a: &x 1\n"})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    doc["inc"]["b"] = [0]
+    doc.node["inc"]["b"][0].make_alias("x")
+
+    assert doc["inc"]["b"].unwrap() == [1]
+    assert doc.node["inc"]["b"][0].file == str(tmp_path / "inc.yaml")
+
+
 def test_an_anchor_set_on_an_included_value_goes_with_its_directive(tmp_path):
     """Setting the anchor of an included value writes it on the directive, in the including file."""
     files = {"root.yaml": "a: !include leaf.yaml\n", "leaf.yaml": "k: 1\n"}

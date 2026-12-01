@@ -2126,7 +2126,7 @@ pub fn place_modified(node: &YamlNode) -> bool {
 
 /// Whether the include directive `node` was resolved from changed, like an
 /// anchor set on it. `false` for a node no directive resolved to.
-pub fn directive_modified(node: &YamlNode) -> bool {
+fn directive_modified(node: &YamlNode) -> bool {
     node.source
         .as_ref()
         .and_then(|source| source.comments.as_deref())

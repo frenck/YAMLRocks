@@ -81,9 +81,12 @@ _DOUBLING = "l0: &l0 {x: 1}\n" + "".join(
 _DATA_PATH_BOMBS = {
     "billion laughs": (_LAUGHS, 8, 10),
     "doubling mappings": (_DOUBLING, 21, 24),
+    # A wide anchor, so the budget trips after some ten thousand aliases: the
+    # composer builds each alias as a node before it is charged, and a narrow
+    # anchor would need a million of them, which runs into the memory cap.
     "wide and shallow": (
-        "b: &b [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\nrefs:\n" + "- *b\n" * 1_000_000,
-        909_093,
+        "b: &b [" + ", ".join(["1"] * 1000) + "]\nrefs:\n" + "- *b\n" * 20_000,
+        9_993,
         3,
     ),
     "in a mapping key": (_LAUGHS + "? *a9\n: v\n", 8, 10),

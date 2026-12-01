@@ -1147,6 +1147,48 @@ mod tests {
     }
 
     #[test]
+    fn readers_count_a_merge_marker_as_two_nodes() {
+        // A plain `<<` or a scalar tagged `!!merge` is a merge marker wherever
+        // it stands, and the decoder holds it as a tagged value: two nodes. An
+        // anchored sequence of markers makes the difference add up quickly.
+        let pairs = 4_999;
+        let unit = format!("m: &m [{}]\n", vec!["<<, !!merge x"; pairs].join(", "));
+        // The sequence itself, and two nodes for each of its markers.
+        let unit_nodes = 1 + 2 * 2 * pairs;
+        let aliases = crate::decode::MAX_NODES / unit_nodes;
+        let ones = crate::decode::MAX_NODES - aliases * unit_nodes;
+
+        let stream = |extra: usize| {
+            let mut input = String::from("o: &o 1\n");
+            input.push_str(&unit);
+            input.push_str("all:\n");
+            input.push_str(&"- *m\n".repeat(aliases));
+            input.push_str(&"- *o\n".repeat(ones + extra));
+            input
+        };
+
+        let at_the_budget = stream(0);
+        crate::decode::decode_with(
+            &at_the_budget,
+            crate::resolver::Schema::Yaml12,
+            false,
+            false,
+        )
+        .expect("the decoder accepts exactly the budget");
+        crate::fuzz::reader_differential(&at_the_budget);
+
+        let past_the_budget = stream(1);
+        crate::decode::decode_with(
+            &past_the_budget,
+            crate::resolver::Schema::Yaml12,
+            false,
+            false,
+        )
+        .expect_err("the decoder refuses one node more");
+        crate::fuzz::reader_differential(&past_the_budget);
+    }
+
+    #[test]
     fn readers_refuse_a_complex_key_alike_under_the_data_rules() {
         // The decoder judges a key by the value it reads: an alias stands for
         // what its anchor held when the alias was read, and a custom tag makes

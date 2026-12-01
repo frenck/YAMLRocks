@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 use crate::decode::{self, is_custom_tag, DecodeError, MAX_NODES};
 use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
+use crate::roundtrip::value::is_written_merge_key;
 use crate::scanner::Span;
 
 /// The data rules a composed document must follow, beyond its grammar.
@@ -136,7 +137,11 @@ impl DataReading {
                 }
                 _ => 0,
             };
-            1 + usize::from(has_custom_tag(node)) + children
+            // A merge marker (a plain `<<`, or a scalar tagged `!!merge`) is a
+            // tagged value in the decoder's tree, so it counts as two nodes.
+            1 + usize::from(has_custom_tag(node))
+                + usize::from(is_written_merge_key(node))
+                + children
         })
     }
 

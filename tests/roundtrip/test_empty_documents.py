@@ -347,9 +347,12 @@ ROOTLESS_STREAMS = [
 ]
 
 
-# A byte order mark on its own is a stream with no documents at all, which
-# the upgrade stamps into one; it only takes part where nothing is stamped.
-@pytest.mark.parametrize("source", [*ROOTLESS_STREAMS, b"\xef\xbb\xbf"])
+# A byte order mark on its own is a stream with no documents at all, but its
+# tree still has to give the mark back, upgraded or not.
+ROOTLESS_STREAMS_AND_BOM = [*ROOTLESS_STREAMS, b"\xef\xbb\xbf"]
+
+
+@pytest.mark.parametrize("source", ROOTLESS_STREAMS_AND_BOM)
 @pytest.mark.parametrize("option", [RT, INCLUDES], ids=["plain", "includes"])
 def test_stream_without_a_root_reemits_from_the_tree(source, option, include_dir):
     """A stream of only empty documents rendered from its tree is its source again."""
@@ -358,7 +361,7 @@ def test_stream_without_a_root_reemits_from_the_tree(source, option, include_dir
     assert reemit.emit_from_tree(doc) == source
 
 
-@pytest.mark.parametrize("source", ROOTLESS_STREAMS)
+@pytest.mark.parametrize("source", ROOTLESS_STREAMS_AND_BOM)
 def test_upgraded_stream_without_a_root_reemits_from_the_tree(source):
     """An upgraded stream of only empty documents renders from its tree as `to_yaml` does."""
     doc = yamlrocks.loads(source, option=RT | yamlrocks.OPT_UPGRADE_1_1)

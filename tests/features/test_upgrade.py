@@ -410,3 +410,47 @@ def test_upgrade_rewrites_a_lenient_later_document_behind_a_directive(tmp_path):
     assert len(yamlrocks.loads_all(written)) == 2
     reloaded = yamlrocks.load(tmp_path / "root.yaml", option=yamlrocks.OPT_INCLUDES)
     assert reloaded == {"a": {"m": {"x": 1}}}
+
+
+# Streams with no document at all. A `%YAML` directive needs a document to
+# belong to, so stamping one onto these would add a document out of nothing.
+STREAMS_WITHOUT_DOCUMENTS = [
+    b"",
+    b"\xef\xbb\xbf",
+    b"# only a comment\n",
+    b"\n  \n\n",
+    b"\xef\xbb\xbf# only a comment\n",
+]
+UPGRADE_RT = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_UPGRADE_1_1
+
+
+@pytest.mark.parametrize("source", STREAMS_WITHOUT_DOCUMENTS)
+def test_upgrade_leaves_a_stream_without_documents_unchanged(source):
+    """An upgraded stream with no documents re-emits as it was, without a stamp."""
+    doc = yamlrocks.loads(source, option=UPGRADE_RT)
+
+    output = doc.to_yaml()
+
+    assert output == source
+    assert yamlrocks.loads_all(output) == []
+    assert yamlrocks.upgrade(source) == source
+
+
+@pytest.mark.parametrize("source", STREAMS_WITHOUT_DOCUMENTS)
+def test_upgrade_save_leaves_a_stream_without_documents_unchanged(tmp_path, source):
+    """`save()` of an upgraded stream with no documents writes it back unstamped."""
+    path = tmp_path / "config.yaml"
+    path.write_bytes(source)
+    doc = yamlrocks.load(str(path), option=UPGRADE_RT)
+
+    doc.save(str(tmp_path / "copy.yaml"))
+
+    assert (tmp_path / "copy.yaml").read_bytes() == source
+
+
+def test_upgrade_stamps_a_stream_of_one_empty_document():
+    """An explicit empty document is still a document, so the upgrade stamps it."""
+    output = yamlrocks.upgrade(b"---\n")
+
+    assert output == STAMP
+    assert yamlrocks.loads_all(output) == [None]

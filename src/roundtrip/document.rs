@@ -1368,11 +1368,12 @@ impl YAMLRocksNode {
         let (document_root, steps) =
             split_document_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
         let position_file = file_at(document_root, steps);
-        let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
+        let slot = PinnedSlot::of(document_root, steps).ok_or_else(stale_node)?;
+        let node = slot.get(document_root).ok_or_else(stale_node)?;
         let replaced = alias_addresses(node);
         let before = dangling_alias_counts(document_root, &replaced);
 
-        let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
+        let node = slot.get_mut(document_root).ok_or_else(stale_node)?;
         let old_kind = std::mem::replace(&mut node.kind, YamlNodeKind::Alias(name.clone()));
         let old_anchor = node.anchor.take(); // a node cannot be both an alias and an anchor
         let old_file = node.span.file_id;
@@ -1382,21 +1383,16 @@ impl YAMLRocksNode {
             node.span.file_id = file_id;
         }
 
-        let new_alias = alias_addresses(descend_mut(document_root, steps).ok_or_else(stale_node)?);
+        let alias = slot.get(document_root).ok_or_else(stale_node)?;
+        let new_alias = alias_addresses(alias);
         let after = dangling_alias_counts(document_root, &new_alias);
         let orphaned = newly_dangling_alias(&before, &after);
-        let resolves = {
-            let document_root = &*document_root;
-            let alias = steps
-                .iter()
-                .try_fold(document_root, child_ref)
-                .ok_or_else(stale_node)?;
-            AnchorIndex::build(std::slice::from_ref(document_root))
-                .resolve(alias)
-                .is_some()
-        };
+        let resolves = AnchorIndex::build(std::slice::from_ref(&*document_root))
+            .resolve(alias)
+            .is_some();
+
+        let node = slot.get_mut(document_root).ok_or_else(stale_node)?;
         if orphaned.is_some() || !resolves {
-            let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
             node.kind = old_kind;
             node.anchor = old_anchor;
             node.span.file_id = old_file;
@@ -1411,7 +1407,6 @@ impl YAMLRocksNode {
             )));
         }
 
-        let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
         node.mark_modified();
         Ok(())
     }
@@ -1984,6 +1979,78 @@ fn resolve_path_mut<'a>(roots: &'a mut [YamlNode], path: &[PathSeg]) -> Option<&
 /// Follow `steps` down from `node`.
 fn descend<'a>(node: &'a YamlNode, steps: &[PathSeg]) -> Option<&'a YamlNode> {
     steps.iter().try_fold(node, child_ref)
+}
+
+/// Where the node at some steps below a document root sits, pinned down
+/// before an edit that changes the node itself. A mapping key is found by its
+/// text, which turning it into an alias takes away, so a key is pinned by its
+/// position in the mapping instead. Everything above the node stays as it is.
+struct PinnedSlot<'s> {
+    /// The steps to the collection holding the node.
+    parent: &'s [PathSeg],
+    /// How the node is found in that collection.
+    last: PinnedStep<'s>,
+}
+
+/// The last step of a [`PinnedSlot`].
+enum PinnedStep<'s> {
+    /// The node is the document root itself.
+    Root,
+    /// A step that does not depend on the node's own content.
+    Step(&'s PathSeg),
+    /// The key of the mapping pair at this position.
+    Key(usize),
+}
+
+impl<'s> PinnedSlot<'s> {
+    /// Pin down the node at `steps` below `root`, or `None` when the path
+    /// does not lead anywhere.
+    fn of(root: &YamlNode, steps: &'s [PathSeg]) -> Option<Self> {
+        let Some((last, parent)) = steps.split_last() else {
+            return Some(Self {
+                parent: steps,
+                last: PinnedStep::Root,
+            });
+        };
+
+        let last = match last {
+            PathSeg::KeyNode(text) => {
+                let YamlNodeKind::Mapping(pairs) = &descend(root, parent)?.kind else {
+                    return None;
+                };
+                // The last occurrence, as [`child_ref`] resolves it.
+                PinnedStep::Key(pairs.iter().rposition(|(key, _)| scalar_eq(key, text))?)
+            }
+            step => PinnedStep::Step(step),
+        };
+        Some(Self { parent, last })
+    }
+
+    /// The pinned node in `root`.
+    fn get<'a>(&self, root: &'a YamlNode) -> Option<&'a YamlNode> {
+        let parent = descend(root, self.parent)?;
+        match self.last {
+            PinnedStep::Root => Some(parent),
+            PinnedStep::Step(step) => child_ref(parent, step),
+            PinnedStep::Key(position) => match &parent.kind {
+                YamlNodeKind::Mapping(pairs) => pairs.get(position).map(|(key, _)| key),
+                _ => None,
+            },
+        }
+    }
+
+    /// Mutable counterpart to [`PinnedSlot::get`].
+    fn get_mut<'a>(&self, root: &'a mut YamlNode) -> Option<&'a mut YamlNode> {
+        let parent = descend_mut(root, self.parent)?;
+        match self.last {
+            PinnedStep::Root => Some(parent),
+            PinnedStep::Step(step) => child_ref_mut(parent, step),
+            PinnedStep::Key(position) => match &mut parent.kind {
+                YamlNodeKind::Mapping(pairs) => pairs.get_mut(position).map(|(key, _)| key),
+                _ => None,
+            },
+        }
+    }
 }
 
 /// Mutable counterpart to [`descend`].

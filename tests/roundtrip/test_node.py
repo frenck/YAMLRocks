@@ -657,6 +657,22 @@ def test_alias_forward_reference_rejected():
         doc.node["first"].make_alias("s")  # first comes before second
 
 
+def test_alias_made_of_an_anchored_mapping_key():
+    """A mapping key, found by its text, can be made an alias, and a refusal leaves it intact."""
+    doc = load(b"a: &x 1\n&y b: 2\nc: *y\n")
+
+    with pytest.raises(ValueError, match="would remove anchor '&y'"):
+        doc.anchors["y"].make_alias("x")
+
+    assert doc.to_yaml() == b"a: &x 1\n&y b: 2\nc: *y\n"
+    assert set(doc.anchors) == {"x", "y"}
+
+    doc = load(b"a: &x 1\n&y b: 2\n")
+    doc.anchors["y"].make_alias("x")
+
+    assert doc.to_yaml() == b"a: &x 1\n*x : 2\n"
+
+
 def test_alias_that_would_orphan_another_alias_rejected():
     """Making an alias of an anchored node is refused while another alias still needs that anchor."""
     src = b"b: &y 2\na: &x 1\nc: *x\n"

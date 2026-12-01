@@ -1806,6 +1806,14 @@ COMMENTED_DIRECTIVES = {
     "include_dir_merge_list": ("a: !include_dir_merge_list l  # note\nb: 1\n", ("b",)),
     "secret": ("a: !secret pw  # note\nb: 1\n", ("b",)),
     "env_var": ("a: !env_var YAMLROCKS_DIRECTIVE_COMMENT  # note\nb: 1\n", ("b",)),
+    "comment on the key line": (
+        "a: # note\n  # below\n  !include leaf.yaml\nb: 1\n",
+        ("b",),
+    ),
+    "comment on the dash line": (
+        "# above\n- # note\n  # below\n  !include leaf.yaml\n- 1\n",
+        (1,),
+    ),
 }
 
 
@@ -1907,8 +1915,24 @@ def test_a_flow_directive_keeps_its_comment(tmp_path):
         ("a: !include leaf.yaml  # note\nb: 1\n", "a", "a: 5  # note\nb: 1\n"),
         ("- !include leaf.yaml  # note\n- 1\n", 0, "- 5  # note\n- 1\n"),
         ("a: !secret pw  # note\nb: 1\n", "a", "a: 5  # note\nb: 1\n"),
+        (
+            "a: # note\n  # below\n  !include leaf.yaml\nb: 1\n",
+            "a",
+            "a: # note\n  # below\n  5\nb: 1\n",
+        ),
+        (
+            "- # note\n  # below\n  !include leaf.yaml\n- 1\n",
+            0,
+            "- # note\n  # below\n  5\n- 1\n",
+        ),
     ],
-    ids=["mapping value", "sequence item", "secret"],
+    ids=[
+        "mapping value",
+        "sequence item",
+        "secret",
+        "comment on the key line",
+        "comment on the dash line",
+    ],
 )
 def test_a_replaced_directive_leaves_its_comment_not_its_files(
     tmp_path, root, key, edited

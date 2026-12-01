@@ -637,10 +637,7 @@ impl RoundTripEmitter {
     fn emit_value_after_colon_inner(&mut self, val: &YamlNode, indent: usize) {
         let child = indent + self.step();
         if let Some(ref source) = val.source {
-            self.buf.push(b' ');
-            self.emit_directive(source);
-            self.emit_inline_comment(written_comments(val));
-            self.buf.push(b'\n');
+            self.emit_directive_value(val, source, child);
             return;
         }
         match &val.kind {
@@ -721,6 +718,29 @@ impl RoundTripEmitter {
                 self.end_line();
             }
         }
+    }
+
+    /// Emit the directive a value was resolved from, after its `key:` or `-`.
+    /// Its own comments keep their layout: one on the introducer line
+    /// (`key: # note`) stays there, with the directive and any comments written
+    /// between the two on the lines below at `indent`, as for any other value
+    /// (see [`emit_value_below_introducer`](Self::emit_value_below_introducer)).
+    fn emit_directive_value(&mut self, node: &YamlNode, source: &IncludeSource, indent: usize) {
+        let comments = written_comments(node);
+        if comments.inline_before_value {
+            self.emit_inline_comment(comments);
+            self.buf.push(b'\n');
+            for comment in comments.head_below_introducer() {
+                self.emit_comment_line(comment, indent);
+            }
+            self.write_indent(indent);
+            self.emit_directive(source);
+        } else {
+            self.buf.push(b' ');
+            self.emit_directive(source);
+            self.emit_inline_comment(comments);
+        }
+        self.buf.push(b'\n');
     }
 
     /// Emit a value that sits on the line(s) below its introducer, after the
@@ -851,10 +871,7 @@ impl RoundTripEmitter {
         let child = indent + STEP;
         self.buf.push(b'-');
         if let Some(ref source) = item.source {
-            self.buf.push(b' ');
-            self.emit_directive(source);
-            self.emit_inline_comment(written_comments(item));
-            self.buf.push(b'\n');
+            self.emit_directive_value(item, source, child);
             return;
         }
         // A bare `-` (an empty entry) re-emits as a bare `-`: a loaded null

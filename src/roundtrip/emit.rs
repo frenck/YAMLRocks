@@ -3026,8 +3026,6 @@ mod tests {
             // A lone indicator that only stayed plain thanks to the `:` after it.
             ("{i: -:}\n", "{i: \"-\", : null}\n"),
             ("{i: ?:}\n", "{i: \"?\", : null}\n"),
-            (": &a\n*a ?:\n", ": &a\n*a : \"?\"\n:\n"),
-            ("{}::\n", "{}: \":\"\n:\n"),
             // A plain value folded from lines that end in a lone `:`.
             ("-  e\n ::\n", "-  \"e :\"\n- :\n"),
             // The same with the colon kept in the value: its source lines fit,

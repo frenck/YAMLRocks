@@ -212,3 +212,71 @@ def test_property_that_starts_no_key_is_rejected(src):
 
     with pytest.raises(yamlrocks.YAMLRocksDecodeError, match="node property"):
         yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP)
+
+
+# -- A block mapping entry without `:` --
+#
+# Every entry of a block mapping is `key: value`, `? key` (with an optional
+# `: value`), or an empty key `: value`. A node standing alone at a key position
+# has no `:`, so it is no entry at all: a Helm or Jinja directive, a bare flow
+# collection, a block scalar. PyYAML rejects each of these too. The error points
+# at the start of that node, where PyYAML starts the key it could not finish.
+
+ENTRY_PATHS = [
+    pytest.param(0, id="fast"),
+    pytest.param(yamlrocks.OPT_ROUND_TRIP, id="round-trip"),
+    pytest.param(yamlrocks.OPT_ANNOTATED, id="annotated"),
+]
+
+
+@pytest.mark.parametrize(
+    ("src", "line", "column"),
+    [
+        pytest.param(b"a: 1\n{{ if .X }}\nb: 2\n", 2, 1, id="helm-directive"),
+        pytest.param(b"a: 1\n[x, y]\nb: 2\n", 2, 1, id="bare-flow-sequence"),
+        pytest.param(b"a: 1\n{x: y}\nb: 2\n", 2, 1, id="bare-flow-mapping"),
+        pytest.param(b"a: 1\n[x]", 2, 1, id="bare-flow-sequence-at-end"),
+        pytest.param(b"x:\n  a: 1\n  [b]\n", 3, 3, id="nested-bare-flow-sequence"),
+        pytest.param(b"a: 1\n!!keep: |+\n x\n", 2, 1, id="tagged-block-scalar"),
+        pytest.param(b"a: 1\n|\n x\n: v\n", 2, 1, id="block-scalar-then-empty-key"),
+        pytest.param(b"a: 1\n!t foo\nb: 2\n", 2, 1, id="tagged-plain-scalar"),
+        pytest.param(b"a: 1\n&x [y]\nb: 2\n", 2, 1, id="anchored-flow-sequence"),
+        pytest.param(b"a: &x 1\n*x\nb: 2\n", 2, 1, id="alias"),
+        pytest.param(b"a: 1\n&x\nb: 2\n", 2, 1, id="anchor-alone"),
+        pytest.param(b"a: 1\n!!str\n: v\n", 2, 1, id="tag-then-empty-key"),
+        pytest.param(b"? a\nb\n", 2, 1, id="node-after-explicit-key"),
+    ],
+)
+@pytest.mark.parametrize("option", ENTRY_PATHS)
+def test_block_mapping_entry_without_colon_is_rejected(src, line, column, option):
+    """Reject a node in a block mapping's key position that has no `:` of its own."""
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as error:
+        yamlrocks.loads(src, option=option)
+
+    assert str(error.value) == (
+        f"expected ':' after mapping key at line {line}, column {column}"
+    )
+    assert (error.value.line, error.value.column) == (line, column)
+
+
+@pytest.mark.parametrize(
+    ("src", "expected"),
+    [
+        pytest.param(b"a: 1\n: v\n", {"a": 1, None: "v"}, id="empty-key"),
+        pytest.param(b"a: 1\n&x : v\n", {"a": 1, None: "v"}, id="anchored-empty-key"),
+        pytest.param(b"a: 1\n[x]: y\n", {"a": 1, ("x",): "y"}, id="flow-key"),
+        pytest.param(b"a: 1\n!t foo: y\n", {"a": 1, "foo": "y"}, id="tagged-key"),
+        pytest.param(b"? a\n? b\n", {"a": None, "b": None}, id="explicit-keys"),
+        pytest.param(b"? a\n: b\n", {"a": "b"}, id="explicit-key-and-value"),
+        pytest.param(b"{a, [x]}\n", {"a": None, ("x",): None}, id="flow-mapping"),
+    ],
+)
+@pytest.mark.parametrize("option", ENTRY_PATHS)
+def test_block_mapping_entry_neighbours_still_load(src, expected, option):
+    """Keep loading the valid entries that sit next to a missing `:`."""
+    result = yamlrocks.loads(src, option=option)
+
+    if option == yamlrocks.OPT_ROUND_TRIP:
+        assert result.to_yaml() == src
+        return
+    assert result == expected

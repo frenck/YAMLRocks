@@ -977,24 +977,6 @@ impl<'input> Decoder<'input> {
         Ok(Some(value))
     }
 
-    /// Reject a block collection sitting in mapping-key position, delegating the
-    /// detection to the shared [`block_collection_key_span`] so the fast path and
-    /// the round-trip composer reject identically.
-    fn reject_block_collection_key(
-        &self,
-        events: &[Event<'input>],
-        flow: bool,
-    ) -> Result<(), DecodeError> {
-        if let Some(span) = crate::parser::block_collection_key_span(events, self.pos, flow) {
-            return Err(DecodeError {
-                kind: DecodeErrorKind::Parse,
-                message: crate::parser::BLOCK_COLLECTION_KEY_MESSAGE.to_owned(),
-                span,
-            });
-        }
-        Ok(())
-    }
-
     fn decode_mapping(
         &mut self,
         events: &mut [Event<'input>],
@@ -1018,18 +1000,28 @@ impl<'input> Decoder<'input> {
                 EventKind::FlowEntry => {
                     self.pos += 1;
                 }
-                EventKind::Key { .. } => {
+                EventKind::Key { explicit } => {
+                    // An explicit `?` key may be a block collection, and like a
+                    // mapping value its sequence may sit at the `?`'s own indent
+                    // (`?\n- a\n:\n- b`, test-suite case 6PBE).
+                    let allow_indentless_seq = *explicit;
                     let key_span = events[self.pos].span;
                     self.pos += 1;
-                    // An explicit `?` key (which reaches here with a `Key`
-                    // marker) may be a block collection; only a bare key in the
-                    // arm below, produced by mis-indented content, may not.
-                    let key = self.decode_node(events, false)?.unwrap_or(Value::Null);
-                    if self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Value)
+                    let key = self
+                        .decode_node(events, allow_indentless_seq)?
+                        .unwrap_or(Value::Null);
+
+                    // Only a `:` introduces a value. Without one the value is
+                    // null (`? a` alone), and whatever follows is the next
+                    // entry, checked as such, not this key's value.
+                    let val = if self.pos < events.len()
+                        && matches!(events[self.pos].kind, EventKind::Value)
                     {
                         self.pos += 1;
-                    }
-                    let val = self.decode_node(events, true)?.unwrap_or(Value::Null);
+                        self.decode_node(events, true)?.unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    };
                     self.reject_complex_key(&key, key_span)?;
                     self.check_duplicate_key(&mut seen, &key, key_span)?;
                     pairs.push((key, val));
@@ -1040,23 +1032,17 @@ impl<'input> Decoder<'input> {
                 _ => {
                     let start_pos = self.pos;
                     let key_span = events[self.pos].span;
-                    // A bare plain scalar (no anchor/tag property) appearing where
-                    // a mapping key is expected, in a block mapping, with no `:`
-                    // following, is a missing colon. Keys carrying a property are
-                    // structured differently by the scanner and handled as before.
-                    let bare_scalar_key = matches!(events[self.pos].kind, EventKind::Scalar(..));
-                    self.reject_block_collection_key(events, flow)?;
+                    // In a block mapping, an entry without a `Key` marker can
+                    // only be an empty key (`: value`); anything else lacks its
+                    // `:`. A flow mapping allows a key alone (`{a, b}`).
+                    if !flow {
+                        crate::parser::check_unkeyed_block_entry(events, self.pos)?;
+                    }
                     let key = self.decode_node(events, false)?.unwrap_or(Value::Null);
                     let has_value = self.pos < events.len()
                         && matches!(events[self.pos].kind, EventKind::Value);
                     if has_value {
                         self.pos += 1;
-                    } else if !flow && bare_scalar_key {
-                        return Err(DecodeError {
-                            kind: DecodeErrorKind::Parse,
-                            message: crate::parser::MISSING_COLON_MESSAGE.to_owned(),
-                            span: key_span,
-                        });
                     }
                     // A flow-mapping entry with a key but no `:` (`{a, b}`) has a
                     // null value. Only decode a value node when a `:` introduced
@@ -1575,6 +1561,55 @@ mod tests {
         let err = decode_with("a: 'unterminated", Schema::Yaml12, false, false).unwrap_err();
         assert_eq!(err.kind, DecodeErrorKind::Parse);
         assert!(!err.message.is_empty());
+    }
+
+    #[test]
+    fn block_mapping_entry_without_colon_is_rejected() {
+        // Spans are zero-based: each of these points at the start of line 2.
+        for (src, line, column) in [
+            ("a: 1\n{{ if .X }}\nb: 2\n", 1, 0),
+            ("a: 1\n[x]\n", 1, 0),
+            ("a: 1\n!!keep: |+\n x\n", 1, 0),
+            ("a: 1\n|\n x\n: v\n", 1, 0),
+            ("a: &x 1\n*x\n", 1, 0),
+            ("? a\nb\n", 1, 0),
+            ("x:\n  a: 1\n  [b]\n", 2, 2),
+            // A `:` that closes no real key: `*a ?` is two nodes, and in `{}::`
+            // the second `:` is no node at all (PyYAML rejects both).
+            (": &a\n*a ?:\n", 1, 3),
+            ("{}::\n", 0, 2),
+        ] {
+            let err = decode_with(src, Schema::Yaml12, false, false).unwrap_err();
+            assert_eq!(err.kind, DecodeErrorKind::Parse, "{src:?}");
+            assert_eq!(err.message, "expected ':' after mapping key", "{src:?}");
+            assert_eq!((err.span.line, err.span.column), (line, column), "{src:?}");
+        }
+    }
+
+    #[test]
+    fn empty_and_flow_keys_without_colon_still_load() {
+        let null = Value::Null;
+        assert_eq!(
+            decode("a: 1\n: v\n"),
+            vec![Value::Mapping(vec![
+                (s("a"), Value::Int(1)),
+                (null.clone(), s("v"))
+            ])]
+        );
+        assert_eq!(
+            decode("{a, b}\n"),
+            vec![Value::Mapping(vec![(s("a"), null.clone()), (s("b"), null)])]
+        );
+    }
+
+    #[test]
+    fn indentless_sequence_as_explicit_key() {
+        // Test-suite case 6PBE: both sequences sit at the indent of `?` and `:`.
+        let seq = |items: &[&str]| Value::Sequence(items.iter().map(|item| s(item)).collect());
+        assert_eq!(
+            decode("---\n?\n- a\n- b\n:\n- c\n- d\n"),
+            vec![Value::Mapping(vec![(seq(&["a", "b"]), seq(&["c", "d"]))])]
+        );
     }
 
     #[test]

@@ -19,7 +19,9 @@ use super::anchors::{
     alias_paths_of, alias_target_path, build_anchor_map, collect_anchor_paths, detached_clone,
     find_anchor_path, path_precedes, AnchorIndex, AnchorMap,
 };
-use super::ast::{EmptyDocuments, HeadComment, IncludeSource, NodeStyle, YamlNode, YamlNodeKind};
+use super::ast::{
+    Comments, EmptyDocuments, HeadComment, IncludeSource, NodeStyle, YamlNode, YamlNodeKind,
+};
 use super::emit;
 use super::emit::{emit_roundtrip_all_with, emit_roundtrip_with};
 use super::value::{
@@ -2456,6 +2458,17 @@ fn first_entry(kind: &mut YamlNodeKind) -> Option<&mut YamlNode> {
     }
 }
 
+/// The comments that hold `node`'s place in the file being edited: its blank
+/// lines and the comments around it. For a value an include directive
+/// resolved to, those are the directive's; its own belong to the included
+/// file. The directive's are created empty when it had none.
+fn place_comments_mut(node: &mut YamlNode) -> &mut Comments {
+    match &mut node.source {
+        Some(source) => source.comments.get_or_insert_with(Box::default),
+        None => &mut node.comments,
+    }
+}
+
 /// `node`, marked as modified so the document re-emits it.
 fn marked_modified(mut node: YamlNode) -> YamlNode {
     node.mark_modified();
@@ -2706,7 +2719,8 @@ fn del_child(
         (document_root.clone(), before)
     });
     let node = descend_mut(document_root, inner).ok_or_else(stale)?;
-    let leading_blank_lines = first_entry(&mut node.kind).map(|entry| entry.comments.blank_before);
+    let leading_blank_lines =
+        first_entry(&mut node.kind).map(|entry| place_comments_mut(entry).blank_before);
     let removes_first = match (&node.kind, &removal) {
         (YamlNodeKind::Mapping(pairs), Removal::Text(text)) => {
             pairs.first().is_some_and(|(key_node, _)| {
@@ -2768,7 +2782,7 @@ fn del_child(
     if removes_first {
         if let (Some(blank_lines), Some(entry)) = (leading_blank_lines, first_entry(&mut node.kind))
         {
-            entry.comments.blank_before = blank_lines;
+            place_comments_mut(entry).blank_before = blank_lines;
         }
     }
 

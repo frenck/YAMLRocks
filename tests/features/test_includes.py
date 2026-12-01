@@ -1948,6 +1948,30 @@ def test_a_replaced_directive_leaves_its_comment_not_its_files(
     assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
 
 
+@pytest.mark.parametrize(
+    ("root", "path", "edited"),
+    [
+        ("- 0\n\n- !include leaf.yaml  # note\n", (), "- !include leaf.yaml  # note\n"),
+        (
+            "a:\n  - 0\n\n  - !include leaf.yaml  # note\n",
+            ("a",),
+            "a:\n  - !include leaf.yaml  # note\n",
+        ),
+    ],
+    ids=["document root", "nested sequence"],
+)
+def test_a_directive_moving_up_to_first_takes_the_first_items_spacing(
+    tmp_path, root, path, edited
+):
+    """A directive item that becomes first after a delete does not open its sequence with a blank line."""
+    files = {"root.yaml": root, **COMMENTED_TARGETS}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    del _at(doc, path)[0]
+
+    assert doc.to_yaml().decode() == edited
+
+
 def test_every_directive_in_a_flow_collection_keeps_its_target(tmp_path, monkeypatch):
     """!include, !secret, !env_var and !include_dir_* in a flow collection keep their target."""
     monkeypatch.delenv("YAMLROCKS_UNSET", raising=False)

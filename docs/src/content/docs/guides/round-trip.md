@@ -540,6 +540,12 @@ Creation is validated so it can never emit a broken document:
 - `make_alias` requires the anchor to **already exist and appear earlier** in the
   document; a missing or forward reference raises `ValueError`, because YAML
   resolves an alias only to a prior anchor.
+- `make_alias` on a node written as a directive (`!include`, `!include_dir_*`,
+  `!secret` or `!env_var`) raises `ValueError` and leaves the document as it
+  was: the alias would land in the included file, or as the directive's
+  argument, where it cannot resolve. Replace or remove the directive first. A
+  node _inside_ included content can become an alias of an anchor in its own
+  file.
 - Deleting an anchored node, or replacing a value with an anchor inside it,
   raises `ValueError` while an alias still uses that anchor, and leaves the
   document as it was: the alias would have nothing left to point at. Rewrite or

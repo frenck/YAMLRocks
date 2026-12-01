@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::roundtrip::ast::{
-    DocumentLayout, IncludeSource, IncludedDirectory, YamlNode, YamlNodeKind,
+    DirectoryChange, DocumentLayout, IncludeSource, IncludedDirectory, YamlNode, YamlNodeKind,
 };
 
 use super::document::{child_ref, resolve_path, scalar_eq, PathSeg};
@@ -590,7 +590,12 @@ impl EntryScopes {
             .source
             .as_ref()
             .and_then(|source| source.content_source().directory())
-            .filter(|directory| directory.change.is_none() && directory.entry_count() == entries);
+            .filter(|directory| {
+                // A removed entry is taken off its document, so the rest still
+                // line up; an added one or new content has no file to go by.
+                let lines_up = matches!(directory.change, None | Some(DirectoryChange::Removed));
+                lines_up && directory.entry_count() == entries
+            });
         let Some(directory) = directory else {
             return around;
         };

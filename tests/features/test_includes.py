@@ -2458,6 +2458,20 @@ def test_an_alias_does_not_reach_an_anchor_in_an_earlier_document(
     assert doc["l"].unwrap() == renamed
 
 
+def test_removing_a_directory_entry_keeps_the_documents_left_apart(tmp_path):
+    """Removing an entry of a directory list leaves the other documents of its file in their own scopes."""
+    member = "a: &x 1\nb: *x\n---\na: &x 2\nb: *x\n---\nz: 0\n"
+    _write_files(
+        tmp_path, {"root.yaml": "l: !include_dir_list d\n", "d/m.yaml": member}
+    )
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc.node["l"][1]["a"].anchor = "y"
+
+    del doc["l"][2]
+
+    assert doc["l"].unwrap() == [{"a": 1, "b": 1}, {"a": 2, "b": None}]
+
+
 def test_an_alias_does_not_reach_an_earlier_document_of_a_nested_directory(tmp_path):
     """A directory merged in through another one keeps its members' documents apart too."""
     files = {

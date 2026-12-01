@@ -772,19 +772,19 @@ impl IncludedDirectory {
     ///
     /// The merge forms rewrite the file an entry came from without it. For
     /// `_named` and `_list` an entry is a whole file or document, so removing
-    /// one would mean deleting a file or reshuffling documents between files.
+    /// one would mean deleting a file or reshuffling documents between files:
+    /// that is recorded as a change write-back refuses. Either way the entry
+    /// is taken off its document, so the entries left still line up with the
+    /// files and documents they come from, which anchor scoping goes by.
     pub fn note_removed(&mut self, positions: &[usize]) {
-        match self.form {
-            DirectoryForm::Named | DirectoryForm::List => {
-                self.change.get_or_insert(DirectoryChange::Removed);
-            }
-            DirectoryForm::MergeNamed | DirectoryForm::MergeList => {
-                // From the back, so each position still counts the entries
-                // before it as they were.
-                for &position in positions.iter().rev() {
-                    self.remove_entry(position);
-                }
-            }
+        if matches!(self.form, DirectoryForm::Named | DirectoryForm::List) {
+            self.change.get_or_insert(DirectoryChange::Removed);
+        }
+
+        // From the back, so each position still counts the entries before it
+        // as they were.
+        for &position in positions.iter().rev() {
+            self.remove_entry(position);
         }
     }
 

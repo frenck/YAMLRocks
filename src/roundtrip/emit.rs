@@ -407,7 +407,7 @@ impl RoundTripEmitter {
         }
         self.emit_head(written_comments(node), 0);
         if let Some(ref source) = node.source {
-            self.emit_directive(source);
+            self.emit_directive(node, source);
             self.emit_inline_comment(written_comments(node));
             self.buf.push(b'\n');
             self.emit_foot(written_comments(node), 0);
@@ -734,10 +734,10 @@ impl RoundTripEmitter {
                 self.emit_comment_line(comment, indent);
             }
             self.write_indent(indent);
-            self.emit_directive(source);
+            self.emit_directive(node, source);
         } else {
             self.buf.push(b' ');
-            self.emit_directive(source);
+            self.emit_directive(node, source);
             self.emit_inline_comment(comments);
         }
         self.buf.push(b'\n');
@@ -1322,7 +1322,7 @@ impl RoundTripEmitter {
     /// in a block position: its content lives in the file the directive reads.
     fn emit_flow_node(&mut self, node: &YamlNode, indent: usize) {
         if let Some(ref source) = node.source {
-            self.emit_directive(source);
+            self.emit_directive(node, source);
             return;
         }
 
@@ -1491,10 +1491,20 @@ impl RoundTripEmitter {
         }
     }
 
-    /// Emit an include directive in value position, e.g. `!include foo.yaml`.
-    /// The target keeps the style it was written in, so a quoted one stays
-    /// quoted: `!include "x #1.yaml"` reads as `x` without its quotes.
-    fn emit_directive(&mut self, source: &IncludeSource) {
+    /// Emit the include directive `node` was resolved from, such as
+    /// `!include foo.yaml`. The target keeps the style it was written in, so a
+    /// quoted one stays quoted: `!include "x #1.yaml"` reads as `x` without
+    /// its quotes.
+    ///
+    /// The node's anchor is the directive's (see
+    /// [`IncludedStream::root_anchor`]), so it goes ahead of the directive,
+    /// where it is usually written: `&a !include foo.yaml`.
+    fn emit_directive(&mut self, node: &YamlNode, source: &IncludeSource) {
+        if let Some(ref anchor) = node.anchor {
+            self.buf.push(b'&');
+            self.buf.extend_from_slice(anchor.as_bytes());
+            self.buf.push(b' ');
+        }
         self.buf.extend_from_slice(source.tag.as_bytes());
         self.buf.push(b' ');
         self.emit_scalar(&source.target, source.target_style, false);
@@ -1544,16 +1554,26 @@ impl IncludedFile<'_> {
     fn emit(&self) -> Vec<u8> {
         match self {
             Self::Directive { stream, inner } => {
-                let roots = file_roots(directive_root(inner), *stream);
-                emit_file(roots, *stream)
+                let root = directive_root(inner, root_anchor(*stream));
+                emit_file(file_roots(root, *stream), *stream)
             }
             Self::Content { content, stream } => {
-                let roots = file_roots(content.to_root(), *stream);
-                emit_file(roots, *stream)
+                // The node carries the anchor of the directive that includes
+                // this file, which that file writes. This file's root has its
+                // own, or none.
+                let mut root = content.to_root();
+                root.anchor = root_anchor(*stream);
+                emit_file(file_roots(root, *stream), *stream)
             }
             Self::Member(file) => file.emit(),
         }
     }
+}
+
+/// The anchor on a file's root, as its stream record keeps it. See
+/// [`IncludedStream::root_anchor`].
+fn root_anchor(stream: Option<&IncludedStream>) -> Option<String> {
+    stream.and_then(|stream| stream.root_anchor.clone())
 }
 
 /// Whether a file's stream record asks for the file to be written back
@@ -1704,12 +1724,10 @@ impl<'a> Entries<'a> {
     /// count.
     fn modified(self) -> bool {
         match self {
-            Self::Pairs(pairs) => pairs.iter().any(|(key, value)| {
-                local_modified(key) || (value.source.is_none() && local_modified(value))
-            }),
-            Self::Items(items) => items
+            Self::Pairs(pairs) => pairs
                 .iter()
-                .any(|item| item.source.is_none() && local_modified(item)),
+                .any(|(key, value)| local_modified(key) || place_modified(value)),
+            Self::Items(items) => items.iter().any(place_modified),
         }
     }
 
@@ -1751,10 +1769,7 @@ impl<'a> MemberFile<'a> {
         self.documents().any(|(document, entries)| {
             document.stream.rewrite
                 || match &document.layout {
-                    DocumentLayout::Whole => {
-                        let root = entries.single();
-                        root.source.is_none() && local_modified(root)
-                    }
+                    DocumentLayout::Whole => place_modified(entries.single()),
                     DocumentLayout::Merged { shell, .. } => {
                         shell.source.is_none() && FileContent::Merged { shell, entries }.modified()
                     }
@@ -1821,7 +1836,7 @@ impl<'a> MemberFile<'a> {
             DocumentLayout::Whole => {
                 let entry = entries.single();
                 match &entry.source {
-                    Some(directive) => directive_root(directive),
+                    Some(directive) => directive_root(directive, entry.anchor.clone()),
                     // A `_merge_list` flattens a document that is a sequence
                     // into its items. An entry replaced by a sequence is still
                     // one entry, so it is written as the one item of a
@@ -1847,7 +1862,7 @@ impl<'a> MemberFile<'a> {
                 }
             }
             DocumentLayout::Merged { shell, .. } => match &shell.source {
-                Some(directive) => directive_root(directive),
+                Some(directive) => directive_root(directive, shell.anchor.clone()),
                 None => entries.in_root(shell),
             },
             DocumentLayout::Removed => return None,
@@ -1856,12 +1871,13 @@ impl<'a> MemberFile<'a> {
     }
 }
 
-/// A document root that is only the directive `source`, as a file whose root
-/// is a directive holds it. The resolved node's comments and properties are
-/// not taken along: they are the content's, which another file holds. The
-/// directive's own comments are this file's, so they are.
-fn directive_root(source: &IncludeSource) -> YamlNode {
+/// A document root that is only the directive `source`, under `anchor`, as a
+/// file whose root is a directive holds it. The resolved node's comments and
+/// tag are not taken along: they are the content's, which another file holds.
+/// The directive's own comments and anchor are this file's, so they are.
+fn directive_root(source: &IncludeSource, anchor: Option<String>) -> YamlNode {
     let mut root = YamlNode::new(YamlNodeKind::Null, Span::default());
+    root.anchor = anchor;
     root.source = Some(IncludeSource {
         tag: source.tag.clone(),
         target: source.target.clone(),
@@ -2095,6 +2111,26 @@ fn lines_up(entries: Entries<'_>, directory: &IncludedDirectory) -> bool {
 /// is not delegated to a nested include boundary (which owns its own file).
 pub fn local_modified(node: &YamlNode) -> bool {
     node.comments.modified || Entries::of(node).is_some_and(Entries::modified)
+}
+
+/// Whether `node` changed in the file it sits in. For a node an include
+/// directive resolved to, that is only its directive, like an anchor set on
+/// it: its content is in the file the directive reads, which owns any change
+/// to it.
+pub fn place_modified(node: &YamlNode) -> bool {
+    match node.source {
+        Some(_) => directive_modified(node),
+        None => local_modified(node),
+    }
+}
+
+/// Whether the include directive `node` was resolved from changed, like an
+/// anchor set on it. `false` for a node no directive resolved to.
+fn directive_modified(node: &YamlNode) -> bool {
+    node.source
+        .as_ref()
+        .and_then(|source| source.comments.as_deref())
+        .is_some_and(|comments| comments.modified)
 }
 
 /// Whether `node` is a loaded null that carries a tag or an anchor: one the

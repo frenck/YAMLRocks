@@ -1972,6 +1972,318 @@ def test_a_directive_moving_up_to_first_takes_the_first_items_spacing(
     assert doc.to_yaml().decode() == edited
 
 
+# Every file an anchored directive below can read. Each root that can carry an
+# anchor of its own does, which must stay in its file and never show up on the
+# directive that reads it.
+ANCHORED_TARGETS = {
+    "leaf.yaml": "&inner\nk: 1\n",
+    "d/one.yaml": "&member\nx: 1\n",
+    "l/one.yaml": "- 1\n",
+    "secrets.yaml": "pw: &secret hunter2\n",
+}
+ANCHORED_DIRECTIVE_OPTION = RT_INC | yamlrocks.OPT_SECRETS | yamlrocks.OPT_ENV_VAR
+
+# A root with an anchored directive and an alias of it, ending in a `1` the
+# test edits to `2`; the path to that `1`; and the data the root loads as.
+ANCHORED_DIRECTIVES = {
+    "mapping value": (
+        "a: &a !include leaf.yaml\nb: *a\nz: 1\n",
+        ("z",),
+        {"a": {"k": 1}, "b": {"k": 1}, "z": 1},
+    ),
+    "sequence item": (
+        "- &a !include leaf.yaml\n- *a\n- 1\n",
+        (2,),
+        [{"k": 1}, {"k": 1}, 1],
+    ),
+    "flow mapping": (
+        "a: {x: &a !include leaf.yaml, y: *a}\nz: 1\n",
+        ("z",),
+        {"a": {"x": {"k": 1}, "y": {"k": 1}}, "z": 1},
+    ),
+    "with a comment": (
+        "a: &a !include leaf.yaml  # note\nb: *a\nz: 1\n",
+        ("z",),
+        {"a": {"k": 1}, "b": {"k": 1}, "z": 1},
+    ),
+    "below a commented key": (
+        "a: # note\n  &a !include leaf.yaml\nb: *a\nz: 1\n",
+        ("z",),
+        {"a": {"k": 1}, "b": {"k": 1}, "z": 1},
+    ),
+    "include_dir_named": (
+        "a: &a !include_dir_named d\nb: *a\nz: 1\n",
+        ("z",),
+        {"a": {"one": {"x": 1}}, "b": {"one": {"x": 1}}, "z": 1},
+    ),
+    "include_dir_merge_named": (
+        "a: &a !include_dir_merge_named d\nb: *a\nz: 1\n",
+        ("z",),
+        {"a": {"x": 1}, "b": {"x": 1}, "z": 1},
+    ),
+    "include_dir_list": (
+        "a: &a !include_dir_list l\nb: *a\nz: 1\n",
+        ("z",),
+        {"a": [[1]], "b": [[1]], "z": 1},
+    ),
+    "include_dir_merge_list": (
+        "a: &a !include_dir_merge_list l\nb: *a\nz: 1\n",
+        ("z",),
+        {"a": [1], "b": [1], "z": 1},
+    ),
+    "secret": (
+        "a: &a !secret pw\nb: *a\nz: 1\n",
+        ("z",),
+        {"a": "hunter2", "b": "hunter2", "z": 1},
+    ),
+    "env_var": (
+        "a: &a !env_var YAMLROCKS_DIRECTIVE_ANCHOR\nb: *a\nz: 1\n",
+        ("z",),
+        {"a": "value", "b": "value", "z": 1},
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", ANCHORED_DIRECTIVES)
+def test_an_alias_of_an_anchored_directive_reads_its_value(
+    tmp_path, monkeypatch, shape
+):
+    """An alias of an anchored directive loads as the value the directive resolved to."""
+    monkeypatch.setenv("YAMLROCKS_DIRECTIVE_ANCHOR", "value")
+    root, _, data = ANCHORED_DIRECTIVES[shape]
+    _write_files(tmp_path, {"root.yaml": root, **ANCHORED_TARGETS})
+
+    loaded = yamlrocks.load(tmp_path / "root.yaml", option=ANCHORED_DIRECTIVE_OPTION)
+    assert loaded.to_dict() == data
+    option = ANCHORED_DIRECTIVE_OPTION & ~yamlrocks.OPT_ROUND_TRIP
+    assert yamlrocks.load(tmp_path / "root.yaml", option=option) == data
+
+
+@pytest.mark.parametrize("shape", ANCHORED_DIRECTIVES)
+def test_an_anchored_directive_keeps_its_anchor_on_an_edit(
+    tmp_path, monkeypatch, shape
+):
+    """A directive's anchor stays with it when its file is rewritten, so its alias reloads."""
+    monkeypatch.setenv("YAMLROCKS_DIRECTIVE_ANCHOR", "value")
+    root, path, data = ANCHORED_DIRECTIVES[shape]
+    files = {"root.yaml": root, **ANCHORED_TARGETS}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=ANCHORED_DIRECTIVE_OPTION)
+
+    assert reemit.emit_from_tree(doc).decode() == root
+    rendered = reemit.emit_includes_from_tree(doc)
+    for written, text in rendered.items():
+        name = os.path.relpath(written, tmp_path).replace(os.sep, "/")
+        assert text.decode() == files[name]
+
+    _at(doc, path[:-1])[path[-1]] = 2
+    edited = root.removesuffix("1\n") + "2\n"
+    assert doc.to_yaml().decode() == edited
+    assert _saved(doc) == ["root.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
+
+    _at(data, path[:-1])[path[-1]] = 2
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=ANCHORED_DIRECTIVE_OPTION)
+    assert reloaded.to_dict() == data
+
+
+def test_an_anchored_root_directive_keeps_its_anchor(tmp_path):
+    """A root that is an anchored directive keeps the anchor, and the included file keeps its own."""
+    root = "&a !include leaf.yaml\n"
+    files = {"root.yaml": root, "leaf.yaml": ANCHORED_TARGETS["leaf.yaml"]}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    assert reemit.emit_from_tree(doc).decode() == root
+    assert _includes_map(doc) == {"leaf.yaml": files["leaf.yaml"]}
+
+    doc["k"] = 2
+    assert doc.to_yaml().decode() == root
+    assert _saved(doc) == ["leaf.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "leaf.yaml": "&inner\nk: 2\n"}
+
+
+def test_each_anchored_directive_along_a_chain_keeps_its_anchor(tmp_path):
+    """Each file along an include chain keeps the anchor written on its own root."""
+    files = {
+        "root.yaml": "a: &a !include mid.yaml\nb: *a\n",
+        "mid.yaml": "&mid !include leaf.yaml\n",
+        "leaf.yaml": ANCHORED_TARGETS["leaf.yaml"],
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    assert reemit.emit_from_tree(doc).decode() == files["root.yaml"]
+    rendered = reemit.emit_includes_from_tree(doc)
+    assert {
+        os.path.basename(path): text.decode() for path, text in rendered.items()
+    } == {"mid.yaml": files["mid.yaml"], "leaf.yaml": files["leaf.yaml"]}
+
+    doc["a"]["k"] = 2
+    assert _saved(doc) == ["leaf.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "leaf.yaml": "&inner\nk: 2\n"}
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": {"k": 2}, "b": {"k": 2}}
+
+
+def test_an_anchored_directive_in_a_directory_member_keeps_its_anchor(tmp_path):
+    """An anchored directive in a file a directory include read keeps its anchor and alias."""
+    files = {
+        "root.yaml": "a: !include_dir_merge_named d\n",
+        "d/m.yaml": "x: &x !include ../leaf.yaml\ny: *x\nz: 1\n",
+        "leaf.yaml": ANCHORED_TARGETS["leaf.yaml"],
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert doc.to_dict() == {"a": {"x": {"k": 1}, "y": {"k": 1}, "z": 1}}
+
+    doc["a"]["z"] = 2
+    edited = "x: &x !include ../leaf.yaml\ny: *x\nz: 2\n"
+    assert _saved(doc) == ["m.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "d/m.yaml": edited}
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": {"x": {"k": 1}, "y": {"k": 1}, "z": 2}}
+
+
+def test_an_alias_means_the_directive_not_a_same_named_anchor_it_includes(tmp_path):
+    """An anchor name the included file uses too does not take over the directive's alias."""
+    files = {
+        "root.yaml": "p: &x 0\na: &x !include leaf.yaml\nb: *x\n",
+        "leaf.yaml": "k: &x 1\nj: *x\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    leaf = {"k": 1, "j": 1}
+    assert doc.to_dict() == {"p": 0, "a": leaf, "b": leaf}
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {
+            "root.yaml": "r: !include_dir_merge_named d\n",
+            "d/member.yaml": "!include ../leaf.yaml\n",
+            "leaf.yaml": "p: &x 0\na: &x !include value.yaml\nb: *x\n",
+            "value.yaml": "v: 1\n",
+        },
+        {
+            "root.yaml": "r: !include_dir_merge_named d\n",
+            "d/member.yaml": "!include ../mid.yaml\n",
+            "mid.yaml": "!include leaf.yaml\n",
+            "leaf.yaml": "p: &x 0\na: &x !include value.yaml\nb: *x\n",
+            "value.yaml": "v: 1\n",
+        },
+    ],
+    ids=["member including a file", "member including a chain"],
+)
+def test_an_anchored_directive_merged_in_through_an_include_keeps_its_alias(
+    tmp_path, files
+):
+    """A merge directory member that includes a file scopes that file's directive anchors to it."""
+    _write_files(tmp_path, files)
+
+    value = {"v": 1}
+    expected = {"r": {"p": 0, "a": value, "b": value}}
+    for option in (yamlrocks.OPT_INCLUDES, RT_INC):
+        data = yamlrocks.load(tmp_path / "root.yaml", option=option)
+        if isinstance(data, yamlrocks.YAMLRocksDocument):
+            data = data.to_dict()
+        assert data == expected
+
+
+@pytest.mark.parametrize(
+    ("root", "data"),
+    [
+        ("a: !secret one\nb: !secret two\n", {"a": "hunter2", "b": "hunter2"}),
+        ("b: !secret two\n", {"b": "hunter2"}),
+        (
+            "a: &a !secret one\nb: !secret two\nc: *a\n",
+            {"a": "hunter2", "b": "hunter2", "c": "hunter2"},
+        ),
+    ],
+    ids=["both secrets", "only the alias", "anchored directive"],
+)
+def test_a_secret_that_is_an_alias_reads_its_value(tmp_path, root, data):
+    """A secret written as an alias of another secret reads as that value."""
+    files = {
+        "root.yaml": root,
+        "secrets.yaml": "one: &pw hunter2\ntwo: *pw\n",
+    }
+    _write_files(tmp_path, files)
+
+    for option in (
+        yamlrocks.OPT_SECRETS,
+        yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_SECRETS,
+    ):
+        loaded = yamlrocks.load(
+            tmp_path / "root.yaml", option=option, include_dir=tmp_path
+        )
+        if isinstance(loaded, yamlrocks.YAMLRocksDocument):
+            loaded = loaded.to_dict()
+        assert loaded == data
+
+
+@pytest.mark.parametrize(
+    ("root", "edited", "data"),
+    [
+        (
+            "a: &a !include leaf.yaml\nb: *a\n",
+            "a: &a 5\nb: *a\n",
+            {"a": 5, "b": 5},
+        ),
+        ("a: !include leaf.yaml\nb: 1\n", "a: 5\nb: 1\n", {"a": 5, "b": 1}),
+    ],
+    ids=["anchored", "unanchored"],
+)
+def test_a_replaced_directive_leaves_its_anchor_not_its_files(
+    tmp_path, root, edited, data
+):
+    """A value replacing a directive takes the directive's anchor, not its file's tag and anchor."""
+    files = {"root.yaml": root, "leaf.yaml": "&x !custom v\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"] = 5
+
+    assert doc.to_yaml().decode() == edited
+    assert _saved(doc) == ["root.yaml"]
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == data
+
+
+@pytest.mark.parametrize(
+    ("root", "files"),
+    [
+        ("a: &a !include leaf.yaml\nb: *a\n", {"leaf.yaml": "k: 1\n"}),
+        ("a: &a {k: 1}\nb: *a\n", {}),
+    ],
+    ids=["directive", "plain value"],
+)
+def test_deleting_an_anchored_directive_its_alias_needs_is_refused(
+    tmp_path, root, files
+):
+    """Deleting an anchored directive that an alias still names is refused, as for any value."""
+    _write_files(tmp_path, {"root.yaml": root, **files})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    with pytest.raises(ValueError, match=r"anchor '&a', still referenced by an alias"):
+        del doc["a"]
+    assert doc.to_yaml().decode() == root
+
+
+def test_an_anchor_set_on_an_included_value_goes_with_its_directive(tmp_path):
+    """Setting the anchor of an included value writes it on the directive, in the including file."""
+    files = {"root.yaml": "a: !include leaf.yaml\n", "leaf.yaml": "k: 1\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc.node["a"].anchor = "a"
+
+    edited = "a: &a !include leaf.yaml\n"
+    assert doc.to_yaml().decode() == edited
+    assert _saved(doc) == ["root.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
+
+
 def test_every_directive_in_a_flow_collection_keeps_its_target(tmp_path, monkeypatch):
     """!include, !secret, !env_var and !include_dir_* in a flow collection keep their target."""
     monkeypatch.delenv("YAMLROCKS_UNSET", raising=False)

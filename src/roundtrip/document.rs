@@ -137,6 +137,11 @@ pub struct YAMLRocksDocument {
     /// writing it records this first and checks it again under the write
     /// borrow, so it never writes into a tree that changed in between.
     revision: u64,
+    /// Whether an include directive itself was edited, like an anchor set on
+    /// the value it resolved to. Such an edit sits outside the content the
+    /// modified flags track, so [`root_bytes`](Self::root_bytes) asks this
+    /// instead of looking at every directive on each call.
+    directive_edited: bool,
 }
 
 /// Borrow a round-trip document for reading.
@@ -390,7 +395,7 @@ impl YAMLRocksDocument {
         // 2. The root file: written when an explicit path is given, or when
         //    root-level content (outside any include) changed.
         let explicit = path.is_some();
-        let root_changed = explicit || self.nodes.iter().any(emit::local_modified);
+        let root_changed = explicit || self.nodes.iter().any(emit::place_modified);
         if root_changed {
             let target = path.or_else(|| self.origin_path.clone()).ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err(
@@ -604,6 +609,7 @@ impl YAMLRocksDocument {
             schema: Schema::Yaml12,
             resolve_timestamps: false,
             revision: 0,
+            directive_edited: false,
         }
     }
 
@@ -626,6 +632,7 @@ impl YAMLRocksDocument {
             schema: Schema::Yaml12,
             resolve_timestamps: false,
             revision: 0,
+            directive_edited: false,
         }
     }
 
@@ -671,7 +678,9 @@ impl YAMLRocksDocument {
     /// stamped with a `%YAML 1.2` directive when the document was upgraded.
     fn root_bytes(&self) -> Vec<u8> {
         let bytes = match &self.source {
-            Some(source) if !nodes_modified(&self.nodes) => source.as_bytes().to_vec(),
+            Some(source) if !self.directive_edited && !nodes_modified(&self.nodes) => {
+                source.as_bytes().to_vec()
+            }
             _ => self.emit_nodes(),
         };
         self.stamped(bytes)
@@ -1264,7 +1273,18 @@ impl YAMLRocksNode {
         }
         let node = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
         node.anchor = name;
-        node.mark_modified();
+
+        // The anchor on a value an include directive resolved to is written
+        // with the directive, so the change is the including file's. Marking
+        // the content would rewrite the included file instead, and leave the
+        // file holding the directive as it was.
+        match node.source {
+            Some(_) => {
+                place_comments_mut(node).modified = true;
+                doc.directive_edited = true;
+            }
+            None => node.mark_modified(),
+        }
         Ok(())
     }
 
@@ -2488,8 +2508,15 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
         None => std::mem::take(&mut target.comments),
     };
     new_val.comments.adopt_position_from(position_comments);
+
+    // Its anchor is the directive's, so it is the position's too: an alias in
+    // this file keeps naming the value there. Its tag is the content's, from
+    // the file it was read from, and does not carry over to a value written
+    // here.
     new_val.anchor = target.anchor.take();
-    new_val.tag = target.tag.take();
+    if target.source.is_none() {
+        new_val.tag = target.tag.take();
+    }
     // A null under the tag it keeps has one spelling that reads back as
     // itself: the tag alone (`key: !t`). With a token after it (`!t null`,
     // `!t ~`) it reads as that text under the tag. So it is no longer a null

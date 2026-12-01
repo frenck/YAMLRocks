@@ -13,7 +13,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
+use crate::roundtrip::ast::{
+    DocumentLayout, IncludeSource, IncludedDirectory, YamlNode, YamlNodeKind,
+};
 
 use super::document::{child_ref, resolve_path, scalar_eq, PathSeg};
 
@@ -463,13 +465,12 @@ impl EntryFiles {
             return Self::One(node.span.file_id);
         };
 
-        Self::Each(
-            directory
-                .members
-                .iter()
-                .flat_map(|member| std::iter::repeat_n(member.file_id, member.entry_count()))
-                .collect(),
-        )
+        let mut files = Vec::with_capacity(entries);
+        directory_entry_files(directory, &mut files);
+        if files.len() != entries {
+            return Self::One(node.span.file_id);
+        }
+        Self::Each(files)
     }
 
     /// The file the entry at `position` is written in.
@@ -477,6 +478,34 @@ impl EntryFiles {
         match self {
             Self::One(file_id) => *file_id,
             Self::Each(file_ids) => file_ids[position],
+        }
+    }
+}
+
+/// Push the file each entry of `directory`'s content is written in, in entry
+/// order. A member's entries are written in the member file, unless the file's
+/// root is a directive whose entries were merged in: they are then written in
+/// the file at the end of that directive's chain, or, when that is a
+/// directory, in its members in turn.
+fn directory_entry_files(directory: &IncludedDirectory, files: &mut Vec<u32>) {
+    for member in &directory.members {
+        for document in &member.documents {
+            let count = document.layout.entry_count();
+            let directive = match &document.layout {
+                DocumentLayout::Merged { shell, .. } => shell.source.as_ref(),
+                DocumentLayout::Whole | DocumentLayout::Removed => None,
+            };
+            let content = directive.map(IncludeSource::content_source);
+
+            match content.and_then(|source| source.directory()) {
+                Some(nested) => directory_entry_files(nested, files),
+                None => {
+                    let file = content
+                        .and_then(IncludeSource::target_file)
+                        .unwrap_or(member.file_id);
+                    files.extend(std::iter::repeat_n(file, count));
+                }
+            }
         }
     }
 }

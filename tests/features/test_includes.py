@@ -2159,6 +2159,72 @@ def test_an_alias_means_the_directive_not_a_same_named_anchor_it_includes(tmp_pa
 
 
 @pytest.mark.parametrize(
+    "files",
+    [
+        {
+            "root.yaml": "r: !include_dir_merge_named d\n",
+            "d/member.yaml": "!include ../leaf.yaml\n",
+            "leaf.yaml": "p: &x 0\na: &x !include value.yaml\nb: *x\n",
+            "value.yaml": "v: 1\n",
+        },
+        {
+            "root.yaml": "r: !include_dir_merge_named d\n",
+            "d/member.yaml": "!include ../mid.yaml\n",
+            "mid.yaml": "!include leaf.yaml\n",
+            "leaf.yaml": "p: &x 0\na: &x !include value.yaml\nb: *x\n",
+            "value.yaml": "v: 1\n",
+        },
+    ],
+    ids=["member including a file", "member including a chain"],
+)
+def test_an_anchored_directive_merged_in_through_an_include_keeps_its_alias(
+    tmp_path, files
+):
+    """A merge directory member that includes a file scopes that file's directive anchors to it."""
+    _write_files(tmp_path, files)
+
+    value = {"v": 1}
+    expected = {"r": {"p": 0, "a": value, "b": value}}
+    for option in (yamlrocks.OPT_INCLUDES, RT_INC):
+        data = yamlrocks.load(tmp_path / "root.yaml", option=option)
+        if isinstance(data, yamlrocks.YAMLRocksDocument):
+            data = data.to_dict()
+        assert data == expected
+
+
+@pytest.mark.parametrize(
+    ("root", "data"),
+    [
+        ("a: !secret one\nb: !secret two\n", {"a": "hunter2", "b": "hunter2"}),
+        ("b: !secret two\n", {"b": "hunter2"}),
+        (
+            "a: &a !secret one\nb: !secret two\nc: *a\n",
+            {"a": "hunter2", "b": "hunter2", "c": "hunter2"},
+        ),
+    ],
+    ids=["both secrets", "only the alias", "anchored directive"],
+)
+def test_a_secret_that_is_an_alias_reads_its_value(tmp_path, root, data):
+    """A secret written as an alias of another secret reads as that value."""
+    files = {
+        "root.yaml": root,
+        "secrets.yaml": "one: &pw hunter2\ntwo: *pw\n",
+    }
+    _write_files(tmp_path, files)
+
+    for option in (
+        yamlrocks.OPT_SECRETS,
+        yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_SECRETS,
+    ):
+        loaded = yamlrocks.load(
+            tmp_path / "root.yaml", option=option, include_dir=tmp_path
+        )
+        if isinstance(loaded, yamlrocks.YAMLRocksDocument):
+            loaded = loaded.to_dict()
+        assert loaded == data
+
+
+@pytest.mark.parametrize(
     ("root", "edited", "data"),
     [
         (

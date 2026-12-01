@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::roundtrip::anchors::{expand_aliases, AnchorIndex, ExpansionLimits};
 use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
 use crate::roundtrip::composer::compose_with_file_id;
 
@@ -127,6 +128,12 @@ impl IncludeResolver {
                     // An empty secrets.yaml (no document) is an empty secrets set.
                     None | Some(YamlNodeKind::Null) => {}
                     Some(YamlNodeKind::Mapping(pairs)) => {
+                        // A secret can be an alias of another one (`two: *pw`).
+                        // Each secret is handed out on its own, away from the
+                        // anchor it names, so aliases are expanded here, against
+                        // the whole file, with the usual alias limits.
+                        let anchors = AnchorIndex::build(&nodes);
+                        let mut limits = ExpansionLimits::new();
                         for (key, val) in pairs {
                             // `secrets.yaml` is plain data: a `!secret` nested
                             // inside it is rejected at load time, not honored, so
@@ -158,6 +165,9 @@ impl IncludeResolver {
                                                 .to_owned(),
                                         );
                                     }
+                                } else if contains_alias(val) {
+                                    let expanded = expand_aliases(val, &anchors, 0, &mut limits);
+                                    map.insert(key_name, expanded);
                                 } else {
                                     map.insert(key_name, val.clone());
                                 }
@@ -195,6 +205,18 @@ fn contains_secret_tag(node: &YamlNode) -> bool {
             .iter()
             .any(|(k, v)| contains_secret_tag(k) || contains_secret_tag(v)),
         YamlNodeKind::Sequence(items) => items.iter().any(contains_secret_tag),
+        _ => false,
+    }
+}
+
+/// Whether `node` is or holds an alias.
+fn contains_alias(node: &YamlNode) -> bool {
+    match &node.kind {
+        YamlNodeKind::Alias(_) => true,
+        YamlNodeKind::Mapping(pairs) => pairs
+            .iter()
+            .any(|(key, value)| contains_alias(key) || contains_alias(value)),
+        YamlNodeKind::Sequence(items) => items.iter().any(contains_alias),
         _ => false,
     }
 }

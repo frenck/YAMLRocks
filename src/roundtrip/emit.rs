@@ -614,9 +614,21 @@ impl RoundTripEmitter {
                 self.emit_block_mapping(m, child);
             }
             YamlNodeKind::Sequence(s) if key.style == NodeStyle::Block && !s.is_empty() => {
+                // A loaded key whose dashes sit at the `?`'s own column keeps
+                // them there, as a mapping value's sequence does: YAML allows
+                // both (test-suite case 6PBE). A key built in code, or one
+                // emitted with indented sequences asked for, goes one step in.
+                let seq_indent = if !key.synthetic
+                    && !self.dump.indent_sequences
+                    && (key.span.column as usize) <= indent
+                {
+                    indent
+                } else {
+                    child
+                };
                 self.emit_anchor_tag_compact(key);
                 self.buf.push(b'\n');
-                self.emit_block_sequence(s, child);
+                self.emit_block_sequence(s, seq_indent);
             }
             // A key empty in its source stays empty: a bare `?`, or its
             // properties alone (`? !t`), with no space left at the line end.

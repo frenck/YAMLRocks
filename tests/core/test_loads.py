@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+import reemit
 import yamlrocks
 
 
@@ -275,6 +276,9 @@ def test_indentless_sequence_as_explicit_key(option: int) -> None:
     doc = yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP | option)
     assert doc.to_dict() == expected
     assert doc.to_yaml() == src.encode()
+    # `to_yaml()` answers an unmodified document from its source, so render
+    # the tree too: the key's dashes stay at the `?`'s column.
+    assert reemit.emit_from_tree(doc) == src.encode()
 
 
 def test_str_input_accepted():

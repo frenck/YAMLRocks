@@ -12,7 +12,8 @@ use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
 use crate::scanner::ScalarStyle;
 
 use super::{
-    directive_tag, scalar_text, target_style, IncludeError, IncludeErrorKind, IncludeResolver,
+    directive_comments, directive_tag, scalar_text, target_style, IncludeError, IncludeErrorKind,
+    IncludeResolver,
 };
 
 impl IncludeResolver {
@@ -65,10 +66,11 @@ impl IncludeResolver {
         );
         resolved.source = Some(IncludeSource {
             tag: directive_tag(node, "!env_var"),
-            target: text,
+            target: text.into_boxed_str(),
             target_style: target_style(node),
             target_file_id: None,
             included: None,
+            comments: directive_comments(node),
         });
         Ok(resolved)
     }

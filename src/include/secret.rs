@@ -13,7 +13,8 @@ use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
 use crate::roundtrip::composer::compose_with_file_id;
 
 use super::{
-    directive_tag, scalar_text, target_style, IncludeError, IncludeErrorKind, IncludeResolver,
+    directive_comments, directive_tag, scalar_text, target_style, IncludeError, IncludeErrorKind,
+    IncludeResolver,
 };
 
 impl IncludeResolver {
@@ -56,10 +57,11 @@ impl IncludeResolver {
                 resolved.span = node.span;
                 resolved.source = Some(IncludeSource {
                     tag: directive_tag(node, "!secret"),
-                    target: name,
+                    target: name.into_boxed_str(),
                     target_style: target_style(node),
                     target_file_id: None,
                     included: None,
+                    comments: directive_comments(node),
                 });
                 return Ok(resolved);
             }

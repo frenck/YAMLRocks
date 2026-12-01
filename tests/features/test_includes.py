@@ -1770,6 +1770,208 @@ def test_a_root_directive_keeps_no_comment_of_its_file(tmp_path):
     assert _read_files(tmp_path, files) == {**files, "leaf.yaml": edited}
 
 
+# Every file a directive below can read. Each holds comments of its own, which
+# must stay in it and never show up around the directive that reads it.
+COMMENTED_TARGETS = {
+    "leaf.yaml": "# head\nv # inline\n# foot\n",
+    "d/one.yaml": "# head\nx: 1 # inline\n",
+    "l/one.yaml": "# head\n- 1 # inline\n",
+    "secrets.yaml": "# head\npw: s # inline\n",
+}
+DIRECTIVE_COMMENT_OPTION = RT_INC | yamlrocks.OPT_SECRETS | yamlrocks.OPT_ENV_VAR
+
+# A root with a commented directive, ending in a `1` the test edits to `2`,
+# and the path to that `1`.
+COMMENTED_DIRECTIVES = {
+    "mapping value": ("a: !include leaf.yaml  # note\nb: 1\n", ("b",)),
+    "sequence item": ("- !include leaf.yaml  # note\n- 1\n", (1,)),
+    "head comment above the key": (
+        "# above\na: !include leaf.yaml  # note\nb: 1\n",
+        ("b",),
+    ),
+    "blank line and head above the item": (
+        "- 0\n\n# above\n- !include leaf.yaml  # note\n- 1\n",
+        (2,),
+    ),
+    "nested mapping value": (
+        "top:\n  a: !include leaf.yaml  # note\n  b: 1\n",
+        ("top", "b"),
+    ),
+    "include_dir_named": ("a: !include_dir_named d  # note\nb: 1\n", ("b",)),
+    "include_dir_merge_named": (
+        "a: !include_dir_merge_named d  # note\nb: 1\n",
+        ("b",),
+    ),
+    "include_dir_list": ("a: !include_dir_list l  # note\nb: 1\n", ("b",)),
+    "include_dir_merge_list": ("a: !include_dir_merge_list l  # note\nb: 1\n", ("b",)),
+    "secret": ("a: !secret pw  # note\nb: 1\n", ("b",)),
+    "env_var": ("a: !env_var YAMLROCKS_DIRECTIVE_COMMENT  # note\nb: 1\n", ("b",)),
+    "comment on the key line": (
+        "a: # note\n  # below\n  !include leaf.yaml\nb: 1\n",
+        ("b",),
+    ),
+    "comment on the dash line": (
+        "# above\n- # note\n  # below\n  !include leaf.yaml\n- 1\n",
+        (1,),
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", COMMENTED_DIRECTIVES)
+def test_a_directive_keeps_its_own_comment_on_an_edit(tmp_path, monkeypatch, shape):
+    """A directive's own comment stays with it when its file is rewritten after an edit."""
+    monkeypatch.setenv("YAMLROCKS_DIRECTIVE_COMMENT", "value")
+    root, path = COMMENTED_DIRECTIVES[shape]
+    files = {"root.yaml": root, **COMMENTED_TARGETS}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=DIRECTIVE_COMMENT_OPTION)
+
+    assert reemit.emit_from_tree(doc).decode() == root
+    rendered = reemit.emit_includes_from_tree(doc)
+    for written, data in rendered.items():
+        name = os.path.relpath(written, tmp_path).replace(os.sep, "/")
+        assert data.decode() == files[name]
+
+    _at(doc, path[:-1])[path[-1]] = 2
+    edited = root.removesuffix("1\n") + "2\n"
+    assert doc.to_yaml().decode() == edited
+    assert _saved(doc) == ["root.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
+
+
+def test_a_root_directive_keeps_its_own_comment(tmp_path):
+    """A root that is a directive keeps its comments, and the included file keeps its own."""
+    root = "# above\n!include leaf.yaml  # note\n"
+    files = {"root.yaml": root, "leaf.yaml": "# head\nk: 1 # inline\n# foot\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    assert reemit.emit_from_tree(doc).decode() == root
+
+    doc["k"] = 2
+    assert doc.to_yaml().decode() == root
+    doc.save()
+    edited = "# head\nk: 2 # inline\n# foot\n"
+    assert _read_files(tmp_path, files) == {**files, "leaf.yaml": edited}
+
+
+def test_a_directive_as_the_root_of_an_included_file_keeps_its_comment(tmp_path):
+    """An included file whose root is a commented directive renders with that comment."""
+    files = {
+        "root.yaml": "a: !include mid.yaml  # outer\n",
+        "mid.yaml": "# above\n!include leaf.yaml  # inner\n",
+        "leaf.yaml": "# head\nk: 1 # inline\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    rendered = reemit.emit_includes_from_tree(doc)
+    assert {
+        os.path.basename(path): data.decode() for path, data in rendered.items()
+    } == {
+        "mid.yaml": files["mid.yaml"],
+        "leaf.yaml": files["leaf.yaml"],
+    }
+
+
+def test_a_directive_in_a_directory_member_keeps_its_comment(tmp_path):
+    """A commented directive in a file a directory include read keeps its comment."""
+    files = {
+        "root.yaml": "a: !include_dir_named d\n",
+        "d/m.yaml": "x: !include ../leaf.yaml  # note\ny: 1\n",
+        "leaf.yaml": "# head\nk: 1 # inline\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["m"]["y"] = 2
+
+    edited = "x: !include ../leaf.yaml  # note\ny: 2\n"
+    assert _saved(doc) == ["m.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "d/m.yaml": edited}
+
+
+def test_a_flow_directive_keeps_its_comment(tmp_path):
+    """A comment after a flow collection holding a directive survives an edit elsewhere."""
+    files = {
+        "root.yaml": "a: {x: !include leaf.yaml, y: 1}  # note\nb: 1\n",
+        "leaf.yaml": COMMENTED_TARGETS["leaf.yaml"],
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["b"] = 2
+
+    edited = doc.to_yaml().decode()
+    assert "# note" in edited
+    assert "# head" not in edited
+    assert "# inline" not in edited
+    assert _saved(doc) == ["root.yaml"]
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": {"x": "v", "y": 1}, "b": 2}
+
+
+@pytest.mark.parametrize(
+    ("root", "key", "edited"),
+    [
+        ("a: !include leaf.yaml  # note\nb: 1\n", "a", "a: 5  # note\nb: 1\n"),
+        ("- !include leaf.yaml  # note\n- 1\n", 0, "- 5  # note\n- 1\n"),
+        ("a: !secret pw  # note\nb: 1\n", "a", "a: 5  # note\nb: 1\n"),
+        (
+            "a: # note\n  # below\n  !include leaf.yaml\nb: 1\n",
+            "a",
+            "a: # note\n  # below\n  5\nb: 1\n",
+        ),
+        (
+            "- # note\n  # below\n  !include leaf.yaml\n- 1\n",
+            0,
+            "- # note\n  # below\n  5\n- 1\n",
+        ),
+    ],
+    ids=[
+        "mapping value",
+        "sequence item",
+        "secret",
+        "comment on the key line",
+        "comment on the dash line",
+    ],
+)
+def test_a_replaced_directive_leaves_its_comment_not_its_files(
+    tmp_path, root, key, edited
+):
+    """A value replacing a directive takes the directive's comment, not its file's comments."""
+    files = {"root.yaml": root, **COMMENTED_TARGETS}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=DIRECTIVE_COMMENT_OPTION)
+    doc[key] = 5
+
+    assert doc.to_yaml().decode() == edited
+    assert _saved(doc) == ["root.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
+
+
+@pytest.mark.parametrize(
+    ("root", "path", "edited"),
+    [
+        ("- 0\n\n- !include leaf.yaml  # note\n", (), "- !include leaf.yaml  # note\n"),
+        (
+            "a:\n  - 0\n\n  - !include leaf.yaml  # note\n",
+            ("a",),
+            "a:\n  - !include leaf.yaml  # note\n",
+        ),
+    ],
+    ids=["document root", "nested sequence"],
+)
+def test_a_directive_moving_up_to_first_takes_the_first_items_spacing(
+    tmp_path, root, path, edited
+):
+    """A directive item that becomes first after a delete does not open its sequence with a blank line."""
+    files = {"root.yaml": root, **COMMENTED_TARGETS}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    del _at(doc, path)[0]
+
+    assert doc.to_yaml().decode() == edited
+
+
 def test_every_directive_in_a_flow_collection_keeps_its_target(tmp_path, monkeypatch):
     """!include, !secret, !env_var and !include_dir_* in a flow collection keep their target."""
     monkeypatch.delenv("YAMLROCKS_UNSET", raising=False)

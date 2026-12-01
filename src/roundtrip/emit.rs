@@ -637,10 +637,7 @@ impl RoundTripEmitter {
     fn emit_value_after_colon_inner(&mut self, val: &YamlNode, indent: usize) {
         let child = indent + self.step();
         if let Some(ref source) = val.source {
-            self.buf.push(b' ');
-            self.emit_directive(source);
-            self.emit_inline_comment(written_comments(val));
-            self.buf.push(b'\n');
+            self.emit_directive_value(val, source, child);
             return;
         }
         match &val.kind {
@@ -721,6 +718,29 @@ impl RoundTripEmitter {
                 self.end_line();
             }
         }
+    }
+
+    /// Emit the directive a value was resolved from, after its `key:` or `-`.
+    /// Its own comments keep their layout: one on the introducer line
+    /// (`key: # note`) stays there, with the directive and any comments written
+    /// between the two on the lines below at `indent`, as for any other value
+    /// (see [`emit_value_below_introducer`](Self::emit_value_below_introducer)).
+    fn emit_directive_value(&mut self, node: &YamlNode, source: &IncludeSource, indent: usize) {
+        let comments = written_comments(node);
+        if comments.inline_before_value {
+            self.emit_inline_comment(comments);
+            self.buf.push(b'\n');
+            for comment in comments.head_below_introducer() {
+                self.emit_comment_line(comment, indent);
+            }
+            self.write_indent(indent);
+            self.emit_directive(source);
+        } else {
+            self.buf.push(b' ');
+            self.emit_directive(source);
+            self.emit_inline_comment(comments);
+        }
+        self.buf.push(b'\n');
     }
 
     /// Emit a value that sits on the line(s) below its introducer, after the
@@ -851,10 +871,7 @@ impl RoundTripEmitter {
         let child = indent + STEP;
         self.buf.push(b'-');
         if let Some(ref source) = item.source {
-            self.buf.push(b' ');
-            self.emit_directive(source);
-            self.emit_inline_comment(written_comments(item));
-            self.buf.push(b'\n');
+            self.emit_directive_value(item, source, child);
             return;
         }
         // A bare `-` (an empty entry) re-emits as a bare `-`: a loaded null
@@ -1841,7 +1858,8 @@ impl<'a> MemberFile<'a> {
 
 /// A document root that is only the directive `source`, as a file whose root
 /// is a directive holds it. The resolved node's comments and properties are
-/// not taken along: they are the content's, which another file holds.
+/// not taken along: they are the content's, which another file holds. The
+/// directive's own comments are this file's, so they are.
 fn directive_root(source: &IncludeSource) -> YamlNode {
     let mut root = YamlNode::new(YamlNodeKind::Null, Span::default());
     root.source = Some(IncludeSource {
@@ -1850,6 +1868,7 @@ fn directive_root(source: &IncludeSource) -> YamlNode {
         target_style: source.target_style,
         target_file_id: source.target_file_id,
         included: None,
+        comments: source.comments.clone(),
     });
     root
 }
@@ -2309,14 +2328,14 @@ fn node_has_comments(node: &YamlNode) -> bool {
 
 /// The comments a node carries in the file being written. A node an include
 /// directive resolved to holds the comments of the file it was read from:
-/// they are written back with that file, so here it has none.
+/// they are written back with that file, so here it has the directive's own,
+/// the ones around it in this file.
 fn written_comments(node: &YamlNode) -> &Comments {
     static NONE: LazyLock<Comments> = LazyLock::new(Comments::default);
 
-    if node.source.is_some() {
-        &NONE
-    } else {
-        &node.comments
+    match &node.source {
+        Some(source) => source.comments.as_deref().unwrap_or(&NONE),
+        None => &node.comments,
     }
 }
 
@@ -2324,11 +2343,11 @@ fn written_comments(node: &YamlNode) -> &Comments {
 mod tests {
     use super::{emit_roundtrip_with, NullStyle};
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
-    use crate::scanner::Span;
+    use crate::scanner::{ScalarStyle, Span};
 
     fn scalar(text: &str) -> YamlNode {
         YamlNode::new(
-            YamlNodeKind::Scalar(text.to_owned(), crate::scanner::ScalarStyle::Plain),
+            YamlNodeKind::Scalar(text.to_owned(), ScalarStyle::Plain),
             Span::default(),
         )
     }
@@ -3133,5 +3152,42 @@ mod tests {
 
         assert_eq!(out, "k: |-\n  x\nb: 1\n");
         assert!(same_value(out, "k: x\nb: 1\n"));
+    }
+
+    /// A value an include directive resolved to is written as the directive,
+    /// with the directive's own comment. The content's comments belong to the
+    /// included file, so none of them shows up here.
+    #[test]
+    fn a_directive_keeps_its_own_comment_and_not_its_content() {
+        use crate::roundtrip::ast::{Comments, IncludeSource};
+
+        let mut nodes = crate::roundtrip::composer::compose("a: 1\nb: 1\n").unwrap();
+        let YamlNodeKind::Mapping(pairs) = &mut nodes[0].kind else {
+            panic!("not a mapping");
+        };
+
+        let mut content = scalar("v");
+        content.comments.inline = Some("from the included file".to_owned());
+        content.source = Some(IncludeSource {
+            tag: "!include".into(),
+            target: "leaf.yaml".into(),
+            target_style: ScalarStyle::Plain,
+            target_file_id: None,
+            included: None,
+            comments: Some(Box::new(Comments {
+                inline: Some("note".to_owned()),
+                inline_spaces: 2,
+                ..Comments::default()
+            })),
+        });
+        pairs[0].1 = content;
+        pairs[1].1 = scalar("2");
+
+        let out = super::emit_roundtrip_all_with(&nodes, NullStyle::Null);
+
+        assert_eq!(
+            std::str::from_utf8(&out).unwrap(),
+            "a: !include leaf.yaml  # note\nb: 2\n"
+        );
     }
 }

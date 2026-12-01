@@ -906,11 +906,7 @@ impl IncludeResolver {
         })?;
         // A file without a root has nothing of its own in the tree, so its
         // text is kept whole to write new content after.
-        let rootless_text = if nodes.is_empty() {
-            content
-        } else {
-            String::new()
-        };
+        let rootless_text = nodes.is_empty().then_some(content);
         Ok(IncludedFile {
             file_id,
             nodes,
@@ -1148,7 +1144,7 @@ struct IncludedFile {
     nodes: Vec<YamlNode>,
     /// The file's text, when it holds no document root. See
     /// [`IncludedStream::rootless_text`].
-    rootless_text: String,
+    rootless_text: Option<String>,
 }
 
 /// The directory a `!include_dir_*` directive names.
@@ -1202,7 +1198,7 @@ struct DirectoryFile {
     documents: Vec<(YamlNode, IncludedStream)>,
     /// The file's text, when it holds no document root. See
     /// [`IncludedStream::rootless_text`].
-    rootless_text: String,
+    rootless_text: Option<String>,
 }
 
 /// Error during include resolution.

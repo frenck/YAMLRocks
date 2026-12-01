@@ -96,8 +96,13 @@ pub fn emit_stream_with(stream: &ComposedStream, null_style: NullStyle) -> Vec<u
 /// source had one. Their verbatim text holds nothing to render a null in, so
 /// no null style is needed.
 pub fn emit_rootless_stream(empty_documents: &[EmptyDocument], leading_bom: bool) -> Vec<u8> {
+    // A stream of nothing but a byte order mark still has that mark.
     if empty_documents.is_empty() {
-        return Vec::new();
+        return if leading_bom {
+            BOM.to_vec()
+        } else {
+            Vec::new()
+        };
     }
 
     let mut emitter = RoundTripEmitter::new(NullStyle::default(), DumpConfig::default());

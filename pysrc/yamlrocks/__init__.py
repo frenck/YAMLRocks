@@ -529,7 +529,14 @@ def upgrade(
     # The reformat path goes through the fast dumps emitter, which has no upgrade
     # context, so stamp the version directive here. The directive must be
     # followed by an explicit `---` document start.
-    return b"%YAML 1.2\n---\n" + dumps(loads(data, option=OPT_YAML_1_1))
+    documents = loads_all(data, option=OPT_YAML_1_1)
+
+    # A stream without documents has nothing to version, and the `---` of a
+    # stamp would add a document it never had.
+    if not documents:
+        return b""
+
+    return b"%YAML 1.2\n---\n" + dumps(documents[0])
 
 
 def dump(

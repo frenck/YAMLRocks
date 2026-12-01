@@ -725,11 +725,20 @@ impl YAMLRocksDocument {
 
     /// `bytes`, stamped with a `%YAML 1.2` directive when the document was
     /// upgraded.
+    ///
+    /// A stream without a single document (empty, or only a byte order mark,
+    /// comments and blank lines) is left alone: a directive needs a document
+    /// to belong to, so stamping one would add a document the source never had.
     fn stamped(&self, mut bytes: Vec<u8>) -> Vec<u8> {
-        if self.upgraded {
+        if self.upgraded && self.has_documents() {
             stamp_yaml_1_2(&mut bytes);
         }
         bytes
+    }
+
+    /// Whether the stream holds at least one document, a root or an empty one.
+    fn has_documents(&self) -> bool {
+        !self.nodes.is_empty() || !self.rootless_empty_documents.is_empty()
     }
 
     /// The full path to a node at `inner` steps below the first document's
@@ -3154,11 +3163,13 @@ mod tests {
     use super::{
         document_index, document_prefix, keep_empty_documents, key_reads_as, resolve_head,
         resolve_head_mut, resolve_path, resolve_path_mut, stamp_yaml_1_2, HeadScope, PathSeg,
+        YAMLRocksDocument,
     };
     use crate::encode::NullStyle;
+    use crate::parser::ParseOptions;
     use crate::resolver::Schema;
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
-    use crate::roundtrip::composer::compose;
+    use crate::roundtrip::composer::{compose, compose_stream_with};
     use crate::roundtrip::emit::emit_roundtrip_all_with;
 
     /// Remove root `idx` the way `del doc[idx]` does and re-emit the stream.
@@ -3282,6 +3293,40 @@ mod tests {
         let mut expected = bom.to_vec();
         expected.extend_from_slice(b"%YAML 1.2\n---\na: 1\n");
         assert_eq!(stamp(&input), expected);
+    }
+
+    /// Load `input` the way `loads` with `OPT_ROUND_TRIP` does, adding
+    /// `OPT_UPGRADE_1_1` when `upgraded`.
+    fn load_round_trip(input: &str, upgraded: bool) -> YAMLRocksDocument {
+        let stream = compose_stream_with(input, ParseOptions::default()).unwrap();
+
+        YAMLRocksDocument::new(stream.roots)
+            .with_source(input.to_owned())
+            .with_rootless_stream(stream.empty_documents, stream.leading_bom)
+            .with_upgraded(upgraded)
+    }
+
+    #[test]
+    fn leaves_a_stream_without_documents_unstamped() {
+        for input in ["", "\u{FEFF}", "# note\n", "\n  \n\n", "\u{FEFF}# note\n"] {
+            let upgraded = load_round_trip(input, true);
+            let plain = load_round_trip(input, false);
+
+            assert_eq!(upgraded.root_bytes(), input.as_bytes(), "{input:?}");
+            assert_eq!(
+                upgraded.root_bytes_from_tree(),
+                plain.root_bytes_from_tree(),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stamps_a_stream_of_only_empty_documents() {
+        let upgraded = load_round_trip("# head\n---\n", true);
+
+        assert_eq!(upgraded.root_bytes(), b"%YAML 1.2\n# head\n---\n");
+        assert_eq!(upgraded.root_bytes_from_tree(), b"%YAML 1.2\n# head\n---\n");
     }
 
     fn key(name: &str) -> PathSeg {

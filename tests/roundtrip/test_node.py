@@ -684,6 +684,50 @@ def test_alias_that_would_orphan_another_alias_rejected():
 
 
 @pytest.mark.parametrize(
+    ("src", "expected"),
+    [
+        pytest.param(
+            b"a: &x 1\nb: !mytag 2\n",
+            b"a: &x 1\nb: *x\n",
+            id="custom-tag",
+        ),
+        pytest.param(
+            b"a: &x 1\nb: !!str 2\n",
+            b"a: &x 1\nb: *x\n",
+            id="core-tag",
+        ),
+        pytest.param(
+            b"a: &x 1\nb: !mytag {k: 1}\n",
+            b"a: &x 1\nb: *x\n",
+            id="tagged-collection",
+        ),
+    ],
+)
+def test_make_alias_drops_the_node_tag(src, expected):
+    """make_alias drops the node's own tag, since an alias cannot carry one."""
+    doc = load(src)
+    doc.node["b"].make_alias("x")
+
+    out = doc.to_yaml()
+    assert out == expected
+    assert doc.node["b"].tag is None
+    assert yamlrocks.loads(out) == {"a": 1, "b": 1}
+    assert doc["b"] == 1
+
+
+def test_refused_make_alias_keeps_the_node_tag():
+    """A refused make_alias on a tagged node leaves its tag and the document as they were."""
+    src = b"b: &y 2\na: !mytag &x 1\nc: *x\n"
+    doc = load(src)
+    with pytest.raises(ValueError, match="would remove anchor '&x'"):
+        doc.node["a"].make_alias("y")
+
+    assert doc.to_yaml() == src
+    assert doc.node["a"].tag == "!mytag"
+    assert doc.node["a"].anchor == "x"
+
+
+@pytest.mark.parametrize(
     ("src", "edit"),
     [
         pytest.param(

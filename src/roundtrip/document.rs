@@ -1336,7 +1336,8 @@ impl YAMLRocksNode {
     /// its current value. The anchor must already be defined **earlier in the
     /// document** (YAML resolves an alias to a prior anchor), so this can never
     /// produce a dangling or forward reference. Use it after marking the target
-    /// with `anchor = "name"`. A node written as a directive (`!include*`,
+    /// with `anchor = "name"`. The node's own anchor and tag go, since an
+    /// alias carries neither. A node written as a directive (`!include*`,
     /// `!secret`, `!env_var`) is refused: replace or remove the directive first.
     fn make_alias(&self, py: Python<'_>, name: String) -> PyResult<()> {
         let mut doc = write_document(self.root.bind(py))?;
@@ -1385,8 +1386,11 @@ impl YAMLRocksNode {
         let before = dangling_alias_counts(document_root, &replaced);
 
         let node = slot.get_mut(document_root).ok_or_else(stale_node)?;
+        // YAML gives an alias no properties: `!tag *x` and `&y *x` do not
+        // load. The target carries its own, so the node's anchor and tag go.
         let old_kind = std::mem::replace(&mut node.kind, YamlNodeKind::Alias(name.clone()));
-        let old_anchor = node.anchor.take(); // a node cannot be both an alias and an anchor
+        let old_anchor = node.anchor.take();
+        let old_tag = node.tag.take();
 
         let alias = slot.get(document_root).ok_or_else(stale_node)?;
         let new_alias = alias_addresses(alias);
@@ -1398,6 +1402,7 @@ impl YAMLRocksNode {
         if orphaned.is_some() || !resolves {
             node.kind = old_kind;
             node.anchor = old_anchor;
+            node.tag = old_tag;
         }
         if let Some(orphaned) = orphaned {
             return Err(dangling_alias_error("replacing", &orphaned));

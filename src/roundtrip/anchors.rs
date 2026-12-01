@@ -373,7 +373,10 @@ enum AnchorEvent<'a> {
     /// walked. An alias inside the node therefore still means an earlier
     /// definition, as it does for the composer and the fast path
     /// (`a: &x 1` then `b: &x [*x]` makes `b` a list holding `1`).
-    Defined(&'a YamlNode, &'a str),
+    ///
+    /// The `u32` is the `file_id` of the file the `&name` is written in. See
+    /// [`anchor_file`].
+    Defined(&'a YamlNode, &'a str, u32),
 }
 
 /// How many nesting levels the anchor walks descend between two stack checks.
@@ -385,27 +388,96 @@ const LEVELS_PER_STACK_CHECK: usize = 16;
 /// Walk `node` in document order, a mapping key before its value, reporting
 /// every alias and every completed anchor definition to `visit`. Complex keys
 /// are walked too: an anchor defined inside one is still a definition.
-fn walk_anchor_events<'a, F>(node: &'a YamlNode, visit: &mut F, depth: usize)
+///
+/// `written_in` is the `file_id` of the file `node` is written in.
+fn walk_anchor_events<'a, F>(node: &'a YamlNode, written_in: u32, visit: &mut F, depth: usize)
 where
     F: FnMut(AnchorEvent<'a>),
 {
     match &node.kind {
         YamlNodeKind::Alias(name) => visit(AnchorEvent::Alias(node, name)),
         YamlNodeKind::Mapping(pairs) => with_stack_check(depth, || {
-            for (key, value) in pairs {
-                walk_anchor_events(key, visit, depth + 1);
-                walk_anchor_events(value, visit, depth + 1);
+            let entry_files = EntryFiles::of(node, pairs.len());
+            for (position, (key, value)) in pairs.iter().enumerate() {
+                let written_in = entry_files.get(position);
+                walk_anchor_events(key, written_in, visit, depth + 1);
+                walk_anchor_events(value, written_in, visit, depth + 1);
             }
         }),
         YamlNodeKind::Sequence(items) => with_stack_check(depth, || {
-            for item in items {
-                walk_anchor_events(item, visit, depth + 1);
+            let entry_files = EntryFiles::of(node, items.len());
+            for (position, item) in items.iter().enumerate() {
+                walk_anchor_events(item, entry_files.get(position), visit, depth + 1);
             }
         }),
         _ => {}
     }
     if let Some(name) = &node.anchor {
-        visit(AnchorEvent::Defined(node, name));
+        visit(AnchorEvent::Defined(
+            node,
+            name,
+            anchor_file(node, written_in),
+        ));
+    }
+}
+
+/// The `file_id` of the file the anchor on `node` is written in, when `node`
+/// is written in the file `written_in`.
+///
+/// That is the file of the node's span, except for a node an include
+/// directive resolved to. Its span is that of its content, in the file the
+/// directive read, but its anchor is the directive's (`a: &a !include
+/// x.yaml`), in the file that holds the directive.
+fn anchor_file(node: &YamlNode, written_in: u32) -> u32 {
+    match node.source {
+        Some(_) => written_in,
+        None => node.span.file_id,
+    }
+}
+
+/// Which file each entry of a collection is written in.
+enum EntryFiles {
+    /// All of them are written where the collection's content is.
+    One(u32),
+    /// The collection is the content of a directory include, so its entries
+    /// come from the files the directory read: by position, the `file_id` of
+    /// the file each one is written in.
+    Each(Vec<u32>),
+}
+
+impl EntryFiles {
+    /// The files the `entries` entries of the collection `node` are written
+    /// in.
+    ///
+    /// Content an edit left no longer lining up with a directory's files
+    /// (an entry added, or the whole replaced) cannot be written back to them
+    /// anyway. Its entries then read as written where the directive is, which
+    /// is all the content's own span says.
+    fn of(node: &YamlNode, entries: usize) -> Self {
+        let directory = node
+            .source
+            .as_ref()
+            .and_then(|source| source.content_source().directory())
+            .filter(|directory| directory.change.is_none() && directory.entry_count() == entries);
+        let Some(directory) = directory else {
+            return Self::One(node.span.file_id);
+        };
+
+        Self::Each(
+            directory
+                .members
+                .iter()
+                .flat_map(|member| std::iter::repeat_n(member.file_id, member.entry_count()))
+                .collect(),
+        )
+    }
+
+    /// The file the entry at `position` is written in.
+    fn get(&self, position: usize) -> u32 {
+        match self {
+            Self::One(file_id) => *file_id,
+            Self::Each(file_ids) => file_ids[position],
+        }
     }
 }
 
@@ -526,11 +598,12 @@ impl<'a> AnchorIndex<'a> {
             let mut in_effect: HashMap<(u32, &str), DefinitionId> = HashMap::new();
             walk_anchor_events(
                 root,
+                root.span.file_id,
                 &mut |event| match event {
-                    AnchorEvent::Defined(node, name) => {
+                    AnchorEvent::Defined(node, name, file_id) => {
                         if self.redefined.contains(name) {
                             self.redefinitions.insert(node_address(node), next_id);
-                            in_effect.insert((node.span.file_id, name), next_id);
+                            in_effect.insert((file_id, name), next_id);
                         }
                         next_id += 1;
                     }

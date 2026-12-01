@@ -390,7 +390,7 @@ impl YAMLRocksDocument {
         // 2. The root file: written when an explicit path is given, or when
         //    root-level content (outside any include) changed.
         let explicit = path.is_some();
-        let root_changed = explicit || self.nodes.iter().any(emit::local_modified);
+        let root_changed = explicit || self.nodes.iter().any(emit::place_modified);
         if root_changed {
             let target = path.or_else(|| self.origin_path.clone()).ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err(
@@ -1264,7 +1264,15 @@ impl YAMLRocksNode {
         }
         let node = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
         node.anchor = name;
-        node.mark_modified();
+
+        // The anchor on a value an include directive resolved to is written
+        // with the directive, so the change is the including file's. Marking
+        // the content would rewrite the included file instead, and leave the
+        // file holding the directive as it was.
+        match node.source {
+            Some(_) => place_comments_mut(node).modified = true,
+            None => node.mark_modified(),
+        }
         Ok(())
     }
 
@@ -2488,8 +2496,15 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
         None => std::mem::take(&mut target.comments),
     };
     new_val.comments.adopt_position_from(position_comments);
+
+    // Its anchor is the directive's, so it is the position's too: an alias in
+    // this file keeps naming the value there. Its tag is the content's, from
+    // the file it was read from, and does not carry over to a value written
+    // here.
     new_val.anchor = target.anchor.take();
-    new_val.tag = target.tag.take();
+    if target.source.is_none() {
+        new_val.tag = target.tag.take();
+    }
     // A null under the tag it keeps has one spelling that reads back as
     // itself: the tag alone (`key: !t`). With a token after it (`!t null`,
     // `!t ~`) it reads as that text under the tag. So it is no longer a null
@@ -3007,7 +3022,7 @@ fn node_modified(node: &YamlNode) -> bool {
     // `to_yaml` on an unmodified document) and would otherwise overflow a small
     // thread stack on a deeply nested document. See [`crate::stack`].
     crate::stack::guard(|| {
-        if node.comments.modified {
+        if node.comments.modified || emit::directive_modified(node) {
             return true;
         }
         match &node.kind {

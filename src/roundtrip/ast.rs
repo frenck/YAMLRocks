@@ -597,7 +597,8 @@ impl IncludeSource {
 
 /// The parts of an included file's stream that sit around its root: the empty
 /// documents, the `%YAML` and `%TAG` directives, and the `---` that opens it.
-/// When the file's root is itself a directive, that directive is kept here too.
+/// When the file's root is itself a directive, that directive is kept here too,
+/// and so is the anchor on the root.
 ///
 /// A root node carries these for the stream it sits in. An included root sits
 /// in the including stream, so its own file's parts are kept here, on its
@@ -627,6 +628,12 @@ pub struct IncludedStream {
     pub explicit_start: bool,
     /// The directive that is the file's root, when its root is one.
     pub root_directive: Option<IncludeSource>,
+    /// The anchor on the file's root, such as `&base` in a file that opens
+    /// with `&base`. The included node carries the anchor written on the
+    /// directive that includes it (`a: &a !include x.yaml`), as that is the
+    /// one an alias in the including file names. The root's own anchor is
+    /// this file's, so it is kept here and written back with the file.
+    pub root_anchor: Option<String>,
     /// The file's documents after the one that was read, as composed. An
     /// `!include` reads only the first document, but writing the file back
     /// from the tree must not lose the rest. They are never resolved: a
@@ -665,6 +672,7 @@ impl IncludedStream {
             && self.directives.is_empty()
             && !self.explicit_start
             && self.root_directive.is_none()
+            && self.root_anchor.is_none()
             && self.later_documents.is_empty()
             && self.rootless_text.is_none()
     }

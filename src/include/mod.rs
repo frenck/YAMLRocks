@@ -306,27 +306,15 @@ impl IncludeResolver {
         node: YamlNode,
         stack: &[(PathBuf, u32)],
     ) -> Result<YamlNode, IncludeError> {
-        // Expand the application tags whose flag is enabled. A disabled tag
-        // falls through and is left intact (handled later as a custom tag).
-        if let Some(tag) = node.resolved_tag() {
-            match tag {
-                "!include" if self.tags.includes => return self.resolve_include(&node, stack),
-                "!include_dir_named" if self.tags.includes => {
-                    return self.resolve_include_dir_named(&node, stack)
-                }
-                "!include_dir_list" if self.tags.includes => {
-                    return self.resolve_include_dir_list(&node, stack)
-                }
-                "!include_dir_merge_named" if self.tags.includes => {
-                    return self.resolve_include_dir_merge_named(&node, stack)
-                }
-                "!include_dir_merge_list" if self.tags.includes => {
-                    return self.resolve_include_dir_merge_list(&node, stack)
-                }
-                "!env_var" if self.tags.env_var => return self.resolve_env_var(&node, stack),
-                "!secret" if self.tags.secrets => return self.resolve_secret(&node, stack),
-                _ => {}
-            }
+        if let Some(resolved) = self.resolve_directive(&node, stack) {
+            let mut resolved = resolved?;
+
+            // An anchor written on the directive (`a: &a !include x.yaml`)
+            // names the value it resolves to, in the file that holds the
+            // directive: `*a` there means that value. Whatever anchor the
+            // value had where it was read from is not this file's.
+            resolved.anchor = node.anchor;
+            return Ok(resolved);
         }
 
         // Recursively resolve children
@@ -354,6 +342,34 @@ impl IncludeResolver {
             }
             _ => Ok(node),
         }
+    }
+
+    /// The value of the directive `node` is, or `None` when it is no
+    /// directive. Only the application tags whose flag is enabled are
+    /// expanded; a disabled one is left intact, to be handled later as a
+    /// custom tag.
+    fn resolve_directive(
+        &mut self,
+        node: &YamlNode,
+        stack: &[(PathBuf, u32)],
+    ) -> Option<Result<YamlNode, IncludeError>> {
+        let resolved = match node.resolved_tag()? {
+            "!include" if self.tags.includes => self.resolve_include(node, stack),
+            "!include_dir_named" if self.tags.includes => {
+                self.resolve_include_dir_named(node, stack)
+            }
+            "!include_dir_list" if self.tags.includes => self.resolve_include_dir_list(node, stack),
+            "!include_dir_merge_named" if self.tags.includes => {
+                self.resolve_include_dir_merge_named(node, stack)
+            }
+            "!include_dir_merge_list" if self.tags.includes => {
+                self.resolve_include_dir_merge_list(node, stack)
+            }
+            "!env_var" if self.tags.env_var => self.resolve_env_var(node, stack),
+            "!secret" if self.tags.secrets => self.resolve_secret(node, stack),
+            _ => return None,
+        };
+        Some(resolved)
     }
 
     fn resolve_include(
@@ -413,6 +429,10 @@ impl IncludeResolver {
         // overwritten: otherwise write-back puts the content here and never
         // reaches the file it came from.
         file_stream.root_directive = resolved.source.take();
+
+        // So does the anchor on the file's root. The node takes the one
+        // written on this directive instead (see `resolve_node_inner`).
+        file_stream.root_anchor = resolved.anchor.take();
 
         // Remember the directive so it can be rewritten into its parent file.
         resolved.source = Some(IncludeSource {

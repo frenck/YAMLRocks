@@ -35,26 +35,50 @@ impl ParseOptions {
     }
 }
 
-/// Diagnostic for a bare scalar key in a block mapping that is not followed by
-/// `:`. Shared so the fast decoder and the round-trip composer report a missing
-/// colon identically (same text, same span).
+/// Diagnostic for a node in a block mapping's key position that has no `:` of
+/// its own. Shared so the fast decoder and the round-trip composer report a
+/// missing colon identically (same text, same span).
 pub(crate) const MISSING_COLON_MESSAGE: &str = "expected ':' after mapping key";
 
 /// Diagnostic for a block collection sitting in mapping-key position. Shared by
 /// both decode paths for identical reporting.
 pub(crate) const BLOCK_COLLECTION_KEY_MESSAGE: &str = "a block collection cannot be a mapping key";
 
+/// Check a block mapping entry that does not open with a `Key` marker.
+///
+/// The scanner marks every implicit key it confirms with a `:` on the key's own
+/// line, and every explicit `?` key, with a `Key` event. The only entry left
+/// without one is an empty key, `: value`, which starts with the `Value` event
+/// itself. Anything else at this position is a node with no `:` after it: a
+/// Helm or Jinja directive line (`{{ if .X }}`), a bare flow collection, a
+/// block scalar, a property or alias on its own. That is not a mapping entry,
+/// and PyYAML rejects it too. The error points at where the node starts, the
+/// spot PyYAML names as the start of the key it could not finish.
+///
+/// Only called off the hot path: a valid block mapping reaches it for an empty
+/// key alone, and then it is a single comparison.
+pub(crate) fn check_unkeyed_block_entry(events: &[Event], pos: usize) -> Result<(), ScanError> {
+    let Some(event) = events.get(pos) else {
+        return Ok(());
+    };
+    if matches!(event.kind, EventKind::Value) {
+        return Ok(());
+    }
+
+    // A block collection here has its own, more telling diagnostic.
+    if let Some(span) = block_collection_key_span(events, pos) {
+        return Err(ScanError::new(BLOCK_COLLECTION_KEY_MESSAGE, span));
+    }
+
+    Err(ScanError::new(MISSING_COLON_MESSAGE, event.span))
+}
+
 /// Whether the events at `pos` begin a block collection in mapping-key position,
 /// returning its node-start span if so. An implicit key must be a single-line
 /// node; a block sequence or mapping reaching key position is the product of
-/// mis-indented content (`key:\n  ok: 1\n wrong: 2`), not a real key. Flow
-/// collections (`[a]: b`) and scalars are fine, as is any key inside a flow
-/// mapping, where the surrounding `{}` govern; hence the `flow` exemption. Any
+/// mis-indented content (`key:\n  ok: 1\n wrong: 2`), not a real key. Any
 /// leading anchor/tag properties are skipped to reach the key's node-start.
-pub(crate) fn block_collection_key_span(events: &[Event], pos: usize, flow: bool) -> Option<Span> {
-    if flow {
-        return None;
-    }
+fn block_collection_key_span(events: &[Event], pos: usize) -> Option<Span> {
     let mut i = pos;
     while i < events.len() && matches!(events[i].kind, EventKind::Anchor(_) | EventKind::Tag(_)) {
         i += 1;

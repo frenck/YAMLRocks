@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+import reemit
 import yamlrocks
 
 
@@ -253,6 +254,31 @@ def test_empty_indentless_sequence_entry_before_an_empty_key(
     doc = yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP | option)
     assert doc.to_dict() == expected
     assert doc.to_yaml() == src.encode()
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        pytest.param(0, id="fast"),
+        pytest.param(yamlrocks.OPT_ANNOTATED, id="annotated"),
+        pytest.param(yamlrocks.OPT_PYYAML_COMPAT, id="pyyaml-compat"),
+    ],
+)
+def test_indentless_sequence_as_explicit_key(option: int) -> None:
+    """Read an indentless sequence after `?` as the key (test-suite case 6PBE)."""
+    # The suite ships no `in.json` for this case (the key is a sequence), so
+    # the expected value is spelled out here, from its `test.event`.
+    src = "---\n?\n- a\n- b\n:\n- c\n- d\n"
+    expected = {("a", "b"): ["c", "d"]}
+
+    assert yamlrocks.loads(src, option=option) == expected
+
+    doc = yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP | option)
+    assert doc.to_dict() == expected
+    assert doc.to_yaml() == src.encode()
+    # `to_yaml()` answers an unmodified document from its source, so render
+    # the tree too: the key's dashes stay at the `?`'s column.
+    assert reemit.emit_from_tree(doc) == src.encode()
 
 
 def test_str_input_accepted():

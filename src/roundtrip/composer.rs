@@ -1509,19 +1509,27 @@ impl<'input> Composer<'input> {
                     let explicit = *explicit;
                     let key_span = events[self.pos].span;
                     self.pos += 1;
+                    // An explicit `?` key's sequence may sit at the `?`'s own
+                    // indent, as a mapping value's may (test-suite case 6PBE).
                     let mut key = self
-                        .compose_node(events, false)?
+                        .compose_node(events, explicit)?
                         .unwrap_or_else(|| YamlNode::new(YamlNodeKind::Null, Span::default()));
                     // Remember an author-written `?` so re-emission after an edit
                     // keeps the explicit-key form instead of collapsing it.
                     key.explicit_key = explicit;
-                    if self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Value)
+
+                    // Only a `:` introduces a value. Without one the value is
+                    // null (`? a` alone), and whatever follows is the next
+                    // entry, checked as such, not this key's value.
+                    let val = if self.pos < events.len()
+                        && matches!(events[self.pos].kind, EventKind::Value)
                     {
                         self.pos += 1;
-                    }
-                    let val = self
-                        .compose_node(events, true)?
-                        .unwrap_or_else(|| YamlNode::new(YamlNodeKind::Null, Span::default()));
+                        self.compose_node(events, true)?
+                            .unwrap_or_else(|| YamlNode::new(YamlNodeKind::Null, Span::default()))
+                    } else {
+                        YamlNode::new(YamlNodeKind::Null, Span::default())
+                    };
                     self.check_key(&key, key_span)?;
                     pairs.push((key, val));
                 }
@@ -1531,21 +1539,13 @@ impl<'input> Composer<'input> {
                 _ => {
                     let start_pos = self.pos;
                     let key_span = events[self.pos].span;
-                    // A bare plain scalar (no anchor/tag property) in key position
-                    // with no `:` after it is a missing colon; a property-carrying
-                    // key is structured differently and handled as before.
-                    let bare_scalar_key = matches!(events[self.pos].kind, EventKind::Scalar(..));
-                    // Reject a block collection sitting in mapping-key position
-                    // (mis-indented content), using the same shared check as the
-                    // fast decoder so both paths agree on what is valid.
-                    if let Some(span) =
-                        crate::parser::block_collection_key_span(events, self.pos, flow)
-                    {
-                        return Err(ScanError::new(
-                            crate::parser::BLOCK_COLLECTION_KEY_MESSAGE,
-                            span,
-                        )
-                        .into());
+                    // In a block mapping, an entry without a `Key` marker can
+                    // only be an empty key (`: value`); anything else lacks its
+                    // `:`. The same shared check as the fast decoder, so both
+                    // paths agree on what is valid. A flow mapping allows a key
+                    // alone (`{a, b}`).
+                    if !flow {
+                        crate::parser::check_unkeyed_block_entry(events, self.pos)?;
                     }
                     let key = match self.compose_node(events, false)? {
                         Some(node) => node,
@@ -1566,13 +1566,6 @@ impl<'input> Composer<'input> {
                         && matches!(events[self.pos].kind, EventKind::Value);
                     if has_value {
                         self.pos += 1;
-                    } else if !flow && bare_scalar_key {
-                        // A bare key in a block mapping must be followed by `:`;
-                        // its absence is mis-indented content, rejected by the fast
-                        // decoder and PyYAML alike.
-                        return Err(
-                            ScanError::new(crate::parser::MISSING_COLON_MESSAGE, key_span).into(),
-                        );
                     }
                     // A flow-mapping entry with a key but no `:` (`{a, b}`) has a
                     // null value; composing one here would wrongly absorb the next
@@ -2165,6 +2158,46 @@ mod tests {
     #[test]
     fn rejects_malformed_input() {
         assert!(compose("a: 'unterminated").is_err());
+    }
+
+    #[test]
+    fn rejects_a_block_mapping_entry_without_colon() {
+        // Same message and zero-based position as the fast decoder.
+        for src in [
+            "a: 1\n{{ if .X }}\nb: 2\n",
+            "a: 1\n[x]\n",
+            "a: 1\n!!keep: |+\n x\n",
+            "a: &x 1\n*x\n",
+            "? a\nb\n",
+        ] {
+            let err = compose(src).unwrap_err();
+            assert_eq!(err.message, "expected ':' after mapping key", "{src:?}");
+            assert_eq!((err.span.line, err.span.column), (1, 0), "{src:?}");
+        }
+    }
+
+    #[test]
+    fn indentless_sequence_as_explicit_key() {
+        // Test-suite case 6PBE: both sequences sit at the indent of `?` and `:`.
+        let roots = compose("---\n?\n- a\n- b\n:\n- c\n- d\n").unwrap();
+        let YamlNodeKind::Mapping(pairs) = &roots[0].kind else {
+            panic!("expected a mapping");
+        };
+        assert_eq!(pairs.len(), 1);
+
+        let texts = |node: &YamlNode| match &node.kind {
+            YamlNodeKind::Sequence(items) => items
+                .iter()
+                .map(|item| match &item.kind {
+                    YamlNodeKind::Scalar(text, _) => text.clone(),
+                    _ => panic!("expected a scalar"),
+                })
+                .collect::<Vec<_>>(),
+            _ => panic!("expected a sequence"),
+        };
+        assert_eq!(texts(&pairs[0].0), ["a", "b"]);
+        assert_eq!(texts(&pairs[0].1), ["c", "d"]);
+        assert!(pairs[0].0.explicit_key);
     }
 
     fn scalar_text<'a>(node: &'a YamlNode, key: &str) -> &'a str {

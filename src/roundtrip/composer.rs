@@ -1447,12 +1447,8 @@ impl<'input> Composer<'input> {
         // Taking that position skips counting the line from its start, which on
         // one long line of aliases (an alias bomb written as one flow sequence)
         // would cost the line's length per alias.
+        // `aliases_end_where_the_line_count_puts_them` holds the two alike.
         let (end_line, end_column) = if matches!(node.kind, YamlNodeKind::Alias(_)) {
-            debug_assert_eq!(
-                (span.line, span.column),
-                self.end_position(span.offset),
-                "the scanner and the composer place a position alike"
-            );
             (span.line, span.column)
         } else {
             self.end_position(node.end_offset)
@@ -1815,9 +1811,64 @@ impl<'input> Composer<'input> {
 
 #[cfg(test)]
 mod tests {
-    use super::compose;
+    use super::{compose, Composer};
     use crate::roundtrip::ast::{NodeStyle, YamlNode, YamlNodeKind};
     use crate::scanner::ScalarStyle;
+
+    /// Every alias node in `node`, depth first.
+    fn aliases<'a>(node: &'a YamlNode, found: &mut Vec<&'a YamlNode>) {
+        match &node.kind {
+            YamlNodeKind::Alias(_) => found.push(node),
+            YamlNodeKind::Mapping(pairs) => {
+                for (key, value) in pairs {
+                    aliases(key, found);
+                    aliases(value, found);
+                }
+            }
+            YamlNodeKind::Sequence(items) => {
+                for item in items {
+                    aliases(item, found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn aliases_end_where_the_line_count_puts_them() {
+        // An alias takes its end from the position the scanner gave it, not
+        // from counting its line (see `compose_node`). The two must agree on
+        // every line layout: after a byte order mark, after `\r\n` and `\r`
+        // breaks, past multibyte characters and tabs, in flow and block.
+        for input in [
+            "a: &a 1\nb: *a\n",
+            "\u{feff}a: &a 1\nb: [*a, *a]\n",
+            "a: &a 1\r\nb: *a\r\nc: {k: *a}\r\n",
+            "a: &a 1\rb: *a\r",
+            "é: &a ü\nß: [x, \"✓\", *a]\n",
+            "a: &a 1\nb:\t*a\n",
+            "- &a [1, 2]\n- - *a\n  - *a\n",
+            "a: &a 1\n? *a\n: *a\n",
+        ] {
+            let roots = compose(input).expect("valid YAML");
+            let composer = Composer::new(input);
+
+            let mut found = Vec::new();
+            for root in &roots {
+                aliases(root, &mut found);
+            }
+            assert!(!found.is_empty(), "{input:?} holds aliases");
+
+            for alias in found {
+                assert_eq!(
+                    (alias.end_line, alias.end_column),
+                    composer.end_position(alias.span.offset),
+                    "{input:?} at offset {}",
+                    alias.span.offset
+                );
+            }
+        }
+    }
 
     fn root(src: &str) -> YamlNode {
         compose(src)

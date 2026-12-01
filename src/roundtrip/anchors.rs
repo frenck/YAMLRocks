@@ -627,12 +627,30 @@ fn reads_documents_sharing_a_file(node: &YamlNode) -> bool {
     node.source
         .as_ref()
         .and_then(|source| source.content_source().directory())
-        .is_some_and(|directory| {
-            directory
-                .members
-                .iter()
-                .any(|member| member.documents.len() > 1)
+        .is_some_and(directory_reads_documents_sharing_a_file)
+}
+
+/// Whether `directory`, or a directory one of its members merged in through a
+/// directive, read more than one document from a file. A merged directive's
+/// own directory lives only in the layout shell it left behind, not on a node
+/// of the tree, so it has to be looked for here.
+fn directory_reads_documents_sharing_a_file(directory: &IncludedDirectory) -> bool {
+    directory.members.iter().any(|member| {
+        if member.documents.len() > 1 {
+            return true;
+        }
+
+        member.documents.iter().any(|member_document| {
+            let DocumentLayout::Merged { shell, .. } = &member_document.layout else {
+                return false;
+            };
+            shell
+                .source
+                .as_ref()
+                .and_then(|source| source.content_source().directory())
+                .is_some_and(directory_reads_documents_sharing_a_file)
         })
+    })
 }
 
 /// Collect every anchored node under `node`, each once its content has been

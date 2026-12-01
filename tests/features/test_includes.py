@@ -2458,6 +2458,21 @@ def test_an_alias_does_not_reach_an_anchor_in_an_earlier_document(
     assert doc["l"].unwrap() == renamed
 
 
+def test_an_alias_does_not_reach_an_earlier_document_of_a_nested_directory(tmp_path):
+    """A directory merged in through another one keeps its members' documents apart too."""
+    files = {
+        "root.yaml": "l: !include_dir_merge_list outer\n",
+        "outer/m.yaml": "!include_dir_merge_list ../inner\n",
+        "inner/a.yaml": "- &x 1\n- *x\n---\n- &x 2\n- *x\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    doc.node["l"][2].anchor = "y"
+
+    assert doc["l"].unwrap() == [1, 1, 2, None]
+
+
 def test_an_alias_is_not_made_to_an_anchor_in_an_earlier_document(tmp_path):
     """An alias cannot be made to an anchor only an earlier document of its file defines."""
     member = "- &x 1\n---\n- 2\n"

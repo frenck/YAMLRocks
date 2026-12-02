@@ -21,14 +21,14 @@ fn error(input: &str) -> (String, u32, u32) {
 }
 
 /// The directory of the test data, in the checkout.
-fn test_data() -> PathBuf {
+pub(crate) fn test_data() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data")
 }
 
 /// The YAML test suite's cases, when its submodule is checked out: every
 /// directory holding an `in.yaml`, variants (`DE56/00`) included. The
 /// `name` and `tags` trees only link to the same cases again.
-fn suite_cases() -> Vec<PathBuf> {
+pub(crate) fn suite_cases() -> Vec<PathBuf> {
     let mut cases = Vec::new();
     collect_cases(&test_data().join("yaml_test_suite/cases"), &mut cases);
     cases.sort();
@@ -54,7 +54,7 @@ fn collect_cases(dir: &Path, cases: &mut Vec<PathBuf>) {
 
 /// Every `.yaml` and `.yml` file under `dir`. A directory that cannot be
 /// read fails the test, so a corpus cannot quietly shrink to nothing.
-fn yaml_files(dir: &Path, files: &mut Vec<PathBuf>) {
+pub(crate) fn yaml_files(dir: &Path, files: &mut Vec<PathBuf>) {
     let entries =
         std::fs::read_dir(dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
 
@@ -75,7 +75,7 @@ fn yaml_files(dir: &Path, files: &mut Vec<PathBuf>) {
 
 /// The text of a corpus file, or `None` when it is not UTF-8 (which no
 /// reader takes). A file that cannot be read fails the test.
-fn read_corpus_file(path: &Path) -> Option<String> {
+pub(crate) fn read_corpus_file(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     String::from_utf8(bytes).ok()
 }

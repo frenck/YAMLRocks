@@ -18,7 +18,11 @@ mod version;
 /// going through the Python layer. Not part of any stable API.
 #[doc(hidden)]
 pub mod fuzz {
-    use crate::decode::decode_with;
+    use crate::decode::pull::{
+        compare_with_decoder as compare_decoders, options_at, Comparison as DecodeComparison,
+        DecodeOptions,
+    };
+    use crate::decode::{decode_with, WarnOptions};
     use crate::encode::{encode, EmitOptions, NullStyle};
     use crate::parser::pull::{compare_with_decoder, Comparison};
     use crate::parser::ParseOptions;
@@ -514,6 +518,36 @@ pub mod fuzz {
         for schema in [Schema::Yaml12, Schema::Yaml11PyYaml] {
             if let Comparison::Differ(difference) = compare_with_decoder(input, schema) {
                 panic!("the pull parser and the decoder disagree ({schema:?}): {difference}");
+            }
+        }
+    }
+
+    /// Decoder differential: the pull decoder, which no load path uses yet,
+    /// must decode `input` the way today's decoder behind `loads` does. Both
+    /// accept it and build the same documents and warnings, or both reject it
+    /// with the same error at the same position, under three sets of options:
+    /// the defaults, every switch on (PyYAML compatibility and more), and one
+    /// combination from the full matrix picked by a hash of the input, so
+    /// every combination gets its turn over a run. The only exceptions are the
+    /// constructs only the pull parser rejects. See
+    /// [`crate::decode::pull::compare_with_decoder`].
+    pub fn decode_differential(input: &str) {
+        let everything = DecodeOptions {
+            schema: Schema::Yaml11PyYaml,
+            duplicate_keys_error: true,
+            reject_complex_keys: true,
+            resolve_timestamps: true,
+            single_document: true,
+            warn: WarnOptions {
+                duplicate_keys: true,
+                yaml_1_1: true,
+            },
+        };
+        let picked = options_at(fnv1a(input.as_bytes()) as usize);
+
+        for options in [DecodeOptions::default(), everything, picked] {
+            if let DecodeComparison::Differ(difference) = compare_decoders(input, options) {
+                panic!("the pull decoder and today's decoder disagree: {difference}");
             }
         }
     }

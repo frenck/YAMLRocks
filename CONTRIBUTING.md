@@ -163,6 +163,7 @@ under `fuzz/`:
 | `roundtrip_differential` | compose → emit → `loads`, unmodified and with scalars modified      | never silently corrupt data                    |
 | `reader_differential`    | the fast decoder and the round-trip composer read the same input    | accept and reject alike; read the same data    |
 | `parser_differential`    | the pull parser against the pipeline behind `loads`                 | accept and reject alike; read the same events  |
+| `decode_differential`    | the pull decoder against the decoder behind `loads`, across options | accept and reject alike; build the same data   |
 | `include`                | `!include`/`!include_dir_*`/`!secret`/`!env_var` over a temp tree   | never panic/hang; no read escapes the base dir |
 
 ```bash
@@ -231,6 +232,23 @@ request, over the real-world corpus (`cargo test --lib -- --ignored
 parser_corpus`, or any other folder of YAML files named in
 `YAMLROCKS_PARSER_CORPUS`).
 
+`decode_differential` holds the pull decoder (`src/decode/pull/`), which no load
+path uses yet either, to the decoder behind `loads` and `loads_all`. Both must
+accept an input and build the same documents (floats compared by their bits,
+keys in order, merge keys resolved) and the same warnings, or reject it with the
+same error kind, message and position. Each input runs under the default
+options, under every option on, and under one combination of the full option
+matrix picked by a hash of the input: the schema (1.2, 1.1, PyYAML's 1.1), the
+duplicate-key error and warning, the complex-key check, timestamps, the
+single-document rule and the 1.1 warning. The alias bomb limit is compared too.
+The one exception is the pull parser's: the three constructs it rejects and the
+decoder reads past. The Rust tests run every one of the 192 option combinations
+over the YAML test suite and the curated corpus, and, on request, over the
+real-world corpus (`cargo test --release --lib -- --ignored decode_corpus`, or
+any other folder named in `YAMLROCKS_DECODE_CORPUS`) and over every file of a
+fuzz corpus (`decode_fuzz_corpus`, with the folder in
+`YAMLROCKS_DECODE_FUZZ_CORPUS`).
+
 [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/) builds every
 target, fuzzes the ones a pull request's code change reaches for a few minutes,
 and runs a longer batch every day (see
@@ -242,7 +260,8 @@ a `differential`, `differential_options`, or `roundtrip_differential` failure is
 a correctness bug (a document that does not survive a `dumps`/`loads` or a
 re-emit/`loads` round-trip), and a `reader_differential` failure is one too (the
 same input reads differently depending on the load path). A
-`parser_differential` failure is a bug in the pull parser.
+`parser_differential` failure is a bug in the pull parser, and a
+`decode_differential` failure one in the pull decoder.
 
 ## Code quality
 

@@ -1,6 +1,7 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
+pub(crate) mod key_signature;
 pub(crate) mod merge;
 pub(crate) mod pull;
 
@@ -8,6 +9,7 @@ use crate::parser::validate::{self, MAX_DEPTH};
 use crate::parser::{Event, EventKind, ParseOptions, Parser};
 use crate::resolver::{ScalarKind, Schema};
 use crate::scanner::{ScalarStyle, ScanError, Span};
+use key_signature::{KeySignature, KeySigning, MappingBuilder, Node, SeenKeys, SequenceBuilder};
 use merge::{apply_merge_keys, is_merge_key};
 
 /// Decode YAML input into a nested Rust value tree.
@@ -82,6 +84,7 @@ pub fn decode_collecting(
         duplicate_keys_warn: warn.duplicate_keys,
         reject_complex_keys,
     };
+    decoder.signing = KeySigning::new(decoder.key_rules.checks_duplicates());
     decoder.resolve_timestamps = resolve_timestamps;
     decoder.single_document = single_document;
     decoder.yaml_11_warn = warn.yaml_1_1;
@@ -511,26 +514,36 @@ struct KeyRules {
 }
 
 impl KeyRules {
+    /// Whether keys are checked for duplicates, in either reporting mode.
+    pub(super) fn checks_duplicates(self) -> bool {
+        self.duplicate_keys_error || self.duplicate_keys_warn
+    }
+
     /// If duplicate-key checking is enabled, error when `key` was already seen
-    /// in this mapping, or in warn mode add a diagnostic to `warnings`. `seen`
-    /// holds an injective signature of every prior key, so membership is O(1)
-    /// (a linear scan made a large mapping quadratic). The merge key `<<` is
-    /// exempt: repeating it is how multiple mappings are merged.
+    /// in this mapping, or in warn mode add a diagnostic to `warnings`. The
+    /// decoder signed `key` as it decoded it (see [`KeySigning`]), and `seen`
+    /// holds the signature of every prior key, so membership is O(1) (a linear
+    /// scan made a large mapping quadratic). The merge key `<<` is exempt:
+    /// repeating it is how multiple mappings are merged.
     fn check_duplicate_key(
         self,
-        seen: &mut HashSet<String>,
+        seen: &mut SeenKeys,
         key: &Value<'_>,
+        signature: Option<KeySignature>,
         span: Span,
         warnings: &mut Vec<String>,
     ) -> Result<(), DecodeError> {
-        // With neither reporting mode on, skip the signature work entirely.
-        if is_merge_key(key) || !(self.duplicate_keys_error || self.duplicate_keys_warn) {
+        // A key is signed only while the check is on.
+        let Some(signature) = signature else {
+            return Ok(());
+        };
+        if is_merge_key(key) {
             return Ok(());
         }
         // `insert` returns true when the key is new; a false means a duplicate.
-        // Use the Python-equality signature so `1`/`1.0`/`True` collide the way
-        // they will once the mapping is a `dict`.
-        if seen.insert(python_dup_key_sig(key)) {
+        // The signature follows Python equality, so `1`/`1.0`/`True` collide the
+        // way they will once the mapping is a `dict`.
+        if seen.insert(signature) {
             return Ok(());
         }
         let name = match key {
@@ -574,56 +587,6 @@ impl KeyRules {
     }
 }
 
-/// A signature for a mapping key that collapses keys Python treats as equal:
-/// `1`, `1.0`, and `True` are one `dict` key, so a document with all three
-/// silently overwrites down to one entry. This mirrors Python's `==`/`hash`
-/// (unlike [`merge::key_sig`], which is type-distinct for merge semantics), so
-/// `OPT_DUPLICATE_KEYS_ERROR` catches a collision that only shows up once the
-/// mapping becomes a `dict`.
-fn python_dup_key_sig(value: &Value<'_>) -> String {
-    match value {
-        Value::Null => "null".to_owned(),
-        // Python: `True == 1`, `False == 0` (equal and same hash), so a bool
-        // collides with the matching integer.
-        Value::Bool(b) => format!("n:{}", i64::from(*b)),
-        Value::Int(i) => format!("n:{i}"),
-        Value::BigInt(s) => format!("n:{s}"),
-        Value::Float(f) => float_dup_sig(*f),
-        Value::String(s) => format!("s:{}:{s}", s.len()),
-        // A `date` and a `datetime` are distinct Python values (and unequal),
-        // and their ISO renderings differ, so the ISO text is a faithful
-        // equality key.
-        Value::Timestamp(ts) => format!("ts:{}", ts.to_iso()),
-        Value::Tagged(tag, inner) => {
-            format!("t:{tag}:{}", python_dup_key_sig(inner))
-        }
-        Value::Sequence(items) => {
-            let inner: Vec<String> = items.iter().map(python_dup_key_sig).collect();
-            format!("seq:[{}]", inner.join(","))
-        }
-        Value::Mapping(pairs) => {
-            let inner: Vec<String> = pairs
-                .iter()
-                .map(|(k, v)| format!("{}={}", python_dup_key_sig(k), python_dup_key_sig(v)))
-                .collect();
-            format!("map:{{{}}}", inner.join(","))
-        }
-    }
-}
-
-/// An integral, in-range float shares a signature with the equal integer
-/// (`1.0` collides with `1`); any other float keys off its bit pattern.
-fn float_dup_sig(f: f64) -> String {
-    if f.is_finite()
-        && f.fract() == 0.0
-        && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&f)
-    {
-        format!("n:{}", f as i64)
-    } else {
-        format!("f:{}", f.to_bits())
-    }
-}
-
 struct Decoder<'input> {
     /// The scalar-resolution schema (1.2, 1.1, or 1.1-PyYAML).
     schema: Schema,
@@ -633,6 +596,8 @@ struct Decoder<'input> {
     anchors: HashMap<String, (Value<'input>, usize)>,
     /// The opt-in duplicate-key and complex-key checks.
     key_rules: KeyRules,
+    /// Signs the keys the duplicate-key check compares, as they are decoded.
+    signing: KeySigning,
     /// Resolve a plain, untagged scalar matching a timestamp shape to a
     /// date/datetime (`OPT_TIMESTAMPS` or `OPT_PYYAML_COMPAT`), rather than a
     /// string. Off by default (YAML 1.2 has no implicit timestamp type).
@@ -668,6 +633,7 @@ impl<'input> Decoder<'input> {
             schema,
             anchors: HashMap::new(),
             key_rules: KeyRules::default(),
+            signing: KeySigning::default(),
             resolve_timestamps: false,
             single_document: false,
             yaml_11_warn: false,
@@ -680,15 +646,47 @@ impl<'input> Decoder<'input> {
         }
     }
 
-    /// See [`KeyRules::check_duplicate_key`].
-    fn check_duplicate_key(
+    /// Add a pair to `mapping`, its key checked for a repeat. See
+    /// [`MappingBuilder::push_checked`].
+    #[inline]
+    fn push_checked_pair(
         &mut self,
-        seen: &mut HashSet<String>,
-        key: &Value<'input>,
+        mapping: &mut MappingBuilder<'input>,
+        key: Node<'input>,
+        value: Node<'input>,
         span: Span,
     ) -> Result<(), DecodeError> {
-        self.key_rules
-            .check_duplicate_key(seen, key, span, &mut self.warnings)
+        mapping.push_checked(
+            self.key_rules,
+            &self.signing,
+            key,
+            value,
+            span,
+            &mut self.warnings,
+        )
+    }
+
+    /// `node`, or a null one when the node is not written.
+    #[inline(always)]
+    fn or_null(&mut self, node: Option<Node<'input>>) -> Node<'input> {
+        node.unwrap_or_else(|| self.signing.null())
+    }
+
+    /// Decode a mapping key the duplicate-key check compares, signed for it.
+    #[inline(always)]
+    fn decode_key(
+        &mut self,
+        events: &mut [Event<'input>],
+        allow_indentless_seq: bool,
+    ) -> Result<Node<'input>, DecodeError> {
+        let outer = self.signing.start_key();
+        // A key that is not written is null, signed as such while still
+        // inside the key.
+        let key = self
+            .decode_node(events, allow_indentless_seq)
+            .map(|key| self.or_null(key));
+        self.signing.end_key(outer);
+        key
     }
 
     /// See [`KeyRules::reject_complex_key`].
@@ -731,7 +729,9 @@ impl<'input> Decoder<'input> {
                     // (matching PyYAML's `safe_load_all`), so document count is a
                     // reliable signal (e.g. distinguishing a config from
                     // frontmatter-plus-empty-config).
-                    let value = self.decode_node(events, false)?.unwrap_or(Value::Null);
+                    let value = self
+                        .decode_node(events, false)?
+                        .map_or(Value::Null, |node| node.value);
                     documents.push(value);
                     validate::expect_document_boundary(events, self.pos)?;
                     // A `%TAG` handle goes out of scope at the document's end.
@@ -765,8 +765,8 @@ impl<'input> Decoder<'input> {
                     if starts_node(&events[start_pos].kind) {
                         self.reject_another_document(&documents, events[start_pos].span)?;
                     }
-                    if let Some(value) = self.decode_node(events, false)? {
-                        documents.push(value);
+                    if let Some(node) = self.decode_node(events, false)? {
+                        documents.push(node.value);
                         validate::expect_document_boundary(events, self.pos)?;
                     }
                     self.tag_handles.clear();
@@ -815,7 +815,7 @@ impl<'input> Decoder<'input> {
         &mut self,
         events: &mut [Event<'input>],
         allow_indentless_seq: bool,
-    ) -> Result<Option<Value<'input>>, DecodeError> {
+    ) -> Result<Option<Node<'input>>, DecodeError> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             let span = events.get(self.pos).map(|e| e.span).unwrap_or_default();
@@ -843,7 +843,7 @@ impl<'input> Decoder<'input> {
         &mut self,
         events: &mut [Event<'input>],
         allow_indentless_seq: bool,
-    ) -> Result<Option<Value<'input>>, DecodeError> {
+    ) -> Result<Option<Node<'input>>, DecodeError> {
         if self.pos >= events.len() {
             return Ok(None);
         }
@@ -897,12 +897,12 @@ impl<'input> Decoder<'input> {
                     self.anchors
                         .insert(anchor, (value.clone(), count_nodes(&value)));
                 }
-                return Ok(Some(value));
+                return Ok(Some(self.signing.node(value)));
             }
         }
 
         let event = &events[self.pos];
-        let value = match &event.kind {
+        let node = match &event.kind {
             EventKind::Scalar(_, style) => {
                 let style = *style;
                 let pos = self.pos;
@@ -918,28 +918,29 @@ impl<'input> Decoder<'input> {
                         self.warnings.push(warning);
                     }
                 }
-                resolve_scalar(
+                let value = resolve_scalar(
                     self.schema,
                     self.resolve_timestamps,
                     text,
                     style,
                     tag,
                     &mut self.saw_merge,
-                )
+                );
+                self.signing.node(value)
             }
 
             EventKind::MappingStart { flow } => {
                 let flow = *flow;
                 self.pos += 1;
                 let mapping = self.decode_mapping(events, flow)?;
-                with_custom_tag(current_tag.as_deref(), Value::Mapping(mapping))
+                self.signing.tagged(current_tag.as_deref(), mapping)
             }
 
             EventKind::SequenceStart { flow } => {
                 let flow = *flow;
                 self.pos += 1;
                 let sequence = self.decode_sequence(events, flow)?;
-                with_custom_tag(current_tag.as_deref(), Value::Sequence(sequence))
+                self.signing.tagged(current_tag.as_deref(), sequence)
             }
 
             EventKind::Alias(name) => {
@@ -957,7 +958,8 @@ impl<'input> Decoder<'input> {
                     None => return Err(unknown_alias(name, span)),
                 };
                 self.charge_nodes(size, span)?;
-                self.anchors.get(name).expect("anchor present").0.clone()
+                let value = self.anchors.get(name).expect("anchor present").0.clone();
+                self.signing.node(value)
             }
 
             EventKind::SequenceEntry if allow_indentless_seq => {
@@ -965,12 +967,12 @@ impl<'input> Decoder<'input> {
                 // (no preceding SequenceStart), so build it here. Only in a
                 // mapping-value position: elsewhere a bare `SequenceEntry` is a
                 // sibling of an enclosing sequence and falls through below.
-                let sequence = Value::Sequence(self.decode_block_sequence(events)?);
+                let sequence = self.decode_block_sequence(events)?;
 
                 // A tag before it (`k: !Sub\n- a`) belongs to this sequence,
                 // exactly as on the indented spelling, so a custom tag wraps it
                 // here too or a tag handler would never see it.
-                with_custom_tag(current_tag.as_deref(), sequence)
+                self.signing.tagged(current_tag.as_deref(), sequence)
             }
 
             // A bare `Key` here means an empty value followed by a sibling key
@@ -1006,7 +1008,7 @@ impl<'input> Decoder<'input> {
                 // node above.
                 if let Some(anchor) = current_anchor {
                     self.anchors.insert(anchor, (Value::Null, 1));
-                    return Ok(Some(Value::Null));
+                    return Ok(Some(self.signing.null()));
                 }
                 return Ok(None);
             }
@@ -1019,21 +1021,18 @@ impl<'input> Decoder<'input> {
 
         if let Some(anchor) = current_anchor {
             self.anchors
-                .insert(anchor, (value.clone(), count_nodes(&value)));
+                .insert(anchor, (node.value.clone(), count_nodes(&node.value)));
         }
 
-        Ok(Some(value))
+        Ok(Some(node))
     }
 
     fn decode_mapping(
         &mut self,
         events: &mut [Event<'input>],
         flow: bool,
-    ) -> Result<Vec<(Value<'input>, Value<'input>)>, DecodeError> {
-        let mut pairs = Vec::new();
-        // Signatures of the keys seen so far, for O(1) duplicate detection. Stays
-        // empty (and unallocated) unless duplicate-key checking is enabled.
-        let mut seen: HashSet<String> = HashSet::new();
+    ) -> Result<Node<'input>, DecodeError> {
+        let mut mapping = MappingBuilder::new();
 
         loop {
             if self.pos >= events.len() {
@@ -1055,9 +1054,7 @@ impl<'input> Decoder<'input> {
                     let allow_indentless_seq = *explicit;
                     let key_span = events[self.pos].span;
                     self.pos += 1;
-                    let key = self
-                        .decode_node(events, allow_indentless_seq)?
-                        .unwrap_or(Value::Null);
+                    let key = self.decode_key(events, allow_indentless_seq)?;
 
                     // Only a `:` introduces a value. Without one the value is
                     // null (`? a` alone), and whatever follows is the next
@@ -1066,13 +1063,13 @@ impl<'input> Decoder<'input> {
                         && matches!(events[self.pos].kind, EventKind::Value)
                     {
                         self.pos += 1;
-                        self.decode_node(events, true)?.unwrap_or(Value::Null)
+                        let val = self.decode_node(events, true)?;
+                        self.or_null(val)
                     } else {
-                        Value::Null
+                        self.signing.null()
                     };
-                    self.reject_complex_key(&key, key_span)?;
-                    self.check_duplicate_key(&mut seen, &key, key_span)?;
-                    pairs.push((key, val));
+                    self.reject_complex_key(&key.value, key_span)?;
+                    self.push_checked_pair(&mut mapping, key, val, key_span)?;
                 }
                 EventKind::StreamEnd | EventKind::DocumentEnd | EventKind::DocumentStart => {
                     break;
@@ -1086,7 +1083,7 @@ impl<'input> Decoder<'input> {
                     if !flow {
                         crate::parser::check_unkeyed_block_entry(events, self.pos)?;
                     }
-                    let key = self.decode_node(events, false)?.unwrap_or(Value::Null);
+                    let key = self.decode_key(events, false)?;
                     let has_value = self.pos < events.len()
                         && matches!(events[self.pos].kind, EventKind::Value);
                     if has_value {
@@ -1097,13 +1094,13 @@ impl<'input> Decoder<'input> {
                     // one; otherwise decoding here would wrongly consume the next
                     // entry as this key's value.
                     let val = if has_value {
-                        self.decode_node(events, true)?.unwrap_or(Value::Null)
+                        let val = self.decode_node(events, true)?;
+                        self.or_null(val)
                     } else {
-                        Value::Null
+                        self.signing.null()
                     };
-                    self.reject_complex_key(&key, key_span)?;
-                    self.check_duplicate_key(&mut seen, &key, key_span)?;
-                    pairs.push((key, val));
+                    self.reject_complex_key(&key.value, key_span)?;
+                    self.push_checked_pair(&mut mapping, key, val, key_span)?;
                     if self.pos <= start_pos {
                         break;
                     }
@@ -1111,15 +1108,15 @@ impl<'input> Decoder<'input> {
             }
         }
 
-        Ok(pairs)
+        Ok(mapping.finish(&mut self.signing))
     }
 
     fn decode_sequence(
         &mut self,
         events: &mut [Event<'input>],
         flow: bool,
-    ) -> Result<Vec<Value<'input>>, DecodeError> {
-        let mut items = Vec::new();
+    ) -> Result<Node<'input>, DecodeError> {
+        let mut sequence = SequenceBuilder::new();
 
         loop {
             if self.pos >= events.len() {
@@ -1133,8 +1130,8 @@ impl<'input> Decoder<'input> {
                 }
                 EventKind::SequenceEntry | EventKind::FlowEntry => {
                     self.pos += 1;
-                    if let Some(value) = self.decode_sequence_item(events, flow)? {
-                        items.push(value);
+                    if let Some(item) = self.decode_sequence_item(events, flow)? {
+                        sequence.push(item);
                     }
                 }
                 EventKind::MappingEnd => {
@@ -1149,8 +1146,8 @@ impl<'input> Decoder<'input> {
                     // flow sequence, or (for block sequences) content the
                     // scanner attached here (multiline scalars, tab separation).
                     let start_pos = self.pos;
-                    if let Some(value) = self.decode_sequence_item(events, flow)? {
-                        items.push(value);
+                    if let Some(item) = self.decode_sequence_item(events, flow)? {
+                        sequence.push(item);
                     } else {
                         break;
                     }
@@ -1161,7 +1158,7 @@ impl<'input> Decoder<'input> {
             }
         }
 
-        Ok(items)
+        Ok(sequence.finish(&mut self.signing))
     }
 
     /// Decode one sequence element. In a flow sequence, `key: value` is a
@@ -1171,7 +1168,7 @@ impl<'input> Decoder<'input> {
         &mut self,
         events: &mut [Event<'input>],
         flow: bool,
-    ) -> Result<Option<Value<'input>>, DecodeError> {
+    ) -> Result<Option<Node<'input>>, DecodeError> {
         // An empty block entry (the next event is a sibling `-` or the
         // sequence's end) is null. Returning here keeps `decode_node` from
         // absorbing the sibling `-` as a nested sequence (`- # empty\n- b`).
@@ -1185,7 +1182,7 @@ impl<'input> Decoder<'input> {
                     | EventKind::BlockEnd
             )
         {
-            return Ok(Some(Value::Null));
+            return Ok(Some(self.signing.null()));
         }
         // A `Key` marker (the scanner's detection of `[a: b]` or an explicit
         // `[? a : b]`) introduces a single-pair mapping element.
@@ -1193,13 +1190,15 @@ impl<'input> Decoder<'input> {
         {
             let key_span = events[self.pos].span;
             self.pos += 1;
-            let key = self.decode_node(events, false)?.unwrap_or(Value::Null);
+            let key = self.decode_node(events, false)?;
+            let key = self.or_null(key);
             if self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Value) {
                 self.pos += 1;
             }
-            let val = self.decode_node(events, false)?.unwrap_or(Value::Null);
-            self.reject_complex_key(&key, key_span)?;
-            return Ok(Some(Value::Mapping(vec![(key, val)])));
+            let val = self.decode_node(events, false)?;
+            let val = self.or_null(val);
+            self.reject_complex_key(&key.value, key_span)?;
+            return Ok(Some(self.signing.single_pair(key, val)));
         }
         let key_span = events.get(self.pos).map(|e| e.span).unwrap_or_default();
         // An implicit single-pair mapping whose key is empty (`[: v]`): the `:`
@@ -1210,7 +1209,7 @@ impl<'input> Decoder<'input> {
         let key =
             if flow && self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Value)
             {
-                Value::Null
+                self.signing.null()
             } else {
                 match self.decode_node(events, false)? {
                     Some(key) => key,
@@ -1221,9 +1220,10 @@ impl<'input> Decoder<'input> {
         // key `[&c c: d]`): a `:` follows the node.
         if flow && self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Value) {
             self.pos += 1;
-            let val = self.decode_node(events, false)?.unwrap_or(Value::Null);
-            self.reject_complex_key(&key, key_span)?;
-            return Ok(Some(Value::Mapping(vec![(key, val)])));
+            let val = self.decode_node(events, false)?;
+            let val = self.or_null(val);
+            self.reject_complex_key(&key.value, key_span)?;
+            return Ok(Some(self.signing.single_pair(key, val)));
         }
         Ok(Some(key))
     }
@@ -1231,8 +1231,8 @@ impl<'input> Decoder<'input> {
     fn decode_block_sequence(
         &mut self,
         events: &mut [Event<'input>],
-    ) -> Result<Vec<Value<'input>>, DecodeError> {
-        let mut items = Vec::new();
+    ) -> Result<Node<'input>, DecodeError> {
+        let mut sequence = SequenceBuilder::new();
 
         loop {
             if self.pos >= events.len() {
@@ -1264,9 +1264,9 @@ impl<'input> Decoder<'input> {
                                 | EventKind::Value
                         )
                     {
-                        items.push(Value::Null);
-                    } else if let Some(value) = self.decode_node(events, false)? {
-                        items.push(value);
+                        sequence.push(self.signing.null());
+                    } else if let Some(item) = self.decode_node(events, false)? {
+                        sequence.push(item);
                     }
                 }
                 EventKind::BlockEnd => {
@@ -1289,7 +1289,7 @@ impl<'input> Decoder<'input> {
             }
         }
 
-        Ok(items)
+        Ok(sequence.finish(&mut self.signing))
     }
 }
 
@@ -1683,6 +1683,144 @@ mod tests {
         }
         // Scalar keys are unaffected even with the flag on.
         assert!(decode_with("k: v\n1: a\n", Schema::Yaml12, false, true).is_ok());
+    }
+
+    /// Whether `input` repeats a mapping key, by the duplicate-key check of
+    /// both decoders, in error mode and in warn mode. All four must agree.
+    fn repeats_a_key(input: &str, schema: Schema) -> bool {
+        let warn = super::WarnOptions {
+            duplicate_keys: true,
+            ..Default::default()
+        };
+        let mut verdicts = Vec::new();
+        for decode in [super::decode_collecting, super::pull::decode_collecting] {
+            let rejected = match decode(input, schema, true, false, true, false, warn) {
+                Ok(_) => false,
+                Err(error) if error.kind == DecodeErrorKind::DuplicateKey => true,
+                Err(error) => panic!("{input:?} failed to decode: {error:?}"),
+            };
+            let (_, warnings) = decode(input, schema, false, false, true, false, warn)
+                .unwrap_or_else(|error| panic!("{input:?} failed to decode: {error:?}"));
+            verdicts.push(rejected);
+            verdicts.push(!warnings.is_empty());
+        }
+
+        assert!(
+            verdicts.iter().all(|&verdict| verdict == verdicts[0]),
+            "{input:?}: the checks disagree: {verdicts:?}"
+        );
+        verdicts[0]
+    }
+
+    #[test]
+    fn duplicate_keys_compare_the_way_python_dict_keys_do() {
+        let repeated = [
+            "a: 1\na: 2\n",
+            "'a': 1\n\"a\": 2\n",
+            "null: a\n~: b\n",
+            ": a\n: b\n",
+            "?\n: a\n?\n: b\n",
+            "{: a, : b}\n",
+            "1: a\n1.0: b\n",
+            "1: a\n0x1: b\n",
+            "1000: a\n1e3: b\n",
+            "0: a\n-0.0: b\n",
+            "1: a\ntrue: b\n",
+            "0: a\nfalse: b\n",
+            "1.5: a\n1.50: b\n",
+            ".nan: a\n.NaN: b\n",
+            "123456789012345678901234567890: a\n123456789012345678901234567890: b\n",
+            "2001-12-14: a\n2001-12-14: b\n",
+            "!t 1: a\n!t 1: b\n",
+            "[1, 2]: a\n[1, 2.0]: b\n",
+            "{a: 1}: x\n{a: true}: y\n",
+            "[[1], {k: [2]}]: a\n[[1], {k: [2]}]: b\n",
+            "!t [1]: a\n!t [1.0]: b\n",
+            "? !t {a: [1]}\n: x\n? !t {a: [1]}\n: y\n",
+            "&x [1, 2]: a\n*x : b\n",
+            "&x {k: [1]}: a\n? {k: [1]}\n: b\n",
+            "? ? ? k\n: 1\n? ? ? k\n: 2\n",
+            "? - ? - k\n: 1\n? - ? - k\n: 2\n",
+            "{{{k: 1}: 2}: 3}: a\n{{{k: 1}: 2}: 3}: b\n",
+            "[[a: b]]: 1\n[[a: b]]: 2\n",
+            "outer:\n  ? [x, {y: 1}]\n  : 1\n  ? [x, {y: 1}]\n  : 2\n",
+            "? {a: 1, a: 2}\n: x\n? {a: 1, a: 2}\n: y\n",
+        ];
+        for input in repeated {
+            assert!(repeats_a_key(input, Schema::Yaml12), "{input:?}");
+        }
+
+        let distinct = [
+            "a: 1\nb: 2\n",
+            "1: a\n'1': b\n",
+            "'': a\n~: b\n",
+            "1.1: a\n'1.1': b\n",
+            ".nan: a\n.inf: b\n",
+            ".inf: a\n-.inf: b\n",
+            "true: a\n'true': b\n",
+            "2: a\ntrue: b\n",
+            "2001-12-14: a\n'2001-12-14': b\n",
+            "!t 1: a\n1: b\n",
+            "!t 1: a\n!u 1: b\n",
+            "[1, 2]: a\n[2, 1]: b\n",
+            "[1]: a\n{1: null}: b\n",
+            "[]: a\n{}: b\n",
+            "{a: 1, b: 2}: x\n{b: 2, a: 1}: y\n",
+            "[a, b]: 1\n['a, b']: 2\n",
+            "[[a]]: 1\n[a]: 2\n",
+            "!t [1]: a\n!u [1]: b\n",
+            "!t [1]: a\n[1]: b\n",
+            "? ? ? k\n: 1\n? ? ? j\n: 2\n",
+            "? ? ? k\n: 1\n? ? k\n: 2\n",
+            "{{{k: 1}: 2}: 3}: a\n{{{k: 1}: 2}: 4}: b\n",
+            "a: 1\n<<: {b: 2}\n<<: {c: 3}\n",
+            "b: &m {x: 1}\n<<: *m\n<<: *m\n",
+        ];
+        for input in distinct {
+            assert!(!repeats_a_key(input, Schema::Yaml12), "{input:?}");
+        }
+
+        // YAML 1.1 reads more words as booleans, so more keys collide.
+        for input in ["yes: a\ntrue: b\n", "on: a\n1: b\n", "off: a\n0: b\n"] {
+            assert!(repeats_a_key(input, Schema::Yaml11), "{input:?}");
+            assert!(!repeats_a_key(input, Schema::Yaml12), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_collection_key_reports_where_it_repeats() {
+        let input = "? [1, {a: 1}]\n: x\n? [1.0, {a: true}]\n: y\n";
+        let warn = super::WarnOptions {
+            duplicate_keys: true,
+            ..Default::default()
+        };
+        for decode in [super::decode_collecting, super::pull::decode_collecting] {
+            let error = decode(input, Schema::Yaml12, true, false, false, false, warn)
+                .expect_err("the key repeats");
+            assert_eq!(error.kind, DecodeErrorKind::DuplicateKey);
+            assert_eq!(
+                error.message,
+                "duplicate mapping key: Sequence([Float(1.0), Mapping([(String(\"a\"), Bool(true))])])"
+            );
+            assert_eq!((error.span.line, error.span.column), (2, 0));
+
+            // Warn mode keeps both pairs, so the last value wins in the dict.
+            let (documents, warnings) =
+                decode(input, Schema::Yaml12, false, false, false, false, warn)
+                    .expect("warn mode loads it");
+            assert_eq!(
+                warnings,
+                [
+                    "duplicate mapping key 'Sequence([Float(1.0), Mapping([(String(\"a\"), \
+                  Bool(true))])])' at line 3, column 1; keeping the last value"
+                ]
+            );
+            let Value::Mapping(pairs) = &documents[0] else {
+                panic!("{documents:?}");
+            };
+            assert_eq!(pairs.len(), 2);
+            assert_eq!(pairs[1].1, s("y"));
+        }
     }
 
     #[test]

@@ -35,18 +35,19 @@ mod tests;
 pub(crate) use differential::{compare_with_decoder, options_at, Comparison, DecodeOptions};
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::parser::pull::{node_start, Event, EventKind, NodeProperties, Parser};
 use crate::parser::ParseOptions;
 use crate::resolver::Schema;
 use crate::scanner::{ScalarStyle, Span};
 
+use super::key_signature::{KeySigning, MappingBuilder, Node, SequenceBuilder};
 use super::merge::apply_merge_keys;
 use super::{
     count_nodes, expand_tag, extra_document, resolve_scalar, tagged_empty_node, too_many_nodes,
-    unknown_alias, with_custom_tag, yaml_11_warning, DecodeError, DecodeErrorKind, KeyRules,
-    TagHandles, Value, WarnOptions, MAX_NODES,
+    unknown_alias, yaml_11_warning, DecodeError, DecodeErrorKind, KeyRules, TagHandles, Value,
+    WarnOptions, MAX_NODES,
 };
 
 /// Decode YAML input into one value tree per document, with the non-fatal
@@ -135,6 +136,8 @@ struct Decoder<'input> {
     anchors: HashMap<String, (Value<'input>, usize)>,
     /// The `%TAG` handles of the current document, to expand tags with.
     tag_handles: TagHandles,
+    /// Signs the keys the duplicate-key check compares, as they are decoded.
+    signing: KeySigning,
     /// Non-fatal diagnostics, for the caller to log.
     warnings: Vec<String>,
     /// Whether a merge key turned up, so the merge post-pass has work to do.
@@ -152,6 +155,7 @@ impl<'input> Decoder<'input> {
             rules,
             anchors: HashMap::new(),
             tag_handles: TagHandles::new(),
+            signing: KeySigning::new(rules.keys.checks_duplicates()),
             warnings: Vec::new(),
             saw_merge: false,
             depth: 0,
@@ -210,7 +214,7 @@ impl<'input> Decoder<'input> {
                     self.tag_handles = directives.map(|d| d.tag_handles).unwrap_or_default();
 
                     let root = self.next_event()?;
-                    documents.push(self.decode_node(root)?);
+                    documents.push(self.decode_node(root)?.value);
 
                     let end = self.next_event()?;
                     debug_assert!(matches!(end.kind, EventKind::DocumentEnd { .. }));
@@ -228,7 +232,7 @@ impl<'input> Decoder<'input> {
     /// stack if it runs low, as today's decoder does: the parser caps the
     /// nesting depth, but a thread with a small stack would overflow before
     /// the cap.
-    fn decode_node(&mut self, event: Event<'input>) -> Result<Value<'input>, DecodeError> {
+    fn decode_node(&mut self, event: Event<'input>) -> Result<Node<'input>, DecodeError> {
         self.depth += 1;
         let result = if self.depth & 7 == 1 {
             crate::stack::guard(|| self.decode_node_inner(event))
@@ -239,9 +243,9 @@ impl<'input> Decoder<'input> {
         result
     }
 
-    fn decode_node_inner(&mut self, event: Event<'input>) -> Result<Value<'input>, DecodeError> {
+    fn decode_node_inner(&mut self, event: Event<'input>) -> Result<Node<'input>, DecodeError> {
         let span = event.span;
-        let (value, anchor) = match event.kind {
+        let (node, anchor) = match event.kind {
             EventKind::Scalar {
                 value,
                 style,
@@ -250,14 +254,15 @@ impl<'input> Decoder<'input> {
             } => {
                 // The common case first: no anchor, no tag.
                 let Some(properties) = properties else {
-                    return Ok(self.scalar(value, style, None, span));
+                    let value = self.scalar(value, style, None, span);
+                    return Ok(self.signing.node(value));
                 };
 
                 let tag = properties
                     .tag
                     .map(|tag| expand_tag(&tag, &self.tag_handles));
                 let value = self.scalar(value, style, tag.as_deref(), span);
-                (value, properties.anchor)
+                (self.signing.node(value), properties.anchor)
             }
 
             EventKind::MappingStart {
@@ -269,20 +274,14 @@ impl<'input> Decoder<'input> {
                 // A single pair (`[a: b]`) can only hold one key, so there is
                 // nothing to repeat. Its key is checked where the pair starts.
                 let single_pair_key = single_pair.then_some(span);
-                let pairs = self.decode_mapping(single_pair_key)?;
-                (
-                    with_custom_tag(tag.as_deref(), Value::Mapping(pairs)),
-                    anchor,
-                )
+                let mapping = self.decode_mapping(single_pair_key)?;
+                (self.signing.tagged(tag.as_deref(), mapping), anchor)
             }
 
             EventKind::SequenceStart { properties, .. } => {
                 let (anchor, tag) = self.properties(properties);
-                let items = self.decode_sequence()?;
-                (
-                    with_custom_tag(tag.as_deref(), Value::Sequence(items)),
-                    anchor,
-                )
+                let sequence = self.decode_sequence()?;
+                (self.signing.tagged(tag.as_deref(), sequence), anchor)
             }
 
             EventKind::Alias { name, .. } => return self.alias(&name, span),
@@ -293,10 +292,10 @@ impl<'input> Decoder<'input> {
         // An anchor binds once its node is complete, so a collection cannot
         // hold an alias to itself.
         if let Some(anchor) = anchor {
-            let size = count_nodes(&value);
-            self.anchors.insert(anchor, (value.clone(), size));
+            let size = count_nodes(&node.value);
+            self.anchors.insert(anchor, (node.value.clone(), size));
         }
-        Ok(value)
+        Ok(node)
     }
 
     /// A node's anchor, and its tag expanded against the document's handles.
@@ -347,7 +346,7 @@ impl<'input> Decoder<'input> {
 
     /// A copy of the node an alias names, charged to the node budget before
     /// it is made, so an alias bomb is refused without allocating it.
-    fn alias(&mut self, name: &str, span: Span) -> Result<Value<'input>, DecodeError> {
+    fn alias(&mut self, name: &str, span: Span) -> Result<Node<'input>, DecodeError> {
         let Some((value, size)) = self.anchors.get(name) else {
             return Err(unknown_alias(name, span));
         };
@@ -356,69 +355,88 @@ impl<'input> Decoder<'input> {
         if self.nodes > MAX_NODES {
             return Err(too_many_nodes(span));
         }
-        Ok(value.clone())
+        let value = value.clone();
+        Ok(self.signing.node(value))
     }
 
-    /// The pairs of a mapping, up to its end. `single_pair_key` is where a
+    /// A mapping, up to its end, as a node. `single_pair_key` is where a
     /// flow sequence's single pair starts, for one; a mapping of its own
     /// checks each key where the key starts, at its `?` if it has one.
     fn decode_mapping(
         &mut self,
         single_pair_key: Option<Span>,
-    ) -> Result<Vec<(Value<'input>, Value<'input>)>, DecodeError> {
-        let mut pairs = Vec::new();
-        // Signatures of the keys seen so far, for the duplicate-key check.
-        // Stays empty, and unallocated, unless that check is on.
-        let mut seen = HashSet::new();
+    ) -> Result<Node<'input>, DecodeError> {
+        let mut mapping = MappingBuilder::new();
 
         loop {
             let event = self.next_event()?;
             if matches!(event.kind, EventKind::MappingEnd) {
-                return Ok(pairs);
+                return Ok(mapping.finish(&mut self.signing));
             }
 
             let key_span = single_pair_key.unwrap_or_else(|| key_start(&event));
-            let key = self.decode_node(event)?;
+            let key = match single_pair_key {
+                Some(_) => self.decode_node(event)?,
+                None => self.decode_key(event)?,
+            };
             let value_event = self.next_event()?;
             let value = self.decode_node(value_event)?;
 
             // Checked once the value is read, as today's decoder does, so an
             // error inside the value wins.
             let rules = self.rules.keys;
-            rules.reject_complex_key(&key, key_span)?;
-            if single_pair_key.is_none() {
-                rules.check_duplicate_key(&mut seen, &key, key_span, &mut self.warnings)?;
+            rules.reject_complex_key(&key.value, key_span)?;
+            match single_pair_key {
+                Some(_) => mapping.push_unchecked(key, value),
+                None => mapping.push_checked(
+                    rules,
+                    &self.signing,
+                    key,
+                    value,
+                    key_span,
+                    &mut self.warnings,
+                )?,
             }
-            pairs.push((key, value));
         }
+    }
+
+    /// Decode a mapping key the duplicate-key check compares, signed for it.
+    #[inline]
+    fn decode_key(&mut self, event: Event<'input>) -> Result<Node<'input>, DecodeError> {
+        let outer = self.signing.start_key();
+        let key = self.decode_node(event);
+        self.signing.end_key(outer);
+        key
     }
 
     /// The items of a sequence, up to its end. A flow collection item that
     /// turns out to be the key of a single pair (`[[a]: b]`) is followed by
     /// a [`EventKind::RetroactivePair`], its value and the pair's end, and
     /// becomes that pair.
-    fn decode_sequence(&mut self) -> Result<Vec<Value<'input>>, DecodeError> {
-        let mut items = Vec::new();
+    fn decode_sequence(&mut self) -> Result<Node<'input>, DecodeError> {
+        let mut sequence = SequenceBuilder::new();
         let mut last_item_start = Span::default();
 
         loop {
             let event = self.next_event()?;
             match event.kind {
-                EventKind::SequenceEnd => return Ok(items),
+                EventKind::SequenceEnd => return Ok(sequence.finish(&mut self.signing)),
                 EventKind::RetroactivePair => {
-                    let key = items.pop().expect("a retroactive pair follows its key");
+                    let key = sequence.pop().expect("a retroactive pair follows its key");
                     let value_event = self.next_event()?;
                     let value = self.decode_node(value_event)?;
 
                     let end = self.next_event()?;
                     debug_assert!(matches!(end.kind, EventKind::MappingEnd));
 
-                    self.rules.keys.reject_complex_key(&key, last_item_start)?;
-                    items.push(Value::Mapping(vec![(key, value)]));
+                    self.rules
+                        .keys
+                        .reject_complex_key(&key.value, last_item_start)?;
+                    sequence.push(self.signing.single_pair(key, value));
                 }
                 _ => {
                     last_item_start = node_start(&event);
-                    items.push(self.decode_node(event)?);
+                    sequence.push(self.decode_node(event)?);
                 }
             }
         }

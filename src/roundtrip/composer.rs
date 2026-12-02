@@ -1,5 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::marker::PhantomData;
 
+use crate::decode::key_signature::{Collection, KeySignature, KeySignatures, SeenKeys};
 use crate::decode::{DecodeError, TagHandles};
 use crate::parser::validate::{self, MAX_DEPTH};
 use crate::parser::{Event, EventKind, ParseOptions, Parser};
@@ -280,41 +282,49 @@ fn grammar_error(error: DecodeError) -> ScanError {
 /// merge key `<<` is exempt, matching the fast path. Keys are compared by their
 /// resolved value, so `1` and `"1"` are distinct but `1` and `0x1` are not.
 pub fn check_duplicate_keys(nodes: &[YamlNode], schema: Schema) -> Result<(), ScanError> {
+    let mut signer = KeySigner::new(schema);
     for node in nodes {
-        check_node_duplicate_keys(node, schema)?;
+        check_node_duplicate_keys(node, &mut signer)?;
     }
     Ok(())
 }
 
-fn check_node_duplicate_keys(node: &YamlNode, schema: Schema) -> Result<(), ScanError> {
+fn check_node_duplicate_keys<'tree>(
+    node: &'tree YamlNode,
+    signer: &mut KeySigner<'tree>,
+) -> Result<(), ScanError> {
     // Grow the native stack on demand: this recurses once per nesting level over
     // attacker-controlled AST depth (bounded by the composer's MAX_DEPTH), so a
     // small thread stack could otherwise overflow. See [`crate::stack`].
-    crate::stack::guard(|| check_node_duplicate_keys_inner(node, schema))
+    crate::stack::guard(|| check_node_duplicate_keys_inner(node, signer))
 }
 
-fn check_node_duplicate_keys_inner(node: &YamlNode, schema: Schema) -> Result<(), ScanError> {
+fn check_node_duplicate_keys_inner<'tree>(
+    node: &'tree YamlNode,
+    signer: &mut KeySigner<'tree>,
+) -> Result<(), ScanError> {
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
             // A `HashSet` of key signatures gives O(1) membership; a linear scan
             // made a large mapping quadratic. `<<` is exempt and never recorded.
-            let mut seen: HashSet<String> = HashSet::with_capacity(pairs.len());
+            let mut seen =
+                SeenKeys::with_capacity_and_hasher(pairs.len(), ahash::RandomState::new());
             for (key, val) in pairs {
-                let signature = key_signature(key, schema);
-                if signature != MERGE_KEY_SIGNATURE && !seen.insert(signature) {
+                let signature = signer.signature(key);
+                if !signer.is_merge_key(signature) && !seen.insert(signature) {
                     return Err(ScanError::new(
                         format!("duplicate mapping key: {}", key_display(key)),
                         key.span,
                     ));
                 }
-                check_node_duplicate_keys(key, schema)?;
-                check_node_duplicate_keys(val, schema)?;
+                check_node_duplicate_keys(key, signer)?;
+                check_node_duplicate_keys(val, signer)?;
             }
             Ok(())
         }
         YamlNodeKind::Sequence(items) => {
             for item in items {
-                check_node_duplicate_keys(item, schema)?;
+                check_node_duplicate_keys(item, signer)?;
             }
             Ok(())
         }
@@ -327,28 +337,38 @@ fn check_node_duplicate_keys_inner(node: &YamlNode, schema: Schema) -> Result<()
 /// stopping at the first duplicate, and never errors. Each message names the key
 /// and its 1-based line/column, for the caller to emit through Python logging.
 pub fn collect_duplicate_keys(nodes: &[YamlNode], schema: Schema) -> Vec<String> {
+    let mut signer = KeySigner::new(schema);
     let mut out = Vec::new();
     for node in nodes {
-        collect_node_duplicate_keys(node, schema, &mut out);
+        collect_node_duplicate_keys(node, &mut signer, &mut out);
     }
     out
 }
 
-fn collect_node_duplicate_keys(node: &YamlNode, schema: Schema, out: &mut Vec<String>) {
+fn collect_node_duplicate_keys<'tree>(
+    node: &'tree YamlNode,
+    signer: &mut KeySigner<'tree>,
+    out: &mut Vec<String>,
+) {
     // Grow the native stack on demand (see `check_node_duplicate_keys`); this
     // recurses over attacker-controlled AST depth.
-    crate::stack::guard(|| collect_node_duplicate_keys_inner(node, schema, out))
+    crate::stack::guard(|| collect_node_duplicate_keys_inner(node, signer, out))
 }
 
-fn collect_node_duplicate_keys_inner(node: &YamlNode, schema: Schema, out: &mut Vec<String>) {
+fn collect_node_duplicate_keys_inner<'tree>(
+    node: &'tree YamlNode,
+    signer: &mut KeySigner<'tree>,
+    out: &mut Vec<String>,
+) {
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
             // `HashSet` membership is O(1); a linear scan made a large mapping
             // quadratic. `<<` is exempt and never recorded.
-            let mut seen: HashSet<String> = HashSet::with_capacity(pairs.len());
+            let mut seen =
+                SeenKeys::with_capacity_and_hasher(pairs.len(), ahash::RandomState::new());
             for (key, val) in pairs {
-                let signature = key_signature(key, schema);
-                if signature != MERGE_KEY_SIGNATURE && !seen.insert(signature) {
+                let signature = signer.signature(key);
+                if !signer.is_merge_key(signature) && !seen.insert(signature) {
                     out.push(format!(
                         "duplicate mapping key '{}' at line {}, column {}; keeping the last value",
                         key_display(key),
@@ -356,13 +376,13 @@ fn collect_node_duplicate_keys_inner(node: &YamlNode, schema: Schema, out: &mut 
                         key.span.column + 1
                     ));
                 }
-                collect_node_duplicate_keys(key, schema, out);
-                collect_node_duplicate_keys(val, schema, out);
+                collect_node_duplicate_keys(key, signer, out);
+                collect_node_duplicate_keys(val, signer, out);
             }
         }
         YamlNodeKind::Sequence(items) => {
             for item in items {
-                collect_node_duplicate_keys(item, schema, out);
+                collect_node_duplicate_keys(item, signer, out);
             }
         }
         _ => {}
@@ -410,71 +430,126 @@ fn collect_node_divergences(node: &YamlNode, schema: Schema, out: &mut Vec<Strin
     }
 }
 
-/// The [`key_signature`] of the string `<<`. A mapping may repeat a merge key,
-/// so the duplicate-key check lets this one through.
-const MERGE_KEY_SIGNATURE: &str = "s:2:<<";
+/// Signs the mapping keys of one composed tree for the duplicate-key checks.
+///
+/// A signature is canonical and type-tagged, so equal keys collide and
+/// differently-typed keys (`1` vs `"1"`) do not. Numeric keys collapse the way
+/// Python's `dict` does (`1`, `1.0`, and `True` are one key), so the check
+/// catches a collision that only appears once the mapping becomes a `dict`.
+///
+/// A collection is signed from its children's signatures (see
+/// [`KeySignatures`]), once: its signature is remembered by the node's
+/// address, so a mapping inside a key reuses what signing the key worked out
+/// instead of walking the same levels again. The tree stays borrowed for as
+/// long as the signer lives, so an address names the same node throughout.
+struct KeySigner<'tree> {
+    schema: Schema,
+    signatures: KeySignatures,
+    /// The signature of every collection signed so far, by its address.
+    signed: HashMap<*const YamlNode, KeySignature>,
+    /// The signature of the plain merge key `<<`. A mapping may repeat a merge
+    /// key, so the checks let this one through.
+    merge_key: KeySignature,
+    tree: PhantomData<&'tree YamlNode>,
+}
 
-/// A canonical, type-tagged signature for a mapping key so equal keys collide
-/// and differently-typed keys (`1` vs `"1"`) do not. Numeric keys collapse the
-/// way Python's `dict` does (`1`, `1.0`, and `True` are one key), so the
-/// duplicate-key check catches a collision that only appears once the mapping
-/// becomes a `dict`. The plain merge key `<<` has the signature
-/// [`MERGE_KEY_SIGNATURE`], which its callers exempt.
-fn key_signature(node: &YamlNode, schema: Schema) -> String {
-    let untagged = untagged_key_signature(node, schema);
+impl<'tree> KeySigner<'tree> {
+    fn new(schema: Schema) -> Self {
+        let mut signatures = KeySignatures::default();
+        let merge_key = scalar_signature(&mut signatures, ResolvedValue::String("<<".into()));
 
-    // A custom tag is part of the key: `!a 5` and `!b 5` are two keys, as they
-    // are for the fast decoder, which keeps the tag around the value.
-    match node.resolved_tag() {
-        // The length marks where the tag ends: a tag and a value can both
-        // hold a `:`, and `!a:s b` must not read as `!a` around `s:b`.
-        Some(tag) if crate::decode::is_custom_tag(tag) => {
-            format!("t:{}:{tag}:{untagged}", tag.len())
+        Self {
+            schema,
+            signatures,
+            signed: HashMap::new(),
+            merge_key,
+            tree: PhantomData,
         }
-        _ => untagged,
+    }
+
+    /// Whether `signature` is the plain merge key's, which may repeat.
+    fn is_merge_key(&self, signature: KeySignature) -> bool {
+        signature == self.merge_key
+    }
+
+    /// The signature of `node`, a mapping key or part of one.
+    fn signature(&mut self, node: &'tree YamlNode) -> KeySignature {
+        let address: *const YamlNode = node;
+        if let Some(&signature) = self.signed.get(&address) {
+            return signature;
+        }
+
+        let untagged = match &node.kind {
+            // A key can be as deep as the document, so grow the native stack on
+            // the way down. See [`crate::stack`].
+            YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
+                let items = items.iter().map(|item| self.signature(item)).collect();
+                self.signatures.collection(Collection::Sequence(items))
+            }),
+            YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
+                let pairs = pairs
+                    .iter()
+                    .flat_map(|(key, value)| [key, value])
+                    .map(|node| self.signature(node))
+                    .collect();
+                self.signatures.collection(Collection::Mapping(pairs))
+            }),
+            // The rest are cheap to sign again, and most keys are scalars, so
+            // only collections are remembered.
+            YamlNodeKind::Scalar(text, style) => {
+                let resolved = self.schema.resolve(text, *style, node.resolved_tag());
+                let untagged = scalar_signature(&mut self.signatures, resolved);
+                return self.tagged(node, untagged);
+            }
+            YamlNodeKind::Null => {
+                let untagged = self.signatures.scalar(format_args!("null"));
+                return self.tagged(node, untagged);
+            }
+            YamlNodeKind::Alias(name) => {
+                let untagged = self.signatures.scalar(format_args!("alias:{name}"));
+                return self.tagged(node, untagged);
+            }
+        };
+
+        let signature = self.tagged(node, untagged);
+        self.signed.insert(address, signature);
+        signature
+    }
+
+    /// `untagged`, the signature of `node`'s value, with its custom tag.
+    fn tagged(&mut self, node: &YamlNode, untagged: KeySignature) -> KeySignature {
+        // A custom tag is part of the key: `!a 5` and `!b 5` are two keys, as
+        // they are for the fast decoder, which keeps the tag around the value.
+        match node.resolved_tag() {
+            Some(tag) if crate::decode::is_custom_tag(tag) => self
+                .signatures
+                .collection(Collection::Tagged(tag.to_owned(), untagged)),
+            _ => untagged,
+        }
     }
 }
 
-/// [`key_signature`] of the node's value alone, without a custom tag on it.
-fn untagged_key_signature(node: &YamlNode, schema: Schema) -> String {
-    match &node.kind {
-        YamlNodeKind::Null => "null".to_owned(),
-        YamlNodeKind::Scalar(text, style) => {
-            let resolved = schema.resolve(text, *style, node.resolved_tag());
-            match resolved {
-                ResolvedValue::Null => "null".to_owned(),
-                // Python: `True == 1`, `False == 0`, so a bool collides with the
-                // matching integer; an integral float collides with the integer.
-                ResolvedValue::Bool(b) => format!("n:{}", i64::from(b)),
-                ResolvedValue::Int(i) => format!("n:{i}"),
-                ResolvedValue::BigInt(s) => format!("n:{s}"),
-                ResolvedValue::Float(f) => {
-                    if f.is_finite()
-                        && f.fract() == 0.0
-                        && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&f)
-                    {
-                        format!("n:{}", f as i64)
-                    } else {
-                        format!("f:{}", f.to_bits())
-                    }
-                }
-                // The length marks where the string ends, so one inside a
-                // collection key cannot run into the next item's signature.
-                ResolvedValue::String(s) => format!("s:{}:{s}", s.len()),
+/// The signature of a resolved scalar, without its custom tag.
+fn scalar_signature(signatures: &mut KeySignatures, resolved: ResolvedValue) -> KeySignature {
+    match resolved {
+        ResolvedValue::Null => signatures.scalar(format_args!("null")),
+        // Python: `True == 1`, `False == 0`, so a bool collides with the matching
+        // integer; an integral float collides with the integer.
+        ResolvedValue::Bool(b) => signatures.scalar(format_args!("n:{}", i64::from(b))),
+        ResolvedValue::Int(i) => signatures.scalar(format_args!("n:{i}")),
+        ResolvedValue::BigInt(s) => signatures.scalar(format_args!("n:{s}")),
+        ResolvedValue::Float(f) => {
+            if f.is_finite()
+                && f.fract() == 0.0
+                && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&f)
+            {
+                signatures.scalar(format_args!("n:{}", f as i64))
+            } else {
+                signatures.scalar(format_args!("f:{}", f.to_bits()))
             }
         }
-        YamlNodeKind::Sequence(items) => {
-            let inner: Vec<String> = items.iter().map(|n| key_signature(n, schema)).collect();
-            format!("seq:[{}]", inner.join(","))
-        }
-        YamlNodeKind::Mapping(pairs) => {
-            let inner: Vec<String> = pairs
-                .iter()
-                .map(|(k, v)| format!("{}={}", key_signature(k, schema), key_signature(v, schema)))
-                .collect();
-            format!("map:{{{}}}", inner.join(","))
-        }
-        YamlNodeKind::Alias(name) => format!("alias:{name}"),
+        // The length marks where the string ends.
+        ResolvedValue::String(s) => signatures.scalar(format_args!("s:{}:{s}", s.len())),
     }
 }
 
@@ -1805,6 +1880,7 @@ impl<'input> Composer<'input> {
 #[cfg(test)]
 mod tests {
     use super::{compose, Composer};
+    use crate::resolver::Schema;
     use crate::roundtrip::ast::{NodeStyle, YamlNode, YamlNodeKind};
     use crate::scanner::ScalarStyle;
 
@@ -2224,5 +2300,101 @@ mod tests {
         // keeps folding. Regression pin for the scanner's continuation rule.
         let r = root("note: hello\n  | round\n");
         assert_eq!(scalar_text(&r, "note"), "hello | round");
+    }
+
+    /// Whether `input` repeats a mapping key, by the AST-path duplicate-key
+    /// check, in error mode and in warn mode. Both must agree.
+    fn repeats_a_key(input: &str, schema: Schema) -> bool {
+        let nodes = compose(input).expect("valid YAML");
+        let rejected = super::check_duplicate_keys(&nodes, schema).is_err();
+        let warned = !super::collect_duplicate_keys(&nodes, schema).is_empty();
+
+        assert_eq!(rejected, warned, "{input:?}: the checks disagree");
+        rejected
+    }
+
+    #[test]
+    fn duplicate_keys_compare_the_way_python_dict_keys_do() {
+        let repeated = [
+            "a: 1\na: 2\n",
+            "'a': 1\n\"a\": 2\n",
+            "null: a\n~: b\n",
+            "1: a\n1.0: b\n",
+            "1: a\n0x1: b\n",
+            "1000: a\n1e3: b\n",
+            "0: a\n-0.0: b\n",
+            "1: a\ntrue: b\n",
+            ".nan: a\n.NaN: b\n",
+            "!t 1: a\n!t 1: b\n",
+            "[1, 2]: a\n[1, 2.0]: b\n",
+            "{a: 1}: x\n{a: true}: y\n",
+            "[[1], {k: [2]}]: a\n[[1], {k: [2]}]: b\n",
+            "!t [1]: a\n!t [1.0]: b\n",
+            "? !t {a: [1]}\n: x\n? !t {a: [1]}\n: y\n",
+            "&x 1: a\n*x : b\n*x : c\n",
+            "? ? ? k\n: 1\n? ? ? k\n: 2\n",
+            "? - ? - k\n: 1\n? - ? - k\n: 2\n",
+            "{{{k: 1}: 2}: 3}: a\n{{{k: 1}: 2}: 3}: b\n",
+            "outer:\n  ? [x, {y: 1}]\n  : 1\n  ? [x, {y: 1}]\n  : 2\n",
+        ];
+        for input in repeated {
+            assert!(repeats_a_key(input, Schema::Yaml12), "{input:?}");
+        }
+
+        let distinct = [
+            "a: 1\nb: 2\n",
+            "1: a\n'1': b\n",
+            "'': a\n~: b\n",
+            ".nan: a\n.inf: b\n",
+            "2: a\ntrue: b\n",
+            "!t 1: a\n1: b\n",
+            "!t 1: a\n!u 1: b\n",
+            "!a:s b: 1\n!a s:b: 2\n",
+            "[1, 2]: a\n[2, 1]: b\n",
+            "[1]: a\n{1: null}: b\n",
+            "[]: a\n{}: b\n",
+            "{a: 1, b: 2}: x\n{b: 2, a: 1}: y\n",
+            "[a, b]: 1\n['a, b']: 2\n",
+            "!t [1]: a\n!u [1]: b\n",
+            "!t [1]: a\n[1]: b\n",
+            // An alias key is compared by the anchor it names, not by the
+            // node it stands for.
+            "&x [1, 2]: a\n*x : b\n",
+            "? ? ? k\n: 1\n? ? ? j\n: 2\n",
+            "? ? ? k\n: 1\n? ? k\n: 2\n",
+            "a: 1\n<<: {b: 2}\n<<: {c: 3}\n",
+        ];
+        for input in distinct {
+            assert!(!repeats_a_key(input, Schema::Yaml12), "{input:?}");
+        }
+
+        for input in ["yes: a\ntrue: b\n", "on: a\n1: b\n"] {
+            assert!(repeats_a_key(input, Schema::Yaml11), "{input:?}");
+            assert!(!repeats_a_key(input, Schema::Yaml12), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_collection_key_reports_where_it_repeats() {
+        let input = "? [1, {a: 1}]\n: x\n? [1.0, {a: true}]\n: y\n";
+        let nodes = compose(input).expect("valid YAML");
+
+        let error = super::check_duplicate_keys(&nodes, Schema::Yaml12).expect_err("repeats");
+        assert!(
+            error
+                .message
+                .starts_with("duplicate mapping key: Sequence(["),
+            "{}",
+            error.message
+        );
+        assert_eq!((error.span.line, error.span.column), (2, 2));
+
+        let warnings = super::collect_duplicate_keys(&nodes, Schema::Yaml12);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].ends_with("' at line 3, column 3; keeping the last value"),
+            "{}",
+            warnings[0]
+        );
     }
 }

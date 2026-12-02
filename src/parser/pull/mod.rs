@@ -1,0 +1,1135 @@
+//! A pull parser: a state machine over the scanner that hands out one
+//! well-formed event at a time.
+//!
+//! The [`Parser`](super::Parser) renames tokens to events one to one and leaves
+//! the grammar to each reader. This parser owns the grammar instead. Its events
+//! say what the document is, not how the scanner saw it:
+//!
+//! - every collection opens and closes (`MappingStart` .. `MappingEnd`), so a
+//!   block collection's `BlockEnd` and an indentless sequence's missing start
+//!   both turn into an ordinary pair of events;
+//! - inside a mapping, keys and values simply alternate, with an empty plain
+//!   scalar standing in for an empty node, so there are no `Key` or `Value`
+//!   markers;
+//! - a node's anchor and tag travel on the node's own event, together with the
+//!   position of the first of them;
+//! - a document says whether its `---` and `...` were written, and carries the
+//!   tag handles its directives define.
+//!
+//! The stream-level rules ([`super::validate`]) are checked here, as the
+//! grammar reaches them, so a reader built on these events gets them for free.
+//! What stays with a reader is what needs its own state: unknown aliases, the
+//! alias expansion budget, duplicate and complex keys.
+//!
+//! # States
+//!
+//! Each [`State`] is a point in the grammar where the parser waits for the
+//! next token: between documents, at a document's root, at an entry of each
+//! kind of collection, at a mapping's key or value. Opening a collection
+//! pushes the state to return to once it closes, so nesting lives on a heap
+//! stack and the parser never recurses per level. One token of lookahead is
+//! enough for everything but one shape, see below.
+//!
+//! # A flow collection as the key of a flow sequence pair
+//!
+//! In `[[a]: b]` the scanner marks nothing as a key, and the `:` that makes
+//! `[a]` a key only shows up after the key has closed. Rather than buffer the
+//! key's events, the parser emits them as an item and follows them with a
+//! [`EventKind::RetroactivePair`] marker: the item just read is the key of a
+//! single-pair mapping, its value and a `MappingEnd` follow. This is the one
+//! place where the events are not well-formed on their own. It goes away once
+//! the scanner marks such a key itself.
+//!
+//! # Errors in the same order as today
+//!
+//! On invalid input this parser reports the error the fast decoder reports
+//! today (the old parser, the shared stream rules, and the decoder's own
+//! checks, as `loads` shows them), at the same position. Two things make that
+//! work:
+//!
+//! - Where the decoder rejects a token, the parser rejects it with the same
+//!   message and position, including the decoder's choice between a missing
+//!   `:` and a block collection used as a key, and its nesting depth count.
+//! - The old pipeline scans the whole stream before the decoder starts, so a
+//!   scanner error anywhere wins over a grammar error earlier in the stream.
+//!   A pull parser stops at the first problem instead. On any error that did
+//!   not come from the scanner, [`Parser::prefer_scan_error`] scans the rest of
+//!   the input and reports the scanner's error instead, if there is one. It
+//!   only runs on the error path, so valid input pays nothing for it.
+//!
+//! Where the decoder accepts a token no YAML allows (a node in a block
+//! sequence without its `-`, a second entry in a flow collection without a `,`,
+//! a mapping key the scanner left without a mapping), this parser rejects it.
+//! The differential lists those cases.
+
+mod decoder_events;
+mod differential;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use differential::{compare_with_decoder, Comparison};
+
+use std::borrow::Cow;
+
+use smallvec::SmallVec;
+
+use crate::decode::{tag_directive_handle, TagHandles};
+use crate::scanner::{ScalarStyle, ScanError, Scanner, Span, Token, TokenKind};
+
+use super::validate::{self, MAX_DEPTH};
+use super::{ParseOptions, BLOCK_COLLECTION_KEY_MESSAGE, MISSING_COLON_MESSAGE};
+
+/// The error for a node in a block sequence that has no `-` of its own
+/// (`- "a"\n  "b"`). The old decoder accepts it as one more item.
+pub(crate) const MISSING_DASH_MESSAGE: &str = "a block sequence entry must start with '-'";
+
+/// The error for two entries of a flow collection with no `,` between them
+/// that the scanner lets through (`[&a ? b : c]`, `{a: [] ? b: c}`). The old
+/// decoder reads them as two entries.
+pub(crate) const MISSING_COMMA_MESSAGE: &str = "expected ',' or the end of the flow collection";
+
+/// The error for a mapping key where a document's root node should start,
+/// which the scanner produces for `&a ? b: c: d`. The old decoder skips it
+/// and reads on.
+pub(crate) const MISPLACED_KEY_MESSAGE: &str = "a mapping key is not allowed here";
+
+/// The anchor and tag of a node, with where the first of them starts. Boxed on
+/// the event, since most nodes have neither.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Properties {
+    pub anchor: Option<String>,
+    /// The tag exactly as written (`!!str`, `!e!x`, `!<tag:x>`). A named
+    /// handle in it is known to be defined by the document's `%TAG`
+    /// directives; resolving it to a full tag is up to the reader.
+    pub tag: Option<String>,
+    /// Where the first property starts, which is where the node starts.
+    pub span: Span,
+}
+
+/// The properties of a node, if it has any.
+pub(crate) type NodeProperties = Option<Box<Properties>>;
+
+/// What the directives in front of a document define, boxed on its
+/// `DocumentStart` since most documents have none. Only what a reader needs
+/// to resolve the document's tags; the directives' text is for the round-trip
+/// composer to add once it reads these events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Directives {
+    /// The `%TAG` handles the run defines, in scope for this document only.
+    pub tag_handles: TagHandles,
+}
+
+/// What an [`Event`] is.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum EventKind<'input> {
+    StreamStart,
+    StreamEnd,
+
+    /// `explicit` is whether a `---` opened the document.
+    DocumentStart {
+        explicit: bool,
+        directives: Option<Box<Directives>>,
+    },
+    /// `explicit` is whether a `...` closed the document.
+    DocumentEnd {
+        explicit: bool,
+    },
+
+    /// A mapping. `single_pair` marks the `key: value` entry of a flow
+    /// sequence (`[a: b]`), which has no braces of its own. `explicit_key`
+    /// marks a node written as a mapping key after `?`.
+    MappingStart {
+        properties: NodeProperties,
+        flow: bool,
+        single_pair: bool,
+        explicit_key: bool,
+    },
+    MappingEnd,
+
+    SequenceStart {
+        properties: NodeProperties,
+        flow: bool,
+        explicit_key: bool,
+    },
+    SequenceEnd,
+
+    /// A scalar. An empty node, such as a missing mapping value, is an empty
+    /// plain scalar positioned where the node would have started.
+    Scalar {
+        value: Cow<'input, str>,
+        style: ScalarStyle,
+        properties: NodeProperties,
+        explicit_key: bool,
+    },
+
+    /// An alias. It never has properties of its own.
+    Alias {
+        name: String,
+        explicit_key: bool,
+    },
+
+    /// The flow collection that just closed is the key of a single-pair
+    /// mapping in a flow sequence (`[[a]: b]`, `[{a: 1}: b]`). Its value node
+    /// and the pair's `MappingEnd` follow. It stands in for the
+    /// `MappingStart` that belongs before the key; see the module docs.
+    RetroactivePair,
+}
+
+/// A parser event and where it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Event<'input> {
+    pub kind: EventKind<'input>,
+    /// Where the event starts. For a node with properties, that is the node's
+    /// own token; [`Properties::span`] has where the properties start.
+    pub span: Span,
+    /// Byte offset just past the event's source. Equal to `span.offset` for
+    /// an event without source of its own (an implicit document boundary, an
+    /// empty node, a block collection's end).
+    pub end_offset: usize,
+}
+
+impl<'input> Event<'input> {
+    fn new(kind: EventKind<'input>, span: Span, end_offset: usize) -> Self {
+        Self {
+            kind,
+            span,
+            end_offset,
+        }
+    }
+
+    /// An event with no source of its own, at `span`.
+    fn empty(kind: EventKind<'input>, span: Span) -> Self {
+        Self::new(kind, span, span.offset)
+    }
+}
+
+/// The kind of the next token, without its payload, so a state can branch on
+/// it while the token itself stays in the lookahead slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Next {
+    StreamStart,
+    StreamEnd,
+    DocumentStart,
+    DocumentEnd,
+    Directive,
+    BlockMappingStart,
+    BlockSequenceStart,
+    BlockEnd,
+    BlockEntry,
+    FlowMappingStart,
+    FlowMappingEnd,
+    FlowSequenceStart,
+    FlowSequenceEnd,
+    FlowEntry,
+    Key { explicit: bool },
+    Value,
+    Scalar,
+    Anchor,
+    Alias,
+    Tag,
+}
+
+impl Next {
+    fn of(kind: &TokenKind<'_>) -> Self {
+        match kind {
+            TokenKind::StreamStart => Self::StreamStart,
+            TokenKind::StreamEnd => Self::StreamEnd,
+            TokenKind::DocumentStart => Self::DocumentStart,
+            TokenKind::DocumentEnd => Self::DocumentEnd,
+            TokenKind::Directive(_) => Self::Directive,
+            TokenKind::BlockMappingStart => Self::BlockMappingStart,
+            TokenKind::BlockSequenceStart => Self::BlockSequenceStart,
+            TokenKind::BlockEnd => Self::BlockEnd,
+            TokenKind::BlockEntry => Self::BlockEntry,
+            TokenKind::FlowMappingStart => Self::FlowMappingStart,
+            TokenKind::FlowMappingEnd => Self::FlowMappingEnd,
+            TokenKind::FlowSequenceStart => Self::FlowSequenceStart,
+            TokenKind::FlowSequenceEnd => Self::FlowSequenceEnd,
+            TokenKind::FlowEntry => Self::FlowEntry,
+            TokenKind::Key { explicit } => Self::Key {
+                explicit: *explicit,
+            },
+            TokenKind::Value => Self::Value,
+            TokenKind::Scalar(..) => Self::Scalar,
+            TokenKind::Anchor(_) => Self::Anchor,
+            TokenKind::Alias(_) => Self::Alias,
+            TokenKind::Tag(_) => Self::Tag,
+        }
+    }
+
+    /// Whether the token can start a node in flow context.
+    fn starts_flow_node(self) -> bool {
+        matches!(
+            self,
+            Self::Scalar
+                | Self::Alias
+                | Self::Anchor
+                | Self::Tag
+                | Self::FlowSequenceStart
+                | Self::FlowMappingStart
+        )
+    }
+}
+
+/// Where the parser is in the grammar, waiting for the next token.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    StreamStart,
+    /// Between documents: the next token opens one or ends the stream.
+    DocumentStart,
+    /// At a document's root node.
+    DocumentContent,
+    /// After a document's root node.
+    DocumentEnd,
+    /// At an entry of a block sequence, or its end.
+    BlockSequenceEntry,
+    /// At an entry of a sequence written at its mapping key's indent
+    /// (`key:\n- a`), which has no start or end token of its own.
+    IndentlessSequenceEntry,
+    /// At a block mapping's next key, or its end.
+    BlockMappingKey,
+    /// After a block mapping key, at its `:` if it has one.
+    BlockMappingValue,
+    /// At a flow sequence entry, or its end. `comma_owed` is whether an entry
+    /// was just read, so a `,` must come before the next one.
+    FlowSequenceEntry {
+        comma_owed: bool,
+    },
+    /// After a flow collection that is an entry of a flow sequence, where a
+    /// `:` would make it the key of a single-pair mapping.
+    FlowSequenceAfterCollection,
+    /// At the key of a single-pair mapping in a flow sequence, after its `?`
+    /// or its key marker.
+    FlowPairKey,
+    /// At the value of a single-pair mapping in a flow sequence.
+    FlowPairValue,
+    /// After the value of a single-pair mapping in a flow sequence.
+    FlowPairEnd,
+    /// At the `:` after a flow collection that turned out to be a pair's key.
+    RetroactivePairValue,
+    /// At a flow mapping's next key, or its end. `comma_owed` is whether an
+    /// entry was just read, so a `,` must come before the next one.
+    FlowMappingKey {
+        comma_owed: bool,
+    },
+    /// After a flow mapping key, at its `:` if it has one.
+    FlowMappingValue,
+    /// The stream has ended.
+    End,
+}
+
+/// The pull parser. See the module docs.
+pub(crate) struct Parser<'input> {
+    scanner: Scanner<'input>,
+    /// The next token, once looked at.
+    peeked: Option<Token<'input>>,
+    /// Whether an error came from the scanner rather than from the grammar.
+    scan_failed: bool,
+    state: State,
+    /// The states to return to once the current node is done.
+    states: SmallVec<[State; 32]>,
+    /// An event already produced, handed out by the next call.
+    queued: Option<Event<'input>>,
+    /// Whether the next node is a key written after `?`.
+    next_is_explicit_key: bool,
+    /// The `%TAG` handles of the current document.
+    tag_handles: TagHandles,
+    /// How many collections are open, which is the nesting depth of the next
+    /// node, counted the way the decoder counts it.
+    depth: usize,
+}
+
+impl<'input> Parser<'input> {
+    /// Create a parser over `input`, with `file_id` 0 (the single-source case).
+    pub(crate) fn new(input: &'input str) -> Self {
+        Self {
+            scanner: Scanner::new(input),
+            peeked: None,
+            scan_failed: false,
+            state: State::StreamStart,
+            states: SmallVec::new(),
+            queued: None,
+            next_is_explicit_key: false,
+            tag_handles: TagHandles::new(),
+            depth: 0,
+        }
+    }
+
+    /// Apply `options` to how the input is read.
+    pub(crate) fn with_options(mut self, options: ParseOptions) -> Self {
+        self.scanner
+            .set_lenient_flow_indent(options.lenient_flow_indent);
+        self
+    }
+
+    /// Reproduce the old pipeline's error precedence for `error`, an error
+    /// this parser or its caller raised partway through the stream.
+    ///
+    /// The old pipeline scans the whole stream before it reads any of it, so
+    /// a scanner error anywhere wins. Unless `error` came from the scanner
+    /// itself, scan the rest of the input and return its first scanner error,
+    /// or `error` when there is none. Leaves the parser at the end of the
+    /// input; call it once, on the error path only.
+    pub(crate) fn prefer_scan_error(&mut self, error: ScanError) -> ScanError {
+        if self.scan_failed {
+            return error;
+        }
+
+        self.peeked = None;
+        loop {
+            match self.scanner.next_token() {
+                Err(scan_error) => return scan_error,
+                Ok(token) if matches!(token.kind, TokenKind::StreamEnd) => return error,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    /// Produce the next event. After the stream's end, keeps producing
+    /// `StreamEnd`.
+    pub(crate) fn next_event(&mut self) -> Result<Event<'input>, ScanError> {
+        if let Some(event) = self.queued.take() {
+            return Ok(event);
+        }
+
+        loop {
+            match self.state {
+                State::StreamStart => {
+                    self.peek()?;
+                    let token = self.take();
+                    self.state = State::DocumentStart;
+                    return Ok(Event::empty(EventKind::StreamStart, token.span));
+                }
+
+                State::DocumentStart => {
+                    if let Some(event) = self.document_start()? {
+                        return Ok(event);
+                    }
+                }
+
+                // An explicit document may be empty (`---` right before the
+                // next marker or the end), which the node path reads as an
+                // empty node.
+                State::DocumentContent => return self.parse_node(false),
+
+                State::DocumentEnd => return self.document_end(),
+
+                State::BlockSequenceEntry => return self.block_sequence_entry(),
+
+                State::IndentlessSequenceEntry => return self.indentless_sequence_entry(),
+
+                State::BlockMappingKey => return self.block_mapping_key(),
+
+                State::BlockMappingValue => {
+                    if self.peek()? == Next::Value {
+                        self.skip();
+                        self.states.push(State::BlockMappingKey);
+                        return self.parse_node(true);
+                    }
+
+                    // No `:`, so the value is empty, and the token is the
+                    // mapping's next entry or its end.
+                    let span = self.peek_span();
+                    self.state = State::BlockMappingKey;
+                    return Ok(self.empty_scalar(span, None));
+                }
+
+                State::FlowSequenceEntry { comma_owed } => {
+                    if let Some(event) = self.flow_sequence_entry(comma_owed)? {
+                        return Ok(event);
+                    }
+                }
+
+                State::FlowSequenceAfterCollection => {
+                    if self.peek()? == Next::Value {
+                        let span = self.peek_span();
+                        self.state = State::RetroactivePairValue;
+                        return Ok(Event::empty(EventKind::RetroactivePair, span));
+                    }
+
+                    self.state = State::FlowSequenceEntry { comma_owed: true };
+                }
+
+                State::RetroactivePairValue => {
+                    // The `:` the previous state saw.
+                    self.skip();
+                    self.states.push(State::FlowPairEnd);
+                    return self.parse_node(false);
+                }
+
+                State::FlowPairKey => {
+                    self.states.push(State::FlowPairValue);
+                    return self.parse_node(false);
+                }
+
+                State::FlowPairValue => {
+                    // The decoder reads a value here even without a `:`, so
+                    // the depth check runs on the empty value too.
+                    if self.peek()? == Next::Value {
+                        self.skip();
+                    }
+                    self.states.push(State::FlowPairEnd);
+                    return self.parse_node(false);
+                }
+
+                State::FlowPairEnd => {
+                    let span = self.peek_span_checked()?;
+                    self.state = State::FlowSequenceEntry { comma_owed: true };
+                    return Ok(Event::empty(EventKind::MappingEnd, span));
+                }
+
+                State::FlowMappingKey { comma_owed } => {
+                    if let Some(event) = self.flow_mapping_key(comma_owed)? {
+                        return Ok(event);
+                    }
+                }
+
+                State::FlowMappingValue => {
+                    if self.peek()? == Next::Value {
+                        self.skip();
+                        self.states.push(State::FlowMappingKey { comma_owed: true });
+                        return self.parse_node(true);
+                    }
+
+                    // A key alone (`{a, b}`) has an empty value.
+                    let span = self.peek_span();
+                    self.state = State::FlowMappingKey { comma_owed: true };
+                    return Ok(self.empty_scalar(span, None));
+                }
+
+                State::End => {
+                    let span = self.peek_span_checked()?;
+                    return Ok(Event::empty(EventKind::StreamEnd, span));
+                }
+            }
+        }
+    }
+
+    // -- Documents --
+
+    /// Between documents. Returns `None` after skipping a stray `...`.
+    fn document_start(&mut self) -> Result<Option<Event<'input>>, ScanError> {
+        let span = self.peek_span_checked()?;
+        match self.peek()? {
+            Next::DocumentEnd => {
+                // A `...` with no open document.
+                self.skip();
+                Ok(None)
+            }
+            Next::StreamEnd => {
+                self.skip();
+                self.state = State::End;
+                Ok(Some(Event::empty(EventKind::StreamEnd, span)))
+            }
+            Next::Directive => self.directives().map(Some),
+            // A key marker with no mapping start in front of it. The scanner
+            // makes one when a node's properties are followed, on their line,
+            // by a `?` whose content has a second `:` (`&a ? b: c: d`).
+            Next::Key { .. } => Err(ScanError::new(MISPLACED_KEY_MESSAGE, span)),
+            Next::DocumentStart => {
+                let token = self.take();
+                self.open_document();
+                Ok(Some(Event::new(
+                    EventKind::DocumentStart {
+                        explicit: true,
+                        directives: None,
+                    },
+                    span,
+                    token.span.offset + 3,
+                )))
+            }
+            _ => {
+                // A document without `---`: the token is its root node.
+                self.open_document();
+                Ok(Some(Event::empty(
+                    EventKind::DocumentStart {
+                        explicit: false,
+                        directives: None,
+                    },
+                    span,
+                )))
+            }
+        }
+    }
+
+    fn open_document(&mut self) {
+        self.states.push(State::DocumentEnd);
+        self.state = State::DocumentContent;
+    }
+
+    /// A run of directives and the `---` that must follow it. The checks and
+    /// their order are those of [`validate::directive_run`].
+    fn directives(&mut self) -> Result<Event<'input>, ScanError> {
+        let run_span = self.peek_span();
+        let mut tag_handles = TagHandles::new();
+        let mut seen_yaml = false;
+
+        while self.peek()? == Next::Directive {
+            let token = self.take();
+            let TokenKind::Directive(text) = token.kind else {
+                unreachable!("peeked a directive")
+            };
+
+            if validate::is_yaml_directive(&text, token.span)? {
+                if seen_yaml {
+                    return Err(ScanError::new("duplicate %YAML directive", token.span));
+                }
+                seen_yaml = true;
+            } else if let Some((handle, prefix)) = tag_directive_handle(&text) {
+                if tag_handles.contains_key(&handle) {
+                    return Err(ScanError::new(
+                        format!("duplicate %TAG directive for handle '{handle}'"),
+                        token.span,
+                    ));
+                }
+                tag_handles.insert(handle, prefix);
+            }
+        }
+
+        if self.peek()? != Next::DocumentStart {
+            return Err(ScanError::new(
+                "directive must be followed by a document start (---)",
+                run_span,
+            ));
+        }
+
+        let token = self.take();
+        self.tag_handles.clone_from(&tag_handles);
+        self.open_document();
+        Ok(Event::new(
+            EventKind::DocumentStart {
+                explicit: true,
+                directives: Some(Box::new(Directives { tag_handles })),
+            },
+            token.span,
+            token.span.offset + 3,
+        ))
+    }
+
+    /// After a document's root node: only a document marker or the end of
+    /// the stream may follow ([`validate::expect_document_boundary`]).
+    fn document_end(&mut self) -> Result<Event<'input>, ScanError> {
+        let span = self.peek_span_checked()?;
+        let explicit = match self.peek()? {
+            Next::DocumentEnd => true,
+            Next::DocumentStart | Next::Directive | Next::StreamEnd => false,
+            _ => return Err(ScanError::new("trailing content after document", span)),
+        };
+
+        let end_offset = if explicit {
+            self.skip();
+            span.offset + 3
+        } else {
+            span.offset
+        };
+        self.tag_handles.clear();
+        self.state = State::DocumentStart;
+        Ok(Event::new(
+            EventKind::DocumentEnd { explicit },
+            span,
+            end_offset,
+        ))
+    }
+
+    // -- Block collections --
+
+    fn block_sequence_entry(&mut self) -> Result<Event<'input>, ScanError> {
+        let span = self.peek_span_checked()?;
+        match self.peek()? {
+            Next::BlockEntry => {
+                self.skip();
+                // An entry with nothing after its `-` is empty.
+                if matches!(self.peek()?, Next::BlockEntry | Next::BlockEnd) {
+                    let span = self.peek_span();
+                    return Ok(self.empty_scalar(span, None));
+                }
+
+                self.states.push(State::BlockSequenceEntry);
+                self.parse_node(false)
+            }
+            Next::BlockEnd => {
+                self.skip();
+                Ok(self.close_collection(EventKind::SequenceEnd, span, span.offset))
+            }
+            _ => Err(ScanError::new(MISSING_DASH_MESSAGE, span)),
+        }
+    }
+
+    fn indentless_sequence_entry(&mut self) -> Result<Event<'input>, ScanError> {
+        let span = self.peek_span_checked()?;
+        if self.peek()? != Next::BlockEntry {
+            // Anything but a `-` ends the sequence, and is left for the
+            // mapping it shares its indent with.
+            return Ok(self.close_collection(EventKind::SequenceEnd, span, span.offset));
+        }
+
+        self.skip();
+        // Nothing after the `-`, or the mapping's next key right after it: an
+        // empty entry.
+        if matches!(
+            self.peek()?,
+            Next::BlockEntry | Next::BlockEnd | Next::Key { .. } | Next::Value
+        ) {
+            let span = self.peek_span();
+            return Ok(self.empty_scalar(span, None));
+        }
+
+        self.states.push(State::IndentlessSequenceEntry);
+        self.parse_node(false)
+    }
+
+    fn block_mapping_key(&mut self) -> Result<Event<'input>, ScanError> {
+        let span = self.peek_span_checked()?;
+        match self.peek()? {
+            Next::Key { explicit } => {
+                self.skip();
+                self.next_is_explicit_key = explicit;
+                self.states.push(State::BlockMappingValue);
+                // Like a value, an explicit key may be a sequence at the
+                // `?`'s own indent (`?\n- a`).
+                self.parse_node(explicit)
+            }
+            Next::Value => {
+                // An empty key (`: value`). The decoder still reads a key
+                // here, so this goes through the node path for its depth
+                // check, which leaves the `:` alone.
+                self.states.push(State::BlockMappingValue);
+                self.parse_node(false)
+            }
+            Next::BlockEnd => {
+                self.skip();
+                Ok(self.close_collection(EventKind::MappingEnd, span, span.offset))
+            }
+            _ => Err(self.unkeyed_block_entry(span)),
+        }
+    }
+
+    /// The error for a block mapping entry without a key marker, which can
+    /// only be a node with no `:` after it. A block collection there has its
+    /// own message, at the collection's start; anything else is a missing
+    /// colon, at where the entry starts. The node's properties are skipped
+    /// unchecked, as [`super::check_unkeyed_block_entry`] does, so an
+    /// undefined tag handle on them does not win.
+    fn unkeyed_block_entry(&mut self, entry_span: Span) -> ScanError {
+        loop {
+            match self.peek() {
+                Ok(Next::Anchor | Next::Tag) => self.skip(),
+                Ok(Next::BlockMappingStart | Next::BlockSequenceStart | Next::BlockEntry) => {
+                    return ScanError::new(BLOCK_COLLECTION_KEY_MESSAGE, self.peek_span());
+                }
+                Ok(_) => return ScanError::new(MISSING_COLON_MESSAGE, entry_span),
+                Err(error) => return error,
+            }
+        }
+    }
+
+    // -- Flow collections --
+
+    /// At a flow sequence entry. Returns `None` after consuming a `,`.
+    fn flow_sequence_entry(
+        &mut self,
+        comma_owed: bool,
+    ) -> Result<Option<Event<'input>>, ScanError> {
+        let span = self.peek_span_checked()?;
+        match self.peek()? {
+            Next::FlowSequenceEnd => {
+                self.skip();
+                Ok(Some(self.close_collection(
+                    EventKind::SequenceEnd,
+                    span,
+                    span.offset + 1,
+                )))
+            }
+            Next::FlowEntry if comma_owed => {
+                self.skip();
+                self.state = State::FlowSequenceEntry { comma_owed: false };
+                Ok(None)
+            }
+            _ if comma_owed => Err(ScanError::new(MISSING_COMMA_MESSAGE, span)),
+            Next::Key { explicit } => {
+                self.skip();
+                self.next_is_explicit_key = explicit;
+                self.state = State::FlowPairKey;
+                Ok(Some(single_pair_start(span)))
+            }
+            Next::Value => {
+                // A pair with an empty key (`[: v]`). The decoder reads no
+                // key node here, so there is no depth check for it.
+                self.queued = Some(self.empty_scalar(span, None));
+                self.state = State::FlowPairValue;
+                Ok(Some(single_pair_start(span)))
+            }
+            next if next.starts_flow_node() => self.flow_sequence_node().map(Some),
+            _ => Err(ScanError::new(MISSING_COMMA_MESSAGE, span)),
+        }
+    }
+
+    /// A flow sequence entry that starts with a node and no key marker. The
+    /// scanner marks only a plain or quoted scalar as a key, so whether the
+    /// node is a pair's key (`[*a : b]`, `[&x a: b]`, `[[a]: b]`) shows only
+    /// in the token after it.
+    fn flow_sequence_node(&mut self) -> Result<Event<'input>, ScanError> {
+        self.check_depth()?;
+        let properties = self.properties()?;
+        let span = self.peek_span();
+
+        match self.peek()? {
+            Next::Scalar | Next::Alias => {
+                self.states
+                    .push(State::FlowSequenceEntry { comma_owed: true });
+                let node = self.scalar_or_alias(properties)?;
+                self.after_flow_sequence_node(node)
+            }
+            Next::FlowSequenceStart | Next::FlowMappingStart => {
+                // Whether a `:` follows shows once it closes.
+                self.states.push(State::FlowSequenceAfterCollection);
+                Ok(self.start_collection(properties))
+            }
+            _ => {
+                // Only properties, so an empty node (`[&a , b]`, `[&a : b]`).
+                let node = self.empty_scalar(span, properties);
+                self.state = State::FlowSequenceEntry { comma_owed: true };
+                self.after_flow_sequence_node(node)
+            }
+        }
+    }
+
+    /// Hand out a flow sequence entry just read, or, when a `:` follows it,
+    /// the start of the pair it is the key of.
+    fn after_flow_sequence_node(
+        &mut self,
+        node: Event<'input>,
+    ) -> Result<Event<'input>, ScanError> {
+        if self.peek()? == Next::Value {
+            let span = node_start(&node);
+            self.queued = Some(node);
+            self.state = State::FlowPairValue;
+            return Ok(single_pair_start(span));
+        }
+
+        Ok(node)
+    }
+
+    /// At a flow mapping's key. Returns `None` after consuming a `,`.
+    fn flow_mapping_key(&mut self, comma_owed: bool) -> Result<Option<Event<'input>>, ScanError> {
+        let span = self.peek_span_checked()?;
+        match self.peek()? {
+            Next::FlowMappingEnd => {
+                self.skip();
+                Ok(Some(self.close_collection(
+                    EventKind::MappingEnd,
+                    span,
+                    span.offset + 1,
+                )))
+            }
+            Next::FlowEntry if comma_owed => {
+                self.skip();
+                self.state = State::FlowMappingKey { comma_owed: false };
+                Ok(None)
+            }
+            _ if comma_owed => Err(ScanError::new(MISSING_COMMA_MESSAGE, span)),
+            Next::Key { explicit } => {
+                self.skip();
+                self.next_is_explicit_key = explicit;
+                self.states.push(State::FlowMappingValue);
+                self.parse_node(explicit).map(Some)
+            }
+            next if next == Next::Value || next.starts_flow_node() => {
+                // A key without a marker (`{a, b}`, `{*a : b}`, `{[a]: b}`), or
+                // an empty one before its `:`.
+                self.states.push(State::FlowMappingValue);
+                self.parse_node(false).map(Some)
+            }
+            _ => Err(ScanError::new(MISSING_COMMA_MESSAGE, span)),
+        }
+    }
+
+    // -- Nodes --
+
+    /// Parse a node; the state to return to after it is already pushed. A
+    /// token that cannot start a node leaves an empty node, with whatever
+    /// properties came before it, and stays for the enclosing collection.
+    /// `indentless` allows a sequence at the parent's own indent, which only a
+    /// mapping value and an explicit key may have.
+    fn parse_node(&mut self, indentless: bool) -> Result<Event<'input>, ScanError> {
+        self.check_depth()?;
+
+        // The common case first: a scalar without properties.
+        if self.peek()? == Next::Scalar {
+            return Ok(self.scalar(None));
+        }
+
+        let properties = self.properties()?;
+        let span = self.peek_span();
+        match self.peek()? {
+            Next::Scalar | Next::Alias => self.scalar_or_alias(properties),
+            Next::FlowSequenceStart
+            | Next::FlowMappingStart
+            | Next::BlockSequenceStart
+            | Next::BlockMappingStart => Ok(self.start_collection(properties)),
+            Next::BlockEntry if indentless => {
+                // The sequence's first `-` is its first entry, so it stays.
+                self.depth += 1;
+                self.state = State::IndentlessSequenceEntry;
+                let explicit_key = self.take_explicit_key();
+                Ok(Event::empty(
+                    EventKind::SequenceStart {
+                        properties,
+                        flow: false,
+                        explicit_key,
+                    },
+                    span,
+                ))
+            }
+            _ => {
+                self.pop_state();
+                Ok(self.empty_scalar(span, properties))
+            }
+        }
+    }
+
+    /// The nesting depth cap. The decoder checks it each time it starts to
+    /// read a node, before the node's properties, so this runs at the same
+    /// places, empty nodes included.
+    fn check_depth(&mut self) -> Result<(), ScanError> {
+        if self.depth >= MAX_DEPTH {
+            let span = self.peek_span_checked()?;
+            return Err(validate::nesting_too_deep(span));
+        }
+        Ok(())
+    }
+
+    /// Read the anchor and tag in front of a node. A named tag handle must be
+    /// defined by the document, and a node has at most one anchor; a second
+    /// tag replaces the first, as in the decoder.
+    fn properties(&mut self) -> Result<NodeProperties, ScanError> {
+        let mut properties: NodeProperties = None;
+        loop {
+            match self.peek()? {
+                Next::Anchor => {
+                    let token = self.take();
+                    let TokenKind::Anchor(name) = token.kind else {
+                        unreachable!("peeked an anchor")
+                    };
+                    let slot = properties.get_or_insert_with(|| new_properties(token.span));
+                    if slot.anchor.is_some() {
+                        return Err(validate::two_anchors(token.span));
+                    }
+                    slot.anchor = Some(name);
+                }
+                Next::Tag => {
+                    let token = self.take();
+                    let TokenKind::Tag(tag) = token.kind else {
+                        unreachable!("peeked a tag")
+                    };
+                    validate::check_tag_handle(&tag, &self.tag_handles, token.span)?;
+                    properties
+                        .get_or_insert_with(|| new_properties(token.span))
+                        .tag = Some(tag);
+                }
+                _ => return Ok(properties),
+            }
+        }
+    }
+
+    /// A scalar or an alias, whichever the next token is.
+    fn scalar_or_alias(&mut self, properties: NodeProperties) -> Result<Event<'input>, ScanError> {
+        if self.peek()? == Next::Scalar {
+            return Ok(self.scalar(properties));
+        }
+
+        let token = self.take();
+        if properties.is_some() {
+            return Err(validate::alias_with_properties(token.span));
+        }
+        let TokenKind::Alias(name) = token.kind else {
+            unreachable!("peeked an alias")
+        };
+        self.pop_state();
+        let explicit_key = self.take_explicit_key();
+        let end_offset = token.span.offset + 1 + name.len();
+        Ok(Event::new(
+            EventKind::Alias { name, explicit_key },
+            token.span,
+            end_offset,
+        ))
+    }
+
+    fn scalar(&mut self, properties: NodeProperties) -> Event<'input> {
+        let token = self.take();
+        let TokenKind::Scalar(value, style) = token.kind else {
+            unreachable!("peeked a scalar")
+        };
+        self.pop_state();
+        let explicit_key = self.take_explicit_key();
+        Event::new(
+            EventKind::Scalar {
+                value,
+                style,
+                properties,
+                explicit_key,
+            },
+            token.span,
+            token.end_offset,
+        )
+    }
+
+    /// Open the collection whose start token is next. The caller has pushed
+    /// the state to return to once it closes.
+    fn start_collection(&mut self, properties: NodeProperties) -> Event<'input> {
+        let token = self.take();
+        let explicit_key = self.take_explicit_key();
+        self.depth += 1;
+
+        let (kind, state, end_offset) = match token.kind {
+            TokenKind::FlowSequenceStart => (
+                EventKind::SequenceStart {
+                    properties,
+                    flow: true,
+                    explicit_key,
+                },
+                State::FlowSequenceEntry { comma_owed: false },
+                token.span.offset + 1,
+            ),
+            TokenKind::FlowMappingStart => (
+                EventKind::MappingStart {
+                    properties,
+                    flow: true,
+                    single_pair: false,
+                    explicit_key,
+                },
+                State::FlowMappingKey { comma_owed: false },
+                token.span.offset + 1,
+            ),
+            TokenKind::BlockSequenceStart => (
+                EventKind::SequenceStart {
+                    properties,
+                    flow: false,
+                    explicit_key,
+                },
+                State::BlockSequenceEntry,
+                token.span.offset,
+            ),
+            TokenKind::BlockMappingStart => (
+                EventKind::MappingStart {
+                    properties,
+                    flow: false,
+                    single_pair: false,
+                    explicit_key,
+                },
+                State::BlockMappingKey,
+                token.span.offset,
+            ),
+            other => unreachable!("not a collection start: {other:?}"),
+        };
+
+        self.state = state;
+        Event::new(kind, token.span, end_offset)
+    }
+
+    /// Close the innermost collection with `kind`.
+    fn close_collection(
+        &mut self,
+        kind: EventKind<'input>,
+        span: Span,
+        end_offset: usize,
+    ) -> Event<'input> {
+        self.depth -= 1;
+        self.pop_state();
+        Event::new(kind, span, end_offset)
+    }
+
+    fn empty_scalar(&mut self, span: Span, properties: NodeProperties) -> Event<'input> {
+        let explicit_key = self.take_explicit_key();
+        Event::empty(
+            EventKind::Scalar {
+                value: Cow::Borrowed(""),
+                style: ScalarStyle::Plain,
+                properties,
+                explicit_key,
+            },
+            span,
+        )
+    }
+
+    fn take_explicit_key(&mut self) -> bool {
+        std::mem::take(&mut self.next_is_explicit_key)
+    }
+
+    fn pop_state(&mut self) {
+        self.state = self.states.pop().unwrap_or(State::End);
+    }
+
+    // -- Tokens --
+
+    /// The kind of the next token, reading it into the lookahead slot.
+    fn peek(&mut self) -> Result<Next, ScanError> {
+        if self.peeked.is_none() {
+            match self.scanner.next_token() {
+                Ok(token) => self.peeked = Some(token),
+                Err(error) => {
+                    self.scan_failed = true;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(Next::of(&self.lookahead().kind))
+    }
+
+    /// Where the next token starts. Only after [`Self::peek`].
+    fn peek_span(&self) -> Span {
+        self.lookahead().span
+    }
+
+    /// Where the next token starts, reading it first if needed.
+    fn peek_span_checked(&mut self) -> Result<Span, ScanError> {
+        self.peek()?;
+        Ok(self.peek_span())
+    }
+
+    fn lookahead(&self) -> &Token<'input> {
+        self.peeked.as_ref().expect("a token was peeked")
+    }
+
+    /// Take the token [`Self::peek`] looked at.
+    fn take(&mut self) -> Token<'input> {
+        self.peeked.take().expect("a token was peeked")
+    }
+
+    fn skip(&mut self) {
+        self.take();
+    }
+}
+
+fn new_properties(span: Span) -> Box<Properties> {
+    Box::new(Properties {
+        anchor: None,
+        tag: None,
+        span,
+    })
+}
+
+/// Where a node starts: at its properties, if it has any.
+fn node_start(event: &Event<'_>) -> Span {
+    let properties = match &event.kind {
+        EventKind::Scalar { properties, .. }
+        | EventKind::MappingStart { properties, .. }
+        | EventKind::SequenceStart { properties, .. } => properties.as_deref(),
+        _ => None,
+    };
+    properties.map_or(event.span, |properties| properties.span)
+}
+
+/// The start of a flow sequence's single-pair mapping, at `span`.
+fn single_pair_start<'input>(span: Span) -> Event<'input> {
+    Event::empty(
+        EventKind::MappingStart {
+            properties: None,
+            flow: true,
+            single_pair: true,
+            explicit_key: false,
+        },
+        span,
+    )
+}

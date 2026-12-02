@@ -9,6 +9,7 @@
 //! revisiting the raw text.
 
 mod event;
+pub(crate) mod pull;
 pub(crate) mod validate;
 
 pub use event::{Event, EventKind};

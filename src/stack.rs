@@ -186,6 +186,32 @@ pub(crate) fn drop_value_tree(value: Value<'_>) {
     }
 }
 
+/// Pass `result` on, but when it is an error, first release each of `held`
+/// with [`drop_value_tree`], leaving null in its place.
+///
+/// A decoder holds a key, or a whole pair, across a step that can fail. The
+/// `?` after that step would drop what it holds the derived way, recursing
+/// once per level of a value as deep as the nesting cap. A success costs only
+/// the check of `result`.
+#[inline(always)]
+pub(crate) fn release_on_error<T, E, const N: usize>(
+    result: Result<T, E>,
+    held: [&mut Value<'_>; N],
+) -> Result<T, E> {
+    if result.is_err() {
+        release(held);
+    }
+    result
+}
+
+#[cold]
+#[inline(never)]
+fn release<const N: usize>(held: [&mut Value<'_>; N]) {
+    for value in held {
+        drop_value_tree(std::mem::replace(value, Value::Null));
+    }
+}
+
 /// Deep-copy a [`Value`] tree, growing the stack on demand.
 ///
 /// The derived `clone` recurses once per level of nesting with no stack check,
@@ -212,6 +238,57 @@ pub(crate) fn clone_value_tree<'input>(value: &Value<'input>) -> Value<'input> {
             guard(|| Value::Tagged(tag.clone(), Box::new(clone_value_tree(inner))))
         }
         leaf => leaf.clone(),
+    }
+}
+
+/// The `{:?}` text of a [`Value`] tree, growing the stack on demand.
+///
+/// The derived `Debug` recurses several frames per level of nesting, so a
+/// collection rendered into a message (a repeated mapping key) can overflow a
+/// small thread stack. This writes the same text, every collection level
+/// guarded ([`guard`]).
+pub(crate) fn debug_value_tree(value: &Value<'_>) -> String {
+    let mut text = String::new();
+    write_debug(&mut text, value);
+    text
+}
+
+fn write_debug(text: &mut String, value: &Value<'_>) {
+    use std::fmt::Write as _;
+
+    match value {
+        Value::Sequence(items) => guard(|| {
+            text.push_str("Sequence([");
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    text.push_str(", ");
+                }
+                write_debug(text, item);
+            }
+            text.push_str("])");
+        }),
+        Value::Mapping(pairs) => guard(|| {
+            text.push_str("Mapping([");
+            for (index, (key, val)) in pairs.iter().enumerate() {
+                if index > 0 {
+                    text.push_str(", ");
+                }
+                text.push('(');
+                write_debug(text, key);
+                text.push_str(", ");
+                write_debug(text, val);
+                text.push(')');
+            }
+            text.push_str("])");
+        }),
+        Value::Tagged(tag, inner) => guard(|| {
+            let _ = write!(text, "Tagged({tag:?}, ");
+            write_debug(text, inner);
+            text.push(')');
+        }),
+        leaf => {
+            let _ = write!(text, "{leaf:?}");
+        }
     }
 }
 

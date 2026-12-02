@@ -325,8 +325,8 @@ impl<'input> MappingBuilder<'input> {
         &mut self,
         rules: KeyRules,
         signing: &KeySigning,
-        key: Node<'input>,
-        value: Node<'input>,
+        mut key: Node<'input>,
+        mut value: Node<'input>,
         span: Span,
         warnings: &mut Vec<String>,
     ) -> Result<(), DecodeError> {
@@ -339,7 +339,11 @@ impl<'input> MappingBuilder<'input> {
         // A key is signed exactly when the check is on.
         if let Some(signature) = key.signature {
             let seen = self.seen.get_or_insert_with(SeenKeys::default);
-            rules.check_duplicate_key(seen, &key.value, signature, span, warnings)?;
+            let checked = rules.check_duplicate_key(seen, &key.value, signature, span, warnings);
+
+            // A repeat refused as an error leaves the pair to drop here, and
+            // it can be as deep as the nesting cap.
+            crate::stack::release_on_error(checked, [&mut key.value, &mut value.value])?;
         }
         self.pairs.push((key.value, value.value));
         Ok(())

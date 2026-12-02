@@ -122,7 +122,15 @@ fn extra_document_before(input: &str, schema: Schema, scan_error: DecodeError) -
     decoder.single_document = true;
     match decoder.decode_stream(&mut events) {
         Err(error) if error.kind == DecodeErrorKind::ExtraDocument => error,
-        _ => scan_error,
+        Err(_) => scan_error,
+        // Only the error counts. The document read on the way can be as deep
+        // as the nesting cap, so it drops without recursing.
+        Ok(documents) => {
+            documents
+                .into_iter()
+                .for_each(crate::stack::drop_value_tree);
+            scan_error
+        }
     }
 }
 
@@ -672,7 +680,8 @@ impl KeyRules {
         }
         let name = match key {
             Value::String(s) => s.as_ref().to_owned(),
-            other => format!("{other:?}"),
+            // A collection key can be as deep as the nesting cap.
+            other => crate::stack::debug_value_tree(other),
         };
         if self.duplicate_keys_error {
             return Err(DecodeError {
@@ -698,7 +707,15 @@ impl KeyRules {
     /// in to catch it early, with a precise location, and render its own message.
     /// The most common trigger is an unquoted whole-value template like
     /// `key: {{ x }}`, which YAML reads as a mapping-with-a-mapping-key.
-    fn reject_complex_key(self, key: &Value<'_>, span: Span) -> Result<(), DecodeError> {
+    ///
+    /// A rejected pair is released here, as it can be as deep as the nesting
+    /// cap and the caller's `?` would drop it recursively.
+    fn reject_complex_key<'input>(
+        self,
+        key: &mut Value<'input>,
+        value: &mut Value<'input>,
+        span: Span,
+    ) -> Result<(), DecodeError> {
         if !self.reject_complex_keys {
             return Ok(());
         }
@@ -707,7 +724,7 @@ impl KeyRules {
             Value::Sequence(_) => "a sequence",
             _ => return Ok(()),
         };
-        Err(complex_key(kind, span))
+        crate::stack::release_on_error(Err(complex_key(kind, span)), [key, value])
     }
 }
 
@@ -812,8 +829,14 @@ impl<'input> Decoder<'input> {
     }
 
     /// See [`KeyRules::reject_complex_key`].
-    fn reject_complex_key(&self, key: &Value<'input>, span: Span) -> Result<(), DecodeError> {
-        self.key_rules.reject_complex_key(key, span)
+    fn reject_complex_key(
+        &self,
+        key: &mut Node<'input>,
+        value: &mut Node<'input>,
+        span: Span,
+    ) -> Result<(), DecodeError> {
+        self.key_rules
+            .reject_complex_key(&mut key.value, &mut value.value, span)
     }
 
     /// Account for `count` newly created nodes, erroring if the budget is
@@ -1194,21 +1217,22 @@ impl<'input> Decoder<'input> {
                     let allow_indentless_seq = *explicit;
                     let key_span = events[self.pos].span;
                     self.pos += 1;
-                    let key = self.decode_key(events, allow_indentless_seq)?;
+                    let mut key = self.decode_key(events, allow_indentless_seq)?;
 
                     // Only a `:` introduces a value. Without one the value is
                     // null (`? a` alone), and whatever follows is the next
                     // entry, checked as such, not this key's value.
-                    let val = if self.pos < events.len()
+                    let mut val = if self.pos < events.len()
                         && matches!(events[self.pos].kind, EventKind::Value)
                     {
                         self.pos += 1;
-                        let val = self.decode_node(events, true)?;
+                        let val = self.decode_node(events, true);
+                        let val = crate::stack::release_on_error(val, [&mut key.value])?;
                         self.or_null(val)
                     } else {
                         self.signing.null()
                     };
-                    self.reject_complex_key(&key.value, key_span)?;
+                    self.reject_complex_key(&mut key, &mut val, key_span)?;
                     self.push_checked_pair(&mut mapping, key, val, key_span)?;
                 }
                 EventKind::StreamEnd | EventKind::DocumentEnd | EventKind::DocumentStart => {
@@ -1223,7 +1247,7 @@ impl<'input> Decoder<'input> {
                     if !flow {
                         crate::parser::check_unkeyed_block_entry(events, self.pos)?;
                     }
-                    let key = self.decode_key(events, false)?;
+                    let mut key = self.decode_key(events, false)?;
                     let has_value = self.pos < events.len()
                         && matches!(events[self.pos].kind, EventKind::Value);
                     if has_value {
@@ -1233,13 +1257,14 @@ impl<'input> Decoder<'input> {
                     // null value. Only decode a value node when a `:` introduced
                     // one; otherwise decoding here would wrongly consume the next
                     // entry as this key's value.
-                    let val = if has_value {
-                        let val = self.decode_node(events, true)?;
+                    let mut val = if has_value {
+                        let val = self.decode_node(events, true);
+                        let val = crate::stack::release_on_error(val, [&mut key.value])?;
                         self.or_null(val)
                     } else {
                         self.signing.null()
                     };
-                    self.reject_complex_key(&key.value, key_span)?;
+                    self.reject_complex_key(&mut key, &mut val, key_span)?;
                     self.push_checked_pair(&mut mapping, key, val, key_span)?;
                     if self.pos <= start_pos {
                         break;
@@ -1331,13 +1356,14 @@ impl<'input> Decoder<'input> {
             let key_span = events[self.pos].span;
             self.pos += 1;
             let key = self.decode_node(events, false)?;
-            let key = self.or_null(key);
+            let mut key = self.or_null(key);
             if self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Value) {
                 self.pos += 1;
             }
-            let val = self.decode_node(events, false)?;
-            let val = self.or_null(val);
-            self.reject_complex_key(&key.value, key_span)?;
+            let val = self.decode_node(events, false);
+            let val = crate::stack::release_on_error(val, [&mut key.value])?;
+            let mut val = self.or_null(val);
+            self.reject_complex_key(&mut key, &mut val, key_span)?;
             return Ok(Some(self.signing.single_pair(key, val)));
         }
         let key_span = events.get(self.pos).map(|e| e.span).unwrap_or_default();
@@ -1346,7 +1372,7 @@ impl<'input> Decoder<'input> {
         // consuming it. The key is null and the `Value` branch below builds the
         // pair. Distinguish this from a genuine end (where `decode_node` also
         // returns `None`) by checking for the `Value` marker first.
-        let key =
+        let mut key =
             if flow && self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Value)
             {
                 self.signing.null()
@@ -1360,9 +1386,10 @@ impl<'input> Decoder<'input> {
         // key `[&c c: d]`): a `:` follows the node.
         if flow && self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Value) {
             self.pos += 1;
-            let val = self.decode_node(events, false)?;
-            let val = self.or_null(val);
-            self.reject_complex_key(&key.value, key_span)?;
+            let val = self.decode_node(events, false);
+            let val = crate::stack::release_on_error(val, [&mut key.value])?;
+            let mut val = self.or_null(val);
+            self.reject_complex_key(&mut key, &mut val, key_span)?;
             return Ok(Some(self.signing.single_pair(key, val)));
         }
         Ok(Some(key))
@@ -1823,7 +1850,9 @@ mod tests {
     /// or fails as it should instead of overflowing the stack. Recording such
     /// an anchor copies the value and every alias copies it again; the anchor
     /// table, a collection cut short by an error, and the merge post-pass each
-    /// let go of such a copy, so every one of those steps is covered.
+    /// let go of such a copy, so every one of those steps is covered. So is
+    /// every error that leaves a deep key or value in the decoder's hands: a
+    /// value that fails, a refused key, and the single-document probe.
     fn decodes_deep_anchors_on_a_small_stack(decode: DecodeCollecting) {
         let deep = format!("{}{}", "[".repeat(997), "]".repeat(997));
         let block = (1..998).fold(String::new(), |block, level| {
@@ -1831,7 +1860,7 @@ mod tests {
         });
         // Two levels shallower, to sit inside a mapping inside the anchor.
         let nested = format!("{}{}", "[".repeat(995), "]".repeat(995));
-        let streams = [
+        let plain = [
             (format!("a: &x {deep}\nb: *x\n"), true),
             (format!("a: &x {deep}\nb: *x\nc: *x\n"), true),
             (format!("a: &x {deep}\nb: 1\n"), true),
@@ -1867,7 +1896,33 @@ mod tests {
                 format!("b: &b {{? {nested} : 1, ? {nested} : 2}}\nm: {{<<: *b}}\n"),
                 true,
             ),
+            // A key held while its value fails to decode.
+            (format!("? {deep}\n: *missing\n"), false),
+            (format!("[? {nested} : *missing]\n"), false),
+            (format!("[{nested} : *missing]\n"), false),
         ];
+        // The opt-in checks a stream decodes under, as (duplicate keys are an
+        // error, complex keys are rejected, a single document).
+        let none = (false, false, false);
+        let duplicates = (true, false, false);
+        let complex = (false, true, false);
+        let single = (false, false, true);
+        let mut streams = plain
+            .into_iter()
+            .map(|(stream, valid)| (stream, none, valid))
+            .collect::<Vec<_>>();
+        // Each check refuses a pair while it holds deep values. A repeated
+        // key also renders into the error message. The last stream fails to
+        // scan after a deep document, which the single-document probe reads.
+        streams.extend([
+            (format!("a: 1\na: &x {deep}\n"), duplicates, false),
+            (format!("? {deep}\n: 1\n? {deep}\n: 2\n"), duplicates, false),
+            (format!("? {deep}\n: 1\n"), complex, false),
+            (format!("? [1]\n: {deep}\n"), complex, false),
+            (format!("- [? {nested} : 1]\n"), complex, false),
+            (format!("- [{nested} : 1]\n"), complex, false),
+            (format!("--- {deep}\n... @\n"), single, false),
+        ]);
 
         let mismatches = std::thread::Builder::new()
             .stack_size(128 * 1024)
@@ -1876,8 +1931,16 @@ mod tests {
                 streams
                     .iter()
                     .enumerate()
-                    .filter(|(_, (stream, valid))| {
-                        match decode(stream, Schema::Yaml12, false, false, false, false, warn) {
+                    .filter(|(_, (stream, (duplicates, complex, single), valid))| {
+                        match decode(
+                            stream,
+                            Schema::Yaml12,
+                            *duplicates,
+                            *complex,
+                            false,
+                            *single,
+                            warn,
+                        ) {
                             Ok((documents, _)) => {
                                 documents
                                     .into_iter()
@@ -1894,6 +1957,19 @@ mod tests {
             .join()
             .unwrap();
         assert!(mismatches.is_empty(), "streams {mismatches:?}");
+    }
+
+    #[test]
+    fn debug_value_tree_matches_the_derived_debug() {
+        let value = Value::Mapping(vec![
+            (
+                Value::Sequence(vec![Value::Int(1), Value::String("a\"b".into())]),
+                Value::Tagged("!t".into(), Box::new(Value::Null)),
+            ),
+            (Value::Float(1.5), Value::Sequence(Vec::new())),
+            (Value::Bool(true), Value::Mapping(Vec::new())),
+        ]);
+        assert_eq!(crate::stack::debug_value_tree(&value), format!("{value:?}"));
     }
 
     #[test]

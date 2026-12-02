@@ -35,7 +35,6 @@ mod tests;
 pub(crate) use differential::{compare_with_decoder, options_at, Comparison, DecodeOptions};
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 use crate::parser::pull::{node_start, Event, EventKind, NodeProperties, Parser};
 use crate::parser::ParseOptions;
@@ -45,8 +44,8 @@ use crate::scanner::{ScalarStyle, Span};
 use super::key_signature::{KeySigning, MappingBuilder, Node, SequenceBuilder};
 use super::merge::apply_merge_keys;
 use super::{
-    count_nodes, expand_tag, extra_document, resolve_scalar, tagged_empty_node, too_many_nodes,
-    unknown_alias, yaml_11_warning, DecodeError, DecodeErrorKind, KeyRules, TagHandles, Value,
+    expand_tag, extra_document, resolve_scalar, tagged_empty_node, too_many_nodes, unknown_alias,
+    yaml_11_warning, Anchors, DecodeError, DecodeErrorKind, KeyRules, TagHandles, Value,
     WarnOptions, MAX_NODES,
 };
 
@@ -131,9 +130,8 @@ impl Rules {
 struct Decoder<'input> {
     parser: Parser<'input>,
     rules: Rules,
-    /// Each anchor of the current document, with its value and node count,
-    /// so an alias is an O(1) budget check instead of a walk of the subtree.
-    anchors: HashMap<String, (Value<'input>, usize)>,
+    /// Each anchor of the current document.
+    anchors: Anchors<'input>,
     /// The `%TAG` handles of the current document, to expand tags with.
     tag_handles: TagHandles,
     /// Signs the keys the duplicate-key check compares, as they are decoded.
@@ -153,7 +151,7 @@ impl<'input> Decoder<'input> {
         Self {
             parser: Parser::new(input).with_options(ParseOptions::for_schema(rules.schema)),
             rules,
-            anchors: HashMap::new(),
+            anchors: Anchors::default(),
             tag_handles: TagHandles::new(),
             signing: KeySigning::new(rules.keys.checks_duplicates()),
             warnings: Vec::new(),
@@ -196,7 +194,23 @@ impl<'input> Decoder<'input> {
 
     fn decode_stream(&mut self) -> Result<Vec<Value<'input>>, DecodeError> {
         let mut documents = Vec::new();
+        match self.decode_documents(&mut documents) {
+            Ok(()) => Ok(documents),
+            Err(error) => {
+                // A document decoded before the error can be as deep as the
+                // nesting cap, and no guard covers the stack out here, so it
+                // drops without recursing.
+                documents
+                    .into_iter()
+                    .for_each(crate::stack::drop_value_tree);
+                Err(error)
+            }
+        }
+    }
 
+    /// Decode each document of the stream into `documents`, up to the end or
+    /// the first error.
+    fn decode_documents(&mut self, documents: &mut Vec<Value<'input>>) -> Result<(), DecodeError> {
         loop {
             // A second document is refused where it starts, before anything
             // in it, its directives included, is read.
@@ -209,7 +223,7 @@ impl<'input> Decoder<'input> {
             let event = self.next_event()?;
             match event.kind {
                 EventKind::StreamStart => {}
-                EventKind::StreamEnd => return Ok(documents),
+                EventKind::StreamEnd => return Ok(()),
                 EventKind::DocumentStart { directives, .. } => {
                     self.tag_handles = directives.map(|d| d.tag_handles).unwrap_or_default();
 
@@ -292,8 +306,7 @@ impl<'input> Decoder<'input> {
         // An anchor binds once its node is complete, so a collection cannot
         // hold an alias to itself.
         if let Some(anchor) = anchor {
-            let size = count_nodes(&node.value);
-            self.anchors.insert(anchor, (node.value.clone(), size));
+            self.anchors.bind(anchor, &node.value);
         }
         Ok(node)
     }
@@ -347,15 +360,15 @@ impl<'input> Decoder<'input> {
     /// A copy of the node an alias names, charged to the node budget before
     /// it is made, so an alias bomb is refused without allocating it.
     fn alias(&mut self, name: &str, span: Span) -> Result<Node<'input>, DecodeError> {
-        let Some((value, size)) = self.anchors.get(name) else {
+        let Some(size) = self.anchors.size(name) else {
             return Err(unknown_alias(name, span));
         };
 
-        self.nodes = self.nodes.saturating_add(*size);
+        self.nodes = self.nodes.saturating_add(size);
         if self.nodes > MAX_NODES {
             return Err(too_many_nodes(span));
         }
-        let value = value.clone();
+        let value = self.anchors.copy(name).expect("anchor present");
         Ok(self.signing.node(value))
     }
 

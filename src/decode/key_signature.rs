@@ -357,7 +357,26 @@ impl<'input> MappingBuilder<'input> {
     /// The finished mapping, as a node.
     #[inline(always)]
     pub(super) fn finish(self, signing: &mut KeySigning) -> Node<'input> {
-        signing.mapping(self.pairs, self.signatures)
+        // The pairs move on into the node, so the error-path drop below has
+        // nothing to do. Skipping it keeps that drop off the hot path, where
+        // every finished collection would otherwise pay for it.
+        let mut builder = std::mem::ManuallyDrop::new(self);
+        let pairs = std::mem::take(&mut builder.pairs);
+        let signatures = std::mem::take(&mut builder.signatures);
+        builder.seen = None;
+        signing.mapping(pairs, signatures)
+    }
+}
+
+impl Drop for MappingBuilder<'_> {
+    /// A builder still holding pairs is dropped on an error, before the
+    /// mapping is finished. A pair decoded before the error can be as deep as
+    /// the nesting cap, so it drops without recursing.
+    fn drop(&mut self) {
+        if !self.pairs.is_empty() {
+            let pairs = std::mem::take(&mut self.pairs);
+            crate::stack::drop_value_tree(Value::Mapping(pairs));
+        }
     }
 }
 
@@ -399,7 +418,24 @@ impl<'input> SequenceBuilder<'input> {
     /// The finished sequence, as a node.
     #[inline(always)]
     pub(super) fn finish(self, signing: &mut KeySigning) -> Node<'input> {
-        signing.sequence(self.items, self.signatures)
+        // As for a mapping: the items move on into the node, so the error-path
+        // drop below is skipped.
+        let mut builder = std::mem::ManuallyDrop::new(self);
+        let items = std::mem::take(&mut builder.items);
+        let signatures = std::mem::take(&mut builder.signatures);
+        signing.sequence(items, signatures)
+    }
+}
+
+impl Drop for SequenceBuilder<'_> {
+    /// A builder still holding items is dropped on an error, before the
+    /// sequence is finished. An item decoded before the error can be as deep
+    /// as the nesting cap, so it drops without recursing.
+    fn drop(&mut self) {
+        if !self.items.is_empty() {
+            let items = std::mem::take(&mut self.items);
+            crate::stack::drop_value_tree(Value::Sequence(items));
+        }
     }
 }
 

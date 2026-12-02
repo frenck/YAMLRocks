@@ -63,23 +63,25 @@ fn write_key_sig(out: &mut String, value: &Value<'_>) {
         Value::Timestamp(ts) => {
             let _ = write!(out, "9:{};", ts.to_iso());
         }
-        Value::Tagged(tag, inner) => {
+        // A complex key can nest as deep as the nesting cap, so each
+        // collection level grows the stack on demand (see [`crate::stack`]).
+        Value::Tagged(tag, inner) => crate::stack::guard(|| {
             let _ = write!(out, "6:{}:{tag}", tag.len());
             write_key_sig(out, inner);
-        }
-        Value::Sequence(items) => {
+        }),
+        Value::Sequence(items) => crate::stack::guard(|| {
             let _ = write!(out, "7:{}:", items.len());
             for item in items {
                 write_key_sig(out, item);
             }
-        }
-        Value::Mapping(pairs) => {
+        }),
+        Value::Mapping(pairs) => crate::stack::guard(|| {
             let _ = write!(out, "8:{}:", pairs.len());
             for (k, v) in pairs {
                 write_key_sig(out, k);
                 write_key_sig(out, v);
             }
-        }
+        }),
     }
 }
 
@@ -98,7 +100,9 @@ pub(crate) fn apply_merge_keys(value: &mut Value<'_>) {
 /// complex mapping/sequence key) is ordinary data, and it must never reach the
 /// FFI layer, where it would surface as a bogus `!!merge` tag.
 fn strip_merge_markers(value: &mut Value<'_>) {
-    match value {
+    // A complex key can nest as deep as the nesting cap, so each level grows
+    // the stack on demand (see [`crate::stack`]).
+    crate::stack::guard(|| match value {
         Value::Tagged(tag, inner) => {
             if tag.as_str() == MERGE_TAG {
                 *value = literal_merge_key();
@@ -114,7 +118,7 @@ fn strip_merge_markers(value: &mut Value<'_>) {
             }
         }
         _ => {}
-    }
+    })
 }
 
 fn apply_merge_keys_inner(value: &mut Value<'_>) {
@@ -124,7 +128,12 @@ fn apply_merge_keys_inner(value: &mut Value<'_>) {
                 // A *direct* `<<` marker key is a merge directive, resolved below.
                 // A marker nested inside a complex (mapping/sequence) key is just
                 // the literal string `<<`, so strip it here so it never escapes.
-                if !is_merge_key(key) {
+                // A scalar key holds no marker, so the common key skips the walk.
+                let complex = matches!(
+                    key,
+                    Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(..)
+                );
+                if complex && !is_merge_key(key) {
                     strip_merge_markers(key);
                 }
                 apply_merge_keys(val);
@@ -176,6 +185,8 @@ fn apply_merge_keys_inner(value: &mut Value<'_>) {
                                     slot.insert(idx);
                                     preserved_slot = Some(idx);
                                     result.push((literal_merge_key(), unmerged));
+                                } else {
+                                    crate::stack::drop_value_tree(unmerged);
                                 }
                             }
                         }
@@ -186,7 +197,10 @@ fn apply_merge_keys_inner(value: &mut Value<'_>) {
                         // An explicit key already merged in: override its value in
                         // place, keeping the position it first appeared at.
                         Some(&i) => {
-                            result[i].1 = val;
+                            // The value it replaces can be as deep as the
+                            // nesting cap, so it drops without recursing.
+                            let replaced = std::mem::replace(&mut result[i].1, val);
+                            crate::stack::drop_value_tree(replaced);
                             // An explicit `"<<"` key overwrote the preserved slot; it
                             // is plain data now, so later merges must not collect
                             // into it.
@@ -237,7 +251,12 @@ fn dedup_last_wins<'i>(pairs: Vec<(Value<'i>, Value<'i>)>) -> Vec<(Value<'i>, Va
     let mut out: Vec<(Value<'i>, Value<'i>)> = Vec::with_capacity(pairs.len());
     for (key, val) in pairs {
         match seen.entry(key_sig(&key)) {
-            Entry::Occupied(slot) => out[*slot.get()].1 = val,
+            // The value it replaces can be as deep as the nesting cap, so it
+            // drops without recursing.
+            Entry::Occupied(slot) => {
+                let replaced = std::mem::replace(&mut out[*slot.get()].1, val);
+                crate::stack::drop_value_tree(replaced);
+            }
             Entry::Vacant(slot) => {
                 slot.insert(out.len());
                 out.push((key, val));
@@ -288,16 +307,23 @@ fn merge_into<'i>(
             for (key, val) in dedup_last_wins(pairs) {
                 // A key already present (an explicit key, or an earlier merge) is
                 // not overridden; only a missing key is pulled in, at its position.
+                // The pair left out can be as deep as the nesting cap, so it
+                // drops without recursing.
                 if let Entry::Vacant(slot) = index.entry(key_sig(&key)) {
                     slot.insert(result.len());
                     result.push((key, val));
+                } else {
+                    crate::stack::drop_value_tree(key);
+                    crate::stack::drop_value_tree(val);
                 }
             }
             None
         }
-        Value::Sequence(items) => {
-            // Merge each mapping element; keep any non-mergeable elements so they
-            // can be preserved under `<<` rather than silently lost.
+        // Merge each mapping element; keep any non-mergeable elements so they
+        // can be preserved under `<<` rather than silently lost. A nested
+        // sequence recurses here, as deep as the nesting cap, so each level
+        // grows the stack on demand (see [`crate::stack`]).
+        Value::Sequence(items) => crate::stack::guard(|| {
             let mut leftover = Vec::new();
             for item in items {
                 if let Some(unmerged) = merge_into(result, index, item) {
@@ -305,7 +331,7 @@ fn merge_into<'i>(
                 }
             }
             (!leftover.is_empty()).then_some(Value::Sequence(leftover))
-        }
+        }),
         // An empty merge contributes nothing; drop it silently as before.
         Value::Null => None,
         // Anything else (a custom tag, scalar, ...) is handed back to preserve.

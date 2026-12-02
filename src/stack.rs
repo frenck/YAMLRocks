@@ -158,6 +158,14 @@ use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
 /// stack (the build paths grow the stack on demand via [`guard`], but a drop
 /// happens after those return).
 pub(crate) fn drop_value_tree(value: Value<'_>) {
+    // A scalar drops shallowly as it is, with no work list to allocate.
+    if !matches!(
+        value,
+        Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(..)
+    ) {
+        return;
+    }
+
     // Pre-sized so small trees drop with a single work-list allocation instead
     // of doubling through the first pushes.
     let mut work = Vec::with_capacity(32);
@@ -175,6 +183,35 @@ pub(crate) fn drop_value_tree(value: Value<'_>) {
             // A leaf (scalar/null/bool/int/float): its shell drops shallowly here.
             _ => {}
         }
+    }
+}
+
+/// Deep-copy a [`Value`] tree, growing the stack on demand.
+///
+/// The derived `clone` recurses once per level of nesting with no stack check,
+/// so copying a deeply nested tree (an anchored value as it is recorded, or as
+/// an alias expands it) can overflow a small thread stack just as a recursive
+/// drop does. This walks the same shape, with every collection level guarded
+/// ([`guard`]); a scalar is a leaf and copies without the check. The checks
+/// make it slower than the derived `clone`, so callers keep that one for a
+/// tree they know to be shallow.
+pub(crate) fn clone_value_tree<'input>(value: &Value<'input>) -> Value<'input> {
+    match value {
+        Value::Sequence(items) => {
+            guard(|| Value::Sequence(items.iter().map(clone_value_tree).collect()))
+        }
+        Value::Mapping(pairs) => guard(|| {
+            Value::Mapping(
+                pairs
+                    .iter()
+                    .map(|(key, val)| (clone_value_tree(key), clone_value_tree(val)))
+                    .collect(),
+            )
+        }),
+        Value::Tagged(tag, inner) => {
+            guard(|| Value::Tagged(tag.clone(), Box::new(clone_value_tree(inner))))
+        }
+        leaf => leaf.clone(),
     }
 }
 

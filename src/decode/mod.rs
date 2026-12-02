@@ -174,22 +174,150 @@ fn take_scalar<'input>(events: &mut [Event<'input>], pos: usize) -> Cow<'input, 
     }
 }
 
-/// Count the total number of nodes in a value tree (used to bound alias
-/// expansion). The tree is bounded by `MAX_DEPTH`, but a thread with a small
-/// stack could still overflow at that depth, so each level grows the native
-/// stack on demand (see [`crate::stack`]).
-fn count_nodes(value: &Value<'_>) -> usize {
+/// How far a value tree reaches: its node count, which bounds alias
+/// expansion, and its height, which decides how the anchor table copies and
+/// drops it (see [`Anchors`]).
+#[derive(Clone, Copy)]
+struct Extent {
+    nodes: usize,
+    height: usize,
+}
+
+impl Extent {
+    /// The extent of no nodes at all, to add siblings to.
+    const EMPTY: Self = Self {
+        nodes: 0,
+        height: 0,
+    };
+
+    /// The extent of two sibling trees together.
+    fn and(self, other: Self) -> Self {
+        Self {
+            nodes: self.nodes + other.nodes,
+            height: self.height.max(other.height),
+        }
+    }
+}
+
+/// Measure the [`Extent`] of a value tree. The tree is bounded by
+/// `MAX_DEPTH`, but a thread with a small stack could still overflow at that
+/// depth, so each level grows the native stack on demand (see
+/// [`crate::stack`]).
+fn measure(value: &Value<'_>) -> Extent {
     crate::stack::guard(|| {
-        1 + match value {
-            Value::Sequence(items) => items.iter().map(count_nodes).sum(),
+        let children = match value {
+            Value::Sequence(items) => items.iter().map(measure).fold(Extent::EMPTY, Extent::and),
             Value::Mapping(pairs) => pairs
                 .iter()
-                .map(|(k, v)| count_nodes(k) + count_nodes(v))
-                .sum(),
-            Value::Tagged(_, inner) => count_nodes(inner),
-            _ => 0,
+                .map(|(key, val)| measure(key).and(measure(val)))
+                .fold(Extent::EMPTY, Extent::and),
+            Value::Tagged(_, inner) => measure(inner),
+            _ => Extent::EMPTY,
+        };
+
+        Extent {
+            nodes: 1 + children.nodes,
+            height: 1 + children.height,
         }
     })
+}
+
+/// The height up to which the anchor table copies and drops a value with the
+/// derived, recursive `clone` and drop. That many levels fit easily in the
+/// headroom the decoder's stack guard leaves, and a typical anchored block is
+/// far shallower; a deeper value takes the stack-safe walks instead, which
+/// are slower.
+const RECURSIVE_HEIGHT: usize = 32;
+
+/// Copy `value`, `height` levels tall, with the derived `clone` when it is
+/// shallow and the stack-safe walk otherwise.
+fn copy_value<'input>(value: &Value<'input>, height: usize) -> Value<'input> {
+    if height <= RECURSIVE_HEIGHT {
+        value.clone()
+    } else {
+        crate::stack::clone_value_tree(value)
+    }
+}
+
+/// An anchored value with its [`Extent`].
+struct Anchored<'input> {
+    value: Value<'input>,
+    extent: Extent,
+}
+
+impl Anchored<'_> {
+    /// Drop the value, with the stack-safe walk when it is deep.
+    fn release(self) {
+        if self.extent.height <= RECURSIVE_HEIGHT {
+            drop(self.value);
+        } else {
+            crate::stack::drop_value_tree(self.value);
+        }
+    }
+}
+
+/// The anchors of the document being decoded, each with its value and node
+/// count, so an alias is an O(1) budget check instead of a walk of the subtree
+/// on every reference (which also speeds up rejecting an alias bomb).
+///
+/// An anchored value can be as deep as `MAX_DEPTH`, and the derived `clone` and
+/// drop of a [`Value`] recurse once per level with no stack check. A deep
+/// anchor is therefore copied in and out of the table with
+/// [`clone_value_tree`](crate::stack::clone_value_tree), and let go of (when
+/// it is redefined, at the end of a document, and with the decoder itself on
+/// success or error) with [`drop_value_tree`](crate::stack::drop_value_tree),
+/// so it cannot overflow a small thread stack outside the decoder's guarded
+/// descent. A shallow one, the common case, keeps the faster derived ones.
+#[derive(Default)]
+pub(crate) struct Anchors<'input> {
+    table: HashMap<String, Anchored<'input>>,
+}
+
+impl<'input> Anchors<'input> {
+    /// Bind `name` to a copy of `value`, replacing an earlier anchor of the
+    /// same name.
+    pub(crate) fn bind(&mut self, name: String, value: &Value<'input>) {
+        let extent = measure(value);
+        let anchored = Anchored {
+            value: copy_value(value, extent.height),
+            extent,
+        };
+
+        if let Some(replaced) = self.table.insert(name, anchored) {
+            replaced.release();
+        }
+    }
+
+    /// How many nodes the anchor `name` expands to, or `None` when no such
+    /// anchor is bound.
+    pub(crate) fn size(&self, name: &str) -> Option<usize> {
+        self.table.get(name).map(|anchored| anchored.extent.nodes)
+    }
+
+    /// A copy of the value bound to `name`, for an alias to it.
+    pub(crate) fn copy(&self, name: &str) -> Option<Value<'input>> {
+        self.table
+            .get(name)
+            .map(|anchored| copy_value(&anchored.value, anchored.extent.height))
+    }
+
+    /// Forget every anchor, at the end of a document.
+    pub(crate) fn clear(&mut self) {
+        // Most documents have no anchors; skip setting up the drain for them.
+        if self.table.is_empty() {
+            return;
+        }
+
+        for (_, anchored) in self.table.drain() {
+            anchored.release();
+        }
+    }
+}
+
+impl Drop for Anchors<'_> {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 /// A decoded YAML value.
@@ -586,10 +714,8 @@ impl KeyRules {
 struct Decoder<'input> {
     /// The scalar-resolution schema (1.2, 1.1, or 1.1-PyYAML).
     schema: Schema,
-    // Each anchor stores its resolved value and its precomputed node count, so
-    // an alias is an O(1) budget check instead of re-walking the subtree on
-    // every reference (which also speeds up rejecting an alias bomb).
-    anchors: HashMap<String, (Value<'input>, usize)>,
+    /// The anchors of the current document.
+    anchors: Anchors<'input>,
     /// The opt-in duplicate-key and complex-key checks.
     key_rules: KeyRules,
     /// Signs the keys the duplicate-key check compares, as they are decoded.
@@ -627,7 +753,7 @@ impl<'input> Decoder<'input> {
     fn new(schema: Schema) -> Self {
         Self {
             schema,
-            anchors: HashMap::new(),
+            anchors: Anchors::default(),
             key_rules: KeyRules::default(),
             signing: KeySigning::default(),
             resolve_timestamps: false,
@@ -705,6 +831,27 @@ impl<'input> Decoder<'input> {
         events: &mut [Event<'input>],
     ) -> Result<Vec<Value<'input>>, DecodeError> {
         let mut documents = Vec::new();
+        match self.decode_documents(events, &mut documents) {
+            Ok(()) => Ok(documents),
+            Err(error) => {
+                // A document decoded before the error can be as deep as the
+                // nesting cap, and no guard covers the stack out here, so it
+                // drops without recursing.
+                documents
+                    .into_iter()
+                    .for_each(crate::stack::drop_value_tree);
+                Err(error)
+            }
+        }
+    }
+
+    /// Decode each document of the stream into `documents`, up to the end or
+    /// the first error.
+    fn decode_documents(
+        &mut self,
+        events: &mut [Event<'input>],
+        documents: &mut Vec<Value<'input>>,
+    ) -> Result<(), DecodeError> {
         while self.pos < events.len() {
             let event = &events[self.pos];
             match &event.kind {
@@ -718,7 +865,7 @@ impl<'input> Decoder<'input> {
                     self.pos += 1;
                 }
                 EventKind::DocumentStart => {
-                    self.reject_another_document(&documents, event.span)?;
+                    self.reject_another_document(documents, event.span)?;
                     self.pos += 1;
                     // An explicit `---` always introduces a document, even an
                     // empty one: a lone or trailing `---` yields a null document
@@ -747,7 +894,7 @@ impl<'input> Decoder<'input> {
                 EventKind::Directive(_) => {
                     // A directive run opens the next document, so that is where
                     // a single-document load reports the extra one.
-                    self.reject_another_document(&documents, event.span)?;
+                    self.reject_another_document(documents, event.span)?;
                     let run = validate::directive_run(events, self.pos)?;
                     self.tag_handles = run.tag_handles;
                     self.pos = run.end;
@@ -759,7 +906,7 @@ impl<'input> Decoder<'input> {
                     // content is decoded, so an error inside it (an unknown
                     // alias, say) cannot win over the extra-document error.
                     if starts_node(&events[start_pos].kind) {
-                        self.reject_another_document(&documents, events[start_pos].span)?;
+                        self.reject_another_document(documents, events[start_pos].span)?;
                     }
                     if let Some(node) = self.decode_node(events, false)? {
                         documents.push(node.value);
@@ -781,7 +928,7 @@ impl<'input> Decoder<'input> {
             }
         }
 
-        Ok(documents)
+        Ok(())
     }
 
     /// In single-document mode, reject a document that would follow one already
@@ -890,8 +1037,7 @@ impl<'input> Decoder<'input> {
             if !is_node {
                 let value = tagged_empty_node(self.schema, tag, &mut self.saw_merge);
                 if let Some(anchor) = current_anchor {
-                    self.anchors
-                        .insert(anchor, (value.clone(), count_nodes(&value)));
+                    self.anchors.bind(anchor, &value);
                 }
                 return Ok(Some(self.signing.node(value)));
             }
@@ -949,12 +1095,11 @@ impl<'input> Decoder<'input> {
                 self.pos += 1;
                 // Measure the expansion *before* cloning, so a "billion laughs"
                 // bomb is rejected without first allocating the oversized copy.
-                let size = match self.anchors.get(name) {
-                    Some((_, size)) => *size,
-                    None => return Err(unknown_alias(name, span)),
+                let Some(size) = self.anchors.size(name) else {
+                    return Err(unknown_alias(name, span));
                 };
                 self.charge_nodes(size, span)?;
-                let value = self.anchors.get(name).expect("anchor present").0.clone();
+                let value = self.anchors.copy(name).expect("anchor present");
                 self.signing.node(value)
             }
 
@@ -1003,7 +1148,7 @@ impl<'input> Decoder<'input> {
                 // null entries, not missing ones), as with a tag on an empty
                 // node above.
                 if let Some(anchor) = current_anchor {
-                    self.anchors.insert(anchor, (Value::Null, 1));
+                    self.anchors.bind(anchor, &Value::Null);
                     return Ok(Some(self.signing.null()));
                 }
                 return Ok(None);
@@ -1016,8 +1161,7 @@ impl<'input> Decoder<'input> {
         };
 
         if let Some(anchor) = current_anchor {
-            self.anchors
-                .insert(anchor, (node.value.clone(), count_nodes(&node.value)));
+            self.anchors.bind(anchor, &node.value);
         }
 
         Ok(Some(node))
@@ -1660,6 +1804,96 @@ mod tests {
     fn deep_nesting_is_bounded_not_a_stack_overflow() {
         let err = decode_with(&"[".repeat(5000), Schema::Yaml12, false, false).unwrap_err();
         assert_eq!(err.kind, DecodeErrorKind::Parse);
+    }
+
+    /// The signature both decoders share.
+    type DecodeCollecting =
+        for<'input> fn(
+            &'input str,
+            Schema,
+            bool,
+            bool,
+            bool,
+            bool,
+            super::WarnOptions,
+        ) -> Result<(Vec<Value<'input>>, Vec<String>), DecodeError>;
+
+    /// Decode streams that anchor a value nested to the depth cap, on a
+    /// thread with a 128 KiB stack (musl's default), and check each decodes
+    /// or fails as it should instead of overflowing the stack. Recording such
+    /// an anchor copies the value and every alias copies it again; the anchor
+    /// table, a collection cut short by an error, and the merge post-pass each
+    /// let go of such a copy, so every one of those steps is covered.
+    fn decodes_deep_anchors_on_a_small_stack(decode: DecodeCollecting) {
+        let deep = format!("{}{}", "[".repeat(997), "]".repeat(997));
+        let block = (1..998).fold(String::new(), |block, level| {
+            block + &"  ".repeat(level) + "k:\n"
+        });
+        // Two levels shallower, to sit inside a mapping inside the anchor.
+        let nested = format!("{}{}", "[".repeat(995), "]".repeat(995));
+        let streams = [
+            (format!("a: &x {deep}\nb: *x\n"), true),
+            (format!("a: &x {deep}\nb: *x\nc: *x\n"), true),
+            (format!("a: &x {deep}\nb: 1\n"), true),
+            (format!("a: &x {deep}\nb: &x 1\nc: *x\n"), true),
+            (format!("a: &x !t {deep}\nb: *x\n"), true),
+            (format!("a: &x {deep}\n? *x\n: 1\n"), true),
+            (format!("a: &x\n{block}b: *x\n"), true),
+            (format!("--- &x {deep}\n--- &y {deep}\n--- 1\n"), true),
+            (format!("--- &x {deep}\n--- &y {deep}\n--- *y\n"), false),
+            (format!("a: &x {deep}\nb: *x\nc: *missing\n"), false),
+            (format!("- &x {deep}\n- [*x, *missing]\n"), false),
+            (
+                format!("b: &b {{k: {nested}}}\nm: {{<<: *b, k: 1}}\n"),
+                true,
+            ),
+            (
+                format!("b: &b {{k: {nested}}}\nm: {{k: 1, <<: *b}}\n"),
+                true,
+            ),
+            (
+                format!("b: &b {{k: {nested}, k: 1}}\nm: {{<<: *b}}\n"),
+                true,
+            ),
+            (format!("b: &b {{? {nested} : 1}}\nm: {{<<: *b}}\n"), true),
+            (format!("b: &b [{nested}]\nm: {{<<: *b}}\n"), true),
+        ];
+
+        let mismatches = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let warn = super::WarnOptions::default();
+                streams
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (stream, valid))| {
+                        match decode(stream, Schema::Yaml12, false, false, false, false, warn) {
+                            Ok((documents, _)) => {
+                                documents
+                                    .into_iter()
+                                    .for_each(crate::stack::drop_value_tree);
+                                !valid
+                            }
+                            Err(_) => *valid,
+                        }
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(mismatches.is_empty(), "streams {mismatches:?}");
+    }
+
+    #[test]
+    fn deep_anchors_decode_on_a_small_stack() {
+        decodes_deep_anchors_on_a_small_stack(super::decode_collecting);
+    }
+
+    #[test]
+    fn deep_anchors_decode_on_a_small_stack_with_the_pull_decoder() {
+        decodes_deep_anchors_on_a_small_stack(super::pull::decode_collecting);
     }
 
     #[test]

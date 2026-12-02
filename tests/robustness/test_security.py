@@ -281,6 +281,71 @@ def test_deep_complex_key_survives_small_thread_stack():
     assert proc.stdout.strip() == b"OK"
 
 
+# An anchored value is copied when the anchor is recorded and again for every
+# alias to it, and the decoder's anchor table drops its copies at each document
+# end and on an error. Those copies and drops ran outside the decoder's grown
+# stack, so an anchored value near the depth cap overflowed a 128 KB thread
+# stack (musl's default) even though the same value without an anchor decoded
+# fine.
+_DEEP_ANCHOR_SCRIPT = """
+import threading, yamlrocks
+deep = "[" * %(depth)d + "]" * %(depth)d
+def work():
+    yamlrocks.loads("a: &x " + deep + "\\nb: *x\\n")
+    yamlrocks.loads("a: &x " + deep + "\\nb: *x\\nc: *x\\n")
+    yamlrocks.loads("a: &x " + deep + "\\nb: &x 1\\nc: *x\\n")
+    yamlrocks.loads_all("--- &x " + deep + "\\n--- &y " + deep + "\\n--- 1\\n")
+    yamlrocks.loads(
+        "a: &x " + deep + "\\nb: *x\\nb: 1\\n",
+        option=yamlrocks.OPT_DUPLICATE_KEYS_WARN,
+    )
+    for stream, option in (
+        ("a: &x " + deep + "\\nb: *x\\nc: *missing\\n", 0),
+        ("--- &x " + deep + "\\n--- *x\\n", 0),
+        ("a: &x " + deep + "\\nb: *x\\nb: 1\\n", yamlrocks.OPT_DUPLICATE_KEYS_ERROR),
+    ):
+        try:
+            yamlrocks.loads_all(stream, option=option)
+        except yamlrocks.YAMLRocksDecodeError:
+            pass
+        else:
+            raise AssertionError("expected a decode error")
+failures = []
+def run():
+    try:
+        work()
+    except Exception as error:
+        failures.append(repr(error))
+threading.stack_size(128 * 1024)
+t = threading.Thread(target=run)
+t.start()
+t.join()
+print(failures or "OK")
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
+def test_deep_anchored_value_survives_small_thread_stack():
+    """An anchored value near the depth cap decodes on a 128 KB thread stack.
+
+    Recording the anchor, expanding its aliases, and dropping the anchor table
+    at a document end or on an error all copy or free the whole value, so each
+    must stay within the stack the decoder grows on demand. Runs in a subprocess
+    so a regression cannot abort pytest.
+    """
+    import subprocess
+
+    script = _DEEP_ANCHOR_SCRIPT % {"depth": 998}
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, timeout=60
+    )
+    assert proc.returncode == 0, (
+        f"deep anchored value crashed on a 128 KB thread stack: "
+        f"rc={proc.returncode} stderr={proc.stderr.decode()[:400]}"
+    )
+    assert proc.stdout.strip() == b"OK"
+
+
 # -- Circular includes -------------------------------------------------------
 
 

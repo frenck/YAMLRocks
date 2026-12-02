@@ -87,10 +87,12 @@ pub(crate) fn compare_with_decoder(input: &str, options: DecodeOptions) -> Compa
 
     let comparison = match (&pulled, &today) {
         (Ok(pulled), Ok(today)) => compare_output(pulled, today),
+        // The same error is never a stricter one, so settle it first and skip
+        // the re-decode `only_stricter` may do.
+        (Err(pulled), Err(today)) if same_error(pulled, today) => Comparison::BothReject,
         (Err(pulled), today) if only_stricter(input, options, pulled, today.as_ref().err()) => {
             Comparison::Stricter
         }
-        (Err(pulled), Err(today)) if same_error(pulled, today) => Comparison::BothReject,
         (Err(pulled), Err(today)) => Comparison::Differ(format!(
             "both reject, differently\n  pull:  {}\n  today: {}",
             describe(pulled),
@@ -168,7 +170,17 @@ fn only_stricter(
         ..options
     };
     let today = decode(super::super::decode_collecting, input, without_key_checks);
-    is_stricter(&pulled.message, pulled.span, today.as_ref().err())
+    let stricter = is_stricter(&pulled.message, pulled.span, today.as_ref().err());
+
+    // Without the key checks, today's decoder may accept a document nested
+    // as deep as the depth cap, so drop it without recursing.
+    if let Ok((documents, _)) = today {
+        documents
+            .into_iter()
+            .for_each(crate::stack::drop_value_tree);
+    }
+
+    stricter
 }
 
 /// What a decoder makes of an input: its documents and warnings, or its error.

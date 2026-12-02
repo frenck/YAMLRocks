@@ -201,6 +201,18 @@ def deep_flow_nesting(depth: int, copies: int = 25) -> bytes:
     return b"".join(b"- " + b"[" * depth + b"]" * depth + b"\n" for _ in range(copies))
 
 
+def nested_complex_keys(depth: int, copies: int = 25) -> bytes:
+    """A mapping of ``copies`` keys, each a mapping key nested ``depth`` levels deep.
+
+    Every level is a mapping whose key is the next level, so the duplicate-key
+    check has a key to compare at each one. The parser refuses more than 1000
+    levels, so the large input needs ``depth`` of 124 or less.
+    """
+    return b"".join(
+        b"? " * depth + b"k%d\n: %d\n" % (index, index) for index in range(copies)
+    )
+
+
 def long_flow_sequence(count: int) -> bytes:
     """One flow sequence on a single line, like minified JSON."""
     return b"[" + b", ".join(b"%d" % index for index in range(count)) + b"]\n"
@@ -238,6 +250,16 @@ def python_records(count: int) -> dict[str, Any]:
 def fast_load(data: bytes) -> object:
     """The fast path: events straight to Python objects."""
     return yamlrocks.loads(data)
+
+
+def fast_load_rejecting_duplicate_keys(data: bytes) -> object:
+    """The fast path, with every mapping key checked for a repeat."""
+    return yamlrocks.loads(data, option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
+
+
+def fast_load_warning_on_duplicate_keys(data: bytes) -> object:
+    """The fast path, warning about every repeated mapping key."""
+    return yamlrocks.loads(data, option=yamlrocks.OPT_DUPLICATE_KEYS_WARN)
 
 
 def round_trip_load(data: bytes) -> object:
@@ -281,6 +303,18 @@ LINEAR_CASES = [
         fast_load,
         100,
         id="loads-deep-flow",
+    ),
+    pytest.param(
+        functools.partial(nested_complex_keys, copies=100),
+        fast_load_rejecting_duplicate_keys,
+        120,
+        id="loads-duplicate-keys-error-nested-keys",
+    ),
+    pytest.param(
+        functools.partial(nested_complex_keys, copies=100),
+        fast_load_warning_on_duplicate_keys,
+        120,
+        id="loads-duplicate-keys-warn-nested-keys",
     ),
     pytest.param(documents, yamlrocks.loads_all, 2000, id="loads_all-documents"),
     pytest.param(python_records, yamlrocks.dumps, 2000, id="dumps-records"),

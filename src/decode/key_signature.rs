@@ -124,7 +124,9 @@ pub(super) struct KeySigning {
     /// Whether the node being decoded is part of a key the check compares,
     /// so it needs a signature for that key's.
     in_key: bool,
-    signatures: KeySignatures,
+    /// Made on first use: with the check off, a decode never pays for
+    /// the tables (or for seeding their hashers).
+    signatures: Option<KeySignatures>,
 }
 
 impl KeySigning {
@@ -133,6 +135,11 @@ impl KeySigning {
             enabled,
             ..Self::default()
         }
+    }
+
+    /// The tables signatures come from, made on first use.
+    fn signatures(&mut self) -> &mut KeySignatures {
+        self.signatures.get_or_insert_with(KeySignatures::default)
     }
 
     /// Whether the node being decoded is part of a key being signed.
@@ -182,7 +189,8 @@ impl KeySigning {
     ) -> Node<'input> {
         let signature = self.in_key.then(|| {
             debug_assert_eq!(signatures.len(), 2 * pairs.len());
-            self.signatures.collection(Collection::Mapping(signatures))
+            self.signatures()
+                .collection(Collection::Mapping(signatures))
         });
         Node {
             value: Value::Mapping(pairs),
@@ -200,7 +208,8 @@ impl KeySigning {
     ) -> Node<'input> {
         let signature = self.in_key.then(|| {
             debug_assert_eq!(signatures.len(), items.len());
-            self.signatures.collection(Collection::Sequence(signatures))
+            self.signatures()
+                .collection(Collection::Sequence(signatures))
         });
         Node {
             value: Value::Sequence(items),
@@ -227,7 +236,7 @@ impl KeySigning {
         let value = super::with_custom_tag(tag, node.value);
         let signature = match (&value, node.signature) {
             (Value::Tagged(tag, _), Some(inner)) => Some(
-                self.signatures
+                self.signatures()
                     .collection(Collection::Tagged(tag.clone(), inner)),
             ),
             (_, signature) => signature,
@@ -237,7 +246,7 @@ impl KeySigning {
 
     /// The signature of `value`, walked in full.
     fn signature_of(&mut self, value: &Value<'_>) -> KeySignature {
-        let signatures = &mut self.signatures;
+        let signatures = self.signatures();
         match value {
             Value::Null => signatures.scalar(format_args!("null")),
             // Python: `True == 1`, `False == 0` (equal and same hash), so a
@@ -266,14 +275,14 @@ impl KeySigning {
             Value::Timestamp(ts) => signatures.scalar(format_args!("ts:{}", ts.to_iso())),
             Value::Tagged(tag, inner) => {
                 let inner = self.signature_of(inner);
-                self.signatures
+                self.signatures()
                     .collection(Collection::Tagged(tag.clone(), inner))
             }
             // An alias's copy can be as deep as the document, so grow the
             // native stack on the way down. See [`crate::stack`].
             Value::Sequence(items) => crate::stack::guard(|| {
                 let items = items.iter().map(|item| self.signature_of(item)).collect();
-                self.signatures.collection(Collection::Sequence(items))
+                self.signatures().collection(Collection::Sequence(items))
             }),
             Value::Mapping(pairs) => crate::stack::guard(|| {
                 let pairs = pairs
@@ -281,7 +290,7 @@ impl KeySigning {
                     .flat_map(|(key, value)| [key, value])
                     .map(|node| self.signature_of(node))
                     .collect();
-                self.signatures.collection(Collection::Mapping(pairs))
+                self.signatures().collection(Collection::Mapping(pairs))
             }),
         }
     }
@@ -292,8 +301,9 @@ impl KeySigning {
 pub(super) struct MappingBuilder<'input> {
     pairs: Vec<(Value<'input>, Value<'input>)>,
     /// The signature of every checked key so far, for the duplicate-key
-    /// check. Stays empty, and unallocated, unless that check is on.
-    seen: SeenKeys,
+    /// check. Made for the first key that check signs, so with the check off
+    /// a mapping never builds (or seeds) one.
+    seen: Option<SeenKeys>,
     /// Inside a key: the signatures of every key and value so far.
     signatures: Vec<KeySignature>,
 }
@@ -303,7 +313,7 @@ impl<'input> MappingBuilder<'input> {
     pub(super) fn new() -> Self {
         Self {
             pairs: Vec::new(),
-            seen: SeenKeys::default(),
+            seen: None,
             signatures: Vec::new(),
         }
     }
@@ -326,7 +336,11 @@ impl<'input> MappingBuilder<'input> {
             self.signatures.extend(value.signature);
         }
 
-        rules.check_duplicate_key(&mut self.seen, &key.value, key.signature, span, warnings)?;
+        // A key is signed exactly when the check is on.
+        if let Some(signature) = key.signature {
+            let seen = self.seen.get_or_insert_with(SeenKeys::default);
+            rules.check_duplicate_key(seen, &key.value, signature, span, warnings)?;
+        }
         self.pairs.push((key.value, value.value));
         Ok(())
     }

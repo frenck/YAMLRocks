@@ -529,14 +529,10 @@ impl KeyRules {
         self,
         seen: &mut SeenKeys,
         key: &Value<'_>,
-        signature: Option<KeySignature>,
+        signature: KeySignature,
         span: Span,
         warnings: &mut Vec<String>,
     ) -> Result<(), DecodeError> {
-        // A key is signed only while the check is on.
-        let Some(signature) = signature else {
-            return Ok(());
-        };
         if is_merge_key(key) {
             return Ok(());
         }

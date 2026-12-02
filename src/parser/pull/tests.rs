@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::differential::read_events;
+use super::differential::{compare_events, read_events};
 use super::{
     compare_with_decoder, Comparison, MISPLACED_KEY_MESSAGE, MISSING_COMMA_MESSAGE,
     MISSING_DASH_MESSAGE,
@@ -52,13 +52,16 @@ fn collect_cases(dir: &Path, cases: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every `.yaml` and `.yml` file under `dir`.
+/// Every `.yaml` and `.yml` file under `dir`. A directory that cannot be
+/// read fails the test, so a corpus cannot quietly shrink to nothing.
 fn yaml_files(dir: &Path, files: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
+    let entries =
+        std::fs::read_dir(dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
 
-    for path in entries.flatten().map(|entry| entry.path()) {
+    for entry in entries {
+        let path = entry
+            .unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
+            .path();
         if path.is_dir() {
             yaml_files(&path, files);
         } else if path
@@ -68,6 +71,13 @@ fn yaml_files(dir: &Path, files: &mut Vec<PathBuf>) {
             files.push(path);
         }
     }
+}
+
+/// The text of a corpus file, or `None` when it is not UTF-8 (which no
+/// reader takes). A file that cannot be read fails the test.
+fn read_corpus_file(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    String::from_utf8(bytes).ok()
 }
 
 /// Compare the parser with the decoder on `input` under both readings, and
@@ -281,6 +291,11 @@ fn only_the_parser_rejects_what_no_yaml_allows() {
         // anchor, and loads `{(('b', 'c'), (None, 'd')): None}`.
         ("&a ? b: c: d\n", MISPLACED_KEY_MESSAGE),
         ("[&a ? b : c]\n", MISSING_COMMA_MESSAGE),
+        ("{a: [] ? b: c}\n", MISSING_COMMA_MESSAGE),
+        ("{&a ? b : c}\n", MISSING_COMMA_MESSAGE),
+        // An empty key right after a value: the decoder loads
+        // `{a: 'b c', None: 'd'}`.
+        ("{a: b c: d}\n", MISSING_COMMA_MESSAGE),
     ] {
         assert!(
             matches!(
@@ -290,6 +305,62 @@ fn only_the_parser_rejects_what_no_yaml_allows() {
             "{input:?}"
         );
         assert_eq!(error(input).0, message, "{input:?}");
+    }
+}
+
+#[test]
+fn a_flow_mapping_entry_needs_a_comma_before_the_next() {
+    // Reported at the token where the `,` belongs.
+    assert_eq!(
+        error("{a: [] ? b: c}\n"),
+        (MISSING_COMMA_MESSAGE.to_owned(), 0, 7)
+    );
+    assert_eq!(
+        error("{&a ? b : c}\n"),
+        (MISSING_COMMA_MESSAGE.to_owned(), 0, 4)
+    );
+
+    // With the commas in place, or nothing to separate, every reader agrees.
+    for input in [
+        "{&a, ? b : c}\n",
+        "{a: [], ? b: c}\n",
+        "{a: b,}\n",
+        "{a, b}\n",
+        "{}\n",
+        "{? a}\n",
+        "{a: {b: c}, [d]: e}\n",
+    ] {
+        assert_eq!(differences(input, input, false), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn both_accepting_is_not_enough_to_agree() {
+    // The pull parser's events for `{a: b}`, with the key and the value
+    // swapped, with an entry lost, and with a scalar changed: each must count
+    // as a difference, though both sides accept the input.
+    let input = "{a: b, c: d}\n";
+    let options = ParseOptions::default();
+    let parsed = events(input);
+    assert!(matches!(
+        compare_events(input, options, &parsed),
+        Comparison::BothAccept
+    ));
+
+    let mut swapped = parsed.clone();
+    swapped.swap(3, 4);
+    let mut lost = parsed.clone();
+    lost.drain(5..7);
+    let mut changed = parsed.clone();
+    changed[6] = "=VAL 'd".to_owned();
+    for wrong in [swapped, lost, changed] {
+        assert!(
+            matches!(
+                compare_events(input, options, &wrong),
+                Comparison::Differ(_)
+            ),
+            "{wrong:?}"
+        );
     }
 }
 
@@ -331,7 +402,7 @@ fn the_parser_agrees_with_the_decoder_on_the_suite_and_the_corpus() {
 
     let mut failures = Vec::new();
     for path in &inputs {
-        if let Ok(input) = std::fs::read_to_string(path) {
+        if let Some(input) = read_corpus_file(path) {
             failures.extend(differences(&path.display().to_string(), &input, false));
         }
     }
@@ -358,8 +429,9 @@ fn every_invalid_suite_case_is_rejected_alike() {
 /// Compare the parser with the decoder over every YAML file under a
 /// directory, and print the tally: the real-world corpus by default
 /// (`tests/data/realworld`, a set of submodules), or the directory in
-/// `YAMLROCKS_PARSER_CORPUS`. Too slow for every run, so ignored unless asked
-/// for (`cargo test --lib -- --ignored parser_corpus`).
+/// `YAMLROCKS_PARSER_CORPUS`, which must then be readable. Too slow for every
+/// run, so ignored unless asked for (`cargo test --lib -- --ignored
+/// parser_corpus`).
 #[test]
 #[ignore = "reads the whole real-world corpus"]
 fn parser_corpus() {
@@ -372,7 +444,7 @@ fn parser_corpus() {
     let mut tally = std::collections::BTreeMap::<&str, usize>::new();
     let mut failures = Vec::new();
     for path in &files {
-        let Ok(input) = std::fs::read_to_string(path) else {
+        let Some(input) = read_corpus_file(path) else {
             *tally.entry("not UTF-8, skipped").or_default() += 1;
             continue;
         };

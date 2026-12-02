@@ -1,13 +1,20 @@
 //! The pull parser held against today's pipeline.
 //!
 //! Nothing here is on a load path. It serves the fuzz target and the tests,
-//! which check two things on any input:
+//! which check three things on any input:
 //!
 //! - The events are well-formed and read back as the YAML test suite writes
 //!   them ([`read_events`] renders them in the suite's `test.event` format).
 //! - The parser accepts what the fast decoder behind `loads` accepts, and
 //!   rejects the rest with the same message at the same position
 //!   ([`compare_with_decoder`]).
+//! - Where both accept, they read the same events. The old parser's events,
+//!   read the way the decoder reads them, are rendered in the same format
+//!   ([`super::decoder_events`]), and the two renderings must match line for
+//!   line: every node and its place, every scalar's style and text, every
+//!   anchor and resolved tag, every alias, and whether each document's
+//!   `---` and `...` were written. Explicit key markers and positions are
+//!   not part of the format, so they are not compared.
 //!
 //! The decoder keeps the anchors it has seen, so it also rejects an alias to
 //! an anchor that does not exist (yet). That is a reader's rule, not a
@@ -17,10 +24,11 @@
 use std::collections::HashSet;
 
 use crate::decode::{decode_with, expand_tag, DecodeError, TagHandles};
-use crate::parser::ParseOptions;
+use crate::parser::{self as old, ParseOptions};
 use crate::resolver::Schema;
 use crate::scanner::{ScalarStyle, ScanError};
 
+use super::decoder_events;
 use super::{
     Event, EventKind, NodeProperties, Parser, MISPLACED_KEY_MESSAGE, MISSING_COMMA_MESSAGE,
     MISSING_DASH_MESSAGE,
@@ -29,7 +37,7 @@ use super::{
 /// How the pull parser compares with the fast decoder on one input.
 #[derive(Debug)]
 pub(crate) enum Comparison {
-    /// Both accept it.
+    /// Both accept it, and read it as the same events.
     BothAccept,
     /// Both reject it, with the same message at the same position.
     BothReject,
@@ -54,7 +62,7 @@ pub(crate) fn compare_with_decoder(input: &str, schema: Schema) -> Comparison {
     let decoded = decode_with(input, schema, false, false);
 
     match (parsed, decoded) {
-        (Ok(_), Ok(_)) => Comparison::BothAccept,
+        (Ok(parsed), Ok(_)) => compare_events(input, options, &parsed),
         (_, Err(error)) if crate::fuzz::is_node_limit_error(&error) => Comparison::NodeLimit,
         (Err(parsed), decoded) if is_stricter(&parsed, decoded.as_ref().err()) => {
             Comparison::Stricter
@@ -80,12 +88,43 @@ pub(crate) fn compare_with_decoder(input: &str, schema: Schema) -> Comparison {
     }
 }
 
+/// Hold the pull parser's events for an input both sides accept against the
+/// old parser's events, as the decoder reads them.
+pub(super) fn compare_events(input: &str, options: ParseOptions, parsed: &[String]) -> Comparison {
+    let old_events = match old::Parser::new(input).with_options(options).parse_all() {
+        Ok(events) => events,
+        Err(error) => {
+            return Comparison::Differ(format!(
+                "the decoder accepts what the old parser rejects\n  input:   {input:?}\n  old parser: {}",
+                describe(&error)
+            ))
+        }
+    };
+
+    let decoded = decoder_events::render(&old_events);
+
+    let Some(line) =
+        (0..parsed.len().max(decoded.len())).find(|&line| parsed.get(line) != decoded.get(line))
+    else {
+        return Comparison::BothAccept;
+    };
+
+    let at = |lines: &[String]| lines.get(line).map_or("(none)", String::as_str).to_owned();
+    Comparison::Differ(format!(
+        "both accept, reading different events\n  input:   {input:?}\n  event {}:\n    parser:  {}\n    decoder: {}",
+        line + 1,
+        at(parsed),
+        at(&decoded)
+    ))
+}
+
 /// Whether `parsed` is one of the errors the decoder does not have, for a
 /// construct no YAML allows and the decoder reads past:
 ///
 /// - a node in a block sequence without its `-` (`- "a"\n  "b"`), which the
 ///   decoder reads as one more item;
-/// - a flow entry without its `,` (`[&a ? b : c]`), read as one more entry;
+/// - a flow entry without its `,` (`[&a ? b : c]`, `{a: [] ? b: c}`), read
+///   as one more entry;
 /// - a mapping key the scanner left without a mapping, at a document's start
 ///   (`&a ? b: c: d`), which the decoder skips.
 ///
@@ -319,12 +358,7 @@ impl EventReader {
                 explicit_key,
             } => {
                 self.check_node_position(explicit_key);
-                let line = format!(
-                    "=VAL{} {}{}",
-                    self.properties(&properties),
-                    style_indicator(style),
-                    escape(&value)
-                );
+                let line = scalar_line(&self.properties(&properties), style, &value);
                 self.lines.push(line);
                 self.complete_node(anchor_of(properties));
             }
@@ -436,23 +470,46 @@ impl EventReader {
             "empty properties"
         );
 
-        let mut text = String::new();
-        if let Some(anchor) = &properties.anchor {
-            text.push_str(" &");
-            text.push_str(anchor);
-        }
-        if let Some(tag) = &properties.tag {
-            let expanded = expand_tag(tag, &self.tag_handles);
-            let resolved = expanded
-                .strip_prefix("!<")
-                .and_then(|inner| inner.strip_suffix('>'))
-                .unwrap_or(&expanded);
-            text.push_str(" <");
-            text.push_str(&percent_decode(resolved));
-            text.push('>');
-        }
-        text
+        properties_text(
+            properties.anchor.as_deref(),
+            properties.tag.as_deref(),
+            &self.tag_handles,
+        )
     }
+}
+
+/// The ` &anchor <tag>` part of a node's `test.event` line, with the tag
+/// resolved against the document's `%TAG` handles.
+pub(super) fn properties_text(
+    anchor: Option<&str>,
+    tag: Option<&str>,
+    tag_handles: &TagHandles,
+) -> String {
+    let mut text = String::new();
+    if let Some(anchor) = anchor {
+        text.push_str(" &");
+        text.push_str(anchor);
+    }
+    if let Some(tag) = tag {
+        let expanded = expand_tag(tag, tag_handles);
+        let resolved = expanded
+            .strip_prefix("!<")
+            .and_then(|inner| inner.strip_suffix('>'))
+            .unwrap_or(&expanded);
+        text.push_str(" <");
+        text.push_str(&percent_decode(resolved));
+        text.push('>');
+    }
+    text
+}
+
+/// A scalar's `test.event` line, after its rendered `properties`.
+pub(super) fn scalar_line(properties: &str, style: ScalarStyle, value: &str) -> String {
+    format!(
+        "=VAL{properties} {}{}",
+        style_indicator(style),
+        escape(value)
+    )
 }
 
 fn anchor_of(properties: NodeProperties) -> Option<String> {

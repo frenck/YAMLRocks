@@ -162,7 +162,7 @@ under `fuzz/`:
 | `differential_options`   | the same, under a matrix of non-default emit options                | never silently corrupt data                    |
 | `roundtrip_differential` | compose → emit → `loads`, unmodified and with scalars modified      | never silently corrupt data                    |
 | `reader_differential`    | the fast decoder and the round-trip composer read the same input    | accept and reject alike; read the same data    |
-| `parser_differential`    | the pull parser against the pipeline behind `loads`                 | accept and reject alike; well-formed events    |
+| `parser_differential`    | the pull parser against the pipeline behind `loads`                 | accept and reject alike; read the same events  |
 | `include`                | `!include`/`!include_dir_*`/`!secret`/`!env_var` over a temp tree   | never panic/hang; no read escapes the base dir |
 
 ```bash
@@ -216,7 +216,11 @@ path uses yet, to the pipeline behind `loads` (the old parser, the shared
 stream rules and the fast decoder). Both must accept an input, or both reject
 it with the same message at the same position, under the strict reading and
 under PyYAML's lenient flow indentation, and the parser's events must be
-well-formed. Two exceptions, both listed in
+well-formed. When both accept, they must read the same events: the parser's
+events and the old parser's, read the way the decoder reads them, are both
+written out in the YAML test suite's `test.event` format and must match line
+for line (every node and its place, scalar styles and text, anchors, resolved
+tags, aliases, and explicit document markers). Two exceptions, both listed in
 `src/parser/pull/differential.rs`: the parser rejects three constructs no YAML
 allows and the decoder reads past (a block sequence entry without its `-`, a
 flow entry without its `,`, a mapping key the scanner left without a mapping),

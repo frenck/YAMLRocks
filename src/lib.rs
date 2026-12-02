@@ -505,8 +505,8 @@ pub mod fuzz {
 
     /// Parser differential: the pull parser, which no load path uses yet, must
     /// read `input` the way today's pipeline behind `loads` does. Either both
-    /// accept it, or both reject it with the same message at the same
-    /// position. It is checked under the strict reading and under PyYAML's
+    /// accept it and read the same events from it, or both reject it with the
+    /// same message at the same position. It is checked under the strict reading and under PyYAML's
     /// lenient flow indentation, and the parser's events must be well-formed
     /// either way. See [`crate::parser::pull::compare_with_decoder`] for what
     /// is compared and the constructs only the parser rejects.

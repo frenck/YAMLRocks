@@ -155,7 +155,7 @@ coverage-guided fuzzing of the Rust parser there are nine
 | `differential_options`   | the same, under a matrix of non-default emit options              | never silently corrupt data                       |
 | `roundtrip_differential` | compose → emit → `loads`, unmodified and with scalars modified    | never silently corrupt data                       |
 | `reader_differential`    | the fast decoder and the round-trip composer read the same input  | accept and reject alike; read the same data       |
-| `parser_differential`    | the pull parser against the pipeline behind `loads`               | accept and reject alike; well-formed events       |
+| `parser_differential`    | the pull parser against the pipeline behind `loads`               | accept and reject alike; read the same events     |
 | `include`                | `!include`/`!include_dir_*`/`!secret`/`!env_var` over a temp tree | never panic or hang; no read escapes the base dir |
 
 ```bash
@@ -179,10 +179,12 @@ reads, the composer must reject exactly what `loads` rejects, with the same
 error at the same position, alias bombs included. `parser_differential` holds
 the pull parser, which no load path uses yet, to the pipeline behind `loads`:
 accept and reject alike, with the same error at the same position, and
-well-formed events. It rejects three constructs no YAML allows and `loads`
-reads past (a block sequence entry without its `-`, a flow entry without its
-`,`, a mapping key the scanner left without a mapping), and the alias bomb
-limit is not compared.
+well-formed events. Where both accept, both must read the same events: the
+same nodes in the same places, with the same scalar styles and text, anchors,
+tags, aliases and document markers. It rejects three constructs no YAML allows
+and `loads` reads past (a block sequence entry without its `-`, a flow entry
+without its `,`, a mapping key the scanner left without a mapping), and the
+alias bomb limit is not compared.
 [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/) builds every
 target, fuzzes the ones a pull request's code change reaches for a few minutes,
 and runs a longer batch every day. A `parse`/`decode`/`roundtrip` crash is a

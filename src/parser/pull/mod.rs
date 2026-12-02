@@ -58,10 +58,11 @@
 //!   only runs on the error path, so valid input pays nothing for it.
 //!
 //! Where the decoder accepts a token no YAML allows (a node in a block
-//! sequence without its `-`, a second node in a flow sequence without a `,`,
+//! sequence without its `-`, a second entry in a flow collection without a `,`,
 //! a mapping key the scanner left without a mapping), this parser rejects it.
 //! The differential lists those cases.
 
+mod decoder_events;
 mod differential;
 
 #[cfg(test)]
@@ -84,8 +85,8 @@ use super::{ParseOptions, BLOCK_COLLECTION_KEY_MESSAGE, MISSING_COLON_MESSAGE};
 pub(crate) const MISSING_DASH_MESSAGE: &str = "a block sequence entry must start with '-'";
 
 /// The error for two entries of a flow collection with no `,` between them
-/// that the scanner lets through (`[&a ? b : c]`). The old decoder reads them
-/// as two entries.
+/// that the scanner lets through (`[&a ? b : c]`, `{a: [] ? b: c}`). The old
+/// decoder reads them as two entries.
 pub(crate) const MISSING_COMMA_MESSAGE: &str = "expected ',' or the end of the flow collection";
 
 /// The error for a mapping key where a document's root node should start,
@@ -307,8 +308,11 @@ enum State {
     FlowPairEnd,
     /// At the `:` after a flow collection that turned out to be a pair's key.
     RetroactivePairValue,
-    /// At a flow mapping's next key, or its end.
-    FlowMappingKey,
+    /// At a flow mapping's next key, or its end. `comma_owed` is whether an
+    /// entry was just read, so a `,` must come before the next one.
+    FlowMappingKey {
+        comma_owed: bool,
+    },
     /// After a flow mapping key, at its `:` if it has one.
     FlowMappingValue,
     /// The stream has ended.
@@ -475,8 +479,8 @@ impl<'input> Parser<'input> {
                     return Ok(Event::empty(EventKind::MappingEnd, span));
                 }
 
-                State::FlowMappingKey => {
-                    if let Some(event) = self.flow_mapping_key()? {
+                State::FlowMappingKey { comma_owed } => {
+                    if let Some(event) = self.flow_mapping_key(comma_owed)? {
                         return Ok(event);
                     }
                 }
@@ -484,13 +488,13 @@ impl<'input> Parser<'input> {
                 State::FlowMappingValue => {
                     if self.peek()? == Next::Value {
                         self.skip();
-                        self.states.push(State::FlowMappingKey);
+                        self.states.push(State::FlowMappingKey { comma_owed: true });
                         return self.parse_node(true);
                     }
 
                     // A key alone (`{a, b}`) has an empty value.
                     let span = self.peek_span();
-                    self.state = State::FlowMappingKey;
+                    self.state = State::FlowMappingKey { comma_owed: true };
                     return Ok(self.empty_scalar(span, None));
                 }
 
@@ -808,7 +812,7 @@ impl<'input> Parser<'input> {
     }
 
     /// At a flow mapping's key. Returns `None` after consuming a `,`.
-    fn flow_mapping_key(&mut self) -> Result<Option<Event<'input>>, ScanError> {
+    fn flow_mapping_key(&mut self, comma_owed: bool) -> Result<Option<Event<'input>>, ScanError> {
         let span = self.peek_span_checked()?;
         match self.peek()? {
             Next::FlowMappingEnd => {
@@ -819,10 +823,12 @@ impl<'input> Parser<'input> {
                     span.offset + 1,
                 )))
             }
-            Next::FlowEntry => {
+            Next::FlowEntry if comma_owed => {
                 self.skip();
+                self.state = State::FlowMappingKey { comma_owed: false };
                 Ok(None)
             }
+            _ if comma_owed => Err(ScanError::new(MISSING_COMMA_MESSAGE, span)),
             Next::Key { explicit } => {
                 self.skip();
                 self.next_is_explicit_key = explicit;
@@ -993,7 +999,7 @@ impl<'input> Parser<'input> {
                     single_pair: false,
                     explicit_key,
                 },
-                State::FlowMappingKey,
+                State::FlowMappingKey { comma_owed: false },
                 token.span.offset + 1,
             ),
             TokenKind::BlockSequenceStart => (

@@ -20,6 +20,7 @@ mod version;
 pub mod fuzz {
     use crate::decode::decode_with;
     use crate::encode::{encode, EmitOptions, NullStyle};
+    use crate::parser::pull::{compare_with_decoder, Comparison};
     use crate::parser::ParseOptions;
     use crate::resolver::Schema;
     use crate::roundtrip::anchors::{build_anchor_map, AnchorMap};
@@ -499,6 +500,21 @@ pub mod fuzz {
             ResolvedValue::BigInt(digits) => Value::BigInt(Cow::Owned(digits)),
             ResolvedValue::Float(float) => Value::Float(float),
             ResolvedValue::String(text) => Value::String(Cow::Owned(text)),
+        }
+    }
+
+    /// Parser differential: the pull parser, which no load path uses yet, must
+    /// read `input` the way today's pipeline behind `loads` does. Either both
+    /// accept it, or both reject it with the same message at the same
+    /// position. It is checked under the strict reading and under PyYAML's
+    /// lenient flow indentation, and the parser's events must be well-formed
+    /// either way. See [`crate::parser::pull::compare_with_decoder`] for what
+    /// is compared and the constructs only the parser rejects.
+    pub fn parser_differential(input: &str) {
+        for schema in [Schema::Yaml12, Schema::Yaml11PyYaml] {
+            if let Comparison::Differ(difference) = compare_with_decoder(input, schema) {
+                panic!("the pull parser and the decoder disagree ({schema:?}): {difference}");
+            }
         }
     }
 

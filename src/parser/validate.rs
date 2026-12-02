@@ -99,7 +99,7 @@ pub(crate) fn directive_run(events: &[Event<'_>], start: usize) -> Result<Direct
 /// `%YAML` must name exactly one `major.minor` version and nothing more. `%TAG`
 /// and reserved (unknown) directives are accepted, since the spec says an
 /// unknown directive is ignored with a warning, not an error.
-fn is_yaml_directive(text: &str, span: Span) -> Result<bool, ScanError> {
+pub(crate) fn is_yaml_directive(text: &str, span: Span) -> Result<bool, ScanError> {
     // A directive line may end with a comment (a whitespace-separated token
     // starting with `#`); it is not part of the directive itself.
     let mut parts = text.split_whitespace().take_while(|p| !p.starts_with('#'));

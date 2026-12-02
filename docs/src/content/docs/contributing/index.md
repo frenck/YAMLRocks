@@ -143,7 +143,7 @@ how to read them.
 ## Fuzzing
 
 `tests/robustness/test_fuzz.py` is a fast, always-on property check. For deeper,
-coverage-guided fuzzing of the Rust parser there are eight
+coverage-guided fuzzing of the Rust parser there are nine
 [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) targets under `fuzz/`:
 
 | Target                   | What it drives                                                    | Contract                                          |
@@ -155,6 +155,7 @@ coverage-guided fuzzing of the Rust parser there are eight
 | `differential_options`   | the same, under a matrix of non-default emit options              | never silently corrupt data                       |
 | `roundtrip_differential` | compose → emit → `loads`, unmodified and with scalars modified    | never silently corrupt data                       |
 | `reader_differential`    | the fast decoder and the round-trip composer read the same input  | accept and reject alike; read the same data       |
+| `parser_differential`    | the pull parser against the pipeline behind `loads`               | accept and reject alike; well-formed events       |
 | `include`                | `!include`/`!include_dir_*`/`!secret`/`!env_var` over a temp tree | never panic or hang; no read escapes the base dir |
 
 ```bash
@@ -175,12 +176,18 @@ input, and read the same data from it. The one allowed difference is an alias
 bomb, which `loads` refuses at its node limit while the round-trip path keeps
 each alias as a reference. Under the decoder's data rules, as an annotated load
 reads, the composer must reject exactly what `loads` rejects, with the same
-error at the same position, alias bombs included.
+error at the same position, alias bombs included. `parser_differential` holds
+the pull parser, which no load path uses yet, to the pipeline behind `loads`:
+accept and reject alike, with the same error at the same position, and
+well-formed events. It rejects three constructs no YAML allows and `loads`
+reads past (a block sequence entry without its `-`, a flow entry without its
+`,`, a mapping key the scanner left without a mapping), and the alias bomb
+limit is not compared.
 [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/) builds every
 target, fuzzes the ones a pull request's code change reaches for a few minutes,
 and runs a longer batch every day. A `parse`/`decode`/`roundtrip` crash is a
-parser bug; a `differential`, `differential_options`, `roundtrip_differential`
-or `reader_differential` failure is a correctness bug.
+parser bug; a `differential`, `differential_options`, `roundtrip_differential`,
+`reader_differential` or `parser_differential` failure is a correctness bug.
 
 ## Code quality
 

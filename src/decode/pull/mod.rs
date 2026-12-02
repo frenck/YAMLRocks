@@ -35,7 +35,6 @@ mod tests;
 pub(crate) use differential::{compare_with_decoder, options_at, Comparison, DecodeOptions};
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 use crate::parser::pull::{node_start, Event, EventKind, NodeProperties, Parser};
 use crate::parser::ParseOptions;
@@ -45,8 +44,8 @@ use crate::scanner::{ScalarStyle, Span};
 use super::key_signature::{KeySigning, MappingBuilder, Node, SequenceBuilder};
 use super::merge::apply_merge_keys;
 use super::{
-    count_nodes, expand_tag, extra_document, resolve_scalar, tagged_empty_node, too_many_nodes,
-    unknown_alias, yaml_11_warning, DecodeError, DecodeErrorKind, KeyRules, TagHandles, Value,
+    expand_tag, extra_document, resolve_scalar, tagged_empty_node, too_many_nodes, unknown_alias,
+    yaml_11_warning, Anchors, DecodeError, DecodeErrorKind, KeyRules, TagHandles, Value,
     WarnOptions, MAX_NODES,
 };
 
@@ -95,9 +94,17 @@ pub(crate) fn decode_collecting(
 /// a scanner error further on can take its place. A single-document load
 /// reports the second document this finds, when the scan fails.
 fn extra_document_check(input: &str, schema: Schema) -> Option<DecodeError> {
-    Decoder::new(input, Rules::extra_document_check(schema))
-        .decode_stream()
-        .err()
+    match Decoder::new(input, Rules::extra_document_check(schema)).decode_stream() {
+        Err(error) => Some(error),
+        // Only the error counts. A document read in full can be as deep as
+        // the nesting cap, so it drops without recursing.
+        Ok(documents) => {
+            documents
+                .into_iter()
+                .for_each(crate::stack::drop_value_tree);
+            None
+        }
+    }
 }
 
 /// What a decode does beyond building the values: the schema scalars resolve
@@ -131,9 +138,8 @@ impl Rules {
 struct Decoder<'input> {
     parser: Parser<'input>,
     rules: Rules,
-    /// Each anchor of the current document, with its value and node count,
-    /// so an alias is an O(1) budget check instead of a walk of the subtree.
-    anchors: HashMap<String, (Value<'input>, usize)>,
+    /// Each anchor of the current document.
+    anchors: Anchors<'input>,
     /// The `%TAG` handles of the current document, to expand tags with.
     tag_handles: TagHandles,
     /// Signs the keys the duplicate-key check compares, as they are decoded.
@@ -153,7 +159,7 @@ impl<'input> Decoder<'input> {
         Self {
             parser: Parser::new(input).with_options(ParseOptions::for_schema(rules.schema)),
             rules,
-            anchors: HashMap::new(),
+            anchors: Anchors::default(),
             tag_handles: TagHandles::new(),
             signing: KeySigning::new(rules.keys.checks_duplicates()),
             warnings: Vec::new(),
@@ -196,7 +202,23 @@ impl<'input> Decoder<'input> {
 
     fn decode_stream(&mut self) -> Result<Vec<Value<'input>>, DecodeError> {
         let mut documents = Vec::new();
+        match self.decode_documents(&mut documents) {
+            Ok(()) => Ok(documents),
+            Err(error) => {
+                // A document decoded before the error can be as deep as the
+                // nesting cap, and no guard covers the stack out here, so it
+                // drops without recursing.
+                documents
+                    .into_iter()
+                    .for_each(crate::stack::drop_value_tree);
+                Err(error)
+            }
+        }
+    }
 
+    /// Decode each document of the stream into `documents`, up to the end or
+    /// the first error.
+    fn decode_documents(&mut self, documents: &mut Vec<Value<'input>>) -> Result<(), DecodeError> {
         loop {
             // A second document is refused where it starts, before anything
             // in it, its directives included, is read.
@@ -209,7 +231,7 @@ impl<'input> Decoder<'input> {
             let event = self.next_event()?;
             match event.kind {
                 EventKind::StreamStart => {}
-                EventKind::StreamEnd => return Ok(documents),
+                EventKind::StreamEnd => return Ok(()),
                 EventKind::DocumentStart { directives, .. } => {
                     self.tag_handles = directives.map(|d| d.tag_handles).unwrap_or_default();
 
@@ -292,8 +314,7 @@ impl<'input> Decoder<'input> {
         // An anchor binds once its node is complete, so a collection cannot
         // hold an alias to itself.
         if let Some(anchor) = anchor {
-            let size = count_nodes(&node.value);
-            self.anchors.insert(anchor, (node.value.clone(), size));
+            self.anchors.bind(anchor, &node.value);
         }
         Ok(node)
     }
@@ -347,15 +368,15 @@ impl<'input> Decoder<'input> {
     /// A copy of the node an alias names, charged to the node budget before
     /// it is made, so an alias bomb is refused without allocating it.
     fn alias(&mut self, name: &str, span: Span) -> Result<Node<'input>, DecodeError> {
-        let Some((value, size)) = self.anchors.get(name) else {
+        let Some(size) = self.anchors.size(name) else {
             return Err(unknown_alias(name, span));
         };
 
-        self.nodes = self.nodes.saturating_add(*size);
+        self.nodes = self.nodes.saturating_add(size);
         if self.nodes > MAX_NODES {
             return Err(too_many_nodes(span));
         }
-        let value = value.clone();
+        let value = self.anchors.copy(name).expect("anchor present");
         Ok(self.signing.node(value))
     }
 
@@ -375,17 +396,17 @@ impl<'input> Decoder<'input> {
             }
 
             let key_span = single_pair_key.unwrap_or_else(|| key_start(&event));
-            let key = match single_pair_key {
+            let mut key = match single_pair_key {
                 Some(_) => self.decode_node(event)?,
                 None => self.decode_key(event)?,
             };
-            let value_event = self.next_event()?;
-            let value = self.decode_node(value_event)?;
+            let value = self.decode_next();
+            let mut value = crate::stack::release_on_error(value, [&mut key.value])?;
 
             // Checked once the value is read, as today's decoder does, so an
             // error inside the value wins.
             let rules = self.rules.keys;
-            rules.reject_complex_key(&key.value, key_span)?;
+            rules.reject_complex_key(&mut key.value, &mut value.value, key_span)?;
             match single_pair_key {
                 Some(_) => mapping.push_unchecked(key, value),
                 None => mapping.push_checked(
@@ -409,6 +430,14 @@ impl<'input> Decoder<'input> {
         key
     }
 
+    /// Decode the node the next event starts, as one fallible step for a
+    /// caller holding a key to release when it fails.
+    #[inline]
+    fn decode_next(&mut self) -> Result<Node<'input>, DecodeError> {
+        let event = self.next_event()?;
+        self.decode_node(event)
+    }
+
     /// The items of a sequence, up to its end. A flow collection item that
     /// turns out to be the key of a single pair (`[[a]: b]`) is followed by
     /// a [`EventKind::RetroactivePair`], its value and the pair's end, and
@@ -422,16 +451,20 @@ impl<'input> Decoder<'input> {
             match event.kind {
                 EventKind::SequenceEnd => return Ok(sequence.finish(&mut self.signing)),
                 EventKind::RetroactivePair => {
-                    let key = sequence.pop().expect("a retroactive pair follows its key");
-                    let value_event = self.next_event()?;
-                    let value = self.decode_node(value_event)?;
+                    let mut key = sequence.pop().expect("a retroactive pair follows its key");
+                    let value = self.decode_next();
+                    let mut value = crate::stack::release_on_error(value, [&mut key.value])?;
 
-                    let end = self.next_event()?;
+                    let end = self.next_event();
+                    let end =
+                        crate::stack::release_on_error(end, [&mut key.value, &mut value.value])?;
                     debug_assert!(matches!(end.kind, EventKind::MappingEnd));
 
-                    self.rules
-                        .keys
-                        .reject_complex_key(&key.value, last_item_start)?;
+                    self.rules.keys.reject_complex_key(
+                        &mut key.value,
+                        &mut value.value,
+                        last_item_start,
+                    )?;
                     sequence.push(self.signing.single_pair(key, value));
                 }
                 _ => {

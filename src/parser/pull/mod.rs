@@ -66,9 +66,9 @@ mod decoder_events;
 mod differential;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
-pub(crate) use differential::{compare_with_decoder, Comparison};
+pub(crate) use differential::{compare_with_decoder, is_stricter, Comparison};
 
 use std::borrow::Cow;
 
@@ -137,20 +137,22 @@ pub(crate) enum EventKind<'input> {
     },
 
     /// A mapping. `single_pair` marks the `key: value` entry of a flow
-    /// sequence (`[a: b]`), which has no braces of its own. `explicit_key`
-    /// marks a node written as a mapping key after `?`.
+    /// sequence (`[a: b]`), which has no braces of its own. `explicit_key`,
+    /// here and on every node, is where the `?` stands when the node is a
+    /// mapping key written after one: a reader reports a problem with the
+    /// key there, as the decoder does.
     MappingStart {
         properties: NodeProperties,
         flow: bool,
         single_pair: bool,
-        explicit_key: bool,
+        explicit_key: Option<Span>,
     },
     MappingEnd,
 
     SequenceStart {
         properties: NodeProperties,
         flow: bool,
-        explicit_key: bool,
+        explicit_key: Option<Span>,
     },
     SequenceEnd,
 
@@ -160,13 +162,13 @@ pub(crate) enum EventKind<'input> {
         value: Cow<'input, str>,
         style: ScalarStyle,
         properties: NodeProperties,
-        explicit_key: bool,
+        explicit_key: Option<Span>,
     },
 
     /// An alias. It never has properties of its own.
     Alias {
         name: String,
-        explicit_key: bool,
+        explicit_key: Option<Span>,
     },
 
     /// The flow collection that just closed is the key of a single-pair
@@ -331,8 +333,8 @@ pub(crate) struct Parser<'input> {
     states: SmallVec<[State; 32]>,
     /// An event already produced, handed out by the next call.
     queued: Option<Event<'input>>,
-    /// Whether the next node is a key written after `?`.
-    next_is_explicit_key: bool,
+    /// Where the `?` is, when the next node is a key written after one.
+    next_explicit_key: Option<Span>,
     /// The `%TAG` handles of the current document.
     tag_handles: TagHandles,
     /// How many collections are open, which is the nesting depth of the next
@@ -350,7 +352,7 @@ impl<'input> Parser<'input> {
             state: State::StreamStart,
             states: SmallVec::new(),
             queued: None,
-            next_is_explicit_key: false,
+            next_explicit_key: None,
             tag_handles: TagHandles::new(),
             depth: 0,
         }
@@ -372,16 +374,56 @@ impl<'input> Parser<'input> {
     /// or `error` when there is none. Leaves the parser at the end of the
     /// input; call it once, on the error path only.
     pub(crate) fn prefer_scan_error(&mut self, error: ScanError) -> ScanError {
+        self.later_scan_error().unwrap_or(error)
+    }
+
+    /// The scanner error the old pipeline reports instead of an error this
+    /// parser or its caller raised partway through the stream, if there is
+    /// one: the first scanner error in the rest of the input. `None` when the
+    /// error came from the scanner itself, or the rest scans cleanly. Leaves
+    /// the parser at the end of the input; call it once, on the error path
+    /// only. See [`Self::prefer_scan_error`].
+    pub(crate) fn later_scan_error(&mut self) -> Option<ScanError> {
         if self.scan_failed {
-            return error;
+            return None;
         }
 
         self.peeked = None;
         loop {
             match self.scanner.next_token() {
-                Err(scan_error) => return scan_error,
-                Ok(token) if matches!(token.kind, TokenKind::StreamEnd) => return error,
+                Err(scan_error) => return Some(scan_error),
+                Ok(token) if matches!(token.kind, TokenKind::StreamEnd) => return None,
                 Ok(_) => {}
+            }
+        }
+    }
+
+    /// Where the next document starts, when one follows: its `---`, the
+    /// first directive in front of it, or the first token of its root node.
+    /// Call it between documents only, right after a `DocumentEnd`.
+    ///
+    /// It checks nothing about the document, its directives included, so a
+    /// single-document load can refuse a second document before anything in
+    /// it is read, as the decoder does. It skips the stray `...` markers the
+    /// next event would skip anyway. Any other token, such as the end of the
+    /// stream, is no document start: the next event deals with it.
+    pub(crate) fn next_document_start(&mut self) -> Result<Option<Span>, ScanError> {
+        debug_assert_eq!(self.state, State::DocumentStart, "not between documents");
+
+        loop {
+            match self.peek()? {
+                Next::DocumentEnd => self.skip(),
+                Next::DocumentStart
+                | Next::Directive
+                | Next::Scalar
+                | Next::Alias
+                | Next::Anchor
+                | Next::Tag
+                | Next::BlockMappingStart
+                | Next::BlockSequenceStart
+                | Next::FlowMappingStart
+                | Next::FlowSequenceStart => return Ok(Some(self.peek_span())),
+                _ => return Ok(None),
             }
         }
     }
@@ -684,7 +726,7 @@ impl<'input> Parser<'input> {
         match self.peek()? {
             Next::Key { explicit } => {
                 self.skip();
-                self.next_is_explicit_key = explicit;
+                self.next_explicit_key = explicit.then_some(span);
                 self.states.push(State::BlockMappingValue);
                 // Like a value, an explicit key may be a sequence at the
                 // `?`'s own indent (`?\n- a`).
@@ -749,7 +791,7 @@ impl<'input> Parser<'input> {
             _ if comma_owed => Err(ScanError::new(MISSING_COMMA_MESSAGE, span)),
             Next::Key { explicit } => {
                 self.skip();
-                self.next_is_explicit_key = explicit;
+                self.next_explicit_key = explicit.then_some(span);
                 self.state = State::FlowPairKey;
                 Ok(Some(single_pair_start(span)))
             }
@@ -831,7 +873,7 @@ impl<'input> Parser<'input> {
             _ if comma_owed => Err(ScanError::new(MISSING_COMMA_MESSAGE, span)),
             Next::Key { explicit } => {
                 self.skip();
-                self.next_is_explicit_key = explicit;
+                self.next_explicit_key = explicit.then_some(span);
                 self.states.push(State::FlowMappingValue);
                 self.parse_node(explicit).map(Some)
             }
@@ -1053,8 +1095,8 @@ impl<'input> Parser<'input> {
         )
     }
 
-    fn take_explicit_key(&mut self) -> bool {
-        std::mem::take(&mut self.next_is_explicit_key)
+    fn take_explicit_key(&mut self) -> Option<Span> {
+        self.next_explicit_key.take()
     }
 
     fn pop_state(&mut self) {
@@ -1111,7 +1153,7 @@ fn new_properties(span: Span) -> Box<Properties> {
 }
 
 /// Where a node starts: at its properties, if it has any.
-fn node_start(event: &Event<'_>) -> Span {
+pub(crate) fn node_start(event: &Event<'_>) -> Span {
     let properties = match &event.kind {
         EventKind::Scalar { properties, .. }
         | EventKind::MappingStart { properties, .. }
@@ -1128,7 +1170,7 @@ fn single_pair_start<'input>(span: Span) -> Event<'input> {
             properties: None,
             flow: true,
             single_pair: true,
-            explicit_key: false,
+            explicit_key: None,
         },
         span,
     )

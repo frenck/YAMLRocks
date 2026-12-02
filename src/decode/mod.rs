@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 pub(crate) mod merge;
+pub(crate) mod pull;
 
 use crate::parser::validate::{self, MAX_DEPTH};
 use crate::parser::{Event, EventKind, ParseOptions, Parser};
@@ -37,7 +38,7 @@ pub fn decode_with(
 /// Which non-fatal diagnostics the decoder should collect for the caller to log.
 /// Each is off by default and has no effect on the returned values, only on the
 /// accompanying warning list.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct WarnOptions {
     /// Report each repeated mapping key (last value still wins).
     pub duplicate_keys: bool,
@@ -76,11 +77,13 @@ pub fn decode_collecting(
     };
 
     let mut decoder = Decoder::new(schema);
-    decoder.duplicate_keys_error = duplicate_keys_error;
-    decoder.reject_complex_keys = reject_complex_keys;
+    decoder.key_rules = KeyRules {
+        duplicate_keys_error,
+        duplicate_keys_warn: warn.duplicate_keys,
+        reject_complex_keys,
+    };
     decoder.resolve_timestamps = resolve_timestamps;
     decoder.single_document = single_document;
-    decoder.duplicate_keys_warn = warn.duplicate_keys;
     decoder.yaml_11_warn = warn.yaml_1_1;
     // The decoder moves each scalar's text straight out of its event into the
     // value tree as it goes, so it borrows the events mutably; there is no
@@ -377,6 +380,250 @@ pub(crate) fn expand_tag(tag: &str, handles: &TagHandles) -> String {
     tag.to_owned()
 }
 
+/// The error for an alias whose anchor is not defined (yet) in its document.
+fn unknown_alias(name: &str, span: Span) -> DecodeError {
+    DecodeError {
+        kind: DecodeErrorKind::Parse,
+        message: format!("unknown alias: *{name}"),
+        span,
+    }
+}
+
+/// The error for a second document in a single-document load, at `span`,
+/// where that document starts.
+fn extra_document(span: Span) -> DecodeError {
+    DecodeError {
+        kind: DecodeErrorKind::ExtraDocument,
+        message: EXTRA_DOCUMENT_MESSAGE.to_owned(),
+        span,
+    }
+}
+
+/// The value of an empty node with a `tag` (`foo: !!str,`, `!!str : bar`): an
+/// empty scalar under that tag, so `!!str` yields "" and the others null.
+/// `saw_merge` is set when the tag is `!!merge`.
+fn tagged_empty_node(schema: Schema, tag: &str, saw_merge: &mut bool) -> Value<'static> {
+    let resolved = match schema.classify("", ScalarStyle::Plain, Some(tag)) {
+        ScalarKind::Null => Value::Null,
+        ScalarKind::Bool(b) => Value::Bool(b),
+        ScalarKind::Int(i) => Value::Int(i),
+        // Unreachable for the empty value, but kept for exhaustiveness.
+        ScalarKind::BigInt => Value::String(Cow::Borrowed("")),
+        ScalarKind::Float(f) => Value::Float(f),
+        ScalarKind::Str => Value::String(Cow::Borrowed("")),
+        // An empty node tagged `!!merge` is a merge marker, so record it for
+        // the merge post-pass just like the plain `<<`.
+        ScalarKind::Merge => {
+            *saw_merge = true;
+            merge::merge_key_marker()
+        }
+    };
+    with_custom_tag(Some(tag), resolved)
+}
+
+/// The diagnostic for a scalar whose type differs between YAML 1.1 and 1.2,
+/// if `text` is one, for a migration to find.
+fn yaml_11_warning(
+    schema: Schema,
+    text: &str,
+    style: ScalarStyle,
+    tag: Option<&str>,
+    span: Span,
+) -> Option<String> {
+    let (t11, t12) = crate::resolver::yaml_11_divergence(schema, text, style, tag)?;
+    Some(format!(
+        "YAML 1.1 syntax '{text}' resolves as {t11} in 1.1 but {t12} in 1.2 \
+         at line {}, column {}",
+        span.line + 1,
+        span.column + 1
+    ))
+}
+
+/// Resolve a scalar's text, written in `style` under the expanded `tag`, to
+/// its value. The text moves into the value instead of being copied. A plain,
+/// untagged string becomes a date or datetime when `resolve_timestamps` is
+/// on, and `saw_merge` is set when the scalar is a merge key.
+fn resolve_scalar<'input>(
+    schema: Schema,
+    resolve_timestamps: bool,
+    text: Cow<'input, str>,
+    style: ScalarStyle,
+    tag: Option<&str>,
+    saw_merge: &mut bool,
+) -> Value<'input> {
+    let value = match schema.classify(&text, style, tag) {
+        ScalarKind::Null => Value::Null,
+        ScalarKind::Bool(b) => Value::Bool(b),
+        ScalarKind::Int(i) => Value::Int(i),
+        // A non-decimal big integer (`0xFF...`) is normalized to its decimal
+        // text so the `BigInt` payload stays decimal for Python/JSON/emit; a
+        // decimal one keeps its original text.
+        ScalarKind::BigInt => match crate::resolver::big_int_to_decimal(&text) {
+            Some(decimal) => Value::BigInt(Cow::Owned(decimal)),
+            None => Value::BigInt(text),
+        },
+        ScalarKind::Float(f) => Value::Float(f),
+        // A plain, untagged string resolves to a date/datetime when timestamp
+        // resolution is on (PyYAML compat, or the explicit opt-in). A quoted
+        // scalar or a tagged one keeps its string form, matching PyYAML
+        // (quoting means "explicitly a string").
+        ScalarKind::Str if resolve_timestamps && style == ScalarStyle::Plain && tag.is_none() => {
+            match crate::resolver::timestamp::parse(&text) {
+                Some(ts) => Value::Timestamp(ts),
+                None => Value::String(text),
+            }
+        }
+        ScalarKind::Str => Value::String(text),
+        ScalarKind::Merge => {
+            *saw_merge = true;
+            merge::merge_key_marker()
+        }
+    };
+
+    // Preserve custom (application) tags so the FFI layer can apply a tag
+    // handler or pass them through as `YAMLRocksTag` objects.
+    with_custom_tag(tag, value)
+}
+
+/// Wrap a value in its tag when the tag is a custom (application) one. A
+/// core-schema tag has already done its work (or, on a collection, has none
+/// to do), so the value stays bare.
+fn with_custom_tag<'input>(tag: Option<&str>, value: Value<'input>) -> Value<'input> {
+    match tag {
+        Some(tag) if is_custom_tag(tag) => Value::Tagged(tag.to_owned(), Box::new(value)),
+        _ => value,
+    }
+}
+
+/// The rules a decoder holds each mapping key to on top of the grammar: the
+/// opt-in duplicate-key and complex-key checks.
+#[derive(Clone, Copy, Default)]
+struct KeyRules {
+    /// Reject a mapping that repeats a key, rather than keeping the last value.
+    duplicate_keys_error: bool,
+    /// Collect a non-fatal diagnostic for each repeated key (last value still
+    /// wins), for the caller to log. Mutually meaningful only when
+    /// `duplicate_keys_error` is off.
+    duplicate_keys_warn: bool,
+    /// Reject a collection (mapping or sequence) used as a mapping key, rather
+    /// than converting it to a hashable Python value (`OPT_REJECT_COMPLEX_KEYS`).
+    reject_complex_keys: bool,
+}
+
+impl KeyRules {
+    /// If duplicate-key checking is enabled, error when `key` was already seen
+    /// in this mapping, or in warn mode add a diagnostic to `warnings`. `seen`
+    /// holds an injective signature of every prior key, so membership is O(1)
+    /// (a linear scan made a large mapping quadratic). The merge key `<<` is
+    /// exempt: repeating it is how multiple mappings are merged.
+    fn check_duplicate_key(
+        self,
+        seen: &mut HashSet<String>,
+        key: &Value<'_>,
+        span: Span,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), DecodeError> {
+        // With neither reporting mode on, skip the signature work entirely.
+        if is_merge_key(key) || !(self.duplicate_keys_error || self.duplicate_keys_warn) {
+            return Ok(());
+        }
+        // `insert` returns true when the key is new; a false means a duplicate.
+        // Use the Python-equality signature so `1`/`1.0`/`True` collide the way
+        // they will once the mapping is a `dict`.
+        if seen.insert(python_dup_key_sig(key)) {
+            return Ok(());
+        }
+        let name = match key {
+            Value::String(s) => s.as_ref().to_owned(),
+            other => format!("{other:?}"),
+        };
+        if self.duplicate_keys_error {
+            return Err(DecodeError {
+                kind: DecodeErrorKind::DuplicateKey,
+                message: format!("duplicate mapping key: {name}"),
+                span,
+            });
+        }
+        // Warn mode: keep last-wins but record a diagnostic for the caller to log.
+        warnings.push(format!(
+            "duplicate mapping key '{name}' at line {}, column {}; keeping the last value",
+            span.line + 1,
+            span.column + 1
+        ));
+        Ok(())
+    }
+
+    /// When `OPT_REJECT_COMPLEX_KEYS` is set, reject a collection (mapping or
+    /// sequence) used as a mapping key with a located [`DecodeErrorKind::ComplexKey`]
+    /// error, instead of letting the FFI layer convert it to a hashable Python
+    /// value. A complex key is valid YAML (so this is off by default), but a
+    /// consumer whose data model is scalar-keyed (such as a config loader) can opt
+    /// in to catch it early, with a precise location, and render its own message.
+    /// The most common trigger is an unquoted whole-value template like
+    /// `key: {{ x }}`, which YAML reads as a mapping-with-a-mapping-key.
+    fn reject_complex_key(self, key: &Value<'_>, span: Span) -> Result<(), DecodeError> {
+        if !self.reject_complex_keys {
+            return Ok(());
+        }
+        let kind = match key {
+            Value::Mapping(_) => "a mapping",
+            Value::Sequence(_) => "a sequence",
+            _ => return Ok(()),
+        };
+        Err(complex_key(kind, span))
+    }
+}
+
+/// A signature for a mapping key that collapses keys Python treats as equal:
+/// `1`, `1.0`, and `True` are one `dict` key, so a document with all three
+/// silently overwrites down to one entry. This mirrors Python's `==`/`hash`
+/// (unlike [`merge::key_sig`], which is type-distinct for merge semantics), so
+/// `OPT_DUPLICATE_KEYS_ERROR` catches a collision that only shows up once the
+/// mapping becomes a `dict`.
+fn python_dup_key_sig(value: &Value<'_>) -> String {
+    match value {
+        Value::Null => "null".to_owned(),
+        // Python: `True == 1`, `False == 0` (equal and same hash), so a bool
+        // collides with the matching integer.
+        Value::Bool(b) => format!("n:{}", i64::from(*b)),
+        Value::Int(i) => format!("n:{i}"),
+        Value::BigInt(s) => format!("n:{s}"),
+        Value::Float(f) => float_dup_sig(*f),
+        Value::String(s) => format!("s:{}:{s}", s.len()),
+        // A `date` and a `datetime` are distinct Python values (and unequal),
+        // and their ISO renderings differ, so the ISO text is a faithful
+        // equality key.
+        Value::Timestamp(ts) => format!("ts:{}", ts.to_iso()),
+        Value::Tagged(tag, inner) => {
+            format!("t:{tag}:{}", python_dup_key_sig(inner))
+        }
+        Value::Sequence(items) => {
+            let inner: Vec<String> = items.iter().map(python_dup_key_sig).collect();
+            format!("seq:[{}]", inner.join(","))
+        }
+        Value::Mapping(pairs) => {
+            let inner: Vec<String> = pairs
+                .iter()
+                .map(|(k, v)| format!("{}={}", python_dup_key_sig(k), python_dup_key_sig(v)))
+                .collect();
+            format!("map:{{{}}}", inner.join(","))
+        }
+    }
+}
+
+/// An integral, in-range float shares a signature with the equal integer
+/// (`1.0` collides with `1`); any other float keys off its bit pattern.
+fn float_dup_sig(f: f64) -> String {
+    if f.is_finite()
+        && f.fract() == 0.0
+        && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&f)
+    {
+        format!("n:{}", f as i64)
+    } else {
+        format!("f:{}", f.to_bits())
+    }
+}
+
 struct Decoder<'input> {
     /// The scalar-resolution schema (1.2, 1.1, or 1.1-PyYAML).
     schema: Schema,
@@ -384,11 +631,8 @@ struct Decoder<'input> {
     // an alias is an O(1) budget check instead of re-walking the subtree on
     // every reference (which also speeds up rejecting an alias bomb).
     anchors: HashMap<String, (Value<'input>, usize)>,
-    /// Reject a mapping that repeats a key, rather than keeping the last value.
-    duplicate_keys_error: bool,
-    /// Reject a collection (mapping or sequence) used as a mapping key, rather
-    /// than converting it to a hashable Python value (`OPT_REJECT_COMPLEX_KEYS`).
-    reject_complex_keys: bool,
+    /// The opt-in duplicate-key and complex-key checks.
+    key_rules: KeyRules,
     /// Resolve a plain, untagged scalar matching a timestamp shape to a
     /// date/datetime (`OPT_TIMESTAMPS` or `OPT_PYYAML_COMPAT`), rather than a
     /// string. Off by default (YAML 1.2 has no implicit timestamp type).
@@ -396,10 +640,6 @@ struct Decoder<'input> {
     /// Reject a second document in the stream (`OPT_PYYAML_COMPAT`), rather than
     /// decoding it for a caller that only keeps the first.
     single_document: bool,
-    /// Collect a non-fatal diagnostic for each repeated key (last value still
-    /// wins), for the caller to log. Mutually meaningful only when
-    /// `duplicate_keys_error` is off.
-    duplicate_keys_warn: bool,
     /// Collect a diagnostic for each plain scalar whose 1.1 and 1.2 types differ
     /// (1.1-only syntax), for a migration to surface. Already gated on 1.1 mode
     /// by the caller.
@@ -427,11 +667,9 @@ impl<'input> Decoder<'input> {
         Self {
             schema,
             anchors: HashMap::new(),
-            duplicate_keys_error: false,
-            reject_complex_keys: false,
+            key_rules: KeyRules::default(),
             resolve_timestamps: false,
             single_document: false,
-            duplicate_keys_warn: false,
             yaml_11_warn: false,
             warnings: Vec::new(),
             tag_handles: HashMap::new(),
@@ -442,121 +680,20 @@ impl<'input> Decoder<'input> {
         }
     }
 
-    /// A signature for a mapping key that collapses keys Python treats as equal:
-    /// `1`, `1.0`, and `True` are one `dict` key, so a document with all three
-    /// silently overwrites down to one entry. This mirrors Python's `==`/`hash`
-    /// (unlike [`merge::key_sig`], which is type-distinct for merge semantics), so
-    /// `OPT_DUPLICATE_KEYS_ERROR` catches a collision that only shows up once the
-    /// mapping becomes a `dict`.
-    fn python_dup_key_sig(value: &Value<'input>) -> String {
-        match value {
-            Value::Null => "null".to_owned(),
-            // Python: `True == 1`, `False == 0` (equal and same hash), so a bool
-            // collides with the matching integer.
-            Value::Bool(b) => format!("n:{}", i64::from(*b)),
-            Value::Int(i) => format!("n:{i}"),
-            Value::BigInt(s) => format!("n:{s}"),
-            Value::Float(f) => Self::float_dup_sig(*f),
-            Value::String(s) => format!("s:{}:{s}", s.len()),
-            // A `date` and a `datetime` are distinct Python values (and unequal),
-            // and their ISO renderings differ, so the ISO text is a faithful
-            // equality key.
-            Value::Timestamp(ts) => format!("ts:{}", ts.to_iso()),
-            Value::Tagged(tag, inner) => {
-                format!("t:{tag}:{}", Self::python_dup_key_sig(inner))
-            }
-            Value::Sequence(items) => {
-                let inner: Vec<String> = items.iter().map(Self::python_dup_key_sig).collect();
-                format!("seq:[{}]", inner.join(","))
-            }
-            Value::Mapping(pairs) => {
-                let inner: Vec<String> = pairs
-                    .iter()
-                    .map(|(k, v)| {
-                        format!(
-                            "{}={}",
-                            Self::python_dup_key_sig(k),
-                            Self::python_dup_key_sig(v)
-                        )
-                    })
-                    .collect();
-                format!("map:{{{}}}", inner.join(","))
-            }
-        }
-    }
-
-    /// An integral, in-range float shares a signature with the equal integer
-    /// (`1.0` collides with `1`); any other float keys off its bit pattern.
-    fn float_dup_sig(f: f64) -> String {
-        if f.is_finite()
-            && f.fract() == 0.0
-            && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&f)
-        {
-            format!("n:{}", f as i64)
-        } else {
-            format!("f:{}", f.to_bits())
-        }
-    }
-
-    /// If duplicate-key checking is enabled, error when `key` was already seen in
-    /// this mapping. `seen` holds an injective signature of every prior key, so
-    /// membership is O(1) (a linear scan made a large mapping quadratic). The
-    /// merge key `<<` is exempt: repeating it is how multiple mappings are merged.
+    /// See [`KeyRules::check_duplicate_key`].
     fn check_duplicate_key(
         &mut self,
         seen: &mut HashSet<String>,
         key: &Value<'input>,
         span: Span,
     ) -> Result<(), DecodeError> {
-        // The merge key `<<` is exempt: repeating it is how multiple mappings
-        // merge. With neither reporting mode on, skip the signature work entirely.
-        if is_merge_key(key) || !(self.duplicate_keys_error || self.duplicate_keys_warn) {
-            return Ok(());
-        }
-        // `insert` returns true when the key is new; a false means a duplicate.
-        // Use the Python-equality signature so `1`/`1.0`/`True` collide the way
-        // they will once the mapping is a `dict`.
-        if seen.insert(Self::python_dup_key_sig(key)) {
-            return Ok(());
-        }
-        let name = match key {
-            Value::String(s) => s.as_ref().to_owned(),
-            other => format!("{other:?}"),
-        };
-        if self.duplicate_keys_error {
-            return Err(DecodeError {
-                kind: DecodeErrorKind::DuplicateKey,
-                message: format!("duplicate mapping key: {name}"),
-                span,
-            });
-        }
-        // Warn mode: keep last-wins but record a diagnostic for the caller to log.
-        self.warnings.push(format!(
-            "duplicate mapping key '{name}' at line {}, column {}; keeping the last value",
-            span.line + 1,
-            span.column + 1
-        ));
-        Ok(())
+        self.key_rules
+            .check_duplicate_key(seen, key, span, &mut self.warnings)
     }
 
-    /// When `OPT_REJECT_COMPLEX_KEYS` is set, reject a collection (mapping or
-    /// sequence) used as a mapping key with a located [`DecodeErrorKind::ComplexKey`]
-    /// error, instead of letting the FFI layer convert it to a hashable Python
-    /// value. A complex key is valid YAML (so this is off by default), but a
-    /// consumer whose data model is scalar-keyed (such as a config loader) can opt
-    /// in to catch it early, with a precise location, and render its own message.
-    /// The most common trigger is an unquoted whole-value template like
-    /// `key: {{ x }}`, which YAML reads as a mapping-with-a-mapping-key.
+    /// See [`KeyRules::reject_complex_key`].
     fn reject_complex_key(&self, key: &Value<'input>, span: Span) -> Result<(), DecodeError> {
-        if !self.reject_complex_keys {
-            return Ok(());
-        }
-        let kind = match key {
-            Value::Mapping(_) => "a mapping",
-            Value::Sequence(_) => "a sequence",
-            _ => return Ok(()),
-        };
-        Err(complex_key(kind, span))
+        self.key_rules.reject_complex_key(key, span)
     }
 
     /// Account for `count` newly created nodes, erroring if the budget is
@@ -662,11 +799,7 @@ impl<'input> Decoder<'input> {
             return Ok(());
         }
 
-        Err(DecodeError {
-            kind: DecodeErrorKind::ExtraDocument,
-            message: EXTRA_DOCUMENT_MESSAGE.to_owned(),
-            span,
-        })
+        Err(extra_document(span))
     }
 
     /// Decode a node, enforcing the recursion-depth limit around the actual work
@@ -759,26 +892,7 @@ impl<'input> Decoder<'input> {
             ) || (allow_indentless_seq
                 && matches!(events[self.pos].kind, EventKind::SequenceEntry));
             if !is_node {
-                let resolved = match self.schema.classify("", ScalarStyle::Plain, Some(tag)) {
-                    ScalarKind::Null => Value::Null,
-                    ScalarKind::Bool(b) => Value::Bool(b),
-                    ScalarKind::Int(i) => Value::Int(i),
-                    // Unreachable for the empty value, but kept for exhaustiveness.
-                    ScalarKind::BigInt => Value::String(Cow::Borrowed("")),
-                    ScalarKind::Float(f) => Value::Float(f),
-                    ScalarKind::Str => Value::String(Cow::Borrowed("")),
-                    // An empty node tagged `!!merge` is a merge marker, so
-                    // record it for the merge post-pass just like the plain `<<`.
-                    ScalarKind::Merge => {
-                        self.saw_merge = true;
-                        merge::merge_key_marker()
-                    }
-                };
-                let value = if is_custom_tag(tag) {
-                    Value::Tagged(tag.clone(), Box::new(resolved))
-                } else {
-                    resolved
-                };
+                let value = tagged_empty_node(self.schema, tag, &mut self.saw_merge);
                 if let Some(anchor) = current_anchor {
                     self.anchors
                         .insert(anchor, (value.clone(), count_nodes(&value)));
@@ -797,90 +911,35 @@ impl<'input> Decoder<'input> {
                 // re-allocating, then move the text straight into the string
                 // case instead of cloning it.
                 let text = take_scalar(events, pos);
+                let tag = current_tag.as_deref();
                 if self.yaml_11_warn {
-                    if let Some((t11, t12)) = crate::resolver::yaml_11_divergence(
-                        self.schema,
-                        &text,
-                        style,
-                        current_tag.as_deref(),
-                    ) {
-                        let span = events[pos].span;
-                        self.warnings.push(format!(
-                            "YAML 1.1 syntax '{text}' resolves as {t11} in 1.1 but {t12} in 1.2 \
-                             at line {}, column {}",
-                            span.line + 1,
-                            span.column + 1
-                        ));
+                    let span = events[pos].span;
+                    if let Some(warning) = yaml_11_warning(self.schema, &text, style, tag, span) {
+                        self.warnings.push(warning);
                     }
                 }
-                let value = match self.schema.classify(&text, style, current_tag.as_deref()) {
-                    ScalarKind::Null => Value::Null,
-                    ScalarKind::Bool(b) => Value::Bool(b),
-                    ScalarKind::Int(i) => Value::Int(i),
-                    // A non-decimal big integer (`0xFF...`) is normalized to its
-                    // decimal text so the `BigInt` payload stays decimal for
-                    // Python/JSON/emit; a decimal one keeps its original text.
-                    ScalarKind::BigInt => match crate::resolver::big_int_to_decimal(&text) {
-                        Some(decimal) => Value::BigInt(Cow::Owned(decimal)),
-                        None => Value::BigInt(text),
-                    },
-                    ScalarKind::Float(f) => Value::Float(f),
-                    // A plain, untagged string resolves to a date/datetime when
-                    // timestamp resolution is on (PyYAML compat, or the explicit
-                    // opt-in). A quoted scalar or a tagged one keeps its string
-                    // form, matching PyYAML (quoting means "explicitly a string").
-                    ScalarKind::Str
-                        if self.resolve_timestamps
-                            && style == ScalarStyle::Plain
-                            && current_tag.is_none() =>
-                    {
-                        match crate::resolver::timestamp::parse(&text) {
-                            Some(ts) => Value::Timestamp(ts),
-                            None => Value::String(text),
-                        }
-                    }
-                    ScalarKind::Str => Value::String(text),
-                    ScalarKind::Merge => {
-                        self.saw_merge = true;
-                        merge::merge_key_marker()
-                    }
-                };
-                // Preserve custom (application) tags so the FFI layer can apply
-                // a tag handler or pass them through as `YAMLRocksTag` objects.
-                match &current_tag {
-                    Some(tag) if is_custom_tag(tag) => Value::Tagged(tag.clone(), Box::new(value)),
-                    _ => value,
-                }
+                resolve_scalar(
+                    self.schema,
+                    self.resolve_timestamps,
+                    text,
+                    style,
+                    tag,
+                    &mut self.saw_merge,
+                )
             }
 
             EventKind::MappingStart { flow } => {
                 let flow = *flow;
                 self.pos += 1;
                 let mapping = self.decode_mapping(events, flow)?;
-                if let Some(ref tag) = current_tag {
-                    if is_custom_tag(tag) {
-                        Value::Tagged(tag.clone(), Box::new(Value::Mapping(mapping)))
-                    } else {
-                        Value::Mapping(mapping)
-                    }
-                } else {
-                    Value::Mapping(mapping)
-                }
+                with_custom_tag(current_tag.as_deref(), Value::Mapping(mapping))
             }
 
             EventKind::SequenceStart { flow } => {
                 let flow = *flow;
                 self.pos += 1;
                 let sequence = self.decode_sequence(events, flow)?;
-                if let Some(ref tag) = current_tag {
-                    if is_custom_tag(tag) {
-                        Value::Tagged(tag.clone(), Box::new(Value::Sequence(sequence)))
-                    } else {
-                        Value::Sequence(sequence)
-                    }
-                } else {
-                    Value::Sequence(sequence)
-                }
+                with_custom_tag(current_tag.as_deref(), Value::Sequence(sequence))
             }
 
             EventKind::Alias(name) => {
@@ -895,13 +954,7 @@ impl<'input> Decoder<'input> {
                 // bomb is rejected without first allocating the oversized copy.
                 let size = match self.anchors.get(name) {
                     Some((_, size)) => *size,
-                    None => {
-                        return Err(DecodeError {
-                            kind: DecodeErrorKind::Parse,
-                            message: format!("unknown alias: *{name}"),
-                            span,
-                        });
-                    }
+                    None => return Err(unknown_alias(name, span)),
                 };
                 self.charge_nodes(size, span)?;
                 self.anchors.get(name).expect("anchor present").0.clone()
@@ -917,12 +970,7 @@ impl<'input> Decoder<'input> {
                 // A tag before it (`k: !Sub\n- a`) belongs to this sequence,
                 // exactly as on the indented spelling, so a custom tag wraps it
                 // here too or a tag handler would never see it.
-                match &current_tag {
-                    Some(tag) if is_custom_tag(tag) => {
-                        Value::Tagged(tag.clone(), Box::new(sequence))
-                    }
-                    _ => sequence,
-                }
+                with_custom_tag(current_tag.as_deref(), sequence)
             }
 
             // A bare `Key` here means an empty value followed by a sibling key

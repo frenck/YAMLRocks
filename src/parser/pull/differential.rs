@@ -26,7 +26,7 @@ use std::collections::HashSet;
 use crate::decode::{decode_with, expand_tag, DecodeError, TagHandles};
 use crate::parser::{self as old, ParseOptions};
 use crate::resolver::Schema;
-use crate::scanner::{ScalarStyle, ScanError};
+use crate::scanner::{ScalarStyle, ScanError, Span};
 
 use super::decoder_events;
 use super::{
@@ -64,7 +64,7 @@ pub(crate) fn compare_with_decoder(input: &str, schema: Schema) -> Comparison {
     match (parsed, decoded) {
         (Ok(parsed), Ok(_)) => compare_events(input, options, &parsed),
         (_, Err(error)) if crate::fuzz::is_node_limit_error(&error) => Comparison::NodeLimit,
-        (Err(parsed), decoded) if is_stricter(&parsed, decoded.as_ref().err()) => {
+        (Err(parsed), decoded) if is_stricter(&parsed.message, parsed.span, decoded.as_ref().err()) => {
             Comparison::Stricter
         }
         (Err(parsed), Err(decoded)) => {
@@ -118,8 +118,9 @@ pub(super) fn compare_events(input: &str, options: ParseOptions, parsed: &[Strin
     ))
 }
 
-/// Whether `parsed` is one of the errors the decoder does not have, for a
-/// construct no YAML allows and the decoder reads past:
+/// Whether a pull parser error, `message` at `span`, is one of the errors the
+/// decoder does not have, for a construct no YAML allows and the decoder reads
+/// past:
 ///
 /// - a node in a block sequence without its `-` (`- "a"\n  "b"`), which the
 ///   decoder reads as one more item;
@@ -135,16 +136,16 @@ pub(super) fn compare_events(input: &str, options: ParseOptions, parsed: &[Strin
 /// Positions compare by line and column: the scanner gives a mapping start
 /// and key marker it inserts after the fact the line and column of the key
 /// but the offset of its `:`.
-fn is_stricter(parsed: &ScanError, decoded: Option<&DecodeError>) -> bool {
+pub(crate) fn is_stricter(message: &str, span: Span, decoded: Option<&DecodeError>) -> bool {
     let stricter = [
         MISSING_DASH_MESSAGE,
         MISSING_COMMA_MESSAGE,
         MISPLACED_KEY_MESSAGE,
     ]
-    .contains(&parsed.message.as_str());
-    let position = |span: crate::scanner::Span| (span.line, span.column);
+    .contains(&message);
+    let position = |span: Span| (span.line, span.column);
 
-    stricter && decoded.is_none_or(|decoded| position(decoded.span) >= position(parsed.span))
+    stricter && decoded.is_none_or(|decoded| position(decoded.span) >= position(span))
 }
 
 fn describe(error: &ScanError) -> String {
@@ -291,7 +292,7 @@ impl EventReader {
                 single_pair,
                 explicit_key,
             } => {
-                self.check_node_position(explicit_key);
+                self.check_node_position(explicit_key.is_some());
                 if single_pair {
                     assert_eq!(
                         self.innermost(),
@@ -331,7 +332,7 @@ impl EventReader {
                 flow,
                 explicit_key,
             } => {
-                self.check_node_position(explicit_key);
+                self.check_node_position(explicit_key.is_some());
                 let line = format!(
                     "+SEQ{}{}",
                     if flow { " []" } else { "" },
@@ -357,14 +358,14 @@ impl EventReader {
                 properties,
                 explicit_key,
             } => {
-                self.check_node_position(explicit_key);
+                self.check_node_position(explicit_key.is_some());
                 let line = scalar_line(&self.properties(&properties), style, &value);
                 self.lines.push(line);
                 self.complete_node(anchor_of(properties));
             }
 
             EventKind::Alias { name, explicit_key } => {
-                self.check_node_position(explicit_key);
+                self.check_node_position(explicit_key.is_some());
                 if !self.anchors.contains(&name) {
                     return Err(ScanError::new(
                         format!("unknown alias: *{name}"),

@@ -1857,6 +1857,16 @@ mod tests {
             ),
             (format!("b: &b {{? {nested} : 1}}\nm: {{<<: *b}}\n"), true),
             (format!("b: &b [{nested}]\nm: {{<<: *b}}\n"), true),
+            // An explicit key overriding a merged one, and a merge source that
+            // repeats a key, each leave a deep key unused.
+            (
+                format!("b: &b {{? {nested} : 1}}\nm: {{<<: *b, ? {nested} : 2}}\n"),
+                true,
+            ),
+            (
+                format!("b: &b {{? {nested} : 1, ? {nested} : 2}}\nm: {{<<: *b}}\n"),
+                true,
+            ),
         ];
 
         let mismatches = std::thread::Builder::new()

@@ -197,10 +197,12 @@ fn apply_merge_keys_inner(value: &mut Value<'_>) {
                         // An explicit key already merged in: override its value in
                         // place, keeping the position it first appeared at.
                         Some(&i) => {
-                            // The value it replaces can be as deep as the
-                            // nesting cap, so it drops without recursing.
+                            // The value it replaces, and this key (the slot
+                            // keeps the first one), can be as deep as the
+                            // nesting cap, so both drop without recursing.
                             let replaced = std::mem::replace(&mut result[i].1, val);
                             crate::stack::drop_value_tree(replaced);
+                            crate::stack::drop_value_tree(key);
                             // An explicit `"<<"` key overwrote the preserved slot; it
                             // is plain data now, so later merges must not collect
                             // into it.
@@ -251,11 +253,13 @@ fn dedup_last_wins<'i>(pairs: Vec<(Value<'i>, Value<'i>)>) -> Vec<(Value<'i>, Va
     let mut out: Vec<(Value<'i>, Value<'i>)> = Vec::with_capacity(pairs.len());
     for (key, val) in pairs {
         match seen.entry(key_sig(&key)) {
-            // The value it replaces can be as deep as the nesting cap, so it
-            // drops without recursing.
+            // The value it replaces, and this key (the slot keeps the first
+            // one), can be as deep as the nesting cap, so both drop without
+            // recursing.
             Entry::Occupied(slot) => {
                 let replaced = std::mem::replace(&mut out[*slot.get()].1, val);
                 crate::stack::drop_value_tree(replaced);
+                crate::stack::drop_value_tree(key);
             }
             Entry::Vacant(slot) => {
                 slot.insert(out.len());

@@ -12,9 +12,10 @@
 //!   scalar standing in for an empty node, so there are no `Key` or `Value`
 //!   markers;
 //! - a node's anchor and tag travel on the node's own event, together with the
-//!   position of the first of them;
-//! - a document says whether its `---` and `...` were written, and carries the
-//!   tag handles its directives define.
+//!   position of the first of them, and so do the `?` of an explicit key and,
+//!   when asked for, the `-` of a block sequence entry;
+//! - a document says whether its `---` and `...` were written, and carries its
+//!   directives with the tag handles they define.
 //!
 //! The stream-level rules ([`super::validate`]) are checked here, as the
 //! grammar reaches them, so a reader built on these events gets them for free.
@@ -68,14 +69,16 @@ mod differential;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use differential::{compare_with_decoder, is_stricter, Comparison};
+pub(crate) use differential::{
+    compare_composer_details, compare_with_decoder, is_stricter, Comparison,
+};
 
 use std::borrow::Cow;
 
 use smallvec::SmallVec;
 
 use crate::decode::{tag_directive_handle, TagHandles};
-use crate::scanner::{ScalarStyle, ScanError, Scanner, Span, Token, TokenKind};
+use crate::scanner::{Comment, ScalarStyle, ScanError, Scanner, Span, Token, TokenKind};
 
 use super::validate::{self, MAX_DEPTH};
 use super::{ParseOptions, BLOCK_COLLECTION_KEY_MESSAGE, MISSING_COLON_MESSAGE};
@@ -110,20 +113,46 @@ pub(crate) struct Properties {
 /// The properties of a node, if it has any.
 pub(crate) type NodeProperties = Option<Box<Properties>>;
 
-/// Where the `?` stands, when a node is a mapping key written after one.
-/// Boxed for the same reason as [`NodeProperties`]: few keys have one, and
-/// every event the parser hands out is moved a few times on its way to the
-/// reader, so a smaller event is a cheaper one.
-pub(crate) type ExplicitKey = Option<Box<Span>>;
+/// Where the indicators in front of a node stand: the `?` of a mapping key
+/// written after one, and the `-` of a block sequence entry.
+///
+/// The two never meet on one node. The `-` goes to the entry, which is never a
+/// key of its own: an explicit key in an entry (`- ? a`) is a key of the
+/// mapping the entry is, and a sequence as an explicit key (`? - a`) puts its
+/// `-` on its own entry. They share one box anyway: a second one would grow
+/// every event by a pointer, for a field a load never reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Indicators {
+    /// Where the `?` stands, when the node is a mapping key written after
+    /// one. A reader reports a problem with the key there, as the decoder
+    /// does.
+    pub explicit_key: Option<Span>,
+    /// Where the `-` stands, when the node is an entry of a block sequence.
+    /// Only recorded when asked for ([`Parser::set_record_dashes`]): the
+    /// round-trip composer needs it to re-emit the entry as written, a load
+    /// does not.
+    pub dash: Option<Span>,
+}
 
-/// What the directives in front of a document define, boxed on its
-/// `DocumentStart` since most documents have none. Only what a reader needs
-/// to resolve the document's tags; the directives' text is for the round-trip
-/// composer to add once it reads these events.
+/// The indicators in front of a node, if it has any. Boxed for the same
+/// reason as [`NodeProperties`]: few nodes have one, and every event the
+/// parser hands out is moved a few times on its way to the reader, so a
+/// smaller event is a cheaper one.
+pub(crate) type NodeIndicators = Option<Box<Indicators>>;
+
+/// The directives in front of a document, boxed on its `DocumentStart` since
+/// most documents have none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Directives {
     /// The `%TAG` handles the run defines, in scope for this document only.
     pub tag_handles: TagHandles,
+    /// Each directive's text as written, after its `%` (`YAML 1.2`,
+    /// `TAG !e! tag:example.com,2000:`), in order, for the round-trip
+    /// composer to replay.
+    pub texts: Vec<String>,
+    /// Where the run starts, at its first directive's `%`. The document's
+    /// source starts there, not at its `---`.
+    pub start: Span,
 }
 
 /// What an [`Event`] is.
@@ -143,22 +172,21 @@ pub(crate) enum EventKind<'input> {
     },
 
     /// A mapping. `single_pair` marks the `key: value` entry of a flow
-    /// sequence (`[a: b]`), which has no braces of its own. `explicit_key`,
-    /// here and on every node, is where the `?` stands when the node is a
-    /// mapping key written after one: a reader reports a problem with the
-    /// key there, as the decoder does.
+    /// sequence (`[a: b]`), which has no braces of its own. `indicators`,
+    /// here and on every node, has where the `?` or the `-` in front of the
+    /// node stands, if one does.
     MappingStart {
         properties: NodeProperties,
         flow: bool,
         single_pair: bool,
-        explicit_key: ExplicitKey,
+        indicators: NodeIndicators,
     },
     MappingEnd,
 
     SequenceStart {
         properties: NodeProperties,
         flow: bool,
-        explicit_key: ExplicitKey,
+        indicators: NodeIndicators,
     },
     SequenceEnd,
 
@@ -168,13 +196,13 @@ pub(crate) enum EventKind<'input> {
         value: Cow<'input, str>,
         style: ScalarStyle,
         properties: NodeProperties,
-        explicit_key: ExplicitKey,
+        indicators: NodeIndicators,
     },
 
     /// An alias. It never has properties of its own.
     Alias {
         name: String,
-        explicit_key: ExplicitKey,
+        indicators: NodeIndicators,
     },
 
     /// The flow collection that just closed is the key of a single-pair
@@ -211,6 +239,12 @@ impl<'input> Event<'input> {
         Self::new(kind, span, span.offset)
     }
 }
+
+// Every event is moved a few times on its way to the reader, so its size is
+// part of what `loads` costs. Anything rare rides in a box (properties,
+// indicators, directives) to keep it here.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Event<'static>>() <= 80);
 
 /// The kind of the next token, without its payload, so a state can branch on
 /// it while the token itself stays in the lookahead slot.
@@ -348,8 +382,12 @@ pub(crate) struct Parser<'input> {
     states: SmallVec<[State; 32]>,
     /// An event already produced, handed out by the next call.
     queued: Option<Event<'input>>,
-    /// Where the `?` is, when the next node is a key written after one.
-    next_explicit_key: ExplicitKey,
+    /// The indicators in front of the next node: its `?` when it is a key
+    /// written after one, its `-` when it is a block sequence entry and
+    /// dashes are recorded.
+    next_indicators: NodeIndicators,
+    /// Whether to record the `-` of each block sequence entry on its node.
+    record_dashes: bool,
     /// The `%TAG` handles of the current document.
     tag_handles: TagHandles,
     /// How many collections are open, which is the nesting depth of the next
@@ -360,14 +398,25 @@ pub(crate) struct Parser<'input> {
 impl<'input> Parser<'input> {
     /// Create a parser over `input`, with `file_id` 0 (the single-source case).
     pub(crate) fn new(input: &'input str) -> Self {
+        Self::with_scanner(Scanner::new(input))
+    }
+
+    /// Create a parser whose events carry `file_id` in their spans, so they
+    /// stay attributable to their origin file once includes are resolved.
+    pub(crate) fn new_with_file_id(input: &'input str, file_id: u32) -> Self {
+        Self::with_scanner(Scanner::new_with_file_id(input, file_id))
+    }
+
+    fn with_scanner(scanner: Scanner<'input>) -> Self {
         Self {
-            scanner: Scanner::new(input),
+            scanner,
             peeked: None,
             scan_failed: false,
             state: State::StreamStart,
             states: SmallVec::new(),
             queued: None,
-            next_explicit_key: None,
+            next_indicators: None,
+            record_dashes: false,
             tag_handles: TagHandles::new(),
             depth: 0,
         }
@@ -378,6 +427,32 @@ impl<'input> Parser<'input> {
         self.scanner
             .set_lenient_flow_indent(options.lenient_flow_indent);
         self
+    }
+
+    /// Keep the comments the scanner passes, for [`Self::take_comments`].
+    /// Off by default: only the round-trip composer reattaches comments.
+    pub(crate) fn set_record_comments(&mut self, record: bool) {
+        self.scanner.set_record_comments(record);
+    }
+
+    /// The comments kept so far, in source order, leaving none behind. Only
+    /// what [`Self::set_record_comments`] asked for.
+    pub(crate) fn take_comments(&mut self) -> Vec<Comment> {
+        self.scanner.take_comments()
+    }
+
+    /// Put the `-` of each block sequence entry on the entry's node
+    /// ([`Indicators::dash`]). Off by default, since a load has no use for
+    /// it and it costs a box per entry; the round-trip composer needs it to
+    /// keep where each `-` stands.
+    pub(crate) fn set_record_dashes(&mut self, record: bool) {
+        self.record_dashes = record;
+    }
+
+    /// Whether the input began with a UTF-8 byte order mark (now skipped).
+    /// The round-trip composer reads this to restore the mark on re-emission.
+    pub(crate) fn had_bom(&self) -> bool {
+        self.scanner.had_bom()
     }
 
     /// Reproduce the old pipeline's error precedence for `error`, an error
@@ -614,6 +689,7 @@ impl<'input> Parser<'input> {
     fn directives(&mut self) -> Result<Event<'input>, ScanError> {
         let run_span = self.peek_span();
         let mut tag_handles = TagHandles::new();
+        let mut texts = Vec::new();
         let mut seen_yaml = false;
 
         while self.peek()? == Next::Directive {
@@ -636,6 +712,7 @@ impl<'input> Parser<'input> {
                 }
                 tag_handles.insert(handle, prefix);
             }
+            texts.push(text);
         }
 
         if self.peek()? != Next::DocumentStart {
@@ -651,7 +728,11 @@ impl<'input> Parser<'input> {
         Ok(Event::new(
             EventKind::DocumentStart {
                 explicit: true,
-                directives: Some(Box::new(Directives { tag_handles })),
+                directives: Some(Box::new(Directives {
+                    tag_handles,
+                    texts,
+                    start: run_span,
+                })),
             },
             token.span,
             token.span.offset + 3,
@@ -690,6 +771,7 @@ impl<'input> Parser<'input> {
         match self.peek()? {
             Next::BlockEntry => {
                 self.skip();
+                self.record_dash(span);
                 // An entry with nothing after its `-` is empty.
                 if matches!(self.peek()?, Next::BlockEntry | Next::BlockEnd) {
                     let span = self.peek_span();
@@ -715,6 +797,7 @@ impl<'input> Parser<'input> {
         }
 
         self.skip();
+        self.record_dash(span);
         // Nothing after the `-`, or the mapping's next key right after it: an
         // empty entry.
         if matches!(
@@ -733,7 +816,7 @@ impl<'input> Parser<'input> {
         match self.peek()? {
             Next::Key { explicit } => {
                 self.skip();
-                self.next_explicit_key = explicit.then(|| Box::new(span));
+                self.record_explicit_key(explicit, span);
                 // Like a value, an explicit key may be a sequence at the
                 // `?`'s own indent (`?\n- a`).
                 self.parse_node(State::BlockMappingValue, explicit)
@@ -796,7 +879,7 @@ impl<'input> Parser<'input> {
             _ if comma_owed => Err(ScanError::new(MISSING_COMMA_MESSAGE, span)),
             Next::Key { explicit } => {
                 self.skip();
-                self.next_explicit_key = explicit.then(|| Box::new(span));
+                self.record_explicit_key(explicit, span);
                 self.state = State::FlowPairKey;
                 Ok(Some(single_pair_start(span)))
             }
@@ -876,7 +959,7 @@ impl<'input> Parser<'input> {
             _ if comma_owed => Err(ScanError::new(MISSING_COMMA_MESSAGE, span)),
             Next::Key { explicit } => {
                 self.skip();
-                self.next_explicit_key = explicit.then(|| Box::new(span));
+                self.record_explicit_key(explicit, span);
                 self.parse_node(State::FlowMappingValue, explicit).map(Some)
             }
             next if next == Next::Value || next.starts_flow_node() => {
@@ -918,12 +1001,12 @@ impl<'input> Parser<'input> {
                 self.depth += 1;
                 self.states.push(after);
                 self.state = State::IndentlessSequenceEntry;
-                let explicit_key = self.take_explicit_key();
+                let indicators = self.take_indicators();
                 Ok(Event::empty(
                     EventKind::SequenceStart {
                         properties,
                         flow: false,
-                        explicit_key,
+                        indicators,
                     },
                     span,
                 ))
@@ -997,10 +1080,10 @@ impl<'input> Parser<'input> {
             unreachable!("peeked an alias")
         };
         self.state = after;
-        let explicit_key = self.take_explicit_key();
+        let indicators = self.take_indicators();
         let end_offset = token.span.offset + 1 + name.len();
         Ok(Event::new(
-            EventKind::Alias { name, explicit_key },
+            EventKind::Alias { name, indicators },
             token.span,
             end_offset,
         ))
@@ -1013,13 +1096,13 @@ impl<'input> Parser<'input> {
             unreachable!("peeked a scalar")
         };
         self.state = after;
-        let explicit_key = self.take_explicit_key();
+        let indicators = self.take_indicators();
         Event::new(
             EventKind::Scalar {
                 value,
                 style,
                 properties,
-                explicit_key,
+                indicators,
             },
             token.span,
             token.end_offset,
@@ -1030,7 +1113,7 @@ impl<'input> Parser<'input> {
     /// to return to once it closes.
     fn start_collection(&mut self, properties: NodeProperties, after: State) -> Event<'input> {
         let token = self.take();
-        let explicit_key = self.take_explicit_key();
+        let indicators = self.take_indicators();
         self.depth += 1;
         self.states.push(after);
 
@@ -1039,7 +1122,7 @@ impl<'input> Parser<'input> {
                 EventKind::SequenceStart {
                     properties,
                     flow: true,
-                    explicit_key,
+                    indicators,
                 },
                 State::FlowSequenceEntry { comma_owed: false },
                 token.span.offset + 1,
@@ -1049,7 +1132,7 @@ impl<'input> Parser<'input> {
                     properties,
                     flow: true,
                     single_pair: false,
-                    explicit_key,
+                    indicators,
                 },
                 State::FlowMappingKey { comma_owed: false },
                 token.span.offset + 1,
@@ -1058,7 +1141,7 @@ impl<'input> Parser<'input> {
                 EventKind::SequenceStart {
                     properties,
                     flow: false,
-                    explicit_key,
+                    indicators,
                 },
                 State::BlockSequenceEntry,
                 token.span.offset,
@@ -1068,7 +1151,7 @@ impl<'input> Parser<'input> {
                     properties,
                     flow: false,
                     single_pair: false,
-                    explicit_key,
+                    indicators,
                 },
                 State::BlockMappingKey,
                 token.span.offset,
@@ -1093,20 +1176,49 @@ impl<'input> Parser<'input> {
     }
 
     fn empty_scalar(&mut self, span: Span, properties: NodeProperties) -> Event<'input> {
-        let explicit_key = self.take_explicit_key();
+        let indicators = self.take_indicators();
         Event::empty(
             EventKind::Scalar {
                 value: Cow::Borrowed(""),
                 style: ScalarStyle::Plain,
                 properties,
-                explicit_key,
+                indicators,
             },
             span,
         )
     }
 
-    fn take_explicit_key(&mut self) -> ExplicitKey {
-        self.next_explicit_key.take()
+    /// Note the `?` at `span` for the next node, when the key marker there
+    /// is an explicit one.
+    ///
+    /// This and [`Self::record_dash`] run for every key and every entry, so
+    /// they are kept small enough to inline into their states, where the
+    /// usual case is one test: an implicit key, dashes not recorded.
+    #[inline]
+    fn record_explicit_key(&mut self, explicit: bool, span: Span) {
+        if explicit {
+            self.next_indicators_mut().explicit_key = Some(span);
+        }
+    }
+
+    /// Note the `-` at `span` for the next node, which is the entry it
+    /// starts, when dashes are recorded.
+    #[inline]
+    fn record_dash(&mut self, span: Span) {
+        if self.record_dashes {
+            self.next_indicators_mut().dash = Some(span);
+        }
+    }
+
+    /// The indicators of the next node, boxed on first use. Kept out of
+    /// line, so the allocation does not weigh on the states that call it.
+    #[inline(never)]
+    fn next_indicators_mut(&mut self) -> &mut Indicators {
+        self.next_indicators.get_or_insert_with(Box::default)
+    }
+
+    fn take_indicators(&mut self) -> NodeIndicators {
+        self.next_indicators.take()
     }
 
     fn pop_state(&mut self) {
@@ -1196,7 +1308,7 @@ fn single_pair_start<'input>(span: Span) -> Event<'input> {
             properties: None,
             flow: true,
             single_pair: true,
-            explicit_key: None,
+            indicators: None,
         },
         span,
     )

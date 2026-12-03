@@ -16,6 +16,11 @@
 //!   `---` and `...` were written. Explicit key markers and positions are
 //!   not part of the format, so they are not compared.
 //!
+//! On top of that, [`compare_composer_details`] holds what the round-trip
+//! composer reads from the old parser besides those events (each directive's
+//! text, where each `-` stands, which empty documents a `...` closes, the
+//! comments, the byte order mark) against what this parser hands out for it.
+//!
 //! The decoder keeps the anchors it has seen, so it also rejects an alias to
 //! an anchor that does not exist (yet). That is a reader's rule, not a
 //! grammar rule, so [`read_events`] keeps the same table, the way the
@@ -26,12 +31,12 @@ use std::collections::HashSet;
 use crate::decode::{decode_with, expand_tag, DecodeError, TagHandles};
 use crate::parser::{self as old, ParseOptions};
 use crate::resolver::Schema;
-use crate::scanner::{ScalarStyle, ScanError, Span};
+use crate::scanner::{Comment, ScalarStyle, ScanError, Span};
 
 use super::decoder_events;
 use super::{
-    Event, EventKind, NodeProperties, Parser, MISPLACED_KEY_MESSAGE, MISSING_COMMA_MESSAGE,
-    MISSING_DASH_MESSAGE,
+    Event, EventKind, NodeIndicators, NodeProperties, Parser, MISPLACED_KEY_MESSAGE,
+    MISSING_COMMA_MESSAGE, MISSING_DASH_MESSAGE,
 };
 
 /// How the pull parser compares with the fast decoder on one input.
@@ -148,6 +153,235 @@ pub(crate) fn is_stricter(message: &str, span: Span, decoded: Option<&DecodeErro
     stricter && decoded.is_none_or(|decoded| position(decoded.span) >= position(span))
 }
 
+/// What the round-trip composer reads from a parser besides the nodes: the
+/// details it needs to write the source back as it was.
+#[derive(Debug, Default, PartialEq)]
+struct ComposerDetails {
+    /// Each run of directives: where it starts, and each directive's text.
+    directive_runs: Vec<(Span, Vec<String>)>,
+    /// Where the `-` of each block sequence entry stands, in source order.
+    dashes: Vec<Span>,
+    /// For each document with a `---` and no root, in order, whether a `...`
+    /// closes it.
+    empty_document_ends: Vec<bool>,
+    /// The comments, as text and position.
+    comments: Vec<(String, Span)>,
+    had_bom: bool,
+}
+
+/// The file id the composer details are read under. Not 0, so a span that
+/// lost it shows.
+const DETAILS_FILE_ID: u32 = 7;
+
+/// Hold what the round-trip composer reads from the old parser besides its
+/// events ([`ComposerDetails`]) against what this parser gives it, for an
+/// input both parsers accept. `None` when they agree, or when either parser
+/// rejects the input (whether they reject alike is for
+/// [`compare_with_decoder`] to say); otherwise the differences.
+pub(crate) fn compare_composer_details(input: &str, options: ParseOptions) -> Option<String> {
+    let (Ok(old_details), Ok(details)) = (
+        old_composer_details(input, options),
+        composer_details(input, options),
+    ) else {
+        return None;
+    };
+
+    if old_details == details {
+        return None;
+    }
+
+    let mut differences = Vec::new();
+    let mut differ = |what: &str, old: &dyn std::fmt::Debug, new: &dyn std::fmt::Debug| {
+        differences.push(format!(
+            "  {what}:\n    old parser: {old:?}\n    parser:     {new:?}"
+        ));
+    };
+    if old_details.directive_runs != details.directive_runs {
+        differ(
+            "directives",
+            &old_details.directive_runs,
+            &details.directive_runs,
+        );
+    }
+    if old_details.dashes != details.dashes {
+        differ("dashes", &old_details.dashes, &details.dashes);
+    }
+    if old_details.empty_document_ends != details.empty_document_ends {
+        differ(
+            "empty document ends",
+            &old_details.empty_document_ends,
+            &details.empty_document_ends,
+        );
+    }
+    if old_details.comments != details.comments {
+        differ("comments", &old_details.comments, &details.comments);
+    }
+    if old_details.had_bom != details.had_bom {
+        differ("byte order mark", &old_details.had_bom, &details.had_bom);
+    }
+
+    Some(format!(
+        "the composer would read different details\n  input:   {input:?}\n{}",
+        differences.join("\n")
+    ))
+}
+
+/// The composer details the way the old composer reads them off the old
+/// parser's events.
+fn old_composer_details(input: &str, options: ParseOptions) -> Result<ComposerDetails, ScanError> {
+    let mut parser = old::Parser::new_with_file_id(input, DETAILS_FILE_ID).with_options(options);
+    let (events, comments) = parser.parse_all_with_comments()?;
+    let mut details = ComposerDetails {
+        comments: comment_details(comments),
+        had_bom: parser.had_bom(),
+        ..ComposerDetails::default()
+    };
+
+    // How many collections are open, to tell the events between documents
+    // from those inside a root. A block collection closes with a `BlockEnd`;
+    // an indentless sequence has neither a start nor an end.
+    let mut depth = 0usize;
+    // The empty document a `...` closes: the last one, until a root follows
+    // it. The old composer keeps it as the last of its `empty_run`.
+    let mut last_empty = None;
+    let mut index = 0;
+
+    while index < events.len() {
+        let event = &events[index];
+        match &event.kind {
+            old::EventKind::MappingStart { .. } | old::EventKind::SequenceStart { .. } => {
+                if depth == 0 {
+                    last_empty = None;
+                }
+                depth += 1;
+            }
+            old::EventKind::MappingEnd | old::EventKind::SequenceEnd | old::EventKind::BlockEnd => {
+                depth -= 1;
+            }
+            old::EventKind::SequenceEntry => details.dashes.push(event.span),
+
+            _ if depth > 0 => {}
+
+            old::EventKind::Directive(_) => {
+                let texts: Vec<String> = events[index..]
+                    .iter()
+                    .map_while(|event| match &event.kind {
+                        old::EventKind::Directive(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                index += texts.len();
+                details.directive_runs.push((event.span, texts));
+                continue;
+            }
+            old::EventKind::DocumentStart => {
+                let next = events.get(index + 1).map(|event| &event.kind);
+                let empty = matches!(
+                    next,
+                    Some(
+                        old::EventKind::DocumentEnd
+                            | old::EventKind::DocumentStart
+                            | old::EventKind::Directive(_)
+                            | old::EventKind::StreamEnd
+                    )
+                );
+                last_empty = empty.then_some(details.empty_document_ends.len());
+                if empty {
+                    details.empty_document_ends.push(false);
+                }
+            }
+            // The document's own `...` or a stray one after it: the old
+            // composer has either close the last empty document.
+            old::EventKind::DocumentEnd => {
+                if let Some(last) = last_empty {
+                    details.empty_document_ends[last] = true;
+                }
+            }
+            old::EventKind::StreamStart | old::EventKind::StreamEnd => {}
+            // The root of a document without `---`, or its properties.
+            _ => last_empty = None,
+        }
+        index += 1;
+    }
+
+    Ok(details)
+}
+
+/// The composer details as this parser hands them out.
+fn composer_details(input: &str, options: ParseOptions) -> Result<ComposerDetails, ScanError> {
+    let mut parser = Parser::new_with_file_id(input, DETAILS_FILE_ID).with_options(options);
+    parser.set_record_comments(true);
+    parser.set_record_dashes(true);
+
+    let mut details = ComposerDetails::default();
+    // Set by a `---`, for its document's root to say whether it is empty.
+    let mut root_of_explicit_document = false;
+    let mut empty_explicit_document = false;
+
+    loop {
+        let event = parser.next_event()?;
+        let indicators = match &event.kind {
+            EventKind::Scalar { indicators, .. }
+            | EventKind::Alias { indicators, .. }
+            | EventKind::MappingStart { indicators, .. }
+            | EventKind::SequenceStart { indicators, .. } => indicators.as_deref(),
+            _ => None,
+        };
+        if let Some(dash) = indicators.and_then(|indicators| indicators.dash) {
+            details.dashes.push(dash);
+        }
+
+        if std::mem::take(&mut root_of_explicit_document) {
+            empty_explicit_document = is_bare_empty_node(&event);
+        }
+
+        match event.kind {
+            EventKind::StreamEnd => break,
+            EventKind::DocumentStart {
+                explicit,
+                directives,
+            } => {
+                if let Some(directives) = directives {
+                    details
+                        .directive_runs
+                        .push((directives.start, directives.texts));
+                }
+                root_of_explicit_document = explicit;
+                empty_explicit_document = false;
+            }
+            EventKind::DocumentEnd { explicit } if empty_explicit_document => {
+                details.empty_document_ends.push(explicit);
+            }
+            _ => {}
+        }
+    }
+
+    details.comments = comment_details(parser.take_comments());
+    details.had_bom = parser.had_bom();
+    Ok(details)
+}
+
+/// Whether `event` is an empty node with nothing to it: no properties, no
+/// source of its own.
+fn is_bare_empty_node(event: &Event<'_>) -> bool {
+    matches!(
+        &event.kind,
+        EventKind::Scalar {
+            value,
+            style: ScalarStyle::Plain,
+            properties: None,
+            ..
+        } if value.is_empty() && event.end_offset == event.span.offset
+    )
+}
+
+fn comment_details(comments: Vec<Comment>) -> Vec<(String, Span)> {
+    comments
+        .into_iter()
+        .map(|comment| (comment.text, comment.span))
+        .collect()
+}
+
 fn describe(error: &ScanError) -> String {
     format!(
         "{} at line {}, column {}",
@@ -166,6 +400,9 @@ fn describe(error: &ScanError) -> String {
 /// panics.
 pub(crate) fn read_events(input: &str, options: ParseOptions) -> Result<Vec<String>, ScanError> {
     let mut parser = Parser::new(input).with_options(options);
+    // Recording changes no event but adds the `-` to each block sequence
+    // entry, so the reader can check those land on the right nodes too.
+    parser.set_record_dashes(true);
     let mut reader = EventReader::new(input.len());
 
     loop {
@@ -290,9 +527,9 @@ impl EventReader {
                 properties,
                 flow,
                 single_pair,
-                explicit_key,
+                indicators,
             } => {
-                self.check_node_position(explicit_key.is_some());
+                self.check_node_position(&indicators);
                 if single_pair {
                     assert_eq!(
                         self.innermost(),
@@ -330,9 +567,9 @@ impl EventReader {
             EventKind::SequenceStart {
                 properties,
                 flow,
-                explicit_key,
+                indicators,
             } => {
-                self.check_node_position(explicit_key.is_some());
+                self.check_node_position(&indicators);
                 let line = format!(
                     "+SEQ{}{}",
                     if flow { " []" } else { "" },
@@ -356,16 +593,16 @@ impl EventReader {
                 value,
                 style,
                 properties,
-                explicit_key,
+                indicators,
             } => {
-                self.check_node_position(explicit_key.is_some());
+                self.check_node_position(&indicators);
                 let line = scalar_line(&self.properties(&properties), style, &value);
                 self.lines.push(line);
                 self.complete_node(anchor_of(properties));
             }
 
-            EventKind::Alias { name, explicit_key } => {
-                self.check_node_position(explicit_key.is_some());
+            EventKind::Alias { name, indicators } => {
+                self.check_node_position(&indicators);
                 if !self.anchors.contains(&name) {
                     return Err(ScanError::new(
                         format!("unknown alias: *{name}"),
@@ -435,17 +672,27 @@ impl EventReader {
         self.frames.last().expect("an open stream").kind
     }
 
-    /// A node may only stand in a document or a collection, and only a
-    /// mapping key may be marked as written after `?`.
-    fn check_node_position(&self, explicit_key: bool) {
+    /// A node may only stand in a document or a collection, only a mapping
+    /// key may be marked as written after `?`, and a node carries a `-` just
+    /// when it is an entry of a block sequence (dashes are recorded here).
+    fn check_node_position(&self, indicators: &NodeIndicators) {
         let frame = self.frames.last().expect("a node outside the stream");
         assert_ne!(frame.kind, FrameKind::Stream, "a node outside a document");
-        if explicit_key {
+
+        let explicit_key = indicators.as_ref().and_then(|i| i.explicit_key);
+        if explicit_key.is_some() {
             assert!(
                 matches!(frame.kind, FrameKind::Mapping { .. }) && frame.nodes.is_multiple_of(2),
                 "an explicit key outside a key position"
             );
         }
+
+        let dash = indicators.as_ref().and_then(|i| i.dash);
+        assert_eq!(
+            dash.is_some(),
+            frame.kind == (FrameKind::Sequence { flow: false }),
+            "a dash on a node that is not a block sequence entry, or the other way round"
+        );
     }
 
     /// Count a complete node in its parent and bind its anchor.

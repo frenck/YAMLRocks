@@ -25,7 +25,7 @@ pub mod fuzz {
     };
     use crate::decode::{decode_with, DecodeError, Value, WarnOptions};
     use crate::encode::{encode, EmitOptions, NullStyle};
-    use crate::parser::pull::{compare_with_decoder, Comparison};
+    use crate::parser::pull::{compare_composer_details, compare_with_decoder, Comparison};
     use crate::parser::ParseOptions;
     use crate::resolver::Schema;
     use crate::roundtrip::anchors::{build_anchor_map, AnchorMap};
@@ -530,12 +530,20 @@ pub mod fuzz {
     /// or both reject it with the same message at the same position. It is
     /// checked under the strict reading and under PyYAML's lenient flow
     /// indentation, and the parser's events must be well-formed either way.
-    /// See [`crate::parser::pull::compare_with_decoder`] for what is compared
-    /// and the constructs only the parser rejects.
+    /// Where both parsers accept it, the pull parser must also hand the
+    /// round-trip composer the details it reads off the old parser. See
+    /// [`crate::parser::pull::compare_with_decoder`] for what is compared
+    /// and the constructs only the parser rejects, and
+    /// [`crate::parser::pull::compare_composer_details`] for the details.
     pub fn parser_differential(input: &str) {
         for schema in [Schema::Yaml12, Schema::Yaml11PyYaml] {
             if let Comparison::Differ(difference) = compare_with_decoder(input, schema) {
                 panic!("the pull parser and the decoder disagree ({schema:?}): {difference}");
+            }
+
+            let options = ParseOptions::for_schema(schema);
+            if let Some(difference) = compare_composer_details(input, options) {
+                panic!("the pull parser and the old parser disagree ({schema:?}): {difference}");
             }
         }
     }

@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use super::differential::{compare_events, read_events};
 use super::{
-    compare_with_decoder, Comparison, MISPLACED_KEY_MESSAGE, MISSING_COMMA_MESSAGE,
-    MISSING_DASH_MESSAGE,
+    compare_composer_details, compare_with_decoder, Comparison, Event, EventKind, Indicators,
+    Parser, MISPLACED_KEY_MESSAGE, MISSING_COMMA_MESSAGE, MISSING_DASH_MESSAGE,
 };
 use crate::parser::ParseOptions;
 use crate::resolver::Schema;
@@ -81,8 +81,9 @@ pub(crate) fn read_corpus_file(path: &Path) -> Option<String> {
 }
 
 /// Compare the parser with the decoder on `input` under both readings, and
-/// describe each difference. A stricter rejection is only expected where
-/// `stricter_allowed` says so.
+/// what the round-trip composer reads off it with what it reads off the old
+/// parser, and describe each difference. A stricter rejection is only
+/// expected where `stricter_allowed` says so.
 fn differences(name: &str, input: &str, stricter_allowed: bool) -> Vec<String> {
     let mut found = Vec::new();
     for schema in [Schema::Yaml12, Schema::Yaml11PyYaml] {
@@ -94,6 +95,11 @@ fn differences(name: &str, input: &str, stricter_allowed: bool) -> Vec<String> {
                 found.push(format!("{name} ({schema:?}): only the parser rejects it"));
             }
             _ => {}
+        }
+
+        if let Some(difference) = compare_composer_details(input, ParseOptions::for_schema(schema))
+        {
+            found.push(format!("{name} ({schema:?}): {difference}"));
         }
     }
     found
@@ -193,6 +199,281 @@ fn empty_nodes_are_empty_plain_scalars() {
             "-STR",
         ]
     );
+}
+
+/// Every event of `input`, read with each block sequence entry's `-`
+/// recorded.
+fn raw_events(input: &str) -> Vec<Event<'_>> {
+    let mut parser = Parser::new(input);
+    parser.set_record_dashes(true);
+
+    let mut found = Vec::new();
+    loop {
+        let event = parser.next_event().expect("the input parses");
+        let is_end = matches!(event.kind, EventKind::StreamEnd);
+        found.push(event);
+        if is_end {
+            return found;
+        }
+    }
+}
+
+/// The indicators an event carries, if it is a node.
+fn indicators_of<'a>(event: &'a Event<'_>) -> Option<&'a Indicators> {
+    match &event.kind {
+        EventKind::Scalar { indicators, .. }
+        | EventKind::Alias { indicators, .. }
+        | EventKind::MappingStart { indicators, .. }
+        | EventKind::SequenceStart { indicators, .. } => indicators.as_deref(),
+        _ => None,
+    }
+}
+
+/// For each node of `input` with a `-` in front of it, in order: what the
+/// node is (a scalar's text, `[` for a sequence, `{` for a mapping), and the
+/// zero-based line and column of its `-`.
+fn dashes(input: &str) -> Vec<(String, u32, u32)> {
+    raw_events(input)
+        .iter()
+        .filter_map(|event| {
+            let dash = indicators_of(event)?.dash?;
+            let node = match &event.kind {
+                EventKind::Scalar { value, .. } => value.to_string(),
+                EventKind::SequenceStart { .. } => "[".to_owned(),
+                EventKind::MappingStart { .. } => "{".to_owned(),
+                EventKind::Alias { name, .. } => format!("*{name}"),
+                _ => unreachable!("only a node has indicators"),
+            };
+            Some((node, dash.line, dash.column))
+        })
+        .collect()
+}
+
+fn dash(node: &str, line: u32, column: u32) -> (String, u32, u32) {
+    (node.to_owned(), line, column)
+}
+
+#[test]
+fn directives_travel_with_their_text_and_start() {
+    let input = "# head\n%YAML 1.2\n%TAG !e! tag:example.com,2000:\n---\na\n---\nb\n";
+    let starts: Vec<_> = raw_events(input)
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::DocumentStart { directives, .. } => Some(directives),
+            _ => None,
+        })
+        .collect();
+
+    let [Some(directives), None] = &starts[..] else {
+        panic!("the first document has directives, the second none: {starts:?}");
+    };
+    assert_eq!(
+        directives.texts,
+        ["YAML 1.2", "TAG !e! tag:example.com,2000:"]
+    );
+    // The run starts at its first `%`, past the comment in front of it.
+    assert_eq!(
+        (
+            directives.start.line,
+            directives.start.column,
+            directives.start.offset
+        ),
+        (1, 0, 7)
+    );
+    assert!(directives.tag_handles.contains_key("!e!"));
+}
+
+#[test]
+fn a_block_sequence_entry_carries_its_dash() {
+    assert_eq!(
+        dashes("- a\n- *b\n-   c\n- k: v\n"),
+        [
+            dash("a", 0, 0),
+            dash("*b", 1, 0),
+            dash("c", 2, 0),
+            dash("{", 3, 0)
+        ]
+    );
+}
+
+#[test]
+fn an_indentless_sequence_entry_carries_its_dash() {
+    assert_eq!(
+        dashes("k:\n- a\n-\nj:\n  - b\n"),
+        [dash("a", 1, 0), dash("", 2, 0), dash("b", 4, 2)]
+    );
+}
+
+#[test]
+fn a_compact_nested_sequence_has_a_dash_on_each_level() {
+    // The outer `-` goes to the inner sequence, the inner ones to its
+    // entries.
+    assert_eq!(
+        dashes("- - a\n  - b\n- c\n"),
+        [
+            dash("[", 0, 0),
+            dash("a", 0, 2),
+            dash("b", 1, 2),
+            dash("c", 2, 0)
+        ]
+    );
+}
+
+#[test]
+fn an_empty_entry_carries_its_dash() {
+    // The empty node stands where the next token is, the dash where it was
+    // written.
+    let events = raw_events("-\n- b\n");
+    let empty = events
+        .iter()
+        .find(|event| matches!(&event.kind, EventKind::Scalar { value, .. } if value.is_empty()))
+        .expect("an empty entry");
+    let dash = indicators_of(empty).and_then(|indicators| indicators.dash);
+
+    assert_eq!(dash.map(|dash| (dash.line, dash.offset)), Some((0, 0)));
+    assert_eq!((empty.span.line, empty.span.offset), (1, 2));
+}
+
+#[test]
+fn a_dash_before_a_comment_goes_to_the_entry_below() {
+    assert_eq!(
+        dashes("- # note\n  a\n- b # note\n"),
+        [dash("a", 0, 0), dash("b", 2, 0)]
+    );
+}
+
+#[test]
+fn an_explicit_key_and_a_dash_land_on_different_nodes() {
+    // `- ? a` puts the dash on the mapping and the `?` on its key; `? - a`
+    // puts the `?` on the sequence and the dash on its entry.
+    for input in ["- ? a\n  : b\n", "? - a\n: b\n"] {
+        let events = raw_events(input);
+        let nodes: Vec<_> = events.iter().filter_map(indicators_of).collect();
+
+        assert_eq!(nodes.len(), 2, "{input:?}: {nodes:?}");
+        for indicators in nodes {
+            assert!(
+                indicators.explicit_key.is_some() != indicators.dash.is_some(),
+                "{input:?}: {indicators:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dashes_are_not_recorded_unless_asked_for() {
+    let mut parser = Parser::new("k:\n- a\n- - b\nj:\n  - c\n");
+    loop {
+        let event = parser.next_event().expect("the input parses");
+        assert!(indicators_of(&event).is_none(), "{event:?}");
+        if matches!(event.kind, EventKind::StreamEnd) {
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_stray_document_end_is_already_on_the_document_it_follows() {
+    // A `...` with no document open only ever follows a document's own
+    // `...`, so the `DocumentEnd` before it already says the document was
+    // closed; the old composer reads nothing more out of it.
+    let ends: Vec<_> = raw_events("---\n...\n...\n---\n...\n")
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::DocumentEnd { explicit } => Some(explicit),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [true, true]);
+
+    for input in [
+        "---\n...\n...\n",
+        "...\n---\n",
+        "...\n...\na\n",
+        "a\n...\n...\n---\n...\n...\n",
+        "---\n---\n...\n...\n%YAML 1.2\n---\n...\n...\n",
+        "--- # c\n... # c\n... # c\n--- a\n",
+    ] {
+        assert_eq!(
+            compare_composer_details(input, ParseOptions::default()),
+            None
+        );
+    }
+}
+
+#[test]
+fn comments_are_kept_only_when_asked_for() {
+    let input = "# head\na: 1 # trailing\n";
+
+    let mut parser = Parser::new(input);
+    while !matches!(parser.next_event().unwrap().kind, EventKind::StreamEnd) {}
+    assert!(parser.take_comments().is_empty());
+
+    let mut parser = Parser::new_with_file_id(input, 3);
+    parser.set_record_comments(true);
+    while !matches!(parser.next_event().unwrap().kind, EventKind::StreamEnd) {}
+    let comments: Vec<_> = parser
+        .take_comments()
+        .into_iter()
+        .map(|comment| (comment.text, comment.span.file_id, comment.span.offset))
+        .collect();
+    assert_eq!(
+        comments,
+        [("head".to_owned(), 3, 0), ("trailing".to_owned(), 3, 12)]
+    );
+    assert!(parser.take_comments().is_empty(), "taken once");
+}
+
+#[test]
+fn the_byte_order_mark_is_reported() {
+    for (input, had_bom) in [("\u{FEFF}a: 1\n", true), ("a: 1\n", false)] {
+        let mut parser = Parser::new(input);
+        while !matches!(parser.next_event().unwrap().kind, EventKind::StreamEnd) {}
+        assert_eq!(parser.had_bom(), had_bom, "{input:?}");
+    }
+}
+
+#[test]
+fn every_span_carries_the_file_id() {
+    let mut parser = Parser::new_with_file_id("%YAML 1.2\n---\n- a\n- {b: c}\n", 5);
+    parser.set_record_dashes(true);
+    loop {
+        let event = parser.next_event().expect("the input parses");
+        assert_eq!(event.span.file_id, 5, "{event:?}");
+        if let Some(dash) = indicators_of(&event).and_then(|indicators| indicators.dash) {
+            assert_eq!(dash.file_id, 5);
+        }
+        if let EventKind::DocumentStart {
+            directives: Some(directives),
+            ..
+        } = &event.kind
+        {
+            assert_eq!(directives.start.file_id, 5);
+        }
+        if matches!(event.kind, EventKind::StreamEnd) {
+            break;
+        }
+    }
+}
+
+#[test]
+fn the_composer_reads_the_same_details_off_both_parsers() {
+    for input in [
+        "\u{FEFF}# c\n%YAML 1.2\n%TAG !e! tag:e.com,2000:\n--- # d\n- !e!x a # e\n-\n- - b\n  -\n",
+        "k:\n- a\n-\nj: # c\n  - b\n  - # d\n    c\n",
+        "? - a\n: - b\n",
+        "- ? c\n  : d\n",
+        "---\n...\n--- \n...\n...\n%YAML 1.2\n---\n",
+    ] {
+        for options in [
+            ParseOptions::default(),
+            ParseOptions::for_schema(Schema::Yaml11PyYaml),
+        ] {
+            if let Some(difference) = compare_composer_details(input, options) {
+                panic!("{difference}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -473,6 +754,17 @@ fn parser_corpus() {
             }
         };
         *tally.entry(outcome).or_default() += 1;
+
+        // What the round-trip composer reads besides the events. Only an
+        // input both parsers accept has any to compare.
+        if let Some(difference) = compare_composer_details(&input, ParseOptions::default()) {
+            failures.push(format!("{name}: {difference}"));
+            *tally.entry("composer details differ").or_default() += 1;
+        } else if outcome == "both accept" {
+            *tally
+                .entry("both accept, composer details agree")
+                .or_default() += 1;
+        }
     }
 
     println!("{} files under {}", files.len(), root.display());

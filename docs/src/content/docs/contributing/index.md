@@ -188,7 +188,8 @@ entry without its `,`, a mapping key the scanner left without a mapping), and
 the alias bomb limit is not compared. It also holds the round-trip composer,
 which reads the pull parser, to the old composer on the old parser: the same
 trees, spans and comments included, the same emitted bytes, and the same
-errors. `decode_differential` holds the pull
+errors, except where a complex key is reported (where the key starts, as
+`loads` reports it). `decode_differential` holds the pull
 decoder behind `loads` to the old decoder, kept as the oracle, across the
 options `loads` takes (schema, duplicate keys, complex keys, timestamps, the
 single-document rule, warnings): the same documents and warnings, or the same

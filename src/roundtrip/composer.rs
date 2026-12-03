@@ -772,7 +772,7 @@ struct CommentContext<'a> {
     comments: &'a [Comment],
     /// The source lines that hold no content, for measuring section spacing.
     blank_lines: &'a std::collections::HashSet<u32>,
-    /// See [`Composer::dash_positions`].
+    /// See [`ComposeState::dash_positions`].
     dash_positions: &'a std::collections::HashSet<(u32, u32)>,
 }
 
@@ -793,7 +793,7 @@ enum Intro {
     /// past the key.
     AfterKey(u32, u32),
     /// A block sequence item: its `-` sits at this column, on one of the lines
-    /// the composer recorded in [`Composer::dash_positions`].
+    /// the composer recorded in [`ComposeState::dash_positions`].
     AfterDash(u32),
 }
 

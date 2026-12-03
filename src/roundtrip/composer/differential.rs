@@ -115,7 +115,7 @@ pub(crate) fn compare_composers(input: &str, options: ParseOptions) -> Compariso
                 stricter = true;
                 None
             }
-            (Err(old), Err(new)) if same_error(&old, &new) => None,
+            (Err(old), Err(new)) if same_error(input, &old, &new) => None,
             (old, new) => Some(format!(
                 "they disagree on the input\n    old composer: {}\n    composer:     {}",
                 outcome(&old),
@@ -158,17 +158,52 @@ fn is_stricter_past_complex_keys(
 /// `{a: 1}: b`. The old composer reports it at the `Key` marker the scanner
 /// inserts after the fact, which has the key's line and column but the offset
 /// of its `:`. The composer reports it where the key starts, as the decoder
-/// behind `loads` does, so only the offset differs.
-fn same_error(old: &DecodeError, new: &DecodeError) -> bool {
+/// behind `loads` does, so only the offset differs. The composer's offset must
+/// still be the one its line and column name, or a wrong offset would pass.
+fn same_error(input: &str, old: &DecodeError, new: &DecodeError) -> bool {
     if old.kind != new.kind || old.message != new.message {
         return false;
     }
 
     let position = |error: &DecodeError| (error.span.line, error.span.column, error.span.file_id);
     match old.kind {
-        DecodeErrorKind::ComplexKey => position(old) == position(new),
+        DecodeErrorKind::ComplexKey => {
+            position(old) == position(new)
+                && line_and_column_at(input, new.span.offset) == (new.span.line, new.span.column)
+        }
         _ => old.span == new.span,
     }
+}
+
+/// The 0-based line and column of byte `offset` in `input`, counted the way
+/// the scanner counts them: per character, a CRLF as one line break, and a
+/// leading byte order mark not at all.
+fn line_and_column_at(input: &str, offset: usize) -> (u32, u32) {
+    let start = if input.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let Some(before) = input.get(start.min(offset)..offset) else {
+        return (u32::MAX, u32::MAX);
+    };
+
+    let (mut line, mut column) = (0, 0);
+    let mut after_cr = false;
+    for character in before.chars() {
+        match character {
+            // The `\n` of a CRLF ends the line its `\r` already ended.
+            '\n' if after_cr => {}
+            '\n' | '\r' => {
+                line += 1;
+                column = 0;
+            }
+            _ => column += 1,
+        }
+        after_cr = character == '\r';
+    }
+
+    (line, column)
 }
 
 /// An outcome, for a message.
@@ -347,7 +382,7 @@ fn kind_summary(kind: &YamlNodeKind) -> String {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{compare_composers, Comparison};
+    use super::{compare_composers, line_and_column_at, Comparison};
     use crate::parser::pull::tests::{read_corpus_file, suite_cases, test_data, yaml_files};
     use crate::parser::ParseOptions;
     use crate::resolver::Schema;
@@ -444,6 +479,12 @@ mod tests {
             "%TAG !e! tag:example.com,2000:\n--- !e!x\nv\n",
             // Block scalars and folded plain scalars.
             "a: |\n  x\n\n  y\nb: >-\n  z\n  w\nc: one\n  two\n",
+            // Complex keys, which the data rules may reject: only the offset
+            // of the old composer's error may differ, and the composer's must
+            // match its line and column, past a CRLF, a BOM or wide text.
+            "{a: 1}: b\n",
+            "? [1]\n: v\n",
+            "\u{feff}x:\r\n  \u{e9}: 1\r\n  [a]: b\r\n",
         ] {
             for options in [
                 ParseOptions::default(),
@@ -456,6 +497,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn line_and_column_are_counted_like_the_scanner() {
+        assert_eq!(line_and_column_at("{a: 1}: b\n", 0), (0, 0));
+        assert_eq!(line_and_column_at("a\r\nb", 3), (1, 0));
+        assert_eq!(line_and_column_at("a\rb\nc", 4), (2, 0));
+        assert_eq!(line_and_column_at("\u{feff}x: \u{e9}y", 8), (0, 4));
     }
 
     #[test]

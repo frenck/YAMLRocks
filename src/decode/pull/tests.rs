@@ -129,7 +129,7 @@ fn duplicate_keys_are_reported_where_the_key_starts() {
         duplicate_keys_error: true,
         ..DecodeOptions::default()
     };
-    // An explicit key is reported at its `?`, as today's decoder does.
+    // An explicit key is reported at its `?`, as the old decoder does.
     assert_eq!(
         error("? a\n: 1\n?   a\n: 2\n", options),
         (
@@ -323,7 +323,7 @@ fn deep_nesting_is_capped_without_overflowing_the_stack() {
     }
 
     // At the cap, on a thread with a small stack: the decoder grows the
-    // stack as it goes, as today's does.
+    // stack as it goes, as the old one does.
     let deepest = format!("{}{}", "[".repeat(999), "]".repeat(999));
     let decoded = std::thread::Builder::new()
         .stack_size(128 * 1024)
@@ -365,7 +365,7 @@ fn only_the_pull_decoder_rejects_what_no_yaml_allows() {
         }
     }
 
-    // Today's decoder checks a key once its value is read and reports it
+    // The old decoder checks a key once its value is read and reports it
     // where the key starts, so with the construct inside a collection key it
     // reads past it and reports the key, before the construct. Still the same
     // construct.
@@ -392,7 +392,7 @@ fn only_the_pull_decoder_rejects_what_no_yaml_allows() {
         );
     }
 
-    // A single-document load whose scan fails: today's decoder reads past the
+    // A single-document load whose scan fails: the old decoder reads past the
     // construct in the first document and reports the second, the pull
     // decoder stops at it and reports the scanner error. Found by fuzzing.
     let single_document = DecodeOptions {

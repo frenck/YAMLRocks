@@ -23,7 +23,7 @@ pub mod fuzz {
         compare_with_decoder as compare_decoders, options_at, Comparison as DecodeComparison,
         DecodeOptions,
     };
-    use crate::decode::{decode_with, WarnOptions};
+    use crate::decode::{decode_with, DecodeError, Value, WarnOptions};
     use crate::encode::{encode, EmitOptions, NullStyle};
     use crate::parser::pull::{compare_with_decoder, Comparison};
     use crate::parser::ParseOptions;
@@ -35,6 +35,23 @@ pub mod fuzz {
     };
     use crate::roundtrip::data_rules::DataRules;
     use crate::roundtrip::emit::{emit_roundtrip_all_with, emit_stream_with};
+
+    /// Decode `input` the way `loads` does, on the pull decoder, with every
+    /// opt-in check off. The targets that check what `loads` reads go through
+    /// this; the ones that pair the decoder with the composer, which still
+    /// reads the old parser, use the old decoder ([`decode_with`]).
+    fn loads_decode(input: &str, schema: Schema) -> Result<Vec<Value<'_>>, DecodeError> {
+        crate::decode::pull::decode_collecting(
+            input,
+            schema,
+            false,
+            false,
+            false,
+            false,
+            WarnOptions::default(),
+        )
+        .map(|(documents, _)| documents)
+    }
 
     /// Run arbitrary text through the full scanner → parser → composer pipeline.
     /// It must never panic or hang: it returns an AST or a clean parse error.
@@ -49,7 +66,7 @@ pub mod fuzz {
     /// callers actually hit. The contract is the same, never panic on any input.
     pub fn decode(input: &str) {
         for schema in [Schema::Yaml12, Schema::Yaml11] {
-            if let Ok(documents) = decode_with(input, schema, false, false) {
+            if let Ok(documents) = loads_decode(input, schema) {
                 let options = EmitOptions::default();
                 for document in &documents {
                     let _ = encode(document, &options);
@@ -96,7 +113,7 @@ pub mod fuzz {
     /// one scalar, picked by a hash of the input so a finding reproduces
     /// exactly, rebuilt between replayed neighbours; then every one.
     pub fn roundtrip_differential(input: &str) {
-        let Ok(expected) = decode_with(input, Schema::Yaml12, false, false) else {
+        let Ok(expected) = loads_decode(input, Schema::Yaml12) else {
             return;
         };
         let Ok(mut stream) = compose_stream_with(input, ParseOptions::default()) else {
@@ -144,7 +161,7 @@ pub mod fuzz {
         let text = std::str::from_utf8(&emitted).unwrap_or_else(|e| {
             panic!("round-trip re-emit wrote invalid UTF-8\n  stage:    {stage}\n  input:    {input:?}\n  error:    {e}")
         });
-        let reloaded = decode_with(text, Schema::Yaml12, false, false).unwrap_or_else(|e| {
+        let reloaded = loads_decode(text, Schema::Yaml12).unwrap_or_else(|e| {
             panic!("round-trip re-emit wrote YAML that loads rejects\n  stage:    {stage}\n  input:    {input:?}\n  emitted:  {text:?}\n  error:    {e:?}")
         });
         assert_eq!(
@@ -508,13 +525,13 @@ pub mod fuzz {
         }
     }
 
-    /// Parser differential: the pull parser, which no load path uses yet, must
-    /// read `input` the way today's pipeline behind `loads` does. Either both
-    /// accept it and read the same events from it, or both reject it with the
-    /// same message at the same position. It is checked under the strict reading and under PyYAML's
-    /// lenient flow indentation, and the parser's events must be well-formed
-    /// either way. See [`crate::parser::pull::compare_with_decoder`] for what
-    /// is compared and the constructs only the parser rejects.
+    /// Parser differential: the pull parser must read `input` the way the old
+    /// pipeline does. Either both accept it and read the same events from it,
+    /// or both reject it with the same message at the same position. It is
+    /// checked under the strict reading and under PyYAML's lenient flow
+    /// indentation, and the parser's events must be well-formed either way.
+    /// See [`crate::parser::pull::compare_with_decoder`] for what is compared
+    /// and the constructs only the parser rejects.
     pub fn parser_differential(input: &str) {
         for schema in [Schema::Yaml12, Schema::Yaml11PyYaml] {
             if let Comparison::Differ(difference) = compare_with_decoder(input, schema) {
@@ -523,8 +540,8 @@ pub mod fuzz {
         }
     }
 
-    /// Decoder differential: the pull decoder, which no load path uses yet,
-    /// must decode `input` the way today's decoder behind `loads` does. Both
+    /// Decoder differential: the pull decoder, the one behind `loads`, must
+    /// decode `input` the way the old decoder, kept as the oracle, does. Both
     /// accept it and build the same documents and warnings, or both reject it
     /// with the same error at the same position, under three sets of options:
     /// the defaults, every switch on (PyYAML compatibility and more), and one
@@ -548,7 +565,7 @@ pub mod fuzz {
 
         for options in [DecodeOptions::default(), everything, picked] {
             if let DecodeComparison::Differ(difference) = compare_decoders(input, options) {
-                panic!("the pull decoder and today's decoder disagree: {difference}");
+                panic!("the pull decoder and the old decoder disagree: {difference}");
             }
         }
     }
@@ -566,7 +583,7 @@ pub mod fuzz {
     /// is a bool, not the string it emitted) would diverge by design, not by
     /// bug. Every other step is a hard assertion: see [`check_emit_roundtrip`].
     pub fn differential(input: &str) {
-        let Ok(documents) = decode_with(input, Schema::Yaml12, false, false) else {
+        let Ok(documents) = loads_decode(input, Schema::Yaml12) else {
             return;
         };
         let options = EmitOptions::default();
@@ -590,7 +607,7 @@ pub mod fuzz {
     /// comparison is order-sensitive (a YAML mapping is unordered, but the decoded
     /// `Value` keeps source order), so a sort would diverge by design, not by bug.
     pub fn differential_options(input: &str) {
-        let Ok(documents) = decode_with(input, Schema::Yaml12, false, false) else {
+        let Ok(documents) = loads_decode(input, Schema::Yaml12) else {
             return;
         };
         let base = EmitOptions::default();
@@ -743,7 +760,7 @@ pub mod fuzz {
         let text = std::str::from_utf8(&emitted).unwrap_or_else(|e| {
             panic!("dumps emitted invalid UTF-8\n  options:  {options:?}\n  input:    {input:?}\n  error:    {e}")
         });
-        let reparsed = decode_with(text, Schema::Yaml12, false, false).unwrap_or_else(|e| {
+        let reparsed = loads_decode(text, Schema::Yaml12).unwrap_or_else(|e| {
             panic!("dumps emitted YAML that loads rejects\n  options:  {options:?}\n  input:    {input:?}\n  emitted:  {text:?}\n  error:    {e:?}")
         });
         assert_eq!(

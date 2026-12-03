@@ -388,7 +388,7 @@ pub fn loads(
     };
     let (documents, warnings) = py
         .detach(|| {
-            decode::decode_collecting(
+            decode::pull::decode_collecting(
                 &input,
                 yaml_schema,
                 dup_error,
@@ -594,7 +594,7 @@ pub fn loads_all(
     // GIL-free scan/parse/resolve (see `loads`); materialization below re-takes it.
     let (documents, warnings) = py
         .detach(|| {
-            decode::decode_collecting(
+            decode::pull::decode_collecting(
                 &input,
                 yaml_schema,
                 dup_error,
@@ -1338,6 +1338,12 @@ fn loads_via_ast(
     // starts is the composer's to report, and under the data rules it reports
     // the same one. The decoder checks complex keys when the load rejects
     // them, so a rejected key in the first document still wins over the second.
+    //
+    // This is the old decoder, not the pull one behind `loads`: it reads the
+    // old parser's grammar, as the composer does, so the check and the
+    // composer agree on where a document ends. The pull parser is stricter
+    // and would turn an extra document into a syntax error the composer then
+    // never raises.
     if single_document && decode::has_document_marker(input) {
         let checked = py.detach(|| {
             decode::decode_collecting(
@@ -1406,7 +1412,9 @@ fn loads_via_ast(
     // decoder once every include has resolved, so an alias bomb or a rejected
     // complex key in it surfaces as the error it would raise as a root
     // document, with `.file` set to that file, and only after any resolution
-    // error. Index 0 is the root, already checked; skip it.
+    // error. Index 0 is the root, already checked; skip it. The old decoder,
+    // like the check above, so an included file reads under the composer's
+    // grammar, the one its root document read under.
     if data_rules.is_some() {
         for (path, source) in file_map.iter().zip(&file_sources).skip(1) {
             if let Some(content) = source {

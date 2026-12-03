@@ -1,6 +1,6 @@
 //! The fast decoder on the pull parser.
 //!
-//! Today's decoder ([`super::decode_collecting`]) reads the old parser's
+//! The old decoder ([`super::decode_collecting`]) reads the old parser's
 //! events from a vector holding the whole stream, and carries the grammar the
 //! old parser leaves to its readers. This one reads the
 //! [pull parser](crate::parser::pull)'s well-formed events one at a time, with
@@ -8,22 +8,26 @@
 //! what is left here is building the values. Pairing is implied by the order
 //! of the events, so a mapping is a run of key and value nodes up to its end.
 //!
-//! It builds the same values, warnings and errors as today's decoder for every
+//! It builds the same values, warnings and errors as the old decoder for every
 //! option `loads` passes, which [`compare_with_decoder`] checks. Only the
-//! constructs the pull parser rejects and today's decoder reads past differ
+//! constructs the pull parser rejects and the old decoder reads past differ
 //! (see [`crate::parser::pull::is_stricter`]).
 //!
-//! No load path calls it yet. [`decode_collecting`] takes the same arguments
-//! as today's, so switching a caller over is a change of path only.
+//! It is the decoder behind `loads` and `loads_all`. The old decoder stays as
+//! the oracle the differential tests and the `decode_differential` fuzz
+//! target compare this one against, and for the checks the round-trip and
+//! annotated paths run next to the composer, which still reads the old
+//! parser. [`decode_collecting`] takes the same arguments as the old one, so
+//! switching a caller over is a change of path only.
 //!
-//! # Errors in the same order as today
+//! # Errors in the same order as the old pipeline
 //!
 //! The old pipeline scans the whole stream before decoding any of it, so a
 //! scanner error anywhere wins over a decoder error earlier in the stream.
 //! Reading as it goes, this decoder stops at the first problem instead, and
 //! on the error path asks the parser for the scanner error further on
 //! ([`Parser::later_scan_error`]). A single-document load adds one more rule:
-//! today's decoder still reports a second document that starts before such a
+//! the old decoder still reports a second document that starts before such a
 //! scanner error, read with none of the opt-in key checks. See
 //! [`Decoder::reported_error`].
 
@@ -93,8 +97,8 @@ pub(crate) fn decode_collecting(
     }
 }
 
-/// Where the pull decoder stops reading `input` under the rules of today's
-/// extra-document check ([`Rules::extra_document_check`]), as it stops, before
+/// Where the pull decoder stops reading `input` under the rules of the old
+/// decoder's extra-document check ([`Rules::extra_document_check`]), as it stops, before
 /// a scanner error further on can take its place. A single-document load
 /// reports the second document this finds, when the scan fails.
 fn extra_document_check(input: &str, schema: Schema) -> Option<DecodeError> {
@@ -126,7 +130,7 @@ struct Rules {
 }
 
 impl Rules {
-    /// The rules today's decoder reads a single-document stream with when the
+    /// The rules the old decoder reads a single-document stream with when the
     /// scan failed: nothing opt-in, only the extra-document check.
     fn extra_document_check(schema: Schema) -> Self {
         Self {
@@ -173,11 +177,11 @@ impl<'input> Decoder<'input> {
         }
     }
 
-    /// The error today's decoder reports for `input`, given `error`, the one
+    /// The error the old decoder reports for `input`, given `error`, the one
     /// this decoder stopped at.
     ///
-    /// A scanner error further on wins, since today's pipeline scans the whole
-    /// stream first. On a single-document load, today's decoder then reads
+    /// A scanner error further on wins, since the old pipeline scans the whole
+    /// stream first. On a single-document load, the old decoder then reads
     /// what scanned cleanly, with none of the opt-in checks, and reports a
     /// second document that starts in it. Reading `input` again under those
     /// rules finds that document the same way, since it starts before the
@@ -260,7 +264,7 @@ impl<'input> Decoder<'input> {
     }
 
     /// Decode the node `event` starts. Every eighth level grows the native
-    /// stack if it runs low, as today's decoder does: the parser caps the
+    /// stack if it runs low, as the old decoder does: the parser caps the
     /// nesting depth, but a thread with a small stack would overflow before
     /// the cap.
     fn decode_node(&mut self, event: Event<'input>) -> Result<Node<'input>, DecodeError> {
@@ -344,7 +348,7 @@ impl<'input> Decoder<'input> {
     /// Resolve a scalar written in `style` under the expanded `tag`. An empty
     /// plain scalar is an empty node, which the scanner never produces as a
     /// scalar of its own: it is null, or an empty scalar under its tag, and
-    /// never warned about, as in today's decoder.
+    /// never warned about, as in the old decoder.
     fn scalar(
         &mut self,
         text: Cow<'input, str>,
@@ -412,7 +416,7 @@ impl<'input> Decoder<'input> {
             let value = self.decode_next();
             let mut value = crate::stack::release_on_error(value, [&mut key.value])?;
 
-            // Checked once the value is read, as today's decoder does, so an
+            // Checked once the value is read, as the old decoder does, so an
             // error inside the value wins.
             let rules = self.rules.keys;
             rules.reject_complex_key(&mut key.value, &mut value.value, key_span)?;

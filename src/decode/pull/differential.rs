@@ -1,4 +1,4 @@
-//! The pull decoder held against today's decoder.
+//! The pull decoder held against the old decoder.
 //!
 //! Nothing here is on a load path. It serves the fuzz target and the tests:
 //! for any input and any options `loads` passes, both decoders must accept it
@@ -72,7 +72,7 @@ pub(crate) enum Comparison {
     /// Both reject it, with the same error.
     BothReject,
     /// Only the pull decoder rejects it, for a construct only the pull
-    /// parser rejects, and today's decoder accepts the input or rejects it
+    /// parser rejects, and the old decoder accepts the input or rejects it
     /// further on.
     Stricter,
     /// A difference, described.
@@ -103,7 +103,7 @@ pub(crate) fn compare_with_decoder(input: &str, options: DecodeOptions) -> Compa
             describe(pulled)
         )),
         (Ok(_), Err(today)) => Comparison::Differ(format!(
-            "only today's decoder rejects it: {}",
+            "only the old decoder rejects it: {}",
             describe(today)
         )),
     };
@@ -124,12 +124,12 @@ pub(crate) fn compare_with_decoder(input: &str, options: DecodeOptions) -> Compa
     }
 }
 
-/// Whether `pulled` is the pull parser rejecting a construct today's decoder
-/// reads past ([`is_stricter`]), given `today`, today's error if it has one.
+/// Whether `pulled` is the pull parser rejecting a construct the old decoder
+/// reads past ([`is_stricter`]), given `today`, the old decoder's error if it has one.
 ///
-/// Today's decoder checks a key for duplicates and for being a collection
+/// The old decoder checks a key for duplicates and for being a collection
 /// only once its value is read, and reports the problem where the key
-/// starts. So when the construct sits in that value, today's decoder reads
+/// starts. So when the construct sits in that value, the old decoder reads
 /// past it and reports the key, earlier in the input than the construct.
 /// That is the same construct, so it counts: the decoder must then read past
 /// it without those checks too.
@@ -144,7 +144,7 @@ fn only_stricter(
     }
 
     // A single-document load whose scan fails reports a second document,
-    // found by reading what scanned cleanly. Today's decoder reads past the
+    // found by reading what scanned cleanly. The old decoder reads past the
     // construct to get there; the pull decoder stops at it, and reports the
     // scanner error instead.
     if let Some(today) = today.filter(|today| today.kind == DecodeErrorKind::ExtraDocument) {
@@ -172,7 +172,7 @@ fn only_stricter(
     let today = decode(super::super::decode_collecting, input, without_key_checks);
     let stricter = is_stricter(&pulled.message, pulled.span, today.as_ref().err());
 
-    // Without the key checks, today's decoder may accept a document nested
+    // Without the key checks, the old decoder may accept a document nested
     // as deep as the depth cap, so drop it without recursing.
     if let Ok((documents, _)) = today {
         documents

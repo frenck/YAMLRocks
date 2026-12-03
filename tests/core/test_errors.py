@@ -280,3 +280,78 @@ def test_block_mapping_entry_neighbours_still_load(src, expected, option):
         assert result.to_yaml() == src
         return
     assert result == expected
+
+
+# -- Constructs `loads` used to read past --
+#
+# Each of these is invalid YAML, and PyYAML rejects every one. The old decoder
+# read past them and built data nobody wrote (`{a: b c: d}` loaded as
+# `{"a": "b c", None: "d"}`). The pull parser behind `loads` stops at the
+# construct itself. The round-trip and annotated paths still read the old
+# parser until the composer moves over, so only `loads` and `loads_all` are
+# pinned here.
+
+MISSING_DASH = "a block sequence entry must start with '-'"
+MISSING_COMMA = "expected ',' or the end of the flow collection"
+MISPLACED_KEY = "a mapping key is not allowed here"
+
+READ_PAST = [
+    pytest.param(b'- "a"\n  "b"\n', MISSING_DASH, 2, 3, id="entry-without-dash"),
+    pytest.param(b"-  e\n ::\n", MISSING_DASH, 2, 3, id="folded-entry-then-colons"),
+    pytest.param(b"[&a ? b : c]\n", MISSING_COMMA, 1, 5, id="flow-entry-no-comma"),
+    pytest.param(b"{a: [] ? b: c}\n", MISSING_COMMA, 1, 8, id="explicit-key-no-comma"),
+    pytest.param(b"{&a ? b : c}\n", MISSING_COMMA, 1, 5, id="anchor-then-explicit-key"),
+    pytest.param(b"{a: b c: d}\n", MISSING_COMMA, 1, 8, id="flow-mapping-no-comma"),
+    pytest.param(b"&a ? b: c: d\n", MISPLACED_KEY, 1, 1, id="key-without-mapping"),
+]
+
+
+@pytest.mark.parametrize(("src", "message", "line", "column"), READ_PAST)
+@pytest.mark.parametrize(
+    "option",
+    [
+        pytest.param(0, id="default"),
+        pytest.param(yamlrocks.OPT_PYYAML_COMPAT, id="pyyaml-compat"),
+    ],
+)
+def test_construct_loads_read_past_is_rejected(src, message, line, column, option):
+    """Reject an entry missing its `-` or `,`, or a key with no mapping, where it sits."""
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as error:
+        yamlrocks.loads(src, option=option)
+
+    assert str(error.value) == f"{message} at line {line}, column {column}"
+    assert (error.value.line, error.value.column) == (line, column)
+
+
+@pytest.mark.parametrize(("src", "message", "line", "column"), READ_PAST)
+def test_construct_loads_all_read_past_is_rejected(src, message, line, column):
+    """Reject the same constructs in `loads_all`, with the same error."""
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as error:
+        yamlrocks.loads_all(src)
+
+    assert str(error.value) == f"{message} at line {line}, column {column}"
+
+
+@pytest.mark.parametrize(
+    ("src", "column"),
+    [
+        pytest.param(b"a: 1\na: {b: c d: e}\n", 11, id="flow-mapping-no-comma"),
+        pytest.param(b"a: 1\na: [&x ? b : c]\n", 8, id="flow-entry-no-comma"),
+    ],
+)
+def test_missing_comma_wins_over_the_duplicate_key_it_sits_under(src, column):
+    """Report a missing `,` in a value, not the duplicate key found after reading past it."""
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as error:
+        yamlrocks.loads(src, option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
+
+    assert str(error.value) == f"{MISSING_COMMA} at line 2, column {column}"
+
+
+def test_missing_dash_hides_no_second_document():
+    """Report the scan error, not a second document found by reading past a missing `-`."""
+    src = b'- "a"\n  "b"\n---\nc: "open\n'
+
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as error:
+        yamlrocks.loads(src, option=yamlrocks.OPT_PYYAML_COMPAT)
+
+    assert str(error.value) == "unterminated double-quoted scalar at line 4, column 4"

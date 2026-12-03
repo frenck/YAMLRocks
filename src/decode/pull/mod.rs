@@ -237,7 +237,12 @@ impl<'input> Decoder<'input> {
                 EventKind::StreamStart => {}
                 EventKind::StreamEnd => return Ok(()),
                 EventKind::DocumentStart { directives, .. } => {
-                    self.tag_handles = directives.map(|d| d.tag_handles).unwrap_or_default();
+                    // The handles are empty here, cleared after the previous
+                    // document. Most documents have no directives, and an
+                    // empty map is not worth making anew for each one.
+                    if let Some(directives) = directives {
+                        self.tag_handles = directives.tag_handles;
+                    }
 
                     let root = self.next_event()?;
                     documents.push(self.decode_node(root)?.value);
@@ -488,8 +493,8 @@ fn key_start(event: &Event<'_>) -> Span {
         EventKind::Scalar { explicit_key, .. }
         | EventKind::Alias { explicit_key, .. }
         | EventKind::MappingStart { explicit_key, .. }
-        | EventKind::SequenceStart { explicit_key, .. } => *explicit_key,
+        | EventKind::SequenceStart { explicit_key, .. } => explicit_key.as_deref(),
         _ => None,
     };
-    explicit_key.unwrap_or_else(|| node_start(event))
+    explicit_key.copied().unwrap_or_else(|| node_start(event))
 }

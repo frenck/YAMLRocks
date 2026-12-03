@@ -286,6 +286,34 @@ impl<'input> Scanner<'input> {
         }
     }
 
+    /// The token [`Self::next_token`] would produce, left at the front of the
+    /// queue for [`Self::take_token`]. A reader that looks at a token before
+    /// it decides what to do with it reads it in place this way, instead of
+    /// moving it out and holding it on the side.
+    pub fn peek_token(&mut self) -> Result<&Token<'input>, ScanError> {
+        loop {
+            // The same rule as `next_token`: nothing is handed out while a
+            // `Key` may still have to go in front of the queued tokens.
+            if (self.simple_key.is_none() || self.stream_ended) && !self.tokens.is_empty() {
+                break;
+            }
+            if self.stream_ended {
+                // Queued, so taking it works like taking any other token.
+                let span = self.reader.span();
+                self.tokens
+                    .push_back(Token::new(TokenKind::StreamEnd, span));
+                break;
+            }
+            self.fetch_more_tokens()?;
+        }
+        Ok(self.tokens.front().expect("a token is queued"))
+    }
+
+    /// Take the token [`Self::peek_token`] showed.
+    pub fn take_token(&mut self) -> Token<'input> {
+        self.tokens.pop_front().expect("a token was peeked")
+    }
+
     fn fetch_more_tokens(&mut self) -> Result<(), ScanError> {
         if !self.stream_started {
             self.stream_started = true;

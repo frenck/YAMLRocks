@@ -478,6 +478,11 @@ struct KeySigner<'tree> {
     /// time a key holds an alias: most documents have none, and they never
     /// pay for the walk that builds it.
     anchors: Option<AnchorIndex<'tree>>,
+    /// The message text of each alias key rendered so far, by the node the
+    /// alias refers to. Every repeat of an alias key is a duplicate, and its
+    /// target can be a long scalar or a big collection, so it is rendered
+    /// once instead of once per warning.
+    alias_key_texts: HashMap<*const YamlNode, String>,
 }
 
 impl<'tree> KeySigner<'tree> {
@@ -493,6 +498,7 @@ impl<'tree> KeySigner<'tree> {
             merge_key,
             document: None,
             anchors: None,
+            alias_key_texts: HashMap::new(),
         }
     }
 
@@ -500,6 +506,7 @@ impl<'tree> KeySigner<'tree> {
     fn start_document(&mut self, root: &'tree YamlNode) {
         self.document = Some(root);
         self.anchors = None;
+        self.alias_key_texts.clear();
     }
 
     /// The node the alias `alias` refers to: the nearest definition of its
@@ -519,13 +526,29 @@ impl<'tree> KeySigner<'tree> {
     /// A repeated `key` as message text, read the way it was signed: an alias
     /// shows the value it stands for. Signing a key that holds an alias built
     /// the anchor index, so it is there to read.
-    fn key_text(&self, key: &YamlNode) -> String {
-        crate::key_text::node_key_text(
+    fn key_text(&mut self, key: &YamlNode) -> String {
+        let target = match &key.kind {
+            YamlNodeKind::Alias(_) => self
+                .anchors
+                .as_ref()
+                .and_then(|anchors| anchors.target(key)),
+            _ => None,
+        };
+        let address = target.map(|target| target as *const YamlNode);
+        if let Some(text) = address.and_then(|address| self.alias_key_texts.get(&address)) {
+            return text.clone();
+        }
+
+        let text = crate::key_text::node_key_text(
             key,
             self.schema,
             self.resolve_timestamps,
             self.anchors.as_ref(),
-        )
+        );
+        if let Some(address) = address {
+            self.alias_key_texts.insert(address, text.clone());
+        }
+        text
     }
 
     /// The signature of `node`, a mapping key or part of one.
@@ -1907,7 +1930,7 @@ fn collection_style(flow: bool) -> NodeStyle {
 
 #[cfg(test)]
 mod tests {
-    use super::{compose, compose_stream_with, ComposeState};
+    use super::{compose, compose_stream_with, ComposeState, KeySigner};
     use crate::encode::NullStyle;
     use crate::parser::ParseOptions;
     use crate::resolver::Schema;
@@ -1932,6 +1955,31 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn an_alias_key_is_put_into_words_once() {
+        // Every repeat of an alias key is a duplicate, and its target can be
+        // long, so each warning reuses the text of the first one.
+        let input = format!("&k {}: 0\n*k : 1\n*k : 2\n*k : 3\n", "x".repeat(200));
+        let nodes = compose(&input).expect("valid YAML");
+        let YamlNodeKind::Mapping(pairs) = &nodes[0].kind else {
+            panic!("not a mapping");
+        };
+
+        let mut signer = KeySigner::new(Schema::Yaml12, false);
+        signer.start_document(&nodes[0]);
+        for (key, _) in pairs {
+            signer.signature(key);
+        }
+        let texts: Vec<String> = pairs[1..]
+            .iter()
+            .map(|(key, _)| signer.key_text(key))
+            .collect();
+
+        assert!(texts.iter().all(|text| *text == texts[0]), "{texts:?}");
+        assert!(texts[0].ends_with("..."), "{}", texts[0]);
+        assert_eq!(signer.alias_key_texts.len(), 1);
     }
 
     #[test]

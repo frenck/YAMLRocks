@@ -173,12 +173,6 @@ impl KeySigning {
         Node { value, signature }
     }
 
-    /// A null node, for a key or value that is not written.
-    #[inline(always)]
-    pub(super) fn null<'input>(&mut self) -> Node<'input> {
-        self.node(Value::Null)
-    }
-
     /// A mapping of `pairs` as a node. Inside a key, `signatures` holds the
     /// signatures of its keys and values in order; outside one it is empty.
     #[inline]
@@ -446,24 +440,9 @@ impl Drop for SequenceBuilder<'_> {
 #[cfg(test)]
 mod tests {
     use super::collections_signed;
-    use crate::decode::{decode_collecting, pull, DecodeError, Value, WarnOptions};
+    use crate::decode::{decode_collecting, WarnOptions};
     use crate::resolver::Schema;
     use crate::roundtrip::composer;
-
-    /// The signature of a decoder entry point: input, schema, duplicate keys
-    /// error, reject complex keys, timestamps, single document, warnings.
-    type Decode = for<'a> fn(
-        &'a str,
-        Schema,
-        bool,
-        bool,
-        bool,
-        bool,
-        WarnOptions,
-    ) -> Result<(Vec<Value<'a>>, Vec<String>), DecodeError>;
-
-    /// Both decoders.
-    const DECODERS: [Decode; 2] = [decode_collecting, pull::decode_collecting];
 
     /// A key nested `depth` levels deep, in every spelling that nests a key in
     /// a key, each written twice in one mapping, so the check has a repeat to
@@ -481,8 +460,9 @@ mod tests {
             .collect()
     }
 
-    /// How many collections the duplicate-key checks sign for `input`: both
-    /// decoders and the AST path, each in error mode and in warn mode.
+    /// How many collections the duplicate-key checks sign for `input`: the
+    /// decoder in error mode and in warn mode, and both checks of the AST
+    /// path.
     fn signed_by_each_check(input: &str) -> Vec<usize> {
         let warn = WarnOptions {
             duplicate_keys: true,
@@ -495,12 +475,11 @@ mod tests {
             counts.push(collections_signed() - before);
         };
 
-        for decode in DECODERS {
-            for error_mode in [true, false] {
-                count(&|| {
-                    let _ = decode(input, Schema::Yaml12, error_mode, false, false, false, warn);
-                });
-            }
+        for error_mode in [true, false] {
+            count(&|| {
+                let _ =
+                    decode_collecting(input, Schema::Yaml12, error_mode, false, false, false, warn);
+            });
         }
         let nodes = composer::compose(input).expect("valid YAML");
         count(&|| {
@@ -530,19 +509,17 @@ mod tests {
     #[test]
     fn a_nested_key_still_repeats() {
         for input in nested_keys(20) {
-            for decode in DECODERS {
-                let error = decode(
-                    &input,
-                    Schema::Yaml12,
-                    true,
-                    false,
-                    false,
-                    false,
-                    WarnOptions::default(),
-                )
-                .expect_err("the key repeats");
-                assert_eq!((error.span.line, error.span.column), (2, 0), "{input}");
-            }
+            let error = decode_collecting(
+                &input,
+                Schema::Yaml12,
+                true,
+                false,
+                false,
+                false,
+                WarnOptions::default(),
+            )
+            .expect_err("the key repeats");
+            assert_eq!((error.span.line, error.span.column), (2, 0), "{input}");
 
             let nodes = composer::compose(&input).expect("valid YAML");
             let error = composer::check_duplicate_keys(&nodes, Schema::Yaml12, false)
@@ -554,6 +531,6 @@ mod tests {
     #[test]
     fn scalar_keys_sign_no_collections() {
         let input = "a: 1\nb: [1, {c: 2}]\na: 3\n";
-        assert_eq!(signed_by_each_check(input), [0; 6]);
+        assert_eq!(signed_by_each_check(input), [0; 4]);
     }
 }

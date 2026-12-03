@@ -1,7 +1,7 @@
 //! The rules the fast decoder applies to a document's data, for the composer.
 //!
-//! The grammar and the stream rules are the same for both readers (see
-//! [`crate::parser::validate`]). Two more rules belong to the data a document
+//! The grammar and the stream rules are the same for both readers, since
+//! both read the one [parser](crate::parser). Two more rules belong to the data a document
 //! holds rather than to its text, and only the decoder kept them: the budget on
 //! how far aliases may expand, and the opt-in rejection of a collection used as
 //! a mapping key. A round-trip document keeps an alias as a reference and a

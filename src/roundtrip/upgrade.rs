@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use crate::emit_util::canonical_float;
-use crate::parser::pull::{EventKind, Parser};
+use crate::parser::{EventKind, Parser};
 use crate::resolver::{ResolvedValue, Schema};
 use crate::scanner::ScalarStyle;
 

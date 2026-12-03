@@ -2,11 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 
 use crate::decode::key_signature::{Collection, KeySignature, KeySignatures, SeenKeys};
-use crate::decode::{DecodeError, TagHandles};
-use crate::parser::pull::{
-    node_start, Directives, Event, EventKind, Indicators, Parser as PullParser, Properties,
+use crate::decode::DecodeError;
+use crate::parser::{
+    node_start, Directives, Event, EventKind, Indicators, ParseOptions, Parser, Properties,
+    TagHandles,
 };
-use crate::parser::ParseOptions;
 use crate::resolver::{ResolvedValue, Schema};
 use crate::scanner::{Comment, ScalarStyle, ScanError, Span};
 
@@ -15,10 +15,6 @@ use super::ast::{
 };
 use super::data_rules::{DataReading, DataRules};
 use super::value::plain_timestamp;
-
-// The old composer and the check against it. Both go with the old parser.
-pub(crate) mod differential;
-mod oracle;
 
 /// Compose a YAML string into a rich AST that preserves all structure,
 /// including comments reattached to their nearest nodes.
@@ -1068,8 +1064,7 @@ fn build_line_starts(input: &str) -> Vec<usize> {
 
 /// What composing a stream keeps besides its document roots: the source and
 /// where its lines start, and what the walk over the events learns about the
-/// layout and the data. Shared by the composer and, until it goes, the old
-/// composer it is checked against ([`oracle`]).
+/// layout and the data.
 struct ComposeState<'input> {
     /// The original source, so a block scalar's verbatim slice can be captured
     /// for round-trip replay.
@@ -1378,7 +1373,7 @@ impl<'input> ComposeState<'input> {
     }
 }
 
-/// Whether `event` is an empty node with no properties: the pull parser's
+/// Whether `event` is an empty node with no properties: the parser's
 /// stand-in for a node the source leaves out (a missing value, an empty key,
 /// an empty document). Such a node has no position of its own, so the
 /// composer places its null where the source form puts it.
@@ -1422,7 +1417,7 @@ fn dash_of(event: &Event<'_>) -> Option<Span> {
     indicators_of(event).and_then(|indicators| indicators.dash)
 }
 
-/// The round-trip composer: reads the pull parser's events into [`YamlNode`]
+/// The round-trip composer: reads the parser's events into [`YamlNode`]
 /// trees.
 ///
 /// The parser owns the grammar and the stream rules, so what is left here is
@@ -1433,7 +1428,7 @@ fn dash_of(event: &Event<'_>) -> Option<Span> {
 /// [`Self::compose_mapping`]), which comment attachment, `locate()` and
 /// `__line__` read.
 struct Composer<'input> {
-    parser: PullParser<'input>,
+    parser: Parser<'input>,
     /// The event after the one just read, when the composer had to look at
     /// it first. Only a flow sequence item does (see
     /// [`Self::compose_sequence`]).
@@ -1448,7 +1443,7 @@ impl<'input> Composer<'input> {
         options: ParseOptions,
         data: Option<DataReading>,
     ) -> Self {
-        let mut parser = PullParser::new_with_file_id(input, file_id).with_options(options);
+        let mut parser = Parser::new_with_file_id(input, file_id).with_options(options);
         parser.set_record_comments(true);
         parser.set_record_dashes(true);
         Self {
@@ -1462,9 +1457,9 @@ impl<'input> Composer<'input> {
     fn compose(mut self, keep_empty: bool) -> Result<Composition<'input>, DecodeError> {
         let nodes = match self.compose_stream(keep_empty) {
             Ok(nodes) => nodes,
-            // The old pipeline scanned the whole stream before composing any
-            // of it, so a scanner error anywhere wins over an error found
-            // earlier in the stream. The decoder keeps that order too.
+            // A scanner error anywhere wins over an error found earlier in
+            // the stream, the order the decoder reports in too (see "Which
+            // error wins" in the parser's module docs).
             Err(error) => return Err(self.parser.later_scan_error().map_or(error, Into::into)),
         };
 
@@ -1852,9 +1847,12 @@ fn collection_style(flow: bool) -> NodeStyle {
 
 #[cfg(test)]
 mod tests {
-    use super::{compose, ComposeState};
+    use super::{compose, compose_stream_with, ComposeState};
+    use crate::encode::NullStyle;
+    use crate::parser::ParseOptions;
     use crate::resolver::Schema;
-    use crate::roundtrip::ast::{NodeStyle, YamlNode, YamlNodeKind};
+    use crate::roundtrip::ast::{Comments, NodeStyle, YamlNode, YamlNodeKind};
+    use crate::roundtrip::emit::emit_stream_with;
     use crate::scanner::ScalarStyle;
 
     /// Every alias node in `node`, depth first.
@@ -2226,6 +2224,48 @@ mod tests {
     }
 
     #[test]
+    fn rejects_what_reads_past_a_node() {
+        // Text the grammar has no place for once a node is complete: a second
+        // scalar in a sequence entry, a `?` after a flow node, a key after a
+        // property, a plain scalar running into a second `:`. Message and
+        // zero-based position, the same the fast decoder reports.
+        for (src, message, line, column) in [
+            (
+                "- \"a\"\n  \"b\"\n",
+                "a block sequence entry must start with '-'",
+                1,
+                2,
+            ),
+            (
+                "[&a ? b : c]\n",
+                "expected ',' or the end of the flow collection",
+                0,
+                4,
+            ),
+            (
+                "{a: [] ? b: c}\n",
+                "expected ',' or the end of the flow collection",
+                0,
+                7,
+            ),
+            ("&a ? b: c: d\n", "a mapping key is not allowed here", 0, 0),
+            (
+                "[a]: {b: c d: e}\n",
+                "expected ',' or the end of the flow collection",
+                0,
+                12,
+            ),
+        ] {
+            let err = compose(src).unwrap_err();
+            assert_eq!(
+                (err.message.as_str(), err.span.line, err.span.column),
+                (message, line, column),
+                "{src:?}"
+            );
+        }
+    }
+
+    #[test]
     fn indentless_sequence_as_explicit_key() {
         // Test-suite case 6PBE: both sequences sit at the indent of `?` and `:`.
         let roots = compose("---\n?\n- a\n- b\n:\n- c\n- d\n").unwrap();
@@ -2413,5 +2453,321 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(leaf_spaces, 2);
+    }
+
+    /// A composed stream written out, one line per node, indented by depth:
+    /// what the node is, where it starts and ends (`line:column@offset`, all
+    /// zero-based), and each detail the emitter or the Python API reads that
+    /// differs from a fresh node's. A document root also shows its document
+    /// details, and the stream its empty documents.
+    fn layout(input: &str) -> String {
+        let stream =
+            compose_stream_with(input, ParseOptions::default()).expect("the input composes");
+        let mut lines = Vec::new();
+        for root in &stream.roots {
+            write_node(root, 0, &mut lines);
+        }
+        if !stream.empty_documents.is_empty() || stream.leading_bom {
+            lines.push(format!(
+                "stream: bom {} {:?}",
+                stream.leading_bom, stream.empty_documents
+            ));
+        }
+
+        // What the emitter writes from the tree, as `to_yaml` does once the
+        // document is edited.
+        let emitted = emit_stream_with(&stream, NullStyle::default());
+        lines.push(format!("emits {:?}", String::from_utf8_lossy(&emitted)));
+        lines.join("\n")
+    }
+
+    fn write_node(node: &YamlNode, depth: usize, lines: &mut Vec<String>) {
+        let kind = match &node.kind {
+            YamlNodeKind::Scalar(text, style) => format!("{text:?} {style:?}"),
+            YamlNodeKind::Sequence(_) => "seq".to_owned(),
+            YamlNodeKind::Mapping(_) => "map".to_owned(),
+            YamlNodeKind::Alias(name) => format!("*{name}"),
+            YamlNodeKind::Null => "null".to_owned(),
+        };
+        let at = |line: u32, column: u32, offset: usize| format!("{line}:{column}@{offset}");
+        let mut line = format!(
+            "{}{kind} {}..{}",
+            "  ".repeat(depth),
+            at(node.span.line, node.span.column, node.span.offset),
+            at(node.end_line, node.end_column, node.end_offset)
+        );
+
+        if let Some(anchor) = &node.anchor {
+            line.push_str(&format!(" &{anchor}"));
+        }
+        if let Some(tag) = &node.tag {
+            line.push_str(&format!(" {tag:?}"));
+        }
+        if matches!(
+            node.kind,
+            YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_)
+        ) {
+            line.push_str(&format!(" {:?}", node.style));
+        }
+        if node.explicit_key {
+            line.push_str(" explicit-key");
+        }
+        let comments = format!("{:?}", node.comments);
+        if comments != format!("{:?}", Comments::default()) {
+            line.push_str(&format!(" {comments}"));
+        }
+        if depth == 0 {
+            line.push_str(&format!(
+                " | start {} directives {:?} bom {} {:?}",
+                node.explicit_start, node.directives, node.leading_bom, node.empty_documents
+            ));
+        }
+        lines.push(line);
+
+        match &node.kind {
+            YamlNodeKind::Mapping(pairs) => {
+                for (key, value) in pairs {
+                    write_node(key, depth + 1, lines);
+                    write_node(value, depth + 1, lines);
+                }
+            }
+            YamlNodeKind::Sequence(items) => {
+                for item in items {
+                    write_node(item, depth + 1, lines);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The trees the composer builds for the corner cases of the grammar:
+    /// missing values and empty keys (a null at the start of the document,
+    /// zero width), properties with no node after them, dashes with nothing
+    /// or a comment after them, empty documents, directives, a byte order
+    /// mark, block scalars and complex keys. Each is pinned whole, so a
+    /// change to any span, style or comment shows up here first.
+    #[test]
+    fn composed_trees_keep_their_layout() {
+        for (input, expected) in [
+            (
+                "a:\nb: 1\n",
+                r#"
+map 0:0@0..1:4@7 Block | start false directives [] bom false None
+  "a" Plain 0:0@0..0:1@1
+  null 0:0@0..0:0@0
+  "b" Plain 1:0@3..1:1@4
+  "1" Plain 1:3@6..1:4@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+emits "a:\nb: 1\n""#,
+            ),
+            (
+                "? a\n",
+                r#"
+map 0:0@0..0:3@3 Block | start false directives [] bom false None
+  "a" Plain 0:2@2..0:3@3 explicit-key
+  null 0:0@0..0:0@0
+emits "? a\n:\n""#,
+            ),
+            (
+                "?\n: v\n",
+                r#"
+map 0:0@0..1:3@5 Block | start false directives [] bom false None
+  null 0:0@0..0:0@0 explicit-key
+  "v" Plain 1:2@4..1:3@5
+emits "?\n: v\n""#,
+            ),
+            (
+                ": v\n",
+                r#"
+map 0:0@0..0:3@3 Block | start false directives [] bom false None
+  null 0:0@0..0:0@0
+  "v" Plain 0:2@2..0:3@3
+emits ": v\n""#,
+            ),
+            (
+                "{a, b: , : c}\n",
+                r#"
+map 0:0@0..0:12@12 Flow | start false directives [] bom false None
+  "a" Plain 0:1@1..0:2@2
+  null 0:0@0..0:0@0
+  "b" Plain 0:4@4..0:5@5
+  null 0:0@0..0:0@0
+  null 0:9@9..0:9@9
+  "c" Plain 0:11@11..0:12@12
+emits "{a: null, b: null, : c}\n""#,
+            ),
+            (
+                "[a: , : b, ? c]\n",
+                r#"
+seq 0:0@0..0:11@11 Flow | start false directives [] bom false None
+  map 0:1@1..0:1@1 Flow
+    "a" Plain 0:1@1..0:2@2
+    null 0:1@1..0:1@1
+  map 0:6@6..0:6@6 Flow
+    null 0:6@6..0:6@6
+    "b" Plain 0:8@8..0:9@9
+  map 0:11@11..0:11@11 Flow
+    "c" Plain 0:13@13..0:14@14 explicit-key
+    null 0:11@11..0:11@11
+emits "[{a: null}, {: b}, {? c: null}]\n""#,
+            ),
+            (
+                "[[a]: b, {c: d}: , [e]]\n",
+                r#"
+seq 0:0@0..0:21@21 Flow | start false directives [] bom false None
+  map 0:1@1..0:1@1 Flow
+    seq 0:1@1..0:3@3 Flow
+      "a" Plain 0:2@2..0:3@3
+    "b" Plain 0:6@6..0:7@7
+  map 0:9@9..0:9@9 Flow
+    map 0:9@9..0:14@14 Flow
+      "c" Plain 0:10@10..0:11@11
+      "d" Plain 0:13@13..0:14@14 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+    null 0:9@9..0:9@9
+  seq 0:19@19..0:21@21 Flow
+    "e" Plain 0:20@20..0:21@21
+emits "[{[a]: b}, {{c: d}: null}, [e]]\n""#,
+            ),
+            (
+                "[&c c: d, !t e: f]\n",
+                r#"
+seq 0:0@0..0:13@13 Flow | start false directives [] bom false None
+  map 0:4@4..0:4@4 Flow
+    "c" Plain 0:4@4..0:5@5 &c
+    "d" Plain 0:7@7..0:8@8 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+  map 0:13@13..0:13@13 Flow
+    "e" Plain 0:13@13..0:14@14 "!t"
+    "f" Plain 0:16@16..0:17@17 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+emits "[{&c c: d}, {!t e: f}]\n""#,
+            ),
+            (
+                "[!t : x, &a\r: y, ? !t : z]\n",
+                r#"
+seq 0:0@0..1:5@17 Flow | start false directives [] bom false None
+  map 0:4@4..0:4@4 Flow
+    null 0:4@4..0:4@4 "!t"
+    "x" Plain 0:6@6..0:7@7
+  map 1:0@12..1:0@12 Flow
+    null 1:0@12..1:0@12 &a
+    "y" Plain 1:2@14..1:3@15
+  map 1:5@17..1:5@17 Flow
+    null 1:10@22..1:10@22 "!t" explicit-key
+    "z" Plain 1:12@24..1:13@25
+emits "[{!t : x}, {&a : y}, {? !t : z}]\n""#,
+            ),
+            (
+                "[!:\r:]\n",
+                r#"
+seq 0:0@0..1:0@4 Flow | start false directives [] bom false None
+  map 1:0@4..1:0@4 Flow
+    null 1:0@4..1:0@4 "!:"
+    null 1:0@4..1:0@4
+emits "[{!: : null}]\n""#,
+            ),
+            (
+                "-\n- - a\n-   b\n-\n  # note\n  c\n",
+                r#"
+seq 0:0@0..5:3@28 Block | start false directives [] bom false None
+  null 0:0@0..0:0@0
+  seq 1:2@4..1:5@7 Block Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
+    "a" Plain 1:4@6..1:5@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+  "b" Plain 2:4@12..2:5@13 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 3, compact: false, raw: None, foot: [], modified: false }
+  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", below_introducer: false }], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false }
+emits "-\n- - a\n-   b\n# note\n- c\n""#,
+            ),
+            (
+                "k:\n-\n- x\nq:\n",
+                r#"
+map 0:0@0..3:1@10 Block | start false directives [] bom false None
+  "k" Plain 0:0@0..0:1@1
+  seq 1:0@3..2:3@8 Block
+    null 1:0@3..1:0@3
+    "x" Plain 2:2@7..2:3@8 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+  "q" Plain 3:0@9..3:1@10
+  null 0:0@0..0:0@0
+emits "k:\n-\n- x\nq:\n""#,
+            ),
+            (
+                "a: &x\nb: !t\nc: *x\n",
+                r#"
+map 0:0@0..2:3@15 Block | start false directives [] bom false None
+  "a" Plain 0:0@0..0:1@1
+  null 1:0@6..1:0@6 &x
+  "b" Plain 1:0@6..1:1@7
+  null 2:0@12..2:0@12 "!t"
+  "c" Plain 2:0@12..2:1@13
+  *x 2:3@15..2:3@15 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+emits "a: &x\nb: !t\nc: *x\n""#,
+            ),
+            (
+                "--- # one\n...\n%YAML 1.2\n---\na: 1\n---\n...\n# end\n",
+                r#"
+map 4:0@28..4:4@32 Block | start true directives ["YAML 1.2"] bom false Some(EmptyDocuments { before: [EmptyDocument { text: "--- # one\n...\n", has_directives: false, explicit_end: true }], after: [EmptyDocument { text: "---\n...\n# end\n", has_directives: false, explicit_end: true }] })
+  "a" Plain 4:0@28..4:1@29
+  "1" Plain 4:3@31..4:4@32 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+emits "--- # one\n...\n%YAML 1.2\n---\na: 1\n---\n...\n# end\n""#,
+            ),
+            (
+                "\u{feff}--- \n---\n",
+                r#"
+stream: bom true [EmptyDocument { text: "--- \n", has_directives: false, explicit_end: false }, EmptyDocument { text: "---\n", has_directives: false, explicit_end: false }]
+emits "\u{feff}--- \n---\n""#,
+            ),
+            (
+                "%TAG !e! tag:example.com,2000:\n--- !e!x\nv\n",
+                r#"
+"v" Plain 2:0@40..2:1@41 "!e!x" ("tag:example.com,2000:x") | start true directives ["TAG !e! tag:example.com,2000:"] bom false None
+emits "%TAG !e! tag:example.com,2000:\n---\n!e!x v\n""#,
+            ),
+            (
+                "a: |\n  x\n\n  y\nb: >-\n  z\n  w\nc: one\n  two\n",
+                r#"
+map 0:0@0..8:5@40 Block | start false directives [] bom false None
+  "a" Plain 0:0@0..0:1@1
+  "x\n\ny\n" Literal 0:3@3..4:0@14 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: Some("|\n  x\n\n  y\n"), foot: [], modified: false }
+  "b" Plain 4:0@14..4:1@15
+  "z w" Folded 4:3@17..7:0@28 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: Some(">-\n  z\n  w\n"), foot: [], modified: false }
+  "c" Plain 7:0@28..7:1@29
+  "one two" Plain 7:3@31..8:5@40 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: Some("one\n  two"), foot: [], modified: false }
+emits "a: |\n  x\n\n  y\nb: >-\n  z\n  w\nc: one\n  two\n""#,
+            ),
+            (
+                "{a: 1}: b\n",
+                r#"
+map 0:0@6..0:9@9 Block | start false directives [] bom false None
+  map 0:0@0..0:5@5 Flow
+    "a" Plain 0:1@1..0:2@2
+    "1" Plain 0:4@4..0:5@5 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+  "b" Plain 0:8@8..0:9@9
+emits "{a: 1}: b\n""#,
+            ),
+            (
+                "? [1]\n: v\n",
+                r#"
+map 0:0@0..1:3@9 Block | start false directives [] bom false None
+  seq 0:2@2..0:4@4 Flow explicit-key
+    "1" Plain 0:3@3..0:4@4
+  "v" Plain 1:2@8..1:3@9
+emits "? [1]\n: v\n""#,
+            ),
+            (
+                "\u{feff}x:\r\n  é: 1\r\n  [a]: b\r\n",
+                r#"
+map 0:0@3..2:8@24 Block | start false directives [] bom true None
+  "x" Plain 0:0@3..0:1@4
+  map 1:2@9..2:8@24 Block
+    "é" Plain 1:2@9..1:3@11
+    "1" Plain 1:5@13..1:6@14 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+    seq 2:2@18..2:4@20 Flow
+      "a" Plain 2:3@19..2:4@20
+    "b" Plain 2:7@23..2:8@24
+emits "\u{feff}x:\n  é: 1\n  [a]: b\n""#,
+            ),
+        ] {
+            assert_eq!(
+                layout(input),
+                expected.trim_start_matches('\n'),
+                "{input:?}"
+            );
+        }
     }
 }

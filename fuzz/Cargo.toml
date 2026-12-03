@@ -70,15 +70,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "parser_differential"
-path = "fuzz_targets/parser_differential.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "decode_differential"
-path = "fuzz_targets/decode_differential.rs"
+name = "events"
+path = "fuzz_targets/events.rs"
 test = false
 doc = false
 bench = false

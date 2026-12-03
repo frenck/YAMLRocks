@@ -1,0 +1,102 @@
+# The error each invalid YAML test suite case is rejected with.
+#
+# One case per line, sorted: the case id, the 1-based line and column, and the
+# message, separated by tabs. Every load path reports the same error, since
+# they all read the one parser. test_error_case_reports_its_error holds plain,
+# round-trip and annotated loads to this list, so a change in which error wins
+# or where it points shows up by name. Update it on purpose, never to make a
+# test pass.
+236B	3	1	expected ':' after mapping key
+2CMS	1	1	an implicit mapping key cannot span multiple lines
+2G84/00	1	6	unexpected content after block scalar indicator
+2G84/01	1	7	unexpected content after block scalar indicator
+3HFZ	3	1	unexpected content after document-end marker (...)
+4EJS	3	2	a tab cannot be used for indentation
+4H7K	2	12	unexpected content after flow collection
+4HVU	4	3	a block collection cannot be a mapping key
+4JVG	4	3	a node cannot have two anchors
+55WF	2	3	unknown escape character: '\.'
+5LLU	1	15	a leading empty line in a block scalar is indented more than the content
+5TRB	2	1	a document marker cannot appear inside a quoted scalar
+5U3A	1	6	a block sequence cannot start on the same line as its mapping key
+62EZ	2	12	unexpected content after flow collection
+6JTT	3	1	unclosed flow collection at end of input
+6S55	4	2	expected ':' after mapping key
+7LBH	2	1	an implicit mapping key cannot span multiple lines
+7MNF	3	1	expected ':' after mapping key
+8XDJ	3	3	expected ':' after mapping key
+9C9N	3	1	flow content must be indented more than its block context
+9CWY	4	1	expected ':' after mapping key
+9HCY	2	1	a directive must start the stream or follow a document-end marker (...)
+9JBA	2	13	a comment must be preceded by whitespace
+9KBC	1	9	a block collection cannot start on the same line as ---
+9MAG	2	3	empty flow entry (stray ',')
+9MMA	1	1	directive must be followed by a document start (---)
+9MQT/01	1	5	a document marker cannot appear inside a quoted scalar
+B63P	1	1	directive must be followed by a document start (---)
+BD7L	3	1	trailing content after document
+BF9H	4	8	expected ':' after mapping key
+BS4K	2	1	trailing content after document
+C2SP	2	1	a multiline flow collection cannot be an implicit mapping key
+CML9	3	3	missing ',' between flow collection entries
+CQ3W	2	6	unterminated double-quoted scalar
+CTN5	2	12	empty flow entry (stray ',')
+CVW2	2	11	a comment must be preceded by whitespace
+CXX2	1	14	a block collection cannot start on the same line as ---
+D49Q	2	1	an implicit mapping key cannot span multiple lines
+DK4H	2	3	the implicit key of a flow sequence pair must be on one line
+DK95/01	2	1	a multi-line quoted scalar must be indented past its block context
+DK95/06	3	5	a block collection cannot be a mapping key
+DMG6	3	2	a block collection cannot be a mapping key
+EB22	3	1	a directive must start the stream or follow a document-end marker (...)
+EW3V	2	4	a block collection cannot be a mapping key
+G5U8	2	4	a plain scalar cannot be a bare '-' here
+G7JE	2	1	an implicit mapping key cannot span multiple lines
+G9HC	3	1	a node property must be indented past its mapping key
+GDY7	2	1	expected ':' after mapping key
+GT5M	2	1	trailing content after document
+H7J7	2	1	a node property must be indented past its mapping key
+H7TQ	1	1	invalid %YAML directive
+HRE5	2	18	unknown escape character: '\''
+HU3P	2	3	an implicit mapping key cannot span multiple lines
+JKF3	2	1	a multi-line quoted scalar must be indented past its block context
+JY7Z	2	16	unexpected content after quoted scalar
+KS4U	5	1	trailing content after document
+LHL4	2	10	unexpected '}' with no open flow collection
+MUS6/00	1	1	invalid %YAML directive
+MUS6/01	3	1	a directive must start the stream or follow a document-end marker (...)
+N4JP	3	2	a block collection cannot be a mapping key
+N782	2	1	a document marker is not allowed inside a flow collection
+P2EQ	2	11	unexpected content after flow collection
+Q4CL	2	16	unexpected content after quoted scalar
+QB6E	3	1	a multi-line quoted scalar must be indented past its block context
+QLJ7	4	5	undefined tag handle: !prefix!
+RHX7	3	1	a directive must start the stream or follow a document-end marker (...)
+RXY3	2	1	a document marker cannot appear inside a quoted scalar
+S4GJ	2	11	unexpected content after block scalar indicator
+S98Z	1	21	a leading empty line in a block scalar is indented more than the content
+SF5V	2	1	duplicate %YAML directive
+SR86	2	10	an alias node cannot have an anchor or tag
+SU5Z	1	13	a comment must be preceded by whitespace
+SU74	2	4	an alias node cannot have an anchor or tag
+SY6V	1	9	a block sequence entry cannot follow an anchor or tag on the same line
+T833	3	7	missing ',' between flow collection entries
+TD5N	3	1	trailing content after document
+U44R	3	4	a block collection cannot be a mapping key
+U99R	1	8	a plain scalar cannot start with ','
+VJP3/00	2	1	flow content must be indented more than its block context
+W9L4	2	15	a leading empty line in a block scalar is indented more than the content
+X4QW	1	9	a comment must be preceded by whitespace
+Y79Y/000	2	1	a tab cannot be used for indentation
+Y79Y/003	2	1	a tab cannot be used for indentation
+Y79Y/004	1	3	a tab cannot be used for indentation
+Y79Y/005	1	4	a tab cannot be used for indentation
+Y79Y/006	1	2	a tab cannot be used for indentation
+Y79Y/007	2	3	a tab cannot be used for indentation
+Y79Y/008	1	2	a tab cannot be used for indentation
+Y79Y/009	2	3	a tab cannot be used for indentation
+YJV2	1	2	a plain scalar cannot be a bare '-' here
+ZCZ6	1	5	a block collection cannot be a mapping key
+ZL4Z	2	7	a block collection cannot be a mapping key
+ZVH3	2	2	a sequence entry is indented past its sequence
+ZXT5	2	3	the implicit key of a flow sequence pair must be on one line

@@ -449,12 +449,12 @@ pub struct NodeTag {
 impl NodeTag {
     /// The tag as written, resolved against `handles`, the `%TAG` handles of
     /// the document it sits in.
-    pub fn resolving(written: String, handles: &crate::decode::TagHandles) -> Self {
+    pub fn resolving(written: String, handles: &crate::parser::TagHandles) -> Self {
         if handles.is_empty() {
             return Self::from(written);
         }
 
-        let expanded = crate::decode::expand_tag(&written, handles);
+        let expanded = crate::parser::expand_tag(&written, handles);
         if expanded == written {
             return Self::from(written);
         }

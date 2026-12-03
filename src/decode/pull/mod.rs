@@ -64,7 +64,10 @@ pub(crate) fn decode_collecting(
     let rules = Rules {
         schema,
         keys: KeyRules {
-            schema,
+            reading: crate::key_text::Reading {
+                schema,
+                resolve_timestamps,
+            },
             duplicate_keys_error,
             duplicate_keys_warn: warn.duplicate_keys,
             reject_complex_keys,

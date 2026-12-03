@@ -36,8 +36,8 @@ const MAX_CHARS: usize = 100;
 
 /// A decoded mapping key as message text, its strings quoted the way they
 /// read back under `schema`.
-pub(crate) fn value_key_text(key: &Value<'_>, schema: Schema) -> String {
-    let mut text = KeyText::new(schema);
+pub(crate) fn value_key_text(key: &Value<'_>, reading: Reading) -> String {
+    let mut text = KeyText::new(reading);
     match key {
         Value::String(string) => text.push_bare_string(string),
         other => write_value(&mut text, other),
@@ -53,7 +53,7 @@ pub(crate) fn node_key_text(key: &YamlNode, schema: Schema, resolve_timestamps: 
         schema,
         resolve_timestamps,
     };
-    let mut text = KeyText::new(schema);
+    let mut text = KeyText::new(reading);
     match plain_string(key, reading) {
         Some(string) => text.push_bare_string(&string),
         None => write_node(&mut text, key, reading),
@@ -61,18 +61,18 @@ pub(crate) fn node_key_text(key: &YamlNode, schema: Schema, resolve_timestamps: 
     text.finish()
 }
 
-/// How the composer's scalars read: the schema they resolve under, and
-/// whether a plain timestamp is a date or datetime rather than a string.
-#[derive(Clone, Copy)]
-struct Reading {
-    schema: Schema,
-    resolve_timestamps: bool,
+/// How a document's scalars read: the schema they resolve under, and whether
+/// a plain timestamp is a date or datetime rather than a string.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Reading {
+    pub(crate) schema: Schema,
+    pub(crate) resolve_timestamps: bool,
 }
 
 /// Key text under construction, capped at [`MAX_CHARS`] characters.
 struct KeyText {
-    /// The schema a nested string must read back under.
-    schema: Schema,
+    /// How a nested string must read back.
+    reading: Reading,
     text: String,
     /// Characters written so far (not bytes: a non-ASCII key gets the same
     /// room as an ASCII one).
@@ -82,9 +82,9 @@ struct KeyText {
 }
 
 impl KeyText {
-    fn new(schema: Schema) -> Self {
+    fn new(reading: Reading) -> Self {
         Self {
-            schema,
+            reading,
             text: String::new(),
             chars: 0,
             full: false,
@@ -126,7 +126,14 @@ impl KeyText {
     /// Append a string nested in a collection or under a tag, quoted when it
     /// would not read back as that string (see the module docs).
     fn push_nested_string(&mut self, string: &str) {
-        if !needs_quoting(string, self.schema) && !has_flow_indicator(string) {
+        // A string that looks like a timestamp reads back as a date when the
+        // document resolves timestamps, so it is quoted then too.
+        let reads_as_timestamp =
+            self.reading.resolve_timestamps && crate::resolver::timestamp::parse(string).is_some();
+        if !needs_quoting(string, self.reading.schema)
+            && !has_flow_indicator(string)
+            && !reads_as_timestamp
+        {
             self.push(string);
             return;
         }
@@ -380,7 +387,7 @@ mod tests {
         let Value::Mapping(pairs) = &documents[0] else {
             panic!("not a mapping: {input:?}");
         };
-        value_key_text(&pairs[0].0, reading.schema)
+        value_key_text(&pairs[0].0, reading)
     }
 
     /// The text the composer's message shows for the first key of `input`,
@@ -554,10 +561,17 @@ mod tests {
         );
 
         // A quoted one is a string, and so is any one with timestamps off.
+        // Nested in a collection it stays quoted while timestamps resolve, or
+        // it would read back as the date it only looks like.
         assert_eq!(
             rendered_with("'2001-12-15 02:59:43Z': x\n", timestamps),
             "2001-12-15 02:59:43Z"
         );
+        assert_eq!(
+            rendered_with("['2001-12-15']: x\n", timestamps),
+            "[\"2001-12-15\"]"
+        );
+        assert_eq!(rendered("['2001-12-15']: x\n"), "[2001-12-15]");
         assert_eq!(
             rendered("2001-12-15 02:59:43Z: x\n"),
             "2001-12-15 02:59:43Z"
@@ -646,7 +660,7 @@ mod tests {
                         panic!("not a mapping");
                     };
                     let expected = format!("{}...", "[".repeat(MAX_CHARS));
-                    assert_eq!(value_key_text(&pairs[0].0, Schema::Yaml12), expected);
+                    assert_eq!(value_key_text(&pairs[0].0, YAML_12), expected);
                     assert_eq!(
                         node_key_text(&node_pairs[0].0, Schema::Yaml12, false),
                         expected

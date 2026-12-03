@@ -148,11 +148,15 @@ pub(crate) fn collect_anchor_paths(
     prefix: &mut Vec<PathSeg>,
     out: &mut Vec<(String, Vec<PathSeg>)>,
 ) {
-    if let Some(name) = &node.anchor {
-        out.push((name.clone(), prefix.clone()));
-    }
-    for_each_child(node, prefix, &mut |child, p| {
-        collect_anchor_paths(child, p, out)
+    // Grow the native stack on demand: this recurses once per nesting level over
+    // attacker-controlled AST depth. See [`crate::stack`].
+    crate::stack::guard(|| {
+        if let Some(name) = &node.anchor {
+            out.push((name.clone(), prefix.clone()));
+        }
+        for_each_child(node, prefix, &mut |child, p| {
+            collect_anchor_paths(child, p, out)
+        });
     });
 }
 
@@ -191,8 +195,13 @@ fn collect_alias_paths_to(
         }
         return;
     }
-    for_each_child(node, prefix, &mut |child, p| {
-        collect_alias_paths_to(child, anchored, index, p, out)
+
+    // Grow the native stack on demand: this recurses once per nesting level over
+    // attacker-controlled AST depth. See [`crate::stack`].
+    crate::stack::guard(|| {
+        for_each_child(node, prefix, &mut |child, p| {
+            collect_alias_paths_to(child, anchored, index, p, out)
+        });
     });
 }
 
@@ -948,10 +957,10 @@ impl AnchorMap<'_> {
         !self.cut_short[definition]
     }
 
-    /// Give up the expanded definitions, so a caller can drop them without
-    /// recursing (they can be as deep as the document).
-    pub(crate) fn into_expanded(self) -> Vec<YamlNode> {
-        self.expanded
+    /// How many definitions the map holds an expansion of.
+    #[cfg(test)]
+    fn expanded_len(&self) -> usize {
+        self.expanded.len()
     }
 }
 
@@ -1245,6 +1254,33 @@ mod tests {
         );
     }
 
+    /// Both path walks recurse once per level; near the nesting cap they
+    /// still fit a small thread stack.
+    #[test]
+    fn collects_paths_in_a_deep_document_on_a_small_stack() {
+        let depth = 990;
+        let mut source: String = (0..depth)
+            .map(|level| format!("{}k{level}: &a{level}\n", " ".repeat(level)))
+            .collect();
+        source.push_str(&" ".repeat(depth));
+        source.push_str("v: 1\nz: *a0\n");
+
+        let (anchors, aliases) = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let r = roots(&source);
+                let mut anchors = Vec::new();
+                collect_anchor_paths(&r[0], &mut Vec::new(), &mut anchors);
+                let aliases = alias_paths_of(&r[0], at(&r, &[key("k0")]));
+                (anchors.len(), aliases)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(anchors, depth);
+        assert_eq!(aliases, vec![vec![key("z")]]);
+    }
+
     #[test]
     fn collects_an_anchor_on_a_mapping_key() {
         // An anchor on a key (`&k key: value`) is discovered and addressable,
@@ -1328,7 +1364,7 @@ mod tests {
         node.anchor = Some("x".to_owned());
         let map = build_anchor_map(std::slice::from_ref(&node));
         assert_eq!(map.definition_of(&node), Some(0));
-        assert_eq!(map.into_expanded().len(), 1);
+        assert_eq!(map.expanded_len(), 1);
 
         // And the composer refuses the same structure from a document.
         assert!(compose("a: &x\n  self: *x\n").is_err());

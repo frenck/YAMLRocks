@@ -81,7 +81,7 @@ pub struct YAMLRocksAnnotatedDict {
     #[pyo3(get)]
     pub __file__: Option<String>,
     /// 1-based end position (just past the block's last character), mirroring
-    /// PyYAML's `end_mark`. See [`crate::roundtrip::ast::YamlNode::end`].
+    /// PyYAML's `end_mark`. See [`crate::roundtrip::ast::YamlNode::end_line`].
     #[pyo3(get)]
     pub __end_line__: u32,
     #[pyo3(get)]
@@ -207,7 +207,7 @@ pub struct YAMLRocksAnnotatedList {
     #[pyo3(get)]
     pub __file__: Option<String>,
     /// 1-based end position (just past the block's last character), mirroring
-    /// PyYAML's `end_mark`. See [`crate::roundtrip::ast::YamlNode::end`].
+    /// PyYAML's `end_mark`. See [`crate::roundtrip::ast::YamlNode::end_line`].
     #[pyo3(get)]
     pub __end_line__: u32,
     #[pyo3(get)]

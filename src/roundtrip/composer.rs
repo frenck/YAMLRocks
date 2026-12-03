@@ -415,17 +415,19 @@ fn collect_node_divergences(node: &YamlNode, schema: Schema, out: &mut Vec<Strin
                 ));
             }
         }
-        YamlNodeKind::Mapping(pairs) => {
+        // Grow the native stack on demand: a collection recurses once per
+        // nesting level over attacker-controlled depth. See [`crate::stack`].
+        YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
             for (key, val) in pairs {
                 collect_node_divergences(key, schema, out);
                 collect_node_divergences(val, schema, out);
             }
-        }
-        YamlNodeKind::Sequence(items) => {
+        }),
+        YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
             for item in items {
                 collect_node_divergences(item, schema, out);
             }
-        }
+        }),
         YamlNodeKind::Null | YamlNodeKind::Alias(_) => {}
     }
 }
@@ -585,11 +587,11 @@ fn attach_comments(
     //
     // Blank source lines are collected up front (a line is blank when it has no
     // non-whitespace content). A node's leading blank count is then the size of
-    // the intersection of the gap before it with this set, rather than `end()`
-    // arithmetic, which is only a best-effort estimate for block scalars and
-    // would miscount the content lines of a `|`/`>` block as blanks. The lines
-    // are the scanner's (see [`build_line_starts`]: a lone `\r` ends one too),
-    // so their numbers line up with the nodes' spans.
+    // the intersection of the gap before it with this set, rather than
+    // `approximate_end` arithmetic, which is only a best-effort estimate for
+    // block scalars and would miscount the content lines of a `|`/`>` block as
+    // blanks. The lines are the scanner's (see [`build_line_starts`]: a lone
+    // `\r` ends one too), so their numbers line up with the nodes' spans.
     let blank_lines: std::collections::HashSet<u32> = line_starts
         .iter()
         .enumerate()
@@ -830,13 +832,16 @@ fn attach_comment_above(
 /// it. `is_value` marks nodes that may own a trailing inline comment (mapping
 /// values, sequence items, document roots); mapping keys never do. `intro` says
 /// what introduced this node, for a comment left on that line.
+///
+/// Returns the node's [`approximate_end`], so the parent can derive its own end
+/// from its children's without walking the subtree a second time.
 fn visit_for_comments(
     node: &mut YamlNode,
     context: &CommentContext<'_>,
     state: &mut WalkState,
     is_value: bool,
     intro: Intro,
-) {
+) -> (u32, u32) {
     // Grow the native stack on demand so reattaching comments over a deeply
     // nested document cannot overflow a small thread stack. See [`crate::stack`].
     crate::stack::guard(|| visit_for_comments_inner(node, context, state, is_value, intro))
@@ -848,7 +853,7 @@ fn visit_for_comments_inner(
     state: &mut WalkState,
     is_value: bool,
     intro: Intro,
-) {
+) -> (u32, u32) {
     let line = node.span.line;
     let column = node.span.column;
     let style = node.style;
@@ -879,11 +884,13 @@ fn visit_for_comments_inner(
     }
     state.bump(line);
 
-    // Recurse into children in document order.
+    // Recurse into children in document order, keeping the furthest child end:
+    // that is where this collection ends.
+    let mut children_end = None;
     match &mut node.kind {
         YamlNodeKind::Mapping(pairs) => {
             for (key, val) in pairs.iter_mut() {
-                visit_for_comments(key, context, state, false, Intro::None);
+                let key_end = visit_for_comments(key, context, state, false, Intro::None);
                 // Padding between the key's `:` and an inline value sharing its
                 // line (`example:      true`). The colon sits just past the key,
                 // so the gap is the value column minus the key end, less one.
@@ -891,7 +898,7 @@ fn visit_for_comments_inner(
                 // source width, with no quotes or escapes to throw off the math)
                 // whose value carries no anchor or tag (those are emitted between
                 // the colon and the value, overcounting `val.span.column`).
-                let (key_end_line, key_end_col) = key.end();
+                let (key_end_line, key_end_col) = key_end;
                 let plain_key = matches!(&key.kind, YamlNodeKind::Scalar(_, ScalarStyle::Plain));
                 if plain_key
                     && key_end_line == val.span.line
@@ -914,23 +921,28 @@ fn visit_for_comments_inner(
                 } else {
                     Intro::None
                 };
-                visit_for_comments(val, context, state, true, intro);
+                let val_end = visit_for_comments(val, context, state, true, intro);
+                children_end = children_end.max(Some(key_end.max(val_end)));
             }
         }
         YamlNodeKind::Sequence(items) => {
             for item in items.iter_mut() {
-                visit_for_comments(item, context, state, true, Intro::AfterDash(column));
+                let item_end =
+                    visit_for_comments(item, context, state, true, Intro::AfterDash(column));
+                children_end = children_end.max(Some(item_end));
             }
         }
         _ => {}
     }
-    // Advance past this node. A block scalar's `end()` underestimates (its text
-    // is folded/chomped), so use the line span of its verbatim source instead;
-    // this also covers the trailing blank lines that source includes, so the
-    // next node's `blank_before` does not re-count them.
+    let end = approximate_end(node, children_end);
+
+    // Advance past this node. A block scalar's approximate end underestimates
+    // (its text is folded/chomped), so use the line span of its verbatim source
+    // instead; this also covers the trailing blank lines that source includes,
+    // so the next node's `blank_before` does not re-count them.
     match &node.comments.raw {
         Some(raw) => state.bump(line + count_line_breaks(raw)),
-        None => state.bump(node.end().0),
+        None => state.bump(end.0),
     }
 
     // Inline: a comment trailing this value on its own start line.
@@ -941,7 +953,7 @@ fn visit_for_comments_inner(
                 // alignment padding survives a re-emit. The value ends on this
                 // line for the single-line scalars inline comments attach to;
                 // otherwise the gap is left uncaptured (re-emits as one space).
-                let (end_line, end_col) = node.end();
+                let (end_line, end_col) = end;
                 if end_line == comment.span.line && comment.span.column > end_col {
                     node.comments.inline_spaces = comment.span.column - end_col;
                 }
@@ -949,6 +961,41 @@ fn visit_for_comments_inner(
                 state.cursor += 1;
             }
         }
+    }
+
+    end
+}
+
+/// The node's approximate 0-based end position `(line, column)`: the point just
+/// past its last character, mirroring PyYAML's `end_mark`. For a scalar this is
+/// its start plus the text length (accounting for embedded newlines); for a
+/// collection it is `children_end`, the furthest end of any child (the end of
+/// the block). Empty collections, aliases, and null nodes report their own
+/// start.
+///
+/// The column is derived from the (post-scan) scalar text, so for a quoted or
+/// escaped scalar it approximates the source span rather than landing on the
+/// closing quote. The comment walk is calibrated against this basis. The exact
+/// source position is [`YamlNode::end_line`] / [`YamlNode::end_column`].
+///
+/// The caller hands in the children's end instead of this walking them: the
+/// comment walk visits every child anyway, so taking their ends from it keeps
+/// this O(1) per node, and free of a second, unguarded recursion that a deeply
+/// nested document would overflow the stack with.
+fn approximate_end(node: &YamlNode, children_end: Option<(u32, u32)>) -> (u32, u32) {
+    let start = (node.span.line, node.span.column);
+    match &node.kind {
+        YamlNodeKind::Scalar(text, _) => {
+            let newlines = text.matches('\n').count() as u32;
+            if newlines == 0 {
+                (start.0, start.1 + text.chars().count() as u32)
+            } else {
+                let last = text.rsplit('\n').next().unwrap_or("");
+                (start.0 + newlines, last.chars().count() as u32)
+            }
+        }
+        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) => children_end.unwrap_or(start),
+        _ => start,
     }
 }
 
@@ -1498,7 +1545,8 @@ impl<'input> Composer<'input> {
 
         // Record the node's exact source end. A scalar event carries its own end;
         // a collection spans to the furthest end of any child (matching the
-        // line/column basis of [`YamlNode::end`]); everything else is zero-width.
+        // line/column basis of [`approximate_end`]); everything else is
+        // zero-width.
         node.end_offset = match &node.kind {
             YamlNodeKind::Scalar(..) => event_end,
             YamlNodeKind::Mapping(pairs) => pairs
@@ -1515,7 +1563,7 @@ impl<'input> Composer<'input> {
         };
 
         // Exact end line/column, derived from the exact end byte offset. Unlike
-        // `YamlNode::end`, this is correct for quoted and escaped scalars (it
+        // `approximate_end`, this is correct for quoted and escaped scalars (it
         // lands past the closing quote, not at the unescaped value's length).
         //
         // An alias ends where it starts, a position the scanner already placed.
@@ -2396,5 +2444,34 @@ mod tests {
             "{}",
             warnings[0]
         );
+    }
+
+    /// The comment walk takes each collection's end from its children as it
+    /// visits them, instead of walking every subtree again: a document near
+    /// the nesting cap composes on a small thread stack, and the spacing
+    /// before an inline comment still comes out of those ends.
+    #[test]
+    fn a_deep_commented_document_composes_on_a_small_stack() {
+        let depth = 990;
+        let mut source: String = (0..depth)
+            .map(|level| format!("{}k:   # level {level}\n", " ".repeat(level)))
+            .collect();
+        source.push_str(&" ".repeat(depth));
+        source.push_str("v  # leaf\n");
+
+        let leaf_spaces = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let roots = compose(&source).expect("valid YAML");
+                let mut node = &roots[0];
+                while let YamlNodeKind::Mapping(pairs) = &node.kind {
+                    node = &pairs[0].1;
+                }
+                node.comments.inline_spaces
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(leaf_spaces, 2);
     }
 }

@@ -200,23 +200,32 @@ fn contains_secret_tag(node: &YamlNode) -> bool {
     if node.resolved_tag() == Some("!secret") {
         return true;
     }
+    // Grow the native stack on demand: a secrets file nests as deep as its
+    // author wrote it. See [`crate::stack`].
     match &node.kind {
-        YamlNodeKind::Mapping(pairs) => pairs
-            .iter()
-            .any(|(k, v)| contains_secret_tag(k) || contains_secret_tag(v)),
-        YamlNodeKind::Sequence(items) => items.iter().any(contains_secret_tag),
+        YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
+            pairs
+                .iter()
+                .any(|(k, v)| contains_secret_tag(k) || contains_secret_tag(v))
+        }),
+        YamlNodeKind::Sequence(items) => {
+            crate::stack::guard(|| items.iter().any(contains_secret_tag))
+        }
         _ => false,
     }
 }
 
 /// Whether `node` is or holds an alias.
 fn contains_alias(node: &YamlNode) -> bool {
+    // Grow the native stack on demand, as in `contains_secret_tag`.
     match &node.kind {
         YamlNodeKind::Alias(_) => true,
-        YamlNodeKind::Mapping(pairs) => pairs
-            .iter()
-            .any(|(key, value)| contains_alias(key) || contains_alias(value)),
-        YamlNodeKind::Sequence(items) => items.iter().any(contains_alias),
+        YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
+            pairs
+                .iter()
+                .any(|(key, value)| contains_alias(key) || contains_alias(value))
+        }),
+        YamlNodeKind::Sequence(items) => crate::stack::guard(|| items.iter().any(contains_alias)),
         _ => false,
     }
 }

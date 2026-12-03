@@ -292,56 +292,58 @@ impl IncludeResolver {
 
     fn resolve_node(
         &mut self,
-        node: YamlNode,
+        mut node: YamlNode,
         stack: &[(PathBuf, u32)],
     ) -> Result<YamlNode, IncludeError> {
+        self.resolve_in_place(&mut node, stack)?;
+        Ok(node)
+    }
+
+    /// Resolve every directive in `node`'s tree where it stands. Working in
+    /// place keeps each node where the composer put it, instead of moving every
+    /// node of every included file out of its parent and back in.
+    fn resolve_in_place(
+        &mut self,
+        node: &mut YamlNode,
+        stack: &[(PathBuf, u32)],
+    ) -> Result<(), IncludeError> {
         // Grow the native stack on demand so resolving tags/includes over a
         // deeply nested document cannot overflow a small thread stack. See
         // [`crate::stack`].
-        crate::stack::guard(|| self.resolve_node_inner(node, stack))
+        crate::stack::guard(|| self.resolve_in_place_inner(node, stack))
     }
 
-    fn resolve_node_inner(
+    fn resolve_in_place_inner(
         &mut self,
-        node: YamlNode,
+        node: &mut YamlNode,
         stack: &[(PathBuf, u32)],
-    ) -> Result<YamlNode, IncludeError> {
-        if let Some(resolved) = self.resolve_directive(&node, stack) {
+    ) -> Result<(), IncludeError> {
+        if let Some(resolved) = self.resolve_directive(node, stack) {
             let mut resolved = resolved?;
 
             // An anchor written on the directive (`a: &a !include x.yaml`)
             // names the value it resolves to, in the file that holds the
             // directive: `*a` there means that value. Whatever anchor the
             // value had where it was read from is not this file's.
-            resolved.anchor = node.anchor;
-            return Ok(resolved);
+            resolved.anchor = node.anchor.take();
+            *node = resolved;
+            return Ok(());
         }
 
-        // Recursively resolve children
-        match node.kind {
+        match &mut node.kind {
             YamlNodeKind::Mapping(pairs) => {
-                let mut resolved_pairs = Vec::new();
-                for (key, val) in pairs {
-                    let resolved_val = self.resolve_node(val, stack)?;
-                    resolved_pairs.push((key, resolved_val));
+                for (_, value) in pairs.iter_mut() {
+                    self.resolve_in_place(value, stack)?;
                 }
-                Ok(YamlNode {
-                    kind: YamlNodeKind::Mapping(resolved_pairs),
-                    ..node
-                })
             }
             YamlNodeKind::Sequence(items) => {
-                let mut resolved_items = Vec::new();
-                for item in items {
-                    resolved_items.push(self.resolve_node(item, stack)?);
+                for item in items.iter_mut() {
+                    self.resolve_in_place(item, stack)?;
                 }
-                Ok(YamlNode {
-                    kind: YamlNodeKind::Sequence(resolved_items),
-                    ..node
-                })
             }
-            _ => Ok(node),
+            _ => {}
         }
+        Ok(())
     }
 
     /// The value of the directive `node` is, or `None` when it is no

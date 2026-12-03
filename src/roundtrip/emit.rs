@@ -601,6 +601,13 @@ impl RoundTripEmitter {
     /// Emit one mapping pair in explicit `?`/`:` block form, for a complex key
     /// that has no valid inline rendering (see [`key_needs_explicit`]).
     fn emit_explicit_key_pair(&mut self, key: &YamlNode, val: &YamlNode, indent: usize) {
+        // A block mapping key goes straight back into `emit_block_mapping`,
+        // past the other descent gateways, and keys nest as deep as the input
+        // does. See [`crate::stack`].
+        crate::stack::guard(|| self.emit_explicit_key_pair_inner(key, val, indent))
+    }
+
+    fn emit_explicit_key_pair_inner(&mut self, key: &YamlNode, val: &YamlNode, indent: usize) {
         // The cursor already sits at the key column (the caller wrote the
         // indentation or a `- ` dash). Emit `? <key>` then `: <value>`, with both
         // indicators at `indent` and the key/value blocks one configured step
@@ -2136,7 +2143,10 @@ fn lines_up(entries: Entries<'_>, directory: &IncludedDirectory) -> bool {
 /// Whether a node's *own* file content was modified, that is, a modification that
 /// is not delegated to a nested include boundary (which owns its own file).
 pub fn local_modified(node: &YamlNode) -> bool {
-    node.comments.modified || Entries::of(node).is_some_and(Entries::modified)
+    // Grow the native stack on demand: the entries recurse back here once per
+    // nesting level over attacker-controlled depth. See [`crate::stack`].
+    node.comments.modified
+        || Entries::of(node).is_some_and(|entries| crate::stack::guard(|| entries.modified()))
 }
 
 /// Whether `node` changed in the file it sits in. For a node an include
@@ -3066,10 +3076,10 @@ mod tests {
             let root = crate::roundtrip::composer::compose(input)
                 .unwrap()
                 .remove(0);
-            let YamlNodeKind::Mapping(mut pairs) = root.kind else {
+            let YamlNodeKind::Mapping(pairs) = &root.kind else {
                 panic!("not a mapping: {input:?}");
             };
-            super::key_needs_explicit(&pairs.remove(0).0, is_first)
+            super::key_needs_explicit(&pairs[0].0, is_first)
         };
 
         for input in [

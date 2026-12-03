@@ -228,19 +228,6 @@ fn document_changed() -> PyErr {
     )
 }
 
-/// Free the document's AST without unbounded native recursion. The derived drop
-/// of `Vec<YamlNode>` recurses once per level of nesting, so a deeply nested
-/// document (bounded by the composer's `MAX_DEPTH`) could overflow the stack when
-/// the Python object is freed at GC time — on whatever thread the collector runs.
-/// Dismantling each tree iteratively keeps teardown shallow. See [`crate::stack`].
-impl Drop for YAMLRocksDocument {
-    fn drop(&mut self) {
-        for node in std::mem::take(&mut self.nodes) {
-            crate::stack::drop_node_tree(node);
-        }
-    }
-}
-
 #[pymethods]
 impl YAMLRocksDocument {
     fn __repr__(&self) -> String {
@@ -2864,17 +2851,19 @@ fn collect_alias_names(node: &YamlNode, out: &mut std::collections::HashSet<Stri
         YamlNodeKind::Alias(name) => {
             out.insert(name.clone());
         }
-        YamlNodeKind::Mapping(pairs) => {
+        // Grow the native stack on demand: a collection recurses once per
+        // nesting level over attacker-controlled depth. See [`crate::stack`].
+        YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
             for (k, v) in pairs {
                 collect_alias_names(k, out);
                 collect_alias_names(v, out);
             }
-        }
-        YamlNodeKind::Sequence(items) => {
+        }),
+        YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
             for item in items {
                 collect_alias_names(item, out);
             }
-        }
+        }),
         _ => {}
     }
 }

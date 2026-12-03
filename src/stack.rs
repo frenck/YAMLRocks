@@ -145,7 +145,6 @@ fn musl_growable_stack() -> Option<(usize, usize)> {
 }
 
 use crate::decode::Value;
-use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
 
 /// Drop a [`Value`] tree iteratively, never recursing.
 ///
@@ -288,26 +287,6 @@ fn write_debug(text: &mut String, value: &Value<'_>) {
         }),
         leaf => {
             let _ = write!(text, "{leaf:?}");
-        }
-    }
-}
-
-/// Drop a [`YamlNode`] tree iteratively, never recursing. The round-trip
-/// counterpart to [`drop_value_tree`]; see its documentation. Matching on
-/// `node.kind` by value moves the children out, leaving the node's remaining
-/// (non-recursive) fields to drop shallowly.
-pub(crate) fn drop_node_tree(node: YamlNode) {
-    let mut work = vec![node];
-    while let Some(node) = work.pop() {
-        match node.kind {
-            YamlNodeKind::Sequence(items) => work.extend(items),
-            YamlNodeKind::Mapping(pairs) => {
-                for (key, val) in pairs {
-                    work.push(key);
-                    work.push(val);
-                }
-            }
-            _ => {}
         }
     }
 }

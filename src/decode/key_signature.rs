@@ -475,10 +475,22 @@ mod tests {
             counts.push(collections_signed() - before);
         };
 
+        // Every input here repeats a key on its third line. The outcome is
+        // checked too, so a decode that stops early cannot pass for one that
+        // signs little.
         for error_mode in [true, false] {
             count(&|| {
-                let _ =
+                let result =
                     decode_collecting(input, Schema::Yaml12, error_mode, false, false, false, warn);
+
+                if error_mode {
+                    let error = result.expect_err("the key repeats");
+                    assert_eq!((error.span.line, error.span.column), (2, 0), "{input}");
+                } else {
+                    let (_, warnings) = result.expect("a repeat only warns");
+                    assert_eq!(warnings.len(), 1, "{input}: {warnings:?}");
+                    assert!(warnings[0].contains("duplicate"), "{input}: {warnings:?}");
+                }
             });
         }
         let nodes = composer::compose(input).expect("valid YAML");

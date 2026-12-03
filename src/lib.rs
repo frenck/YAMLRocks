@@ -276,7 +276,11 @@ pub mod fuzz {
         let composed = compose_all_data(input, ParseOptions::for_schema(Schema::Yaml12), rules);
 
         match (decoded, composed) {
-            (Ok(_), Ok(_)) => {}
+            // The decoded documents nest as deep as the input does, or deeper
+            // once aliases expand, so they are freed without recursing.
+            (Ok(documents), Ok(_)) => documents
+                .into_iter()
+                .for_each(crate::stack::drop_value_tree),
             (Err(decoded), Err(composed)) => assert!(
                 decoded.kind == composed.kind
                     && decoded.message == composed.message
@@ -553,7 +557,11 @@ pub mod fuzz {
         }
 
         match (strict, loads_decode(input, Schema::Yaml12)) {
-            (Ok(_), Ok(_)) => {}
+            // The documents nest as deep as the input does, or deeper once
+            // aliases expand, so they are freed without recursing.
+            (Ok(_), Ok(documents)) => documents
+                .into_iter()
+                .for_each(crate::stack::drop_value_tree),
             (_, Err(decoded)) if is_node_limit_error(&decoded) => {}
             (Err(read), Err(decoded)) => assert!(
                 read.message == decoded.message && read.span == decoded.span,

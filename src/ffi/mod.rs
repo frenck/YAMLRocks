@@ -411,13 +411,21 @@ pub fn loads(
     }
 
     if let Some(schema) = schema.as_ref() {
-        validate_schema(
+        let validated = validate_schema(
             py,
             &input,
             schema.bind(py),
             yaml_11,
             ParseOptions::for_schema(yaml_schema),
-        )?;
+        );
+        if let Err(error) = validated {
+            // Free the decoded tree without recursing, as the success path
+            // below does.
+            documents
+                .into_iter()
+                .for_each(crate::stack::drop_value_tree);
+            return Err(error);
+        }
     }
 
     let handler = tag_handler.as_ref().map(|h| h.bind(py));
@@ -569,19 +577,8 @@ pub fn loads_all(
                 &anchors,
                 annotate_numbers,
             )?)?;
-            // The anchor map's expanded nodes can be as deep as the document;
-            // drop them iteratively so a deeply nested one cannot overflow the
-            // stack on teardown. See [`crate::stack`].
-            for expanded in anchors.into_expanded() {
-                crate::stack::drop_node_tree(expanded);
-            }
         }
-        let result = list.into_any().unbind();
-        // Drop the composed AST iteratively for the same reason.
-        for node in nodes {
-            crate::stack::drop_node_tree(node);
-        }
-        return Ok(result);
+        return Ok(list.into_any().unbind());
     }
 
     let warn = decode::WarnOptions {
@@ -727,12 +724,8 @@ pub fn dumps(
         };
         let bytes = py.detach(|| {
             let bytes = crate::roundtrip::emit::emit_roundtrip_dump(&node, null_style, dump);
-            // Dismantle the synthetic AST iteratively, with the GIL still
-            // detached, so a deeply nested represent tree (bounded by
-            // `MAX_REPRESENT_DEPTH`) cannot overflow the native stack on its
-            // recursive drop. Mirrors the loaded-document teardown. See
-            // [`crate::stack`].
-            crate::stack::drop_node_tree(node);
+            // Free the synthetic AST while the GIL is still detached.
+            drop(node);
             bytes
         });
         return Ok(PyBytes::new(py, &bytes).into_any().unbind());
@@ -1117,6 +1110,9 @@ fn validate_schema_node(
 ) -> PyResult<()> {
     let schema_value = python_to_value(py, schema, EncodeCtx::default())?;
     let schema_errors = crate::schema::validate(root, &schema_value, yaml_11);
+    // The schema nests as deep as the caller built it; free it without
+    // recursing. See [`crate::stack`].
+    crate::stack::drop_value_tree(schema_value);
     if let Some(e) = schema_errors.first() {
         return Err(errors::schema_error(
             py,
@@ -1411,7 +1407,11 @@ fn loads_via_ast(
                     false,
                     convert.reject_complex_keys,
                 )
-                .map_err(|e| errors::decode_error(py, &e, Some(&path.to_string_lossy())))?;
+                .map_err(|e| errors::decode_error(py, &e, Some(&path.to_string_lossy())))?
+                // Only the check matters. The decoded documents nest as deep
+                // as the file does, so free them without recursing.
+                .into_iter()
+                .for_each(crate::stack::drop_value_tree);
             }
         }
     }

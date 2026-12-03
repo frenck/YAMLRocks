@@ -330,6 +330,7 @@ LINEAR_CASES = [
     ),
     pytest.param(comments, round_trip_load, 2500, id="round-trip-comments"),
     pytest.param(anchors_and_aliases, round_trip_load, 1000, id="round-trip-anchors"),
+    pytest.param(deep_flow_nesting, round_trip_load, 120, id="round-trip-deep-flow"),
     pytest.param(records, annotated_load, 500, id="annotated-records"),
     pytest.param(merge_keys, annotated_load, 1000, id="annotated-merge-keys"),
     pytest.param(block_scalars, annotated_load, 1000, id="annotated-block-scalars"),
@@ -360,18 +361,15 @@ _LONG_LINE = _known_quadratic(
     "Composer::end_position (src/roundtrip/composer.rs) counts characters from "
     "the start of the line for every node"
 )
-_DEEP_NESTING = _known_quadratic(
-    "YamlNode::end (src/roundtrip/ast.rs) recurses to the last descendant for every node"
-)
 
 # Quadratic work grows 64x here, so these sizes are kept small: the large run
 # stays around a tenth of a second.
 #
-# The long line and deep nesting cases are just as quadratic under
-# OPT_ANNOTATED (and the includes, schema and upgrade paths), which compose the
-# same rich AST. They are left out on purpose: building the annotated Python
-# objects adds so much linear work that at these sizes the ratio lands near the
-# limit, and one round-trip case per cause already flips when the fix lands.
+# The long line cases are just as quadratic under OPT_ANNOTATED (and the
+# includes, schema and upgrade paths), which compose the same rich AST. They are
+# left out on purpose: building the annotated Python objects adds so much
+# linear work that at these sizes the ratio lands near the limit, and one
+# round-trip case per cause already flips when the fix lands.
 QUADRATIC_CASES = [
     pytest.param(
         long_flow_sequence,
@@ -386,13 +384,6 @@ QUADRATIC_CASES = [
         1000,
         id="round-trip-long-flow-mapping",
         marks=_LONG_LINE,
-    ),
-    pytest.param(
-        deep_flow_nesting,
-        round_trip_load,
-        120,
-        id="round-trip-deep-flow",
-        marks=_DEEP_NESTING,
     ),
     pytest.param(
         big_hex_integer,

@@ -257,9 +257,11 @@ fn merge_node_into(
     mut val: YamlNode,
     yaml_11: bool,
 ) -> Option<YamlNode> {
-    match std::mem::replace(&mut val.kind, YamlNodeKind::Null) {
+    // The entries are taken out of the node rather than moved out of its kind,
+    // which frees itself (see `YamlNodeKind`).
+    match &mut val.kind {
         YamlNodeKind::Mapping(pairs) => {
-            for (k, v) in pairs {
+            for (k, v) in std::mem::take(pairs) {
                 if seen.insert(node_key_sig(&k, yaml_11)) {
                     result.push((k, v));
                 }
@@ -268,7 +270,7 @@ fn merge_node_into(
         }
         YamlNodeKind::Sequence(items) => {
             let mut leftover = Vec::new();
-            for item in items {
+            for item in std::mem::take(items) {
                 if let Some(unmerged) = merge_node_into(result, seen, item, yaml_11) {
                     leftover.push(unmerged);
                 }
@@ -284,10 +286,7 @@ fn merge_node_into(
         YamlNodeKind::Null => None,
         // A scalar or custom-tagged value cannot be merged; hand it back as-is
         // (with its original span/tag) to preserve under `<<`.
-        other => {
-            val.kind = other;
-            Some(val)
-        }
+        _ => Some(val),
     }
 }
 
@@ -301,7 +300,12 @@ fn is_merge_key_node(key: &YamlNode, _yaml_11: bool) -> bool {
 /// A signature of a mapping key that matches the decoder's, so merge dedup here
 /// agrees with `loads()` (type-distinct: `1` and `"1"` are different keys).
 fn node_key_sig(key: &YamlNode, yaml_11: bool) -> String {
-    crate::decode::merge::key_sig(&resolve_deep(key, yaml_11))
+    let value = resolve_deep(key, yaml_11);
+    let signature = crate::decode::merge::key_sig(&value);
+    // A complex key nests as deep as the input does; free it without
+    // recursing. See [`crate::stack`].
+    crate::stack::drop_value_tree(value);
+    signature
 }
 
 fn validate_node(
@@ -1059,20 +1063,23 @@ fn as_count_bound(value: &Value) -> Option<i64> {
 fn value_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Int(i), Value::Float(f)) | (Value::Float(f), Value::Int(i)) => *i as f64 == *f,
-        // Arrays are equal element-wise, in order.
-        (Value::Sequence(xs), Value::Sequence(ys)) => {
+        // Arrays are equal element-wise, in order. Both sides can be document
+        // values (`uniqueItems` compares two items), as deep as the input
+        // nests, so each collection level grows the stack on demand. See
+        // [`crate::stack`].
+        (Value::Sequence(xs), Value::Sequence(ys)) => crate::stack::guard(|| {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| value_eq(x, y))
-        }
+        }),
         // Objects are equal as sets of pairs: order does not matter, but every
         // pair on one side must have an equal pair on the other (sizes match, and
         // a loaded mapping has no duplicate keys, so this is true set equality).
-        (Value::Mapping(xs), Value::Mapping(ys)) => {
+        (Value::Mapping(xs), Value::Mapping(ys)) => crate::stack::guard(|| {
             xs.len() == ys.len()
                 && xs.iter().all(|(xk, xv)| {
                     ys.iter()
                         .any(|(yk, yv)| value_eq(xk, yk) && value_eq(xv, yv))
                 })
-        }
+        }),
         _ => a == b,
     }
 }

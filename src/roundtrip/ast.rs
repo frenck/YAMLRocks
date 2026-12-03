@@ -16,9 +16,10 @@ pub struct YamlNode {
     pub end_offset: usize,
     /// The exact 0-based source position just past this node's last character,
     /// derived from [`end_offset`](Self::end_offset) against the source. Unlike
-    /// [`end`](Self::end), this is exact for quoted and escaped scalars (it lands
-    /// past the closing quote, not at the unescaped value's length). The composer
-    /// fills it in; synthetic (edited) nodes keep the `span` start as a default.
+    /// the comment walk's approximate end, this is exact for quoted and escaped
+    /// scalars (it lands past the closing quote, not at the unescaped value's
+    /// length). The composer fills it in; synthetic (edited) nodes keep the
+    /// `span` start as a default.
     pub end_line: u32,
     /// The exact 0-based source column just past this node's last character. See
     /// [`end_line`](Self::end_line).
@@ -127,47 +128,6 @@ impl YamlNode {
         self.comments.modified = true;
     }
 
-    /// The node's 0-based end position `(line, column)`: the point just past its
-    /// last character, mirroring PyYAML's `end_mark`. For a scalar this is its
-    /// start plus the text length (accounting for embedded newlines); for a
-    /// collection it is the furthest end of any child (the end of the block).
-    /// Empty collections, aliases, and null nodes report their own start.
-    ///
-    /// The column is derived from the (post-scan) scalar text, so for a quoted or
-    /// escaped scalar it is an approximation of the source span rather than the
-    /// exact byte position of the closing quote. It is kept for the internal
-    /// comment-attachment heuristic, which is calibrated against this basis. The
-    /// exact source position is available as [`end_line`](Self::end_line) /
-    /// [`end_column`](Self::end_column), which is what the round-trip
-    /// `YAMLRocksNode.range()` and the annotated types expose.
-    pub fn end(&self) -> (u32, u32) {
-        match &self.kind {
-            YamlNodeKind::Scalar(text, _) => {
-                let newlines = text.matches('\n').count() as u32;
-                if newlines == 0 {
-                    (
-                        self.span.line,
-                        self.span.column + text.chars().count() as u32,
-                    )
-                } else {
-                    let last = text.rsplit('\n').next().unwrap_or("");
-                    (self.span.line + newlines, last.chars().count() as u32)
-                }
-            }
-            YamlNodeKind::Mapping(pairs) => pairs
-                .iter()
-                .map(|(k, v)| k.end().max(v.end()))
-                .max()
-                .unwrap_or((self.span.line, self.span.column)),
-            YamlNodeKind::Sequence(items) => items
-                .iter()
-                .map(YamlNode::end)
-                .max()
-                .unwrap_or((self.span.line, self.span.column)),
-            _ => (self.span.line, self.span.column),
-        }
-    }
-
     /// The tag that produced this node, for provenance. A config-tag directive
     /// (`!secret`/`!env_var`/`!include*`, recorded by include resolution) takes
     /// priority; otherwise the node's own *custom* application tag (`!mytag`).
@@ -251,13 +211,93 @@ pub struct EmptyDocument {
 }
 
 /// The content of a YAML node.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum YamlNodeKind {
     Scalar(String, ScalarStyle),
     Sequence(Vec<YamlNode>),
     Mapping(Vec<(YamlNode, YamlNode)>),
     Alias(String),
     Null,
+}
+
+/// Copying a node copies its whole subtree, one level of recursion per level of
+/// nesting. An edit snapshots the document root that way, so the derived
+/// `clone` could overflow a small thread stack on a deeply nested document.
+/// Each collection level grows the stack on demand instead; a scalar is a leaf
+/// and copies without the check. See [`crate::stack`].
+impl Clone for YamlNodeKind {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Scalar(text, style) => Self::Scalar(text.clone(), *style),
+            Self::Sequence(items) => crate::stack::guard(|| Self::Sequence(items.clone())),
+            Self::Mapping(pairs) => crate::stack::guard(|| Self::Mapping(pairs.clone())),
+            Self::Alias(name) => Self::Alias(name.clone()),
+            Self::Null => Self::Null,
+        }
+    }
+}
+
+impl YamlNodeKind {
+    /// Whether this is a sequence or a mapping, the kinds that hold nodes.
+    fn is_collection(&self) -> bool {
+        matches!(self, Self::Sequence(_) | Self::Mapping(_))
+    }
+
+    /// Move every child node onto `work`, leaving this collection empty.
+    fn take_children(&mut self, work: &mut Vec<YamlNode>) {
+        match self {
+            Self::Sequence(items) => work.append(items),
+            Self::Mapping(pairs) => {
+                for (key, value) in pairs.drain(..) {
+                    work.push(key);
+                    work.push(value);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Freeing a node frees its whole subtree, and the derived drop recurses once
+/// per level of nesting. Tearing down a deeply nested document, a deep value an
+/// edit replaced, or the snapshot taken to undo an edit could then overflow a
+/// small thread stack. So a collection that holds another collection moves all
+/// its descendants onto a heap work list instead, and frees them one at a time,
+/// each already emptied: the drop never goes more than one level deep. A
+/// collection of leaves, the common case, drops the derived way without the
+/// work list. See [`crate::stack`].
+impl Drop for YamlNodeKind {
+    #[inline]
+    fn drop(&mut self) {
+        // Only the check is inlined into the drop of every node: the recursive
+        // round-trip walks drop nodes too, and their frames stay small.
+        if self.is_collection() {
+            free_collection(self);
+        }
+    }
+}
+
+/// Empty the collection `kind` without recursing; see the `Drop` impl of
+/// [`YamlNodeKind`].
+#[inline(never)]
+fn free_collection(kind: &mut YamlNodeKind) {
+    let holds_collection = match kind {
+        YamlNodeKind::Sequence(items) => items.iter().any(|item| item.kind.is_collection()),
+        YamlNodeKind::Mapping(pairs) => pairs
+            .iter()
+            .any(|(key, value)| key.kind.is_collection() || value.kind.is_collection()),
+        _ => false,
+    };
+    if !holds_collection {
+        return;
+    }
+
+    let mut work = Vec::new();
+    kind.take_children(&mut work);
+    while let Some(mut node) = work.pop() {
+        // Its children go onto the list, so the node itself drops shallow.
+        node.kind.take_children(&mut work);
+    }
 }
 
 /// Comments attached to a node.
@@ -1030,5 +1070,54 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     fn a_node_stays_its_size() {
         assert_eq!(std::mem::size_of::<YamlNode>(), 336);
+    }
+
+    /// A tree far deeper than the nesting cap, alternating mappings and
+    /// sequences, with a scalar sibling at every level.
+    fn deep_tree(depth: usize) -> YamlNode {
+        let scalar = || YamlNode::new(YamlNodeKind::Scalar("x".into(), ScalarStyle::Plain), span());
+        let mut node = scalar();
+        for level in 0..depth {
+            let kind = if level % 2 == 0 {
+                YamlNodeKind::Sequence(vec![node, scalar()])
+            } else {
+                YamlNodeKind::Mapping(vec![(scalar(), node)])
+            };
+            node = YamlNode::new(kind, span());
+        }
+        node
+    }
+
+    /// Copying and freeing a tree recurse once per level in their derived
+    /// forms; on a small thread stack both have to grow the stack or not
+    /// recurse at all.
+    #[test]
+    fn a_deep_tree_clones_and_drops_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let tree = deep_tree(20_000);
+                let copy = tree.clone();
+                drop(tree);
+                drop(copy);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// The hand-written `clone` is still a deep copy: dropping the original,
+    /// which takes it apart, leaves the copy whole.
+    #[test]
+    fn a_clone_is_independent_of_its_original() {
+        let tree = deep_tree(3);
+        let copy = tree.clone();
+        drop(tree);
+
+        let YamlNodeKind::Sequence(items) = &copy.kind else {
+            panic!("not a sequence: {:?}", copy.kind);
+        };
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[0].kind, YamlNodeKind::Mapping(pairs) if pairs.len() == 1));
     }
 }

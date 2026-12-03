@@ -295,17 +295,20 @@ fn upgrade_node(node: &mut YamlNode, schema: Schema) {
                 }
             }
         }
-        YamlNodeKind::Mapping(pairs) => {
+        // Grow the native stack on demand: a collection recurses once per
+        // nesting level over attacker-controlled depth. A scalar is a leaf and
+        // skips the check. See [`crate::stack`].
+        YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
             for (key, val) in pairs.iter_mut() {
                 upgrade_node(key, schema);
                 upgrade_node(val, schema);
             }
-        }
-        YamlNodeKind::Sequence(items) => {
+        }),
+        YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
             for item in items.iter_mut() {
                 upgrade_node(item, schema);
             }
-        }
+        }),
         _ => {}
     }
 }
@@ -350,6 +353,41 @@ mod tests {
             panic!("expected a scalar");
         };
         t
+    }
+
+    /// The upgrade walks every level of the tree; a tree far deeper than the
+    /// nesting cap still upgrades on a small thread stack.
+    #[test]
+    fn upgrades_a_deep_tree_on_a_small_stack() {
+        let upgraded = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let mut node = plain("yes");
+                for level in 0..20_000 {
+                    let kind = if level % 2 == 0 {
+                        YamlNodeKind::Sequence(vec![node])
+                    } else {
+                        YamlNodeKind::Mapping(vec![(plain("k"), node)])
+                    };
+                    node = YamlNode::new(kind, span());
+                }
+                let mut nodes = vec![node];
+                upgrade_to_yaml_1_2(&mut nodes, crate::resolver::Schema::Yaml11);
+
+                let mut node = &nodes[0];
+                loop {
+                    node = match &node.kind {
+                        YamlNodeKind::Sequence(items) => &items[0],
+                        YamlNodeKind::Mapping(pairs) => &pairs[0].1,
+                        _ => break,
+                    };
+                }
+                text(node).to_owned()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(upgraded, "true");
     }
 
     #[test]

@@ -307,8 +307,8 @@ fn lift_head_to_key(pairs: &mut [(YamlNode, YamlNode)]) {
     }
 }
 
-/// Dismantle a partly built mapping iteratively and hand back the error that
-/// stopped it, for the rejected-key path of [`Lower::mapping_node`].
+/// Drop a partly built mapping and hand back the error that stopped it, for
+/// the error paths of [`Lower::mapping_node`].
 ///
 /// Out of line and cold on purpose, like [`key_comment_error`]: `mapping_node`
 /// is part of the recursive lowering, and inlined there this rarely taken path
@@ -317,8 +317,8 @@ fn lift_head_to_key(pairs: &mut [(YamlNode, YamlNode)]) {
 #[cold]
 #[inline(never)]
 fn abandon_mapping(key: YamlNode, pairs: Vec<(YamlNode, YamlNode)>, err: PyErr) -> PyErr {
-    crate::stack::drop_node_tree(key);
-    drop_node_pairs(pairs);
+    drop(key);
+    drop(pairs);
     err
 }
 
@@ -540,11 +540,8 @@ impl Lower<'_, '_, '_> {
         // the delegated subtree aliased back to *this* object, there is no node
         // bearing its identity for that alias to resolve to (a `default` that
         // returns a container holding the original, or a value that resolves only
-        // to itself). Raise, as a plain `dumps` does for such input. Dismantle the
-        // delegated node iteratively first: it may be deeply nested, and the early
-        // return would otherwise drop it recursively and could overflow the stack.
+        // to itself). Raise, as a plain `dumps` does for such input.
         if self.aliased.contains(&id) {
-            crate::stack::drop_node_tree(node);
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "cannot serialize a value that refers only to itself",
             ));
@@ -838,18 +835,7 @@ impl Lower<'_, '_, '_> {
             // container, an Enum value, a `default` result — is emitted inline
             // (a flow collection, a quoted scalar), matching the fast path,
             // which has no explicit-key form of its own.
-            //
-            // If lowering a key or value errors, dismantle the pairs already built
-            // iteratively before returning: their derived recursive `Drop` would
-            // otherwise overflow the native stack when an earlier value was deeply
-            // nested. Mirrors the success-path teardown in `dumps`.
-            let key_node = match self.lower(key, depth + 1, flow, true) {
-                Ok(node) => node,
-                Err(err) => {
-                    drop_node_pairs(pairs);
-                    return Err(err);
-                }
-            };
+            let key_node = self.lower(key, depth + 1, flow, true)?;
             if let Some(err) = key_comment_error(&key_node) {
                 return Err(abandon_mapping(key_node, pairs, err));
             }
@@ -858,11 +844,7 @@ impl Lower<'_, '_, '_> {
                     pairs.push((key_node, val_node));
                     lift_head_to_key(&mut pairs);
                 }
-                Err(err) => {
-                    crate::stack::drop_node_tree(key_node);
-                    drop_node_pairs(pairs);
-                    return Err(err);
-                }
+                Err(err) => return Err(abandon_mapping(key_node, pairs, err)),
             }
         }
         Ok(synthetic(
@@ -887,18 +869,7 @@ impl Lower<'_, '_, '_> {
         let flow = self.flowing(flow, in_flow, in_key);
         let mut out: Vec<YamlNode> = Vec::with_capacity(items.len());
         for item in &items {
-            // On error, dismantle the items already built iteratively before
-            // returning, so a deeply nested earlier item cannot overflow the stack
-            // via its recursive `Drop`. Mirrors the success-path teardown.
-            match self.lower(item, depth + 1, flow, false) {
-                Ok(node) => out.push(node),
-                Err(err) => {
-                    for node in out {
-                        crate::stack::drop_node_tree(node);
-                    }
-                    return Err(err);
-                }
-            }
+            out.push(self.lower(item, depth + 1, flow, false)?);
         }
         Ok(synthetic(
             YamlNodeKind::Sequence(out),
@@ -939,7 +910,6 @@ impl Lower<'_, '_, '_> {
         // silently drop one of the two, so it is rejected on both paths with
         // the same shared error.
         if node.tag.is_some() {
-            crate::stack::drop_node_tree(node);
             return Err(nested_tag_error());
         }
         // The tag belongs to *this* occurrence (the wrapper), not to the inner
@@ -952,7 +922,6 @@ impl Lower<'_, '_, '_> {
         if let Some(marker) = node.anchor.as_deref() {
             if let Ok(id) = marker.parse::<usize>() {
                 if self.aliased.contains(&id) {
-                    crate::stack::drop_node_tree(node);
                     return Err(pyo3::exceptions::PyValueError::new_err(
                         "cannot attach a tag to a self-referential or shared value",
                     ));
@@ -1308,16 +1277,6 @@ fn synthetic(kind: YamlNodeKind, style: NodeStyle, tag: Option<String>) -> YamlN
     node.style = style;
     node.tag = tag.map(NodeTag::from);
     node
-}
-
-/// Dismantle already-built mapping pairs iteratively, for the error path of
-/// [`Lower::mapping_node`]: a partially built mapping's derived recursive `Drop`
-/// could overflow the native stack if an earlier value was deeply nested.
-fn drop_node_pairs(pairs: Vec<(YamlNode, YamlNode)>) {
-    for (key, val) in pairs {
-        crate::stack::drop_node_tree(key);
-        crate::stack::drop_node_tree(val);
-    }
 }
 
 /// The error for input nested too deeply to lower: the same type and message

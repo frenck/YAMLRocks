@@ -428,7 +428,9 @@ pub(crate) fn node_to_python_key(
             }
             None => py.None(),
         },
-        YamlNodeKind::Sequence(items) => {
+        // Grow the native stack on demand: a collection key nests as deep as
+        // the input does. See [`crate::stack`].
+        YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
             let elems: Vec<Py<PyAny>> = items
                 .iter()
                 .map(|item| {
@@ -436,8 +438,8 @@ pub(crate) fn node_to_python_key(
                 })
                 .collect();
             PyTuple::new(py, elems).unwrap().into_any().unbind()
-        }
-        YamlNodeKind::Mapping(pairs) => {
+        }),
+        YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
             let entries: Vec<Py<PyAny>> = pairs
                 .iter()
                 .map(|(k, v)| {
@@ -447,7 +449,7 @@ pub(crate) fn node_to_python_key(
                 })
                 .collect();
             PyTuple::new(py, entries).unwrap().into_any().unbind()
-        }
+        }),
         // A scalar (or null) key is hashable already.
         _ => node_to_python_cached(py, node, schema, resolve_timestamps, anchors, cache),
     }

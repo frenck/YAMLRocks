@@ -310,6 +310,13 @@ impl<'a> Emitter<'a> {
     // -- Block sequence --
 
     fn emit_block_sequence(&mut self, items: &[Value], indent: usize) {
+        // A block sequence nested directly in another (`- - x`) recurses here
+        // without passing through `emit_value_after_colon` or `emit_inline`, so
+        // it needs its own stack check. See [`crate::stack`].
+        crate::stack::guard(|| self.emit_block_sequence_inner(items, indent))
+    }
+
+    fn emit_block_sequence_inner(&mut self, items: &[Value], indent: usize) {
         // Sequence item content begins after "- ", two columns in.
         let child_indent = indent + 2;
         for item in items {
@@ -1113,6 +1120,40 @@ mod tests {
     fn block_sequence() {
         let v = Value::Sequence(vec![Value::Int(1), Value::Int(2)]);
         assert_eq!(emit(&v, &EmitOptions::default()), "- 1\n- 2\n");
+    }
+
+    /// A block sequence nested directly in another recurses without passing
+    /// the mapping or flow gateways; near the nesting cap it still fits a
+    /// small thread stack, in both sequence layouts.
+    #[test]
+    fn a_deep_block_sequence_emits_on_a_small_stack() {
+        let depth = 990;
+        let lines = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let mut value = Value::Int(1);
+                for _ in 0..depth {
+                    value = Value::Sequence(vec![value]);
+                }
+                let nested = Value::Mapping(vec![(s("a"), value)]);
+
+                let indentless = EmitOptions {
+                    indentless_sequences: true,
+                    ..EmitOptions::default()
+                };
+                let lines = [EmitOptions::default(), indentless]
+                    .iter()
+                    .map(|options| emit(&nested, options).lines().count())
+                    .collect::<Vec<_>>();
+                crate::stack::drop_value_tree(nested);
+                lines
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        // The key's line, then one line per level: each `-` but the last holds
+        // the next sequence below it.
+        assert_eq!(lines, vec![depth + 1, depth + 1]);
     }
 
     #[test]

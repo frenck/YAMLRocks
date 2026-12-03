@@ -346,6 +346,168 @@ def test_deep_anchored_value_survives_small_thread_stack():
     assert proc.stdout.strip() == b"OK"
 
 
+# Every walk over a round-trip tree recurses once per level of nesting: loading
+# (the comment walk measured each collection's end by walking its subtree
+# again), converting, emitting, editing (an edit snapshots and drops whole
+# subtrees), `.anchors`, `upgrade()`, include and secret resolution, and schema
+# validation. So does the block emitter of `dumps` for a list nested directly
+# in a list. Each must stay within a 128 KB thread stack (musl's default) at
+# near-maximum depth; they overflowed it before. The cases run in a subprocess
+# each, so a regression fails its own case instead of aborting pytest.
+_DEEP_ROUND_TRIP_PRELUDE = """
+import os, sys, tempfile, threading, yamlrocks
+
+DEPTH = int(sys.argv[1])
+RT = yamlrocks.OPT_ROUND_TRIP
+deep_map = "".join(" " * i + "k:\\n" for i in range(DEPTH)) + " " * DEPTH + "v\\n"
+deep_seq = "".join("  " * i + "-\\n" for i in range(DEPTH)) + "  " * DEPTH + "- x\\n"
+deep_flow = "[" * DEPTH + "]" * DEPTH
+commented = "".join(
+    " " * i + "# above\\n" + " " * i + "k: # beside\\n" for i in range(DEPTH)
+) + " " * DEPTH + "v\\n"
+anchored = "".join(" " * i + f"k{i}: &a{i}\\n" for i in range(DEPTH)) + " " * DEPTH + "v: yes\\n"
+explicit_keys = "".join("  " * i + "?\\n" for i in range(DEPTH - 2)) + "  " * (DEPTH - 2) + "? x\\n"
+
+deep_list = []
+for _ in range(DEPTH):
+    deep_list = [deep_list]
+deep_dict = {}
+for _ in range(DEPTH):
+    deep_dict = {"k": deep_dict}
+deep_mixed = 1
+for level in range(DEPTH):
+    deep_mixed = [deep_mixed] if level % 2 else {"k": deep_mixed}
+"""
+
+_DEEP_ROUND_TRIP_RUNNER = """
+failures = []
+def run():
+    try:
+        work()
+    except Exception as error:
+        failures.append(f"{type(error).__name__}: {str(error)[:200]}")
+threading.stack_size(128 * 1024)
+thread = threading.Thread(target=run)
+thread.start()
+thread.join()
+print(failures or "OK")
+"""
+
+_DEEP_ROUND_TRIP_CASES = {
+    "dumps": """
+yamlrocks.dumps({"a": deep_list})
+yamlrocks.dumps(deep_list)
+yamlrocks.dumps({"a": deep_dict})
+yamlrocks.dumps({"a": deep_mixed})
+yamlrocks.dumps(
+    {"a": deep_mixed, "b": deep_list}, option=yamlrocks.OPT_INDENTLESS_SEQUENCES
+)
+yamlrocks.dumps([yamlrocks.YAMLRocksTag("!t", deep_list)])
+""",
+    "round_trip_load": """
+for source in (deep_map, deep_seq, deep_flow, commented):
+    doc = yamlrocks.loads(source, option=RT)
+    assert doc.to_yaml() == source.encode()
+    doc.to_dict()
+    doc.walk()
+    doc.range()
+    doc.to_tree()
+""",
+    "round_trip_edit": """
+doc = yamlrocks.loads(deep_map + "other: 1\\n", option=RT)
+view = doc
+for _ in range(DEPTH - 2):
+    view = view["k"]
+view["k"] = {"new": [1, {"x": 2}]}
+doc.to_yaml()
+del doc["k"]
+assert doc.to_yaml() == b"other: 1\\n"
+
+doc = yamlrocks.loads(anchored + "z: *a0\\nw: *a0\\n", option=RT)
+del doc["w"]
+doc["z"] = 1
+doc.to_yaml()
+
+doc = yamlrocks.loads(explicit_keys + "z: 1\\n", option=RT)
+doc["z"] = 2
+doc.to_yaml()
+""",
+    "anchors": """
+doc = yamlrocks.loads(anchored + "z: *a0\\n", option=RT)
+assert len(doc.anchors) == DEPTH
+assert len(doc.node["k0"].aliases) == 1
+""",
+    "upgrade": """
+assert yamlrocks.upgrade(anchored).endswith(b"v: true\\n")
+yamlrocks.upgrade(deep_seq)
+yamlrocks.loads(anchored, option=yamlrocks.OPT_UPGRADE_1_1 | RT).to_yaml()
+""",
+    "annotated": """
+for source in (deep_map, deep_seq, anchored, commented):
+    yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED)
+yamlrocks.loads(anchored, option=yamlrocks.OPT_YAML_1_1_WARN | yamlrocks.OPT_ANNOTATED)
+""",
+    "includes": """
+with tempfile.TemporaryDirectory() as tmp:
+    os.mkdir(os.path.join(tmp, "parts"))
+    for name in ("deep.yaml", "parts/one.yaml", "parts/two.yaml"):
+        with open(os.path.join(tmp, name), "w") as file:
+            file.write(deep_map)
+    main = os.path.join(tmp, "main.yaml")
+    with open(main, "w") as file:
+        file.write("a: !include deep.yaml\\nb: !include_dir_named parts\\n")
+    yamlrocks.load(main, option=yamlrocks.OPT_INCLUDES)
+    yamlrocks.load(main, option=yamlrocks.OPT_INCLUDES | yamlrocks.OPT_ANNOTATED)
+    doc = yamlrocks.load(main, option=yamlrocks.OPT_INCLUDES | RT)
+    doc.to_yaml()
+    doc["c"] = 1
+    doc.save()
+""",
+    "secrets": """
+with tempfile.TemporaryDirectory() as tmp:
+    with open(os.path.join(tmp, "secrets.yaml"), "w") as file:
+        file.write("password: hunter2\\nnested:\\n")
+        file.writelines(" " + line + "\\n" for line in deep_map.splitlines())
+    main = os.path.join(tmp, "main.yaml")
+    with open(main, "w") as file:
+        file.write("a: !secret password\\n")
+    loaded = yamlrocks.load(main, option=yamlrocks.OPT_SECRETS, include_dir=tmp)
+    assert loaded == {"a": "hunter2"}
+""",
+    "schema": """
+yamlrocks.loads(deep_map, schema={"type": "object"})
+yamlrocks.loads(deep_map, option=RT, schema={"type": "object"})
+try:
+    yamlrocks.loads(
+        "- " + deep_flow + "\\n- " + deep_flow + "\\n", schema={"uniqueItems": True}
+    )
+except yamlrocks.YAMLRocksDecodeError:
+    pass
+else:
+    raise AssertionError("expected the duplicate items to be rejected")
+""",
+}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
+@pytest.mark.parametrize("case", sorted(_DEEP_ROUND_TRIP_CASES))
+def test_deep_round_trip_survives_small_thread_stack(case):
+    """Deep input through each round-trip, upgrade, include, schema and dumps walk survives a 128 KB thread."""
+    import subprocess
+    import textwrap
+
+    work = "def work():\n" + textwrap.indent(_DEEP_ROUND_TRIP_CASES[case], "    ")
+    script = _DEEP_ROUND_TRIP_PRELUDE + work + _DEEP_ROUND_TRIP_RUNNER
+    proc = subprocess.run(
+        [sys.executable, "-c", script, "990"], capture_output=True, timeout=120
+    )
+    assert proc.returncode == 0, (
+        f"{case} crashed on a 128 KB thread stack: rc={proc.returncode} "
+        f"stderr={proc.stderr.decode()[:400]}"
+    )
+    assert proc.stdout.strip() == b"OK", proc.stdout.decode()[:400]
+
+
 # -- Circular includes -------------------------------------------------------
 
 

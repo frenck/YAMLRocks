@@ -317,28 +317,26 @@ impl IncludeResolver {
             return Ok(resolved);
         }
 
-        // Recursively resolve children
-        match node.kind {
+        // Recursively resolve children. They are taken out of the node rather
+        // than moved out of its kind, which frees itself (see `YamlNodeKind`).
+        let mut node = node;
+        match &mut node.kind {
             YamlNodeKind::Mapping(pairs) => {
                 let mut resolved_pairs = Vec::new();
-                for (key, val) in pairs {
+                for (key, val) in std::mem::take(pairs) {
                     let resolved_val = self.resolve_node(val, stack)?;
                     resolved_pairs.push((key, resolved_val));
                 }
-                Ok(YamlNode {
-                    kind: YamlNodeKind::Mapping(resolved_pairs),
-                    ..node
-                })
+                node.kind = YamlNodeKind::Mapping(resolved_pairs);
+                Ok(node)
             }
             YamlNodeKind::Sequence(items) => {
                 let mut resolved_items = Vec::new();
-                for item in items {
+                for item in std::mem::take(items) {
                     resolved_items.push(self.resolve_node(item, stack)?);
                 }
-                Ok(YamlNode {
-                    kind: YamlNodeKind::Sequence(resolved_items),
-                    ..node
-                })
+                node.kind = YamlNodeKind::Sequence(resolved_items);
+                Ok(node)
             }
             _ => Ok(node),
         }

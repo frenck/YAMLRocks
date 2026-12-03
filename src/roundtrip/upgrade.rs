@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use crate::emit_util::canonical_float;
-use crate::parser::Parser;
+use crate::parser::pull::{EventKind, Parser};
 use crate::resolver::{ResolvedValue, Schema};
 use crate::scanner::ScalarStyle;
 
@@ -159,8 +159,18 @@ fn visit_source_streams(
     }
 }
 
+/// Whether `source` reads under the strict reading, the one `loads` uses
+/// without PyYAML compatibility. It already read under the lenient one, so
+/// only the layout the lenient reading allows can fail here.
 fn parses_strictly(source: &str) -> bool {
-    Parser::new(source).parse_all().is_ok()
+    let mut parser = Parser::new(source);
+    loop {
+        match parser.next_event() {
+            Ok(event) if matches!(event.kind, EventKind::StreamEnd) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Mark each include boundary whose content file is in `files` as modified. The

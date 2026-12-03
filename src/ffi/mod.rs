@@ -1339,14 +1339,12 @@ fn loads_via_ast(
     // the same one. The decoder checks complex keys when the load rejects
     // them, so a rejected key in the first document still wins over the second.
     //
-    // This is the old decoder, not the pull one behind `loads`: it reads the
-    // old parser's grammar, as the composer does, so the check and the
-    // composer agree on where a document ends. The pull parser is stricter
-    // and would turn an extra document into a syntax error the composer then
-    // never raises.
+    // This is the pull decoder behind `loads`: the composer reads the same
+    // pull parser, so the check and the composer agree on the grammar and on
+    // where a document ends. Neither reads past a construct the other rejects.
     if single_document && decode::has_document_marker(input) {
         let checked = py.detach(|| {
-            decode::decode_collecting(
+            decode::pull::decode_collecting(
                 input,
                 convert.yaml_schema,
                 false,
@@ -1412,23 +1410,27 @@ fn loads_via_ast(
     // decoder once every include has resolved, so an alias bomb or a rejected
     // complex key in it surfaces as the error it would raise as a root
     // document, with `.file` set to that file, and only after any resolution
-    // error. Index 0 is the root, already checked; skip it. The old decoder,
+    // error. Index 0 is the root, already checked; skip it. The pull decoder,
     // like the check above, so an included file reads under the composer's
     // grammar, the one its root document read under.
     if data_rules.is_some() {
         for (path, source) in file_map.iter().zip(&file_sources).skip(1) {
             if let Some(content) = source {
-                decode::decode_with(
+                let (documents, _) = decode::pull::decode_collecting(
                     content,
                     convert.yaml_schema,
                     false,
                     convert.reject_complex_keys,
+                    false,
+                    false,
+                    decode::WarnOptions::default(),
                 )
-                .map_err(|e| errors::decode_error(py, &e, Some(&path.to_string_lossy())))?
+                .map_err(|e| errors::decode_error(py, &e, Some(&path.to_string_lossy())))?;
                 // Only the check matters. The decoded documents nest as deep
                 // as the file does, so free them without recursing.
-                .into_iter()
-                .for_each(crate::stack::drop_value_tree);
+                documents
+                    .into_iter()
+                    .for_each(crate::stack::drop_value_tree);
             }
         }
     }

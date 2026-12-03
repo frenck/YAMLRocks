@@ -15,10 +15,10 @@ use merge::{apply_merge_keys, is_merge_key};
 /// Decode YAML input into a nested Rust value tree.
 ///
 /// This is the old fast decoder: events are converted directly to `Value`
-/// nodes without building a full AST. `loads` now runs on [`pull`]; this one
-/// reads the old parser's grammar and stays for the checks that run next to
-/// the round-trip composer, which reads that grammar too, and as the oracle
-/// the pull decoder is compared against. When `duplicate_keys_error` is set,
+/// nodes without building a full AST. `loads` now runs on [`pull`], and so
+/// does every check next to the round-trip composer; this one reads the old
+/// parser's grammar and stays only as the oracle the pull decoder is compared
+/// against. When `duplicate_keys_error` is set,
 /// a mapping containing the same key twice is rejected with a [`DecodeError`]
 /// instead of silently keeping the last value.
 pub fn decode_with(

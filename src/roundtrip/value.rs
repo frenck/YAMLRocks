@@ -103,7 +103,7 @@ pub(crate) fn node_to_python_cached(
     cache: &mut ObjectCache,
 ) -> Py<PyAny> {
     // Grow the native stack on demand so converting a deeply nested document
-    // (bounded by the composer's `MAX_DEPTH`) cannot overflow a small thread
+    // (bounded by the parser's `MAX_DEPTH`) cannot overflow a small thread
     // stack; the recursion re-enters here at each level. See [`crate::stack`].
     crate::stack::guard(|| {
         node_to_python_cached_inner(py, node, schema, resolve_timestamps, anchors, cache)

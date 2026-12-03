@@ -161,8 +161,8 @@ under `fuzz/`:
 | `differential`           | `loads(dumps(loads(x)))` must equal `loads(x)`                      | never silently corrupt data                    |
 | `differential_options`   | the same, under a matrix of non-default emit options                | never silently corrupt data                    |
 | `roundtrip_differential` | compose → emit → `loads`, unmodified and with scalars modified      | never silently corrupt data                    |
-| `reader_differential`    | the old decoder and the round-trip composer read the same input     | accept and reject alike; read the same data    |
-| `parser_differential`    | the pull parser behind `loads` against the old pipeline             | accept and reject alike; read the same events  |
+| `reader_differential`    | the decoder and the round-trip composer read the same input         | accept and reject alike; read the same data    |
+| `parser_differential`    | the pull parser and composer against the old pipeline and composer  | accept and reject alike; read the same events  |
 | `decode_differential`    | the pull decoder behind `loads` against the old one, across options | accept and reject alike; build the same data   |
 | `include`                | `!include`/`!include_dir_*`/`!secret`/`!env_var` over a temp tree   | never panic/hang; no read escapes the base dir |
 
@@ -198,10 +198,10 @@ assertion on top of never crashing: a resolved `!include` or `!secret` path can
 never escape the configured base directory, so a traversal or a symlink swap is
 caught as a confinement error rather than a read outside the tree.
 
-`reader_differential` holds the two readers of the old parser to each other.
-The old fast decoder and the round-trip composer behind `OPT_ROUND_TRIP`,
-`OPT_ANNOTATED`, includes, secrets and env vars each read the event stream on
-their own. Both must accept an input or both reject it, and when both accept,
+`reader_differential` holds the two readers of the pull parser to each other.
+The fast decoder behind `loads` and the round-trip composer behind
+`OPT_ROUND_TRIP`, `OPT_ANNOTATED`, includes, secrets and env vars each read the
+event stream on their own. Both must accept an input or both reject it, and when both accept,
 every document must hold the same data. The stream-level rules both readers
 enforce are shared (`src/parser/validate.rs`), so any disagreement is a
 finding, with one exception: an alias bomb. The decoder expands aliases as it
@@ -232,6 +232,18 @@ request, over the real-world corpus (`cargo test --lib -- --ignored
 parser_corpus`, or any other folder of YAML files named in
 `YAMLROCKS_PARSER_CORPUS`).
 
+`parser_differential` also holds the round-trip composer, which reads the
+pull parser, to the old composer, kept as the oracle on the old parser
+(`src/roundtrip/composer/`). Every way the entry points compose must build the
+same trees: every node with its spans, comments and layout details, the bytes
+the emitter writes for the stream, each document's source slice, and the same
+error under the decoder's data rules. The exceptions are the constructs the
+pull parser rejects and where a complex key is reported (where the key
+starts, as `loads` reports it). The Rust tests run it over the YAML test
+suite, the curated corpus and the snapshots, and, on request, over the
+real-world corpus too (`cargo test --release --lib -- --ignored
+composer_corpus`, or any other folder named in `YAMLROCKS_COMPOSER_CORPUS`).
+
 `decode_differential` holds the pull decoder (`src/decode/pull/`), the one
 behind `loads` and `loads_all`, to the old decoder, kept as the oracle. Both must
 accept an input and build the same documents (floats compared by their bits,
@@ -260,7 +272,7 @@ a `differential`, `differential_options`, or `roundtrip_differential` failure is
 a correctness bug (a document that does not survive a `dumps`/`loads` or a
 re-emit/`loads` round-trip), and a `reader_differential` failure is one too (the
 same input reads differently depending on the load path). A
-`parser_differential` failure is a bug in the pull parser, and a
+`parser_differential` failure is a bug in the pull parser or the composer, and a
 `decode_differential` failure one in the pull decoder.
 
 ## Code quality

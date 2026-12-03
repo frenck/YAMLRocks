@@ -13,12 +13,12 @@
 //! constructs the pull parser rejects and the old decoder reads past differ
 //! (see [`crate::parser::pull::is_stricter`]).
 //!
-//! It is the decoder behind `loads` and `loads_all`. The old decoder stays as
-//! the oracle the differential tests and the `decode_differential` fuzz
-//! target compare this one against, and for the checks the round-trip and
-//! annotated paths run next to the composer, which still reads the old
-//! parser. [`decode_collecting`] takes the same arguments as the old one, so
-//! switching a caller over is a change of path only.
+//! It is the decoder behind `loads` and `loads_all`, and behind the checks the
+//! round-trip and annotated paths run next to the composer, which reads the
+//! same pull parser. The old decoder stays only as the oracle the
+//! differential tests and the `decode_differential` fuzz target compare this
+//! one against. [`decode_collecting`] takes the same arguments as the old
+//! one.
 //!
 //! # Errors in the same order as the old pipeline
 //!

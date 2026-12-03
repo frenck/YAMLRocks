@@ -110,6 +110,12 @@ pub(crate) struct Properties {
 /// The properties of a node, if it has any.
 pub(crate) type NodeProperties = Option<Box<Properties>>;
 
+/// Where the `?` stands, when a node is a mapping key written after one.
+/// Boxed for the same reason as [`NodeProperties`]: few keys have one, and
+/// every event the parser hands out is moved a few times on its way to the
+/// reader, so a smaller event is a cheaper one.
+pub(crate) type ExplicitKey = Option<Box<Span>>;
+
 /// What the directives in front of a document define, boxed on its
 /// `DocumentStart` since most documents have none. Only what a reader needs
 /// to resolve the document's tags; the directives' text is for the round-trip
@@ -145,14 +151,14 @@ pub(crate) enum EventKind<'input> {
         properties: NodeProperties,
         flow: bool,
         single_pair: bool,
-        explicit_key: Option<Span>,
+        explicit_key: ExplicitKey,
     },
     MappingEnd,
 
     SequenceStart {
         properties: NodeProperties,
         flow: bool,
-        explicit_key: Option<Span>,
+        explicit_key: ExplicitKey,
     },
     SequenceEnd,
 
@@ -162,13 +168,13 @@ pub(crate) enum EventKind<'input> {
         value: Cow<'input, str>,
         style: ScalarStyle,
         properties: NodeProperties,
-        explicit_key: Option<Span>,
+        explicit_key: ExplicitKey,
     },
 
     /// An alias. It never has properties of its own.
     Alias {
         name: String,
-        explicit_key: Option<Span>,
+        explicit_key: ExplicitKey,
     },
 
     /// The flow collection that just closed is the key of a single-pair
@@ -274,6 +280,14 @@ impl Next {
     }
 }
 
+/// What the parser knows about the token it looked at: all a state needs to
+/// decide, without the token's payload.
+#[derive(Clone, Copy)]
+struct Lookahead {
+    next: Next,
+    span: Span,
+}
+
 /// Where the parser is in the grammar, waiting for the next token.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
@@ -324,17 +338,18 @@ enum State {
 /// The pull parser. See the module docs.
 pub(crate) struct Parser<'input> {
     scanner: Scanner<'input>,
-    /// The next token, once looked at.
-    peeked: Option<Token<'input>>,
+    /// The next token's kind and position, once looked at. The token itself
+    /// stays at the front of the scanner's queue until it is taken.
+    peeked: Option<Lookahead>,
     /// Whether an error came from the scanner rather than from the grammar.
     scan_failed: bool,
     state: State,
-    /// The states to return to once the current node is done.
+    /// The states to return to as the open collections close, innermost last.
     states: SmallVec<[State; 32]>,
     /// An event already produced, handed out by the next call.
     queued: Option<Event<'input>>,
     /// Where the `?` is, when the next node is a key written after one.
-    next_explicit_key: Option<Span>,
+    next_explicit_key: ExplicitKey,
     /// The `%TAG` handles of the current document.
     tag_handles: TagHandles,
     /// How many collections are open, which is the nesting depth of the next
@@ -431,8 +446,10 @@ impl<'input> Parser<'input> {
     /// Produce the next event. After the stream's end, keeps producing
     /// `StreamEnd`.
     pub(crate) fn next_event(&mut self) -> Result<Event<'input>, ScanError> {
-        if let Some(event) = self.queued.take() {
-            return Ok(event);
+        // Checked before it is taken: `take` copies the whole slot out first,
+        // and the slot is nearly always empty.
+        if self.queued.is_some() {
+            return Ok(self.queued.take().expect("an event is queued"));
         }
 
         loop {
@@ -453,7 +470,7 @@ impl<'input> Parser<'input> {
                 // An explicit document may be empty (`---` right before the
                 // next marker or the end), which the node path reads as an
                 // empty node.
-                State::DocumentContent => return self.parse_node(false),
+                State::DocumentContent => return self.parse_node(State::DocumentEnd, false),
 
                 State::DocumentEnd => return self.document_end(),
 
@@ -466,8 +483,7 @@ impl<'input> Parser<'input> {
                 State::BlockMappingValue => {
                     if self.peek()? == Next::Value {
                         self.skip();
-                        self.states.push(State::BlockMappingKey);
-                        return self.parse_node(true);
+                        return self.parse_node(State::BlockMappingKey, true);
                     }
 
                     // No `:`, so the value is empty, and the token is the
@@ -496,14 +512,10 @@ impl<'input> Parser<'input> {
                 State::RetroactivePairValue => {
                     // The `:` the previous state saw.
                     self.skip();
-                    self.states.push(State::FlowPairEnd);
-                    return self.parse_node(false);
+                    return self.parse_node(State::FlowPairEnd, false);
                 }
 
-                State::FlowPairKey => {
-                    self.states.push(State::FlowPairValue);
-                    return self.parse_node(false);
-                }
+                State::FlowPairKey => return self.parse_node(State::FlowPairValue, false),
 
                 State::FlowPairValue => {
                     // The decoder reads a value here even without a `:`, so
@@ -511,8 +523,7 @@ impl<'input> Parser<'input> {
                     if self.peek()? == Next::Value {
                         self.skip();
                     }
-                    self.states.push(State::FlowPairEnd);
-                    return self.parse_node(false);
+                    return self.parse_node(State::FlowPairEnd, false);
                 }
 
                 State::FlowPairEnd => {
@@ -530,8 +541,7 @@ impl<'input> Parser<'input> {
                 State::FlowMappingValue => {
                     if self.peek()? == Next::Value {
                         self.skip();
-                        self.states.push(State::FlowMappingKey { comma_owed: true });
-                        return self.parse_node(true);
+                        return self.parse_node(State::FlowMappingKey { comma_owed: true }, true);
                     }
 
                     // A key alone (`{a, b}`) has an empty value.
@@ -596,7 +606,6 @@ impl<'input> Parser<'input> {
     }
 
     fn open_document(&mut self) {
-        self.states.push(State::DocumentEnd);
         self.state = State::DocumentContent;
     }
 
@@ -687,8 +696,7 @@ impl<'input> Parser<'input> {
                     return Ok(self.empty_scalar(span, None));
                 }
 
-                self.states.push(State::BlockSequenceEntry);
-                self.parse_node(false)
+                self.parse_node(State::BlockSequenceEntry, false)
             }
             Next::BlockEnd => {
                 self.skip();
@@ -717,8 +725,7 @@ impl<'input> Parser<'input> {
             return Ok(self.empty_scalar(span, None));
         }
 
-        self.states.push(State::IndentlessSequenceEntry);
-        self.parse_node(false)
+        self.parse_node(State::IndentlessSequenceEntry, false)
     }
 
     fn block_mapping_key(&mut self) -> Result<Event<'input>, ScanError> {
@@ -726,18 +733,16 @@ impl<'input> Parser<'input> {
         match self.peek()? {
             Next::Key { explicit } => {
                 self.skip();
-                self.next_explicit_key = explicit.then_some(span);
-                self.states.push(State::BlockMappingValue);
+                self.next_explicit_key = explicit.then(|| Box::new(span));
                 // Like a value, an explicit key may be a sequence at the
                 // `?`'s own indent (`?\n- a`).
-                self.parse_node(explicit)
+                self.parse_node(State::BlockMappingValue, explicit)
             }
             Next::Value => {
                 // An empty key (`: value`). The decoder still reads a key
                 // here, so this goes through the node path for its depth
                 // check, which leaves the `:` alone.
-                self.states.push(State::BlockMappingValue);
-                self.parse_node(false)
+                self.parse_node(State::BlockMappingValue, false)
             }
             Next::BlockEnd => {
                 self.skip();
@@ -791,7 +796,7 @@ impl<'input> Parser<'input> {
             _ if comma_owed => Err(ScanError::new(MISSING_COMMA_MESSAGE, span)),
             Next::Key { explicit } => {
                 self.skip();
-                self.next_explicit_key = explicit.then_some(span);
+                self.next_explicit_key = explicit.then(|| Box::new(span));
                 self.state = State::FlowPairKey;
                 Ok(Some(single_pair_start(span)))
             }
@@ -818,15 +823,13 @@ impl<'input> Parser<'input> {
 
         match self.peek()? {
             Next::Scalar | Next::Alias => {
-                self.states
-                    .push(State::FlowSequenceEntry { comma_owed: true });
-                let node = self.scalar_or_alias(properties)?;
+                let after = State::FlowSequenceEntry { comma_owed: true };
+                let node = self.scalar_or_alias(properties, after)?;
                 self.after_flow_sequence_node(node)
             }
             Next::FlowSequenceStart | Next::FlowMappingStart => {
                 // Whether a `:` follows shows once it closes.
-                self.states.push(State::FlowSequenceAfterCollection);
-                Ok(self.start_collection(properties))
+                Ok(self.start_collection(properties, State::FlowSequenceAfterCollection))
             }
             _ => {
                 // Only properties, so an empty node (`[&a , b]`, `[&a : b]`).
@@ -873,15 +876,13 @@ impl<'input> Parser<'input> {
             _ if comma_owed => Err(ScanError::new(MISSING_COMMA_MESSAGE, span)),
             Next::Key { explicit } => {
                 self.skip();
-                self.next_explicit_key = explicit.then_some(span);
-                self.states.push(State::FlowMappingValue);
-                self.parse_node(explicit).map(Some)
+                self.next_explicit_key = explicit.then(|| Box::new(span));
+                self.parse_node(State::FlowMappingValue, explicit).map(Some)
             }
             next if next == Next::Value || next.starts_flow_node() => {
                 // A key without a marker (`{a, b}`, `{*a : b}`, `{[a]: b}`), or
                 // an empty one before its `:`.
-                self.states.push(State::FlowMappingValue);
-                self.parse_node(false).map(Some)
+                self.parse_node(State::FlowMappingValue, false).map(Some)
             }
             _ => Err(ScanError::new(MISSING_COMMA_MESSAGE, span)),
         }
@@ -889,30 +890,33 @@ impl<'input> Parser<'input> {
 
     // -- Nodes --
 
-    /// Parse a node; the state to return to after it is already pushed. A
+    /// Parse a node, then go on in `after`: right away for a scalar, an
+    /// alias or an empty node, once it closes for a collection. Most nodes
+    /// are scalars, so `after` only goes on the stack for a collection. A
     /// token that cannot start a node leaves an empty node, with whatever
     /// properties came before it, and stays for the enclosing collection.
     /// `indentless` allows a sequence at the parent's own indent, which only a
     /// mapping value and an explicit key may have.
-    fn parse_node(&mut self, indentless: bool) -> Result<Event<'input>, ScanError> {
+    fn parse_node(&mut self, after: State, indentless: bool) -> Result<Event<'input>, ScanError> {
         self.check_depth()?;
 
         // The common case first: a scalar without properties.
         if self.peek()? == Next::Scalar {
-            return Ok(self.scalar(None));
+            return Ok(self.scalar(None, after));
         }
 
         let properties = self.properties()?;
         let span = self.peek_span();
         match self.peek()? {
-            Next::Scalar | Next::Alias => self.scalar_or_alias(properties),
+            Next::Scalar | Next::Alias => self.scalar_or_alias(properties, after),
             Next::FlowSequenceStart
             | Next::FlowMappingStart
             | Next::BlockSequenceStart
-            | Next::BlockMappingStart => Ok(self.start_collection(properties)),
+            | Next::BlockMappingStart => Ok(self.start_collection(properties, after)),
             Next::BlockEntry if indentless => {
                 // The sequence's first `-` is its first entry, so it stays.
                 self.depth += 1;
+                self.states.push(after);
                 self.state = State::IndentlessSequenceEntry;
                 let explicit_key = self.take_explicit_key();
                 Ok(Event::empty(
@@ -925,7 +929,7 @@ impl<'input> Parser<'input> {
                 ))
             }
             _ => {
-                self.pop_state();
+                self.state = after;
                 Ok(self.empty_scalar(span, properties))
             }
         }
@@ -975,10 +979,14 @@ impl<'input> Parser<'input> {
         }
     }
 
-    /// A scalar or an alias, whichever the next token is.
-    fn scalar_or_alias(&mut self, properties: NodeProperties) -> Result<Event<'input>, ScanError> {
+    /// A scalar or an alias, whichever the next token is, then on to `after`.
+    fn scalar_or_alias(
+        &mut self,
+        properties: NodeProperties,
+        after: State,
+    ) -> Result<Event<'input>, ScanError> {
         if self.peek()? == Next::Scalar {
-            return Ok(self.scalar(properties));
+            return Ok(self.scalar(properties, after));
         }
 
         let token = self.take();
@@ -988,7 +996,7 @@ impl<'input> Parser<'input> {
         let TokenKind::Alias(name) = token.kind else {
             unreachable!("peeked an alias")
         };
-        self.pop_state();
+        self.state = after;
         let explicit_key = self.take_explicit_key();
         let end_offset = token.span.offset + 1 + name.len();
         Ok(Event::new(
@@ -998,12 +1006,13 @@ impl<'input> Parser<'input> {
         ))
     }
 
-    fn scalar(&mut self, properties: NodeProperties) -> Event<'input> {
+    /// The scalar the next token is, then on to `after`.
+    fn scalar(&mut self, properties: NodeProperties, after: State) -> Event<'input> {
         let token = self.take();
         let TokenKind::Scalar(value, style) = token.kind else {
             unreachable!("peeked a scalar")
         };
-        self.pop_state();
+        self.state = after;
         let explicit_key = self.take_explicit_key();
         Event::new(
             EventKind::Scalar {
@@ -1017,12 +1026,13 @@ impl<'input> Parser<'input> {
         )
     }
 
-    /// Open the collection whose start token is next. The caller has pushed
-    /// the state to return to once it closes.
-    fn start_collection(&mut self, properties: NodeProperties) -> Event<'input> {
+    /// Open the collection whose start token is next. `after` is the state
+    /// to return to once it closes.
+    fn start_collection(&mut self, properties: NodeProperties, after: State) -> Event<'input> {
         let token = self.take();
         let explicit_key = self.take_explicit_key();
         self.depth += 1;
+        self.states.push(after);
 
         let (kind, state, end_offset) = match token.kind {
             TokenKind::FlowSequenceStart => (
@@ -1095,7 +1105,7 @@ impl<'input> Parser<'input> {
         )
     }
 
-    fn take_explicit_key(&mut self) -> Option<Span> {
+    fn take_explicit_key(&mut self) -> ExplicitKey {
         self.next_explicit_key.take()
     }
 
@@ -1105,23 +1115,41 @@ impl<'input> Parser<'input> {
 
     // -- Tokens --
 
-    /// The kind of the next token, reading it into the lookahead slot.
+    /// The kind of the next token, looking at it first if needed.
+    ///
+    /// Every state asks this, often more than once for the same token, so the
+    /// kind is worked out once, when the token is first looked at, and asking
+    /// again is a field read.
+    #[inline]
     fn peek(&mut self) -> Result<Next, ScanError> {
-        if self.peeked.is_none() {
-            match self.scanner.next_token() {
-                Ok(token) => self.peeked = Some(token),
-                Err(error) => {
-                    self.scan_failed = true;
-                    return Err(error);
-                }
+        match self.peeked {
+            Some(lookahead) => Ok(lookahead.next),
+            None => self.look_at_next_token(),
+        }
+    }
+
+    /// Look at the token at the front of the scanner's queue, scanning it
+    /// first if needed. It stays in the queue until [`Self::take`].
+    fn look_at_next_token(&mut self) -> Result<Next, ScanError> {
+        match self.scanner.peek_token() {
+            Ok(token) => {
+                let lookahead = Lookahead {
+                    next: Next::of(&token.kind),
+                    span: token.span,
+                };
+                self.peeked = Some(lookahead);
+                Ok(lookahead.next)
+            }
+            Err(error) => {
+                self.scan_failed = true;
+                Err(error)
             }
         }
-        Ok(Next::of(&self.lookahead().kind))
     }
 
     /// Where the next token starts. Only after [`Self::peek`].
     fn peek_span(&self) -> Span {
-        self.lookahead().span
+        self.peeked.expect("a token was peeked").span
     }
 
     /// Where the next token starts, reading it first if needed.
@@ -1130,13 +1158,11 @@ impl<'input> Parser<'input> {
         Ok(self.peek_span())
     }
 
-    fn lookahead(&self) -> &Token<'input> {
-        self.peeked.as_ref().expect("a token was peeked")
-    }
-
     /// Take the token [`Self::peek`] looked at.
     fn take(&mut self) -> Token<'input> {
-        self.peeked.take().expect("a token was peeked")
+        debug_assert!(self.peeked.is_some(), "a token was peeked");
+        self.peeked = None;
+        self.scanner.take_token()
     }
 
     fn skip(&mut self) {

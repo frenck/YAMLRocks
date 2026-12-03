@@ -7,13 +7,14 @@
 //! same [`KeyText`] writer, so the same key reads the same on either path.
 //!
 //! The text is compact YAML flow style: `1.0`, `true`, `null`, `[a, 1.0]`,
-//! `{b: c}`, `!tag value`, `*alias`. A string nested in a collection or under a
-//! tag is double-quoted when it would not read back as that string: when it is
-//! empty, holds a flow indicator (`,[]{}`), or is quoted by `dumps` anyway (it
-//! looks like a number, a bool, or null under the document's schema, or holds
-//! `: `, ` #`, a control character, or edge whitespace). A bare string key is
-//! never quoted: that is the long-standing message, and nothing around it can
-//! make it ambiguous.
+//! `{b: c}`, `!tag value`. An alias is shown as the value it stands for, as
+//! the fast decoder sees it, so `*k` after `&k [a]` reads `[a]`. A string
+//! nested in a collection or under a tag is double-quoted when it would not
+//! read back as that string: when it is empty, holds a flow indicator
+//! (`,[]{}`), or is quoted by `dumps` anyway (it looks like a number, a bool,
+//! or null under the document's schema, or holds `: `, ` #`, a control
+//! character, or edge whitespace). A bare string key is never quoted: that is
+//! the long-standing message, and nothing around it can make it ambiguous.
 //!
 //! A key can be huge (a long string, or a collection nested as deep as the
 //! depth cap allows), and a message only needs enough of it to find it again.
@@ -27,6 +28,7 @@ use crate::emit_util::{canonical_float, double_quoted_body};
 use crate::encode::{has_flow_indicator, needs_quoting};
 use crate::resolver::timestamp::Timestamp;
 use crate::resolver::{ResolvedValue, Schema};
+use crate::roundtrip::anchors::AnchorIndex;
 use crate::roundtrip::value::plain_timestamp;
 use crate::roundtrip::{YamlNode, YamlNodeKind};
 use crate::scanner::ScalarStyle;
@@ -47,18 +49,38 @@ pub(crate) fn value_key_text(key: &Value<'_>, reading: Reading) -> String {
 
 /// A composed mapping key as message text, its scalars resolved under
 /// `schema` (and a plain timestamp read as one when `resolve_timestamps` is
-/// set) so it reads the way the fast decoder shows the same key.
-pub(crate) fn node_key_text(key: &YamlNode, schema: Schema, resolve_timestamps: bool) -> String {
+/// set) so it reads the way the fast decoder shows the same key. An alias
+/// `anchors` resolves is shown as the node it refers to; without them, or
+/// when it does not resolve, it is shown as written (`*k`).
+pub(crate) fn node_key_text(
+    key: &YamlNode,
+    schema: Schema,
+    resolve_timestamps: bool,
+    anchors: Option<&AnchorIndex<'_>>,
+) -> String {
     let reading = Reading {
         schema,
         resolve_timestamps,
     };
+    let key = resolve_alias(key, anchors);
+
     let mut text = KeyText::new(reading);
     match plain_string(key, reading) {
         Some(string) => text.push_bare_string(&string),
-        None => write_node(&mut text, key, reading),
+        None => write_node(&mut text, key, reading, anchors),
     }
     text.finish()
+}
+
+/// The node `node` stands for: the definition it refers to when it is an
+/// alias `anchors` resolves, and `node` itself otherwise.
+fn resolve_alias<'node>(
+    node: &'node YamlNode,
+    anchors: Option<&AnchorIndex<'node>>,
+) -> &'node YamlNode {
+    anchors
+        .and_then(|anchors| anchors.target(node))
+        .unwrap_or(node)
 }
 
 /// How a document's scalars read: the schema they resolve under, and whether
@@ -251,7 +273,14 @@ fn write_value(text: &mut KeyText, value: &Value<'_>) {
     }
 }
 
-fn write_node(text: &mut KeyText, node: &YamlNode, reading: Reading) {
+fn write_node(
+    text: &mut KeyText,
+    node: &YamlNode,
+    reading: Reading,
+    anchors: Option<&AnchorIndex<'_>>,
+) {
+    let node = resolve_alias(node, anchors);
+
     // A custom tag is part of the key, as the fast decoder keeps it around the
     // value; a core tag (`!!str`) only steers how the scalar resolves.
     if let Some(tag) = node.resolved_tag().filter(|tag| is_custom_tag(tag)) {
@@ -279,7 +308,8 @@ fn write_node(text: &mut KeyText, node: &YamlNode, reading: Reading) {
     match &node.kind {
         // Resolved and written above.
         YamlNodeKind::Scalar(..) | YamlNodeKind::Null => {}
-        // The composer keeps an alias as the reference it is, so show that.
+        // An alias left after resolving has nothing to stand for, so it is
+        // shown as written.
         YamlNodeKind::Alias(name) => {
             text.push("*");
             text.push(name);
@@ -295,7 +325,7 @@ fn write_node(text: &mut KeyText, node: &YamlNode, reading: Reading) {
                 if index > 0 {
                     text.push(", ");
                 }
-                write_node(text, item, reading);
+                write_node(text, item, reading, anchors);
             }
             text.push("]");
         }),
@@ -308,9 +338,9 @@ fn write_node(text: &mut KeyText, node: &YamlNode, reading: Reading) {
                 if index > 0 {
                     text.push(", ");
                 }
-                write_node(text, key, reading);
+                write_node(text, key, reading, anchors);
                 text.push(": ");
-                write_node(text, val, reading);
+                write_node(text, val, reading, anchors);
             }
             text.push("}");
         }),
@@ -401,7 +431,13 @@ mod tests {
         let YamlNodeKind::Mapping(pairs) = &nodes[0].kind else {
             panic!("not a mapping: {input:?}");
         };
-        node_key_text(&pairs[0].0, reading.schema, reading.resolve_timestamps)
+        let anchors = AnchorIndex::build(&nodes);
+        node_key_text(
+            &pairs[0].0,
+            reading.schema,
+            reading.resolve_timestamps,
+            Some(&anchors),
+        )
     }
 
     /// Both renderings of the first key of `input`, checked to agree.
@@ -409,10 +445,6 @@ mod tests {
         let text = decoded_with(input, reading);
         assert_eq!(composed_with(input, reading), text, "{input:?}");
         text
-    }
-
-    fn composed(input: &str) -> String {
-        composed_with(input, YAML_12)
     }
 
     fn rendered(input: &str) -> String {
@@ -592,14 +624,62 @@ mod tests {
         );
     }
 
+    /// The text both paths show for the last key of `input`.
+    fn last_key_rendered(input: &str) -> String {
+        let (documents, _) = crate::decode::decode_collecting(
+            input,
+            Schema::Yaml12,
+            false,
+            false,
+            false,
+            false,
+            WarnOptions::default(),
+        )
+        .expect("valid YAML");
+        let Value::Mapping(pairs) = &documents[0] else {
+            panic!("not a mapping: {input:?}");
+        };
+        let decoded = value_key_text(&pairs[pairs.len() - 1].0, YAML_12);
+
+        let nodes = composer::compose(input).expect("valid YAML");
+        let YamlNodeKind::Mapping(node_pairs) = &nodes[0].kind else {
+            panic!("not a mapping: {input:?}");
+        };
+        let anchors = AnchorIndex::build(&nodes);
+        let composed = node_key_text(
+            &node_pairs[node_pairs.len() - 1].0,
+            Schema::Yaml12,
+            false,
+            Some(&anchors),
+        );
+        assert_eq!(composed, decoded, "{input:?}");
+        composed
+    }
+
     #[test]
-    fn the_composer_shows_an_alias_as_written() {
-        assert_eq!(composed("? &k [a]\n: x\n? *k\n: y\n").as_str(), "[a]");
+    fn an_alias_shows_the_value_it_stands_for() {
+        assert_eq!(last_key_rendered("? &k [a]\n: x\n? *k\n: y\n"), "[a]");
+        assert_eq!(last_key_rendered("? &k {a: 1}\n: x\n? *k\n: y\n"), "{a: 1}");
+        assert_eq!(last_key_rendered("&k a: x\n*k : y\n"), "a");
+        assert_eq!(last_key_rendered("&k '': x\n*k : y\n"), "\"\"");
+        assert_eq!(
+            last_key_rendered("&k a: x\n? [*k, '1']\n: y\n"),
+            "[a, \"1\"]"
+        );
+        // The nearest definition before the alias is the one it names.
+        assert_eq!(last_key_rendered("&k a: x\n&k b: y\n*k : z\n"), "b");
+    }
+
+    #[test]
+    fn an_alias_without_anchors_shows_as_written() {
         let nodes = composer::compose("? &k [a]\n: x\n? *k\n: y\n").expect("valid YAML");
         let YamlNodeKind::Mapping(pairs) = &nodes[0].kind else {
             panic!("{nodes:?}");
         };
-        assert_eq!(node_key_text(&pairs[1].0, Schema::Yaml12, false), "*k");
+        assert_eq!(
+            node_key_text(&pairs[1].0, Schema::Yaml12, false, None),
+            "*k"
+        );
     }
 
     #[test]
@@ -672,7 +752,7 @@ mod tests {
                     let expected = format!("{}...", "[".repeat(MAX_CHARS));
                     assert_eq!(value_key_text(&pairs[0].0, YAML_12), expected);
                     assert_eq!(
-                        node_key_text(&node_pairs[0].0, Schema::Yaml12, false),
+                        node_key_text(&node_pairs[0].0, Schema::Yaml12, false, None),
                         expected
                     );
                 })

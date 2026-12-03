@@ -213,6 +213,19 @@ def nested_complex_keys(depth: int, copies: int = 25) -> bytes:
     )
 
 
+def alias_keys(count: int) -> bytes:
+    """Many mappings keyed by aliases to two anchored keys that grow with the document.
+
+    One anchored key is a block sequence of ``count`` items and the other a
+    scalar of about ``8 * count`` characters, so signing the anchored key again
+    for every alias would grow with the square of ``count``.
+    """
+    items = b"".join(b"    - item %d\n" % index for index in range(count))
+    long_scalar = b"x" * (8 * count)
+    anchors = b"- ? &items\n" + items + b"  : 0\n- &text " + long_scalar + b": 0\n"
+    return anchors + b"- *items : 1\n  *text : 2\n" * count
+
+
 def long_flow_sequence(count: int) -> bytes:
     """One flow sequence on a single line, like minified JSON."""
     return b"[" + b", ".join(b"%d" % index for index in range(count)) + b"]\n"
@@ -270,6 +283,13 @@ def round_trip_load(data: bytes) -> object:
 def annotated_load(data: bytes) -> object:
     """The annotated path: Python objects that carry their source positions."""
     return yamlrocks.loads(data, option=yamlrocks.OPT_ANNOTATED)
+
+
+def round_trip_load_rejecting_duplicate_keys(data: bytes) -> object:
+    """The round-trip path, with every mapping key checked for a repeat."""
+    return yamlrocks.loads(
+        data, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_DUPLICATE_KEYS_ERROR
+    )
 
 
 def edit_and_render(data: bytes) -> object:
@@ -331,6 +351,12 @@ LINEAR_CASES = [
     pytest.param(comments, round_trip_load, 2500, id="round-trip-comments"),
     pytest.param(anchors_and_aliases, round_trip_load, 1000, id="round-trip-anchors"),
     pytest.param(deep_flow_nesting, round_trip_load, 120, id="round-trip-deep-flow"),
+    pytest.param(
+        alias_keys,
+        round_trip_load_rejecting_duplicate_keys,
+        1000,
+        id="round-trip-duplicate-keys-error-alias-keys",
+    ),
     pytest.param(records, annotated_load, 500, id="annotated-records"),
     pytest.param(merge_keys, annotated_load, 1000, id="annotated-merge-keys"),
     pytest.param(block_scalars, annotated_load, 1000, id="annotated-block-scalars"),

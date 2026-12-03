@@ -359,6 +359,12 @@ import os, sys, tempfile, threading, yamlrocks
 
 DEPTH = int(sys.argv[1])
 RT = yamlrocks.OPT_ROUND_TRIP
+# Freeing a deep tree of yamlrocks Python objects (the annotated types, the
+# `to_tree` nodes) recurses through CPython's deallocators and the ones PyO3
+# generates for our types. Before 3.14, CPython only defers that teardown after
+# a fixed number of levels, not by the stack left, and a 128 KB thread runs out
+# first. That is object teardown, not one of the Rust walks under test here.
+DEEP_PYTHON_OBJECTS = sys.version_info >= (3, 14)
 deep_map = "".join(" " * i + "k:\\n" for i in range(DEPTH)) + " " * DEPTH + "v\\n"
 deep_seq = "".join("  " * i + "-\\n" for i in range(DEPTH)) + "  " * DEPTH + "- x\\n"
 deep_flow = "[" * DEPTH + "]" * DEPTH
@@ -411,7 +417,8 @@ for source in (deep_map, deep_seq, deep_flow, commented):
     doc.to_dict()
     doc.walk()
     doc.range()
-    doc.to_tree()
+    if DEEP_PYTHON_OBJECTS:
+        doc.to_tree()
 """,
     "round_trip_edit": """
 doc = yamlrocks.loads(deep_map + "other: 1\\n", option=RT)
@@ -443,9 +450,12 @@ yamlrocks.upgrade(deep_seq)
 yamlrocks.loads(anchored, option=yamlrocks.OPT_UPGRADE_1_1 | RT).to_yaml()
 """,
     "annotated": """
-for source in (deep_map, deep_seq, anchored, commented):
-    yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED)
-yamlrocks.loads(anchored, option=yamlrocks.OPT_YAML_1_1_WARN | yamlrocks.OPT_ANNOTATED)
+if DEEP_PYTHON_OBJECTS:
+    for source in (deep_map, deep_seq, anchored, commented):
+        yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED)
+    yamlrocks.loads(
+        anchored, option=yamlrocks.OPT_YAML_1_1_WARN | yamlrocks.OPT_ANNOTATED
+    )
 """,
     "includes": """
 with tempfile.TemporaryDirectory() as tmp:
@@ -457,7 +467,8 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(main, "w") as file:
         file.write("a: !include deep.yaml\\nb: !include_dir_named parts\\n")
     yamlrocks.load(main, option=yamlrocks.OPT_INCLUDES)
-    yamlrocks.load(main, option=yamlrocks.OPT_INCLUDES | yamlrocks.OPT_ANNOTATED)
+    if DEEP_PYTHON_OBJECTS:
+        yamlrocks.load(main, option=yamlrocks.OPT_INCLUDES | yamlrocks.OPT_ANNOTATED)
     doc = yamlrocks.load(main, option=yamlrocks.OPT_INCLUDES | RT)
     doc.to_yaml()
     doc["c"] = 1

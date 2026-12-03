@@ -318,6 +318,58 @@ def test_duplicate_key_text_matches_on_every_load_path(src, key, caplog):
     }
 
 
+# A repeated key whose text depends on how the document reads, the option it
+# reads under, and how the messages name it.
+OPTION_KEYS = pytest.mark.parametrize(
+    ("src", "option", "key"),
+    [
+        ("? ['y']\n: a\n? ['y']\n: b\n", yamlrocks.OPT_YAML_1_1, '["y"]'),
+        ("? ['y']\n: a\n? ['y']\n: b\n", 0, "[y]"),
+        (
+            "%TAG !e! !foo,\n---\n!e!bar a: 1\n!e!bar a: 2\n",
+            0,
+            "!<!foo,bar> a",
+        ),
+        ("? [<<]\n: a\n? [<<]\n: b\n", 0, '["<<"]'),
+        (
+            "2001-12-15 02:59:43Z: a\n2001-12-15T02:59:43+00:00: b\n",
+            yamlrocks.OPT_PYYAML_COMPAT,
+            "2001-12-15T02:59:43+00:00",
+        ),
+        (
+            "2001-12-15 02:59:43Z: a\n2001-12-15 02:59:43Z: b\n",
+            0,
+            "2001-12-15 02:59:43Z",
+        ),
+    ],
+    ids=[
+        "yaml_1_1_quotes_y",
+        "yaml_1_2_leaves_y",
+        "tag_verbatim",
+        "merge_key",
+        "timestamp",
+        "timestamp_off",
+    ],
+)
+
+
+@OPTION_KEYS
+def test_duplicate_key_text_matches_on_every_load_path_under_options(
+    src, option, key, caplog
+):
+    """The fast and the AST-backed paths name a repeated key identically under each option."""
+    texts = set()
+    for path_option in (0, yamlrocks.OPT_ROUND_TRIP, yamlrocks.OPT_ANNOTATED):
+        error = duplicate_key_error(src, option | path_option)
+        texts.add(error.split(" at line ")[0])
+        (warning,) = duplicate_key_warnings(src, option | path_option, caplog)
+        texts.add(warning.split(" at line ")[0])
+    assert texts == {
+        f"duplicate mapping key: {key}",
+        f"duplicate mapping key '{key}'",
+    }
+
+
 @LOAD_PATHS
 def test_duplicate_keys_error_cuts_off_a_long_key(extra_option):
     """A huge repeated key is cut off in the message, ending in '...'."""

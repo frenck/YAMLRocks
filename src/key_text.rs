@@ -10,9 +10,10 @@
 //! `{b: c}`, `!tag value`, `*alias`. A string nested in a collection or under a
 //! tag is double-quoted when it would not read back as that string: when it is
 //! empty, holds a flow indicator (`,[]{}`), or is quoted by `dumps` anyway (it
-//! looks like a number, a bool, or null, or holds `: `, ` #`, a control
-//! character, or edge whitespace). A bare string key is never quoted: that is
-//! the long-standing message, and nothing around it can make it ambiguous.
+//! looks like a number, a bool, or null under the document's schema, or holds
+//! `: `, ` #`, a control character, or edge whitespace). A bare string key is
+//! never quoted: that is the long-standing message, and nothing around it can
+//! make it ambiguous.
 //!
 //! A key can be huge (a long string, or a collection nested as deep as the
 //! depth cap allows), and a message only needs enough of it to find it again.
@@ -24,16 +25,19 @@
 use crate::decode::{is_custom_tag, Value};
 use crate::emit_util::{canonical_float, double_quoted_body};
 use crate::encode::{has_flow_indicator, needs_quoting};
+use crate::resolver::timestamp::Timestamp;
 use crate::resolver::{ResolvedValue, Schema};
+use crate::roundtrip::value::plain_timestamp;
 use crate::roundtrip::{YamlNode, YamlNodeKind};
 use crate::scanner::ScalarStyle;
 
 /// How many characters of a key a message shows before it cuts it off.
 const MAX_CHARS: usize = 100;
 
-/// A decoded mapping key as message text.
-pub(crate) fn value_key_text(key: &Value<'_>) -> String {
-    let mut text = KeyText::default();
+/// A decoded mapping key as message text, its strings quoted the way they
+/// read back under `schema`.
+pub(crate) fn value_key_text(key: &Value<'_>, schema: Schema) -> String {
+    let mut text = KeyText::new(schema);
     match key {
         Value::String(string) => text.push_bare_string(string),
         other => write_value(&mut text, other),
@@ -42,19 +46,33 @@ pub(crate) fn value_key_text(key: &Value<'_>) -> String {
 }
 
 /// A composed mapping key as message text, its scalars resolved under
-/// `schema` so it reads the way the fast decoder shows the same key.
-pub(crate) fn node_key_text(key: &YamlNode, schema: Schema) -> String {
-    let mut text = KeyText::default();
-    match plain_string(key, schema) {
+/// `schema` (and a plain timestamp read as one when `resolve_timestamps` is
+/// set) so it reads the way the fast decoder shows the same key.
+pub(crate) fn node_key_text(key: &YamlNode, schema: Schema, resolve_timestamps: bool) -> String {
+    let reading = Reading {
+        schema,
+        resolve_timestamps,
+    };
+    let mut text = KeyText::new(schema);
+    match plain_string(key, reading) {
         Some(string) => text.push_bare_string(&string),
-        None => write_node(&mut text, key, schema),
+        None => write_node(&mut text, key, reading),
     }
     text.finish()
 }
 
+/// How the composer's scalars read: the schema they resolve under, and
+/// whether a plain timestamp is a date or datetime rather than a string.
+#[derive(Clone, Copy)]
+struct Reading {
+    schema: Schema,
+    resolve_timestamps: bool,
+}
+
 /// Key text under construction, capped at [`MAX_CHARS`] characters.
-#[derive(Default)]
 struct KeyText {
+    /// The schema a nested string must read back under.
+    schema: Schema,
     text: String,
     /// Characters written so far (not bytes: a non-ASCII key gets the same
     /// room as an ASCII one).
@@ -64,6 +82,15 @@ struct KeyText {
 }
 
 impl KeyText {
+    fn new(schema: Schema) -> Self {
+        Self {
+            schema,
+            text: String::new(),
+            chars: 0,
+            full: false,
+        }
+    }
+
     /// Append `piece`, or as much of it as still fits.
     fn push(&mut self, piece: &str) {
         if self.full {
@@ -99,7 +126,7 @@ impl KeyText {
     /// Append a string nested in a collection or under a tag, quoted when it
     /// would not read back as that string (see the module docs).
     fn push_nested_string(&mut self, string: &str) {
-        if !needs_quoting(string, Schema::Yaml12) && !has_flow_indicator(string) {
+        if !needs_quoting(string, self.schema) && !has_flow_indicator(string) {
             self.push(string);
             return;
         }
@@ -115,10 +142,11 @@ impl KeyText {
         self.push("\"");
     }
 
-    /// Append a custom tag ahead of the value it wraps. A tag that is not a
-    /// local `!name` (a `%TAG` expansion or a verbatim URI) is shown verbatim.
+    /// Append a custom tag ahead of the value it wraps. Only a tag that reads
+    /// back as written is shown as shorthand (see [`reads_as_shorthand`]);
+    /// any other (a `%TAG` expansion, a verbatim URI) is shown verbatim.
     fn push_tag(&mut self, tag: &str) {
-        if tag.starts_with('!') {
+        if reads_as_shorthand(tag) {
             self.push(tag);
         } else {
             self.push("!<");
@@ -143,6 +171,21 @@ impl KeyText {
         }
         self.text
     }
+}
+
+/// Whether a resolved `tag` reads back as itself when written as shorthand:
+/// a local `!name`. A further `!` would make it a named handle (`!e!x`), and a
+/// flow indicator or whitespace would end it early, so a `%TAG` expansion like
+/// `!foo,bar` needs the verbatim form.
+fn reads_as_shorthand(tag: &str) -> bool {
+    let Some(name) = tag.strip_prefix('!') else {
+        return false;
+    };
+
+    !has_flow_indicator(name)
+        && !name
+            .chars()
+            .any(|character| character == '!' || character.is_whitespace())
 }
 
 fn write_value(text: &mut KeyText, value: &Value<'_>) {
@@ -185,8 +228,12 @@ fn write_value(text: &mut KeyText, value: &Value<'_>) {
             }
             text.push("}");
         }),
+        // Only a custom tag is part of the key. Any other is the decoder's own
+        // bookkeeping (the merge key's marker), which the composer never shows.
         Value::Tagged(tag, inner) => crate::stack::guard(|| {
-            text.push_tag(tag);
+            if is_custom_tag(tag) {
+                text.push_tag(tag);
+            }
             if !text.full {
                 write_value(text, inner);
             }
@@ -194,14 +241,20 @@ fn write_value(text: &mut KeyText, value: &Value<'_>) {
     }
 }
 
-fn write_node(text: &mut KeyText, node: &YamlNode, schema: Schema) {
+fn write_node(text: &mut KeyText, node: &YamlNode, reading: Reading) {
     // A custom tag is part of the key, as the fast decoder keeps it around the
     // value; a core tag (`!!str`) only steers how the scalar resolves.
     if let Some(tag) = node.resolved_tag().filter(|tag| is_custom_tag(tag)) {
         text.push_tag(tag);
     }
 
-    if let Some(resolved) = resolve_scalar(node, schema) {
+    // Shown as the fast decoder shows the date or datetime it reads.
+    if let Some(timestamp) = timestamp(node, reading) {
+        text.push(&timestamp.to_iso());
+        return;
+    }
+
+    if let Some(resolved) = resolve_scalar(node, reading.schema) {
         match resolved {
             ResolvedValue::Null => text.push("null"),
             ResolvedValue::Bool(bool) => text.push(if bool { "true" } else { "false" }),
@@ -232,7 +285,7 @@ fn write_node(text: &mut KeyText, node: &YamlNode, schema: Schema) {
                 if index > 0 {
                     text.push(", ");
                 }
-                write_node(text, item, schema);
+                write_node(text, item, reading);
             }
             text.push("]");
         }),
@@ -245,9 +298,9 @@ fn write_node(text: &mut KeyText, node: &YamlNode, schema: Schema) {
                 if index > 0 {
                     text.push(", ");
                 }
-                write_node(text, key, schema);
+                write_node(text, key, reading);
                 text.push(": ");
-                write_node(text, val, schema);
+                write_node(text, val, reading);
             }
             text.push("}");
         }),
@@ -255,14 +308,29 @@ fn write_node(text: &mut KeyText, node: &YamlNode, schema: Schema) {
 }
 
 /// The string a composed key resolves to, when it is a bare string key: an
-/// untagged scalar (or one under a core tag) that resolves as a string.
-fn plain_string(node: &YamlNode, schema: Schema) -> Option<String> {
-    if node.resolved_tag().is_some_and(is_custom_tag) {
+/// untagged scalar (or one under a core tag) that resolves as a string, and
+/// is not read as a timestamp.
+fn plain_string(node: &YamlNode, reading: Reading) -> Option<String> {
+    if node.resolved_tag().is_some_and(is_custom_tag) || timestamp(node, reading).is_some() {
         return None;
     }
 
-    match resolve_scalar(node, schema)? {
+    match resolve_scalar(node, reading.schema)? {
         ResolvedValue::String(string) => Some(string),
+        _ => None,
+    }
+}
+
+/// The date or datetime a plain, untagged scalar reads as, the way the value
+/// conversion reads it.
+fn timestamp(node: &YamlNode, reading: Reading) -> Option<Timestamp> {
+    match &node.kind {
+        YamlNodeKind::Scalar(source, style) => plain_timestamp(
+            source,
+            *style,
+            node.resolved_tag(),
+            reading.resolve_timestamps,
+        ),
         _ => None,
     }
 }
@@ -286,32 +354,59 @@ fn resolve_scalar(node: &YamlNode, schema: Schema) -> Option<ResolvedValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::WarnOptions;
+    use crate::parser::ParseOptions;
     use crate::roundtrip::composer;
 
-    /// The text the fast decoder's message shows for the first key of `input`.
-    fn decoded(input: &str) -> String {
-        let documents =
-            crate::decode::decode_with(input, Schema::Yaml12, false, false).expect("valid YAML");
+    /// The default reading: YAML 1.2, timestamps left as strings.
+    const YAML_12: Reading = Reading {
+        schema: Schema::Yaml12,
+        resolve_timestamps: false,
+    };
+
+    /// The text the fast decoder's message shows for the first key of
+    /// `input`, read the way `reading` says.
+    fn decoded_with(input: &str, reading: Reading) -> String {
+        let (documents, _) = crate::decode::decode_collecting(
+            input,
+            reading.schema,
+            false,
+            false,
+            reading.resolve_timestamps,
+            false,
+            WarnOptions::default(),
+        )
+        .expect("valid YAML");
         let Value::Mapping(pairs) = &documents[0] else {
             panic!("not a mapping: {input:?}");
         };
-        value_key_text(&pairs[0].0)
+        value_key_text(&pairs[0].0, reading.schema)
     }
 
-    /// The text the composer's message shows for the first key of `input`.
-    fn composed(input: &str) -> String {
-        let nodes = composer::compose(input).expect("valid YAML");
+    /// The text the composer's message shows for the first key of `input`,
+    /// read the way `reading` says.
+    fn composed_with(input: &str, reading: Reading) -> String {
+        let nodes = composer::compose_with(input, ParseOptions::for_schema(reading.schema))
+            .expect("valid YAML");
         let YamlNodeKind::Mapping(pairs) = &nodes[0].kind else {
             panic!("not a mapping: {input:?}");
         };
-        node_key_text(&pairs[0].0, Schema::Yaml12)
+        node_key_text(&pairs[0].0, reading.schema, reading.resolve_timestamps)
     }
 
     /// Both renderings of the first key of `input`, checked to agree.
-    fn rendered(input: &str) -> String {
-        let text = decoded(input);
-        assert_eq!(composed(input), text, "{input:?}");
+    fn rendered_with(input: &str, reading: Reading) -> String {
+        let text = decoded_with(input, reading);
+        assert_eq!(composed_with(input, reading), text, "{input:?}");
         text
+    }
+
+    fn composed(input: &str) -> String {
+        composed_with(input, YAML_12)
+    }
+
+    fn rendered(input: &str) -> String {
+        rendered_with(input, YAML_12)
     }
 
     #[test]
@@ -403,13 +498,84 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_string_is_quoted_by_the_documents_schema() {
+        // A bare `y` is a bool under YAML 1.1, so the string needs quotes
+        // there, and only there.
+        let yaml_11 = Reading {
+            schema: Schema::Yaml11,
+            resolve_timestamps: false,
+        };
+        assert_eq!(rendered_with("['y']: x\n", yaml_11), "[\"y\"]");
+        assert_eq!(rendered_with("['y']: x\n", YAML_12), "[y]");
+
+        // A bare key stays bare, whatever the schema.
+        assert_eq!(rendered_with("'y': x\n", yaml_11), "y");
+    }
+
+    #[test]
+    fn a_tag_is_shorthand_only_when_it_reads_back() {
+        // `!foo,bar` would end at the comma, so it is shown verbatim.
+        assert_eq!(
+            rendered("%TAG !e! !foo,\n---\n!e!bar a: x\n"),
+            "!<!foo,bar> a"
+        );
+        assert_eq!(
+            rendered("%TAG !e! !foo!\n---\n!e!bar a: x\n"),
+            "!<!foo!bar> a"
+        );
+        assert_eq!(rendered("%TAG !e! !foo\n---\n!e!bar a: x\n"), "!foobar a");
+        assert_eq!(rendered("!t a: x\n"), "!t a");
+    }
+
+    #[test]
+    fn a_nested_merge_key_shows_no_internal_tag() {
+        assert_eq!(rendered("? [<<]\n: x\n"), "[\"<<\"]");
+        assert_eq!(rendered("? {<<: a}\n: x\n"), "{\"<<\": a}");
+    }
+
+    #[test]
+    fn a_timestamp_key_reads_as_the_instant_it_resolves_to() {
+        let timestamps = Reading {
+            schema: Schema::Yaml12,
+            resolve_timestamps: true,
+        };
+        for input in [
+            "2001-12-15 02:59:43Z: x\n",
+            "2001-12-15T02:59:43+00:00: x\n",
+        ] {
+            assert_eq!(
+                rendered_with(input, timestamps),
+                "2001-12-15T02:59:43+00:00"
+            );
+        }
+        assert_eq!(
+            rendered_with("[2001-12-15]: x\n", timestamps),
+            "[2001-12-15]"
+        );
+
+        // A quoted one is a string, and so is any one with timestamps off.
+        assert_eq!(
+            rendered_with("'2001-12-15 02:59:43Z': x\n", timestamps),
+            "2001-12-15 02:59:43Z"
+        );
+        assert_eq!(
+            rendered("2001-12-15 02:59:43Z: x\n"),
+            "2001-12-15 02:59:43Z"
+        );
+        assert_eq!(
+            rendered("[2001-12-15 02:59:43Z]: x\n"),
+            "[2001-12-15 02:59:43Z]"
+        );
+    }
+
+    #[test]
     fn the_composer_shows_an_alias_as_written() {
         assert_eq!(composed("? &k [a]\n: x\n? *k\n: y\n").as_str(), "[a]");
         let nodes = composer::compose("? &k [a]\n: x\n? *k\n: y\n").expect("valid YAML");
         let YamlNodeKind::Mapping(pairs) = &nodes[0].kind else {
             panic!("{nodes:?}");
         };
-        assert_eq!(node_key_text(&pairs[1].0, Schema::Yaml12), "*k");
+        assert_eq!(node_key_text(&pairs[1].0, Schema::Yaml12, false), "*k");
     }
 
     #[test]
@@ -480,8 +646,11 @@ mod tests {
                         panic!("not a mapping");
                     };
                     let expected = format!("{}...", "[".repeat(MAX_CHARS));
-                    assert_eq!(value_key_text(&pairs[0].0), expected);
-                    assert_eq!(node_key_text(&node_pairs[0].0, Schema::Yaml12), expected);
+                    assert_eq!(value_key_text(&pairs[0].0, Schema::Yaml12), expected);
+                    assert_eq!(
+                        node_key_text(&node_pairs[0].0, Schema::Yaml12, false),
+                        expected
+                    );
                 })
                 .expect("spawn")
                 .join()

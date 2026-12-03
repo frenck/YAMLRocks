@@ -80,6 +80,7 @@ pub fn decode_collecting(
 
     let mut decoder = Decoder::new(schema);
     decoder.key_rules = KeyRules {
+        schema,
         duplicate_keys_error,
         duplicate_keys_warn: warn.duplicate_keys,
         reject_complex_keys,
@@ -638,6 +639,9 @@ fn with_custom_tag<'input>(tag: Option<&str>, value: Value<'input>) -> Value<'in
 /// opt-in duplicate-key and complex-key checks.
 #[derive(Clone, Copy, Default)]
 struct KeyRules {
+    /// The schema the document resolves under, which a repeated key's message
+    /// quotes its strings by: a bare `y` reads back as a bool under 1.1.
+    schema: Schema,
     /// Reject a mapping that repeats a key, rather than keeping the last value.
     duplicate_keys_error: bool,
     /// Collect a non-fatal diagnostic for each repeated key (last value still
@@ -678,7 +682,7 @@ impl KeyRules {
         if seen.insert(signature) {
             return Ok(());
         }
-        let name = crate::key_text::value_key_text(key);
+        let name = crate::key_text::value_key_text(key, self.schema);
         if self.duplicate_keys_error {
             return Err(DecodeError {
                 kind: DecodeErrorKind::DuplicateKey,

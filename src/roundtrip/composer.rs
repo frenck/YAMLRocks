@@ -13,6 +13,7 @@ use super::ast::{
     YamlNodeKind,
 };
 use super::data_rules::{DataReading, DataRules};
+use super::value::plain_timestamp;
 
 /// Compose a YAML string into a rich AST that preserves all structure,
 /// including comments reattached to their nearest nodes.
@@ -281,8 +282,14 @@ fn grammar_error(error: DecodeError) -> ScanError {
 /// AST-path equivalent of the fast decoder's `OPT_DUPLICATE_KEYS_ERROR`. The
 /// merge key `<<` is exempt, matching the fast path. Keys are compared by their
 /// resolved value, so `1` and `"1"` are distinct but `1` and `0x1` are not.
-pub fn check_duplicate_keys(nodes: &[YamlNode], schema: Schema) -> Result<(), ScanError> {
-    let mut signer = KeySigner::new(schema);
+/// With `resolve_timestamps` set, a plain timestamp key compares by the
+/// date or datetime it reads as, so two spellings of one instant repeat.
+pub fn check_duplicate_keys(
+    nodes: &[YamlNode],
+    schema: Schema,
+    resolve_timestamps: bool,
+) -> Result<(), ScanError> {
+    let mut signer = KeySigner::new(schema, resolve_timestamps);
     for node in nodes {
         check_node_duplicate_keys(node, &mut signer)?;
     }
@@ -313,10 +320,7 @@ fn check_node_duplicate_keys_inner<'tree>(
                 let signature = signer.signature(key);
                 if !signer.is_merge_key(signature) && !seen.insert(signature) {
                     return Err(ScanError::new(
-                        format!(
-                            "duplicate mapping key: {}",
-                            crate::key_text::node_key_text(key, signer.schema)
-                        ),
+                        format!("duplicate mapping key: {}", signer.key_text(key)),
                         key.span,
                     ));
                 }
@@ -339,8 +343,12 @@ fn check_node_duplicate_keys_inner<'tree>(
 /// counterpart to [`check_duplicate_keys`]: it walks the whole tree rather than
 /// stopping at the first duplicate, and never errors. Each message names the key
 /// and its 1-based line/column, for the caller to emit through Python logging.
-pub fn collect_duplicate_keys(nodes: &[YamlNode], schema: Schema) -> Vec<String> {
-    let mut signer = KeySigner::new(schema);
+pub fn collect_duplicate_keys(
+    nodes: &[YamlNode],
+    schema: Schema,
+    resolve_timestamps: bool,
+) -> Vec<String> {
+    let mut signer = KeySigner::new(schema, resolve_timestamps);
     let mut out = Vec::new();
     for node in nodes {
         collect_node_duplicate_keys(node, &mut signer, &mut out);
@@ -374,7 +382,7 @@ fn collect_node_duplicate_keys_inner<'tree>(
                 if !signer.is_merge_key(signature) && !seen.insert(signature) {
                     out.push(format!(
                         "duplicate mapping key '{}' at line {}, column {}; keeping the last value",
-                        crate::key_text::node_key_text(key, signer.schema),
+                        signer.key_text(key),
                         key.span.line + 1,
                         key.span.column + 1
                     ));
@@ -449,6 +457,9 @@ fn collect_node_divergences(node: &YamlNode, schema: Schema, out: &mut Vec<Strin
 /// long as the signer lives, so an address names the same node throughout.
 struct KeySigner<'tree> {
     schema: Schema,
+    /// Read a plain, untagged timestamp as the date or datetime the value
+    /// conversion gives Python, rather than as a string.
+    resolve_timestamps: bool,
     signatures: KeySignatures,
     /// The signature of every collection signed so far, by its address.
     signed: HashMap<*const YamlNode, KeySignature>,
@@ -459,12 +470,13 @@ struct KeySigner<'tree> {
 }
 
 impl<'tree> KeySigner<'tree> {
-    fn new(schema: Schema) -> Self {
+    fn new(schema: Schema, resolve_timestamps: bool) -> Self {
         let mut signatures = KeySignatures::default();
         let merge_key = scalar_signature(&mut signatures, ResolvedValue::String("<<".into()));
 
         Self {
             schema,
+            resolve_timestamps,
             signatures,
             signed: HashMap::new(),
             merge_key,
@@ -475,6 +487,11 @@ impl<'tree> KeySigner<'tree> {
     /// Whether `signature` is the plain merge key's, which may repeat.
     fn is_merge_key(&self, signature: KeySignature) -> bool {
         signature == self.merge_key
+    }
+
+    /// A repeated `key` as message text, read the way it was signed.
+    fn key_text(&self, key: &YamlNode) -> String {
+        crate::key_text::node_key_text(key, self.schema, self.resolve_timestamps)
     }
 
     /// The signature of `node`, a mapping key or part of one.
@@ -502,6 +519,16 @@ impl<'tree> KeySigner<'tree> {
             // The rest are cheap to sign again, and most keys are scalars, so
             // only collections are remembered.
             YamlNodeKind::Scalar(text, style) => {
+                // Signed as the fast decoder signs a timestamp, so the two
+                // paths agree on which spellings are one key.
+                let timestamp =
+                    plain_timestamp(text, *style, node.resolved_tag(), self.resolve_timestamps);
+                if let Some(timestamp) = timestamp {
+                    return self
+                        .signatures
+                        .scalar(format_args!("ts:{}", timestamp.to_iso()));
+                }
+
                 let resolved = self.schema.resolve(text, *style, node.resolved_tag());
                 let untagged = scalar_signature(&mut self.signatures, resolved);
                 return self.tagged(node, untagged);
@@ -2356,8 +2383,8 @@ mod tests {
     /// check, in error mode and in warn mode. Both must agree.
     fn repeats_a_key(input: &str, schema: Schema) -> bool {
         let nodes = compose(input).expect("valid YAML");
-        let rejected = super::check_duplicate_keys(&nodes, schema).is_err();
-        let warned = !super::collect_duplicate_keys(&nodes, schema).is_empty();
+        let rejected = super::check_duplicate_keys(&nodes, schema, false).is_err();
+        let warned = !super::collect_duplicate_keys(&nodes, schema, false).is_empty();
 
         assert_eq!(rejected, warned, "{input:?}: the checks disagree");
         rejected
@@ -2425,15 +2452,38 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_keys_compare_by_instant_when_timestamps_resolve() {
+        let input = "2001-12-15 02:59:43Z: 1\n2001-12-15T02:59:43+00:00: 2\n";
+        let nodes = compose(input).expect("valid YAML");
+
+        let error = super::check_duplicate_keys(&nodes, Schema::Yaml12, true).expect_err("repeats");
+        assert_eq!(
+            error.message,
+            "duplicate mapping key: 2001-12-15T02:59:43+00:00"
+        );
+        assert_eq!(
+            super::collect_duplicate_keys(&nodes, Schema::Yaml12, true).len(),
+            1
+        );
+
+        // Off, the two are distinct strings, and a quoted one never resolves.
+        assert!(!repeats_a_key(input, Schema::Yaml12));
+        let quoted = "'2001-12-15 02:59:43Z': 1\n2001-12-15T02:59:43+00:00: 2\n";
+        let nodes = compose(quoted).expect("valid YAML");
+        assert!(super::check_duplicate_keys(&nodes, Schema::Yaml12, true).is_ok());
+    }
+
+    #[test]
     fn a_repeated_collection_key_reports_where_it_repeats() {
         let input = "? [1, {a: 1}]\n: x\n? [1.0, {a: true}]\n: y\n";
         let nodes = compose(input).expect("valid YAML");
 
-        let error = super::check_duplicate_keys(&nodes, Schema::Yaml12).expect_err("repeats");
+        let error =
+            super::check_duplicate_keys(&nodes, Schema::Yaml12, false).expect_err("repeats");
         assert_eq!(error.message, "duplicate mapping key: [1.0, {a: true}]");
         assert_eq!((error.span.line, error.span.column), (2, 2));
 
-        let warnings = super::collect_duplicate_keys(&nodes, Schema::Yaml12);
+        let warnings = super::collect_duplicate_keys(&nodes, Schema::Yaml12, false);
         assert_eq!(
             warnings,
             ["duplicate mapping key '[1.0, {a: true}]' at line 3, column 3; keeping the last value"]

@@ -313,7 +313,10 @@ fn check_node_duplicate_keys_inner<'tree>(
                 let signature = signer.signature(key);
                 if !signer.is_merge_key(signature) && !seen.insert(signature) {
                     return Err(ScanError::new(
-                        format!("duplicate mapping key: {}", key_display(key)),
+                        format!(
+                            "duplicate mapping key: {}",
+                            crate::key_text::node_key_text(key, signer.schema)
+                        ),
                         key.span,
                     ));
                 }
@@ -371,7 +374,7 @@ fn collect_node_duplicate_keys_inner<'tree>(
                 if !signer.is_merge_key(signature) && !seen.insert(signature) {
                     out.push(format!(
                         "duplicate mapping key '{}' at line {}, column {}; keeping the last value",
-                        key_display(key),
+                        crate::key_text::node_key_text(key, signer.schema),
                         key.span.line + 1,
                         key.span.column + 1
                     ));
@@ -552,14 +555,6 @@ fn scalar_signature(signatures: &mut KeySignatures, resolved: ResolvedValue) -> 
         }
         // The length marks where the string ends.
         ResolvedValue::String(s) => signatures.scalar(format_args!("s:{}:{s}", s.len())),
-    }
-}
-
-/// A short human-readable name for a key, for the duplicate-key error message.
-fn key_display(node: &YamlNode) -> String {
-    match &node.kind {
-        YamlNodeKind::Scalar(text, _) => text.clone(),
-        other => format!("{other:?}"),
     }
 }
 
@@ -2428,21 +2423,13 @@ mod tests {
         let nodes = compose(input).expect("valid YAML");
 
         let error = super::check_duplicate_keys(&nodes, Schema::Yaml12).expect_err("repeats");
-        assert!(
-            error
-                .message
-                .starts_with("duplicate mapping key: Sequence(["),
-            "{}",
-            error.message
-        );
+        assert_eq!(error.message, "duplicate mapping key: [1.0, {a: true}]");
         assert_eq!((error.span.line, error.span.column), (2, 2));
 
         let warnings = super::collect_duplicate_keys(&nodes, Schema::Yaml12);
-        assert_eq!(warnings.len(), 1);
-        assert!(
-            warnings[0].ends_with("' at line 3, column 3; keeping the last value"),
-            "{}",
-            warnings[0]
+        assert_eq!(
+            warnings,
+            ["duplicate mapping key '[1.0, {a: true}]' at line 3, column 3; keeping the last value"]
         );
     }
 

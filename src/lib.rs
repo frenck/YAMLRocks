@@ -3,6 +3,7 @@ mod emit_util;
 mod encode;
 mod ffi;
 mod include;
+mod key_text;
 mod parser;
 mod resolver;
 mod roundtrip;

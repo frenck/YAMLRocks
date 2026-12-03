@@ -121,6 +121,11 @@ yamlrocks.loads(source, option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
 # yamlrocks.YAMLRocksDecodeError: duplicate mapping key: a at line 2, column 1
 ```
 
+A string key is named as written. Any other key is shown as compact YAML, the
+way you would write it in a flow collection: `1.0`, `true`, `null`, `[a, 1.0]`,
+`{b: c}`, or `!tag value`. A very long or deeply nested key is cut off after 100
+characters, ending in `...`.
+
 For a non-fatal middle ground, `OPT_DUPLICATE_KEYS_WARN` keeps the last value but
 logs each duplicate on the `yamlrocks` logger, so you can surface them through
 your existing logging configuration without catching an exception:

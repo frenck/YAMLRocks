@@ -11,6 +11,8 @@ slips through, the cursor must not disagree with ``loads``.
 
 from __future__ import annotations
 
+import pytest
+
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -84,3 +86,25 @@ def test_unique_keys_are_unaffected():
     assert doc.keys() == ["a", "b"]
     assert len(doc) == 2
     assert doc.locate(["b"]).value == 2
+
+
+def test_duplicate_complex_key_error_names_the_key_as_yaml():
+    """A repeated collection key is named in flow YAML in the round-trip error."""
+    src = "? [1, {a: b}]\n: x\n? [1.0, {a: b}]\n: y\n"
+    option = RT | yamlrocks.OPT_DUPLICATE_KEYS_ERROR
+    with pytest.raises(
+        yamlrocks.YAMLRocksDuplicateKeyError,
+        match=r"^duplicate mapping key: \[1\.0, \{a: b\}\] at line 3",
+    ):
+        yamlrocks.loads(src, option=option)
+
+
+def test_duplicate_alias_key_is_named_as_the_alias(caplog):
+    """A repeated alias key is named as the alias it is written as in round-trip mode."""
+    src = "base: &k [x]\nm:\n  ? *k\n  : 1\n  ? *k\n  : 2\n"
+    with caplog.at_level("WARNING", logger="yamlrocks"):
+        yamlrocks.loads(src, option=RT | yamlrocks.OPT_DUPLICATE_KEYS_WARN)
+    messages = [r.message for r in caplog.records]
+    assert messages == [
+        "duplicate mapping key '*k' at line 5, column 5; keeping the last value"
+    ]

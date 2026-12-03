@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::marker::PhantomData;
 
 use crate::decode::key_signature::{Collection, KeySignature, KeySignatures, SeenKeys};
 use crate::decode::DecodeError;
@@ -10,11 +9,13 @@ use crate::parser::{
 use crate::resolver::{ResolvedValue, Schema};
 use crate::scanner::{Comment, ScalarStyle, ScanError, Span};
 
+use super::anchors::AnchorIndex;
 use super::ast::{
     EmptyDocument, EmptyDocuments, HeadComment, NodeStyle, NodeTag, YamlNode, YamlNodeKind,
 };
 use super::data_rules::{DataReading, DataRules};
 use super::value::plain_timestamp;
+use crate::key_text::{Aliases, WrittenTargets};
 
 /// Compose a YAML string into a rich AST that preserves all structure,
 /// including comments reattached to their nearest nodes.
@@ -289,6 +290,7 @@ pub fn check_duplicate_keys(
 ) -> Result<(), ScanError> {
     let mut signer = KeySigner::new(schema, resolve_timestamps);
     for node in nodes {
+        signer.start_document(node);
         check_node_duplicate_keys(node, &mut signer)?;
     }
     Ok(())
@@ -349,6 +351,7 @@ pub fn collect_duplicate_keys(
     let mut signer = KeySigner::new(schema, resolve_timestamps);
     let mut out = Vec::new();
     for node in nodes {
+        signer.start_document(node);
         collect_node_duplicate_keys(node, &mut signer, &mut out);
     }
     out
@@ -453,18 +456,33 @@ fn collect_node_divergences(node: &YamlNode, schema: Schema, out: &mut Vec<Strin
 /// address, so a mapping inside a key reuses what signing the key worked out
 /// instead of walking the same levels again. The tree stays borrowed for as
 /// long as the signer lives, so an address names the same node throughout.
+///
+/// An alias is the very node its anchor names, so it signs as that node: `*k`
+/// repeats the key `&k [a]`, as it does for the fast decoder, which reads the
+/// alias as a copy of its anchor's value.
 struct KeySigner<'tree> {
     schema: Schema,
     /// Read a plain, untagged timestamp as the date or datetime the value
     /// conversion gives Python, rather than as a string.
     resolve_timestamps: bool,
     signatures: KeySignatures,
-    /// The signature of every collection signed so far, by its address.
+    /// The signature of every collection signed so far, and of every node an
+    /// alias led to, by its address.
     signed: HashMap<*const YamlNode, KeySignature>,
     /// The signature of the plain merge key `<<`. A mapping may repeat a merge
     /// key, so the checks let this one through.
     merge_key: KeySignature,
-    tree: PhantomData<&'tree YamlNode>,
+    /// The document whose keys are being signed. Anchors never reach across
+    /// a document boundary, so its aliases resolve against it alone.
+    document: Option<&'tree YamlNode>,
+    /// Which definition each alias of `document` refers to. Built the first
+    /// time a key holds an alias: most documents have none, and they never
+    /// pay for the walk that builds it.
+    anchors: Option<AnchorIndex<'tree>>,
+    /// The message text of every alias target put into words so far, so a
+    /// key that repeats an alias, whole or nested, writes its target once
+    /// instead of once per warning.
+    written_targets: WrittenTargets,
 }
 
 impl<'tree> KeySigner<'tree> {
@@ -478,8 +496,26 @@ impl<'tree> KeySigner<'tree> {
             signatures,
             signed: HashMap::new(),
             merge_key,
-            tree: PhantomData,
+            document: None,
+            anchors: None,
+            written_targets: WrittenTargets::default(),
         }
+    }
+
+    /// Start signing the keys of the document `root`.
+    fn start_document(&mut self, root: &'tree YamlNode) {
+        self.document = Some(root);
+        self.anchors = None;
+        self.written_targets.clear();
+    }
+
+    /// The node the alias `alias` refers to: the nearest definition of its
+    /// name before it, as the value conversion resolves it.
+    fn alias_target(&mut self, alias: &YamlNode) -> Option<&'tree YamlNode> {
+        let document = self.document?;
+        self.anchors
+            .get_or_insert_with(|| AnchorIndex::build(std::slice::from_ref(document)))
+            .target(alias)
     }
 
     /// Whether `signature` is the plain merge key's, which may repeat.
@@ -487,9 +523,15 @@ impl<'tree> KeySigner<'tree> {
         signature == self.merge_key
     }
 
-    /// A repeated `key` as message text, read the way it was signed.
+    /// A repeated `key` as message text, read the way it was signed: an alias
+    /// shows the value it stands for. Signing a key that holds an alias built
+    /// the anchor index, so it is there to read.
     fn key_text(&self, key: &YamlNode) -> String {
-        crate::key_text::node_key_text(key, self.schema, self.resolve_timestamps)
+        let aliases = self.anchors.as_ref().map(|index| Aliases {
+            index,
+            written: &self.written_targets,
+        });
+        crate::key_text::node_key_text(key, self.schema, self.resolve_timestamps, aliases)
     }
 
     /// The signature of `node`, a mapping key or part of one.
@@ -543,12 +585,36 @@ impl<'tree> KeySigner<'tree> {
                 return self.tagged(node, untagged);
             }
             YamlNodeKind::Alias(name) => {
+                if let Some(target) = self.alias_target(node) {
+                    return self.target_signature(target);
+                }
+
+                // An alias with nothing to resolve to only repeats itself. The
+                // parser rejects one, so this is a tree built some other way.
                 let untagged = self.signatures.scalar(format_args!("alias:{name}"));
                 return self.tagged(node, untagged);
             }
         };
 
         let signature = self.tagged(node, untagged);
+        self.signed.insert(address, signature);
+        signature
+    }
+
+    /// The signature of `target`, the node an alias refers to.
+    ///
+    /// Remembered by address whatever the node is, a scalar too: a document
+    /// can alias one long scalar thousands of times, and signing it again for
+    /// each would cost its length every time. So a definition is signed once
+    /// however many aliases name it, and aliases nested in aliases (an alias
+    /// bomb) cost one signature per definition, never their expansion.
+    fn target_signature(&mut self, target: &'tree YamlNode) -> KeySignature {
+        let address: *const YamlNode = target;
+        if let Some(&signature) = self.signed.get(&address) {
+            return signature;
+        }
+
+        let signature = self.signature(target);
         self.signed.insert(address, signature);
         signature
     }
@@ -1847,7 +1913,7 @@ fn collection_style(flow: bool) -> NodeStyle {
 
 #[cfg(test)]
 mod tests {
-    use super::{compose, compose_stream_with, ComposeState};
+    use super::{compose, compose_stream_with, ComposeState, KeySigner};
     use crate::encode::NullStyle;
     use crate::parser::ParseOptions;
     use crate::resolver::Schema;
@@ -1872,6 +1938,93 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn an_alias_key_is_put_into_words_once() {
+        // Every repeat of an alias key is a duplicate, and its target can be
+        // long, so each warning reuses the text of the first one.
+        let input = format!("&k {}: 0\n*k : 1\n*k : 2\n*k : 3\n", "x".repeat(200));
+        let nodes = compose(&input).expect("valid YAML");
+        let YamlNodeKind::Mapping(pairs) = &nodes[0].kind else {
+            panic!("not a mapping");
+        };
+
+        let mut signer = KeySigner::new(Schema::Yaml12, false);
+        signer.start_document(&nodes[0]);
+        for (key, _) in pairs {
+            signer.signature(key);
+        }
+        let before = crate::key_text::alias_targets_written();
+        let texts: Vec<String> = pairs[1..]
+            .iter()
+            .map(|(key, _)| signer.key_text(key))
+            .collect();
+
+        assert_eq!(crate::key_text::alias_targets_written() - before, 1);
+        assert!(texts.iter().all(|text| *text == texts[0]), "{texts:?}");
+        assert!(texts[0].ends_with("..."), "{}", texts[0]);
+    }
+
+    #[test]
+    fn an_alias_inside_a_key_is_put_into_words_once() {
+        // The same holds for an alias nested in a collection key: each repeat
+        // of `[*k]` is a duplicate, and its target is written for the first.
+        let input = format!(
+            "&k {}: 0\n? [*k]\n: 1\n? [*k]\n: 2\n? [*k]\n: 3\n",
+            "x".repeat(200)
+        );
+        let nodes = compose(&input).expect("valid YAML");
+        let YamlNodeKind::Mapping(pairs) = &nodes[0].kind else {
+            panic!("not a mapping");
+        };
+
+        let mut signer = KeySigner::new(Schema::Yaml12, false);
+        signer.start_document(&nodes[0]);
+        for (key, _) in pairs {
+            signer.signature(key);
+        }
+        let before = crate::key_text::alias_targets_written();
+        let texts: Vec<String> = pairs[1..]
+            .iter()
+            .map(|(key, _)| signer.key_text(key))
+            .collect();
+
+        assert_eq!(crate::key_text::alias_targets_written() - before, 1);
+        assert!(texts.iter().all(|text| *text == texts[0]), "{texts:?}");
+        assert!(texts[0].starts_with("[xxx"), "{}", texts[0]);
+        assert!(texts[0].ends_with("..."), "{}", texts[0]);
+    }
+
+    #[test]
+    fn a_chain_of_aliases_is_written_no_deeper_than_the_text_reaches() {
+        // Each link nests the one before it, so the key reads as a long run
+        // of `[`. The text is full long before the chain ends, and the walk
+        // stops there instead of following every link.
+        let links = 1000;
+        let mut input = String::from("&a0 x: 0\n");
+        for link in 1..links {
+            input.push_str(&format!("? &a{link} [*a{}]\n: {link}\n", link - 1));
+        }
+        let last = format!("? [*a{}]\n: 0\n", links - 1);
+        input.push_str(&last);
+        input.push_str(&last);
+        let nodes = compose(&input).expect("valid YAML");
+        let YamlNodeKind::Mapping(pairs) = &nodes[0].kind else {
+            panic!("not a mapping");
+        };
+
+        let mut signer = KeySigner::new(Schema::Yaml12, false);
+        signer.start_document(&nodes[0]);
+        for (key, _) in pairs {
+            signer.signature(key);
+        }
+        let before = crate::key_text::alias_targets_written();
+        let text = signer.key_text(&pairs[pairs.len() - 1].0);
+
+        let cap = crate::key_text::MAX_CHARS;
+        assert!(crate::key_text::alias_targets_written() - before <= cap);
+        assert_eq!(text, format!("{}...", "[".repeat(cap)));
     }
 
     #[test]
@@ -2345,6 +2498,14 @@ mod tests {
             "!t [1]: a\n!t [1.0]: b\n",
             "? !t {a: [1]}\n: x\n? !t {a: [1]}\n: y\n",
             "&x 1: a\n*x : b\n*x : c\n",
+            // An alias is the node its anchor names, so it repeats that key,
+            // also from inside a collection key.
+            "&x [1, 2]: a\n*x : b\n",
+            "? &x {a: [1]}\n: 1\n? *x\n: 2\n",
+            "&x a: 1\n? [*x, b]\n: 2\n? [a, b]\n: 3\n",
+            "v: &x [1]\n? *x\n: 1\n? [1.0]\n: 2\n",
+            // A redefined anchor names its nearest definition before the alias.
+            "? &x a\n: 1\n? &x b\n: 2\n? *x\n: 3\n",
             "? ? ? k\n: 1\n? ? ? k\n: 2\n",
             "? - ? - k\n: 1\n? - ? - k\n: 2\n",
             "{{{k: 1}: 2}: 3}: a\n{{{k: 1}: 2}: 3}: b\n",
@@ -2370,9 +2531,11 @@ mod tests {
             "[a, b]: 1\n['a, b']: 2\n",
             "!t [1]: a\n!u [1]: b\n",
             "!t [1]: a\n[1]: b\n",
-            // An alias key is compared by the anchor it names, not by the
-            // node it stands for.
-            "&x [1, 2]: a\n*x : b\n",
+            // An alias to a value, or to a later definition of its name,
+            // is not the earlier key.
+            "a: &x [1, 2]\n*x : b\n",
+            "&x a: 1\nm: &x b\n*x : 3\n",
+            "v: &x [1]\n? *x\n: 1\n? [2]\n: 2\n",
             "? ? ? k\n: 1\n? ? ? j\n: 2\n",
             "? ? ? k\n: 1\n? ? k\n: 2\n",
             "a: 1\n<<: {b: 2}\n<<: {c: 3}\n",
@@ -2424,6 +2587,59 @@ mod tests {
             warnings,
             ["duplicate mapping key '[1.0, {a: true}]' at line 3, column 3; keeping the last value"]
         );
+    }
+
+    #[test]
+    fn a_repeated_alias_key_is_named_as_the_value_it_stands_for() {
+        let input = "? &k [a]\n: 1\n*k : 2\n";
+        let nodes = compose(input).expect("valid YAML");
+
+        let error =
+            super::check_duplicate_keys(&nodes, Schema::Yaml12, false).expect_err("repeats");
+        assert_eq!(error.message, "duplicate mapping key: [a]");
+        assert_eq!((error.span.line, error.span.column), (2, 0));
+
+        let warnings = super::collect_duplicate_keys(&nodes, Schema::Yaml12, false);
+        assert_eq!(
+            warnings,
+            ["duplicate mapping key '[a]' at line 3, column 1; keeping the last value"]
+        );
+    }
+
+    #[test]
+    fn an_alias_key_resolves_within_its_own_document() {
+        // The second document defines `k` again, so its alias names that
+        // definition, not the first document's.
+        let input = "&k a: 1\n--- \n&k b: 1\n? *k\n: 2\n";
+        let nodes = compose(input).expect("valid YAML");
+        let error =
+            super::check_duplicate_keys(&nodes, Schema::Yaml12, false).expect_err("repeats");
+        assert_eq!(error.message, "duplicate mapping key: b");
+        assert_eq!(error.span.line, 3);
+    }
+
+    #[test]
+    fn an_alias_bomb_key_signs_each_definition_once() {
+        // Every level doubles the one before, so expanding the last alias
+        // would sign about 2^levels collections. Signing each definition once
+        // signs about one per level.
+        let levels = 40;
+        let mut input = String::from("a0: &a0 [x, x]\n");
+        for level in 1..levels {
+            let previous = level - 1;
+            input.push_str(&format!(
+                "a{level}: &a{level} [*a{previous}, *a{previous}]\n"
+            ));
+        }
+        let last = levels - 1;
+        input.push_str(&format!("? *a{last}\n: 1\n? [*a{last}]\n: 2\n"));
+        let nodes = compose(&input).expect("valid YAML");
+
+        let before = crate::decode::key_signature::collections_signed();
+        assert!(super::check_duplicate_keys(&nodes, Schema::Yaml12, false).is_ok());
+        assert!(super::collect_duplicate_keys(&nodes, Schema::Yaml12, false).is_empty());
+        let signed = crate::decode::key_signature::collections_signed() - before;
+        assert!(signed <= 4 * levels, "signed {signed} collections");
     }
 
     /// The comment walk takes each collection's end from its children as it

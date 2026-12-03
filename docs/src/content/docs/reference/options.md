@@ -126,6 +126,11 @@ way you would write it in a flow collection: `1.0`, `true`, `null`, `[a, 1.0]`,
 `{b: c}`, or `!tag value`. A very long or deeply nested key is cut off after 100
 characters, ending in `...`.
 
+An alias is the node its anchor names, so an alias key repeats the key that
+anchor is on: `&k [a]: 1` followed by `*k : 2` is a duplicate, named `[a]`. The
+alias refers to the nearest `&k` before it, so a redefined anchor counts as its
+latest definition.
+
 For a non-fatal middle ground, `OPT_DUPLICATE_KEYS_WARN` keeps the last value but
 logs each duplicate on the `yamlrocks` logger, so you can surface them through
 your existing logging configuration without catching an exception:

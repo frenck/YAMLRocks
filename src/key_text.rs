@@ -7,13 +7,14 @@
 //! same [`KeyText`] writer, so the same key reads the same on either path.
 //!
 //! The text is compact YAML flow style: `1.0`, `true`, `null`, `[a, 1.0]`,
-//! `{b: c}`, `!tag value`, `*alias`. A string nested in a collection or under a
-//! tag is double-quoted when it would not read back as that string: when it is
-//! empty, holds a flow indicator (`,[]{}`), or is quoted by `dumps` anyway (it
-//! looks like a number, a bool, or null under the document's schema, or holds
-//! `: `, ` #`, a control character, or edge whitespace). A bare string key is
-//! never quoted: that is the long-standing message, and nothing around it can
-//! make it ambiguous.
+//! `{b: c}`, `!tag value`. An alias is shown as the value it stands for, as
+//! the fast decoder sees it, so `*k` after `&k [a]` reads `[a]`. A string
+//! nested in a collection or under a tag is double-quoted when it would not
+//! read back as that string: when it is empty, holds a flow indicator
+//! (`,[]{}`), or is quoted by `dumps` anyway (it looks like a number, a bool,
+//! or null under the document's schema, or holds `: `, ` #`, a control
+//! character, or edge whitespace). A bare string key is never quoted: that is
+//! the long-standing message, and nothing around it can make it ambiguous.
 //!
 //! A key can be huge (a long string, or a collection nested as deep as the
 //! depth cap allows), and a message only needs enough of it to find it again.
@@ -22,17 +23,21 @@
 //! writes at least one character before it descends, so the walk is never
 //! deeper than that bound either, however deep the key is.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use crate::decode::{is_custom_tag, Value};
 use crate::emit_util::{canonical_float, double_quoted_body};
 use crate::encode::{has_flow_indicator, needs_quoting};
 use crate::resolver::timestamp::Timestamp;
 use crate::resolver::{ResolvedValue, Schema};
+use crate::roundtrip::anchors::AnchorIndex;
 use crate::roundtrip::value::plain_timestamp;
 use crate::roundtrip::{YamlNode, YamlNodeKind};
 use crate::scanner::ScalarStyle;
 
 /// How many characters of a key a message shows before it cuts it off.
-const MAX_CHARS: usize = 100;
+pub(crate) const MAX_CHARS: usize = 100;
 
 /// A decoded mapping key as message text, its strings quoted the way they
 /// read back under `schema`.
@@ -47,18 +52,134 @@ pub(crate) fn value_key_text(key: &Value<'_>, reading: Reading) -> String {
 
 /// A composed mapping key as message text, its scalars resolved under
 /// `schema` (and a plain timestamp read as one when `resolve_timestamps` is
-/// set) so it reads the way the fast decoder shows the same key.
-pub(crate) fn node_key_text(key: &YamlNode, schema: Schema, resolve_timestamps: bool) -> String {
+/// set) so it reads the way the fast decoder shows the same key. An alias
+/// `aliases` resolves is shown as the node it refers to; without them, or
+/// when it does not resolve, it is shown as written (`*k`).
+pub(crate) fn node_key_text(
+    key: &YamlNode,
+    schema: Schema,
+    resolve_timestamps: bool,
+    aliases: Option<Aliases<'_, '_>>,
+) -> String {
     let reading = Reading {
         schema,
         resolve_timestamps,
     };
+
     let mut text = KeyText::new(reading);
-    match plain_string(key, reading) {
-        Some(string) => text.push_bare_string(&string),
-        None => write_node(&mut text, key, reading),
+    match aliases.and_then(|aliases| Some((aliases, aliases.index.target(key)?))) {
+        Some((aliases, target)) => write_alias_target(&mut text, target, Place::Key, aliases),
+        None => write_key(&mut text, key, aliases),
     }
     text.finish()
+}
+
+/// Where the aliases of a document lead, and the text of every target already
+/// put into words. A key can repeat an alias any number of times, and every
+/// repeat is a duplicate with a message of its own, while the target can be a
+/// long scalar or a big collection. Resolving and quoting it runs over all of
+/// it before the cap applies, so each target is written once and reused.
+#[derive(Clone, Copy)]
+pub(crate) struct Aliases<'index, 'tree> {
+    pub(crate) index: &'index AnchorIndex<'tree>,
+    pub(crate) written: &'index WrittenTargets,
+}
+
+/// The text of each alias target written so far, by the target, by where it
+/// stood (a whole key reads bare, a nested one may need quotes), and by how
+/// many characters came before it. The target is written in the room the key
+/// has left, so the walk stays as shallow as the cap makes it. A repeated key
+/// puts its alias at the same spot, so it finds the text all the same.
+#[derive(Default)]
+pub(crate) struct WrittenTargets(RefCell<HashMap<TargetSlot, Written>>);
+
+/// A target, where it stood, and the characters written before it.
+type TargetSlot = (*const YamlNode, Place, usize);
+
+impl WrittenTargets {
+    /// Forget every target, for the next document.
+    pub(crate) fn clear(&mut self) {
+        self.0.get_mut().clear();
+    }
+}
+
+/// Where a node stands in a key, which decides how a string in it is written.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Place {
+    /// The whole key: a string is written bare.
+    Key,
+    /// Inside a collection: a string is quoted when it would not read back.
+    Nested,
+}
+
+/// A target's text, as far as it fits, and whether it was cut off there.
+#[derive(Clone)]
+struct Written {
+    text: String,
+    cut: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many alias targets this thread put into words, so a test can tell
+    /// a target written once from one written again for every warning.
+    static ALIAS_TARGETS_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many alias targets this thread has put into words so far. A test reads
+/// it before and after to count the writing a check did.
+#[cfg(test)]
+pub(crate) fn alias_targets_written() -> usize {
+    ALIAS_TARGETS_WRITTEN.get()
+}
+
+/// Write `target`, the node an alias at `place` refers to, from the text kept
+/// for it, or write it and keep the text.
+fn write_alias_target(
+    text: &mut KeyText,
+    target: &YamlNode,
+    place: Place,
+    aliases: Aliases<'_, '_>,
+) {
+    if text.full {
+        return;
+    }
+
+    let slot = (target as *const YamlNode, place, text.chars);
+    let kept = aliases.written.0.borrow().get(&slot).cloned();
+
+    let written = match kept {
+        Some(written) => written,
+        None => {
+            #[cfg(test)]
+            ALIAS_TARGETS_WRITTEN.set(ALIAS_TARGETS_WRITTEN.get() + 1);
+
+            let mut own = KeyText::after(text);
+            match place {
+                Place::Key => write_key(&mut own, target, Some(aliases)),
+                Place::Nested => write_node(&mut own, target, text.reading, Some(aliases)),
+            }
+            let written = Written {
+                text: own.text,
+                cut: own.full,
+            };
+            aliases.written.0.borrow_mut().insert(slot, written.clone());
+            written
+        }
+    };
+
+    text.push(&written.text);
+    if written.cut {
+        text.cut();
+    }
+}
+
+/// Write a whole key: a string bare, anything else as a nested node would be.
+fn write_key(text: &mut KeyText, key: &YamlNode, aliases: Option<Aliases<'_, '_>>) {
+    match plain_string(key, text.reading) {
+        Some(string) => text.push_bare_string(&string),
+        None => write_node(text, key, text.reading, aliases),
+    }
 }
 
 /// How a document's scalars read: the schema they resolve under, and whether
@@ -91,6 +212,15 @@ impl KeyText {
         }
     }
 
+    /// An empty text with the room `text` has left, to write a part of it on
+    /// its own: pushed onto `text`, it fits exactly.
+    fn after(text: &KeyText) -> Self {
+        Self {
+            chars: text.chars,
+            ..Self::new(text.reading)
+        }
+    }
+
     /// Append `piece`, or as much of it as still fits.
     fn push(&mut self, piece: &str) {
         if self.full {
@@ -111,6 +241,11 @@ impl KeyText {
                 self.chars += piece.chars().count();
             }
         }
+    }
+
+    /// Mark the text as cut off: what was written in its place did not fit.
+    fn cut(&mut self) {
+        self.full = true;
     }
 
     /// Append a whole key that is a string: as written, except that an empty
@@ -251,7 +386,19 @@ fn write_value(text: &mut KeyText, value: &Value<'_>) {
     }
 }
 
-fn write_node(text: &mut KeyText, node: &YamlNode, reading: Reading) {
+fn write_node(
+    text: &mut KeyText,
+    node: &YamlNode,
+    reading: Reading,
+    aliases: Option<Aliases<'_, '_>>,
+) {
+    if let Some(aliases) = aliases {
+        if let Some(target) = aliases.index.target(node) {
+            write_alias_target(text, target, Place::Nested, aliases);
+            return;
+        }
+    }
+
     // A custom tag is part of the key, as the fast decoder keeps it around the
     // value; a core tag (`!!str`) only steers how the scalar resolves.
     if let Some(tag) = node.resolved_tag().filter(|tag| is_custom_tag(tag)) {
@@ -279,7 +426,8 @@ fn write_node(text: &mut KeyText, node: &YamlNode, reading: Reading) {
     match &node.kind {
         // Resolved and written above.
         YamlNodeKind::Scalar(..) | YamlNodeKind::Null => {}
-        // The composer keeps an alias as the reference it is, so show that.
+        // An alias that does not resolve has nothing to stand for, so it is
+        // shown as written.
         YamlNodeKind::Alias(name) => {
             text.push("*");
             text.push(name);
@@ -295,7 +443,7 @@ fn write_node(text: &mut KeyText, node: &YamlNode, reading: Reading) {
                 if index > 0 {
                     text.push(", ");
                 }
-                write_node(text, item, reading);
+                write_node(text, item, reading, aliases);
             }
             text.push("]");
         }),
@@ -308,9 +456,9 @@ fn write_node(text: &mut KeyText, node: &YamlNode, reading: Reading) {
                 if index > 0 {
                     text.push(", ");
                 }
-                write_node(text, key, reading);
+                write_node(text, key, reading, aliases);
                 text.push(": ");
-                write_node(text, val, reading);
+                write_node(text, val, reading, aliases);
             }
             text.push("}");
         }),
@@ -401,7 +549,17 @@ mod tests {
         let YamlNodeKind::Mapping(pairs) = &nodes[0].kind else {
             panic!("not a mapping: {input:?}");
         };
-        node_key_text(&pairs[0].0, reading.schema, reading.resolve_timestamps)
+        let index = AnchorIndex::build(&nodes);
+        let written = WrittenTargets::default();
+        node_key_text(
+            &pairs[0].0,
+            reading.schema,
+            reading.resolve_timestamps,
+            Some(Aliases {
+                index: &index,
+                written: &written,
+            }),
+        )
     }
 
     /// Both renderings of the first key of `input`, checked to agree.
@@ -409,10 +567,6 @@ mod tests {
         let text = decoded_with(input, reading);
         assert_eq!(composed_with(input, reading), text, "{input:?}");
         text
-    }
-
-    fn composed(input: &str) -> String {
-        composed_with(input, YAML_12)
     }
 
     fn rendered(input: &str) -> String {
@@ -592,14 +746,66 @@ mod tests {
         );
     }
 
+    /// The text both paths show for the last key of `input`.
+    fn last_key_rendered(input: &str) -> String {
+        let (documents, _) = crate::decode::decode_collecting(
+            input,
+            Schema::Yaml12,
+            false,
+            false,
+            false,
+            false,
+            WarnOptions::default(),
+        )
+        .expect("valid YAML");
+        let Value::Mapping(pairs) = &documents[0] else {
+            panic!("not a mapping: {input:?}");
+        };
+        let decoded = value_key_text(&pairs[pairs.len() - 1].0, YAML_12);
+
+        let nodes = composer::compose(input).expect("valid YAML");
+        let YamlNodeKind::Mapping(node_pairs) = &nodes[0].kind else {
+            panic!("not a mapping: {input:?}");
+        };
+        let index = AnchorIndex::build(&nodes);
+        let written = WrittenTargets::default();
+        let composed = node_key_text(
+            &node_pairs[node_pairs.len() - 1].0,
+            Schema::Yaml12,
+            false,
+            Some(Aliases {
+                index: &index,
+                written: &written,
+            }),
+        );
+        assert_eq!(composed, decoded, "{input:?}");
+        composed
+    }
+
     #[test]
-    fn the_composer_shows_an_alias_as_written() {
-        assert_eq!(composed("? &k [a]\n: x\n? *k\n: y\n").as_str(), "[a]");
+    fn an_alias_shows_the_value_it_stands_for() {
+        assert_eq!(last_key_rendered("? &k [a]\n: x\n? *k\n: y\n"), "[a]");
+        assert_eq!(last_key_rendered("? &k {a: 1}\n: x\n? *k\n: y\n"), "{a: 1}");
+        assert_eq!(last_key_rendered("&k a: x\n*k : y\n"), "a");
+        assert_eq!(last_key_rendered("&k '': x\n*k : y\n"), "\"\"");
+        assert_eq!(
+            last_key_rendered("&k a: x\n? [*k, '1']\n: y\n"),
+            "[a, \"1\"]"
+        );
+        // The nearest definition before the alias is the one it names.
+        assert_eq!(last_key_rendered("&k a: x\n&k b: y\n*k : z\n"), "b");
+    }
+
+    #[test]
+    fn an_alias_without_anchors_shows_as_written() {
         let nodes = composer::compose("? &k [a]\n: x\n? *k\n: y\n").expect("valid YAML");
         let YamlNodeKind::Mapping(pairs) = &nodes[0].kind else {
             panic!("{nodes:?}");
         };
-        assert_eq!(node_key_text(&pairs[1].0, Schema::Yaml12, false), "*k");
+        assert_eq!(
+            node_key_text(&pairs[1].0, Schema::Yaml12, false, None),
+            "*k"
+        );
     }
 
     #[test]
@@ -672,7 +878,7 @@ mod tests {
                     let expected = format!("{}...", "[".repeat(MAX_CHARS));
                     assert_eq!(value_key_text(&pairs[0].0, YAML_12), expected);
                     assert_eq!(
-                        node_key_text(&node_pairs[0].0, Schema::Yaml12, false),
+                        node_key_text(&node_pairs[0].0, Schema::Yaml12, false, None),
                         expected
                     );
                 })

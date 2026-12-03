@@ -504,10 +504,10 @@ mod tests {
         }
         let nodes = composer::compose(input).expect("valid YAML");
         count(&|| {
-            let _ = composer::check_duplicate_keys(&nodes, Schema::Yaml12);
+            let _ = composer::check_duplicate_keys(&nodes, Schema::Yaml12, false);
         });
         count(&|| {
-            let _ = composer::collect_duplicate_keys(&nodes, Schema::Yaml12);
+            let _ = composer::collect_duplicate_keys(&nodes, Schema::Yaml12, false);
         });
         counts
     }
@@ -545,7 +545,7 @@ mod tests {
             }
 
             let nodes = composer::compose(&input).expect("valid YAML");
-            let error = composer::check_duplicate_keys(&nodes, Schema::Yaml12)
+            let error = composer::check_duplicate_keys(&nodes, Schema::Yaml12, false)
                 .expect_err("the key repeats");
             assert_eq!(error.span.line, 2, "{input}");
         }

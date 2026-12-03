@@ -11,6 +11,8 @@ slips through, the cursor must not disagree with ``loads``.
 
 from __future__ import annotations
 
+import pytest
+
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -84,3 +86,100 @@ def test_unique_keys_are_unaffected():
     assert doc.keys() == ["a", "b"]
     assert len(doc) == 2
     assert doc.locate(["b"]).value == 2
+
+
+def test_duplicate_complex_key_error_names_the_key_as_yaml():
+    """A repeated collection key is named in flow YAML in the round-trip error."""
+    src = "? [1, {a: b}]\n: x\n? [1.0, {a: b}]\n: y\n"
+    option = RT | yamlrocks.OPT_DUPLICATE_KEYS_ERROR
+    with pytest.raises(
+        yamlrocks.YAMLRocksDuplicateKeyError,
+        match=r"^duplicate mapping key: \[1\.0, \{a: b\}\] at line 3",
+    ):
+        yamlrocks.loads(src, option=option)
+
+
+def test_duplicate_alias_key_is_named_as_the_alias(caplog):
+    """A repeated alias key is named as the alias it is written as in round-trip mode."""
+    src = "base: &k [x]\nm:\n  ? *k\n  : 1\n  ? *k\n  : 2\n"
+    with caplog.at_level("WARNING", logger="yamlrocks"):
+        yamlrocks.loads(src, option=RT | yamlrocks.OPT_DUPLICATE_KEYS_WARN)
+    messages = [r.message for r in caplog.records]
+    assert messages == [
+        "duplicate mapping key '*k' at line 5, column 5; keeping the last value"
+    ]
+
+
+@pytest.mark.parametrize(
+    "option", [0, RT, yamlrocks.OPT_ANNOTATED], ids=["fast", "round-trip", "annotated"]
+)
+def test_empty_str_key_and_null_key_are_two_keys(option):
+    """An empty ``!!str`` key and a null key are different keys on every path."""
+    src = "? !!str\n: 1\n? ~\n: 2\n"
+    yamlrocks.loads(src, option=option | yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
+
+
+@pytest.mark.parametrize(
+    "option", [0, RT, yamlrocks.OPT_ANNOTATED], ids=["fast", "round-trip", "annotated"]
+)
+def test_duplicate_empty_str_key_is_named_as_an_empty_string(option):
+    """A repeated empty ``!!str`` key is named as ``""`` on every path."""
+    src = "? !!str\n: 1\n? !!str\n: 2\n"
+    with pytest.raises(
+        yamlrocks.YAMLRocksDuplicateKeyError, match=r'^duplicate mapping key: "" at'
+    ):
+        yamlrocks.loads(src, option=option | yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
+
+
+# One instant, spelled two ways.
+TIMESTAMPS = "2001-12-15 02:59:43Z: 1\n2001-12-15T02:59:43+00:00: 2\n"
+
+
+@pytest.mark.parametrize("option", [0, RT], ids=["fast", "round-trip"])
+def test_two_spellings_of_one_timestamp_repeat_with_timestamps(option):
+    """With OPT_TIMESTAMPS, two spellings of one instant are one key on both paths."""
+    with pytest.raises(
+        yamlrocks.YAMLRocksDuplicateKeyError,
+        match=r"^duplicate mapping key: 2001-12-15T02:59:43\+00:00 at line 2",
+    ):
+        yamlrocks.loads(
+            TIMESTAMPS,
+            option=option
+            | yamlrocks.OPT_TIMESTAMPS
+            | yamlrocks.OPT_DUPLICATE_KEYS_ERROR,
+        )
+
+
+@pytest.mark.parametrize(
+    "option", [0, RT, yamlrocks.OPT_ANNOTATED], ids=["fast", "round-trip", "annotated"]
+)
+def test_two_spellings_of_one_timestamp_repeat_under_pyyaml_compat(option):
+    """Under OPT_PYYAML_COMPAT, two spellings of one instant are one key on every path."""
+    with pytest.raises(
+        yamlrocks.YAMLRocksDuplicateKeyError,
+        match=r"^duplicate mapping key: 2001-12-15T02:59:43\+00:00 at line 2",
+    ):
+        yamlrocks.loads(
+            TIMESTAMPS,
+            option=option
+            | yamlrocks.OPT_PYYAML_COMPAT
+            | yamlrocks.OPT_DUPLICATE_KEYS_ERROR,
+        )
+
+
+def test_annotated_timestamps_stay_strings_and_do_not_repeat():
+    """Annotated mode types timestamps by schema, so OPT_TIMESTAMPS alone keeps two keys."""
+    option = (
+        yamlrocks.OPT_ANNOTATED
+        | yamlrocks.OPT_TIMESTAMPS
+        | yamlrocks.OPT_DUPLICATE_KEYS_ERROR
+    )
+    assert len(yamlrocks.loads(TIMESTAMPS, option=option)) == 2
+
+
+@pytest.mark.parametrize(
+    "option", [0, RT, yamlrocks.OPT_ANNOTATED], ids=["fast", "round-trip", "annotated"]
+)
+def test_two_spellings_of_one_timestamp_are_two_keys_without_timestamps(option):
+    """Without timestamp resolution, two spellings of one instant are two string keys."""
+    yamlrocks.loads(TIMESTAMPS, option=option | yamlrocks.OPT_DUPLICATE_KEYS_ERROR)

@@ -662,7 +662,7 @@ fn compare_keys(a: &Value, b: &Value) -> std::cmp::Ordering {
 /// collection inside a flow context, so a flow-context scalar carrying one must
 /// be quoted. ([`needs_quoting`] already covers a *leading* indicator; this also
 /// catches one in the middle or at the end.)
-fn has_flow_indicator(value: &str) -> bool {
+pub(crate) fn has_flow_indicator(value: &str) -> bool {
     value
         .bytes()
         .any(|b| matches!(b, b',' | b'[' | b']' | b'{' | b'}'))

@@ -80,6 +80,10 @@ pub fn decode_collecting(
 
     let mut decoder = Decoder::new(schema);
     decoder.key_rules = KeyRules {
+        reading: crate::key_text::Reading {
+            schema,
+            resolve_timestamps,
+        },
         duplicate_keys_error,
         duplicate_keys_warn: warn.duplicate_keys,
         reject_complex_keys,
@@ -638,6 +642,10 @@ fn with_custom_tag<'input>(tag: Option<&str>, value: Value<'input>) -> Value<'in
 /// opt-in duplicate-key and complex-key checks.
 #[derive(Clone, Copy, Default)]
 struct KeyRules {
+    /// How the document's scalars read, which a repeated key's message quotes
+    /// its strings by: a bare `y` reads back as a bool under 1.1, and a bare
+    /// `2024-01-15` as a date when timestamps resolve.
+    reading: crate::key_text::Reading,
     /// Reject a mapping that repeats a key, rather than keeping the last value.
     duplicate_keys_error: bool,
     /// Collect a non-fatal diagnostic for each repeated key (last value still
@@ -678,11 +686,7 @@ impl KeyRules {
         if seen.insert(signature) {
             return Ok(());
         }
-        let name = match key {
-            Value::String(s) => s.as_ref().to_owned(),
-            // A collection key can be as deep as the nesting cap.
-            other => crate::stack::debug_value_tree(other),
-        };
+        let name = crate::key_text::value_key_text(key, self.reading);
         if self.duplicate_keys_error {
             return Err(DecodeError {
                 kind: DecodeErrorKind::DuplicateKey,
@@ -1960,19 +1964,6 @@ mod tests {
     }
 
     #[test]
-    fn debug_value_tree_matches_the_derived_debug() {
-        let value = Value::Mapping(vec![
-            (
-                Value::Sequence(vec![Value::Int(1), Value::String("a\"b".into())]),
-                Value::Tagged("!t".into(), Box::new(Value::Null)),
-            ),
-            (Value::Float(1.5), Value::Sequence(Vec::new())),
-            (Value::Bool(true), Value::Mapping(Vec::new())),
-        ]);
-        assert_eq!(crate::stack::debug_value_tree(&value), format!("{value:?}"));
-    }
-
-    #[test]
     fn deep_anchors_decode_on_a_small_stack() {
         decodes_deep_anchors_on_a_small_stack(super::decode_collecting);
     }
@@ -2114,10 +2105,7 @@ mod tests {
             let error = decode(input, Schema::Yaml12, true, false, false, false, warn)
                 .expect_err("the key repeats");
             assert_eq!(error.kind, DecodeErrorKind::DuplicateKey);
-            assert_eq!(
-                error.message,
-                "duplicate mapping key: Sequence([Float(1.0), Mapping([(String(\"a\"), Bool(true))])])"
-            );
+            assert_eq!(error.message, "duplicate mapping key: [1.0, {a: true}]");
             assert_eq!((error.span.line, error.span.column), (2, 0));
 
             // Warn mode keeps both pairs, so the last value wins in the dict.
@@ -2127,8 +2115,8 @@ mod tests {
             assert_eq!(
                 warnings,
                 [
-                    "duplicate mapping key 'Sequence([Float(1.0), Mapping([(String(\"a\"), \
-                  Bool(true))])])' at line 3, column 1; keeping the last value"
+                    "duplicate mapping key '[1.0, {a: true}]' at line 3, column 1; \
+                     keeping the last value"
                 ]
             );
             let Value::Mapping(pairs) = &documents[0] else {

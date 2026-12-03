@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyList, PyString, PyTuple};
 
+use crate::resolver::timestamp::Timestamp;
 use crate::resolver::{ResolvedValue, Schema};
 use crate::roundtrip::anchors::{AnchorMap, DefinitionId};
 use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
@@ -49,14 +50,30 @@ fn scalar_to_py(
     schema: Schema,
     resolve_timestamps: bool,
 ) -> Py<PyAny> {
-    if resolve_timestamps && style == ScalarStyle::Plain && tag.is_none() {
-        if let Some(ts) = crate::resolver::timestamp::parse(value) {
-            if let Ok(obj) = crate::ffi::convert::timestamp_to_py(py, &ts) {
-                return obj;
-            }
+    if let Some(ts) = plain_timestamp(value, style, tag, resolve_timestamps) {
+        if let Ok(obj) = crate::ffi::convert::timestamp_to_py(py, &ts) {
+            return obj;
         }
     }
     resolved_to_py(py, schema.resolve(value, style, tag))
+}
+
+/// The timestamp a scalar reads as: only a plain, untagged one, and only when
+/// `resolve_timestamps` is set. A quoted or tagged scalar keeps its string
+/// form, as on the fast path. Shared with the duplicate-key check and its
+/// message, so a key compares and reads the way the value conversion gives it
+/// to Python.
+pub(crate) fn plain_timestamp(
+    value: &str,
+    style: ScalarStyle,
+    tag: Option<&str>,
+    resolve_timestamps: bool,
+) -> Option<Timestamp> {
+    if !resolve_timestamps || style != ScalarStyle::Plain || tag.is_some() {
+        return None;
+    }
+
+    crate::resolver::timestamp::parse(value)
 }
 
 /// Convert a resolved scalar value into its Python object.

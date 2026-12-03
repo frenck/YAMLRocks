@@ -246,6 +246,146 @@ def test_duplicate_keys_error_takes_precedence_over_warn():
         )
 
 
+LOAD_PATHS = pytest.mark.parametrize(
+    "extra_option",
+    [0, yamlrocks.OPT_ROUND_TRIP, yamlrocks.OPT_ANNOTATED],
+    ids=["fast", "round_trip", "annotated"],
+)
+
+# A repeated key that is not a plain string, and how the messages name it.
+READABLE_KEYS = pytest.mark.parametrize(
+    ("src", "key"),
+    [
+        ("1.0: a\n1.0: b\n", "1.0"),
+        ("1: a\ntrue: b\n", "true"),
+        ("~: a\nnull: b\n", "null"),
+        (".inf: a\n.inf: b\n", ".inf"),
+        ("? [a, {b: c}]\n: x\n? [a, {b: c}]\n: y\n", "[a, {b: c}]"),
+        (
+            "? ['1', 'a, b', 2.5]\n: x\n? ['1', 'a, b', 2.5]\n: y\n",
+            '["1", "a, b", 2.5]',
+        ),
+        ("!t a: 1\n!t a: 2\n", "!t a"),
+    ],
+    ids=["float", "bool", "null", "inf", "complex", "quoted", "tagged"],
+)
+
+
+def duplicate_key_error(src, option):
+    """The message of the duplicate-key error `src` raises under `option`."""
+    with pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError) as caught:
+        yamlrocks.loads(src, option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR | option)
+    return str(caught.value)
+
+
+def duplicate_key_warnings(src, option, caplog):
+    """The duplicate-key warnings `src` logs under `option`."""
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="yamlrocks"):
+        yamlrocks.loads(src, option=yamlrocks.OPT_DUPLICATE_KEYS_WARN | option)
+    return [r.message for r in caplog.records]
+
+
+@READABLE_KEYS
+@LOAD_PATHS
+def test_duplicate_keys_error_names_the_key_as_yaml(src, key, extra_option):
+    """The duplicate-key error shows a non-string key as YAML, not a Rust debug dump."""
+    message = duplicate_key_error(src, extra_option)
+    assert message.startswith(f"duplicate mapping key: {key} at line "), message
+
+
+@READABLE_KEYS
+@LOAD_PATHS
+def test_duplicate_keys_warn_names_the_key_as_yaml(src, key, extra_option, caplog):
+    """The duplicate-key warning shows a non-string key as YAML, not a Rust debug dump."""
+    warnings = duplicate_key_warnings(src, extra_option, caplog)
+    assert len(warnings) == 1, warnings
+    assert warnings[0].startswith(f"duplicate mapping key '{key}' at line "), warnings
+
+
+@READABLE_KEYS
+def test_duplicate_key_text_matches_on_every_load_path(src, key, caplog):
+    """The fast and the AST-backed paths name the same repeated key identically."""
+    texts = set()
+    for option in (0, yamlrocks.OPT_ROUND_TRIP, yamlrocks.OPT_ANNOTATED):
+        error = duplicate_key_error(src, option)
+        texts.add(error.split(" at line ")[0])
+        (warning,) = duplicate_key_warnings(src, option, caplog)
+        texts.add(warning.split(" at line ")[0])
+    assert texts == {
+        f"duplicate mapping key: {key}",
+        f"duplicate mapping key '{key}'",
+    }
+
+
+# A repeated key whose text depends on how the document reads, the option it
+# reads under, and how the messages name it.
+OPTION_KEYS = pytest.mark.parametrize(
+    ("src", "option", "key"),
+    [
+        ("? ['y']\n: a\n? ['y']\n: b\n", yamlrocks.OPT_YAML_1_1, '["y"]'),
+        ("? ['y']\n: a\n? ['y']\n: b\n", 0, "[y]"),
+        (
+            "%TAG !e! !foo,\n---\n!e!bar a: 1\n!e!bar a: 2\n",
+            0,
+            "!<!foo,bar> a",
+        ),
+        ("? [<<]\n: a\n? [<<]\n: b\n", 0, '["<<"]'),
+        (
+            "2001-12-15 02:59:43Z: a\n2001-12-15T02:59:43+00:00: b\n",
+            yamlrocks.OPT_PYYAML_COMPAT,
+            "2001-12-15T02:59:43+00:00",
+        ),
+        (
+            "2001-12-15 02:59:43Z: a\n2001-12-15 02:59:43Z: b\n",
+            0,
+            "2001-12-15 02:59:43Z",
+        ),
+    ],
+    ids=[
+        "yaml_1_1_quotes_y",
+        "yaml_1_2_leaves_y",
+        "tag_verbatim",
+        "merge_key",
+        "timestamp",
+        "timestamp_off",
+    ],
+)
+
+
+@OPTION_KEYS
+def test_duplicate_key_text_matches_on_every_load_path_under_options(
+    src, option, key, caplog
+):
+    """The fast and the AST-backed paths name a repeated key identically under each option."""
+    texts = set()
+    for path_option in (0, yamlrocks.OPT_ROUND_TRIP, yamlrocks.OPT_ANNOTATED):
+        error = duplicate_key_error(src, option | path_option)
+        texts.add(error.split(" at line ")[0])
+        (warning,) = duplicate_key_warnings(src, option | path_option, caplog)
+        texts.add(warning.split(" at line ")[0])
+    assert texts == {
+        f"duplicate mapping key: {key}",
+        f"duplicate mapping key '{key}'",
+    }
+
+
+@LOAD_PATHS
+def test_duplicate_keys_error_cuts_off_a_long_key(extra_option):
+    """A huge repeated key is cut off in the message, ending in '...'."""
+    key = "x" * 10_000
+    message = duplicate_key_error(f"{key}: a\n{key}: b\n", extra_option)
+    assert message.startswith(f"duplicate mapping key: {'x' * 100}... at line ")
+
+
+@LOAD_PATHS
+def test_duplicate_keys_error_cuts_off_a_deep_key(extra_option):
+    """A deeply nested repeated key is cut off rather than rendered in full."""
+    deep = "[" * 900 + "a" + "]" * 900
+    message = duplicate_key_error(f"? {deep}\n: 1\n? {deep}\n: 2\n", extra_option)
+    assert message.startswith(f"duplicate mapping key: {'[' * 100}... at line ")
+
+
 def test_yaml_11_warn_logs_one_one_only_syntax(caplog):
     """OPT_YAML_1_1_WARN logs each scalar that 1.2 would type differently."""
     src = b"enabled: yes\nmask: 0777\nport: 8080\nname: app\n"

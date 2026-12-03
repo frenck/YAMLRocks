@@ -509,6 +509,7 @@ pub fn loads_all(
                 py,
                 &mut nodes,
                 document_schema,
+                resolve_timestamps,
                 upgrade,
                 dup_error,
                 dup_warn,
@@ -550,11 +551,16 @@ pub fn loads_all(
         let nodes =
             composer::compose_all_data(&input, ParseOptions::for_schema(yaml_schema), rules)
                 .map_err(|e| errors::decode_error(py, &e, None))?;
+        // Annotated mode reads a timestamp by the schema alone, so only
+        // PyYAML compat makes two spellings of one instant the same key.
+        let annotated_timestamps = yaml_schema == Schema::Yaml11PyYaml;
         if dup_error {
-            composer::check_duplicate_keys(&nodes, yaml_schema)
+            composer::check_duplicate_keys(&nodes, yaml_schema, annotated_timestamps)
                 .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
         } else if dup_warn {
-            for warning in composer::collect_duplicate_keys(&nodes, yaml_schema) {
+            for warning in
+                composer::collect_duplicate_keys(&nodes, yaml_schema, annotated_timestamps)
+            {
                 errors::log_warning(py, &warning);
             }
         }
@@ -1167,10 +1173,12 @@ fn bind_registry<'py>(
 /// The order matters: 1.1-only syntax is flagged against the original nodes,
 /// before an upgrade rewrites them to canonical 1.2, and duplicate keys are
 /// checked on the nodes the document will actually hold.
+#[allow(clippy::too_many_arguments)]
 fn prepare_roundtrip_nodes(
     py: Python<'_>,
     nodes: &mut [YamlNode],
     yaml_schema: Schema,
+    resolve_timestamps: bool,
     upgrade: bool,
     dup_error: bool,
     dup_warn: bool,
@@ -1187,10 +1195,10 @@ fn prepare_roundtrip_nodes(
     }
 
     if dup_error {
-        composer::check_duplicate_keys(nodes, yaml_schema)
+        composer::check_duplicate_keys(nodes, yaml_schema, resolve_timestamps)
             .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
     } else if dup_warn {
-        for warning in composer::collect_duplicate_keys(nodes, yaml_schema) {
+        for warning in composer::collect_duplicate_keys(nodes, yaml_schema, resolve_timestamps) {
             errors::log_warning(py, &warning);
         }
     }
@@ -1260,6 +1268,7 @@ fn loads_roundtrip(
         py,
         &mut nodes,
         yaml_schema,
+        resolve_timestamps,
         upgrade,
         dup_error,
         dup_warn,
@@ -1420,11 +1429,17 @@ fn loads_via_ast(
         return Ok(py.None());
     }
 
+    // Both conversions below read a timestamp by the schema alone (see
+    // `annotate_node`), so only PyYAML compat makes two spellings of one
+    // instant the same key.
+    let resolve_timestamps = convert.yaml_schema == Schema::Yaml11PyYaml;
     if dup_error {
-        composer::check_duplicate_keys(&nodes, convert.yaml_schema)
+        composer::check_duplicate_keys(&nodes, convert.yaml_schema, resolve_timestamps)
             .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
     } else if dup_warn {
-        for warning in composer::collect_duplicate_keys(&nodes, convert.yaml_schema) {
+        for warning in
+            composer::collect_duplicate_keys(&nodes, convert.yaml_schema, resolve_timestamps)
+        {
             errors::log_warning(py, &warning);
         }
     }

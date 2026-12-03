@@ -1347,7 +1347,8 @@ impl<'input> ComposeState<'input> {
     /// offset asked for is nearly always on the line of the previous one and not
     /// before it: the column then counts on from that previous position. A step
     /// back on the same line counts from whichever of the two is closer, so it
-    /// never costs more than starting over.
+    /// never costs more than starting over, and it leaves the cursor where it
+    /// was: an empty node placed earlier must not cost the next one the line.
     fn end_position(&mut self, offset: usize) -> (u32, u32) {
         let cursor = self.end_cursor;
         let cursor_line_start = self.line_starts[cursor.line];
@@ -1370,9 +1371,10 @@ impl<'input> ComposeState<'input> {
             (cursor.line, counted)
         };
 
-        // An offset before the first line (inside a leading BOM) is placed at
-        // column 0 of it, which is no position to count on from.
-        if offset >= self.line_starts[line] {
+        // Only move forward. That also skips an offset inside a leading BOM:
+        // the cursor starts past it, and column 0 there is no position to
+        // count on from.
+        if offset >= cursor.offset {
             self.end_cursor = EndCursor {
                 offset,
                 line,

@@ -1128,6 +1128,21 @@ fn build_line_starts(input: &str) -> Vec<usize> {
     starts
 }
 
+/// The 0-based `(line, column)` of byte `offset`, counted from the start of its
+/// line: the line is the one whose start is the greatest offset not exceeding
+/// `offset`, and the column is a character count. An offset before the first
+/// line (inside a leading BOM) is column 0 of it.
+fn line_column(input: &str, line_starts: &[usize], offset: usize) -> (usize, usize) {
+    // binary_search lands on the line directly (exact hit = line start,
+    // column 0) or just past it (take the preceding line).
+    let line = match line_starts.binary_search(&offset) {
+        Ok(line) => line,
+        Err(next) => next.saturating_sub(1),
+    };
+    let line_start = line_starts[line].min(offset);
+    (line, input[line_start..offset].chars().count())
+}
+
 /// What composing a stream keeps besides its document roots: the source and
 /// where its lines start, and what the walk over the events learns about the
 /// layout and the data.
@@ -1139,6 +1154,9 @@ struct ComposeState<'input> {
     /// `end_offset` can be turned into an `(end_line, end_column)` pair. Built
     /// once from `input`; see [`build_line_starts`].
     line_starts: Vec<usize>,
+    /// The position [`Self::end_position`] worked out last, so the next one
+    /// can count on from there instead of from the start of its line.
+    end_cursor: EndCursor,
     /// Names of the `&anchor`s defined so far in the current document, so an
     /// `*alias` can be rejected when it names an anchor that has not been defined
     /// (an unknown or forward reference), matching the fast decoder and PyYAML.
@@ -1169,6 +1187,16 @@ struct ComposeState<'input> {
     data: Option<DataReading>,
 }
 
+/// A source position already turned into its `(line, column)`: the byte
+/// `offset`, the index of its line in `line_starts`, and its column in
+/// characters.
+#[derive(Clone, Copy)]
+struct EndCursor {
+    offset: usize,
+    line: usize,
+    column: usize,
+}
+
 /// An empty document whose end is not known yet: it runs until the next
 /// document starts, which the stream loop only learns later.
 struct PendingEmptyDocument {
@@ -1179,9 +1207,18 @@ struct PendingEmptyDocument {
 
 impl<'input> ComposeState<'input> {
     fn new(input: &'input str, data: Option<DataReading>) -> Self {
+        let line_starts = build_line_starts(input);
+        // Counting starts where the first line does, past a leading BOM.
+        let end_cursor = EndCursor {
+            offset: line_starts[0],
+            line: 0,
+            column: 0,
+        };
+
         Self {
             input,
-            line_starts: build_line_starts(input),
+            line_starts,
+            end_cursor,
             anchors_seen: HashSet::new(),
             tag_handles: TagHandles::new(),
             dash_positions: HashSet::new(),
@@ -1303,16 +1340,46 @@ impl<'input> ComposeState<'input> {
     /// breaks are counted exactly as the reader counts them, and the column is a
     /// character count, not a byte count). `offset` must be a character boundary,
     /// which every node `end_offset` is.
-    fn end_position(&self, offset: usize) -> (u32, u32) {
-        // The line is the one whose start is the greatest offset not exceeding
-        // `offset`; binary_search lands on it directly (exact hit = line start,
-        // column 0) or just past it (take the preceding line).
-        let line = match self.line_starts.binary_search(&offset) {
-            Ok(line) => line,
-            Err(next) => next.saturating_sub(1),
+    ///
+    /// Counting the column from the start of the line costs the line's length
+    /// per node, which on one long line (minified JSON) adds up to the square of
+    /// it. Nodes finish in the order their ends appear in the source, so the
+    /// offset asked for is nearly always on the line of the previous one and not
+    /// before it: the column then counts on from that previous position. A step
+    /// back on the same line counts from whichever of the two is closer, so it
+    /// never costs more than starting over.
+    fn end_position(&mut self, offset: usize) -> (u32, u32) {
+        let cursor = self.end_cursor;
+        let cursor_line_start = self.line_starts[cursor.line];
+        let next_line_start = self
+            .line_starts
+            .get(cursor.line + 1)
+            .copied()
+            .unwrap_or(usize::MAX);
+
+        let (line, column) = if !(cursor_line_start..next_line_start).contains(&offset) {
+            line_column(self.input, &self.line_starts, offset)
+        } else if offset >= cursor.offset {
+            let counted = self.input[cursor.offset..offset].chars().count();
+            (cursor.line, cursor.column + counted)
+        } else if cursor.offset - offset < offset - cursor_line_start {
+            let counted = self.input[offset..cursor.offset].chars().count();
+            (cursor.line, cursor.column - counted)
+        } else {
+            let counted = self.input[cursor_line_start..offset].chars().count();
+            (cursor.line, counted)
         };
-        let line_start = self.line_starts[line].min(offset);
-        let column = self.input[line_start..offset].chars().count();
+
+        // An offset before the first line (inside a leading BOM) is placed at
+        // column 0 of it, which is no position to count on from.
+        if offset >= self.line_starts[line] {
+            self.end_cursor = EndCursor {
+                offset,
+                line,
+                column,
+            };
+        }
+
         (line as u32, column as u32)
     }
 
@@ -2027,6 +2094,152 @@ mod tests {
         assert_eq!(text, format!("{}...", "[".repeat(cap)));
     }
 
+    /// Where byte `offset` sits, found the slow and obvious way: walk the
+    /// input from its first character, counting lines and columns as the
+    /// scanner's reader does. [`ComposeState::end_position`] has to match it,
+    /// however it gets there.
+    fn counted_position(input: &str, offset: usize) -> (u32, u32) {
+        let content = input.strip_prefix('\u{feff}').unwrap_or(input);
+        let skipped = input.len() - content.len();
+        let (mut line, mut column) = (0, 0);
+
+        let mut chars = content.char_indices().peekable();
+        while let Some((index, character)) = chars.next() {
+            if skipped + index >= offset {
+                break;
+            }
+
+            match character {
+                '\r' if chars.peek().is_some_and(|&(_, next)| next == '\n') => {
+                    // `\r\n` is one break. An offset between its two bytes is
+                    // still on the line the break ends.
+                    if skipped + index + 1 >= offset {
+                        column += 1;
+                        break;
+                    }
+                    chars.next();
+                    (line, column) = (line + 1, 0);
+                }
+                '\r' | '\n' => (line, column) = (line + 1, 0),
+                _ => column += 1,
+            }
+        }
+
+        (line, column)
+    }
+
+    /// Every node of `node`, parents after their children.
+    fn all_nodes<'a>(node: &'a YamlNode, found: &mut Vec<&'a YamlNode>) {
+        match &node.kind {
+            YamlNodeKind::Mapping(pairs) => {
+                for (key, value) in pairs {
+                    all_nodes(key, found);
+                    all_nodes(value, found);
+                }
+            }
+            YamlNodeKind::Sequence(items) => {
+                for item in items {
+                    all_nodes(item, found);
+                }
+            }
+            _ => {}
+        }
+        found.push(node);
+    }
+
+    /// Inputs covering the line layouts an end position has to count across.
+    const POSITION_INPUTS: &[&str] = &[
+        "a: 1\nb: [x, y]\n",
+        "\u{feff}a: 1\nb: {k: v, \"q\": 'w'}\n",
+        "\u{feff}",
+        "\u{feff}[]",
+        "a: 1\r\nb: [x, y]\r\nc: {k: v}\r\n",
+        "a: 1\rb: [x, y]\rc: {k: v}\r",
+        "a: 1\r\n\rb: 2\n\r\nc: 3",
+        "é: ü\nß: [x, \"✓\", 日本語, 'ö']\n",
+        "[1, 2, 3, [4, 5], {a: b}, [], {}, \"x\", 'y']\n",
+        "{a, b, c: , ? d, : e, f: [g, h]}\n",
+        "[a: 1, b: , : c, &x , !t , *x]\n",
+        "- \n- \n-\n  - \n",
+        "? \n: \n? a\n: \n",
+        "a:\nb:\nc: \n",
+        "a: &a [1, 2]\nb: *a\nc: [*a, *a, *a]\n",
+        "key: |\n  literal\n  text\nnext: >-\n  folded\n  text\n",
+        "plain: multi\n  line\n  scalar\nquoted: \"multi\n  line\"\n",
+        "a: 1\n---\nb: [2]\n...\n--- [3, {c: 4}]\n",
+        "a:\t1\nb:\t[x,\ty]\n",
+        "{\"a\": [1, 2, {\"b\": \"ü\"}], \"c\": null, \"d\": [true, false]}",
+        "[\n  1,\n  [2,\n   3], {a:\n  b}\n]\n",
+        "- [é, [ü, [ö]]]\r\n- {ß: [日, 本]}\r\n",
+    ];
+
+    #[test]
+    fn end_positions_match_counting_from_the_start() {
+        // A node's end counts on from the node before it (see
+        // `ComposeState::end_position`), which must land exactly where counting
+        // from the first character does, on every line layout.
+        let long_line = format!(
+            "[{}]\n",
+            (0..300)
+                .map(|index| format!("é{index}, {{k{index}: ü, e{index}}}, !e , : v, [], \"✓\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let inputs = POSITION_INPUTS.iter().copied().chain([long_line.as_str()]);
+
+        for input in inputs {
+            let roots = compose(input).expect("valid YAML");
+
+            let mut nodes = Vec::new();
+            for root in &roots {
+                all_nodes(root, &mut nodes);
+            }
+
+            for node in nodes {
+                // An alias ends where it starts (see `ComposeState::finish_node`).
+                let offset = if matches!(node.kind, YamlNodeKind::Alias(_)) {
+                    node.span.offset
+                } else {
+                    node.end_offset
+                };
+                assert_eq!(
+                    (node.end_line, node.end_column),
+                    counted_position(input, offset),
+                    "{input:?} at offset {offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn end_position_counts_right_in_any_order() {
+        // The composer asks in source order, but stepping forward, backward or
+        // all over the place, on one line or across lines, must all give the
+        // counted position.
+        for input in POSITION_INPUTS {
+            let boundaries: Vec<usize> = (0..=input.len())
+                .filter(|&offset| input.is_char_boundary(offset))
+                .collect();
+            let reversed: Vec<usize> = boundaries.iter().rev().copied().collect();
+            // A fixed stride through the boundaries, wrapping around, scatters
+            // the order without a random generator.
+            let scattered: Vec<usize> = (0..boundaries.len())
+                .map(|step| boundaries[(step * 7 + 3) % boundaries.len()])
+                .collect();
+
+            for order in [&boundaries, &reversed, &scattered] {
+                let mut state = ComposeState::new(input, None);
+                for &offset in order {
+                    assert_eq!(
+                        state.end_position(offset),
+                        counted_position(input, offset),
+                        "{input:?} at offset {offset}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn aliases_end_where_the_line_count_puts_them() {
         // An alias takes its end from the position the scanner gave it, not
@@ -2044,7 +2257,6 @@ mod tests {
             "a: &a 1\n? *a\n: *a\n",
         ] {
             let roots = compose(input).expect("valid YAML");
-            let state = ComposeState::new(input, None);
 
             let mut found = Vec::new();
             for root in &roots {
@@ -2055,7 +2267,7 @@ mod tests {
             for alias in found {
                 assert_eq!(
                     (alias.end_line, alias.end_column),
-                    state.end_position(alias.span.offset),
+                    counted_position(input, alias.span.offset),
                     "{input:?} at offset {}",
                     alias.span.offset
                 );

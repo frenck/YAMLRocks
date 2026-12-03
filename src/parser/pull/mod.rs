@@ -40,11 +40,11 @@
 //! place where the events are not well-formed on their own. It goes away once
 //! the scanner marks such a key itself.
 //!
-//! # Errors in the same order as today
+//! # Errors in the same order as the old pipeline
 //!
-//! On invalid input this parser reports the error the fast decoder reports
-//! today (the old parser, the shared stream rules, and the decoder's own
-//! checks, as `loads` shows them), at the same position. Two things make that
+//! On invalid input this parser reports the error the old fast decoder
+//! reports (the old parser, the shared stream rules, and the decoder's own
+//! checks, as `loads` showed them), at the same position. Two things make that
 //! work:
 //!
 //! - Where the decoder rejects a token, the parser rejects it with the same

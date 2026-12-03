@@ -1,4 +1,4 @@
-//! Today's reading of an input, written out as the YAML test suite's
+//! The old pipeline's reading of an input, written out as the YAML test suite's
 //! `test.event` lines, for the differential to hold the pull parser's events
 //! against.
 //!

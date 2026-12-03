@@ -1,4 +1,4 @@
-//! The pull parser held against today's pipeline.
+//! The pull parser held against the old pipeline.
 //!
 //! Nothing here is on a load path. It serves the fuzz target and the tests,
 //! which check three things on any input:

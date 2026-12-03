@@ -154,9 +154,9 @@ coverage-guided fuzzing of the Rust parser there are ten
 | `differential`           | `loads(dumps(loads(x)))` must equal `loads(x)`                    | never silently corrupt data                       |
 | `differential_options`   | the same, under a matrix of non-default emit options              | never silently corrupt data                       |
 | `roundtrip_differential` | compose → emit → `loads`, unmodified and with scalars modified    | never silently corrupt data                       |
-| `reader_differential`    | the fast decoder and the round-trip composer read the same input  | accept and reject alike; read the same data       |
-| `parser_differential`    | the pull parser against the pipeline behind `loads`               | accept and reject alike; read the same events     |
-| `decode_differential`    | the pull decoder against the decoder behind `loads`, every option | accept and reject alike; build the same data      |
+| `reader_differential`    | the old decoder and the round-trip composer read the same input   | accept and reject alike; read the same data       |
+| `parser_differential`    | the pull parser behind `loads` against the old pipeline           | accept and reject alike; read the same events     |
+| `decode_differential`    | the pull decoder behind `loads` against the old one, every option | accept and reject alike; build the same data      |
 | `include`                | `!include`/`!include_dir_*`/`!secret`/`!env_var` over a temp tree | never panic or hang; no read escapes the base dir |
 
 ```bash
@@ -171,26 +171,26 @@ crash-only target cannot: that `dumps`, or the round-trip emitter behind an
 edited document's `to_yaml`, never writes YAML which `loads` reads back as
 _different_ data (a mis-quoted string re-resolving to a bool, a float losing
 precision). That shows up as wrong values, not a panic, so only comparing the
-two trees surfaces it. `reader_differential` compares the two readers
-themselves: `loads` and the round-trip path must accept and reject the same
-input, and read the same data from it. The one allowed difference is an alias
-bomb, which `loads` refuses at its node limit while the round-trip path keeps
-each alias as a reference. Under the decoder's data rules, as an annotated load
-reads, the composer must reject exactly what `loads` rejects, with the same
-error at the same position, alias bombs included. `parser_differential` holds
-the pull parser, which no load path uses yet, to the pipeline behind `loads`:
-accept and reject alike, with the same error at the same position, and
-well-formed events. Where both accept, both must read the same events: the
+two trees surfaces it. `reader_differential` compares the two readers of the
+old parser: the old fast decoder and the round-trip path must accept and reject
+the same input, and read the same data from it. The one allowed difference is
+an alias bomb, which the decoder refuses at its node limit while the round-trip
+path keeps each alias as a reference. Under the decoder's data rules, as an
+annotated load reads, the composer must reject exactly what the decoder
+rejects, with the same error at the same position, alias bombs included.
+`parser_differential` holds the pull parser, the one behind `loads`, to the old
+pipeline: accept and reject alike, with the same error at the same position,
+and well-formed events. Where both accept, both must read the same events: the
 same nodes in the same places, with the same scalar styles and text, anchors,
-tags, aliases and document markers. It rejects three constructs no YAML allows
-and `loads` reads past (a block sequence entry without its `-`, a flow entry
-without its `,`, a mapping key the scanner left without a mapping), and the
-alias bomb limit is not compared. `decode_differential` holds the pull decoder,
-which no load path uses yet either, to the decoder behind `loads`, across the
+tags, aliases and document markers. It rejects constructs no YAML allows and
+the old pipeline reads past (a block sequence entry without its `-`, a flow
+entry without its `,`, a mapping key the scanner left without a mapping), and
+the alias bomb limit is not compared. `decode_differential` holds the pull
+decoder behind `loads` to the old decoder, kept as the oracle, across the
 options `loads` takes (schema, duplicate keys, complex keys, timestamps, the
 single-document rule, warnings): the same documents and warnings, or the same
 error at the same position, alias bombs included. The only exceptions are the
-three constructs the pull parser rejects.
+constructs the pull parser rejects.
 [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/) builds every
 target, fuzzes the ones a pull request's code change reaches for a few minutes,
 and runs a longer batch every day. A `parse`/`decode`/`roundtrip` crash is a

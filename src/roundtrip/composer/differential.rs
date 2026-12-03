@@ -169,7 +169,8 @@ fn same_error(input: &str, old: &DecodeError, new: &DecodeError) -> bool {
     match old.kind {
         DecodeErrorKind::ComplexKey => {
             position(old) == position(new)
-                && line_and_column_at(input, new.span.offset) == (new.span.line, new.span.column)
+                && line_and_column_at(input, new.span.offset)
+                    == Some((new.span.line, new.span.column))
         }
         _ => old.span == new.span,
     }
@@ -178,15 +179,25 @@ fn same_error(input: &str, old: &DecodeError, new: &DecodeError) -> bool {
 /// The 0-based line and column of byte `offset` in `input`, counted the way
 /// the scanner counts them: per character, a CRLF as one line break, and a
 /// leading byte order mark not at all.
-fn line_and_column_at(input: &str, offset: usize) -> (u32, u32) {
+///
+/// No position is ever reported inside the byte order mark, or at the `\n`
+/// of a CRLF, so those offsets have no line and column: each shares its
+/// line and column with a neighbouring offset, and a wrong one would pass.
+fn line_and_column_at(input: &str, offset: usize) -> Option<(u32, u32)> {
     let start = if input.starts_with('\u{feff}') {
         '\u{feff}'.len_utf8()
     } else {
         0
     };
-    let Some(before) = input.get(start.min(offset)..offset) else {
-        return (u32::MAX, u32::MAX);
-    };
+    if offset < start {
+        return None;
+    }
+
+    // `get` also refuses an offset past the end or inside a character.
+    let before = input.get(start..offset)?;
+    if before.ends_with('\r') && input[offset..].starts_with('\n') {
+        return None;
+    }
 
     let (mut line, mut column) = (0, 0);
     let mut after_cr = false;
@@ -203,7 +214,7 @@ fn line_and_column_at(input: &str, offset: usize) -> (u32, u32) {
         after_cr = character == '\r';
     }
 
-    (line, column)
+    Some((line, column))
 }
 
 /// An outcome, for a message.
@@ -382,7 +393,7 @@ fn kind_summary(kind: &YamlNodeKind) -> String {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{compare_composers, line_and_column_at, Comparison};
+    use super::{compare_composers, line_and_column_at, same_error, Comparison};
     use crate::parser::pull::tests::{read_corpus_file, suite_cases, test_data, yaml_files};
     use crate::parser::ParseOptions;
     use crate::resolver::Schema;
@@ -501,10 +512,40 @@ mod tests {
 
     #[test]
     fn line_and_column_are_counted_like_the_scanner() {
-        assert_eq!(line_and_column_at("{a: 1}: b\n", 0), (0, 0));
-        assert_eq!(line_and_column_at("a\r\nb", 3), (1, 0));
-        assert_eq!(line_and_column_at("a\rb\nc", 4), (2, 0));
-        assert_eq!(line_and_column_at("\u{feff}x: \u{e9}y", 8), (0, 4));
+        assert_eq!(line_and_column_at("{a: 1}: b\n", 0), Some((0, 0)));
+        assert_eq!(line_and_column_at("a\r\nb", 3), Some((1, 0)));
+        assert_eq!(line_and_column_at("a\rb\nc", 4), Some((2, 0)));
+        assert_eq!(line_and_column_at("\u{feff}x: \u{e9}y", 8), Some((0, 4)));
+        assert_eq!(line_and_column_at("\u{feff}x", 3), Some((0, 0)));
+    }
+
+    #[test]
+    fn an_offset_no_error_can_sit_at_has_no_line_and_column() {
+        // Inside the byte order mark, at the `\n` of a CRLF, and inside a
+        // character: each would share its line and column with a real one.
+        assert_eq!(line_and_column_at("\u{feff}x", 0), None);
+        assert_eq!(line_and_column_at("\u{feff}x", 1), None);
+        assert_eq!(line_and_column_at("a\r\nb", 2), None);
+        assert_eq!(line_and_column_at("\u{e9}", 1), None);
+    }
+
+    #[test]
+    fn a_complex_key_error_at_the_wrong_offset_is_a_difference() {
+        use crate::decode::{DecodeError, DecodeErrorKind};
+        use crate::scanner::Span;
+
+        let input = "\u{feff}a:\r\n  [b]: c\r\n";
+        let error = |offset| DecodeError {
+            kind: DecodeErrorKind::ComplexKey,
+            message: "complex key".into(),
+            span: Span::new(0, 1, 2, offset),
+        };
+
+        // The key starts at byte 9; the old composer may put it elsewhere.
+        assert!(same_error(input, &error(14), &error(9)));
+        // The `\n` of the CRLF before it, or any other byte, is wrong.
+        assert!(!same_error(input, &error(14), &error(6)));
+        assert!(!same_error(input, &error(14), &error(10)));
     }
 
     #[test]

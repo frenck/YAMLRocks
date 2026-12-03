@@ -1972,14 +1972,15 @@ mod tests {
         for (key, _) in pairs {
             signer.signature(key);
         }
+        let before = crate::key_text::node_keys_rendered();
         let texts: Vec<String> = pairs[1..]
             .iter()
             .map(|(key, _)| signer.key_text(key))
             .collect();
 
+        assert_eq!(crate::key_text::node_keys_rendered() - before, 1);
         assert!(texts.iter().all(|text| *text == texts[0]), "{texts:?}");
         assert!(texts[0].ends_with("..."), "{}", texts[0]);
-        assert_eq!(signer.alias_key_texts.len(), 1);
     }
 
     #[test]

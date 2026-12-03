@@ -58,6 +58,9 @@ pub(crate) fn node_key_text(
     resolve_timestamps: bool,
     anchors: Option<&AnchorIndex<'_>>,
 ) -> String {
+    #[cfg(test)]
+    NODE_KEYS_RENDERED.set(NODE_KEYS_RENDERED.get() + 1);
+
     let reading = Reading {
         schema,
         resolve_timestamps,
@@ -70,6 +73,20 @@ pub(crate) fn node_key_text(
         None => write_node(&mut text, key, reading, anchors),
     }
     text.finish()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many composed keys this thread put into words, so a test can tell
+    /// a key rendered once from one rendered again for every warning.
+    static NODE_KEYS_RENDERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many composed keys this thread has put into words so far. A test reads
+/// it before and after to count the rendering a check did.
+#[cfg(test)]
+pub(crate) fn node_keys_rendered() -> usize {
+    NODE_KEYS_RENDERED.get()
 }
 
 /// The node `node` stands for: the definition it refers to when it is an

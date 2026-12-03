@@ -15,6 +15,7 @@ use super::ast::{
 };
 use super::data_rules::{DataReading, DataRules};
 use super::value::plain_timestamp;
+use crate::key_text::{Aliases, WrittenTargets};
 
 /// Compose a YAML string into a rich AST that preserves all structure,
 /// including comments reattached to their nearest nodes.
@@ -478,11 +479,10 @@ struct KeySigner<'tree> {
     /// time a key holds an alias: most documents have none, and they never
     /// pay for the walk that builds it.
     anchors: Option<AnchorIndex<'tree>>,
-    /// The message text of each alias key rendered so far, by the node the
-    /// alias refers to. Every repeat of an alias key is a duplicate, and its
-    /// target can be a long scalar or a big collection, so it is rendered
-    /// once instead of once per warning.
-    alias_key_texts: HashMap<*const YamlNode, String>,
+    /// The message text of every alias target put into words so far, so a
+    /// key that repeats an alias, whole or nested, writes its target once
+    /// instead of once per warning.
+    written_targets: WrittenTargets,
 }
 
 impl<'tree> KeySigner<'tree> {
@@ -498,7 +498,7 @@ impl<'tree> KeySigner<'tree> {
             merge_key,
             document: None,
             anchors: None,
-            alias_key_texts: HashMap::new(),
+            written_targets: WrittenTargets::default(),
         }
     }
 
@@ -506,7 +506,7 @@ impl<'tree> KeySigner<'tree> {
     fn start_document(&mut self, root: &'tree YamlNode) {
         self.document = Some(root);
         self.anchors = None;
-        self.alias_key_texts.clear();
+        self.written_targets.clear();
     }
 
     /// The node the alias `alias` refers to: the nearest definition of its
@@ -526,29 +526,12 @@ impl<'tree> KeySigner<'tree> {
     /// A repeated `key` as message text, read the way it was signed: an alias
     /// shows the value it stands for. Signing a key that holds an alias built
     /// the anchor index, so it is there to read.
-    fn key_text(&mut self, key: &YamlNode) -> String {
-        let target = match &key.kind {
-            YamlNodeKind::Alias(_) => self
-                .anchors
-                .as_ref()
-                .and_then(|anchors| anchors.target(key)),
-            _ => None,
-        };
-        let address = target.map(|target| target as *const YamlNode);
-        if let Some(text) = address.and_then(|address| self.alias_key_texts.get(&address)) {
-            return text.clone();
-        }
-
-        let text = crate::key_text::node_key_text(
-            key,
-            self.schema,
-            self.resolve_timestamps,
-            self.anchors.as_ref(),
-        );
-        if let Some(address) = address {
-            self.alias_key_texts.insert(address, text.clone());
-        }
-        text
+    fn key_text(&self, key: &YamlNode) -> String {
+        let aliases = self.anchors.as_ref().map(|index| Aliases {
+            index,
+            written: &self.written_targets,
+        });
+        crate::key_text::node_key_text(key, self.schema, self.resolve_timestamps, aliases)
     }
 
     /// The signature of `node`, a mapping key or part of one.
@@ -1972,15 +1955,76 @@ mod tests {
         for (key, _) in pairs {
             signer.signature(key);
         }
-        let before = crate::key_text::node_keys_rendered();
+        let before = crate::key_text::alias_targets_written();
         let texts: Vec<String> = pairs[1..]
             .iter()
             .map(|(key, _)| signer.key_text(key))
             .collect();
 
-        assert_eq!(crate::key_text::node_keys_rendered() - before, 1);
+        assert_eq!(crate::key_text::alias_targets_written() - before, 1);
         assert!(texts.iter().all(|text| *text == texts[0]), "{texts:?}");
         assert!(texts[0].ends_with("..."), "{}", texts[0]);
+    }
+
+    #[test]
+    fn an_alias_inside_a_key_is_put_into_words_once() {
+        // The same holds for an alias nested in a collection key: each repeat
+        // of `[*k]` is a duplicate, and its target is written for the first.
+        let input = format!(
+            "&k {}: 0\n? [*k]\n: 1\n? [*k]\n: 2\n? [*k]\n: 3\n",
+            "x".repeat(200)
+        );
+        let nodes = compose(&input).expect("valid YAML");
+        let YamlNodeKind::Mapping(pairs) = &nodes[0].kind else {
+            panic!("not a mapping");
+        };
+
+        let mut signer = KeySigner::new(Schema::Yaml12, false);
+        signer.start_document(&nodes[0]);
+        for (key, _) in pairs {
+            signer.signature(key);
+        }
+        let before = crate::key_text::alias_targets_written();
+        let texts: Vec<String> = pairs[1..]
+            .iter()
+            .map(|(key, _)| signer.key_text(key))
+            .collect();
+
+        assert_eq!(crate::key_text::alias_targets_written() - before, 1);
+        assert!(texts.iter().all(|text| *text == texts[0]), "{texts:?}");
+        assert!(texts[0].starts_with("[xxx"), "{}", texts[0]);
+        assert!(texts[0].ends_with("..."), "{}", texts[0]);
+    }
+
+    #[test]
+    fn a_chain_of_aliases_is_written_no_deeper_than_the_text_reaches() {
+        // Each link nests the one before it, so the key reads as a long run
+        // of `[`. The text is full long before the chain ends, and the walk
+        // stops there instead of following every link.
+        let links = 1000;
+        let mut input = String::from("&a0 x: 0\n");
+        for link in 1..links {
+            input.push_str(&format!("? &a{link} [*a{}]\n: {link}\n", link - 1));
+        }
+        let last = format!("? [*a{}]\n: 0\n", links - 1);
+        input.push_str(&last);
+        input.push_str(&last);
+        let nodes = compose(&input).expect("valid YAML");
+        let YamlNodeKind::Mapping(pairs) = &nodes[0].kind else {
+            panic!("not a mapping");
+        };
+
+        let mut signer = KeySigner::new(Schema::Yaml12, false);
+        signer.start_document(&nodes[0]);
+        for (key, _) in pairs {
+            signer.signature(key);
+        }
+        let before = crate::key_text::alias_targets_written();
+        let text = signer.key_text(&pairs[pairs.len() - 1].0);
+
+        let cap = crate::key_text::MAX_CHARS;
+        assert!(crate::key_text::alias_targets_written() - before <= cap);
+        assert_eq!(text, format!("{}...", "[".repeat(cap)));
     }
 
     #[test]

@@ -493,12 +493,14 @@ impl<'input> Decoder<'input> {
 /// written after one, otherwise where the node starts, its properties
 /// included.
 fn key_start(event: &Event<'_>) -> Span {
-    let explicit_key = match &event.kind {
-        EventKind::Scalar { explicit_key, .. }
-        | EventKind::Alias { explicit_key, .. }
-        | EventKind::MappingStart { explicit_key, .. }
-        | EventKind::SequenceStart { explicit_key, .. } => explicit_key.as_deref(),
+    let indicators = match &event.kind {
+        EventKind::Scalar { indicators, .. }
+        | EventKind::Alias { indicators, .. }
+        | EventKind::MappingStart { indicators, .. }
+        | EventKind::SequenceStart { indicators, .. } => indicators.as_deref(),
         _ => None,
     };
-    explicit_key.copied().unwrap_or_else(|| node_start(event))
+    indicators
+        .and_then(|indicators| indicators.explicit_key)
+        .unwrap_or_else(|| node_start(event))
 }

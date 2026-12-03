@@ -357,7 +357,7 @@ def test_deep_anchored_value_survives_small_thread_stack():
 # near-maximum depth; they overflowed it before. The cases run in a subprocess
 # each, so a regression fails its own case instead of aborting pytest.
 _DEEP_ROUND_TRIP_PRELUDE = """
-import os, sys, tempfile, threading, yamlrocks
+import os, platform, sys, tempfile, threading, yamlrocks
 
 DEPTH = int(sys.argv[1])
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -365,8 +365,11 @@ RT = yamlrocks.OPT_ROUND_TRIP
 # `to_tree` nodes) recurses through CPython's deallocators and the ones PyO3
 # generates for our types. Before 3.14, CPython only defers that teardown after
 # a fixed number of levels, not by the stack left, and a 128 KB thread runs out
-# first. That is object teardown, not one of the Rust walks under test here.
-DEEP_PYTHON_OBJECTS = sys.version_info >= (3, 14)
+# first; on musl it still does on 3.15. That is object teardown, not one of the
+# Rust walks under test here.
+DEEP_PYTHON_OBJECTS = sys.version_info >= (3, 14) and (
+    sys.platform != "linux" or platform.libc_ver()[0] == "glibc"
+)
 deep_map = "".join(" " * i + "k:\\n" for i in range(DEPTH)) + " " * DEPTH + "v\\n"
 deep_seq = "".join("  " * i + "-\\n" for i in range(DEPTH)) + "  " * DEPTH + "- x\\n"
 deep_flow = "[" * DEPTH + "]" * DEPTH

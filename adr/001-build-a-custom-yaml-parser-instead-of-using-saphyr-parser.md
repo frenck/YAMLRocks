@@ -28,3 +28,10 @@
 - We must validate against the YAML test suite (300+ cases) from day one
 - We own all parser bugs (no upstream to report to)
 - Total control over the roadmap
+
+_Update (2026-12-03):_ The decision stands, but the first parser was only half
+of one: it produced a flat list of loosely shaped events, and the fast decoder
+and the round-trip composer each checked the grammar on their own. It is now a
+single pull parser that owns the grammar and the stream rules, and every reader
+builds on its events. See
+[ADR-022](022-one-pull-parser-for-every-reader.md).

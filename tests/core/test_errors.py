@@ -286,9 +286,9 @@ def test_block_mapping_entry_neighbours_still_load(src, expected, option):
 #
 # Each of these is invalid YAML, and PyYAML rejects every one. The old decoder
 # read past them and built data nobody wrote (`{a: b c: d}` loaded as
-# `{"a": "b c", None: "d"}`). The pull parser stops at the construct itself,
-# and every path reads it: `loads`, the round-trip and annotated paths, and a
-# file pulled in by `!include`.
+# `{"a": "b c", None: "d"}`). The parser stops at the construct itself, and
+# every path reads it: `loads`, the round-trip and annotated paths, and a file
+# pulled in by `!include`.
 
 MISSING_DASH = "a block sequence entry must start with '-'"
 MISSING_COMMA = "expected ',' or the end of the flow collection"

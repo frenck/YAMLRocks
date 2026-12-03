@@ -162,8 +162,7 @@ under `fuzz/`:
 | `differential_options`   | the same, under a matrix of non-default emit options                | never silently corrupt data                    |
 | `roundtrip_differential` | compose → emit → `loads`, unmodified and with scalars modified      | never silently corrupt data                    |
 | `reader_differential`    | the decoder and the round-trip composer read the same input         | accept and reject alike; read the same data    |
-| `parser_differential`    | the pull parser and composer against the old pipeline and composer  | accept and reject alike; read the same events  |
-| `decode_differential`    | the pull decoder behind `loads` against the old one, across options | accept and reject alike; build the same data   |
+| `events`                 | the parser's events, strict and lenient, and the decoder on them    | well-formed events; accept and reject alike    |
 | `include`                | `!include`/`!include_dir_*`/`!secret`/`!env_var` over a temp tree   | never panic/hang; no read escapes the base dir |
 
 ```bash
@@ -198,13 +197,13 @@ assertion on top of never crashing: a resolved `!include` or `!secret` path can
 never escape the configured base directory, so a traversal or a symlink swap is
 caught as a confinement error rather than a read outside the tree.
 
-`reader_differential` holds the two readers of the pull parser to each other.
+`reader_differential` holds the two readers of the parser to each other.
 The fast decoder behind `loads` and the round-trip composer behind
 `OPT_ROUND_TRIP`, `OPT_ANNOTATED`, includes, secrets and env vars each read the
 event stream on their own. Both must accept an input or both reject it, and when both accept,
-every document must hold the same data. The stream-level rules both readers
-enforce are shared (`src/parser/validate.rs`), so any disagreement is a
-finding, with one exception: an alias bomb. The decoder expands aliases as it
+every document must hold the same data. The grammar and the stream-level
+rules are the parser's (`src/parser/`), so any disagreement is a finding, with
+one exception: an alias bomb. The decoder expands aliases as it
 reads and gives up past its node limit, while the composer keeps an alias as a
 reference, so it accepts that document. The target also composes every input
 under the decoder's data rules (`src/roundtrip/data_rules.rs`), the way an
@@ -212,54 +211,19 @@ annotated load does, with complex keys allowed and rejected. There the
 exception goes: the composer must reject exactly what the decoder rejects, with
 the same error kind, message and position.
 
-`parser_differential` holds the pull parser (`src/parser/pull/`), the one
-behind `loads`, to the old pipeline (the old parser, the shared stream rules
-and the old fast decoder). Both must accept an input, or both reject
-it with the same message at the same position, under the strict reading and
-under PyYAML's lenient flow indentation, and the parser's events must be
-well-formed. When both accept, they must read the same events: the parser's
-events and the old parser's, read the way the decoder reads them, are both
-written out in the YAML test suite's `test.event` format and must match line
-for line (every node and its place, scalar styles and text, anchors, resolved
-tags, aliases, and explicit document markers). Two exceptions, both listed in
-`src/parser/pull/differential.rs`: the parser rejects constructs no YAML
-allows and the decoder reads past (a block sequence entry without its `-`, a
-flow entry without its `,`, a mapping key the scanner left without a mapping),
-and the decoder's alias bomb limit is not compared. The same
-comparison runs in the Rust tests over the YAML test suite (where every valid
-case must also read as the events it lists) and the curated corpus, and, on
-request, over the real-world corpus (`cargo test --lib -- --ignored
-parser_corpus`, or any other folder of YAML files named in
-`YAMLROCKS_PARSER_CORPUS`).
-
-`parser_differential` also holds the round-trip composer, which reads the
-pull parser, to the old composer, kept as the oracle on the old parser
-(`src/roundtrip/composer/`). Every way the entry points compose must build the
-same trees: every node with its spans, comments and layout details, the bytes
-the emitter writes for the stream, each document's source slice, and the same
-error under the decoder's data rules. The exceptions are the constructs the
-pull parser rejects and where a complex key is reported (where the key
-starts, as `loads` reports it). The Rust tests run it over the YAML test
-suite, the curated corpus and the snapshots, and, on request, over the
-real-world corpus too (`cargo test --release --lib -- --ignored
-composer_corpus`, or any other folder named in `YAMLROCKS_COMPOSER_CORPUS`).
-
-`decode_differential` holds the pull decoder (`src/decode/pull/`), the one
-behind `loads` and `loads_all`, to the old decoder, kept as the oracle. Both must
-accept an input and build the same documents (floats compared by their bits,
-keys in order, merge keys resolved) and the same warnings, or reject it with the
-same error kind, message and position. Each input runs under the default
-options, under every option on, and under one combination of the full option
-matrix picked by a hash of the input: the schema (1.2, 1.1, PyYAML's 1.1), the
-duplicate-key error and warning, the complex-key check, timestamps, the
-single-document rule and the 1.1 warning. The alias bomb limit is compared too.
-The one exception is the pull parser's: the constructs it rejects and the old
-decoder reads past. The Rust tests run every one of the 192 option combinations
+`events` holds the parser (`src/parser/`) to itself and to the decoder. Its
+events must be well-formed (every collection closes, a document holds one
+root, keys and values pair up) under the strict reading and under PyYAML's
+lenient flow indentation, and an input the strict reading accepts must read as
+the same events under the lenient one. The fast decoder behind `loads` must
+accept what the events accept and reject the rest with the same message at the
+same position; the only exception is the alias bomb limit, which the events
+know nothing of. The events are written out in the YAML test suite's
+`test.event` format (`src/parser/test_event.rs`), and the Rust tests hold every
+valid suite case to the events it lists. The same check runs in the Rust tests
 over the YAML test suite and the curated corpus, and, on request, over the
-real-world corpus (`cargo test --release --lib -- --ignored decode_corpus`, or
-any other folder named in `YAMLROCKS_DECODE_CORPUS`) and over every file of a
-fuzz corpus (`decode_fuzz_corpus`, with the folder in
-`YAMLROCKS_DECODE_FUZZ_CORPUS`).
+real-world corpus (`cargo test --release --lib -- --ignored events_corpus`, or
+any other folder of YAML files named in `YAMLROCKS_EVENTS_CORPUS`).
 
 [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/) builds every
 target, fuzzes the ones a pull request's code change reaches for a few minutes,
@@ -271,9 +235,8 @@ bug (it may reject malformed input with an error, but must never panic or hang);
 a `differential`, `differential_options`, or `roundtrip_differential` failure is
 a correctness bug (a document that does not survive a `dumps`/`loads` or a
 re-emit/`loads` round-trip), and a `reader_differential` failure is one too (the
-same input reads differently depending on the load path). A
-`parser_differential` failure is a bug in the pull parser or the composer, and a
-`decode_differential` failure one in the pull decoder.
+same input reads differently depending on the load path). An `events` failure
+is a bug in the parser, or in the decoder's reading of it.
 
 ## Code quality
 

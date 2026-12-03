@@ -1,27 +1,32 @@
+//! The fast decoder: YAML text to a [`Value`] tree per document, the path
+//! behind `loads` and `loads_all`.
+//!
+//! The [decoder](decoder) reads the [parser](crate::parser)'s events one at a
+//! time and builds values as it goes, with nothing buffered. The grammar and
+//! the stream rules are the parser's; what is here is building the values and
+//! the rules a load opts into. This module holds what that needs and what the
+//! round-trip composer shares with it: the [`Value`] tree, the errors, scalar
+//! resolution, the anchor table, the key rules, and merge keys.
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+mod decoder;
 pub(crate) mod key_signature;
 pub(crate) mod merge;
-pub(crate) mod pull;
 
-use crate::parser::validate::{self, MAX_DEPTH};
-use crate::parser::{Event, EventKind, ParseOptions, Parser};
+pub(crate) use decoder::decode_collecting;
+
 use crate::resolver::{ScalarKind, Schema};
 use crate::scanner::{ScalarStyle, ScanError, Span};
-use key_signature::{KeySignature, KeySigning, MappingBuilder, Node, SeenKeys, SequenceBuilder};
-use merge::{apply_merge_keys, is_merge_key};
+use key_signature::{KeySignature, SeenKeys};
+use merge::is_merge_key;
 
-/// Decode YAML input into a nested Rust value tree.
-///
-/// This is the old fast decoder: events are converted directly to `Value`
-/// nodes without building a full AST. `loads` now runs on [`pull`], and so
-/// does every check next to the round-trip composer; this one reads the old
-/// parser's grammar and stays only as the oracle the pull decoder is compared
-/// against. When `duplicate_keys_error` is set,
-/// a mapping containing the same key twice is rejected with a [`DecodeError`]
-/// instead of silently keeping the last value.
-pub fn decode_with(
+/// Decode `input` under `schema`, with every opt-in check and diagnostic off
+/// but the two named here: the documents only, for a test that has no use for
+/// the warnings.
+#[cfg(test)]
+pub(crate) fn decode_with(
     input: &str,
     schema: Schema,
     duplicate_keys_error: bool,
@@ -51,109 +56,6 @@ pub struct WarnOptions {
     pub yaml_1_1: bool,
 }
 
-/// Like [`decode_with`], but also returns the non-fatal diagnostics selected by
-/// `warn` (duplicate keys, 1.1-only syntax), for the caller to emit through
-/// Python logging. The warning list is empty unless a `warn` field is set.
-///
-/// With `single_document` set, a stream holding more than one document is
-/// rejected at the start of the second one, the way PyYAML's `safe_load` does,
-/// instead of the extra documents being decoded and then silently ignored.
-pub fn decode_collecting(
-    input: &str,
-    schema: Schema,
-    duplicate_keys_error: bool,
-    reject_complex_keys: bool,
-    resolve_timestamps: bool,
-    single_document: bool,
-    warn: WarnOptions,
-) -> Result<(Vec<Value<'_>>, Vec<String>), DecodeError> {
-    let mut parser = Parser::new(input).with_options(ParseOptions::for_schema(schema));
-    let mut events = match parser.parse_all() {
-        Ok(events) => events,
-        Err(e) => {
-            let scan_error = DecodeError::from(e);
-            return Err(if single_document {
-                extra_document_before(input, schema, scan_error)
-            } else {
-                scan_error
-            });
-        }
-    };
-
-    let mut decoder = Decoder::new(schema);
-    decoder.key_rules = KeyRules {
-        reading: crate::key_text::Reading {
-            schema,
-            resolve_timestamps,
-        },
-        duplicate_keys_error,
-        duplicate_keys_warn: warn.duplicate_keys,
-        reject_complex_keys,
-    };
-    decoder.signing = KeySigning::new(decoder.key_rules.checks_duplicates());
-    decoder.resolve_timestamps = resolve_timestamps;
-    decoder.single_document = single_document;
-    decoder.yaml_11_warn = warn.yaml_1_1;
-    // The decoder moves each scalar's text straight out of its event into the
-    // value tree as it goes, so it borrows the events mutably; there is no
-    // separate pre-pass copying scalar texts into a side table.
-    let mut documents = decoder.decode_stream(&mut events)?;
-    // The merge post-pass walks the whole tree; skip it unless a `<<` was seen.
-    if decoder.saw_merge {
-        for document in &mut documents {
-            apply_merge_keys(document);
-        }
-    }
-    Ok((documents, decoder.warnings))
-}
-
-/// The error a single-document load reports when the scan failed: the extra
-/// document, if one started before the scan error, otherwise the scan error.
-///
-/// The stream is scanned in full before it is decoded, so a syntax error inside
-/// a second document would otherwise win over the extra-document error. PyYAML
-/// reads lazily and stops at the second document. To match it, decode just the
-/// events that scanned cleanly (closed with a stream end where the error hit)
-/// and let the decoder's own boundary logic decide. Only runs on this error
-/// path, so a successful load pays nothing for it.
-fn extra_document_before(input: &str, schema: Schema, scan_error: DecodeError) -> DecodeError {
-    let mut parser = Parser::new(input).with_options(ParseOptions::for_schema(schema));
-    let mut events = Vec::new();
-    while let Ok(event) = parser.next_event() {
-        events.push(event);
-    }
-    events.push(Event::new(EventKind::StreamEnd, scan_error.span));
-
-    let mut decoder = Decoder::new(schema);
-    decoder.single_document = true;
-    match decoder.decode_stream(&mut events) {
-        Err(error) if error.kind == DecodeErrorKind::ExtraDocument => error,
-        Err(_) => scan_error,
-        // Only the error counts. The document read on the way can be as deep
-        // as the nesting cap, so it drops without recursing.
-        Ok(documents) => {
-            documents
-                .into_iter()
-                .for_each(crate::stack::drop_value_tree);
-            scan_error
-        }
-    }
-}
-
-/// Whether an event opens a node (a scalar, alias, collection, or the tag or
-/// anchor in front of one), as opposed to a structural marker.
-fn starts_node(kind: &EventKind<'_>) -> bool {
-    matches!(
-        kind,
-        EventKind::Scalar(..)
-            | EventKind::Alias(_)
-            | EventKind::Anchor(_)
-            | EventKind::Tag(_)
-            | EventKind::MappingStart { .. }
-            | EventKind::SequenceStart { .. }
-    )
-}
-
 /// Whether a tag is an application-defined (custom) tag rather than one of the
 /// YAML core-schema tags. The core tags are the secondary shorthand (`!!str`)
 /// and the `tag:yaml.org,2002:` URIs; a local `!foo` tag or any other URI (such
@@ -171,21 +73,6 @@ pub(crate) fn canonical_tag(tag: &str) -> &str {
     tag.strip_prefix("!<")
         .and_then(|inner| inner.strip_suffix('>'))
         .unwrap_or(tag)
-}
-
-/// Move ownership of the scalar text out of the `Scalar` event at `pos`, leaving
-/// the event's text empty. The decoder calls this exactly once as it consumes a
-/// scalar, handing the string straight to a `Value::String` without a copy.
-///
-/// The caller has just matched the event at `pos` as a scalar, so the non-scalar
-/// arm is unreachable; it panics rather than returning an empty string, so a
-/// future caller that breaks that invariant fails loudly instead of silently
-/// decoding the wrong event as `""`.
-fn take_scalar<'input>(events: &mut [Event<'input>], pos: usize) -> Cow<'input, str> {
-    match &mut events[pos].kind {
-        EventKind::Scalar(text, _) => std::mem::take(text),
-        other => unreachable!("take_scalar called on a non-scalar event: {other:?}"),
-    }
 }
 
 /// How far a value tree reaches: its node count, which bounds alias
@@ -454,77 +341,6 @@ pub(crate) fn complex_key(collection: &str, span: Span) -> DecodeError {
     }
 }
 
-/// Extract the (handle, prefix) a `%TAG` directive defines, if the text is a
-/// well-formed `%TAG` directive. Returns `None` for any other directive.
-pub(crate) fn tag_directive_handle(text: &str) -> Option<(String, String)> {
-    let mut parts = text.split_whitespace();
-    if parts.next() != Some("TAG") {
-        return None;
-    }
-    let handle = parts.next()?;
-    let prefix = parts.next()?;
-    // A tag handle is `!`, `!!`, or `!name!`: it starts and ends with `!`.
-    if handle.starts_with('!') && handle.ends_with('!') {
-        Some((handle.to_owned(), prefix.to_owned()))
-    } else {
-        None
-    }
-}
-
-/// The named handle a node tag uses (`!name!suffix` -> `!name!`), if any. The
-/// default primary (`!`) and secondary (`!!`) handles and verbatim tags
-/// (`!<...>`) are always resolvable and return `None`.
-pub(crate) fn named_tag_handle(tag: &str) -> Option<&str> {
-    let rest = tag.strip_prefix('!')?;
-    // `!!...` is the secondary handle; `!<...>` is verbatim; neither is a named
-    // handle needing a `%TAG` definition.
-    if rest.starts_with('!') || rest.starts_with('<') {
-        return None;
-    }
-    // A named handle has a closing `!` before the suffix (`!name!suffix`).
-    let end = rest.find('!')?;
-    Some(&tag[..end + 2])
-}
-
-/// The `%TAG` handles one document defines (`!`, `!!` or `!name!`), each to
-/// the prefix it expands to. A handle is in scope for that document only.
-pub(crate) type TagHandles = HashMap<String, String>;
-
-/// Expand a tag as written against its document's `%TAG` handles, giving the
-/// tag it names. This is the one rule both readers resolve a tag by.
-///
-/// The secondary handle `!!` expands to `tag:yaml.org,2002:` unless a
-/// directive redefines it, so `!!int` is the core int tag normally but an
-/// application tag under `%TAG !! tag:example.com,2000:`. A named handle
-/// (`!e!int`) and the primary handle (`!int`) expand only when a directive
-/// defines them. A verbatim `!<...>` tag, and anything no directive applies
-/// to, comes back unchanged.
-pub(crate) fn expand_tag(tag: &str, handles: &TagHandles) -> String {
-    // Verbatim tags are already resolved.
-    if tag.starts_with("!<") {
-        return tag.to_owned();
-    }
-    if let Some(suffix) = tag.strip_prefix("!!") {
-        return match handles.get("!!") {
-            Some(prefix) => format!("{prefix}{suffix}"),
-            None => format!("tag:yaml.org,2002:{suffix}"),
-        };
-    }
-    if let Some(handle) = named_tag_handle(tag) {
-        if let Some(prefix) = handles.get(handle) {
-            let suffix = &tag[handle.len()..];
-            return format!("{prefix}{suffix}");
-        }
-    }
-    // A primary `!foo` tag expands only if `!` was redefined.
-    if let Some(suffix) = tag.strip_prefix('!') {
-        if let Some(prefix) = handles.get("!") {
-            return format!("{prefix}{suffix}");
-        }
-    }
-    tag.to_owned()
-}
-
 /// The error for an alias whose anchor is not defined (yet) in its document.
 fn unknown_alias(name: &str, span: Span) -> DecodeError {
     DecodeError {
@@ -731,738 +547,6 @@ impl KeyRules {
             _ => return Ok(()),
         };
         crate::stack::release_on_error(Err(complex_key(kind, span)), [key, value])
-    }
-}
-
-struct Decoder<'input> {
-    /// The scalar-resolution schema (1.2, 1.1, or 1.1-PyYAML).
-    schema: Schema,
-    /// The anchors of the current document.
-    anchors: Anchors<'input>,
-    /// The opt-in duplicate-key and complex-key checks.
-    key_rules: KeyRules,
-    /// Signs the keys the duplicate-key check compares, as they are decoded.
-    signing: KeySigning,
-    /// Resolve a plain, untagged scalar matching a timestamp shape to a
-    /// date/datetime (`OPT_TIMESTAMPS` or `OPT_PYYAML_COMPAT`), rather than a
-    /// string. Off by default (YAML 1.2 has no implicit timestamp type).
-    resolve_timestamps: bool,
-    /// Reject a second document in the stream (`OPT_PYYAML_COMPAT`), rather than
-    /// decoding it for a caller that only keeps the first.
-    single_document: bool,
-    /// Collect a diagnostic for each plain scalar whose 1.1 and 1.2 types differ
-    /// (1.1-only syntax), for a migration to surface. Already gated on 1.1 mode
-    /// by the caller.
-    yaml_11_warn: bool,
-    /// Non-fatal diagnostics gathered during decode (duplicate keys, 1.1-only
-    /// syntax), surfaced to the caller to emit through Python logging.
-    warnings: Vec<String>,
-    /// Tag handles (`!`, `!!`, `!name!`) to their prefixes, as defined by `%TAG`
-    /// directives for the document currently being decoded. Reset at each
-    /// document boundary, since a directive applies only to the document it
-    /// introduces. Used both to expand shorthand tags and to reject undefined
-    /// named handles.
-    tag_handles: TagHandles,
-    /// Whether a merge key (`<<`) was produced anywhere in the stream. The merge
-    /// post-pass walks the whole value tree, so skip it entirely when no document
-    /// used a merge key, which is the common case.
-    saw_merge: bool,
-    pos: usize,
-    depth: usize,
-    nodes: usize,
-}
-
-impl<'input> Decoder<'input> {
-    fn new(schema: Schema) -> Self {
-        Self {
-            schema,
-            anchors: Anchors::default(),
-            key_rules: KeyRules::default(),
-            signing: KeySigning::default(),
-            resolve_timestamps: false,
-            single_document: false,
-            yaml_11_warn: false,
-            warnings: Vec::new(),
-            tag_handles: HashMap::new(),
-            saw_merge: false,
-            pos: 0,
-            depth: 0,
-            nodes: 0,
-        }
-    }
-
-    /// Add a pair to `mapping`, its key checked for a repeat. See
-    /// [`MappingBuilder::push_checked`].
-    #[inline]
-    fn push_checked_pair(
-        &mut self,
-        mapping: &mut MappingBuilder<'input>,
-        key: Node<'input>,
-        value: Node<'input>,
-        span: Span,
-    ) -> Result<(), DecodeError> {
-        mapping.push_checked(
-            self.key_rules,
-            &self.signing,
-            key,
-            value,
-            span,
-            &mut self.warnings,
-        )
-    }
-
-    /// `node`, or a null one when the node is not written.
-    #[inline(always)]
-    fn or_null(&mut self, node: Option<Node<'input>>) -> Node<'input> {
-        node.unwrap_or_else(|| self.signing.null())
-    }
-
-    /// Decode a mapping key the duplicate-key check compares, signed for it.
-    #[inline(always)]
-    fn decode_key(
-        &mut self,
-        events: &mut [Event<'input>],
-        allow_indentless_seq: bool,
-    ) -> Result<Node<'input>, DecodeError> {
-        let outer = self.signing.start_key();
-        // A key that is not written is null, signed as such while still
-        // inside the key.
-        let key = self
-            .decode_node(events, allow_indentless_seq)
-            .map(|key| self.or_null(key));
-        self.signing.end_key(outer);
-        key
-    }
-
-    /// See [`KeyRules::reject_complex_key`].
-    fn reject_complex_key(
-        &self,
-        key: &mut Node<'input>,
-        value: &mut Node<'input>,
-        span: Span,
-    ) -> Result<(), DecodeError> {
-        self.key_rules
-            .reject_complex_key(&mut key.value, &mut value.value, span)
-    }
-
-    /// Account for `count` newly created nodes, erroring if the budget is
-    /// exceeded.
-    fn charge_nodes(&mut self, count: usize, span: Span) -> Result<(), DecodeError> {
-        self.nodes = self.nodes.saturating_add(count);
-        if self.nodes > MAX_NODES {
-            return Err(too_many_nodes(span));
-        }
-        Ok(())
-    }
-
-    fn decode_stream(
-        &mut self,
-        events: &mut [Event<'input>],
-    ) -> Result<Vec<Value<'input>>, DecodeError> {
-        let mut documents = Vec::new();
-        match self.decode_documents(events, &mut documents) {
-            Ok(()) => Ok(documents),
-            Err(error) => {
-                // A document decoded before the error can be as deep as the
-                // nesting cap, and no guard covers the stack out here, so it
-                // drops without recursing.
-                documents
-                    .into_iter()
-                    .for_each(crate::stack::drop_value_tree);
-                Err(error)
-            }
-        }
-    }
-
-    /// Decode each document of the stream into `documents`, up to the end or
-    /// the first error.
-    fn decode_documents(
-        &mut self,
-        events: &mut [Event<'input>],
-        documents: &mut Vec<Value<'input>>,
-    ) -> Result<(), DecodeError> {
-        while self.pos < events.len() {
-            let event = &events[self.pos];
-            match &event.kind {
-                EventKind::StreamStart => {
-                    self.pos += 1;
-                }
-                EventKind::StreamEnd => {
-                    self.pos += 1;
-                }
-                EventKind::DocumentEnd => {
-                    self.pos += 1;
-                }
-                EventKind::DocumentStart => {
-                    self.reject_another_document(documents, event.span)?;
-                    self.pos += 1;
-                    // An explicit `---` always introduces a document, even an
-                    // empty one: a lone or trailing `---` yields a null document
-                    // (matching PyYAML's `safe_load_all`), so document count is a
-                    // reliable signal (e.g. distinguishing a config from
-                    // frontmatter-plus-empty-config).
-                    let value = self
-                        .decode_node(events, false)?
-                        .map_or(Value::Null, |node| node.value);
-                    documents.push(value);
-                    validate::expect_document_boundary(events, self.pos)?;
-                    // A `%TAG` handle goes out of scope at the document's end.
-                    self.tag_handles.clear();
-                    // Anchors do not span documents: an `&a` defined in one
-                    // document must not be resolvable by an `*a` in the next.
-                    // Clearing here turns such a cross-document reference into the
-                    // "unknown alias" error it should be (matching the spec).
-                    self.anchors.clear();
-                    // Skip DocumentEnd if present.
-                    if self.pos < events.len()
-                        && matches!(events[self.pos].kind, EventKind::DocumentEnd)
-                    {
-                        self.pos += 1;
-                    }
-                }
-                EventKind::Directive(_) => {
-                    // A directive run opens the next document, so that is where
-                    // a single-document load reports the extra one.
-                    self.reject_another_document(documents, event.span)?;
-                    let run = validate::directive_run(events, self.pos)?;
-                    self.tag_handles = run.tag_handles;
-                    self.pos = run.end;
-                }
-                _ => {
-                    // Implicit document.
-                    let start_pos = self.pos;
-                    // A bare document after a `...` marker. Checked before its
-                    // content is decoded, so an error inside it (an unknown
-                    // alias, say) cannot win over the extra-document error.
-                    if starts_node(&events[start_pos].kind) {
-                        self.reject_another_document(documents, events[start_pos].span)?;
-                    }
-                    if let Some(node) = self.decode_node(events, false)? {
-                        documents.push(node.value);
-                        validate::expect_document_boundary(events, self.pos)?;
-                    }
-                    self.tag_handles.clear();
-                    // Anchors do not span documents (same as the explicit `---`
-                    // arm above): an `&a` in this implicit document must not be
-                    // resolvable by an `*a` in the next, or a cross-document
-                    // reference silently resolves instead of raising.
-                    self.anchors.clear();
-                    // `decode_node` returns `None` without consuming on a bare
-                    // terminator (e.g. a leading `...`); force progress so the
-                    // stream loop always terminates.
-                    if self.pos <= start_pos {
-                        self.pos += 1;
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// In single-document mode, reject a document that would follow one already
-    /// decoded.
-    fn reject_another_document(
-        &self,
-        documents: &[Value<'input>],
-        span: Span,
-    ) -> Result<(), DecodeError> {
-        if !self.single_document || documents.is_empty() {
-            return Ok(());
-        }
-
-        Err(extra_document(span))
-    }
-
-    /// Decode a node, enforcing the recursion-depth limit around the actual work
-    /// in [`decode_node_inner`]. `allow_indentless_seq` is set only when the node
-    /// sits in a mapping-value position, where a block sequence may be written at
-    /// the
-    /// key's own indent with no `SequenceStart` of its own (`k:\n- a`). In every
-    /// other position (a sequence entry, a key, the document root) a bare
-    /// `SequenceEntry` belongs to an enclosing sequence, so it must not be
-    /// absorbed here: a tagged empty entry like `- !!str` followed by a sibling
-    /// `-` is an empty scalar, not a nested sequence.
-    fn decode_node(
-        &mut self,
-        events: &mut [Event<'input>],
-        allow_indentless_seq: bool,
-    ) -> Result<Option<Node<'input>>, DecodeError> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            let span = events.get(self.pos).map(|e| e.span).unwrap_or_default();
-            self.depth -= 1;
-            return Err(validate::nesting_too_deep(span).into());
-        }
-        // Grow the native stack if it is running low, so deeply nested input
-        // (bounded above by `MAX_DEPTH`) cannot overflow a small thread stack
-        // before the cap fires. See [`crate::stack`]. Checking the remaining
-        // stack costs a TLS lookup, so guard every eighth level rather than
-        // every one: eight decode frames stay far below the guard's `RED_ZONE`
-        // headroom, keeping the overflow invariant intact. `depth` was already
-        // incremented above, so the root sits at 1 and the `== 1` arm guards
-        // it immediately, then every eighth level after (9, 17, ...).
-        let result = if self.depth & 7 == 1 {
-            crate::stack::guard(|| self.decode_node_inner(events, allow_indentless_seq))
-        } else {
-            self.decode_node_inner(events, allow_indentless_seq)
-        };
-        self.depth -= 1;
-        result
-    }
-
-    fn decode_node_inner(
-        &mut self,
-        events: &mut [Event<'input>],
-        allow_indentless_seq: bool,
-    ) -> Result<Option<Node<'input>>, DecodeError> {
-        if self.pos >= events.len() {
-            return Ok(None);
-        }
-
-        let mut current_tag: Option<String> = None;
-        let mut current_anchor: Option<String> = None;
-
-        // Consume tag and anchor events
-        loop {
-            if self.pos >= events.len() {
-                return Ok(None);
-            }
-            match &events[self.pos].kind {
-                EventKind::Tag(tag) => {
-                    validate::check_tag_handle(tag, &self.tag_handles, events[self.pos].span)?;
-                    current_tag = Some(expand_tag(tag, &self.tag_handles));
-                    self.pos += 1;
-                }
-                EventKind::Anchor(name) => {
-                    // A node can carry only one anchor; two consumed here (with
-                    // no intervening node) is invalid (`&a\n&b value`).
-                    if current_anchor.is_some() {
-                        return Err(validate::two_anchors(events[self.pos].span).into());
-                    }
-                    current_anchor = Some(name.clone());
-                    self.pos += 1;
-                }
-                _ => break,
-            }
-        }
-
-        if self.pos >= events.len() {
-            return Ok(None);
-        }
-
-        // A tag whose node turns out to be empty (`foo: !!str,`, `!!str : bar`)
-        // applies to an empty scalar: `!!str` yields "", others null. The
-        // terminator that follows is left for the enclosing collection.
-        if let Some(tag) = &current_tag {
-            let is_node = matches!(
-                events[self.pos].kind,
-                EventKind::Scalar(..)
-                    | EventKind::MappingStart { .. }
-                    | EventKind::SequenceStart { .. }
-                    | EventKind::Alias(..)
-            ) || (allow_indentless_seq
-                && matches!(events[self.pos].kind, EventKind::SequenceEntry));
-            if !is_node {
-                let value = tagged_empty_node(self.schema, tag, &mut self.saw_merge);
-                if let Some(anchor) = current_anchor {
-                    self.anchors.bind(anchor, &value);
-                }
-                return Ok(Some(self.signing.node(value)));
-            }
-        }
-
-        let event = &events[self.pos];
-        let node = match &event.kind {
-            EventKind::Scalar(_, style) => {
-                let style = *style;
-                let pos = self.pos;
-                self.pos += 1;
-                // Take ownership of the scanned text; classify the type without
-                // re-allocating, then move the text straight into the string
-                // case instead of cloning it.
-                let text = take_scalar(events, pos);
-                let tag = current_tag.as_deref();
-                if self.yaml_11_warn {
-                    let span = events[pos].span;
-                    if let Some(warning) = yaml_11_warning(self.schema, &text, style, tag, span) {
-                        self.warnings.push(warning);
-                    }
-                }
-                let value = resolve_scalar(
-                    self.schema,
-                    self.resolve_timestamps,
-                    text,
-                    style,
-                    tag,
-                    &mut self.saw_merge,
-                );
-                self.signing.node(value)
-            }
-
-            EventKind::MappingStart { flow } => {
-                let flow = *flow;
-                self.pos += 1;
-                let mapping = self.decode_mapping(events, flow)?;
-                self.signing.tagged(current_tag.as_deref(), mapping)
-            }
-
-            EventKind::SequenceStart { flow } => {
-                let flow = *flow;
-                self.pos += 1;
-                let sequence = self.decode_sequence(events, flow)?;
-                self.signing.tagged(current_tag.as_deref(), sequence)
-            }
-
-            EventKind::Alias(name) => {
-                let span = event.span;
-                // An alias is a bare reference; it cannot carry its own anchor
-                // or tag (`&b *a` / `!t *a` are invalid).
-                if current_anchor.is_some() || current_tag.is_some() {
-                    return Err(validate::alias_with_properties(span).into());
-                }
-                self.pos += 1;
-                // Measure the expansion *before* cloning, so a "billion laughs"
-                // bomb is rejected without first allocating the oversized copy.
-                let Some(size) = self.anchors.size(name) else {
-                    return Err(unknown_alias(name, span));
-                };
-                self.charge_nodes(size, span)?;
-                let value = self.anchors.copy(name).expect("anchor present");
-                self.signing.node(value)
-            }
-
-            EventKind::SequenceEntry if allow_indentless_seq => {
-                // A block sequence value may sit at the same indent as its key
-                // (no preceding SequenceStart), so build it here. Only in a
-                // mapping-value position: elsewhere a bare `SequenceEntry` is a
-                // sibling of an enclosing sequence and falls through below.
-                let sequence = self.decode_block_sequence(events)?;
-
-                // A tag before it (`k: !Sub\n- a`) belongs to this sequence,
-                // exactly as on the indented spelling, so a custom tag wraps it
-                // here too or a tag handler would never see it.
-                self.signing.tagged(current_tag.as_deref(), sequence)
-            }
-
-            // A bare `Key` here means an empty value followed by a sibling key
-            // at the same indent (a nested mapping is always preceded by
-            // `MappingStart`). The value is null; do not consume the key. A
-            // `Value` marks a `:` separator, so meeting one while decoding a
-            // node means that node (an empty key like `{: 1}` or `{? : 1}`, or
-            // an empty value) is null; leave the `:` for the caller to consume,
-            // otherwise the following scalar would be misread as this node. The
-            // collection-end markers are likewise not nodes, returning without
-            // consuming lets the enclosing collection see its own terminator
-            // rather than silently swallowing it.
-            // A bare `SequenceEntry` reaches here only when it is *not* a
-            // mapping-value indentless sequence (the guarded arm above): it is a
-            // sibling of an enclosing sequence, so this node is empty. Leave the
-            // marker unconsumed for that sequence's loop. A `FlowEntry` (the `,`
-            // in `[a: , b]` or `[&a , b]`) likewise ends an empty node; skipping
-            // it would make the next entry this node's value.
-            EventKind::SequenceEntry
-            | EventKind::FlowEntry
-            | EventKind::Key { .. }
-            | EventKind::Value
-            | EventKind::StreamEnd
-            | EventKind::DocumentEnd
-            | EventKind::DocumentStart
-            | EventKind::SequenceEnd
-            | EventKind::MappingEnd
-            | EventKind::BlockEnd => {
-                // An anchor on an empty node (`a: &x` then `b: *x`) still binds,
-                // and the node exists: it is null. Return it as such, so an
-                // enclosing sequence keeps the item (`- &a` and `[&a , b]` are
-                // null entries, not missing ones), as with a tag on an empty
-                // node above.
-                if let Some(anchor) = current_anchor {
-                    self.anchors.bind(anchor, &Value::Null);
-                    return Ok(Some(self.signing.null()));
-                }
-                return Ok(None);
-            }
-
-            _ => {
-                self.pos += 1;
-                return self.decode_node(events, allow_indentless_seq);
-            }
-        };
-
-        if let Some(anchor) = current_anchor {
-            self.anchors.bind(anchor, &node.value);
-        }
-
-        Ok(Some(node))
-    }
-
-    fn decode_mapping(
-        &mut self,
-        events: &mut [Event<'input>],
-        flow: bool,
-    ) -> Result<Node<'input>, DecodeError> {
-        let mut mapping = MappingBuilder::new();
-
-        loop {
-            if self.pos >= events.len() {
-                break;
-            }
-
-            match &events[self.pos].kind {
-                EventKind::MappingEnd | EventKind::BlockEnd => {
-                    self.pos += 1;
-                    break;
-                }
-                EventKind::FlowEntry => {
-                    self.pos += 1;
-                }
-                EventKind::Key { explicit } => {
-                    // An explicit `?` key may be a block collection, and like a
-                    // mapping value its sequence may sit at the `?`'s own indent
-                    // (`?\n- a\n:\n- b`, test-suite case 6PBE).
-                    let allow_indentless_seq = *explicit;
-                    let key_span = events[self.pos].span;
-                    self.pos += 1;
-                    let mut key = self.decode_key(events, allow_indentless_seq)?;
-
-                    // Only a `:` introduces a value. Without one the value is
-                    // null (`? a` alone), and whatever follows is the next
-                    // entry, checked as such, not this key's value.
-                    let mut val = if self.pos < events.len()
-                        && matches!(events[self.pos].kind, EventKind::Value)
-                    {
-                        self.pos += 1;
-                        let val = self.decode_node(events, true);
-                        let val = crate::stack::release_on_error(val, [&mut key.value])?;
-                        self.or_null(val)
-                    } else {
-                        self.signing.null()
-                    };
-                    self.reject_complex_key(&mut key, &mut val, key_span)?;
-                    self.push_checked_pair(&mut mapping, key, val, key_span)?;
-                }
-                EventKind::StreamEnd | EventKind::DocumentEnd | EventKind::DocumentStart => {
-                    break;
-                }
-                _ => {
-                    let start_pos = self.pos;
-                    let key_span = events[self.pos].span;
-                    // In a block mapping, an entry without a `Key` marker can
-                    // only be an empty key (`: value`); anything else lacks its
-                    // `:`. A flow mapping allows a key alone (`{a, b}`).
-                    if !flow {
-                        crate::parser::check_unkeyed_block_entry(events, self.pos)?;
-                    }
-                    let mut key = self.decode_key(events, false)?;
-                    let has_value = self.pos < events.len()
-                        && matches!(events[self.pos].kind, EventKind::Value);
-                    if has_value {
-                        self.pos += 1;
-                    }
-                    // A flow-mapping entry with a key but no `:` (`{a, b}`) has a
-                    // null value. Only decode a value node when a `:` introduced
-                    // one; otherwise decoding here would wrongly consume the next
-                    // entry as this key's value.
-                    let mut val = if has_value {
-                        let val = self.decode_node(events, true);
-                        let val = crate::stack::release_on_error(val, [&mut key.value])?;
-                        self.or_null(val)
-                    } else {
-                        self.signing.null()
-                    };
-                    self.reject_complex_key(&mut key, &mut val, key_span)?;
-                    self.push_checked_pair(&mut mapping, key, val, key_span)?;
-                    if self.pos <= start_pos {
-                        break;
-                    }
-                }
-            }
-        }
-
-        Ok(mapping.finish(&mut self.signing))
-    }
-
-    fn decode_sequence(
-        &mut self,
-        events: &mut [Event<'input>],
-        flow: bool,
-    ) -> Result<Node<'input>, DecodeError> {
-        let mut sequence = SequenceBuilder::new();
-
-        loop {
-            if self.pos >= events.len() {
-                break;
-            }
-
-            match &events[self.pos].kind {
-                EventKind::SequenceEnd | EventKind::BlockEnd => {
-                    self.pos += 1;
-                    break;
-                }
-                EventKind::SequenceEntry | EventKind::FlowEntry => {
-                    self.pos += 1;
-                    if let Some(item) = self.decode_sequence_item(events, flow)? {
-                        sequence.push(item);
-                    }
-                }
-                EventKind::MappingEnd => {
-                    self.pos += 1;
-                    break;
-                }
-                EventKind::StreamEnd | EventKind::DocumentEnd | EventKind::DocumentStart => {
-                    break;
-                }
-                _ => {
-                    // A bare node with no entry marker: the first element of a
-                    // flow sequence, or (for block sequences) content the
-                    // scanner attached here (multiline scalars, tab separation).
-                    let start_pos = self.pos;
-                    if let Some(item) = self.decode_sequence_item(events, flow)? {
-                        sequence.push(item);
-                    } else {
-                        break;
-                    }
-                    if self.pos <= start_pos {
-                        break;
-                    }
-                }
-            }
-        }
-
-        Ok(sequence.finish(&mut self.signing))
-    }
-
-    /// Decode one sequence element. In a flow sequence, `key: value` is a
-    /// single-pair mapping (`[a: b]` is `[{a: b}]`), so a `:` following the node
-    /// is consumed and the pair wrapped in a mapping.
-    fn decode_sequence_item(
-        &mut self,
-        events: &mut [Event<'input>],
-        flow: bool,
-    ) -> Result<Option<Node<'input>>, DecodeError> {
-        // An empty block entry (the next event is a sibling `-` or the
-        // sequence's end) is null. Returning here keeps `decode_node` from
-        // absorbing the sibling `-` as a nested sequence (`- # empty\n- b`).
-        if !flow
-            && self.pos < events.len()
-            && matches!(
-                events[self.pos].kind,
-                EventKind::SequenceEntry
-                    | EventKind::SequenceEnd
-                    | EventKind::MappingEnd
-                    | EventKind::BlockEnd
-            )
-        {
-            return Ok(Some(self.signing.null()));
-        }
-        // A `Key` marker (the scanner's detection of `[a: b]` or an explicit
-        // `[? a : b]`) introduces a single-pair mapping element.
-        if flow && self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Key { .. })
-        {
-            let key_span = events[self.pos].span;
-            self.pos += 1;
-            let key = self.decode_node(events, false)?;
-            let mut key = self.or_null(key);
-            if self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Value) {
-                self.pos += 1;
-            }
-            let val = self.decode_node(events, false);
-            let val = crate::stack::release_on_error(val, [&mut key.value])?;
-            let mut val = self.or_null(val);
-            self.reject_complex_key(&mut key, &mut val, key_span)?;
-            return Ok(Some(self.signing.single_pair(key, val)));
-        }
-        let key_span = events.get(self.pos).map(|e| e.span).unwrap_or_default();
-        // An implicit single-pair mapping whose key is empty (`[: v]`): the `:`
-        // has no preceding node, so `decode_node` stops on the `Value` without
-        // consuming it. The key is null and the `Value` branch below builds the
-        // pair. Distinguish this from a genuine end (where `decode_node` also
-        // returns `None`) by checking for the `Value` marker first.
-        let mut key =
-            if flow && self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Value)
-            {
-                self.signing.null()
-            } else {
-                match self.decode_node(events, false)? {
-                    Some(key) => key,
-                    None => return Ok(None),
-                }
-            };
-        // Implicit single-pair mapping with no `Key` marker (e.g. an anchored
-        // key `[&c c: d]`): a `:` follows the node.
-        if flow && self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Value) {
-            self.pos += 1;
-            let val = self.decode_node(events, false);
-            let val = crate::stack::release_on_error(val, [&mut key.value])?;
-            let mut val = self.or_null(val);
-            self.reject_complex_key(&mut key, &mut val, key_span)?;
-            return Ok(Some(self.signing.single_pair(key, val)));
-        }
-        Ok(Some(key))
-    }
-
-    fn decode_block_sequence(
-        &mut self,
-        events: &mut [Event<'input>],
-    ) -> Result<Node<'input>, DecodeError> {
-        let mut sequence = SequenceBuilder::new();
-
-        loop {
-            if self.pos >= events.len() {
-                break;
-            }
-
-            match &events[self.pos].kind {
-                EventKind::SequenceEntry => {
-                    self.pos += 1;
-                    // An empty entry (next is a sibling `-`, the end, or a sibling
-                    // mapping key) is null, not a nested node absorbing it. `Key`
-                    // belongs here for the indentless case: an empty entry whose
-                    // sibling mapping key sits at the sequence's own column dedents
-                    // straight to a `Key` with no `BlockEnd` (the sequence shares
-                    // the mapping's level), e.g. `9:\n-\nq:` is `{9: [null], q: null}`.
-                    // `Value` is the same case with an empty sibling key, which the
-                    // scanner gives no `Key` token: `k:\n-\n: v` is
-                    // `{k: [null], null: v}`. A non-empty `- key: val` or `- : val`
-                    // entry opens with `MappingStart`, not a bare `Key` or `Value`,
-                    // so this never swallows real content.
-                    if self.pos < events.len()
-                        && matches!(
-                            events[self.pos].kind,
-                            EventKind::SequenceEntry
-                                | EventKind::SequenceEnd
-                                | EventKind::MappingEnd
-                                | EventKind::BlockEnd
-                                | EventKind::Key { .. }
-                                | EventKind::Value
-                        )
-                    {
-                        sequence.push(self.signing.null());
-                    } else if let Some(item) = self.decode_node(events, false)? {
-                        sequence.push(item);
-                    }
-                }
-                EventKind::BlockEnd => {
-                    // An implicit block sequence (no `SequenceStart` of its own)
-                    // sits at the same indent as its parent mapping key, so it
-                    // shares that mapping's block level: the `BlockEnd` ending the
-                    // level belongs to the mapping. Break without consuming it, so
-                    // the enclosing mapping closes itself; consuming it here would
-                    // strand the mapping and mis-read a following sibling entry.
-                    break;
-                }
-                EventKind::MappingEnd => {
-                    self.pos += 1;
-                    break;
-                }
-                EventKind::StreamEnd | EventKind::DocumentEnd | EventKind::DocumentStart => {
-                    break;
-                }
-                _ => break,
-            }
-        }
-
-        Ok(sequence.finish(&mut self.signing))
     }
 }
 
@@ -1839,18 +923,6 @@ mod tests {
         assert_eq!(err.kind, DecodeErrorKind::Parse);
     }
 
-    /// The signature both decoders share.
-    type DecodeCollecting =
-        for<'input> fn(
-            &'input str,
-            Schema,
-            bool,
-            bool,
-            bool,
-            bool,
-            super::WarnOptions,
-        ) -> Result<(Vec<Value<'input>>, Vec<String>), DecodeError>;
-
     /// Decode streams that anchor a value nested to the depth cap, on a
     /// thread with a 128 KiB stack (musl's default), and check each decodes
     /// or fails as it should instead of overflowing the stack. Recording such
@@ -1859,7 +931,8 @@ mod tests {
     /// let go of such a copy, so every one of those steps is covered. So is
     /// every error that leaves a deep key or value in the decoder's hands: a
     /// value that fails, a refused key, and the single-document probe.
-    fn decodes_deep_anchors_on_a_small_stack(decode: DecodeCollecting) {
+    #[test]
+    fn deep_anchors_decode_on_a_small_stack() {
         let deep = format!("{}{}", "[".repeat(997), "]".repeat(997));
         let block = (1..998).fold(String::new(), |block, level| {
             block + &"  ".repeat(level) + "k:\n"
@@ -1938,7 +1011,7 @@ mod tests {
                     .iter()
                     .enumerate()
                     .filter(|(_, (stream, (duplicates, complex, single), valid))| {
-                        match decode(
+                        match super::decode_collecting(
                             stream,
                             Schema::Yaml12,
                             *duplicates,
@@ -1966,16 +1039,6 @@ mod tests {
     }
 
     #[test]
-    fn deep_anchors_decode_on_a_small_stack() {
-        decodes_deep_anchors_on_a_small_stack(super::decode_collecting);
-    }
-
-    #[test]
-    fn deep_anchors_decode_on_a_small_stack_with_the_pull_decoder() {
-        decodes_deep_anchors_on_a_small_stack(super::pull::decode_collecting);
-    }
-
-    #[test]
     fn reject_complex_keys_flag_rejects_collection_keys() {
         // Off by default: a complex key is accepted (FFI converts it later).
         assert!(decode_with("{a: 1}: b\n", Schema::Yaml12, false, false).is_ok());
@@ -1994,31 +1057,29 @@ mod tests {
         assert!(decode_with("k: v\n1: a\n", Schema::Yaml12, false, true).is_ok());
     }
 
-    /// Whether `input` repeats a mapping key, by the duplicate-key check of
-    /// both decoders, in error mode and in warn mode. All four must agree.
+    /// Whether `input` repeats a mapping key, by the decoder's duplicate-key
+    /// check, in error mode and in warn mode. Both must agree.
     fn repeats_a_key(input: &str, schema: Schema) -> bool {
+        let decode = super::decode_collecting;
         let warn = super::WarnOptions {
             duplicate_keys: true,
             ..Default::default()
         };
-        let mut verdicts = Vec::new();
-        for decode in [super::decode_collecting, super::pull::decode_collecting] {
-            let rejected = match decode(input, schema, true, false, true, false, warn) {
-                Ok(_) => false,
-                Err(error) if error.kind == DecodeErrorKind::DuplicateKey => true,
-                Err(error) => panic!("{input:?} failed to decode: {error:?}"),
-            };
-            let (_, warnings) = decode(input, schema, false, false, true, false, warn)
-                .unwrap_or_else(|error| panic!("{input:?} failed to decode: {error:?}"));
-            verdicts.push(rejected);
-            verdicts.push(!warnings.is_empty());
-        }
 
-        assert!(
-            verdicts.iter().all(|&verdict| verdict == verdicts[0]),
-            "{input:?}: the checks disagree: {verdicts:?}"
+        let rejected = match decode(input, schema, true, false, true, false, warn) {
+            Ok(_) => false,
+            Err(error) if error.kind == DecodeErrorKind::DuplicateKey => true,
+            Err(error) => panic!("{input:?} failed to decode: {error:?}"),
+        };
+        let (_, warnings) = decode(input, schema, false, false, true, false, warn)
+            .unwrap_or_else(|error| panic!("{input:?} failed to decode: {error:?}"));
+
+        assert_eq!(
+            rejected,
+            !warnings.is_empty(),
+            "{input:?}: error and warn mode disagree"
         );
-        verdicts[0]
+        rejected
     }
 
     #[test]
@@ -2103,30 +1164,28 @@ mod tests {
             duplicate_keys: true,
             ..Default::default()
         };
-        for decode in [super::decode_collecting, super::pull::decode_collecting] {
-            let error = decode(input, Schema::Yaml12, true, false, false, false, warn)
-                .expect_err("the key repeats");
-            assert_eq!(error.kind, DecodeErrorKind::DuplicateKey);
-            assert_eq!(error.message, "duplicate mapping key: [1.0, {a: true}]");
-            assert_eq!((error.span.line, error.span.column), (2, 0));
+        let decode = super::decode_collecting;
+        let error = decode(input, Schema::Yaml12, true, false, false, false, warn)
+            .expect_err("the key repeats");
+        assert_eq!(error.kind, DecodeErrorKind::DuplicateKey);
+        assert_eq!(error.message, "duplicate mapping key: [1.0, {a: true}]");
+        assert_eq!((error.span.line, error.span.column), (2, 0));
 
-            // Warn mode keeps both pairs, so the last value wins in the dict.
-            let (documents, warnings) =
-                decode(input, Schema::Yaml12, false, false, false, false, warn)
-                    .expect("warn mode loads it");
-            assert_eq!(
-                warnings,
-                [
-                    "duplicate mapping key '[1.0, {a: true}]' at line 3, column 1; \
-                     keeping the last value"
-                ]
-            );
-            let Value::Mapping(pairs) = &documents[0] else {
-                panic!("{documents:?}");
-            };
-            assert_eq!(pairs.len(), 2);
-            assert_eq!(pairs[1].1, s("y"));
-        }
+        // Warn mode keeps both pairs, so the last value wins in the dict.
+        let (documents, warnings) = decode(input, Schema::Yaml12, false, false, false, false, warn)
+            .expect("warn mode loads it");
+        assert_eq!(
+            warnings,
+            [
+                "duplicate mapping key '[1.0, {a: true}]' at line 3, column 1; \
+                 keeping the last value"
+            ]
+        );
+        let Value::Mapping(pairs) = &documents[0] else {
+            panic!("{documents:?}");
+        };
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[1].1, s("y"));
     }
 
     #[test]

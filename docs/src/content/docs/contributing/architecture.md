@@ -36,18 +36,28 @@ so it does no work it will throw away.
 
 ### Parser (`src/parser/`)
 
-Turns the token stream into a flat sequence of events (stream / document /
-mapping / sequence / scalar / alias start and end), each carrying a span. The
-event type lives in `event.rs`. Events are deliberately low-level and shared by
-both back ends, so neither has to re-walk tokens.
+A state machine over the scanner (`mod.rs`) that hands out one event at a
+time: stream, document, mapping and sequence start and end, scalar, and alias.
+Each event carries its span, its anchor and tag, and the indicators the
+round-trip path needs (the `?` of an explicit key, the `-` of a block sequence
+entry). The parser owns the grammar. Every collection it opens it closes, keys
+and values alternate, and an empty node is an empty plain scalar, so both back
+ends read the same well-formed events and neither checks the grammar again
+([ADR-022](https://github.com/frenck/yamlrocks/blob/main/adr/022-one-pull-parser-for-every-reader.md)).
+It never recurses per nesting level: the states to return to live on a heap
+stack.
 
-The stream-level rules both back ends enforce live in `validate.rs`: the shape
-of a `%YAML` directive, at most one `%YAML` and one `%TAG` per handle, a `---`
-after every directive run, no content after a complete document without a
-marker, tag handles in scope for their own document only, one anchor per node,
-no properties on an alias, and the nesting depth cap. Each back end calls them
-as its own walk reaches the construct, so a document that breaks one is
-rejected the same way, with the same message and position, on every load path.
+The stream-level rules live in `rules.rs` and are checked by the parser as it
+reaches each construct: the shape of a `%YAML` directive, at most one `%YAML`
+and one `%TAG` per handle, a `---` after every directive run, no content after
+a complete document without a marker, tag handles in scope for their own
+document only (`tags.rs`), one anchor per node, no properties on an alias, and
+the nesting depth cap. A document that breaks one is rejected once, with one
+message and position, whichever load path reads it.
+
+`test_event.rs` writes the events out in the YAML test suite's `test.event`
+format and checks they are well-formed. The Rust tests hold every valid suite
+case to the events it lists, and the `events` fuzz target runs the same check.
 
 ### Resolver (`src/resolver/`)
 
@@ -62,8 +72,9 @@ a single parser with a dual resolver.
 
 ### Fast path (`src/decode/`, `src/encode/`)
 
-Events become a compact `Value` tree (an internal enum), which is then
-materialized into Python objects. Merge keys (`<<`) are resolved here. This path
+The decoder (`decoder.rs`) pulls events from the parser and builds a compact
+`Value` tree (an internal enum) as they come, which is then materialized into
+Python objects. Merge keys (`<<`) are resolved here. This path
 is allocation-light and never touches comments, which is why it carries the bulk
 of the throughput advantage over PyYAML and ruamel.
 
@@ -71,8 +82,8 @@ of the throughput advantage over PyYAML and ruamel.
 
 ### Round-trip path (`src/roundtrip/`)
 
-Events become a rich `YamlNode` AST (`ast.rs`) built by the composer
-(`composer.rs`), carrying comments, scalar styles, anchors, and include markers.
+The composer (`composer.rs`) pulls the same events and builds a rich
+`YamlNode` AST (`ast.rs`), carrying comments, scalar styles, anchors, and include markers.
 A post-pass reattaches comments to nodes by source position ([ADR-011](https://github.com/frenck/yamlrocks/blob/main/adr/011-reattach-comments-by-source-position-in-a-post-pass.md)): a comment
 above a node becomes its head comment, a comment trailing a value on the same
 line becomes its inline comment. The emitter (`emit.rs`) reproduces the document,
@@ -82,7 +93,7 @@ re-rendered. `upgrade.rs` implements `yamlrocks.upgrade()` on top of this AST.
 
 The composer also serves `OPT_ANNOTATED`, which needs the source spans the
 `Value` tree omits but hands the document over as data, so it must reject what
-`loads` rejects. Besides the shared grammar and stream rules, it then holds the
+`loads` rejects. Besides the parser's grammar and stream rules, it then holds the
 document to the decoder's data rules (`data_rules.rs`): the alias expansion
 budget, and complex keys under `OPT_REJECT_COMPLEX_KEYS`. They are checked as
 the composer's walk reaches each alias and key, so the error is the decoder's,
@@ -153,9 +164,9 @@ than a path-only message.
 
 Untrusted input is bounded at several points (see [security](/reference/security/)):
 
-- **Nesting depth** is capped at `MAX_DEPTH = 1000` (`src/parser/validate.rs`),
-  enforced by both the fast-path decoder and the round-trip composer,
-  preventing stack exhaustion from deeply nested input.
+- **Nesting depth** is capped at `MAX_DEPTH = 1000` (`src/parser/rules.rs`),
+  enforced by the parser for every load path, preventing stack exhaustion
+  from deeply nested input.
 - **Alias expansion** is bounded by a node budget, `MAX_NODES = 10_000_000` in
   `src/decode/mod.rs`. Expansion is measured before an alias is cloned, so a
   "billion laughs" document is rejected instead of exhausting memory. An

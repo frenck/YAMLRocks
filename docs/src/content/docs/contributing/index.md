@@ -143,7 +143,7 @@ how to read them.
 ## Fuzzing
 
 `tests/robustness/test_fuzz.py` is a fast, always-on property check. For deeper,
-coverage-guided fuzzing of the Rust parser there are ten
+coverage-guided fuzzing of the Rust parser there are nine
 [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) targets under `fuzz/`:
 
 | Target                   | What it drives                                                    | Contract                                          |
@@ -155,8 +155,7 @@ coverage-guided fuzzing of the Rust parser there are ten
 | `differential_options`   | the same, under a matrix of non-default emit options              | never silently corrupt data                       |
 | `roundtrip_differential` | compose → emit → `loads`, unmodified and with scalars modified    | never silently corrupt data                       |
 | `reader_differential`    | the decoder and the round-trip composer read the same input       | accept and reject alike; read the same data       |
-| `parser_differential`    | the pull parser and composer against the old pipeline, composer   | accept and reject alike; read the same events     |
-| `decode_differential`    | the pull decoder behind `loads` against the old one, every option | accept and reject alike; build the same data      |
+| `events`                 | the parser's events, strict and lenient, and the decoder on them  | well-formed events; accept and reject alike       |
 | `include`                | `!include`/`!include_dir_*`/`!secret`/`!env_var` over a temp tree | never panic or hang; no read escapes the base dir |
 
 ```bash
@@ -172,35 +171,24 @@ edited document's `to_yaml`, never writes YAML which `loads` reads back as
 _different_ data (a mis-quoted string re-resolving to a bool, a float losing
 precision). That shows up as wrong values, not a panic, so only comparing the
 two trees surfaces it. `reader_differential` compares the two readers of the
-pull parser: the fast decoder and the round-trip path must accept and reject
+parser: the fast decoder and the round-trip path must accept and reject
 the same input, and read the same data from it. The one allowed difference is
 an alias bomb, which the decoder refuses at its node limit while the round-trip
 path keeps each alias as a reference. Under the decoder's data rules, as an
 annotated load reads, the composer must reject exactly what the decoder
 rejects, with the same error at the same position, alias bombs included.
-`parser_differential` holds the pull parser, the one behind `loads`, to the old
-pipeline: accept and reject alike, with the same error at the same position,
-and well-formed events. Where both accept, both must read the same events: the
-same nodes in the same places, with the same scalar styles and text, anchors,
-tags, aliases and document markers. It rejects constructs no YAML allows and
-the old pipeline reads past (a block sequence entry without its `-`, a flow
-entry without its `,`, a mapping key the scanner left without a mapping), and
-the alias bomb limit is not compared. It also holds the round-trip composer,
-which reads the pull parser, to the old composer on the old parser: the same
-trees, spans and comments included, the same emitted bytes, and the same
-errors, except where a complex key is reported (where the key starts, as
-`loads` reports it). `decode_differential` holds the pull
-decoder behind `loads` to the old decoder, kept as the oracle, across the
-options `loads` takes (schema, duplicate keys, complex keys, timestamps, the
-single-document rule, warnings): the same documents and warnings, or the same
-error at the same position, alias bombs included. The only exceptions are the
-constructs the pull parser rejects.
+`events` holds the parser to itself and to the decoder: well-formed events
+under the strict reading and under PyYAML's lenient flow indentation, the same
+events under both where the strict one accepts, and the decoder behind `loads`
+accepting what the events accept and rejecting the rest with the same error at
+the same position. The alias bomb limit, which only the decoder knows, is the
+one exception.
+
 [ClusterFuzzLite](https://google.github.io/clusterfuzzlite/) builds every
 target, fuzzes the ones a pull request's code change reaches for a few minutes,
 and runs a longer batch every day. A `parse`/`decode`/`roundtrip` crash is a
 parser bug; a `differential`, `differential_options`, `roundtrip_differential`,
-`reader_differential`, `parser_differential` or `decode_differential` failure
-is a correctness bug.
+`reader_differential` or `events` failure is a correctness bug.
 
 ## Code quality
 

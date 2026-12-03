@@ -1,12 +1,10 @@
 use std::path::{Path, PathBuf};
 
-use super::differential::{compare_events, read_events};
+use super::test_event::read_events;
 use super::{
-    compare_composer_details, compare_with_decoder, Comparison, Event, EventKind, Indicators,
-    Parser, MISPLACED_KEY_MESSAGE, MISSING_COMMA_MESSAGE, MISSING_DASH_MESSAGE,
+    Event, EventKind, Indicators, ParseOptions, Parser, MISPLACED_KEY_MESSAGE,
+    MISSING_COMMA_MESSAGE, MISSING_DASH_MESSAGE,
 };
-use crate::parser::ParseOptions;
-use crate::resolver::Schema;
 
 /// The events of `input`, one `test.event` line each.
 fn events(input: &str) -> Vec<String> {
@@ -78,31 +76,6 @@ pub(crate) fn yaml_files(dir: &Path, files: &mut Vec<PathBuf>) {
 pub(crate) fn read_corpus_file(path: &Path) -> Option<String> {
     let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     String::from_utf8(bytes).ok()
-}
-
-/// Compare the parser with the decoder on `input` under both readings, and
-/// what the round-trip composer reads off it with what it reads off the old
-/// parser, and describe each difference. A stricter rejection is only
-/// expected where `stricter_allowed` says so.
-fn differences(name: &str, input: &str, stricter_allowed: bool) -> Vec<String> {
-    let mut found = Vec::new();
-    for schema in [Schema::Yaml12, Schema::Yaml11PyYaml] {
-        match compare_with_decoder(input, schema) {
-            Comparison::Differ(difference) => {
-                found.push(format!("{name} ({schema:?}): {difference}"))
-            }
-            Comparison::Stricter if !stricter_allowed => {
-                found.push(format!("{name} ({schema:?}): only the parser rejects it"));
-            }
-            _ => {}
-        }
-
-        if let Some(difference) = compare_composer_details(input, ParseOptions::for_schema(schema))
-        {
-            found.push(format!("{name} ({schema:?}): {difference}"));
-        }
-    }
-    found
 }
 
 #[test]
@@ -376,7 +349,7 @@ fn dashes_are_not_recorded_unless_asked_for() {
 fn a_stray_document_end_is_already_on_the_document_it_follows() {
     // A `...` with no document open only ever follows a document's own
     // `...`, so the `DocumentEnd` before it already says the document was
-    // closed; the old composer reads nothing more out of it.
+    // closed; the composer reads nothing more out of it.
     let ends: Vec<_> = raw_events("---\n...\n...\n---\n...\n")
         .into_iter()
         .filter_map(|event| match event.kind {
@@ -386,18 +359,35 @@ fn a_stray_document_end_is_already_on_the_document_it_follows() {
         .collect();
     assert_eq!(ends, [true, true]);
 
-    for input in [
-        "---\n...\n...\n",
-        "...\n---\n",
-        "...\n...\na\n",
-        "a\n...\n...\n---\n...\n...\n",
-        "---\n---\n...\n...\n%YAML 1.2\n---\n...\n...\n",
-        "--- # c\n... # c\n... # c\n--- a\n",
+    // Each `...` closes the document in front of it, or none, and the next
+    // document still opens as written.
+    for (input, expected) in [
+        (
+            "---\n...\n...\n",
+            &["+STR", "+DOC ---", "=VAL :", "-DOC ...", "-STR"][..],
+        ),
+        (
+            "...\n---\n",
+            &["+STR", "+DOC ---", "=VAL :", "-DOC", "-STR"],
+        ),
+        (
+            "...\n...\na\n",
+            &["+STR", "+DOC", "=VAL :a", "-DOC", "-STR"],
+        ),
+        (
+            "a\n...\n...\n---\n...\n...\n",
+            &[
+                "+STR", "+DOC", "=VAL :a", "-DOC ...", "+DOC ---", "=VAL :", "-DOC ...", "-STR",
+            ],
+        ),
+        (
+            "--- # c\n... # c\n... # c\n--- a\n",
+            &[
+                "+STR", "+DOC ---", "=VAL :", "-DOC ...", "+DOC ---", "=VAL :a", "-DOC", "-STR",
+            ],
+        ),
     ] {
-        assert_eq!(
-            compare_composer_details(input, ParseOptions::default()),
-            None
-        );
+        assert_eq!(events(input), expected, "{input:?}");
     }
 }
 
@@ -457,27 +447,7 @@ fn every_span_carries_the_file_id() {
 }
 
 #[test]
-fn the_composer_reads_the_same_details_off_both_parsers() {
-    for input in [
-        "\u{FEFF}# c\n%YAML 1.2\n%TAG !e! tag:e.com,2000:\n--- # d\n- !e!x a # e\n-\n- - b\n  -\n",
-        "k:\n- a\n-\nj: # c\n  - b\n  - # d\n    c\n",
-        "? - a\n: - b\n",
-        "- ? c\n  : d\n",
-        "---\n...\n--- \n...\n...\n%YAML 1.2\n---\n",
-    ] {
-        for options in [
-            ParseOptions::default(),
-            ParseOptions::for_schema(Schema::Yaml11PyYaml),
-        ] {
-            if let Some(difference) = compare_composer_details(input, options) {
-                panic!("{difference}");
-            }
-        }
-    }
-}
-
-#[test]
-fn the_decoders_errors_come_out_alike() {
+fn errors_come_out_where_the_readers_always_put_them() {
     for (input, message, line, column) in [
         ("a: 1\n[x]\n", "expected ':' after mapping key", 1, 0),
         // The properties are skipped, so the block collection key wins over
@@ -511,7 +481,7 @@ fn the_decoders_errors_come_out_alike() {
         ),
         ("[*a]\n", "unknown alias: *a", 0, 1),
         // A scanner error later in the stream wins over an earlier grammar
-        // error, as the old pipeline scans everything first.
+        // error.
         (
             "[a]\n[b]\n'open\n",
             "unterminated single-quoted scalar",
@@ -522,23 +492,16 @@ fn the_decoders_errors_come_out_alike() {
         // hold an alias to itself.
         ("&a [*a]\n", "unknown alias: *a", 0, 4),
     ] {
-        let found = error(input);
-        let expected = (message.to_owned(), line, column);
-        // Hold the expectation against the decoder too, so a change in either
-        // shows here.
-        assert!(
-            matches!(
-                compare_with_decoder(input, Schema::Yaml12),
-                Comparison::BothReject
-            ),
+        assert_eq!(
+            error(input),
+            (message.to_owned(), line, column),
             "{input:?}"
         );
-        assert_eq!(found, expected, "{input:?}");
     }
 }
 
 #[test]
-fn the_nesting_depth_is_counted_as_the_decoder_counts_it() {
+fn the_nesting_depth_is_capped() {
     // 1000 nested collections are fine, a node in the innermost is not.
     let deepest = format!("{}{}", "- ".repeat(999), "[]\n");
     assert!(read_events(&deepest, ParseOptions::default()).is_ok());
@@ -548,44 +511,34 @@ fn the_nesting_depth_is_counted_as_the_decoder_counts_it() {
         error(&too_deep),
         ("maximum nesting depth (1000) exceeded".to_owned(), 0, 2000)
     );
-    assert!(matches!(
-        compare_with_decoder(&too_deep, Schema::Yaml12),
-        Comparison::BothReject
-    ));
 }
 
 #[test]
-fn only_the_parser_rejects_what_no_yaml_allows() {
-    // The decoder reads past each of these, mostly as one more entry. No
-    // YAML allows them.
-    for (input, message) in [
-        ("- \"a\"\n  \"b\"\n", MISSING_DASH_MESSAGE),
-        ("- [a]\n  [b]\n", MISSING_DASH_MESSAGE),
-        // An empty key below a folded item (from the round-trip tests, which
-        // rely on the decoder reading it as a second item).
-        ("-  e\n ::\n", MISSING_DASH_MESSAGE),
-        // The decoder stops at the unknown alias in the item without a `-`,
-        // at the same line and column but, through the scanner, another
-        // offset.
-        ("- k: v\n *a b: c\n", MISSING_DASH_MESSAGE),
-        // The decoder skips the key marker the scanner puts in front of the
-        // anchor, and loads `{(('b', 'c'), (None, 'd')): None}`.
-        ("&a ? b: c: d\n", MISPLACED_KEY_MESSAGE),
-        ("[&a ? b : c]\n", MISSING_COMMA_MESSAGE),
-        ("{a: [] ? b: c}\n", MISSING_COMMA_MESSAGE),
-        ("{&a ? b : c}\n", MISSING_COMMA_MESSAGE),
-        // An empty key right after a value: the decoder loads
+fn what_no_yaml_allows_is_rejected() {
+    // Each of these used to be read past, mostly as one more entry, until
+    // the parser owned the grammar. No YAML allows them, and PyYAML rejects
+    // them too.
+    for (input, message, line, column) in [
+        ("- \"a\"\n  \"b\"\n", MISSING_DASH_MESSAGE, 1, 2),
+        ("- [a]\n  [b]\n", MISSING_DASH_MESSAGE, 1, 2),
+        // An empty key below a folded item.
+        ("-  e\n ::\n", MISSING_DASH_MESSAGE, 1, 2),
+        // The unknown alias in the item without a `-` comes after it.
+        ("- k: v\n *a b: c\n", MISSING_DASH_MESSAGE, 1, 1),
+        // Read past, this was `{(('b', 'c'), (None, 'd')): None}`.
+        ("&a ? b: c: d\n", MISPLACED_KEY_MESSAGE, 0, 0),
+        ("[&a ? b : c]\n", MISSING_COMMA_MESSAGE, 0, 4),
+        ("{a: [] ? b: c}\n", MISSING_COMMA_MESSAGE, 0, 7),
+        ("{&a ? b : c}\n", MISSING_COMMA_MESSAGE, 0, 4),
+        // An empty key right after a value; read past, this was
         // `{a: 'b c', None: 'd'}`.
-        ("{a: b c: d}\n", MISSING_COMMA_MESSAGE),
+        ("{a: b c: d}\n", MISSING_COMMA_MESSAGE, 0, 7),
     ] {
-        assert!(
-            matches!(
-                compare_with_decoder(input, Schema::Yaml12),
-                Comparison::Stricter
-            ),
+        assert_eq!(
+            error(input),
+            (message.to_owned(), line, column),
             "{input:?}"
         );
-        assert_eq!(error(input).0, message, "{input:?}");
     }
 }
 
@@ -601,47 +554,42 @@ fn a_flow_mapping_entry_needs_a_comma_before_the_next() {
         (MISSING_COMMA_MESSAGE.to_owned(), 0, 4)
     );
 
-    // With the commas in place, or nothing to separate, every reader agrees.
-    for input in [
-        "{&a, ? b : c}\n",
-        "{a: [], ? b: c}\n",
-        "{a: b,}\n",
-        "{a, b}\n",
-        "{}\n",
-        "{? a}\n",
-        "{a: {b: c}, [d]: e}\n",
+    // With the commas in place, or nothing to separate, it reads.
+    for (input, expected) in [
+        (
+            "{&a, ? b : c}\n",
+            &[
+                "+MAP {}",
+                "=VAL &a :",
+                "=VAL :",
+                "=VAL :b",
+                "=VAL :c",
+                "-MAP",
+            ][..],
+        ),
+        (
+            "{a: [], ? b: c}\n",
+            &[
+                "+MAP {}", "=VAL :a", "+SEQ []", "-SEQ", "=VAL :b", "=VAL :c", "-MAP",
+            ],
+        ),
+        ("{a: b,}\n", &["+MAP {}", "=VAL :a", "=VAL :b", "-MAP"]),
+        (
+            "{a, b}\n",
+            &["+MAP {}", "=VAL :a", "=VAL :", "=VAL :b", "=VAL :", "-MAP"],
+        ),
+        ("{}\n", &["+MAP {}", "-MAP"]),
+        ("{? a}\n", &["+MAP {}", "=VAL :a", "=VAL :", "-MAP"]),
+        (
+            "{a: {b: c}, [d]: e}\n",
+            &[
+                "+MAP {}", "=VAL :a", "+MAP {}", "=VAL :b", "=VAL :c", "-MAP", "+SEQ []",
+                "=VAL :d", "-SEQ", "=VAL :e", "-MAP",
+            ],
+        ),
     ] {
-        assert_eq!(differences(input, input, false), Vec::<String>::new());
-    }
-}
-
-#[test]
-fn both_accepting_is_not_enough_to_agree() {
-    // The pull parser's events for `{a: b}`, with the key and the value
-    // swapped, with an entry lost, and with a scalar changed: each must count
-    // as a difference, though both sides accept the input.
-    let input = "{a: b, c: d}\n";
-    let options = ParseOptions::default();
-    let parsed = events(input);
-    assert!(matches!(
-        compare_events(input, options, &parsed),
-        Comparison::BothAccept
-    ));
-
-    let mut swapped = parsed.clone();
-    swapped.swap(3, 4);
-    let mut lost = parsed.clone();
-    lost.drain(5..7);
-    let mut changed = parsed.clone();
-    changed[6] = "=VAL 'd".to_owned();
-    for wrong in [swapped, lost, changed] {
-        assert!(
-            matches!(
-                compare_events(input, options, &wrong),
-                Comparison::Differ(_)
-            ),
-            "{wrong:?}"
-        );
+        let found = events(input);
+        assert_eq!(found[2..found.len() - 2], *expected, "{input:?}");
     }
 }
 
@@ -672,104 +620,67 @@ fn the_suite_reads_as_its_events() {
 }
 
 #[test]
-fn the_parser_agrees_with_the_decoder_on_the_suite_and_the_corpus() {
-    // Every case of the YAML test suite, valid and invalid, and every file of
-    // the curated corpus. None of them needs the parser's stricter rules.
-    let mut inputs = Vec::new();
-    for case in suite_cases() {
-        inputs.push(case.join("in.yaml"));
-    }
-    yaml_files(&test_data().join("corpus"), &mut inputs);
-
-    let mut failures = Vec::new();
-    for path in &inputs {
-        if let Some(input) = read_corpus_file(path) {
-            failures.extend(differences(&path.display().to_string(), &input, false));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
-fn every_invalid_suite_case_is_rejected_alike() {
+fn every_invalid_suite_case_is_rejected() {
+    // The message and position of each are pinned through every load path by
+    // `tests/compliance/yaml_test_suite_errors.txt`.
     for case in suite_cases() {
         if !case.join("error").exists() {
             continue;
         }
 
         let input = std::fs::read_to_string(case.join("in.yaml")).unwrap();
-        let comparison = compare_with_decoder(&input, Schema::Yaml12);
         assert!(
-            matches!(comparison, Comparison::BothReject),
-            "{}: {comparison:?}",
+            read_events(&input, ParseOptions::default()).is_err(),
+            "{}",
             case.display()
         );
     }
 }
 
-/// Compare the parser with the decoder over every YAML file under a
-/// directory, and print the tally: the real-world corpus by default
-/// (`tests/data/realworld`, a set of submodules), or the directory in
-/// `YAMLROCKS_PARSER_CORPUS`, which must then be readable. Too slow for every
-/// run, so ignored unless asked for (`cargo test --lib -- --ignored
-/// parser_corpus`).
+#[test]
+fn the_events_hold_over_the_suite_and_the_curated_corpus() {
+    // Every case of the YAML test suite, valid and invalid, and every file of
+    // the curated corpus: well-formed events under both readings, and the
+    // decoder agreeing with them (see `crate::fuzz::events`).
+    let mut inputs = Vec::new();
+    for case in suite_cases() {
+        inputs.push(case.join("in.yaml"));
+    }
+    yaml_files(&test_data().join("corpus"), &mut inputs);
+
+    for path in &inputs {
+        if let Some(input) = read_corpus_file(path) {
+            crate::fuzz::events(&input);
+        }
+    }
+}
+
+/// Check the events (see `crate::fuzz::events`) over every YAML file under a
+/// directory: the real-world corpus by default (`tests/data/realworld`, a set
+/// of submodules), or the directory in `YAMLROCKS_EVENTS_CORPUS`, which must
+/// then be readable. Too slow for every run, so ignored unless asked for
+/// (`cargo test --release --lib -- --ignored events_corpus`).
 #[test]
 #[ignore = "reads the whole real-world corpus"]
-fn parser_corpus() {
-    let root = std::env::var_os("YAMLROCKS_PARSER_CORPUS")
+fn events_corpus() {
+    let root = std::env::var_os("YAMLROCKS_EVENTS_CORPUS")
         .map_or_else(|| test_data().join("realworld"), PathBuf::from);
     let mut files = Vec::new();
     yaml_files(&root, &mut files);
     files.sort();
 
-    let mut tally = std::collections::BTreeMap::<&str, usize>::new();
-    let mut failures = Vec::new();
+    let mut checked = 0;
     for path in &files {
-        let Some(input) = read_corpus_file(path) else {
-            *tally.entry("not UTF-8, skipped").or_default() += 1;
-            continue;
-        };
-
-        let name = path
-            .strip_prefix(&root)
-            .unwrap_or(path)
-            .display()
-            .to_string();
-        let outcome = match compare_with_decoder(&input, Schema::Yaml12) {
-            Comparison::BothAccept => "both accept",
-            Comparison::BothReject => "both reject alike",
-            Comparison::Stricter => {
-                let (message, line, column) = error(&input);
-                println!(
-                    "only the parser rejects {name}: {message} at line {}, column {}",
-                    line + 1,
-                    column + 1
-                );
-                "only the parser rejects"
-            }
-            Comparison::NodeLimit => "decoder node limit, not compared",
-            Comparison::Differ(difference) => {
-                failures.push(format!("{name}: {difference}"));
-                "differ"
-            }
-        };
-        *tally.entry(outcome).or_default() += 1;
-
-        // What the round-trip composer reads besides the events. Only an
-        // input both parsers accept has any to compare.
-        if let Some(difference) = compare_composer_details(&input, ParseOptions::default()) {
-            failures.push(format!("{name}: {difference}"));
-            *tally.entry("composer details differ").or_default() += 1;
-        } else if outcome == "both accept" {
-            *tally
-                .entry("both accept, composer details agree")
-                .or_default() += 1;
+        if let Some(input) = read_corpus_file(path) {
+            let name = path.display().to_string();
+            std::panic::catch_unwind(|| crate::fuzz::events(&input))
+                .unwrap_or_else(|_| panic!("{name}"));
+            checked += 1;
         }
     }
-
-    println!("{} files under {}", files.len(), root.display());
-    for (outcome, count) in &tally {
-        println!("  {outcome}: {count}");
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    println!(
+        "{checked} of {} files under {} checked",
+        files.len(),
+        root.display()
+    );
 }

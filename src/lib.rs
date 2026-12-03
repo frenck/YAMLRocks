@@ -19,28 +19,20 @@ mod version;
 /// going through the Python layer. Not part of any stable API.
 #[doc(hidden)]
 pub mod fuzz {
-    use crate::decode::pull::{
-        compare_with_decoder as compare_decoders, options_at, Comparison as DecodeComparison,
-        DecodeOptions,
-    };
     use crate::decode::{DecodeError, Value, WarnOptions};
     use crate::encode::{encode, EmitOptions, NullStyle};
-    use crate::parser::pull::{compare_composer_details, compare_with_decoder, Comparison};
+    use crate::parser::test_event::read_events;
     use crate::parser::ParseOptions;
     use crate::resolver::Schema;
     use crate::roundtrip::anchors::{build_anchor_map, AnchorMap};
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
-    use crate::roundtrip::composer::differential::{
-        compare_composers, Comparison as ComposerComparison,
-    };
     use crate::roundtrip::composer::{
         compose, compose_all, compose_all_data, compose_stream_with, ComposedStream,
     };
     use crate::roundtrip::data_rules::DataRules;
     use crate::roundtrip::emit::{emit_roundtrip_all_with, emit_stream_with};
 
-    /// Decode `input` the way `loads` does, on the pull decoder, with every
-    /// opt-in check off.
+    /// Decode `input` the way `loads` does, with every opt-in check off.
     pub(crate) fn loads_decode(input: &str, schema: Schema) -> Result<Vec<Value<'_>>, DecodeError> {
         loads_decode_rejecting(input, schema, false)
     }
@@ -52,7 +44,7 @@ pub mod fuzz {
         schema: Schema,
         reject_complex_keys: bool,
     ) -> Result<Vec<Value<'_>>, DecodeError> {
-        crate::decode::pull::decode_collecting(
+        crate::decode::decode_collecting(
             input,
             schema,
             false,
@@ -237,11 +229,10 @@ pub mod fuzz {
     /// annotated path), into the decoder's own `Value` type. What that covers,
     /// and what it leaves out on purpose, is listed there.
     ///
-    /// The stream-level rules both readers enforce are shared (see
-    /// [`crate::parser::validate`]), so any disagreement panics, in either
-    /// direction, with one exception: the decoder refusing an alias bomb at
-    /// its node limit, which the plain composer accepts (see
-    /// [`is_node_limit_error`]).
+    /// The grammar and the stream-level rules are the parser's, so any
+    /// disagreement panics, in either direction, with one exception: the
+    /// decoder refusing an alias bomb at its node limit, which the plain
+    /// composer accepts (see [`is_node_limit_error`]).
     ///
     /// Composed under the decoder's data rules, as an annotated load composes
     /// (see [`DataRules`]), the composer has no exception left: it must reject
@@ -285,7 +276,11 @@ pub mod fuzz {
         let composed = compose_all_data(input, ParseOptions::for_schema(Schema::Yaml12), rules);
 
         match (decoded, composed) {
-            (Ok(_), Ok(_)) => {}
+            // The decoded documents nest as deep as the input does, or deeper
+            // once aliases expand, so they are freed without recursing.
+            (Ok(documents), Ok(_)) => documents
+                .into_iter()
+                .for_each(crate::stack::drop_value_tree),
             (Err(decoded), Err(composed)) => assert!(
                 decoded.kind == composed.kind
                     && decoded.message == composed.message
@@ -536,62 +531,49 @@ pub mod fuzz {
         }
     }
 
-    /// Parser differential: the pull parser must read `input` the way the old
-    /// pipeline does. Either both accept it and read the same events from it,
-    /// or both reject it with the same message at the same position. It is
-    /// checked under the strict reading and under PyYAML's lenient flow
-    /// indentation, and the parser's events must be well-formed either way.
-    /// Where both parsers accept it, the pull parser must also hand the
-    /// round-trip composer the details it read off the old parser, and the
-    /// composer, which reads the pull parser, must compose the trees the old
-    /// composer composes from the old parser. See
-    /// [`crate::parser::pull::compare_with_decoder`] for what is compared
-    /// and the constructs only the parser rejects,
-    /// [`crate::parser::pull::compare_composer_details`] for the details, and
-    /// [`compare_composers`] for the trees.
-    pub fn parser_differential(input: &str) {
-        for schema in [Schema::Yaml12, Schema::Yaml11PyYaml] {
-            if let Comparison::Differ(difference) = compare_with_decoder(input, schema) {
-                panic!("the pull parser and the decoder disagree ({schema:?}): {difference}");
-            }
-
-            let options = ParseOptions::for_schema(schema);
-            if let Some(difference) = compare_composer_details(input, options) {
-                panic!("the pull parser and the old parser disagree ({schema:?}): {difference}");
-            }
-            if let ComposerComparison::Differ(difference) = compare_composers(input, options) {
-                panic!("{difference}");
+    /// Event check: the parser's events for `input` must be well-formed
+    /// under both readings (see [`read_events`] for what is checked), and
+    /// the reading must change nothing but what is let through. PyYAML's
+    /// lenient flow indentation only switches off a few scanner errors, so an
+    /// input the strict reading accepts reads as the same events under it.
+    ///
+    /// The decoder behind `loads` must accept what the events accept, and
+    /// reject the rest with the same error at the same position. The one
+    /// exception is an alias bomb, which only the decoder counts (see
+    /// [`is_node_limit_error`]).
+    pub fn events(input: &str) {
+        let strict = read_events(input, ParseOptions::default());
+        let lenient = read_events(input, ParseOptions::for_schema(Schema::Yaml11PyYaml));
+        if let Ok(events) = &strict {
+            match lenient {
+                Ok(lenient) => assert_eq!(
+                    events, &lenient,
+                    "the readings read different events\n  input: {input:?}"
+                ),
+                Err(error) => panic!(
+                    "the lenient reading rejects what the strict one accepts\n  input: {input:?}\n  lenient: {error}"
+                ),
             }
         }
-    }
 
-    /// Decoder differential: the pull decoder, the one behind `loads`, must
-    /// decode `input` the way the old decoder, kept as the oracle, does. Both
-    /// accept it and build the same documents and warnings, or both reject it
-    /// with the same error at the same position, under three sets of options:
-    /// the defaults, every switch on (PyYAML compatibility and more), and one
-    /// combination from the full matrix picked by a hash of the input, so
-    /// every combination gets its turn over a run. The only exceptions are the
-    /// constructs only the pull parser rejects. See
-    /// [`crate::decode::pull::compare_with_decoder`].
-    pub fn decode_differential(input: &str) {
-        let everything = DecodeOptions {
-            schema: Schema::Yaml11PyYaml,
-            duplicate_keys_error: true,
-            reject_complex_keys: true,
-            resolve_timestamps: true,
-            single_document: true,
-            warn: WarnOptions {
-                duplicate_keys: true,
-                yaml_1_1: true,
-            },
-        };
-        let picked = options_at(fnv1a(input.as_bytes()) as usize);
-
-        for options in [DecodeOptions::default(), everything, picked] {
-            if let DecodeComparison::Differ(difference) = compare_decoders(input, options) {
-                panic!("the pull decoder and the old decoder disagree: {difference}");
-            }
+        match (strict, loads_decode(input, Schema::Yaml12)) {
+            // The documents nest as deep as the input does, or deeper once
+            // aliases expand, so they are freed without recursing.
+            (Ok(_), Ok(documents)) => documents
+                .into_iter()
+                .for_each(crate::stack::drop_value_tree),
+            (_, Err(decoded)) if is_node_limit_error(&decoded) => {}
+            (Err(read), Err(decoded)) => assert!(
+                read.message == decoded.message && read.span == decoded.span,
+                "the events and the decoder reject differently\n  input:   {input:?}\n  events:  {read}\n  decoder: {decoded}"
+            ),
+            (Err(read), Ok(documents)) => panic!(
+                "the decoder accepts what the events reject\n  input:   {input:?}\n  events:  {read}\n  decoder: {} document(s)",
+                documents.len()
+            ),
+            (Ok(_), Err(decoded)) => panic!(
+                "the decoder rejects what the events accept\n  input:   {input:?}\n  decoder: {decoded}"
+            ),
         }
     }
 

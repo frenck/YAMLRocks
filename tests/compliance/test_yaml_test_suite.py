@@ -357,6 +357,51 @@ def test_error_case_is_rejected(case_id):
         yamlrocks.loads(case_bytes(case_id))
 
 
+# The error each invalid case is rejected with, one tab-separated line per case
+# (id, line, column, message). Rejecting is not enough: which error wins and
+# where it points is pinned too, so it cannot change unnoticed.
+ERRORS_FILE = pathlib.Path(__file__).with_name("yaml_test_suite_errors.txt")
+
+
+def _expected_errors() -> dict[str, tuple[int, int, str]]:
+    """The listed errors by case id: line, column and message."""
+    errors = {}
+    for entry in ERRORS_FILE.read_text(encoding="utf-8").splitlines():
+        if not entry or entry.startswith("#"):
+            continue
+        case_id, line, column, message = entry.split("\t")
+        errors[case_id] = (int(line), int(column), message)
+    return errors
+
+
+EXPECTED_ERRORS = _expected_errors()
+
+
+@pytest.mark.parametrize(
+    "option",
+    [0, yamlrocks.OPT_ROUND_TRIP, yamlrocks.OPT_ANNOTATED],
+    ids=["loads", "round_trip", "annotated"],
+)
+@pytest.mark.parametrize("case_id", ERROR_IDS)
+def test_error_case_reports_its_error(case_id, option):
+    """An invalid case is rejected with its listed message, at its listed position."""
+    line, column, message = EXPECTED_ERRORS[case_id]
+
+    with pytest.raises(yamlrocks.YAMLRocksDecodeError) as error:
+        yamlrocks.loads(case_bytes(case_id), option=option)
+
+    assert str(error.value) == f"{message} at line {line}, column {column}"
+    assert (error.value.line, error.value.column) == (line, column)
+
+
+def test_error_list_names_every_invalid_case():
+    """The error list names exactly the invalid cases, sorted."""
+    entries = ERRORS_FILE.read_text(encoding="utf-8").splitlines()
+    listed = [entry.split("\t")[0] for entry in entries if entry and entry[0] != "#"]
+    assert listed == sorted(set(listed)), "keep the error list sorted and unique"
+    assert listed == ERROR_IDS
+
+
 @pytest.mark.parametrize(("path", "case_id"), _error_matrix())
 def test_error_case_is_rejected_on_every_load_path(path, case_id, tmp_path):
     """Every invalid case is rejected with a decode error on every load path."""

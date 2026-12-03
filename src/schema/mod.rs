@@ -269,12 +269,18 @@ fn merge_node_into(
             None
         }
         YamlNodeKind::Sequence(items) => {
-            let mut leftover = Vec::new();
-            for item in std::mem::take(items) {
-                if let Some(unmerged) = merge_node_into(result, seen, item, yaml_11) {
-                    leftover.push(unmerged);
+            // A merge sequence can nest as deep as the input does, and each
+            // level recurses here. Grow the native stack on demand. See
+            // [`crate::stack`].
+            let leftover = crate::stack::guard(|| {
+                let mut leftover = Vec::new();
+                for item in std::mem::take(items) {
+                    if let Some(unmerged) = merge_node_into(result, seen, item, yaml_11) {
+                        leftover.push(unmerged);
+                    }
                 }
-            }
+                leftover
+            });
             if leftover.is_empty() {
                 None
             } else {

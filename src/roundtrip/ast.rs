@@ -242,30 +242,15 @@ impl YamlNodeKind {
     fn is_collection(&self) -> bool {
         matches!(self, Self::Sequence(_) | Self::Mapping(_))
     }
-
-    /// Move every child node onto `work`, leaving this collection empty.
-    fn take_children(&mut self, work: &mut Vec<YamlNode>) {
-        match self {
-            Self::Sequence(items) => work.append(items),
-            Self::Mapping(pairs) => {
-                for (key, value) in pairs.drain(..) {
-                    work.push(key);
-                    work.push(value);
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 /// Freeing a node frees its whole subtree, and the derived drop recurses once
 /// per level of nesting. Tearing down a deeply nested document, a deep value an
 /// edit replaced, or the snapshot taken to undo an edit could then overflow a
-/// small thread stack. So a collection that holds another collection moves all
-/// its descendants onto a heap work list instead, and frees them one at a time,
-/// each already emptied: the drop never goes more than one level deep. A
-/// collection of leaves, the common case, drops the derived way without the
-/// work list. See [`crate::stack`].
+/// small thread stack. So each collection level frees its children on a stack
+/// with headroom, growing it on demand like every other recursive walk. Only
+/// the children's buffer moves, never the nodes themselves, so a shallow tree
+/// frees about as fast as the derived drop. See [`crate::stack`].
 impl Drop for YamlNodeKind {
     #[inline]
     fn drop(&mut self) {
@@ -277,26 +262,20 @@ impl Drop for YamlNodeKind {
     }
 }
 
-/// Empty the collection `kind` without recursing; see the `Drop` impl of
-/// [`YamlNodeKind`].
+/// Free the children of the collection `kind` with stack headroom; see the
+/// `Drop` impl of [`YamlNodeKind`].
 #[inline(never)]
 fn free_collection(kind: &mut YamlNodeKind) {
-    let holds_collection = match kind {
-        YamlNodeKind::Sequence(items) => items.iter().any(|item| item.kind.is_collection()),
-        YamlNodeKind::Mapping(pairs) => pairs
-            .iter()
-            .any(|(key, value)| key.kind.is_collection() || value.kind.is_collection()),
-        _ => false,
-    };
-    if !holds_collection {
-        return;
-    }
-
-    let mut work = Vec::new();
-    kind.take_children(&mut work);
-    while let Some(mut node) = work.pop() {
-        // Its children go onto the list, so the node itself drops shallow.
-        node.kind.take_children(&mut work);
+    match kind {
+        YamlNodeKind::Sequence(items) => {
+            let items = std::mem::take(items);
+            crate::stack::guard(move || drop(items));
+        }
+        YamlNodeKind::Mapping(pairs) => {
+            let pairs = std::mem::take(pairs);
+            crate::stack::guard(move || drop(pairs));
+        }
+        _ => {}
     }
 }
 

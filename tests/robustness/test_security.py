@@ -314,7 +314,9 @@ failures = []
 def run():
     try:
         work()
-    except Exception as error:
+    # A Rust panic surfaces as PyO3's PanicException, a BaseException; left
+    # uncaught it goes to threading.excepthook and the run would print OK.
+    except BaseException as error:
         failures.append(repr(error))
 threading.stack_size(128 * 1024)
 t = threading.Thread(target=run)
@@ -390,7 +392,9 @@ failures = []
 def run():
     try:
         work()
-    except Exception as error:
+    # A Rust panic surfaces as PyO3's PanicException, a BaseException; left
+    # uncaught it goes to threading.excepthook and the run would print OK.
+    except BaseException as error:
         failures.append(f"{type(error).__name__}: {str(error)[:200]}")
 threading.stack_size(128 * 1024)
 thread = threading.Thread(target=run)
@@ -488,6 +492,7 @@ with tempfile.TemporaryDirectory() as tmp:
     "schema": """
 yamlrocks.loads(deep_map, schema={"type": "object"})
 yamlrocks.loads(deep_map, option=RT, schema={"type": "object"})
+yamlrocks.loads("<<: " + deep_flow + "\\n", schema={})
 try:
     yamlrocks.loads(
         "- " + deep_flow + "\\n- " + deep_flow + "\\n", schema={"uniqueItems": True}

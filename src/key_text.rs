@@ -26,6 +26,7 @@ use crate::emit_util::{canonical_float, double_quoted_body};
 use crate::encode::{has_flow_indicator, needs_quoting};
 use crate::resolver::{ResolvedValue, Schema};
 use crate::roundtrip::{YamlNode, YamlNodeKind};
+use crate::scanner::ScalarStyle;
 
 /// How many characters of a key a message shows before it cuts it off.
 const MAX_CHARS: usize = 100;
@@ -34,7 +35,7 @@ const MAX_CHARS: usize = 100;
 pub(crate) fn value_key_text(key: &Value<'_>) -> String {
     let mut text = KeyText::default();
     match key {
-        Value::String(string) => text.push(string),
+        Value::String(string) => text.push_bare_string(string),
         other => write_value(&mut text, other),
     }
     text.finish()
@@ -45,7 +46,7 @@ pub(crate) fn value_key_text(key: &Value<'_>) -> String {
 pub(crate) fn node_key_text(key: &YamlNode, schema: Schema) -> String {
     let mut text = KeyText::default();
     match plain_string(key, schema) {
-        Some(string) => text.push(&string),
+        Some(string) => text.push_bare_string(&string),
         None => write_node(&mut text, key, schema),
     }
     text.finish()
@@ -82,6 +83,16 @@ impl KeyText {
                 self.text.push_str(piece);
                 self.chars += piece.chars().count();
             }
+        }
+    }
+
+    /// Append a whole key that is a string: as written, except that an empty
+    /// one shows as `""`, or the message would name nothing at all.
+    fn push_bare_string(&mut self, string: &str) {
+        if string.is_empty() {
+            self.push("\"\"");
+        } else {
+            self.push(string);
         }
     }
 
@@ -190,18 +201,21 @@ fn write_node(text: &mut KeyText, node: &YamlNode, schema: Schema) {
         text.push_tag(tag);
     }
 
-    match &node.kind {
-        YamlNodeKind::Scalar(source, style) => {
-            match schema.resolve(source, *style, node.resolved_tag()) {
-                ResolvedValue::Null => text.push("null"),
-                ResolvedValue::Bool(bool) => text.push(if bool { "true" } else { "false" }),
-                ResolvedValue::Int(int) => text.push_int(int),
-                ResolvedValue::BigInt(digits) => text.push(&digits),
-                ResolvedValue::Float(float) => text.push_float(float),
-                ResolvedValue::String(string) => text.push_nested_string(&string),
-            }
+    if let Some(resolved) = resolve_scalar(node, schema) {
+        match resolved {
+            ResolvedValue::Null => text.push("null"),
+            ResolvedValue::Bool(bool) => text.push(if bool { "true" } else { "false" }),
+            ResolvedValue::Int(int) => text.push_int(int),
+            ResolvedValue::BigInt(digits) => text.push(&digits),
+            ResolvedValue::Float(float) => text.push_float(float),
+            ResolvedValue::String(string) => text.push_nested_string(&string),
         }
-        YamlNodeKind::Null => text.push("null"),
+        return;
+    }
+
+    match &node.kind {
+        // Resolved and written above.
+        YamlNodeKind::Scalar(..) | YamlNodeKind::Null => {}
         // The composer keeps an alias as the reference it is, so show that.
         YamlNodeKind::Alias(name) => {
             text.push("*");
@@ -243,15 +257,28 @@ fn write_node(text: &mut KeyText, node: &YamlNode, schema: Schema) {
 /// The string a composed key resolves to, when it is a bare string key: an
 /// untagged scalar (or one under a core tag) that resolves as a string.
 fn plain_string(node: &YamlNode, schema: Schema) -> Option<String> {
-    let YamlNodeKind::Scalar(source, style) = &node.kind else {
-        return None;
-    };
     if node.resolved_tag().is_some_and(is_custom_tag) {
         return None;
     }
 
-    match schema.resolve(source, *style, node.resolved_tag()) {
+    match resolve_scalar(node, schema)? {
         ResolvedValue::String(string) => Some(string),
+        _ => None,
+    }
+}
+
+/// What a scalar or empty node resolves to under `schema`, or `None` for a
+/// collection or an alias. An empty node is null unless a tag says otherwise
+/// (`? !!str` is the empty string), the way the value conversion reads it.
+fn resolve_scalar(node: &YamlNode, schema: Schema) -> Option<ResolvedValue> {
+    match &node.kind {
+        YamlNodeKind::Scalar(source, style) => {
+            Some(schema.resolve(source, *style, node.resolved_tag()))
+        }
+        YamlNodeKind::Null => Some(match node.resolved_tag() {
+            Some(tag) => schema.resolve("", ScalarStyle::Plain, Some(tag)),
+            None => ResolvedValue::Null,
+        }),
         _ => None,
     }
 }
@@ -315,8 +342,19 @@ mod tests {
     fn a_bare_string_key_is_never_quoted() {
         assert_eq!(rendered("'1': x\n"), "1");
         assert_eq!(rendered("'a, b': x\n"), "a, b");
-        assert_eq!(rendered("'': x\n"), "");
         assert_eq!(rendered("\"a: b\": x\n"), "a: b");
+    }
+
+    #[test]
+    fn an_empty_key_still_names_something() {
+        // An empty string key shows as `""`; an empty node is null unless a
+        // tag makes it a string, on both paths.
+        assert_eq!(rendered("'': x\n"), "\"\"");
+        assert_eq!(rendered("? !!str\n: x\n"), "\"\"");
+        assert_eq!(rendered("!!str : x\n"), "\"\"");
+        assert_eq!(rendered("? !!null\n: x\n"), "null");
+        assert_eq!(rendered("? !t\n: x\n"), "!t \"\"");
+        assert_eq!(rendered("[!!str , ~]: x\n"), "[\"\", null]");
     }
 
     #[test]

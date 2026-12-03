@@ -108,3 +108,24 @@ def test_duplicate_alias_key_is_named_as_the_alias(caplog):
     assert messages == [
         "duplicate mapping key '*k' at line 5, column 5; keeping the last value"
     ]
+
+
+@pytest.mark.parametrize(
+    "option", [0, RT, yamlrocks.OPT_ANNOTATED], ids=["fast", "round-trip", "annotated"]
+)
+def test_empty_str_key_and_null_key_are_two_keys(option):
+    """An empty ``!!str`` key and a null key are different keys on every path."""
+    src = "? !!str\n: 1\n? ~\n: 2\n"
+    yamlrocks.loads(src, option=option | yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
+
+
+@pytest.mark.parametrize(
+    "option", [0, RT, yamlrocks.OPT_ANNOTATED], ids=["fast", "round-trip", "annotated"]
+)
+def test_duplicate_empty_str_key_is_named_as_an_empty_string(option):
+    """A repeated empty ``!!str`` key is named as ``""`` on every path."""
+    src = "? !!str\n: 1\n? !!str\n: 2\n"
+    with pytest.raises(
+        yamlrocks.YAMLRocksDuplicateKeyError, match=r'^duplicate mapping key: "" at'
+    ):
+        yamlrocks.loads(src, option=option | yamlrocks.OPT_DUPLICATE_KEYS_ERROR)

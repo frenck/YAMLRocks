@@ -506,8 +506,15 @@ impl<'tree> KeySigner<'tree> {
                 let untagged = scalar_signature(&mut self.signatures, resolved);
                 return self.tagged(node, untagged);
             }
+            // An empty node is null unless a tag says otherwise: `? !!str`
+            // is the empty string, as the value conversion and the fast
+            // decoder read it, so it is not the same key as `? ~`.
             YamlNodeKind::Null => {
-                let untagged = self.signatures.scalar(format_args!("null"));
+                let resolved = match node.resolved_tag() {
+                    Some(tag) => self.schema.resolve("", ScalarStyle::Plain, Some(tag)),
+                    None => ResolvedValue::Null,
+                };
+                let untagged = scalar_signature(&mut self.signatures, resolved);
                 return self.tagged(node, untagged);
             }
             YamlNodeKind::Alias(name) => {

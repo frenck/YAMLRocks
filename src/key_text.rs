@@ -153,7 +153,10 @@ impl KeyText {
     /// back as written is shown as shorthand (see [`reads_as_shorthand`]);
     /// any other (a `%TAG` expansion, a verbatim URI) is shown verbatim.
     fn push_tag(&mut self, tag: &str) {
-        if reads_as_shorthand(tag) {
+        // A tag written verbatim (`!<tag:example.com,2000:x>`) keeps its
+        // wrapper once resolved, so it is shown as it stands.
+        let verbatim = tag.starts_with("!<") && tag.ends_with('>');
+        if verbatim || reads_as_shorthand(tag) {
             self.push(tag);
         } else {
             self.push("!<");
@@ -532,6 +535,13 @@ mod tests {
         );
         assert_eq!(rendered("%TAG !e! !foo\n---\n!e!bar a: x\n"), "!foobar a");
         assert_eq!(rendered("!t a: x\n"), "!t a");
+
+        // A tag already written verbatim is shown once, not wrapped again.
+        assert_eq!(
+            rendered("!<tag:example.com,2000:x> a: x\n"),
+            "!<tag:example.com,2000:x> a"
+        );
+        assert_eq!(rendered("!<!a,b> a: x\n"), "!<!a,b> a");
     }
 
     #[test]

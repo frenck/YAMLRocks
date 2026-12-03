@@ -286,10 +286,9 @@ def test_block_mapping_entry_neighbours_still_load(src, expected, option):
 #
 # Each of these is invalid YAML, and PyYAML rejects every one. The old decoder
 # read past them and built data nobody wrote (`{a: b c: d}` loaded as
-# `{"a": "b c", None: "d"}`). The pull parser behind `loads` stops at the
-# construct itself. The round-trip and annotated paths still read the old
-# parser until the composer moves over, so only `loads` and `loads_all` are
-# pinned here.
+# `{"a": "b c", None: "d"}`). The pull parser stops at the construct itself,
+# and every path reads it: `loads`, the round-trip and annotated paths, and a
+# file pulled in by `!include`.
 
 MISSING_DASH = "a block sequence entry must start with '-'"
 MISSING_COMMA = "expected ',' or the end of the flow collection"
@@ -312,6 +311,12 @@ READ_PAST = [
     [
         pytest.param(0, id="default"),
         pytest.param(yamlrocks.OPT_PYYAML_COMPAT, id="pyyaml-compat"),
+        pytest.param(yamlrocks.OPT_ROUND_TRIP, id="round-trip"),
+        pytest.param(yamlrocks.OPT_ANNOTATED, id="annotated"),
+        pytest.param(
+            yamlrocks.OPT_ANNOTATED | yamlrocks.OPT_PYYAML_COMPAT,
+            id="annotated-pyyaml-compat",
+        ),
     ],
 )
 def test_construct_loads_read_past_is_rejected(src, message, line, column, option):
@@ -330,6 +335,31 @@ def test_construct_loads_all_read_past_is_rejected(src, message, line, column):
         yamlrocks.loads_all(src)
 
     assert str(error.value) == f"{message} at line {line}, column {column}"
+
+
+@pytest.mark.parametrize(("src", "message", "line", "column"), READ_PAST)
+@pytest.mark.parametrize(
+    "option",
+    [
+        pytest.param(yamlrocks.OPT_ROUND_TRIP, id="round-trip"),
+        pytest.param(yamlrocks.OPT_ANNOTATED, id="annotated"),
+    ],
+)
+def test_construct_read_past_in_an_included_file_is_rejected(
+    tmp_path, src, message, line, column, option
+):
+    """Reject the same constructs in a file pulled in by `!include`, at that file."""
+    (tmp_path / "included.yaml").write_bytes(src)
+    (tmp_path / "root.yaml").write_text("k: !include included.yaml\n")
+
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as error:
+        yamlrocks.load(
+            str(tmp_path / "root.yaml"), option=option | yamlrocks.OPT_INCLUDES
+        )
+
+    assert error.value.file.endswith("included.yaml")
+    assert (error.value.line, error.value.column) == (line, column)
+    assert message in str(error.value)
 
 
 @pytest.mark.parametrize(

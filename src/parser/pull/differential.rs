@@ -17,7 +17,7 @@
 //!   not part of the format, so they are not compared.
 //!
 //! On top of that, [`compare_composer_details`] holds what the round-trip
-//! composer reads from the old parser besides those events (each directive's
+//! composer read from the old parser besides those events (each directive's
 //! text, where each `-` stands, which empty documents a `...` closes, the
 //! comments, the byte order mark) against what this parser hands out for it.
 //!
@@ -173,7 +173,7 @@ struct ComposerDetails {
 /// lost it shows.
 const DETAILS_FILE_ID: u32 = 7;
 
-/// Hold what the round-trip composer reads from the old parser besides its
+/// Hold what the round-trip composer read from the old parser besides its
 /// events ([`ComposerDetails`]) against what this parser gives it, for an
 /// input both parsers accept. `None` when they agree, or when either parser
 /// rejects the input (whether they reject alike is for

@@ -133,36 +133,41 @@ def test_key_rewritten_where_its_source_form_does_not_reload(
     assert_same_data(src, reemitted)
 
 
-# Shapes missing the `,` between two flow mapping entries. `loads` rejects them,
-# while the round-trip composer still reads past the missing `,` until it moves
-# to the pull parser. The rewrite must still load, as the data the document holds.
-READ_PAST_REWRITTEN = [
-    pytest.param(
-        "a: 2\nf: {i: -:}\n",
-        'a: 2\nf: {i: "-", : null}\n',
-        {"a": 2, "f": {"i": "-", None: None}},
-        id="flow-dash-before-empty-pair",
-    ),
-    pytest.param(
-        "a: 2\nf: {i: ?:}\n",
-        'a: 2\nf: {i: "?", : null}\n',
-        {"a": 2, "f": {"i": "?", None: None}},
-        id="flow-question-mark-before-empty-pair",
-    ),
-]
-
-
-@pytest.mark.parametrize(("src", "out", "data"), READ_PAST_REWRITTEN)
-def test_key_read_past_a_missing_comma_is_rewritten_to_load(
-    src: str, out: str, data: Any
-) -> None:
-    """A key the composer read past a missing `,` is rewritten to YAML that loads."""
-    reemitted = edited(src)
-
-    assert reemitted == out.encode()
-    assert yamlrocks.loads(reemitted) == data
-    with pytest.raises(yamlrocks.YAMLRocksParseError, match="expected ','"):
-        yamlrocks.loads(src)
+# Keys and values the round-trip composer once read past a missing `,` or `-`,
+# and the emitter then had to rewrite: a lone `-` or `?` that stayed plain only
+# thanks to the `:` after it, and a value folded from lines ending in a lone
+# `:`. Every path rejects them now, where `loads` does.
+@pytest.mark.parametrize(
+    ("src", "message"),
+    [
+        pytest.param(
+            "a: 2\nf: {i: -:}\n", "expected ','", id="flow-dash-before-empty-pair"
+        ),
+        pytest.param(
+            "a: 2\nf: {i: ?:}\n",
+            "expected ','",
+            id="flow-question-mark-before-empty-pair",
+        ),
+        pytest.param(
+            "-  e\n ::\n", "must start with '-'", id="folds-to-trailing-space-colon"
+        ),
+        pytest.param(
+            "-   e\n a::\n", "must start with '-'", id="folds-to-trailing-colon"
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "option",
+    [
+        pytest.param(0, id="loads"),
+        pytest.param(RT, id="round-trip"),
+        pytest.param(yamlrocks.OPT_ANNOTATED, id="annotated"),
+    ],
+)
+def test_source_once_read_past_is_rejected(src: str, message: str, option: int) -> None:
+    """A source the composer once read past is rejected on every path."""
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match=message):
+        yamlrocks.loads(src, option=option)
 
 
 @pytest.mark.parametrize(
@@ -202,34 +207,6 @@ def test_empty_item_before_empty_key_survives_an_edit_to_its_sequence() -> None:
 
     assert out == b"k:\n- c\n-\n: v\n"
     assert yamlrocks.loads(out) == {"k": ["c", None], None: "v"}
-
-
-@pytest.mark.parametrize(
-    ("src", "out"),
-    [
-        pytest.param(
-            "-  e\n ::\n", '-  "e :"\n- 3\n', id="folds-to-trailing-space-colon"
-        ),
-        pytest.param(
-            "-   e\n a::\n", '-   "e a:"\n- 3\n', id="folds-to-trailing-colon"
-        ),
-    ],
-)
-def test_folded_value_ending_in_a_colon_is_quoted(src: str, out: str) -> None:
-    """A plain value folded to end in `:` is quoted, not replayed as a key."""
-    # The source misses the `-` of its second entry, so `loads` rejects it. The
-    # round-trip composer still reads past that until it moves to the pull
-    # parser, so the folded value is taken from the document itself.
-    with pytest.raises(yamlrocks.YAMLRocksParseError, match="must start with '-'"):
-        yamlrocks.loads(src)
-
-    doc = yamlrocks.loads(src, option=RT)
-    first = doc[0]
-    doc[1] = 3
-    reemitted = doc.to_yaml()
-
-    assert reemitted == out.encode()
-    assert yamlrocks.loads(reemitted) == [first, 3]
 
 
 def test_keep_block_scalar_at_end_survives_a_key_added_after_it() -> None:

@@ -3045,14 +3045,6 @@ mod tests {
             // A comment inside a flow key spreads it over several lines.
             ("[Y]:\t#\n", "? [\n    Y   #\n  ]\n:\n"),
             ("{a}: #\n", "? {\n    a: null     #\n  }\n:\n"),
-            // A lone indicator that only stayed plain thanks to the `:` after it.
-            ("{i: -:}\n", "{i: \"-\", : null}\n"),
-            ("{i: ?:}\n", "{i: \"?\", : null}\n"),
-            // A plain value folded from lines that end in a lone `:`.
-            ("-  e\n ::\n", "-  \"e :\"\n- :\n"),
-            // The same with the colon kept in the value: its source lines fit,
-            // but replayed bare they would read back as "e a".
-            ("-   e\n a::\n", "-   \"e a:\"\n- :\n"),
             // A keep-chomped block scalar that ended the input, now followed by
             // the explicit key's `:`.
             ("? |+\n x", "? |-\n  x\n:\n"),

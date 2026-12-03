@@ -2,8 +2,8 @@
 
 use libfuzzer_sys::fuzz_target;
 
-// Differential target for the pull decoder, which no load path uses yet. For
-// any text, it and today's decoder behind `loads` must both accept it and
+// Differential target for the pull decoder, the one behind `loads`. For
+// any text, it and the old decoder, kept as the oracle, must both accept it and
 // build the same documents and warnings, or both reject it with the same
 // error at the same position. Checked under the default options, under every
 // option on, and under one combination of the full option matrix (schema,

@@ -3,17 +3,22 @@ use std::marker::PhantomData;
 
 use crate::decode::key_signature::{Collection, KeySignature, KeySignatures, SeenKeys};
 use crate::decode::{DecodeError, TagHandles};
-use crate::parser::validate::{self, MAX_DEPTH};
-use crate::parser::{Event, EventKind, ParseOptions, Parser};
+use crate::parser::pull::{
+    node_start, Directives, Event, EventKind, Indicators, Parser as PullParser, Properties,
+};
+use crate::parser::ParseOptions;
 use crate::resolver::{ResolvedValue, Schema};
 use crate::scanner::{Comment, ScalarStyle, ScanError, Span};
 
 use super::ast::{
-    Comments, EmptyDocument, EmptyDocuments, HeadComment, NodeStyle, NodeTag, YamlNode,
-    YamlNodeKind,
+    EmptyDocument, EmptyDocuments, HeadComment, NodeStyle, NodeTag, YamlNode, YamlNodeKind,
 };
 use super::data_rules::{DataReading, DataRules};
 use super::value::plain_timestamp;
+
+// The old composer and the check against it. Both go with the old parser.
+pub(crate) mod differential;
+mod oracle;
 
 /// Compose a YAML string into a rich AST that preserves all structure,
 /// including comments reattached to their nearest nodes.
@@ -53,28 +58,66 @@ pub fn compose_stream_with(
     input: &str,
     options: ParseOptions,
 ) -> Result<ComposedStream, ScanError> {
-    let mut parser = Parser::new(input).with_options(options);
-    let (events, mut comments) = parser.parse_all_with_comments()?;
-    let mut composer = Composer::new(input);
-    let mut roots = composer
-        .compose_stream(&events, false)
-        .map_err(grammar_error)?;
-    retain_node_comments(&mut comments, &composer.empty_document_ranges);
-    attach_comments(
-        &mut roots,
-        &comments,
-        input,
-        &composer.line_starts,
-        &composer.dash_positions,
-    );
-    mark_leading_bom(&mut roots, parser.had_bom());
+    Composer::new(input, 0, options, None)
+        .compose(false)
+        .map(Composition::into_stream)
+        .map_err(grammar_error)
+}
 
-    let leading_bom = roots.is_empty() && parser.had_bom();
-    Ok(ComposedStream {
-        roots,
-        empty_documents: composer.rootless_empty_documents,
-        leading_bom,
-    })
+/// A composed stream with what the composer learned on the way, for each
+/// entry point to take what it hands out. Its comments are attached already.
+struct Composition<'input> {
+    nodes: Vec<YamlNode>,
+    state: ComposeState<'input>,
+    had_bom: bool,
+}
+
+impl<'input> Composition<'input> {
+    /// Attach `comments` to the composed `nodes`, and record a leading byte
+    /// order mark on the first root.
+    fn new(
+        mut nodes: Vec<YamlNode>,
+        mut comments: Vec<Comment>,
+        state: ComposeState<'input>,
+        had_bom: bool,
+    ) -> Self {
+        retain_node_comments(&mut comments, &state.empty_document_ranges);
+        attach_comments(
+            &mut nodes,
+            &comments,
+            state.input,
+            &state.line_starts,
+            &state.dash_positions,
+        );
+        mark_leading_bom(&mut nodes, had_bom);
+        Self {
+            nodes,
+            state,
+            had_bom,
+        }
+    }
+
+    /// The stream with the empty documents of a stream without a root.
+    fn into_stream(self) -> ComposedStream {
+        ComposedStream {
+            leading_bom: self.nodes.is_empty() && self.had_bom,
+            roots: self.nodes,
+            empty_documents: self.state.rootless_empty_documents,
+        }
+    }
+
+    /// Each document with its verbatim source slice, which runs up to where
+    /// the next document starts.
+    fn into_documents_with_source(self) -> Vec<(YamlNode, String)> {
+        let input = self.state.input;
+        let mut starts = self.state.document_starts;
+        starts.push(input.len());
+        self.nodes
+            .into_iter()
+            .zip(starts.windows(2))
+            .map(|(node, range)| (node, input[range[0]..range[1]].to_owned()))
+            .collect()
+    }
 }
 
 /// Drop the comments that sit inside an empty document kept as verbatim text
@@ -154,20 +197,8 @@ fn compose_all_reading(
     options: ParseOptions,
     data: Option<DataReading>,
 ) -> Result<Vec<YamlNode>, DecodeError> {
-    let mut parser = Parser::new(input).with_options(options);
-    let (events, comments) = parser.parse_all_with_comments()?;
-    let mut composer = Composer::new(input);
-    composer.data = data;
-    let mut nodes = composer.compose_stream(&events, true)?;
-    attach_comments(
-        &mut nodes,
-        &comments,
-        input,
-        &composer.line_starts,
-        &composer.dash_positions,
-    );
-    mark_leading_bom(&mut nodes, parser.had_bom());
-    Ok(nodes)
+    let composition = Composer::new(input, 0, options, data).compose(true)?;
+    Ok(composition.nodes)
 }
 
 /// Compose every document together with its verbatim source slice. Boundaries
@@ -176,26 +207,10 @@ pub fn compose_all_with_source(
     input: &str,
     options: ParseOptions,
 ) -> Result<Vec<(YamlNode, String)>, ScanError> {
-    let mut parser = Parser::new(input).with_options(options);
-    let (events, comments) = parser.parse_all_with_comments()?;
-    let mut composer = Composer::new(input);
-    let mut nodes = composer
-        .compose_stream(&events, true)
-        .map_err(grammar_error)?;
-    attach_comments(
-        &mut nodes,
-        &comments,
-        input,
-        &composer.line_starts,
-        &composer.dash_positions,
-    );
-    mark_leading_bom(&mut nodes, parser.had_bom());
-    composer.document_starts.push(input.len());
-    Ok(nodes
-        .into_iter()
-        .zip(composer.document_starts.windows(2))
-        .map(|(node, range)| (node, input[range[0]..range[1]].to_owned()))
-        .collect())
+    Composer::new(input, 0, options, None)
+        .compose(true)
+        .map(Composition::into_documents_with_source)
+        .map_err(grammar_error)
 }
 
 /// A block scalar's source slice without the indentation of the line after it.
@@ -255,21 +270,8 @@ fn compose_file_reading(
     options: ParseOptions,
     data: Option<DataReading>,
 ) -> Result<Vec<YamlNode>, DecodeError> {
-    let mut parser = Parser::new_with_file_id(input, file_id).with_options(options);
-    let (events, mut comments) = parser.parse_all_with_comments()?;
-    let mut composer = Composer::new(input);
-    composer.data = data;
-    let mut nodes = composer.compose_stream(&events, false)?;
-    retain_node_comments(&mut comments, &composer.empty_document_ranges);
-    attach_comments(
-        &mut nodes,
-        &comments,
-        input,
-        &composer.line_starts,
-        &composer.dash_positions,
-    );
-    mark_leading_bom(&mut nodes, parser.had_bom());
-    Ok(nodes)
+    let composition = Composer::new(input, file_id, options, data).compose(false)?;
+    Ok(composition.nodes)
 }
 
 /// A composer error as the grammar error it is. Only a read under
@@ -301,7 +303,7 @@ fn check_node_duplicate_keys<'tree>(
     signer: &mut KeySigner<'tree>,
 ) -> Result<(), ScanError> {
     // Grow the native stack on demand: this recurses once per nesting level over
-    // attacker-controlled AST depth (bounded by the composer's MAX_DEPTH), so a
+    // attacker-controlled AST depth (bounded by the parser's MAX_DEPTH), so a
     // small thread stack could otherwise overflow. See [`crate::stack`].
     crate::stack::guard(|| check_node_duplicate_keys_inner(node, signer))
 }
@@ -663,7 +665,7 @@ fn attach_comments(
 /// contents lands on that block; one at the document's indent stays on `node`.
 fn foot_target(node: &mut YamlNode, column: u32) -> &mut YamlNode {
     // Descends the last-child spine only, so recursion is bounded by the
-    // document's nesting depth (the composer already caps that at `MAX_DEPTH`);
+    // document's nesting depth (the parser already caps that at `MAX_DEPTH`);
     // the stack guard keeps a deeply nested document off a small thread stack.
     crate::stack::guard(|| foot_target_inner(node, column))
 }
@@ -770,7 +772,7 @@ struct CommentContext<'a> {
     comments: &'a [Comment],
     /// The source lines that hold no content, for measuring section spacing.
     blank_lines: &'a std::collections::HashSet<u32>,
-    /// See [`Composer::dash_positions`].
+    /// See [`ComposeState::dash_positions`].
     dash_positions: &'a std::collections::HashSet<(u32, u32)>,
 }
 
@@ -791,7 +793,7 @@ enum Intro {
     /// past the key.
     AfterKey(u32, u32),
     /// A block sequence item: its `-` sits at this column, on one of the lines
-    /// the composer recorded in [`Composer::dash_positions`].
+    /// the composer recorded in [`ComposeState::dash_positions`].
     AfterDash(u32),
 }
 
@@ -1064,7 +1066,11 @@ fn build_line_starts(input: &str) -> Vec<usize> {
     starts
 }
 
-struct Composer<'input> {
+/// What composing a stream keeps besides its document roots: the source and
+/// where its lines start, and what the walk over the events learns about the
+/// layout and the data. Shared by the composer and, until it goes, the old
+/// composer it is checked against ([`oracle`]).
+struct ComposeState<'input> {
     /// The original source, so a block scalar's verbatim slice can be captured
     /// for round-trip replay.
     input: &'input str,
@@ -1072,11 +1078,6 @@ struct Composer<'input> {
     /// `end_offset` can be turned into an `(end_line, end_column)` pair. Built
     /// once from `input`; see [`build_line_starts`].
     line_starts: Vec<usize>,
-    pos: usize,
-    pending_tag: Option<String>,
-    pending_anchor: Option<String>,
-    pending_comments: Vec<String>,
-    depth: usize,
     /// Names of the `&anchor`s defined so far in the current document, so an
     /// `*alias` can be rejected when it names an anchor that has not been defined
     /// (an unknown or forward reference), matching the fast decoder and PyYAML.
@@ -1115,23 +1116,18 @@ struct PendingEmptyDocument {
     explicit_end: bool,
 }
 
-impl<'input> Composer<'input> {
-    fn new(input: &'input str) -> Self {
+impl<'input> ComposeState<'input> {
+    fn new(input: &'input str, data: Option<DataReading>) -> Self {
         Self {
             input,
             line_starts: build_line_starts(input),
-            pos: 0,
-            pending_tag: None,
-            pending_anchor: None,
-            pending_comments: Vec::new(),
-            depth: 0,
             anchors_seen: HashSet::new(),
             tag_handles: TagHandles::new(),
             dash_positions: HashSet::new(),
             document_starts: Vec::new(),
             empty_document_ranges: Vec::new(),
             rootless_empty_documents: Vec::new(),
-            data: None,
+            data,
         }
     }
 
@@ -1183,6 +1179,53 @@ impl<'input> Composer<'input> {
         }));
     }
 
+    /// Hand the run of empty documents that ends the stream to the last root.
+    /// A stream of nothing but empty documents has no root to carry them, so
+    /// the stream keeps them itself.
+    fn finish_stream(&mut self, documents: &mut [YamlNode], run: &mut Vec<PendingEmptyDocument>) {
+        if run.is_empty() {
+            return;
+        }
+
+        let run = self.finish_empty_run(run, self.input.len());
+        match documents.last_mut() {
+            Some(last) => {
+                last.empty_documents
+                    .get_or_insert_with(Default::default)
+                    .after = run;
+            }
+            None => self.rootless_empty_documents = run,
+        }
+    }
+
+    /// Where the document about to join `documents` starts, for the source
+    /// slice [`compose_all_with_source`] hands out with it. The first document
+    /// owns everything before it.
+    fn push_document_start(&mut self, documents: &[YamlNode], start: usize) {
+        self.document_starts
+            .push(if documents.is_empty() { 0 } else { start });
+    }
+
+    /// Where an empty document kept as text starts. The first document of the
+    /// stream also owns whatever comes before its `---`, up to a byte order
+    /// mark (the emitter writes that mark itself).
+    fn empty_document_start(
+        &self,
+        documents: &[YamlNode],
+        run: &[PendingEmptyDocument],
+        start: usize,
+    ) -> usize {
+        if !documents.is_empty() || !run.is_empty() {
+            return start;
+        }
+
+        if self.input.starts_with('\u{FEFF}') {
+            '\u{FEFF}'.len_utf8()
+        } else {
+            0
+        }
+    }
+
     /// Remember a block sequence `-` whose item starts on a later line, so
     /// comment attachment can recognise a comment left on the dash's own line.
     /// An item that opens on the dash line (the ordinary `- item`) has no room
@@ -1213,9 +1256,11 @@ impl<'input> Composer<'input> {
     }
 
     /// Start a new document: anchors do not cross a document boundary, so a
-    /// `*alias` cannot reach an `&anchor` from an earlier one.
-    fn start_document(&mut self) {
+    /// `*alias` cannot reach an `&anchor` from an earlier one. Neither do `%TAG`
+    /// handles: the document gets its own, `tag_handles`.
+    fn start_document(&mut self, tag_handles: TagHandles) {
         self.anchors_seen.clear();
+        self.tag_handles = tag_handles;
         if let Some(data) = &mut self.data {
             data.start_document();
         }
@@ -1230,334 +1275,29 @@ impl<'input> Composer<'input> {
         }
     }
 
-    fn compose_stream(
-        &mut self,
-        events: &[Event],
-        keep_empty: bool,
-    ) -> Result<Vec<YamlNode>, DecodeError> {
-        let mut documents = Vec::new();
-        // Directives (`%YAML`/`%TAG`) appear before the `---` of the document
-        // they introduce; collect them until that document's node exists, then
-        // hand them over so re-emission can replay them.
-        let mut pending_directives: Vec<String> = Vec::new();
-        let mut directive_start = None;
-        // The `%TAG` handles of the pending directives, for the document they
-        // introduce.
-        let mut pending_tag_handles = TagHandles::new();
-        // Empty documents that are not kept as null nodes, since the last root.
-        // The next root carries them, or the last root when they end the stream.
-        let mut empty_run: Vec<PendingEmptyDocument> = Vec::new();
-
-        while self.pos < events.len() {
-            match &events[self.pos].kind {
-                EventKind::StreamStart | EventKind::StreamEnd => {
-                    self.pos += 1;
-                }
-                EventKind::DocumentStart => {
-                    let marker_span = events[self.pos].span;
-                    let document_start = directive_start.take().unwrap_or(marker_span.offset);
-                    self.pos += 1;
-                    // Anchors are document-scoped: a `*alias` cannot reach an
-                    // `&anchor` from an earlier document. So are `%TAG` handles.
-                    self.start_document();
-                    self.tag_handles = std::mem::take(&mut pending_tag_handles);
-                    let root = self.compose_node(events, false)?;
-                    validate::expect_document_boundary(events, self.pos)?;
-                    if let Some(mut node) = root {
-                        // An explicit `---` produces this event; record it so the
-                        // marker is preserved on re-emission.
-                        node.explicit_start = true;
-                        node.directives = std::mem::take(&mut pending_directives);
-                        self.attach_empty_run(&mut node, &mut empty_run, document_start);
-                        self.document_starts.push(if documents.is_empty() {
-                            0
-                        } else {
-                            document_start
-                        });
-                        documents.push(node);
-                    } else if keep_empty {
-                        // A lone/trailing `---` with no body is still a document
-                        // (a null one) when the caller counts documents.
-                        let mut node = YamlNode::new(YamlNodeKind::Null, marker_span);
-                        node.explicit_start = true;
-                        node.directives = std::mem::take(&mut pending_directives);
-                        self.document_starts.push(if documents.is_empty() {
-                            0
-                        } else {
-                            document_start
-                        });
-                        documents.push(node);
-                    } else {
-                        // Without a node of its own, an empty document is kept as
-                        // its verbatim text for a neighbouring root to carry. The
-                        // first document of the stream also owns whatever comes
-                        // before its `---`, up to a byte order mark (the emitter
-                        // writes that mark itself).
-                        let start = if documents.is_empty() && empty_run.is_empty() {
-                            if self.input.starts_with('\u{FEFF}') {
-                                '\u{FEFF}'.len_utf8()
-                            } else {
-                                0
-                            }
-                        } else {
-                            document_start
-                        };
-                        empty_run.push(PendingEmptyDocument {
-                            start,
-                            has_directives: !pending_directives.is_empty(),
-                            explicit_end: self.pos < events.len()
-                                && matches!(events[self.pos].kind, EventKind::DocumentEnd),
-                        });
-                        // Its directives are replayed with its text; clear them
-                        // so the next document does not replay them as well.
-                        pending_directives.clear();
-                    }
-                    if self.pos < events.len()
-                        && matches!(events[self.pos].kind, EventKind::DocumentEnd)
-                    {
-                        self.pos += 1;
-                    }
-                }
-                EventKind::Directive(_) => {
-                    // The whole run at once: it is checked as one, and ends at
-                    // the `---` of the document it introduces.
-                    let run = validate::directive_run(events, self.pos)?;
-                    directive_start = Some(events[self.pos].span.offset);
-                    pending_directives.extend(events[self.pos..run.end].iter().filter_map(
-                        |event| match &event.kind {
-                            EventKind::Directive(text) => Some(text.clone()),
-                            _ => None,
-                        },
-                    ));
-                    pending_tag_handles = run.tag_handles;
-                    self.pos = run.end;
-                }
-                // A further `...` after an empty document still closes it.
-                EventKind::DocumentEnd if !empty_run.is_empty() => {
-                    if let Some(last) = empty_run.last_mut() {
-                        last.explicit_end = true;
-                    }
-                    self.pos += 1;
-                }
-                _ => {
-                    // A directive run always ends at a `---`, so a document
-                    // without one has no directives and starts at its first
-                    // event.
-                    let start_pos = self.pos;
-                    let document_start = events[self.pos].span.offset;
-                    // It still starts fresh: its anchors and `%TAG` handles must
-                    // not leak from a previous document.
-                    self.start_document();
-                    self.tag_handles.clear();
-                    if let Some(mut node) = self.compose_node(events, false)? {
-                        validate::expect_document_boundary(events, self.pos)?;
-                        // A root without a `---` starts at its first event, which
-                        // can sit past the line's indentation, an anchor or tag,
-                        // or a key (`  &a key: v`). The root re-emits that whole
-                        // line itself, so the empty documents before it end at
-                        // the start of the line.
-                        let line_start = line_start_of(self.input, document_start);
-                        self.attach_empty_run(&mut node, &mut empty_run, line_start);
-                        self.document_starts.push(if documents.is_empty() {
-                            0
-                        } else {
-                            document_start
-                        });
-                        documents.push(node);
-                    }
-                    // Force progress past a stray terminator so the stream loop
-                    // always terminates.
-                    if self.pos <= start_pos {
-                        self.pos += 1;
-                    }
-                }
-            }
+    /// Check an alias against the document so far: it must name an anchor
+    /// already defined in this document (an unknown or forward reference is
+    /// an error, not a silent null), as the fast decoder and PyYAML require.
+    fn read_alias(&mut self, name: &str, span: Span) -> Result<(), DecodeError> {
+        if !self.anchors_seen.contains(name) {
+            return Err(ScanError::new(format!("unknown alias: *{name}"), span).into());
         }
-
-        // Empty documents that end the stream go to the last root. A stream of
-        // nothing but empty documents has no root to carry them, so the stream
-        // keeps them itself.
-        if !empty_run.is_empty() {
-            let run = self.finish_empty_run(&mut empty_run, self.input.len());
-            match documents.last_mut() {
-                Some(last) => {
-                    last.empty_documents
-                        .get_or_insert_with(Default::default)
-                        .after = run;
-                }
-                None => self.rootless_empty_documents = run,
-            }
+        if let Some(data) = &mut self.data {
+            data.read_alias(name, span)?;
         }
-
-        Ok(documents)
+        Ok(())
     }
 
-    /// Compose one node. `allow_indentless_seq` is set only in a mapping-value
-    /// position, where a block sequence may sit at the key's own indent with no
-    /// `SequenceStart` of its own (`k:\n- a`). Elsewhere (a sequence entry, a
-    /// key, the root) a bare `SequenceEntry` belongs to an enclosing sequence, so
-    /// a tagged empty entry (`- !!str` before a sibling `-`) is an empty scalar,
-    /// not a nested sequence. Mirrors the fast decoder's `decode_node`.
-    fn compose_node(
+    /// Give a composed node its anchor and tag, and what follows from its
+    /// source: where it ends, and the verbatim text a scalar the emitter cannot
+    /// rebuild replays. `event_end` is where its event's source ends.
+    fn finish_node(
         &mut self,
-        events: &[Event],
-        allow_indentless_seq: bool,
-    ) -> Result<Option<YamlNode>, DecodeError> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            let span = events.get(self.pos).map(|e| e.span).unwrap_or_default();
-            self.depth -= 1;
-            return Err(validate::nesting_too_deep(span).into());
-        }
-        // Grow the native stack if it is running low, so deeply nested input
-        // (bounded above by `MAX_DEPTH`) cannot overflow a small thread stack
-        // before the cap fires. See [`crate::stack`].
-        let result = crate::stack::guard(|| self.compose_node_inner(events, allow_indentless_seq));
-        self.depth -= 1;
-        result
-    }
-
-    fn compose_node_inner(
-        &mut self,
-        events: &[Event],
-        allow_indentless_seq: bool,
-    ) -> Result<Option<YamlNode>, DecodeError> {
-        if self.pos >= events.len() {
-            return Ok(None);
-        }
-
-        // Consume annotations
-        loop {
-            if self.pos >= events.len() {
-                return Ok(None);
-            }
-            match &events[self.pos].kind {
-                EventKind::Tag(tag) => {
-                    validate::check_tag_handle(tag, &self.tag_handles, events[self.pos].span)?;
-                    self.pending_tag = Some(tag.clone());
-                    self.pos += 1;
-                }
-                EventKind::Anchor(name) => {
-                    // A node can carry only one anchor; a second with no
-                    // intervening node (`&a\n&b value`) is invalid.
-                    if self.pending_anchor.is_some() {
-                        return Err(validate::two_anchors(events[self.pos].span).into());
-                    }
-                    self.pending_anchor = Some(name.clone());
-                    self.pos += 1;
-                }
-                _ => break,
-            }
-        }
-
-        if self.pos >= events.len() {
-            return Ok(None);
-        }
-
-        let event = &events[self.pos];
-        let span = event.span;
-        let event_end = event.end_offset;
-        let tag = self.pending_tag.take();
-        let anchor = self.pending_anchor.take();
-        let comments = Comments {
-            head: std::mem::take(&mut self.pending_comments)
-                .into_iter()
-                .map(HeadComment::above)
-                .collect(),
-            ..Comments::default()
-        };
-
-        let mut node = match &event.kind {
-            EventKind::Scalar(value, style) => {
-                self.pos += 1;
-                // The round-trip AST owns its scalar text (the document outlives
-                // the borrowed input), so materialize the borrowed `Cow` here.
-                YamlNode::new(YamlNodeKind::Scalar(value.to_string(), *style), span)
-            }
-
-            EventKind::MappingStart { flow, .. } => {
-                self.pos += 1;
-                let style = if *flow {
-                    NodeStyle::Flow
-                } else {
-                    NodeStyle::Block
-                };
-                let pairs = self.compose_mapping(events, *flow)?;
-                YamlNode::new(YamlNodeKind::Mapping(pairs), span).with_style(style)
-            }
-
-            EventKind::SequenceStart { flow, .. } => {
-                self.pos += 1;
-                let style = if *flow {
-                    NodeStyle::Flow
-                } else {
-                    NodeStyle::Block
-                };
-                let items = self.compose_sequence(events, *flow)?;
-                YamlNode::new(YamlNodeKind::Sequence(items), span).with_style(style)
-            }
-
-            EventKind::Alias(name) => {
-                // An alias is a bare reference: it cannot carry its own anchor or
-                // tag (`&b *a` / `!t *a` are invalid), and it must name an anchor
-                // already defined in this document (an unknown or forward
-                // reference is an error, not a silent null). Mirrors the fast
-                // decoder and PyYAML.
-                if anchor.is_some() || tag.is_some() {
-                    return Err(validate::alias_with_properties(span).into());
-                }
-                if !self.anchors_seen.contains(name) {
-                    return Err(ScanError::new(format!("unknown alias: *{name}"), span).into());
-                }
-                if let Some(data) = &mut self.data {
-                    data.read_alias(name, span)?;
-                }
-                self.pos += 1;
-                YamlNode::new(YamlNodeKind::Alias(name.clone()), span)
-            }
-
-            EventKind::SequenceEntry if allow_indentless_seq => {
-                let items = self.compose_block_sequence(events)?;
-                YamlNode::new(YamlNodeKind::Sequence(items), span)
-            }
-
-            // Terminators: return without consuming so the enclosing collection
-            // loop can observe them. A bare `Key` means an empty value followed
-            // by a sibling key (a nested mapping is always preceded by
-            // `MappingStart`), so it is a null value, not a new mapping. A bare
-            // `SequenceEntry` reaches here only outside a mapping-value position
-            // (the guarded arm above), where it is a sibling of an enclosing
-            // sequence: this node is empty, so leave the marker for that loop.
-            // A `FlowEntry` (the `,` in `[a: , b]` or `[&a , b]`) likewise ends
-            // an empty node; skipping it would make the next entry its value.
-            EventKind::SequenceEntry
-            | EventKind::FlowEntry
-            | EventKind::Key { .. }
-            | EventKind::StreamEnd
-            | EventKind::DocumentEnd
-            | EventKind::DocumentStart
-            | EventKind::BlockEnd
-            | EventKind::MappingEnd
-            | EventKind::SequenceEnd
-            | EventKind::Value => {
-                // A tag or anchor with no following node still yields a node, so
-                // the property is not silently dropped: `key: !include` with no
-                // argument becomes a tagged null the include resolver rejects,
-                // and `key: &a` an anchored null. Without a pending property
-                // there is genuinely no node, so the terminator is left for the
-                // enclosing collection to observe.
-                if tag.is_none() && anchor.is_none() {
-                    return Ok(None);
-                }
-                YamlNode::new(YamlNodeKind::Null, span)
-            }
-
-            _ => {
-                self.pos += 1;
-                return self.compose_node(events, allow_indentless_seq);
-            }
-        };
-
+        node: &mut YamlNode,
+        anchor: Option<String>,
+        tag: Option<String>,
+        event_end: usize,
+    ) {
         // Record this node's anchor only now, after its children are composed, so
         // a self-referential alias (`&a [*a]`) is still an unknown reference when
         // the inner `*a` is reached, matching the fast decoder.
@@ -1566,11 +1306,12 @@ impl<'input> Composer<'input> {
         }
         node.anchor = anchor;
         node.tag = tag.map(|tag| NodeTag::resolving(tag, &self.tag_handles));
-        node.comments = comments;
         // The data rules measure the node with its tag, so record it after.
         if let (Some(name), Some(data)) = (&node.anchor, &mut self.data) {
-            data.define_anchor(name, &node);
+            data.define_anchor(name, node);
         }
+
+        let span = node.span;
 
         // Record the node's exact source end. A scalar event carries its own end;
         // a collection spans to the furthest end of any child (matching the
@@ -1634,329 +1375,484 @@ impl<'input> Composer<'input> {
                 .filter(|raw| raw.contains(['\n', '\r']))
                 .map(str::to_owned);
         }
+    }
+}
 
-        Ok(Some(node))
+/// Whether `event` is an empty node with no properties: the pull parser's
+/// stand-in for a node the source leaves out (a missing value, an empty key,
+/// an empty document). Such a node has no position of its own, so the
+/// composer places its null where the source form puts it.
+fn is_missing_node(event: &Event<'_>) -> bool {
+    matches!(
+        &event.kind,
+        EventKind::Scalar { properties: None, .. } if is_empty_node(event)
+    )
+}
+
+/// Whether `event` is an empty node, with or without properties (`key: &a`
+/// has an anchored one). It has no source of its own, which tells it apart
+/// from an empty quoted scalar.
+fn is_empty_node(event: &Event<'_>) -> bool {
+    matches!(
+        &event.kind,
+        EventKind::Scalar { value, style: ScalarStyle::Plain, .. } if value.is_empty()
+    ) && event.end_offset == event.span.offset
+}
+
+/// The indicators in front of the node `event` starts.
+fn indicators_of<'event>(event: &'event Event<'_>) -> Option<&'event Indicators> {
+    match &event.kind {
+        EventKind::Scalar { indicators, .. }
+        | EventKind::MappingStart { indicators, .. }
+        | EventKind::SequenceStart { indicators, .. }
+        | EventKind::Alias { indicators, .. } => indicators.as_deref(),
+        _ => None,
+    }
+}
+
+/// Where the `?` stands when the node `event` starts is a mapping key written
+/// after one.
+fn explicit_key_of(event: &Event<'_>) -> Option<Span> {
+    indicators_of(event).and_then(|indicators| indicators.explicit_key)
+}
+
+/// Where the `-` stands when the node `event` starts is an entry of a block
+/// sequence.
+fn dash_of(event: &Event<'_>) -> Option<Span> {
+    indicators_of(event).and_then(|indicators| indicators.dash)
+}
+
+/// The round-trip composer: reads the pull parser's events into [`YamlNode`]
+/// trees.
+///
+/// The parser owns the grammar and the stream rules, so what is left here is
+/// building the nodes and keeping what the emitter needs to write the source
+/// back as it was. One thing is the composer's own: where a node the source
+/// leaves out sits. The parser puts an empty node where the node would have
+/// started; the composer keeps the positions it always gave them instead (see
+/// [`Self::compose_mapping`]), which comment attachment, `locate()` and
+/// `__line__` read.
+struct Composer<'input> {
+    parser: PullParser<'input>,
+    /// The event after the one just read, when the composer had to look at
+    /// it first. Only a flow sequence item does (see
+    /// [`Self::compose_sequence`]).
+    peeked: Option<Event<'input>>,
+    state: ComposeState<'input>,
+}
+
+impl<'input> Composer<'input> {
+    fn new(
+        input: &'input str,
+        file_id: u32,
+        options: ParseOptions,
+        data: Option<DataReading>,
+    ) -> Self {
+        let mut parser = PullParser::new_with_file_id(input, file_id).with_options(options);
+        parser.set_record_comments(true);
+        parser.set_record_dashes(true);
+        Self {
+            parser,
+            peeked: None,
+            state: ComposeState::new(input, data),
+        }
     }
 
-    fn compose_mapping(
-        &mut self,
-        events: &[Event],
-        flow: bool,
-    ) -> Result<Vec<(YamlNode, YamlNode)>, DecodeError> {
+    /// Compose the whole stream, then hand over what it learned.
+    fn compose(mut self, keep_empty: bool) -> Result<Composition<'input>, DecodeError> {
+        let nodes = match self.compose_stream(keep_empty) {
+            Ok(nodes) => nodes,
+            // The old pipeline scanned the whole stream before composing any
+            // of it, so a scanner error anywhere wins over an error found
+            // earlier in the stream. The decoder keeps that order too.
+            Err(error) => return Err(self.parser.later_scan_error().map_or(error, Into::into)),
+        };
+
+        let comments = self.parser.take_comments();
+        let had_bom = self.parser.had_bom();
+        Ok(Composition::new(nodes, comments, self.state, had_bom))
+    }
+
+    fn next_event(&mut self) -> Result<Event<'input>, DecodeError> {
+        match self.peeked.take() {
+            Some(event) => Ok(event),
+            None => Ok(self.parser.next_event()?),
+        }
+    }
+
+    fn peek_event(&mut self) -> Result<&Event<'input>, DecodeError> {
+        if self.peeked.is_none() {
+            let event = self.parser.next_event()?;
+            self.peeked = Some(event);
+        }
+        Ok(self.peeked.as_ref().expect("an event is peeked"))
+    }
+
+    /// Compose every document of the stream. With `keep_empty`, a document
+    /// with a `---` and nothing in it is a null root; without, it is kept as
+    /// text for a neighbouring root to carry (see [`EmptyDocuments`]).
+    fn compose_stream(&mut self, keep_empty: bool) -> Result<Vec<YamlNode>, DecodeError> {
+        let mut documents = Vec::new();
+        // Empty documents that are not kept as null nodes, since the last root.
+        // The next root carries them, or the last root when they end the stream.
+        let mut empty_run: Vec<PendingEmptyDocument> = Vec::new();
+
+        loop {
+            let event = self.next_event()?;
+            let (explicit_start, directives) = match event.kind {
+                EventKind::StreamStart => continue,
+                EventKind::StreamEnd => break,
+                EventKind::DocumentStart {
+                    explicit,
+                    directives,
+                } => (explicit, directives),
+                other => unreachable!("not a stream-level event: {other:?}"),
+            };
+
+            // A document's source starts at its first directive, if it has
+            // any, and its directives are replayed as written.
+            let marker_span = event.span;
+            let (document_start, directive_texts, tag_handles) = match directives {
+                Some(directives) => {
+                    let Directives {
+                        tag_handles,
+                        texts,
+                        start,
+                    } = *directives;
+                    (start.offset, texts, tag_handles)
+                }
+                None => (marker_span.offset, Vec::new(), TagHandles::new()),
+            };
+            self.state.start_document(tag_handles);
+
+            let root_event = self.next_event()?;
+            let root = if is_missing_node(&root_event) {
+                None
+            } else {
+                Some(self.compose_node(root_event)?)
+            };
+
+            let end = self.next_event()?;
+            let EventKind::DocumentEnd {
+                explicit: explicit_end,
+            } = end.kind
+            else {
+                unreachable!("a document ends with DocumentEnd: {:?}", end.kind);
+            };
+
+            if !explicit_start {
+                // A document without `---` exists only for its root. Its root
+                // starts at its first event, which can sit past the line's
+                // indentation, an anchor or tag, or a key (`  &a key: v`). The
+                // root re-emits that whole line itself, so the empty documents
+                // before it end at the start of the line.
+                if let Some(mut node) = root {
+                    let line_start = line_start_of(self.state.input, document_start);
+                    self.state
+                        .attach_empty_run(&mut node, &mut empty_run, line_start);
+                    self.state.push_document_start(&documents, document_start);
+                    documents.push(node);
+                }
+                continue;
+            }
+
+            match root {
+                Some(mut node) => {
+                    // Record the `---` so the marker is preserved on re-emission.
+                    node.explicit_start = true;
+                    node.directives = directive_texts;
+                    self.state
+                        .attach_empty_run(&mut node, &mut empty_run, document_start);
+                    self.state.push_document_start(&documents, document_start);
+                    documents.push(node);
+                }
+                None if keep_empty => {
+                    // A lone/trailing `---` with no body is still a document
+                    // (a null one) when the caller counts documents.
+                    let mut node = YamlNode::new(YamlNodeKind::Null, marker_span);
+                    node.explicit_start = true;
+                    node.directives = directive_texts;
+                    self.state.push_document_start(&documents, document_start);
+                    documents.push(node);
+                }
+                None => {
+                    // Without a node of its own, an empty document is kept as
+                    // its verbatim text, directives included, for a
+                    // neighbouring root to carry.
+                    let start =
+                        self.state
+                            .empty_document_start(&documents, &empty_run, document_start);
+                    empty_run.push(PendingEmptyDocument {
+                        start,
+                        has_directives: !directive_texts.is_empty(),
+                        explicit_end,
+                    });
+                }
+            }
+        }
+
+        self.state.finish_stream(&mut documents, &mut empty_run);
+        Ok(documents)
+    }
+
+    /// Compose the node `event` starts. An empty node without properties is
+    /// the caller's to place (see [`is_missing_node`]); with properties it is
+    /// a null at the parser's position for it.
+    fn compose_node(&mut self, event: Event<'input>) -> Result<YamlNode, DecodeError> {
+        // Grow the native stack if it is running low, so deeply nested input
+        // (bounded above by the parser's `MAX_DEPTH`) cannot overflow a small
+        // thread stack before the cap fires. See [`crate::stack`].
+        crate::stack::guard(|| self.compose_node_inner(event))
+    }
+
+    fn compose_node_inner(&mut self, event: Event<'input>) -> Result<YamlNode, DecodeError> {
+        let span = event.span;
+        let event_end = event.end_offset;
+        let empty = is_empty_node(&event);
+
+        let (properties, mut node) = match event.kind {
+            EventKind::Scalar {
+                value,
+                style,
+                properties,
+                ..
+            } => {
+                // A tag or anchor with no node after it still yields a node,
+                // so the property is not silently dropped: `key: !include`
+                // with no argument becomes a tagged null the include resolver
+                // rejects, and `key: &a` an anchored null.
+                let kind = if empty {
+                    YamlNodeKind::Null
+                } else {
+                    // The round-trip AST owns its scalar text (the document
+                    // outlives the borrowed input).
+                    YamlNodeKind::Scalar(value.into_owned(), style)
+                };
+                (properties, YamlNode::new(kind, span))
+            }
+
+            EventKind::MappingStart {
+                properties, flow, ..
+            } => {
+                let pairs = self.compose_mapping()?;
+                let node = YamlNode::new(YamlNodeKind::Mapping(pairs), span)
+                    .with_style(collection_style(flow));
+                (properties, node)
+            }
+
+            EventKind::SequenceStart {
+                properties, flow, ..
+            } => {
+                let items = self.compose_sequence(flow)?;
+                let node = YamlNode::new(YamlNodeKind::Sequence(items), span)
+                    .with_style(collection_style(flow));
+                (properties, node)
+            }
+
+            // The parser refuses an alias with properties of its own.
+            EventKind::Alias { name, .. } => {
+                self.state.read_alias(&name, span)?;
+                (None, YamlNode::new(YamlNodeKind::Alias(name), span))
+            }
+
+            other => unreachable!("not a node event: {other:?}"),
+        };
+
+        let (anchor, tag) = match properties {
+            Some(properties) => {
+                let Properties { anchor, tag, .. } = *properties;
+                (anchor, tag)
+            }
+            None => (None, None),
+        };
+        self.state.finish_node(&mut node, anchor, tag, event_end);
+        Ok(node)
+    }
+
+    /// The entries of a mapping, up to and including its `MappingEnd`. Keys
+    /// and values alternate.
+    ///
+    /// A key or value the source leaves out is a null placed where the
+    /// composer always placed it: an empty implicit key (`: v`) at its `:`,
+    /// which is where the parser puts it, an empty explicit key (`?` alone)
+    /// and a missing value at no position at all (`Span::default()`).
+    fn compose_mapping(&mut self) -> Result<Vec<(YamlNode, YamlNode)>, DecodeError> {
         let mut pairs = Vec::new();
 
         loop {
-            if self.pos >= events.len() {
+            let key_event = self.next_event()?;
+            if matches!(key_event.kind, EventKind::MappingEnd) {
                 break;
             }
-            match &events[self.pos].kind {
-                EventKind::MappingEnd | EventKind::BlockEnd => {
-                    self.pos += 1;
-                    break;
-                }
-                EventKind::FlowEntry => {
-                    self.pos += 1;
-                }
-                EventKind::Key { explicit } => {
-                    let explicit = *explicit;
-                    let key_span = events[self.pos].span;
-                    self.pos += 1;
-                    // An explicit `?` key's sequence may sit at the `?`'s own
-                    // indent, as a mapping value's may (test-suite case 6PBE).
-                    let mut key = self
-                        .compose_node(events, explicit)?
-                        .unwrap_or_else(|| YamlNode::new(YamlNodeKind::Null, Span::default()));
-                    // Remember an author-written `?` so re-emission after an edit
-                    // keeps the explicit-key form instead of collapsing it.
-                    key.explicit_key = explicit;
 
-                    // Only a `:` introduces a value. Without one the value is
-                    // null (`? a` alone), and whatever follows is the next
-                    // entry, checked as such, not this key's value.
-                    let val = if self.pos < events.len()
-                        && matches!(events[self.pos].kind, EventKind::Value)
-                    {
-                        self.pos += 1;
-                        self.compose_node(events, true)?
-                            .unwrap_or_else(|| YamlNode::new(YamlNodeKind::Null, Span::default()))
-                    } else {
-                        YamlNode::new(YamlNodeKind::Null, Span::default())
-                    };
-                    self.check_key(&key, key_span)?;
-                    pairs.push((key, val));
-                }
-                EventKind::StreamEnd | EventKind::DocumentEnd | EventKind::DocumentStart => {
-                    break;
-                }
-                _ => {
-                    let start_pos = self.pos;
-                    let key_span = events[self.pos].span;
-                    // In a block mapping, an entry without a `Key` marker can
-                    // only be an empty key (`: value`); anything else lacks its
-                    // `:`. The same shared check as the fast decoder, so both
-                    // paths agree on what is valid. A flow mapping allows a key
-                    // alone (`{a, b}`).
-                    if !flow {
-                        crate::parser::check_unkeyed_block_entry(events, self.pos)?;
-                    }
-                    let key = match self.compose_node(events, false)? {
-                        Some(node) => node,
-                        // An implicit key with no node of its own (`: value`) has
-                        // no source text to point at. Place it at the `:` that
-                        // introduces the pair, so its position - and the
-                        // introducer a trailing comment is measured against - is
-                        // the real one rather than the start of the document.
-                        None => {
-                            let span = events
-                                .get(self.pos)
-                                .filter(|event| matches!(event.kind, EventKind::Value))
-                                .map_or_else(Span::default, |event| event.span);
-                            YamlNode::new(YamlNodeKind::Null, span)
-                        }
-                    };
-                    let has_value = self.pos < events.len()
-                        && matches!(events[self.pos].kind, EventKind::Value);
-                    if has_value {
-                        self.pos += 1;
-                    }
-                    // A flow-mapping entry with a key but no `:` (`{a, b}`) has a
-                    // null value; composing one here would wrongly absorb the next
-                    // entry as this key's value.
-                    let val = if has_value {
-                        self.compose_node(events, true)?
-                            .unwrap_or_else(|| YamlNode::new(YamlNodeKind::Null, Span::default()))
-                    } else {
-                        YamlNode::new(YamlNodeKind::Null, Span::default())
-                    };
-                    self.check_key(&key, key_span)?;
-                    pairs.push((key, val));
-                    // Guard against a stuck cursor (e.g. trailing terminators).
-                    if self.pos <= start_pos {
-                        break;
-                    }
-                }
-            }
+            // The decoder reports a problem with a key at its `?`, or where
+            // the key starts, its properties included.
+            let explicit = explicit_key_of(&key_event);
+            let key_span = explicit.unwrap_or_else(|| node_start(&key_event));
+            let mut key = if is_missing_node(&key_event) {
+                let span = if explicit.is_some() {
+                    Span::default()
+                } else {
+                    key_event.span
+                };
+                YamlNode::new(YamlNodeKind::Null, span)
+            } else {
+                self.compose_node(key_event)?
+            };
+            // Remember an author-written `?` so re-emission after an edit keeps
+            // the explicit-key form instead of collapsing it.
+            key.explicit_key = explicit.is_some();
+
+            let value_event = self.next_event()?;
+            let value = if is_missing_node(&value_event) {
+                YamlNode::new(YamlNodeKind::Null, Span::default())
+            } else {
+                self.compose_node(value_event)?
+            };
+
+            self.state.check_key(&key, key_span)?;
+            pairs.push((key, value));
         }
 
         Ok(pairs)
     }
 
-    fn compose_sequence(
-        &mut self,
-        events: &[Event],
-        flow: bool,
-    ) -> Result<Vec<YamlNode>, DecodeError> {
+    /// The items of a sequence, up to and including its `SequenceEnd`.
+    fn compose_sequence(&mut self, flow: bool) -> Result<Vec<YamlNode>, DecodeError> {
         let mut items = Vec::new();
 
         loop {
-            if self.pos >= events.len() {
-                break;
+            let item_event = self.next_event()?;
+            match &item_event.kind {
+                EventKind::SequenceEnd => break,
+                // In a flow sequence `a: b` is a one-entry mapping (`[a: b]` is
+                // `[{a: b}]`), kept as such so the structure survives the
+                // round-trip.
+                EventKind::MappingStart {
+                    single_pair: true, ..
+                } => {
+                    let pair = self.compose_single_pair(item_event.span)?;
+                    items.push(pair);
+                    continue;
+                }
+                _ => {}
             }
-            match &events[self.pos].kind {
-                EventKind::SequenceEnd | EventKind::BlockEnd => {
-                    self.pos += 1;
-                    break;
-                }
-                EventKind::SequenceEntry | EventKind::FlowEntry => {
-                    let dash_span = events[self.pos].span;
-                    // Only a block `-` entry can be empty-as-null; a flow `,`
-                    // keeps the flow-pair-aware item path.
-                    let block = matches!(events[self.pos].kind, EventKind::SequenceEntry);
-                    self.pos += 1;
-                    let item = if block {
-                        self.compose_block_entry(events, dash_span)?
-                    } else {
-                        self.compose_sequence_item(events, flow)?
-                    };
-                    if let Some(mut node) = item {
-                        mark_compact_nested_sequence(&mut node, dash_span.line);
-                        if block {
-                            mark_dash_pad(&mut node, dash_span);
-                            self.record_detached_dash(&node, dash_span);
-                        }
-                        items.push(node);
-                    }
-                }
-                EventKind::MappingEnd => {
-                    self.pos += 1;
-                    break;
-                }
-                EventKind::StreamEnd | EventKind::DocumentEnd | EventKind::DocumentStart => {
-                    break;
-                }
-                _ => {
-                    let start_pos = self.pos;
-                    if let Some(node) = self.compose_sequence_item(events, flow)? {
-                        items.push(node);
-                    } else {
-                        break;
-                    }
-                    if self.pos <= start_pos {
-                        break;
-                    }
-                }
+
+            // An empty block entry (`-` alone) is a null at its `-`.
+            let dash = dash_of(&item_event);
+            let key_span = node_start(&item_event);
+            let mut node = if is_missing_node(&item_event) {
+                YamlNode::new(YamlNodeKind::Null, dash.unwrap_or(item_event.span))
+            } else {
+                self.compose_node(item_event)?
+            };
+
+            if let Some(dash) = dash {
+                mark_compact_nested_sequence(&mut node, dash.line);
+                mark_dash_pad(&mut node, dash);
+                self.state.record_detached_dash(&node, dash);
             }
+
+            // `[[a]: b]`: the `:` that makes the collection just read a pair's
+            // key comes after it, so the parser says so after the fact.
+            if flow && matches!(self.peek_event()?.kind, EventKind::RetroactivePair) {
+                self.next_event()?;
+                node = self.compose_retroactive_pair(node, key_span)?;
+            }
+
+            items.push(node);
         }
 
         Ok(items)
     }
 
-    /// Compose one sequence element, preserving the flow single-pair mapping form.
-    /// In a flow sequence `a: b` is a one-entry mapping (`[a: b]` is `[{a: b}]`):
-    /// a `Key` marker, or a `:` following a bare node, introduces the pair, which
-    /// is wrapped in a single-element flow mapping so the structure survives the
-    /// round-trip (mirrors the fast path's `decode_sequence_item`).
-    fn compose_sequence_item(
+    /// The single-pair mapping of a flow sequence whose key, `key`, was read
+    /// before the parser knew it was one. Its value and the pair's
+    /// `MappingEnd` follow. The decoder reports a problem with the key at
+    /// `key_span`, where it starts.
+    fn compose_retroactive_pair(
         &mut self,
-        events: &[Event],
-        flow: bool,
-    ) -> Result<Option<YamlNode>, DecodeError> {
-        let null = |span| YamlNode::new(YamlNodeKind::Null, span);
-
-        // An explicit `Key` marker (`[a: b]`, `[? a : b]`) opens a single-pair
-        // mapping element.
-        if let Some(EventKind::Key { explicit }) =
-            (self.pos < events.len() && flow).then(|| &events[self.pos].kind)
-        {
-            let explicit = *explicit;
-            let pair_span = events[self.pos].span;
-            self.pos += 1;
-            let mut key = self
-                .compose_node(events, false)?
-                .unwrap_or_else(|| null(pair_span));
-            key.explicit_key = explicit;
-            if self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Value) {
-                self.pos += 1;
-            }
-            let val = self
-                .compose_node(events, false)?
-                .unwrap_or_else(|| null(pair_span));
-            self.check_key(&key, pair_span)?;
-            return Ok(Some(
-                YamlNode::new(YamlNodeKind::Mapping(vec![(key, val)]), pair_span)
-                    .with_style(NodeStyle::Flow),
-            ));
-        }
-
-        // An implicit single-pair mapping with an empty key (`[: v]`): a `:` with
-        // no preceding node opens the pair, so the key is null (mirrors the fast
-        // path's empty-key handling in `decode_sequence_item`).
-        if flow && self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Value) {
-            let pair_span = events[self.pos].span;
-            self.pos += 1;
-            let val = self
-                .compose_node(events, false)?
-                .unwrap_or_else(|| null(pair_span));
-            return Ok(Some(
-                YamlNode::new(
-                    YamlNodeKind::Mapping(vec![(null(pair_span), val)]),
-                    pair_span,
-                )
-                .with_style(NodeStyle::Flow),
-            ));
-        }
-
-        // The decoder reports a complex key here at the key's first event, which
-        // is its anchor or tag when it has one, not the node itself.
-        let key_span = events.get(self.pos).map(|e| e.span).unwrap_or_default();
-        let Some(key) = self.compose_node(events, false)? else {
-            return Ok(None);
+        key: YamlNode,
+        key_span: Span,
+    ) -> Result<YamlNode, DecodeError> {
+        let pair_span = key.span;
+        let value_event = self.next_event()?;
+        let value = if is_missing_node(&value_event) {
+            YamlNode::new(YamlNodeKind::Null, pair_span)
+        } else {
+            self.compose_node(value_event)?
         };
-        // An implicit single-pair mapping with no `Key` marker (`[&c c: d]`): a
-        // `:` follows the composed node.
-        if flow && self.pos < events.len() && matches!(events[self.pos].kind, EventKind::Value) {
-            let pair_span = key.span;
-            self.pos += 1;
-            let val = self
-                .compose_node(events, false)?
-                .unwrap_or_else(|| null(pair_span));
-            self.check_key(&key, key_span)?;
-            return Ok(Some(
-                YamlNode::new(YamlNodeKind::Mapping(vec![(key, val)]), pair_span)
-                    .with_style(NodeStyle::Flow),
-            ));
-        }
-        Ok(Some(key))
+        self.expect_mapping_end()?;
+
+        self.state.check_key(&key, key_span)?;
+        Ok(
+            YamlNode::new(YamlNodeKind::Mapping(vec![(key, value)]), pair_span)
+                .with_style(NodeStyle::Flow),
+        )
     }
 
-    /// Compose the value of a block sequence entry whose `-` was just consumed.
-    /// An empty entry (the next event is a sibling `-`, a terminator, or a sibling
-    /// mapping key) is a null node, mirroring the fast decoder's
-    /// `decode_block_sequence`. Returning here keeps
-    /// [`compose_node`](Self::compose_node) from absorbing the sibling `-` as a
-    /// nested sequence, so `-\n-\n-` stays three nulls, not `[[[]]]`. `Key`
-    /// covers the indentless case: an empty entry whose sibling mapping key sits
-    /// at the sequence's own column dedents straight to a `Key` with no
-    /// `BlockEnd` (the sequence shares the mapping's level), e.g. `9:\n-\nq:`.
-    /// `Value` is the same case with an empty sibling key: the scanner gives an
-    /// empty implicit key no `Key` token, so `k:\n-\n: v` dedents straight to the
-    /// `:`. A non-empty `- key: val` or `- : val` entry opens with
-    /// `MappingStart`, never a bare `Key` or `Value`, so this never drops real
-    /// content.
-    fn compose_block_entry(
-        &mut self,
-        events: &[Event],
-        dash_span: Span,
-    ) -> Result<Option<YamlNode>, DecodeError> {
-        if self.pos < events.len()
-            && matches!(
-                events[self.pos].kind,
-                EventKind::SequenceEntry
-                    | EventKind::SequenceEnd
-                    | EventKind::MappingEnd
-                    | EventKind::BlockEnd
-                    | EventKind::Key { .. }
-                    | EventKind::Value
-            )
-        {
-            return Ok(Some(YamlNode::new(YamlNodeKind::Null, dash_span)));
-        }
-        self.compose_node(events, false)
+    /// A flow sequence's `key: value` entry, after its `MappingStart` at
+    /// `pair_span`: where its `?` stands, or where its key starts.
+    fn compose_single_pair(&mut self, pair_span: Span) -> Result<YamlNode, DecodeError> {
+        let key_event = self.next_event()?;
+        let explicit = explicit_key_of(&key_event).is_some();
+        let missing = is_missing_node(&key_event);
+        let mut key = if missing {
+            YamlNode::new(YamlNodeKind::Null, pair_span)
+        } else {
+            self.compose_node(key_event)?
+        };
+        key.explicit_key = explicit;
+
+        // The pair sits at its `?`, or at the `:` of a key the source leaves
+        // out (`[: v]`). Any other key opens the pair itself, so the pair sits
+        // where the key does: at its own token, past any properties
+        // (`[&c c: d]`, `[!t : v]`).
+        let pair_span = if explicit || missing {
+            pair_span
+        } else {
+            key.span
+        };
+
+        let value_event = self.next_event()?;
+        let value = if is_missing_node(&value_event) {
+            YamlNode::new(YamlNodeKind::Null, pair_span)
+        } else {
+            self.compose_node(value_event)?
+        };
+        self.expect_mapping_end()?;
+
+        self.state.check_key(&key, pair_span)?;
+        Ok(
+            YamlNode::new(YamlNodeKind::Mapping(vec![(key, value)]), pair_span)
+                .with_style(NodeStyle::Flow),
+        )
     }
 
-    fn compose_block_sequence(&mut self, events: &[Event]) -> Result<Vec<YamlNode>, DecodeError> {
-        let mut items = Vec::new();
+    /// Read the `MappingEnd` that closes a single-pair mapping.
+    fn expect_mapping_end(&mut self) -> Result<(), DecodeError> {
+        let end = self.next_event()?;
+        debug_assert!(
+            matches!(end.kind, EventKind::MappingEnd),
+            "a single pair ends with MappingEnd: {:?}",
+            end.kind
+        );
+        Ok(())
+    }
+}
 
-        loop {
-            if self.pos >= events.len() {
-                break;
-            }
-            match &events[self.pos].kind {
-                EventKind::SequenceEntry => {
-                    let dash_span = events[self.pos].span;
-                    self.pos += 1;
-                    if let Some(mut node) = self.compose_block_entry(events, dash_span)? {
-                        mark_compact_nested_sequence(&mut node, dash_span.line);
-                        mark_dash_pad(&mut node, dash_span);
-                        self.record_detached_dash(&node, dash_span);
-                        items.push(node);
-                    }
-                }
-                EventKind::BlockEnd => {
-                    // An implicit block sequence shares its parent mapping's
-                    // indent level (see the fast decoder's `decode_block_sequence`
-                    // for the full rationale), so the `BlockEnd` belongs to that
-                    // mapping: break without consuming it.
-                    break;
-                }
-                EventKind::MappingEnd => {
-                    self.pos += 1;
-                    break;
-                }
-                EventKind::StreamEnd | EventKind::DocumentEnd | EventKind::DocumentStart => {
-                    break;
-                }
-                _ => break,
-            }
-        }
-
-        Ok(items)
+/// The node style a collection's `flow` flag stands for.
+fn collection_style(flow: bool) -> NodeStyle {
+    if flow {
+        NodeStyle::Flow
+    } else {
+        NodeStyle::Block
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{compose, Composer};
+    use super::{compose, ComposeState};
     use crate::resolver::Schema;
     use crate::roundtrip::ast::{NodeStyle, YamlNode, YamlNodeKind};
     use crate::scanner::ScalarStyle;
@@ -1983,7 +1879,7 @@ mod tests {
     #[test]
     fn aliases_end_where_the_line_count_puts_them() {
         // An alias takes its end from the position the scanner gave it, not
-        // from counting its line (see `compose_node`). The two must agree on
+        // from counting its line (see `ComposeState::finish_node`). The two must agree on
         // every line layout: after a byte order mark, after `\r\n` and `\r`
         // breaks, past multibyte characters and tabs, in flow and block.
         for input in [
@@ -1997,7 +1893,7 @@ mod tests {
             "a: &a 1\n? *a\n: *a\n",
         ] {
             let roots = compose(input).expect("valid YAML");
-            let composer = Composer::new(input);
+            let state = ComposeState::new(input, None);
 
             let mut found = Vec::new();
             for root in &roots {
@@ -2008,7 +1904,7 @@ mod tests {
             for alias in found {
                 assert_eq!(
                     (alias.end_line, alias.end_column),
-                    composer.end_position(alias.span.offset),
+                    state.end_position(alias.span.offset),
                     "{input:?} at offset {}",
                     alias.span.offset
                 );

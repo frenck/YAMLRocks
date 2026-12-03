@@ -154,7 +154,7 @@ fn annotate_node_cached(
     cache: &mut ObjectCache,
 ) -> PyResult<Py<PyAny>> {
     // Grow the native stack on demand so a deeply nested document (bounded by the
-    // composer's `MAX_DEPTH`) cannot overflow a small thread stack during the
+    // parser's `MAX_DEPTH`) cannot overflow a small thread stack during the
     // annotated walk; the recursion re-enters here at each level. See
     // [`crate::stack`].
     crate::stack::guard(|| {

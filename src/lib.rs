@@ -23,13 +23,16 @@ pub mod fuzz {
         compare_with_decoder as compare_decoders, options_at, Comparison as DecodeComparison,
         DecodeOptions,
     };
-    use crate::decode::{decode_with, DecodeError, Value, WarnOptions};
+    use crate::decode::{DecodeError, Value, WarnOptions};
     use crate::encode::{encode, EmitOptions, NullStyle};
     use crate::parser::pull::{compare_composer_details, compare_with_decoder, Comparison};
     use crate::parser::ParseOptions;
     use crate::resolver::Schema;
     use crate::roundtrip::anchors::{build_anchor_map, AnchorMap};
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
+    use crate::roundtrip::composer::differential::{
+        compare_composers, Comparison as ComposerComparison,
+    };
     use crate::roundtrip::composer::{
         compose, compose_all, compose_all_data, compose_stream_with, ComposedStream,
     };
@@ -37,15 +40,23 @@ pub mod fuzz {
     use crate::roundtrip::emit::{emit_roundtrip_all_with, emit_stream_with};
 
     /// Decode `input` the way `loads` does, on the pull decoder, with every
-    /// opt-in check off. The targets that check what `loads` reads go through
-    /// this; the ones that pair the decoder with the composer, which still
-    /// reads the old parser, use the old decoder ([`decode_with`]).
-    fn loads_decode(input: &str, schema: Schema) -> Result<Vec<Value<'_>>, DecodeError> {
+    /// opt-in check off.
+    pub(crate) fn loads_decode(input: &str, schema: Schema) -> Result<Vec<Value<'_>>, DecodeError> {
+        loads_decode_rejecting(input, schema, false)
+    }
+
+    /// [`loads_decode`], rejecting complex keys when `reject_complex_keys` is
+    /// set.
+    fn loads_decode_rejecting(
+        input: &str,
+        schema: Schema,
+        reject_complex_keys: bool,
+    ) -> Result<Vec<Value<'_>>, DecodeError> {
         crate::decode::pull::decode_collecting(
             input,
             schema,
             false,
-            false,
+            reject_complex_keys,
             false,
             false,
             WarnOptions::default(),
@@ -241,7 +252,7 @@ pub mod fuzz {
             check_same_verdict_under_data_rules(input, reject_complex_keys);
         }
 
-        let decoded = decode_with(input, Schema::Yaml12, false, false);
+        let decoded = loads_decode(input, Schema::Yaml12);
         let composed = compose_all(input, ParseOptions::for_schema(Schema::Yaml12));
 
         match (decoded, composed) {
@@ -267,7 +278,7 @@ pub mod fuzz {
     /// decoder accepts and rejects the rest with the decoder's own error: the
     /// same kind and message at the same position.
     fn check_same_verdict_under_data_rules(input: &str, reject_complex_keys: bool) {
-        let decoded = decode_with(input, Schema::Yaml12, false, reject_complex_keys);
+        let decoded = loads_decode_rejecting(input, Schema::Yaml12, reject_complex_keys);
         let rules = DataRules {
             reject_complex_keys,
         };
@@ -531,10 +542,13 @@ pub mod fuzz {
     /// checked under the strict reading and under PyYAML's lenient flow
     /// indentation, and the parser's events must be well-formed either way.
     /// Where both parsers accept it, the pull parser must also hand the
-    /// round-trip composer the details it reads off the old parser. See
+    /// round-trip composer the details it read off the old parser, and the
+    /// composer, which reads the pull parser, must compose the trees the old
+    /// composer composes from the old parser. See
     /// [`crate::parser::pull::compare_with_decoder`] for what is compared
-    /// and the constructs only the parser rejects, and
-    /// [`crate::parser::pull::compare_composer_details`] for the details.
+    /// and the constructs only the parser rejects,
+    /// [`crate::parser::pull::compare_composer_details`] for the details, and
+    /// [`compare_composers`] for the trees.
     pub fn parser_differential(input: &str) {
         for schema in [Schema::Yaml12, Schema::Yaml11PyYaml] {
             if let Comparison::Differ(difference) = compare_with_decoder(input, schema) {
@@ -544,6 +558,9 @@ pub mod fuzz {
             let options = ParseOptions::for_schema(schema);
             if let Some(difference) = compare_composer_details(input, options) {
                 panic!("the pull parser and the old parser disagree ({schema:?}): {difference}");
+            }
+            if let ComposerComparison::Differ(difference) = compare_composers(input, options) {
+                panic!("{difference}");
             }
         }
     }
@@ -994,9 +1011,7 @@ mod tests {
     fn reader_differential_reports_different_data() {
         // The comparison is not vacuous: two documents that differ in one
         // scalar are a finding.
-        let decoded =
-            crate::decode::decode_with("a: 1\n", crate::resolver::Schema::Yaml12, false, false)
-                .unwrap();
+        let decoded = crate::fuzz::loads_decode("a: 1\n", crate::resolver::Schema::Yaml12).unwrap();
         let composed =
             crate::roundtrip::composer::compose_all("a: 2\n", Default::default()).unwrap();
         crate::fuzz::check_same_data("a: 1\n", &decoded, &composed);
@@ -1082,9 +1097,8 @@ mod tests {
                 0,
             ),
         ] {
-            let decoded =
-                crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
-                    .expect_err("the decoder rejects it");
+            let decoded = crate::fuzz::loads_decode(input, crate::resolver::Schema::Yaml12)
+                .expect_err("the decoder rejects it");
             assert_eq!(
                 (
                     decoded.message.as_str(),
@@ -1153,9 +1167,8 @@ mod tests {
                 )
         });
         for input in [alias_bomb(9, 9), in_a_key, in_a_second_document, doubling] {
-            let decoded =
-                crate::decode::decode_with(&input, crate::resolver::Schema::Yaml12, false, false)
-                    .expect_err("the decoder refuses it");
+            let decoded = crate::fuzz::loads_decode(&input, crate::resolver::Schema::Yaml12)
+                .expect_err("the decoder refuses it");
             assert!(crate::fuzz::is_node_limit_error(&decoded), "{input:?}");
 
             let options = crate::parser::ParseOptions::default();
@@ -1202,23 +1215,13 @@ mod tests {
         };
 
         let at_the_budget = stream(0);
-        crate::decode::decode_with(
-            &at_the_budget,
-            crate::resolver::Schema::Yaml12,
-            false,
-            false,
-        )
-        .expect("the decoder accepts exactly the budget");
+        crate::fuzz::loads_decode(&at_the_budget, crate::resolver::Schema::Yaml12)
+            .expect("the decoder accepts exactly the budget");
         crate::fuzz::reader_differential(&at_the_budget);
 
         let past_the_budget = stream(1);
-        crate::decode::decode_with(
-            &past_the_budget,
-            crate::resolver::Schema::Yaml12,
-            false,
-            false,
-        )
-        .expect_err("the decoder refuses one node more");
+        crate::fuzz::loads_decode(&past_the_budget, crate::resolver::Schema::Yaml12)
+            .expect_err("the decoder refuses one node more");
         crate::fuzz::reader_differential(&past_the_budget);
     }
 
@@ -1244,23 +1247,13 @@ mod tests {
         };
 
         let at_the_budget = stream(0);
-        crate::decode::decode_with(
-            &at_the_budget,
-            crate::resolver::Schema::Yaml12,
-            false,
-            false,
-        )
-        .expect("the decoder accepts exactly the budget");
+        crate::fuzz::loads_decode(&at_the_budget, crate::resolver::Schema::Yaml12)
+            .expect("the decoder accepts exactly the budget");
         crate::fuzz::reader_differential(&at_the_budget);
 
         let past_the_budget = stream(1);
-        crate::decode::decode_with(
-            &past_the_budget,
-            crate::resolver::Schema::Yaml12,
-            false,
-            false,
-        )
-        .expect_err("the decoder refuses one node more");
+        crate::fuzz::loads_decode(&past_the_budget, crate::resolver::Schema::Yaml12)
+            .expect_err("the decoder refuses one node more");
         crate::fuzz::reader_differential(&past_the_budget);
     }
 
@@ -1306,6 +1299,14 @@ mod tests {
                         (line, column),
                         "{input:?}"
                     );
+                    // So does the offset, where the key starts, not at its
+                    // `:` (`{a: 1}: b` is reported at 0, not 6).
+                    let line_start: usize = input
+                        .split_inclusive('\n')
+                        .take(line as usize)
+                        .map(str::len)
+                        .sum();
+                    assert_eq!(error.span.offset, line_start + column as usize, "{input:?}");
                 }
                 None => assert!(composed.is_ok(), "{input:?}: {composed:?}"),
             }
@@ -1338,8 +1339,7 @@ mod tests {
             ),
         ] {
             let decoded =
-                crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
-                    .unwrap();
+                crate::fuzz::loads_decode(input, crate::resolver::Schema::Yaml12).unwrap();
             assert_eq!(decoded, [expected], "{input:?}");
 
             crate::fuzz::reader_differential(input);
@@ -1385,8 +1385,7 @@ mod tests {
             ("%TAG !e! tag:yaml.org,2002:\n--- !e!int 5\n", Value::Int(5)),
         ] {
             let decoded =
-                crate::decode::decode_with(input, crate::resolver::Schema::Yaml12, false, false)
-                    .unwrap();
+                crate::fuzz::loads_decode(input, crate::resolver::Schema::Yaml12).unwrap();
             assert_eq!(decoded, [expected], "{input:?}");
 
             crate::fuzz::reader_differential(input);

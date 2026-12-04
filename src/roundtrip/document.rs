@@ -657,14 +657,30 @@ impl LocateStep {
         };
         let key = match exact_key_id(item) {
             Some(key) => Some(key),
-            // The value its `__index__` gives, for an `int` of another kind.
-            None => exact_key_id(number.as_any()),
+            // The value its `__index__` gives, for an `int` of another kind,
+            // and for one too large for that: `[]` compares such an `int`
+            // with `==`, which `locate()` has no room for, so it matches by
+            // the hex digits every key written in hex, octal or binary has.
+            None => exact_key_id(number.as_any()).or_else(|| huge_int_key_id(&number)),
         };
         Ok(Self {
             key,
             index: number.extract().ok(),
         })
     }
+}
+
+/// The key identity of an `int` too large for [`exact_key_id`]: its hex
+/// digits. It matches a key written in hex, octal, binary or a decimal short
+/// enough to have a hex identity, but not a decimal longer than that (which
+/// only loads at all when Python's digit limit is raised).
+fn huge_int_key_id(number: &Bound<'_, PyInt>) -> Option<KeyId> {
+    let hex: String = number
+        .call_method1("__format__", ("x",))
+        .ok()?
+        .extract()
+        .ok()?;
+    Some(KeyId::BigInt(Identity::Big(hex)))
 }
 
 impl YAMLRocksDocument {

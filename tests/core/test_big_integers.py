@@ -214,6 +214,7 @@ def test_a_big_hex_integer_round_trips_byte_for_byte() -> None:
     assert document.to_yaml() == text.replace("b: 1", "b: 2").encode()
 
 
+@pytest.mark.usefixtures("small_int_digit_limit")
 def test_dumps_of_a_loaded_long_hex_integer_reads_back() -> None:
     """`dumps` writes an `int` past Python's decimal limit in hex, which reads back equal."""
     value = yamlrocks.loads("0x" + "f" * 40000)
@@ -227,6 +228,7 @@ def test_dumps_of_a_big_integer_within_the_limit_stays_decimal() -> None:
     assert yamlrocks.dumps(16**100) == f"{16**100}\n".encode()
 
 
+@pytest.mark.usefixtures("small_int_digit_limit")
 def test_assigning_a_long_integer_to_a_round_trip_document() -> None:
     """Assigning an `int` past Python's decimal limit writes it in hex and reads back."""
     value = 16**40000 - 1
@@ -236,6 +238,7 @@ def test_assigning_a_long_integer_to_a_round_trip_document() -> None:
     assert yamlrocks.loads(document.to_yaml(), option=RT)["a"] == value
 
 
+@pytest.mark.usefixtures("small_int_digit_limit")
 def test_to_json_refuses_an_integer_past_the_digit_limit() -> None:
     """JSON has only decimal, so `to_json` refuses an `int` Python will not write out."""
     with pytest.raises(yamlrocks.YAMLRocksEncodeError, match="no JSON form"):
@@ -272,3 +275,13 @@ def test_schema_unique_items_sees_one_value_in_two_radixes() -> None:
         yamlrocks.loads(
             "[18446744073709551616, 0x10000000000000000]", schema={"uniqueItems": True}
         )
+
+
+def test_locate_finds_a_hex_key_by_a_huge_int() -> None:
+    """`locate()` finds a key written in hex by an `int` too large for a decimal identity."""
+    number = 1 << 20000
+    doc = yamlrocks.loads(f"? {number:#x}\n: v\n", option=yamlrocks.OPT_ROUND_TRIP)
+    assert doc[number] == "v"
+    located = doc.locate([number])
+    assert located is not None
+    assert located.value == "v"

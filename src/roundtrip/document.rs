@@ -137,8 +137,14 @@ pub struct YAMLRocksDocument {
     /// The schema the document was loaded under. A freshly assigned scalar is
     /// quoted by this schema's rules so an edit stays the type it reads as (e.g.
     /// a string `y` keeps quotes under strict 1.1); loaded scalars keep their
-    /// original text. Defaults to 1.2.
+    /// original text. Defaults to 1.2. This is the first document's schema;
+    /// with [`Self::options_schema`] set, each document reads under its own
+    /// (see [`Self::root_schema`]).
     pub schema: Schema,
+    /// The schema the load's options select, which a document without a
+    /// `%YAML` directive of its own reads under. `None` for a document not
+    /// loaded from text, which reads everything under [`Self::schema`].
+    options_schema: Option<Schema>,
     /// Whether reads (`to_dict`, indexing, `walk`, `keys`) resolve a plain
     /// timestamp scalar to a `date`/`datetime` (`OPT_TIMESTAMPS`, or
     /// `OPT_PYYAML_COMPAT` which implies it). Off by default.
@@ -251,7 +257,7 @@ impl YAMLRocksDocument {
             container_len(
                 py,
                 &self.nodes[0],
-                self.schema,
+                self.root_schema(&self.nodes[0]),
                 &anchors,
                 self.resolve_timestamps,
             )
@@ -270,9 +276,9 @@ impl YAMLRocksDocument {
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let py = slf.py();
-        let (documents, revision, target) = {
+        let (documents, revision) = {
             let this = read_document(slf)?;
-            (this.nodes.len(), this.revision, this.scalar_target())
+            (this.nodes.len(), this.revision)
         };
         if documents == 1 {
             return set_child(py, slf, &[], key, value, stale_view);
@@ -285,6 +291,9 @@ impl YAMLRocksDocument {
         if idx >= documents {
             return Err(index_out_of_range());
         }
+        // The value is written the way the document it replaces reads.
+        let target =
+            read_unchanged(slf, revision)?.scalar_target_at(&document_prefix(documents, idx));
         let mut new_root = python_to_node(py, value, target)?;
 
         let mut this = write_unchanged(slf, revision)?;
@@ -349,7 +358,7 @@ impl YAMLRocksDocument {
                 py,
                 &self.nodes[0],
                 &anchors,
-                self.schema,
+                self.root_schema(&self.nodes[0]),
                 self.resolve_timestamps,
             )
         } else {
@@ -472,7 +481,12 @@ impl YAMLRocksDocument {
         let this = read_document(slf)?;
         let mut found: Vec<(String, Vec<PathSeg>)> = Vec::new();
         if let Some(root) = this.nodes.first() {
-            collect_anchor_paths(root, this.reading(), &mut Vec::new(), &mut found);
+            collect_anchor_paths(
+                root,
+                this.reading_at(&this.first_document_path(Vec::new())),
+                &mut Vec::new(),
+                &mut found,
+            );
         }
         let dict = PyDict::new(py);
         for (name, path) in found {
@@ -498,7 +512,9 @@ impl YAMLRocksDocument {
         }
         self.nodes
             .first()
-            .map(|node| super::tree::snapshot(py, node, self.schema, self.resolve_timestamps))
+            .map(|node| {
+                super::tree::snapshot(py, node, self.root_schema(node), self.resolve_timestamps)
+            })
             .transpose()
     }
 
@@ -509,7 +525,7 @@ impl YAMLRocksDocument {
             node_to_python_with(
                 py,
                 &self.nodes[0],
-                self.schema,
+                self.root_schema(&self.nodes[0]),
                 self.resolve_timestamps,
                 &anchors,
             )
@@ -521,7 +537,7 @@ impl YAMLRocksDocument {
                 list.append(node_to_python_with(
                     py,
                     node,
-                    self.schema,
+                    self.root_schema(node),
                     self.resolve_timestamps,
                     &anchors,
                 )?)?;
@@ -552,7 +568,7 @@ impl YAMLRocksDocument {
                 &mut Vec::new(),
                 &mut out,
                 &anchors,
-                self.schema,
+                self.root_schema(root),
                 self.resolve_timestamps,
             )?;
         }
@@ -597,7 +613,7 @@ impl YAMLRocksDocument {
         }
 
         let this = read_document(slf)?;
-        let reading = this.reading();
+        let reading = this.reading_at(&this.first_document_path(Vec::new()));
         let Some(mut node) = resolve_path(&this.nodes, &this.first_document_path(Vec::new()))
         else {
             return Ok(None);
@@ -728,6 +744,7 @@ impl YAMLRocksDocument {
             resolve_timestamps: false,
             revision: 0,
             directive_edited: false,
+            options_schema: None,
             rootless_empty_documents: Vec::new(),
             rootless_leading_bom: false,
         }
@@ -753,6 +770,7 @@ impl YAMLRocksDocument {
             resolve_timestamps: false,
             revision: 0,
             directive_edited: false,
+            options_schema: None,
             rootless_empty_documents: Vec::new(),
             rootless_leading_bom: false,
         }
@@ -816,6 +834,14 @@ impl YAMLRocksDocument {
         self
     }
 
+    /// Set the schema the load's options select, so each document of the
+    /// stream reads under its own `%YAML` directive, or under this one
+    /// without a directive (see [`Self::root_schema`]).
+    pub fn with_options_schema(mut self, options_schema: Schema) -> Self {
+        self.options_schema = Some(options_schema);
+        self
+    }
+
     /// Set whether reads resolve plain timestamp scalars to `date`/`datetime`
     /// (`OPT_TIMESTAMPS` or `OPT_PYYAML_COMPAT`).
     pub fn with_resolve_timestamps(mut self, resolve_timestamps: bool) -> Self {
@@ -872,20 +898,43 @@ impl YAMLRocksDocument {
         path
     }
 
-    /// How this document reads scalars, and so which key a mapping entry has.
-    fn reading(&self) -> Reading {
+    /// The schema the document root `root` reads under.
+    ///
+    /// A `%YAML` directive covers only the document it opens, so in a stream
+    /// each root reads under its own, or under the options' schema without
+    /// one, as the load's checks read it. An upgraded stream reads as 1.2
+    /// throughout, every document declared so, and a document built without
+    /// options (a dump) reads everything under [`Self::schema`].
+    fn root_schema(&self, root: &YamlNode) -> Schema {
+        match self.options_schema {
+            Some(options_schema) if !self.upgraded => root.document_schema(options_schema),
+            _ => self.schema,
+        }
+    }
+
+    /// The schema of the document `path` addresses, see [`Self::root_schema`].
+    fn schema_at(&self, path: &[PathSeg]) -> Schema {
+        match split_document(&self.nodes, path) {
+            Some(split) => self.root_schema(&split.document[0]),
+            None => self.schema,
+        }
+    }
+
+    /// How the document `path` addresses reads scalars, and so which key a
+    /// mapping entry has.
+    fn reading_at(&self, path: &[PathSeg]) -> Reading {
         Reading {
-            schema: self.schema,
+            schema: self.schema_at(path),
             resolve_timestamps: self.resolve_timestamps,
         }
     }
 
-    /// How this document reads scalars, and so how a freshly assigned one must
-    /// be written into it.
-    fn scalar_target(&self) -> ScalarTarget {
+    /// How the document `path` addresses reads scalars, and so how a freshly
+    /// assigned one must be written into it.
+    fn scalar_target_at(&self, path: &[PathSeg]) -> ScalarTarget {
         ScalarTarget {
             double_quotes: self.double_quotes,
-            schema: self.schema,
+            schema: self.schema_at(path),
             resolve_timestamps: self.resolve_timestamps,
         }
     }
@@ -1001,7 +1050,13 @@ impl YAMLRocksDocumentView {
         let (document, node) =
             resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_view)?;
         let anchors = build_anchor_map(document);
-        container_len(py, node, doc.schema, &anchors, doc.resolve_timestamps)
+        container_len(
+            py,
+            node,
+            doc.schema_at(&self.path),
+            &anchors,
+            doc.resolve_timestamps,
+        )
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -1049,7 +1104,13 @@ impl YAMLRocksDocumentView {
         let (document, node) =
             resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_view)?;
         let anchors = build_anchor_map(document);
-        node_keys(py, node, &anchors, doc.schema, doc.resolve_timestamps)
+        node_keys(
+            py,
+            node,
+            &anchors,
+            doc.schema_at(&self.path),
+            doc.resolve_timestamps,
+        )
     }
 
     /// The [`YAMLRocksNode`] cursor for this view's node: a metadata-bearing handle
@@ -1071,7 +1132,13 @@ impl YAMLRocksDocumentView {
         let (document, node) =
             resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_view)?;
         let anchors = build_anchor_map(document);
-        node_to_python_with(py, node, doc.schema, doc.resolve_timestamps, &anchors)
+        node_to_python_with(
+            py,
+            node,
+            doc.schema_at(&self.path),
+            doc.resolve_timestamps,
+            &anchors,
+        )
     }
 
     /// Alias for [`unwrap`](Self::unwrap): the resolved plain-Python value.
@@ -1101,7 +1168,7 @@ impl YAMLRocksDocumentView {
             &mut Vec::new(),
             &mut out,
             &anchors,
-            doc.schema,
+            doc.schema_at(&self.path),
             doc.resolve_timestamps,
         )?;
         leaves_to_list(py, out)
@@ -1167,7 +1234,13 @@ impl YAMLRocksNode {
         let (document, node) =
             resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
         let anchors = build_anchor_map(document);
-        node_to_python_with(py, node, doc.schema, doc.resolve_timestamps, &anchors)
+        node_to_python_with(
+            py,
+            node,
+            doc.schema_at(&self.path),
+            doc.resolve_timestamps,
+            &anchors,
+        )
     }
 
     /// Replace this node's value, preserving its comments, anchor, and tag.
@@ -1177,7 +1250,7 @@ impl YAMLRocksNode {
         let (revision, target) = {
             let doc = read_document(root)?;
             resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-            (doc.revision, doc.scalar_target())
+            (doc.revision, doc.scalar_target_at(&self.path))
         };
         // Converting the value runs its own Python code, which may read this
         // document (or copy it, when the value is a view of it), so it happens
@@ -1422,7 +1495,9 @@ impl YAMLRocksNode {
             // Anchor names are scoped to their document: another document of
             // the stream may define the same name.
             let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-            if let Some(existing) = find_anchor_path(split.document, name, doc.reading()) {
+            if let Some(existing) =
+                find_anchor_path(split.document, name, doc.reading_at(&self.path))
+            {
                 if existing != split.inner {
                     return Err(pyo3::exceptions::PyValueError::new_err(format!(
                         "anchor name '{name}' is already used by another node"
@@ -1472,8 +1547,8 @@ impl YAMLRocksNode {
 
         // An alias can only refer to an anchor of its own document.
         let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        let anchor_path =
-            find_anchor_path(split.document, &name, doc.reading()).ok_or_else(|| {
+        let anchor_path = find_anchor_path(split.document, &name, doc.reading_at(&self.path))
+            .ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err(format!(
                     "no anchor '&{name}' is defined in this document"
                 ))
@@ -1610,7 +1685,9 @@ impl YAMLRocksNode {
         let doc = read_document(self.root.bind(py))?;
         let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
         split.node().ok_or_else(stale_node)?;
-        if let Some(inner) = alias_target_path(split.document, split.inner, doc.reading()) {
+        if let Some(inner) =
+            alias_target_path(split.document, split.inner, doc.reading_at(&self.path))
+        {
             return Ok(Some(Py::new(
                 py,
                 YAMLRocksNode {
@@ -1630,7 +1707,7 @@ impl YAMLRocksNode {
         let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
         let node = split.node().ok_or_else(stale_node)?;
         let paths = match split.document.first() {
-            Some(root) => alias_paths_of(root, node, doc.reading()),
+            Some(root) => alias_paths_of(root, node, doc.reading_at(&self.path)),
             None => Vec::new(),
         };
         paths
@@ -1694,7 +1771,7 @@ impl YAMLRocksNode {
         let root = self.root.bind(py);
         let mut path = {
             let doc = read_document(root)?;
-            alias_followed_path(&doc.nodes, &self.path, doc.reading())
+            alias_followed_path(&doc.nodes, &self.path, doc.reading_at(&self.path))
         };
 
         // The child is found the way `[]` on a view finds it, any Python code
@@ -1728,7 +1805,7 @@ impl YAMLRocksNode {
         let root = self.root.bind(py);
         let base = {
             let doc = read_document(root)?;
-            alias_followed_path(&doc.nodes, &self.path, doc.reading())
+            alias_followed_path(&doc.nodes, &self.path, doc.reading_at(&self.path))
         };
         contains_child(py, root, &base, key, stale_node)
     }
@@ -2525,7 +2602,7 @@ fn find_step<'py>(
     // no longer be read, so `get()` raises the same error `[]` does.
     let doc = read_document(root)?;
     let node = resolve_path(&doc.nodes, path).ok_or_else(stale)?;
-    let reading = doc.reading();
+    let reading = doc.reading_at(path);
 
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => match KeyLookup::new(py, key, pairs, reading)? {
@@ -2594,7 +2671,7 @@ fn get_child(
         child_path,
         child,
         &anchors,
-        doc.schema,
+        doc.schema_at(path),
         doc.resolve_timestamps,
     )?)
 }
@@ -2615,7 +2692,7 @@ fn contains_child(
         return Ok(false);
     };
 
-    let reading = doc.reading();
+    let reading = doc.reading_at(path);
     match KeyLookup::new(py, key, pairs, reading)? {
         KeyLookup::Known(known) => Ok(known.last_in(pairs, reading).is_some()),
         KeyLookup::Object(keys) => {
@@ -2692,7 +2769,7 @@ fn inspect<'k>(
 ) -> PyResult<Inspection<'k>> {
     let doc = read_document(root)?;
     let node = resolve_path(&doc.nodes, path).ok_or_else(stale)?;
-    let reading = doc.reading();
+    let reading = doc.reading_at(path);
     let container = match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
             Container::Mapping(KeyLookup::new(py, key, pairs, reading)?)
@@ -2702,7 +2779,7 @@ fn inspect<'k>(
     };
     Ok(Inspection {
         revision: doc.revision,
-        target: doc.scalar_target(),
+        target: doc.scalar_target_at(path),
         reading,
         container,
     })
@@ -3479,7 +3556,7 @@ fn lookup_item(
         document_prefix(this.nodes.len(), idx),
         node,
         &anchors,
-        this.schema,
+        this.root_schema(node),
         this.resolve_timestamps,
     )?)
 }

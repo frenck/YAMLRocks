@@ -38,6 +38,7 @@ pub fn upgrade_to_yaml_1_2(nodes: &mut [YamlNode], schema: Schema) {
         // covers only that document.
         for_each_included_stream(node, &mut |_, stream| {
             upgrade_later_documents(stream, schema);
+            restamp_included_stream(stream);
         });
     }
 }
@@ -61,37 +62,55 @@ pub fn upgrade_to_yaml_1_2(nodes: &mut [YamlNode], schema: Schema) {
 pub fn stamp_documents_yaml_1_2(nodes: &mut [YamlNode], rootless: &mut [EmptyDocument]) -> bool {
     let mut stamper = Stamper {
         opened: false,
+        declare: true,
         changed: false,
     };
 
     for document in rootless {
         stamper.empty_document(document);
     }
-
-    for root in nodes {
-        let mut empty_documents = root.empty_documents.take();
-        if let Some(empty) = empty_documents.as_deref_mut() {
-            for document in &mut empty.before {
-                stamper.empty_document(document);
-            }
-        }
-
-        stamper.root(root);
-
-        if let Some(empty) = empty_documents.as_deref_mut() {
-            for document in &mut empty.after {
-                stamper.empty_document(document);
-            }
-        }
-        root.empty_documents = empty_documents;
-    }
+    stamper.roots(nodes);
     stamper.changed
 }
 
-/// Walks a stream's documents in order for [`stamp_documents_yaml_1_2`].
+/// Bring the `%YAML` directives of an included file up to date with its
+/// upgraded content, marking the file for rewrite when one changed.
+///
+/// A directive the file declares has its version rewritten to 1.2, keeping
+/// any comment on its line, so a file holding canonical 1.2 content no longer
+/// claims 1.1. A document that declares no version is left without one: the
+/// upgraded spellings read the same under either version, and stamping every
+/// included file would rewrite files that never declared a version at all.
+fn restamp_included_stream(stream: &mut IncludedStream) {
+    // No byte-level stamp covers an included file, so its first document is
+    // handled here too.
+    let mut stamper = Stamper {
+        opened: true,
+        declare: false,
+        changed: false,
+    };
+
+    if let Some(empty) = stream.empty_documents.as_deref_mut() {
+        for document in empty.before.iter_mut().chain(&mut empty.after) {
+            stamper.empty_document(document);
+        }
+    }
+    stamper.directives(&mut stream.directives);
+    stamper.roots(&mut stream.later_documents);
+
+    if stamper.changed {
+        stream.rewrite = true;
+    }
+}
+
+/// Walks a stream's documents in order for [`stamp_documents_yaml_1_2`] and
+/// [`restamp_included_stream`].
 struct Stamper {
     /// Whether the document that opens the stream has gone by.
     opened: bool,
+    /// Whether a document without a `%YAML` directive gets one, rather than
+    /// only an existing one being rewritten.
+    declare: bool,
     /// Whether a document was stamped.
     changed: bool,
 }
@@ -103,21 +122,58 @@ impl Stamper {
         !std::mem::replace(&mut self.opened, true)
     }
 
+    /// Stamp each of `nodes`, document roots, and the empty documents around
+    /// them, in stream order.
+    fn roots(&mut self, nodes: &mut [YamlNode]) {
+        for root in nodes {
+            let mut empty_documents = root.empty_documents.take();
+            if let Some(empty) = empty_documents.as_deref_mut() {
+                for document in &mut empty.before {
+                    self.empty_document(document);
+                }
+            }
+
+            self.root(root);
+
+            if let Some(empty) = empty_documents.as_deref_mut() {
+                for document in &mut empty.after {
+                    self.empty_document(document);
+                }
+            }
+            root.empty_documents = empty_documents;
+        }
+    }
+
     fn root(&mut self, root: &mut YamlNode) {
-        if self.opens_stream() || declared_version(&root.directives) == Some((1, 2)) {
+        if self.opens_stream() {
             return;
         }
 
-        let existing = root
-            .directives
+        // A directive needs the `---` after it.
+        if self.directives(&mut root.directives) {
+            root.explicit_start = true;
+        }
+    }
+
+    /// Stamp a document's directives, as [`YamlNode::directives`] holds them,
+    /// returning whether they changed.
+    fn directives(&mut self, directives: &mut Vec<String>) -> bool {
+        let existing = directives
             .iter()
             .position(|text| declared_version(&[text]).is_some());
         match existing {
-            Some(at) => root.directives[at] = with_version_1_2(&root.directives[at]),
-            None => root.directives.insert(0, "YAML 1.2".to_owned()),
+            Some(at) => {
+                if declared_version(&[&directives[at]]) == Some((1, 2)) {
+                    return false;
+                }
+                directives[at] = with_version_1_2(&directives[at]);
+            }
+            None if self.declare => directives.insert(0, "YAML 1.2".to_owned()),
+            None => return false,
         }
-        root.explicit_start = true;
+
         self.changed = true;
+        true
     }
 
     /// Stamp an empty document, kept as its verbatim text. A document that is
@@ -130,31 +186,45 @@ impl Stamper {
         }
 
         let mut line_start = 0;
-        for line in document.text.split_inclusive('\n') {
+        while line_start < document.text.len() {
+            let rest = &document.text[line_start..];
+            let content_len = rest.find(['\n', '\r']).unwrap_or(rest.len());
+            let line = &rest[..content_len];
             if line.starts_with("---") {
                 break;
             }
-            let Some(directive) = line.strip_prefix('%') else {
-                line_start += line.len();
-                continue;
-            };
-            if declared_version(&[directive]).is_some() {
-                if declared_version(&[directive]) == Some((1, 2)) {
+
+            if let Some(directive) = line.strip_prefix('%') {
+                if let Some(version) = declared_version(&[directive]) {
+                    if version != (1, 2) {
+                        let stamped = with_version_1_2(directive);
+                        document
+                            .text
+                            .replace_range(line_start + 1..line_start + content_len, &stamped);
+                        self.changed = true;
+                    }
                     return;
                 }
-                let stamped = with_version_1_2(directive);
-                document
-                    .text
-                    .replace_range(line_start + 1..line_start + line.len(), &stamped);
-                self.changed = true;
-                return;
             }
-            line_start += line.len();
+
+            line_start += line_length(rest);
         }
 
-        document.text.insert_str(0, "%YAML 1.2\n");
-        document.has_directives = true;
-        self.changed = true;
+        if self.declare {
+            document.text.insert_str(0, "%YAML 1.2\n");
+            document.has_directives = true;
+            self.changed = true;
+        }
+    }
+}
+
+/// The length of the first line of `text`, its line break included: `\n`,
+/// `\r\n`, or a lone `\r`, which YAML also reads as a line break.
+fn line_length(text: &str) -> usize {
+    match text.find(['\n', '\r']) {
+        Some(at) if text[at..].starts_with("\r\n") => at + 2,
+        Some(at) => at + 1,
+        None => text.len(),
     }
 }
 

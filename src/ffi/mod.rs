@@ -1319,6 +1319,9 @@ fn loads_roundtrip(
         .with_double_quotes(double_quotes)
         .with_upgraded(upgrade)
         .with_schema(emit_schema)
+        // A later document of the stream reads under its own `%YAML`
+        // directive, as the checks above read it, not under the first one's.
+        .with_options_schema(options_schema)
         .with_resolve_timestamps(resolve_timestamps);
     Ok(Py::new(py, doc)?.into_any())
 }

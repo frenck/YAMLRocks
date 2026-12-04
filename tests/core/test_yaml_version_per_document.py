@@ -247,6 +247,20 @@ def test_upgrade_reads_an_included_files_documents_by_their_own_directive(tmp_pa
             b"a: 1\n...\n%TAG !e! tag:x:\n# note\n%YAML 1.1\n---\n",
             b"%YAML 1.2\n---\na: 1\n...\n%TAG !e! tag:x:\n# note\n%YAML 1.2\n---\n",
         ),
+        # A lone `\r` and `\r\n` end a line as `\n` does, so the existing
+        # `%YAML 1.1` is found and rewritten, not shadowed by a second one.
+        (
+            b"a: 1\r...\r%TAG !e! tag:x:\r%YAML 1.1\r---\r",
+            b"%YAML 1.2\n---\na: 1\n...\n%TAG !e! tag:x:\r%YAML 1.2\r---\r",
+        ),
+        (
+            b"a: 1\r...\r%TAG !e! tag:x:\r# note\r%YAML 1.1\r---\r",
+            b"%YAML 1.2\n---\na: 1\n...\n%TAG !e! tag:x:\r# note\r%YAML 1.2\r---\r",
+        ),
+        (
+            b"a: 1\r\n...\r\n%TAG !e! tag:x:\r\n# note\r\n%YAML 1.1\r\n---\r\n",
+            b"%YAML 1.2\n---\na: 1\n...\n%TAG !e! tag:x:\r\n# note\r\n%YAML 1.2\r\n---\r\n",
+        ),
     ],
 )
 def test_upgrade_declares_empty_documents_1_2(source, expected):
@@ -264,3 +278,104 @@ def test_upgrade_keeps_the_comment_on_a_rewritten_directive():
     assert (
         out == b"%YAML 1.2\n---\na: 1\n...\n%YAML 1.2 # migration note\n---\nb: true\n"
     )
+
+
+def _load_upgraded_with_includes(path):
+    """Load `path` round-trip, upgraded from 1.1, with its includes resolved."""
+    return yamlrocks.load(
+        str(path),
+        option=yamlrocks.OPT_ROUND_TRIP
+        | yamlrocks.OPT_UPGRADE_1_1
+        | yamlrocks.OPT_INCLUDES,
+    )
+
+
+def test_upgrade_restamps_an_included_files_declared_versions(tmp_path):
+    """save() writes an upgraded included file with its `%YAML 1.1` lines as 1.2."""
+    root = tmp_path / "root.yaml"
+    included = tmp_path / "inc.yaml"
+    root.write_bytes(b"v: !include inc.yaml\n")
+    included.write_bytes(
+        b"%YAML 1.1 # keep\n---\na: yes\n...\n%YAML 1.1\n---\nb: yes\n---\nc: yes\n"
+    )
+    doc = _load_upgraded_with_includes(root)
+
+    assert doc.save() == [str(included)]
+    # The third document declared no version, so it gets none.
+    assert included.read_bytes() == (
+        b"%YAML 1.2 # keep\n---\na: true\n...\n%YAML 1.2\n---\nb: true\n---\nc: true\n"
+    )
+    assert root.read_bytes() == b"v: !include inc.yaml\n"
+
+
+def test_upgrade_restamps_an_included_file_with_only_a_later_1_1_directive(tmp_path):
+    """save() writes an included file whose only change is a later directive."""
+    root = tmp_path / "root.yaml"
+    included = tmp_path / "inc.yaml"
+    root.write_bytes(b"v: !include inc.yaml\n")
+    included.write_bytes(b"a: 1\n...\n%YAML 1.1\n---\nb: 1\n")
+
+    _load_upgraded_with_includes(root).save()
+
+    assert included.read_bytes() == b"a: 1\n...\n%YAML 1.2\n---\nb: 1\n"
+
+
+def test_upgrade_leaves_an_included_file_without_a_version_alone(tmp_path):
+    """save() does not stamp an included file that never declared a version."""
+    root = tmp_path / "root.yaml"
+    included = tmp_path / "inc.yaml"
+    root.write_bytes(b"v: !include inc.yaml\n")
+    included.write_bytes(b"a: 1\n---\nb: 1\n")
+
+    assert _load_upgraded_with_includes(root).save() == []
+    assert included.read_bytes() == b"a: 1\n---\nb: 1\n"
+
+
+# The later document reads `yes` and `true` as two keys under its own 1.2; the
+# first reads `yes` as a boolean under its 1.1.
+MIXED_KEYS = b"%YAML 1.1\n---\nyes: 1\n...\n%YAML 1.2\n---\nyes: 1\ntrue: 2\n"
+
+
+def test_round_trip_reads_each_document_under_its_own_directive():
+    """A round-trip stream reads a later document's keys under its directive."""
+    doc = yamlrocks.loads(
+        MIXED_KEYS,
+        option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_DUPLICATE_KEYS_ERROR,
+    )
+
+    assert doc.to_dict() == [{True: 1}, {"yes": 1, True: 2}]
+    assert yamlrocks.to_json(doc) == b'[{"true":1},{"yes":1,"true":2}]'
+
+    later = doc[1]
+    assert later["yes"] == 1
+    assert later.get(True) == 2
+    assert "yes" in later
+    assert later.keys() == ["yes", True]
+    assert later.node["yes"].value == 1
+    assert later.node[True].value == 2
+
+
+def test_round_trip_first_document_keeps_its_own_reading():
+    """The first document of a mixed stream still reads under its 1.1."""
+    doc = yamlrocks.loads(MIXED_KEYS, option=yamlrocks.OPT_ROUND_TRIP)
+
+    first = doc[0]
+    assert first[True] == 1
+    assert "yes" not in first
+    assert doc.locate([True]) is not None
+    assert doc.locate(["yes"]) is None
+
+
+def test_round_trip_writes_each_document_under_its_own_directive():
+    """A new value is quoted the way the document it lands in reads it."""
+    # `1:20` is a sexagesimal integer under 1.1 and a string under 1.2.
+    doc = yamlrocks.loads(
+        b"%YAML 1.2\n---\na: 1\n...\n%YAML 1.1\n---\nb: 1\n",
+        option=yamlrocks.OPT_ROUND_TRIP,
+    )
+    doc[0]["a"] = "1:20"
+    doc[1]["b"] = "1:20"
+
+    out = doc.to_yaml()
+    assert out == b'%YAML 1.2\n---\na: 1:20\n...\n%YAML 1.1\n---\nb: "1:20"\n'
+    assert yamlrocks.loads_all(out) == [{"a": "1:20"}, {"b": "1:20"}]

@@ -232,8 +232,10 @@ pub enum Value<'input> {
     Null,
     Bool(bool),
     Int(i64),
-    /// An integer too large to fit in `i64`, carried as its exact decimal text.
-    /// Python and YAML integers are both arbitrary precision.
+    /// An integer too large to fit in `i64`, carried as its literal text:
+    /// decimal, or hex, octal or binary as written (see
+    /// [`crate::resolver::bigint`]). Python and YAML integers are both
+    /// arbitrary precision.
     BigInt(Cow<'input, str>),
     Float(f64),
     String(Cow<'input, str>),
@@ -416,11 +418,11 @@ fn resolve_scalar<'input>(
         ScalarKind::Null => Value::Null,
         ScalarKind::Bool(b) => Value::Bool(b),
         ScalarKind::Int(i) => Value::Int(i),
-        // A non-decimal big integer (`0xFF...`) is normalized to its decimal
-        // text so the `BigInt` payload stays decimal for Python/JSON/emit; a
-        // decimal one keeps its original text.
-        ScalarKind::BigInt => match crate::resolver::big_int_to_decimal(&text) {
-            Some(decimal) => Value::BigInt(Cow::Owned(decimal)),
+        // A big integer keeps its radix (see `resolver::bigint`), so the text
+        // moves in as is unless a sign, separators or a C-style octal need
+        // rewriting into the literal form.
+        ScalarKind::BigInt => match crate::resolver::bigint::normalized(&text) {
+            Some(literal) => Value::BigInt(Cow::Owned(literal)),
             None => Value::BigInt(text),
         },
         ScalarKind::Float(f) => Value::Float(f),

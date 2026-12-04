@@ -25,7 +25,7 @@ pub fn node_to_python_with(
     schema: Schema,
     resolve_timestamps: bool,
     anchors: &AnchorMap<'_>,
-) -> Py<PyAny> {
+) -> PyResult<Py<PyAny>> {
     let mut cache = HashMap::new();
     node_to_python_cached(py, node, schema, resolve_timestamps, anchors, &mut cache)
 }
@@ -49,10 +49,10 @@ fn scalar_to_py(
     tag: Option<&str>,
     schema: Schema,
     resolve_timestamps: bool,
-) -> Py<PyAny> {
+) -> PyResult<Py<PyAny>> {
     if let Some(ts) = plain_timestamp(value, style, tag, resolve_timestamps) {
         if let Ok(obj) = crate::ffi::convert::timestamp_to_py(py, &ts) {
-            return obj;
+            return Ok(obj);
         }
     }
     resolved_to_py(py, schema.resolve(value, style, tag))
@@ -76,16 +76,17 @@ pub(crate) fn plain_timestamp(
     crate::resolver::timestamp::parse(value)
 }
 
-/// Convert a resolved scalar value into its Python object.
-fn resolved_to_py(py: Python<'_>, resolved: ResolvedValue) -> Py<PyAny> {
-    match resolved {
+/// Convert a resolved scalar value into its Python object. Only a big integer
+/// can fail: Python refuses decimal text past `sys.get_int_max_str_digits()`.
+fn resolved_to_py(py: Python<'_>, resolved: ResolvedValue) -> PyResult<Py<PyAny>> {
+    Ok(match resolved {
         ResolvedValue::Null => py.None(),
         ResolvedValue::Bool(b) => b.into_pyobject(py).unwrap().to_owned().into_any().unbind(),
         ResolvedValue::Int(i) => i.into_pyobject(py).unwrap().into_any().unbind(),
-        ResolvedValue::BigInt(s) => crate::ffi::py_int_from_decimal(py, &s),
+        ResolvedValue::BigInt(s) => crate::ffi::py_int_from_literal(py, &s)?,
         ResolvedValue::Float(f) => PyFloat::new(py, f).into_any().unbind(),
         ResolvedValue::String(s) => PyString::new(py, &s).into_any().unbind(),
-    }
+    })
 }
 
 /// Resolve a node to a Python value, sharing object identity across aliases via
@@ -101,7 +102,7 @@ pub(crate) fn node_to_python_cached(
     resolve_timestamps: bool,
     anchors: &AnchorMap<'_>,
     cache: &mut ObjectCache,
-) -> Py<PyAny> {
+) -> PyResult<Py<PyAny>> {
     // Grow the native stack on demand so converting a deeply nested document
     // (bounded by the parser's `MAX_DEPTH`) cannot overflow a small thread
     // stack; the recursion re-enters here at each level. See [`crate::stack`].
@@ -117,23 +118,23 @@ fn node_to_python_cached_inner(
     resolve_timestamps: bool,
     anchors: &AnchorMap<'_>,
     cache: &mut ObjectCache,
-) -> Py<PyAny> {
+) -> PyResult<Py<PyAny>> {
     // An alias is a reference to an existing object, never a new one, so resolve
     // it to its definition (that definition's cached object first, its expansion
     // as the fallback) and return without caching.
     if let YamlNodeKind::Alias(_) = &node.kind {
         let Some((definition, target)) = anchors.resolve(node) else {
-            return py.None();
+            return Ok(py.None());
         };
         if let Some(obj) = cache.get(&definition) {
-            return obj.clone_ref(py);
+            return Ok(obj.clone_ref(py));
         }
         // The expansion is a clone, which `definition_of` does not recognise for a
         // redefined name. Record the object here, so the next alias of this
         // definition gets the same instance.
-        let obj = node_to_python_cached(py, target, schema, resolve_timestamps, anchors, cache);
+        let obj = node_to_python_cached(py, target, schema, resolve_timestamps, anchors, cache)?;
         cache.insert(definition, obj.clone_ref(py));
-        return obj;
+        return Ok(obj);
     }
 
     // A definition an alias already converted (a key anchored after the value
@@ -143,7 +144,7 @@ fn node_to_python_cached_inner(
     let definition = anchors.definition_of(node);
     let reusable = definition.filter(|&id| anchors.expansion_is_whole(id));
     if let Some(obj) = reusable.and_then(|id| cache.get(&id)) {
-        return obj.clone_ref(py);
+        return Ok(obj.clone_ref(py));
     }
 
     let obj = match &node.kind {
@@ -152,7 +153,7 @@ fn node_to_python_cached_inner(
         // fast decoder does. An untagged null, or a tag that resolves to null,
         // stays `None`.
         YamlNodeKind::Null => match node.resolved_tag() {
-            Some(tag) => resolved_to_py(py, schema.resolve("", ScalarStyle::Plain, Some(tag))),
+            Some(tag) => resolved_to_py(py, schema.resolve("", ScalarStyle::Plain, Some(tag)))?,
             None => py.None(),
         },
         YamlNodeKind::Scalar(value, style) => scalar_to_py(
@@ -162,7 +163,7 @@ fn node_to_python_cached_inner(
             node.resolved_tag(),
             schema,
             resolve_timestamps,
-        ),
+        )?,
         YamlNodeKind::Sequence(items) => {
             let list = PyList::empty(py);
             for item in items {
@@ -173,8 +174,7 @@ fn node_to_python_cached_inner(
                     resolve_timestamps,
                     anchors,
                     cache,
-                ))
-                .unwrap();
+                )?)?;
             }
             list.into_any().unbind()
         }
@@ -184,14 +184,12 @@ fn node_to_python_cached_inner(
                 let mut preserved_merge = false;
                 for (key, val) in pairs {
                     let py_val =
-                        node_to_python_cached(py, val, schema, resolve_timestamps, anchors, cache);
+                        node_to_python_cached(py, val, schema, resolve_timestamps, anchors, cache)?;
                     if is_ast_merge_key(key, anchors) {
                         // Fold the merge value's keys in, keeping any explicit
                         // key already set. A non-mergeable value stays under the
                         // literal `<<`, as the fast path preserves it.
-                        if let Some(preserve) =
-                            merge_converted_into(&dict, py_val.bind(py)).unwrap()
-                        {
+                        if let Some(preserve) = merge_converted_into(&dict, py_val.bind(py))? {
                             let py_key = node_to_python_key(
                                 py,
                                 key,
@@ -199,22 +197,27 @@ fn node_to_python_cached_inner(
                                 resolve_timestamps,
                                 anchors,
                                 cache,
-                            );
+                            )?;
                             store_preserved_merge(
                                 &dict,
                                 py_key.into_bound(py),
                                 preserve,
                                 &mut preserved_merge,
-                            )
-                            .unwrap();
+                            )?;
                         }
                     } else {
                         // An explicit key wins over a merge, so it overwrites.
                         dict.set_item(
-                            node_to_python_key(py, key, schema, resolve_timestamps, anchors, cache),
+                            node_to_python_key(
+                                py,
+                                key,
+                                schema,
+                                resolve_timestamps,
+                                anchors,
+                                cache,
+                            )?,
                             py_val,
-                        )
-                        .unwrap();
+                        )?;
                         // An explicit `"<<"` overwrote the preserved slot; it is
                         // plain data now, so later merges must not collect into it.
                         if preserved_merge && is_literal_merge_key_text(key, anchors) {
@@ -225,10 +228,9 @@ fn node_to_python_cached_inner(
             } else {
                 for (key, val) in pairs {
                     dict.set_item(
-                        node_to_python_key(py, key, schema, resolve_timestamps, anchors, cache),
-                        node_to_python_cached(py, val, schema, resolve_timestamps, anchors, cache),
-                    )
-                    .unwrap();
+                        node_to_python_key(py, key, schema, resolve_timestamps, anchors, cache)?,
+                        node_to_python_cached(py, val, schema, resolve_timestamps, anchors, cache)?,
+                    )?;
                 }
             }
             dict.into_any().unbind()
@@ -241,7 +243,7 @@ fn node_to_python_cached_inner(
     if let Some(definition) = definition {
         cache.insert(definition, obj.clone_ref(py));
     }
-    obj
+    Ok(obj)
 }
 
 /// Whether a mapping key is a real YAML merge key (`<<`), as written or
@@ -435,7 +437,7 @@ pub(crate) fn node_to_python_key(
     resolve_timestamps: bool,
     anchors: &AnchorMap<'_>,
     cache: &mut ObjectCache,
-) -> Py<PyAny> {
+) -> PyResult<Py<PyAny>> {
     match &node.kind {
         // A `*alias` key resolves to its target, then becomes hashable like any
         // other key. The anchor map holds alias-free clones, so this terminates.
@@ -443,29 +445,31 @@ pub(crate) fn node_to_python_key(
             Some((_, target)) => {
                 node_to_python_key(py, target, schema, resolve_timestamps, anchors, cache)
             }
-            None => py.None(),
+            None => Ok(py.None()),
         },
         // Grow the native stack on demand: a collection key nests as deep as
         // the input does. See [`crate::stack`].
         YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
-            let elems: Vec<Py<PyAny>> = items
+            let elems = items
                 .iter()
                 .map(|item| {
                     node_to_python_key(py, item, schema, resolve_timestamps, anchors, cache)
                 })
-                .collect();
-            PyTuple::new(py, elems).unwrap().into_any().unbind()
+                .collect::<PyResult<Vec<_>>>()?;
+            Ok(PyTuple::new(py, elems)?.into_any().unbind())
         }),
         YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
-            let entries: Vec<Py<PyAny>> = pairs
+            let entries = pairs
                 .iter()
                 .map(|(k, v)| {
-                    let key = node_to_python_key(py, k, schema, resolve_timestamps, anchors, cache);
-                    let val = node_to_python_key(py, v, schema, resolve_timestamps, anchors, cache);
-                    PyTuple::new(py, [key, val]).unwrap().into_any().unbind()
+                    let key =
+                        node_to_python_key(py, k, schema, resolve_timestamps, anchors, cache)?;
+                    let val =
+                        node_to_python_key(py, v, schema, resolve_timestamps, anchors, cache)?;
+                    Ok(PyTuple::new(py, [key, val])?.into_any().unbind())
                 })
-                .collect();
-            PyTuple::new(py, entries).unwrap().into_any().unbind()
+                .collect::<PyResult<Vec<_>>>()?;
+            Ok(PyTuple::new(py, entries)?.into_any().unbind())
         }),
         // A scalar (or null) key is hashable already.
         _ => node_to_python_cached(py, node, schema, resolve_timestamps, anchors, cache),
@@ -542,11 +546,14 @@ fn python_to_node_depth_inner(
         return Ok(assigned_scalar(ResolvedValue::Int(i), target));
     }
     // A Python int too large for i64 is still an integer (arbitrary precision):
-    // store its exact decimal text as a plain scalar so it round-trips as an int
-    // rather than being lossily coerced to a float below.
+    // store its literal text as a plain scalar so it round-trips as an int
+    // rather than being lossily coerced to a float below. Reduce a subclass to
+    // a true `int` first: its `__str__` can say anything (an `IntEnum` gives
+    // its name).
     if obj.cast::<pyo3::types::PyInt>().is_ok() {
-        let digits = obj.str()?.to_string();
-        return Ok(assigned_scalar(ResolvedValue::BigInt(digits), target));
+        let base = py.get_type::<pyo3::types::PyInt>().call1((obj,))?;
+        let literal = crate::ffi::int_literal(&base)?;
+        return Ok(assigned_scalar(ResolvedValue::BigInt(literal), target));
     }
     if let Ok(f) = obj.extract::<f64>() {
         return Ok(assigned_scalar(ResolvedValue::Float(f), target));

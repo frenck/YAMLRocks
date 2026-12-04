@@ -124,7 +124,7 @@ impl Walk<'_> {
                         self.schema,
                         self.resolve_timestamps,
                         &AnchorMap::empty(),
-                    ),
+                    )?,
                 ),
             };
             Py::new(

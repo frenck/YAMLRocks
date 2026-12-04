@@ -557,9 +557,7 @@ fn check_numeric(
 fn as_i128(value: &Value) -> Option<i128> {
     match value {
         Value::Int(i) => Some(*i as i128),
-        // A `BigInt` keeps its source lexeme, so a YAML 1.1 literal retains its
-        // `_` digit separators; strip them before parsing (see `as_f64`).
-        Value::BigInt(s) => s.replace('_', "").parse().ok(),
+        Value::BigInt(s) => crate::resolver::bigint::to_i128(s),
         _ => None,
     }
 }
@@ -1047,11 +1045,8 @@ fn as_f64(value: &Value) -> Option<f64> {
         Value::Int(i) => Some(*i as f64),
         Value::Float(f) => Some(*f),
         // A big integer is compared lossily against `minimum`/`maximum`, matching
-        // how a JSON Schema validator coerces it to a number for bound checks. Its
-        // lexeme keeps any YAML 1.1 `_` digit separators, so strip them first;
-        // otherwise the parse fails and the whole numeric check is skipped (the
-        // value would slip past `minimum`/`maximum`/`multipleOf` entirely).
-        Value::BigInt(s) => s.replace('_', "").parse::<f64>().ok(),
+        // how a JSON Schema validator coerces it to a number for bound checks.
+        Value::BigInt(s) => Some(crate::resolver::bigint::to_f64(s)),
         _ => None,
     }
 }
@@ -1069,6 +1064,15 @@ fn as_count_bound(value: &Value) -> Option<i64> {
 fn value_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Int(i), Value::Float(f)) | (Value::Float(f), Value::Int(i)) => *i as f64 == *f,
+        // A big integer keeps the radix it was written in, so two spellings of
+        // one value (`18446744073709551616`, `0x10000000000000000`) differ as
+        // text and are compared by value.
+        (Value::BigInt(x), Value::BigInt(y)) => {
+            crate::resolver::bigint::identity(x) == crate::resolver::bigint::identity(y)
+        }
+        (Value::Int(i), Value::BigInt(big)) | (Value::BigInt(big), Value::Int(i)) => {
+            crate::resolver::bigint::to_i64(big) == Some(*i)
+        }
         // Arrays are equal element-wise, in order. Both sides can be document
         // values (`uniqueItems` compares two items), as deep as the input
         // nests, so each collection level grows the stack on demand. See

@@ -57,8 +57,7 @@ fn write_value_inner(
         Value::Int(i) => {
             let _ = write!(out, "{i}");
         }
-        // A big integer's decimal text is a valid JSON number.
-        Value::BigInt(s) => out.push_str(s),
+        Value::BigInt(s) => out.push_str(json_integer(s)?),
         Value::Float(f) => write_float(out, *f),
         Value::String(s) => write_string(out, s),
         // A date/datetime has no JSON type; emit its ISO string.
@@ -154,7 +153,7 @@ fn key_string(key: &Value<'_>) -> Result<String, String> {
         Value::Null => Ok("null".to_owned()),
         Value::Bool(b) => Ok(b.to_string()),
         Value::Int(i) => Ok(i.to_string()),
-        Value::BigInt(s) => Ok(s.to_string()),
+        Value::BigInt(s) => Ok(json_integer(s)?.to_owned()),
         Value::Float(f) => {
             let mut s = String::new();
             write_float(&mut s, *f);
@@ -167,6 +166,22 @@ fn key_string(key: &Value<'_>) -> Result<String, String> {
             Err("a collection cannot be a JSON object key".to_owned())
         }
     }
+}
+
+/// Why an integer past Python's decimal digit limit cannot be written as JSON.
+const TOO_LONG_FOR_DECIMAL: &str = "an integer this large has no JSON form: it exceeds \
+    the limit for integer string conversion (sys.set_int_max_str_digits() raises it)";
+
+/// A big integer as a JSON number. A decimal literal already is one. A hex one
+/// only arrives when Python refused to write that many decimal digits
+/// (`sys.get_int_max_str_digits()`), and JSON has no other way to spell it, so
+/// it is refused here too, as `json.dumps` refuses it.
+fn json_integer(literal: &str) -> Result<&str, String> {
+    if crate::resolver::bigint::is_decimal(literal) {
+        return Ok(literal);
+    }
+
+    Err(TOO_LONG_FOR_DECIMAL.to_owned())
 }
 
 fn newline_indent(out: &mut String, options: &JsonOptions, depth: usize) {

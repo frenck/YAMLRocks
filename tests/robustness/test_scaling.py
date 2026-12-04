@@ -259,6 +259,12 @@ def big_hex_integer(digits: int) -> bytes:
     return b"0x" + b"f" * digits + b"\n"
 
 
+def big_hex_keys(digits: int) -> bytes:
+    """Two mapping keys that are one long hexadecimal integer, in two spellings."""
+    hex_digits = b"f" * digits
+    return b"? 0x" + hex_digits + b"\n: a\n? 0X" + hex_digits.upper() + b"\n: b\n"
+
+
 def python_records(count: int) -> dict[str, Any]:
     """A Python dict of small nested records, the input for ``dumps``."""
     return {
@@ -297,6 +303,11 @@ def round_trip_load(data: bytes) -> object:
 def annotated_load(data: bytes) -> object:
     """The annotated path: Python objects that carry their source positions."""
     return yamlrocks.loads(data, option=yamlrocks.OPT_ANNOTATED)
+
+
+def round_trip_to_dict(data: bytes) -> object:
+    """The round-trip path, converting the whole document to Python."""
+    return yamlrocks.loads(data, option=yamlrocks.OPT_ROUND_TRIP).to_dict()
 
 
 def round_trip_load_rejecting_duplicate_keys(data: bytes) -> object:
@@ -394,6 +405,25 @@ LINEAR_CASES = [
     ),
     pytest.param(records, edit_and_render, 1000, id="edited-to_yaml-records"),
     pytest.param(comments, edit_and_render, 2500, id="edited-to_yaml-comments"),
+    pytest.param(big_hex_integer, fast_load, 250000, id="loads-big-hex-integer"),
+    pytest.param(
+        big_hex_integer, round_trip_to_dict, 250000, id="round-trip-big-hex-integer"
+    ),
+    pytest.param(
+        big_hex_integer, annotated_load, 250000, id="annotated-big-hex-integer"
+    ),
+    pytest.param(
+        big_hex_keys,
+        round_trip_to_dict,
+        125000,
+        id="round-trip-big-hex-keys",
+    ),
+    pytest.param(
+        big_hex_keys,
+        fast_load_warning_on_duplicate_keys,
+        125000,
+        id="loads-duplicate-keys-warn-big-hex-keys",
+    ),
 ]
 
 
@@ -418,16 +448,6 @@ def _known_quadratic(reason: str) -> pytest.MarkDecorator:
 # Quadratic work grows 64x here, so these sizes are kept small: the large run
 # stays around a tenth of a second.
 QUADRATIC_CASES = [
-    pytest.param(
-        big_hex_integer,
-        fast_load,
-        500,
-        id="loads-big-hex-integer",
-        marks=_known_quadratic(
-            "radix_to_decimal (src/resolver/mod.rs) converts the digits to decimal "
-            "in quadratic time"
-        ),
-    ),
     pytest.param(
         block_sequence,
         unique_items_validation,

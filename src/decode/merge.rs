@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use super::Value;
+use crate::resolver::bigint::{self, Identity};
 
 /// The resolved tag of a YAML merge key. A *plain* `<<` scalar resolves to this
 /// (`ScalarKind::Merge`); a quoted `"<<"` is an ordinary string and never does.
@@ -51,9 +52,16 @@ fn write_key_sig(out: &mut String, value: &Value<'_>) {
         Value::Int(i) => {
             let _ = write!(out, "2:{i};");
         }
-        Value::BigInt(s) => {
-            let _ = write!(out, "3:{s};");
-        }
+        // Every spelling of one big integer shares its identity, and one that
+        // fits an `i64` is that integer.
+        Value::BigInt(s) => match bigint::identity(s) {
+            Identity::Int(i) => {
+                let _ = write!(out, "2:{i};");
+            }
+            identity => {
+                let _ = write!(out, "3:{identity};");
+            }
+        },
         Value::Float(f) => {
             let _ = write!(out, "4:{};", f.to_bits());
         }

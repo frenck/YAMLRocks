@@ -13,7 +13,7 @@
 //! [`EncodeCtx`]) live here.
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::PyDict;
 
 mod annotate;
 mod decode;
@@ -27,39 +27,42 @@ pub(crate) use encode::{
     bad_serializer_result, datetime_to_value, is_enum, nested_tag_error, numpy_child, validate_tag,
 };
 
-/// Build a Python `int` from a decimal integer string (with an optional sign),
-/// for integers too large to fit in `i64`. The digits are already validated as a
-/// base-10 integer, but the conversion can still fail: an integer longer than
-/// `sys.get_int_max_str_digits()` (4300 digits by default) raises `ValueError`,
-/// and memory can run out. On any failure it clears the error and falls back to
-/// the string, so such an integer loads as a `str`.
-pub(crate) fn py_int_from_decimal(py: Python<'_>, digits: &str) -> Py<PyAny> {
-    // YAML 1.1 permits underscore digit separators (`1_000_000`), and the
-    // resolver accepts them leniently (including `1__000`/`1000_`, matching
-    // PyYAML). `PyLong_FromString` only accepts *well-placed* underscores, so
-    // strip them all first; otherwise a big integer the resolver classified as
-    // such would fail to parse here and silently degrade to a string. The common
-    // path (the 1.2 schema and the encoder) has no underscores and skips the
-    // allocation entirely.
-    let cleaned;
-    let digits = if digits.as_bytes().contains(&b'_') {
-        cleaned = digits.replace('_', "");
-        cleaned.as_str()
-    } else {
-        digits
-    };
-    if let Ok(c) = std::ffi::CString::new(digits) {
-        // SAFETY: `c` is a valid null-terminated C string; base 10. The result is
-        // a new reference (or null with an exception set, handled below).
-        let ptr = unsafe { pyo3::ffi::PyLong_FromString(c.as_ptr(), std::ptr::null_mut(), 10) };
-        if !ptr.is_null() {
-            // SAFETY: `ptr` is a non-null owned reference from `PyLong_FromString`.
-            return unsafe { Bound::from_owned_ptr(py, ptr) }.unbind();
-        }
-        // SAFETY: an exception is set; clear it before the string fallback.
-        unsafe { pyo3::ffi::PyErr_Clear() };
+/// Build a Python `int` from a big integer literal (see
+/// [`crate::resolver::bigint`]): decimal, or hex, octal or binary as written.
+///
+/// Python reads a power-of-two radix in linear time and with no length limit,
+/// so a long `0xffff...` loads at any size. Decimal text longer than
+/// `sys.get_int_max_str_digits()` (4300 digits by default) is refused with
+/// Python's own `ValueError`, the same error PyYAML raises for it: that limit
+/// is Python's guard against the quadratic cost of reading decimal, and it is
+/// the user's to raise.
+pub(crate) fn py_int_from_literal(py: Python<'_>, literal: &str) -> PyResult<Py<PyAny>> {
+    let text = std::ffi::CString::new(literal)
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("integer literal holds a NUL"))?;
+
+    // SAFETY: `text` is a valid NUL-terminated C string. Base 0 reads the
+    // `0x`/`0o`/`0b` prefix the literal carries, and decimal without one. The
+    // result is a new reference, or null with an exception set.
+    let ptr = unsafe { pyo3::ffi::PyLong_FromString(text.as_ptr(), std::ptr::null_mut(), 0) };
+    if ptr.is_null() {
+        return Err(PyErr::fetch(py));
     }
-    PyString::new(py, digits).into_any().unbind()
+
+    // SAFETY: `ptr` is a non-null owned reference from `PyLong_FromString`.
+    Ok(unsafe { Bound::from_owned_ptr(py, ptr) }.unbind())
+}
+
+/// The literal text of a Python `int` too large for an `i64`, for writing it
+/// out: its decimal digits, or hex (`0xff...`) when Python refuses to write
+/// that many decimal digits (`sys.get_int_max_str_digits()`). Hex reads back
+/// as the same integer under both YAML schemas and costs linear time to write.
+///
+/// `int` must be an exact `int`: a subclass can override `__str__`.
+pub(crate) fn int_literal(int: &Bound<'_, PyAny>) -> PyResult<String> {
+    match int.str() {
+        Ok(decimal) => Ok(decimal.to_string()),
+        Err(_) => int.call_method1("__format__", ("#x",))?.extract(),
+    }
 }
 
 /// How custom-tagged values are surfaced to Python.

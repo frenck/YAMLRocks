@@ -20,11 +20,11 @@ use crate::roundtrip::data_rules::DataRules;
 use crate::roundtrip::document::{read_document, YAMLRocksDocument, YAMLRocksDocumentView};
 use crate::roundtrip::{composer, YamlNode};
 
-pub(crate) use convert::py_int_from_decimal;
 use convert::{
     annotate_node, node_to_python_with_tags, python_to_value, value_to_python_stream,
     value_to_python_with, EncodeCtx, TagPolicy,
 };
+pub(crate) use convert::{int_literal, py_int_from_literal};
 pub use represent::{YAMLRocksMapping, YAMLRocksScalar, YAMLRocksSequence};
 pub use types::{YAMLRocksAnnotatedDict, YAMLRocksAnnotatedList, YAMLRocksTag};
 
@@ -609,17 +609,20 @@ pub fn loads_all(
         errors::log_warning(py, warning);
     }
 
-    let list = PyList::empty(py);
-    for obj in value_to_python_stream(py, &documents, tag_policy)? {
-        list.append(obj)?;
-    }
-    let result = list.into_any().unbind();
+    let result = value_to_python_stream(py, &documents, tag_policy).and_then(|objects| {
+        let list = PyList::empty(py);
+        for obj in objects {
+            list.append(obj)?;
+        }
+        Ok(list.into_any().unbind())
+    });
     // Drop the decoded value tree iteratively so a deeply nested document cannot
-    // overflow the stack on teardown. See [`crate::stack`].
+    // overflow the stack on teardown. See [`crate::stack`]. A conversion error
+    // (a decimal past Python's digit limit) waits until the trees are gone.
     for doc in documents {
         crate::stack::drop_value_tree(doc);
     }
-    Ok(result)
+    result
 }
 
 #[pyfunction]

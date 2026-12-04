@@ -348,6 +348,58 @@ def test_deep_anchored_value_survives_small_thread_stack():
     assert proc.stdout.strip() == b"OK"
 
 
+# `loads_all` converts every document before it drops the decoded trees. A
+# decimal past Python's digit limit fails that conversion, and the error used to
+# return before the iterative drop, so a deep document next to it was freed by
+# plain recursion on the caller's stack. The rest of `loads_all` fits in 64 KB
+# at this depth, so that is the stack that tells the two apart.
+_DEEP_STREAM_SCRIPT = """
+import threading, yamlrocks
+deep = "[" * 998 + "]" * 998
+outcome = []
+def run():
+    try:
+        yamlrocks.loads_all("--- " + %(first)s + "\\n--- " + deep + "\\n")
+        outcome.append("loaded")
+    except BaseException as error:
+        outcome.append(type(error).__name__)
+threading.stack_size(64 * 1024)
+t = threading.Thread(target=run)
+t.start()
+t.join()
+print(*outcome)
+"""
+
+
+def _run_deep_stream(first: str) -> bytes:
+    """Run `_DEEP_STREAM_SCRIPT` in a subprocess and return what it printed."""
+    import subprocess
+
+    script = _DEEP_STREAM_SCRIPT % {"first": first}
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, timeout=60
+    )
+    assert proc.returncode == 0, (
+        f"deep stream crashed on a 64 KB thread stack: "
+        f"rc={proc.returncode} stderr={proc.stderr.decode()[:400]}"
+    )
+    return proc.stdout.strip()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
+def test_stream_conversion_error_frees_a_deep_document_on_a_small_stack():
+    """A conversion error in `loads_all` frees a deep sibling document on a 64 KB stack."""
+    # The same stream without the error must fit first, or this platform's
+    # frames are too large for 64 KB to tell anything apart.
+    try:
+        control = _run_deep_stream('"1"')
+    except AssertionError:
+        pytest.skip("a deep stream does not fit a 64 KB thread stack here")
+    assert control == b"loaded"
+
+    assert _run_deep_stream('"9" * 5000') == b"ValueError"
+
+
 # Every walk over a round-trip tree recurses once per level of nesting: loading
 # (the comment walk measured each collection's end by walking its subtree
 # again), converting, emitting, editing (an edit snapshots and drops whole

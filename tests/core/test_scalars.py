@@ -374,7 +374,7 @@ def test_non_decimal_big_integer_literals_load_as_int(text, expected):
     value = yamlrocks.loads(f"x: {text}".encode())["x"]
     assert isinstance(value, int)
     assert value == expected
-    # The int is normalized to decimal, so to_json stays valid JSON.
+    # The loaded int writes back out in decimal, so to_json stays valid JSON.
     assert yamlrocks.to_json({"x": value}) == f'{{"x":{expected}}}'.encode()
 
 

@@ -27,6 +27,7 @@
 use std::borrow::Cow;
 
 use crate::key_text::Reading;
+use crate::resolver::bigint::{self, Identity};
 use crate::resolver::{ResolvedValue, ScalarKind};
 use crate::roundtrip::ast::NodeOrigin;
 use crate::roundtrip::value::plain_timestamp;
@@ -49,8 +50,10 @@ pub(crate) enum KeyId {
     Str(String),
     /// A number that fits an `i64`, a bool included.
     Int(i64),
-    /// An integer outside the `i64` range, as its exact decimal text.
-    BigInt(String),
+    /// An integer outside the `i64` range, by its [`bigint::Identity`]: as
+    /// Python's `format(value, "x")` writes it, which every spelling and
+    /// Python itself reach in linear time, or a very long decimal by its text.
+    BigInt(Identity),
     /// A float that is not a whole number in the `i64` range, by its bits.
     Float(u64),
     /// A plain timestamp read as a date or datetime, by its ISO text.
@@ -83,19 +86,19 @@ impl KeyId {
             ResolvedValue::Null => Self::Null,
             ResolvedValue::Bool(value) => Self::Int(i64::from(value)),
             ResolvedValue::Int(value) => Self::Int(value),
-            ResolvedValue::BigInt(digits) => Self::of_big_int(canonical_decimal(digits)),
+            ResolvedValue::BigInt(literal) => Self::of_big_int(&literal),
             ResolvedValue::Float(value) => Self::of_float(value),
             ResolvedValue::String(text) => Self::Str(text),
         }
     }
 
-    /// The identity of a big integer's decimal text. The resolver can call
+    /// The identity of a big integer literal. The resolver can call
     /// `-9223372036854775808` big although it fits an `i64`, and a lookup by
     /// that int arrives as a [`KeyId::Int`].
-    fn of_big_int(digits: String) -> Self {
-        match digits.parse::<i64>() {
-            Ok(value) => Self::Int(value),
-            Err(_) => Self::BigInt(digits),
+    fn of_big_int(literal: &str) -> Self {
+        match bigint::identity(literal) {
+            Identity::Int(value) => Self::Int(value),
+            identity => Self::BigInt(identity),
         }
     }
 
@@ -112,9 +115,9 @@ impl KeyId {
             return Self::Int(value as i64);
         }
 
-        // Formatting a whole float with no decimals writes its exact digits,
-        // the same text the resolver keeps for an integer that large.
-        Self::BigInt(format!("{value:.0}"))
+        // A whole float this large is an integer, and equals the big integer
+        // key with the same identity.
+        Self::BigInt(Identity::Big(bigint::float_identity(value)))
     }
 
     /// Whether the mapping key `key` has this identity under `reading`.
@@ -124,18 +127,6 @@ impl KeyId {
             _ => matches!(read(key, reading), Some(KeyRead::Other(other)) if *self == other),
         }
     }
-}
-
-/// The decimal text of a big integer as Python's `str(int)` writes it, the
-/// form a key looked up from Python arrives in. The resolver converts other
-/// radixes to decimal but keeps a decimal literal's own spelling, which can
-/// carry a redundant `+` or (under YAML 1.1) `_` separators.
-fn canonical_decimal(digits: String) -> String {
-    if !digits.contains(['+', '_']) {
-        return digits;
-    }
-
-    digits.chars().filter(|&c| c != '+' && c != '_').collect()
 }
 
 /// Whether the mapping key `key` reads as the string `text` under `reading`:
@@ -340,6 +331,7 @@ impl KeyStep {
 mod tests {
     use super::{lookup_str, reads_as_str, KeyId, KeyStep};
     use crate::key_text::Reading;
+    use crate::resolver::bigint::Identity;
     use crate::resolver::Schema;
     use crate::roundtrip::composer::compose;
     use crate::roundtrip::{YamlNode, YamlNodeKind};
@@ -409,8 +401,21 @@ mod tests {
             "18446744073709551616: a\n1.8446744073709551616e19: b\n",
             Schema::Yaml12,
         );
-        assert_eq!(keys[0], Some(KeyId::BigInt("18446744073709551616".into())));
+        assert_eq!(
+            keys[0],
+            Some(KeyId::BigInt(Identity::Big("10000000000000000".into())))
+        );
         assert_eq!(keys[0], keys[1]);
+    }
+
+    #[test]
+    fn every_spelling_of_a_big_integer_is_one_key() {
+        let keys = ids(
+            "18446744073709551616: a\n0x10000000000000000: b\n0b1_0000000000000000000000000000000000000000000000000000000000000000: c\n02000000000000000000000: d\n",
+            Schema::Yaml11,
+        );
+        assert_eq!(keys.len(), 4);
+        assert!(keys.iter().all(|key| *key == keys[0]));
     }
 
     #[test]

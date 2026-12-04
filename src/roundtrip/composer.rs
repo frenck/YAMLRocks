@@ -6,6 +6,7 @@ use crate::parser::{
     node_start, Directives, Event, EventKind, Indicators, ParseOptions, Parser, Properties,
     TagHandles,
 };
+use crate::resolver::bigint;
 use crate::resolver::{ResolvedValue, Schema};
 use crate::scanner::{Comment, ScalarStyle, ScanError, Span};
 
@@ -640,7 +641,9 @@ fn scalar_signature(signatures: &mut KeySignatures, resolved: ResolvedValue) -> 
         // integer; an integral float collides with the integer.
         ResolvedValue::Bool(b) => signatures.scalar(format_args!("n:{}", i64::from(b))),
         ResolvedValue::Int(i) => signatures.scalar(format_args!("n:{i}")),
-        ResolvedValue::BigInt(s) => signatures.scalar(format_args!("n:{s}")),
+        // Every spelling of one big integer shares its identity, and one that
+        // fits an `i64` signs as that integer.
+        ResolvedValue::BigInt(s) => signatures.scalar(format_args!("n:{}", bigint::identity(&s))),
         ResolvedValue::Float(f) => {
             if f.is_finite()
                 && f.fract() == 0.0

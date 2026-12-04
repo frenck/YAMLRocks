@@ -514,8 +514,9 @@ def upgrade(
 
     With ``preserve_comments=True`` (the default) the document is upgraded in
     place, keeping comments, anchors, and layout and changing only the scalars
-    that needed it. With ``preserve_comments=False`` the document is reformatted
-    from scratch.
+    that needed it, and every document of a multi-document stream is stamped
+    ``%YAML 1.2``. With ``preserve_comments=False`` the document is reformatted
+    from scratch, and only the first document of a stream is returned.
 
     Useful for migrations: e.g. updating Home Assistant configuration files off
     the deprecated YAML 1.1 boolean spellings while leaving everything else

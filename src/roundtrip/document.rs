@@ -405,9 +405,12 @@ impl YAMLRocksDocument {
         }
 
         // 2. The root file: written when an explicit path is given, or when
-        //    root-level content (outside any include) changed.
+        //    root-level content (outside any include) changed. A directive
+        //    edit, like an upgrade's `%YAML 1.2` on a later document, is
+        //    root-level too, and no node's modified flag records it.
         let explicit = path.is_some();
-        let root_changed = explicit || self.nodes.iter().any(emit::place_modified);
+        let root_changed =
+            explicit || self.directive_edited || self.nodes.iter().any(emit::place_modified);
         if root_changed {
             let target = path.or_else(|| self.origin_path.clone()).ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err(
@@ -785,9 +788,16 @@ impl YAMLRocksDocument {
     /// The first document gets its stamp on the way out (see [`Self::stamped`]).
     /// A later one carries it in the tree, and then the stream re-emits from
     /// the tree rather than the cached source, which has no such directive.
+    /// Call it after [`Self::with_rootless_stream`], so a stream of only empty
+    /// documents is stamped too.
     pub fn with_upgraded(mut self, upgraded: bool) -> Self {
         self.upgraded = upgraded;
-        if upgraded && super::upgrade::stamp_documents_yaml_1_2(&mut self.nodes) {
+        if upgraded
+            && super::upgrade::stamp_documents_yaml_1_2(
+                &mut self.nodes,
+                &mut self.rootless_empty_documents,
+            )
+        {
             self.directive_edited = true;
         }
         self

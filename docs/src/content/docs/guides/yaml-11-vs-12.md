@@ -203,7 +203,9 @@ own `%YAML 1.2`, with a `...` closing the document before it.
 
 By default `upgrade` preserves comments, anchors, and layout, changing only the
 scalars that actually differ between the schemas (plus the directive). Pass
-`preserve_comments=False` to reformat the document from scratch instead.
+`preserve_comments=False` to reformat the document from scratch instead. That
+path returns only the first document of a multi-document stream, so the
+per-document stamp above applies to the default.
 
 :::tip[Migrating a codebase]
 `upgrade` is ideal for a one-time migration: run it over your old YAML files,

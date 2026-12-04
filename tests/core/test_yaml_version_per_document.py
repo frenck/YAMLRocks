@@ -196,3 +196,71 @@ def test_round_trip_upgrade_load_stamps_every_document():
         option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_UPGRADE_1_1,
     )
     assert doc.to_yaml() == b"%YAML 1.2\n---\na: true\n...\n%YAML 1.2\n---\nb: 511\n"
+
+
+def test_save_writes_an_upgrade_that_only_restamps_a_later_document(tmp_path):
+    """save() writes the file when the upgrade changed only a later directive."""
+    path = tmp_path / "config.yaml"
+    path.write_bytes(b"%YAML 1.2\n---\na: 1\n...\n%YAML 1.1\n---\nb: 1\n")
+    doc = yamlrocks.load(
+        str(path), option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_UPGRADE_1_1
+    )
+
+    assert doc.save() == [str(path)]
+    assert path.read_bytes() == doc.to_yaml()
+    assert path.read_bytes().endswith(b"...\n%YAML 1.2\n---\nb: 1\n")
+
+
+def test_upgrade_reads_an_included_files_documents_by_their_own_directive(tmp_path):
+    """A later document of an included file keeps its own `%YAML 1.2` reading."""
+    root = tmp_path / "root.yaml"
+    included = tmp_path / "inc.yaml"
+    root.write_bytes(
+        b"%YAML 1.2\n---\nx: 1\n...\n%YAML 1.1\n---\nv: !include inc.yaml\n"
+    )
+    included.write_bytes(b"a: yes\n...\n%YAML 1.2\n---\nb: yes\n")
+    doc = yamlrocks.load(
+        str(root),
+        option=yamlrocks.OPT_ROUND_TRIP
+        | yamlrocks.OPT_UPGRADE_1_1
+        | yamlrocks.OPT_INCLUDES,
+    )
+    doc.save()
+
+    assert included.read_bytes() == b"a: true\n...\n%YAML 1.2\n---\nb: yes\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            b"a: 1\n...\n%YAML 1.1\n---\n",
+            b"%YAML 1.2\n---\na: 1\n...\n%YAML 1.2\n---\n",
+        ),
+        (b"---\n---\n", b"%YAML 1.2\n---\n...\n%YAML 1.2\n---\n"),
+        (
+            b"a: 1\n---\n# only\n---\nb: 2\n--- # end\n",
+            b"%YAML 1.2\n---\na: 1\n...\n%YAML 1.2\n---\n# only\n"
+            b"...\n%YAML 1.2\n---\nb: 2\n...\n%YAML 1.2\n--- # end\n",
+        ),
+        (
+            b"a: 1\n...\n%TAG !e! tag:x:\n# note\n%YAML 1.1\n---\n",
+            b"%YAML 1.2\n---\na: 1\n...\n%TAG !e! tag:x:\n# note\n%YAML 1.2\n---\n",
+        ),
+    ],
+)
+def test_upgrade_declares_empty_documents_1_2(source, expected):
+    """upgrade() stamps empty documents too, keeping the document count."""
+    out = yamlrocks.upgrade(source)
+
+    assert out == expected
+    assert len(yamlrocks.loads_all(out)) == len(yamlrocks.loads_all(source))
+    assert yamlrocks.upgrade(out) == out
+
+
+def test_upgrade_keeps_the_comment_on_a_rewritten_directive():
+    """upgrade() replaces only the version of a later `%YAML 1.1 # note` line."""
+    out = yamlrocks.upgrade(b"a: 1\n...\n%YAML 1.1 # migration note\n---\nb: yes\n")
+    assert (
+        out == b"%YAML 1.2\n---\na: 1\n...\n%YAML 1.2 # migration note\n---\nb: true\n"
+    )

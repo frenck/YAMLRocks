@@ -154,7 +154,8 @@ When moving a YAML 1.1 codebase to 1.2, `OPT_YAML_1_1_WARN` (alongside
 differently, so you can find each `yes`/`no` boolean, `0777` octal, or
 sexagesimal that would silently become a plain string under 1.2. In a
 multi-document stream it covers each document read as 1.1, and a document that
-declares `%YAML 1.2` has nothing to report:
+declares `%YAML 1.2` has nothing to report, unless `OPT_PYYAML_COMPAT` is set,
+which reads every document as 1.1 whatever its directive says:
 
 ```python
 import yamlrocks

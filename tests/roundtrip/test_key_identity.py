@@ -325,10 +325,16 @@ def test_an_anchor_under_an_empty_merge_key_is_reachable() -> None:
 
 # -- The literal key "<<" and a merge directive ----------------------------------
 
+MERGES = ["? !!merge\n: {x: 1}\n", "<<: {x: 1}\n", "!!merge <<: {x: 1}\n"]
 
-@pytest.mark.parametrize(
-    "merge", ["? !!merge\n: {x: 1}\n", "<<: {x: 1}\n", "!!merge <<: {x: 1}\n"]
-)
+
+class Text(str):
+    """A `str` subclass, which a lookup compares with `==` rather than in Rust."""
+
+    __slots__ = ()
+
+
+@pytest.mark.parametrize("merge", MERGES)
 def test_a_literal_merge_string_key_is_not_the_merge(merge: str) -> None:
     """`doc["<<"]` reads, writes and deletes the literal `"<<"` key, never the merge."""
     text = '"<<": literal\n' + merge
@@ -357,6 +363,37 @@ def test_without_a_literal_key_the_merge_string_reaches_the_merge() -> None:
     assert doc["m"].node["<<"]["x"].value == 1
 
     del doc["m"]["<<"]
+    assert doc.to_yaml() == b"base: &b {x: 1}\nm:\n  y: 2\n"
+
+
+@pytest.mark.parametrize("merge", MERGES)
+def test_a_str_subclass_merge_string_key_is_not_the_merge(merge: str) -> None:
+    """A `str` subclass `"<<"` addresses the literal `"<<"` key too, never the merge."""
+    text = '"<<": literal\n' + merge
+    doc = load(text)
+    key = Text("<<")
+    assert doc[key] == "literal"
+    assert doc.get(key) == "literal"
+    assert key in doc
+    assert doc.node[key].value == "literal"
+    assert doc.locate([key]).value == "literal"
+
+    doc[key] = "new"
+    assert doc.to_yaml() == ('"<<": new\n' + merge).encode()
+
+    doc = load(text)
+    del doc[key]
+    assert doc.to_yaml() == merge.encode()
+
+
+def test_without_a_literal_key_a_str_subclass_reaches_the_merge() -> None:
+    """With no literal `"<<"` key, a `str` subclass `"<<"` reaches the merge directive."""
+    doc = load("base: &b {x: 1}\nm:\n  <<: *b\n  y: 2\n")
+    key = Text("<<")
+    assert key in doc["m"]
+    assert doc["m"].node[key].is_alias
+
+    del doc["m"][key]
     assert doc.to_yaml() == b"base: &b {x: 1}\nm:\n  y: 2\n"
 
 
@@ -401,5 +438,51 @@ def test_a_handle_through_a_key_rewritten_elsewhere_goes_stale(
 
     with pytest.raises(KeyError, match="stale node"):
         cursor["v"]
+    with pytest.raises(KeyError, match="stale view"):
+        view["v"]
+
+
+def test_a_cursor_on_a_key_an_edit_wrote_never_moves_to_another() -> None:
+    """Two keys an edit wrote stay apart, though neither has a source position."""
+    doc = load("&x a: first\n&y b: second\n")
+    doc.anchors["x"].value = 1
+    doc.anchors["y"].value = 1
+    key = doc.anchors["y"]
+    key.value = 2
+    assert doc.to_yaml() == b"&x 1: first\n&y 2: second\n"
+
+    with pytest.raises(KeyError, match="stale node"):
+        key.value = 3
+    assert doc.to_yaml() == b"&x 1: first\n&y 2: second\n"
+
+
+def test_handles_on_a_renamed_key_do_not_reach_a_new_key_of_its_old_name() -> None:
+    """After a rename, handles taken through the old key do not land on a new key of that name."""
+    doc = load("&a src: {v: old}\n")
+    doc.anchors["a"].value = "k"
+    key = doc.anchors["a"]
+    view = doc["k"]
+    cursor = doc.node["k"]
+
+    key.value = "m"
+    doc["k"] = {"v": "new"}
+
+    with pytest.raises(KeyError, match="stale view"):
+        view["v"]
+    with pytest.raises(KeyError, match="stale node"):
+        cursor["v"]
+    with pytest.raises(KeyError, match="stale node"):
+        key.value = "z"
+    assert doc.to_dict() == {"m": {"v": "old"}, "k": {"v": "new"}}
+
+
+def test_a_view_on_a_deleted_key_does_not_reach_a_new_key_of_its_name() -> None:
+    """A view on a key added from Python goes stale once that key is deleted and added again."""
+    doc = load("a: 1\n")
+    doc["k"] = {"v": "old"}
+    view = doc["k"]
+    del doc["k"]
+    doc["k"] = {"v": "new"}
+
     with pytest.raises(KeyError, match="stale view"):
         view["v"]

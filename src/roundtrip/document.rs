@@ -26,7 +26,9 @@ use super::ast::{
 };
 use super::emit;
 use super::emit::{emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with};
-use super::key::{lookup, lookup_str, reads_as_str, str_addresses_merge, KeyId, KeyStep};
+use super::key::{
+    has_literal_merge_string, lookup, lookup_str, reads_as_str, str_addresses_merge, KeyId, KeyStep,
+};
 use super::value::{
     assigned_scalar, node_to_python_key, node_to_python_with, python_to_node, ObjectCache,
     ScalarTarget,
@@ -2273,6 +2275,11 @@ impl<'k> KeyLookup<'k> {
             return Self::Known(KnownKey::Id(id));
         }
 
+        // A merge directive converts to the string `<<` too. Next to a literal
+        // `<<` key it is not that key, as an exact `str` finds it (see
+        // `lookup_str`), so it is no candidate; without one it is.
+        let merges_are_candidates = !has_literal_merge_string(pairs, reading);
+
         // A scalar key never resolves an alias, so no anchor map is needed.
         let no_anchors = AnchorMap::empty();
         let keys = pairs
@@ -2282,6 +2289,7 @@ impl<'k> KeyLookup<'k> {
             // too, so assigning or deleting it again finds the pair it made.
             .filter(|(_, (key_node, _))| {
                 matches!(key_node.kind, YamlNodeKind::Scalar(..) | YamlNodeKind::Null)
+                    && (merges_are_candidates || !KeyId::Merge.matches(key_node, reading))
             })
             .map(|(position, (key_node, _))| {
                 let value = node_to_python_with(
@@ -3704,7 +3712,7 @@ mod tests {
             id: KeyId::Str(name.to_owned()),
             reading: Reading::default(),
             shadowed: 0,
-            written_at: None,
+            origin: None,
         })
     }
 

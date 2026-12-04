@@ -28,9 +28,10 @@ use std::borrow::Cow;
 
 use crate::key_text::Reading;
 use crate::resolver::{ResolvedValue, ScalarKind};
+use crate::roundtrip::ast::NodeOrigin;
 use crate::roundtrip::value::plain_timestamp;
 use crate::roundtrip::{YamlNode, YamlNodeKind};
-use crate::scanner::{ScalarStyle, Span};
+use crate::scanner::ScalarStyle;
 
 /// The identity of a scalar mapping key, as `to_dict()` would key it.
 ///
@@ -209,7 +210,13 @@ pub(crate) fn str_addresses_merge(
     text: &str,
     reading: Reading,
 ) -> bool {
-    text == "<<" && last_reading_as_str(pairs, text, reading).is_none()
+    text == "<<" && !has_literal_merge_string(pairs, reading)
+}
+
+/// Whether a key of `pairs` is the literal string `<<`, which a lookup by
+/// `"<<"` then addresses instead of any merge directive.
+pub(crate) fn has_literal_merge_string(pairs: &[(YamlNode, YamlNode)], reading: Reading) -> bool {
+    last_reading_as_str(pairs, "<<", reading).is_some()
 }
 
 /// The last merge directive of `pairs`, when `text` is `<<`.
@@ -286,20 +293,22 @@ fn read(node: &YamlNode, reading: Reading) -> Option<KeyRead<'_>> {
 /// A key can also be rewritten through a cursor on the key node itself
 /// (`node.value = 2`), which moves its entry to another key, and can leave a
 /// different entry where the step's count now lands. So a step also keeps
-/// where its key node was written, and lands only on that same node: once it
-/// is rewritten, the step is stale instead of quietly reaching another entry.
+/// the [`NodeOrigin`] of its key node, and lands only on that same node: once
+/// it is rewritten, the step is stale instead of quietly reaching another
+/// entry. A key node written in the source is known by its position; one an
+/// edit created has none, and is known by its serial instead.
 #[derive(Debug, Clone)]
 pub(crate) struct KeyStep {
     pub(crate) id: KeyId,
     pub(crate) reading: Reading,
     pub(crate) shadowed: usize,
-    /// Where the key node the step was made from was written, or `None` for a
+    /// Where the key node the step was made from came from, or `None` for a
     /// step made without one (only tests do), which lands without the check.
-    pub(crate) written_at: Option<Span>,
+    pub(crate) origin: Option<NodeOrigin>,
 }
 
 /// Two steps are the same step when they name the same entry. Where the key
-/// was written only guards that entry, so it is left out.
+/// came from only guards that entry, so it is left out.
 impl PartialEq for KeyStep {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id && self.reading == other.reading && self.shadowed == other.shadowed
@@ -315,7 +324,7 @@ impl KeyStep {
             id: KeyId::of(key, reading)?,
             reading,
             shadowed: 0,
-            written_at: Some(key.span),
+            origin: Some(key.origin()),
         })
     }
 
@@ -326,7 +335,7 @@ impl KeyStep {
             id,
             reading,
             shadowed,
-            written_at: Some(key.span),
+            origin: Some(key.origin()),
         }
     }
 
@@ -364,8 +373,8 @@ impl KeyStep {
                 .map(|(position, _)| position),
         }?;
 
-        match self.written_at {
-            Some(span) if pairs[position].0.span != span => None,
+        match self.origin {
+            Some(origin) if pairs[position].0.origin() != origin => None,
             _ => Some(position),
         }
     }
@@ -514,6 +523,28 @@ mod tests {
             YamlNodeKind::Scalar("2".into(), crate::scanner::ScalarStyle::Plain),
             Default::default(),
         );
+        assert_eq!(step.position(&pairs), None);
+    }
+
+    #[test]
+    fn a_step_tells_apart_key_nodes_an_edit_created() {
+        // Nodes an edit creates have no position, so both keys sit at the
+        // default span and only their serials differ.
+        let created = |text: &str| {
+            YamlNode::new(
+                YamlNodeKind::Scalar(text.into(), crate::scanner::ScalarStyle::Plain),
+                Default::default(),
+            )
+            .with_fresh_serial()
+        };
+        let reading = reading(Schema::Yaml12);
+        let mut pairs = pairs_of("a: first\nb: second\n");
+        pairs[0].0 = created("1");
+        pairs[1].0 = created("1");
+        let step = KeyStep::to(&pairs, 1, reading).unwrap();
+        assert_eq!(step.position(&pairs), Some(1));
+
+        pairs[1].0 = created("2");
         assert_eq!(step.position(&pairs), None);
     }
 

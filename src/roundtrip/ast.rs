@@ -1,4 +1,5 @@
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::scanner::{ScalarStyle, Span};
 
@@ -68,7 +69,28 @@ pub struct YamlNode {
     /// implicit `key:` form. A key that structurally *requires* the explicit form
     /// (a block collection or block scalar) is emitted explicitly regardless.
     pub explicit_key: bool,
+    /// A number no other node shares, for a scalar or null created after
+    /// loading (an edit) or one the source wrote with no position (an empty
+    /// `?` key); `0` for every other node. Those nodes all sit at
+    /// `Span::default()`, so their span cannot tell two of them apart, and a
+    /// path step needs that to stay on the key node it was made from (see
+    /// [`origin`](Self::origin)). A clone keeps it. The emitter never reads it.
+    pub serial: u64,
 }
+
+/// Where a node came from, as far as telling it apart from the other keys of
+/// its mapping goes: its source position, and for a node with no position of
+/// its own, its [`serial`](YamlNode::serial).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeOrigin {
+    span: Span,
+    serial: u64,
+}
+
+/// The last serial handed out. Process-wide rather than per document: the
+/// nodes an edit creates are made before they reach a document, and a number
+/// unique across all documents is unique within each.
+static LAST_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 impl YamlNode {
     pub fn new(kind: YamlNodeKind, span: Span) -> Self {
@@ -91,6 +113,23 @@ impl YamlNode {
             empty_documents: None,
             synthetic: false,
             explicit_key: false,
+            serial: 0,
+        }
+    }
+
+    /// This node, given a [`serial`](Self::serial) no other node has.
+    pub fn with_fresh_serial(mut self) -> Self {
+        // Only uniqueness matters, so no ordering with other memory is needed.
+        self.serial = LAST_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+        self
+    }
+
+    /// Where this node came from: two key nodes of one mapping always differ
+    /// in it, even when the source gave neither a position.
+    pub fn origin(&self) -> NodeOrigin {
+        NodeOrigin {
+            span: self.span,
+            serial: self.serial,
         }
     }
 
@@ -1048,7 +1087,7 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn a_node_stays_its_size() {
-        assert_eq!(std::mem::size_of::<YamlNode>(), 336);
+        assert_eq!(std::mem::size_of::<YamlNode>(), 344);
     }
 
     /// A tree far deeper than the nesting cap, alternating mappings and

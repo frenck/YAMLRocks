@@ -129,6 +129,14 @@ doc.to_yaml()  # b'"1": a\n1: z\n~: c\n'
 
 When a mapping repeats a key, the last entry wins, the same one `loads()` keeps.
 
+This covers scalar and null keys. A collection used as a key (`? [a]`, which
+`to_dict()` gives as the tuple `('a',)`) and an alias used as a key both show up
+in `to_dict()`, but `doc[...]` cannot address them.
+
+A quoted `"<<"` is the string `<<`, while a plain `<<` (or a key tagged
+`!!merge`) is a merge directive, so `doc["<<"]` reaches the literal key when the
+mapping has one, and the merge directive only when it does not.
+
 ## Deep edits write through
 
 Indexing into a nested mapping or sequence returns a `YAMLRocksDocumentView`: a live proxy

@@ -271,11 +271,7 @@ pub(crate) fn for_each_child(
                 let Some(id) = id else {
                     continue;
                 };
-                let step = KeyStep {
-                    id: id.clone(),
-                    reading,
-                    shadowed,
-                };
+                let step = KeyStep::counted(key, id.clone(), reading, shadowed);
 
                 // The key node first: an anchor may sit on it (`&a foo: bar`).
                 prefix.push(PathSeg::KeyNode(step.clone()));
@@ -1179,6 +1175,7 @@ mod tests {
             id: KeyId::Str(name.to_owned()),
             reading: reading(),
             shadowed: 0,
+            written_at: None,
         }
     }
     fn key(name: &str) -> PathSeg {

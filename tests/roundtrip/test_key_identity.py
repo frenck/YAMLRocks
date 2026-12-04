@@ -321,3 +321,85 @@ def test_an_anchor_under_an_empty_merge_key_is_reachable() -> None:
     """An anchored value under `? !!merge` resolves through the anchors to that value."""
     doc = load("? !!merge\n: &a [1]\nr: *a\n")
     assert doc.anchors["a"].value == [1]
+
+
+# -- The literal key "<<" and a merge directive ----------------------------------
+
+
+@pytest.mark.parametrize(
+    "merge", ["? !!merge\n: {x: 1}\n", "<<: {x: 1}\n", "!!merge <<: {x: 1}\n"]
+)
+def test_a_literal_merge_string_key_is_not_the_merge(merge: str) -> None:
+    """`doc["<<"]` reads, writes and deletes the literal `"<<"` key, never the merge."""
+    text = '"<<": literal\n' + merge
+    doc = load(text)
+    assert doc.to_dict() == {"<<": "literal", "x": 1}
+    assert doc["<<"] == "literal"
+    assert doc.get("<<") == "literal"
+    assert "<<" in doc
+    assert doc.node["<<"].value == "literal"
+    assert doc.locate(["<<"]).value == "literal"
+
+    doc["<<"] = "new"
+    assert doc.to_dict() == {"<<": "new", "x": 1}
+    assert doc.to_yaml() == ('"<<": new\n' + merge).encode()
+
+    doc = load(text)
+    del doc["<<"]
+    assert doc.to_yaml() == merge.encode()
+
+
+def test_without_a_literal_key_the_merge_string_reaches_the_merge() -> None:
+    """With no literal `"<<"` key, `doc["<<"]` still reaches a `<<: *base` entry."""
+    doc = load("base: &b {x: 1}\nm:\n  <<: *b\n  y: 2\n")
+    assert "<<" in doc["m"]
+    assert doc["m"].node["<<"].is_alias
+    assert doc["m"].node["<<"]["x"].value == 1
+
+    del doc["m"]["<<"]
+    assert doc.to_yaml() == b"base: &b {x: 1}\nm:\n  y: 2\n"
+
+
+def test_a_new_merge_string_key_is_written_as_the_literal() -> None:
+    """Adding `doc["<<"]` writes a quoted literal key, not a merge directive."""
+    doc = load("a: 1\n")
+    doc["<<"] = "new"
+    assert doc.to_dict() == {"a": 1, "<<": "new"}
+    assert yamlrocks.loads(doc.to_yaml()) == {"a": 1, "<<": "new"}
+
+
+# -- Handles on a rewritten key ---------------------------------------------------
+
+
+def test_a_cursor_on_a_rewritten_key_goes_stale() -> None:
+    """A key cursor whose key was rewritten never moves to another entry with the old key."""
+    doc = load("1: first\n&k 0x1: second\n")
+    key = doc.anchors["k"]
+    key.value = 2
+    assert doc.to_yaml() == b"1: first\n&k 2: second\n"
+
+    with pytest.raises(KeyError, match="stale node"):
+        key.value = 3
+    assert doc.to_yaml() == b"1: first\n&k 2: second\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "key"),
+    [
+        ("1: first\n&k 0x1: {v: second}\n", 1),
+        ("a: first\n&k a: {v: second}\n", "a"),
+    ],
+)
+def test_a_handle_through_a_key_rewritten_elsewhere_goes_stale(
+    text: str, key: object
+) -> None:
+    """A view or cursor through a key another handle rewrote does not reach the other entry."""
+    doc = load(text)
+    cursor = doc.node[key]
+    view = doc[key]
+    doc.anchors["k"].value = "z"
+
+    with pytest.raises(KeyError, match="stale node"):
+        cursor["v"]
+    with pytest.raises(KeyError, match="stale view"):
+        view["v"]

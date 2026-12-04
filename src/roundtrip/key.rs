@@ -8,6 +8,12 @@
 //! in a Python `dict`. A custom tag does not change a key's identity, since
 //! `to_dict()` drops it too.
 //!
+//! A merge directive (a plain `<<`, or a key tagged `!!merge`) is not the
+//! string `<<`: `"<<": a` next to `<<: {x: 1}` gives `to_dict()` both the key
+//! `'<<'` and the merged `'x'`. So it has an identity of its own,
+//! [`KeyId::Merge`]. A lookup by the string `"<<"` still reaches a merge
+//! directive when the mapping has no literal `<<` key (see [`lookup_str`]).
+//!
 //! [`KeyId`] is that identity, owned, so a path into the tree can hold it.
 //! [`KeyId::matches`] compares it with a key node in place: the common case,
 //! a string key compared with keys of other spellings, decides on the source
@@ -24,7 +30,7 @@ use crate::key_text::Reading;
 use crate::resolver::{ResolvedValue, ScalarKind};
 use crate::roundtrip::value::plain_timestamp;
 use crate::roundtrip::{YamlNode, YamlNodeKind};
-use crate::scanner::ScalarStyle;
+use crate::scanner::{ScalarStyle, Span};
 
 /// The identity of a scalar mapping key, as `to_dict()` would key it.
 ///
@@ -48,11 +54,13 @@ pub(crate) enum KeyId {
     Float(u64),
     /// A plain timestamp read as a date or datetime, by its ISO text.
     Timestamp(String),
+    /// A merge directive: a plain `<<`, or a key tagged `!!merge`.
+    Merge,
 }
 
 /// A key node as it reads. A string key's text is borrowed from the node so a
 /// comparison with it allocates nothing; only an empty key a tag turns into a
-/// string (`? !!str`, `? !!merge`) owns the text it reads as.
+/// string (`? !!str`) owns the text it reads as.
 enum KeyRead<'a> {
     Str(Cow<'a, str>),
     Other(KeyId),
@@ -133,12 +141,11 @@ fn canonical_decimal(digits: String) -> String {
 /// [`KeyId::matches`] for a string, borrowing it instead of owning it, so a
 /// lookup by a Python `str` allocates nothing.
 pub(crate) fn reads_as_str(key: &YamlNode, text: &str, reading: Reading) -> bool {
-    // A lookup by string compares with every key of the mapping, and only a
-    // key spelled the same can be that string (or a merge key, which reads as
-    // `<<` whatever it is spelled). So every other spelling is out before
-    // anything is resolved.
+    // A scalar reads as a string only when it is spelled as that string, so
+    // every other spelling is out before anything is resolved. A merge
+    // directive spelled `<<` resolves as a merge, not as the string.
     if let YamlNodeKind::Scalar(lexeme, _) = &key.kind {
-        if lexeme != text && text != "<<" {
+        if lexeme != text {
             return false;
         }
     }
@@ -150,15 +157,15 @@ pub(crate) fn reads_as_str(key: &YamlNode, text: &str, reading: Reading) -> bool
 /// under `reading`, the entry `to_dict()` keeps for it.
 ///
 /// This is the hot loop of a lookup by `str`, so it compares spellings alone
-/// and resolves only a key spelled `text`. Only two strings can be read from
-/// a key spelled otherwise: `<<` (a merge key, however it is tagged) and the
-/// empty string (an empty key tagged `!!str`), which take the full check.
+/// and resolves only a key spelled `text`. A key spelled otherwise reads as a
+/// string only when it is an empty key a tag makes the empty string
+/// (`? !!str`), so a lookup by `""` takes the full check.
 pub(crate) fn last_reading_as_str(
     pairs: &[(YamlNode, YamlNode)],
     text: &str,
     reading: Reading,
 ) -> Option<usize> {
-    if text.is_empty() || text == "<<" {
+    if text.is_empty() {
         return pairs
             .iter()
             .rposition(|(key, _)| reads_as_str(key, text, reading));
@@ -168,6 +175,52 @@ pub(crate) fn last_reading_as_str(
         matches!(&key.kind, YamlNodeKind::Scalar(lexeme, _) if lexeme == text)
             && reads_as_str(key, text, reading)
     })
+}
+
+/// The position of the entry of `pairs` a lookup by the string `text`
+/// addresses: the last key that reads as `text`. A mapping with no literal
+/// `<<` key is looked up by `"<<"` at its last merge directive, so
+/// `doc["<<"]` keeps reaching `<<: *base`.
+pub(crate) fn lookup_str(
+    pairs: &[(YamlNode, YamlNode)],
+    text: &str,
+    reading: Reading,
+) -> Option<usize> {
+    last_reading_as_str(pairs, text, reading).or_else(|| last_merge(pairs, text, reading))
+}
+
+/// The position of the entry of `pairs` a lookup by `id` addresses, as
+/// [`lookup_str`] has it for a string.
+pub(crate) fn lookup(
+    pairs: &[(YamlNode, YamlNode)],
+    id: &KeyId,
+    reading: Reading,
+) -> Option<usize> {
+    match id {
+        KeyId::Str(text) => lookup_str(pairs, text, reading),
+        _ => pairs.iter().rposition(|(key, _)| id.matches(key, reading)),
+    }
+}
+
+/// Whether a lookup by the string `text` addresses a merge directive of
+/// `pairs`: `text` is `<<`, and no key of `pairs` is the literal string.
+pub(crate) fn str_addresses_merge(
+    pairs: &[(YamlNode, YamlNode)],
+    text: &str,
+    reading: Reading,
+) -> bool {
+    text == "<<" && last_reading_as_str(pairs, text, reading).is_none()
+}
+
+/// The last merge directive of `pairs`, when `text` is `<<`.
+fn last_merge(pairs: &[(YamlNode, YamlNode)], text: &str, reading: Reading) -> Option<usize> {
+    if text != "<<" {
+        return None;
+    }
+
+    pairs
+        .iter()
+        .rposition(|(key, _)| KeyId::Merge.matches(key, reading))
 }
 
 /// How the mapping key `node` reads under `reading`, the way the value
@@ -184,7 +237,7 @@ fn read(node: &YamlNode, reading: Reading) -> Option<KeyRead<'_>> {
 
             Some(match reading.schema.classify(text, *style, tag) {
                 ScalarKind::Str => KeyRead::Str(Cow::Borrowed(text)),
-                ScalarKind::Merge => KeyRead::Str(Cow::Borrowed("<<")),
+                ScalarKind::Merge => KeyRead::Other(KeyId::Merge),
                 ScalarKind::Null => KeyRead::Other(KeyId::Null),
                 ScalarKind::Bool(value) => KeyRead::Other(KeyId::Int(i64::from(value))),
                 ScalarKind::Int(value) => KeyRead::Other(KeyId::Int(value)),
@@ -197,8 +250,15 @@ fn read(node: &YamlNode, reading: Reading) -> Option<KeyRead<'_>> {
             })
         }
         // An empty key is null unless a tag says otherwise (`? !!str` is the
-        // empty string, `? !!merge` is `<<`), as the value conversion reads it.
+        // empty string, `? !!merge` a merge directive), as the value
+        // conversion reads it.
         YamlNodeKind::Null => Some(match tag {
+            Some(tag)
+                if reading.schema.classify("", ScalarStyle::Plain, Some(tag))
+                    == ScalarKind::Merge =>
+            {
+                KeyRead::Other(KeyId::Merge)
+            }
             Some(tag) => {
                 match KeyId::of_resolved(reading.schema.resolve("", ScalarStyle::Plain, Some(tag)))
                 {
@@ -222,11 +282,28 @@ fn read(node: &YamlNode, reading: Reading) -> Option<KeyRead<'_>> {
 /// an alias refers to, so a step to it counts the repeats after it. Counting
 /// from the end keeps the step on its entry when a key is added or a
 /// different key is removed.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// A key can also be rewritten through a cursor on the key node itself
+/// (`node.value = 2`), which moves its entry to another key, and can leave a
+/// different entry where the step's count now lands. So a step also keeps
+/// where its key node was written, and lands only on that same node: once it
+/// is rewritten, the step is stale instead of quietly reaching another entry.
+#[derive(Debug, Clone)]
 pub(crate) struct KeyStep {
     pub(crate) id: KeyId,
     pub(crate) reading: Reading,
     pub(crate) shadowed: usize,
+    /// Where the key node the step was made from was written, or `None` for a
+    /// step made without one (only tests do), which lands without the check.
+    pub(crate) written_at: Option<Span>,
+}
+
+/// Two steps are the same step when they name the same entry. Where the key
+/// was written only guards that entry, so it is left out.
+impl PartialEq for KeyStep {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.reading == other.reading && self.shadowed == other.shadowed
+    }
 }
 
 impl KeyStep {
@@ -238,7 +315,19 @@ impl KeyStep {
             id: KeyId::of(key, reading)?,
             reading,
             shadowed: 0,
+            written_at: Some(key.span),
         })
+    }
+
+    /// The step to the entry keyed by `key`, which `shadowed` later entries
+    /// repeat.
+    pub(crate) fn counted(key: &YamlNode, id: KeyId, reading: Reading, shadowed: usize) -> Self {
+        Self {
+            id,
+            reading,
+            shadowed,
+            written_at: Some(key.span),
+        }
     }
 
     /// The step to the entry at `position` of `pairs`, or `None` when its key
@@ -249,40 +338,42 @@ impl KeyStep {
         position: usize,
         reading: Reading,
     ) -> Option<Self> {
-        let id = KeyId::of(&pairs.get(position)?.0, reading)?;
+        let key = &pairs.get(position)?.0;
+        let id = KeyId::of(key, reading)?;
         let shadowed = pairs[position + 1..]
             .iter()
             .filter(|(key, _)| id.matches(key, reading))
             .count();
-        Some(Self {
-            id,
-            reading,
-            shadowed,
-        })
+        Some(Self::counted(key, id, reading, shadowed))
     }
 
-    /// The position in `pairs` of the entry this step lands on.
+    /// The position in `pairs` of the entry this step lands on, or `None`
+    /// when that entry is gone or its key node was rewritten.
     pub(crate) fn position(&self, pairs: &[(YamlNode, YamlNode)]) -> Option<usize> {
         // Nearly every step is a string key with nothing to pass over, and
         // every path is followed again on each access, so that case takes
         // the lookup's own fast loop.
-        if let (KeyId::Str(text), 0) = (&self.id, self.shadowed) {
-            return last_reading_as_str(pairs, text, self.reading);
-        }
+        let position = match (&self.id, self.shadowed) {
+            (KeyId::Str(text), 0) => last_reading_as_str(pairs, text, self.reading),
+            _ => pairs
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, (key, _))| self.id.matches(key, self.reading))
+                .nth(self.shadowed)
+                .map(|(position, _)| position),
+        }?;
 
-        pairs
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, (key, _))| self.id.matches(key, self.reading))
-            .nth(self.shadowed)
-            .map(|(position, _)| position)
+        match self.written_at {
+            Some(span) if pairs[position].0.span != span => None,
+            _ => Some(position),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{reads_as_str, KeyId, KeyStep};
+    use super::{lookup_str, reads_as_str, KeyId, KeyStep};
     use crate::key_text::Reading;
     use crate::resolver::Schema;
     use crate::roundtrip::composer::compose;
@@ -374,9 +465,56 @@ mod tests {
         assert!(!reads(2, "1", Schema::Yaml12, false));
         assert!(reads(3, "2024-01-02", Schema::Yaml12, false));
         assert!(!reads(3, "2024-01-02", Schema::Yaml12, true));
-        assert!(reads(4, "<<", Schema::Yaml12, false));
+        // A plain `<<` is a merge directive, not the string.
+        assert!(!reads(4, "<<", Schema::Yaml12, false));
         assert!(reads(5, "5", Schema::Yaml12, false));
         assert!(!reads(5, "6", Schema::Yaml12, false));
+    }
+
+    #[test]
+    fn a_merge_directive_is_not_the_string() {
+        let keys = ids(
+            "\"<<\": a\n<<: {x: 1}\n!!merge <<: {y: 2}\n? !!merge\n: {z: 3}\n!!str <<: b\n",
+            Schema::Yaml12,
+        );
+        assert_eq!(
+            keys,
+            vec![
+                Some(KeyId::Str("<<".into())),
+                Some(KeyId::Merge),
+                Some(KeyId::Merge),
+                Some(KeyId::Merge),
+                Some(KeyId::Str("<<".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lookup_by_the_merge_string_prefers_the_literal_key() {
+        let reading = reading(Schema::Yaml12);
+
+        let pairs = pairs_of("\"<<\": a\n<<: {x: 1}\n");
+        assert_eq!(lookup_str(&pairs, "<<", reading), Some(0));
+
+        let pairs = pairs_of("<<: {x: 1}\ny: 2\n");
+        assert_eq!(lookup_str(&pairs, "<<", reading), Some(0));
+        assert_eq!(lookup_str(&pairs, "x", reading), None);
+    }
+
+    #[test]
+    fn a_step_lands_only_on_the_key_node_it_was_made_from() {
+        let reading = reading(Schema::Yaml12);
+        let mut pairs = pairs_of("1: first\n0x1: second\n");
+        let step = KeyStep::to(&pairs, 1, reading).unwrap();
+        assert_eq!(step.position(&pairs), Some(1));
+
+        // Rewritten to `2`, the entry leaves the key `1`, and the count now
+        // lands on the first `1`, which is another key node: no step.
+        pairs[1].0 = YamlNode::new(
+            YamlNodeKind::Scalar("2".into(), crate::scanner::ScalarStyle::Plain),
+            Default::default(),
+        );
+        assert_eq!(step.position(&pairs), None);
     }
 
     #[test]

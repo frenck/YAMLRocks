@@ -26,7 +26,7 @@ use super::ast::{
 };
 use super::emit;
 use super::emit::{emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with};
-use super::key::{last_reading_as_str, reads_as_str, KeyId, KeyStep};
+use super::key::{lookup, lookup_str, reads_as_str, str_addresses_merge, KeyId, KeyStep};
 use super::value::{
     assigned_scalar, node_to_python_key, node_to_python_with, python_to_node, ObjectCache,
     ScalarTarget,
@@ -598,9 +598,7 @@ impl YAMLRocksDocument {
         for want in &wanted {
             let step = match &node.kind {
                 YamlNodeKind::Mapping(pairs) => want.key.as_ref().and_then(|key| {
-                    let position = pairs
-                        .iter()
-                        .rposition(|(key_node, _)| key.matches(key_node, reading))?;
+                    let position = lookup(pairs, key, reading)?;
                     KeyStep::last(&pairs[position].0, reading).map(PathSeg::Key)
                 }),
                 YamlNodeKind::Sequence(_) => want.index.map(PathSeg::Index),
@@ -2239,14 +2237,22 @@ impl KnownKey<'_> {
         }
     }
 
-    /// The position of the last pair of `pairs` with this key, the one
-    /// `to_dict()` keeps.
+    /// The position of the pair of `pairs` this key addresses: the last one
+    /// with this key, the one `to_dict()` keeps (see [`lookup_str`] for `"<<"`).
     fn last_in(&self, pairs: &[(YamlNode, YamlNode)], reading: Reading) -> Option<usize> {
         match self {
-            Self::Text(text) => last_reading_as_str(pairs, text, reading),
-            Self::Id(id) => pairs
-                .iter()
-                .rposition(|(key_node, _)| id.matches(key_node, reading)),
+            Self::Text(text) => lookup_str(pairs, text, reading),
+            Self::Id(id) => lookup(pairs, id, reading),
+        }
+    }
+
+    /// This key as it addresses the pairs of `pairs`: itself, except `"<<"`
+    /// in a mapping with no literal `<<` key, which addresses its merge
+    /// directives, as [`last_in`](Self::last_in) does.
+    fn in_mapping(self, pairs: &[(YamlNode, YamlNode)], reading: Reading) -> Self {
+        match self {
+            Self::Text(text) if str_addresses_merge(pairs, text, reading) => Self::Id(KeyId::Merge),
+            known => known,
         }
     }
 }
@@ -3133,6 +3139,12 @@ fn del_child(
     let node = descend_mut(document_root, inner).ok_or_else(stale)?;
     let leading_blank_lines =
         first_entry(&mut node.kind).map(|entry| place_comments_mut(entry).blank_before);
+    let removal = match (&node.kind, removal) {
+        (YamlNodeKind::Mapping(pairs), Removal::Known(known)) => {
+            Removal::Known(known.in_mapping(pairs, reading))
+        }
+        (_, removal) => removal,
+    };
     let removes_first = match (&node.kind, &removal) {
         (YamlNodeKind::Mapping(pairs), Removal::Known(known)) => pairs
             .first()
@@ -3692,6 +3704,7 @@ mod tests {
             id: KeyId::Str(name.to_owned()),
             reading: Reading::default(),
             shadowed: 0,
+            written_at: None,
         })
     }
 

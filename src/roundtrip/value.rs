@@ -615,9 +615,12 @@ fn round_trip_object_error(obj: &Bound<'_, PyAny>) -> Option<PyErr> {
 }
 
 /// A freshly assigned null. It is marked synthetic so re-emission applies the
-/// document's null style without disturbing loaded (untouched) nulls.
+/// document's null style without disturbing loaded (untouched) nulls. Like
+/// every assigned scalar it gets a serial of its own, so a path step can tell
+/// it apart from another assigned key in the same mapping.
 pub(crate) fn assigned_null() -> YamlNode {
-    let mut node = YamlNode::new(YamlNodeKind::Null, crate::scanner::Span::default());
+    let mut node =
+        YamlNode::new(YamlNodeKind::Null, crate::scanner::Span::default()).with_fresh_serial();
     node.synthetic = true;
     node
 }
@@ -658,6 +661,7 @@ pub(crate) fn assigned_scalar(value: ResolvedValue, target: ScalarTarget) -> Yam
         YamlNodeKind::Scalar(text, style),
         crate::scanner::Span::default(),
     )
+    .with_fresh_serial()
 }
 
 /// Choose the scalar style for a freshly assigned string. Unquoted when it can be

@@ -108,6 +108,35 @@ serialization, or handing data to code that does not care about layout:
 doc.to_dict()  # {'name': 'my-app', 'port': 8080}
 ```
 
+### Keys are values, not spellings
+
+A key means what it reads as, exactly as in the `dict` that `to_dict()` returns.
+So `"1"` (quoted) and `1` (plain) are two different keys, `~` and `null` are
+`None`, and `yes` is `True` under YAML 1.1 while it stays the string `"yes"`
+under the 1.2 default. Reads, `get()`, `in`, writes, deletes, and the node
+cursor all address entries this way:
+
+```python
+doc = yamlrocks.loads(b'"1": a\n1: b\n~: c\n', option=yamlrocks.OPT_ROUND_TRIP)
+
+doc["1"]  # 'a'
+doc[1]  # 'b'
+doc[None]  # 'c'
+"1" in doc  # True
+doc[1] = "z"
+doc.to_yaml()  # b'"1": a\n1: z\n~: c\n'
+```
+
+When a mapping repeats a key, the last entry wins, the same one `loads()` keeps.
+
+This covers scalar and null keys. A collection used as a key (`? [a]`, which
+`to_dict()` gives as the tuple `('a',)`) and an alias used as a key both show up
+in `to_dict()`, but `doc[...]` cannot address them.
+
+A quoted `"<<"` is the string `<<`, while a plain `<<` (or a key tagged
+`!!merge`) is a merge directive, so `doc["<<"]` reaches the literal key when the
+mapping has one, and the merge directive only when it does not.
+
 ## Deep edits write through
 
 Indexing into a nested mapping or sequence returns a `YAMLRocksDocumentView`: a live proxy

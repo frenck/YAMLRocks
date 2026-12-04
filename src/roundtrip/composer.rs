@@ -1820,12 +1820,13 @@ impl<'input> Composer<'input> {
             let explicit = explicit_key_of(&key_event);
             let key_span = explicit.unwrap_or_else(|| node_start(&key_event));
             let mut key = if is_missing_node(&key_event) {
-                let span = if explicit.is_some() {
-                    Span::default()
+                if explicit.is_some() {
+                    // With no position, only a serial tells it apart from
+                    // another empty `?` key of this mapping.
+                    YamlNode::new(YamlNodeKind::Null, Span::default()).with_fresh_serial()
                 } else {
-                    key_event.span
-                };
-                YamlNode::new(YamlNodeKind::Null, span)
+                    YamlNode::new(YamlNodeKind::Null, key_event.span)
+                }
             } else {
                 self.compose_node(key_event)?
             };

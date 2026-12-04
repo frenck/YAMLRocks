@@ -810,8 +810,9 @@ mod tests {
 
     #[test]
     fn a_long_key_is_cut_off() {
+        // Longer than an implicit key may be, so written as an explicit one.
         let long = "x".repeat(10_000);
-        let text = rendered(&format!("{long}: x\n"));
+        let text = rendered(&format!("? {long}\n: x\n"));
         assert_eq!(text, format!("{}...", "x".repeat(MAX_CHARS)));
 
         // A key of exactly the cap is shown whole.
@@ -826,7 +827,7 @@ mod tests {
         );
 
         // A quoted string escapes only what can still show.
-        let quoted = format!("[\"{}\"]: x\n", ", ".repeat(5_000));
+        let quoted = format!("? [\"{}\"]\n: x\n", ", ".repeat(5_000));
         let text = rendered(&quoted);
         assert_eq!(text.chars().count(), MAX_CHARS + 3);
         assert!(text.starts_with("[\", , "), "{text}");
@@ -836,7 +837,7 @@ mod tests {
     #[test]
     fn a_wide_collection_stops_at_the_cap() {
         let items = vec!["item"; 10_000].join(", ");
-        let text = rendered(&format!("[{items}]: x\n"));
+        let text = rendered(&format!("? [{items}]\n: x\n"));
         assert_eq!(text.chars().count(), MAX_CHARS + 3);
         assert!(text.starts_with("[item, item, "), "{text}");
         assert!(text.ends_with("..."), "{text}");

@@ -268,6 +268,22 @@ yamlrocks.dumps({"flag": "yes"}, option=yamlrocks.OPT_SINGLE_QUOTES)
 # b"flag: 'yes'\n"
 ```
 
+### Long keys
+
+The YAML spec limits an implicit `key: value` key to 1024 characters (see
+[long keys](/guides/loading/#long-keys)). A longer key is written in the explicit
+form instead, `?` in front of the key and the `:` on the next line, so the output
+always loads back. A key is never wrapped across lines, whatever the `width`.
+
+```python
+import yamlrocks
+
+key = "k" * 2000
+out = yamlrocks.dumps({key: 1})
+assert out == b"? " + key.encode() + b"\n: 1\n"
+assert yamlrocks.loads(out) == {key: 1}
+```
+
 ## Supported types
 
 Beyond the core YAML types, YAMLRocks serializes a set of common Python types

@@ -40,6 +40,28 @@ const MAX_FLOW_DEPTH: usize = 1000;
 /// on its own, report it identically.
 const FLOW_INDENT_MESSAGE: &str = "flow content must be indented more than its block context";
 
+/// The longest an implicit mapping key may be, in characters (YAML 1.2.2,
+/// sections 7.4.2 and 8.2.2). Like libyaml, the count runs from the key's
+/// first character, a property in front of it included, up to the `:` value
+/// indicator, so blanks between the key and the `:` count too. An explicit
+/// `? key` has no limit.
+pub(crate) const MAX_IMPLICIT_KEY_CHARS: usize = 1024;
+
+/// A possible block simple key started by a node property, an alias or a flow
+/// collection (`&a key:`, `*a :`, `[a, b]:`). These do not take the inline key
+/// path of a scalar, so a `:` that confirms one inserts its mapping start and
+/// `Key` marker retroactively, in front of the tokens buffered since.
+#[derive(Clone, Copy)]
+struct PendingKey {
+    /// Index in `tokens` where the `Key` marker goes.
+    token_index: usize,
+    /// Where the key starts: its first property or node.
+    span: Span,
+    /// Whether a tab preceded the key, so a `:` can reject it; see
+    /// [`Scanner::tab_before_token`].
+    had_tab: bool,
+}
+
 /// Read a block scalar from its source text alone, as if the node holding it
 /// had the indentation `parent_indent` (-1 at the document root). `source`
 /// starts at the `|` or `>` header and ends after the scalar's last line, as
@@ -154,11 +176,22 @@ pub struct Scanner<'input> {
     /// A pending "possible simple key" introduced by an anchor/tag property at a
     /// key position (`&a key:`). Such a key does not take the inline-key path, so
     /// its `BlockMappingStart`/`Key` must be inserted retroactively, at the
-    /// property's column, once a `:` confirms it. Records (token index in
-    /// `tokens`, column, line, tab-in-indent). The last flag carries whether a
-    /// tab preceded the key, so a `:` can reject it; see [`Self::tab_before_token`].
-    /// Block context only.
-    simple_key: Option<(usize, i32, u32, bool)>,
+    /// property's column, once a `:` confirms it. Block context only.
+    simple_key: Option<PendingKey>,
+    /// Where a pending simple key started that grew past
+    /// [`MAX_IMPLICIT_KEY_CHARS`] before any `:` came. It can no longer be a
+    /// key, so it was dropped and the tokens held for it released; a `:` still
+    /// arriving on its line is then reported as an overlong key. Block context
+    /// only.
+    overlong_key: Option<Span>,
+    /// Inside a flow collection, where the node of the current entry started:
+    /// the implicit key a following `:` would pair, measured against
+    /// [`MAX_IMPLICIT_KEY_CHARS`]. Cleared by the `,`, `?` and `:` indicators.
+    flow_key_start: Option<Span>,
+    /// The [`Self::flow_key_start`] of each enclosing flow collection,
+    /// innermost last, so a nested collection used as a key (`{[a, b]: c}`)
+    /// is measured from its opening bracket once it closes.
+    flow_key_starts: Vec<Option<Span>>,
     /// Whether a tab was consumed in the whitespace immediately before the token
     /// now being fetched (block context only; reset at the start of each
     /// [`Self::scan_to_next_token`]). A tab is valid separation before a plain or
@@ -214,6 +247,9 @@ impl<'input> Scanner<'input> {
             after_block_entry: false,
             unwound_block_level: false,
             simple_key: None,
+            overlong_key: None,
+            flow_key_start: None,
+            flow_key_starts: Vec::new(),
             tab_before_token: false,
             directives_allowed: true,
             stream_started: false,
@@ -374,7 +410,54 @@ impl<'input> Scanner<'input> {
             return Ok(());
         }
 
+        self.drop_overlong_simple_key();
         self.fetch_next_token()
+    }
+
+    /// Drop a pending simple key once the next token starts more than
+    /// [`MAX_IMPLICIT_KEY_CHARS`] past it, the way libyaml retires a stale one.
+    /// It can no longer be a key, so the tokens held back for its `Key` marker
+    /// are free to go: a long single-line flow collection (minified JSON) then
+    /// streams through instead of sitting in the queue until its line ends.
+    fn drop_overlong_simple_key(&mut self) {
+        let Some(key) = self.simple_key else {
+            return;
+        };
+
+        // A property waiting on this key is reported when the key is dropped
+        // for good; keep that error where it is instead of preempting it.
+        if self.unkeyed_property.is_some() || !self.implicit_key_too_long(key.span) {
+            return;
+        }
+
+        self.simple_key = None;
+        self.overlong_key = Some(key.span);
+    }
+
+    /// Whether an implicit key starting at `start` and ending at the current
+    /// position (its `:`) is longer than [`MAX_IMPLICIT_KEY_CHARS`]. The limit
+    /// counts characters; a byte distance within it already settles the
+    /// common case without decoding anything.
+    fn implicit_key_too_long(&self, start: Span) -> bool {
+        let end = self.reader.offset();
+        end - start.offset > MAX_IMPLICIT_KEY_CHARS
+            && self.reader.slice(start.offset, end).chars().count() > MAX_IMPLICIT_KEY_CHARS
+    }
+
+    /// Check the length of a scalar that turned out to be an implicit key,
+    /// with the cursor on its `:`. In a flow collection the key starts at the
+    /// entry's first property, when it has one, rather than at the scalar.
+    fn check_inline_key_length(&mut self, scalar_span: Span) -> Result<(), ScanError> {
+        let key_start = if self.flow_level > 0 {
+            self.flow_key_start.take().unwrap_or(scalar_span)
+        } else {
+            scalar_span
+        };
+
+        if self.implicit_key_too_long(key_start) {
+            return Err(overlong_key_error(key_start));
+        }
+        Ok(())
     }
 
     fn fetch_next_token(&mut self) -> Result<(), ScanError> {
@@ -419,6 +502,13 @@ impl<'input> Scanner<'input> {
                 "missing ',' between flow collection entries",
                 self.reader.span(),
             ));
+        }
+
+        // The first node of an entry, its properties included, is where an
+        // implicit key would start. A node after `?` is an explicit key, which
+        // has no length limit.
+        if !is_separator && !self.flow_explicit_key && self.flow_key_start.is_none() {
+            self.flow_key_start = Some(self.reader.span());
         }
 
         // A `:` that pairs the preceding node as an implicit key: inside a flow
@@ -617,10 +707,11 @@ impl<'input> Scanner<'input> {
                     // line ends with no `:`, it was an ordinary node.
                     if self
                         .simple_key
-                        .is_some_and(|(_, _, line, _)| line != self.reader.line())
+                        .is_some_and(|key| key.span.line != self.reader.line())
                     {
                         self.drop_simple_key()?;
                     }
+                    self.overlong_key = None;
                     if self.flow_level == 0 {
                         self.simple_key_allowed = true;
                     }
@@ -846,6 +937,9 @@ impl<'input> Scanner<'input> {
         self.flow_level += 1;
         self.flow_kinds
             .push(matches!(kind, TokenKind::FlowMappingStart));
+        // The collection is the node of the enclosing entry, whose key start
+        // waits for the collection to close; its own first entry starts fresh.
+        self.flow_key_starts.push(self.flow_key_start.take());
         self.simple_key_allowed = true;
         // A freshly opened collection has no value in its first entry yet.
         self.flow_value_seen = false;
@@ -874,6 +968,7 @@ impl<'input> Scanner<'input> {
         // closes a `{`. A mismatch (`[a, b}` or `{a: b]`) is invalid YAML, which
         // the spec and the YAML test suite reject rather than silently accept.
         let opened_mapping = self.flow_kinds.pop();
+        self.flow_key_start = self.flow_key_starts.pop().flatten();
         let closing_mapping = matches!(kind, TokenKind::FlowMappingEnd);
         if opened_mapping != Some(closing_mapping) {
             let (opener, closer) = if closing_mapping {
@@ -927,6 +1022,7 @@ impl<'input> Scanner<'input> {
         self.flow_value_seen = false;
         self.flow_need_sep = false;
         self.flow_explicit_key = false;
+        self.flow_key_start = None;
         self.tokens
             .push_back(Token::new(TokenKind::FlowEntry, span));
         Ok(())
@@ -1016,6 +1112,7 @@ impl<'input> Scanner<'input> {
         self.flow_need_sep = false;
         if self.flow_level > 0 {
             self.flow_explicit_key = true;
+            self.flow_key_start = None;
         }
         self.tokens
             .push_back(Token::new(TokenKind::Key { explicit: true }, span));
@@ -1024,15 +1121,37 @@ impl<'input> Scanner<'input> {
 
     fn fetch_value(&mut self) -> Result<(), ScanError> {
         let span = self.reader.span();
+        if self.flow_level > 0 && !self.flow_explicit_key {
+            if let Some(key_start) = self.flow_key_start.take() {
+                if self.implicit_key_too_long(key_start) {
+                    return Err(overlong_key_error(key_start));
+                }
+            }
+        }
+        self.flow_key_start = None;
+
         if self.flow_level == 0 {
-            if let Some((index, key_col, key_line, key_had_tab)) = self
+            if let Some(key_start) = self
+                .overlong_key
+                .take()
+                .filter(|key_start| key_start.line == span.line)
+            {
+                return Err(overlong_key_error(key_start));
+            }
+
+            if let Some(key) = self
                 .simple_key
                 .take()
-                .filter(|&(_, _, line, _)| line == span.line)
+                .filter(|key| key.span.line == span.line)
             {
                 // A tab cannot indent the mapping this key opens.
-                if key_had_tab {
+                if key.had_tab {
                     return Err(tab_indent_error(span));
+                }
+                // Dropping an overlong key waits while a property depends on
+                // it (see `drop_overlong_simple_key`), so it may land here.
+                if self.implicit_key_too_long(key.span) {
+                    return Err(overlong_key_error(key.span));
                 }
                 // The key this `:` confirms is what a property at the pending
                 // value's indent was waiting to start.
@@ -1040,12 +1159,13 @@ impl<'input> Scanner<'input> {
                 // A property-prefixed key (`&a key:`) confirmed by this `:`.
                 // Insert the mapping-start and key marker retroactively at the
                 // key's own column, before its buffered tokens.
+                let key_col = key.span.column as i32;
                 let key_span = Span {
-                    line: key_line,
-                    column: key_col as u32,
+                    line: key.span.line,
+                    column: key.span.column,
                     ..span
                 };
-                let mut at = index;
+                let mut at = key.token_index;
                 if key_col > self.current_indent {
                     self.indent_stack.push(self.current_indent);
                     self.indent_kinds.push(self.current_is_seq);
@@ -1121,12 +1241,11 @@ impl<'input> Scanner<'input> {
     /// potential key is recorded.
     fn note_possible_simple_key(&mut self, span: Span) {
         if self.flow_level == 0 && self.simple_key_allowed && self.simple_key.is_none() {
-            self.simple_key = Some((
-                self.tokens.len(),
-                span.column as i32,
-                span.line,
-                self.tab_before_token,
-            ));
+            self.simple_key = Some(PendingKey {
+                token_index: self.tokens.len(),
+                span,
+                had_tab: self.tab_before_token,
+            });
         }
     }
 
@@ -1338,6 +1457,7 @@ impl<'input> Scanner<'input> {
                     span,
                 ));
             }
+            self.check_inline_key_length(span)?;
             if self.flow_level == 0 {
                 // A tab cannot indent the mapping this quoted key opens, matching
                 // the plain-key rule (`a:\n\t"b": c`).
@@ -1433,7 +1553,7 @@ impl<'input> Scanner<'input> {
         if self.flow_level == 0
             && self
                 .simple_key
-                .is_some_and(|(_, _, line, _)| line != self.reader.line())
+                .is_some_and(|key| key.span.line != self.reader.line())
         {
             self.drop_simple_key()?;
         }
@@ -1465,6 +1585,7 @@ impl<'input> Scanner<'input> {
                         span,
                     ));
                 }
+                self.check_inline_key_length(span)?;
                 // Inside a flow sequence, a single-pair key and its `:` must
                 // share a line (`[ key\n : value ]` is invalid); a flow mapping
                 // allows the `:` on a following line.
@@ -1614,6 +1735,19 @@ fn tab_indent_error(span: Span) -> ScanError {
     ScanError::new("a tab cannot be used for indentation", span)
 }
 
+/// The error for an implicit key longer than [`MAX_IMPLICIT_KEY_CHARS`],
+/// reported where the key starts. The explicit `? key` form has no limit, so
+/// the message points there.
+fn overlong_key_error(span: Span) -> ScanError {
+    ScanError::new(
+        format!(
+            "an implicit mapping key cannot be longer than {MAX_IMPLICIT_KEY_CHARS} characters \
+             (write a longer key as an explicit '? ' key)"
+        ),
+        span,
+    )
+}
+
 /// A node property that is neither indented past its mapping key nor the
 /// start of the next key on its line, so it belongs to no node.
 fn unkeyed_property_error(span: Span) -> ScanError {
@@ -1621,4 +1755,111 @@ fn unkeyed_property_error(span: Span) -> ScanError {
         "a node property must be indented past its mapping key",
         span,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scan `input` to the end, returning the first error.
+    fn scan(input: &str) -> Result<(), ScanError> {
+        let mut scanner = Scanner::new(input);
+        while !matches!(scanner.next_token()?.kind, TokenKind::StreamEnd) {}
+        Ok(())
+    }
+
+    /// Where `input` is rejected for an overlong key: zero-based line and
+    /// column.
+    fn overlong_at(input: &str) -> (u32, u32) {
+        let error = scan(input).expect_err("the key is too long");
+        assert_eq!(
+            error.message,
+            "an implicit mapping key cannot be longer than 1024 characters \
+             (write a longer key as an explicit '? ' key)"
+        );
+        (error.span.line, error.span.column)
+    }
+
+    /// Implicit keys of `length` characters, counted up to the `:`, one per
+    /// way a key reaches its `:` in the scanner, each with the zero-based
+    /// column the key starts at.
+    fn keys(length: usize) -> Vec<(String, u32)> {
+        let k = |n: usize| "k".repeat(n);
+        vec![
+            (format!("{}: v\n", k(length)), 0),
+            (format!("{} : v\n", k(length - 1)), 0),
+            (format!("\"{}\": v\n", k(length - 2)), 0),
+            (format!("&a {}: v\n", k(length - 3)), 0),
+            (format!("[{}]: v\n", k(length - 2)), 0),
+            (format!("{}: v\n", "é".repeat(length)), 0),
+            (format!("{{{}: v}}\n", k(length)), 1),
+            (format!("[{}: v]\n", k(length)), 1),
+            (format!("{{&a {}: v}}\n", k(length - 3)), 1),
+            (format!("{{[{}]: v}}\n", k(length - 2)), 1),
+        ]
+    }
+
+    #[test]
+    fn an_implicit_key_of_1024_characters_scans() {
+        for (input, _) in keys(MAX_IMPLICIT_KEY_CHARS) {
+            assert!(scan(&input).is_ok(), "{input:.40}");
+        }
+    }
+
+    #[test]
+    fn an_implicit_key_of_1025_characters_is_rejected_where_it_starts() {
+        for (input, column) in keys(MAX_IMPLICIT_KEY_CHARS + 1) {
+            assert_eq!(overlong_at(&input), (0, column), "{input:.40}");
+        }
+    }
+
+    #[test]
+    fn a_nested_key_is_measured_from_its_own_start() {
+        let input = format!("top:\n  - {}: v\n", "k".repeat(1025));
+        assert_eq!(overlong_at(&input), (1, 4));
+    }
+
+    #[test]
+    fn an_explicit_key_has_no_limit() {
+        let key = "k".repeat(5000);
+        for input in [
+            format!("? {key}\n: v\n"),
+            format!("? &a [{key}]\n: v\n"),
+            format!("{{? {key}: v}}\n"),
+            format!("[? {key} : v]\n"),
+            format!("{{? {{? [{key}] : v}} : v}}\n"),
+        ] {
+            assert!(scan(&input).is_ok(), "{input:.40}");
+        }
+    }
+
+    #[test]
+    fn a_long_flow_collection_that_is_no_key_scans() {
+        let items = vec!["item"; 2000].join(", ");
+        for input in [
+            format!("[{items}]\n"),
+            format!("k: [{items}]\n"),
+            format!("&a {{a: [{items}]}}\n"),
+        ] {
+            assert!(scan(&input).is_ok(), "{input:.40}");
+        }
+    }
+
+    #[test]
+    fn tokens_stream_out_once_a_possible_key_is_too_long() {
+        // A top-level flow collection may be a key until its line ends, so its
+        // tokens wait in the queue for a `Key` marker. Past the length limit it
+        // can no longer be one, and the queue drains as it goes. Here every
+        // character is a token, so at most the limit's worth ever waits.
+        let input = format!("[{}]\n", vec!["1"; 100_000].join(","));
+        let mut scanner = Scanner::new(&input);
+        let mut longest_queue = 0;
+        while !matches!(scanner.next_token().unwrap().kind, TokenKind::StreamEnd) {
+            longest_queue = longest_queue.max(scanner.tokens.len());
+        }
+        assert!(
+            longest_queue <= MAX_IMPLICIT_KEY_CHARS + 1,
+            "{longest_queue}"
+        );
+    }
 }

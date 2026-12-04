@@ -373,8 +373,9 @@ def test_duplicate_key_text_matches_on_every_load_path_under_options(
 @LOAD_PATHS
 def test_duplicate_keys_error_cuts_off_a_long_key(extra_option):
     """A huge repeated key is cut off in the message, ending in '...'."""
+    # Longer than an implicit key may be, so written as an explicit one.
     key = "x" * 10_000
-    message = duplicate_key_error(f"{key}: a\n{key}: b\n", extra_option)
+    message = duplicate_key_error(f"? {key}\n: a\n? {key}\n: b\n", extra_option)
     assert message.startswith(f"duplicate mapping key: {'x' * 100}... at line ")
 
 

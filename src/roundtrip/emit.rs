@@ -545,12 +545,7 @@ impl RoundTripEmitter {
             self.emit_blank_before(&key.comments);
             self.emit_head(&key.comments, indent);
             self.write_indent(indent);
-            if key_needs_explicit(key, i == 0) {
-                self.emit_explicit_key_pair(key, val, indent);
-                continue;
-            }
-            self.emit_inline_key(key, indent);
-            self.emit_value_after_colon(val, indent);
+            self.emit_block_pair(key, val, indent, i == 0);
         }
     }
 
@@ -566,13 +561,41 @@ impl RoundTripEmitter {
                 self.emit_head(&key.comments, indent);
                 self.write_indent(indent);
             }
-            if key_needs_explicit(key, i == 0) {
-                self.emit_explicit_key_pair(key, val, indent);
-                continue;
-            }
-            self.emit_inline_key(key, indent);
-            self.emit_value_after_colon(val, indent);
+            self.emit_block_pair(key, val, indent, i == 0);
         }
+    }
+
+    /// Emit one block mapping pair, the cursor at the key column: inline
+    /// (`key: value`) where the key can be implicit, the explicit `? key` /
+    /// `: value` form where it cannot (see [`key_needs_explicit`]). Whether a
+    /// key is too long to be implicit shows only once it is written, so a key
+    /// that turns out longer than that is written again in the explicit form.
+    /// Taking the inline attempt back is safe: it only adds to the buffer. A
+    /// key holding a comment or a block scalar, the parts that record what was
+    /// written, already went explicit above.
+    fn emit_block_pair(&mut self, key: &YamlNode, val: &YamlNode, indent: usize, is_first: bool) {
+        if key_needs_explicit(key, is_first) {
+            self.emit_explicit_key_pair(key, val, indent);
+            return;
+        }
+
+        let key_start = self.buf.len();
+        self.emit_inline_key(key, indent);
+        if self.key_too_long(key_start) {
+            self.buf.truncate(key_start);
+            self.emit_explicit_key_pair(key, val, indent);
+            return;
+        }
+
+        self.emit_value_after_colon(val, indent);
+    }
+
+    /// Whether the key [`emit_inline_key`](Self::emit_inline_key) wrote from
+    /// `key_start` on, its `:` last, is too long to read back as an implicit
+    /// key, so it needs the explicit `? key` form.
+    fn key_too_long(&self, key_start: usize) -> bool {
+        let before_colon = self.buf.len() - 1;
+        crate::emit_util::exceeds_implicit_key_limit(&self.buf[key_start..before_colon])
     }
 
     /// Write a mapping key that shares its line with the `:` after it, with
@@ -1365,11 +1388,19 @@ impl RoundTripEmitter {
 
     /// Write a flow mapping key and its `:`. A key the author wrote with `?`
     /// keeps it (`{? a: b}`); that also holds an empty key in place (`{? : b}`).
+    ///
+    /// A key too long to be implicit gets the `?` as well, which lifts the
+    /// length limit (`{? long-key: value}`).
     fn emit_flow_key(&mut self, key: &YamlNode, indent: usize) {
         if key.explicit_key {
             self.buf.extend_from_slice(b"? ");
         }
+
+        let key_start = self.buf.len();
         self.emit_inline_key(key, indent);
+        if !key.explicit_key && self.key_too_long(key_start) {
+            self.buf.splice(key_start..key_start, *b"? ");
+        }
     }
 
     /// A flow sequence whose items carry comments, one item per line so each

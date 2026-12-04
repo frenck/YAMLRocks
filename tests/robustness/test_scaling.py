@@ -240,6 +240,17 @@ def long_flow_mapping(count: int) -> bytes:
     )
 
 
+def long_flow_empty_values(count: int) -> bytes:
+    """One flow mapping on a single line whose entries leave the key or value empty."""
+    return (
+        b"{"
+        + b", ".join(
+            b"k%d, e%d: , : v%d" % (index, index, index) for index in range(count)
+        )
+        + b"}\n"
+    )
+
+
 def big_hex_integer(digits: int) -> bytes:
     """A single hexadecimal integer with many digits."""
     return b"0x" + b"f" * digits + b"\n"
@@ -352,6 +363,18 @@ LINEAR_CASES = [
     pytest.param(anchors_and_aliases, round_trip_load, 1000, id="round-trip-anchors"),
     pytest.param(deep_flow_nesting, round_trip_load, 120, id="round-trip-deep-flow"),
     pytest.param(
+        long_flow_sequence, round_trip_load, 10000, id="round-trip-long-flow-sequence"
+    ),
+    pytest.param(
+        long_flow_mapping, round_trip_load, 10000, id="round-trip-long-flow-mapping"
+    ),
+    pytest.param(
+        long_flow_empty_values,
+        round_trip_load,
+        5000,
+        id="round-trip-long-flow-empty-values",
+    ),
+    pytest.param(
         alias_keys,
         round_trip_load_rejecting_duplicate_keys,
         1000,
@@ -360,6 +383,12 @@ LINEAR_CASES = [
     pytest.param(records, annotated_load, 500, id="annotated-records"),
     pytest.param(merge_keys, annotated_load, 1000, id="annotated-merge-keys"),
     pytest.param(block_scalars, annotated_load, 1000, id="annotated-block-scalars"),
+    pytest.param(
+        long_flow_sequence, annotated_load, 20000, id="annotated-long-flow-sequence"
+    ),
+    pytest.param(
+        long_flow_mapping, annotated_load, 5000, id="annotated-long-flow-mapping"
+    ),
     pytest.param(records, edit_and_render, 1000, id="edited-to_yaml-records"),
     pytest.param(comments, edit_and_render, 2500, id="edited-to_yaml-comments"),
 ]
@@ -383,34 +412,9 @@ def _known_quadratic(reason: str) -> pytest.MarkDecorator:
     return pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)
 
 
-_LONG_LINE = _known_quadratic(
-    "Composer::end_position (src/roundtrip/composer.rs) counts characters from "
-    "the start of the line for every node"
-)
-
 # Quadratic work grows 64x here, so these sizes are kept small: the large run
 # stays around a tenth of a second.
-#
-# The long line cases are just as quadratic under OPT_ANNOTATED (and the
-# includes, schema and upgrade paths), which compose the same rich AST. They are
-# left out on purpose: building the annotated Python objects adds so much
-# linear work that at these sizes the ratio lands near the limit, and one
-# round-trip case per cause already flips when the fix lands.
 QUADRATIC_CASES = [
-    pytest.param(
-        long_flow_sequence,
-        round_trip_load,
-        2000,
-        id="round-trip-long-flow-sequence",
-        marks=_LONG_LINE,
-    ),
-    pytest.param(
-        long_flow_mapping,
-        round_trip_load,
-        1000,
-        id="round-trip-long-flow-mapping",
-        marks=_LONG_LINE,
-    ),
     pytest.param(
         big_hex_integer,
         fast_load,

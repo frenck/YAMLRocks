@@ -274,3 +274,28 @@ def test_the_effective_entry_is_still_the_last_one():
     assert doc["base"]["v"] == 2
     doc["base"]["v"] = 4
     assert doc.to_yaml() == b"base: &x {v: 1}\nbase: {v: 4}\nref: *x\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "option"),
+    [
+        ("+9223372036854775808: a\n", 0),
+        ("9_223_372_036_854_775_808: a\n", yamlrocks.OPT_YAML_1_1),
+        ("+9_223_372_036_854_775_808: a\n", yamlrocks.OPT_YAML_1_1),
+    ],
+)
+def test_a_big_integer_key_matches_whatever_its_spelling(
+    text: str, option: int
+) -> None:
+    """A big integer key with a `+` or `_` separators is found, replaced and deleted by its int."""
+    doc = load(text, option)
+    key = 9223372036854775808
+    assert doc.to_dict() == {key: "a"}
+    assert key in doc
+    assert doc[key] == "a"
+
+    doc[key] = "b"
+    assert doc.to_dict() == {key: "b"}
+
+    del doc[key]
+    assert doc.to_dict() == {}

@@ -2536,8 +2536,14 @@ fn contains_child(
     match KeyLookup::new(py, key, pairs, reading) {
         KeyLookup::Known(known) => Ok(known.last_in(pairs, reading).is_some()),
         KeyLookup::Object(keys) => {
+            let revision = doc.revision;
             drop(doc);
-            Ok(last_equal(py, &keys, key)?.is_some())
+            let found = last_equal(py, &keys, key)?.is_some();
+
+            // A key's `__eq__` can edit the document; an answer about a tree
+            // that no longer exists is an error, as it is for `[]`.
+            read_unchanged(root, revision)?;
+            Ok(found)
         }
     }
 }

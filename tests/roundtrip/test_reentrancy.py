@@ -406,6 +406,23 @@ def test_get_raises_when_the_key_changed_the_document():
     assert doc.get("missing", "default") == "default"
 
 
+def test_in_raises_when_the_key_changed_the_document():
+    """`in` raises instead of answering for a tree the key's `__eq__` already changed."""
+    doc = load()
+
+    class Deletes:
+        def __eq__(self, other):
+            if other == "b" and "b" in doc:
+                del doc["b"]
+            return other == "b"
+
+        __hash__ = None
+
+    with pytest.raises(RuntimeError, match="changed while"):
+        Deletes() in doc  # noqa: B015
+    assert reread(doc) == {"a": [1]}
+
+
 def test_a_cursor_value_that_changes_the_document_writes_nothing():
     """`node.value = value` raises when the value's conversion changed the document."""
     doc = load()

@@ -71,7 +71,7 @@ impl KeyId {
             ResolvedValue::Null => Self::Null,
             ResolvedValue::Bool(value) => Self::Int(i64::from(value)),
             ResolvedValue::Int(value) => Self::Int(value),
-            ResolvedValue::BigInt(digits) => Self::BigInt(digits),
+            ResolvedValue::BigInt(digits) => Self::BigInt(canonical_decimal(digits)),
             ResolvedValue::Float(value) => Self::of_float(value),
             ResolvedValue::String(text) => Self::Str(text),
         }
@@ -102,6 +102,18 @@ impl KeyId {
             _ => matches!(read(key, reading), Some(KeyRead::Other(other)) if *self == other),
         }
     }
+}
+
+/// The decimal text of a big integer as Python's `str(int)` writes it, the
+/// form a key looked up from Python arrives in. The resolver converts other
+/// radixes to decimal but keeps a decimal literal's own spelling, which can
+/// carry a redundant `+` or (under YAML 1.1) `_` separators.
+fn canonical_decimal(digits: String) -> String {
+    if !digits.contains(['+', '_']) {
+        return digits;
+    }
+
+    digits.chars().filter(|&c| c != '+' && c != '_').collect()
 }
 
 /// Whether the mapping key `key` reads as the string `text` under `reading`:

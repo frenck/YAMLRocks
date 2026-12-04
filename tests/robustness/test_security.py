@@ -932,6 +932,66 @@ def test_alias_bomb_terminates_within_time_budget():
     assert proc.stdout.strip() == b"OK"
 
 
+# A round-trip document resolves an alias when a read reaches it, against a node
+# budget for that read alone. A bomb nobody reads costs nothing, and cannot spend
+# the budget an alias elsewhere in the document needs.
+_UNREAD_LAUGHS = _alias_bomb(width=9, depth=9).decode()
+
+
+def test_round_trip_alias_after_an_unread_bomb_reads_whole():
+    """An alias after an alias bomb reads its whole value on every round-trip read path."""
+    doc = yamlrocks.loads(
+        _UNREAD_LAUGHS + "ok: &o {v: 1}\nr: *o\n", option=yamlrocks.OPT_ROUND_TRIP
+    )
+    assert doc["r"].to_dict() == {"v": 1}
+    assert doc.node["r"].value == {"v": 1}
+    assert doc.node["r"]["v"].value == 1
+    assert doc.to_dict()["r"] == {"v": 1}
+
+
+def test_round_trip_alias_into_a_bomb_is_still_cut_short():
+    """An alias whose read expands a bomb is cut short at the node budget, not expanded."""
+    doc = yamlrocks.loads(
+        _UNREAD_LAUGHS + "top: *a8\n", option=yamlrocks.OPT_ROUND_TRIP
+    )
+    value = doc.node["top"].value
+
+    # The first alias spends the budget, every later one reads as null.
+    assert isinstance(value[0], list)
+    assert value[1:] == [None] * 8
+
+
+# Peak memory only grows, so this runs in a fresh process: what the reads add
+# shows only against a peak the load set. Expanding the bomb on every read, as
+# eager expansion did, peaked some 300 MB above it.
+_UNREAD_BOMB_SCRIPT = """
+import resource, sys, yamlrocks
+doc = yamlrocks.loads(sys.stdin.read(), option=yamlrocks.OPT_ROUND_TRIP)
+before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+doc["z"]
+len(doc)
+doc.node["z"].value
+after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+# The peak in bytes on macOS, in kilobytes elsewhere.
+print((after - before) * (1 if sys.platform == "darwin" else 1024))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no resource module")
+def test_round_trip_reads_past_an_unread_bomb_do_not_expand_it():
+    """Reading a key next to an alias bomb does not expand the bomb."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _UNREAD_BOMB_SCRIPT],
+        input=(_UNREAD_LAUGHS + "z: 1\n").encode(),
+        capture_output=True,
+        timeout=60,
+        check=True,
+    )
+    assert int(proc.stdout) < 50 * 1024 * 1024
+
+
 # A doubling lattice of includes (each file includes the next twice) re-expands a
 # shared subtree once per route, so without a total-expansion budget it reads the
 # leaf 2**depth times: a few tiny files, billions of reads. The depth cap does not

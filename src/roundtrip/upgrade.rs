@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use crate::emit_util::canonical_float;
 use crate::parser::{EventKind, Parser};
-use crate::resolver::{ResolvedValue, Schema};
+use crate::resolver::{bigint, ResolvedValue, Schema};
 use crate::scanner::ScalarStyle;
 
 use super::ast::{
@@ -331,6 +331,9 @@ fn canonical_1_2(value: &ResolvedValue) -> Option<String> {
         ResolvedValue::Bool(false) => Some("false".to_owned()),
         ResolvedValue::Null => Some("null".to_owned()),
         ResolvedValue::Int(i) => Some(i.to_string()),
+        // A big integer keeps its radix (C-style `0777` already reads as
+        // `0o777`), except binary, which YAML 1.2 has no syntax for.
+        ResolvedValue::BigInt(s) if bigint::is_binary(s) => Some(bigint::to_hex_literal(s)),
         ResolvedValue::BigInt(s) => Some(s.clone()),
         ResolvedValue::Float(f) => Some(canonical_float(*f)),
         ResolvedValue::String(_) => None,

@@ -313,7 +313,7 @@ fn annotate_node_cached_inner(
                         schema == Schema::Yaml11PyYaml,
                         anchors,
                         &mut ObjectCache::new(),
-                    )
+                    )?
                 } else {
                     annotate_node_cached(
                         py,
@@ -410,6 +410,22 @@ fn annotate_node_cached_inner(
                     offset,
                     end_offset,
                 ),
+                ResolvedValue::BigInt(literal) if annotate_numbers => annotated_number(
+                    py,
+                    &ANNOTATED_INT,
+                    "YAMLRocksAnnotatedInt",
+                    crate::ffi::py_int_from_literal(py, &literal)?,
+                    line,
+                    column,
+                    config_file,
+                    end_line,
+                    end_column,
+                    style.name(),
+                    source_tag,
+                    source_target,
+                    offset,
+                    end_offset,
+                ),
                 ResolvedValue::Float(f) if annotate_numbers => annotated_number(
                     py,
                     &ANNOTATED_FLOAT,
@@ -426,24 +442,24 @@ fn annotate_node_cached_inner(
                     offset,
                     end_offset,
                 ),
-                _ => Ok(node_to_python_cached(
+                _ => node_to_python_cached(
                     py,
                     node,
                     schema,
                     schema == Schema::Yaml11PyYaml,
                     anchors,
                     cache,
-                )),
+                ),
             }
         }
-        _ => Ok(node_to_python_cached(
+        _ => node_to_python_cached(
             py,
             node,
             schema,
             schema == Schema::Yaml11PyYaml,
             anchors,
             cache,
-        )),
+        ),
     }?;
 
     let obj = apply_tag_policy(py, node, obj, tags)?;
@@ -553,7 +569,7 @@ fn node_to_python_with_tags_cached_inner(
                         schema == Schema::Yaml11PyYaml,
                         anchors,
                         &mut ObjectCache::new(),
-                    )
+                    )?
                 } else {
                     node_to_python_with_tags_cached(py, key, schema, tags, anchors, cache)?
                 };
@@ -573,7 +589,7 @@ fn node_to_python_with_tags_cached_inner(
             schema == Schema::Yaml11PyYaml,
             anchors,
             cache,
-        ),
+        )?,
     };
 
     let obj = apply_tag_policy(py, node, obj, tags)?;

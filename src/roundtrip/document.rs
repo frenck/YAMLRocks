@@ -35,6 +35,7 @@ use super::value::{
 };
 use crate::encode::NullStyle;
 use crate::key_text::Reading;
+use crate::resolver::bigint::{self, Identity};
 use crate::resolver::{ResolvedValue, Schema};
 
 /// A single step along a path into the AST: a mapping value (by key), a sequence
@@ -497,7 +498,7 @@ impl YAMLRocksDocument {
     }
 
     /// Return the document as plain Python objects (a resolved snapshot).
-    fn to_dict(&self, py: Python<'_>) -> Py<PyAny> {
+    fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         if self.nodes.len() == 1 {
             let anchors = build_anchor_map(&self.nodes);
             node_to_python_with(
@@ -512,15 +513,15 @@ impl YAMLRocksDocument {
             for node in &self.nodes {
                 // Each document resolves its aliases against its own anchors.
                 let anchors = build_anchor_map(std::slice::from_ref(node));
-                let _ = list.append(node_to_python_with(
+                list.append(node_to_python_with(
                     py,
                     node,
                     self.schema,
                     self.resolve_timestamps,
                     &anchors,
-                ));
+                )?)?;
             }
-            list.into_any().unbind()
+            Ok(list.into_any().unbind())
         }
     }
 
@@ -1010,13 +1011,7 @@ impl YAMLRocksDocumentView {
         let (document, node) =
             resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_view)?;
         let anchors = build_anchor_map(document);
-        Ok(node_to_python_with(
-            py,
-            node,
-            doc.schema,
-            doc.resolve_timestamps,
-            &anchors,
-        ))
+        node_to_python_with(py, node, doc.schema, doc.resolve_timestamps, &anchors)
     }
 
     /// Alias for [`unwrap`](Self::unwrap): the resolved plain-Python value.
@@ -1112,13 +1107,7 @@ impl YAMLRocksNode {
         let (document, node) =
             resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
         let anchors = build_anchor_map(document);
-        Ok(node_to_python_with(
-            py,
-            node,
-            doc.schema,
-            doc.resolve_timestamps,
-            &anchors,
-        ))
+        node_to_python_with(py, node, doc.schema, doc.resolve_timestamps, &anchors)
     }
 
     /// Replace this node's value, preserving its comments, anchor, and tag.
@@ -2268,18 +2257,19 @@ impl KnownKey<'_> {
 
 impl<'k> KeyLookup<'k> {
     /// Prepare to match `key` against `pairs` of a document read under
-    /// `reading`.
+    /// `reading`. Fails where `to_dict()` would: on a key Python refuses to
+    /// build (a decimal integer past `sys.get_int_max_str_digits()`).
     fn new(
         py: Python<'_>,
         key: &'k Bound<'_, PyAny>,
         pairs: &[(YamlNode, YamlNode)],
         reading: Reading,
-    ) -> Self {
+    ) -> PyResult<Self> {
         if let Some(text) = exact_text(key) {
-            return Self::Known(KnownKey::Text(text));
+            return Ok(Self::Known(KnownKey::Text(text)));
         }
         if let Some(id) = exact_key_id(key) {
-            return Self::Known(KnownKey::Id(id));
+            return Ok(Self::Known(KnownKey::Id(id)));
         }
 
         // A merge directive converts to the string `<<` too. Next to a literal
@@ -2305,11 +2295,11 @@ impl<'k> KeyLookup<'k> {
                     reading.schema,
                     reading.resolve_timestamps,
                     &no_anchors,
-                );
-                (position, value)
+                )?;
+                Ok((position, value))
             })
-            .collect();
-        Self::Object(keys)
+            .collect::<PyResult<_>>()?;
+        Ok(Self::Object(keys))
     }
 }
 
@@ -2333,12 +2323,24 @@ fn exact_key_id(key: &Bound<'_, PyAny>) -> Option<KeyId> {
         return Some(KeyId::Int(i64::from(flag.is_true())));
     }
     if let Ok(number) = key.cast_exact::<PyInt>() {
-        return Some(match number.extract::<i64>() {
-            Ok(number) => KeyId::Int(number),
-            // Python refuses to write out a huge enough integer; the general
-            // path still compares it.
-            Err(_) => KeyId::BigInt(number.str().ok()?.to_str().ok()?.to_owned()),
-        });
+        if let Ok(number) = number.extract::<i64>() {
+            return Some(KeyId::Int(number));
+        }
+
+        // A big integer key is identified by its hex digits, which Python
+        // writes in linear time and at any size. One with more bits than a
+        // hex identity covers may equal a long decimal key, which keeps its
+        // own digits as identity; the general path compares it with `==`.
+        let bits: u64 = number.call_method0("bit_length").ok()?.extract().ok()?;
+        if bits > bigint::HEX_IDENTITY_MAX_BITS {
+            return None;
+        }
+        let hex: String = number
+            .call_method1("__format__", ("x",))
+            .ok()?
+            .extract()
+            .ok()?;
+        return Some(KeyId::BigInt(Identity::Big(hex)));
     }
     if let Ok(number) = key.cast_exact::<PyFloat>() {
         let number = number.value();
@@ -2466,7 +2468,7 @@ fn find_step<'py>(
     let reading = doc.reading();
 
     match &node.kind {
-        YamlNodeKind::Mapping(pairs) => match KeyLookup::new(py, key, pairs, reading) {
+        YamlNodeKind::Mapping(pairs) => match KeyLookup::new(py, key, pairs, reading)? {
             KeyLookup::Known(known) => {
                 let step = last_key_step(&known, pairs, reading);
                 Ok((doc, step))
@@ -2554,7 +2556,7 @@ fn contains_child(
     };
 
     let reading = doc.reading();
-    match KeyLookup::new(py, key, pairs, reading) {
+    match KeyLookup::new(py, key, pairs, reading)? {
         KeyLookup::Known(known) => Ok(known.last_in(pairs, reading).is_some()),
         KeyLookup::Object(keys) => {
             let revision = doc.revision;
@@ -2596,13 +2598,7 @@ fn wrap_node(
             }
             None => Ok(py.None()),
         },
-        _ => Ok(node_to_python_with(
-            py,
-            node,
-            schema,
-            resolve_timestamps,
-            anchors,
-        )),
+        _ => node_to_python_with(py, node, schema, resolve_timestamps, anchors),
     }
 }
 
@@ -2638,7 +2634,9 @@ fn inspect<'k>(
     let node = resolve_path(&doc.nodes, path).ok_or_else(stale)?;
     let reading = doc.reading();
     let container = match &node.kind {
-        YamlNodeKind::Mapping(pairs) => Container::Mapping(KeyLookup::new(py, key, pairs, reading)),
+        YamlNodeKind::Mapping(pairs) => {
+            Container::Mapping(KeyLookup::new(py, key, pairs, reading)?)
+        }
         YamlNodeKind::Sequence(items) => Container::Sequence { len: items.len() },
         _ => Container::Leaf,
     };
@@ -3324,7 +3322,7 @@ fn distinct_keys<'py>(
     let seen = PyDict::new(py);
     let mut cache: ObjectCache = HashMap::new();
     for (k, _) in pairs {
-        let resolved = node_to_python_key(py, k, schema, resolve_timestamps, anchors, &mut cache);
+        let resolved = node_to_python_key(py, k, schema, resolve_timestamps, anchors, &mut cache)?;
         let resolved = resolved.bind(py);
         if !seen.contains(resolved)? {
             seen.set_item(resolved, py.None())?;
@@ -3334,7 +3332,7 @@ fn distinct_keys<'py>(
                 schema,
                 resolve_timestamps,
                 anchors,
-            ))?;
+            )?)?;
         }
     }
     Ok(list)
@@ -3519,7 +3517,7 @@ fn collect_leaves_inner(
                         schema,
                         resolve_timestamps,
                         anchors,
-                    ));
+                    )?);
                     collect_leaves(py, val, path, out, anchors, schema, resolve_timestamps)?;
                     path.pop();
                 }
@@ -3534,7 +3532,7 @@ fn collect_leaves_inner(
         }
         _ => out.push((
             path.clone(),
-            node_to_python_with(py, node, schema, resolve_timestamps, anchors),
+            node_to_python_with(py, node, schema, resolve_timestamps, anchors)?,
         )),
     }
     Ok(())

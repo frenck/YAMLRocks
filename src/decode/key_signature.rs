@@ -20,6 +20,7 @@ use std::fmt::{self, Write as _};
 use std::num::NonZeroUsize;
 
 use super::{DecodeError, KeyRules, Value};
+use crate::resolver::bigint;
 use crate::scanner::Span;
 
 /// The signature of a mapping key, or of a node inside one. Signatures are
@@ -247,7 +248,9 @@ impl KeySigning {
             // bool collides with the matching integer.
             Value::Bool(b) => signatures.scalar(format_args!("n:{}", i64::from(*b))),
             Value::Int(i) => signatures.scalar(format_args!("n:{i}")),
-            Value::BigInt(s) => signatures.scalar(format_args!("n:{s}")),
+            // Every spelling of one big integer shares its identity, and one
+            // that fits an `i64` signs as that integer.
+            Value::BigInt(s) => signatures.scalar(format_args!("n:{}", bigint::identity(s))),
             // An integral, in-range float shares a signature with the equal
             // integer (`1.0` collides with `1`); any other float keys off its
             // bit pattern.

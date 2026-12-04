@@ -102,6 +102,14 @@ yamlrocks.loads(yamlrocks.to_json({"n": big}))["n"] == big
 # True
 ```
 
+There is one ceiling, and Python sets it: decimal text longer than
+`sys.get_int_max_str_digits()` (4300 digits by default). Loading a decimal
+literal that long raises `ValueError`, exactly as PyYAML does, and `to_json`
+refuses an `int` that large because JSON has no other way to write it. Hex,
+octal, and binary literals load at any length, and `dumps` writes an `int` past
+the limit in hex, so it still reads back. Raise the limit with
+`sys.set_int_max_str_digits()` if you trust the input.
+
 ## Values JSON cannot hold
 
 A few YAML values have no JSON equivalent, so `to_json` projects them consistently

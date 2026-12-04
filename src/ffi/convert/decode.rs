@@ -188,7 +188,7 @@ fn value_to_python_inner<'tree>(
         Value::Null => py.None(),
         Value::Bool(b) => b.into_pyobject(py)?.to_owned().into_any().unbind(),
         Value::Int(i) => i.into_pyobject(py)?.into_any().unbind(),
-        Value::BigInt(s) => super::py_int_from_decimal(py, s),
+        Value::BigInt(s) => super::py_int_from_literal(py, s)?,
         Value::Float(f) => PyFloat::new(py, *f).into_any().unbind(),
         Value::String(s) => PyString::new(py, s).into_any().unbind(),
         Value::Timestamp(ts) => timestamp_to_py(py, ts)?,

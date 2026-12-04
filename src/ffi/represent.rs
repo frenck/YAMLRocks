@@ -1120,7 +1120,7 @@ impl SortKey {
             return match obj.extract::<i64>() {
                 Ok(i) => SortKey::Int(i),
                 // Beyond `i64`, compare as `f64` like `compare_keys` does for a
-                // `BigInt`. Parse the decimal repr rather than `extract::<f64>()`:
+                // `BigInt`. Read the literal rather than `extract::<f64>()`:
                 // a value past `f64`'s range makes `extract` raise `OverflowError`
                 // (which would drop the key to `Other`, ranked after strings),
                 // whereas parsing yields `±inf`, keeping the key numeric (rank 2)
@@ -1135,9 +1135,10 @@ impl SortKey {
                         .get_type::<PyInt>()
                         .call1((obj,))
                         .ok()
-                        .and_then(|base| base.str().ok())
-                        .and_then(|s| s.to_string().parse::<f64>().ok())
-                        .unwrap_or(f64::NAN);
+                        .and_then(|base| crate::ffi::int_literal(&base).ok())
+                        .map_or(f64::NAN, |literal| {
+                            crate::resolver::bigint::to_f64(&literal)
+                        });
                     SortKey::Float(f)
                 }
             };

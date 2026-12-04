@@ -20,11 +20,11 @@ use crate::roundtrip::data_rules::DataRules;
 use crate::roundtrip::document::{read_document, YAMLRocksDocument, YAMLRocksDocumentView};
 use crate::roundtrip::{composer, YamlNode};
 
-pub(crate) use convert::py_int_from_decimal;
 use convert::{
     annotate_node, node_to_python_with_tags, python_to_value, value_to_python_stream,
     value_to_python_with, EncodeCtx, TagPolicy,
 };
+pub(crate) use convert::{int_literal, py_int_from_literal};
 pub use represent::{YAMLRocksMapping, YAMLRocksScalar, YAMLRocksSequence};
 pub use types::{YAMLRocksAnnotatedDict, YAMLRocksAnnotatedList, YAMLRocksTag};
 

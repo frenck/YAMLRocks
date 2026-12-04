@@ -405,8 +405,9 @@ impl<'a> Emitter<'a> {
                 let mut itoa_buf = itoa::Buffer::new();
                 self.buf.extend_from_slice(itoa_buf.format(*i).as_bytes());
             }
-            // A big integer is already its exact decimal text; emit it verbatim
-            // (it is all digits with an optional sign, so it needs no quoting).
+            // A big integer is already its literal text, decimal or (past
+            // Python's decimal digit limit) hex; emit it verbatim. Both read
+            // back as the same int under either schema and need no quoting.
             Value::BigInt(s) => self.buf.extend_from_slice(s.as_bytes()),
             Value::Float(f) => self.emit_float(*f),
             Value::String(s) => self.emit_string_inline(s, in_flow),
@@ -653,13 +654,12 @@ fn compare_keys(a: &Value, b: &Value) -> std::cmp::Ordering {
     // A number's `f64` value, for cross-representation numeric ordering. Exact for
     // the common `Int` vs `Int` case (handled before this); adequate for ordering
     // elsewhere (a huge `BigInt` may tie, which the stable sort then leaves in
-    // input order). Underscores are stripped, since a YAML 1.1 big-int literal
-    // keeps its digit separators (`2_000`), which `parse` would otherwise reject.
+    // input order).
     fn num(v: &Value) -> f64 {
         match v {
             Value::Int(i) => *i as f64,
             Value::Float(f) => *f,
-            Value::BigInt(s) => s.replace('_', "").parse::<f64>().unwrap_or(f64::NAN),
+            Value::BigInt(s) => crate::resolver::bigint::to_f64(s),
             _ => f64::NAN,
         }
     }
@@ -1390,22 +1390,18 @@ mod tests {
             sort_keys: true,
             ..EmitOptions::default()
         };
-        // Big integers (past i64) sort by magnitude, interleaving with `Int`, and
-        // a big-int literal that kept its `_` digit separators still parses.
+        // Big integers (past i64) sort by magnitude, interleaving with `Int`,
+        // whatever radix their literal is written in.
         let bigints = Value::Mapping(vec![
             (Value::BigInt(Cow::Borrowed("30000000000000000000")), s("c")),
             (Value::Int(5), s("small")),
-            (
-                Value::BigInt(Cow::Borrowed("2_0000000000000000000")),
-                s("b"),
-            ),
+            (Value::BigInt(Cow::Borrowed("0x1158e460913d00000")), s("b")),
         ]);
-        // The `_` separators are kept verbatim in the emitted key text (the
-        // emitter writes the big-int lexeme as-is); only the *ordering* strips
-        // them, so `2_0…` (= 2e19) still sorts before `3…` (= 3e19).
+        // The literal is emitted as is; only the ordering reads it, so the hex
+        // `2e19` still sorts before `3e19`.
         assert_eq!(
             emit(&bigints, &opts),
-            "5: small\n2_0000000000000000000: b\n30000000000000000000: c\n"
+            "5: small\n0x1158e460913d00000: b\n30000000000000000000: c\n"
         );
         // Every complex key shares one rank, so a sequence and a mapping key keep
         // their input order rather than being grouped by variant.

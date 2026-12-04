@@ -246,9 +246,10 @@ fn attach_tag(tag: String, inner: Value<'static>) -> PyResult<Value<'static>> {
     Ok(Value::Tagged(tag, Box::new(inner)))
 }
 
-/// Convert a Python `int` to a [`Value`], falling back to a big integer (the
-/// exact decimal text) when it does not fit in `i64`. Python integers are
-/// arbitrary precision, so plain `i64` extraction would raise `OverflowError`.
+/// Convert a Python `int` to a [`Value`], falling back to a big integer (its
+/// literal text, see [`super::int_literal`]) when it does not fit in `i64`.
+/// Python integers are arbitrary precision, so plain `i64` extraction would
+/// raise `OverflowError`.
 fn int_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value<'static>> {
     match obj.extract::<i64>() {
         Ok(i) => Ok(Value::Int(i)),
@@ -258,11 +259,11 @@ fn int_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value<'static>> {
             // through some paths), emitting that text in place of the digits and
             // producing invalid YAML/JSON. Reduce to a true base `int` first via
             // the `__index__`/`__int__` protocol (`int(obj)`), which yields the
-            // genuine numeric value, then stringify that — its `__str__` is the
-            // real integer formatter, so the exact decimal is always serialized.
+            // genuine numeric value, then write that out: its formatter is the
+            // real integer one, so the exact value is always serialized.
             let py = obj.py();
             let base = py.get_type::<PyInt>().call1((obj,))?;
-            Ok(Value::BigInt(base.str()?.to_string().into()))
+            Ok(Value::BigInt(super::int_literal(&base)?.into()))
         }
     }
 }

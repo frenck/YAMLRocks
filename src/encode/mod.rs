@@ -204,25 +204,35 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Emit one block-mapping pair (the caller has written the key's indent). A
-    /// *non-first* tagged key is written in the explicit `? key` / `: value`
-    /// form: an inline tagged key (`!t k:`) after a previous entry would have its
-    /// `!t` read as that entry's value's node property, since a tag at the
-    /// mapping's indent binds to the preceding value (a reparse error). The `?`
-    /// indicator starts a fresh key that no preceding value can absorb. A first
-    /// pair has no preceding sibling, so it stays in the compact inline form.
+    /// Emit one block-mapping pair (the caller has written the key's indent).
+    ///
+    /// Two kinds of key are written in the explicit `? key` / `: value` form.
+    /// A *non-first* tagged key: an inline tagged key (`!t k:`) after a
+    /// previous entry would have its `!t` read as that entry's value's node
+    /// property, since a tag at the mapping's indent binds to the preceding
+    /// value (a reparse error). The `?` indicator starts a fresh key that no
+    /// preceding value can absorb; a first pair has no preceding sibling, so it
+    /// stays in the compact inline form. And a key longer than an implicit key
+    /// may be, which would not load back otherwise.
     fn emit_block_pair(&mut self, key: &Value, val: &Value, indent: usize, not_first: bool) {
-        if not_first && matches!(key, Value::Tagged(..)) {
-            self.buf.extend_from_slice(b"? ");
-            self.emit_key(key, false);
+        let key_start = self.buf.len();
+        self.emit_key(key, false);
+
+        let tagged_after_sibling = not_first && matches!(key, Value::Tagged(..));
+        if tagged_after_sibling || self.key_too_long(key_start) {
+            self.buf.splice(key_start..key_start, *b"? ");
             self.buf.push(b'\n');
             self.write_indent(indent);
-            self.buf.push(b':');
-        } else {
-            self.emit_key(key, false);
-            self.buf.push(b':');
         }
+
+        self.buf.push(b':');
         self.emit_value_after_colon(val, indent);
+    }
+
+    /// Whether the key written from `key_start` on is too long to be an
+    /// implicit key, so it needs the explicit `? key` form to load back.
+    fn key_too_long(&self, key_start: usize) -> bool {
+        crate::emit_util::exceeds_implicit_key_limit(&self.buf[key_start..])
     }
 
     /// Emit the portion after a mapping key's colon, choosing inline or block.
@@ -523,7 +533,14 @@ impl<'a> Emitter<'a> {
             if i > 0 {
                 self.emit_flow_separator(cont_indent);
             }
+
+            // A key too long to be implicit is marked explicit with `? `,
+            // which lifts the length limit (`{? long-key: value}`).
+            let key_start = self.buf.len();
             self.emit_key(key, true);
+            if self.key_too_long(key_start) {
+                self.buf.splice(key_start..key_start, *b"? ");
+            }
             self.buf.extend_from_slice(b": ");
             self.emit_inline(val, true);
         }
@@ -1076,6 +1093,33 @@ mod tests {
             },
         );
         assert_eq!(reparse(&out), v, "key round-trips: {out:?}");
+    }
+
+    #[test]
+    fn a_key_past_the_implicit_key_limit_is_written_explicit() {
+        // 1024 characters is the longest implicit key; one more needs `?`.
+        // The limit counts characters, so a key of two-byte `é` counts too.
+        let at_limit = "k".repeat(1024);
+        let past_limit = "é".repeat(1025);
+        let v = Value::Mapping(vec![
+            (s(&at_limit), Value::Int(1)),
+            (s(&past_limit), Value::Int(2)),
+        ]);
+        let out = emit(&v, &EmitOptions::default());
+        assert_eq!(out, format!("{at_limit}: 1\n? {past_limit}\n: 2\n"));
+        assert_eq!(reparse(&out), v);
+
+        let nested = Value::Mapping(vec![(s("m"), v.clone())]);
+        let flow = EmitOptions {
+            flow_style: true,
+            ..EmitOptions::default()
+        };
+        let out = emit(&nested, &flow);
+        assert_eq!(
+            out,
+            format!("{{m: {{{at_limit}: 1, ? {past_limit}: 2}}}}\n")
+        );
+        assert_eq!(reparse(&out), nested);
     }
 
     #[test]

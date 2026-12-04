@@ -250,6 +250,42 @@ yamlrocks.loads(source, option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
 The merge key `<<` is exempt, since repeating it is how multiple mappings are
 merged.
 
+## Long keys
+
+An implicit key, the everyday `key: value` form, can be at most 1024 characters
+long. That limit comes from the YAML spec (sections 7.4.2 and 8.2.2), and PyYAML
+enforces it too. It applies to every kind of implicit key: plain, quoted, and a
+flow collection used as a key, in block and in flow mappings alike. The count is
+in characters, not bytes, and runs from the start of the key (an anchor or tag in
+front of it included) up to the `:`, so spaces before the `:` count as well.
+
+```python
+import yamlrocks
+
+key = "k" * 1025
+try:
+    yamlrocks.loads(f"{key}: value\n")
+except yamlrocks.YAMLRocksParseError as err:
+    print(err.line, err.column)
+# 1 1
+```
+
+A longer key is still valid YAML when written as an explicit key, with `?` in
+front of the key and the `:` on the next line. The explicit form has no length
+limit:
+
+```python
+import yamlrocks
+
+key = "k" * 5000
+data = yamlrocks.loads(f"? {key}\n: value\n")
+assert data == {key: "value"}
+```
+
+`dumps` and the round-trip emitter write a key that long as an explicit key on
+their own, so the output always loads back: `? key` with `: value` on the next
+line in a block mapping, `{? key: value}` in a flow mapping.
+
 ## Complex keys
 
 YAML lets a mapping key be any node, including a sequence or another mapping (a

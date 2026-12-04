@@ -218,11 +218,14 @@ def alias_keys(count: int) -> bytes:
 
     One anchored key is a block sequence of ``count`` items and the other a
     scalar of about ``8 * count`` characters, so signing the anchored key again
-    for every alias would grow with the square of ``count``.
+    for every alias would grow with the square of ``count``. Both are explicit
+    keys: the scalar is longer than an implicit key may be.
     """
     items = b"".join(b"    - item %d\n" % index for index in range(count))
     long_scalar = b"x" * (8 * count)
-    anchors = b"- ? &items\n" + items + b"  : 0\n- &text " + long_scalar + b": 0\n"
+    anchors = (
+        b"- ? &items\n" + items + b"  : 0\n- ? &text " + long_scalar + b"\n  : 0\n"
+    )
     return anchors + b"- *items : 1\n  *text : 2\n" * count
 
 

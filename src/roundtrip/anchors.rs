@@ -336,10 +336,11 @@ fn detached_clone_budgeted_inner(
     out.style = node.style;
     out.tag = node.tag.clone();
     out.comments = node.comments.clone();
-    // Keys an edit created share the default span, and their serial is what
-    // tells them apart in the detached copy, as in the original.
-    out.serial = node.serial;
-    out
+    // The copy is moved into the alias's file, so keys an edit created (all
+    // at the default span) and keys merged from several included files (each
+    // at its own file's offsets) can end up with the same span. A serial of
+    // its own keeps every key of the copy apart.
+    out.with_fresh_serial()
 }
 
 /// Maximum number of alias indirections to follow, fast-failing a cyclic anchor

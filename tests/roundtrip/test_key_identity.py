@@ -538,3 +538,28 @@ def test_a_self_containing_list_key_is_refused_as_unhashable() -> None:
     with pytest.raises(TypeError, match="unhashable type: 'list'"):
         doc[key] = 1
     assert doc.to_dict() == {"a": 1}
+
+
+@pytest.mark.parametrize(
+    "directive", ["!include_dir_merge_named", "!include_dir_named"]
+)
+def test_detaching_keeps_keys_from_included_files_apart(
+    tmp_path, directive: str
+) -> None:
+    """Keys from several included files stay addressable after the alias is detached."""
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    (packages / "a.yaml").write_text("a: 1\n")
+    (packages / "b.yaml").write_text("b: 2\n")
+    doc = yamlrocks.loads(
+        f"base: &x {directive} packages\nref: *x\n".encode(),
+        option=RT | yamlrocks.OPT_INCLUDES,
+        include_dir=str(tmp_path),
+    )
+    expected = doc.to_dict()["base"]
+    doc.node["ref"].detach()
+
+    for key in expected:
+        assert key in doc["ref"]
+        assert doc.locate(["ref", key]) is not None
+    assert doc.to_dict()["ref"] == expected

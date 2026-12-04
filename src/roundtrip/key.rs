@@ -71,9 +71,19 @@ impl KeyId {
             ResolvedValue::Null => Self::Null,
             ResolvedValue::Bool(value) => Self::Int(i64::from(value)),
             ResolvedValue::Int(value) => Self::Int(value),
-            ResolvedValue::BigInt(digits) => Self::BigInt(canonical_decimal(digits)),
+            ResolvedValue::BigInt(digits) => Self::of_big_int(canonical_decimal(digits)),
             ResolvedValue::Float(value) => Self::of_float(value),
             ResolvedValue::String(text) => Self::Str(text),
+        }
+    }
+
+    /// The identity of a big integer's decimal text. The resolver can call
+    /// `-9223372036854775808` big although it fits an `i64`, and a lookup by
+    /// that int arrives as a [`KeyId::Int`].
+    fn of_big_int(digits: String) -> Self {
+        match digits.parse::<i64>() {
+            Ok(value) => Self::Int(value),
+            Err(_) => Self::BigInt(digits),
         }
     }
 

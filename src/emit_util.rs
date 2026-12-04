@@ -295,16 +295,22 @@ pub(crate) fn push_double_quoted(buf: &mut Vec<u8>, value: &str) {
     buf.push(b'"');
 }
 
-/// Whether `written`, a mapping key as emitted with the `:` straight after it,
-/// is too long to read back as an implicit key (more than
+/// Whether `written`, a mapping key as emitted up to the `:` that will follow
+/// it, is too long to read back as an implicit key (more than
 /// [`crate::scanner::MAX_IMPLICIT_KEY_CHARS`] characters). Such a key has to be
 /// written in the explicit `? key` form instead. The limit counts characters;
-/// a byte length within it already settles the common case.
+/// a byte length within it already settles the common case, and counting stops
+/// at the first character past it.
 pub(crate) fn exceeds_implicit_key_limit(written: &[u8]) -> bool {
     let limit = crate::scanner::MAX_IMPLICIT_KEY_CHARS;
     // Every character has exactly one byte that is not a UTF-8 continuation
     // byte (`0b10xx_xxxx`).
-    written.len() > limit && written.iter().filter(|&&byte| byte & 0xC0 != 0x80).count() > limit
+    written.len() > limit
+        && written
+            .iter()
+            .filter(|&&byte| byte & 0xC0 != 0x80)
+            .nth(limit)
+            .is_some()
 }
 
 /// Byte column at the current output position.

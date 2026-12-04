@@ -451,8 +451,16 @@ impl<'input> Scanner<'input> {
     /// common case without decoding anything.
     fn implicit_key_too_long(&self, start: Span) -> bool {
         let end = self.reader.offset();
+
+        // Counting stops at the first character past the limit, so a huge key
+        // costs no more than one at the limit.
         end - start.offset > MAX_IMPLICIT_KEY_CHARS
-            && self.reader.slice(start.offset, end).chars().count() > MAX_IMPLICIT_KEY_CHARS
+            && self
+                .reader
+                .slice(start.offset, end)
+                .chars()
+                .nth(MAX_IMPLICIT_KEY_CHARS)
+                .is_some()
     }
 
     /// Check the length of a scalar that turned out to be an implicit key,

@@ -16,7 +16,7 @@ import yamlrocks
 LIMIT = 1024
 
 MESSAGE = (
-    "an implicit mapping key cannot be longer than 1024 characters "
+    f"an implicit mapping key cannot be longer than {LIMIT} characters "
     "(write a longer key as an explicit '? ' key)"
 )
 

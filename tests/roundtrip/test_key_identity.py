@@ -563,3 +563,11 @@ def test_detaching_keeps_keys_from_included_files_apart(
         assert key in doc["ref"]
         assert doc.locate(["ref", key]) is not None
     assert doc.to_dict()["ref"] == expected
+
+
+def test_an_alias_key_to_a_redefined_anchor_is_that_key() -> None:
+    """An alias key to a redefined anchor reuses the key it refers to, even a NaN."""
+    doc = load("old: &x 0\n&x .nan: first\n*x : second\n")
+    data = doc.to_dict()
+    assert len(data) == 2
+    assert list(data.values()) == [0, "second"]

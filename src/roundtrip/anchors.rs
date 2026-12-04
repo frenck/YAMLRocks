@@ -1029,14 +1029,19 @@ impl<'a> AnchorMap<'a> {
             let node = expand_aliases(original, index, 0, &mut limits);
             let whole = !limits.cut_short;
 
+            // Boxed before any address is taken: the copies below are recorded
+            // by address, and the root of the expansion must already sit where
+            // it stays.
+            let expansion = Box::new(Expansion { node, whole });
+
             // A cut expansion has a null where its definition has content, so
             // no copy in it can be trusted to be its definition. A whole one
             // is walked.
             if whole && !index.redefined.is_empty() {
                 let mut copies = self.redefined_copies.borrow_mut();
-                record_redefined_copies(original, &node, index, &mut copies);
+                record_redefined_copies(original, &expansion.node, index, &mut copies);
             }
-            Box::new(Expansion { node, whole })
+            expansion
         })
     }
 

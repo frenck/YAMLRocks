@@ -300,3 +300,25 @@ def test_locate_finds_a_long_decimal_key_by_a_huge_int() -> None:
         sys.set_int_max_str_digits(previous)
     assert located is not None
     assert located.value == "v"
+
+
+@pytest.mark.parametrize("decimal_first", [True, False])
+def test_locate_picks_the_later_of_a_hex_and_a_long_decimal_key(
+    decimal_first: bool,
+) -> None:
+    """`locate()` and `[]` agree on the later key when a hex and a long decimal key are equal."""
+    number = 1 << 20000
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(0)
+    try:
+        hex_key = f"? {number:#x}\n: from-hex\n"
+        decimal_key = f"? {number}\n: from-decimal\n"
+        text = decimal_key + hex_key if decimal_first else hex_key + decimal_key
+        doc = yamlrocks.loads(text, option=yamlrocks.OPT_ROUND_TRIP)
+        expected = "from-hex" if decimal_first else "from-decimal"
+        assert doc[number] == expected
+        located = doc.locate([number])
+    finally:
+        sys.set_int_max_str_digits(previous)
+    assert located is not None
+    assert located.value == expected

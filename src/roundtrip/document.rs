@@ -600,10 +600,14 @@ impl YAMLRocksDocument {
         let mut steps = Vec::with_capacity(wanted.len());
         for want in &wanted {
             let step = match &node.kind {
+                // Two of its identities can each match a key, a hex and a
+                // long decimal spelling of one value: the later key wins, as
+                // it does for `[]`.
                 YamlNodeKind::Mapping(pairs) => want
                     .keys
                     .iter()
-                    .find_map(|key| lookup(pairs, key, reading))
+                    .filter_map(|key| lookup(pairs, key, reading))
+                    .max()
                     .and_then(|position| {
                         KeyStep::of(&pairs[position].0, reading).map(PathSeg::Key)
                     }),

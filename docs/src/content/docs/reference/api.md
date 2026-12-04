@@ -93,7 +93,9 @@ def loads_all(
 ```
 
 Parse every `---`-separated document in the stream into a list, one entry per
-document.
+document. Each document is read under its own `%YAML` directive, if it has one,
+and under the options otherwise (see
+[staying upgraded](/guides/yaml-11-vs-12/#staying-upgraded)).
 
 ```python
 import yamlrocks
@@ -225,10 +227,13 @@ def yaml_version(
 
 Return the version declared by the document's `%YAML` directive (for example
 `"1.1"` or `"1.2"`), or `None` if it declares none. Only the stream header is
-inspected; the function never parses the document body and performs no I/O.
+inspected; the function never parses the document body and performs no I/O. In
+a multi-document stream, that is the first document's declaration.
 
 A `%YAML` directive is authoritative: `loads` selects the schema from it,
-overriding `OPT_YAML_1_1`/`OPT_UPGRADE_1_1`. Use this detector to tell whether a
+overriding `OPT_YAML_1_1`/`OPT_UPGRADE_1_1`. It covers only the document it
+opens, so `loads_all` reads each document under its own directive, and one
+without a directive under the options. Use this detector to tell whether a
 file has already been stamped (for example by [`upgrade`](#upgrade)) as 1.2. See
 [staying upgraded](/guides/yaml-11-vs-12/#staying-upgraded).
 
@@ -431,8 +436,9 @@ layout, changing only the scalars that differ. With `preserve_comments=False` it
 reformats the document from scratch.
 
 The result is stamped with a `%YAML 1.2` version directive so it declares itself
-as 1.2 and is read back as such (not re-coerced under `OPT_UPGRADE_1_1`).
-Re-upgrading an already-stamped document is idempotent. See
+as 1.2 and is read back as such (not re-coerced under `OPT_UPGRADE_1_1`). In a
+multi-document stream, each document is stamped. Re-upgrading an already-stamped
+document is idempotent. See
 [the upgrade path](/guides/yaml-11-vs-12/#the-upgrade-path).
 
 ```python

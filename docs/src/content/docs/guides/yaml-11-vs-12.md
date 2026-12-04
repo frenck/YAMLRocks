@@ -197,7 +197,9 @@ what makes the migration stick: it declares the document as 1.2, so any later
 read interprets it with the modern schema, even a read that asks for 1.1. Without
 it, a file you upgrade today could be re-coerced tomorrow (more on that in
 [Staying upgraded](#staying-upgraded) below). Upgrading an already-stamped
-document is idempotent: the directive is never doubled.
+document is idempotent: the directive is never doubled. A directive covers only
+the document it opens, so in a multi-document stream every document gets its
+own `%YAML 1.2`, with a `...` closing the document before it.
 
 By default `upgrade` preserves comments, anchors, and layout, changing only the
 scalars that actually differ between the schemas (plus the directive). Pass
@@ -300,8 +302,28 @@ import yamlrocks
 yamlrocks.loads(b"%YAML 1.1\n---\nenabled: yes\n")  # {'enabled': True}
 ```
 
+A directive belongs to the one document that follows it. In a multi-document
+stream, each document is read under its own `%YAML` directive, and a document
+without one is read under your options, whatever the documents before it
+declared. A bare `---` starts a new document with no directives at all:
+
+```python
+import yamlrocks
+
+stream = b"%YAML 1.1\n---\na: yes\n...\n%YAML 1.2\n---\nb: yes\n---\nc: yes\n"
+
+yamlrocks.loads_all(stream)
+# [{'a': True}, {'b': 'yes'}, {'c': 'yes'}]
+yamlrocks.loads_all(stream, option=yamlrocks.OPT_YAML_1_1)
+# [{'a': True}, {'b': 'yes'}, {'c': True}]
+```
+
+`OPT_PYYAML_COMPAT` is the exception: it reads every document the way PyYAML
+does, directive or not.
+
 To check whether a file already carries a declaration, use `yaml_version`, a pure
-detector that reads only the stream header (no body parse, no I/O):
+detector that reads only the stream header (no body parse, no I/O), so it reports
+the first document's declaration:
 
 ```python
 import yamlrocks

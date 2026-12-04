@@ -13,6 +13,7 @@ use crate::emit_util::canonical_float;
 use crate::parser::{EventKind, Parser};
 use crate::resolver::{bigint, ResolvedValue, Schema};
 use crate::scanner::ScalarStyle;
+use crate::version::declared_version;
 
 use super::ast::{
     DocumentLayout, IncludeSource, Included, IncludedDirectory, IncludedStream, NodeTag, YamlNode,
@@ -23,13 +24,59 @@ use super::emit::local_modified;
 /// Rewrite 1.1-only scalar spellings to canonical 1.2 across the document.
 /// `schema` is the 1.1 reading schema (spec or PyYAML), so under PyYAML-compat
 /// bare `y`/`n` are not booleans and are left untouched.
+///
+/// A document of the stream with a `%YAML` directive of its own is read under
+/// the schema that directive picks instead (see [`YamlNode::document_schema`]),
+/// so one already declared `%YAML 1.2` keeps its meaning and is left as is.
 pub fn upgrade_to_yaml_1_2(nodes: &mut [YamlNode], schema: Schema) {
     for node in nodes {
+        let schema = node.document_schema(schema);
         upgrade_node(node, schema);
         for_each_included_stream(node, &mut |_, stream| {
             upgrade_later_documents(stream, schema);
         });
     }
+}
+
+/// Declare every document root of an upgraded stream `%YAML 1.2`, returning
+/// whether any root changed.
+///
+/// A `%YAML` directive covers only the document it opens, so stamping the
+/// stream's first document leaves a later one to be read under the caller's
+/// options, which for an upgraded file are often still 1.1. Each root that
+/// does not already declare 1.2 gets the directive: an existing `%YAML` is
+/// rewritten in place, otherwise `%YAML 1.2` goes first, with a `---` to
+/// follow it. The emitter closes the document before it with `...`.
+///
+/// The root that opens the stream is skipped: the byte-level stamp on the
+/// whole output (see `stamp_yaml_1_2`) declares it, keeping the comments and
+/// byte order mark above it where they are. A root after an empty document
+/// does not open the stream, so it is stamped here.
+pub fn stamp_documents_yaml_1_2(nodes: &mut [YamlNode]) -> bool {
+    let mut changed = false;
+    for (index, root) in nodes.iter_mut().enumerate() {
+        let opens_stream = index == 0
+            && root
+                .empty_documents
+                .as_ref()
+                .is_none_or(|empty| empty.before.is_empty());
+        if opens_stream || declared_version(&root.directives) == Some((1, 2)) {
+            continue;
+        }
+
+        let stamp = "YAML 1.2".to_owned();
+        let existing = root
+            .directives
+            .iter()
+            .position(|text| declared_version(&[text]).is_some());
+        match existing {
+            Some(at) => root.directives[at] = stamp,
+            None => root.directives.insert(0, stamp),
+        }
+        root.explicit_start = true;
+        changed = true;
+    }
+    changed
 }
 
 /// Upgrade the later documents of an included file (see

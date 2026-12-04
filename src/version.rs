@@ -1,15 +1,23 @@
 //! Detection of a document's `%YAML <major>.<minor>` version directive.
 //!
-//! A cheap, allocation-free textual scan of the stream prefix (an optional byte
-//! order mark, blank lines, comments, and `%`-directives) for the document's
-//! own version declaration. It is pure, parses no body, and does no I/O, in the
-//! same spirit as [`crate::schema::schema_ref`].
+//! Two ways in. [`declared_version`] reads it from the directives the parser
+//! hands each document, which is how a load picks each document's schema.
+//! [`leading_yaml_version`] is a cheap, allocation-free textual scan of the
+//! stream prefix (an optional byte order mark, blank lines, comments, and
+//! `%`-directives) for the first document's declaration, for the callers that
+//! need it without parsing (`yaml_version()`). It is pure, parses no body, and
+//! does no I/O, in the same spirit as [`crate::schema::schema_ref`].
 //!
 //! When present, the directive is authoritative for which schema resolves the
 //! document's scalars: a `%YAML 1.1` document reads under the 1.1 schema and a
 //! `%YAML 1.2` (or any other `1.x`) document under the 1.2 core schema,
 //! regardless of the caller's `OPT_YAML_1_1`/`OPT_UPGRADE_1_1` choice. This is
 //! what lets an upgraded, stamped file stop being re-interpreted as 1.1.
+//!
+//! A directive belongs to the one document that follows it. In a stream, each
+//! document reads under its own `%YAML` directive, and a document without one
+//! reads under the caller's options (see
+//! [`Schema::for_document`](crate::resolver::Schema::for_document)).
 
 /// The `(major, minor)` version from the leading `%YAML` directive of the first
 /// document, or `None` when the stream declares none.
@@ -23,11 +31,10 @@ pub fn leading_yaml_version(input: &str) -> Option<(u32, u32)> {
             continue;
         }
         if let Some(rest) = line.strip_prefix('%') {
-            // A directive line. Only `%YAML` carries a version; an in-line
-            // comment (` #...`) and other directives (`%TAG`) are skipped.
-            let mut parts = rest.split_whitespace().take_while(|p| !p.starts_with('#'));
-            if parts.next() == Some("YAML") {
-                return parts.next().and_then(parse_version);
+            // A directive line. Only `%YAML` carries a version; other
+            // directives (`%TAG`) are skipped.
+            if is_yaml_directive(rest) {
+                return directive_version(rest);
             }
             continue;
         }
@@ -40,6 +47,32 @@ pub fn leading_yaml_version(input: &str) -> Option<(u32, u32)> {
         break;
     }
     None
+}
+
+/// The `(major, minor)` version a document's `%YAML` directive declares, given
+/// the document's directives as the parser hands them over (each one's text
+/// after its `%`, like `YAML 1.1` or `TAG !e! tag:example.com,2000:`), or
+/// `None` when none of them is a `%YAML` directive.
+pub fn declared_version<S: AsRef<str>>(directives: &[S]) -> Option<(u32, u32)> {
+    directives
+        .iter()
+        .map(AsRef::as_ref)
+        .find(|text| is_yaml_directive(text))
+        .and_then(directive_version)
+}
+
+/// Whether a directive's text (after its `%`) is a `%YAML` directive.
+fn is_yaml_directive(text: &str) -> bool {
+    text.split_whitespace().next() == Some("YAML")
+}
+
+/// The version a `%YAML` directive's text (after its `%`) names. An in-line
+/// comment (` #...`) is not part of it.
+fn directive_version(text: &str) -> Option<(u32, u32)> {
+    text.split_whitespace()
+        .take_while(|part| !part.starts_with('#'))
+        .nth(1)
+        .and_then(parse_version)
 }
 
 /// Whether a declared version selects the YAML 1.1 schema. Only `1.1` does; any
@@ -63,7 +96,7 @@ fn parse_component(component: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::leading_yaml_version;
+    use super::{declared_version, leading_yaml_version};
 
     #[test]
     fn detects_declared_versions() {
@@ -94,5 +127,21 @@ mod tests {
     fn rejects_malformed_version() {
         assert_eq!(leading_yaml_version("%YAML 1\n---\nx: 1\n"), None);
         assert_eq!(leading_yaml_version("%YAML x.y\n---\nx: 1\n"), None);
+    }
+
+    #[test]
+    fn reads_the_version_from_parsed_directives() {
+        assert_eq!(declared_version(&["YAML 1.1"]), Some((1, 1)));
+        assert_eq!(declared_version(&["YAML 1.2 # stamped"]), Some((1, 2)));
+
+        // A `%TAG` directive may come first; it carries no version.
+        let directives = ["TAG !e! tag:example.com,2000:", "YAML 1.1"];
+        assert_eq!(declared_version(&directives), Some((1, 1)));
+    }
+
+    #[test]
+    fn no_version_without_a_yaml_directive() {
+        assert_eq!(declared_version::<&str>(&[]), None);
+        assert_eq!(declared_version(&["TAG !e! tag:example.com,2000:"]), None);
     }
 }

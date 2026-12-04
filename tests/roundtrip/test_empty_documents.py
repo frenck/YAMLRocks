@@ -87,7 +87,7 @@ def test_upgrade_keeps_empty_documents():
     output = yamlrocks.upgrade(b"a: yes\n---\n# only a comment\n---\nb: no\n")
 
     assert yamlrocks.loads_all(output) == [{"a": True}, None, {"b": False}]
-    assert b"---\n# only a comment\n---\n" in output
+    assert b"---\n# only a comment\n...\n%YAML 1.2\n---\nb: false\n" in output
 
 
 def test_replacing_a_root_keeps_its_empty_documents():
@@ -230,27 +230,34 @@ def test_bare_root_after_a_closed_empty_document_with_crlf():
 
 @pytest.mark.parametrize(
     ("source", "expected"),
+    # A directive covers only its own document, so the document after the
+    # empty one is declared 1.2 as well, with the empty one closed before it.
     [
-        (b"# head\n---\n---\na: yes\n", b"%YAML 1.2\n# head\n---\n---\na: true\n"),
+        (
+            b"# head\n---\n---\na: yes\n",
+            b"%YAML 1.2\n# head\n---\n...\n%YAML 1.2\n---\na: true\n",
+        ),
         (
             b"# head\n%TAG !e! tag:x:\n---\n---\na: yes\n",
-            b"%YAML 1.2\n# head\n%TAG !e! tag:x:\n---\n---\na: true\n",
+            b"%YAML 1.2\n# head\n%TAG !e! tag:x:\n---\n...\n%YAML 1.2\n---\na: true\n",
         ),
         (
             b"%TAG !e! tag:x:\n# head\n---\n---\na: yes\n",
-            b"%YAML 1.2\n%TAG !e! tag:x:\n# head\n---\n---\na: true\n",
+            b"%YAML 1.2\n%TAG !e! tag:x:\n# head\n---\n...\n%YAML 1.2\n---\na: true\n",
         ),
         (
             b"# head\n%YAML 1.1\n---\n---\na: yes\n",
-            b"%YAML 1.2\n# head\n---\n---\na: true\n",
+            b"%YAML 1.2\n# head\n---\n...\n%YAML 1.2\n---\na: true\n",
         ),
+        # The `%YAML 1.2` belongs to the empty first document only; the second
+        # declares nothing, so the upgrade reads it as 1.1 and declares it 1.2.
         (
             b"# head\n%YAML 1.2\n---\n---\na: yes\n",
-            b"%YAML 1.2\n# head\n---\n---\na: yes\n",
+            b"%YAML 1.2\n# head\n---\n...\n%YAML 1.2\n---\na: true\n",
         ),
         (
             "\ufeff# head\n---\n---\na: yes\n".encode(),
-            "\ufeff%YAML 1.2\n# head\n---\n---\na: true\n".encode(),
+            "\ufeff%YAML 1.2\n# head\n---\n...\n%YAML 1.2\n---\na: true\n".encode(),
         ),
         (b"# head\n---\na: 1\n", b"%YAML 1.2\n# head\n---\na: 1\n"),
     ],

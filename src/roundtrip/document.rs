@@ -151,7 +151,9 @@ pub struct YAMLRocksDocument {
     /// Whether an include directive itself was edited, like an anchor set on
     /// the value it resolved to. Such an edit sits outside the content the
     /// modified flags track, so [`root_bytes`](Self::root_bytes) asks this
-    /// instead of looking at every directive on each call.
+    /// instead of looking at every directive on each call. An upgrade that
+    /// stamps `%YAML 1.2` on a later document sets it too (see
+    /// [`with_upgraded`](Self::with_upgraded)).
     directive_edited: bool,
     /// The empty documents of a stream without a single root, which has no
     /// root to carry them (see [`ComposedStream`]). Always empty when there
@@ -778,9 +780,16 @@ impl YAMLRocksDocument {
     }
 
     /// Mark the document as loaded with `OPT_UPGRADE_1_1` so re-emission stamps a
-    /// `%YAML 1.2` directive.
+    /// `%YAML 1.2` directive on every document of the stream.
+    ///
+    /// The first document gets its stamp on the way out (see [`Self::stamped`]).
+    /// A later one carries it in the tree, and then the stream re-emits from
+    /// the tree rather than the cached source, which has no such directive.
     pub fn with_upgraded(mut self, upgraded: bool) -> Self {
         self.upgraded = upgraded;
+        if upgraded && super::upgrade::stamp_documents_yaml_1_2(&mut self.nodes) {
+            self.directive_edited = true;
+        }
         self
     }
 

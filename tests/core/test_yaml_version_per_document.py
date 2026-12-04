@@ -1,0 +1,198 @@
+"""A `%YAML` directive picks the schema of its own document, not the stream's."""
+
+from __future__ import annotations
+
+import pytest
+
+import yamlrocks
+
+# The same `b: yes` reads as a string under 1.2 and as a boolean under 1.1, so
+# each stream shows which schema its second document was read under.
+ONE_ONE_THEN_ONE_TWO = b"%YAML 1.1\n---\na: yes\n...\n%YAML 1.2\n---\nb: yes\n"
+ONE_TWO_THEN_ONE_ONE = b"%YAML 1.2\n---\na: yes\n...\n%YAML 1.1\n---\nb: yes\n"
+# Per the spec, a directive belongs to the one document after it, so a second
+# document opened by a bare `---` has no directives at all.
+ONE_ONE_THEN_BARE = b"%YAML 1.1\n---\na: yes\n---\nb: yes\n"
+BARE_THEN_ONE_ONE = b"a: yes\n...\n%YAML 1.1\n---\nb: yes\n"
+
+STREAMS = [
+    (ONE_ONE_THEN_ONE_TWO, [{"a": True}, {"b": "yes"}]),
+    (ONE_TWO_THEN_ONE_ONE, [{"a": "yes"}, {"b": True}]),
+    (ONE_ONE_THEN_BARE, [{"a": True}, {"b": "yes"}]),
+    (BARE_THEN_ONE_ONE, [{"a": "yes"}, {"b": True}]),
+]
+
+
+def _plain(documents):
+    """Each loaded document as plain data, whatever object the mode returns."""
+    return [
+        doc.to_dict() if isinstance(doc, yamlrocks.YAMLRocksDocument) else dict(doc)
+        for doc in documents
+    ]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [0, yamlrocks.OPT_ANNOTATED, yamlrocks.OPT_ROUND_TRIP],
+    ids=["fast", "annotated", "round-trip"],
+)
+@pytest.mark.parametrize(("source", "expected"), STREAMS)
+def test_each_document_reads_under_its_own_directive(mode, source, expected):
+    """loads_all() types each document by its own `%YAML` directive in every mode."""
+    assert _plain(yamlrocks.loads_all(source, option=mode)) == expected
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [0, yamlrocks.OPT_ANNOTATED, yamlrocks.OPT_ROUND_TRIP],
+    ids=["fast", "annotated", "round-trip"],
+)
+def test_a_document_without_a_directive_follows_the_options(mode):
+    """A directive-less document after a 1.2 one reads under OPT_YAML_1_1."""
+    source = b"%YAML 1.2\n---\na: yes\n---\nb: yes\n"
+    documents = yamlrocks.loads_all(source, option=mode | yamlrocks.OPT_YAML_1_1)
+
+    assert _plain(documents) == [{"a": "yes"}, {"b": True}]
+
+
+@pytest.mark.parametrize(("source", "expected"), STREAMS)
+def test_loads_returns_the_first_document_under_its_directive(source, expected):
+    """loads() of a mixed stream returns the first document, read by its directive."""
+    assert yamlrocks.loads(source) == expected[0]
+
+
+@pytest.mark.parametrize(("source", "_expected"), STREAMS)
+def test_round_trip_reemits_a_mixed_stream_byte_for_byte(source, _expected):
+    """An unmodified mixed-version stream re-emits exactly, per document and whole."""
+    documents = yamlrocks.loads_all(source, option=yamlrocks.OPT_ROUND_TRIP)
+    assert b"".join(doc.to_yaml() for doc in documents) == source
+
+    whole = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    assert whole.to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [0, yamlrocks.OPT_ANNOTATED, yamlrocks.OPT_ROUND_TRIP],
+    ids=["fast", "annotated", "round-trip"],
+)
+@pytest.mark.parametrize(
+    ("source", "line"),
+    [(ONE_ONE_THEN_ONE_TWO, 3), (ONE_TWO_THEN_ONE_ONE, 7), (BARE_THEN_ONE_ONE, 5)],
+)
+def test_yaml_1_1_warn_covers_only_the_1_1_documents(caplog, mode, source, line):
+    """OPT_YAML_1_1_WARN warns about the documents read as 1.1, and only those."""
+    with caplog.at_level("WARNING", logger="yamlrocks"):
+        yamlrocks.loads_all(source, option=mode | yamlrocks.OPT_YAML_1_1_WARN)
+
+    messages = [record.message for record in caplog.records]
+    assert len(messages) == 1
+    assert f"at line {line}, column 4" in messages[0]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [0, yamlrocks.OPT_ANNOTATED, yamlrocks.OPT_ROUND_TRIP],
+    ids=["fast", "annotated", "round-trip"],
+)
+def test_duplicate_keys_compare_under_each_documents_schema(mode):
+    """`yes` and `true` repeat a key only in a document read as 1.1."""
+    keys = b"yes: 1\ntrue: 2\n"
+    option = mode | yamlrocks.OPT_DUPLICATE_KEYS_ERROR
+
+    as_1_2 = b"%YAML 1.1\n---\na: 1\n...\n%YAML 1.2\n---\n" + keys
+    assert len(yamlrocks.loads_all(as_1_2, option=option)) == 2
+
+    as_1_1 = b"%YAML 1.2\n---\na: 1\n...\n%YAML 1.1\n---\n" + keys
+    with pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError):
+        yamlrocks.loads_all(as_1_1, option=option)
+
+
+def test_pyyaml_compat_still_ignores_the_directive():
+    """OPT_PYYAML_COMPAT reads every document the PyYAML way, directives or not."""
+    out = yamlrocks.loads_all(ONE_ONE_THEN_ONE_TWO, option=yamlrocks.OPT_PYYAML_COMPAT)
+    assert out == [{"a": True}, {"b": True}]
+
+
+def test_yaml_version_still_reports_the_first_document():
+    """yaml_version() keeps reporting the first document's declaration."""
+    assert yamlrocks.yaml_version(ONE_ONE_THEN_ONE_TWO) == "1.1"
+    assert yamlrocks.yaml_version(BARE_THEN_ONE_ONE) is None
+
+
+def test_upgrade_leaves_a_document_declared_1_2_alone():
+    """upgrade() keeps the meaning of a later document already declared 1.2."""
+    out = yamlrocks.upgrade(ONE_ONE_THEN_ONE_TWO)
+
+    assert out == b"%YAML 1.2\n---\na: true\n...\n%YAML 1.2\n---\nb: yes\n"
+    assert yamlrocks.loads_all(out) == [{"a": True}, {"b": "yes"}]
+
+
+def test_upgrade_rewrites_a_later_document_declared_1_1():
+    """upgrade() rewrites a later 1.1 document and declares it 1.2."""
+    out = yamlrocks.upgrade(ONE_TWO_THEN_ONE_ONE)
+
+    assert out == b"%YAML 1.2\n---\na: yes\n...\n%YAML 1.2\n---\nb: true\n"
+    assert yamlrocks.loads_all(out) == [{"a": "yes"}, {"b": True}]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            b"a: 1\n---\nc: 0777\nd: 1:30\n",
+            b"%YAML 1.2\n---\na: 1\n...\n%YAML 1.2\n---\nc: 511\nd: 90\n",
+        ),
+        (
+            BARE_THEN_ONE_ONE,
+            b"%YAML 1.2\n---\na: true\n...\n%YAML 1.2\n---\nb: true\n",
+        ),
+        (
+            ONE_ONE_THEN_BARE,
+            b"%YAML 1.2\n---\na: true\n...\n%YAML 1.2\n---\nb: true\n",
+        ),
+        (
+            b"a: yes\n...\n%TAG !e! tag:x:\n---\nb: !e!foo on\n",
+            b"%YAML 1.2\n---\na: true\n...\n%YAML 1.2\n%TAG !e! tag:x:\n---\nb: !e!foo on\n",
+        ),
+    ],
+)
+def test_upgrade_declares_every_document_1_2(source, expected):
+    """upgrade() stamps `%YAML 1.2` on each document of a stream, not just the first."""
+    assert yamlrocks.upgrade(source) == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"a: 1\n---\nc: 0777777777777777777777777777777\nd: 1:30\n",
+        ONE_ONE_THEN_ONE_TWO,
+        ONE_TWO_THEN_ONE_ONE,
+        ONE_ONE_THEN_BARE,
+        BARE_THEN_ONE_ONE,
+        b"# head\n%YAML 1.2\n---\n---\na: yes\n",
+    ],
+)
+def test_upgraded_stream_reads_the_same_under_every_option(source):
+    """An upgraded stream reads the same with or without the 1.1 options, and is stable."""
+    out = yamlrocks.upgrade(source)
+    expected = yamlrocks.loads_all(out)
+
+    assert yamlrocks.loads_all(out, option=yamlrocks.OPT_YAML_1_1) == expected
+    assert yamlrocks.loads_all(out, option=yamlrocks.OPT_UPGRADE_1_1) == expected
+    assert yamlrocks.upgrade(out) == out
+
+
+def test_upgrade_keeps_a_stream_already_declared_1_2_byte_for_byte():
+    """A stream whose every document already declares 1.2 comes back unchanged."""
+    source = b"%YAML 1.2\n---\na: 1\n...\n%YAML 1.2 # keep\n---\nb: yes  # note\n"
+    assert yamlrocks.upgrade(source) == source
+
+
+def test_round_trip_upgrade_load_stamps_every_document():
+    """loads(OPT_ROUND_TRIP | OPT_UPGRADE_1_1) re-emits each document declared 1.2."""
+    doc = yamlrocks.loads(
+        b"a: yes\n---\nb: 0777\n",
+        option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_UPGRADE_1_1,
+    )
+    assert doc.to_yaml() == b"%YAML 1.2\n---\na: true\n...\n%YAML 1.2\n---\nb: 511\n"

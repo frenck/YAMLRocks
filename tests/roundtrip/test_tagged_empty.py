@@ -138,7 +138,8 @@ def test_tagged_empty_document_survives_upgrade(src: str, expected: str) -> None
     """A tagged empty node in a document ``upgrade()`` rebuilds still loads as empty."""
     out = yamlrocks.upgrade("x: yes\n" + src)
 
-    assert out == f"%YAML 1.2\n---\nx: true\n{expected}".encode()
+    # The upgrade declares the second document 1.2 too, closing the first.
+    assert out == f"%YAML 1.2\n---\nx: true\n...\n%YAML 1.2\n{expected}".encode()
     assert_same_data("x: true\n" + src, out)
 
 

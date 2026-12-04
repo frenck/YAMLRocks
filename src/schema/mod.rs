@@ -1064,6 +1064,15 @@ fn as_count_bound(value: &Value) -> Option<i64> {
 fn value_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Int(i), Value::Float(f)) | (Value::Float(f), Value::Int(i)) => *i as f64 == *f,
+        // A big integer keeps the radix it was written in, so two spellings of
+        // one value (`18446744073709551616`, `0x10000000000000000`) differ as
+        // text and are compared by value.
+        (Value::BigInt(x), Value::BigInt(y)) => {
+            crate::resolver::bigint::identity(x) == crate::resolver::bigint::identity(y)
+        }
+        (Value::Int(i), Value::BigInt(big)) | (Value::BigInt(big), Value::Int(i)) => {
+            crate::resolver::bigint::to_i64(big) == Some(*i)
+        }
         // Arrays are equal element-wise, in order. Both sides can be document
         // values (`uniqueItems` compares two items), as deep as the input
         // nests, so each collection level grows the stack on demand. See

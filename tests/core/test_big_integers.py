@@ -249,3 +249,26 @@ def test_annotated_big_integer_carries_its_position() -> None:
     assert isinstance(value, yamlrocks.YAMLRocksAnnotatedInt)
     assert value == 16**40 - 1
     assert value.__line__ == 2
+
+
+@pytest.mark.parametrize(
+    ("text", "schema"),
+    [
+        ("0x10000000000000000", {"const": 2**64}),
+        ("18446744073709551616", {"const": 2**64}),
+        ("0x10000000000000000", {"enum": [1, 2**64]}),
+        ("0o2000000000000000000000", {"const": 2**64}),
+        ("-0x8000000000000000", {"const": -(2**63)}),
+    ],
+)
+def test_schema_compares_big_integers_by_value(text: str, schema: dict) -> None:
+    """A big integer in any radix equals the same schema `const` or `enum` value."""
+    assert yamlrocks.loads(text, schema=schema) == yamlrocks.loads(text)
+
+
+def test_schema_unique_items_sees_one_value_in_two_radixes() -> None:
+    """`uniqueItems` treats the decimal and hex spelling of one big integer as duplicates."""
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="not unique"):
+        yamlrocks.loads(
+            "[18446744073709551616, 0x10000000000000000]", schema={"uniqueItems": True}
+        )

@@ -18,6 +18,8 @@
 //! part of the key there, as the fast decoder's warning sees it. A lookup
 //! needs neither, so the two stay apart.
 
+use std::borrow::Cow;
+
 use crate::key_text::Reading;
 use crate::resolver::{ResolvedValue, ScalarKind};
 use crate::roundtrip::value::plain_timestamp;
@@ -48,10 +50,11 @@ pub(crate) enum KeyId {
     Timestamp(String),
 }
 
-/// A key node as it reads, borrowing a string key's text from the node so a
-/// comparison with it allocates nothing.
+/// A key node as it reads. A string key's text is borrowed from the node so a
+/// comparison with it allocates nothing; only an empty key a tag turns into a
+/// string (`? !!str`, `? !!merge`) owns the text it reads as.
 enum KeyRead<'a> {
-    Str(&'a str),
+    Str(Cow<'a, str>),
     Other(KeyId),
 }
 
@@ -60,7 +63,7 @@ impl KeyId {
     /// key that has none of its own: a collection, or an alias.
     pub(crate) fn of(node: &YamlNode, reading: Reading) -> Option<Self> {
         Some(match read(node, reading)? {
-            KeyRead::Str(text) => Self::Str(text.to_owned()),
+            KeyRead::Str(text) => Self::Str(text.into_owned()),
             KeyRead::Other(id) => id,
         })
     }
@@ -180,8 +183,8 @@ fn read(node: &YamlNode, reading: Reading) -> Option<KeyRead<'_>> {
             }
 
             Some(match reading.schema.classify(text, *style, tag) {
-                ScalarKind::Str => KeyRead::Str(text),
-                ScalarKind::Merge => KeyRead::Str("<<"),
+                ScalarKind::Str => KeyRead::Str(Cow::Borrowed(text)),
+                ScalarKind::Merge => KeyRead::Str(Cow::Borrowed("<<")),
                 ScalarKind::Null => KeyRead::Other(KeyId::Null),
                 ScalarKind::Bool(value) => KeyRead::Other(KeyId::Int(i64::from(value))),
                 ScalarKind::Int(value) => KeyRead::Other(KeyId::Int(value)),
@@ -194,12 +197,12 @@ fn read(node: &YamlNode, reading: Reading) -> Option<KeyRead<'_>> {
             })
         }
         // An empty key is null unless a tag says otherwise (`? !!str` is the
-        // empty string), as the value conversion reads it.
+        // empty string, `? !!merge` is `<<`), as the value conversion reads it.
         YamlNodeKind::Null => Some(match tag {
             Some(tag) => {
                 match KeyId::of_resolved(reading.schema.resolve("", ScalarStyle::Plain, Some(tag)))
                 {
-                    KeyId::Str(text) if text.is_empty() => KeyRead::Str(""),
+                    KeyId::Str(text) => KeyRead::Str(Cow::Owned(text)),
                     id => KeyRead::Other(id),
                 }
             }

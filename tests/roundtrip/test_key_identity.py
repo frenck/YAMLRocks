@@ -301,3 +301,23 @@ def test_a_big_integer_key_matches_whatever_its_spelling(
 
     del doc[key]
     assert doc.to_dict() == {}
+
+
+def test_an_empty_key_tagged_merge_is_the_key_merge() -> None:
+    """`? !!merge` reads as `<<`, so `doc["<<"]` finds, replaces and deletes that entry."""
+    doc = load("? !!merge\n: 1\nb: 2\n")
+    assert doc.to_dict() == {"<<": 1, "b": 2}
+    assert "<<" in doc
+    assert doc["<<"] == 1
+
+    doc["<<"] = 3
+    assert doc.to_dict() == {"<<": 3, "b": 2}
+
+    del doc["<<"]
+    assert doc.to_dict() == {"b": 2}
+
+
+def test_an_anchor_under_an_empty_merge_key_is_reachable() -> None:
+    """An anchored value under `? !!merge` resolves through the anchors to that value."""
+    doc = load("? !!merge\n: &a [1]\nr: *a\n")
+    assert doc.anchors["a"].value == [1]

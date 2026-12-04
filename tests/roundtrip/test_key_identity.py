@@ -1,0 +1,276 @@
+"""Which entry a key addresses on a round-trip document.
+
+A key is the value it reads as under the document's schema, the key
+``to_dict()`` and ``loads`` give it, never the way it is spelled. So ``"1"``
+and ``1`` are two entries, ``yes`` is ``True`` under YAML 1.1 (and a plain
+string under 1.2), ``~``/``null`` is ``None``, and ``1``/``1.0`` are one key,
+as in a Python ``dict``. Reads, ``get``, ``in``, writes, deletes, the node
+cursor, ``locate`` and the anchors all agree on that.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+import yamlrocks
+
+RT = yamlrocks.OPT_ROUND_TRIP
+
+
+def load(text: str, option: int = 0) -> yamlrocks.YAMLRocksDocument:
+    """Load `text` as a round-trip document."""
+    return yamlrocks.loads(text, option=RT | option)
+
+
+# -- Quoted and plain keys --------------------------------------------------------
+
+QUOTED_AND_PLAIN = '"1": a\n1: b\n'
+
+
+def test_a_quoted_and_a_plain_number_are_two_keys():
+    """`d["1"]` reads the quoted key and `d[1]` the plain one, as `to_dict()` does."""
+    doc = load(QUOTED_AND_PLAIN)
+    assert doc.to_dict() == yamlrocks.loads(QUOTED_AND_PLAIN) == {"1": "a", 1: "b"}
+    assert doc["1"] == "a"
+    assert doc[1] == "b"
+    assert doc.get("1") == "a"
+    assert doc.get(1) == "b"
+    assert doc.node["1"].value == "a"
+    assert doc.node[1].value == "b"
+    assert doc.locate(["1"]).value == "a"
+    assert doc.locate([1]).value == "b"
+
+
+def test_writing_a_quoted_key_changes_only_its_own_entry():
+    """Assigning through `"1"` edits the quoted entry and leaves the rest byte-for-byte."""
+    doc = load(QUOTED_AND_PLAIN)
+    doc["1"] = "c"
+    assert doc.to_yaml() == b'"1": c\n1: b\n'
+
+    doc = load(QUOTED_AND_PLAIN)
+    doc[1] = "c"
+    assert doc.to_yaml() == b'"1": a\n1: c\n'
+
+
+def test_deleting_a_quoted_key_removes_only_its_own_entry():
+    """`del d["1"]` removes the quoted entry, `del d[1]` the plain one."""
+    doc = load(QUOTED_AND_PLAIN)
+    del doc["1"]
+    assert doc.to_yaml() == b"1: b\n"
+
+    doc = load(QUOTED_AND_PLAIN)
+    del doc[1]
+    assert doc.to_yaml() == b'"1": a\n'
+
+
+def test_a_nested_view_tells_quoted_and_plain_keys_apart():
+    """A view addresses its keys by value too, on reads and writes."""
+    text = 'top: x\nm:\n  "1": a  # quoted\n  1: b  # plain\nend: y\n'
+    doc = load(text)
+    assert doc["m"]["1"] == "a"
+    assert doc["m"][1] == "b"
+    assert "1" in doc["m"]
+    assert 1 in doc["m"]
+
+    doc["m"][1] = "c"
+    assert doc.to_yaml() == text.replace("1: b", "1: c").encode()
+
+
+def test_a_view_stays_on_the_entry_it_was_taken_from():
+    """A view of the quoted key's value keeps reading that value, not the plain key's."""
+    doc = load('"1": {x: a}\n1: {x: b}\n')
+    quoted = doc["1"]
+    plain = doc[1]
+    assert quoted["x"] == "a"
+    assert plain["x"] == "b"
+
+    plain["x"] = "c"
+    assert quoted["x"] == "a"
+    assert doc.to_dict() == {"1": {"x": "a"}, 1: {"x": "c"}}
+
+
+def test_a_plain_number_key_is_not_its_string():
+    """`1: one` is the key `1`: `1 in d`, the cursor reaches it, and `"1"` does not."""
+    doc = load("1: one\n")
+    assert 1 in doc
+    assert "1" not in doc
+    assert doc.node[1].value == "one"
+    with pytest.raises(KeyError):
+        doc.node["1"]
+    with pytest.raises(KeyError):
+        doc["1"]
+    assert doc.locate(["1"]) is None
+
+
+def test_a_single_quoted_key_is_the_same_string_as_a_double_quoted_one():
+    """The quoting style does not change which string a key is."""
+    doc = load("'k': a\n\"k\": b\nk: c\nz: d\n")
+    assert doc.to_dict() == {"k": "c", "z": "d"}
+    assert doc["k"] == "c"
+    del doc["k"]
+    assert doc.to_yaml() == b"z: d\n"
+
+
+# -- Numbers --------------------------------------------------------------------
+
+
+def test_an_int_and_an_equal_float_are_one_key():
+    """`1` and `1.0` are one key, the last one wins, as in `to_dict()`."""
+    doc = load("1: a\n1.0: b\n1.5: c\n")
+    assert doc.to_dict() == {1: "b", 1.5: "c"}
+    assert doc[1] == doc[1.0] == "b"
+    assert doc[1.5] == "c"
+    assert 1.0 in doc
+    assert 2 not in doc
+    assert doc.node[1].value == "b"
+
+    doc[1] = "d"
+    assert doc.to_yaml() == b"1: a\n1.0: d\n1.5: c\n"
+
+
+def test_a_string_lookup_does_not_reach_a_float_key():
+    """`"1.5"` is not the float key `1.5`."""
+    doc = load("1.5: a\n")
+    assert "1.5" not in doc
+    assert doc.get("1.5") is None
+    assert doc[1.5] == "a"
+
+
+def test_true_is_the_key_one():
+    """`True == 1` in Python, so the key `1` answers to `True` too."""
+    doc = load("1: a\n")
+    assert True in doc
+    assert doc[True] == "a"
+
+
+def test_a_nan_key_is_never_found():
+    """A NaN equals nothing, so it is never found, as in a `dict`."""
+    doc = load(".nan: a\n")
+    assert float("nan") not in doc
+    assert doc.get(float("nan")) is None
+
+
+# -- Booleans under each schema --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "option"),
+    [("%YAML 1.1\n---\nyes: 1\n", 0), ("yes: 1\n", yamlrocks.OPT_YAML_1_1)],
+)
+def test_yes_is_true_under_yaml_1_1(text: str, option: int):
+    """Under 1.1, `yes` is the key `True`, not the string `"yes"`."""
+    doc = load(text, option)
+    assert doc.to_dict() == {True: 1}
+    assert True in doc
+    assert "yes" not in doc
+    assert doc[True] == 1
+    assert doc.node[True].value == 1
+    assert doc.locate([True]).value == 1
+
+
+def test_yes_is_a_string_under_yaml_1_2():
+    """Under the 1.2 default, `yes` is the string `"yes"`, not `True`."""
+    doc = load("yes: 1\n")
+    assert doc.to_dict() == {"yes": 1}
+    assert "yes" in doc
+    assert True not in doc
+    assert doc["yes"] == 1
+
+
+# -- Null keys --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("spelling", ["~", "null", "Null"])
+def test_a_null_key_is_none(spelling: str):
+    """Every spelling of a null key is the key `None`, on every path."""
+    doc = load(f"{spelling}: 1\nb: 2\n")
+    assert doc.to_dict() == {None: 1, "b": 2}
+    assert None in doc
+    assert doc[None] == 1
+    assert doc.get(None) == 1
+    assert doc.node[None].value == 1
+    assert spelling not in doc
+
+    doc[None] = 5
+    assert doc.to_yaml() == f"{spelling}: 5\nb: 2\n".encode()
+
+    del doc[None]
+    assert doc.to_yaml() == b"b: 2\n"
+
+
+def test_an_empty_key_is_none():
+    """An empty explicit key reads as `None`, and is found as one."""
+    doc = load("? \n: 1\n")
+    assert doc.to_dict() == {None: 1}
+    assert None in doc
+    assert doc.node[None].value == 1
+
+
+# -- Unhashable keys ---------------------------------------------------------------
+
+
+def test_a_list_key_is_refused_on_write():
+    """A write keyed by a list raises `TypeError` and writes nothing."""
+    doc = load("a: 1\n")
+    with pytest.raises(TypeError, match="unhashable type: 'list'"):
+        doc[["a"]] = 1
+    with pytest.raises(TypeError, match="unhashable type: 'dict'"):
+        doc[{"a": 1}] = 1
+    assert doc.to_yaml() == b"a: 1\n"
+
+
+def test_a_list_key_is_refused_on_a_nested_write():
+    """A view refuses a list key the same way."""
+    doc = load("m: {a: 1}\n")
+    with pytest.raises(TypeError, match="unhashable"):
+        doc["m"][["a"]] = 1
+    assert doc.to_yaml() == b"m: {a: 1}\n"
+
+
+def test_a_list_key_is_never_found():
+    """No entry answers to a list key, so a read misses it."""
+    doc = load("? [a]\n: 1\n")
+    with pytest.raises(KeyError):
+        doc[["a"]]
+    assert ["a"] not in doc
+    assert doc.get(["a"], "default") == "default"
+
+
+# -- Anchors on a repeated key ----------------------------------------------------
+
+SHADOWED_ANCHOR = "base: &x {v: 1}\nbase: {v: 2}\nref: *x\n"
+
+
+def test_an_alias_follows_the_node_its_anchor_is_on():
+    """The cursor follows `*x` to the node `&x` is on, not to the later `base`."""
+    doc = load(SHADOWED_ANCHOR)
+    assert yamlrocks.loads(SHADOWED_ANCHOR) == {"base": {"v": 2}, "ref": {"v": 1}}
+    assert doc.to_dict() == {"base": {"v": 2}, "ref": {"v": 1}}
+    assert doc.node["ref"]["v"].value == 1
+    assert doc.node["ref"].target["v"].value == 1
+
+
+def test_the_anchors_map_holds_the_anchored_node():
+    """`d.anchors["x"]` is the shadowed node carrying `&x`, and its aliases point back."""
+    doc = load(SHADOWED_ANCHOR)
+    anchored = doc.anchors["x"]
+    assert anchored.anchor == "x"
+    assert anchored["v"].value == 1
+    assert anchored.line == 1
+    assert [alias.line for alias in anchored.aliases] == [3]
+
+
+def test_editing_through_an_alias_edits_the_anchored_node():
+    """A value set through the alias lands on the anchored node and nowhere else."""
+    doc = load(SHADOWED_ANCHOR)
+    doc.node["ref"]["v"].value = 3
+    assert doc.to_yaml() == b"base: &x {v: 3}\nbase: {v: 2}\nref: *x\n"
+    assert doc.to_dict() == {"base": {"v": 2}, "ref": {"v": 3}}
+
+
+def test_the_effective_entry_is_still_the_last_one():
+    """Item access on a repeated key still reads and writes the last entry."""
+    doc = load(SHADOWED_ANCHOR)
+    assert doc["base"]["v"] == 2
+    doc["base"]["v"] = 4
+    assert doc.to_yaml() == b"base: &x {v: 1}\nbase: {v: 4}\nref: *x\n"

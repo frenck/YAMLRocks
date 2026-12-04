@@ -4,6 +4,7 @@ pub mod composer;
 pub mod data_rules;
 pub mod document;
 pub mod emit;
+pub(crate) mod key;
 pub mod tree;
 pub mod upgrade;
 pub(crate) mod value;

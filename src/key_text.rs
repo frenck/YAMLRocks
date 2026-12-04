@@ -184,7 +184,7 @@ fn write_key(text: &mut KeyText, key: &YamlNode, aliases: Option<Aliases<'_, '_>
 
 /// How a document's scalars read: the schema they resolve under, and whether
 /// a plain timestamp is a date or datetime rather than a string.
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Reading {
     pub(crate) schema: Schema,
     pub(crate) resolve_timestamps: bool,

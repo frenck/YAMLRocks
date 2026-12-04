@@ -1,0 +1,373 @@
+//! Mapping key identity on the round-trip AST.
+//!
+//! A round-trip document addresses a mapping entry by its key, and that key
+//! has to be the same key `to_dict()` and `loads` see: the scalar's value as
+//! the document's schema reads it, not its source text. So `"1"` and `1` are
+//! two keys, `yes` is `True` under YAML 1.1, `~`, `null` and an empty key are
+//! all `None`, and `1`, `1.0` and `true` (under 1.1) are one key, as they are
+//! in a Python `dict`. A custom tag does not change a key's identity, since
+//! `to_dict()` drops it too.
+//!
+//! [`KeyId`] is that identity, owned, so a path into the tree can hold it.
+//! [`KeyId::matches`] compares it with a key node in place: the common case,
+//! a string key compared with keys of other spellings, decides on the source
+//! text alone and never allocates.
+//!
+//! The duplicate-key check signs keys its own way (the composer's
+//! `KeySigner`): it interns signatures for one compose, and a custom tag is
+//! part of the key there, as the fast decoder's warning sees it. A lookup
+//! needs neither, so the two stay apart.
+
+use crate::key_text::Reading;
+use crate::resolver::{ResolvedValue, ScalarKind};
+use crate::roundtrip::value::plain_timestamp;
+use crate::roundtrip::{YamlNode, YamlNodeKind};
+use crate::scanner::ScalarStyle;
+
+/// The identity of a scalar mapping key, as `to_dict()` would key it.
+///
+/// Equality follows Python's `==` on the converted keys: a bool, an int and
+/// an integral float are one number, so they are folded into one form when
+/// the identity is built. What is left of a float (a fraction, an infinity,
+/// a NaN) is kept by its bits, which makes a NaN key equal to itself: a path
+/// can then still address the entry it sits in, where Python could not look
+/// it up at all.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum KeyId {
+    /// A key that reads as `None`.
+    Null,
+    /// A key that reads as a string.
+    Str(String),
+    /// A number that fits an `i64`, a bool included.
+    Int(i64),
+    /// An integer outside the `i64` range, as its exact decimal text.
+    BigInt(String),
+    /// A float that is not a whole number in the `i64` range, by its bits.
+    Float(u64),
+    /// A plain timestamp read as a date or datetime, by its ISO text.
+    Timestamp(String),
+}
+
+/// A key node as it reads, borrowing a string key's text from the node so a
+/// comparison with it allocates nothing.
+enum KeyRead<'a> {
+    Str(&'a str),
+    Other(KeyId),
+}
+
+impl KeyId {
+    /// The identity of the mapping key `node` under `reading`, or `None` for a
+    /// key that has none of its own: a collection, or an alias.
+    pub(crate) fn of(node: &YamlNode, reading: Reading) -> Option<Self> {
+        Some(match read(node, reading)? {
+            KeyRead::Str(text) => Self::Str(text.to_owned()),
+            KeyRead::Other(id) => id,
+        })
+    }
+
+    /// The identity of a resolved scalar value.
+    fn of_resolved(value: ResolvedValue) -> Self {
+        match value {
+            ResolvedValue::Null => Self::Null,
+            ResolvedValue::Bool(value) => Self::Int(i64::from(value)),
+            ResolvedValue::Int(value) => Self::Int(value),
+            ResolvedValue::BigInt(digits) => Self::BigInt(digits),
+            ResolvedValue::Float(value) => Self::of_float(value),
+            ResolvedValue::String(text) => Self::Str(text),
+        }
+    }
+
+    /// The identity of a float: a whole number is the integer it equals.
+    pub(crate) fn of_float(value: f64) -> Self {
+        if !value.is_finite() || value.fract() != 0.0 {
+            return Self::Float(value.to_bits());
+        }
+
+        // The `i64` range is [-2^63, 2^63), exactly representable at both ends.
+        if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value) {
+            // A negative zero is the integer zero, as `-0.0 == 0` in Python.
+            #[allow(clippy::cast_possible_truncation)]
+            return Self::Int(value as i64);
+        }
+
+        // Formatting a whole float with no decimals writes its exact digits,
+        // the same text the resolver keeps for an integer that large.
+        Self::BigInt(format!("{value:.0}"))
+    }
+
+    /// Whether the mapping key `key` has this identity under `reading`.
+    pub(crate) fn matches(&self, key: &YamlNode, reading: Reading) -> bool {
+        match self {
+            Self::Str(text) => reads_as_str(key, text, reading),
+            _ => matches!(read(key, reading), Some(KeyRead::Other(other)) if *self == other),
+        }
+    }
+}
+
+/// Whether the mapping key `key` reads as the string `text` under `reading`:
+/// [`KeyId::matches`] for a string, borrowing it instead of owning it, so a
+/// lookup by a Python `str` allocates nothing.
+pub(crate) fn reads_as_str(key: &YamlNode, text: &str, reading: Reading) -> bool {
+    // A lookup by string compares with every key of the mapping, and only a
+    // key spelled the same can be that string (or a merge key, which reads as
+    // `<<` whatever it is spelled). So every other spelling is out before
+    // anything is resolved.
+    if let YamlNodeKind::Scalar(lexeme, _) = &key.kind {
+        if lexeme != text && text != "<<" {
+            return false;
+        }
+    }
+
+    matches!(read(key, reading), Some(KeyRead::Str(other)) if other == text)
+}
+
+/// The position of the last key of `pairs` that reads as the string `text`
+/// under `reading`, the entry `to_dict()` keeps for it.
+///
+/// This is the hot loop of a lookup by `str`, so it compares spellings alone
+/// and resolves only a key spelled `text`. Only two strings can be read from
+/// a key spelled otherwise: `<<` (a merge key, however it is tagged) and the
+/// empty string (an empty key tagged `!!str`), which take the full check.
+pub(crate) fn last_reading_as_str(
+    pairs: &[(YamlNode, YamlNode)],
+    text: &str,
+    reading: Reading,
+) -> Option<usize> {
+    if text.is_empty() || text == "<<" {
+        return pairs
+            .iter()
+            .rposition(|(key, _)| reads_as_str(key, text, reading));
+    }
+
+    pairs.iter().rposition(|(key, _)| {
+        matches!(&key.kind, YamlNodeKind::Scalar(lexeme, _) if lexeme == text)
+            && reads_as_str(key, text, reading)
+    })
+}
+
+/// How the mapping key `node` reads under `reading`, the way the value
+/// conversion behind `to_dict()` reads it. `None` for a collection or an
+/// alias, which has no identity of its own here.
+fn read(node: &YamlNode, reading: Reading) -> Option<KeyRead<'_>> {
+    let tag = node.resolved_tag();
+    match &node.kind {
+        YamlNodeKind::Scalar(text, style) => {
+            if let Some(timestamp) = plain_timestamp(text, *style, tag, reading.resolve_timestamps)
+            {
+                return Some(KeyRead::Other(KeyId::Timestamp(timestamp.to_iso())));
+            }
+
+            Some(match reading.schema.classify(text, *style, tag) {
+                ScalarKind::Str => KeyRead::Str(text),
+                ScalarKind::Merge => KeyRead::Str("<<"),
+                ScalarKind::Null => KeyRead::Other(KeyId::Null),
+                ScalarKind::Bool(value) => KeyRead::Other(KeyId::Int(i64::from(value))),
+                ScalarKind::Int(value) => KeyRead::Other(KeyId::Int(value)),
+                ScalarKind::Float(value) => KeyRead::Other(KeyId::of_float(value)),
+                // Only the full resolve has the digits, and only for this
+                // rare kind is it worth the allocation.
+                ScalarKind::BigInt => KeyRead::Other(KeyId::of_resolved(
+                    reading.schema.resolve(text, *style, tag),
+                )),
+            })
+        }
+        // An empty key is null unless a tag says otherwise (`? !!str` is the
+        // empty string), as the value conversion reads it.
+        YamlNodeKind::Null => Some(match tag {
+            Some(tag) => {
+                match KeyId::of_resolved(reading.schema.resolve("", ScalarStyle::Plain, Some(tag)))
+                {
+                    KeyId::Str(text) if text.is_empty() => KeyRead::Str(""),
+                    id => KeyRead::Other(id),
+                }
+            }
+            None => KeyRead::Other(KeyId::Null),
+        }),
+        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) | YamlNodeKind::Alias(_) => None,
+    }
+}
+
+/// How a path step finds one entry of a mapping by its key: the identity of
+/// the key, read under the document's [`Reading`], and how many later entries
+/// with that same key to pass over first.
+///
+/// A mapping can repeat a key. `to_dict()` keeps the last entry, so a step
+/// made from a lookup passes over none and lands where `to_dict()` reads. An
+/// earlier repeat is still a node of its own, which can carry an anchor that
+/// an alias refers to, so a step to it counts the repeats after it. Counting
+/// from the end keeps the step on its entry when a key is added or a
+/// different key is removed.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct KeyStep {
+    pub(crate) id: KeyId,
+    pub(crate) reading: Reading,
+    pub(crate) shadowed: usize,
+}
+
+impl KeyStep {
+    /// The step to the entry keyed by `key`, when no later entry of its
+    /// mapping has the same key: the entry a lookup finds, so there is
+    /// nothing to count. `None` when the key has no identity.
+    pub(crate) fn last(key: &YamlNode, reading: Reading) -> Option<Self> {
+        Some(Self {
+            id: KeyId::of(key, reading)?,
+            reading,
+            shadowed: 0,
+        })
+    }
+
+    /// The step to the entry at `position` of `pairs`, or `None` when its key
+    /// has no identity (a collection or an alias key) or there is no such
+    /// entry.
+    pub(crate) fn to(
+        pairs: &[(YamlNode, YamlNode)],
+        position: usize,
+        reading: Reading,
+    ) -> Option<Self> {
+        let id = KeyId::of(&pairs.get(position)?.0, reading)?;
+        let shadowed = pairs[position + 1..]
+            .iter()
+            .filter(|(key, _)| id.matches(key, reading))
+            .count();
+        Some(Self {
+            id,
+            reading,
+            shadowed,
+        })
+    }
+
+    /// The position in `pairs` of the entry this step lands on.
+    pub(crate) fn position(&self, pairs: &[(YamlNode, YamlNode)]) -> Option<usize> {
+        // Nearly every step is a string key with nothing to pass over, and
+        // every path is followed again on each access, so that case takes
+        // the lookup's own fast loop.
+        if let (KeyId::Str(text), 0) = (&self.id, self.shadowed) {
+            return last_reading_as_str(pairs, text, self.reading);
+        }
+
+        pairs
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, (key, _))| self.id.matches(key, self.reading))
+            .nth(self.shadowed)
+            .map(|(position, _)| position)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reads_as_str, KeyId, KeyStep};
+    use crate::key_text::Reading;
+    use crate::resolver::Schema;
+    use crate::roundtrip::composer::compose;
+    use crate::roundtrip::{YamlNode, YamlNodeKind};
+
+    fn pairs_of(src: &str) -> Vec<(YamlNode, YamlNode)> {
+        let roots = compose(src).expect("compose");
+        match &roots[0].kind {
+            YamlNodeKind::Mapping(pairs) => pairs.clone(),
+            other => panic!("not a mapping: {other:?}"),
+        }
+    }
+
+    fn reading(schema: Schema) -> Reading {
+        Reading {
+            schema,
+            resolve_timestamps: false,
+        }
+    }
+
+    fn ids(src: &str, schema: Schema) -> Vec<Option<KeyId>> {
+        pairs_of(src)
+            .iter()
+            .map(|(key, _)| KeyId::of(key, reading(schema)))
+            .collect()
+    }
+
+    #[test]
+    fn quoted_and_plain_numbers_are_different_keys() {
+        let keys = ids("\"1\": a\n1: b\n", Schema::Yaml12);
+        assert_eq!(keys[0], Some(KeyId::Str("1".into())));
+        assert_eq!(keys[1], Some(KeyId::Int(1)));
+    }
+
+    #[test]
+    fn numbers_fold_as_python_compares_them() {
+        let keys = ids("1: a\n1.0: b\n0x1: c\n-0.0: d\n1.5: e\n", Schema::Yaml12);
+        assert_eq!(keys[0], keys[1]);
+        assert_eq!(keys[0], keys[2]);
+        assert_eq!(keys[3], Some(KeyId::Int(0)));
+        assert_eq!(keys[4], Some(KeyId::of_float(1.5)));
+    }
+
+    #[test]
+    fn booleans_follow_the_schema() {
+        assert_eq!(ids("yes: a\n", Schema::Yaml11)[0], Some(KeyId::Int(1)));
+        assert_eq!(
+            ids("yes: a\n", Schema::Yaml12)[0],
+            Some(KeyId::Str("yes".into()))
+        );
+    }
+
+    #[test]
+    fn every_spelling_of_null_is_one_key() {
+        let keys = ids("~: a\nnull: b\n? \n: c\n", Schema::Yaml12);
+        assert!(keys.iter().all(|key| *key == Some(KeyId::Null)));
+    }
+
+    #[test]
+    fn a_collection_or_alias_key_has_no_identity() {
+        let keys = ids("? [a]\n: 1\n&k x: 2\n*k : 3\n", Schema::Yaml12);
+        assert_eq!(keys, vec![None, Some(KeyId::Str("x".into())), None]);
+    }
+
+    #[test]
+    fn a_huge_whole_float_is_the_integer_it_equals() {
+        let keys = ids(
+            "18446744073709551616: a\n1.8446744073709551616e19: b\n",
+            Schema::Yaml12,
+        );
+        assert_eq!(keys[0], Some(KeyId::BigInt("18446744073709551616".into())));
+        assert_eq!(keys[0], keys[1]);
+    }
+
+    #[test]
+    fn a_key_reads_as_a_string_only_where_the_document_reads_it_as_one() {
+        let pairs = pairs_of("yes: 1\n'yes': 2\n1: 3\n2024-01-02: 4\n<<: {}\n!!str 5: 6\n");
+        let reads = |position: usize, text: &str, schema: Schema, resolve_timestamps: bool| {
+            let reading = Reading {
+                schema,
+                resolve_timestamps,
+            };
+            reads_as_str(&pairs[position].0, text, reading)
+        };
+
+        assert!(reads(0, "yes", Schema::Yaml12, false));
+        assert!(!reads(0, "yes", Schema::Yaml11, false));
+        assert!(reads(1, "yes", Schema::Yaml11, false));
+        assert!(!reads(2, "1", Schema::Yaml12, false));
+        assert!(reads(3, "2024-01-02", Schema::Yaml12, false));
+        assert!(!reads(3, "2024-01-02", Schema::Yaml12, true));
+        assert!(reads(4, "<<", Schema::Yaml12, false));
+        assert!(reads(5, "5", Schema::Yaml12, false));
+        assert!(!reads(5, "6", Schema::Yaml12, false));
+    }
+
+    #[test]
+    fn a_step_counts_the_repeats_after_its_entry() {
+        let pairs = pairs_of("a: 1\nb: 2\na: 3\n1: 4\n\"a\": 5\n");
+        let reading = reading(Schema::Yaml12);
+
+        let first = KeyStep::to(&pairs, 0, reading).unwrap();
+        assert_eq!(first.shadowed, 2);
+        assert_eq!(first.position(&pairs), Some(0));
+
+        let last = KeyStep::to(&pairs, 4, reading).unwrap();
+        assert_eq!(last.shadowed, 0);
+        assert_eq!(last.position(&pairs), Some(4));
+
+        let number = KeyStep::to(&pairs, 3, reading).unwrap();
+        assert_eq!(number.position(&pairs), Some(3));
+    }
+}

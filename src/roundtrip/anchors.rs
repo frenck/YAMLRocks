@@ -11,6 +11,7 @@
 //! alone cannot say which node an alias refers to. [`AnchorIndex`] answers that
 //! per alias, and every read path resolves aliases through it.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use crate::key_text::Reading;
@@ -348,12 +349,13 @@ fn detached_clone_budgeted_inner(
 /// the expansion is bounded separately by [`MAX_ALIAS_NODES`].
 const MAX_ALIAS_DEPTH: usize = 100;
 
-/// Total nodes all anchor expansions in one document may produce, the bound that
+/// Total nodes the anchor expansions of one read may produce, the bound that
 /// actually stops an alias bomb (an exponential blowup the per-hop depth cap
-/// cannot catch). It is a single budget shared across every anchor, so a bomb
-/// spread over many anchors cannot multiply past it. Set far above any real
-/// round-trip document (config-sized, not bulk data) and below the fast path's
-/// `MAX_NODES`, because a round-trip `YamlNode` is much heavier than a `Value`.
+/// cannot catch). It is a single budget shared across every anchor the read
+/// expands (see [`AnchorMap`]), so a bomb spread over many anchors cannot
+/// multiply past it. Set far above any real round-trip document (config-sized,
+/// not bulk data) and below the fast path's `MAX_NODES`, because a round-trip
+/// `YamlNode` is much heavier than a `Value`.
 const MAX_ALIAS_NODES: usize = 1_000_000;
 
 /// What one round of alias expansion may still spend, and whether it ran out.
@@ -381,6 +383,12 @@ impl ExpansionLimits {
         }
         self.nodes_left -= 1;
         true
+    }
+}
+
+impl Default for ExpansionLimits {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -938,37 +946,98 @@ impl<'a> AnchorIndex<'a> {
     }
 }
 
-/// Every anchor definition of a document expanded to an alias-free clone,
-/// together with which definition each alias refers to. The AST-to-Python
-/// conversions resolve `*alias` nodes against it, so an alias reads as the
-/// value of the nearest `&anchor` before it.
+/// The anchors of a document, indexed and expanded only as far as a read
+/// needs them. The AST-to-Python conversions resolve `*alias` nodes against
+/// it, so an alias reads as the value of the nearest `&anchor` before it.
+///
+/// A map lives for one read (one `doc[key]`, one `to_dict`, one `.value`).
+/// Most reads never meet an anchor or an alias, so the [`AnchorIndex`] is
+/// built the first time one turns up, and a definition is expanded to an
+/// alias-free clone the first time an alias resolves to it. A read so pays for
+/// what it reaches, not for every anchor in the document, and an alias bomb
+/// nobody reads cannot use up the node budget an alias that is read needs.
 #[derive(Default)]
 pub struct AnchorMap<'a> {
-    index: AnchorIndex<'a>,
-    /// The expansion of every definition in `index`, by [`DefinitionId`].
-    expanded: Vec<YamlNode>,
-    /// Each node inside `expanded` that is a copy of a redefined name's
+    /// The document roots the anchors are looked up in.
+    roots: &'a [YamlNode],
+    /// The index of `roots` and room for its expansions, built on first use.
+    indexed: OnceCell<Indexed<'a>>,
+    /// The budget every expansion of this map draws from. Shared, so a bomb
+    /// cannot escape it by spreading its expansion over many anchors.
+    limits: RefCell<ExpansionLimits>,
+    /// Each node inside an expansion that is a copy of a redefined name's
     /// definition, to that definition. A copy carries at most the anchor name,
     /// which for a redefined name does not say which definition it is.
-    /// Addresses are stable: `expanded` is filled to its reserved size and
-    /// never changed after that.
-    redefined_copies: HashMap<*const YamlNode, DefinitionId>,
-    /// Whether an alias limit cut the expansion of each definition short, by
-    /// [`DefinitionId`]. See [`AnchorMap::expansion_is_whole`].
-    cut_short: Vec<bool>,
+    redefined_copies: RefCell<HashMap<*const YamlNode, DefinitionId>>,
 }
 
-impl AnchorMap<'_> {
+/// The part of an [`AnchorMap`] that is built on first use.
+struct Indexed<'a> {
+    index: AnchorIndex<'a>,
+    /// The expansion of each definition in `index` an alias resolved so far,
+    /// by [`DefinitionId`]. Boxed, so a definition no alias reaches costs a
+    /// pointer, not a node. The vector never grows, so an expansion keeps its
+    /// address while the map lives: [`AnchorMap::resolve`] hands out
+    /// references into it, and `redefined_copies` records addresses of nodes
+    /// inside it.
+    expansions: Vec<OnceCell<Box<Expansion>>>,
+}
+
+/// One definition expanded by an [`AnchorMap`].
+struct Expansion {
+    /// The alias-free clone of the definition.
+    node: YamlNode,
+    /// Whether no alias limit cut the expansion short.
+    whole: bool,
+}
+
+impl<'a> AnchorMap<'a> {
     /// A map with no anchors, for converting a node outside any document.
     pub fn empty() -> Self {
         Self::default()
     }
 
+    /// The index and expansions, built the first time they are needed.
+    fn indexed(&self) -> &Indexed<'a> {
+        self.indexed.get_or_init(|| {
+            let index = AnchorIndex::build(self.roots);
+            let expansions = std::iter::repeat_with(OnceCell::new)
+                .take(index.definitions.len())
+                .collect();
+            Indexed { index, expansions }
+        })
+    }
+
     /// The definition the alias node `alias` refers to, and that definition's
     /// alias-free expansion.
     pub(crate) fn resolve(&self, alias: &YamlNode) -> Option<(DefinitionId, &YamlNode)> {
-        let id = self.index.resolve(alias)?;
-        Some((id, &self.expanded[id]))
+        if !matches!(alias.kind, YamlNodeKind::Alias(_)) {
+            return None;
+        }
+
+        let id = self.indexed().index.resolve(alias)?;
+        Some((id, &self.expansion(id).node))
+    }
+
+    /// The expansion of `definition`, made on first use.
+    fn expansion(&self, definition: DefinitionId) -> &Expansion {
+        let Indexed { index, expansions } = self.indexed();
+        expansions[definition].get_or_init(|| {
+            let original = index.definitions[definition];
+            let mut limits = self.limits.borrow_mut();
+            limits.cut_short = false;
+            let node = expand_aliases(original, index, 0, &mut limits);
+            let whole = !limits.cut_short;
+
+            // A cut expansion has a null where its definition has content, so
+            // no copy in it can be trusted to be its definition. A whole one
+            // is walked.
+            if whole && !index.redefined.is_empty() {
+                let mut copies = self.redefined_copies.borrow_mut();
+                record_redefined_copies(original, &node, index, &mut copies);
+            }
+            Box::new(Expansion { node, whole })
+        })
     }
 
     /// The definition `node` itself is. `node` is a node of the document or of
@@ -976,14 +1045,20 @@ impl AnchorMap<'_> {
     /// inside an expansion is that definition too, so converting it yields the
     /// one object every alias of the definition shares.
     pub(crate) fn definition_of(&self, node: &YamlNode) -> Option<DefinitionId> {
-        if let Some(id) = self.index.definition_of(node) {
-            return Some(id);
+        // Every node of a conversion is asked, and most carry no anchor: those
+        // never need the index.
+        if node.anchor.is_some() {
+            if let Some(id) = self.indexed().index.definition_of(node) {
+                return Some(id);
+            }
         }
-        // Empty unless a name is redefined, so the common case stops here.
-        if self.redefined_copies.is_empty() {
+
+        // Empty unless an expansion copied a redefined name's definition.
+        let copies = self.redefined_copies.borrow();
+        if copies.is_empty() {
             return None;
         }
-        self.redefined_copies.get(&node_address(node)).copied()
+        copies.get(&node_address(node)).copied()
     }
 
     /// Whether the expansion of `definition` holds its whole value. An
@@ -992,53 +1067,41 @@ impl AnchorMap<'_> {
     /// share the object built from it, so a bomb is converted once. But the
     /// definition converted from the document is whole, and must then be
     /// built on its own instead of reusing what an alias left in the cache.
+    ///
+    /// A definition no alias has resolved yet has no expansion to be cut, so
+    /// it counts as whole: whatever the cache holds for it was built from the
+    /// document.
     pub(crate) fn expansion_is_whole(&self, definition: DefinitionId) -> bool {
-        !self.cut_short[definition]
+        self.indexed().expansions[definition]
+            .get()
+            .is_none_or(|expansion| expansion.whole)
     }
 
-    /// How many definitions the map holds an expansion of.
+    /// Whether the map has built its index yet.
+    #[cfg(test)]
+    fn is_indexed(&self) -> bool {
+        self.indexed.get().is_some()
+    }
+
+    /// How many definitions the map holds an expansion of so far.
     #[cfg(test)]
     fn expanded_len(&self) -> usize {
-        self.expanded.len()
+        self.indexed()
+            .expansions
+            .iter()
+            .filter(|expansion| expansion.get().is_some())
+            .count()
     }
 }
 
-/// Collect every `&anchor` definition in `nodes` to an alias-free clone of its
-/// node, so `*alias` access resolves to the value it refers to (instead of
-/// `None`). Aliases inside the anchored nodes are expanded too, which also
-/// breaks any cycle, so the expanded values never contain aliases.
+/// The anchors of `nodes`, so `*alias` access resolves to the value it refers
+/// to (instead of `None`). Nothing is indexed or expanded yet: see
+/// [`AnchorMap`]. An expansion has aliases inside it expanded too, which also
+/// breaks any cycle, so it never contains aliases.
 pub fn build_anchor_map(nodes: &[YamlNode]) -> AnchorMap<'_> {
-    let index = AnchorIndex::build(nodes);
-    // One set of limits shared across all definitions: a bomb cannot escape
-    // the node budget by spreading its expansion over many anchors.
-    let mut limits = ExpansionLimits::new();
-    let mut expanded = Vec::with_capacity(index.definitions.len());
-    let mut cut_short = Vec::with_capacity(index.definitions.len());
-    for definition in &index.definitions {
-        limits.cut_short = false;
-        expanded.push(expand_aliases(definition, &index, 0, &mut limits));
-        cut_short.push(limits.cut_short);
-    }
-
-    // A cut expansion has a null where its definition has content, so no copy
-    // in it can be trusted to be its definition. A whole one is walked.
-    let mut redefined_copies = HashMap::new();
-    if !index.redefined.is_empty() {
-        let whole = index
-            .definitions
-            .iter()
-            .zip(&expanded)
-            .zip(&cut_short)
-            .filter(|(_, cut)| !**cut);
-        for ((definition, expansion), _) in whole {
-            record_redefined_copies(definition, expansion, &index, &mut redefined_copies);
-        }
-    }
     AnchorMap {
-        index,
-        expanded,
-        redefined_copies,
-        cut_short,
+        roots: nodes,
+        ..AnchorMap::default()
     }
 }
 
@@ -1415,8 +1478,7 @@ mod tests {
         // depth cap remains as defense-in-depth for a cycle constructed directly:
         // build one by hand and confirm expansion terminates rather than recursing
         // forever. The larger alias-bomb class is bounded by the shared node budget
-        // in `build_anchor_map`, not exercised here because it would allocate up to
-        // that budget.
+        // of an `AnchorMap`, see the alias bomb tests below.
         let zero = Span {
             file_id: 0,
             line: 0,
@@ -1436,6 +1498,11 @@ mod tests {
         node.anchor = Some("x".to_owned());
         let map = build_anchor_map(std::slice::from_ref(&node));
         assert_eq!(map.definition_of(&node), Some(0));
+        let YamlNodeKind::Mapping(pairs) = &node.kind else {
+            unreachable!()
+        };
+        let (definition, _) = map.resolve(&pairs[0].1).expect("alias resolves");
+        assert!(!map.expansion_is_whole(definition));
         assert_eq!(map.expanded_len(), 1);
 
         // And the composer refuses the same structure from a document.
@@ -1459,5 +1526,85 @@ mod tests {
             expand_aliases(&alias, &refs, 0, &mut limits).kind,
             YamlNodeKind::Null
         ));
+    }
+
+    /// A billion laughs: `levels` anchors, each a sequence of nine aliases of
+    /// the one before, the first nine scalars. The last one expands to 9^levels
+    /// nodes.
+    fn billion_laughs(levels: usize) -> String {
+        let mut source = format!("a0: &a0 [{}]\n", ["x"; 9].join(", "));
+        for level in 1..levels {
+            let alias = format!("*a{}", level - 1);
+            source.push_str(&format!(
+                "a{level}: &a{level} [{}]\n",
+                vec![alias; 9].join(", ")
+            ));
+        }
+        source
+    }
+
+    #[test]
+    fn anchor_map_indexes_and_expands_nothing_until_needed() {
+        let r = roots(&format!("{}z: 1\n", billion_laughs(9)));
+        let map = build_anchor_map(&r);
+
+        // A node without an anchor needs no index to tell it is no definition.
+        assert_eq!(map.definition_of(at(&r, &[key("z")])), None);
+        assert!(map.resolve(at(&r, &[key("z")])).is_none());
+        assert!(!map.is_indexed());
+
+        // A definition converted from the document has no expansion to be cut.
+        assert!((0..9).all(|definition| map.expansion_is_whole(definition)));
+        assert_eq!(map.expanded_len(), 0);
+
+        let (_, expansion) = map
+            .resolve(at(&r, &[key("a1"), PathSeg::Index(0)]))
+            .expect("alias resolves");
+        assert!(matches!(expansion.kind, YamlNodeKind::Sequence(_)));
+        assert_eq!(map.expanded_len(), 1);
+    }
+
+    #[test]
+    fn an_unread_alias_bomb_does_not_spend_the_budget() {
+        let r = roots(&format!("{}ok: &o {{v: 1}}\nr: *o\n", billion_laughs(9)));
+        let map = build_anchor_map(&r);
+        let (definition, expansion) = map.resolve(at(&r, &[key("r")])).expect("alias resolves");
+        assert!(map.expansion_is_whole(definition));
+        let YamlNodeKind::Mapping(pairs) = &expansion.kind else {
+            panic!("expected a mapping, got {:?}", expansion.kind);
+        };
+        assert_eq!(scalar_text(&pairs[0].1), "1");
+    }
+
+    #[test]
+    fn an_alias_that_reaches_the_bomb_is_cut_short() {
+        let r = roots(&format!("{}top: *a8\n", billion_laughs(9)));
+        let map = build_anchor_map(&r);
+        let (definition, _) = map.resolve(at(&r, &[key("top")])).expect("alias resolves");
+        assert!(!map.expansion_is_whole(definition));
+
+        // The budget is shared by everything this map expands, so the next
+        // alias into the bomb gets nothing at all.
+        let (inner, expansion) = map
+            .resolve(at(&r, &[key("a8"), PathSeg::Index(0)]))
+            .expect("alias resolves");
+        assert!(!map.expansion_is_whole(inner));
+        assert!(matches!(expansion.kind, YamlNodeKind::Null));
+    }
+
+    #[test]
+    fn a_redefined_copy_inside_a_lazy_expansion_is_its_definition() {
+        let r = roots("a: &x 1\ny: &y [&x 2, *x]\nz: *y\n");
+        let map = build_anchor_map(&r);
+        let second = map
+            .definition_of(at(&r, &[key("y"), PathSeg::Index(0)]))
+            .expect("a definition");
+
+        let (_, expansion) = map.resolve(at(&r, &[key("z")])).expect("alias resolves");
+        let YamlNodeKind::Sequence(items) = &expansion.kind else {
+            panic!("expected a sequence");
+        };
+        assert_eq!(scalar_text(&items[1]), "2");
+        assert_eq!(map.definition_of(&items[0]), Some(second));
     }
 }

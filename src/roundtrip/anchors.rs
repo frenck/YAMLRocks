@@ -336,6 +336,9 @@ fn detached_clone_budgeted_inner(
     out.style = node.style;
     out.tag = node.tag.clone();
     out.comments = node.comments.clone();
+    // Keys an edit created share the default span, and their serial is what
+    // tells them apart in the detached copy, as in the original.
+    out.serial = node.serial;
     out
 }
 

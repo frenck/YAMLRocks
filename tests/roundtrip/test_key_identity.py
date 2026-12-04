@@ -501,3 +501,40 @@ def test_a_view_on_a_deleted_key_does_not_reach_a_new_key_of_its_name() -> None:
 
     with pytest.raises(KeyError, match="stale view"):
         view["v"]
+
+
+def test_detaching_keeps_keys_an_edit_added_apart() -> None:
+    """Keys added from Python stay addressable after the alias holding them is detached."""
+    doc = load("base: &x {}\nref: *x\n")
+    doc["base"]["a"] = 1
+    doc["base"]["b"] = 2
+    doc.node["ref"].detach()
+
+    assert doc["ref"]["a"] == 1
+    assert doc["ref"]["b"] == 2
+    assert doc.to_dict() == {"base": {"a": 1, "b": 2}, "ref": {"a": 1, "b": 2}}
+
+
+def test_locate_reads_a_str_subclass_with_an_index_as_a_position() -> None:
+    """A `str` subclass with `__index__` locates a sequence item, as cursor indexing does."""
+
+    class Position(str):
+        def __index__(self) -> int:
+            return 0
+
+    doc = load("- first\n- second\n")
+    located = doc.locate([Position("x")])
+    assert located is not None
+    assert located.value == "first"
+    assert doc.locate(["0"]) is None
+
+
+def test_a_self_containing_list_key_is_refused_as_unhashable() -> None:
+    """A list key that contains itself raises the same `TypeError` as any list key."""
+    key: list[object] = []
+    key.append(key)
+    doc = load("a: 1\n")
+
+    with pytest.raises(TypeError, match="unhashable type: 'list'"):
+        doc[key] = 1
+    assert doc.to_dict() == {"a": 1}

@@ -638,9 +638,16 @@ impl LocateStep {
     /// `__index__`), which can be a mapping key as well as a position.
     fn of(item: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(text) = item.cast::<PyString>() {
+            // A `str` subclass can define `__index__` too, and then it is a
+            // position in a sequence as well, as cursor indexing reads it.
+            let index = if item.is_exact_instance_of::<PyString>() {
+                None
+            } else {
+                index_of(item)?.and_then(|number| number.extract().ok())
+            };
             return Ok(Self {
                 key: Some(KeyId::Str(text.to_str()?.to_owned())),
-                index: None,
+                index,
             });
         }
 
@@ -2653,6 +2660,13 @@ fn new_key_node(
     key: &Bound<'_, PyAny>,
     target: ScalarTarget,
 ) -> PyResult<YamlNode> {
+    // A list or dict is refused before its contents are converted, so a
+    // self-containing one raises the same `TypeError` and not the
+    // converter's nesting limit.
+    if key.is_instance_of::<PyList>() || key.is_instance_of::<PyDict>() {
+        return Err(unhashable_key(key));
+    }
+
     let node = python_to_node(py, key, target)?;
     if matches!(
         node.kind,

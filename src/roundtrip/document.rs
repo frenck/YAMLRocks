@@ -600,10 +600,13 @@ impl YAMLRocksDocument {
         let mut steps = Vec::with_capacity(wanted.len());
         for want in &wanted {
             let step = match &node.kind {
-                YamlNodeKind::Mapping(pairs) => want.key.as_ref().and_then(|key| {
-                    let position = lookup(pairs, key, reading)?;
-                    KeyStep::of(&pairs[position].0, reading).map(PathSeg::Key)
-                }),
+                YamlNodeKind::Mapping(pairs) => want
+                    .keys
+                    .iter()
+                    .find_map(|key| lookup(pairs, key, reading))
+                    .and_then(|position| {
+                        KeyStep::of(&pairs[position].0, reading).map(PathSeg::Key)
+                    }),
                 YamlNodeKind::Sequence(_) => want.index.map(PathSeg::Index),
                 _ => None,
             };
@@ -630,7 +633,8 @@ impl YAMLRocksDocument {
 /// One segment of a `locate()` path, read as both of what it can address:
 /// the mapping key it is, and the sequence position it names.
 struct LocateStep {
-    key: Option<KeyId>,
+    /// Every identity a key equal to the segment can have, tried in order.
+    keys: Vec<KeyId>,
     index: Option<usize>,
 }
 
@@ -647,7 +651,7 @@ impl LocateStep {
                 index_of(item)?.and_then(|number| number.extract().ok())
             };
             return Ok(Self {
-                key: Some(KeyId::Str(text.to_str()?.to_owned())),
+                keys: vec![KeyId::Str(text.to_str()?.to_owned())],
                 index,
             });
         }
@@ -655,32 +659,49 @@ impl LocateStep {
         let Some(number) = index_of(item)? else {
             return Err(not_a_key());
         };
-        let key = match exact_key_id(item) {
-            Some(key) => Some(key),
+        let keys = match exact_key_id(item) {
+            Some(key) => vec![key],
             // The value its `__index__` gives, for an `int` of another kind,
             // and for one too large for that: `[]` compares such an `int`
             // with `==`, which `locate()` has no room for, so it matches by
-            // the hex digits every key written in hex, octal or binary has.
-            None => exact_key_id(number.as_any()).or_else(|| huge_int_key_id(&number)),
+            // the identities a key of that value can have instead.
+            None => match exact_key_id(number.as_any()) {
+                Some(key) => vec![key],
+                None => huge_int_key_ids(&number),
+            },
         };
         Ok(Self {
-            key,
+            keys,
             index: number.extract().ok(),
         })
     }
 }
 
-/// The key identity of an `int` too large for [`exact_key_id`]: its hex
-/// digits. It matches a key written in hex, octal, binary or a decimal short
-/// enough to have a hex identity, but not a decimal longer than that (which
-/// only loads at all when Python's digit limit is raised).
-fn huge_int_key_id(number: &Bound<'_, PyInt>) -> Option<KeyId> {
-    let hex: String = number
+/// The key identities of an `int` too large for [`exact_key_id`]. Its hex
+/// digits match a key written in hex, octal, binary or a decimal short enough
+/// to have a hex identity. Past that length, a decimal key keeps its own
+/// digits, so the `int` is written in decimal too. That only works with
+/// Python's digit limit raised, the one way such a key loads at all.
+fn huge_int_key_ids(number: &Bound<'_, PyInt>) -> Vec<KeyId> {
+    let mut keys = Vec::with_capacity(2);
+    if let Ok(hex) = number
         .call_method1("__format__", ("x",))
-        .ok()?
-        .extract()
-        .ok()?;
-    Some(KeyId::BigInt(Identity::Big(hex)))
+        .and_then(|hex| hex.extract::<String>())
+    {
+        keys.push(KeyId::BigInt(Identity::Big(hex)));
+    }
+
+    let bits: u64 = number
+        .call_method0("bit_length")
+        .and_then(|bits| bits.extract())
+        .unwrap_or(0);
+    if bits > bigint::HEX_IDENTITY_MAX_BITS {
+        if let Ok(decimal) = number.str().and_then(|text| text.extract::<String>()) {
+            keys.push(KeyId::BigInt(Identity::Decimal(decimal)));
+        }
+    }
+
+    keys
 }
 
 impl YAMLRocksDocument {

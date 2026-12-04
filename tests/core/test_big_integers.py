@@ -285,3 +285,18 @@ def test_locate_finds_a_hex_key_by_a_huge_int() -> None:
     located = doc.locate([number])
     assert located is not None
     assert located.value == "v"
+
+
+def test_locate_finds_a_long_decimal_key_by_a_huge_int() -> None:
+    """`locate()` finds a decimal key past 4300 digits when the digit limit is raised."""
+    number = 10**5000 + 7
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(0)
+    try:
+        doc = yamlrocks.loads(f"? {number}\n: v\n", option=yamlrocks.OPT_ROUND_TRIP)
+        assert doc[number] == "v"
+        located = doc.locate([number])
+    finally:
+        sys.set_int_max_str_digits(previous)
+    assert located is not None
+    assert located.value == "v"

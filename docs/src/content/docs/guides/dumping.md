@@ -271,9 +271,10 @@ yamlrocks.dumps({"flag": "yes"}, option=yamlrocks.OPT_SINGLE_QUOTES)
 ### Long keys
 
 The YAML spec limits an implicit `key: value` key to 1024 characters (see
-[long keys](/guides/loading/#long-keys)). A longer key is written in the explicit
-form instead, `?` in front of the key and the `:` on the next line, so the output
-always loads back. A key is never wrapped across lines, whatever the `width`.
+[long keys](/guides/loading/#long-keys)). A longer key is written as an explicit
+key instead, so the output always loads back: `?` in front of the key and the `:`
+on the next line in a block mapping, `{? key: value}` in a flow mapping. A key is
+never wrapped across lines, whatever the `width`.
 
 ```python
 import yamlrocks

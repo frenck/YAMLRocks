@@ -62,6 +62,16 @@ struct PendingKey {
     had_tab: bool,
 }
 
+/// Where the entry a flow collection opens in stands with its key, saved
+/// while the collection is open: the inner entries have their own.
+#[derive(Clone, Copy)]
+struct FlowEntryKey {
+    /// See [`Scanner::flow_key_start`].
+    start: Option<Span>,
+    /// See [`Scanner::flow_explicit_key`].
+    explicit: bool,
+}
+
 /// Read a block scalar from its source text alone, as if the node holding it
 /// had the indentation `parent_indent` (-1 at the document root). `source`
 /// starts at the `|` or `>` header and ends after the scalar's last line, as
@@ -188,10 +198,11 @@ pub struct Scanner<'input> {
     /// the implicit key a following `:` would pair, measured against
     /// [`MAX_IMPLICIT_KEY_CHARS`]. Cleared by the `,`, `?` and `:` indicators.
     flow_key_start: Option<Span>,
-    /// The [`Self::flow_key_start`] of each enclosing flow collection,
-    /// innermost last, so a nested collection used as a key (`{[a, b]: c}`)
-    /// is measured from its opening bracket once it closes.
-    flow_key_starts: Vec<Option<Span>>,
+    /// The key state of the entry each enclosing flow collection sits in,
+    /// innermost last. A nested collection used as a key (`{[a, b]: c}`) is
+    /// measured from its opening bracket once it closes, and an explicit `?`
+    /// in front of it (`{? [a, b]: c}`) still lifts the limit.
+    enclosing_flow_keys: Vec<FlowEntryKey>,
     /// Whether a tab was consumed in the whitespace immediately before the token
     /// now being fetched (block context only; reset at the start of each
     /// [`Self::scan_to_next_token`]). A tab is valid separation before a plain or
@@ -249,7 +260,7 @@ impl<'input> Scanner<'input> {
             simple_key: None,
             overlong_key: None,
             flow_key_start: None,
-            flow_key_starts: Vec::new(),
+            enclosing_flow_keys: Vec::new(),
             tab_before_token: false,
             directives_allowed: true,
             stream_started: false,
@@ -937,9 +948,12 @@ impl<'input> Scanner<'input> {
         self.flow_level += 1;
         self.flow_kinds
             .push(matches!(kind, TokenKind::FlowMappingStart));
-        // The collection is the node of the enclosing entry, whose key start
-        // waits for the collection to close; its own first entry starts fresh.
-        self.flow_key_starts.push(self.flow_key_start.take());
+        // The collection is the node of the enclosing entry, whose key waits
+        // for the collection to close; its own first entry starts fresh.
+        self.enclosing_flow_keys.push(FlowEntryKey {
+            start: self.flow_key_start.take(),
+            explicit: self.flow_explicit_key,
+        });
         self.simple_key_allowed = true;
         // A freshly opened collection has no value in its first entry yet.
         self.flow_value_seen = false;
@@ -968,7 +982,12 @@ impl<'input> Scanner<'input> {
         // closes a `{`. A mismatch (`[a, b}` or `{a: b]`) is invalid YAML, which
         // the spec and the YAML test suite reject rather than silently accept.
         let opened_mapping = self.flow_kinds.pop();
-        self.flow_key_start = self.flow_key_starts.pop().flatten();
+        // Back in the enclosing entry, with its key as it was. An explicit key
+        // left open inside (`{? a}`) ends with the collection.
+        if let Some(enclosing) = self.enclosing_flow_keys.pop() {
+            self.flow_key_start = enclosing.start;
+            self.flow_explicit_key = enclosing.explicit;
+        }
         let closing_mapping = matches!(kind, TokenKind::FlowMappingEnd);
         if opened_mapping != Some(closing_mapping) {
             let (opener, closer) = if closing_mapping {
@@ -1828,6 +1847,28 @@ mod tests {
             format!("{{? {key}: v}}\n"),
             format!("[? {key} : v]\n"),
             format!("{{? {{? [{key}] : v}} : v}}\n"),
+        ] {
+            assert!(scan(&input).is_ok(), "{input:.40}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_key_inside_a_key_does_not_lift_its_limit() {
+        // The `?` belongs to an entry of the inner collection. The collection
+        // itself is still an implicit key of the outer mapping, and measured.
+        let key = "k".repeat(1025);
+        for input in [
+            format!("{{{{? {key}}}: v}}\n"),
+            format!("{{[? {key}]: v}}\n"),
+        ] {
+            assert_eq!(overlong_at(&input), (0, 1), "{input:.40}");
+        }
+
+        // A `?` in front of the collection makes the outer key explicit, and
+        // it stays so once the collection closes.
+        for input in [
+            format!("{{? {{? {key}}}: v}}\n"),
+            format!("{{? [{key}]\n : v}}\n"),
         ] {
             assert!(scan(&input).is_ok(), "{input:.40}");
         }

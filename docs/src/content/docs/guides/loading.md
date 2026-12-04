@@ -282,8 +282,9 @@ data = yamlrocks.loads(f"? {key}\n: value\n")
 assert data == {key: "value"}
 ```
 
-`dumps` and the round-trip emitter write a key that long in this explicit form
-on their own, so the output always loads back.
+`dumps` and the round-trip emitter write a key that long as an explicit key on
+their own, so the output always loads back: `? key` with `: value` on the next
+line in a block mapping, `{? key: value}` in a flow mapping.
 
 ## Complex keys
 

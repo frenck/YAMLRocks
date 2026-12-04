@@ -601,7 +601,7 @@ impl YAMLRocksDocument {
             let step = match &node.kind {
                 YamlNodeKind::Mapping(pairs) => want.key.as_ref().and_then(|key| {
                     let position = lookup(pairs, key, reading)?;
-                    KeyStep::last(&pairs[position].0, reading).map(PathSeg::Key)
+                    KeyStep::of(&pairs[position].0, reading).map(PathSeg::Key)
                 }),
                 YamlNodeKind::Sequence(_) => want.index.map(PathSeg::Index),
                 _ => None,
@@ -2388,21 +2388,21 @@ fn all_equal(
     Ok(positions)
 }
 
-/// The step from a mapping to the value of its pair at `position`, counting
-/// any later pair with the same key, for a position Python `==` picked.
+/// The step from a mapping to the value of its pair at `position`, for a
+/// position Python `==` picked.
 fn key_step(pairs: &[(YamlNode, YamlNode)], position: usize, reading: Reading) -> Option<PathSeg> {
-    KeyStep::to(pairs, position, reading).map(PathSeg::Key)
+    KeyStep::of(&pairs.get(position)?.0, reading).map(PathSeg::Key)
 }
 
 /// The step from a mapping to the value of the last pair `known` matches, the
-/// one `to_dict()` keeps. Being the last, it has no repeat after it to count.
+/// one `to_dict()` keeps.
 fn last_key_step(
     known: &KnownKey<'_>,
     pairs: &[(YamlNode, YamlNode)],
     reading: Reading,
 ) -> Option<PathSeg> {
     let position = known.last_in(pairs, reading)?;
-    KeyStep::last(&pairs[position].0, reading).map(PathSeg::Key)
+    KeyStep::of(&pairs[position].0, reading).map(PathSeg::Key)
 }
 
 /// Why a lookup returned nothing.
@@ -3711,7 +3711,6 @@ mod tests {
         PathSeg::Key(KeyStep {
             id: KeyId::Str(name.to_owned()),
             reading: Reading::default(),
-            shadowed: 0,
             origin: None,
         })
     }

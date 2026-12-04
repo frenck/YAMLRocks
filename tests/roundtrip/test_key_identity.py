@@ -276,6 +276,21 @@ def test_the_effective_entry_is_still_the_last_one():
     assert doc.to_yaml() == b"base: &x {v: 1}\nbase: {v: 4}\nref: *x\n"
 
 
+def test_a_handle_on_a_repeat_survives_renaming_another_repeat() -> None:
+    """Renaming one repeat of a key leaves handles on another repeat on their own entry."""
+    doc = load("&f a: &v {n: 1}\nb: x\n&l a: 2\n")
+    key = doc.anchors["f"]
+    value = doc.anchors["v"]
+
+    doc.anchors["l"].value = "c"
+    assert key.value == "a"
+    assert value["n"].value == 1
+
+    value["n"].value = 5
+    key.value = "z"
+    assert doc.to_yaml() == b"&f z: &v {n: 5}\nb: x\n&l c: 2\n"
+
+
 @pytest.mark.parametrize(
     ("text", "option", "key"),
     [

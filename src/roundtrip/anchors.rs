@@ -17,7 +17,7 @@ use crate::key_text::Reading;
 use crate::roundtrip::ast::{
     DirectoryChange, DocumentLayout, IncludeSource, IncludedDirectory, YamlNode, YamlNodeKind,
 };
-use crate::roundtrip::key::{KeyId, KeyStep};
+use crate::roundtrip::key::KeyStep;
 
 use super::document::{child_ref, resolve_path, PathSeg};
 
@@ -241,8 +241,8 @@ fn collect_alias_paths_to(
 /// and its value are skipped, as the path model has no segment for them.
 ///
 /// Every entry is visited, a key repeated later in its mapping too: its step
-/// counts the repeats after it (see [`KeyStep`]), so an anchor on a shadowed
-/// entry has a path that leads to it.
+/// names its own key node (see [`KeyStep`]), so an anchor on a shadowed entry
+/// has a path that leads to it.
 pub(crate) fn for_each_child(
     node: &YamlNode,
     reading: Reading,
@@ -251,27 +251,10 @@ pub(crate) fn for_each_child(
 ) {
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
-            // How often each key comes up again after an entry, counted from
-            // the end in one pass, rather than once per entry.
-            let ids: Vec<Option<KeyId>> = pairs
-                .iter()
-                .map(|(key, _)| KeyId::of(key, reading))
-                .collect();
-            let mut seen: HashMap<&KeyId, usize> = HashMap::new();
-            let mut shadowed = vec![0; ids.len()];
-            for (position, id) in ids.iter().enumerate().rev() {
-                if let Some(id) = id {
-                    let later = seen.entry(id).or_default();
-                    shadowed[position] = *later;
-                    *later += 1;
-                }
-            }
-
-            for ((key, val), (id, shadowed)) in pairs.iter().zip(ids.iter().zip(shadowed)) {
-                let Some(id) = id else {
+            for (key, val) in pairs {
+                let Some(step) = KeyStep::of(key, reading) else {
                     continue;
                 };
-                let step = KeyStep::counted(key, id.clone(), reading, shadowed);
 
                 // The key node first: an anchor may sit on it (`&a foo: bar`).
                 prefix.push(PathSeg::KeyNode(step.clone()));
@@ -1174,12 +1157,20 @@ mod tests {
         KeyStep {
             id: KeyId::Str(name.to_owned()),
             reading: reading(),
-            shadowed: 0,
             origin: None,
         }
     }
     fn key(name: &str) -> PathSeg {
         PathSeg::Key(step(name))
+    }
+    /// The nodes `paths` lead to. A path the traversal builds names the key
+    /// nodes it passes; one written here does not, so tests compare where
+    /// the two land rather than the steps themselves.
+    fn landing(roots: &[YamlNode], paths: &[Vec<PathSeg>]) -> Vec<*const YamlNode> {
+        paths
+            .iter()
+            .map(|path| std::ptr::from_ref(at(roots, path)))
+            .collect()
     }
     fn at<'a>(roots: &'a [YamlNode], path: &[PathSeg]) -> &'a YamlNode {
         resolve_path(roots, path).expect("path resolves")
@@ -1281,24 +1272,22 @@ mod tests {
     fn alias_target_path_and_aliases_follow_redefinitions() {
         let r = roots("&x a: 1\nb: *x\n&x c: 2\nd: *x\n");
         let key_node = |name: &str| PathSeg::KeyNode(step(name));
-        assert_eq!(
-            alias_target_path(&r, &[key("b")], reading()),
-            Some(vec![key_node("a")])
-        );
-        assert_eq!(
-            alias_target_path(&r, &[key("d")], reading()),
-            Some(vec![key_node("c")])
-        );
+        let target = |alias: &str| {
+            let path = alias_target_path(&r, &[key(alias)], reading()).unwrap();
+            landing(&r, &[path])
+        };
+        assert_eq!(target("b"), landing(&r, &[vec![key_node("a")]]));
+        assert_eq!(target("d"), landing(&r, &[vec![key_node("c")]]));
 
         let first = at(&r, &[key_node("a")]);
         let second = at(&r, &[key_node("c")]);
         assert_eq!(
-            alias_paths_of(&r[0], first, reading()),
-            vec![vec![key("b")]]
+            landing(&r, &alias_paths_of(&r[0], first, reading())),
+            landing(&r, &[vec![key("b")]])
         );
         assert_eq!(
-            alias_paths_of(&r[0], second, reading()),
-            vec![vec![key("d")]]
+            landing(&r, &alias_paths_of(&r[0], second, reading())),
+            landing(&r, &[vec![key("d")]])
         );
     }
 
@@ -1316,9 +1305,10 @@ mod tests {
         collect_anchor_paths(&r[0], reading(), &mut Vec::new(), &mut anchors);
         assert!(anchors.iter().any(|(name, _)| name == "x"));
 
+        let aliases = alias_paths_of(&r[0], at(&r, &[key("base")]), reading());
         assert_eq!(
-            alias_paths_of(&r[0], at(&r, &[key("base")]), reading()),
-            vec![vec![key("use")], vec![key("also")]]
+            landing(&r, &aliases),
+            landing(&r, &[vec![key("use")], vec![key("also")]])
         );
     }
 
@@ -1340,13 +1330,14 @@ mod tests {
                 let mut anchors = Vec::new();
                 collect_anchor_paths(&r[0], reading(), &mut Vec::new(), &mut anchors);
                 let aliases = alias_paths_of(&r[0], at(&r, &[key("k0")]), reading());
+                let aliases = landing(&r, &aliases) == landing(&r, &[vec![key("z")]]);
                 (anchors.len(), aliases)
             })
             .unwrap()
             .join()
             .unwrap();
         assert_eq!(anchors, depth);
-        assert_eq!(aliases, vec![vec![key("z")]]);
+        assert!(aliases);
     }
 
     #[test]
@@ -1377,10 +1368,8 @@ mod tests {
     #[test]
     fn alias_target_path_points_at_the_anchor() {
         let r = roots("base: &x 1\nuse: *x\n");
-        assert_eq!(
-            alias_target_path(&r, &[key("use")], reading()),
-            Some(vec![key("base")])
-        );
+        let path = alias_target_path(&r, &[key("use")], reading()).unwrap();
+        assert_eq!(landing(&r, &[path]), landing(&r, &[vec![key("base")]]));
         // A non-alias path has no target.
         assert!(alias_target_path(&r, &[key("base")], reading()).is_none());
     }

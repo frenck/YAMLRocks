@@ -279,104 +279,60 @@ fn read(node: &YamlNode, reading: Reading) -> Option<KeyRead<'_>> {
     }
 }
 
-/// How a path step finds one entry of a mapping by its key: the identity of
-/// the key, read under the document's [`Reading`], and how many later entries
-/// with that same key to pass over first.
+/// How a path step finds one entry of a mapping: the [`NodeOrigin`] of its
+/// key node, and the identity of that key, read under the document's
+/// [`Reading`].
 ///
-/// A mapping can repeat a key. `to_dict()` keeps the last entry, so a step
-/// made from a lookup passes over none and lands where `to_dict()` reads. An
-/// earlier repeat is still a node of its own, which can carry an anchor that
-/// an alias refers to, so a step to it counts the repeats after it. Counting
-/// from the end keeps the step on its entry when a key is added or a
-/// different key is removed.
+/// A mapping can repeat a key, and every repeat is an entry of its own. An
+/// earlier one can carry an anchor that an alias refers to, so a step has to
+/// reach it, and stay on it whatever happens to the other repeats. The key
+/// node's origin is unique within its mapping (a source position, or for a
+/// node an edit created, its serial), so it names the entry by itself; no
+/// count of repeats is needed, which would change when another repeat is
+/// renamed or removed.
 ///
-/// A key can also be rewritten through a cursor on the key node itself
-/// (`node.value = 2`), which moves its entry to another key, and can leave a
-/// different entry where the step's count now lands. So a step also keeps
-/// the [`NodeOrigin`] of its key node, and lands only on that same node: once
-/// it is rewritten, the step is stale instead of quietly reaching another
-/// entry. A key node written in the source is known by its position; one an
-/// edit created has none, and is known by its serial instead.
-#[derive(Debug, Clone)]
+/// A key can be rewritten through a cursor on the key node (`node.value = 2`).
+/// The new key node has an origin of its own, so a step to the old one is
+/// stale instead of quietly reaching another entry. The identity is checked
+/// too, so a key node that reads as another key no longer counts either.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct KeyStep {
     pub(crate) id: KeyId,
     pub(crate) reading: Reading,
-    pub(crate) shadowed: usize,
     /// Where the key node the step was made from came from, or `None` for a
-    /// step made without one (only tests do), which lands without the check.
+    /// step made without one (only tests do), which lands on the last entry
+    /// with the key, as a lookup does.
     pub(crate) origin: Option<NodeOrigin>,
 }
 
-/// Two steps are the same step when they name the same entry. Where the key
-/// came from only guards that entry, so it is left out.
-impl PartialEq for KeyStep {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.reading == other.reading && self.shadowed == other.shadowed
-    }
-}
-
 impl KeyStep {
-    /// The step to the entry keyed by `key`, when no later entry of its
-    /// mapping has the same key: the entry a lookup finds, so there is
-    /// nothing to count. `None` when the key has no identity.
-    pub(crate) fn last(key: &YamlNode, reading: Reading) -> Option<Self> {
+    /// The step to the entry keyed by the key node `key`, or `None` when the
+    /// key has no identity (a collection or an alias key).
+    pub(crate) fn of(key: &YamlNode, reading: Reading) -> Option<Self> {
         Some(Self {
             id: KeyId::of(key, reading)?,
             reading,
-            shadowed: 0,
             origin: Some(key.origin()),
         })
-    }
-
-    /// The step to the entry keyed by `key`, which `shadowed` later entries
-    /// repeat.
-    pub(crate) fn counted(key: &YamlNode, id: KeyId, reading: Reading, shadowed: usize) -> Self {
-        Self {
-            id,
-            reading,
-            shadowed,
-            origin: Some(key.origin()),
-        }
-    }
-
-    /// The step to the entry at `position` of `pairs`, or `None` when its key
-    /// has no identity (a collection or an alias key) or there is no such
-    /// entry.
-    pub(crate) fn to(
-        pairs: &[(YamlNode, YamlNode)],
-        position: usize,
-        reading: Reading,
-    ) -> Option<Self> {
-        let key = &pairs.get(position)?.0;
-        let id = KeyId::of(key, reading)?;
-        let shadowed = pairs[position + 1..]
-            .iter()
-            .filter(|(key, _)| id.matches(key, reading))
-            .count();
-        Some(Self::counted(key, id, reading, shadowed))
     }
 
     /// The position in `pairs` of the entry this step lands on, or `None`
     /// when that entry is gone or its key node was rewritten.
     pub(crate) fn position(&self, pairs: &[(YamlNode, YamlNode)]) -> Option<usize> {
-        // Nearly every step is a string key with nothing to pass over, and
-        // every path is followed again on each access, so that case takes
-        // the lookup's own fast loop.
-        let position = match (&self.id, self.shadowed) {
-            (KeyId::Str(text), 0) => last_reading_as_str(pairs, text, self.reading),
-            _ => pairs
+        let Some(origin) = self.origin else {
+            return pairs
                 .iter()
-                .enumerate()
-                .rev()
-                .filter(|(_, (key, _))| self.id.matches(key, self.reading))
-                .nth(self.shadowed)
-                .map(|(position, _)| position),
-        }?;
+                .rposition(|(key, _)| self.id.matches(key, self.reading));
+        };
 
-        match self.origin {
-            Some(origin) if pairs[position].0.origin() != origin => None,
-            _ => Some(position),
-        }
+        // Every path is followed again on each access, so the cheap origin
+        // comparison runs first, and the identity is read only for the one
+        // key node it picks. A step most often leads to a late entry, so the
+        // search starts at the end.
+        let position = pairs.iter().rposition(|(key, _)| key.origin() == origin)?;
+        self.id
+            .matches(&pairs[position].0, self.reading)
+            .then_some(position)
     }
 }
 
@@ -514,11 +470,11 @@ mod tests {
     fn a_step_lands_only_on_the_key_node_it_was_made_from() {
         let reading = reading(Schema::Yaml12);
         let mut pairs = pairs_of("1: first\n0x1: second\n");
-        let step = KeyStep::to(&pairs, 1, reading).unwrap();
+        let step = KeyStep::of(&pairs[1].0, reading).unwrap();
         assert_eq!(step.position(&pairs), Some(1));
 
-        // Rewritten to `2`, the entry leaves the key `1`, and the count now
-        // lands on the first `1`, which is another key node: no step.
+        // Rewritten to `2`, the entry leaves the key `1`, and the first `1`
+        // is another key node: no step.
         pairs[1].0 = YamlNode::new(
             YamlNodeKind::Scalar("2".into(), crate::scanner::ScalarStyle::Plain),
             Default::default(),
@@ -541,7 +497,7 @@ mod tests {
         let mut pairs = pairs_of("a: first\nb: second\n");
         pairs[0].0 = created("1");
         pairs[1].0 = created("1");
-        let step = KeyStep::to(&pairs, 1, reading).unwrap();
+        let step = KeyStep::of(&pairs[1].0, reading).unwrap();
         assert_eq!(step.position(&pairs), Some(1));
 
         pairs[1].0 = created("2");
@@ -549,19 +505,22 @@ mod tests {
     }
 
     #[test]
-    fn a_step_counts_the_repeats_after_its_entry() {
-        let pairs = pairs_of("a: 1\nb: 2\na: 3\n1: 4\n\"a\": 5\n");
+    fn a_step_stays_on_its_repeat_of_a_key() {
+        let mut pairs = pairs_of("a: 1\nb: 2\na: 3\n1: 4\n\"a\": 5\n");
         let reading = reading(Schema::Yaml12);
+        let steps: Vec<KeyStep> = pairs
+            .iter()
+            .map(|(key, _)| KeyStep::of(key, reading).unwrap())
+            .collect();
+        for (position, step) in steps.iter().enumerate() {
+            assert_eq!(step.position(&pairs), Some(position));
+        }
+        assert_ne!(steps[0], steps[2]);
 
-        let first = KeyStep::to(&pairs, 0, reading).unwrap();
-        assert_eq!(first.shadowed, 2);
-        assert_eq!(first.position(&pairs), Some(0));
-
-        let last = KeyStep::to(&pairs, 4, reading).unwrap();
-        assert_eq!(last.shadowed, 0);
-        assert_eq!(last.position(&pairs), Some(4));
-
-        let number = KeyStep::to(&pairs, 3, reading).unwrap();
-        assert_eq!(number.position(&pairs), Some(3));
+        // Removing a later repeat leaves the first one where it was.
+        pairs.remove(4);
+        pairs.remove(2);
+        assert_eq!(steps[0].position(&pairs), Some(0));
+        assert_eq!(steps[2].position(&pairs), None);
     }
 }

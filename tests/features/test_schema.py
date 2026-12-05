@@ -768,3 +768,31 @@ def test_a_tagged_empty_value_validates_as_what_it_loads_as(src, valid_type):
         schema["properties"]["a"]["type"] = other_type
         with pytest.raises(yamlrocks.YAMLRocksDecodeError):
             yamlrocks.loads(src, option=option, schema=schema)
+
+
+STRING_VALUES = {"type": "object", "additionalProperties": {"type": "string"}}
+
+
+@pytest.mark.parametrize(
+    ("source", "valid"),
+    [
+        (b"<<: {1: ok, 1.0: 0}\n", False),
+        (b"<<: {1: 0, 1.0: ok}\n", True),
+        (b"a: s\n<<: {b: 1, b: y}\n", True),
+        (b"1: e\n<<: {1: ok, 1.0: 0}\n", True),
+    ],
+    ids=[
+        "equal-keys-last-bad",
+        "equal-keys-last-good",
+        "repeat-last-good",
+        "explicit-wins",
+    ],
+)
+def test_a_key_a_merge_source_repeats_is_validated_with_its_last_value(source, valid):
+    """A key a merge source repeats is validated with the value it loads as, its last one."""
+    if valid:
+        yamlrocks.loads(source, schema=STRING_VALUES)
+        return
+
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError):
+        yamlrocks.loads(source, schema=STRING_VALUES)

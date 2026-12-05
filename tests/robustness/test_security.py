@@ -162,6 +162,185 @@ def test_modest_aliases_still_work():
     assert result["use3"] == {"x": 1, "y": 2}
 
 
+# -- Merge key (`<<`) bombs ---------------------------------------------------
+
+
+def _merge_list_bomb(levels: int, first: str = "[x, {}]") -> str:
+    """A `<<` whose merge list repeats the level before it twice, `levels` times.
+
+    What of each level does not merge (the `x`) stays under `<<` once per
+    repeat, so the value kept there doubles with every line.
+    """
+    lines = [f"a0: &a0 {first}"]
+    lines += [f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]" for i in range(1, levels + 1)]
+    lines.append(f"m: {{<<: *a{levels}}}")
+    return "\n".join(lines) + "\n"
+
+
+def _merged_per_line(merges: int, source: str) -> str:
+    """`merges` mappings that each merge the anchored `source`, one per line."""
+    lines = [f"s: &s {source}"]
+    lines += [f"m{i}: {{<<: *s}}" for i in range(merges)]
+    return "\n".join(lines) + "\n"
+
+
+# Merge bombs. A converted alias is one shared object, so a `<<` value that
+# repeats something through aliases is cheap to build, but merging it copies
+# what it repeats: a merge list doubling its leftovers aborted the
+# interpreter at 26 lines, and the same list doubling a mapping that merges
+# cleanly ran for hours.
+_MERGE_BOMBS = {
+    "doubling leftovers": _merge_list_bomb(24),
+    "doubling a mapping": _merge_list_bomb(60, first="[{k: v}]"),
+}
+
+# A wide anchor merged once per line, which grows with the square of the
+# input. Each merge on its own is in budget, so this one copies up to the
+# budget before it is refused.
+_WIDE_LIST_MERGED_PER_LINE = _merged_per_line(
+    20_000, "[" + ", ".join(["x"] * 20_000) + "]"
+)
+
+# The reads that merged without a budget, each an expression over `source`:
+# `to_dict()` and the converter of a load that resolves tags.
+_MERGE_BOMB_READS = {
+    "round-trip to_dict": "yamlrocks.loads(source, option=RT).to_dict()",
+    "round-trip loads_all": "[d.to_dict() for d in yamlrocks.loads_all(source, option=RT)]",
+    "includes": "yamlrocks.loads(source, option=yamlrocks.OPT_INCLUDES, include_dir='.')",
+    "secrets": "yamlrocks.loads(source, option=yamlrocks.OPT_SECRETS)",
+    "env_var": "yamlrocks.loads(source, option=yamlrocks.OPT_ENV_VAR)",
+}
+
+# Runs in a subprocess under a memory cap and a timeout, so a regression
+# fails the test instead of taking pytest down with it or hanging it.
+_MERGE_BOMB_SCRIPT = """
+import sys, yamlrocks
+# Free-threaded CPython reserves far more address space (see conftest.py).
+gil_enabled = getattr(sys, "_is_gil_enabled", lambda: True)()
+limit = (1 if gil_enabled else 3) << 30
+try:
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+except (ImportError, ValueError, OSError):
+    pass
+RT = yamlrocks.OPT_ROUND_TRIP
+source = sys.stdin.read()
+try:
+    {read}
+except yamlrocks.YAMLRocksParseError as error:
+    print(error)
+else:
+    print("read without an error")
+"""
+
+
+def _read_merge_bomb(read: str, source: str) -> str:
+    """Run `read` over `source` in a capped subprocess; what it printed."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _MERGE_BOMB_SCRIPT.format(read=read)],
+        input=source.encode(),
+        capture_output=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    return proc.stdout.decode().strip()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("bomb", _MERGE_BOMBS)
+@pytest.mark.parametrize("read", _MERGE_BOMB_READS)
+def test_merge_bomb_is_refused(read, bomb):
+    """A merge copying what aliases repeat past the budget raises the alias bomb error."""
+    printed = _read_merge_bomb(_MERGE_BOMB_READS[read], _MERGE_BOMBS[bomb])
+    assert printed.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("read", ["round-trip to_dict", "includes"])
+def test_wide_anchor_merged_per_line_is_refused(read):
+    """Merging a wide anchor on every line past the budget raises the alias bomb error."""
+    printed = _read_merge_bomb(_MERGE_BOMB_READS[read], _WIDE_LIST_MERGED_PER_LINE)
+    assert printed.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+def test_merge_bomb_past_the_count_s_range_is_refused_through_a_view():
+    """A view of leftovers doubling 70 times, more than a count holds, raises the alias bomb error."""
+    printed = _read_merge_bomb(
+        'yamlrocks.loads(source, option=RT)["m"]["<<"]', _merge_list_bomb(70)
+    )
+    assert printed.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("read", ["round-trip to_dict", "includes"])
+def test_one_wide_list_aliased_across_a_merge_list_is_counted_once(read):
+    """A merge list naming one wide list 100,000 times is refused without going through it each time."""
+    wide = "[" + ", ".join(["x"] * 100_000) + "]"
+    source = f"s: &s {wide}\nm: {{<<: [{', '.join(['*s'] * 100_000)}]}}\n"
+
+    printed = _read_merge_bomb(_MERGE_BOMB_READS[read], source)
+    assert printed.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+def test_merge_bomb_is_refused_on_the_data_path():
+    """Annotated mode refuses the doubling merge list at the alias, as `loads()` does."""
+    printed = _read_merge_bomb(
+        "yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED)",
+        _MERGE_BOMBS["doubling leftovers"],
+    )
+    assert printed == (
+        "document expands to too many nodes (possible alias bomb) at line 22, column 12"
+    )
+
+
+def test_merges_loads_takes_are_not_refused_on_the_round_trip(tmp_path):
+    """Merges copying more than a million entries, which `loads()` takes, read the same round-trip."""
+    wide = "{" + ", ".join(f"k{i}: {i}" for i in range(4000)) + "}"
+    source = _merged_per_line(260, wide)
+    expected = yamlrocks.loads(source)
+
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    assert doc.to_dict() == expected
+    assert (
+        yamlrocks.loads(source, option=yamlrocks.OPT_INCLUDES, include_dir=tmp_path)
+        == expected
+    )
+
+
+def test_nested_merges_without_aliases_are_not_charged():
+    """A hundred nested `<<` of a wide mapping, with no alias anywhere, read round-trip as `loads()` does."""
+    # Each level merges the 100,001 keys of the one inside it, ten million in
+    # all, but nothing is repeated through an alias: `loads()` takes it, so
+    # the round-trip must too. Building the expected value directly keeps the
+    # test fast; `loads()` gives the same.
+    keys = 100_001
+    inner = "{" + ", ".join(f"{i}: " for i in range(keys)) + "}"
+    source = "m: " + "{<<: " * 100 + inner + "}" * 100 + "\n"
+
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    assert doc.to_dict() == {"m": dict.fromkeys(range(keys))}
+
+
+def test_merge_leftovers_loads_takes_read_through_a_view():
+    """A view reads `<<` leftovers that `loads()` takes (19 levels), as `to_dict()` does."""
+    doc = yamlrocks.loads(_merge_list_bomb(19), option=yamlrocks.OPT_ROUND_TRIP)
+    expected = doc.to_dict()["m"]
+
+    assert doc["m"]["<<"] == expected["<<"]
+
+
 # -- Deep nesting (stack exhaustion) -----------------------------------------
 
 

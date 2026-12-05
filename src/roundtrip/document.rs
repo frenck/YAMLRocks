@@ -4645,12 +4645,25 @@ impl<'a> Kept<'a> {
     }
 
     /// This value as plain Python, exactly as `to_dict()` gives it.
+    ///
+    /// The list items that builds are charged to the read's merge budget up
+    /// front, as `to_dict()` charges a merge, so a list that aliases repeat
+    /// past it is refused before anything is built.
     fn to_python(
         &self,
         py: Python<'_>,
         reading: Reading,
         anchors: &AnchorMap<'a>,
     ) -> PyResult<Py<PyAny>> {
+        if !anchors.spend_on_merges(self.items_built(anchors, &mut HashMap::new())) {
+            let span = self.first_node().map(|node| node.span).unwrap_or_default();
+            return Err(crate::ffi::errors::decode_error(
+                py,
+                &crate::decode::too_many_nodes(span),
+                None,
+            ));
+        }
+
         KeptReader {
             py,
             reading,
@@ -4659,6 +4672,44 @@ impl<'a> Kept<'a> {
             nodes: HashMap::new(),
         }
         .value(self)
+    }
+
+    /// The list items converting this value builds, counting a list once per
+    /// time aliases repeat it. `counted` holds the count of each list counted
+    /// so far, so a repeated one is not gone through again, and counting
+    /// takes time linear in the distinct lists.
+    fn items_built(
+        &self,
+        anchors: &AnchorMap<'a>,
+        counted: &mut HashMap<*const Vec<Kept<'a>>, usize>,
+    ) -> usize {
+        let (Kept::List(items) | Kept::Collected(items)) = self else {
+            return 0;
+        };
+        if let Some(&count) = counted.get(&Rc::as_ptr(items)) {
+            return count;
+        }
+
+        // A collected list holds the items of each part, flattened one level
+        // (see `KeptReader::append_items`); a list holds each item itself.
+        let collected = matches!(self, Kept::Collected(_));
+        // Lists nest as deep as merge lists do, which the input controls.
+        let count = crate::stack::guard(|| {
+            items.iter().fold(0usize, |count, item| {
+                let built = match item {
+                    Kept::Node(node) if collected => match &resolved(node, anchors).kind {
+                        YamlNodeKind::Sequence(items) => items.len(),
+                        _ => 1,
+                    },
+                    Kept::Node(_) => 1,
+                    _ if collected => item.items_built(anchors, counted),
+                    _ => item.items_built(anchors, counted).saturating_add(1),
+                };
+                count.saturating_add(built)
+            })
+        });
+        counted.insert(Rc::as_ptr(items), count);
+        count
     }
 
     /// The first node this value holds, to say where an error is.
@@ -4684,9 +4735,9 @@ impl<'a> Kept<'a> {
 /// `to_dict()` does not. So each definition a kept node reaches is converted
 /// first, in document order, into the cache `to_dict()` keeps the same way.
 ///
-/// Each list item is charged to the read's alias budget, so a list that
-/// aliases repeat past it is refused instead of filling memory. A node
-/// repeated that way is converted once and shared, as `to_dict()` shares it.
+/// The list items it builds are charged before it starts (see
+/// [`Kept::to_python`]). A node repeated through aliases is converted once
+/// and shared, as `to_dict()` shares it.
 struct KeptReader<'r, 'a, 'py> {
     py: Python<'py>,
     reading: Reading,
@@ -4745,17 +4796,9 @@ impl<'a> KeptReader<'_, 'a, '_> {
         Ok(())
     }
 
-    /// One item of a list, charged to the alias budget. Lists nest as deep
-    /// as merge lists do, which the input controls.
+    /// One item of a list, already paid for (see [`Kept::to_python`]). Lists
+    /// nest as deep as merge lists do, which the input controls.
     fn item(&mut self, kept: &Kept<'a>) -> PyResult<Py<PyAny>> {
-        if !self.anchors.spend(1) {
-            let span = kept.first_node().map(|node| node.span).unwrap_or_default();
-            return Err(crate::ffi::errors::decode_error(
-                self.py,
-                &crate::decode::too_many_nodes(span),
-                None,
-            ));
-        }
         crate::stack::guard(|| self.value(kept))
     }
 

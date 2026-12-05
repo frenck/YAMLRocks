@@ -1464,6 +1464,19 @@ def test_a_kept_merge_list_reads_through_as_many_aliases_as_to_dict(hops):
     assert dict(doc["m"].items())["<<"] == expected
 
 
+def test_a_kept_merge_list_reads_aliases_to_converted_definitions_for_free():
+    """Aliases to definitions converted already cost nothing, so a kept list reads in budget."""
+    lines = ["a0: &a0 [leaf]"]
+    lines += [f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]" for i in range(1, 19)]
+    lines += ["m: {<<: [*a18, tail, {}]}"]
+    doc = yamlrocks.loads("\n".join(lines) + "\n", option=RT)
+    expected = doc.to_dict()["m"]["<<"]
+    assert len(expected) == 2
+    assert expected[1] == "tail"
+    assert doc["m"]["<<"] == expected
+    assert dict(doc["m"].items())["<<"] == expected
+
+
 # Each level repeats the last one twice, so the scalar `x` the first merge list
 # keeps is repeated 2**39 times under `m`'s `<<`. Building that just to know
 # which keys `m` has aborted the interpreter. Run in a subprocess, so a

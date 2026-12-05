@@ -575,10 +575,11 @@ redefined = yamlrocks.loads(
 [len(node.aliases) for node in redefined.anchors["x"]]  # [1, 1]
 ```
 
-`anchors` and `aliases` only see nodes the cursor can reach. A definition or an
-alias inside a collection used as a mapping key (`? [a]`), or an alias used as a
-key (`*x : value`), is left out. So an empty `aliases` list does not prove that
-an anchor is unused; the edit guards below still see those aliases.
+`anchors` and `aliases` only see nodes the cursor can reach. An alias used as a
+key (`*x : value`) is one of them, listed under the definition it reads as, but
+a definition or an alias inside a collection used as a mapping key (`? [*x]`)
+is left out. So an empty `aliases` list does not prove that an anchor is
+unused; the edit guards below still see those aliases.
 
 On an alias node, `is_alias` is `True` and `target` is the defining `YAMLRocksNode`, so
 you can hop from a use to its definition (and read _its_ comment or line):

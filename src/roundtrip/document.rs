@@ -4792,9 +4792,17 @@ impl<'a> KeptReader<'_, 'a, '_> {
     /// inside another is converted with it, so it is left out.
     fn definitions_reached(&self, node: &'a YamlNode) -> Vec<&'a YamlNode> {
         let mut seen = std::collections::HashSet::new();
+        // Anchored nodes walked so far. A definition nested in another is
+        // walked with it, and so is not walked again when an alias reaches it
+        // too, nor the other way around.
+        let mut walked = std::collections::HashSet::new();
         let mut found = Vec::new();
         let mut pending = vec![node];
         while let Some(node) = pending.pop() {
+            if node.anchor.is_some() && !walked.insert(std::ptr::from_ref(node)) {
+                continue;
+            }
+
             match &node.kind {
                 YamlNodeKind::Alias(_) => {
                     let Some(definition) = self.anchors.definition(node) else {

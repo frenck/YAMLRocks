@@ -265,6 +265,27 @@ def big_hex_keys(digits: int) -> bytes:
     return b"? 0x" + hex_digits + b"\n: a\n? 0X" + hex_digits.upper() + b"\n: b\n"
 
 
+def nested_anchors_kept_by_a_merge(depth: int, copies: int = 25) -> object:
+    """A round-trip document whose `<<` keeps a list of nested anchored lists.
+
+    Each copy nests ``depth`` anchored flow sequences, and one list aliases
+    every one of them. A merge list keeps that list, so reading `"<<"` meets
+    each definition through an alias and inside the ones around it. The large
+    input needs ``depth`` of 124 or less (see `deep_flow_nesting`).
+    """
+    lines = []
+    aliases = []
+    for copy in range(copies):
+        names = [f"c{copy}d{level}" for level in range(depth)]
+        nest = "".join(f"&{name} [" for name in names) + "0" + "]" * depth
+        lines.append(f"n{copy}: {nest}")
+        aliases.extend(f"*{name}" for name in names)
+    lines.append(f"use: &use [{', '.join(aliases)}]")
+    lines.append("m: {<<: [*use, {}]}")
+    source = "\n".join(lines) + "\n"
+    return yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+
+
 def python_records(count: int) -> dict[str, Any]:
     """A Python dict of small nested records, the input for ``dumps``."""
     return {
@@ -322,6 +343,11 @@ def edit_and_render(data: bytes) -> object:
     document = yamlrocks.loads(data, option=yamlrocks.OPT_ROUND_TRIP)
     document["added_by_the_guard"] = "edited"
     return document.to_yaml()
+
+
+def read_merge_string(document: Any) -> object:
+    """Read the `"<<"` entry of the mapping `m` of a round-trip document."""
+    return document["m"]["<<"]
 
 
 def unique_items_validation(data: bytes) -> object:
@@ -393,6 +419,12 @@ LINEAR_CASES = [
         round_trip_load_rejecting_duplicate_keys,
         1000,
         id="round-trip-duplicate-keys-error-alias-keys",
+    ),
+    pytest.param(
+        nested_anchors_kept_by_a_merge,
+        read_merge_string,
+        100,
+        id="round-trip-kept-merge-list-nested-anchors",
     ),
     pytest.param(records, annotated_load, 500, id="annotated-records"),
     pytest.param(merge_keys, annotated_load, 1000, id="annotated-merge-keys"),

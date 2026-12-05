@@ -123,12 +123,17 @@ fn node_to_python_cached_inner(
     // it to its definition (that definition's cached object first, its expansion
     // as the fallback) and return without caching.
     if let YamlNodeKind::Alias(_) = &node.kind {
-        let Some((definition, target)) = anchors.resolve(node) else {
+        // The cache first: an expansion is a copy of the whole definition,
+        // drawn from the read's alias budget, and a converted one needs none.
+        let Some(definition) = anchors.definition_id(node) else {
             return Ok(py.None());
         };
         if let Some(obj) = cache.get(&definition) {
             return Ok(obj.clone_ref(py));
         }
+        let Some((_, target)) = anchors.resolve(node) else {
+            return Ok(py.None());
+        };
         // The expansion is a clone, which `definition_of` does not recognise for a
         // redefined name. Record the object here, so the next alias of this
         // definition gets the same instance.

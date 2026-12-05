@@ -1201,6 +1201,16 @@ impl<'a> AnchorMap<'a> {
         })
     }
 
+    /// The definition the alias node `alias` refers to, without expanding
+    /// it: a read that holds the definition's value already needs no copy.
+    pub(crate) fn definition_id(&self, alias: &YamlNode) -> Option<DefinitionId> {
+        if !matches!(alias.kind, YamlNodeKind::Alias(_)) {
+            return None;
+        }
+
+        self.indexed().index.resolve(alias)
+    }
+
     /// The definition the alias node `alias` refers to, and that definition's
     /// alias-free expansion.
     pub(crate) fn resolve(&self, alias: &YamlNode) -> Option<(DefinitionId, &YamlNode)> {

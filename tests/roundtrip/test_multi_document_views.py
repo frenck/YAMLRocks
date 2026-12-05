@@ -152,6 +152,21 @@ def test_an_anchor_name_may_repeat_in_another_document():
     assert doc.to_yaml() == b"a: &x 1\n---\nb: &x 2\n"
 
 
+def test_renaming_an_anchor_is_guarded_by_its_own_document_only():
+    """Renaming an anchor its document aliases is refused; one only another document aliases is not."""
+    src = b"a: &x 1\n---\nb: &x 2\nc: *x\n"
+    doc = load(src)
+
+    # The alias would dangle: the first document's `&x` does not reach it.
+    with pytest.raises(ValueError, match="the result would not re-parse"):
+        doc[1].node["b"].anchor = "y"
+    assert doc.to_yaml() == src
+
+    doc.node["a"].anchor = "y"
+
+    assert doc.to_yaml() == b"a: &y 1\n---\nb: &x 2\nc: *x\n"
+
+
 def test_make_alias_and_detach_stay_inside_their_document():
     """make_alias and detach on a cursor into document N use that document's anchors."""
     doc = load(b"a: &x 1\n---\nb: &y 2\nc: 3\nr: *y\n")
@@ -226,7 +241,7 @@ def test_document_wide_accessors_address_the_first_document():
     assert doc.locate(["a"]).value == 1
     assert doc.locate(["b"]) is None
     assert list(doc.anchors) == ["x"]
-    assert doc.anchors["x"].value == 1
+    assert doc.anchors["x"][0].value == 1
     assert doc.walk() == [(("a",), 1)]
 
 

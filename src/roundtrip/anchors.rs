@@ -19,6 +19,7 @@ use crate::roundtrip::ast::{
     DirectoryChange, DocumentLayout, IncludeSource, IncludedDirectory, YamlNode, YamlNodeKind,
 };
 use crate::roundtrip::key::KeyStep;
+use crate::scanner::Span;
 
 use super::document::{child_ref, resolve_path, PathSeg};
 
@@ -511,50 +512,162 @@ fn anchor_file(node: &YamlNode, written_in: u32) -> u32 {
     }
 }
 
-/// How many `*alias` nodes of each name, in each scope, do not resolve to an
-/// `&anchor` in the document `root`. Keyed by the [`AnchorScope`] the aliases
-/// are written in, and their name. The delete and replace guards compare this
-/// before and after an edit, so only a *newly* orphaned alias blocks it.
-/// Loading rejects an unknown alias, but an earlier edit can leave one behind
-/// (renaming an anchor does), and an unrelated edit must not be blamed for it.
+/// Which definition an alias refers to, in terms that hold across an edit.
 ///
-/// The aliases in `skipped` are not counted. A guard skips those inside what
-/// the edit removes, on both sides: an alias that dangled there and goes away
-/// with it must not make up for a survivor the edit orphans.
-///
-/// It counts the aliases and does not just name them, so an alias that was
-/// already dangling cannot hide a second one of the same name that the edit
-/// orphans.
+/// A guard walks the tree before an edit and again after it, and the delete
+/// guard walks a clone for the first, so a definition cannot be told apart by
+/// its address. It is told apart by its place among the definitions the edit
+/// leaves alone instead: that place is the same on both sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Binding {
+    /// No definition of the alias's name comes before it in its scope.
+    Dangling,
+    /// A definition the edit touches: one it removes, or the node whose
+    /// anchor it changes.
+    Edited,
+    /// The definition at this position, in the order the walk completes
+    /// them, among those the edit leaves alone.
+    Kept(usize),
+}
+
+/// An alias an edit would make refer to another definition than it does now,
+/// as [`first_rebound_alias`] reports it.
+#[derive(Debug)]
+pub(crate) struct ReboundAlias {
+    /// The anchor name the alias uses.
+    pub(crate) name: String,
+    /// Where the alias is written.
+    pub(crate) span: Span,
+    /// What the alias refers to before the edit.
+    pub(crate) before: Binding,
+    /// What it would refer to after it.
+    pub(crate) after: Binding,
+}
+
+/// Walk the document `root` in document order and report every alias with
+/// what it refers to. The nodes in `edited` are the part of the tree an edit
+/// touches: an alias among them is not reported (it goes, or it is new), and
+/// a definition among them is [`Binding::Edited`].
 ///
 /// An alias resolves only to an anchor written before it, so the walk goes in
-/// document order. An anchor that is only redefined later (`a: &x 1`, `b: *x`,
-/// `c: &x 2`, with `a` gone) leaves the alias dangling all the same. An
-/// anchor only names its node once the node's content is complete, so an alias
-/// inside it (`&v [*v]`) needs an earlier `&v`. And an alias resolves only to
-/// an anchor in its own scope: a same-named anchor in another file, or in
-/// another document of its file, does not keep it from dangling.
-pub(crate) fn dangling_alias_counts(
-    root: &YamlNode,
-    skipped: &HashSet<*const YamlNode>,
-) -> HashMap<(AnchorScope, String), usize> {
-    let mut defined: HashSet<(AnchorScope, &str)> = HashSet::new();
-    let mut dangling = HashMap::new();
+/// document order. An anchor only names its node once the node's content is
+/// complete, so an alias inside it (`&v [*v]`) needs an earlier `&v`. And an
+/// alias resolves only to an anchor in its own scope: a same-named anchor in
+/// another file, or in another document of its file, is not what it means.
+fn walk_bindings<'a>(
+    root: &'a YamlNode,
+    edited: &HashSet<*const YamlNode>,
+    visit: &mut impl FnMut(&'a YamlNode, &'a str, Binding),
+) {
+    let mut kept = 0;
+    let mut in_effect: HashMap<(AnchorScope, &str), Binding> = HashMap::new();
     walk_anchor_events(
         root,
         AnchorScope::root(root),
         &mut |event| match event {
-            AnchorEvent::Defined(_, name, scope) => {
-                defined.insert((scope, name));
+            AnchorEvent::Defined(node, name, scope) => {
+                let binding = if edited.contains(&node_address(node)) {
+                    Binding::Edited
+                } else {
+                    kept += 1;
+                    Binding::Kept(kept - 1)
+                };
+                in_effect.insert((scope, name), binding);
             }
             AnchorEvent::Alias(node, name, scope) => {
-                if !defined.contains(&(scope, name)) && !skipped.contains(&node_address(node)) {
-                    *dangling.entry((scope, name.to_owned())).or_default() += 1;
+                if edited.contains(&node_address(node)) {
+                    return;
                 }
+
+                let binding = in_effect
+                    .get(&(scope, name))
+                    .copied()
+                    .unwrap_or(Binding::Dangling);
+                visit(node, name, binding);
             }
         },
         0,
     );
-    dangling
+}
+
+/// What each alias of the document `root` refers to, in document order,
+/// leaving out the aliases in `edited` (see [`walk_bindings`]). A guard takes
+/// this before an edit and hands it to [`first_rebound_alias`] after it.
+pub(crate) fn alias_bindings(root: &YamlNode, edited: &HashSet<*const YamlNode>) -> Vec<Binding> {
+    let mut bindings = Vec::new();
+    walk_bindings(root, edited, &mut |_, _, binding| bindings.push(binding));
+    bindings
+}
+
+/// [`alias_bindings`], and whether some alias in it is written `*name`. The
+/// anchor setter takes both in one walk: a new name can only take over the
+/// aliases written with it, so without any it has nothing more to check.
+pub(crate) fn alias_bindings_and_use_of(
+    root: &YamlNode,
+    edited: &HashSet<*const YamlNode>,
+    name: &str,
+) -> (Vec<Binding>, bool) {
+    let mut bindings = Vec::new();
+    let mut used = false;
+    walk_bindings(root, edited, &mut |_, alias_name, binding| {
+        used |= alias_name == name;
+        bindings.push(binding);
+    });
+    (bindings, used)
+}
+
+/// The first alias of the document `root`, in document order, that refers to
+/// another definition than it did in `before`, which [`alias_bindings`] took
+/// before the edit. `edited` is what the edit touched, as the tree now is.
+///
+/// An alias means the nearest definition of its name before it. So an edit
+/// that removes or renames a definition does not only orphan an alias: when
+/// an earlier definition of that name exists, the alias silently falls back
+/// to it and reads another value. And a new definition placed between an
+/// alias and the one it means takes the alias over. Both count here.
+///
+/// An alias that already dangled is left alone, whatever it does now: an
+/// unrelated edit must not be blamed for it, and one that gives it an anchor
+/// mends it. Loading rejects an unknown alias, so only content that arrived
+/// some other way can hold one.
+///
+/// The first one in document order, so a refusal names the same alias every
+/// time, whatever order a hash map would visit them in.
+pub(crate) fn first_rebound_alias(
+    root: &YamlNode,
+    edited: &HashSet<*const YamlNode>,
+    before: &[Binding],
+) -> Option<ReboundAlias> {
+    // The edit leaves every other alias where it was, so the aliases of the
+    // two walks pair up one to one, in order.
+    let mut position = 0;
+    let mut rebound = None;
+    walk_bindings(root, edited, &mut |node, name, after| {
+        let was = before.get(position).copied();
+        position += 1;
+        if rebound.is_some() {
+            return;
+        }
+
+        match was {
+            None | Some(Binding::Dangling) => {}
+            Some(was) if was == after => {}
+            Some(was) => {
+                rebound = Some(ReboundAlias {
+                    name: name.to_owned(),
+                    span: node.span,
+                    before: was,
+                    after,
+                });
+            }
+        }
+    });
+    debug_assert_eq!(
+        position,
+        before.len(),
+        "an edit must leave the other aliases"
+    );
+    rebound
 }
 
 /// Whether the alias node `alias` in the document `root` resolves: an anchor
@@ -583,25 +696,29 @@ pub(crate) fn alias_resolves(root: &YamlNode, alias: &YamlNode) -> bool {
     resolves
 }
 
-/// Add the address of every alias node in `node`, itself included, to
-/// `aliases`: what [`dangling_alias_counts`] is to skip when `node` is removed.
-pub(crate) fn collect_alias_addresses(node: &YamlNode, aliases: &mut HashSet<*const YamlNode>) {
-    crate::stack::guard(|| match &node.kind {
-        YamlNodeKind::Alias(_) => {
-            aliases.insert(node_address(node));
+/// Add every alias node in `node`, and every node in it carrying an anchor,
+/// itself included, to `nodes`: the part of the tree an edit touches when it
+/// removes or replaces `node` (see [`walk_bindings`]).
+pub(crate) fn collect_edited_nodes(node: &YamlNode, nodes: &mut HashSet<*const YamlNode>) {
+    crate::stack::guard(|| {
+        if node.anchor.is_some() || matches!(node.kind, YamlNodeKind::Alias(_)) {
+            nodes.insert(node_address(node));
         }
-        YamlNodeKind::Mapping(pairs) => {
-            for (key, value) in pairs {
-                collect_alias_addresses(key, aliases);
-                collect_alias_addresses(value, aliases);
+
+        match &node.kind {
+            YamlNodeKind::Mapping(pairs) => {
+                for (key, value) in pairs {
+                    collect_edited_nodes(key, nodes);
+                    collect_edited_nodes(value, nodes);
+                }
             }
-        }
-        YamlNodeKind::Sequence(items) => {
-            for item in items {
-                collect_alias_addresses(item, aliases);
+            YamlNodeKind::Sequence(items) => {
+                for item in items {
+                    collect_edited_nodes(item, nodes);
+                }
             }
+            _ => {}
         }
-        _ => {}
     });
 }
 
@@ -1209,15 +1326,16 @@ fn expand_aliases_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        alias_paths_of, alias_target_path, build_anchor_map, collect_anchor_paths, detached_clone,
-        expand_aliases, find_anchor_path, path_precedes, resolve_path, AnchorIndex,
-        ExpansionLimits, PathSeg,
+        alias_bindings, alias_paths_of, alias_target_path, build_anchor_map, collect_anchor_paths,
+        detached_clone, expand_aliases, find_anchor_path, first_rebound_alias, path_precedes,
+        resolve_path, AnchorIndex, Binding, ExpansionLimits, PathSeg,
     };
     use crate::key_text::Reading;
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
     use crate::roundtrip::composer::compose;
     use crate::roundtrip::key::{KeyId, KeyStep};
     use crate::scanner::Span;
+    use std::collections::HashSet;
 
     fn roots(src: &str) -> Vec<YamlNode> {
         compose(src).expect("valid YAML")
@@ -1252,6 +1370,47 @@ mod tests {
             YamlNodeKind::Scalar(text, _) => text,
             other => panic!("expected a scalar, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_alias_binds_to_the_nearest_definition_before_it() {
+        let r = roots("a: &x 1\nb: *x\nc: &x 2\nd: *x\n");
+        let bindings = alias_bindings(&r[0], &HashSet::new());
+
+        assert_eq!(bindings, [Binding::Kept(0), Binding::Kept(1)]);
+    }
+
+    #[test]
+    fn clearing_a_redefinition_hands_its_alias_to_the_earlier_one() {
+        let mut r = roots("a: &x 1\nb: *x\nc: &x 2\nd: *x\n");
+        let redefinition = std::ptr::from_ref(at(&r, &[key("c")]));
+        let edited = HashSet::from([redefinition]);
+        let before = alias_bindings(&r[0], &edited);
+
+        let YamlNodeKind::Mapping(pairs) = &mut r[0].kind else {
+            panic!("expected a mapping");
+        };
+        pairs[2].1.anchor = None;
+        let rebound = first_rebound_alias(&r[0], &edited, &before).expect("an alias moves");
+
+        assert_eq!(rebound.name, "x");
+        assert_eq!((rebound.span.line, rebound.span.column), (3, 3));
+        assert_eq!(rebound.before, Binding::Edited);
+        assert_eq!(rebound.after, Binding::Kept(0));
+    }
+
+    #[test]
+    fn an_alias_that_already_dangled_is_not_reported() {
+        let mut r = roots("a: &x 1\nb: *x\n");
+        let YamlNodeKind::Mapping(pairs) = &mut r[0].kind else {
+            panic!("expected a mapping");
+        };
+        pairs[0].1.anchor = None;
+
+        // Dangling before and after: not the doing of the edit in between.
+        let before = alias_bindings(&r[0], &HashSet::new());
+        assert_eq!(before, [Binding::Dangling]);
+        assert!(first_rebound_alias(&r[0], &HashSet::new(), &before).is_none());
     }
 
     #[test]

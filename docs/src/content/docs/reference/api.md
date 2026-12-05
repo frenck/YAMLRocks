@@ -520,7 +520,7 @@ to serialize.
 | `locate(path)`            | The [`YAMLRocksNode`](#yamlrocksnode) at a data path (scalar leaves included), or `None` if unresolved. |
 | `node`                    | The root [`YAMLRocksNode`](#yamlrocksnode) cursor for metadata access (comments, location, style).      |
 | `to_tree()`               | An immutable [`YAMLRocksTreeNode`](#yamlrockstreenode) snapshot of the whole tree, or `None` if empty.  |
-| `anchors`                 | `dict[str, YAMLRocksNode]` mapping each anchor name to its defining [`YAMLRocksNode`](#yamlrocksnode).  |
+| `anchors`                 | `dict[str, list[YAMLRocksNode]]`: each anchor name to its definitions, in source order.                 |
 
 ```python
 import yamlrocks
@@ -627,7 +627,7 @@ the tree. See the [round-trip guide](/guides/round-trip/#the-node-cursor-comment
 | `range()`          | `(start_line, start_col, end_line, end_col)`, all 1-based, for underlining the span.                                        |
 | `file`             | Source file path, or `None` without includes.                                                                               |
 | `style`            | `plain`, `single`, `double`, `literal`, `folded`, `block`, `flow`, `alias`, or `null`.                                      |
-| `anchor`           | Anchor name (`&name`), or `None`; assignable. Names must be unique; `None` clears.                                          |
+| `anchor`           | Anchor name (`&name`), or `None`; assignable. Unique; `None` clears. Refused on an alias, or while an alias uses it.        |
 | `tag`              | Explicit tag (`!!str`, `!custom`), or `None`.                                                                               |
 | `is_alias`         | `True` if this node is an alias (`*name`).                                                                                  |
 | `target`           | For an alias, the defining `YAMLRocksNode`; otherwise `None`.                                                               |

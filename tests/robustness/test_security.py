@@ -215,9 +215,12 @@ _MERGE_BOMB_READS = {
 # fails the test instead of taking pytest down with it or hanging it.
 _MERGE_BOMB_SCRIPT = """
 import sys, yamlrocks
+# Free-threaded CPython reserves far more address space (see conftest.py).
+gil_enabled = getattr(sys, "_is_gil_enabled", lambda: True)()
+limit = (1 if gil_enabled else 3) << 30
 try:
     import resource
-    resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 except (ImportError, ValueError, OSError):
     pass
 RT = yamlrocks.OPT_ROUND_TRIP

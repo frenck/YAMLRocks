@@ -362,10 +362,11 @@ def test_comment_after_a_flow_mapping_is_not_its_empty_value_s() -> None:
     [
         (b"q: {a # note\n  }\nz: 1\n", "a", {"a": None}),
         (b"q: {a, b # note\n  }\nz: 1\n", "b", {"a": None, "b": None}),
+        (b"q: {a\n  , # note\n  b: 1}\nz: 1\n", "a", {"a": None, "b": 1}),
     ],
 )
 def test_key_only_flow_entry_keeps_its_comment(
-    source: bytes, owner: str, data: dict[str, None]
+    source: bytes, owner: str, data: dict[str, int | None]
 ) -> None:
     """A comment after a key with no `:` stays inside the braces with that key."""
     doc = yamlrocks.loads(source, option=RT)

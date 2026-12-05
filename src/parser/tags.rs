@@ -52,12 +52,16 @@ pub(crate) fn named_tag_handle(tag: &str) -> Option<&str> {
 /// directive redefines it, so `!!int` is the core int tag normally but an
 /// application tag under `%TAG !! tag:example.com,2000:`. A named handle
 /// (`!e!int`) and the primary handle (`!int`) expand only when a directive
-/// defines them. A verbatim `!<...>` tag, and anything no directive applies
-/// to, comes back unchanged.
+/// defines them. A verbatim tag in the core namespace
+/// (`!<tag:yaml.org,2002:int>`) unwraps to the URI it names, so it reads
+/// exactly like its `!!int` shorthand. Any other verbatim `!<...>` tag, and
+/// anything no directive applies to, comes back unchanged.
 pub(crate) fn expand_tag(tag: &str, handles: &TagHandles) -> String {
-    // Verbatim tags are already resolved.
+    // Verbatim tags are already resolved. A core one still has to lose its
+    // wrapper: every reader recognizes the core tags by their URI, and would
+    // otherwise take `!<tag:yaml.org,2002:int>` for an application tag.
     if tag.starts_with("!<") {
-        return tag.to_owned();
+        return core_verbatim_tag(tag).unwrap_or(tag).to_owned();
     }
     if let Some(suffix) = tag.strip_prefix("!!") {
         return match handles.get("!!") {
@@ -78,4 +82,14 @@ pub(crate) fn expand_tag(tag: &str, handles: &TagHandles) -> String {
         }
     }
     tag.to_owned()
+}
+
+/// The core-schema URI a verbatim tag names (`!<tag:yaml.org,2002:int>` ->
+/// `tag:yaml.org,2002:int`), or `None` for any other tag. Only the core
+/// namespace unwraps: a verbatim application tag keeps its `!<...>` spelling,
+/// which tag handlers already see through.
+fn core_verbatim_tag(tag: &str) -> Option<&str> {
+    tag.strip_prefix("!<")?
+        .strip_suffix('>')
+        .filter(|uri| uri.starts_with("tag:yaml.org,2002:"))
 }

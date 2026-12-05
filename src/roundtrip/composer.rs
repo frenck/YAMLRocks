@@ -730,6 +730,7 @@ fn attach_comments(
         .collect();
     let context = CommentContext {
         comments,
+        input,
         blank_lines: &blank_lines,
         dash_positions,
     };
@@ -866,6 +867,8 @@ fn blanks_between(
 struct CommentContext<'a> {
     /// The document's comments, in source order.
     comments: &'a [Comment],
+    /// The source text, for the blanks in front of a comment.
+    input: &'a str,
     /// The source lines that hold no content, for measuring section spacing.
     blank_lines: &'a std::collections::HashSet<u32>,
     /// See [`ComposeState::dash_positions`].
@@ -893,13 +896,13 @@ enum Intro {
     AfterDash(u32),
 }
 
-/// The column just past the introducer when `comment` was written on the
-/// introducer's own line, or `None` when it is a standalone line above the node.
-fn introducer_gap(intro: Intro, comment: &Comment, context: &CommentContext<'_>) -> Option<u32> {
+/// Whether `comment` was written on the introducer's own line, past it, rather
+/// than as a standalone line above the node.
+fn on_introducer_line(intro: Intro, comment: &Comment, context: &CommentContext<'_>) -> bool {
     let after_intro = match intro {
-        Intro::None => return None,
-        // The `:` follows the key directly, so the introducer ends one column
-        // past the key's exact end.
+        Intro::None => return false,
+        // The `:` comes after the key, so the introducer ends at least one
+        // column past the key's end.
         Intro::AfterKey(line, column) if line == comment.span.line => column + 1,
         // Every `-` of a block sequence sits at the sequence's own column, and
         // the composer recorded the ones whose item begins further down. That set
@@ -913,9 +916,9 @@ fn introducer_gap(intro: Intro, comment: &Comment, context: &CommentContext<'_>)
         {
             column + 1
         }
-        _ => return None,
+        _ => return false,
     };
-    (comment.span.column >= after_intro).then_some(after_intro)
+    comment.span.column >= after_intro
 }
 
 /// Attach one comment written above `node`.
@@ -933,25 +936,26 @@ fn attach_comment_above(
     intro: Intro,
     context: &CommentContext<'_>,
 ) {
-    match introducer_gap(intro, comment, context) {
-        Some(after_intro) if node.comments.inline.is_none() => {
-            node.comments.inline = Some(comment.text.clone());
-            // Alignment padding, measured from just past the `:`/`-`. An anchor
-            // or tag is emitted in that gap (`key: &a # note`), so measuring
-            // across it would overcount; those fall back to a single space, as
-            // the `value_pad` rule does.
-            if node.anchor.is_none() && node.tag.is_none() {
-                node.comments.inline_spaces = comment.span.column - after_intro;
-            }
-            node.comments.inline_before_value = true;
+    if node.comments.inline.is_none() && on_introducer_line(intro, comment, context) {
+        node.comments.inline = Some(comment.text.clone());
+        // Alignment padding: the blanks in front of the `#`, which follow the
+        // `:`/`-` however far the key's end is from its `:` (`a :`). An anchor
+        // or tag is emitted in that gap (`key: &a # note`), and its own padding
+        // is not kept; those fall back to a single space, as the `value_pad`
+        // rule does.
+        if node.anchor.is_none() && node.tag.is_none() {
+            node.comments.inline_spaces = blanks_before(comment, context.input);
         }
-        // A standalone line above the node. One reaching here *after* the
-        // introducer's own comment was claimed was written below it.
-        _ => node.comments.head.push(HeadComment {
-            text: comment.text.as_str().into(),
-            below_introducer: node.comments.inline_before_value,
-        }),
+        node.comments.inline_before_value = true;
+        return;
     }
+
+    // A standalone line above the node. One reaching here *after* the
+    // introducer's own comment was claimed was written below it.
+    node.comments.head.push(HeadComment {
+        text: comment.text.as_str().into(),
+        below_introducer: node.comments.inline_before_value,
+    });
 }
 
 /// Walk a single node, recording its leading blank lines, consuming head
@@ -981,8 +985,17 @@ fn visit_for_comments_inner(
     is_value: bool,
     intro: Intro,
 ) -> (u32, u32) {
-    let line = node.span.line;
-    let column = node.span.column;
+    // An empty item (`-`) has no text of its own: its span is its dash, and a
+    // comment trailing it is measured from just past that (`-  # note`). A
+    // missing mapping value needs no such help, the parser already placed it
+    // just past its `:`.
+    let empty_at = match intro {
+        Intro::AfterDash(dash_column) if is_bare_empty(node) => {
+            Some((node.span.line, dash_column + 1))
+        }
+        _ => None,
+    };
+    let (line, column) = empty_at.unwrap_or((node.span.line, node.span.column));
     let style = node.style;
 
     // This node's leading block starts at the first comment above it (its
@@ -1061,7 +1074,7 @@ fn visit_for_comments_inner(
         }
         _ => {}
     }
-    let end = approximate_end(node, children_end);
+    let end = empty_at.unwrap_or_else(|| approximate_end(node, children_end));
 
     // Advance past this node. A block scalar's approximate end underestimates
     // (its text is folded/chomped), so use the line span of its verbatim source
@@ -1072,8 +1085,13 @@ fn visit_for_comments_inner(
         None => state.bump(end.0),
     }
 
-    // Inline: a comment trailing this value on its own start line.
-    if is_value {
+    // Inline: a comment trailing this value on its own start line. An empty
+    // value the parser could not place (in a flow mapping, after a `? key`
+    // with no `:`) has no line of its own: its span is the start of the
+    // document, and a comment there belongs to whatever really sits on that
+    // line. An empty item is placed by its dash, which can sit there too.
+    let unplaced = empty_at.is_none() && is_bare_empty(node) && node.span == Span::default();
+    if is_value && !unplaced {
         if let Some(comment) = context.comments.get(state.cursor) {
             if comment.span.line == line && comment.span.column > column {
                 // Preserve the gap between the value's end and the `#` so
@@ -1124,6 +1142,23 @@ fn approximate_end(node: &YamlNode, children_end: Option<(u32, u32)>) -> (u32, u
         YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) => children_end.unwrap_or(start),
         _ => start,
     }
+}
+
+/// How many blanks (spaces or tabs) stand right in front of `comment`'s `#`
+/// on its line: its padding from whatever precedes it.
+fn blanks_before(comment: &Comment, input: &str) -> u32 {
+    let before = &input.as_bytes()[..comment.span.offset];
+    before
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b' ' || byte == b'\t')
+        .count() as u32
+}
+
+/// Whether `node` is an empty node without properties: an empty entry
+/// (`key:`, `-`) with nothing written for it but, perhaps, a comment.
+fn is_bare_empty(node: &YamlNode) -> bool {
+    matches!(node.kind, YamlNodeKind::Null) && node.tag.is_none() && node.anchor.is_none()
 }
 
 /// The byte offset at which each source line begins, for turning a byte offset
@@ -1553,6 +1588,14 @@ fn is_missing_node(event: &Event<'_>) -> bool {
     )
 }
 
+/// Whether `span` sits right after a `:` in `input`: where the parser puts a
+/// block mapping value the source leaves out.
+fn follows_colon(input: &str, span: Span) -> bool {
+    span.offset
+        .checked_sub(1)
+        .is_some_and(|before| input.as_bytes().get(before) == Some(&b':'))
+}
+
 /// Whether `event` is an empty node, with or without properties (`key: &a`
 /// has an anchored one). It has no source of its own, which tells it apart
 /// from an empty quoted scalar.
@@ -1798,7 +1841,7 @@ impl<'input> Composer<'input> {
             EventKind::MappingStart {
                 properties, flow, ..
             } => {
-                let pairs = self.compose_mapping()?;
+                let pairs = self.compose_mapping(flow)?;
                 let node = YamlNode::new(YamlNodeKind::Mapping(pairs), span)
                     .with_style(collection_style(flow));
                 (properties, node)
@@ -1840,7 +1883,7 @@ impl<'input> Composer<'input> {
     /// composer always placed it: an empty implicit key (`: v`) at its `:`,
     /// which is where the parser puts it, an empty explicit key (`?` alone)
     /// and a missing value at no position at all (`Span::default()`).
-    fn compose_mapping(&mut self) -> Result<Vec<(YamlNode, YamlNode)>, DecodeError> {
+    fn compose_mapping(&mut self, flow: bool) -> Result<Vec<(YamlNode, YamlNode)>, DecodeError> {
         let mut pairs = Vec::new();
 
         loop {
@@ -1870,7 +1913,16 @@ impl<'input> Composer<'input> {
 
             let value_event = self.next_event()?;
             let value = if is_missing_node(&value_event) {
-                YamlNode::new(YamlNodeKind::Null, Span::default())
+                // The parser places a value left out after a block `:` just
+                // past it (`key:`). Anywhere else (no `:` after a `? key`, a
+                // flow mapping) it stands at the next token, which is not the
+                // value's place, so the null gets no position.
+                let span = if !flow && follows_colon(self.state.input, value_event.span) {
+                    value_event.span
+                } else {
+                    Span::default()
+                };
+                YamlNode::new(YamlNodeKind::Null, span)
             } else {
                 self.compose_node(value_event)?
             };
@@ -3036,7 +3088,7 @@ mod tests {
                 r#"
 map 0:0@0..1:4@7 Block | start false directives [] bom false None
   "a" Plain 0:0@0..0:1@1
-  null 0:0@0..0:0@0
+  null 0:2@2..0:2@2
   "b" Plain 1:0@3..1:1@4
   "1" Plain 1:3@6..1:4@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
 emits "a:\nb: 1\n""#,
@@ -3075,7 +3127,7 @@ map 0:0@0..0:12@12 Flow | start false directives [] bom false None
   null 0:0@0..0:0@0
   null 0:9@9..0:9@9
   "c" Plain 0:11@11..0:12@12
-emits "{a: null, b: null, : c}\n""#,
+emits "{a: , b: , : c}\n""#,
             ),
             (
                 "[a: , : b, ? c]\n",
@@ -3090,7 +3142,7 @@ seq 0:0@0..0:11@11 Flow | start false directives [] bom false None
   map 0:11@11..0:11@11 Flow
     "c" Plain 0:13@13..0:14@14 explicit-key
     null 0:11@11..0:11@11
-emits "[{a: null}, {: b}, {? c: null}]\n""#,
+emits "[{a: }, {: b}, {? c: }]\n""#,
             ),
             (
                 "[[a]: b, {c: d}: , [e]]\n",
@@ -3107,7 +3159,7 @@ seq 0:0@0..0:21@21 Flow | start false directives [] bom false None
     null 0:9@9..0:9@9
   seq 0:19@19..0:21@21 Flow
     "e" Plain 0:20@20..0:21@21
-emits "[{[a]: b}, {{c: d}: null}, [e]]\n""#,
+emits "[{[a]: b}, {{c: d}: }, [e]]\n""#,
             ),
             (
                 "[&c c: d, !t e: f]\n",
@@ -3143,7 +3195,7 @@ seq 0:0@0..1:0@4 Flow | start false directives [] bom false None
   map 1:0@4..1:0@4 Flow
     null 1:0@4..1:0@4 "!:"
     null 1:0@4..1:0@4
-emits "[{!: : null}]\n""#,
+emits "[{!: : }]\n""#,
             ),
             (
                 "-\n- - a\n-   b\n-\n  # note\n  c\n",
@@ -3159,13 +3211,13 @@ emits "-\n- - a\n-   b\n# note\n- c\n""#,
             (
                 "k:\n-\n- x\nq:\n",
                 r#"
-map 0:0@0..3:1@10 Block | start false directives [] bom false None
+map 0:0@0..3:2@11 Block | start false directives [] bom false None
   "k" Plain 0:0@0..0:1@1
   seq 1:0@3..2:3@8 Block
     null 1:0@3..1:0@3
     "x" Plain 2:2@7..2:3@8 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
   "q" Plain 3:0@9..3:1@10
-  null 0:0@0..0:0@0
+  null 3:2@11..3:2@11
 emits "k:\n-\n- x\nq:\n""#,
             ),
             (

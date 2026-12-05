@@ -3,12 +3,12 @@
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use super::anchors::AnchorMap;
+use super::anchors::{build_anchor_map, AnchorMap};
 use super::ast::{YamlNode, YamlNodeKind};
 use super::document::{
     head_comment_text, head_scope_of_first_key, head_scope_of_item, node_style_name, HeadScope,
 };
-use super::value::{is_written_merge_key, node_to_python_with};
+use super::value::{is_ast_merge_key, is_written_merge_key, node_to_python_with};
 use crate::resolver::Schema;
 
 /// An owned node snapshot. Collections contain child snapshots rather than
@@ -57,26 +57,32 @@ pub fn snapshot(
         py,
         schema,
         resolve_timestamps,
+        anchors: build_anchor_map(std::slice::from_ref(root)),
     };
-    walk.node(root, head_comment_text(root, HeadScope::All), false)
+    walk.node(root, head_comment_text(root, HeadScope::All), false, false)
 }
 
 /// The fixed inputs of one snapshot walk.
-struct Walk<'py> {
+struct Walk<'py, 'doc> {
     py: Python<'py>,
     schema: Schema,
     resolve_timestamps: bool,
+    /// The document's anchors, so an alias key to `<<` reports as the merge
+    /// key `to_dict()` merges it as. Indexed only if such a key turns up.
+    anchors: AnchorMap<'doc>,
 }
 
-impl Walk<'_> {
+impl Walk<'_, '_> {
     /// Snapshot `node`, whose `comment_before` the caller has already resolved
     /// from its position. `is_sequence_item` decides where the first key of a
-    /// mapping item finds its comments.
+    /// mapping item finds its comments, and `is_key` whether the node is a
+    /// mapping key, the one place an alias can stand for a merge key.
     fn node(
         &self,
         node: &YamlNode,
         comment_before: Option<String>,
         is_sequence_item: bool,
+        is_key: bool,
     ) -> PyResult<Py<YAMLRocksTreeNode>> {
         crate::stack::guard(|| {
             let py = self.py;
@@ -86,7 +92,7 @@ impl Walk<'_> {
                         .iter()
                         .map(|item| {
                             let before = head_comment_text(item, head_scope_of_item(item));
-                            self.node(item, before, true)
+                            self.node(item, before, true, false)
                         })
                         .collect::<PyResult<Vec<_>>>()?;
                     ("sequence", PyTuple::new(py, children)?.into_any().unbind())
@@ -108,8 +114,8 @@ impl Walk<'_> {
                             };
                             let key_before = head_comment_text(key, HeadScope::All);
                             Ok((
-                                self.node(key, key_before, false)?,
-                                self.node(value, entry_before, false)?,
+                                self.node(key, key_before, false, true)?,
+                                self.node(value, entry_before, false, false)?,
                             ))
                         })
                         .collect::<PyResult<Vec<_>>>()?;
@@ -139,7 +145,11 @@ impl Walk<'_> {
                     comment_before,
                     comment_after: (!node.comments.foot.is_empty())
                         .then(|| node.comments.foot.join("\n")),
-                    is_merge_key: is_written_merge_key(node),
+                    is_merge_key: if is_key {
+                        is_ast_merge_key(node, &self.anchors)
+                    } else {
+                        is_written_merge_key(node)
+                    },
                 },
             )
         })

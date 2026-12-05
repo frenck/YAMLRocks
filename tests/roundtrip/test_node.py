@@ -1375,3 +1375,32 @@ def test_detaching_an_alias_used_as_a_key_returns_a_cursor_on_the_copy():
     copy = doc.anchors["k"][0].aliases[0].detach()
     assert doc.to_yaml() == b"seed: &k a\na: 1\n"
     assert copy.value == "a"
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "expected"),
+    [
+        pytest.param(b"x: 1\na:\n", ["a"], (2, 3, 2, 3), id="last-key"),
+        pytest.param(b"x: 1\na:   # note\nb: 2\n", ["a"], (2, 3, 2, 3), id="commented"),
+        pytest.param(
+            b"x: 1\na :\nb: 2\n", ["a"], (2, 4, 2, 4), id="space-before-colon"
+        ),
+        pytest.param(b"x:\n  a:\n  b: 2\n", ["x", "a"], (2, 5, 2, 5), id="nested"),
+        pytest.param(b"? a\n:\nb: 2\n", ["a"], (2, 2, 2, 2), id="explicit-key"),
+    ],
+)
+def test_empty_value_sits_just_past_its_colon(source, path, expected):
+    """A value left out after `key:` has a zero-width position right after the `:`."""
+    node = load(source).node
+    for step in path:
+        node = node[step]
+
+    assert node.range() == expected
+    assert (node.line, node.column) == expected[:2]
+
+
+def test_value_left_out_without_a_colon_has_no_position():
+    """A `? key` with no `:` has no place for its value, so it keeps no position."""
+    node = load(b"? a\nb: 2\n").node["a"]
+
+    assert node.range() == (1, 1, 1, 1)

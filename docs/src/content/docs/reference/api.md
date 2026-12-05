@@ -705,7 +705,7 @@ afterwards.
 | `style`          | `plain`, `single`, `double`, `literal`, `folded`, `block`, `flow`, `alias`, or `null`.                                     |
 | `anchor`         | Anchor name (`&name`), or `None`.                                                                                          |
 | `tag`            | Explicit tag (`!!str`, `!custom`), or `None`.                                                                              |
-| `is_merge_key`   | `True` for a plain `<<` merge key. A quoted `"<<"` is an ordinary key.                                                     |
+| `is_merge_key`   | `True` for a merge key: a plain `<<`, a `!!merge`-tagged key, or an alias key to one. A quoted `"<<"` is an ordinary key.  |
 
 Aliases and merge keys are kept as written, so the caller decides whether to
 expand them. A document wrapping several documents raises `ValueError`; load

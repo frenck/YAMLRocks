@@ -352,13 +352,16 @@ impl RoundTripEmitter {
     /// Whether a mapping value or sequence item is written as an empty entry
     /// (`key:`, `-`), followed only by its properties and its comment.
     ///
-    /// That is a null written as its properties alone, and any other empty
-    /// node that reads back the same without a token: a loaded null (written
-    /// empty in its source), a synthetic null in the `empty` style, or an empty
-    /// plain scalar. Those last three are left to the general value arms when
+    /// That is a null written as its properties alone, a loaded null (written
+    /// empty in its source), and any other empty node that reads back the same
+    /// without a token: a synthetic null in the `empty` style, or an empty
+    /// plain scalar. Those last two are left to the general value arms when
     /// they carry a comment of their own.
+    ///
+    /// A loaded null stays empty comment and all (`key:  # note`): spelling it
+    /// `null` would put a token on a line the author left without one.
     fn is_empty_entry(&self, node: &YamlNode) -> bool {
-        if is_property_only_null(node) {
+        if is_property_only_null(node) || is_loaded_empty(node) {
             return true;
         }
 
@@ -454,19 +457,9 @@ impl RoundTripEmitter {
             }
             // A tagged empty root keeps just its properties on its own line
             // (`!t`): the `null` token (`!t null`) would reload as the string
-            // "null" rather than an empty value. That holds for a loaded null
-            // written that way, and for a synthetic tagged null in the empty
-            // style, matching the fast path's Tagged + empty-null handling. A
-            // bare (untagged) null still renders as the `null` keyword via the
-            // inline arm below.
-            YamlNodeKind::Null
-                if is_property_only_null(node)
-                    || (node.synthetic
-                        && node.tag.is_some()
-                        && node.comments.inline.is_none()
-                        && node.anchor.is_none()
-                        && matches!(self.synthetic_null(node), Some(NullStyle::Empty))) =>
-            {
+            // "null" rather than an empty value. A bare (untagged) null still
+            // renders in its null style via the inline arm below.
+            YamlNodeKind::Null if is_property_only_null(node) => {
                 self.emit_properties(node);
                 self.emit_inline_comment(&node.comments);
                 self.buf.push(b'\n');
@@ -662,7 +655,8 @@ impl RoundTripEmitter {
             }
             // A key empty in its source stays empty: a bare `?`, or its
             // properties alone (`? !t`), with no space left at the line end.
-            _ if is_loaded_empty_key(key) => {
+            // So does a tagged null built in code, which has no other form.
+            _ if is_loaded_empty_key(key) || is_property_only_null(key) => {
                 self.emit_anchor_tag_compact(key);
                 self.buf.push(b'\n');
             }
@@ -1379,6 +1373,12 @@ impl RoundTripEmitter {
     fn emit_flow_node(&mut self, node: &YamlNode, indent: usize) {
         if let Some(ref source) = node.source {
             self.emit_directive(node, source);
+            return;
+        }
+
+        // A value the author left out stays out (`{a: , b: 1}`), as it does
+        // in a block mapping.
+        if is_loaded_empty(node) {
             return;
         }
 
@@ -2200,16 +2200,25 @@ fn directive_modified(node: &YamlNode) -> bool {
         .is_some_and(|comments| comments.modified)
 }
 
-/// Whether `node` is a loaded null that carries a tag or an anchor: one the
-/// author wrote as its properties alone (`key: !t`, `[!t , a]`, `!!str : v`).
-/// It keeps that form in every position. Adding a token would change the
-/// value: `!t null` is the string "null" under the tag `!t`, and `!!str null`
-/// is the string "null" where `!!str` alone is the empty string. A synthetic
-/// null is left to the document's null style instead, as the fast encoder does.
+/// Whether `node` is a null written as its properties alone (`key: !t`,
+/// `[!t , a]`, `!!str : v`): a loaded null the author wrote with a tag or an
+/// anchor, or a synthetic null with a tag. It keeps that form in every
+/// position. Adding a token would change the value: `!t null` is the string
+/// "null" under the tag `!t`, and `!!str null` is the string "null" where
+/// `!!str` alone is the empty string. Any other synthetic null is left to the
+/// document's null style, as the fast encoder does.
 fn is_property_only_null(node: &YamlNode) -> bool {
     matches!(node.kind, YamlNodeKind::Null)
+        && (node.tag.is_some() || (!node.synthetic && node.anchor.is_some()))
+}
+
+/// Whether `node` is a loaded null without properties: an entry the author
+/// left empty (`key:`, `-`, `{a: , b: 1}`), with at most a comment.
+fn is_loaded_empty(node: &YamlNode) -> bool {
+    matches!(node.kind, YamlNodeKind::Null)
         && !node.synthetic
-        && (node.tag.is_some() || node.anchor.is_some())
+        && node.tag.is_none()
+        && node.anchor.is_none()
 }
 
 /// Whether a node represents an empty scalar (renders as nothing after `key:`).
@@ -3002,10 +3011,11 @@ mod tests {
         assert_eq!(out, "!t # note\n");
     }
 
-    /// A synthetic tagged null (the `represent` path) still follows the null
-    /// style, so its output stays byte-identical to the fast encoder's.
+    /// A synthetic tagged null (the `represent` path) is its tag alone in
+    /// every null style, as the fast encoder writes it: under a tag, `~` and
+    /// `null` would read back as strings.
     #[test]
-    fn synthetic_tagged_null_follows_the_null_style() {
+    fn synthetic_tagged_null_is_the_tag_alone() {
         let doc = |style| {
             let mut value = synthetic_null();
             value.tag = Some("!t".into());
@@ -3017,8 +3027,8 @@ mod tests {
         };
 
         assert_eq!(doc(NullStyle::Empty), "k: !t\n");
-        assert_eq!(doc(NullStyle::Tilde), "k: !t ~\n");
-        assert_eq!(doc(NullStyle::Null), "k: !t null\n");
+        assert_eq!(doc(NullStyle::Tilde), "k: !t\n");
+        assert_eq!(doc(NullStyle::Null), "k: !t\n");
     }
 
     /// A key empty in its source comes back empty, in its own form, in every
@@ -3075,7 +3085,9 @@ mod tests {
             ("a: 1\n? b\n&x c: 3\n", "a: 1\n? b\n:\n&x c: 3\n"),
             // A comment inside a flow key spreads it over several lines.
             ("[Y]:\t#\n", "? [\n    Y   #\n  ]\n:\n"),
-            ("{a}: #\n", "? {\n    a: null     #\n  }\n:\n"),
+            // The comment after `{a}:` trails the empty value, not the empty
+            // `a` inside the key, so this key stays on one line.
+            ("{a}: #\n", "{a: }: #\n"),
             // A keep-chomped block scalar that ended the input, now followed by
             // the explicit key's `:`.
             ("? |+\n x", "? |-\n  x\n:\n"),

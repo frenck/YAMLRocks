@@ -230,3 +230,109 @@ def test_mapping_first_key_reports_the_leading_block() -> None:
     doc = yamlrocks.loads(b"parent: # note\n  # leading\n  first: 1\n", option=RT)
     assert doc.node["parent"].comment == "note"
     assert doc.node["parent"]["first"].comment_before == "leading"
+
+
+# An entry left empty with only a comment after its introducer, and the same
+# document once a sibling is edited. The entry stays empty, with its comment
+# where it was: a `null` token would put text on a line the author left bare.
+COMMENTED_EMPTY_ENTRIES = [
+    pytest.param(b"-  # note\n- 1\n", [1], b"-  # note\n- 2\n", id="sequence-item"),
+    pytest.param(
+        b"a:  # note\nb: 1\n", ["b"], b"a:  # note\nb: 2\n", id="mapping-value"
+    ),
+    pytest.param(b"a: # note\nb: 1\n", ["b"], b"a: # note\nb: 2\n", id="one-space"),
+    pytest.param(b"a:  # note\r\nb: 1\r\n", ["b"], b"a:  # note\nb: 2\n", id="crlf"),
+    pytest.param(
+        b"x: 0\na:  # note\nb: 1\n",
+        ["b"],
+        b"x: 0\na:  # note\nb: 2\n",
+        id="not-on-the-first-line",
+    ),
+    pytest.param(
+        b"x:\n  a:   # note\n  b: 1\nc: 1\n",
+        ["c"],
+        b"x:\n  a:   # note\n  b: 1\nc: 2\n",
+        id="nested-mapping",
+    ),
+    pytest.param(
+        b"x:\n  -   # note\n  - 1\nc: 1\n",
+        ["c"],
+        b"x:\n  -   # note\n  - 1\nc: 2\n",
+        id="nested-sequence",
+    ),
+    pytest.param(
+        b"- a:  # note\n  b: 1\n- 2\n",
+        [1],
+        b"- a:  # note\n  b: 1\n- 3\n",
+        id="mapping-in-sequence",
+    ),
+    pytest.param(
+        b"a :  # note\nz: 1\n", ["z"], b"a:  # note\nz: 2\n", id="space-before-colon"
+    ),
+    pytest.param(
+        b"a   :  # note\nz: 1\n", ["z"], b"a:  # note\nz: 2\n", id="spaces-before-colon"
+    ),
+    pytest.param(
+        b"&x k: 1\n*x : # c\nz: 1\n",
+        ["z"],
+        b"&x k: 1\n*x : # c\nz: 2\n",
+        id="alias-key",
+    ),
+    pytest.param(b"{a}: # c\nz: 1\n", ["z"], b"{a: }: # c\nz: 2\n", id="flow-key"),
+    pytest.param(
+        b"a :  # note\n  v\nz: 1\n",
+        ["z"],
+        b"a:  # note\n  v\nz: 2\n",
+        id="value-below-the-key",
+    ),
+    pytest.param(
+        b"q: {a: , b: 1}\nz: 1\n",
+        ["z"],
+        b"q: {a: , b: 1}\nz: 2\n",
+        id="flow-mapping",
+    ),
+]
+
+
+@pytest.mark.parametrize(("source", "path", "expected"), COMMENTED_EMPTY_ENTRIES)
+def test_commented_empty_entry_stays_empty_after_a_sibling_edit(
+    source: bytes, path: list[str | int], expected: bytes
+) -> None:
+    """An empty entry keeps no token and its comment's spacing when a sibling changes."""
+    doc = yamlrocks.loads(source, option=RT)
+    before = doc.to_dict()
+    parent = doc
+    for step in path[:-1]:
+        parent = parent[step]
+    parent[path[-1]] = parent[path[-1]] + 1
+    out = doc.to_yaml()
+
+    assert out == expected
+    assert yamlrocks.loads(out) == doc.to_dict()
+    assert yamlrocks.loads(out, option=RT).to_dict() == doc.to_dict()
+    assert doc.to_dict() != before
+
+
+def test_commented_empty_value_owns_its_comment() -> None:
+    """A comment after an empty value's `:` is that value's, not the next key's."""
+    doc = yamlrocks.loads(b"x:\n  a:   # note\n  b: 1\n", option=RT)
+
+    assert doc.node["x"]["a"].comment == "note"
+    assert doc.node["x"]["b"].comment_before is None
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(b"a:  # note\nb: 1\n", b"a: null  # note\nb: 1\n", id="commented"),
+        pytest.param(b"a: 1\nb: 1\n", b"a:\nb: 1\n", id="bare"),
+    ],
+)
+def test_none_assigned_to_a_value_keeps_its_rendering(
+    source: bytes, expected: bytes
+) -> None:
+    """An assigned `None` is a new value: it follows the null rules, not the empty source."""
+    doc = yamlrocks.loads(source, option=RT)
+    doc["a"] = None
+
+    assert doc.to_yaml() == expected

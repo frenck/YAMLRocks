@@ -367,3 +367,60 @@ def test_merge_tag_merges_alike_under_both_schemas():
     body = "!!merge <<: {a: 1}\nb: 2\n"
 
     assert yamlrocks.loads(body) == yamlrocks.loads("%YAML 1.1\n---\n" + body)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [0, yamlrocks.OPT_ANNOTATED, yamlrocks.OPT_ROUND_TRIP],
+    ids=["loads", "annotated", "round_trip"],
+)
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"1: explicit\n<<: {1.0: merged}\n", {1: "explicit"}),
+        (b"<<: {1.0: merged}\n1: explicit\n", {1: "explicit"}),
+        (b"true: explicit\n<<: {1: merged}\n", {True: "explicit"}),
+        (b"0: explicit\n<<: !t {false: merged}\n", {0: "explicit"}),
+        (b'"1": text\n<<: {1: number}\n', {"1": "text", 1: "number"}),
+        (
+            b"9223372036854775808: explicit\n<<: !t {9223372036854775808.0: merged}\n",
+            {2**63: "explicit"},
+        ),
+        (
+            b"<<: {9223372036854775808.0: merged}\n9223372036854775808: explicit\n",
+            {2.0**63: "explicit"},
+        ),
+        (
+            b"-1e30: explicit\n<<: {-1000000000000000019884624838656: merged}\n",
+            {-1e30: "explicit"},
+        ),
+    ],
+    ids=[
+        "int-then-float",
+        "float-then-int",
+        "bool-int",
+        "tagged-source",
+        "str-int",
+        "big-int-then-float",
+        "float-then-big-int",
+        "big-float-then-int",
+    ],
+)
+def test_explicit_key_wins_over_a_python_equal_merged_key(source, expected, option):
+    """An explicit key keeps its value against a merged key Python calls equal to it."""
+    loaded = yamlrocks.loads(source, option=option)
+    if option == yamlrocks.OPT_ROUND_TRIP:
+        loaded = loaded.to_dict()
+
+    assert loaded == expected
+    assert list(loaded.values()) == list(expected.values())
+
+
+def test_python_equal_content_under_a_handled_tag_stays_two_keys():
+    """Under a handled tag `true` and `1` stay apart, since the handler may tell them apart."""
+    source = b"? !t [true]\n: explicit\n<<:\n  ? !t [1]\n  : merged\n"
+    tags = {"!t": lambda value: type(value[0]).__name__}
+
+    loaded = yamlrocks.loads(source, tags=tags)
+
+    assert loaded == {"bool": "explicit", "int": "merged"}

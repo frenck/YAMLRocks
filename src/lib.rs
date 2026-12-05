@@ -52,6 +52,7 @@ pub mod fuzz {
             false,
             false,
             WarnOptions::default(),
+            crate::decode::HandledTags::None,
         )
         .map(|(documents, _)| documents)
     }
@@ -418,7 +419,7 @@ pub mod fuzz {
         }
 
         if reader.saw_merge {
-            crate::decode::merge::apply_merge_keys(&mut value);
+            crate::decode::merge::apply_merge_keys(&mut value, crate::decode::HandledTags::None);
         }
         ComposedData::Data(value)
     }
@@ -1244,9 +1245,9 @@ mod tests {
     #[test]
     fn readers_refuse_a_complex_key_alike_under_the_data_rules() {
         // The decoder judges a key by the value it reads: an alias stands for
-        // what its anchor held when the alias was read, and a custom tag makes
-        // a tagged value, which passes. The error points at the key's first
-        // event, its anchor or tag when it has one.
+        // what its anchor held when the alias was read, and a custom tag is
+        // transparent, so a tagged collection is refused too. The error points
+        // at the key's first event, its anchor or tag when it has one.
         use crate::decode::DecodeErrorKind;
         use crate::roundtrip::composer::compose_data;
         use crate::roundtrip::data_rules::DataRules;
@@ -1261,8 +1262,9 @@ mod tests {
             ("a: &a [1]\n? *a\n: &a 1\n", Some((1, 0))),
             ("a: &a 1\n? *a\n: &a [1]\n", None),
             ("!!map {a: 1}: v\n", Some((0, 0))),
-            ("!t {a: 1}: v\n", None),
-            ("a: &a !t [1]\n? *a\n: v\n", None),
+            ("!t {a: 1}: v\n", Some((0, 0))),
+            ("a: &a !t [1]\n? *a\n: v\n", Some((1, 0))),
+            ("!t k: v\n", None),
             (
                 "%TAG !e! tag:yaml.org,2002:\n--- {!e!map {a: 1}: v}\n",
                 Some((1, 5)),

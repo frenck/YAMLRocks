@@ -491,6 +491,40 @@ fn errors_come_out_where_the_readers_always_put_them() {
         // An anchor binds once its node is complete, so a collection cannot
         // hold an alias to itself.
         ("&a [*a]\n", "unknown alias: *a", 0, 4),
+        // A `-` entry dedented below the value it was meant for is no key,
+        // with a tag on the empty value or without one.
+        (
+            "o:\n  k:\n- a\n",
+            "expected a mapping key, but found a '-' sequence entry",
+            2,
+            0,
+        ),
+        (
+            "o:\n  k: !t\n- a\n",
+            "expected a mapping key, but found a '-' sequence entry",
+            2,
+            0,
+        ),
+        // A block sequence under properties of its own is a collection in
+        // key position, as a block mapping there is.
+        (
+            "a: 1\n!t\n  - b\n",
+            "a block collection cannot be a mapping key",
+            2,
+            2,
+        ),
+        (
+            "a: 1\n&x\n  - b\n",
+            "a block collection cannot be a mapping key",
+            2,
+            2,
+        ),
+        (
+            "a: 1\n!t\n  b: c\n",
+            "a block collection cannot be a mapping key",
+            2,
+            2,
+        ),
     ] {
         assert_eq!(
             error(input),

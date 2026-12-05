@@ -9,7 +9,7 @@
 //! resolution, the anchor table, the key rules, and merge keys.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod decoder;
 pub(crate) mod key_signature;
@@ -40,6 +40,7 @@ pub(crate) fn decode_with(
         false,
         false,
         WarnOptions::default(),
+        HandledTags::None,
     )
     .map(|(documents, _)| documents)
 }
@@ -73,6 +74,70 @@ pub(crate) fn canonical_tag(tag: &str) -> &str {
     tag.strip_prefix("!<")
         .and_then(|inner| inner.strip_suffix('>'))
         .unwrap_or(tag)
+}
+
+/// The custom tags the caller turns into values of its own: through a tag
+/// handler, a `tags` registry, or `OPT_PASSTHROUGH_TAG`. Any other custom tag
+/// is transparent to structure, so its node reads as it would untagged.
+///
+/// A merge looks through a transparent tag, so `<<: !t {a: 1}` merges like
+/// `<<: {a: 1}`, and so does the duplicate-key check, so `!t a` repeats `a`.
+/// Both leave a handled tag alone: what that node is depends on what the
+/// caller makes of it, which is not known until the value reaches Python.
+#[derive(Clone, Copy, Default)]
+pub enum HandledTags<'a> {
+    /// No custom tag is handled; every one is transparent.
+    #[default]
+    None,
+    /// Every custom tag: a tag handler or passthrough sees them all.
+    All,
+    /// The tags a lookup names, such as a `tags` registry. It is asked only
+    /// for a tag that turns up where the answer matters, so a load that meets
+    /// none never pays for it.
+    Some(&'a dyn TagLookup),
+}
+
+impl HandledTags<'_> {
+    /// Whether the caller handles the custom `tag`, rather than reading
+    /// through it.
+    pub fn handles(self, tag: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Some(lookup) => lookup.handles(canonical_tag(tag)),
+        }
+    }
+
+    /// Whether `tag` is a custom tag nothing handles, one to read through. A
+    /// core tag (`!!str`) always counts: it decides what the node is.
+    pub fn is_transparent(self, tag: &str) -> bool {
+        is_custom_tag(tag) && !self.handles(tag)
+    }
+}
+
+impl std::fmt::Debug for HandledTags<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::None => "None",
+            Self::All => "All",
+            Self::Some(_) => "Some(..)",
+        })
+    }
+}
+
+/// Answers whether the caller handles a custom tag, given in its canonical
+/// spelling (see [`canonical_tag`]). The decoder reads with Python detached,
+/// so a lookup that needs Python attaches for the answer itself.
+pub trait TagLookup: Sync {
+    /// Whether the caller handles `tag`.
+    fn handles(&self, tag: &str) -> bool;
+}
+
+/// A set of tag names handles exactly the tags it holds.
+impl TagLookup for HashSet<String> {
+    fn handles(&self, tag: &str) -> bool {
+        self.contains(tag)
+    }
 }
 
 /// How far a value tree reaches: its node count, which bounds alias
@@ -532,6 +597,10 @@ impl KeyRules {
     /// The most common trigger is an unquoted whole-value template like
     /// `key: {{ x }}`, which YAML reads as a mapping-with-a-mapping-key.
     ///
+    /// The check looks through a custom tag: a tag is transparent to
+    /// structure, so `? !t [a]` is a sequence key, whatever a tag handler
+    /// later turns it into.
+    ///
     /// A rejected pair is released here, as it can be as deep as the nesting
     /// cap and the caller's `?` would drop it recursively.
     fn reject_complex_key<'input>(
@@ -543,7 +612,13 @@ impl KeyRules {
         if !self.reject_complex_keys {
             return Ok(());
         }
-        let kind = match key {
+
+        // A node carries at most one tag, so looking through one is enough.
+        let node = match &*key {
+            Value::Tagged(_, inner) => &**inner,
+            node => node,
+        };
+        let kind = match node {
             Value::Mapping(_) => "a mapping",
             Value::Sequence(_) => "a sequence",
             _ => return Ok(()),
@@ -687,6 +762,7 @@ mod tests {
             false,
             false,
             warn,
+            super::HandledTags::None,
         )
         .unwrap();
         assert_eq!(
@@ -715,6 +791,7 @@ mod tests {
             false,
             true,
             super::WarnOptions::default(),
+            super::HandledTags::None,
         )
         .map(|(documents, _)| documents)
     }
@@ -791,6 +868,7 @@ mod tests {
             false,
             false,
             super::WarnOptions::default(),
+            super::HandledTags::None,
         )
         .unwrap();
         assert!(warnings.is_empty());
@@ -811,6 +889,7 @@ mod tests {
             false,
             false,
             warn,
+            super::HandledTags::None,
         )
         .unwrap();
         assert_eq!(
@@ -1021,6 +1100,7 @@ mod tests {
                             false,
                             *single,
                             warn,
+                            super::HandledTags::None,
                         ) {
                             Ok((documents, _)) => {
                                 documents
@@ -1059,6 +1139,28 @@ mod tests {
         assert!(decode_with("k: v\n1: a\n", Schema::Yaml12, false, true).is_ok());
     }
 
+    #[test]
+    fn reject_complex_keys_looks_through_a_tag() {
+        // A tag is transparent to structure: a tagged collection is still a
+        // collection key, written in place or through an alias.
+        for src in [
+            "!t {a: 1}: b\n",
+            "? !t [a]\n: v\n",
+            "k: !t &x\n  - a\n? *x\n: v\n",
+            "? !<tag:example.com,2000:x> [a]\n: v\n",
+        ] {
+            assert!(
+                decode_with(src, Schema::Yaml12, false, false).is_ok(),
+                "{src:?}"
+            );
+            let err = decode_with(src, Schema::Yaml12, false, true).unwrap_err();
+            assert_eq!(err.kind, DecodeErrorKind::ComplexKey, "{src:?}");
+        }
+
+        // A tagged scalar is still a scalar key.
+        assert!(decode_with("!t k: v\n", Schema::Yaml12, false, true).is_ok());
+    }
+
     /// Whether `input` repeats a mapping key, by the decoder's duplicate-key
     /// check, in error mode and in warn mode. Both must agree.
     fn repeats_a_key(input: &str, schema: Schema) -> bool {
@@ -1068,13 +1170,31 @@ mod tests {
             ..Default::default()
         };
 
-        let rejected = match decode(input, schema, true, false, true, false, warn) {
+        let rejected = match decode(
+            input,
+            schema,
+            true,
+            false,
+            true,
+            false,
+            warn,
+            super::HandledTags::None,
+        ) {
             Ok(_) => false,
             Err(error) if error.kind == DecodeErrorKind::DuplicateKey => true,
             Err(error) => panic!("{input:?} failed to decode: {error:?}"),
         };
-        let (_, warnings) = decode(input, schema, false, false, true, false, warn)
-            .unwrap_or_else(|error| panic!("{input:?} failed to decode: {error:?}"));
+        let (_, warnings) = decode(
+            input,
+            schema,
+            false,
+            false,
+            true,
+            false,
+            warn,
+            super::HandledTags::None,
+        )
+        .unwrap_or_else(|error| panic!("{input:?} failed to decode: {error:?}"));
 
         assert_eq!(
             rejected,
@@ -1082,6 +1202,31 @@ mod tests {
             "{input:?}: error and warn mode disagree"
         );
         rejected
+    }
+
+    #[test]
+    fn a_handled_tag_stays_part_of_a_key() {
+        // A tag the caller handles decides what the key becomes, so `!t [a]`
+        // and `[a]` are only one key when nothing handles `!t`.
+        let handled_tags = std::collections::HashSet::from(["!t".to_owned()]);
+        let input = "? !t [a]\n: 1\n? [a]\n: 2\n";
+        let decode = |handled| {
+            super::decode_collecting(
+                input,
+                Schema::Yaml12,
+                true,
+                false,
+                false,
+                false,
+                super::WarnOptions::default(),
+                handled,
+            )
+        };
+
+        let error = decode(super::HandledTags::None).expect_err("the key repeats");
+        assert_eq!(error.kind, DecodeErrorKind::DuplicateKey);
+        assert!(decode(super::HandledTags::Some(&handled_tags)).is_ok());
+        assert!(decode(super::HandledTags::All).is_ok());
     }
 
     #[test]
@@ -1104,6 +1249,11 @@ mod tests {
             "123456789012345678901234567890: a\n123456789012345678901234567890: b\n",
             "2001-12-14: a\n2001-12-14: b\n",
             "!t 1: a\n!t 1: b\n",
+            // A custom tag nothing handles is dropped, so it is no part of
+            // the key.
+            "!t 1: a\n!u 1: b\n",
+            "!t [1]: a\n!u [1]: b\n",
+            "!t [1]: a\n[1]: b\n",
             "[1, 2]: a\n[1, 2.0]: b\n",
             "{a: 1}: x\n{a: true}: y\n",
             "[[1], {k: [2]}]: a\n[[1], {k: [2]}]: b\n",
@@ -1131,17 +1281,17 @@ mod tests {
             ".inf: a\n-.inf: b\n",
             "true: a\n'true': b\n",
             "2: a\ntrue: b\n",
-            "2001-12-14: a\n'2001-12-14': b\n",
+            "!!str 1: a\n1: b\n",
+            // A custom tag reads its scalar as a string, so `!t 1` is the
+            // string "1", not the integer.
             "!t 1: a\n1: b\n",
-            "!t 1: a\n!u 1: b\n",
+            "2001-12-14: a\n'2001-12-14': b\n",
             "[1, 2]: a\n[2, 1]: b\n",
             "[1]: a\n{1: null}: b\n",
             "[]: a\n{}: b\n",
             "{a: 1, b: 2}: x\n{b: 2, a: 1}: y\n",
             "[a, b]: 1\n['a, b']: 2\n",
             "[[a]]: 1\n[a]: 2\n",
-            "!t [1]: a\n!u [1]: b\n",
-            "!t [1]: a\n[1]: b\n",
             "? ? ? k\n: 1\n? ? ? j\n: 2\n",
             "? ? ? k\n: 1\n? ? k\n: 2\n",
             "{{{k: 1}: 2}: 3}: a\n{{{k: 1}: 2}: 4}: b\n",
@@ -1167,15 +1317,33 @@ mod tests {
             ..Default::default()
         };
         let decode = super::decode_collecting;
-        let error = decode(input, Schema::Yaml12, true, false, false, false, warn)
-            .expect_err("the key repeats");
+        let error = decode(
+            input,
+            Schema::Yaml12,
+            true,
+            false,
+            false,
+            false,
+            warn,
+            super::HandledTags::None,
+        )
+        .expect_err("the key repeats");
         assert_eq!(error.kind, DecodeErrorKind::DuplicateKey);
         assert_eq!(error.message, "duplicate mapping key: [1.0, {a: true}]");
         assert_eq!((error.span.line, error.span.column), (2, 0));
 
         // Warn mode keeps both pairs, so the last value wins in the dict.
-        let (documents, warnings) = decode(input, Schema::Yaml12, false, false, false, false, warn)
-            .expect("warn mode loads it");
+        let (documents, warnings) = decode(
+            input,
+            Schema::Yaml12,
+            false,
+            false,
+            false,
+            false,
+            warn,
+            super::HandledTags::None,
+        )
+        .expect("warn mode loads it");
         assert_eq!(
             warnings,
             [

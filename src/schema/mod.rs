@@ -211,7 +211,7 @@ fn apply_merge_keys_inner(node: &mut YamlNode, yaml_11: bool) {
                 }
             }
             // Seed the seen-set with the explicit keys so a merge never overrides
-            // one; signatures match the decoder's, keeping dedup type-distinct.
+            // one; signatures match the decoder's, so dedup follows the same equality.
             let mut seen: std::collections::HashSet<String> = result
                 .iter()
                 .map(|(k, _)| node_key_sig(k, yaml_11))
@@ -261,8 +261,17 @@ fn merge_node_into(
     // which frees itself (see `YamlNodeKind`).
     match &mut val.kind {
         YamlNodeKind::Mapping(pairs) => {
+            // A key this source repeats keeps its last value, as the loaded
+            // `dict` does (`{1: ok, 1.0: 0}` loads as `{1: 0}`), while a key an
+            // explicit entry or an earlier source already set stays theirs.
+            let mut added_here: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
             for (k, v) in std::mem::take(pairs) {
-                if seen.insert(node_key_sig(&k, yaml_11)) {
+                let signature = node_key_sig(&k, yaml_11);
+                if let Some(&index) = added_here.get(&signature) {
+                    result[index].1 = v;
+                } else if seen.insert(signature.clone()) {
+                    added_here.insert(signature, result.len());
                     result.push((k, v));
                 }
             }
@@ -304,10 +313,10 @@ fn is_merge_key_node(key: &YamlNode, _yaml_11: bool) -> bool {
 }
 
 /// A signature of a mapping key that matches the decoder's, so merge dedup here
-/// agrees with `loads()` (type-distinct: `1` and `"1"` are different keys).
+/// agrees with `loads()` (`1` and `1.0` are one key, `1` and `"1"` two).
 fn node_key_sig(key: &YamlNode, yaml_11: bool) -> String {
     let value = resolve_deep(key, yaml_11);
-    let signature = crate::decode::merge::key_sig(&value);
+    let signature = crate::decode::merge::key_sig(&value, crate::decode::HandledTags::None);
     // A complex key nests as deep as the input does; free it without
     // recursing. See [`crate::stack`].
     crate::stack::drop_value_tree(value);

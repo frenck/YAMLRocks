@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::num::NonZeroUsize;
 
-use super::{DecodeError, KeyRules, Value};
+use super::{DecodeError, HandledTags, KeyRules, Value};
 use crate::resolver::bigint;
 use crate::scanner::Span;
 
@@ -33,9 +33,9 @@ pub(crate) struct KeySignature(NonZeroUsize);
 /// `ahash`: much faster than the standard hasher, and still seeded at random.
 pub(crate) type SeenKeys = HashSet<KeySignature, ahash::RandomState>;
 
-/// A collection inside a mapping key, or a node under a custom tag, by the
-/// signatures of its children: two are the same key exactly when these are
-/// equal.
+/// A collection inside a mapping key, or a node under a custom tag something
+/// handles, by the signatures of its children: two are the same key exactly
+/// when these are equal.
 #[derive(PartialEq, Eq, Hash)]
 pub(crate) enum Collection {
     /// A sequence, by its items in order.
@@ -43,7 +43,8 @@ pub(crate) enum Collection {
     /// A mapping, by its keys and values in order: key, value, key, value.
     /// Order counts, as it always has for these checks.
     Mapping(Vec<KeySignature>),
-    /// A node under a custom tag, by the tag and the node.
+    /// A node under a custom tag something handles, by the tag and the node.
+    /// A tag nothing handles is transparent, so its node signs as untagged.
     Tagged(String, KeySignature),
 }
 
@@ -119,9 +120,12 @@ pub(super) struct Node<'input> {
 /// is signed once, however many mappings the key holds, which is what keeps a
 /// deeply nested key from being walked again at every level.
 #[derive(Default)]
-pub(super) struct KeySigning {
+pub(super) struct KeySigning<'tags> {
     /// Whether the duplicate-key check is on. Off, nothing is ever signed.
     enabled: bool,
+    /// The custom tags the caller handles. Any other custom tag is
+    /// transparent, so `!t a` signs as `a`.
+    handled: HandledTags<'tags>,
     /// Whether the node being decoded is part of a key the check compares,
     /// so it needs a signature for that key's.
     in_key: bool,
@@ -130,10 +134,11 @@ pub(super) struct KeySigning {
     signatures: Option<KeySignatures>,
 }
 
-impl KeySigning {
-    pub(super) fn new(enabled: bool) -> Self {
+impl<'tags> KeySigning<'tags> {
+    pub(super) fn new(enabled: bool, handled: HandledTags<'tags>) -> Self {
         Self {
             enabled,
+            handled,
             ..Self::default()
         }
     }
@@ -225,12 +230,13 @@ impl KeySigning {
     }
 
     /// The collection `node` under `tag`, wrapped the way
-    /// [`super::with_custom_tag`] wraps it, its signature included.
+    /// [`super::with_custom_tag`] wraps it, its signature included. A tag
+    /// nothing handles leaves the signature as it was.
     #[inline(always)]
     pub(super) fn tagged<'input>(&mut self, tag: Option<&str>, node: Node<'input>) -> Node<'input> {
         let value = super::with_custom_tag(tag, node.value);
         let signature = match (&value, node.signature) {
-            (Value::Tagged(tag, _), Some(inner)) => Some(
+            (Value::Tagged(tag, _), Some(inner)) if !self.handled.is_transparent(tag) => Some(
                 self.signatures()
                     .collection(Collection::Tagged(tag.clone(), inner)),
             ),
@@ -270,6 +276,9 @@ impl KeySigning {
             // unequal), and their ISO renderings differ, so the ISO text is a
             // faithful equality key.
             Value::Timestamp(ts) => signatures.scalar(format_args!("ts:{}", ts.to_iso())),
+            Value::Tagged(tag, inner) if self.handled.is_transparent(tag) => {
+                self.signature_of(inner)
+            }
             Value::Tagged(tag, inner) => {
                 let inner = self.signature_of(inner);
                 self.signatures()
@@ -443,7 +452,7 @@ impl Drop for SequenceBuilder<'_> {
 #[cfg(test)]
 mod tests {
     use super::collections_signed;
-    use crate::decode::{decode_collecting, WarnOptions};
+    use crate::decode::{decode_collecting, HandledTags, WarnOptions};
     use crate::resolver::Schema;
     use crate::roundtrip::composer;
 
@@ -483,8 +492,16 @@ mod tests {
         // signs little.
         for error_mode in [true, false] {
             count(&|| {
-                let result =
-                    decode_collecting(input, Schema::Yaml12, error_mode, false, false, false, warn);
+                let result = decode_collecting(
+                    input,
+                    Schema::Yaml12,
+                    error_mode,
+                    false,
+                    false,
+                    false,
+                    warn,
+                    HandledTags::None,
+                );
 
                 if error_mode {
                     let error = result.expect_err("the key repeats");
@@ -498,10 +515,12 @@ mod tests {
         }
         let nodes = composer::compose(input).expect("valid YAML");
         count(&|| {
-            let _ = composer::check_duplicate_keys(&nodes, Schema::Yaml12, false);
+            let _ =
+                composer::check_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None);
         });
         count(&|| {
-            let _ = composer::collect_duplicate_keys(&nodes, Schema::Yaml12, false);
+            let _ =
+                composer::collect_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None);
         });
         counts
     }
@@ -532,13 +551,15 @@ mod tests {
                 false,
                 false,
                 WarnOptions::default(),
+                HandledTags::None,
             )
             .expect_err("the key repeats");
             assert_eq!((error.span.line, error.span.column), (2, 0), "{input}");
 
             let nodes = composer::compose(&input).expect("valid YAML");
-            let error = composer::check_duplicate_keys(&nodes, Schema::Yaml12, false)
-                .expect_err("the key repeats");
+            let error =
+                composer::check_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None)
+                    .expect_err("the key repeats");
             assert_eq!(error.span.line, 2, "{input}");
         }
     }

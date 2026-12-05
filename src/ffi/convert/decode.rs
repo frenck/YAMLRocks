@@ -219,8 +219,15 @@ fn value_to_python_inner<'tree>(
                     },
                     // A collection used as a key is unhashable as a Python
                     // `list`/`dict`; convert it to its hashable counterpart (a
-                    // sequence becomes a tuple, a mapping a frozenset of items).
+                    // sequence becomes a tuple, a mapping a tuple of pairs).
+                    // So is one under a custom tag, unless a tag handler turns
+                    // it into something else.
                     Value::Sequence(_) | Value::Mapping(_) => value_to_hashable_key(py, key, tags)?,
+                    Value::Tagged(_, inner)
+                        if matches!(**inner, Value::Sequence(_) | Value::Mapping(_)) =>
+                    {
+                        value_to_hashable_key(py, key, tags)?
+                    }
                     other => value_to_python_cached(py, other, tags, scratch, depth + 1)?,
                 };
                 let py_val = value_to_python_cached(py, val, tags, scratch, depth + 1)?;
@@ -409,8 +416,11 @@ fn dict_insert_error(py: Python<'_>) -> PyErr {
 /// (preserving order), recursively, so nested collection keys are hashable too.
 /// A `tuple` is used for the mapping (rather than a `frozenset`) so the key
 /// survives a `dumps`/`loads` round-trip: a `frozenset` re-serializes as a
-/// sequence, which would reload as a `tuple` and no longer compare equal. Scalars
-/// (and tagged values) fall back to the ordinary conversion.
+/// sequence, which would reload as a `tuple` and no longer compare equal.
+///
+/// A custom tag the policy does not handle is transparent, so a tagged
+/// collection key converts as it would untagged. A handled tag, and every
+/// scalar, falls back to the ordinary conversion.
 fn value_to_hashable_key(
     py: Python<'_>,
     value: &Value<'_>,
@@ -445,6 +455,7 @@ fn value_to_hashable_key_inner(
                 .collect::<PyResult<Vec<Py<PyAny>>>>()?;
             PyTuple::new(py, entries.iter())?.into_any().unbind()
         }
+        Value::Tagged(tag, inner) if !tags.handles(tag)? => value_to_hashable_key(py, inner, tags)?,
         other => value_to_python_with(py, other, tags)?,
     };
     Ok(obj)

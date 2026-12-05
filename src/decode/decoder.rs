@@ -34,8 +34,8 @@ use super::key_signature::{KeySigning, MappingBuilder, Node, SequenceBuilder};
 use super::merge::apply_merge_keys;
 use super::{
     extra_document, resolve_scalar, tagged_empty_node, too_many_nodes, unknown_alias,
-    yaml_11_warning, Anchors, DecodeError, DecodeErrorKind, KeyRules, Value, WarnOptions,
-    MAX_NODES,
+    yaml_11_warning, Anchors, DecodeError, DecodeErrorKind, HandledTags, KeyRules, Value,
+    WarnOptions, MAX_NODES,
 };
 
 /// Decode YAML input into one value tree per document, with the non-fatal
@@ -55,15 +55,22 @@ use super::{
 /// (see [`Schema::for_document`]), and only that document does. The
 /// `warn.yaml_1_1` diagnostic follows suit: it covers the documents that read
 /// under a 1.1 schema.
-pub(crate) fn decode_collecting(
-    input: &str,
+///
+/// `handled_tags` names the custom tags the caller turns into values of its
+/// own. Any other custom tag is transparent: a merge source under one merges
+/// as it would untagged, and a key under one repeats its untagged spelling
+/// (see [`HandledTags`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_collecting<'input>(
+    input: &'input str,
     schema: Schema,
     duplicate_keys_error: bool,
     reject_complex_keys: bool,
     resolve_timestamps: bool,
     single_document: bool,
     warn: WarnOptions,
-) -> Result<(Vec<Value<'_>>, Vec<String>), DecodeError> {
+    handled_tags: HandledTags<'_>,
+) -> Result<(Vec<Value<'input>>, Vec<String>), DecodeError> {
     let rules = Rules {
         schema,
         keys: KeyRules {
@@ -80,14 +87,14 @@ pub(crate) fn decode_collecting(
         yaml_11_warn: warn.yaml_1_1,
     };
 
-    let mut decoder = Decoder::new(input, rules);
+    let mut decoder = Decoder::new(input, rules, handled_tags);
     match decoder.decode_stream() {
         Ok(mut documents) => {
             // The merge post-pass walks the whole tree; skip it unless a `<<`
             // was seen.
             if decoder.saw_merge {
                 for document in &mut documents {
-                    apply_merge_keys(document);
+                    apply_merge_keys(document, handled_tags);
                 }
             }
             Ok((documents, decoder.warnings))
@@ -101,7 +108,8 @@ pub(crate) fn decode_collecting(
 /// error further on can take its place. A single-document load reports the
 /// second document this finds, when the scan fails.
 fn extra_document_check(input: &str, schema: Schema) -> Option<DecodeError> {
-    match Decoder::new(input, Rules::extra_document_check(schema)).decode_stream() {
+    let rules = Rules::extra_document_check(schema);
+    match Decoder::new(input, rules, HandledTags::None).decode_stream() {
         Err(error) => Some(error),
         // Only the error counts. A document read in full can be as deep as
         // the nesting cap, so it drops without recursing.
@@ -154,7 +162,7 @@ impl Rules {
     }
 }
 
-struct Decoder<'input> {
+struct Decoder<'input, 'tags> {
     parser: Parser<'input>,
     rules: Rules,
     /// The schema the load's options select, for a document without a
@@ -165,7 +173,7 @@ struct Decoder<'input> {
     /// The `%TAG` handles of the current document, to expand tags with.
     tag_handles: TagHandles,
     /// Signs the keys the duplicate-key check compares, as they are decoded.
-    signing: KeySigning,
+    signing: KeySigning<'tags>,
     /// Non-fatal diagnostics, for the caller to log.
     warnings: Vec<String>,
     /// Whether a merge key turned up, so the merge post-pass has work to do.
@@ -176,15 +184,15 @@ struct Decoder<'input> {
     nodes: usize,
 }
 
-impl<'input> Decoder<'input> {
-    fn new(input: &'input str, rules: Rules) -> Self {
+impl<'input, 'tags> Decoder<'input, 'tags> {
+    fn new(input: &'input str, rules: Rules, handled_tags: HandledTags<'tags>) -> Self {
         Self {
             parser: Parser::new(input).with_options(ParseOptions::for_schema(rules.schema)),
             rules,
             options_schema: rules.schema,
             anchors: Anchors::default(),
             tag_handles: TagHandles::new(),
-            signing: KeySigning::new(rules.keys.checks_duplicates()),
+            signing: KeySigning::new(rules.keys.checks_duplicates(), handled_tags),
             warnings: Vec::new(),
             saw_merge: false,
             depth: 0,

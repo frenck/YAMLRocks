@@ -385,6 +385,15 @@ pub fn loads(
         );
     }
 
+    let handler = tag_handler.as_ref().map(|h| h.bind(py));
+    let tag_policy = TagPolicy {
+        registry: registry.as_ref(),
+        handler,
+        passthrough: opts & OPT_PASSTHROUGH_TAG != 0,
+    };
+    let registry_lookup = tag_policy.registry_lookup();
+    let handled_tags = tag_policy.handled_tags(registry_lookup.as_ref());
+
     // The scan/parse/resolve work touches no Python objects, so release the GIL
     // around it. This is what lets `async_loads` run off the event loop thread
     // without blocking it (and gives true parallelism on free-threaded builds).
@@ -405,6 +414,7 @@ pub fn loads(
                 // dropping the rest.
                 pyyaml_compat,
                 warn,
+                handled_tags,
             )
         })
         .map_err(|e| errors::decode_error(py, &e, None))?;
@@ -428,12 +438,6 @@ pub fn loads(
         }
     }
 
-    let handler = tag_handler.as_ref().map(|h| h.bind(py));
-    let tag_policy = TagPolicy {
-        registry: registry.as_ref(),
-        handler,
-        passthrough: opts & OPT_PASSTHROUGH_TAG != 0,
-    };
     let result = value_to_python_with(py, &documents[0], tag_policy);
     // Drop the decoded value tree iteratively so a deeply nested document cannot
     // overflow the stack on teardown. See [`crate::stack`].
@@ -550,13 +554,18 @@ pub fn loads_all(
         // PyYAML compat makes two spellings of one instant the same key.
         // Compat holds whatever a document's directive says.
         let annotated_timestamps = options_schema == Schema::Yaml11PyYaml;
+        let registry_lookup = tag_policy.registry_lookup();
+        let handled = tag_policy.handled_tags(registry_lookup.as_ref());
         if dup_error {
-            composer::check_duplicate_keys(&nodes, options_schema, annotated_timestamps)
+            composer::check_duplicate_keys(&nodes, options_schema, annotated_timestamps, handled)
                 .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
         } else if dup_warn {
-            for warning in
-                composer::collect_duplicate_keys(&nodes, options_schema, annotated_timestamps)
-            {
+            for warning in composer::collect_duplicate_keys(
+                &nodes,
+                options_schema,
+                annotated_timestamps,
+                handled,
+            ) {
                 errors::log_warning(py, &warning);
             }
         }
@@ -587,6 +596,8 @@ pub fn loads_all(
         duplicate_keys: dup_warn,
         yaml_1_1: yaml_11_warn,
     };
+    let registry_lookup = tag_policy.registry_lookup();
+    let handled_tags = tag_policy.handled_tags(registry_lookup.as_ref());
     // GIL-free scan/parse/resolve (see `loads`); materialization below re-takes it.
     let (documents, warnings) = py
         .detach(|| {
@@ -598,6 +609,7 @@ pub fn loads_all(
                 resolve_timestamps,
                 false,
                 warn,
+                handled_tags,
             )
         })
         .map_err(|e| errors::decode_error(py, &e, None))?;
@@ -1200,11 +1212,16 @@ fn prepare_roundtrip_nodes(
         }
     }
 
+    // A round-trip document runs no tag handler, so every custom tag is
+    // transparent to a key's identity, as `to_dict()` drops it.
+    let handled = decode::HandledTags::None;
     if dup_error {
-        composer::check_duplicate_keys(nodes, options_schema, resolve_timestamps)
+        composer::check_duplicate_keys(nodes, options_schema, resolve_timestamps, handled)
             .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
     } else if dup_warn {
-        for warning in composer::collect_duplicate_keys(nodes, options_schema, resolve_timestamps) {
+        for warning in
+            composer::collect_duplicate_keys(nodes, options_schema, resolve_timestamps, handled)
+        {
             errors::log_warning(py, &warning);
         }
     }
@@ -1374,6 +1391,7 @@ fn loads_via_ast(
                 false,
                 true,
                 decode::WarnOptions::default(),
+                decode::HandledTags::None,
             )
         });
         if let Err(error) = checked {
@@ -1444,6 +1462,7 @@ fn loads_via_ast(
                     false,
                     false,
                     decode::WarnOptions::default(),
+                    decode::HandledTags::None,
                 )
                 .map_err(|e| errors::decode_error(py, &e, Some(&path.to_string_lossy())))?;
                 // Only the check matters. The decoded documents nest as deep
@@ -1465,13 +1484,18 @@ fn loads_via_ast(
     let resolve_timestamps = convert.options_schema == Schema::Yaml11PyYaml;
     // These checks cover every document of the stream, as the fast path's do,
     // each under its own schema.
+    let registry_lookup = convert.tag_policy.registry_lookup();
+    let handled = convert.tag_policy.handled_tags(registry_lookup.as_ref());
     if dup_error {
-        composer::check_duplicate_keys(&nodes, convert.options_schema, resolve_timestamps)
+        composer::check_duplicate_keys(&nodes, convert.options_schema, resolve_timestamps, handled)
             .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
     } else if dup_warn {
-        for warning in
-            composer::collect_duplicate_keys(&nodes, convert.options_schema, resolve_timestamps)
-        {
+        for warning in composer::collect_duplicate_keys(
+            &nodes,
+            convert.options_schema,
+            resolve_timestamps,
+            handled,
+        ) {
             errors::log_warning(py, &warning);
         }
     }

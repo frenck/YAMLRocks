@@ -12,8 +12,12 @@
 //! The two context types shared across those modules ([`TagPolicy`] and
 //! [`EncodeCtx`]) live here.
 
+use std::collections::HashSet;
+
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyString};
+
+use crate::decode::{HandledTags, TagLookup};
 
 mod annotate;
 mod decode;
@@ -80,6 +84,100 @@ pub struct TagPolicy<'a, 'py> {
     pub handler: Option<&'a Bound<'py, PyAny>>,
     /// Whether to wrap custom-tagged values in `YAMLRocksTag` objects.
     pub passthrough: bool,
+}
+
+impl TagPolicy<'_, '_> {
+    /// Whether this policy turns a value under the custom `tag` into one of
+    /// its own, rather than dropping the tag and keeping the inner value.
+    pub fn handles(&self, tag: &str) -> PyResult<bool> {
+        if self.handler.is_some() || self.passthrough {
+            return Ok(true);
+        }
+
+        match self.registry {
+            Some(registry) => registry.contains(crate::decode::canonical_tag(tag)),
+            None => Ok(false),
+        }
+    }
+
+    /// The registry for [`TagPolicy::handled_tags`] to ask, when it is the
+    /// only thing that handles tags: a tag handler or passthrough handles
+    /// them all, and an empty registry none.
+    pub fn registry_lookup(&self) -> Option<RegistryLookup> {
+        if self.handler.is_some() || self.passthrough {
+            return None;
+        }
+
+        self.registry
+            .filter(|registry| !registry.is_empty())
+            .map(|registry| RegistryLookup::new(registry.clone().unbind()))
+    }
+
+    /// The custom tags this policy handles, as the decoder takes them, given
+    /// its [`TagPolicy::registry_lookup`].
+    pub fn handled_tags<'lookup>(
+        &self,
+        registry: Option<&'lookup RegistryLookup>,
+    ) -> HandledTags<'lookup> {
+        if self.handler.is_some() || self.passthrough {
+            return HandledTags::All;
+        }
+
+        match registry {
+            Some(lookup) => HandledTags::Some(lookup),
+            None => HandledTags::None,
+        }
+    }
+}
+
+/// A `tags` registry the decoder can ask about a tag with Python detached.
+///
+/// The question comes up only for a tag on a merge source or on a key checked
+/// for duplicates, so the registry's tag names are copied out the first time
+/// it is asked, and a load without such a tag never pays for it.
+///
+/// The copy reads the dict without running any Python code. A plain lookup
+/// could call a registry key's `__eq__`, and the decoder may be running on a
+/// stack segment [`crate::stack::guard`] grew for deep input, where Python code
+/// can abort the interpreter instead of raising. Only `str` keys are copied:
+/// a tag is a string, so no other key names one.
+pub struct RegistryLookup {
+    registry: Py<PyDict>,
+    names: std::sync::OnceLock<HashSet<String>>,
+}
+
+impl RegistryLookup {
+    fn new(registry: Py<PyDict>) -> Self {
+        Self {
+            registry,
+            names: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The `str` keys of the registry, read without running Python code.
+    fn tag_names(&self) -> &HashSet<String> {
+        self.names.get_or_init(|| {
+            Python::attach(|py| {
+                // Iterating the dict creates no Python object, unlike
+                // `keys()`, whose new list could set off a garbage collection
+                // and run finalizers right here.
+                self.registry
+                    .bind(py)
+                    .iter()
+                    .filter_map(|(key, _)| {
+                        let key = key.cast_into::<PyString>().ok()?;
+                        key.to_str().ok().map(str::to_owned)
+                    })
+                    .collect()
+            })
+        })
+    }
+}
+
+impl TagLookup for RegistryLookup {
+    fn handles(&self, tag: &str) -> bool {
+        self.tag_names().contains(tag)
+    }
 }
 
 /// Conversion context for `dumps`.

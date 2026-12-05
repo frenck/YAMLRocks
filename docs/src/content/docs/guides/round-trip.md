@@ -158,8 +158,9 @@ Without a literal, `doc["<<"]` reads what `to_dict()` keeps under `"<<"`: the
 part of a merge value that does not merge (`<<: [x, {a: 1}]` keeps `['x']`),
 collected into a list when several merge values leave something. A value
 collected like that has no single node, so it reads as a snapshot. Assigning
-`doc["<<"]` then adds a literal `"<<"`, and deleting it removes every merge
-directive of the mapping's own.
+`doc["<<"]` then adds a literal `"<<"`. Deleting it removes every merge
+directive of the mapping's own when the value is the mapping's own, and raises
+when the value comes in through a merge, like any other merged key.
 
 ## Deep edits write through
 

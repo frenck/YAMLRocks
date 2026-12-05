@@ -1447,6 +1447,23 @@ def test_a_merged_merge_string_view_goes_stale_when_its_key_becomes_an_alias():
     assert doc["m"]["<<"]["x"] == 1
 
 
+@pytest.mark.parametrize("hops", [99, 150])
+def test_a_kept_merge_list_reads_through_as_many_aliases_as_to_dict(hops):
+    """A list a merge list keeps reads through a long alias chain to its end, as `to_dict()` does."""
+    lines = ["a0: &a0 [leaf]"]
+    lines += [f"a{i}: &a{i} [*a{i - 1}]" for i in range(1, hops + 1)]
+    lines += [f"m: {{<<: [*a{hops}, {{}}]}}"]
+    doc = yamlrocks.loads("\n".join(lines) + "\n", option=RT)
+    expected = doc.to_dict()["m"]["<<"]
+
+    value = expected
+    for _ in range(hops + 2):
+        value = value[0]
+    assert value == "leaf"
+    assert doc["m"]["<<"] == expected
+    assert dict(doc["m"].items())["<<"] == expected
+
+
 # Each level repeats the last one twice, so the scalar `x` the first merge list
 # keeps is repeated 2**39 times under `m`'s `<<`. Building that just to know
 # which keys `m` has aborted the interpreter. Run in a subprocess, so a

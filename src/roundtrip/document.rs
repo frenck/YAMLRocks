@@ -31,7 +31,8 @@ use super::emit::{emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_
 use super::key::{reads_as_str, KeyId, KeyStep};
 use super::value::{
     assigned_scalar, is_ast_merge_key, is_literal_merge_key_text, mapping_has_merge_key,
-    node_to_python_key, node_to_python_with, python_to_node, ObjectCache, ScalarTarget,
+    node_to_python_cached, node_to_python_key, node_to_python_with, python_to_node, ObjectCache,
+    ScalarTarget,
 };
 use crate::encode::NullStyle;
 use crate::include::ROOT_FILE_ID;
@@ -4643,89 +4644,21 @@ impl<'a> Kept<'a> {
         }
     }
 
-    /// This value as plain Python, the way `to_dict()` gives it. Each item it
-    /// spells out is charged to the alias budget of `anchors`, so a list that
-    /// aliases repeat past it is refused instead of filling memory.
+    /// This value as plain Python, exactly as `to_dict()` gives it.
     fn to_python(
         &self,
         py: Python<'_>,
         reading: Reading,
         anchors: &AnchorMap<'a>,
     ) -> PyResult<Py<PyAny>> {
-        match self {
-            Kept::Node(node) => node_to_python_with(
-                py,
-                node,
-                reading.schema,
-                reading.resolve_timestamps,
-                anchors,
-            ),
-            Kept::List(items) => {
-                let list = PyList::empty(py);
-                for item in items.iter() {
-                    list.append(item.item_to_python(py, reading, anchors)?)?;
-                }
-                Ok(list.into_any().unbind())
-            }
-            Kept::Collected(parts) => {
-                let list = PyList::empty(py);
-                for part in parts.iter() {
-                    part.append_items(&list, py, reading, anchors)?;
-                }
-                Ok(list.into_any().unbind())
-            }
+        KeptReader {
+            py,
+            reading,
+            anchors,
+            cache: ObjectCache::new(),
+            nodes: HashMap::new(),
         }
-    }
-
-    /// Append the items this value adds to a collected list: a list's items,
-    /// flattened one level, or the value itself.
-    fn append_items(
-        &self,
-        list: &Bound<'_, PyList>,
-        py: Python<'_>,
-        reading: Reading,
-        anchors: &AnchorMap<'a>,
-    ) -> PyResult<()> {
-        match self {
-            Kept::Node(node) => match &resolved(node, anchors).kind {
-                YamlNodeKind::Sequence(items) => {
-                    for item in items {
-                        list.append(Kept::Node(item).item_to_python(py, reading, anchors)?)?;
-                    }
-                }
-                _ => list.append(self.item_to_python(py, reading, anchors)?)?,
-            },
-            Kept::List(items) => {
-                for item in items.iter() {
-                    list.append(item.item_to_python(py, reading, anchors)?)?;
-                }
-            }
-            Kept::Collected(parts) => {
-                for part in parts.iter() {
-                    part.append_items(list, py, reading, anchors)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// One item of a list, charged to the alias budget. Lists nest as deep
-    /// as merge lists do, which the input controls.
-    fn item_to_python(
-        &self,
-        py: Python<'_>,
-        reading: Reading,
-        anchors: &AnchorMap<'a>,
-    ) -> PyResult<Py<PyAny>> {
-        if !anchors.spend(1) {
-            let span = self.first_node().map(|node| node.span).unwrap_or_default();
-            return Err(crate::ffi::errors::decode_error(
-                py,
-                &crate::decode::too_many_nodes(span),
-                None,
-            ));
-        }
-        crate::stack::guard(|| self.to_python(py, reading, anchors))
+        .value(self)
     }
 
     /// The first node this value holds, to say where an error is.
@@ -4738,6 +4671,167 @@ impl<'a> Kept<'a> {
                 Kept::Collected(parts) => parts.first()?,
             };
         }
+    }
+}
+
+/// Converts a [`Kept`] value to Python for one read, the way `to_dict()`
+/// converts it.
+///
+/// `to_dict()` converts the document front to back, so by the time it meets
+/// an alias, the definition it refers to is converted already, and the alias
+/// is that object. Converting a kept node on its own would expand its aliases
+/// instead, and an expansion stops after a hundred alias hops, where
+/// `to_dict()` does not. So each definition a kept node reaches is converted
+/// first, in document order, into the cache `to_dict()` keeps the same way.
+///
+/// Each list item is charged to the read's alias budget, so a list that
+/// aliases repeat past it is refused instead of filling memory. A node
+/// repeated that way is converted once and shared, as `to_dict()` shares it.
+struct KeptReader<'r, 'a, 'py> {
+    py: Python<'py>,
+    reading: Reading,
+    anchors: &'r AnchorMap<'a>,
+    /// The object of each definition converted so far.
+    cache: ObjectCache,
+    /// The object of each kept node converted so far, by node.
+    nodes: HashMap<*const YamlNode, Py<PyAny>>,
+}
+
+impl<'a> KeptReader<'_, 'a, '_> {
+    /// `kept` as plain Python.
+    fn value(&mut self, kept: &Kept<'a>) -> PyResult<Py<PyAny>> {
+        match kept {
+            Kept::Node(node) => self.node(node),
+            Kept::List(items) => {
+                let list = PyList::empty(self.py);
+                for item in items.iter() {
+                    list.append(self.item(item)?)?;
+                }
+                Ok(list.into_any().unbind())
+            }
+            Kept::Collected(parts) => {
+                let list = PyList::empty(self.py);
+                for part in parts.iter() {
+                    self.append_items(&list, part)?;
+                }
+                Ok(list.into_any().unbind())
+            }
+        }
+    }
+
+    /// Append the items `kept` adds to a collected list: a list's items,
+    /// flattened one level, or the value itself.
+    fn append_items(&mut self, list: &Bound<'_, PyList>, kept: &Kept<'a>) -> PyResult<()> {
+        match kept {
+            Kept::Node(node) => match &resolved(node, self.anchors).kind {
+                YamlNodeKind::Sequence(items) => {
+                    for item in items {
+                        list.append(self.item(&Kept::Node(item))?)?;
+                    }
+                }
+                _ => list.append(self.item(kept)?)?,
+            },
+            Kept::List(items) => {
+                for item in items.iter() {
+                    list.append(self.item(item)?)?;
+                }
+            }
+            Kept::Collected(parts) => {
+                for part in parts.iter() {
+                    self.append_items(list, part)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One item of a list, charged to the alias budget. Lists nest as deep
+    /// as merge lists do, which the input controls.
+    fn item(&mut self, kept: &Kept<'a>) -> PyResult<Py<PyAny>> {
+        if !self.anchors.spend(1) {
+            let span = kept.first_node().map(|node| node.span).unwrap_or_default();
+            return Err(crate::ffi::errors::decode_error(
+                self.py,
+                &crate::decode::too_many_nodes(span),
+                None,
+            ));
+        }
+        crate::stack::guard(|| self.value(kept))
+    }
+
+    /// The node `node` as plain Python, with the definitions it reaches
+    /// converted first.
+    fn node(&mut self, node: &'a YamlNode) -> PyResult<Py<PyAny>> {
+        let address = std::ptr::from_ref(node);
+        if let Some(object) = self.nodes.get(&address) {
+            return Ok(object.clone_ref(self.py));
+        }
+
+        for definition in self.definitions_reached(node) {
+            self.convert(definition)?;
+        }
+        let object = self.convert(node)?;
+        self.nodes.insert(address, object.clone_ref(self.py));
+        Ok(object)
+    }
+
+    fn convert(&mut self, node: &YamlNode) -> PyResult<Py<PyAny>> {
+        node_to_python_cached(
+            self.py,
+            node,
+            self.reading.schema,
+            self.reading.resolve_timestamps,
+            self.anchors,
+            &mut self.cache,
+        )
+    }
+
+    /// The definitions `node` reaches through its aliases, and theirs in
+    /// turn, that are not converted yet: in document order, so each one's
+    /// aliases find what they refer to converted before it. A definition
+    /// inside another is converted with it, so it is left out.
+    fn definitions_reached(&self, node: &'a YamlNode) -> Vec<&'a YamlNode> {
+        let mut seen = std::collections::HashSet::new();
+        let mut found = Vec::new();
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            match &node.kind {
+                YamlNodeKind::Alias(_) => {
+                    let Some(definition) = self.anchors.definition(node) else {
+                        continue;
+                    };
+                    let Some(id) = self.anchors.definition_of(definition) else {
+                        continue;
+                    };
+                    if !self.cache.contains_key(&id) && seen.insert(id) {
+                        found.push((id, definition));
+                        pending.push(definition);
+                    }
+                    continue;
+                }
+                YamlNodeKind::Sequence(items) => pending.extend(items),
+                YamlNodeKind::Mapping(pairs) => {
+                    for (key, value) in pairs {
+                        pending.push(key);
+                        pending.push(value);
+                    }
+                }
+                YamlNodeKind::Scalar(..) | YamlNodeKind::Null => {}
+            }
+
+            // Walked here already, so an alias to it has nothing to add.
+            if node.anchor.is_some() {
+                if let Some(id) = self.anchors.definition_of(node) {
+                    seen.insert(id);
+                }
+            }
+        }
+
+        found.sort_unstable_by_key(|&(id, _)| id);
+        found
+            .into_iter()
+            .map(|(_, definition)| definition)
+            .collect()
     }
 }
 

@@ -671,6 +671,15 @@ impl RoundTripEmitter {
                 self.end_line();
             }
         }
+        // An empty value starts on its `:` line, so the comments written
+        // between the key and that line are its head (`? a`, `# note`, `:`).
+        // An empty entry only writes the ones below its introducer; these go
+        // back above the `:`, where they were.
+        if val.source.is_none() && self.is_empty_entry(val) {
+            for comment in val.comments.head.iter().filter(|c| !c.below_introducer) {
+                self.emit_comment_line(&comment.text, indent);
+            }
+        }
         self.write_indent(indent);
         self.buf.push(b':');
         self.emit_value_after_colon(val, indent);

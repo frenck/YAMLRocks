@@ -1163,7 +1163,8 @@ fn content_before(node: &YamlNode, comment: &Comment, input: &str) -> bool {
         && input
             .get(node.span.offset..comment.span.offset)
             .is_some_and(|between| {
-                let between = between.trim();
+                // Only YAML's blanks: other white space (U+00A0) is content.
+                let between = between.trim_matches([' ', '\t']);
                 !between.is_empty() && between != ","
             })
 }

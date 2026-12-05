@@ -378,6 +378,33 @@ def test_key_only_flow_entry_keeps_its_comment(
     assert yamlrocks.loads(output) == {"q": data}
 
 
+def test_non_breaking_space_before_a_comment_is_an_entry() -> None:
+    """A U+00A0 key between an empty value and a comment owns the comment."""
+    doc = yamlrocks.loads("x: 1\nq: {a: , \u00a0 # note\n  }\n".encode(), option=RT)
+    assert doc.node["q"]["a"].comment is None
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"? a\n# keep\n:\nb: 1\nc: 2\n", b"? a\n# keep\n:\nb: 1\n"),
+        (b"? a\n# keep\n: !t\nb: 1\nc: 2\n", b"? a\n# keep\n: !t\nb: 1\n"),
+        (
+            b"? a\n# keep\n: # inline\n# below\nb: 1\nc: 2\n",
+            b"? a\n# keep\n: # inline\n# below\nb: 1\n",
+        ),
+    ],
+)
+def test_comment_above_an_empty_explicit_value_survives_an_edit(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment between `? key` and an empty value's `:` stays above the `:`."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    del doc["c"]
+    assert doc.to_yaml() == expected
+
+
 def test_empty_flow_value_leaves_the_next_entry_s_comment_alone() -> None:
     """A comment past the next entry is that entry's, so deleting the empty one keeps it."""
     doc = yamlrocks.loads(b"x: 1\nq: {a: , b: 1 # note\n  }\n", option=RT)

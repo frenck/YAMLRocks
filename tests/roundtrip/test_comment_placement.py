@@ -357,6 +357,27 @@ def test_comment_after_a_flow_mapping_is_not_its_empty_value_s() -> None:
     assert doc.node["q"].comment == "note"
 
 
+@pytest.mark.parametrize(
+    ("source", "owner", "data"),
+    [
+        (b"q: {a # note\n  }\nz: 1\n", "a", {"a": None}),
+        (b"q: {a, b # note\n  }\nz: 1\n", "b", {"a": None, "b": None}),
+    ],
+)
+def test_key_only_flow_entry_keeps_its_comment(
+    source: bytes, owner: str, data: dict[str, None]
+) -> None:
+    """A comment after a key with no `:` stays inside the braces with that key."""
+    doc = yamlrocks.loads(source, option=RT)
+    assert doc.node["q"][owner].comment == "note"
+    assert doc.node["q"].comment is None
+
+    del doc["z"]
+    output = doc.to_yaml()
+    assert output.index(b"# note") < output.index(b"}")
+    assert yamlrocks.loads(output) == {"q": data}
+
+
 def test_empty_flow_value_leaves_the_next_entry_s_comment_alone() -> None:
     """A comment past the next entry is that entry's, so deleting the empty one keeps it."""
     doc = yamlrocks.loads(b"x: 1\nq: {a: , b: 1 # note\n  }\n", option=RT)

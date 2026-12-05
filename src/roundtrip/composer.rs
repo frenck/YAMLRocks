@@ -1927,6 +1927,9 @@ impl<'input> Composer<'input> {
             // the key starts, its properties included.
             let explicit = explicit_key_of(&key_event);
             let key_span = explicit.unwrap_or_else(|| node_start(&key_event));
+            // Where a scalar key ends, for placing a value it goes without.
+            let scalar_key_end =
+                matches!(key_event.kind, EventKind::Scalar { .. }).then_some(key_event.end_offset);
             let mut key = if is_missing_node(&key_event) {
                 if explicit.is_some() {
                     // With no position, only a serial tells it apart from
@@ -1946,14 +1949,19 @@ impl<'input> Composer<'input> {
             let value = if is_missing_node(&value_event) {
                 // The parser places a value left out after a `:` just past it
                 // (`key:`, `{a: , b: 1}`). With no `:` at all it stands at the
-                // next token. A `,` there still ends this entry (`{a, b}`), so
-                // a comment past it is the entry's own; a `}` or a line below
-                // (`{a}`, `? key`) is not the value's place, so the null gets
-                // no position.
+                // next token, which can be a `}` lines further down
+                // (`{a # note` then `}`): a flow entry's value goes right
+                // after its key instead, so a comment trailing the key stays
+                // the entry's own. A collection key has no end at hand; a `,`
+                // still ends its entry. In a block mapping (`? key`) the key
+                // keeps its comment, so the null gets no position.
                 let input = self.state.input;
-                let span = if follows_colon(input, value_event.span)
-                    || (flow && at_flow_entry(input, value_event.span))
-                {
+                let span = if follows_colon(input, value_event.span) {
+                    value_event.span
+                } else if let (true, Some(end)) = (flow, scalar_key_end) {
+                    let (line, column) = self.state.end_position(end);
+                    Span::new(value_event.span.file_id, line, column, end)
+                } else if flow && at_flow_entry(input, value_event.span) {
                     value_event.span
                 } else {
                     Span::default()

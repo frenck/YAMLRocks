@@ -1086,20 +1086,28 @@ fn visit_for_comments_inner(
     }
 
     // Inline: a comment trailing this value on its own start line. An empty
-    // value the parser could not place (in a flow mapping, after a `? key`
-    // with no `:`) has no line of its own: its span is the start of the
-    // document, and a comment there belongs to whatever really sits on that
-    // line. An empty item is placed by its dash, which can sit there too.
+    // value the parser could not place (a key with no `:` at all, `{a, b}` or
+    // `? key`) has no line of its own: its span is the start of the document,
+    // and a comment there belongs to whatever really sits on that line. An
+    // empty item is placed by its dash, which can sit there too.
     let unplaced = empty_at.is_none() && is_bare_empty(node) && node.span == Span::default();
     if is_value && !unplaced {
         if let Some(comment) = context.comments.get(state.cursor) {
-            if comment.span.line == line && comment.span.column > column {
+            if comment.span.line == line
+                && comment.span.column > column
+                && !closed_before(node, comment, context.input)
+            {
                 // Preserve the gap between the value's end and the `#` so
                 // alignment padding survives a re-emit. The value ends on this
                 // line for the single-line scalars inline comments attach to;
                 // otherwise the gap is left uncaptured (re-emits as one space).
+                // An empty value has no end of its own to measure from, and a
+                // `,` can sit between it and the `#` (`{a: , # note`): its
+                // padding is the blanks right in front of the `#`.
                 let (end_line, end_col) = end;
-                if end_line == comment.span.line && comment.span.column > end_col {
+                if is_bare_empty(node) {
+                    node.comments.inline_spaces = blanks_before(comment, context.input);
+                } else if end_line == comment.span.line && comment.span.column > end_col {
                     node.comments.inline_spaces = comment.span.column - end_col;
                 }
                 node.comments.inline = Some(comment.text.clone());
@@ -1142,6 +1150,17 @@ fn approximate_end(node: &YamlNode, children_end: Option<(u32, u32)>) -> (u32, u
         YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) => children_end.unwrap_or(start),
         _ => start,
     }
+}
+
+/// Whether an empty flow value's collection closes before `comment` starts
+/// (`{a: } # note`): the comment then trails the collection, not the value.
+/// A written value is left alone: it owns a comment past the `}` as it did
+/// before empty values had a place.
+fn closed_before(node: &YamlNode, comment: &Comment, input: &str) -> bool {
+    is_bare_empty(node)
+        && input
+            .get(node.span.offset..comment.span.offset)
+            .is_some_and(|between| between.contains(['}', ']']))
 }
 
 /// How many blanks (spaces or tabs) stand right in front of `comment`'s `#`
@@ -1596,6 +1615,11 @@ fn follows_colon(input: &str, span: Span) -> bool {
         .is_some_and(|before| input.as_bytes().get(before) == Some(&b':'))
 }
 
+/// Whether `span` sits on a flow entry's `,`.
+fn at_flow_entry(input: &str, span: Span) -> bool {
+    input.as_bytes().get(span.offset) == Some(&b',')
+}
+
 /// Whether `event` is an empty node, with or without properties (`key: &a`
 /// has an anchored one). It has no source of its own, which tells it apart
 /// from an empty quoted scalar.
@@ -1881,8 +1905,10 @@ impl<'input> Composer<'input> {
     ///
     /// A key or value the source leaves out is a null placed where the
     /// composer always placed it: an empty implicit key (`: v`) at its `:`,
-    /// which is where the parser puts it, an empty explicit key (`?` alone)
-    /// and a missing value at no position at all (`Span::default()`).
+    /// which is where the parser puts it, a missing value just past its `:`
+    /// or, in a flow mapping with no `:`, at the `,` that ends its entry, and
+    /// an empty explicit key (`?` alone) or any other missing value at no
+    /// position (`Span::default()`).
     fn compose_mapping(&mut self, flow: bool) -> Result<Vec<(YamlNode, YamlNode)>, DecodeError> {
         let mut pairs = Vec::new();
 
@@ -1913,11 +1939,16 @@ impl<'input> Composer<'input> {
 
             let value_event = self.next_event()?;
             let value = if is_missing_node(&value_event) {
-                // The parser places a value left out after a block `:` just
-                // past it (`key:`). Anywhere else (no `:` after a `? key`, a
-                // flow mapping) it stands at the next token, which is not the
-                // value's place, so the null gets no position.
-                let span = if !flow && follows_colon(self.state.input, value_event.span) {
+                // The parser places a value left out after a `:` just past it
+                // (`key:`, `{a: , b: 1}`). With no `:` at all it stands at the
+                // next token. A `,` there still ends this entry (`{a, b}`), so
+                // a comment past it is the entry's own; a `}` or a line below
+                // (`{a}`, `? key`) is not the value's place, so the null gets
+                // no position.
+                let input = self.state.input;
+                let span = if follows_colon(input, value_event.span)
+                    || (flow && at_flow_entry(input, value_event.span))
+                {
                     value_event.span
                 } else {
                     Span::default()
@@ -3122,9 +3153,9 @@ emits ": v\n""#,
                 r#"
 map 0:0@0..0:12@12 Flow | start false directives [] bom false None
   "a" Plain 0:1@1..0:2@2
-  null 0:0@0..0:0@0
+  null 0:2@2..0:2@2
   "b" Plain 0:4@4..0:5@5
-  null 0:0@0..0:0@0
+  null 0:6@6..0:6@6
   null 0:9@9..0:9@9
   "c" Plain 0:11@11..0:12@12
 emits "{a: , b: , : c}\n""#,

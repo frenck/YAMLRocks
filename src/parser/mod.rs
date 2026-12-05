@@ -276,10 +276,10 @@ impl<'input> Event<'input> {
     }
 }
 
-/// A block mapping value read after the `:` at `colon`. A value the source
-/// leaves out (`key:`) is placed just past its `:`, where it would have
-/// started: the parser found it missing at the next token, which can sit
-/// lines further down, at the next key.
+/// A mapping value read after the `:` at `colon`. A value the source leaves
+/// out (`key:`, `{a: , b: 1}`) is placed just past its `:`, where it would
+/// have started: the parser found it missing at the next token, which can sit
+/// lines further down, at the next key or `,`.
 fn place_after_colon(mut value: Event<'_>, colon: Span) -> Event<'_> {
     let missing = matches!(
         &value.kind,
@@ -646,8 +646,10 @@ impl<'input> Parser<'input> {
 
                 State::RetroactivePairValue => {
                     // The `:` the previous state saw.
+                    let colon = self.peek_span();
                     self.skip();
-                    return self.parse_node(State::FlowPairEnd, false);
+                    let value = self.parse_node(State::FlowPairEnd, false)?;
+                    return Ok(place_after_colon(value, colon));
                 }
 
                 State::FlowPairKey => return self.parse_node(State::FlowPairValue, false),
@@ -656,7 +658,10 @@ impl<'input> Parser<'input> {
                     // A value is read here even without a `:`, so the depth
                     // check runs on the empty value too.
                     if self.peek()? == Next::Value {
+                        let colon = self.peek_span();
                         self.skip();
+                        let value = self.parse_node(State::FlowPairEnd, false)?;
+                        return Ok(place_after_colon(value, colon));
                     }
                     return self.parse_node(State::FlowPairEnd, false);
                 }
@@ -675,8 +680,11 @@ impl<'input> Parser<'input> {
 
                 State::FlowMappingValue => {
                     if self.peek()? == Next::Value {
+                        let colon = self.peek_span();
                         self.skip();
-                        return self.parse_node(State::FlowMappingKey { comma_owed: true }, true);
+                        let value =
+                            self.parse_node(State::FlowMappingKey { comma_owed: true }, true)?;
+                        return Ok(place_after_colon(value, colon));
                     }
 
                     // A key alone (`{a, b}`) has an empty value.

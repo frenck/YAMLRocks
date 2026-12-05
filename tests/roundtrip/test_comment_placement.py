@@ -324,6 +324,42 @@ def test_commented_empty_value_owns_its_comment() -> None:
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
+        pytest.param(
+            b"x: 1\nq: {a: # note\n  , b: 1}\n", b"    a: # note\n", id="after-colon"
+        ),
+        pytest.param(
+            b"x: 1\nq: {a: , # note\n  b: 1}\n", b"    a: # note\n", id="after-comma"
+        ),
+        pytest.param(
+            b"x: 1\nq: {a:   # note\n  , b: 1}\n", b"    a:   # note\n", id="padded"
+        ),
+        pytest.param(
+            b"x: 1\nq: {a, # note\n  b: 1}\n", b"    a: # note\n", id="key-only"
+        ),
+    ],
+)
+def test_commented_empty_flow_value_keeps_its_comment(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment after an empty flow value stays with it when the next entry goes."""
+    doc = yamlrocks.loads(source, option=RT)
+    assert doc.node["q"]["a"].comment == "note"
+
+    del doc["q"]["b"]
+    assert expected in doc.to_yaml()
+
+
+def test_comment_after_a_flow_mapping_is_not_its_empty_value_s() -> None:
+    """A comment past the closing `}` trails the mapping, not its empty last value."""
+    doc = yamlrocks.loads(b"x: 1\nq: {a: } # note\n", option=RT)
+
+    assert doc.node["q"]["a"].comment is None
+    assert doc.node["q"].comment == "note"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
         pytest.param(b"a:  # note\nb: 1\n", b"a: null  # note\nb: 1\n", id="commented"),
         pytest.param(b"a: 1\nb: 1\n", b"a:\nb: 1\n", id="bare"),
     ],

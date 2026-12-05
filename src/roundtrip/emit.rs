@@ -1444,9 +1444,16 @@ impl RoundTripEmitter {
             self.emit_head(written_comments(value), child_indent);
             self.write_indent(child_indent);
             self.emit_flow_key(key, child_indent);
-            self.buf.push(b' ');
+
+            // A last value left out writes nothing, so its comment's padding
+            // follows the `:` directly (`a: # note`); otherwise a space
+            // separates the `:` from the value or the `,` (`a: , # note`).
+            let last = index + 1 == pairs.len();
+            if !(last && value.source.is_none() && is_loaded_empty(value)) {
+                self.buf.push(b' ');
+            }
             self.emit_flow_value(value, child_indent);
-            if index + 1 < pairs.len() {
+            if !last {
                 self.buf.push(b',');
             }
             self.emit_inline_comment(written_comments(value));

@@ -1233,3 +1233,109 @@ def test_a_refusal_names_the_first_alias_in_document_order_in_every_process():
         "'*a7' at line 15, column 7; the result would not re-parse. Remove or rewrite "
         "the alias first."
     }
+
+
+# -- The cursor and locate() read merge keys and negative indices like a view ------
+
+_MERGED = b"base: &b {x: 1, y: 2}\nm:\n  <<: *b\n  y: 3\nl: [a, b, c]\n"
+
+
+def test_cursor_reads_a_key_a_merge_brings_in():
+    """`doc.node["m"]["x"]` is the merged `x`, positioned where it is written."""
+    doc = load(_MERGED)
+    node = doc.node["m"]["x"]
+    assert node.value == 1
+    assert (node.line, node.column) == (1, 14)
+    assert "x" in doc.node["m"]
+
+
+def test_cursor_prefers_the_explicit_key_over_the_merged_one():
+    """An explicit key wins for the cursor as it does for `to_dict()`."""
+    node = load(_MERGED).node["m"]["y"]
+    assert node.value == 3
+    assert node.line == 4
+
+
+def test_cursor_takes_a_negative_index():
+    """`doc.node["l"][-1]` is the last item."""
+    assert load(_MERGED).node["l"][-1].value == "c"
+    with pytest.raises(IndexError):
+        load(_MERGED).node["l"][-4]
+
+
+def test_locate_follows_a_merge_key():
+    """A path through a merged key, as a validator reads `to_dict()`, is located."""
+    node = load(_MERGED).locate(["m", "x"])
+    assert node.value == 1
+    assert node.line == 1
+
+
+def test_locate_follows_an_alias():
+    """A path through an alias is located inside the definition."""
+    doc = load(b"base: &b {x: [1, 2]}\nref: *b\n")
+    node = doc.locate(["ref", "x", 1])
+    assert node.value == 2
+    assert node.line == 1
+
+
+def test_locate_takes_a_negative_index():
+    """A negative index in a `locate()` path counts from the end, as `[]` does."""
+    doc = load(_MERGED)
+    assert doc.locate(["l", -1]).value == "c"
+    assert doc.locate(["l", -4]) is None
+
+
+@pytest.mark.parametrize(
+    "attribute", ["value", "comment", "comment_before", "comment_after", "anchor"]
+)
+def test_a_cursor_on_a_merged_key_refuses_changes(attribute: str):
+    """A cursor or `locate()` node reached through `<<` reads, but refuses changes."""
+    doc = load(_MERGED)
+    for node in (doc.node["m"]["x"], doc.locate(["m", "x"])):
+        with pytest.raises(
+            ValueError, match=r"merge key \(<<\).*doc\[\.\.\.\]\[key\] = value"
+        ):
+            setattr(node, attribute, "new")
+    assert doc.to_yaml() == _MERGED
+
+
+def test_a_cursor_on_a_merged_key_refuses_alias_edits():
+    """`make_alias()` and `detach()` on a merged cursor would change the source too."""
+    doc = load(_MERGED)
+    node = doc.node["m"]["x"]
+    with pytest.raises(ValueError, match="merge key"):
+        node.make_alias("b")
+    with pytest.raises(ValueError, match="merge key"):
+        node.detach()
+    assert doc.to_yaml() == _MERGED
+
+
+def test_a_cursor_below_a_merged_value_refuses_changes():
+    """Every cursor below a value a merge brings in refuses changes too."""
+    doc = load(b"m:\n  <<: {a: {b: 1}}\n")
+    with pytest.raises(ValueError, match="merge key"):
+        doc.node["m"]["a"]["b"].value = 2
+    with pytest.raises(ValueError, match="merge key"):
+        doc["m"]["a"].node["b"].value = 2
+
+
+def test_a_cursor_on_an_explicit_key_next_to_a_merge_writes():
+    """The mapping's own key, explicit next to `<<`, takes cursor writes."""
+    doc = load(_MERGED)
+    doc.node["m"]["y"].value = 4
+    assert doc.to_dict()["m"] == {"x": 1, "y": 4}
+
+
+def test_a_cursor_through_an_alias_writes_the_definition():
+    """A cursor through an alias still writes where the anchor is defined."""
+    doc = load(b"a: &a {x: 1}\nb: *a\n")
+    doc.node["b"]["x"].value = 5
+    assert doc.to_yaml() == b"a: &a {x: 5}\nb: *a\n"
+
+
+def test_locate_reaches_a_value_keyed_by_an_alias_inside_a_definition():
+    """A value under `*k :` inside an aliased mapping has a cursor and a location."""
+    doc = load(b"k: &k x\nd: &d {*k : [1, 2]}\nr: {1: *d}\n")
+    node = doc.locate(["r", 1, "x"])
+    assert (node.value, node.line) == ([1, 2], 2)
+    assert doc.node["r"][1]["x"].value == [1, 2]

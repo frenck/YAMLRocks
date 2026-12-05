@@ -571,3 +571,60 @@ def test_an_alias_key_to_a_redefined_anchor_is_that_key() -> None:
     data = doc.to_dict()
     assert len(data) == 2
     assert list(data.values()) == [0, "second"]
+
+
+# -- An alias used as a key -----------------------------------------------------------
+
+ALIAS_KEY = "k: &k a\n*k : 1\n"
+
+
+def test_an_alias_key_is_the_key_its_definition_reads_as():
+    """`*k : 1` with `&k a` is the key `"a"`, for `[]`, `get` and `in` alike."""
+    doc = load(ALIAS_KEY)
+    assert doc.to_dict() == {"k": "a", "a": 1}
+    assert doc["a"] == 1
+    assert doc.get("a") == 1
+    assert "a" in doc
+    assert doc.node["a"].value == 1
+    assert doc.locate(["a"]).value == 1
+
+
+def test_an_alias_key_is_not_its_anchor_name():
+    """The alias key is found by what it reads as, not by the anchor's name."""
+    doc = load(ALIAS_KEY)
+    assert "k" in doc
+    assert doc["k"] == "a"
+    assert doc.get("*k") is None
+
+
+def test_a_later_alias_key_wins_over_an_earlier_plain_one():
+    """`a: 0` then `*k : 1` reading as `a` is one key, the later entry wins."""
+    doc = load("k: &k a\na: 0\n*k : 1\n")
+    assert doc.to_dict() == {"k": "a", "a": 1}
+    assert doc["a"] == 1
+    assert len(doc) == 2
+
+
+def test_writing_an_alias_key_replaces_its_value():
+    """`d["a"] = 2` replaces the value of `*k : 1`, keeping the alias key."""
+    doc = load(ALIAS_KEY)
+    doc["a"] = 2
+    assert doc.to_yaml() == b"k: &k a\n*k : 2\n"
+
+
+def test_deleting_an_alias_key_removes_its_entry():
+    """`del d["a"]` removes the entry keyed by the alias."""
+    doc = load(ALIAS_KEY)
+    del doc["a"]
+    assert doc.to_dict() == {"k": "a"}
+
+
+def test_an_alias_key_matches_a_python_equal_key():
+    """A key compared with `==` (a `str` subclass) finds the alias key too."""
+
+    class Text(str):
+        """A `str` subclass, which takes the `==` lookup."""
+
+    doc = load(ALIAS_KEY)
+    assert doc[Text("a")] == 1
+    assert Text("a") in doc

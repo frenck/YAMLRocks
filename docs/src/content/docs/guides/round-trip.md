@@ -90,15 +90,27 @@ doc.get("missing", 0)  # 0  (default, like dict.get)
 "port" in doc  # True
 len(doc)  # 2
 doc.keys()  # ['name', 'port']
+list(doc)  # ['name', 'port']
+doc.items()  # [('name', 'my-app'), ('port', 8080)]
 ```
 
-| Operation    | Method                       | Returns                              |
-| ------------ | ---------------------------- | ------------------------------------ |
-| Index access | `doc[key]`                   | a value or a `YAMLRocksDocumentView` |
-| Safe access  | `doc.get(key, default=None)` | a value or the default               |
-| Membership   | `key in doc`                 | `bool`                               |
-| Length       | `len(doc)`                   | number of top-level keys             |
-| Keys         | `doc.keys()`                 | a `list` of keys                     |
+| Operation    | Method                       | Returns                                 |
+| ------------ | ---------------------------- | --------------------------------------- |
+| Index access | `doc[key]`                   | a value or a `YAMLRocksDocumentView`    |
+| Safe access  | `doc.get(key, default=None)` | a value or the default                  |
+| Membership   | `key in doc`                 | `bool`                                  |
+| Length       | `len(doc)`                   | number of top-level keys                |
+| Iteration    | `for key in doc`             | the keys (the items, for a sequence)    |
+| Keys         | `doc.keys()`                 | a `list` of keys                        |
+| Values       | `doc.values()`               | a `list` of values, as `doc[key]` reads |
+| Items        | `doc.items()`                | a `list` of `(key, value)` tuples       |
+
+A sequence (the document, or a view of one) takes an index the way a `list`
+does: `doc[-1]` is the last item, and an index past either end raises
+`IndexError`. Reading, assigning, and deleting all accept a negative index, and
+so does a sequence step in a `locate()` path. A stream of several documents
+takes one too, to pick a document: `doc[-1]` is the last one. `locate()` has no
+document step; it always reads the first document.
 
 To get a plain snapshot with no formatting attached, call `to_dict()`. It returns
 an ordinary `dict` (recursively), which is handy for comparisons, JSON
@@ -129,9 +141,10 @@ doc.to_yaml()  # b'"1": a\n1: z\n~: c\n'
 
 When a mapping repeats a key, the last entry wins, the same one `loads()` keeps.
 
-This covers scalar and null keys. A collection used as a key (`? [a]`, which
-`to_dict()` gives as the tuple `('a',)`) and an alias used as a key both show up
-in `to_dict()`, but `doc[...]` cannot address them.
+This covers scalar and null keys, and an alias used as a key: `*k : 1` with
+`&k a` is the key `"a"`, as it is in `to_dict()`. A collection used as a key
+(`? [a]`, which `to_dict()` gives as the tuple `('a',)`) shows up in
+`to_dict()`, but `doc[...]` cannot address it.
 
 A quoted `"<<"` is the string `<<`, while a plain `<<` (or a key tagged
 `!!merge`) is a merge directive, so `doc["<<"]` reaches the literal key when the
@@ -179,6 +192,56 @@ A `YAMLRocksDocumentView` stays attached to its parent `YAMLRocksDocument`. Read
 inspect a sub-tree, and assign through it to edit in place. When you want a
 detached, formatting-free copy instead, call `unwrap()` or `to_dict()`.
 :::
+
+### Reading through aliases and merge keys
+
+A view reads an alias as the anchored node it refers to, and a mapping with a
+merge key (`<<`) as having the keys it merges in, exactly as `to_dict()` does.
+An explicit key wins over a merged one, and an earlier merge source over a later
+one:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"base: &x {v: 1}\nref: *x\nm: {<<: *x, w: 2}\n",
+    option=yamlrocks.OPT_ROUND_TRIP,
+)
+
+doc["ref"]["v"]  # 1
+doc["m"]["v"]  # 1
+doc["m"].keys()  # ['v', 'w']
+len(doc["m"])  # 2
+```
+
+A write through an alias raises `ValueError` and changes nothing. It would
+land in the anchored definition, and so change every other alias of it too:
+
+<!-- verify: raises ValueError -->
+
+```python
+doc["ref"]["v"] = 2
+```
+
+To change the shared value, edit the definition itself (`doc["base"]["v"] = 2`).
+To give one alias a value of its own, [`detach()`](#detaching-an-alias) it
+first.
+
+A mapping with a merge key takes writes of its own. Assigning a key it only
+has through the merge adds that key to the mapping, an override that wins over
+the merged value, the way an explicit key does in `to_dict()`. The mapping
+merged in stays as it is:
+
+```python
+doc["m"]["v"] = 5
+doc.to_yaml()
+# b'base: &x {v: 1}\nref: *x\nm: {<<: *x, w: 2, v: 5}\n'
+```
+
+Deleting a key the mapping only has through the merge raises `ValueError`:
+there is no entry of its own to delete. A write into a value the merge brings
+in (`doc["m"]["nested"]["k"] = 1`, with `nested` merged in) raises too, as it
+would land in the mapping merged in; assign the whole key instead.
 
 ### Assigning plain data, not views
 
@@ -532,6 +595,16 @@ doc.node["defaults"]["retries"].value  # 99  (the anchor itself changed)
 ```
 
 That is usually what you want for shared config. When it is not, detach first.
+Item access on a view takes the other side and refuses such a write (see
+[Reading through aliases and merge keys](#reading-through-aliases-and-merge-keys)).
+
+The cursor reads the keys a merge key brings in too, and `locate()` follows
+aliases and merges both, so a path taken from `to_dict()` data finds where its
+value is written. A cursor reached through a merge key reads, but refuses every
+change (`value`, comments, `anchor`, `make_alias()`, `detach()`) with
+`ValueError`: the node is written in the mapping merged in, and so is the
+change. To override a merged value in one mapping only, assign it through item
+access (`doc["m"]["v"] = 5`).
 
 ### Detaching an alias
 

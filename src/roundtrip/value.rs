@@ -256,10 +256,12 @@ pub(crate) fn is_ast_merge_key(key: &YamlNode, anchors: &AnchorMap<'_>) -> bool 
 }
 
 /// The node a mapping key stands for: the key itself, or for an alias key the
-/// node it refers to. `None` for an alias that refers to nothing.
+/// node it refers to, as written: whether a node is a merge key shows on the
+/// node itself, so nothing is expanded. `None` for an alias that refers to
+/// nothing.
 fn key_as_written<'a>(key: &'a YamlNode, anchors: &'a AnchorMap<'_>) -> Option<&'a YamlNode> {
     match &key.kind {
-        YamlNodeKind::Alias(_) => anchors.resolve(key).map(|(_, target)| target),
+        YamlNodeKind::Alias(_) => anchors.definition(key),
         _ => Some(key),
     }
 }

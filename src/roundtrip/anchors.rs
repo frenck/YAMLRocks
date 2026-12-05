@@ -45,33 +45,89 @@ pub(crate) fn alias_target_path(
 }
 
 /// The path from `root` to the node `target` (compared by identity), or `None`
-/// when no addressable position holds it.
-fn node_path(root: &YamlNode, target: &YamlNode, reading: Reading) -> Option<Vec<PathSeg>> {
-    let mut found = None;
-    walk_node_path(root, target, reading, &mut Vec::new(), &mut found);
-    found
-}
-
-fn walk_node_path(
-    node: &YamlNode,
+/// when no addressable position holds it (inside a collection used as a key).
+///
+/// An entry keyed by an alias (`*k : v`) is stepped into by the key its
+/// definition reads as, so the anchors are indexed the first time the walk
+/// meets one.
+pub(crate) fn node_path(
+    root: &YamlNode,
     target: &YamlNode,
     reading: Reading,
-    prefix: &mut Vec<PathSeg>,
-    found: &mut Option<Vec<PathSeg>>,
-) {
-    // Recurses once per nesting level over attacker-controlled depth.
-    crate::stack::guard(|| {
-        if found.is_some() {
-            return;
+) -> Option<Vec<PathSeg>> {
+    let mut walk = NodePathWalk {
+        root,
+        target,
+        reading,
+        anchors: OnceCell::new(),
+        found: None,
+    };
+    walk.visit(root, &mut Vec::new());
+    walk.found
+}
+
+/// The state of one [`node_path`] search.
+struct NodePathWalk<'a> {
+    root: &'a YamlNode,
+    target: &'a YamlNode,
+    reading: Reading,
+    /// The anchors of `root`, indexed when an alias key needs them.
+    anchors: OnceCell<AnchorIndex<'a>>,
+    found: Option<Vec<PathSeg>>,
+}
+
+impl<'a> NodePathWalk<'a> {
+    fn visit(&mut self, node: &'a YamlNode, prefix: &mut Vec<PathSeg>) {
+        // Recurses once per nesting level over attacker-controlled depth.
+        crate::stack::guard(|| {
+            if self.found.is_some() {
+                return;
+            }
+            if std::ptr::eq(node, self.target) {
+                self.found = Some(prefix.clone());
+                return;
+            }
+
+            match &node.kind {
+                YamlNodeKind::Mapping(pairs) => {
+                    for (key, value) in pairs {
+                        let Some(step) = self.key_step(key) else {
+                            continue;
+                        };
+
+                        // The key node first: an anchor may sit on it.
+                        prefix.push(PathSeg::KeyNode(step.clone()));
+                        self.visit(key, prefix);
+                        prefix.pop();
+                        prefix.push(PathSeg::Key(step));
+                        self.visit(value, prefix);
+                        prefix.pop();
+                    }
+                }
+                YamlNodeKind::Sequence(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        prefix.push(PathSeg::Index(index));
+                        self.visit(item, prefix);
+                        prefix.pop();
+                    }
+                }
+                _ => {}
+            }
+        })
+    }
+
+    /// The step to the entry keyed by `key`, an alias key by the definition
+    /// it reads as. `None` for a collection key, which no step can name.
+    fn key_step(&self, key: &YamlNode) -> Option<KeyStep> {
+        if !matches!(key.kind, YamlNodeKind::Alias(_)) {
+            return KeyStep::of(key, self.reading);
         }
-        if std::ptr::eq(node, target) {
-            *found = Some(prefix.clone());
-            return;
-        }
-        for_each_child(node, reading, prefix, &mut |child, p| {
-            walk_node_path(child, target, reading, p, found)
-        });
-    })
+
+        let anchors = self
+            .anchors
+            .get_or_init(|| AnchorIndex::build(std::slice::from_ref(self.root)));
+        KeyStep::of_alias_key(key, anchors.target(key)?, self.reading)
+    }
 }
 
 /// Whether path `a` strictly precedes path `b` in document (emission) order.
@@ -1197,6 +1253,14 @@ impl<'a> AnchorMap<'a> {
         self.indexed().expansions[definition]
             .get()
             .is_none_or(|expansion| expansion.whole)
+    }
+
+    /// The anchored node the alias node `alias` refers to, as it is written
+    /// in the document. Unlike [`resolve`](Self::resolve) this expands
+    /// nothing, so a read that only needs the definition's shape (the keys a
+    /// merge brings in) does not pay for a copy of everything below it.
+    pub(crate) fn definition(&self, alias: &YamlNode) -> Option<&'a YamlNode> {
+        self.indexed().index.target(alias)
     }
 
     /// Whether the map has built its index yet.

@@ -21,22 +21,15 @@ mod directive;
 
 pub use directive::schema_ref;
 
-use crate::decode::Value;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use crate::decode::{DecodeError, Value};
 use crate::resolver::ResolvedValue;
-use crate::roundtrip::anchors::AnchorIndex;
+use crate::roundtrip::anchors::{build_anchor_map, AnchorMap};
 use crate::roundtrip::{YamlNode, YamlNodeKind};
 use crate::scanner::{ScalarStyle, Span};
-
-/// Alias-hop bound, fast-failing a pure alias cycle. Counts only alias follows,
-/// not tree depth, so a legitimately deep document is not truncated.
-const MAX_ALIAS_DEPTH: usize = 100;
-
-/// Total node budget for alias expansion, shared across the whole tree. This is
-/// the real bound against an alias bomb (a small document whose aliases expand
-/// exponentially): the per-hop depth cap cannot catch a wide expansion. Mirrors
-/// the fast path's `MAX_NODES` and the round-trip `anchors` budget so the schema
-/// validator cannot be turned into an uncatchable process abort.
-const MAX_ALIAS_NODES: usize = 1_000_000;
 
 /// Maximum chain of `$ref` follows before validation gives up, fast-failing a
 /// straight cyclic reference (`#/$defs/a` whose schema is `{"$ref": "#/$defs/a"}`).
@@ -47,24 +40,29 @@ const MAX_REF_DEPTH: usize = 128;
 /// Total `$ref` follows allowed across the whole validation, shared through the
 /// walk. The per-chain [`MAX_REF_DEPTH`] cannot catch a *branching* cycle (a
 /// `$ref` reached twice from one node through `allOf`, which doubles the work at
-/// every level for `2^depth` total calls); this budget does, mirroring the
-/// alias-expansion [`MAX_ALIAS_NODES`] bound. Set far above any real schema.
+/// every level for `2^depth` total calls); this budget does. Set far above any
+/// real schema.
 const MAX_REF_FOLLOWS: usize = 100_000;
 
 /// Validation context threaded through the recursive walk: the root schema (for
-/// resolving `#/...` `$ref` pointers, which are document-relative), the scalar
-/// schema to resolve leaves with, the current `$ref` chain depth, and a shared
-/// total-follow budget. Cheap to copy (references plus two scalars); the budget
-/// is a shared cell so every branch of the walk draws from one pool.
+/// resolving `#/...` `$ref` pointers, which are document-relative), the
+/// document's anchors, its merged mappings and the scalar schema to read it
+/// with, the current `$ref` chain depth, and a shared total-follow budget.
+/// Cheap to copy (references plus two scalars); the budget is a shared cell so
+/// every branch of the walk draws from one pool.
 #[derive(Clone, Copy)]
-struct Ctx<'a, 'v> {
+struct Ctx<'a, 'v, 'd> {
     root: &'a Value<'v>,
+    anchors: &'a AnchorMap<'d>,
+    /// The entries of each mapping with merge keys, merged once per
+    /// validation (see [`Data::entries`]).
+    merged: &'a RefCell<HashMap<*const YamlNode, Entries<'d>>>,
     yaml_11: bool,
     ref_depth: usize,
     ref_budget: &'a std::cell::Cell<usize>,
 }
 
-impl<'a, 'v> Ctx<'a, 'v> {
+impl<'a, 'v, 'd> Ctx<'a, 'v, 'd> {
     /// Context for validating a child node: the `$ref` chain depth resets because
     /// descending the document is finite progress, not a reference cycle. The
     /// shared follow budget carries over (it bounds total work, not depth).
@@ -88,159 +86,198 @@ pub struct SchemaError {
 /// `yaml_11` selects the scalar schema used to resolve leaf values, so a YAML
 /// 1.1 document is type-checked the way it actually parses (`yes` as a boolean,
 /// `0777` as an octal int).
-pub fn validate(node: &YamlNode, schema: &Value, yaml_11: bool) -> Vec<SchemaError> {
-    // Resolve anchors/aliases up front so an aliased node validates as the value
-    // it actually refers to, matching fast-path `loads()`. Without this, every
-    // alias would look like `null` to the validator.
-    let anchors = AnchorIndex::build(std::slice::from_ref(node));
-    let mut budget = MAX_ALIAS_NODES;
-    let mut resolved = expand_aliases(node, &anchors, 0, &mut budget);
-    // Apply `<<` merge keys so the validator sees the same mapping `loads()`
-    // returns. Without this it would check the literal `<<` key and miss every
-    // merged-in property (a violation slips through, a merge-satisfied `required`
-    // is wrongly flagged). Runs after alias expansion, so a `<<: *anchor` value
-    // is already the concrete mapping.
-    apply_merge_keys(&mut resolved, yaml_11);
+///
+/// The validator sees the data `loads()` returns: an alias reads as the value
+/// it refers to, and a `<<` merge key as the entries it brings in. Both are
+/// read off the document as written, never copied, so validating an alias
+/// costs time but no memory. The time is bounded up front: a document whose
+/// aliases repeat more than the fast path's `MAX_NODES` nodes is refused with
+/// the alias bomb error `loads()` raises, at the alias that crosses it. That
+/// is the bound `loads()` holds a document to, and a node is counted no more
+/// often than `loads()` counts it, so whatever `loads()` takes validates in
+/// full.
+pub fn validate(
+    node: &YamlNode,
+    schema: &Value,
+    yaml_11: bool,
+) -> Result<Vec<SchemaError>, DecodeError> {
+    let roots = std::slice::from_ref(node);
+    let anchors = build_anchor_map(roots);
+    let mut nodes_left = crate::decode::MAX_NODES;
+    check_alias_copies(node, &anchors, &mut nodes_left)?;
 
     let mut errors = Vec::new();
     let ref_budget = std::cell::Cell::new(MAX_REF_FOLLOWS);
+    let merged = RefCell::new(HashMap::new());
     let ctx = Ctx {
         root: schema,
+        anchors: &anchors,
+        merged: &merged,
         yaml_11,
         ref_depth: 0,
         ref_budget: &ref_budget,
     };
-    validate_node(&resolved, schema, "$", ctx, &mut errors);
-    errors
+    validate_node(&Data::read(node, &anchors), schema, "$", ctx, &mut errors);
+    Ok(errors)
 }
 
-/// Clone the tree, replacing each `*alias` with the definition it refers to (the
-/// nearest `&anchor` of its name before it) so the validator sees concrete
-/// values. `depth` counts only alias hops and fast-fails a pure cycle; `budget`
-/// is a total node count shared across the whole tree and is the real bound
-/// against an alias bomb. Unknown aliases,
-/// chains past [`MAX_ALIAS_DEPTH`], and expansions past [`MAX_ALIAS_NODES`]
-/// become null rather than recursing forever or exhausting memory.
-fn expand_aliases(
+/// Take what every alias in `node` repeats, as written out, from
+/// `nodes_left`, in document order: the alias bomb error at the alias that
+/// takes more than is left.
+fn check_alias_copies(
     node: &YamlNode,
-    anchors: &AnchorIndex<'_>,
-    depth: usize,
-    budget: &mut usize,
-) -> YamlNode {
-    // Grow the native stack on demand so expanding a deeply nested tree cannot
-    // overflow a small thread stack; the recursion re-enters here per level. See
-    // [`crate::stack`].
-    crate::stack::guard(|| expand_aliases_inner(node, anchors, depth, budget))
-}
-
-fn expand_aliases_inner(
-    node: &YamlNode,
-    anchors: &AnchorIndex<'_>,
-    depth: usize,
-    budget: &mut usize,
-) -> YamlNode {
-    if depth > MAX_ALIAS_DEPTH || *budget == 0 {
-        return YamlNode::new(YamlNodeKind::Null, node.span);
-    }
-    *budget -= 1;
-    match &node.kind {
-        YamlNodeKind::Alias(_) => match anchors.target(node) {
-            Some(target) => {
-                let mut resolved = expand_aliases(target, anchors, depth + 1, budget);
-                resolved.span = node.span;
-                resolved
+    anchors: &AnchorMap<'_>,
+    nodes_left: &mut usize,
+) -> Result<(), DecodeError> {
+    // Nests as deep as the input does.
+    crate::stack::guard(|| match &node.kind {
+        YamlNodeKind::Alias(_) => match nodes_left.checked_sub(anchors.expanded_size(node)) {
+            Some(left) => {
+                *nodes_left = left;
+                Ok(())
             }
-            None => YamlNode::new(YamlNodeKind::Null, node.span),
+            None => Err(crate::decode::too_many_nodes(node.span)),
         },
-        YamlNodeKind::Mapping(pairs) => {
-            let resolved = pairs
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        expand_aliases(k, anchors, depth, budget),
-                        expand_aliases(v, anchors, depth, budget),
-                    )
-                })
-                .collect();
-            let mut out = YamlNode::new(YamlNodeKind::Mapping(resolved), node.span);
-            out.tag = node.tag.clone();
-            out
+        YamlNodeKind::Sequence(items) => items
+            .iter()
+            .try_for_each(|item| check_alias_copies(item, anchors, nodes_left)),
+        YamlNodeKind::Mapping(pairs) => pairs.iter().try_for_each(|(key, value)| {
+            check_alias_copies(key, anchors, nodes_left)?;
+            check_alias_copies(value, anchors, nodes_left)
+        }),
+        YamlNodeKind::Scalar(..) | YamlNodeKind::Null => Ok(()),
+    })
+}
+
+/// The entries of a mapping, as `loads()` returns them.
+type Entries<'d> = Rc<Vec<(Data<'d>, Data<'d>)>>;
+
+/// A value the validator reads, as `loads()` would return it.
+#[derive(Clone)]
+enum Data<'d> {
+    /// A node of the document, read at `span`: an alias is read as the
+    /// definition it refers to, at the alias.
+    Node { node: &'d YamlNode, span: Span },
+    /// What a `<<` merge list keeps under the literal `<<` key: the items that
+    /// did not merge, in a list at the merge value's `span`.
+    Kept {
+        span: Span,
+        items: Rc<Vec<Data<'d>>>,
+    },
+    /// A string no node holds: a property name read as one, or the literal
+    /// `<<` key a merge keeps its leftovers under.
+    Text { text: Rc<str>, span: Span },
+}
+
+impl<'d> Data<'d> {
+    /// `node` as the validator reads it: an alias as its definition.
+    fn read(node: &'d YamlNode, anchors: &AnchorMap<'d>) -> Self {
+        let target = match &node.kind {
+            YamlNodeKind::Alias(_) => anchors.definition(node).unwrap_or(node),
+            _ => node,
+        };
+        Data::Node {
+            node: target,
+            span: node.span,
         }
-        YamlNodeKind::Sequence(items) => {
-            let resolved = items
-                .iter()
-                .map(|item| expand_aliases(item, anchors, depth, budget))
-                .collect();
-            let mut out = YamlNode::new(YamlNodeKind::Sequence(resolved), node.span);
-            out.tag = node.tag.clone();
-            out
-        }
-        _ => node.clone(),
     }
-}
 
-/// Apply YAML merge keys (`<<`) on the AST, in place, matching the fast path's
-/// [`crate::decode::merge`] semantics: explicitly written keys win, and earlier
-/// merges win over later ones (only missing keys are pulled in). Aliases are
-/// already expanded, so every `<<` value is a concrete mapping (or a sequence of
-/// mappings). Keeps validation checking the shape `loads()` actually returns.
-fn apply_merge_keys(node: &mut YamlNode, yaml_11: bool) {
-    // Grow the native stack on demand so a deeply nested tree cannot overflow a
-    // small thread stack; the recursion re-enters here per level.
-    crate::stack::guard(|| apply_merge_keys_inner(node, yaml_11))
-}
+    /// Where the value is, for an error about it.
+    fn span(&self) -> Span {
+        match self {
+            Data::Node { span, .. } | Data::Kept { span, .. } | Data::Text { span, .. } => *span,
+        }
+    }
 
-fn apply_merge_keys_inner(node: &mut YamlNode, yaml_11: bool) {
-    match &mut node.kind {
-        YamlNodeKind::Mapping(pairs) => {
-            // Resolve any merges nested in the values first (bottom-up), so a
-            // merge value that itself contains a `<<` is already flattened.
-            for (_, val) in pairs.iter_mut() {
-                apply_merge_keys(val, yaml_11);
-            }
-            if !pairs.iter().any(|(k, _)| is_merge_key_node(k, yaml_11)) {
-                return;
-            }
-            let mut result: Vec<(YamlNode, YamlNode)> = Vec::with_capacity(pairs.len());
-            let mut merges: Vec<(YamlNode, YamlNode)> = Vec::new();
-            for (key, val) in std::mem::take(pairs) {
-                if is_merge_key_node(&key, yaml_11) {
-                    merges.push((key, val));
-                } else {
-                    result.push((key, val));
+    /// The scalar text of the value, when it is a scalar.
+    fn scalar_text(&self) -> Option<&str> {
+        match self {
+            Data::Node { node, .. } => match &node.kind {
+                YamlNodeKind::Scalar(text, _) => Some(text),
+                _ => None,
+            },
+            Data::Text { text, .. } => Some(text),
+            Data::Kept { .. } => None,
+        }
+    }
+
+    /// Whether the value is a merge key (`<<`), by the one rule the AST-based
+    /// conversions share.
+    fn is_merge_key(&self) -> bool {
+        matches!(self, Data::Node { node, .. } if crate::roundtrip::value::is_written_merge_key(node))
+    }
+
+    /// The items of a sequence.
+    fn items(&self, anchors: &AnchorMap<'d>) -> Option<Vec<Data<'d>>> {
+        match self {
+            Data::Node { node, .. } => match &node.kind {
+                YamlNodeKind::Sequence(items) => {
+                    Some(items.iter().map(|item| Data::read(item, anchors)).collect())
                 }
-            }
-            // Seed the seen-set with the explicit keys so a merge never overrides
-            // one; signatures match the decoder's, so dedup follows the same equality.
-            let mut seen: std::collections::HashSet<String> = result
-                .iter()
-                .map(|(k, _)| node_key_sig(k, yaml_11))
-                .collect();
-            for (key, val) in merges {
-                if let Some(unmerged) = merge_node_into(&mut result, &mut seen, val, yaml_11) {
-                    // A non-mergeable leftover is preserved under the literal `<<`
-                    // key (reusing the merge key's span), so the validator sees
-                    // the same shape `loads()` leaves behind. Matches the fast
-                    // path's `merge_into` caller.
-                    let mut literal = key;
-                    literal.tag = None;
-                    literal.kind = YamlNodeKind::Scalar("<<".to_owned(), ScalarStyle::Plain);
+                _ => None,
+            },
+            Data::Kept { items, .. } => Some(items.as_ref().clone()),
+            Data::Text { .. } => None,
+        }
+    }
+
+    /// The entries of a mapping, with its `<<` merge keys applied the way the
+    /// fast path's [`crate::decode::merge`] applies them: explicitly written
+    /// keys win, and an earlier merge wins over a later one (only missing keys
+    /// are pulled in). A value that does not merge stays under a literal `<<`
+    /// key, as `loads()` keeps it.
+    ///
+    /// A mapping with merge keys is merged once per validation, however many
+    /// schema branches visit it or merges bring it in, so merging takes time
+    /// linear in what the merges copy. That is no more than what aliases
+    /// repeat, which [`validate`] bounds up front, plus the written document.
+    fn entries(&self, ctx: Ctx<'_, '_, 'd>) -> Option<Entries<'d>> {
+        let Data::Node { node, .. } = self else {
+            return None;
+        };
+        let YamlNodeKind::Mapping(pairs) = &node.kind else {
+            return None;
+        };
+        let address: *const YamlNode = *node;
+        if let Some(merged) = ctx.merged.borrow().get(&address) {
+            return Some(Rc::clone(merged));
+        }
+
+        let pairs = pairs
+            .iter()
+            .map(|(key, value)| (Data::read(key, ctx.anchors), Data::read(value, ctx.anchors)));
+        let (merges, mut result): (Vec<_>, Vec<_>) = pairs.partition(|(key, _)| key.is_merge_key());
+        if merges.is_empty() {
+            return Some(Rc::new(result));
+        }
+
+        // A merged mapping merges its own merges first, as deep as merges
+        // nest, which the input controls. See [`crate::stack`].
+        crate::stack::guard(|| {
+            // Seed the seen-set with the explicit keys so a merge never
+            // overrides one; signatures match the decoder's, so dedup follows
+            // the same equality.
+            let mut seen: HashSet<String> =
+                result.iter().map(|(key, _)| key_sig(key, ctx)).collect();
+            for (key, value) in merges {
+                if let Some(unmerged) = merge_into(&mut result, &mut seen, value, ctx) {
+                    let literal = Data::Text {
+                        text: Rc::from("<<"),
+                        span: key.span(),
+                    };
                     result.push((literal, unmerged));
                 }
             }
-            *pairs = result;
-        }
-        YamlNodeKind::Sequence(items) => {
-            for item in items.iter_mut() {
-                apply_merge_keys(item, yaml_11);
-            }
-        }
-        _ => {}
+        });
+
+        let merged = Rc::new(result);
+        ctx.merged.borrow_mut().insert(address, Rc::clone(&merged));
+        Some(merged)
     }
 }
 
 /// Merge a `<<` value into `result`, adding only keys not already present.
-/// Returns the node to preserve under the literal `<<` key, or `None` when the
+/// Returns the value to preserve under the literal `<<` key, or `None` when the
 /// value merged completely:
 ///
 /// - A mapping merges its entries and returns `None`.
@@ -251,71 +288,61 @@ fn apply_merge_keys_inner(node: &mut YamlNode, yaml_11: bool) {
 ///   the host would resolve) is returned as-is to preserve.
 ///
 /// Mirrors the fast path's [`crate::decode::merge`] `merge_into`.
-fn merge_node_into(
-    result: &mut Vec<(YamlNode, YamlNode)>,
-    seen: &mut std::collections::HashSet<String>,
-    mut val: YamlNode,
-    yaml_11: bool,
-) -> Option<YamlNode> {
-    // The entries are taken out of the node rather than moved out of its kind,
-    // which frees itself (see `YamlNodeKind`).
-    match &mut val.kind {
-        YamlNodeKind::Mapping(pairs) => {
-            // A key this source repeats keeps its last value, as the loaded
-            // `dict` does (`{1: ok, 1.0: 0}` loads as `{1: 0}`), while a key an
-            // explicit entry or an earlier source already set stays theirs.
-            let mut added_here: std::collections::HashMap<String, usize> =
-                std::collections::HashMap::new();
-            for (k, v) in std::mem::take(pairs) {
-                let signature = node_key_sig(&k, yaml_11);
-                if let Some(&index) = added_here.get(&signature) {
-                    result[index].1 = v;
-                } else if seen.insert(signature.clone()) {
-                    added_here.insert(signature, result.len());
-                    result.push((k, v));
-                }
+fn merge_into<'d>(
+    result: &mut Vec<(Data<'d>, Data<'d>)>,
+    seen: &mut HashSet<String>,
+    value: Data<'d>,
+    ctx: Ctx<'_, '_, 'd>,
+) -> Option<Data<'d>> {
+    if let Some(entries) = value.entries(ctx) {
+        // A key this source repeats keeps its last value, as the loaded
+        // `dict` does (`{1: ok, 1.0: 0}` loads as `{1: 0}`), while a key an
+        // explicit entry or an earlier source already set stays theirs.
+        let mut added_here: HashMap<String, usize> = HashMap::new();
+        for (key, entry) in entries.iter() {
+            let signature = key_sig(key, ctx);
+            if let Some(&index) = added_here.get(&signature) {
+                result[index].1 = entry.clone();
+            } else if seen.insert(signature.clone()) {
+                added_here.insert(signature, result.len());
+                result.push((key.clone(), entry.clone()));
             }
-            None
         }
+        return None;
+    }
+
+    let Data::Node { node, span } = value else {
+        return Some(value);
+    };
+    match &node.kind {
         YamlNodeKind::Sequence(items) => {
             // A merge sequence can nest as deep as the input does, and each
             // level recurses here. Grow the native stack on demand. See
             // [`crate::stack`].
-            let leftover = crate::stack::guard(|| {
-                let mut leftover = Vec::new();
-                for item in std::mem::take(items) {
-                    if let Some(unmerged) = merge_node_into(result, seen, item, yaml_11) {
-                        leftover.push(unmerged);
-                    }
-                }
-                leftover
+            let leftover: Vec<Data<'d>> = crate::stack::guard(|| {
+                items
+                    .iter()
+                    .filter_map(|item| merge_into(result, seen, Data::read(item, ctx.anchors), ctx))
+                    .collect()
             });
-            if leftover.is_empty() {
-                None
-            } else {
-                val.kind = YamlNodeKind::Sequence(leftover);
-                Some(val)
-            }
+            (!leftover.is_empty()).then(|| Data::Kept {
+                span,
+                items: Rc::new(leftover),
+            })
         }
-        // An empty (`null`) merge value contributes nothing.
-        YamlNodeKind::Null => None,
+        // An empty (`null`) merge value contributes nothing, and so does an
+        // alias to no anchor, which reads as null.
+        YamlNodeKind::Null | YamlNodeKind::Alias(_) => None,
         // A scalar or custom-tagged value cannot be merged; hand it back as-is
         // (with its original span/tag) to preserve under `<<`.
-        _ => Some(val),
+        _ => Some(value),
     }
-}
-
-/// Whether a mapping key is a real merge key, by the one rule the AST-based
-/// conversions share. Aliases are expanded before validation, so the key is
-/// read as written.
-fn is_merge_key_node(key: &YamlNode, _yaml_11: bool) -> bool {
-    crate::roundtrip::value::is_written_merge_key(key)
 }
 
 /// A signature of a mapping key that matches the decoder's, so merge dedup here
 /// agrees with `loads()` (`1` and `1.0` are one key, `1` and `"1"` two).
-fn node_key_sig(key: &YamlNode, yaml_11: bool) -> String {
-    let value = resolve_deep(key, yaml_11);
+fn key_sig<'d>(key: &Data<'d>, ctx: Ctx<'_, '_, 'd>) -> String {
+    let value = resolve_deep(key, ctx);
     let signature = crate::decode::merge::key_sig(&value, crate::decode::HandledTags::None);
     // A complex key nests as deep as the input does; free it without
     // recursing. See [`crate::stack`].
@@ -323,11 +350,11 @@ fn node_key_sig(key: &YamlNode, yaml_11: bool) -> String {
     signature
 }
 
-fn validate_node(
-    node: &YamlNode,
+fn validate_node<'d>(
+    node: &Data<'d>,
     schema: &Value,
     path: &str,
-    ctx: Ctx<'_, '_>,
+    ctx: Ctx<'_, '_, 'd>,
     errors: &mut Vec<SchemaError>,
 ) {
     // Grow the native stack on demand so validating a deeply nested document
@@ -336,11 +363,11 @@ fn validate_node(
     crate::stack::guard(|| validate_node_inner(node, schema, path, ctx, errors))
 }
 
-fn validate_node_inner(
-    node: &YamlNode,
+fn validate_node_inner<'d>(
+    node: &Data<'d>,
     schema: &Value,
     path: &str,
-    ctx: Ctx<'_, '_>,
+    ctx: Ctx<'_, '_, 'd>,
     errors: &mut Vec<SchemaError>,
 ) {
     // A boolean schema: `true` accepts anything, `false` rejects everything.
@@ -401,7 +428,7 @@ fn validate_node_inner(
     // only by `MAX_DEPTH` over untrusted input, so a recursive teardown could
     // overflow a small thread stack and, under `panic = "abort"`, abort.
     if let Some(Value::Sequence(options)) = get(schema, "enum") {
-        let value = resolve_deep(node, ctx.yaml_11);
+        let value = resolve_deep(node, ctx);
         if !options.iter().any(|opt| value_eq(opt, &value)) {
             errors.push(err(
                 node,
@@ -412,7 +439,7 @@ fn validate_node_inner(
         crate::stack::drop_value_tree(value);
     }
     if let Some(const_schema) = get(schema, "const") {
-        let value = resolve_deep(node, ctx.yaml_11);
+        let value = resolve_deep(node, ctx);
         if !value_eq(const_schema, &value) {
             errors.push(err(node, path, "value does not equal the required const"));
         }
@@ -427,7 +454,7 @@ fn validate_node_inner(
 }
 
 fn check_type(
-    node: &YamlNode,
+    node: &Data<'_>,
     resolved: &Value,
     type_schema: &Value,
     path: &str,
@@ -500,7 +527,7 @@ fn type_name(value: &Value) -> &'static str {
 }
 
 fn check_numeric(
-    node: &YamlNode,
+    node: &Data<'_>,
     resolved: &Value,
     schema: &Value,
     path: &str,
@@ -589,7 +616,7 @@ fn is_multiple_of(value: &Value, mult_value: &Value, num: f64, mult: f64) -> boo
 }
 
 fn check_string(
-    node: &YamlNode,
+    node: &Data<'_>,
     resolved: &Value,
     schema: &Value,
     path: &str,
@@ -636,14 +663,14 @@ fn compile_pattern(pattern: &str) -> Result<regex::Regex, String> {
         .map_err(|_| format!("schema has an invalid regex pattern /{pattern}/"))
 }
 
-fn check_object(
-    node: &YamlNode,
+fn check_object<'d>(
+    node: &Data<'d>,
     schema: &Value,
     path: &str,
-    ctx: Ctx<'_, '_>,
+    ctx: Ctx<'_, '_, 'd>,
     errors: &mut Vec<SchemaError>,
 ) {
-    let YamlNodeKind::Mapping(pairs) = &node.kind else {
+    let Some(pairs) = node.entries(ctx) else {
         return;
     };
 
@@ -686,7 +713,7 @@ fn check_object(
             errors.push(err(node, path, message));
         }
     }
-    for (key, val) in pairs {
+    for (key, val) in pairs.iter() {
         let Some(key_name) = scalar_key_name(key) else {
             continue;
         };
@@ -750,13 +777,13 @@ fn check_object(
     // key is the name "123", not the integer 123, so `type: string` passes and a
     // `pattern` is actually applied to it).
     if let Some(names_schema) = get(schema, "propertyNames") {
-        for (key, _) in pairs {
+        for (key, _) in pairs.iter() {
             if let Some(name) = scalar_key_name(key) {
                 let child_path = format!("{path}.{name}");
-                let name_node = YamlNode::new(
-                    YamlNodeKind::Scalar(name.clone(), ScalarStyle::DoubleQuoted),
-                    key.span,
-                );
+                let name_node = Data::Text {
+                    text: Rc::from(name),
+                    span: key.span(),
+                };
                 validate_node(&name_node, names_schema, &child_path, ctx.child(), errors);
             }
         }
@@ -800,14 +827,14 @@ fn check_object(
     }
 }
 
-fn check_array(
-    node: &YamlNode,
+fn check_array<'d>(
+    node: &Data<'d>,
     schema: &Value,
     path: &str,
-    ctx: Ctx<'_, '_>,
+    ctx: Ctx<'_, '_, 'd>,
     errors: &mut Vec<SchemaError>,
 ) {
-    let YamlNodeKind::Sequence(items) = &node.kind else {
+    let Some(items) = node.items(ctx.anchors) else {
         return;
     };
     let len = items.len() as i64;
@@ -873,10 +900,7 @@ fn check_array(
     // resolved values are dropped iteratively to keep a deep tree from
     // overflowing the stack on teardown.
     if matches!(get(schema, "uniqueItems"), Some(Value::Bool(true))) {
-        let resolved: Vec<Value> = items
-            .iter()
-            .map(|item| resolve_deep(item, ctx.yaml_11))
-            .collect();
+        let resolved: Vec<Value> = items.iter().map(|item| resolve_deep(item, ctx)).collect();
         let duplicate = resolved
             .iter()
             .enumerate()
@@ -906,11 +930,11 @@ fn check_array(
     }
 }
 
-fn check_combinators(
-    node: &YamlNode,
+fn check_combinators<'d>(
+    node: &Data<'d>,
     schema: &Value,
     path: &str,
-    ctx: Ctx<'_, '_>,
+    ctx: Ctx<'_, '_, 'd>,
     errors: &mut Vec<SchemaError>,
 ) {
     // Combinator sub-schemas apply to the *same* node, so `ctx` passes through
@@ -965,15 +989,20 @@ fn check_combinators(
 
 // -- Helpers --
 
-/// Resolve a node to a plain `Value` for comparison and type checks. Schema
+/// Resolve a value to a plain `Value` for comparison and type checks. Schema
 /// validation uses the spec schema (1.1 or 1.2); the PyYAML-compat bool variant
 /// is a parse-time interop concern and does not affect type validation here.
-fn resolve(node: &YamlNode, yaml_11: bool) -> Value<'static> {
+fn resolve(data: &Data<'_>, yaml_11: bool) -> Value<'static> {
+    let node = match data {
+        Data::Node { node, .. } => node,
+        Data::Kept { .. } => return Value::Sequence(Vec::new()),
+        Data::Text { text, .. } => return Value::String(text.to_string().into()),
+    };
     let (text, style) = match &node.kind {
         YamlNodeKind::Scalar(text, style) => (text.as_str(), *style),
         // An empty node under a tag resolves that tag against empty content,
         // as loading does: `key: !!str` is the empty string, not null.
-        YamlNodeKind::Null if node.tag.is_some() => ("", crate::scanner::ScalarStyle::Plain),
+        YamlNodeKind::Null if node.tag.is_some() => ("", ScalarStyle::Plain),
         YamlNodeKind::Null | YamlNodeKind::Alias(_) => return Value::Null,
         YamlNodeKind::Sequence(_) => return Value::Sequence(Vec::new()),
         YamlNodeKind::Mapping(_) => return Value::Mapping(Vec::new()),
@@ -994,20 +1023,22 @@ fn resolve(node: &YamlNode, yaml_11: bool) -> Value<'static> {
 /// structure is materialized. Used only by `enum`/`const`, which compare the
 /// whole value; the shallow [`resolve`] leaves containers empty, which would make
 /// `const {}` match any mapping and a non-empty `const`/`enum` match nothing.
-fn resolve_deep(node: &YamlNode, yaml_11: bool) -> Value<'static> {
+fn resolve_deep<'d>(data: &Data<'d>, ctx: Ctx<'_, '_, 'd>) -> Value<'static> {
     // Grow the native stack on demand: this recurses once per nesting level over
     // the (depth-bounded) AST, matching `validate_node`. See [`crate::stack`].
-    crate::stack::guard(|| match &node.kind {
-        YamlNodeKind::Sequence(items) => {
-            Value::Sequence(items.iter().map(|it| resolve_deep(it, yaml_11)).collect())
+    crate::stack::guard(|| {
+        if let Some(items) = data.items(ctx.anchors) {
+            return Value::Sequence(items.iter().map(|item| resolve_deep(item, ctx)).collect());
         }
-        YamlNodeKind::Mapping(pairs) => Value::Mapping(
-            pairs
-                .iter()
-                .map(|(k, v)| (resolve_deep(k, yaml_11), resolve_deep(v, yaml_11)))
-                .collect(),
-        ),
-        _ => resolve(node, yaml_11),
+        if let Some(entries) = data.entries(ctx) {
+            return Value::Mapping(
+                entries
+                    .iter()
+                    .map(|(key, value)| (resolve_deep(key, ctx), resolve_deep(value, ctx)))
+                    .collect(),
+            );
+        }
+        resolve(data, ctx.yaml_11)
     })
 }
 
@@ -1103,21 +1134,18 @@ fn value_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn scalar_key_eq(key: &YamlNode, name: &str) -> bool {
-    matches!(&key.kind, YamlNodeKind::Scalar(s, _) if s == name)
+fn scalar_key_eq(key: &Data<'_>, name: &str) -> bool {
+    key.scalar_text() == Some(name)
 }
 
-fn scalar_key_name(key: &YamlNode) -> Option<String> {
-    match &key.kind {
-        YamlNodeKind::Scalar(s, _) => Some(s.clone()),
-        _ => None,
-    }
+fn scalar_key_name(key: &Data<'_>) -> Option<String> {
+    key.scalar_text().map(str::to_owned)
 }
 
-fn err(node: &YamlNode, path: &str, message: &str) -> SchemaError {
+fn err(node: &Data<'_>, path: &str, message: &str) -> SchemaError {
     SchemaError {
         message: message.to_owned(),
-        span: node.span,
+        span: node.span(),
         path: path.to_owned(),
     }
 }
@@ -1139,7 +1167,9 @@ mod tests {
         Value::Mapping(pairs.into_iter().map(|(k, v)| (s(k), v)).collect())
     }
     fn errors(src: &str, schema: &Value) -> usize {
-        validate(&node(src), schema, false).len()
+        validate(&node(src), schema, false)
+            .expect("no alias bomb")
+            .len()
     }
 
     #[test]
@@ -1182,7 +1212,7 @@ mod tests {
                 obj(vec![("port", obj(vec![("type", s("integer"))]))]),
             ),
         ]);
-        let report = validate(&node("port: not_an_int\n"), &schema, false);
+        let report = validate(&node("port: not_an_int\n"), &schema, false).expect("no alias bomb");
         assert_eq!(report.len(), 1);
         assert_eq!(report[0].path, "$.port");
     }
@@ -1226,6 +1256,49 @@ mod tests {
             ),
         ]);
         assert_eq!(errors("base: &a 7\nuse: *a\n", &schema), 0);
+    }
+
+    #[test]
+    fn an_alias_bomb_is_refused_at_the_alias_that_crosses_the_budget() {
+        // Nine aliases of the level before, nine levels deep: 9^9 nodes. Read
+        // in place it would take minutes, so it is refused before validating.
+        let mut source = format!("a0: &a0 [{}]\n", ["x"; 9].join(", "));
+        for level in 1..9 {
+            let aliases = vec![format!("*a{}", level - 1); 9].join(", ");
+            source.push_str(&format!("a{level}: &a{level} [{aliases}]\n"));
+        }
+        source.push_str("top: *a8\n");
+
+        let error = validate(&node(&source), &obj(vec![]), false)
+            .err()
+            .expect("an alias bomb");
+        assert_eq!(
+            error.message,
+            "document expands to too many nodes (possible alias bomb)"
+        );
+        // The aliases of `a1` to `a6` repeat some six million nodes, and the
+        // first `*a6` in `a7` five million more.
+        assert_eq!((error.span.line, error.span.column), (7, 9));
+    }
+
+    #[test]
+    fn merge_leftovers_validate_under_the_literal_merge_key() {
+        // What does not merge stays under `<<`, as `loads()` keeps it.
+        let schema = obj(vec![(
+            "properties",
+            obj(vec![(
+                "m",
+                obj(vec![(
+                    "properties",
+                    obj(vec![(
+                        "<<",
+                        obj(vec![("items", obj(vec![("type", s("integer"))]))]),
+                    )]),
+                )]),
+            )]),
+        )]);
+        assert_eq!(errors("l: &l [1, {k: v}]\nm: {<<: *l}\n", &schema), 0);
+        assert_eq!(errors("l: &l [x, {k: v}]\nm: {<<: *l}\n", &schema), 1);
     }
 
     #[test]

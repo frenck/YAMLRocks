@@ -30,9 +30,9 @@ use super::emit;
 use super::emit::{emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with};
 use super::key::{reads_as_str, KeyId, KeyStep};
 use super::value::{
-    assigned_scalar, is_ast_merge_key, is_literal_merge_key_text, mapping_has_merge_key,
-    node_to_python_cached, node_to_python_key, node_to_python_with, python_to_node, ObjectCache,
-    ScalarTarget,
+    alias_bomb_error, assigned_scalar, is_ast_merge_key, is_literal_merge_key_text,
+    mapping_has_merge_key, node_to_python_cached, node_to_python_key, node_to_python_with,
+    python_to_node, ObjectCache, ScalarTarget,
 };
 use crate::encode::NullStyle;
 use crate::include::ROOT_FILE_ID;
@@ -581,8 +581,10 @@ impl YAMLRocksDocument {
     }
 
     /// Walk every scalar leaf, yielding ``(path, value)`` pairs where ``path``
-    /// is a tuple of mapping keys and sequence indices. Combine with item
-    /// access to perform bulk edits:
+    /// is a tuple of mapping keys and sequence indices. An alias is one leaf,
+    /// its resolved value, and the leaves of every alias of one anchor are the
+    /// same object, as `to_dict()` shares them. Combine with item access to
+    /// perform bulk edits:
     ///
     /// ```python
     /// for path, value in doc.walk():
@@ -596,15 +598,13 @@ impl YAMLRocksDocument {
         let mut out: Vec<(Vec<Py<PyAny>>, Py<PyAny>)> = Vec::new();
         if let Some(root) = self.nodes.first() {
             let anchors = build_anchor_map(std::slice::from_ref(root));
-            collect_leaves(
-                py,
-                root,
-                &mut Vec::new(),
-                &mut out,
-                &anchors,
-                self.root_schema(root),
-                self.resolve_timestamps,
-            )?;
+            let mut reader = LeafReader {
+                anchors: &anchors,
+                schema: self.root_schema(root),
+                resolve_timestamps: self.resolve_timestamps,
+                cache: ObjectCache::new(),
+            };
+            collect_leaves(py, root, &mut Vec::new(), &mut out, &mut reader)?;
         }
         leaves_to_list(py, out)
     }
@@ -1364,20 +1364,19 @@ impl YAMLRocksDocumentView {
 
     /// Walk every scalar leaf below this view, yielding ``(path, value)`` pairs
     /// relative to this node. A view at an alias is one leaf, its resolved
-    /// value, as `doc.walk()` lists it.
+    /// value, as `doc.walk()` lists it, and aliases of one anchor share one
+    /// object there too.
     fn walk(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
         let contents = Contents::walk(&doc, &self.path, stale_view)?;
         let mut out: Vec<(Vec<Py<PyAny>>, Py<PyAny>)> = Vec::new();
-        collect_leaves(
-            py,
-            contents.node,
-            &mut Vec::new(),
-            &mut out,
-            &contents.anchors,
-            contents.reading.schema,
-            doc.resolve_timestamps,
-        )?;
+        let mut reader = LeafReader {
+            anchors: &contents.anchors,
+            schema: contents.reading.schema,
+            resolve_timestamps: doc.resolve_timestamps,
+            cache: ObjectCache::new(),
+        };
+        collect_leaves(py, contents.node, &mut Vec::new(), &mut out, &mut reader)?;
         leaves_to_list(py, out)
     }
 
@@ -2037,7 +2036,8 @@ impl YAMLRocksNode {
     /// points at, returning the new `YAMLRocksNode`. The copy carries the anchored node's
     /// styles and comments but no anchor of its own, and any aliases inside it
     /// are expanded, so editing it no longer affects the original. Raises if
-    /// this node is not an alias.
+    /// this node is not an alias, and raises the alias bomb error when the
+    /// copy would hold more than a million nodes.
     fn detach(&self, py: Python<'_>) -> PyResult<Py<YAMLRocksNode>> {
         self.writable()?;
 
@@ -2057,7 +2057,10 @@ impl YAMLRocksNode {
         let target = refs.target(node).ok_or_else(|| {
             pyo3::exceptions::PyKeyError::new_err(format!("alias *{name} has no anchor to detach"))
         })?;
-        let mut clone = detached_clone(target, &refs);
+        // A copy is written out node by node, so one that aliases repeat past
+        // the budget is refused, as `loads()` refuses an alias bomb.
+        let mut clone =
+            detached_clone(target, &refs).ok_or_else(|| alias_bomb_error(py, node.span))?;
         // The copy is written where the alias is, whichever file the
         // definition came from: an anchor set on it, or an alias made inside
         // it, belongs to that file.
@@ -4655,13 +4658,9 @@ impl<'a> Kept<'a> {
         reading: Reading,
         anchors: &AnchorMap<'a>,
     ) -> PyResult<Py<PyAny>> {
-        if !anchors.spend_on_merges(self.items_built(anchors, &mut HashMap::new())) {
+        if !anchors.spend_on_copies(self.items_built(anchors, &mut HashMap::new())) {
             let span = self.first_node().map(|node| node.span).unwrap_or_default();
-            return Err(crate::ffi::errors::decode_error(
-                py,
-                &crate::decode::too_many_nodes(span),
-                None,
-            ));
+            return Err(alias_bomb_error(py, span));
         }
 
         KeptReader {
@@ -4726,14 +4725,8 @@ impl<'a> Kept<'a> {
 }
 
 /// Converts a [`Kept`] value to Python for one read, the way `to_dict()`
-/// converts it.
-///
-/// `to_dict()` converts the document front to back, so by the time it meets
-/// an alias, the definition it refers to is converted already, and the alias
-/// is that object. Converting a kept node on its own would expand its aliases
-/// instead, and an expansion stops after a hundred alias hops, where
-/// `to_dict()` does not. So each definition a kept node reaches is converted
-/// first, in document order, into the cache `to_dict()` keeps the same way.
+/// converts it: into one cache, so each definition a kept node reaches is
+/// converted once and every alias of it shares the object.
 ///
 /// The list items it builds are charged before it starts (see
 /// [`Kept::to_python`]). A node repeated through aliases is converted once
@@ -4802,87 +4795,23 @@ impl<'a> KeptReader<'_, 'a, '_> {
         crate::stack::guard(|| self.value(kept))
     }
 
-    /// The node `node` as plain Python, with the definitions it reaches
-    /// converted first.
+    /// The node `node` as plain Python.
     fn node(&mut self, node: &'a YamlNode) -> PyResult<Py<PyAny>> {
         let address = std::ptr::from_ref(node);
         if let Some(object) = self.nodes.get(&address) {
             return Ok(object.clone_ref(self.py));
         }
 
-        for definition in self.definitions_reached(node) {
-            self.convert(definition)?;
-        }
-        let object = self.convert(node)?;
-        self.nodes.insert(address, object.clone_ref(self.py));
-        Ok(object)
-    }
-
-    fn convert(&mut self, node: &YamlNode) -> PyResult<Py<PyAny>> {
-        node_to_python_cached(
+        let object = node_to_python_cached(
             self.py,
             node,
             self.reading.schema,
             self.reading.resolve_timestamps,
             self.anchors,
             &mut self.cache,
-        )
-    }
-
-    /// The definitions `node` reaches through its aliases, and theirs in
-    /// turn, that are not converted yet: in document order, so each one's
-    /// aliases find what they refer to converted before it. A definition
-    /// inside another is converted with it, so it is left out.
-    fn definitions_reached(&self, node: &'a YamlNode) -> Vec<&'a YamlNode> {
-        let mut seen = std::collections::HashSet::new();
-        // Anchored nodes walked so far. A definition nested in another is
-        // walked with it, and so is not walked again when an alias reaches it
-        // too, nor the other way around.
-        let mut walked = std::collections::HashSet::new();
-        let mut found = Vec::new();
-        let mut pending = vec![node];
-        while let Some(node) = pending.pop() {
-            if node.anchor.is_some() && !walked.insert(std::ptr::from_ref(node)) {
-                continue;
-            }
-
-            match &node.kind {
-                YamlNodeKind::Alias(_) => {
-                    let Some(definition) = self.anchors.definition(node) else {
-                        continue;
-                    };
-                    let Some(id) = self.anchors.definition_of(definition) else {
-                        continue;
-                    };
-                    if !self.cache.contains_key(&id) && seen.insert(id) {
-                        found.push((id, definition));
-                        pending.push(definition);
-                    }
-                    continue;
-                }
-                YamlNodeKind::Sequence(items) => pending.extend(items),
-                YamlNodeKind::Mapping(pairs) => {
-                    for (key, value) in pairs {
-                        pending.push(key);
-                        pending.push(value);
-                    }
-                }
-                YamlNodeKind::Scalar(..) | YamlNodeKind::Null => {}
-            }
-
-            // Walked here already, so an alias to it has nothing to add.
-            if node.anchor.is_some() {
-                if let Some(id) = self.anchors.definition_of(node) {
-                    seen.insert(id);
-                }
-            }
-        }
-
-        found.sort_unstable_by_key(|&(id, _)| id);
-        found
-            .into_iter()
-            .map(|(_, definition)| definition)
-            .collect()
+        )?;
+        self.nodes.insert(address, object.clone_ref(self.py));
+        Ok(object)
     }
 }
 
@@ -5877,21 +5806,41 @@ fn node_modified(node: &YamlNode) -> bool {
 
 // -- Traversal --
 
+/// How [`collect_leaves`] reads a document: its anchors, how it reads
+/// scalars, and the object of every definition converted so far, so the
+/// leaves of one walk share them as `to_dict()` does.
+struct LeafReader<'r, 'a> {
+    anchors: &'r AnchorMap<'a>,
+    schema: Schema,
+    resolve_timestamps: bool,
+    cache: ObjectCache,
+}
+
+impl LeafReader<'_, '_> {
+    /// `node` as plain Python.
+    fn convert(&mut self, py: Python<'_>, node: &YamlNode) -> PyResult<Py<PyAny>> {
+        node_to_python_cached(
+            py,
+            node,
+            self.schema,
+            self.resolve_timestamps,
+            self.anchors,
+            &mut self.cache,
+        )
+    }
+}
+
 /// Recursively collect `(path, value)` for every scalar leaf under `node`.
 fn collect_leaves(
     py: Python<'_>,
     node: &YamlNode,
     path: &mut Vec<Py<PyAny>>,
     out: &mut Vec<(Vec<Py<PyAny>>, Py<PyAny>)>,
-    anchors: &AnchorMap<'_>,
-    schema: Schema,
-    resolve_timestamps: bool,
+    reader: &mut LeafReader<'_, '_>,
 ) -> PyResult<()> {
     // Grow the native stack on demand so walking a deeply nested document cannot
     // overflow a small thread stack. See [`crate::stack`].
-    crate::stack::guard(|| {
-        collect_leaves_inner(py, node, path, out, anchors, schema, resolve_timestamps)
-    })
+    crate::stack::guard(|| collect_leaves_inner(py, node, path, out, reader))
 }
 
 fn collect_leaves_inner(
@@ -5899,9 +5848,7 @@ fn collect_leaves_inner(
     node: &YamlNode,
     path: &mut Vec<Py<PyAny>>,
     out: &mut Vec<(Vec<Py<PyAny>>, Py<PyAny>)>,
-    anchors: &AnchorMap<'_>,
-    schema: Schema,
-    resolve_timestamps: bool,
+    reader: &mut LeafReader<'_, '_>,
 ) -> PyResult<()> {
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
@@ -5909,14 +5856,8 @@ fn collect_leaves_inner(
                 if let YamlNodeKind::Scalar(_, _) = &key.kind {
                     // Resolve the path key under the schema so `walk()` paths match
                     // `keys()` and indexed access (a `yes:` key is `True` under 1.1).
-                    path.push(node_to_python_with(
-                        py,
-                        key,
-                        schema,
-                        resolve_timestamps,
-                        anchors,
-                    )?);
-                    collect_leaves(py, val, path, out, anchors, schema, resolve_timestamps)?;
+                    path.push(reader.convert(py, key)?);
+                    collect_leaves(py, val, path, out, reader)?;
                     path.pop();
                 }
             }
@@ -5924,14 +5865,11 @@ fn collect_leaves_inner(
         YamlNodeKind::Sequence(items) => {
             for (i, item) in items.iter().enumerate() {
                 path.push(i.into_pyobject(py)?.into_any().unbind());
-                collect_leaves(py, item, path, out, anchors, schema, resolve_timestamps)?;
+                collect_leaves(py, item, path, out, reader)?;
                 path.pop();
             }
         }
-        _ => out.push((
-            path.clone(),
-            node_to_python_with(py, node, schema, resolve_timestamps, anchors)?,
-        )),
+        _ => out.push((path.clone(), reader.convert(py, node)?)),
     }
     Ok(())
 }

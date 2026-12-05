@@ -9,9 +9,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::roundtrip::anchors::{expand_aliases, AnchorIndex, ExpansionLimits};
+use crate::roundtrip::anchors::{expand_aliases, AnchorIndex, MAX_ALIAS_NODES};
 use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
 use crate::roundtrip::composer::compose_with_file_id;
+use crate::scanner::Span;
 
 use super::{
     directive_comments, directive_tag, scalar_text, target_style, IncludeError, IncludeErrorKind,
@@ -49,12 +50,12 @@ impl IncludeResolver {
             }
             let secrets_path = current.join("secrets.yaml");
             self.ensure_secrets_loaded(&secrets_path)?;
-            if let Some(value) = self
+            let found = self
                 .secrets_cache
                 .get(&secrets_path)
-                .and_then(|m| m.get(&name))
-            {
-                let mut resolved = value.clone();
+                .and_then(|file| file.secret(&name, &secrets_path));
+            if let Some(value) = found {
+                let mut resolved = value?;
                 resolved.span = node.span;
                 resolved.source = Some(IncludeSource {
                     tag: directive_tag(node, "!secret"),
@@ -96,13 +97,14 @@ impl IncludeResolver {
         })
     }
 
-    /// Load and cache a `secrets.yaml` file as a name → value map. A missing
-    /// file caches an empty map (so the search can continue upward).
+    /// Load and cache a `secrets.yaml` file (see [`SecretsFile`]). A missing
+    /// file caches an empty one (so the search can continue upward).
     fn ensure_secrets_loaded(&mut self, path: &Path) -> Result<(), IncludeError> {
         if self.secrets_cache.contains_key(path) {
             return Ok(());
         }
-        let mut map = HashMap::new();
+        let mut names = HashMap::new();
+        let mut roots = Vec::new();
         // Only read a secrets.yaml that canonicalizes inside the base tree. A
         // symlink escaping the base (or a missing file) is treated as absent, so
         // the upward search continues without ever reading outside the config.
@@ -128,13 +130,7 @@ impl IncludeResolver {
                     // An empty secrets.yaml (no document) is an empty secrets set.
                     None | Some(YamlNodeKind::Null) => {}
                     Some(YamlNodeKind::Mapping(pairs)) => {
-                        // A secret can be an alias of another one (`two: *pw`).
-                        // Each secret is handed out on its own, away from the
-                        // anchor it names, so aliases are expanded here, against
-                        // the whole file, with the usual alias limits.
-                        let anchors = AnchorIndex::build(&nodes);
-                        let mut limits = ExpansionLimits::new();
-                        for (key, val) in pairs {
+                        for (index, (key, val)) in pairs.iter().enumerate() {
                             // `secrets.yaml` is plain data: a `!secret` nested
                             // inside it is rejected at load time, not honored, so
                             // secrets cannot reference other secrets.
@@ -165,11 +161,8 @@ impl IncludeResolver {
                                                 .to_owned(),
                                         );
                                     }
-                                } else if contains_alias(val) {
-                                    let expanded = expand_aliases(val, &anchors, 0, &mut limits);
-                                    map.insert(key_name, expanded);
                                 } else {
-                                    map.insert(key_name, val.clone());
+                                    names.insert(key_name, index);
                                 }
                             }
                         }
@@ -186,10 +179,64 @@ impl IncludeResolver {
                         });
                     }
                 }
+                roots = nodes;
             }
         }
-        self.secrets_cache.insert(path.to_path_buf(), map);
+        self.secrets_cache
+            .insert(path.to_path_buf(), SecretsFile { roots, names });
         Ok(())
+    }
+}
+
+/// A loaded `secrets.yaml`: its document, and where each secret is in it.
+#[derive(Default)]
+pub(super) struct SecretsFile {
+    /// The file's documents, kept as composed, so a secret that is an alias
+    /// (`two: *pw`) resolves against the anchors of the file.
+    roots: Vec<YamlNode>,
+    /// Each secret's position among the entries of the root mapping. A name
+    /// written twice is its last entry.
+    names: HashMap<String, usize>,
+}
+
+impl SecretsFile {
+    /// The secret `name` of this file at `path`, or `None` when the file
+    /// does not define it.
+    ///
+    /// A secret is handed out on its own, away from the anchors it names, so
+    /// its aliases are expanded when it is asked for, against a budget of its
+    /// own. A secret past that budget raises the alias bomb error, and one
+    /// that is never asked for costs nothing: it cannot keep the others from
+    /// being read.
+    fn secret(&self, name: &str, path: &Path) -> Option<Result<YamlNode, IncludeError>> {
+        let index = *self.names.get(name)?;
+        let YamlNodeKind::Mapping(pairs) = &self.roots.first()?.kind else {
+            return None;
+        };
+        let value = &pairs.get(index)?.1;
+        if !contains_alias(value) {
+            return Some(Ok(value.clone()));
+        }
+
+        let anchors = AnchorIndex::build(&self.roots);
+        let mut nodes_left = MAX_ALIAS_NODES;
+        Some(
+            expand_aliases(value, &anchors, &mut nodes_left)
+                .ok_or_else(|| alias_bomb(path, value.span)),
+        )
+    }
+}
+
+/// The error for a secret of the `secrets.yaml` at `path` whose aliases
+/// expand past the budget, at the secret's `span`: the alias bomb error a
+/// root document raises, pointing into the secrets file.
+fn alias_bomb(path: &Path, span: Span) -> IncludeError {
+    IncludeError {
+        kind: IncludeErrorKind::Parse,
+        message: crate::decode::too_many_nodes(span).message,
+        path: path.to_path_buf(),
+        include_stack: Vec::new(),
+        span: Some(span),
     }
 }
 

@@ -1129,10 +1129,11 @@ fn validate_schema_node(
     yaml_11: bool,
 ) -> PyResult<()> {
     let schema_value = python_to_value(py, schema, EncodeCtx::default())?;
-    let schema_errors = crate::schema::validate(root, &schema_value, yaml_11);
+    let validated = crate::schema::validate(root, &schema_value, yaml_11);
     // The schema nests as deep as the caller built it; free it without
     // recursing. See [`crate::stack`].
     crate::stack::drop_value_tree(schema_value);
+    let schema_errors = validated.map_err(|e| errors::decode_error(py, &e, None))?;
     if let Some(e) = schema_errors.first() {
         return Err(errors::schema_error(
             py,

@@ -252,7 +252,7 @@ pub mod fuzz {
             (Err(_), Err(_)) => {}
             // Not a disagreement: the decoder expands aliases as it reads and
             // gives up past its node limit, while the composer keeps an alias
-            // as a node and only its consumers expand it, under limits of
+            // as a node and only its consumers read through it, under limits of
             // their own. So the composer accepts every such document.
             (Err(error), Ok(_)) if is_node_limit_error(&error) => {}
             (Err(error), Ok(roots)) => panic!(
@@ -324,8 +324,8 @@ pub mod fuzz {
         for (document, (expected, root)) in decoded.iter().zip(roots).enumerate() {
             let composed = match composed_data(root) {
                 ComposedData::Data(value) => value,
-                // Nothing faithful to compare in either case; see the variants.
-                ComposedData::AliasesCutShort | ComposedData::TooLarge => continue,
+                // Nothing faithful to compare; see the variant.
+                ComposedData::TooLarge => continue,
             };
             assert!(
                 values_equiv(expected, &composed),
@@ -338,10 +338,6 @@ pub mod fuzz {
     enum ComposedData {
         /// The document's data, comparable with the decoder's.
         Data(crate::decode::Value<'static>),
-        /// An alias expansion hit the round-trip path's alias limits, which
-        /// are lower than the decoder's by design, so there is nothing
-        /// faithful to compare.
-        AliasesCutShort,
         /// The data grew past [`MAX_COMPOSED_NODES`], the cap on what this
         /// target builds for one document. Not a disagreement: the cap counts
         /// every node, while the decoder's limit counts only the copies an
@@ -374,8 +370,8 @@ pub mod fuzz {
     /// - Key order and duplicate keys: every pair is kept in source order, as
     ///   the decoder keeps it. Last-wins for a repeated key happens later, in
     ///   the Python layer, for both readers alike.
-    /// - Aliases, expanded through the round-trip [`AnchorMap`], the one
-    ///   `to_dict` and the annotated path use.
+    /// - Aliases, resolved through the round-trip [`AnchorMap`], the one
+    ///   `to_dict` and the annotated path use, and written out in full.
     /// - Merge keys: which keys are merge keys is decided by the composer
     ///   side's own rule (`is_ast_merge_key`); the merge itself then runs
     ///   through the decoder's `apply_merge_keys`. So this compares where the
@@ -387,11 +383,7 @@ pub mod fuzz {
     ///
     /// What it leaves out by design:
     ///
-    /// - Expansions past the round-trip alias limits (one million nodes, a
-    ///   hundred alias hops), which sit below the decoder's ten million on
-    ///   purpose: a `YamlNode` is much heavier than a `Value`. See
-    ///   `MAX_ALIAS_NODES` in `src/roundtrip/anchors.rs`. Such a document is
-    ///   not compared ([`ComposedData::AliasesCutShort`]).
+    /// - Documents past [`MAX_COMPOSED_NODES`] ([`ComposedData::TooLarge`]).
     /// - Timestamps, comments, styles and spans: not data, or off by default.
     ///
     /// [`AnchorMap`]: crate::roundtrip::anchors::AnchorMap
@@ -407,13 +399,9 @@ pub mod fuzz {
             schema: root.document_schema(Schema::Yaml12),
             nodes_left: node_cap,
             saw_merge: false,
-            aliases_cut_short: false,
         };
 
         let mut value = reader.value(root);
-        if reader.aliases_cut_short {
-            return ComposedData::AliasesCutShort;
-        }
         if reader.nodes_left == 0 {
             return ComposedData::TooLarge;
         }
@@ -433,8 +421,6 @@ pub mod fuzz {
         nodes_left: usize,
         /// Whether a merge key turned up, so the merge pass has work to do.
         saw_merge: bool,
-        /// Whether an alias read an expansion the alias limits cut short.
-        aliases_cut_short: bool,
     }
 
     impl ComposedReader<'_> {
@@ -486,16 +472,13 @@ pub mod fuzz {
             self.value(key)
         }
 
-        /// The data an alias refers to: its definition's expansion. A node
-        /// inside that expansion is alias-free.
+        /// The data an alias refers to: its definition's, written out again.
+        /// The node cap bounds an alias bomb.
         fn alias(&mut self, alias: &YamlNode) -> crate::decode::Value<'static> {
             // The composer rejects an alias to no anchor, so this holds.
-            let Some((definition, target)) = self.anchors.resolve(alias) else {
+            let Some(target) = self.anchors.definition(alias) else {
                 return crate::decode::Value::Null;
             };
-            if !self.anchors.expansion_is_whole(definition) {
-                self.aliases_cut_short = true;
-            }
             // The alias itself is no node of its own: its target counts.
             self.nodes_left += 1;
             self.value(target)

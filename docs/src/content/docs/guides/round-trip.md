@@ -372,6 +372,22 @@ doc["server"].walk()
 # [(('host',), 'localhost'), (('ports', 0), 80), (('ports', 1), 443)]
 ```
 
+An alias is a single leaf holding the value it refers to. As in `to_dict()`, every
+alias of one anchor gives the same object, not a copy, so changing that value in
+place changes it at each of those paths:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"a: &x {k: 1}\nb: *x\nc: [*x]\n", option=yamlrocks.OPT_ROUND_TRIP
+)
+
+leaves = dict(doc.walk())
+leaves[("b",)] is leaves[("c", 0)]
+# True
+```
+
 ## Source locations with `range()`
 
 Every `YAMLRocksDocument` and `YAMLRocksDocumentView` can report the span of source text it covers.

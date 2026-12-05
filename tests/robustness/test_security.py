@@ -435,6 +435,56 @@ def test_aliased_secrets_each_have_their_own_budget(tmp_path):
     assert loaded["list"] == yamlrocks.loads("\n".join(lines) + "\n")["s15"]
 
 
+# A large secrets file with many aliased secrets, each asked for. Resolving
+# the file's aliases again for every secret asked for took half a minute.
+_MANY_ALIASED_SECRETS_SCRIPT = """
+import pathlib, sys, yamlrocks
+directory = pathlib.Path(sys.argv[1])
+lines = ["a: &a [1, 2, 3]"] + [f"p{i}: v{i}" for i in range(200_000)]
+lines += [f"s{i}: *a" for i in range(10_000)]
+(directory / "secrets.yaml").write_text("\\n".join(lines) + "\\n")
+source = "".join(f"k{i}: !secret s{i}\\nr{i}: !secret s0\\n" for i in range(10_000))
+loaded = yamlrocks.loads(source, option=yamlrocks.OPT_SECRETS, include_dir=directory)
+assert loaded["k9999"] == loaded["r9999"] == [1, 2, 3]
+print("OK")
+"""
+
+
+def test_many_aliased_secrets_resolve_the_file_once(tmp_path):
+    """Asking for 20,000 aliased secrets resolves the aliases of their file once, not once per secret."""
+    import subprocess
+
+    # Well under a second when the file is resolved once.
+    proc = subprocess.run(
+        [sys.executable, "-c", _MANY_ALIASED_SECRETS_SCRIPT, str(tmp_path)],
+        capture_output=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK"
+
+
+def test_alias_bomb_in_an_included_file_names_that_file(tmp_path):
+    """A schema check refusing an alias bomb in an included file reports it in that file."""
+    lines = [*_nine_wide_laughs(9)]
+    (tmp_path / "inc.yaml").write_text("\n".join(lines) + "\n")
+    main = tmp_path / "main.yaml"
+    main.write_text("first: 1\nsecond: 2\ninc: !include inc.yaml\n")
+    option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES
+
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match="alias bomb") as error:
+        yamlrocks.load(str(main), option=option, schema={})
+    assert error.value.file == str(tmp_path / "inc.yaml")
+    assert error.value.line == 8
+
+    # Read from a string, the root has no name, and an include still has one.
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match="alias bomb") as error:
+        yamlrocks.loads(
+            main.read_text(), option=option, include_dir=tmp_path, schema={}
+        )
+    assert error.value.file == str(tmp_path / "inc.yaml")
+
+
 # Merges nest as deep as the input does, through aliases or written out, and
 # the schema validator merges each level before the one that merges it.
 _DEEP_MERGE_SCHEMA_SCRIPT = """
@@ -519,6 +569,80 @@ def test_schema_merges_each_mapping_once():
     )
     assert proc.returncode == 0, proc.stderr.decode()[-400:]
     assert proc.stdout.strip() == b"OK"
+
+
+# A merge list nested 3,000 lists deep through aliases, around one value that
+# does not merge: what the merge keeps under `<<` nests as deep, and has to
+# be freed without recursing.
+_DEEP_LEFTOVER_SCRIPT = """
+import threading, yamlrocks
+lines = ["a0: &a0 [x]"] + [f"a{i}: &a{i} [*a{i - 1}]" for i in range(1, 3000)]
+source = "\\n".join(lines) + "\\nm: {<<: *a2999}\\n"
+failures = []
+def run():
+    # The round-trip read only: the fast path validates with the same code,
+    # and copying the chain there takes seconds.
+    try:
+        yamlrocks.loads(
+            source, option=yamlrocks.OPT_ROUND_TRIP, schema={"properties": {"m": {}}}
+        )
+    except BaseException as error:
+        failures.append(repr(error))
+threading.stack_size(128 * 1024)
+t = threading.Thread(target=run)
+t.start()
+t.join()
+print(failures or "OK")
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
+def test_schema_frees_deeply_nested_merge_leftovers_on_a_small_thread_stack():
+    """What a merge list nested 3,000 deep leaves over is freed on a 128 KB thread stack."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _DEEP_LEFTOVER_SCRIPT],
+        capture_output=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, (
+        f"freeing merge leftovers crashed on a 128 KB thread stack: "
+        f"rc={proc.returncode} stderr={proc.stderr.decode()[:400]}"
+    )
+    assert proc.stdout.strip() == b"OK"
+
+
+# Merge sources written inside one another, 200 deep around 10,000 entries.
+# Each level merges every entry, and keeping each level's entries took memory
+# for 2,000,000 of them, some 200 MB. Only the mapping read keeps its own.
+_NESTED_MERGE_MEMORY_SCRIPT = """
+import resource, sys, yamlrocks
+entries = ", ".join(f"k{i}: {i}" for i in range(10_000))
+source = "a: " + "{<<: " * 200 + "{" + entries + "}" + "}" * 200 + "\\n"
+schema = {"properties": {"a": {"minProperties": 10_000}}}
+doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP, schema=schema)
+grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before
+# Kilobytes on Linux, bytes on macOS.
+print(grown // (1024 * 1024 if sys.platform == "darwin" else 1024))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no resource module")
+def test_schema_memory_stays_flat_on_nested_merge_sources():
+    """Validating merge sources written inside one another takes memory for one level, not for every level."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _NESTED_MERGE_MEMORY_SCRIPT],
+        capture_output=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    # Some 15 MB, and 40 MB on the release before merges were read in place.
+    assert int(proc.stdout) < 64
 
 
 @pytest.mark.parametrize("levels", [18, 19])

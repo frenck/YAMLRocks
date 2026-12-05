@@ -2061,6 +2061,21 @@ impl YAMLRocksNode {
         // the budget is refused, as `loads()` refuses an alias bomb.
         let mut clone =
             detached_clone(target, &refs).ok_or_else(|| alias_bomb_error(py, node.span))?;
+        // The copy nests inside every collection around the alias, and aliases
+        // in it can nest it deeper than anything written. Refuse what the
+        // parser would refuse to read back, before the document changes.
+        let enclosing = self
+            .path
+            .iter()
+            .filter(|step| !matches!(step, PathSeg::Document { .. }))
+            .count();
+        if enclosing + nesting_depth(&clone) > crate::parser::MAX_DEPTH {
+            return Err(crate::ffi::errors::parse_error(
+                py,
+                &crate::parser::nesting_too_deep(node.span),
+                None,
+            ));
+        }
         // The copy is written where the alias is, whichever file the
         // definition came from: an anchor set on it, or an alias made inside
         // it, belongs to that file.
@@ -3812,6 +3827,23 @@ fn place_comments_mut(node: &mut YamlNode) -> &mut Comments {
 fn marked_modified(mut node: YamlNode) -> YamlNode {
     node.mark_modified();
     node
+}
+
+/// How many nodes deep `node` nests, itself included: a scalar is one, and a
+/// collection one more than its deepest child.
+fn nesting_depth(node: &YamlNode) -> usize {
+    // As deep as aliases nested the copy, past what the parser reads.
+    crate::stack::guard(|| {
+        let deepest_child = match &node.kind {
+            YamlNodeKind::Mapping(pairs) => pairs
+                .iter()
+                .map(|(key, value)| nesting_depth(key).max(nesting_depth(value)))
+                .max(),
+            YamlNodeKind::Sequence(items) => items.iter().map(nesting_depth).max(),
+            _ => None,
+        };
+        1 + deepest_child.unwrap_or(0)
+    })
 }
 
 /// Record that `value`, built from Python for an edit, is written in the file

@@ -156,29 +156,55 @@ type Entries<'d> = Rc<Vec<(Data<'d>, Data<'d>)>>;
 #[derive(Clone)]
 enum Data<'d> {
     /// A node of the document, read at `span`: an alias is read as the
-    /// definition it refers to, at the alias.
-    Node { node: &'d YamlNode, span: Span },
-    /// What a `<<` merge list keeps under the literal `<<` key: the items that
-    /// did not merge, in a list at the merge value's `span`.
+    /// definition it refers to, at the alias, and is `aliased`.
+    Node {
+        node: &'d YamlNode,
+        span: Span,
+        aliased: bool,
+    },
+    /// What the `<<` merges of a mapping keep under the literal `<<` key: the
+    /// values that did not merge, in a list at the first one's `span`.
     Kept {
         span: Span,
-        items: Rc<Vec<Data<'d>>>,
+        items: Rc<Leftovers<'d>>,
     },
     /// A string no node holds: a property name read as one, or the literal
     /// `<<` key a merge keeps its leftovers under.
     Text { text: Rc<str>, span: Span },
 }
 
+/// The items of a [`Data::Kept`]. A merge list nested in a merge list keeps
+/// its leftovers in a list of their own, as deep as the input nests, so they
+/// are freed without recursing.
+#[derive(Clone)]
+struct Leftovers<'d>(Vec<Data<'d>>);
+
+impl Drop for Leftovers<'_> {
+    fn drop(&mut self) {
+        let mut pending = std::mem::take(&mut self.0);
+        while let Some(item) = pending.pop() {
+            // Only the last holder of a nested list frees it, so only that
+            // one takes its items over.
+            if let Data::Kept { items, .. } = item {
+                if let Ok(mut nested) = Rc::try_unwrap(items) {
+                    pending.append(&mut nested.0);
+                }
+            }
+        }
+    }
+}
+
 impl<'d> Data<'d> {
     /// `node` as the validator reads it: an alias as its definition.
     fn read(node: &'d YamlNode, anchors: &AnchorMap<'d>) -> Self {
-        let target = match &node.kind {
-            YamlNodeKind::Alias(_) => anchors.definition(node).unwrap_or(node),
-            _ => node,
+        let (target, aliased) = match &node.kind {
+            YamlNodeKind::Alias(_) => (anchors.definition(node).unwrap_or(node), true),
+            _ => (node, false),
         };
         Data::Node {
             node: target,
             span: node.span,
+            aliased,
         }
     }
 
@@ -216,22 +242,43 @@ impl<'d> Data<'d> {
                 }
                 _ => None,
             },
-            Data::Kept { items, .. } => Some(items.as_ref().clone()),
+            Data::Kept { items, .. } => Some(items.0.clone()),
             Data::Text { .. } => None,
         }
+    }
+
+    /// The entries of a mapping as written, with no merge applied: what a
+    /// mapping inside a key holds, where `<<` is a key like any other.
+    fn written_entries(&self, anchors: &AnchorMap<'d>) -> Option<Entries<'d>> {
+        let Data::Node { node, .. } = self else {
+            return None;
+        };
+        let YamlNodeKind::Mapping(pairs) = &node.kind else {
+            return None;
+        };
+        Some(Rc::new(
+            pairs
+                .iter()
+                .map(|(key, value)| (Data::read(key, anchors), Data::read(value, anchors)))
+                .collect(),
+        ))
     }
 
     /// The entries of a mapping, with its `<<` merge keys applied the way the
     /// fast path's [`crate::decode::merge`] applies them: explicitly written
     /// keys win, and an earlier merge wins over a later one (only missing keys
-    /// are pulled in). A value that does not merge stays under a literal `<<`
-    /// key, as `loads()` keeps it.
+    /// are pulled in). What does not merge stays under one literal `<<` key,
+    /// as `loads()` keeps it.
     ///
-    /// A mapping with merge keys is merged once per validation, however many
-    /// schema branches visit it or merges bring it in, so merging takes time
-    /// linear in what the merges copy. That is no more than what aliases
-    /// repeat, which [`validate`] bounds up front, plus the written document.
-    fn entries(&self, ctx: Ctx<'_, '_, 'd>) -> Option<Entries<'d>> {
+    /// A mapping the validator reads, or one an alias brings in, is merged
+    /// once per validation and `keep`s its entries, however many schema
+    /// branches visit it or merges bring it in. So merging takes time linear
+    /// in what the merges copy, which is no more than what aliases repeat
+    /// ([`validate`] bounds that up front) plus the written document. A merge
+    /// source written in place is read only by the merge that holds it, so
+    /// its entries are not kept: a chain of them nested in one another holds
+    /// one level in memory at a time, not every level at once.
+    fn entries(&self, ctx: Ctx<'_, '_, 'd>, keep: bool) -> Option<Entries<'d>> {
         let Data::Node { node, .. } = self else {
             return None;
         };
@@ -259,20 +306,56 @@ impl<'d> Data<'d> {
             // the same equality.
             let mut seen: HashSet<String> =
                 result.iter().map(|(key, _)| key_sig(key, ctx)).collect();
+            // Where the leftovers of the merges are kept, once one is.
+            let mut kept_at: Option<usize> = None;
             for (key, value) in merges {
-                if let Some(unmerged) = merge_into(&mut result, &mut seen, value, ctx) {
-                    let literal = Data::Text {
-                        text: Rc::from("<<"),
-                        span: key.span(),
-                    };
-                    result.push((literal, unmerged));
+                let Some(unmerged) = merge_into(&mut result, &mut seen, value, ctx) else {
+                    continue;
+                };
+                match kept_at {
+                    Some(index) => join_leftovers(&mut result[index].1, unmerged),
+                    // The first leftover claims the literal `<<` key, unless
+                    // an explicit or merged-in `"<<"` holds it already: that
+                    // one is data, and wins, as in the decoder.
+                    None => {
+                        let literal = Data::Text {
+                            text: Rc::from("<<"),
+                            span: key.span(),
+                        };
+                        if seen.insert(key_sig(&literal, ctx)) {
+                            kept_at = Some(result.len());
+                            result.push((literal, unmerged));
+                        }
+                    }
                 }
             }
         });
 
         let merged = Rc::new(result);
-        ctx.merged.borrow_mut().insert(address, Rc::clone(&merged));
+        if keep {
+            ctx.merged.borrow_mut().insert(address, Rc::clone(&merged));
+        }
         Some(merged)
+    }
+}
+
+/// Add the leftover `new` of a later merge to what `kept` holds under the
+/// literal `<<` key, into one list in document order. A list of leftovers is
+/// flattened one level, as the decoder's `collect_preserved` does.
+fn join_leftovers<'d>(kept: &mut Data<'d>, new: Data<'d>) {
+    if !matches!(kept, Data::Kept { .. }) {
+        let first = kept.clone();
+        *kept = Data::Kept {
+            span: first.span(),
+            items: Rc::new(Leftovers(vec![first])),
+        };
+    }
+    if let Data::Kept { items, .. } = kept {
+        let items = &mut Rc::make_mut(items).0;
+        match new {
+            Data::Kept { items: more, .. } => items.extend(more.0.iter().cloned()),
+            other => items.push(other),
+        }
     }
 }
 
@@ -284,8 +367,9 @@ impl<'d> Data<'d> {
 /// - A sequence merges each element and returns only the non-mergeable leftovers
 ///   as a single sequence (`None` if all merged), so a mergeable element is not
 ///   also duplicated and every leftover is kept (not just the first).
-/// - Anything else (a scalar, null contributes nothing, or a custom-tagged node
-///   the host would resolve) is returned as-is to preserve.
+/// - Anything else (a scalar, or a custom-tagged node the host would resolve)
+///   is returned as-is to preserve. An untagged empty value contributes
+///   nothing.
 ///
 /// Mirrors the fast path's [`crate::decode::merge`] `merge_into`.
 fn merge_into<'d>(
@@ -294,7 +378,8 @@ fn merge_into<'d>(
     value: Data<'d>,
     ctx: Ctx<'_, '_, 'd>,
 ) -> Option<Data<'d>> {
-    if let Some(entries) = value.entries(ctx) {
+    let aliased = matches!(value, Data::Node { aliased: true, .. });
+    if let Some(entries) = value.entries(ctx, aliased) {
         // A key this source repeats keeps its last value, as the loaded
         // `dict` does (`{1: ok, 1.0: 0}` loads as `{1: 0}`), while a key an
         // explicit entry or an earlier source already set stays theirs.
@@ -311,7 +396,7 @@ fn merge_into<'d>(
         return None;
     }
 
-    let Data::Node { node, span } = value else {
+    let Data::Node { node, span, .. } = value else {
         return Some(value);
     };
     match &node.kind {
@@ -327,12 +412,16 @@ fn merge_into<'d>(
             });
             (!leftover.is_empty()).then(|| Data::Kept {
                 span,
-                items: Rc::new(leftover),
+                items: Rc::new(Leftovers(leftover)),
             })
         }
-        // An empty (`null`) merge value contributes nothing, and so does an
-        // alias to no anchor, which reads as null.
-        YamlNodeKind::Null | YamlNodeKind::Alias(_) => None,
+        // An alias to no anchor reads as null, and contributes nothing.
+        YamlNodeKind::Alias(_) => None,
+        // An empty merge value contributes nothing either, unless a tag makes
+        // it a value (`<<: !!str` is the empty string), which `loads()` keeps.
+        YamlNodeKind::Null => {
+            (!matches!(resolve(&value, ctx.yaml_11), Value::Null)).then_some(value)
+        }
         // A scalar or custom-tagged value cannot be merged; hand it back as-is
         // (with its original span/tag) to preserve under `<<`.
         _ => Some(value),
@@ -340,9 +429,10 @@ fn merge_into<'d>(
 }
 
 /// A signature of a mapping key that matches the decoder's, so merge dedup here
-/// agrees with `loads()` (`1` and `1.0` are one key, `1` and `"1"` two).
+/// agrees with `loads()` (`1` and `1.0` are one key, `1` and `"1"` two). A key
+/// is read with no merge applied inside it, as `loads()` reads it.
 fn key_sig<'d>(key: &Data<'d>, ctx: Ctx<'_, '_, 'd>) -> String {
-    let value = resolve_deep(key, ctx);
+    let value = resolve_tree(key, ctx, false);
     let signature = crate::decode::merge::key_sig(&value, crate::decode::HandledTags::None);
     // A complex key nests as deep as the input does; free it without
     // recursing. See [`crate::stack`].
@@ -670,7 +760,7 @@ fn check_object<'d>(
     ctx: Ctx<'_, '_, 'd>,
     errors: &mut Vec<SchemaError>,
 ) {
-    let Some(pairs) = node.entries(ctx) else {
+    let Some(pairs) = node.entries(ctx, true) else {
         return;
     };
 
@@ -1024,17 +1114,39 @@ fn resolve(data: &Data<'_>, yaml_11: bool) -> Value<'static> {
 /// whole value; the shallow [`resolve`] leaves containers empty, which would make
 /// `const {}` match any mapping and a non-empty `const`/`enum` match nothing.
 fn resolve_deep<'d>(data: &Data<'d>, ctx: Ctx<'_, '_, 'd>) -> Value<'static> {
+    resolve_tree(data, ctx, true)
+}
+
+/// [`resolve_deep`], applying the `<<` merge keys of mappings when `merging`.
+/// Nothing merges inside a mapping key: a `<<` there is a key like any other,
+/// as `loads()` reads it.
+fn resolve_tree<'d>(data: &Data<'d>, ctx: Ctx<'_, '_, 'd>, merging: bool) -> Value<'static> {
     // Grow the native stack on demand: this recurses once per nesting level over
     // the (depth-bounded) AST, matching `validate_node`. See [`crate::stack`].
     crate::stack::guard(|| {
         if let Some(items) = data.items(ctx.anchors) {
-            return Value::Sequence(items.iter().map(|item| resolve_deep(item, ctx)).collect());
+            return Value::Sequence(
+                items
+                    .iter()
+                    .map(|item| resolve_tree(item, ctx, merging))
+                    .collect(),
+            );
         }
-        if let Some(entries) = data.entries(ctx) {
+        let entries = if merging {
+            data.entries(ctx, true)
+        } else {
+            data.written_entries(ctx.anchors)
+        };
+        if let Some(entries) = entries {
             return Value::Mapping(
                 entries
                     .iter()
-                    .map(|(key, value)| (resolve_deep(key, ctx), resolve_deep(value, ctx)))
+                    .map(|(key, value)| {
+                        (
+                            resolve_tree(key, ctx, false),
+                            resolve_tree(value, ctx, merging),
+                        )
+                    })
                     .collect(),
             );
         }

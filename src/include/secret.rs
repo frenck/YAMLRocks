@@ -6,6 +6,7 @@
 //! Assistant and ESPHome, not specific to any one of them; the exact resolution
 //! behavior matches home-assistant-libs/annotatedyaml, the de facto reference.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -52,7 +53,7 @@ impl IncludeResolver {
             self.ensure_secrets_loaded(&secrets_path)?;
             let found = self
                 .secrets_cache
-                .get(&secrets_path)
+                .get_mut(&secrets_path)
                 .and_then(|file| file.secret(&name, &secrets_path));
             if let Some(value) = found {
                 let mut resolved = value?;
@@ -182,8 +183,14 @@ impl IncludeResolver {
                 roots = nodes;
             }
         }
-        self.secrets_cache
-            .insert(path.to_path_buf(), SecretsFile { roots, names });
+        self.secrets_cache.insert(
+            path.to_path_buf(),
+            SecretsFile {
+                roots,
+                names,
+                ..SecretsFile::default()
+            },
+        );
         Ok(())
     }
 }
@@ -197,6 +204,12 @@ pub(super) struct SecretsFile {
     /// Each secret's position among the entries of the root mapping. A name
     /// written twice is its last entry.
     names: HashMap<String, usize>,
+    /// What the aliases of the file refer to, found the first time a secret
+    /// that holds one is asked for.
+    aliases: Option<AliasTargets>,
+    /// Each secret that holds an alias, by its position, once asked for:
+    /// its expansion, or `None` when that runs past the budget.
+    expanded: HashMap<usize, Option<YamlNode>>,
 }
 
 impl SecretsFile {
@@ -204,13 +217,15 @@ impl SecretsFile {
     /// does not define it.
     ///
     /// A secret is handed out on its own, away from the anchors it names, so
-    /// its aliases are expanded when it is asked for, against a budget of its
-    /// own. A secret past that budget raises the alias bomb error, and one
-    /// that is never asked for costs nothing: it cannot keep the others from
-    /// being read.
-    fn secret(&self, name: &str, path: &Path) -> Option<Result<YamlNode, IncludeError>> {
+    /// its aliases are expanded when it is first asked for, against a budget
+    /// of its own. A secret past that budget raises the alias bomb error, and
+    /// one that is never asked for costs nothing: it cannot keep the others
+    /// from being read. The file's aliases are resolved once, however many
+    /// secrets are asked for, and each secret is expanded once, however often.
+    fn secret(&mut self, name: &str, path: &Path) -> Option<Result<YamlNode, IncludeError>> {
         let index = *self.names.get(name)?;
-        let YamlNodeKind::Mapping(pairs) = &self.roots.first()?.kind else {
+        let root = self.roots.first()?;
+        let YamlNodeKind::Mapping(pairs) = &root.kind else {
             return None;
         };
         let value = &pairs.get(index)?.1;
@@ -218,13 +233,105 @@ impl SecretsFile {
             return Some(Ok(value.clone()));
         }
 
-        let anchors = AnchorIndex::build(&self.roots);
-        let mut nodes_left = MAX_ALIAS_NODES;
-        Some(
-            expand_aliases(value, &anchors, &mut nodes_left)
-                .ok_or_else(|| alias_bomb(path, value.span)),
-        )
+        let expanded = self.expanded.entry(index).or_insert_with(|| {
+            self.aliases
+                .get_or_insert_with(|| AliasTargets::of(root))
+                .expand(root, value)
+        });
+        Some(expanded.clone().ok_or_else(|| alias_bomb(path, value.span)))
     }
+}
+
+/// The definition each alias of a secrets document refers to, as the path of
+/// child positions that leads to it from the root: entry `i` of a mapping is
+/// `2i` for its key and `2i + 1` for its value, and item `i` of a sequence is
+/// `i`. A path, since the file owns the nodes and cannot also hold
+/// references into them.
+#[derive(Default)]
+struct AliasTargets {
+    /// The path to each anchored node.
+    paths: Vec<Vec<usize>>,
+    /// Each alias, by address, to the path of its definition in `paths`.
+    of_alias: HashMap<*const YamlNode, usize>,
+}
+
+impl AliasTargets {
+    /// Resolve every alias of the document `root`.
+    fn of(root: &YamlNode) -> Self {
+        let index = AnchorIndex::build(std::slice::from_ref(root));
+        let mut targets = AliasTargets::default();
+        let mut definitions = HashMap::new();
+        targets.visit(root, &index, &mut definitions, &mut Vec::new());
+        targets
+    }
+
+    /// Record the anchors and aliases at and under `node`, at `path`. An
+    /// alias refers to a definition before it, which the walk, in document
+    /// order, has already recorded in `definitions`.
+    fn visit(
+        &mut self,
+        node: &YamlNode,
+        index: &AnchorIndex<'_>,
+        definitions: &mut HashMap<*const YamlNode, usize>,
+        path: &mut Vec<usize>,
+    ) {
+        // A secrets file nests as deep as its author wrote it. See
+        // [`crate::stack`].
+        crate::stack::guard(|| {
+            if node.anchor.is_some() {
+                definitions.insert(std::ptr::from_ref(node), self.paths.len());
+                self.paths.push(path.clone());
+            }
+            if let Some(&at) = index
+                .target(node)
+                .and_then(|target| definitions.get(&std::ptr::from_ref(target)))
+            {
+                self.of_alias.insert(std::ptr::from_ref(node), at);
+            }
+
+            let children: Vec<&YamlNode> = match &node.kind {
+                YamlNodeKind::Mapping(pairs) => {
+                    pairs.iter().flat_map(|(key, value)| [key, value]).collect()
+                }
+                YamlNodeKind::Sequence(items) => items.iter().collect(),
+                _ => Vec::new(),
+            };
+            for (position, child) in children.into_iter().enumerate() {
+                path.push(position);
+                self.visit(child, index, definitions, path);
+                path.pop();
+            }
+        });
+    }
+
+    /// `value`, a node of the document `root`, with its aliases expanded
+    /// against a budget of its own, or `None` past it.
+    fn expand(&self, root: &YamlNode, value: &YamlNode) -> Option<YamlNode> {
+        // Each definition is looked up by its path once per expansion, not
+        // once per alias hop.
+        let found: RefCell<HashMap<usize, Option<&YamlNode>>> = RefCell::default();
+        let target = |alias: &YamlNode| {
+            let at = *self.of_alias.get(&std::ptr::from_ref(alias))?;
+            *found
+                .borrow_mut()
+                .entry(at)
+                .or_insert_with(|| node_at(root, &self.paths[at]))
+        };
+        expand_aliases(value, &target, &mut { MAX_ALIAS_NODES })
+    }
+}
+
+/// The node at `path` (see [`AliasTargets`]) under `root`.
+fn node_at<'r>(root: &'r YamlNode, path: &[usize]) -> Option<&'r YamlNode> {
+    path.iter()
+        .try_fold(root, |node, &position| match &node.kind {
+            YamlNodeKind::Mapping(pairs) => {
+                let (key, value) = pairs.get(position / 2)?;
+                Some(if position % 2 == 0 { key } else { value })
+            }
+            YamlNodeKind::Sequence(items) => items.get(position),
+            _ => None,
+        })
 }
 
 /// The error for a secret of the `secrets.yaml` at `path` whose aliases

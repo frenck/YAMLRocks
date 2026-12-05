@@ -248,7 +248,14 @@ pub mod fuzz {
         let composed = compose_all(input, ParseOptions::for_schema(Schema::Yaml12));
 
         match (decoded, composed) {
-            (Ok(documents), Ok(roots)) => check_same_data(input, &documents, &roots),
+            (Ok(documents), Ok(roots)) => {
+                check_same_data(input, &documents, &roots);
+                // As deep as the input nests, or deeper once aliases expand,
+                // so freed without recursing.
+                documents
+                    .into_iter()
+                    .for_each(crate::stack::drop_value_tree);
+            }
             (Err(_), Err(_)) => {}
             // Not a disagreement: the decoder expands aliases as it reads and
             // gives up past its node limit, while the composer keeps an alias
@@ -331,6 +338,9 @@ pub mod fuzz {
                 values_equiv(expected, &composed),
                 "the readers disagree on the data of document {document}\n  input:    {input:?}\n  decoder:  {expected:?}\n  composer: {composed:?}"
             );
+            // Aliases nest it deeper than the input; free it without
+            // recursing.
+            crate::stack::drop_value_tree(composed);
         }
     }
 
@@ -785,16 +795,21 @@ pub mod fuzz {
             // sign flip on zero is not data loss); only NaN needs special care.
             (Float(x), Float(y)) => x == y || (x.is_nan() && y.is_nan()),
             (Str(x), Str(y)) => x == y,
-            (Sequence(x), Sequence(y)) => {
+            // Collections nest as deep as the input does, or deeper once
+            // aliases expand, so each level grows the stack on demand. See
+            // [`crate::stack`].
+            (Sequence(x), Sequence(y)) => crate::stack::guard(|| {
                 x.len() == y.len() && x.iter().zip(y).all(|(p, q)| values_equiv(p, q))
-            }
-            (Mapping(x), Mapping(y)) => {
+            }),
+            (Mapping(x), Mapping(y)) => crate::stack::guard(|| {
                 x.len() == y.len()
                     && x.iter()
                         .zip(y)
                         .all(|((pk, pv), (qk, qv))| values_equiv(pk, qk) && values_equiv(pv, qv))
+            }),
+            (Tagged(tx, vx), Tagged(ty, vy)) => {
+                tx == ty && crate::stack::guard(|| values_equiv(vx, vy))
             }
-            (Tagged(tx, vx), Tagged(ty, vy)) => tx == ty && values_equiv(vx, vy),
             _ => false,
         }
     }
@@ -972,6 +987,24 @@ mod tests {
         ] {
             crate::fuzz::reader_differential(input);
         }
+    }
+
+    #[test]
+    fn reader_differential_compares_a_deep_alias_chain_on_a_small_stack() {
+        // Each anchor nests the one before, so the data nests 1,000 levels
+        // deep from a document that nests two: comparing and freeing it must
+        // not recurse per level.
+        let mut input = String::from("a0: &a0 [x]\n");
+        for level in 1..1000 {
+            input.push_str(&format!("a{level}: &a{level} [*a{}]\n", level - 1));
+        }
+
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || crate::fuzz::reader_differential(&input))
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

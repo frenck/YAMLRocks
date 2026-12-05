@@ -197,7 +197,7 @@ fn annotate_node_cached_inner(
             return Ok(obj.clone_ref(py));
         }
 
-        return anchors
+        let obj = anchors
             .converting(definition, || {
                 annotate_node_cached(
                     py,
@@ -210,7 +210,12 @@ fn annotate_node_cached_inner(
                     cache,
                 )
             })
-            .unwrap_or_else(|| Err(alias_bomb_error(py, node.span)));
+            .unwrap_or_else(|| Err(alias_bomb_error(py, node.span)))?;
+        // Not every definition records itself (a plain timestamp under
+        // PyYAML compat returns early), so record it here as well, or every
+        // alias of it would make an object of its own.
+        cache.insert(definition, obj.clone_ref(py));
+        return Ok(obj);
     }
 
     // A definition an alias already converted (a key anchored after the value
@@ -523,11 +528,14 @@ fn node_to_python_with_tags_cached_inner(
             return Ok(obj.clone_ref(py));
         }
 
-        return anchors
+        let obj = anchors
             .converting(definition, || {
                 node_to_python_with_tags_cached(py, target, schema, tags, anchors, cache)
             })
-            .unwrap_or_else(|| Err(alias_bomb_error(py, node.span)));
+            .unwrap_or_else(|| Err(alias_bomb_error(py, node.span)))?;
+        // Recorded here too, as `annotate_node_cached_inner` records it.
+        cache.insert(definition, obj.clone_ref(py));
+        return Ok(obj);
     }
 
     let definition = anchors.definition_of(node);

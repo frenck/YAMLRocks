@@ -1265,26 +1265,27 @@ pub fn build_anchor_map(nodes: &[YamlNode]) -> AnchorMap<'_> {
 }
 
 /// Clone `node` with every alias replaced by an expansion of the definition it
-/// refers to, as `refs` resolves it. Every node made, an alias hop included,
-/// is taken from `nodes_left`: `None` once it runs out, and the caller
-/// refuses the copy instead of using one with holes in it.
-pub(crate) fn expand_aliases(
+/// refers to, the one `target` finds for it (an alias it finds none for reads
+/// as null). Every node made, an alias hop included, is taken from
+/// `nodes_left`: `None` once it runs out, and the caller refuses the copy
+/// instead of using one with holes in it.
+pub(crate) fn expand_aliases<'r>(
     node: &YamlNode,
-    refs: &AnchorIndex<'_>,
+    target: &impl Fn(&YamlNode) -> Option<&'r YamlNode>,
     nodes_left: &mut usize,
 ) -> Option<YamlNode> {
-    crate::stack::guard(|| expand_aliases_inner(node, refs, nodes_left))
+    crate::stack::guard(|| expand_aliases_inner(node, target, nodes_left))
 }
 
-fn expand_aliases_inner(
+fn expand_aliases_inner<'r>(
     node: &YamlNode,
-    refs: &AnchorIndex<'_>,
+    target: &impl Fn(&YamlNode) -> Option<&'r YamlNode>,
     nodes_left: &mut usize,
 ) -> Option<YamlNode> {
     *nodes_left = nodes_left.checked_sub(1)?;
     match &node.kind {
-        YamlNodeKind::Alias(_) => match refs.target(node) {
-            Some(target) => expand_aliases(target, refs, nodes_left),
+        YamlNodeKind::Alias(_) => match target(node) {
+            Some(definition) => expand_aliases(definition, target, nodes_left),
             None => Some(YamlNode::new(YamlNodeKind::Null, node.span)),
         },
         YamlNodeKind::Mapping(pairs) => {
@@ -1292,8 +1293,8 @@ fn expand_aliases_inner(
                 .iter()
                 .map(|(k, v)| {
                     Some((
-                        expand_aliases(k, refs, nodes_left)?,
-                        expand_aliases(v, refs, nodes_left)?,
+                        expand_aliases(k, target, nodes_left)?,
+                        expand_aliases(v, target, nodes_left)?,
                     ))
                 })
                 .collect::<Option<_>>()?;
@@ -1304,7 +1305,7 @@ fn expand_aliases_inner(
         YamlNodeKind::Sequence(items) => {
             let resolved = items
                 .iter()
-                .map(|item| expand_aliases(item, refs, nodes_left))
+                .map(|item| expand_aliases(item, target, nodes_left))
                 .collect::<Option<_>>()?;
             let mut out = YamlNode::new(YamlNodeKind::Sequence(resolved), node.span);
             out.tag = node.tag.clone();
@@ -1700,7 +1701,8 @@ mod tests {
 
         let refs = AnchorIndex::build(std::slice::from_ref(&node));
         assert!(detached_clone(&node, &refs).is_none());
-        assert!(expand_aliases(&node, &refs, &mut { MAX_ALIAS_NODES }).is_none());
+        let target = |alias: &YamlNode| refs.target(alias);
+        assert!(expand_aliases(&node, &target, &mut { MAX_ALIAS_NODES }).is_none());
     }
 
     #[test]
@@ -1715,7 +1717,8 @@ mod tests {
             },
         );
         let refs = AnchorIndex::default();
-        let expanded = expand_aliases(&alias, &refs, &mut 1).expect("within the budget");
+        let target = |alias: &YamlNode| refs.target(alias);
+        let expanded = expand_aliases(&alias, &target, &mut 1).expect("within the budget");
         assert!(matches!(expanded.kind, YamlNodeKind::Null));
     }
 
@@ -1761,7 +1764,8 @@ mod tests {
         let refs = AnchorIndex::build(&r);
         let top = at(&r, &[key("top")]);
         assert!(detached_clone(top, &refs).is_none());
-        assert!(expand_aliases(top, &refs, &mut { MAX_ALIAS_NODES }).is_none());
+        let target = |alias: &YamlNode| refs.target(alias);
+        assert!(expand_aliases(top, &target, &mut { MAX_ALIAS_NODES }).is_none());
 
         // One that fits is copied whole.
         let small = at(&r, &[key("a1"), PathSeg::Index(0)]);

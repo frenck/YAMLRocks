@@ -806,3 +806,75 @@ def test_empty_value_error_reports_the_value_position():
         yamlrocks.YAMLRocksSchemaError, match=r"\$\.a \(line 2, column 3\)"
     ):
         yamlrocks.loads(b"x: 1\na:\nb: 2\n", schema=schema)
+
+
+@pytest.mark.parametrize("option", [0, yamlrocks.OPT_ROUND_TRIP])
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"src: &s\n  ? {<<: {x: 1}}\n  : a\nm:\n  <<: *s\n  ? {x: 1}\n  : b\n",
+        b"src: &s\n  ? [{<<: {x: 1}}]\n  : a\nm:\n  <<: *s\n  ? [{x: 1}]\n  : b\n",
+    ],
+    ids=["mapping-key", "sequence-key"],
+)
+def test_a_merge_key_inside_a_collection_key_is_a_literal_key(source, option):
+    """A `<<` inside a collection key does not merge, so that key differs from one written without it."""
+    assert len(yamlrocks.loads(source)["m"]) == 2
+    schema = {"properties": {"m": {"minProperties": 2}}}
+
+    yamlrocks.loads(source, option=option, schema=schema)
+
+
+@pytest.mark.parametrize("option", [0, yamlrocks.OPT_ROUND_TRIP])
+@pytest.mark.parametrize(
+    ("source", "kept"),
+    [
+        (b'm: {<<: other, "<<": literal}\n', "literal"),
+        (b'm: {"<<": literal, <<: other}\n', "literal"),
+        (b"s: &s {'<<': from_source}\nm: {<<: [*s, x]}\n", "from_source"),
+        (b"s: &s {'<<': from_source}\nm: {<<: [x, *s]}\n", "from_source"),
+        (b"m:\n  <<: a\n  <<: [b, c]\n  k: 1\n", ["a", "b", "c"]),
+    ],
+    ids=[
+        "explicit-after",
+        "explicit-before",
+        "merged-in-first",
+        "merged-in-last",
+        "leftovers-join",
+    ],
+)
+def test_merge_leftovers_share_the_one_literal_merge_key(source, kept, option):
+    """What merges leave over is validated under one `<<` key, which a written or merged-in `"<<"` wins."""
+    loaded = yamlrocks.loads(source)["m"]
+    assert loaded["<<"] == kept
+    schema = {
+        "properties": {
+            "m": {
+                "maxProperties": len(loaded),
+                "properties": {"<<": {"const": kept}},
+            }
+        }
+    }
+
+    yamlrocks.loads(source, option=option, schema=schema)
+
+
+@pytest.mark.parametrize("option", [0, yamlrocks.OPT_ROUND_TRIP])
+@pytest.mark.parametrize(
+    ("source", "kept"),
+    [
+        (b"m: {<<: !!str , a: 1}\n", True),
+        (b"m: {<<: !custom , a: 1}\n", True),
+        (b"m: {<<: !!null , a: 1}\n", False),
+        (b"m: {<<: , a: 1}\n", False),
+    ],
+    ids=["str", "custom", "null", "untagged"],
+)
+def test_a_tagged_empty_merge_value_is_kept_as_loads_keeps_it(source, kept, option):
+    """An empty `<<` value a tag makes a value stays under `<<`; an untagged or null one is dropped."""
+    assert ("<<" in yamlrocks.loads(source)["m"]) is kept
+    schema = {
+        "properties": {"m": {"required": ["<<"]} if kept else {"maxProperties": 1}}
+    }
+
+    yamlrocks.loads(source, option=option, schema=schema)

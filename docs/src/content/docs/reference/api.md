@@ -664,7 +664,7 @@ the tree. See the [round-trip guide](/guides/round-trip/#the-node-cursor-comment
 | `target`           | For an alias, the defining `YAMLRocksNode`; otherwise `None`.                                                               |
 | `aliases`          | For a definition, the alias `YAMLRocksNode`s referencing it (else `[]`).                                                    |
 | `make_alias(name)` | Replace this node with an alias of an earlier-defined anchor. Raises if none is defined yet, or if the node is a directive. |
-| `detach()`         | Replace an alias with an independent deep copy (a new `YAMLRocksNode`). Raises if not an alias or past a million nodes.     |
+| `detach()`         | Replace an alias with an independent deep copy (a new `YAMLRocksNode`). Raises on a non-alias, or a copy too big or deep.   |
 | `__getitem__(key)` | Index a child, returning a `YAMLRocksNode`. Follows aliases and merge keys; a negative index counts from the end.           |
 
 ```python

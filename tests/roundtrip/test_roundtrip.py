@@ -1320,16 +1320,131 @@ def test_a_merged_view_goes_stale_when_its_key_becomes_an_alias():
     assert doc["m"]["a"]["x"] == 1
 
 
-def test_a_local_key_reads_past_a_merged_key_python_cannot_build():
+@pytest.fixture
+def int_digit_limit():
+    """Pin Python's integer digit limit to 4300, whatever the environment sets."""
+    before = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        yield 4300
+    finally:
+        sys.set_int_max_str_digits(before)
+
+
+def test_a_local_key_reads_past_a_merged_key_python_cannot_build(int_digit_limit):
     """A `str` subclass reads and writes a key of the mapping's own next to a huge merged key."""
-    limit = sys.get_int_max_str_digits()
-    big = "1" * (limit + 10)
+    big = "1" * (int_digit_limit + 10)
     doc = yamlrocks.loads(
         f"base: &b\n  ? {big}\n  : 1\nm: {{<<: *b, a: 2}}\n", option=RT
     )
+    with pytest.raises(ValueError, match="digits"):
+        doc.to_dict()
     assert doc["m"].get(_MergeString("a")) == 2
     doc["m"][_MergeString("a")] = 3
     assert doc["m"]["a"] == 3
+
+
+class _PickyKey(str):
+    """A `str` subclass whose `==` refuses to be compared with `"<<"`."""
+
+    def __eq__(self, other):
+        if other == "<<":
+            raise RuntimeError("compared with <<")
+        return str.__eq__(self, other)
+
+    __hash__ = str.__hash__
+
+
+def test_a_key_of_the_mapping_own_is_matched_before_the_merge_string():
+    """A key that is not `"<<"` finds its own entry without being compared with `"<<"`."""
+    doc = yamlrocks.loads("m: {'<<': keep, a: 2}\n", option=RT)
+    assert doc["m"][_PickyKey("a")] == doc["m"].get(_PickyKey("a")) == 2
+    doc["m"][_PickyKey("a")] = 3
+    del doc["m"][_PickyKey("a")]
+    assert doc.to_yaml() == b"m: {'<<': keep}\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("base: &b {<<: 5, <<: 6}\nm: {<<: *b}\n", [5, 6]),
+        ("m: {<<: {<<: 5, <<: 6, x: 1}}\n", [5, 6]),
+        ("m: {<<: {<<: 5, x: 1}}\n", 5),
+        ("m: {<<: 5, '<<': lit, <<: 6}\n", "lit"),
+        ("m: {<<: [x, {a: 1}]}\n", ["x"]),
+        ("m: {<<: [x, {a: 1}], <<: 7, <<: [[y, {b: 2}]]}\n", ["x", 7, ["y"]]),
+    ],
+)
+def test_merge_values_that_do_not_merge_read_as_to_dict_keeps_them(source, expected):
+    """`[]`, `items()` and `values()` give `"<<"` exactly as `to_dict()` collects it."""
+    doc = yamlrocks.loads(source, option=RT)
+    read = doc["m"]["<<"]
+    assert (read.unwrap() if hasattr(read, "unwrap") else read) == expected
+    assert doc.to_dict()["m"]["<<"] == expected
+    assert dict(doc["m"].items())["<<"] == expected
+    assert expected in doc["m"].values()
+
+
+def test_a_collected_merge_value_is_a_snapshot_without_a_cursor():
+    """A `"<<"` collected from several merge values reads as a plain list, with no node."""
+    doc = yamlrocks.loads("m: {<<: 5, <<: 6, x: 1}\n", option=RT)
+    assert type(doc["m"]["<<"]) is list
+    assert doc.locate(["m", "<<"]) is None
+    with pytest.raises(ValueError, match="no node holds"):
+        doc.node["m"]["<<"]
+
+
+def test_writing_a_collected_merge_value_adds_an_override():
+    """Assigning a collected `"<<"` adds a literal `"<<"`, which `to_dict()` then reads."""
+    doc = yamlrocks.loads("m: {<<: 5, <<: 6, x: 1}\n", option=RT)
+    doc["m"]["<<"] = "W"
+    assert doc.to_yaml() == b'm: {<<: 5, <<: 6, x: 1, "<<": W}\n'
+    assert doc.to_dict()["m"] == {"<<": "W", "x": 1}
+
+
+def test_deleting_a_collected_merge_value_removes_every_directive():
+    """`del` of a collected `"<<"` of the mapping's own removes each directive it came from."""
+    doc = yamlrocks.loads("m: {<<: 5, x: 1, <<: [y, {a: 2}]}\n", option=RT)
+    del doc["m"]["<<"]
+    assert doc.to_yaml() == b"m: {x: 1}\n"
+    assert "<<" not in doc.to_dict()["m"]
+
+
+def test_deleting_a_collected_merge_value_a_merge_brings_in_is_refused():
+    """A collected `"<<"` the mapping only has through a merge is not deleted here."""
+    doc = yamlrocks.loads("base: &b {<<: 5, <<: 6}\nm: {<<: *b}\n", option=RT)
+    with pytest.raises(ValueError, match="only through a merge key"):
+        del doc["m"]["<<"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "x: &x q\nbase: &b {<<: [*x]}\nm: {<<: *b}\n",
+        "m: {<<: {<<: [5]}}\n",
+    ],
+)
+def test_an_inherited_merge_list_is_the_same_view_in_items_and_item_access(source):
+    """`items()` and `values()` give the same protected view of an inherited `"<<"` as `[]`."""
+    doc = yamlrocks.loads(source, option=RT)
+    views = [doc["m"]["<<"], doc["m"].values()[0], doc["m"].items()[0][1]]
+    assert all(isinstance(view, yamlrocks.YAMLRocksDocumentView) for view in views)
+    assert all(view.unwrap() == doc.to_dict()["m"]["<<"] for view in views)
+    for view in views:
+        with pytest.raises(ValueError, match="merge key"):
+            view[0] = "changed"
+
+
+def test_a_merged_merge_string_view_goes_stale_when_its_key_becomes_an_alias():
+    """A view of a merged `"<<"` that `make_alias` then rewrites goes stale; a fresh one reads."""
+    doc = yamlrocks.loads(
+        "seed: &k '<<'\nbase: &b {&old '<<': {x: 1}}\nm: {<<: *b}\n", option=RT
+    )
+    view = doc["m"]["<<"]
+    doc.anchors["old"][0].make_alias("k")
+    with pytest.raises(KeyError, match="stale view"):
+        view["x"]
+    assert doc["m"]["<<"]["x"] == 1
 
 
 # -- Iteration and the mapping protocol ---------------------------------------------

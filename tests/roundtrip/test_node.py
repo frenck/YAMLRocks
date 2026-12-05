@@ -1367,3 +1367,11 @@ def test_an_anchor_on_a_value_keyed_by_an_alias_is_listed_and_usable():
     assert "v" in doc.anchors
     doc.node["out"].make_alias("v")
     assert doc.to_yaml() == b"seed: &k a\n*k : &v {x: 1}\nref: *v\nout: *v\n"
+
+
+def test_detaching_an_alias_used_as_a_key_returns_a_cursor_on_the_copy():
+    """`detach()` of `*k :` returns a cursor that reads the key that replaced the alias."""
+    doc = load(b"seed: &k a\n*k : 1\n")
+    copy = doc.anchors["k"][0].aliases[0].detach()
+    assert doc.to_yaml() == b"seed: &k a\na: 1\n"
+    assert copy.value == "a"

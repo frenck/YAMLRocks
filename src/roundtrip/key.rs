@@ -255,12 +255,14 @@ impl KeyStep {
     /// The step to the entry a mapping has under the string `<<` through a
     /// merge, written at the key node `key` in the mapping merged in: a
     /// literal `"<<"` there, or a merge directive whose value did not merge.
+    /// A key that is an alias (`*k : v` with `&k '<<'`) is recorded as one,
+    /// so the step goes stale once a key it was made from changes kind.
     pub(crate) fn merge_string(key: &YamlNode, reading: Reading) -> Self {
         Self {
             id: KeyId::Str("<<".to_owned()),
             reading,
             origin: Some(key.origin()),
-            alias_key: false,
+            alias_key: matches!(key.kind, YamlNodeKind::Alias(_)),
         }
     }
 

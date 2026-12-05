@@ -694,6 +694,10 @@ impl YAMLRocksDocument {
             let Some(child) = matched.and_then(|matched| contents.child(&matched)) else {
                 return Ok(None);
             };
+            // A `<<` value no single node holds has no location.
+            if child.kept.is_some() {
+                return Ok(None);
+            }
             found = Some(child);
         }
 
@@ -2054,12 +2058,21 @@ impl YAMLRocksNode {
         // it, belongs to that file.
         place_in_file(&mut clone, node.span.file_id);
         clone.mark_modified();
+
+        // An alias used as a key is stepped to by its own key node; the copy
+        // replacing it is a key node of its own, so the cursor returned steps
+        // to that one. A copy that is a collection can no step name, so that
+        // cursor is stale, as the old one is.
+        let mut path = self.path.clone();
+        if let Some(PathSeg::KeyNode(step)) = path.last_mut() {
+            if let Some(copy) = KeyStep::of(&clone, step.reading) {
+                *step = copy;
+            }
+        }
+
         let slot = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
         *slot = clone;
-        Py::new(
-            py,
-            YAMLRocksNode::at(self.root.clone_ref(py), self.path.clone()),
-        )
+        Py::new(py, YAMLRocksNode::at(self.root.clone_ref(py), path))
     }
 
     /// Index into a child by mapping key or sequence index, returning its
@@ -2081,6 +2094,7 @@ impl YAMLRocksNode {
             |_, contents, child| {
                 let in_sequence = contents.is_sequence();
                 Ok(match child {
+                    Some(child) if child.kept.is_some() => return Err(kept_has_no_node()),
                     Some(child) => Ok(contents.place_of(child)?),
                     None => Err(in_sequence),
                 })
@@ -3277,9 +3291,11 @@ fn look_up<R>(
     let revision = doc.revision;
     drop(doc);
     let matched = match pending {
-        Pending::Compare(keys) if keys.is_merge_string(key)? => Some(Match::MergeString),
+        // The mapping's own keys first; `"<<"` only after they miss, so a
+        // key is compared with it only when it could be it.
         Pending::Compare(keys) => match last_equal(py, &keys.explicit, key)? {
             Some(position) => Some(Match::Own(position)),
+            None if keys.is_merge_string(key)? => Some(Match::MergeString),
             None => {
                 let merged = merged_object_keys(py, root, path, revision, stale)?;
                 first_equal(py, &merged, key)?.map(Match::Merged)
@@ -3338,21 +3354,22 @@ fn get_child(
             return Ok(Err(contents.is_sequence()));
         };
 
-        let value = wrap_node(
-            py,
-            root,
-            contents.child_path(child.step),
-            child.node,
-            &contents.anchors,
-            contents.reading.schema,
-            doc.resolve_timestamps,
-        )?;
+        let value = contents.read_child(py, root, doc.resolve_timestamps, child)?;
         Ok(Ok(value))
     })?;
 
     // Naming the key runs its `__str__`, so the error is built only now,
     // with the document no longer borrowed.
     found.map_err(|in_sequence| LookupFailure::Missing(missing_child(in_sequence, key)))
+}
+
+/// The error for a cursor asked for a `<<` value no single node holds.
+fn kept_has_no_node() -> PyErr {
+    pyo3::exceptions::PyValueError::new_err(
+        "no node holds this '<<' value: it is what is left of a merge list, or \
+         collected from several merge keys (<<), so it reads as a snapshot and \
+         has no cursor",
+    )
 }
 
 /// `key in container` for the container at `path` of `root`: whether a
@@ -3635,14 +3652,16 @@ fn set_child(
                     PlannedSlot::Known(known, Box::new(new_key))
                 }
                 // A key a merge brings in gets an override, as for any key.
-                KeyLookup::Object(keys) if keys.is_merge_string(key)? => {
-                    PlannedSlot::Settled(match keys.merge_string {
-                        MergeStringAt::Own(position) => MappingSlot::Replace(position),
-                        _ => MappingSlot::Add(Box::new(new_key_node(py, key, target)?)),
-                    })
-                }
                 KeyLookup::Object(keys) => match last_equal(py, &keys.explicit, key)? {
                     Some(position) => PlannedSlot::Settled(MappingSlot::Replace(position)),
+                    // `"<<"` where it leads to a pair of the mapping's own; a
+                    // `"<<"` a merge brings in gets an override, as any key.
+                    None if keys.is_merge_string(key)? => {
+                        PlannedSlot::Settled(match keys.merge_string {
+                            MergeStringAt::Own(position) => MappingSlot::Replace(position),
+                            _ => MappingSlot::Add(Box::new(new_key_node(py, key, target)?)),
+                        })
+                    }
                     // No key of the mapping's own matched: add one, building
                     // the key node from the Python key so a non-string key
                     // (`doc[True] = ...`) emits correctly.
@@ -3728,10 +3747,7 @@ fn merges_in<'a>(
     anchors: &AnchorMap<'a>,
 ) -> bool {
     if let KnownKey::Text("<<") = known {
-        return matches!(
-            MergeString::of(pairs, reading, anchors),
-            MergeString::Merged(..)
-        );
+        return MergeString::of(pairs, reading, anchors).is_merged();
     }
 
     mapping_has_merge_key(pairs, anchors)
@@ -4080,15 +4096,15 @@ fn del_child(
     // effective value).
     let planned = match container {
         Container::Mapping(KeyLookup::Known(known)) => PlannedRemoval::Known(known),
-        Container::Mapping(KeyLookup::Object(keys)) if keys.is_merge_string(key)? => {
-            if keys.merge_string == MergeStringAt::Merged {
-                return Err(merged_key_refusal(key));
-            }
-            PlannedRemoval::Settled(Removal::Pairs(keys.merge_string_removes))
-        }
         Container::Mapping(KeyLookup::Object(keys)) => {
-            let positions = all_equal(py, &keys.explicit, key)?;
-            if positions.is_empty() {
+            let mut positions = all_equal(py, &keys.explicit, key)?;
+            // `"<<"` only after the mapping's own keys missed (see `look_up`).
+            if positions.is_empty() && keys.is_merge_string(key)? {
+                if keys.merge_string == MergeStringAt::Merged {
+                    return Err(merged_key_refusal(key));
+                }
+                positions = keys.merge_string_removes;
+            } else if positions.is_empty() {
                 let merged = merged_object_keys(py, root, path, revision, stale)?;
                 if first_equal(py, &merged, key)?.is_some() {
                     return Err(merged_key_refusal(key));
@@ -4253,6 +4269,9 @@ struct MappingEntry<'a> {
     /// Whether the value comes through a merge key, written in the mapping
     /// merged in rather than in this one.
     merged: bool,
+    /// Whether this is the entry under the string `<<`, which
+    /// [`MergeStringReader`] settles.
+    merge_string: bool,
 }
 
 impl MappingEntry<'_> {
@@ -4263,6 +4282,7 @@ impl MappingEntry<'_> {
             key_node: self.key_node,
             value: self.value,
             merged: self.merged,
+            merge_string: self.merge_string,
         }
     }
 }
@@ -4374,9 +4394,11 @@ impl<'a, 'py> EntryReader<'a, '_, 'py> {
         let reading = self.reading();
         let merge_key = MergeStringReader::new(reading, self.anchors).mapping(pairs);
         let merge_key = match merge_key {
-            Some((key_node, value)) => {
-                let merged = !pairs.iter().any(|(own, _)| std::ptr::eq(own, key_node));
-                Some(self.entry(key_node, value, merged)?)
+            Some(found) => {
+                let merged = !pairs.iter().any(|(own, _)| std::ptr::eq(own, found.key));
+                let mut entry = self.entry(found.key, found.value, merged)?;
+                entry.merge_string = true;
+                Some(entry)
             }
             None => None,
         };
@@ -4390,6 +4412,7 @@ impl<'a, 'py> EntryReader<'a, '_, 'py> {
                 kept.key_node = entry.key_node;
                 kept.value = entry.value;
                 kept.merged = entry.merged;
+                kept.merge_string = true;
             }
             (Some(position), None) => {
                 list.remove(position);
@@ -4534,6 +4557,7 @@ impl<'a, 'py> EntryReader<'a, '_, 'py> {
             key_node,
             value,
             merged,
+            merge_string: false,
         })
     }
 }
@@ -4573,34 +4597,112 @@ fn merges_completely(source: &YamlNode, reading: Reading) -> bool {
     KeyId::of(source, reading) == Some(KeyId::Null)
 }
 
+/// A value `to_dict()` keeps under `<<` for a merge value that did not merge,
+/// in document nodes: a node as written, or a list it built of such values.
+#[derive(Clone)]
+enum Kept<'a> {
+    Node(&'a YamlNode),
+    List(Vec<Kept<'a>>),
+}
+
+impl<'a> Kept<'a> {
+    /// The items this value adds to the list `to_dict()` collects several
+    /// kept values into: a list's items, flattened one level, or the value
+    /// itself.
+    fn into_items(self, anchors: &AnchorMap<'a>) -> Vec<Kept<'a>> {
+        match self {
+            Kept::List(items) => items,
+            Kept::Node(node) => match &resolved(node, anchors).kind {
+                YamlNodeKind::Sequence(items) => items.iter().map(Kept::Node).collect(),
+                _ => vec![Kept::Node(node)],
+            },
+        }
+    }
+
+    /// This value as plain Python, the way `to_dict()` gives it.
+    fn to_python(
+        &self,
+        py: Python<'_>,
+        reading: Reading,
+        anchors: &AnchorMap<'a>,
+    ) -> PyResult<Py<PyAny>> {
+        match self {
+            Kept::Node(node) => node_to_python_with(
+                py,
+                node,
+                reading.schema,
+                reading.resolve_timestamps,
+                anchors,
+            ),
+            Kept::List(items) => {
+                let list = PyList::empty(py);
+                for item in items {
+                    list.append(item.to_python(py, reading, anchors)?)?;
+                }
+                Ok(list.into_any().unbind())
+            }
+        }
+    }
+}
+
+/// `node`, or the definition it refers to when it is an alias.
+fn resolved<'a>(node: &'a YamlNode, anchors: &AnchorMap<'a>) -> &'a YamlNode {
+    match node.kind {
+        YamlNodeKind::Alias(_) => anchors.definition(node).unwrap_or(node),
+        _ => node,
+    }
+}
+
+/// A mapping's entry under the string `<<`: the pair that put it there, and
+/// what `to_dict()` holds under it when that is not the pair's value as
+/// written.
+#[derive(Clone)]
+struct MergeEntry<'a> {
+    key: &'a YamlNode,
+    value: &'a YamlNode,
+    /// What `to_dict()` holds instead of `value`: only part of a merge list
+    /// (what of it did not merge), or a list it collected from several merge
+    /// values that did not merge.
+    kept: Option<Kept<'a>>,
+}
+
+impl<'a> MergeEntry<'a> {
+    /// What `to_dict()` holds under `<<` for this entry.
+    fn into_kept(self) -> Kept<'a> {
+        self.kept.unwrap_or(Kept::Node(self.value))
+    }
+}
+
 /// What a merge source gives the mapping merging it toward its `<<` entry.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct SourceMergeString<'a> {
-    /// Whether all of it merged. What does not (a scalar) stays under the
-    /// `<<` key of the mapping merging it.
-    complete: bool,
-    /// Its own entry under the string `<<`, as `(key node, value)`.
-    entry: Option<(&'a YamlNode, &'a YamlNode)>,
+    /// Its own entry under the string `<<`.
+    entry: Option<MergeEntry<'a>>,
+    /// What of it does not merge, to stay under the `<<` of the mapping
+    /// merging it; `None` when all of it merges.
+    leftover: Option<Kept<'a>>,
 }
 
 impl SourceMergeString<'_> {
     /// A source that merges completely and has no `<<` entry.
     fn nothing() -> Self {
         Self {
-            complete: true,
             entry: None,
+            leftover: None,
         }
     }
 }
 
 /// Finds the entry a mapping has under the string `<<`, the way `to_dict()`
-/// settles it, without converting anything to Python.
+/// settles it (see `store_preserved_merge`), without converting anything to
+/// Python.
 ///
 /// An explicit `"<<"` overwrites, as any key does. A merge brings in the
-/// `"<<"` of the mapping merged in, unless one is there already. A merge
-/// value that does not merge (a scalar) stays under `<<`, but an explicit
-/// `"<<"` is data and keeps its place; a later value that does not merge
-/// either takes the entry over (see `store_preserved_merge`).
+/// `"<<"` of the mapping merged in, unless one is there already. What of a
+/// merge value does not merge (a scalar, or the scalars of a merge list)
+/// stays under `<<`, but an explicit `"<<"` is data and keeps its place. Each
+/// later value that does not merge either is collected with it into one list,
+/// in document order.
 ///
 /// Both `items()` and a lookup by `"<<"` (see [`MergeString`]) read the entry
 /// here, so the two cannot disagree.
@@ -4623,21 +4725,21 @@ impl<'a, 'm> MergeStringReader<'a, 'm> {
         }
     }
 
-    /// The entry of the mapping `pairs` under the string `<<`, as
-    /// `(key node, value)`.
-    fn mapping(
-        &mut self,
-        pairs: &'a [(YamlNode, YamlNode)],
-    ) -> Option<(&'a YamlNode, &'a YamlNode)> {
-        let mut entry = None;
-        // Whether `entry` holds a merge value kept because it did not merge,
-        // rather than an explicit `"<<"`.
+    /// The entry of the mapping `pairs` under the string `<<`.
+    fn mapping(&mut self, pairs: &'a [(YamlNode, YamlNode)]) -> Option<MergeEntry<'a>> {
+        let mut entry: Option<MergeEntry<'a>> = None;
+        // Whether `entry` holds what merge values kept because they did not
+        // merge, rather than an explicit `"<<"`.
         let mut preserved = false;
-        for (key_node, value) in pairs {
-            if !is_ast_merge_key(key_node, self.anchors) {
-                if is_merge_string(key_node, self.reading, self.anchors) {
-                    entry = Some((key_node, value));
-                    if preserved && is_literal_merge_key_text(key_node, self.anchors) {
+        for (key, value) in pairs {
+            if !is_ast_merge_key(key, self.anchors) {
+                if is_merge_string(key, self.reading, self.anchors) {
+                    entry = Some(MergeEntry {
+                        key,
+                        value,
+                        kept: None,
+                    });
+                    if preserved && is_literal_merge_key_text(key, self.anchors) {
                         preserved = false;
                     }
                 }
@@ -4648,8 +4750,29 @@ impl<'a, 'm> MergeStringReader<'a, 'm> {
             if entry.is_none() {
                 entry = source.entry;
             }
-            if !source.complete && (preserved || entry.is_none()) {
-                entry = Some((key_node, value));
+            let Some(leftover) = source.leftover else {
+                continue;
+            };
+
+            if preserved {
+                let collected = entry.take().map(|entry| {
+                    let (key, value) = (entry.key, entry.value);
+                    let mut items = entry.into_kept().into_items(self.anchors);
+                    items.extend(leftover.into_items(self.anchors));
+                    MergeEntry {
+                        key,
+                        value,
+                        kept: Some(Kept::List(items)),
+                    }
+                });
+                entry = collected;
+            } else if entry.is_none() {
+                // All of the value stays: it is the value as written.
+                let kept = match leftover {
+                    Kept::Node(node) if std::ptr::eq(node, resolved(value, self.anchors)) => None,
+                    leftover => Some(leftover),
+                };
+                entry = Some(MergeEntry { key, value, kept });
                 preserved = true;
             }
         }
@@ -4667,8 +4790,8 @@ impl<'a, 'm> MergeStringReader<'a, 'm> {
         };
 
         let address = std::ptr::from_ref(source);
-        if let Some(&read) = self.sources.get(&address) {
-            return read;
+        if let Some(read) = self.sources.get(&address) {
+            return read.clone();
         }
         if !self.in_progress.insert(address) {
             return SourceMergeString::nothing();
@@ -4677,7 +4800,7 @@ impl<'a, 'm> MergeStringReader<'a, 'm> {
         let read = crate::stack::guard(|| self.read_source(source));
         self.in_progress.remove(&address);
 
-        self.sources.insert(address, read);
+        self.sources.insert(address, read.clone());
         read
     }
 
@@ -4685,23 +4808,35 @@ impl<'a, 'm> MergeStringReader<'a, 'm> {
     fn read_source(&mut self, source: &'a YamlNode) -> SourceMergeString<'a> {
         match &source.kind {
             YamlNodeKind::Mapping(pairs) => SourceMergeString {
-                complete: true,
                 entry: self.mapping(pairs),
+                leftover: None,
             },
             YamlNodeKind::Sequence(items) => {
-                let mut read = SourceMergeString::nothing();
+                let mut entry = None;
+                let mut leftovers = Vec::new();
                 for item in items {
                     let item = self.merge_source(item);
-                    read.complete &= item.complete;
-                    if read.entry.is_none() {
-                        read.entry = item.entry;
+                    if entry.is_none() {
+                        entry = item.entry;
                     }
+                    leftovers.extend(item.leftover);
                 }
-                read
+
+                // A list that keeps every item whole is the list as written.
+                let whole = leftovers.len() == items.len()
+                    && leftovers.iter().all(|item| matches!(item, Kept::Node(_)));
+                let leftover = if leftovers.is_empty() {
+                    None
+                } else if whole {
+                    Some(Kept::Node(source))
+                } else {
+                    Some(Kept::List(leftovers))
+                };
+                SourceMergeString { entry, leftover }
             }
             YamlNodeKind::Scalar(..) | YamlNodeKind::Null => SourceMergeString {
-                complete: merges_completely(source, self.reading),
                 entry: None,
+                leftover: (!merges_completely(source, self.reading)).then_some(Kept::Node(source)),
             },
             YamlNodeKind::Alias(_) => SourceMergeString::nothing(),
         }
@@ -4712,13 +4847,22 @@ impl<'a, 'm> MergeStringReader<'a, 'm> {
 /// `items()` and `to_dict()` give under `"<<"` (see [`MergeStringReader`]),
 /// and only when there is none, to the mapping's last merge directive, so
 /// `doc["<<"]` keeps reaching `<<: *base`.
-#[derive(Clone, Copy)]
 enum MergeString<'a> {
     /// The pair at this position of the mapping's own: a literal `"<<"`, or
-    /// a merge directive.
+    /// a merge directive whose value is the entry as written.
     Own(usize),
     /// A pair written in a mapping a merge brings in, as `(key node, value)`.
     Merged(&'a YamlNode, &'a YamlNode),
+    /// A value no single node holds: part of a merge list, or a list
+    /// collected from several merge values. It reads as a snapshot.
+    Kept {
+        kept: Kept<'a>,
+        /// The pair the entry started at.
+        key: &'a YamlNode,
+        value: &'a YamlNode,
+        /// Whether that pair is the mapping's own.
+        own: bool,
+    },
     /// No `"<<"` entry and no merge directive.
     Absent,
 }
@@ -4726,34 +4870,46 @@ enum MergeString<'a> {
 impl<'a> MergeString<'a> {
     /// Where `"<<"` leads in the mapping `pairs`.
     fn of(pairs: &'a [(YamlNode, YamlNode)], reading: Reading, anchors: &AnchorMap<'a>) -> Self {
-        let Some((key_node, value)) = MergeStringReader::new(reading, anchors).mapping(pairs)
-        else {
+        let Some(entry) = MergeStringReader::new(reading, anchors).mapping(pairs) else {
             return pairs
                 .iter()
                 .rposition(|(key_node, _)| is_ast_merge_key(key_node, anchors))
                 .map_or(Self::Absent, Self::Own);
         };
 
-        pairs
+        let own = pairs
             .iter()
-            .position(|(own, _)| std::ptr::eq(own, key_node))
-            .map_or(Self::Merged(key_node, value), Self::Own)
+            .position(|(key_node, _)| std::ptr::eq(key_node, entry.key));
+        match (entry.kept, own) {
+            (Some(kept), own) => Self::Kept {
+                kept,
+                key: entry.key,
+                value: entry.value,
+                own: own.is_some(),
+            },
+            (None, Some(position)) => Self::Own(position),
+            (None, None) => Self::Merged(entry.key, entry.value),
+        }
     }
 
     /// Every pair of `pairs` a delete by `"<<"` removes: each literal `"<<"`
-    /// when the lookup reaches one, each merge directive when it reaches a
-    /// directive, and none for an entry a merge brings in.
+    /// when the lookup reaches one, and each merge directive when it reaches
+    /// what this mapping's own directives hold. A delete removes the key from
+    /// the mapping, so a value collected from several directives goes with
+    /// all of them, as one held by a single directive goes with it. An entry
+    /// a merge brings in has no pair here.
     fn removes(
-        self,
+        &self,
         pairs: &[(YamlNode, YamlNode)],
         reading: Reading,
         anchors: &AnchorMap<'_>,
     ) -> Vec<usize> {
-        let Self::Own(position) = self else {
-            return Vec::new();
+        let directives = match self {
+            Self::Own(position) => is_ast_merge_key(&pairs[*position].0, anchors),
+            Self::Kept { own: true, .. } => true,
+            _ => return Vec::new(),
         };
 
-        let directives = is_ast_merge_key(&pairs[position].0, anchors);
         pairs
             .iter()
             .enumerate()
@@ -4769,21 +4925,31 @@ impl<'a> MergeString<'a> {
             .collect()
     }
 
+    /// Whether the entry is only in a mapping a merge brings in.
+    fn is_merged(&self) -> bool {
+        matches!(self, Self::Merged(..) | Self::Kept { own: false, .. })
+    }
+
     /// The same place, without the nodes, to keep past the borrow.
-    fn at(self) -> MergeStringAt {
+    fn at(&self) -> MergeStringAt {
         match self {
-            Self::Own(position) => MergeStringAt::Own(position),
-            Self::Merged(..) => MergeStringAt::Merged,
+            Self::Own(position) => MergeStringAt::Own(*position),
+            Self::Merged(..) | Self::Kept { own: false, .. } => MergeStringAt::Merged,
+            Self::Kept { own: true, .. } => MergeStringAt::Kept,
             Self::Absent => MergeStringAt::Absent,
         }
     }
 }
 
-/// [`MergeString`] without the nodes of a merged entry.
+/// [`MergeString`] without the nodes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MergeStringAt {
+    /// A pair of the mapping's own.
     Own(usize),
+    /// An entry a merge brings in.
     Merged,
+    /// A value of the mapping's own directives no single node holds.
+    Kept,
     Absent,
 }
 
@@ -4824,6 +4990,9 @@ struct Child<'d> {
     step: PathSeg,
     /// Whether a merge key brings the child in.
     merged: bool,
+    /// The value, when no single node holds it (see [`MergeString::Kept`]):
+    /// it reads as a snapshot, and no cursor reaches it.
+    kept: Option<Kept<'d>>,
 }
 
 /// Where a cursor sits: the path to where its node is written.
@@ -4905,6 +5074,7 @@ impl<'d> Contents<'d> {
                 node: value,
                 step: step.clone(),
                 merged,
+                kept: None,
             });
         }
 
@@ -4912,6 +5082,7 @@ impl<'d> Contents<'d> {
             node: child_ref(node, step)?,
             step: step.clone(),
             merged: false,
+            kept: None,
         })
     }
 
@@ -4932,7 +5103,9 @@ impl<'d> Contents<'d> {
         if key.id == KeyId::Str("<<".to_owned()) {
             return match MergeString::of(pairs, self.reading, &self.anchors) {
                 MergeString::Merged(key_node, value) => {
-                    (Some(key_node.origin()) == key.origin).then_some(value)
+                    let same_kind =
+                        matches!(key_node.kind, YamlNodeKind::Alias(_)) == key.alias_key;
+                    (Some(key_node.origin()) == key.origin && same_kind).then_some(value)
                 }
                 _ => None,
             };
@@ -4965,6 +5138,7 @@ impl<'d> Contents<'d> {
                 node: items.get(*index)?,
                 step: PathSeg::Index(*index),
                 merged: false,
+                kept: None,
             }),
             (YamlNodeKind::Mapping(pairs), Match::Own(position)) => {
                 let (key_node, value) = pairs.get(*position)?;
@@ -4972,29 +5146,75 @@ impl<'d> Contents<'d> {
                     node: value,
                     step: self.key_step(key_node)?,
                     merged: false,
+                    kept: None,
                 })
             }
-            (YamlNodeKind::Mapping(pairs), Match::MergeString) => {
-                match MergeString::of(pairs, self.reading, &self.anchors) {
-                    MergeString::Own(position) => self.child(&Match::Own(position)),
-                    MergeString::Merged(key_node, value) => Some(Child {
-                        node: value,
-                        step: PathSeg::Key(KeyStep::merge_string(key_node, self.reading)),
-                        merged: true,
-                    }),
-                    MergeString::Absent => None,
-                }
-            }
+            (YamlNodeKind::Mapping(pairs), Match::MergeString) => self.merge_string_child(pairs),
             (YamlNodeKind::Mapping(pairs), Match::Merged(position)) => {
                 let (key_node, value) = *merged_entries(pairs, &self.anchors).get(*position)?;
                 Some(Child {
                     node: value,
                     step: self.key_step(key_node)?,
                     merged: true,
+                    kept: None,
                 })
             }
             _ => None,
         }
+    }
+
+    /// The child `"<<"` leads to in the mapping `pairs` (see [`MergeString`]).
+    fn merge_string_child(&self, pairs: &'d [(YamlNode, YamlNode)]) -> Option<Child<'d>> {
+        match MergeString::of(pairs, self.reading, &self.anchors) {
+            MergeString::Own(position) => self.child(&Match::Own(position)),
+            MergeString::Merged(key_node, value) => Some(Child {
+                node: value,
+                step: PathSeg::Key(KeyStep::merge_string(key_node, self.reading)),
+                merged: true,
+                kept: None,
+            }),
+            MergeString::Kept {
+                kept,
+                key,
+                value,
+                own,
+            } => Some(Child {
+                node: value,
+                step: if own {
+                    self.key_step(key)?
+                } else {
+                    PathSeg::Key(KeyStep::merge_string(key, self.reading))
+                },
+                merged: !own,
+                kept: Some(kept),
+            }),
+            MergeString::Absent => None,
+        }
+    }
+
+    /// `child` of this node for Python, the way `[]` gives it: a scalar as
+    /// plain Python, a mapping or sequence as a view, and a value no single
+    /// node holds as a snapshot.
+    fn read_child(
+        &self,
+        py: Python<'_>,
+        root: &Bound<'_, YAMLRocksDocument>,
+        resolve_timestamps: bool,
+        child: Child<'d>,
+    ) -> PyResult<Py<PyAny>> {
+        if let Some(kept) = &child.kept {
+            return kept.to_python(py, self.reading, &self.anchors);
+        }
+
+        wrap_node(
+            py,
+            root,
+            self.child_path(child.step),
+            child.node,
+            &self.anchors,
+            self.reading.schema,
+            resolve_timestamps,
+        )
     }
 
     /// Where `key`, a key of this mapping or of one merged into it, matches
@@ -5178,15 +5398,16 @@ fn container_items(
             .entries(py, pairs)?
             .into_iter()
             .map(|entry| {
-                // The `<<` a mapping merged in keeps for what it could not
-                // merge is no entry of this mapping, so no step leads there.
-                let kept_merge_key =
-                    entry.merged && is_ast_merge_key(entry.key_node, &contents.anchors);
-                let step = if kept_merge_key {
-                    None
-                } else {
-                    contents.key_step(entry.key_node)
-                };
+                // The `<<` entry reads as `doc[...]["<<"]` does, so the two
+                // give the same view, or the same snapshot.
+                if entry.merge_string {
+                    if let Some(child) = contents.merge_string_child(pairs) {
+                        let value = contents.read_child(py, root, doc.resolve_timestamps, child)?;
+                        return Ok((Some(entry.key), value));
+                    }
+                }
+
+                let step = contents.key_step(entry.key_node);
                 Ok((Some(entry.key), wrap(step, entry.value)?))
             })
             .collect(),

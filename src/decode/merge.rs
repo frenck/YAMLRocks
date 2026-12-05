@@ -41,10 +41,12 @@ fn literal_merge_key() -> Value<'static> {
 /// length-prefixed so no value can spoof another's signature.
 ///
 /// A custom tag nothing handles is transparent, so `!t a` and `a` are one key,
-/// as they are once the mapping is a `dict`. A handled tag stays part of it.
+/// as they are once the mapping is a `dict`. A handled tag stays part of it,
+/// and what it tags compares type-distinct: its handler sees `true` and `1` as
+/// written and may turn them into two keys.
 pub(crate) fn key_sig(value: &Value<'_>, handled: HandledTags<'_>) -> String {
     let mut out = String::new();
-    write_key_sig(&mut out, value, handled);
+    write_key_sig(&mut out, value, handled, Equality::Python);
     out
 }
 
@@ -61,12 +63,30 @@ fn write_big_integer_sig(out: &mut String, literal: &str) {
     }
 }
 
-fn write_key_sig(out: &mut String, value: &Value<'_>, handled: HandledTags<'_>) {
+/// How [`write_key_sig`] compares numbers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Equality {
+    /// As the `dict` will: `true`, `1` and `1.0` are one key.
+    Python,
+    /// Type-distinct, for content under a handled tag. The handler sees the
+    /// value as written, so `!t true` and `!t 1` may well become two keys.
+    Exact,
+}
+
+fn write_key_sig(
+    out: &mut String,
+    value: &Value<'_>,
+    handled: HandledTags<'_>,
+    equality: Equality,
+) {
     match value {
         Value::Null => out.push('0'),
         // Python: `True == 1` and `False == 0`.
-        Value::Bool(b) => {
+        Value::Bool(b) if equality == Equality::Python => {
             let _ = write!(out, "2:{};", u8::from(*b));
+        }
+        Value::Bool(b) => {
+            let _ = write!(out, "1{}", u8::from(*b));
         }
         Value::Int(i) => {
             let _ = write!(out, "2:{i};");
@@ -76,7 +96,7 @@ fn write_key_sig(out: &mut String, value: &Value<'_>, handled: HandledTags<'_>) 
         Value::BigInt(s) => write_big_integer_sig(out, s),
         // An integral float is equal to that integer: `1.0 == 1`, and
         // `9223372036854775808.0` equals that big integer too.
-        Value::Float(f) if f.is_finite() && f.fract() == 0.0 => {
+        Value::Float(f) if equality == Equality::Python && f.is_finite() && f.fract() == 0.0 => {
             if (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(f) {
                 let _ = write!(out, "2:{};", *f as i64);
             } else {
@@ -96,23 +116,23 @@ fn write_key_sig(out: &mut String, value: &Value<'_>, handled: HandledTags<'_>) 
         // A complex key can nest as deep as the nesting cap, so each
         // collection level grows the stack on demand (see [`crate::stack`]).
         Value::Tagged(tag, inner) if handled.is_transparent(tag) => {
-            crate::stack::guard(|| write_key_sig(out, inner, handled));
+            crate::stack::guard(|| write_key_sig(out, inner, handled, equality));
         }
         Value::Tagged(tag, inner) => crate::stack::guard(|| {
             let _ = write!(out, "6:{}:{tag}", tag.len());
-            write_key_sig(out, inner, handled);
+            write_key_sig(out, inner, handled, Equality::Exact);
         }),
         Value::Sequence(items) => crate::stack::guard(|| {
             let _ = write!(out, "7:{}:", items.len());
             for item in items {
-                write_key_sig(out, item, handled);
+                write_key_sig(out, item, handled, equality);
             }
         }),
         Value::Mapping(pairs) => crate::stack::guard(|| {
             let _ = write!(out, "8:{}:", pairs.len());
             for (k, v) in pairs {
-                write_key_sig(out, k, handled);
-                write_key_sig(out, v, handled);
+                write_key_sig(out, k, handled, equality);
+                write_key_sig(out, v, handled, equality);
             }
         }),
     }

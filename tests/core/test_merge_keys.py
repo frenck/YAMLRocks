@@ -414,3 +414,13 @@ def test_explicit_key_wins_over_a_python_equal_merged_key(source, expected, opti
 
     assert loaded == expected
     assert list(loaded.values()) == list(expected.values())
+
+
+def test_python_equal_content_under_a_handled_tag_stays_two_keys():
+    """Under a handled tag `true` and `1` stay apart, since the handler may tell them apart."""
+    source = b"? !t [true]\n: explicit\n<<:\n  ? !t [1]\n  : merged\n"
+    tags = {"!t": lambda value: type(value[0]).__name__}
+
+    loaded = yamlrocks.loads(source, tags=tags)
+
+    assert loaded == {"bool": "explicit", "int": "merged"}

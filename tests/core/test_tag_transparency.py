@@ -252,6 +252,55 @@ def test_duplicate_keys_look_through_a_tag(source, key, line, path, tmp_path):
     assert f"duplicate mapping key: {key} at line {line}" in str(error.value)
 
 
+# Keys that read as the string `<<` but are not merge directives, so a
+# repeat is a duplicate.
+LITERAL_MERGE_TEXT_KEYS = {
+    "tagged": "!t <<: 1\n!t <<: 2\n",
+    "quoted": '"<<": 1\n"<<": 2\n',
+}
+
+
+@pytest.mark.parametrize("path", LOAD_PATHS)
+@pytest.mark.parametrize(
+    "source", LITERAL_MERGE_TEXT_KEYS.values(), ids=LITERAL_MERGE_TEXT_KEYS
+)
+def test_a_repeated_literal_merge_text_key_is_a_duplicate(source, path, tmp_path):
+    """A tagged or quoted `<<` is an ordinary key, so repeating it is a duplicate."""
+    with pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError):
+        LOAD_PATHS[path](source, yamlrocks.OPT_DUPLICATE_KEYS_ERROR, tmp_path)
+
+
+@pytest.mark.parametrize("path", LOAD_PATHS)
+@pytest.mark.parametrize(
+    "source", LITERAL_MERGE_TEXT_KEYS.values(), ids=LITERAL_MERGE_TEXT_KEYS
+)
+def test_a_repeated_literal_merge_text_key_warns(source, path, tmp_path, caplog):
+    """In warn mode a repeated tagged or quoted `<<` logs a duplicate and keeps the last."""
+    with caplog.at_level("WARNING", logger="yamlrocks"):
+        loaded = LOAD_PATHS[path](source, yamlrocks.OPT_DUPLICATE_KEYS_WARN, tmp_path)
+
+    assert loaded == {"<<": 2}
+    assert any("duplicate mapping key" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize("path", LOAD_PATHS)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "<<: {a: 1}\n<<: {b: 2}\n",
+        "!!merge <<: {a: 1}\n<<: {b: 2}\n",
+        "k: &m <<\n*m : {a: 1}\n<<: {b: 2}\n",
+    ],
+    ids=["plain", "merge-tag", "alias"],
+)
+def test_a_repeated_merge_directive_is_not_a_duplicate(source, path, tmp_path):
+    """A mapping may repeat a merge directive, plain, `!!merge` or through an alias."""
+    loaded = LOAD_PATHS[path](source, yamlrocks.OPT_DUPLICATE_KEYS_ERROR, tmp_path)
+
+    assert loaded["a"] == 1
+    assert loaded["b"] == 2
+
+
 @pytest.mark.parametrize("path", LOAD_PATHS)
 def test_duplicate_keys_keep_a_core_tag(path, tmp_path):
     """A core tag still decides the key: `!!str 1` and `1` are two keys."""

@@ -15,7 +15,7 @@ use super::ast::{
     EmptyDocument, EmptyDocuments, HeadComment, NodeStyle, NodeTag, YamlNode, YamlNodeKind,
 };
 use super::data_rules::{DataReading, DataRules};
-use super::value::plain_timestamp;
+use super::value::{is_written_merge_key, plain_timestamp};
 use crate::key_text::{Aliases, WrittenTargets};
 
 /// Compose a YAML string into a rich AST that preserves all structure,
@@ -327,7 +327,7 @@ fn check_node_duplicate_keys_inner<'tree>(
                 SeenKeys::with_capacity_and_hasher(pairs.len(), ahash::RandomState::new());
             for (key, val) in pairs {
                 let signature = signer.signature(key);
-                if !signer.is_merge_key(signature) && !seen.insert(signature) {
+                if !signer.is_merge_directive(key) && !seen.insert(signature) {
                     return Err(ScanError::new(
                         format!("duplicate mapping key: {}", signer.key_text(key)),
                         key.span,
@@ -392,7 +392,7 @@ fn collect_node_duplicate_keys_inner<'tree>(
                 SeenKeys::with_capacity_and_hasher(pairs.len(), ahash::RandomState::new());
             for (key, val) in pairs {
                 let signature = signer.signature(key);
-                if !signer.is_merge_key(signature) && !seen.insert(signature) {
+                if !signer.is_merge_directive(key) && !seen.insert(signature) {
                     out.push(format!(
                         "duplicate mapping key '{}' at line {}, column {}; keeping the last value",
                         signer.key_text(key),
@@ -495,9 +495,6 @@ struct KeySigner<'tree> {
     /// The signature of every collection signed so far, and of every node an
     /// alias led to, by its address.
     signed: HashMap<*const YamlNode, KeySignature>,
-    /// The signature of the plain merge key `<<`. A mapping may repeat a merge
-    /// key, so the checks let this one through.
-    merge_key: KeySignature,
     /// The document whose keys are being signed. Anchors never reach across
     /// a document boundary, so its aliases resolve against it alone.
     document: Option<&'tree YamlNode>,
@@ -513,17 +510,13 @@ struct KeySigner<'tree> {
 
 impl<'tree> KeySigner<'tree> {
     fn new(schema: Schema, resolve_timestamps: bool, handled: HandledTags<'tree>) -> Self {
-        let mut signatures = KeySignatures::default();
-        let merge_key = scalar_signature(&mut signatures, ResolvedValue::String("<<".into()));
-
         Self {
             options_schema: schema,
             schema,
             resolve_timestamps,
             handled,
-            signatures,
+            signatures: KeySignatures::default(),
             signed: HashMap::new(),
-            merge_key,
             document: None,
             anchors: None,
             written_targets: WrittenTargets::default(),
@@ -547,9 +540,17 @@ impl<'tree> KeySigner<'tree> {
             .target(alias)
     }
 
-    /// Whether `signature` is the plain merge key's, which may repeat.
-    fn is_merge_key(&self, signature: KeySignature) -> bool {
-        signature == self.merge_key
+    /// Whether `key` is a merge directive, which a mapping may repeat: a
+    /// plain `<<` or a `!!merge` key, written there or reached through an
+    /// alias. Decided on the node and not on its signature: a quoted `"<<"`
+    /// or a custom-tagged `!t <<` signs the same as `<<` but is an ordinary
+    /// key, and repeating it is a duplicate.
+    fn is_merge_directive(&mut self, key: &YamlNode) -> bool {
+        if matches!(key.kind, YamlNodeKind::Alias(_)) {
+            return self.alias_target(key).is_some_and(is_written_merge_key);
+        }
+
+        is_written_merge_key(key)
     }
 
     /// A repeated `key` as message text, read the way it was signed: an alias

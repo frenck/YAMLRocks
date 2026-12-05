@@ -1347,10 +1347,11 @@ impl YAMLRocksDocumentView {
     }
 
     /// Walk every scalar leaf below this view, yielding ``(path, value)`` pairs
-    /// relative to this node.
+    /// relative to this node. A view at an alias is one leaf, its resolved
+    /// value, as `doc.walk()` lists it.
     fn walk(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
-        let contents = Contents::of(&doc, &self.path, stale_view)?;
+        let contents = Contents::walk(&doc, &self.path, stale_view)?;
         let mut out: Vec<(Vec<Py<PyAny>>, Py<PyAny>)> = Vec::new();
         collect_leaves(
             py,
@@ -2450,8 +2451,13 @@ fn split_document<'a, 'p>(
 ) -> Option<DocumentPath<'a, 'p>> {
     let (index, selecting) = document_index(roots.len(), path)?;
     let (prefix, inner) = path.split_at(selecting);
+    let root = roots.get(index)?;
+    if !alias_keys_hold(root, inner) {
+        return None;
+    }
+
     Some(DocumentPath {
-        document: std::slice::from_ref(roots.get(index)?),
+        document: std::slice::from_ref(root),
         prefix,
         inner,
     })
@@ -2464,7 +2470,57 @@ fn split_document_mut<'a, 'p>(
     path: &'p [PathSeg],
 ) -> Option<(&'a mut YamlNode, &'p [PathSeg])> {
     let (index, selecting) = document_index(roots.len(), path)?;
-    Some((roots.get_mut(index)?, &path[selecting..]))
+    let (root, inner) = (roots.get_mut(index)?, &path[selecting..]);
+    alias_keys_hold(root, inner).then_some((root, inner))
+}
+
+/// Whether each step of `steps` below the document root `root` made from an
+/// alias key (`*k : v`) still lands on an alias that reads as the key it was
+/// made for. A step finds its entry by the key node's origin, and an alias
+/// key reads as whatever its definition reads as now, so a definition
+/// rewritten since (`k: &k a` made `b`) leaves the step leading to an entry
+/// with another key. Such a path is stale.
+///
+/// A path that does not lead anywhere is left to the walk that follows it to
+/// fail, and so is a view's path past an alias or a merge, which only
+/// [`Contents`] follows, checking the same thing as it goes.
+fn alias_keys_hold(root: &YamlNode, steps: &[PathSeg]) -> bool {
+    let is_alias_key =
+        |step: &PathSeg| matches!(step, PathSeg::Key(key) | PathSeg::KeyNode(key) if key.alias_key);
+    if !steps.iter().any(is_alias_key) {
+        return true;
+    }
+
+    let anchors = build_anchor_map(std::slice::from_ref(root));
+    let mut node = root;
+    for step in steps {
+        if let (YamlNodeKind::Mapping(pairs), PathSeg::Key(key) | PathSeg::KeyNode(key)) =
+            (&node.kind, step)
+        {
+            let holds = key
+                .position(pairs)
+                .is_none_or(|position| alias_key_holds(key, &pairs[position].0, &anchors));
+            if !holds {
+                return false;
+            }
+        }
+
+        let Some(child) = child_ref(node, step) else {
+            return true;
+        };
+        node = child;
+    }
+    true
+}
+
+/// Whether `key_node`, the key the step `step` lands on, still reads as the
+/// key the step was made for. Only a step made from an alias key needs the
+/// check: [`KeyStep::position`] reads every other key itself.
+fn alias_key_holds(step: &KeyStep, key_node: &YamlNode, anchors: &AnchorMap<'_>) -> bool {
+    !step.alias_key
+        || anchors
+            .definition(key_node)
+            .is_some_and(|definition| step.id.matches(definition, step.reading))
 }
 
 /// The node a path addresses, together with the one-root slice of the document
@@ -4611,7 +4667,13 @@ impl<'d> Contents<'d> {
         let node = self.node;
         if let (YamlNodeKind::Mapping(pairs), PathSeg::Key(key)) = (&node.kind, step) {
             let (value, merged) = match key.position(pairs) {
-                Some(position) => (&pairs[position].1, false),
+                Some(position) => {
+                    let (key_node, value) = &pairs[position];
+                    if !alias_key_holds(key, key_node, &self.anchors) {
+                        return None;
+                    }
+                    (value, false)
+                }
                 None => (self.merged_value(pairs, key)?, true),
             };
             return Some(Child {

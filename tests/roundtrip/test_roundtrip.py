@@ -1215,6 +1215,35 @@ def test_a_view_through_a_key_made_an_alias_goes_stale():
     assert doc.to_yaml() == b"seed: &k b\n*k : {x: 1}\n"
 
 
+def test_a_view_through_an_alias_key_goes_stale_when_its_definition_changes():
+    """A view taken through `*k :` stops working once `&k` reads as another key."""
+    doc = yamlrocks.loads("k: &k a\n*k : {x: 1}\n", option=RT)
+    view = doc["a"]
+    doc.node["k"].value = "b"
+    with pytest.raises(KeyError, match="stale view"):
+        view["x"]
+    with pytest.raises(KeyError, match="stale view"):
+        view["x"] = 2
+    assert doc.to_yaml() == b"k: &k b\n*k : {x: 1}\n"
+
+
+def test_a_view_past_an_alias_through_an_alias_key_goes_stale_too():
+    """The same holds for an alias key inside a definition a view reached through an alias."""
+    doc = yamlrocks.loads("k: &k a\nd: &d {*k : {x: 1}}\nr: *d\n", option=RT)
+    view = doc["r"]["a"]
+    assert view["x"] == 1
+    doc.node["k"].value = "b"
+    with pytest.raises(KeyError, match="stale view"):
+        view["x"]
+
+
+def test_walk_of_a_view_at_an_alias_is_one_leaf():
+    """`walk()` of a view at an alias lists it as `doc.walk()` does, one resolved leaf."""
+    doc = yamlrocks.loads("base: &x {v: 1}\nref: *x\n", option=RT)
+    assert doc["ref"].walk() == [((), {"v": 1})]
+    assert doc.walk()[-1] == (("ref",), {"v": 1})
+
+
 # -- Iteration and the mapping protocol ---------------------------------------------
 
 

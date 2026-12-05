@@ -1339,3 +1339,15 @@ def test_locate_reaches_a_value_keyed_by_an_alias_inside_a_definition():
     node = doc.locate(["r", 1, "x"])
     assert (node.value, node.line) == ([1, 2], 2)
     assert doc.node["r"][1]["x"].value == [1, 2]
+
+
+def test_a_cursor_through_an_alias_key_goes_stale_when_its_definition_changes():
+    """A cursor taken through `*k :` neither reads nor writes once `&k` reads as another key."""
+    doc = load(b"k: &k a\n*k : {x: 1}\n")
+    cursor = doc.node["a"]["x"]
+    doc.node["k"].value = "b"
+    with pytest.raises(KeyError, match="stale node"):
+        _ = cursor.value
+    with pytest.raises(KeyError, match="stale node"):
+        cursor.value = 3
+    assert doc.to_yaml() == b"k: &k b\n*k : {x: 1}\n"

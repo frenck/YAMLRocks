@@ -363,6 +363,7 @@ def test_comment_after_a_flow_mapping_is_not_its_empty_value_s() -> None:
         (b"q: {a # note\n  }\nz: 1\n", "a", {"a": None}),
         (b"q: {a, b # note\n  }\nz: 1\n", "b", {"a": None, "b": None}),
         (b"q: {a\n  , # note\n  b: 1}\nz: 1\n", "a", {"a": None, "b": 1}),
+        (b"a: &k a\nq: {*k # note\n  }\nz: 1\n", "a", {"a": None}),
     ],
 )
 def test_key_only_flow_entry_keeps_its_comment(
@@ -376,7 +377,7 @@ def test_key_only_flow_entry_keeps_its_comment(
     del doc["z"]
     output = doc.to_yaml()
     assert output.index(b"# note") < output.index(b"}")
-    assert yamlrocks.loads(output) == {"q": data}
+    assert yamlrocks.loads(output)["q"] == data
 
 
 def test_non_breaking_space_before_a_comment_is_an_entry() -> None:

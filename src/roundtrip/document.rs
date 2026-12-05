@@ -298,9 +298,7 @@ impl YAMLRocksDocument {
 
         let mut this = write_unchanged(slf, revision)?;
         let node = this.nodes.get_mut(idx).ok_or_else(index_out_of_range)?;
-        // The empty documents around a root belong to the stream, not to
-        // the value being replaced.
-        new_root.empty_documents = node.empty_documents.take();
+        keep_document_header(node, &mut new_root);
         keep_directory_include(node, &mut new_root);
         *node = new_root;
         node.mark_modified();
@@ -3125,12 +3123,24 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
     if new_val.tag.is_some() && matches!(new_val.kind, YamlNodeKind::Null) {
         new_val.synthetic = false;
     }
-    // Set only on a document root: the empty documents around it belong to
-    // the stream, so replacing the root's value keeps them.
-    new_val.empty_documents = target.empty_documents.take();
+    keep_document_header(target, &mut new_val);
     keep_directory_include(target, &mut new_val);
     new_val.mark_modified();
     *target = new_val;
+}
+
+/// Move the parts of a document root that belong to its place in the stream
+/// from `target` to `replacement`: the empty documents around it, its
+/// `%YAML`/`%TAG` directives and its `---`. A nested node has none of them.
+///
+/// The directives must stay with the document: its `%YAML` picks the schema
+/// the replacement was converted under, so dropping it would have the new
+/// value read back under another one (`1:20`, written as a 1.2 string, would
+/// come back as the 1.1 integer 80).
+fn keep_document_header(target: &mut YamlNode, replacement: &mut YamlNode) {
+    replacement.empty_documents = target.empty_documents.take();
+    replacement.directives = std::mem::take(&mut target.directives);
+    replacement.explicit_start = target.explicit_start;
 }
 
 /// Keep a directory include on the position when `target`, its content, is
@@ -3153,12 +3163,6 @@ fn keep_directory_include(target: &mut YamlNode, replacement: &mut YamlNode) {
 
     directory.note_replaced();
     replacement.source = target.source.take();
-
-    // On a document root the directive keeps the header it was written
-    // under: its tag can need a `%TAG` handle (`!e!include_dir_named d`), and
-    // a directive needs its `---`. A nested node has neither to move.
-    replacement.directives = std::mem::take(&mut target.directives);
-    replacement.explicit_start = target.explicit_start;
 }
 
 /// Note on the directory include that read `container`, if one did, that an

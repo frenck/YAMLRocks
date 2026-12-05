@@ -24,7 +24,10 @@
 pub fn leading_yaml_version(input: &str) -> Option<(u32, u32)> {
     // A leading byte order mark is not part of any line's content.
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-    for raw in input.lines() {
+    // YAML ends a line at `\n`, `\r\n` or a lone `\r`, so the scan does too,
+    // to agree with the parser. A `\r\n` leaves an empty piece between, which
+    // reads as a blank line.
+    for raw in input.split(['\n', '\r']) {
         let line = raw.trim_start();
         if line.is_empty() {
             // A blank line in the stream prefix; a directive may still follow.
@@ -115,6 +118,17 @@ mod tests {
         // A BOM, comments, blank lines, and a %TAG directive precede %YAML.
         let input = "\u{feff}# header\n\n%TAG !e! tag:example,2000:\n%YAML 1.1\n---\nx: 1\n";
         assert_eq!(leading_yaml_version(input), Some((1, 1)));
+    }
+
+    #[test]
+    fn reads_every_yaml_line_break() {
+        // A lone `\r` ends a line as `\n` and `\r\n` do.
+        for input in [
+            "# head\r%YAML 1.1\r---\rx: 1\r",
+            "# head\r\n%YAML 1.1\r\n---\r\nx: 1\r\n",
+        ] {
+            assert_eq!(leading_yaml_version(input), Some((1, 1)), "{input:?}");
+        }
     }
 
     #[test]

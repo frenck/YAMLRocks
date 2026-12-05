@@ -192,6 +192,16 @@ yamlrocks.upgrade(b"perm: 0777\n")
 # b'%YAML 1.2\n---\nperm: 511\n'
 ```
 
+It works the other way around too. A plain `0o17` is a string under 1.1 but the
+integer 15 under 1.2, so `upgrade` quotes it to keep it the string it was:
+
+```python
+import yamlrocks
+
+yamlrocks.upgrade(b"code: 0o17\n")
+# b'%YAML 1.2\n---\ncode: "0o17"\n'
+```
+
 The output opens with a **`%YAML 1.2` version directive**. That single line is
 what makes the migration stick: it declares the document as 1.2, so any later
 read interprets it with the modern schema, even a read that asks for 1.1. Without

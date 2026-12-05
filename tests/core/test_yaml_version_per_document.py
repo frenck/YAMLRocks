@@ -379,3 +379,125 @@ def test_round_trip_writes_each_document_under_its_own_directive():
     out = doc.to_yaml()
     assert out == b'%YAML 1.2\n---\na: 1:20\n...\n%YAML 1.1\n---\nb: "1:20"\n'
     assert yamlrocks.loads_all(out) == [{"a": "1:20"}, {"b": "1:20"}]
+
+
+# The directive follows lines ended by a lone `\r`, which a scan of the text
+# for `\n` alone misses; the parse does not.
+CR_ONLY_1_2 = b"# head\r%YAML 1.2\r---\ryes: 1\rtrue: 2\r"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [0, yamlrocks.OPT_ANNOTATED, yamlrocks.OPT_ROUND_TRIP],
+    ids=["fast", "annotated", "round-trip"],
+)
+def test_first_document_reads_its_directive_after_lone_cr_breaks(mode):
+    """Every load path reads a `\\r`-only stream's `%YAML 1.2` as the checks do."""
+    option = mode | yamlrocks.OPT_YAML_1_1 | yamlrocks.OPT_DUPLICATE_KEYS_ERROR
+    loaded = yamlrocks.loads(CR_ONLY_1_2, option=option)
+
+    assert _plain([loaded]) == [{"yes": 1, True: 2}]
+    assert yamlrocks.yaml_version(CR_ONLY_1_2) == "1.2"
+
+
+def test_schema_validation_reads_the_first_documents_own_directive():
+    """JSON Schema validation reads scalars under the document's own directive."""
+    # `yes` is the string the schema asks for under 1.2, a boolean under 1.1.
+    schema = {"type": "object", "properties": {"x": {"type": "string"}}}
+    source = b"# head\r%YAML 1.2\r---\rx: yes\r"
+
+    for mode in (0, yamlrocks.OPT_ANNOTATED, yamlrocks.OPT_ROUND_TRIP):
+        yamlrocks.loads(source, option=mode | yamlrocks.OPT_YAML_1_1, schema=schema)
+
+
+def _replace_later_document(doc, value):
+    """Replace the second document's root through the index."""
+    doc[1] = value
+
+
+def _replace_later_document_node(doc, value):
+    """Replace the second document's root through its node cursor."""
+    doc[1].node.value = value
+
+
+@pytest.mark.parametrize(
+    "replace", [_replace_later_document, _replace_later_document_node]
+)
+def test_replacing_a_document_keeps_its_directive(replace):
+    """A replaced document root keeps its `%YAML`, so its value reads back."""
+    doc = yamlrocks.loads(
+        b"%YAML 1.1\n---\na: 1\n...\n%YAML 1.2\n---\nb: 1\n",
+        option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_YAML_1_1,
+    )
+    # `1:20` is a string under 1.2, so it is written plain into the 1.2
+    # document, and reads back as 80 if the directive is lost.
+    replace(doc, {"b": "1:20"})
+
+    out = doc.to_yaml()
+    assert out == b"%YAML 1.1\n---\na: 1\n...\n%YAML 1.2\n---\nb: 1:20\n"
+    assert yamlrocks.loads_all(out, option=yamlrocks.OPT_YAML_1_1) == [
+        {"a": 1},
+        {"b": "1:20"},
+    ]
+
+
+def test_upgrade_reads_an_included_file_by_its_own_directive(tmp_path):
+    """An included `%YAML 1.1` file is upgraded as 1.1 under a 1.2 parent."""
+    root = tmp_path / "root.yaml"
+    included = tmp_path / "inc.yaml"
+    root.write_bytes(b"%YAML 1.2\n---\nv: !include inc.yaml\n")
+    included.write_bytes(b"%YAML 1.1\n---\nb: yes\n")
+
+    _load_upgraded_with_includes(root).save()
+
+    # The file keeps its meaning: `b` is still true, now as 1.2.
+    assert included.read_bytes() == b"%YAML 1.2\n---\nb: true\n"
+    assert yamlrocks.loads(included.read_bytes()) == {"b": True}
+
+
+def test_upgrade_reads_each_directory_file_by_its_own_directive(tmp_path):
+    """Each file of a directory include is upgraded under its own directive."""
+    root = tmp_path / "root.yaml"
+    root.write_bytes(b"%YAML 1.2\n---\nv: !include_dir_merge_list d\n")
+    directory = tmp_path / "d"
+    directory.mkdir()
+    (directory / "a.yaml").write_bytes(b"%YAML 1.1\n---\n- yes\n")
+    (directory / "b.yaml").write_bytes(b"- on\n")
+
+    _load_upgraded_with_includes(root).save()
+
+    assert (directory / "a.yaml").read_bytes() == b"%YAML 1.2\n---\n- true\n"
+    assert (directory / "b.yaml").read_bytes() == b"- true\n"
+
+
+def test_upgrade_quotes_a_1_1_string_that_1_2_reads_as_a_number():
+    """upgrade() keeps `0o17` a string, and two keys two keys."""
+    out = yamlrocks.upgrade(b"0o17: 1\n15: 2\nv: 0o17\n")
+
+    assert out == b'%YAML 1.2\n---\n"0o17": 1\n15: 2\nv: "0o17"\n'
+    assert yamlrocks.loads(out) == {"0o17": 1, 15: 2, "v": "0o17"}
+
+
+def test_upgrade_checks_duplicate_keys_as_written():
+    """An upgrade cannot make the keys a document holds look like duplicates."""
+    sevens = "7" * 22
+    # Under 1.1, the first key is a C-style octal integer, the second a string.
+    source = (
+        f'%YAML 1.2\n---\na: 1\n...\n%YAML 1.1\n---\n0{sevens}: 1\n"0o{sevens}": 2\n'
+    ).encode()
+    doc = yamlrocks.loads(
+        source,
+        option=yamlrocks.OPT_ROUND_TRIP
+        | yamlrocks.OPT_UPGRADE_1_1
+        | yamlrocks.OPT_DUPLICATE_KEYS_ERROR,
+    )
+
+    assert doc.to_dict()[1] == {int("0o" + sevens, 8): 1, "0o" + sevens: 2}
+
+    with pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError):
+        yamlrocks.loads(
+            b"%YAML 1.1\n---\nyes: 1\ntrue: 2\n",
+            option=yamlrocks.OPT_ROUND_TRIP
+            | yamlrocks.OPT_UPGRADE_1_1
+            | yamlrocks.OPT_DUPLICATE_KEYS_ERROR,
+        )

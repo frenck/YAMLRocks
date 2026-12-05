@@ -16,10 +16,11 @@ use crate::scanner::ScalarStyle;
 use crate::version::declared_version;
 
 use super::ast::{
-    DocumentLayout, EmptyDocument, IncludeSource, Included, IncludedDirectory, IncludedStream,
-    NodeTag, YamlNode, YamlNodeKind,
+    DirectoryForm, DocumentLayout, EmptyDocument, IncludeSource, Included, IncludedDirectory,
+    IncludedStream, NodeTag, YamlNode, YamlNodeKind,
 };
 use super::emit::local_modified;
+use super::value::assigned_string_style;
 
 /// Rewrite 1.1-only scalar spellings to canonical 1.2 across the document.
 /// `schema` is the 1.1 reading schema (spec or PyYAML), so under PyYAML-compat
@@ -28,18 +29,15 @@ use super::emit::local_modified;
 /// A document of the stream with a `%YAML` directive of its own is read under
 /// the schema that directive picks instead (see [`YamlNode::document_schema`]),
 /// so one already declared `%YAML 1.2` keeps its meaning and is left as is.
+///
+/// An included file is a stream of its own. Each of its documents is
+/// upgraded the way that file reads on its own: under its own `%YAML`
+/// directive, or under `schema` without one, never under the directive of
+/// the document that includes it. See [`upgrade_include`].
 pub fn upgrade_to_yaml_1_2(nodes: &mut [YamlNode], schema: Schema) {
     for node in nodes {
-        upgrade_node(node, node.document_schema(schema));
-
-        // An included file is a stream of its own, so its later documents
-        // read the way that file would on its own: under their own
-        // directive, or the options. The including document's directive
-        // covers only that document.
-        for_each_included_stream(node, &mut |_, stream| {
-            upgrade_later_documents(stream, schema);
-            restamp_included_stream(stream);
-        });
+        let document_schema = node.document_schema(schema);
+        upgrade_node(node, document_schema, schema);
     }
 }
 
@@ -62,7 +60,7 @@ pub fn upgrade_to_yaml_1_2(nodes: &mut [YamlNode], schema: Schema) {
 pub fn stamp_documents_yaml_1_2(nodes: &mut [YamlNode], rootless: &mut [EmptyDocument]) -> bool {
     let mut stamper = Stamper {
         opened: false,
-        declare: true,
+        included_under: None,
         changed: false,
     };
 
@@ -73,20 +71,110 @@ pub fn stamp_documents_yaml_1_2(nodes: &mut [YamlNode], rootless: &mut [EmptyDoc
     stamper.changed
 }
 
+/// Upgrade a value an include directive resolved to, `content`, together with
+/// the rest of the file it was read from. Returns the schema `content` reads
+/// under, `parent` for a source that read no file, or `None` when its entries
+/// came from a directory's files and were upgraded here, each under its own.
+fn upgrade_include(
+    source: &mut IncludeSource,
+    content: &mut YamlNode,
+    parent: Schema,
+    options: Schema,
+) -> Option<Schema> {
+    match source.included.as_deref_mut() {
+        Some(Included::File(stream)) => {
+            let schema = upgrade_included_stream(stream, options);
+            match &mut stream.root_directive {
+                // The file's root is itself an include directive, so the
+                // content is the file that one reads.
+                Some(inner) => upgrade_include(inner, content, schema, options),
+                None => Some(schema),
+            }
+        }
+        Some(Included::Directory(directory)) => {
+            upgrade_directory(directory, content, parent, options);
+            None
+        }
+        None => Some(parent),
+    }
+}
+
+/// Upgrade the parts of an included file outside the tree, its later
+/// documents, and restamp its `%YAML` directives, returning the schema its
+/// first document, the one in the tree, reads under. That is the schema the
+/// restamp assumes the tree's part was upgraded under, so the caller must
+/// upgrade it under the one returned.
+fn upgrade_included_stream(stream: &mut IncludedStream, options: Schema) -> Schema {
+    // Read before the restamp rewrites the directive it comes from.
+    let schema = options.for_document(declared_version(&stream.directives));
+
+    upgrade_later_documents(stream, options);
+    restamp_included_stream(stream, options);
+    schema
+}
+
+/// Upgrade a directory include's content, each entry under the schema of the
+/// document it came from. The members' documents own the entries by
+/// position, each the next run of them (see [`IncludedDirectory`]).
+fn upgrade_directory(
+    directory: &mut IncludedDirectory,
+    content: &mut YamlNode,
+    parent: Schema,
+    options: Schema,
+) {
+    let mut schemas = Vec::with_capacity(directory.entry_count());
+    for member in &mut directory.members {
+        for document in &mut member.documents {
+            let mut schema = upgrade_included_stream(&mut document.stream, options);
+
+            // A merged document whose root is an include directive takes its
+            // entries from the file that directive reads.
+            if let DocumentLayout::Merged { shell, .. } = &mut document.layout {
+                if let Some(mut inner) = shell.source.take() {
+                    schema = upgrade_include(&mut inner, shell, schema, options).unwrap_or(schema);
+                    shell.source = Some(inner);
+                }
+            }
+            schemas.extend(std::iter::repeat_n(schema, document.layout.entry_count()));
+        }
+    }
+
+    // A `_named` key is the file's name, not part of its content.
+    let named = matches!(directory.form, DirectoryForm::Named);
+    match &mut content.kind {
+        YamlNodeKind::Mapping(pairs) if pairs.len() == schemas.len() => {
+            for ((key, value), schema) in pairs.iter_mut().zip(schemas) {
+                upgrade_node(key, if named { parent } else { schema }, options);
+                upgrade_node(value, schema, options);
+            }
+        }
+        YamlNodeKind::Sequence(items) if items.len() == schemas.len() => {
+            for (item, schema) in items.iter_mut().zip(schemas) {
+                upgrade_node(item, schema, options);
+            }
+        }
+        // Loading keeps the entries lined up with the documents, so this is
+        // only a guard: without the attribution, the content goes as a whole.
+        _ => upgrade_value(content, parent, options),
+    }
+}
+
 /// Bring the `%YAML` directives of an included file up to date with its
 /// upgraded content, marking the file for rewrite when one changed.
 ///
-/// A directive the file declares has its version rewritten to 1.2, keeping
-/// any comment on its line, so a file holding canonical 1.2 content no longer
-/// claims 1.1. A document that declares no version is left without one: the
-/// upgraded spellings read the same under either version, and stamping every
-/// included file would rewrite files that never declared a version at all.
-fn restamp_included_stream(stream: &mut IncludedStream) {
+/// A document is upgraded under the schema its own directive picks (see
+/// [`upgrade_included_stream`]), so a directive that picks a 1.1 schema has
+/// its version rewritten to 1.2, keeping any comment on its line: the
+/// document now holds canonical 1.2 content. A document that declares no
+/// version is left without one: the upgraded spellings read the same under
+/// either version, and stamping every included file would rewrite files that
+/// never declared a version at all.
+fn restamp_included_stream(stream: &mut IncludedStream, options: Schema) {
     // No byte-level stamp covers an included file, so its first document is
     // handled here too.
     let mut stamper = Stamper {
         opened: true,
-        declare: false,
+        included_under: Some(options),
         changed: false,
     };
 
@@ -108,9 +196,11 @@ fn restamp_included_stream(stream: &mut IncludedStream) {
 struct Stamper {
     /// Whether the document that opens the stream has gone by.
     opened: bool,
-    /// Whether a document without a `%YAML` directive gets one, rather than
-    /// only an existing one being rewritten.
-    declare: bool,
+    /// For an included file, the schema the load's options select, which
+    /// with each document's directive picks the schema it was upgraded under.
+    /// `None` for the upgraded stream itself, every document of which is
+    /// declared 1.2, with a directive added where it has none.
+    included_under: Option<Schema>,
     /// Whether a document was stamped.
     changed: bool,
 }
@@ -120,6 +210,16 @@ impl Stamper {
     /// byte-level stamp covers.
     fn opens_stream(&mut self) -> bool {
         !std::mem::replace(&mut self.opened, true)
+    }
+
+    /// Whether a document declaring `version` is restamped 1.2: one already
+    /// declared 1.2 is not, and in an included file only one upgraded under a
+    /// 1.1 schema is.
+    fn restamps(&self, version: (u32, u32)) -> bool {
+        version != (1, 2)
+            && self
+                .included_under
+                .is_none_or(|options| options.for_document(Some(version)).is_yaml_11())
     }
 
     /// Stamp each of `nodes`, document roots, and the empty documents around
@@ -163,12 +263,15 @@ impl Stamper {
             .position(|text| declared_version(&[text]).is_some());
         match existing {
             Some(at) => {
-                if declared_version(&[&directives[at]]) == Some((1, 2)) {
+                let declared = declared_version(&[&directives[at]]);
+                if !declared.is_some_and(|version| self.restamps(version)) {
                     return false;
                 }
                 directives[at] = with_version_1_2(&directives[at]);
             }
-            None if self.declare => directives.insert(0, "YAML 1.2".to_owned()),
+            None if self.included_under.is_none() => {
+                directives.insert(0, "YAML 1.2".to_owned());
+            }
             None => return false,
         }
 
@@ -196,7 +299,7 @@ impl Stamper {
 
             if let Some(directive) = line.strip_prefix('%') {
                 if let Some(version) = declared_version(&[directive]) {
-                    if version != (1, 2) {
+                    if self.restamps(version) {
                         let stamped = with_version_1_2(directive);
                         document
                             .text
@@ -210,7 +313,7 @@ impl Stamper {
             line_start += line_length(rest);
         }
 
-        if self.declare {
+        if self.included_under.is_none() {
             document.text.insert_str(0, "%YAML 1.2\n");
             document.has_directives = true;
             self.changed = true;
@@ -249,7 +352,8 @@ fn with_version_1_2(directive: &str) -> String {
 /// otherwise.
 fn upgrade_later_documents(stream: &mut IncludedStream, options_schema: Schema) {
     for document in &mut stream.later_documents {
-        upgrade_node(document, document.document_schema(options_schema));
+        let schema = document.document_schema(options_schema);
+        upgrade_node(document, schema, options_schema);
         if local_modified(document) {
             stream.rewrite = true;
         }
@@ -497,7 +601,26 @@ fn mark_entries(kind: &mut YamlNodeKind, range: Range<usize>) {
     }
 }
 
-fn upgrade_node(node: &mut YamlNode, schema: Schema) {
+/// Upgrade `node` under `schema`, the one its document reads under. A value
+/// an include directive resolved to is another file's content, so it goes
+/// under that file's schema instead (see [`upgrade_include`]); `options` is
+/// the schema the load's options select, which picks it.
+fn upgrade_node(node: &mut YamlNode, schema: Schema, options: Schema) {
+    let mut schema = schema;
+    if let Some(mut source) = node.source.take() {
+        let content_schema = upgrade_include(&mut source, node, schema, options);
+        node.source = Some(source);
+        match content_schema {
+            Some(content_schema) => schema = content_schema,
+            None => return,
+        }
+    }
+
+    upgrade_value(node, schema, options);
+}
+
+/// Upgrade `node`'s own value under `schema`, see [`upgrade_node`].
+fn upgrade_value(node: &mut YamlNode, schema: Schema, options: Schema) {
     match &mut node.kind {
         YamlNodeKind::Scalar(text, style) => {
             // An untagged quoted or block scalar is a string in both schemas.
@@ -509,25 +632,35 @@ fn upgrade_node(node: &mut YamlNode, schema: Schema) {
             let tag = node.tag.as_ref().map(NodeTag::resolved);
             let v11 = schema.resolve(text, *style, tag);
             let v12 = Schema::Yaml12.resolve(text, *style, tag);
-            if v11 != v12 {
-                if let Some(canonical) = canonical_1_2(&v11) {
-                    *text = canonical;
-                    node.comments.modified = true;
-                }
+            if v11 == v12 {
+                return;
             }
+
+            match canonical_1_2(&v11) {
+                Some(canonical) => *text = canonical,
+                // A string under 1.1 that 1.2 reads as something else, like
+                // `0o17` (the integer 15 under 1.2), stays that string only
+                // quoted. Left plain, the upgrade would change the value, and
+                // could make two different keys one.
+                None if *style == ScalarStyle::Plain && node.tag.is_none() => {
+                    *style = assigned_string_style(text, true, Schema::Yaml12);
+                }
+                None => return,
+            }
+            node.comments.modified = true;
         }
         // Grow the native stack on demand: a collection recurses once per
         // nesting level over attacker-controlled depth. A scalar is a leaf and
         // skips the check. See [`crate::stack`].
         YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
             for (key, val) in pairs.iter_mut() {
-                upgrade_node(key, schema);
-                upgrade_node(val, schema);
+                upgrade_node(key, schema, options);
+                upgrade_node(val, schema, options);
             }
         }),
         YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
             for item in items.iter_mut() {
-                upgrade_node(item, schema);
+                upgrade_node(item, schema, options);
             }
         }),
         _ => {}

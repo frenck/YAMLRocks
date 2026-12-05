@@ -12,8 +12,10 @@
 //! The two context types shared across those modules ([`TagPolicy`] and
 //! [`EncodeCtx`]) live here.
 
+use std::collections::HashSet;
+
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyString};
 
 use crate::decode::{HandledTags, TagLookup};
 
@@ -108,10 +110,7 @@ impl TagPolicy<'_, '_> {
 
         self.registry
             .filter(|registry| !registry.is_empty())
-            .map(|registry| RegistryLookup {
-                registry: registry.clone().unbind(),
-                failure: std::sync::Mutex::new(None),
-            })
+            .map(|registry| RegistryLookup::new(registry.clone().unbind()))
     }
 
     /// The custom tags this policy handles, as the decoder takes them, given
@@ -132,52 +131,50 @@ impl TagPolicy<'_, '_> {
 }
 
 /// A `tags` registry the decoder can ask about a tag with Python detached.
-/// It attaches only for the question, which comes up only for a tag on a
-/// merge source or a key it checks for duplicates, so a load without one
-/// never pays for it.
+///
+/// The question comes up only for a tag on a merge source or on a key checked
+/// for duplicates, so the registry's tag names are copied out the first time
+/// it is asked, and a load without such a tag never pays for it.
+///
+/// The copy reads the dict without running any Python code. A plain lookup
+/// could call a registry key's `__eq__`, and the decoder may be running on a
+/// stack segment [`crate::stack::guard`] grew for deep input, where Python code
+/// can abort the interpreter instead of raising. Only `str` keys are copied:
+/// a tag is a string, so no other key names one.
 pub struct RegistryLookup {
     registry: Py<PyDict>,
-    /// The first error a lookup raised. The decoder cannot raise one itself,
-    /// so it is kept here for [`raise_lookup_failure`] once the decoder is
-    /// done. Kept rather than retried: a registry key with an `__eq__` that
-    /// raises once, or a `KeyboardInterrupt`, must not be lost when a later
-    /// lookup happens to succeed.
-    failure: std::sync::Mutex<Option<PyErr>>,
+    names: std::sync::OnceLock<HashSet<String>>,
 }
 
-impl TagLookup for RegistryLookup {
-    fn handles(&self, tag: &str) -> bool {
-        Python::attach(|py| match self.registry.bind(py).contains(tag) {
-            Ok(handled) => handled,
-            Err(error) => {
-                let mut failure = self
-                    .failure
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                failure.get_or_insert(error);
+impl RegistryLookup {
+    fn new(registry: Py<PyDict>) -> Self {
+        Self {
+            registry,
+            names: std::sync::OnceLock::new(),
+        }
+    }
 
-                // The answer no longer matters: the load raises the error.
-                true
-            }
+    /// The `str` keys of the registry, read without calling into Python.
+    fn tag_names(&self) -> &HashSet<String> {
+        self.names.get_or_init(|| {
+            Python::attach(|py| {
+                self.registry
+                    .bind(py)
+                    .keys()
+                    .iter()
+                    .filter_map(|key| {
+                        let key = key.cast_into::<PyString>().ok()?;
+                        key.to_str().ok().map(str::to_owned)
+                    })
+                    .collect()
+            })
         })
     }
 }
 
-/// Raise the first error a `tags` registry lookup hit while the decoder or a
-/// duplicate-key check asked it about a tag, if any.
-pub fn raise_lookup_failure(lookup: Option<&RegistryLookup>) -> PyResult<()> {
-    let Some(lookup) = lookup else {
-        return Ok(());
-    };
-
-    let failure = lookup
-        .failure
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(()),
+impl TagLookup for RegistryLookup {
+    fn handles(&self, tag: &str) -> bool {
+        self.tag_names().contains(tag)
     }
 }
 

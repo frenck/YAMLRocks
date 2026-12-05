@@ -1095,7 +1095,7 @@ fn visit_for_comments_inner(
         if let Some(comment) = context.comments.get(state.cursor) {
             if comment.span.line == line
                 && comment.span.column > column
-                && !closed_before(node, comment, context.input)
+                && (empty_at.is_some() || !content_before(node, comment, context.input))
             {
                 // Preserve the gap between the value's end and the `#` so
                 // alignment padding survives a re-emit. The value ends on this
@@ -1152,15 +1152,20 @@ fn approximate_end(node: &YamlNode, children_end: Option<(u32, u32)>) -> (u32, u
     }
 }
 
-/// Whether an empty flow value's collection closes before `comment` starts
-/// (`{a: } # note`): the comment then trails the collection, not the value.
-/// A written value is left alone: it owns a comment past the `}` as it did
-/// before empty values had a place.
-fn closed_before(node: &YamlNode, comment: &Comment, input: &str) -> bool {
+/// Whether something other than its own entry stands between an empty value
+/// and `comment`. Only blanks and the `,` that ends the entry may
+/// (`{a: , # note`). Past a `}` the comment trails the collection
+/// (`{a: } # note`), and past the next entry it is that entry's
+/// (`{a: , b: 1 # note`). A written value, and an empty item placed by its
+/// dash, are left alone.
+fn content_before(node: &YamlNode, comment: &Comment, input: &str) -> bool {
     is_bare_empty(node)
         && input
             .get(node.span.offset..comment.span.offset)
-            .is_some_and(|between| between.contains(['}', ']']))
+            .is_some_and(|between| {
+                let between = between.trim();
+                !between.is_empty() && between != ","
+            })
 }
 
 /// How many blanks (spaces or tabs) stand right in front of `comment`'s `#`
@@ -2014,6 +2019,16 @@ impl<'input> Composer<'input> {
         Ok(items)
     }
 
+    /// Where a single pair's missing value goes: just past its `:`, where the
+    /// parser placed it (`[a: , b]`), or at `pair_span` with no `:` at all.
+    fn missing_value_span(&self, value_event: &Event<'_>, pair_span: Span) -> Span {
+        if follows_colon(self.state.input, value_event.span) {
+            value_event.span
+        } else {
+            pair_span
+        }
+    }
+
     /// The single-pair mapping of a flow sequence whose key, `key`, was read
     /// before the parser knew it was one. Its value and the pair's
     /// `MappingEnd` follow. The decoder reports a problem with the key at
@@ -2026,7 +2041,10 @@ impl<'input> Composer<'input> {
         let pair_span = key.span;
         let value_event = self.next_event()?;
         let value = if is_missing_node(&value_event) {
-            YamlNode::new(YamlNodeKind::Null, pair_span)
+            YamlNode::new(
+                YamlNodeKind::Null,
+                self.missing_value_span(&value_event, pair_span),
+            )
         } else {
             self.compose_node(value_event)?
         };
@@ -2064,7 +2082,10 @@ impl<'input> Composer<'input> {
 
         let value_event = self.next_event()?;
         let value = if is_missing_node(&value_event) {
-            YamlNode::new(YamlNodeKind::Null, pair_span)
+            YamlNode::new(
+                YamlNodeKind::Null,
+                self.missing_value_span(&value_event, pair_span),
+            )
         } else {
             self.compose_node(value_event)?
         };
@@ -3166,7 +3187,7 @@ emits "{a: , b: , : c}\n""#,
 seq 0:0@0..0:11@11 Flow | start false directives [] bom false None
   map 0:1@1..0:1@1 Flow
     "a" Plain 0:1@1..0:2@2
-    null 0:1@1..0:1@1
+    null 0:3@3..0:3@3
   map 0:6@6..0:6@6 Flow
     null 0:6@6..0:6@6
     "b" Plain 0:8@8..0:9@9
@@ -3187,7 +3208,7 @@ seq 0:0@0..0:21@21 Flow | start false directives [] bom false None
     map 0:9@9..0:14@14 Flow
       "c" Plain 0:10@10..0:11@11
       "d" Plain 0:13@13..0:14@14 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
-    null 0:9@9..0:9@9
+    null 0:16@16..0:16@16
   seq 0:19@19..0:21@21 Flow
     "e" Plain 0:20@20..0:21@21
 emits "[{[a]: b}, {{c: d}: }, [e]]\n""#,
@@ -3225,7 +3246,7 @@ emits "[{!t : x}, {&a : y}, {? !t : z}]\n""#,
 seq 0:0@0..1:0@4 Flow | start false directives [] bom false None
   map 1:0@4..1:0@4 Flow
     null 1:0@4..1:0@4 "!:"
-    null 1:0@4..1:0@4
+    null 1:1@5..1:1@5
 emits "[{!: : }]\n""#,
             ),
             (

@@ -357,6 +357,27 @@ def test_comment_after_a_flow_mapping_is_not_its_empty_value_s() -> None:
     assert doc.node["q"].comment == "note"
 
 
+def test_empty_flow_value_leaves_the_next_entry_s_comment_alone() -> None:
+    """A comment past the next entry is that entry's, so deleting the empty one keeps it."""
+    doc = yamlrocks.loads(b"x: 1\nq: {a: , b: 1 # note\n  }\n", option=RT)
+    assert doc.node["q"]["a"].comment is None
+    assert doc.node["q"]["b"].comment == "note"
+
+    del doc["q"]["a"]
+    assert b"b: 1 # note" in doc.to_yaml()
+
+
+@pytest.mark.parametrize("key", [b"a", b'"}"'])
+def test_empty_single_pair_value_owns_its_comment(key: bytes) -> None:
+    """An empty value of a flow sequence pair keeps its comment, a quoted `}` key or not."""
+    doc = yamlrocks.loads(b"x: 1\nq: [" + key + b": # note\n  , b]\n", option=RT)
+    pair = doc.node["q"][0]
+    assert pair[yamlrocks.loads(key)].comment == "note"
+
+    doc["q"][1] = "c"
+    assert b": # note" in doc.to_yaml()
+
+
 @pytest.mark.parametrize(
     ("source", "expected"),
     [

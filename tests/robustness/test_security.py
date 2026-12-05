@@ -270,6 +270,30 @@ def test_wide_anchor_merged_per_line_is_refused(read):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+def test_merge_bomb_past_the_count_s_range_is_refused_through_a_view():
+    """A view of leftovers doubling 70 times, more than a count holds, raises the alias bomb error."""
+    printed = _read_merge_bomb(
+        'yamlrocks.loads(source, option=RT)["m"]["<<"]', _merge_list_bomb(70)
+    )
+    assert printed.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("read", ["round-trip to_dict", "includes"])
+def test_one_wide_list_aliased_across_a_merge_list_is_counted_once(read):
+    """A merge list naming one wide list 100,000 times is refused without going through it each time."""
+    wide = "[" + ", ".join(["x"] * 100_000) + "]"
+    source = f"s: &s {wide}\nm: {{<<: [{', '.join(['*s'] * 100_000)}]}}\n"
+
+    printed = _read_merge_bomb(_MERGE_BOMB_READS[read], source)
+    assert printed.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
 def test_merge_bomb_is_refused_on_the_data_path():
     """Annotated mode refuses the doubling merge list at the alias, as `loads()` does."""
     printed = _read_merge_bomb(

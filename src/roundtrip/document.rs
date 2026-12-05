@@ -4703,7 +4703,7 @@ impl<'a> Kept<'a> {
                     },
                     Kept::Node(_) => 1,
                     _ if collected => item.items_built(anchors, counted),
-                    _ => 1 + item.items_built(anchors, counted),
+                    _ => item.items_built(anchors, counted).saturating_add(1),
                 };
                 count.saturating_add(built)
             })

@@ -349,7 +349,19 @@ fn aliased_merge_size(
     sizes: &mut HashMap<*mut pyo3::ffi::PyObject, usize>,
 ) -> usize {
     match &node.kind {
-        YamlNodeKind::Alias(_) => merge_size(value, sizes),
+        // A list one alias repeats is counted once: a merge list of aliases
+        // to the same wide list would otherwise go through it per alias.
+        YamlNodeKind::Alias(_) => match value.cast::<PyList>() {
+            Ok(list) => match sizes.get(&list.as_ptr()) {
+                Some(&counted) => counted,
+                None => {
+                    let counted = merge_size(value, sizes);
+                    sizes.insert(list.as_ptr(), counted);
+                    counted
+                }
+            },
+            Err(_) => merge_size(value, sizes),
+        },
         YamlNodeKind::Sequence(items) => match value.cast::<PyList>() {
             Ok(list) if list.len() == items.len() => {
                 // Merge lists nest as deep as the input does.
@@ -416,8 +428,9 @@ fn merge_unbudgeted<'py>(
 /// the value repeats them through aliases, as a copy of the value would hold
 /// them. `sizes` holds the size of each nested list counted so far, by
 /// address, so a repeated list is counted without going through it again, in
-/// time linear in the distinct objects. Only a list inside a list goes in,
-/// so the common merge list of mappings counts without allocating. Each list
+/// time linear in the distinct objects. Only a list inside a list goes in, or
+/// one an alias names (see [`aliased_merge_size`]), so the common merge list
+/// of mappings counts without allocating. Each list
 /// is reachable from `source`, so no address is reused meanwhile.
 fn merge_size(
     source: &Bound<'_, PyAny>,

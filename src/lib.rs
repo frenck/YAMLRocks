@@ -413,6 +413,9 @@ pub mod fuzz {
 
         let mut value = reader.value(root);
         if reader.nodes_left == 0 {
+            // What was read up to the cap can nest as deep as aliases took
+            // it; free it without recursing.
+            crate::stack::drop_value_tree(value);
             return ComposedData::TooLarge;
         }
 
@@ -834,6 +837,30 @@ pub mod fuzz {
                 composed_data_capped(&roots[0], 100),
                 ComposedData::Data(_)
             ));
+        }
+
+        #[test]
+        fn a_deep_document_cut_at_the_node_cap_is_freed_on_a_small_stack() {
+            // Each anchor nests the one before, so the cap is reached some
+            // 1,400 levels into the data: what was read up to there is
+            // freed without recursing.
+            let mut input = String::from("a0: &a0 [x]\n");
+            for level in 1..2000 {
+                input.push_str(&format!("a{level}: &a{level} [*a{}]\n", level - 1));
+            }
+            let roots = compose_all(&input, Default::default()).unwrap();
+
+            std::thread::Builder::new()
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    assert!(matches!(
+                        composed_data_capped(&roots[0], 1_000_000),
+                        ComposedData::TooLarge
+                    ));
+                })
+                .unwrap()
+                .join()
+                .unwrap();
         }
     }
 }

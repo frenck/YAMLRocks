@@ -2562,6 +2562,29 @@ def test_a_detached_copy_of_an_included_value_is_written_where_the_alias_is(tmp_
     )
 
 
+def test_a_detached_copy_nests_as_deep_as_its_own_file_allows(tmp_path):
+    """A copy detached in an included file is held to that file's nesting limit, not to the includer's."""
+    # In `child.yaml`, `b` sits in the root mapping: 998 lists around a
+    # scalar nest the copy 1,000 levels deep, the most the parser reads. One
+    # list further in, at `c`, it is a level too deep.
+    definition = "[" * 998 + "x" + "]" * 998
+    child = f"a: &a {definition}\nb: *a\nc: [*a]\n"
+    _write_files(
+        tmp_path, {"root.yaml": "inc: !include child.yaml\n", "child.yaml": child}
+    )
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match="nesting depth") as error:
+        doc.node["inc"]["c"][0].detach()
+    assert error.value.file == str(tmp_path / "child.yaml")
+    assert doc.node["inc"]["c"][0].is_alias
+
+    doc.node["inc"]["b"].detach()
+    doc.save()
+    data = yamlrocks.loads((tmp_path / "child.yaml").read_bytes())
+    assert data["b"] == data["a"]
+
+
 def test_an_alias_made_on_a_value_added_to_an_included_file_reads_that_file(tmp_path):
     """An alias made on a value added to an included file means that file's anchor."""
     root = "outside: &x 0\ninc: !include inc.yaml\n"

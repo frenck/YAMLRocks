@@ -2061,19 +2061,23 @@ impl YAMLRocksNode {
         // the budget is refused, as `loads()` refuses an alias bomb.
         let mut clone =
             detached_clone(target, &refs).ok_or_else(|| alias_bomb_error(py, node.span))?;
-        // The copy nests inside every collection around the alias, and aliases
-        // in it can nest it deeper than anything written. Refuse what the
-        // parser would refuse to read back, before the document changes.
-        let enclosing = self
-            .path
-            .iter()
-            .filter(|step| !matches!(step, PathSeg::Document { .. }))
-            .count();
+        // The copy nests inside every collection around the alias in the
+        // file it is written in, and aliases in it can nest it deeper than
+        // anything written. Refuse what the parser would refuse to read back
+        // from that file, before the document changes.
+        let file_id = node.span.file_id;
+        let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
+        let enclosing = holders_in_file(&split.document[0], split.inner, file_id);
         if enclosing + nesting_depth(&clone) > crate::parser::MAX_DEPTH {
+            // The root file is named by the caller that read it, if any.
+            let file = (file_id != ROOT_FILE_ID)
+                .then(|| doc.file_map.get(file_id as usize))
+                .flatten()
+                .map(|path| path.to_string_lossy());
             return Err(crate::ffi::errors::parse_error(
                 py,
                 &crate::parser::nesting_too_deep(node.span),
-                None,
+                file.as_deref(),
             ));
         }
         // The copy is written where the alias is, whichever file the
@@ -3827,6 +3831,25 @@ fn place_comments_mut(node: &mut YamlNode) -> &mut Comments {
 fn marked_modified(mut node: YamlNode) -> YamlNode {
     node.mark_modified();
     node
+}
+
+/// How many of the collections holding the node `steps` below
+/// `document_root` are written in the file `file_id`: how deep that file
+/// nests a value put there, before the value's own levels. The collections
+/// of a file that includes this one are written in that file, not here.
+fn holders_in_file(document_root: &YamlNode, steps: &[PathSeg], file_id: u32) -> usize {
+    let mut holder = document_root;
+    let mut holders = 0;
+    for step in steps {
+        if holder.span.file_id == file_id {
+            holders += 1;
+        }
+        let Some(child) = child_ref(holder, step) else {
+            break;
+        };
+        holder = child;
+    }
+    holders
 }
 
 /// How many nodes deep `node` nests, itself included: a scalar is one, and a

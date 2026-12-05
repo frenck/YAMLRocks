@@ -48,6 +48,19 @@ pub(crate) fn key_sig(value: &Value<'_>, handled: HandledTags<'_>) -> String {
     out
 }
 
+/// The signature of the integer `literal`, which [`bigint::identity`] reads:
+/// one that fits an `i64` signs as that integer.
+fn write_big_integer_sig(out: &mut String, literal: &str) {
+    match bigint::identity(literal) {
+        Identity::Int(i) => {
+            let _ = write!(out, "2:{i};");
+        }
+        identity => {
+            let _ = write!(out, "3:{identity};");
+        }
+    }
+}
+
 fn write_key_sig(out: &mut String, value: &Value<'_>, handled: HandledTags<'_>) {
     match value {
         Value::Null => out.push('0'),
@@ -60,21 +73,16 @@ fn write_key_sig(out: &mut String, value: &Value<'_>, handled: HandledTags<'_>) 
         }
         // Every spelling of one big integer shares its identity, and one that
         // fits an `i64` is that integer.
-        Value::BigInt(s) => match bigint::identity(s) {
-            Identity::Int(i) => {
-                let _ = write!(out, "2:{i};");
+        Value::BigInt(s) => write_big_integer_sig(out, s),
+        // An integral float is equal to that integer: `1.0 == 1`, and
+        // `9223372036854775808.0` equals that big integer too.
+        Value::Float(f) if f.is_finite() && f.fract() == 0.0 => {
+            if (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(f) {
+                let _ = write!(out, "2:{};", *f as i64);
+            } else {
+                // Its exact decimal digits, at most 309 of them for an `f64`.
+                write_big_integer_sig(out, &format!("{f:.0}"));
             }
-            identity => {
-                let _ = write!(out, "3:{identity};");
-            }
-        },
-        // An integral float is equal to that integer: `1.0 == 1`.
-        Value::Float(f)
-            if f.is_finite()
-                && f.fract() == 0.0
-                && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(f) =>
-        {
-            let _ = write!(out, "2:{};", *f as i64);
         }
         Value::Float(f) => {
             let _ = write!(out, "4:{};", f.to_bits());

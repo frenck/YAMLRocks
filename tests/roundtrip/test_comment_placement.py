@@ -380,6 +380,19 @@ def test_key_only_flow_entry_keeps_its_comment(
     assert yamlrocks.loads(output)["q"] == data
 
 
+@pytest.mark.parametrize(
+    "source",
+    [b"? a # note\nb: 1\nc: 2\n", b"x:\n  ? a # note\n  b: 1\n  c: 2\n"],
+)
+def test_explicit_key_without_a_colon_keeps_its_comment(source: bytes) -> None:
+    """A comment after `? key` with no `:` stays with that entry when the next goes."""
+    doc = yamlrocks.loads(source, option=RT)
+    mapping = doc["x"] if source.startswith(b"x:") else doc
+
+    del mapping["b"]
+    assert b"# note" in doc.to_yaml()
+
+
 def test_non_breaking_space_before_a_comment_is_an_entry() -> None:
     """A U+00A0 key between an empty value and a comment owns the comment."""
     doc = yamlrocks.loads("x: 1\nq: {a: , \u00a0 # note\n  }\n".encode(), option=RT)

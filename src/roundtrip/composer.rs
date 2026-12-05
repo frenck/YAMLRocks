@@ -1955,17 +1955,17 @@ impl<'input> Composer<'input> {
                 // The parser places a value left out after a `:` just past it
                 // (`key:`, `{a: , b: 1}`). With no `:` at all it stands at the
                 // next token. A `,` there still ends this entry (`{a, b}`), so
-                // a comment past it is the entry's own. A `}` can sit lines
-                // further down (`{a # note` then `}`): a scalar or alias key's value
-                // goes right after the key instead, so a comment trailing the
-                // key stays the entry's own. In a block mapping (`? key`) the
-                // key keeps its comment, so the null gets no position.
+                // a comment past it is the entry's own. Otherwise the token can
+                // sit lines further down (`{a # note` then `}`, or `? a # note`
+                // then the next key): a scalar or alias key's value goes right
+                // after the key instead, so a comment trailing the key stays
+                // the entry's own. A collection key's value gets no position.
                 let input = self.state.input;
                 let span = if follows_colon(input, value_event.span)
                     || (flow && at_flow_entry(input, value_event.span))
                 {
                     value_event.span
-                } else if let (true, Some(end)) = (flow, inline_key_end) {
+                } else if let Some(end) = inline_key_end {
                     let (line, column) = self.state.end_position(end);
                     Span::new(value_event.span.file_id, line, column, end)
                 } else {
@@ -3163,7 +3163,7 @@ emits "a:\nb: 1\n""#,
                 r#"
 map 0:0@0..0:3@3 Block | start false directives [] bom false None
   "a" Plain 0:2@2..0:3@3 explicit-key
-  null 0:0@0..0:0@0
+  null 0:3@3..0:3@3
 emits "? a\n:\n""#,
             ),
             (

@@ -1425,8 +1425,8 @@ def test_empty_value_sits_just_past_its_colon(source, path, expected):
     assert (node.line, node.column) == expected[:2]
 
 
-def test_value_left_out_without_a_colon_has_no_position():
-    """A `? key` with no `:` has no place for its value, so it keeps no position."""
+def test_value_left_out_without_a_colon_sits_just_past_its_key():
+    """A `? key` with no `:` has a zero-width value right after the key."""
     node = load(b"? a\nb: 2\n").node["a"]
 
-    assert node.range() == (1, 1, 1, 1)
+    assert node.range() == (1, 4, 1, 4)

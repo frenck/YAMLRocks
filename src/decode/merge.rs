@@ -34,9 +34,11 @@ fn literal_merge_key() -> Value<'static> {
 
 /// An injective string signature of a mapping key, so membership during a merge
 /// is O(1) via a hash map rather than an O(n) linear scan (a single `<<` over a
-/// large mapping was otherwise quadratic). It mirrors `Value`'s own equality,
-/// which is type-distinct: `Int(1)` and `Float(1.0)` are different keys. Strings
-/// are length-prefixed so no value can spoof another's signature.
+/// large mapping was otherwise quadratic). It follows Python's equality, since
+/// the mapping becomes a `dict`: `true`, `1` and `1.0` are one key there, so a
+/// merged `1.0` must not count as new next to an explicit `1` (the `dict` would
+/// then overwrite the explicit value). `1` and `"1"` stay two keys. Strings are
+/// length-prefixed so no value can spoof another's signature.
 ///
 /// A custom tag nothing handles is transparent, so `!t a` and `a` are one key,
 /// as they are once the mapping is a `dict`. A handled tag stays part of it.
@@ -49,8 +51,9 @@ pub(crate) fn key_sig(value: &Value<'_>, handled: HandledTags<'_>) -> String {
 fn write_key_sig(out: &mut String, value: &Value<'_>, handled: HandledTags<'_>) {
     match value {
         Value::Null => out.push('0'),
+        // Python: `True == 1` and `False == 0`.
         Value::Bool(b) => {
-            let _ = write!(out, "1{}", u8::from(*b));
+            let _ = write!(out, "2:{};", u8::from(*b));
         }
         Value::Int(i) => {
             let _ = write!(out, "2:{i};");
@@ -65,6 +68,14 @@ fn write_key_sig(out: &mut String, value: &Value<'_>, handled: HandledTags<'_>) 
                 let _ = write!(out, "3:{identity};");
             }
         },
+        // An integral float is equal to that integer: `1.0 == 1`.
+        Value::Float(f)
+            if f.is_finite()
+                && f.fract() == 0.0
+                && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(f) =>
+        {
+            let _ = write!(out, "2:{};", *f as i64);
+        }
         Value::Float(f) => {
             let _ = write!(out, "4:{};", f.to_bits());
         }

@@ -367,3 +367,29 @@ def test_merge_tag_merges_alike_under_both_schemas():
     body = "!!merge <<: {a: 1}\nb: 2\n"
 
     assert yamlrocks.loads(body) == yamlrocks.loads("%YAML 1.1\n---\n" + body)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [0, yamlrocks.OPT_ANNOTATED, yamlrocks.OPT_ROUND_TRIP],
+    ids=["loads", "annotated", "round_trip"],
+)
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"1: explicit\n<<: {1.0: merged}\n", {1: "explicit"}),
+        (b"<<: {1.0: merged}\n1: explicit\n", {1: "explicit"}),
+        (b"true: explicit\n<<: {1: merged}\n", {True: "explicit"}),
+        (b"0: explicit\n<<: !t {false: merged}\n", {0: "explicit"}),
+        (b'"1": text\n<<: {1: number}\n', {"1": "text", 1: "number"}),
+    ],
+    ids=["int-then-float", "float-then-int", "bool-int", "tagged-source", "str-int"],
+)
+def test_explicit_key_wins_over_a_python_equal_merged_key(source, expected, option):
+    """An explicit key keeps its value against a merged key Python calls equal to it."""
+    loaded = yamlrocks.loads(source, option=option)
+    if option == yamlrocks.OPT_ROUND_TRIP:
+        loaded = loaded.to_dict()
+
+    assert loaded == expected
+    assert list(loaded.values()) == list(expected.values())

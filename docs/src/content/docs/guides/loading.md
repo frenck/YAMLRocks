@@ -279,10 +279,12 @@ yamlrocks.loads(source, option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
 The merge key `<<` is exempt, since repeating it is how multiple mappings are
 merged.
 
-A key compares by the value it loads as, so a tag nothing handles is no part of
+A key compares by the value it reads as, so a tag nothing handles is no part of
 it: `!t a` repeats `a`. A core tag is, since it decides the value (`!!str 1` and
-`1` are two keys), and so is a tag a handler resolves, since the handler decides
-what the key becomes.
+`1` are two keys). A handled tag is compared by its name and the content it
+tags, not by what the handler returns: the check runs before any handler, so
+`!a x` and `!b x` are two keys even when both handlers return `x`, and the
+second then replaces the first in the result.
 
 ## Long keys
 

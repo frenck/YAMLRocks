@@ -1137,6 +1137,84 @@ def test_items_of_a_large_merge_stay_linear():
     assert doc["m"].values()[-1] == 1
 
 
+def test_a_long_merge_chain_reads_in_linear_time():
+    """`keys()` of the last of 20,000 mappings, each merging the one before, stays fast."""
+    links = ["a0: &a0 {k0: 0}"]
+    links += [f"a{i}: &a{i} {{<<: *a{i - 1}, k{i}: {i}}}" for i in range(1, 20000)]
+    doc = yamlrocks.loads("\n".join(links) + "\n", option=RT)
+    last = doc["a19999"]
+    assert last.keys() == [f"k{i}" for i in range(20000)]
+    assert last.values()[:2] == [0, 1]
+
+
+def test_a_merge_chain_with_overrides_reads_like_to_dict():
+    """Keys a chain of merges overrides on the way keep `to_dict()` order and values."""
+    doc = yamlrocks.loads(
+        "a: &a {x: 1, y: 1}\n"
+        "b: &b {y: 2, <<: *a, z: 2, x: 2}\n"
+        "c: &c {<<: [*b, *a], w: 3, y: 3}\n"
+        "d: {z: 4, <<: *c, <<: *a}\n",
+        option=RT,
+    )
+    for key in "abcd":
+        assert doc[key].items() == list(doc.to_dict()[key].items())
+
+
+def test_an_aliased_merge_directive_is_reached_by_its_string():
+    """`*k : {a: 1}` with `&k <<` is the merge directive `doc[...]["<<"]` reads and writes."""
+    doc = yamlrocks.loads("k: &k <<\nm: {*k : {a: 1}}\n", option=RT)
+    assert doc["m"]["<<"].unwrap() == {"a": 1}
+    assert doc.node["m"]["<<"].value == {"a": 1}
+    doc["m"]["<<"] = {"b": 2}
+    assert doc.to_yaml() == b"k: &k <<\nm: {*k : {b: 2}}\n"
+
+
+def test_deleting_an_aliased_literal_merge_string_keeps_the_merge():
+    """`del` of `"<<"` removes the aliased literal key `[]` reads, not the merge directive."""
+    doc = yamlrocks.loads("k: &k '<<'\nm: {*k : literal, <<: {x: 1}}\n", option=RT)
+    assert doc["m"]["<<"] == "literal"
+    del doc["m"]["<<"]
+    assert doc.to_yaml() == b"k: &k '<<'\nm: {<<: {x: 1}}\n"
+
+
+class _MergeString(str):
+    """A `str` subclass, which takes the Python `==` path of a lookup."""
+
+
+def test_a_str_subclass_finds_the_literal_next_to_an_aliased_merge():
+    """A `str` subclass `"<<"` reaches the literal key, not an aliased merge directive."""
+    doc = yamlrocks.loads("k: &k <<\nm: {'<<': literal, *k : {x: 1}}\n", option=RT)
+    assert doc["m"][_MergeString("<<")] == "literal"
+    del doc["m"][_MergeString("<<")]
+    assert doc.to_yaml() == b"k: &k <<\nm: {*k : {x: 1}}\n"
+
+
+def test_a_scalar_merge_value_leaves_a_literal_merge_string_be():
+    """`items()` keeps an explicit `"<<"` over a merge value that does not merge."""
+    doc = yamlrocks.loads("m: {'<<': literal, <<: 5}\n", option=RT)
+    assert doc["m"].items() == list(doc.to_dict()["m"].items()) == [("<<", "literal")]
+    assert doc["m"].values() == ["literal"]
+
+
+def test_a_tagged_empty_merge_value_stays_under_the_merge_key():
+    """`<<: !!str` is the empty string, kept under `<<` as `to_dict()` keeps it."""
+    doc = yamlrocks.loads("m:\n  <<: !!str\n  a: 1\n", option=RT)
+    assert doc["m"].keys() == list(doc.to_dict()["m"]) == ["<<", "a"]
+    assert len(doc["m"]) == 2
+    untagged = yamlrocks.loads("m:\n  <<:\n  a: 1\n", option=RT)
+    assert untagged["m"].keys() == ["a"]
+
+
+def test_a_view_through_a_key_made_an_alias_goes_stale():
+    """A view taken through a key that `make_alias` then rewrites does not write elsewhere."""
+    doc = yamlrocks.loads("seed: &k b\n&old a: {x: 1}\n", option=RT)
+    view = doc["a"]
+    doc.anchors["old"][0].make_alias("k")
+    with pytest.raises(KeyError, match="stale view"):
+        view["x"] = 2
+    assert doc.to_yaml() == b"seed: &k b\n*k : {x: 1}\n"
+
+
 # -- Iteration and the mapping protocol ---------------------------------------------
 
 

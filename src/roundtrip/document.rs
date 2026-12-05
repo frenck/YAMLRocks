@@ -27,12 +27,10 @@ use super::ast::{
 };
 use super::emit;
 use super::emit::{emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with};
-use super::key::{
-    has_literal_merge_string, last_merge, reads_as_str, str_addresses_merge, KeyId, KeyStep,
-};
+use super::key::{reads_as_str, KeyId, KeyStep};
 use super::value::{
-    assigned_scalar, is_ast_merge_key, mapping_has_merge_key, node_to_python_key,
-    node_to_python_with, python_to_node, ObjectCache, ScalarTarget,
+    assigned_scalar, is_ast_merge_key, is_literal_merge_key_text, mapping_has_merge_key,
+    node_to_python_key, node_to_python_with, python_to_node, ObjectCache, ScalarTarget,
 };
 use crate::encode::NullStyle;
 use crate::include::ROOT_FILE_ID;
@@ -2720,7 +2718,7 @@ impl<'k> KnownKey<'k> {
     /// The position of the pair of `pairs` this key addresses: the last one
     /// with this key, the one `to_dict()` keeps. A mapping with no literal
     /// `<<` key is looked up by `"<<"` at its last merge directive, so
-    /// `doc["<<"]` keeps reaching `<<: *base` (see [`last_merge`]).
+    /// `doc["<<"]` keeps reaching `<<: *base` (see [`last_merge_directive`]).
     ///
     /// This is the hot loop of every lookup: a key spelled differently is
     /// ruled out on its text alone, and only an alias key costs more.
@@ -2736,9 +2734,11 @@ impl<'k> KnownKey<'k> {
                 .iter()
                 .rposition(|(key_node, _)| self.matches_entry(key_node, reading, anchors)),
         };
+        // No key reads as the string, so `"<<"` falls back to the last merge
+        // directive.
         own.or_else(|| match self {
-            Self::Text(text) => last_merge(pairs, text, reading),
-            Self::Id(_) => None,
+            Self::Text("<<") => last_merge_directive(pairs, reading, anchors),
+            _ => None,
         })
     }
 
@@ -2784,7 +2784,7 @@ impl<'k> KnownKey<'k> {
     ) -> Vec<usize> {
         let merge = Self::Id(KeyId::Merge);
         let known = match self {
-            Self::Text(text) if str_addresses_merge(pairs, text, reading) => &merge,
+            Self::Text("<<") if !has_literal_merge_string(pairs, reading, anchors) => &merge,
             known => known,
         };
 
@@ -2819,12 +2819,13 @@ impl<'k> KeyLookup<'k> {
         // A merge directive converts to the string `<<` too. Next to a literal
         // `<<` key it is not that key, as an exact `str` finds it (see
         // `KnownKey::last_in`), so it is no candidate; without one it is.
-        let merges_are_candidates = !has_literal_merge_string(pairs, reading);
+        let merges_are_candidates = !has_literal_merge_string(pairs, reading, anchors);
+        let merge = KnownKey::Id(KeyId::Merge);
         let own_keys = pairs
             .iter()
             .enumerate()
             .filter(|(_, (key_node, _))| {
-                merges_are_candidates || !KeyId::Merge.matches(key_node, reading)
+                merges_are_candidates || !merge.matches_entry(key_node, reading, anchors)
             })
             .map(|(position, (key_node, _))| (position, key_node));
         let explicit = object_keys(py, own_keys, reading, anchors)?;
@@ -2843,6 +2844,31 @@ impl<'k> KeyLookup<'k> {
 
         Ok(Self::Object(ObjectKeys { explicit, merged }))
     }
+}
+
+/// Whether a key of `pairs` reads as the literal string `<<` (an alias key as
+/// its definition), which a lookup by `"<<"` then addresses instead of any
+/// merge directive.
+fn has_literal_merge_string(
+    pairs: &[(YamlNode, YamlNode)],
+    reading: Reading,
+    anchors: &AnchorMap<'_>,
+) -> bool {
+    KnownKey::last_text_in("<<", pairs, reading, anchors).is_some()
+}
+
+/// The position of the last merge directive of `pairs`, an alias key
+/// (`*k : v` with `&k <<`) included: a mapping with no literal `<<` key is
+/// looked up by `"<<"` there, so `doc["<<"]` keeps reaching `<<: *base`.
+fn last_merge_directive(
+    pairs: &[(YamlNode, YamlNode)],
+    reading: Reading,
+    anchors: &AnchorMap<'_>,
+) -> Option<usize> {
+    let merge = KnownKey::Id(KeyId::Merge);
+    pairs
+        .iter()
+        .rposition(|(key_node, _)| merge.matches_entry(key_node, reading, anchors))
 }
 
 /// Convert the scalar and null keys among `keys` to Python, keeping each
@@ -4139,12 +4165,29 @@ impl MappingEntry<'_> {
     }
 }
 
+/// Where an entry ranks among the entries with its key: the one with the
+/// lowest rank is the one `to_dict()` reads.
+///
+/// The walk reaches each mapping once, in the order `to_dict()` flattens
+/// them, and numbers it. A mapping's own keys outrank everything its merges
+/// bring in, which the walk reaches after it, and an earlier merge outranks
+/// a later one. Within one mapping the last repeat of a key wins.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    /// The number of the mapping the entry is written in.
+    mapping: usize,
+    /// How many pairs of that mapping come after the entry.
+    from_end: usize,
+}
+
 /// The entries of a mapping being read, with their keys indexed so a later
-/// entry finds the one it replaces or gives way to.
+/// entry finds the one it outranks or gives way to.
 struct Entries<'a, 'py> {
     /// Each entry's key, to its position in `list`.
     positions: Bound<'py, PyDict>,
     list: Vec<MappingEntry<'a>>,
+    /// The rank of each entry of `list`.
+    ranks: Vec<Rank>,
 }
 
 impl<'a, 'py> Entries<'a, 'py> {
@@ -4152,44 +4195,65 @@ impl<'a, 'py> Entries<'a, 'py> {
         Self {
             positions: PyDict::new(py),
             list: Vec::new(),
+            ranks: Vec::new(),
         }
     }
 
-    /// Add `entry`, or let it replace the value of an entry with an equal
-    /// key, as an explicit key overwrites in `to_dict()`.
-    fn set(&mut self, entry: MappingEntry<'a>) -> PyResult<()> {
-        match self
+    /// Add `entry` where the walk first meets its key, or let it replace the
+    /// value of the entry it outranks there.
+    fn offer(&mut self, entry: MappingEntry<'a>, rank: Rank) -> PyResult<()> {
+        let Some(position) = self
             .positions
             .get_item(entry.key.bind(self.positions.py()))?
-        {
-            Some(position) => {
-                let kept = &mut self.list[position.extract::<usize>()?];
-                kept.key_node = entry.key_node;
-                kept.value = entry.value;
-                kept.merged = entry.merged;
-            }
-            None => self.push(entry)?,
+        else {
+            self.push(entry, rank)?;
+            return Ok(());
+        };
+
+        let position = position.extract::<usize>()?;
+        if rank < self.ranks[position] {
+            let kept = &mut self.list[position];
+            kept.key_node = entry.key_node;
+            kept.value = entry.value;
+            kept.merged = entry.merged;
+            self.ranks[position] = rank;
         }
         Ok(())
     }
 
-    /// Add `entry` unless an entry with an equal key is already there, as a
-    /// merged key gives way in `to_dict()`.
-    fn set_default(&mut self, entry: MappingEntry<'a>) -> PyResult<()> {
-        if !self
-            .positions
-            .contains(entry.key.bind(self.positions.py()))?
-        {
-            self.push(entry)?;
-        }
-        Ok(())
-    }
-
-    fn push(&mut self, entry: MappingEntry<'a>) -> PyResult<()> {
+    fn push(&mut self, entry: MappingEntry<'a>, rank: Rank) -> PyResult<()> {
         self.positions
             .set_item(entry.key.bind(self.positions.py()), self.list.len())?;
         self.list.push(entry);
+        self.ranks.push(rank);
         Ok(())
+    }
+}
+
+/// What a merge source gives the mapping that merges it, besides its keys.
+struct SourceRead<'a> {
+    /// Whether all of it merged. What does not (a scalar) stays under the
+    /// `<<` key of the mapping merging it.
+    complete: bool,
+    /// The entry it has under the string `<<`, if any.
+    merge_key: Option<MappingEntry<'a>>,
+}
+
+impl SourceRead<'_> {
+    /// A source that merges completely and has no `<<` entry.
+    fn nothing() -> Self {
+        Self {
+            complete: true,
+            merge_key: None,
+        }
+    }
+
+    /// A copy of this read, sharing its Python keys.
+    fn clone_ref(&self, py: Python<'_>) -> Self {
+        Self {
+            complete: self.complete,
+            merge_key: self.merge_key.as_ref().map(|entry| entry.clone_ref(py)),
+        }
     }
 }
 
@@ -4197,132 +4261,211 @@ impl<'a, 'py> Entries<'a, 'py> {
 /// overwrites, a merge key (`<<`) brings in the keys it does not have yet,
 /// earlier merges first. Only keys are converted to Python; the values are
 /// the document's own nodes, so a merge of a large anchor expands nothing.
+///
+/// `to_dict()` flattens each merged mapping into a `dict` of its own and
+/// copies that into the mapping merging it, so a chain of mappings, each
+/// merging the one before, copies its keys over and over. This walk reaches
+/// each mapping once instead and meets each pair once: a key takes its place
+/// where the walk first meets it, as in the copies, and its value from the
+/// entry that ranks first (see [`Rank`]).
+///
+/// The `<<` key is the exception. A merge value that does not merge stays
+/// under it, but only where no explicit `"<<"` is (see
+/// `store_preserved_merge`), so each mapping works out its own `<<` entry
+/// and hands it to the mapping merging it.
 struct EntryReader<'a, 'm, 'py> {
     py: Python<'py>,
     schema: Schema,
     resolve_timestamps: bool,
     anchors: &'m AnchorMap<'a>,
     cache: ObjectCache,
-    /// What each merge source read so far brought in, and whether all of it
-    /// merged, by the source node. A source merged again, from another
-    /// mapping or another merge list, gives what it gave the first time, so
-    /// it is read once.
-    sources: HashMap<*const YamlNode, (Vec<MappingEntry<'a>>, bool)>,
-    /// The merge sources being read right now, innermost last.
+    entries: Entries<'a, 'py>,
+    /// How many mappings the walk has reached.
+    reached: usize,
+    /// Where the `<<` key sits in `entries`, once the walk meets it.
+    merge_key_at: Option<usize>,
+    /// What each merge source read so far gave, by the source node. A source
+    /// merged again, from another mapping or another merge list, has nothing
+    /// new to give, so it is read once.
+    sources: HashMap<*const YamlNode, SourceRead<'a>>,
+    /// The merge sources being read right now.
     in_progress: std::collections::HashSet<*const YamlNode>,
 }
 
 impl<'a, 'py> EntryReader<'a, '_, 'py> {
     /// The entries of the mapping `pairs`, in `to_dict()` order.
-    fn mapping(&mut self, pairs: &'a [(YamlNode, YamlNode)]) -> PyResult<Entries<'a, 'py>> {
-        let mut entries = Entries::new(self.py);
-        for (key_node, value) in pairs {
+    fn read(mut self, pairs: &'a [(YamlNode, YamlNode)]) -> PyResult<Vec<MappingEntry<'a>>> {
+        let merge_key = self.mapping(pairs)?;
+
+        let mut list = self.entries.list;
+        match (self.merge_key_at, merge_key) {
+            (Some(position), Some(entry)) => list[position] = entry,
+            (Some(position), None) => {
+                list.remove(position);
+            }
+            (None, Some(entry)) => list.push(entry),
+            (None, None) => {}
+        }
+        Ok(list)
+    }
+
+    /// Walk the mapping `pairs`, offering each of its own entries and reading
+    /// what its merges bring in. Returns its entry under the string `<<`.
+    fn mapping(&mut self, pairs: &'a [(YamlNode, YamlNode)]) -> PyResult<Option<MappingEntry<'a>>> {
+        let number = self.reached;
+        self.reached += 1;
+        // Only the mapping being read has entries of its own; the walk reaches
+        // every other one through a merge.
+        let merged = number > 0;
+
+        let mut merge_key: Option<MappingEntry<'a>> = None;
+        // Whether `merge_key` holds a merge value kept because it did not
+        // merge, rather than an explicit `"<<"` key.
+        let mut preserved = false;
+        for (index, (key_node, value)) in pairs.iter().enumerate() {
             if !is_ast_merge_key(key_node, self.anchors) {
-                entries.set(self.entry(key_node, value)?)?;
+                let entry = self.entry(key_node, value, merged)?;
+                if !self.is_merge_string(key_node) {
+                    let rank = Rank {
+                        mapping: number,
+                        from_end: pairs.len() - index,
+                    };
+                    self.entries.offer(entry, rank)?;
+                    continue;
+                }
+
+                // An explicit `"<<"` overwrites, and is plain data, so a
+                // later merge that does not merge leaves it be.
+                self.place_merge_key(&entry)?;
+                merge_key = Some(entry);
+                if preserved && is_literal_merge_key_text(key_node, self.anchors) {
+                    preserved = false;
+                }
                 continue;
             }
 
-            let mut brought_in = Entries::new(self.py);
-            let complete = self.merge_source(value, &mut brought_in)?;
-            for mut entry in brought_in.list {
-                entry.merged = true;
-                entries.set_default(entry)?;
+            let source = self.merge_source(value)?;
+            if merge_key.is_none() {
+                merge_key = source.merge_key;
             }
 
-            // What does not merge (a scalar) stays under the `<<` key itself,
-            // as `to_dict()` keeps it.
-            if !complete {
-                entries.set(self.entry(key_node, value)?)?;
+            // What does not merge stays under the `<<` key itself, unless an
+            // explicit `"<<"` is there. A later directive that does not merge
+            // either takes it over, the one item access reads.
+            if !source.complete {
+                let entry = self.entry(key_node, value, merged)?;
+                self.place_merge_key(&entry)?;
+                if preserved || merge_key.is_none() {
+                    merge_key = Some(entry);
+                    preserved = true;
+                }
             }
         }
-        Ok(entries)
+        Ok(merge_key)
     }
 
-    /// Add the entries the merge value `source` brings in to `into`. Returns
-    /// whether all of it merged.
-    fn merge_source(
-        &mut self,
-        source: &'a YamlNode,
-        into: &mut Entries<'a, 'py>,
-    ) -> PyResult<bool> {
+    /// Read what the merge value `source` gives, once per source node.
+    fn merge_source(&mut self, source: &'a YamlNode) -> PyResult<SourceRead<'a>> {
         // An alias only names its source; the definition is what is read.
         let source = match &source.kind {
             YamlNodeKind::Alias(_) => match self.anchors.definition(source) {
                 Some(definition) => definition,
                 // An alias that refers to nothing reads as null, which merges
                 // nothing.
-                None => return Ok(true),
+                None => return Ok(SourceRead::nothing()),
             },
             _ => source,
         };
 
         let address = std::ptr::from_ref(source);
-        if let Some((entries, complete)) = self.sources.get(&address) {
-            let complete = *complete;
-            let entries: Vec<_> = entries
-                .iter()
-                .map(|entry| entry.clone_ref(self.py))
-                .collect();
-            for entry in entries {
-                into.set_default(entry)?;
-            }
-            return Ok(complete);
+        if let Some(read) = self.sources.get(&address) {
+            return Ok(read.clone_ref(self.py));
         }
 
         // A source that is being read already, one merging itself, has
         // nothing to add to what it is giving.
         if !self.in_progress.insert(address) {
-            return Ok(true);
+            return Ok(SourceRead::nothing());
         }
-        let mut brought_in = Entries::new(self.py);
         // Recurses once per merge level over attacker-controlled depth.
-        let complete = crate::stack::guard(|| self.read_source(source, &mut brought_in));
+        let read = crate::stack::guard(|| self.read_source(source));
         self.in_progress.remove(&address);
-        let complete = complete?;
+        let read = read?;
 
-        for entry in &brought_in.list {
-            into.set_default(entry.clone_ref(self.py))?;
-        }
-        self.sources.insert(address, (brought_in.list, complete));
-        Ok(complete)
+        self.sources.insert(address, read.clone_ref(self.py));
+        Ok(read)
     }
 
-    /// Add the entries the merge source `source`, which is no alias, brings
-    /// in to `into`. Returns whether all of it merged.
-    fn read_source(&mut self, source: &'a YamlNode, into: &mut Entries<'a, 'py>) -> PyResult<bool> {
+    /// Read what the merge source `source`, which is no alias, gives.
+    fn read_source(&mut self, source: &'a YamlNode) -> PyResult<SourceRead<'a>> {
         match &source.kind {
-            YamlNodeKind::Mapping(pairs) => {
-                for entry in self.mapping(pairs)?.list {
-                    into.set_default(entry)?;
-                }
-                Ok(true)
-            }
+            YamlNodeKind::Mapping(pairs) => Ok(SourceRead {
+                complete: true,
+                merge_key: self.mapping(pairs)?,
+            }),
             YamlNodeKind::Sequence(items) => {
-                let mut complete = true;
+                let mut read = SourceRead::nothing();
                 for item in items {
-                    complete &= self.merge_source(item, into)?;
+                    let item = self.merge_source(item)?;
+                    read.complete &= item.complete;
+                    if read.merge_key.is_none() {
+                        read.merge_key = item.merge_key;
+                    }
                 }
-                Ok(complete)
+                Ok(read)
             }
             // A scalar does not merge, and stays under `<<`, unless it reads as
-            // null (`<<: ~`), which merges nothing.
-            YamlNodeKind::Scalar(..) => {
+            // null (`<<: ~`, an empty `<<:`), which merges nothing. A tag can
+            // make an empty value something else (`<<: !!str` is "").
+            YamlNodeKind::Scalar(..) | YamlNodeKind::Null => {
                 let reading = Reading {
                     schema: self.schema,
                     resolve_timestamps: self.resolve_timestamps,
                 };
-                Ok(KeyId::of(source, reading) == Some(KeyId::Null))
+                Ok(SourceRead {
+                    complete: KeyId::of(source, reading) == Some(KeyId::Null),
+                    merge_key: None,
+                })
             }
             // [`merge_source`](Self::merge_source) reads an alias as its
-            // definition, and a null merges nothing.
-            YamlNodeKind::Alias(_) | YamlNodeKind::Null => Ok(true),
+            // definition.
+            YamlNodeKind::Alias(_) => Ok(SourceRead::nothing()),
         }
+    }
+
+    /// Whether the key `key_node` of an explicit pair reads as the string
+    /// `<<` (an alias key as its definition).
+    fn is_merge_string(&self, key_node: &YamlNode) -> bool {
+        let reading = Reading {
+            schema: self.schema,
+            resolve_timestamps: self.resolve_timestamps,
+        };
+        KnownKey::Text("<<").matches_entry(key_node, reading, self.anchors)
+    }
+
+    /// Give the `<<` key its place, where the walk first meets it. Which
+    /// entry it holds is settled once the walk is done.
+    fn place_merge_key(&mut self, entry: &MappingEntry<'a>) -> PyResult<()> {
+        if self.merge_key_at.is_none() {
+            self.merge_key_at = Some(self.entries.list.len());
+            let rank = Rank {
+                mapping: 0,
+                from_end: 0,
+            };
+            self.entries.push(entry.clone_ref(self.py), rank)?;
+        }
+        Ok(())
     }
 
     /// The entry of the pair `key_node: value`. Its key is converted the way
     /// `to_dict()` converts it: a scalar as it reads, a collection key as a
     /// tuple, the one form a `dict` can be keyed by.
-    fn entry(&mut self, key_node: &'a YamlNode, value: &'a YamlNode) -> PyResult<MappingEntry<'a>> {
+    fn entry(
+        &mut self,
+        key_node: &'a YamlNode,
+        value: &'a YamlNode,
+        merged: bool,
+    ) -> PyResult<MappingEntry<'a>> {
         let key = node_to_python_key(
             self.py,
             key_node,
@@ -4336,7 +4479,7 @@ impl<'a, 'py> EntryReader<'a, '_, 'py> {
             key,
             key_node,
             value,
-            merged: false,
+            merged,
         })
     }
 }
@@ -4348,16 +4491,19 @@ fn mapping_entries<'a>(
     reading: Reading,
     anchors: &AnchorMap<'a>,
 ) -> PyResult<Vec<MappingEntry<'a>>> {
-    let mut reader = EntryReader {
+    let reader = EntryReader {
         py,
         schema: reading.schema,
         resolve_timestamps: reading.resolve_timestamps,
         anchors,
         cache: HashMap::new(),
+        entries: Entries::new(py),
+        reached: 0,
+        merge_key_at: None,
         sources: HashMap::new(),
         in_progress: std::collections::HashSet::new(),
     };
-    Ok(reader.mapping(pairs)?.list)
+    reader.read(pairs)
 }
 
 /// The node a view or cursor reads, found under the borrow of its document by
@@ -4860,6 +5006,8 @@ fn lookup_item(
         ))
     };
     let index = index_of(key)?.ok_or_else(not_an_index)?;
+    let this = read_unchanged(slf, revision)?;
+
     // A negative index counts from the last document, as in a `list`, and
     // one too large for an `i64` is past either end.
     let idx = index
@@ -4867,7 +5015,6 @@ fn lookup_item(
         .ok()
         .and_then(|index| position_of(index, documents))
         .ok_or_else(|| LookupFailure::Missing(index_out_of_range()))?;
-    let this = read_unchanged(slf, revision)?;
     let node = this
         .nodes
         .get(idx)
@@ -5189,6 +5336,7 @@ mod tests {
             id: KeyId::Str(name.to_owned()),
             reading: Reading::default(),
             origin: None,
+            alias_key: false,
         })
     }
 

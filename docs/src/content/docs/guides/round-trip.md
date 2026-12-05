@@ -143,8 +143,10 @@ When a mapping repeats a key, the last entry wins, the same one `loads()` keeps.
 
 This covers scalar and null keys, and an alias used as a key: `*k : 1` with
 `&k a` is the key `"a"`, as it is in `to_dict()`. A collection used as a key
-(`? [a]`, which `to_dict()` gives as the tuple `('a',)`) shows up in
-`to_dict()`, but `doc[...]` cannot address it.
+(`? [a]`) is the exception. `keys()` and `items()` list it as the tuple
+`to_dict()` keys it by, `('a',)`, but `doc[("a",)]` cannot address it. A
+collection under such a key comes back from `items()` and `values()` as a plain
+snapshot, not a live view, so a change to it is not written back.
 
 A quoted `"<<"` is the string `<<`, while a plain `<<` (or a key tagged
 `!!merge`) is a merge directive, so `doc["<<"]` reaches the literal key when the

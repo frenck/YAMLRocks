@@ -396,3 +396,21 @@ def test_keys_values_and_items_need_a_single_document():
     for method in ("keys", "values", "items"):
         with pytest.raises(TypeError, match="single mapping document"):
             getattr(doc, method)()
+
+
+def test_an_index_that_edits_the_stream_fails_the_read():
+    """An `__index__` that deletes a document fails `get()` rather than reporting a miss."""
+    stream = yamlrocks.loads(b"a: 1\n---\nb: 2\n", option=RT)
+
+    class Index:
+        """An index that deletes the first document while it converts."""
+
+        def __index__(self):
+            del stream[0]
+            return 2
+
+        def __hash__(self):
+            return 1
+
+    with pytest.raises(RuntimeError, match="changed"):
+        stream.get(Index(), "fallback")

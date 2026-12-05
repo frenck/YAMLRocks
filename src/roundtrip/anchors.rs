@@ -1412,6 +1412,7 @@ mod tests {
             id: KeyId::Str(name.to_owned()),
             reading: reading(),
             origin: None,
+            alias_key: false,
         }
     }
     fn key(name: &str) -> PathSeg {

@@ -1275,6 +1275,23 @@ impl<'a> AnchorMap<'a> {
             .is_none_or(|expansion| expansion.whole)
     }
 
+    /// Take `nodes` from the budget every expansion of this map draws from,
+    /// for a read that repeats what aliases point at without expanding them.
+    /// `false` once the budget is used up.
+    pub(crate) fn spend(&self, nodes: usize) -> bool {
+        let mut limits = self.limits.borrow_mut();
+        match limits.nodes_left.checked_sub(nodes) {
+            Some(left) => {
+                limits.nodes_left = left;
+                true
+            }
+            None => {
+                limits.nodes_left = 0;
+                false
+            }
+        }
+    }
+
     /// The anchored node the alias node `alias` refers to, as it is written
     /// in the document. Unlike [`resolve`](Self::resolve) this expands
     /// nothing, so a read that only needs the definition's shape (the keys a

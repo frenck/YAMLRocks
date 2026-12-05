@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -703,7 +704,7 @@ impl YAMLRocksDocument {
 
         // A node no cursor path reaches (one inside a collection used as a
         // key) cannot be located, as a missing one cannot.
-        let place = match found {
+        let place = match found.take() {
             Some(child) => match contents.place_of(child) {
                 Ok(place) => place,
                 Err(_) => return Ok(None),
@@ -713,6 +714,9 @@ impl YAMLRocksDocument {
                 merged: false,
             },
         };
+        // Empty by now, but its type borrows the document and frees a `<<`
+        // value on drop, so it has to go before the borrow does.
+        drop(found);
         drop(contents);
         drop(this);
 
@@ -4599,27 +4603,49 @@ fn merges_completely(source: &YamlNode, reading: Reading) -> bool {
 
 /// A value `to_dict()` keeps under `<<` for a merge value that did not merge,
 /// in document nodes: a node as written, or a list it built of such values.
+///
+/// The lists are shared, never copied: a merge list an alias repeats is read
+/// once, and every place that repeats it holds the same list. Aliases can
+/// repeat a list exponentially often (`a2: [*a1, *a1]`), so a copy each time
+/// would build what `to_dict()` builds just to tell which keys a mapping has.
+/// Only [`to_python`](Self::to_python) spells it out, and pays for that from
+/// the read's alias budget.
 #[derive(Clone)]
 enum Kept<'a> {
     Node(&'a YamlNode),
-    List(Vec<Kept<'a>>),
+    /// A list of these values.
+    List(Rc<Vec<Kept<'a>>>),
+    /// The list `to_dict()` collects several kept values into: the items of
+    /// each part, flattened one level, in order.
+    Collected(Rc<Vec<Kept<'a>>>),
+}
+
+/// Lists nest as deep as merge lists do, which the input controls, so they
+/// are freed one at a time instead of recursing.
+impl Drop for Kept<'_> {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        self.release_into(&mut pending);
+        while let Some(mut kept) = pending.pop() {
+            kept.release_into(&mut pending);
+        }
+    }
 }
 
 impl<'a> Kept<'a> {
-    /// The items this value adds to the list `to_dict()` collects several
-    /// kept values into: a list's items, flattened one level, or the value
-    /// itself.
-    fn into_items(self, anchors: &AnchorMap<'a>) -> Vec<Kept<'a>> {
-        match self {
-            Kept::List(items) => items,
-            Kept::Node(node) => match &resolved(node, anchors).kind {
-                YamlNodeKind::Sequence(items) => items.iter().map(Kept::Node).collect(),
-                _ => vec![Kept::Node(node)],
-            },
+    /// Move the items of this value's list into `pending`, when nothing else
+    /// shares the list, so dropping this value no longer drops them.
+    fn release_into(&mut self, pending: &mut Vec<Kept<'a>>) {
+        if let Kept::List(items) | Kept::Collected(items) = self {
+            if let Ok(items) = Rc::try_unwrap(std::mem::take(items)) {
+                pending.extend(items);
+            }
         }
     }
 
-    /// This value as plain Python, the way `to_dict()` gives it.
+    /// This value as plain Python, the way `to_dict()` gives it. Each item it
+    /// spells out is charged to the alias budget of `anchors`, so a list that
+    /// aliases repeat past it is refused instead of filling memory.
     fn to_python(
         &self,
         py: Python<'_>,
@@ -4636,11 +4662,81 @@ impl<'a> Kept<'a> {
             ),
             Kept::List(items) => {
                 let list = PyList::empty(py);
-                for item in items {
-                    list.append(item.to_python(py, reading, anchors)?)?;
+                for item in items.iter() {
+                    list.append(item.item_to_python(py, reading, anchors)?)?;
                 }
                 Ok(list.into_any().unbind())
             }
+            Kept::Collected(parts) => {
+                let list = PyList::empty(py);
+                for part in parts.iter() {
+                    part.append_items(&list, py, reading, anchors)?;
+                }
+                Ok(list.into_any().unbind())
+            }
+        }
+    }
+
+    /// Append the items this value adds to a collected list: a list's items,
+    /// flattened one level, or the value itself.
+    fn append_items(
+        &self,
+        list: &Bound<'_, PyList>,
+        py: Python<'_>,
+        reading: Reading,
+        anchors: &AnchorMap<'a>,
+    ) -> PyResult<()> {
+        match self {
+            Kept::Node(node) => match &resolved(node, anchors).kind {
+                YamlNodeKind::Sequence(items) => {
+                    for item in items {
+                        list.append(Kept::Node(item).item_to_python(py, reading, anchors)?)?;
+                    }
+                }
+                _ => list.append(self.item_to_python(py, reading, anchors)?)?,
+            },
+            Kept::List(items) => {
+                for item in items.iter() {
+                    list.append(item.item_to_python(py, reading, anchors)?)?;
+                }
+            }
+            Kept::Collected(parts) => {
+                for part in parts.iter() {
+                    part.append_items(list, py, reading, anchors)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One item of a list, charged to the alias budget. Lists nest as deep
+    /// as merge lists do, which the input controls.
+    fn item_to_python(
+        &self,
+        py: Python<'_>,
+        reading: Reading,
+        anchors: &AnchorMap<'a>,
+    ) -> PyResult<Py<PyAny>> {
+        if !anchors.spend(1) {
+            let span = self.first_node().map(|node| node.span).unwrap_or_default();
+            return Err(crate::ffi::errors::decode_error(
+                py,
+                &crate::decode::too_many_nodes(span),
+                None,
+            ));
+        }
+        crate::stack::guard(|| self.to_python(py, reading, anchors))
+    }
+
+    /// The first node this value holds, to say where an error is.
+    fn first_node(&self) -> Option<&'a YamlNode> {
+        let mut kept = self;
+        loop {
+            kept = match kept {
+                Kept::Node(node) => return Some(node),
+                Kept::List(items) => items.first()?,
+                Kept::Collected(parts) => parts.first()?,
+            };
         }
     }
 }
@@ -4757,12 +4853,22 @@ impl<'a, 'm> MergeStringReader<'a, 'm> {
             if preserved {
                 let collected = entry.take().map(|entry| {
                     let (key, value) = (entry.key, entry.value);
-                    let mut items = entry.into_kept().into_items(self.anchors);
-                    items.extend(leftover.into_items(self.anchors));
+                    // The parts are flattened only when the value is read; a
+                    // list collected here is this mapping's alone, so it
+                    // grows in place.
+                    let mut kept = entry.into_kept();
+                    let mut parts = match &mut kept {
+                        Kept::Collected(parts) => Rc::unwrap_or_clone(std::mem::take(parts)),
+                        _ => Vec::new(),
+                    };
+                    if parts.is_empty() {
+                        parts.push(kept);
+                    }
+                    parts.push(leftover);
                     MergeEntry {
                         key,
                         value,
-                        kept: Some(Kept::List(items)),
+                        kept: Some(Kept::Collected(Rc::new(parts))),
                     }
                 });
                 entry = collected;
@@ -4830,7 +4936,7 @@ impl<'a, 'm> MergeStringReader<'a, 'm> {
                 } else if whole {
                     Some(Kept::Node(source))
                 } else {
-                    Some(Kept::List(leftovers))
+                    Some(Kept::List(Rc::new(leftovers)))
                 };
                 SourceMergeString { entry, leftover }
             }

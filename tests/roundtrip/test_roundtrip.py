@@ -1447,6 +1447,79 @@ def test_a_merged_merge_string_view_goes_stale_when_its_key_becomes_an_alias():
     assert doc["m"]["<<"]["x"] == 1
 
 
+# Each level repeats the last one twice, so the scalar `x` the first merge list
+# keeps is repeated 2**39 times under `m`'s `<<`. Building that just to know
+# which keys `m` has aborted the interpreter. Run in a subprocess, so a
+# regression fails this test instead of taking pytest down with it.
+_MERGE_LEFTOVER_BOMB = """
+import yamlrocks
+lines = ["a0: &a0 [x, {}]"]
+lines += [f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]" for i in range(1, 40)]
+lines += ["m: {<<: *a39, k: 1}"]
+doc = yamlrocks.loads("\\n".join(lines) + "\\n", option=yamlrocks.OPT_ROUND_TRIP)
+m = doc["m"]
+assert len(m) == 2
+assert m.keys() == ["<<", "k"]
+assert m["k"] == m.get("k") == doc.node["m"]["k"].value == 1
+assert "<<" in m
+assert doc.locate(["m", "<<"]) is None
+for read in (lambda: m["<<"], m.items, m.values):
+    try:
+        read()
+    except yamlrocks.YAMLRocksParseError as error:
+        assert "too many nodes" in str(error)
+    else:
+        raise AssertionError("the '<<' value was built")
+print("OK")
+"""
+
+
+def test_a_merge_list_aliases_repeat_reads_its_keys_without_building_it():
+    """Keys of a mapping whose `<<` keeps an alias-repeated list read without building it."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _MERGE_LEFTOVER_BOMB], capture_output=True, timeout=60
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK"
+
+
+# Every level keeps the one before inside a list of its own, so the `<<` value
+# nests 20,000 lists deep; reading and freeing it must not recurse that deep.
+_MERGE_LEFTOVER_DEEP = """
+import threading, yamlrocks
+lines = ["a0: &a0 [x, {}]"]
+lines += [f"a{i}: &a{i} [*a{i - 1}, {{}}]" for i in range(1, 20000)]
+lines += ["m: {<<: *a19999, k: 1}"]
+doc = yamlrocks.loads("\\n".join(lines) + "\\n", option=yamlrocks.OPT_ROUND_TRIP)
+def work():
+    assert len(doc["m"]) == 2
+    value = doc["m"]["<<"]
+    depth = 0
+    while isinstance(value, list):
+        value, depth = value[0], depth + 1
+    assert (value, depth) == ("x", 20000)
+threading.stack_size(256 * 1024)
+thread = threading.Thread(target=work)
+thread.start()
+thread.join()
+print("OK")
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
+def test_a_deeply_nested_merge_list_leftover_reads_on_a_small_stack():
+    """A `<<` value nested 20,000 lists deep reads and frees on a 256 KB thread stack."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _MERGE_LEFTOVER_DEEP], capture_output=True, timeout=60
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK"
+
+
 # -- Iteration and the mapping protocol ---------------------------------------------
 
 

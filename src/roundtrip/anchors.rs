@@ -11,7 +11,7 @@
 //! alone cannot say which node an alias refers to. [`AnchorIndex`] answers that
 //! per alias, and every read path resolves aliases through it.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use crate::key_text::Reading;
@@ -1162,6 +1162,21 @@ pub struct AnchorMap<'a> {
     /// definition, to that definition. A copy carries at most the anchor name,
     /// which for a redefined name does not say which definition it is.
     redefined_copies: RefCell<HashMap<*const YamlNode, DefinitionId>>,
+    /// What the `<<` merges of this read may still copy. Apart from the alias
+    /// budget: a merge copies what `loads()` copies too, so it is held to
+    /// the fast path's bound instead, and a document `loads()` takes is never
+    /// refused here for its merges.
+    merge_entries_left: MergeEntriesLeft,
+}
+
+/// The entries the `<<` merges of one read may still copy, starting at the
+/// fast path's [`MAX_NODES`](crate::decode::MAX_NODES).
+struct MergeEntriesLeft(Cell<usize>);
+
+impl Default for MergeEntriesLeft {
+    fn default() -> Self {
+        Self(Cell::new(crate::decode::MAX_NODES))
+    }
 }
 
 /// The part of an [`AnchorMap`] that is built on first use.
@@ -1285,18 +1300,18 @@ impl<'a> AnchorMap<'a> {
             .is_none_or(|expansion| expansion.whole)
     }
 
-    /// Take `nodes` from the budget every expansion of this map draws from,
-    /// for a read that repeats what aliases point at without expanding them.
-    /// `false` once the budget is used up.
-    pub(crate) fn spend(&self, nodes: usize) -> bool {
-        let mut limits = self.limits.borrow_mut();
-        match limits.nodes_left.checked_sub(nodes) {
+    /// Take `entries` from the budget the `<<` merges of this read copy
+    /// from, for a read that repeats what aliases point at without expanding
+    /// them. `false` once the budget is used up.
+    pub(crate) fn spend_on_merges(&self, entries: usize) -> bool {
+        let left = self.merge_entries_left.0.get();
+        match left.checked_sub(entries) {
             Some(left) => {
-                limits.nodes_left = left;
+                self.merge_entries_left.0.set(left);
                 true
             }
             None => {
-                limits.nodes_left = 0;
+                self.merge_entries_left.0.set(0);
                 false
             }
         }

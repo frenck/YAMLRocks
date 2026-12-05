@@ -194,7 +194,10 @@ fn node_to_python_cached_inner(
                         // Fold the merge value's keys in, keeping any explicit
                         // key already set. A non-mergeable value stays under the
                         // literal `<<`, as the fast path preserves it.
-                        if let Some(preserve) = merge_converted_into(&dict, py_val.bind(py))? {
+                        let budget = MergeBudget { anchors, at: val };
+                        if let Some(preserve) =
+                            merge_converted_into(&dict, py_val.bind(py), Some(budget))?
+                        {
                             let py_key = node_to_python_key(
                                 py,
                                 key,
@@ -314,7 +317,63 @@ pub(crate) fn mapping_has_merge_key(
 ///
 /// `dict.contains` uses Python equality, so a key already present under any
 /// spelling is not overwritten.
+///
+/// With a `budget`, what the merge copies of what aliases bring in is charged
+/// to it up front, as the fast path charges the copies an alias makes (see
+/// [`MergeBudget`]). Without one, the caller bounds the merge another way.
 pub(crate) fn merge_converted_into<'py>(
+    dict: &Bound<'py, PyDict>,
+    source: &Bound<'py, PyAny>,
+    budget: Option<MergeBudget<'_, '_>>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if let Some(budget) = budget {
+        let aliased = aliased_merge_size(budget.at, source, &mut HashMap::new());
+        budget.charge(source.py(), aliased)?;
+    }
+
+    merge_unbudgeted(dict, source)
+}
+
+/// The entries merging `value`, converted from the `<<` value `node`, reads
+/// of what aliases bring in: the [`merge_size`] of every alias in a merge
+/// list as written, or of the whole value when it is one.
+///
+/// What is written out is not counted. It is no larger than the input, and a
+/// mapping, even one built by merges of its own, is converted once and so
+/// merged once per place the input names it. Only an alias repeats a value
+/// without writing it again. A value a tag handler gave back in another shape
+/// than written is counted whole, as nothing says what it repeats.
+fn aliased_merge_size(
+    node: &YamlNode,
+    value: &Bound<'_, PyAny>,
+    sizes: &mut HashMap<*mut pyo3::ffi::PyObject, usize>,
+) -> usize {
+    match &node.kind {
+        YamlNodeKind::Alias(_) => merge_size(value, sizes),
+        YamlNodeKind::Sequence(items) => match value.cast::<PyList>() {
+            Ok(list) if list.len() == items.len() => {
+                // Merge lists nest as deep as the input does.
+                crate::stack::guard(|| {
+                    items
+                        .iter()
+                        .zip(list.iter())
+                        .fold(0usize, |size, (item, value)| {
+                            size.saturating_add(aliased_merge_size(item, &value, sizes))
+                        })
+                })
+            }
+            _ => merge_size(value, sizes),
+        },
+        YamlNodeKind::Mapping(_) if value.is_instance_of::<PyDict>() => 0,
+        _ if value.is_instance_of::<PyDict>() || value.is_instance_of::<PyList>() => {
+            merge_size(value, sizes)
+        }
+        _ => 0,
+    }
+}
+
+/// [`merge_converted_into`], once the merge is paid for.
+fn merge_unbudgeted<'py>(
     dict: &Bound<'py, PyDict>,
     source: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
@@ -332,19 +391,98 @@ pub(crate) fn merge_converted_into<'py>(
         }
         Ok(None)
     } else if let Ok(list) = source.cast::<PyList>() {
-        let leftover = PyList::empty(source.py());
-        for item in list.iter() {
-            if let Some(unmerged) = merge_converted_into(dict, &item)? {
-                leftover.append(unmerged)?;
+        // Merge lists nest as deep as the input does.
+        crate::stack::guard(|| {
+            let leftover = PyList::empty(source.py());
+            for item in list.iter() {
+                if let Some(unmerged) = merge_unbudgeted(dict, &item)? {
+                    leftover.append(unmerged)?;
+                }
             }
-        }
-        if leftover.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(leftover.into_any()))
-        }
+
+            if leftover.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(leftover.into_any()))
+            }
+        })
     } else {
         Ok(Some(source.clone()))
+    }
+}
+
+/// The entries merging the `<<` value `source` reads: those of every mapping
+/// it merges and every merge list it goes through, counted once each time
+/// the value repeats them through aliases, as a copy of the value would hold
+/// them. `sizes` holds the size of each nested list counted so far, by
+/// address, so a repeated list is counted without going through it again, in
+/// time linear in the distinct objects. Only a list inside a list goes in,
+/// so the common merge list of mappings counts without allocating. Each list
+/// is reachable from `source`, so no address is reused meanwhile.
+fn merge_size(
+    source: &Bound<'_, PyAny>,
+    sizes: &mut HashMap<*mut pyo3::ffi::PyObject, usize>,
+) -> usize {
+    if let Ok(mapping) = source.cast::<PyDict>() {
+        return mapping.len();
+    }
+    let Ok(list) = source.cast::<PyList>() else {
+        return 0;
+    };
+
+    // Merge lists nest as deep as the input does.
+    crate::stack::guard(|| {
+        list.iter().fold(list.len(), |size, item| {
+            let item_size = match item.cast::<PyList>() {
+                Ok(nested) => match sizes.get(&nested.as_ptr()) {
+                    Some(&counted) => counted,
+                    None => {
+                        let counted = merge_size(&item, sizes);
+                        sizes.insert(nested.as_ptr(), counted);
+                        counted
+                    }
+                },
+                Err(_) => merge_size(&item, sizes),
+            };
+            size.saturating_add(item_size)
+        })
+    })
+}
+
+/// The budget merging a `<<` value draws from, and the value merged, to say
+/// where a refused one is.
+///
+/// A converted alias is the object of its definition, not a copy of it, so a
+/// `<<` value repeating something through aliases is small in memory. Merging
+/// it is not: each mapping it merges adds its entries to the mapping merging
+/// it, and what of a merge list does not merge is copied out, item by item,
+/// once per repeat. Where the fast path charges the copies an alias makes, a
+/// merge charges what it copies of what aliases bring in, to the same bound
+/// (see [`AnchorMap::spend_on_merges`]) and before it copies anything. So a
+/// value that repeats the same list again and again through aliases raises
+/// the alias bomb error at once instead of filling memory, and a document
+/// without aliases is never refused for its merges.
+#[derive(Clone, Copy)]
+pub(crate) struct MergeBudget<'r, 'a> {
+    /// The anchors of the read, which hold its merge budget.
+    pub(crate) anchors: &'r AnchorMap<'a>,
+    /// The `<<` value as written.
+    pub(crate) at: &'r YamlNode,
+}
+
+impl MergeBudget<'_, '_> {
+    /// Take `items` from the budget, or the alias bomb error once it is used
+    /// up.
+    fn charge(self, py: Python<'_>, items: usize) -> PyResult<()> {
+        if self.anchors.spend_on_merges(items) {
+            return Ok(());
+        }
+
+        Err(crate::ffi::errors::decode_error(
+            py,
+            &crate::decode::too_many_nodes(self.at.span),
+            None,
+        ))
     }
 }
 

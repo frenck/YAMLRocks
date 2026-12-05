@@ -9,7 +9,7 @@ use crate::roundtrip::anchors::AnchorMap;
 use crate::roundtrip::value::{
     is_ast_merge_key, is_literal_merge_key_text, key_is_collection, mapping_has_merge_key,
     merge_converted_into, node_to_python_cached, node_to_python_key, store_preserved_merge,
-    ObjectCache,
+    MergeBudget, ObjectCache,
 };
 use crate::roundtrip::{YamlNode, YamlNodeKind};
 use crate::scanner::ScalarStyle;
@@ -274,8 +274,11 @@ fn annotate_node_cached_inner(
                 // Apply a `<<` merge like the fast path, so annotated data reads
                 // the same as `loads()`. The merged-in entries keep their own
                 // annotations (they come from the source mapping's nodes).
+                // No budget: annotated mode holds the document to the
+                // decoder's data rules, which already bound what a merge can
+                // copy.
                 if has_merge && is_ast_merge_key(key, anchors) {
-                    if let Some(preserve) = merge_converted_into(dict, py_val.bind(py))? {
+                    if let Some(preserve) = merge_converted_into(dict, py_val.bind(py), None)? {
                         let py_key = annotate_node_cached(
                             py,
                             key,
@@ -509,12 +512,18 @@ fn node_to_python_with_tags_cached_inner(
     cache: &mut ObjectCache,
 ) -> PyResult<Py<PyAny>> {
     if let YamlNodeKind::Alias(_) = &node.kind {
-        let Some((definition, target)) = anchors.resolve(node) else {
+        // The cache first, as `to_dict()` does: an expansion is drawn from the
+        // read's alias budget, which a `<<` walk shares, and a converted
+        // definition needs none.
+        let Some(definition) = anchors.definition_id(node) else {
             return Ok(py.None());
         };
         if let Some(obj) = cache.get(&definition) {
             return Ok(obj.clone_ref(py));
         }
+        let Some((_, target)) = anchors.resolve(node) else {
+            return Ok(py.None());
+        };
         // See `annotate_node_cached_inner`: record the fallback object under its
         // definition, so a tag handler runs once per definition.
         let obj = node_to_python_with_tags_cached(py, target, schema, tags, anchors, cache)?;
@@ -546,7 +555,13 @@ fn node_to_python_with_tags_cached_inner(
                 let py_val =
                     node_to_python_with_tags_cached(py, val, schema, tags, anchors, cache)?;
                 if has_merge && is_ast_merge_key(key, anchors) {
-                    if let Some(preserve) = merge_converted_into(&dict, py_val.bind(py))? {
+                    // Charged as `to_dict()` charges it: unlike annotated
+                    // mode, a tag-resolving load is only held to the
+                    // decoder's data rules when it rejects complex keys.
+                    let budget = MergeBudget { anchors, at: val };
+                    if let Some(preserve) =
+                        merge_converted_into(&dict, py_val.bind(py), Some(budget))?
+                    {
                         let py_key =
                             node_to_python_with_tags_cached(py, key, schema, tags, anchors, cache)?;
                         store_preserved_merge(

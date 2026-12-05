@@ -21,8 +21,8 @@ use super::anchors::{
     path_precedes, AnchorIndex, AnchorMap, AnchorScope,
 };
 use super::ast::{
-    Comments, EmptyDocument, EmptyDocuments, HeadComment, IncludeSource, NodeStyle, YamlNode,
-    YamlNodeKind,
+    Comments, DocumentLayout, EmptyDocument, EmptyDocuments, HeadComment, IncludeSource, Included,
+    NodeStyle, YamlNode, YamlNodeKind,
 };
 use super::emit;
 use super::emit::{emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with};
@@ -37,6 +37,7 @@ use crate::encode::NullStyle;
 use crate::key_text::Reading;
 use crate::resolver::bigint::{self, Identity};
 use crate::resolver::{ResolvedValue, Schema};
+use crate::version::declared_version;
 
 /// A single step along a path into the AST: a mapping value (by key), a sequence
 /// element (by index), or a mapping *key node* itself.
@@ -927,14 +928,62 @@ impl YAMLRocksDocument {
         }
     }
 
-    /// How the document `path` addresses reads scalars, and so how a freshly
-    /// assigned one must be written into it.
+    /// How a scalar freshly assigned at `path` must be written, so that it
+    /// reads back as what was assigned. See [`Self::write_schema_at`].
     fn scalar_target_at(&self, path: &[PathSeg]) -> ScalarTarget {
         ScalarTarget {
             double_quotes: self.double_quotes,
-            schema: self.schema_at(path),
+            schema: self.write_schema_at(path),
             resolve_timestamps: self.resolve_timestamps,
         }
+    }
+
+    /// The schema a value written at `path` is quoted for.
+    ///
+    /// The document reads it under its own schema, included content too. But
+    /// a value written into included content lands in that file, which reads
+    /// on its own under its own `%YAML` directive, or the load's options
+    /// without one. Quoting is safe under either, so the value is quoted for
+    /// a 1.1 schema when any file along the path reads under one: `1:20` is
+    /// then quoted, and comes back a string both in this document and from
+    /// the file on its own.
+    fn write_schema_at(&self, path: &[PathSeg]) -> Schema {
+        let document_schema = self.schema_at(path);
+        if document_schema.is_yaml_11() {
+            return document_schema;
+        }
+        let Some(split) = split_document(&self.nodes, path) else {
+            return document_schema;
+        };
+        let options_schema = self.options_schema.unwrap_or(self.schema);
+
+        // The node the path ends at counts too: a value is written into it,
+        // or in its place, and quoting is safe either way.
+        let mut node = &split.document[0];
+        let mut path_nodes = vec![node];
+        for step in split.inner {
+            let child = match (&node.kind, step) {
+                (YamlNodeKind::Mapping(pairs), PathSeg::Key(key)) => {
+                    key.position(pairs).map(|at| &pairs[at].1)
+                }
+                (YamlNodeKind::Mapping(pairs), PathSeg::KeyNode(key)) => {
+                    key.position(pairs).map(|at| &pairs[at].0)
+                }
+                (YamlNodeKind::Sequence(items), PathSeg::Index(at)) => items.get(*at),
+                _ => None,
+            };
+            let Some(child) = child else {
+                break;
+            };
+            node = child;
+            path_nodes.push(node);
+        }
+
+        path_nodes
+            .into_iter()
+            .filter_map(|node| node.source.as_ref())
+            .find_map(|source| included_yaml_11_schema(source, options_schema))
+            .unwrap_or(document_schema)
     }
 
     /// Re-emit the document from the AST (used when modified or sourceless).
@@ -2130,6 +2179,42 @@ impl<'a> DocumentPath<'a, '_> {
     /// The node this path addresses, if it still exists.
     fn node(&self) -> Option<&'a YamlNode> {
         descend(self.document.first()?, self.inner)
+    }
+}
+
+/// A 1.1 schema one of the files an include directive read reads under on
+/// its own, if any does: under its own `%YAML` directive, or under
+/// `options_schema` without one. A file the content may come from counts,
+/// every one along a chain of includes and every document of a directory.
+fn included_yaml_11_schema(source: &IncludeSource, options_schema: Schema) -> Option<Schema> {
+    let own = |directives: &[String]| {
+        Some(options_schema.for_document(declared_version(directives)))
+            .filter(|schema| schema.is_yaml_11())
+    };
+
+    match source.included.as_deref() {
+        Some(Included::File(stream)) => own(&stream.directives).or_else(|| {
+            stream
+                .root_directive
+                .as_ref()
+                .and_then(|inner| included_yaml_11_schema(inner, options_schema))
+        }),
+        Some(Included::Directory(directory)) => directory
+            .members
+            .iter()
+            .flat_map(|member| &member.documents)
+            .find_map(|document| {
+                own(&document.stream.directives).or_else(|| match &document.layout {
+                    DocumentLayout::Merged { shell, .. } => shell
+                        .source
+                        .as_ref()
+                        .and_then(|inner| included_yaml_11_schema(inner, options_schema)),
+                    _ => None,
+                })
+            }),
+        // A plain include keeps nothing of its file's stream: no directive.
+        None if source.target_file_id.is_some() => own(&[]),
+        None => None,
     }
 }
 

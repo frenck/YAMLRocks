@@ -731,10 +731,12 @@ The re-emitted document is stamped with a `%YAML 1.2` directive so it declares
 itself upgraded and is read back as 1.2, not re-coerced. This is the gentle way
 to ease a configuration off the old schema without a reformat.
 
-With `OPT_INCLUDES`, each included file is upgraded the way it reads on its
-own: under its own `%YAML` directive, or as 1.1 without one, whatever the
-including file declares. `save()` rewrites a `%YAML 1.1` the file declares to
-`%YAML 1.2`, and leaves a file that declares no version without one. See
+With `OPT_INCLUDES`, included content follows the document that includes it:
+it is read, and so upgraded, under that document's schema. An included file's
+own `%YAML` directive is not honored for its content yet. `save()` rewrites a
+`%YAML 1.1` an included file declares to `%YAML 1.2` only when its content was
+upgraded, so under a document that declares `%YAML 1.2` the file is left as
+is. A file that declares no version stays without one. See
 [easing into YAML 1.2](/guides/yaml-11-vs-12/#easing-into-yaml-12).
 
 ## See also

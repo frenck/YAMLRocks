@@ -441,33 +441,39 @@ def test_replacing_a_document_keeps_its_directive(replace):
     ]
 
 
-def test_upgrade_reads_an_included_file_by_its_own_directive(tmp_path):
-    """An included `%YAML 1.1` file is upgraded as 1.1 under a 1.2 parent."""
+def test_upgrade_reads_an_included_file_as_its_parent_does(tmp_path):
+    """A `%YAML 1.1` file included from a 1.2 document is read and kept as 1.2."""
     root = tmp_path / "root.yaml"
     included = tmp_path / "inc.yaml"
     root.write_bytes(b"%YAML 1.2\n---\nv: !include inc.yaml\n")
     included.write_bytes(b"%YAML 1.1\n---\nb: yes\n")
 
-    _load_upgraded_with_includes(root).save()
+    doc = _load_upgraded_with_includes(root)
+    doc.save()
 
-    # The file keeps its meaning: `b` is still true, now as 1.2.
-    assert included.read_bytes() == b"%YAML 1.2\n---\nb: true\n"
-    assert yamlrocks.loads(included.read_bytes()) == {"b": True}
+    # The document reads the file's `yes` as 1.2, a string, and the upgrade
+    # agrees: nothing in the file is upgraded, so nothing is declared 1.2.
+    assert doc.to_dict() == {"v": {"b": "yes"}}
+    assert included.read_bytes() == b"%YAML 1.1\n---\nb: yes\n"
 
 
-def test_upgrade_reads_each_directory_file_by_its_own_directive(tmp_path):
-    """Each file of a directory include is upgraded under its own directive."""
+def test_upgrade_reads_each_directory_file_as_its_parent_does(tmp_path):
+    """Every file of a directory include is upgraded under the parent's schema."""
     root = tmp_path / "root.yaml"
-    root.write_bytes(b"%YAML 1.2\n---\nv: !include_dir_merge_list d\n")
+    root.write_bytes(b"%YAML 1.1\n---\nv: !include_dir_merge_list d\n")
     directory = tmp_path / "d"
     directory.mkdir()
-    (directory / "a.yaml").write_bytes(b"%YAML 1.1\n---\n- yes\n")
-    (directory / "b.yaml").write_bytes(b"- on\n")
+    (directory / "a.yaml").write_bytes(b"%YAML 1.2\n---\n- yes\n")
+    (directory / "b.yaml").write_bytes(b"%YAML 1.1\n---\n- on\n")
 
-    _load_upgraded_with_includes(root).save()
+    doc = _load_upgraded_with_includes(root)
+    doc.save()
 
+    # Both read as 1.1 in the document, so both are upgraded. A file already
+    # declared 1.2 keeps its directive, one declared 1.1 is restamped.
+    assert doc.to_dict() == {"v": [True, True]}
     assert (directory / "a.yaml").read_bytes() == b"%YAML 1.2\n---\n- true\n"
-    assert (directory / "b.yaml").read_bytes() == b"- true\n"
+    assert (directory / "b.yaml").read_bytes() == b"%YAML 1.2\n---\n- true\n"
 
 
 def test_upgrade_quotes_a_1_1_string_that_1_2_reads_as_a_number():

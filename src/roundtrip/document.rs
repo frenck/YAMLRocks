@@ -2773,16 +2773,17 @@ impl<'k> KnownKey<'k> {
 
     /// The position of the pair of `pairs` this key addresses: the last one
     /// with this key, the one `to_dict()` keeps. A mapping with no literal
-    /// `<<` key is looked up by `"<<"` at its last merge directive, so
-    /// `doc["<<"]` keeps reaching `<<: *base` (see [`last_merge_directive`]).
+    /// `<<` key, of its own or merged in, is looked up by `"<<"` at its last
+    /// merge directive, so `doc["<<"]` keeps reaching `<<: *base` (see
+    /// [`last_merge_directive`]).
     ///
     /// This is the hot loop of every lookup: a key spelled differently is
     /// ruled out on its text alone, and only an alias key costs more.
-    fn last_in(
+    fn last_in<'a>(
         &self,
-        pairs: &[(YamlNode, YamlNode)],
+        pairs: &'a [(YamlNode, YamlNode)],
         reading: Reading,
-        anchors: &AnchorMap<'_>,
+        anchors: &AnchorMap<'a>,
     ) -> Option<usize> {
         let own = match self {
             Self::Text(text) => Self::last_text_in(text, pairs, reading, anchors),
@@ -2831,12 +2832,12 @@ impl<'k> KnownKey<'k> {
 
     /// Every position of `pairs` that holds this key, in order, as
     /// [`last_in`](Self::last_in) matches it: `"<<"` in a mapping with no
-    /// literal `<<` key is its merge directives.
-    fn all_in(
+    /// literal `<<` key, of its own or merged in, is its merge directives.
+    fn all_in<'a>(
         &self,
-        pairs: &[(YamlNode, YamlNode)],
+        pairs: &'a [(YamlNode, YamlNode)],
         reading: Reading,
-        anchors: &AnchorMap<'_>,
+        anchors: &AnchorMap<'a>,
     ) -> Vec<usize> {
         let merge = Self::Id(KeyId::Merge);
         let known = match self {
@@ -2902,25 +2903,45 @@ impl<'k> KeyLookup<'k> {
     }
 }
 
-/// Whether a key of `pairs` reads as the literal string `<<` (an alias key as
-/// its definition), which a lookup by `"<<"` then addresses instead of any
-/// merge directive.
-fn has_literal_merge_string(
-    pairs: &[(YamlNode, YamlNode)],
+/// Whether the mapping `pairs` has a key that reads as the literal string
+/// `<<` (an alias key as its definition), of its own or through a merge key,
+/// which a lookup by `"<<"` then addresses instead of any merge directive.
+fn has_literal_merge_string<'a>(
+    pairs: &'a [(YamlNode, YamlNode)],
     reading: Reading,
-    anchors: &AnchorMap<'_>,
+    anchors: &AnchorMap<'a>,
 ) -> bool {
     KnownKey::last_text_in("<<", pairs, reading, anchors).is_some()
+        || merges_in_literal_merge_string(pairs, reading, anchors)
+}
+
+/// Whether a merge key of `pairs` brings in a key that reads as the literal
+/// string `<<`, as `base: &b {'<<': x}` does for `{<<: *b}`.
+fn merges_in_literal_merge_string<'a>(
+    pairs: &'a [(YamlNode, YamlNode)],
+    reading: Reading,
+    anchors: &AnchorMap<'a>,
+) -> bool {
+    let literal = KnownKey::Text("<<");
+    merged_position(pairs, anchors, |key_node| {
+        literal.matches_entry(key_node, reading, anchors)
+    })
+    .is_some()
 }
 
 /// The position of the last merge directive of `pairs`, an alias key
-/// (`*k : v` with `&k <<`) included: a mapping with no literal `<<` key is
-/// looked up by `"<<"` there, so `doc["<<"]` keeps reaching `<<: *base`.
-fn last_merge_directive(
-    pairs: &[(YamlNode, YamlNode)],
+/// (`*k : v` with `&k <<`) included: a mapping with no literal `<<` key, of
+/// its own or merged in, is looked up by `"<<"` there, so `doc["<<"]` keeps
+/// reaching `<<: *base`.
+fn last_merge_directive<'a>(
+    pairs: &'a [(YamlNode, YamlNode)],
     reading: Reading,
-    anchors: &AnchorMap<'_>,
+    anchors: &AnchorMap<'a>,
 ) -> Option<usize> {
+    if merges_in_literal_merge_string(pairs, reading, anchors) {
+        return None;
+    }
+
     let merge = KnownKey::Id(KeyId::Merge);
     pairs
         .iter()

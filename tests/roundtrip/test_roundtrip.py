@@ -1244,6 +1244,35 @@ def test_walk_of_a_view_at_an_alias_is_one_leaf():
     assert doc.walk()[-1] == (("ref",), {"v": 1})
 
 
+MERGED_LITERAL = "base: &b {'<<': literal, x: 1}\nm: {<<: *b}\n"
+
+
+def test_a_merged_literal_merge_string_is_read_like_any_merged_key():
+    """`"<<"` reads the literal a merge brings in, as `items()` and `to_dict()` do."""
+    doc = yamlrocks.loads(MERGED_LITERAL, option=RT)
+    assert doc["m"]["<<"] == doc["m"].get("<<") == doc.to_dict()["m"]["<<"] == "literal"
+    assert doc["m"][_MergeString("<<")] == "literal"
+    assert "<<" in doc["m"]
+
+
+def test_writing_a_merged_literal_merge_string_overrides_it_here():
+    """Assigning `"<<"` next to a merged literal adds a local override, keeping the merge."""
+    doc = yamlrocks.loads(MERGED_LITERAL, option=RT)
+    doc["m"]["<<"] = "mine"
+    assert doc.to_yaml() == (
+        b"base: &b {'<<': literal, x: 1}\nm: {<<: *b, \"<<\": mine}\n"
+    )
+    assert doc.to_dict()["m"] == {"<<": "mine", "x": 1}
+
+
+def test_deleting_a_merged_literal_merge_string_is_refused():
+    """`del` of a `"<<"` the mapping only has through a merge raises and keeps the merge."""
+    doc = yamlrocks.loads(MERGED_LITERAL, option=RT)
+    with pytest.raises(ValueError, match="only through a merge key"):
+        del doc["m"]["<<"]
+    assert doc.to_yaml() == MERGED_LITERAL.encode()
+
+
 # -- Iteration and the mapping protocol ---------------------------------------------
 
 

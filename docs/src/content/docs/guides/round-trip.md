@@ -150,7 +150,9 @@ snapshot, not a live view, so a change to it is not written back.
 
 A quoted `"<<"` is the string `<<`, while a plain `<<` (or a key tagged
 `!!merge`) is a merge directive, so `doc["<<"]` reaches the literal key when the
-mapping has one, and the merge directive only when it does not.
+mapping has one, of its own or through a merge key, and the merge directive
+only when it does not. A literal `"<<"` a merge brings in behaves like any other
+merged key: assigning it adds an override, and deleting it raises.
 
 ## Deep edits write through
 

@@ -1351,3 +1351,11 @@ def test_a_cursor_through_an_alias_key_goes_stale_when_its_definition_changes():
     with pytest.raises(KeyError, match="stale node"):
         cursor.value = 3
     assert doc.to_yaml() == b"k: &k b\n*k : {x: 1}\n"
+
+
+def test_a_cursor_reads_a_merged_literal_merge_string_and_refuses_to_write_it():
+    """A cursor and `locate()` reach the merged `"<<"` literal, read only, like any merged key."""
+    doc = load(b"base: &b {'<<': literal, x: 1}\nm: {<<: *b}\n")
+    assert doc.node["m"]["<<"].value == doc.locate(["m", "<<"]).value == "literal"
+    with pytest.raises(ValueError, match="merge key"):
+        doc.node["m"]["<<"].value = "z"

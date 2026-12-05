@@ -1493,6 +1493,9 @@ lines = ["a0: &a0 [x, {}]"]
 lines += [f"a{i}: &a{i} [*a{i - 1}, {{}}]" for i in range(1, 20000)]
 lines += ["m: {<<: *a19999, k: 1}"]
 doc = yamlrocks.loads("\\n".join(lines) + "\\n", option=yamlrocks.OPT_ROUND_TRIP)
+# An exception in a thread does not fail the process, so the worker reports
+# that it got to the end, and only then is the run OK.
+finished = []
 def work():
     assert len(doc["m"]) == 2
     value = doc["m"]["<<"]
@@ -1500,11 +1503,12 @@ def work():
     while isinstance(value, list):
         value, depth = value[0], depth + 1
     assert (value, depth) == ("x", 20000)
+    finished.append(True)
 threading.stack_size(256 * 1024)
 thread = threading.Thread(target=work)
 thread.start()
 thread.join()
-print("OK")
+print("OK" if finished else "FAILED")
 """
 
 

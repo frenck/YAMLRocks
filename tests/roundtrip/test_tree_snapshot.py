@@ -95,3 +95,28 @@ def test_snapshot_matches_cursor_metadata(source):
     """Every position reports the same comments, style, tag, and anchor as the live cursor."""
     doc = yamlrocks.loads(source, option=RT)
     _assert_matches_cursor(doc.to_tree(), doc.node, "root")
+
+
+def test_snapshot_alias_key_to_a_merge_key_is_a_merge_key():
+    """An alias key that stands for `<<` reports `is_merge_key`, as `to_dict()` merges it."""
+    doc = yamlrocks.loads(b"m: &m <<\nx: &b {a: 1}\ny:\n  *m : *b\n", option=RT)
+    (_, _), (_, _), (_, merged) = doc.to_tree().value
+    merge_key, _ = merged.value[0]
+
+    assert (merge_key.kind, merge_key.value) == ("alias", "m")
+    assert merge_key.is_merge_key
+    assert doc.to_dict()["y"] == {"a": 1}
+
+
+def test_snapshot_alias_that_is_no_merge_key_is_not_one():
+    """An alias to a quoted `'<<'`, or one in value position, is no merge key."""
+    doc = yamlrocks.loads(b"m: &m '<<'\nv: &v <<\ny:\n  *m : 1\nz: *v\n", option=RT)
+    tree = doc.to_tree()
+    (_, _), (_, _), (_, quoted), (_, value) = tree.value
+    quoted_key, _ = quoted.value[0]
+
+    assert quoted_key.kind == "alias"
+    assert not quoted_key.is_merge_key
+    assert value.kind == "alias"
+    assert not value.is_merge_key
+    assert doc.to_dict()["y"] == {"<<": 1}

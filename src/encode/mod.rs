@@ -170,10 +170,14 @@ impl<'a> Emitter<'a> {
                 self.emit_literal_block(s, 0, self.step());
             }
             // A tagged root value: `!tag` then its inner value, which may itself
-            // be a block collection or block scalar.
+            // be a block collection or block scalar. A tagged null is the tag
+            // alone (see `emit_value_after_colon`).
             Value::Tagged(tag, inner) => {
                 self.buf.extend_from_slice(tag.as_bytes());
-                self.emit_value_after_colon(inner, 0);
+                match inner.as_ref() {
+                    Value::Null => self.buf.push(b'\n'),
+                    _ => self.emit_value_after_colon(inner, 0),
+                }
             }
             _ => {
                 self.emit_inline(value, false);
@@ -221,6 +225,11 @@ impl<'a> Emitter<'a> {
         let tagged_after_sibling = not_first && matches!(key, Value::Tagged(..));
         if tagged_after_sibling || self.key_too_long(key_start) {
             self.buf.splice(key_start..key_start, *b"? ");
+            // A tagged null key ends in the space that separates its tag from
+            // the `:`; on a line of its own that space would only trail.
+            if matches!(key, Value::Tagged(_, inner) if matches!(**inner, Value::Null)) {
+                self.buf.pop();
+            }
             self.buf.push(b'\n');
             self.write_indent(indent);
         }
@@ -278,6 +287,10 @@ impl<'a> Emitter<'a> {
                 self.buf.push(b' ');
                 self.buf.extend_from_slice(tag.as_bytes());
                 match inner.as_ref() {
+                    // A tagged null is the empty node under its tag (`key: !tag`)
+                    // in every null style: under a tag, `null` and `~` are no
+                    // longer the null keyword, and would read back as strings.
+                    Value::Null => self.buf.push(b'\n'),
                     // A tagged block sequence always indents under the tag, even
                     // in indentless mode: the tag sits on the line above, so the
                     // indentless style (dashes at the key's column) would not bind
@@ -356,6 +369,8 @@ impl<'a> Emitter<'a> {
                     self.buf.push(b' ');
                     self.buf.extend_from_slice(tag.as_bytes());
                     match inner.as_ref() {
+                        // The tag alone, as after a key's colon.
+                        Value::Null => self.buf.push(b'\n'),
                         // A tagged block sequence must indent under the dash, even
                         // in indentless mode: the tag sits on the dash line, so an
                         // indentless inner sequence (dashes at the outer column)
@@ -420,7 +435,12 @@ impl<'a> Emitter<'a> {
             Value::Tagged(tag, inner) => {
                 self.buf.extend_from_slice(tag.as_bytes());
                 self.buf.push(b' ');
-                self.emit_inline(inner, in_flow);
+                // A tagged null is the tag alone, as in block context. The
+                // space after it stays: it keeps the `,`, `]`, `}` or `:` that
+                // follows out of the tag (`[!tag , 1]`, `!tag : 1`).
+                if !matches!(inner.as_ref(), Value::Null) {
+                    self.emit_inline(inner, in_flow);
+                }
             }
         }
     }

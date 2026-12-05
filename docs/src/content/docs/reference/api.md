@@ -695,17 +695,17 @@ pass. Each node reports the same comments, style, tag, and anchor a cursor at
 that position does. The snapshot does not change when the document is edited
 afterwards.
 
-| Member           | Description                                                                                                                |
-| ---------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `kind`           | `scalar`, `sequence`, `mapping`, or `alias`.                                                                               |
-| `value`          | A scalar's resolved Python value, a tuple of child nodes, a tuple of `(key, value)` node pairs, or an alias's anchor name. |
-| `comment`        | Inline comment trailing the value, bare of `#`, or `None`.                                                                 |
-| `comment_before` | Standalone comment line(s) above the node, or `None`. For a mapping value, the comment above its key.                      |
-| `comment_after`  | Trailing comment block after a block collection or the document root, or `None`.                                           |
-| `style`          | `plain`, `single`, `double`, `literal`, `folded`, `block`, `flow`, `alias`, or `null`.                                     |
-| `anchor`         | Anchor name (`&name`), or `None`.                                                                                          |
-| `tag`            | Explicit tag (`!!str`, `!custom`), or `None`.                                                                              |
-| `is_merge_key`   | `True` for a plain `<<` merge key. A quoted `"<<"` is an ordinary key.                                                     |
+| Member           | Description                                                                                                                                                                   |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kind`           | `scalar`, `sequence`, `mapping`, or `alias`.                                                                                                                                  |
+| `value`          | A scalar's resolved Python value, a tuple of child nodes, a tuple of `(key, value)` node pairs, or an alias's anchor name.                                                    |
+| `comment`        | Inline comment trailing the value, bare of `#`, or `None`.                                                                                                                    |
+| `comment_before` | Standalone comment line(s) above the node, or `None`. For a mapping value, the comment above its key.                                                                         |
+| `comment_after`  | Trailing comment block after a block collection or the document root, or `None`.                                                                                              |
+| `style`          | `plain`, `single`, `double`, `literal`, `folded`, `block`, `flow`, `alias`, or `null`.                                                                                        |
+| `anchor`         | Anchor name (`&name`), or `None`.                                                                                                                                             |
+| `tag`            | Explicit tag (`!!str`, `!custom`), or `None`.                                                                                                                                 |
+| `is_merge_key`   | `True` for a merge key: an untagged plain `<<`, a scalar or empty key tagged `!!merge` (quoted or not), or an alias key to one. An untagged quoted `"<<"` is an ordinary key. |
 
 Aliases and merge keys are kept as written, so the caller decides whether to
 expand them. A document wrapping several documents raises `ValueError`; load

@@ -480,9 +480,11 @@ pub enum NodeStyle {
 /// [`resolved`](Self::resolved) one, as the fast decoder does.
 ///
 /// The composer expands a tag only in a document that has `%TAG` directives,
-/// and keeps the expansion only when it differs from the spelling. Every
-/// other tag resolves as written, which every consumer already reads right:
-/// without a directive, `!!int` and `tag:yaml.org,2002:int` are the same tag.
+/// or when the tag is verbatim (a core `!<tag:yaml.org,2002:int>` resolves to
+/// its URI), and keeps the expansion only when it differs from the spelling.
+/// Every other tag resolves as written, which every consumer already reads
+/// right: without a directive, `!!int` and `tag:yaml.org,2002:int` are the
+/// same tag.
 ///
 /// Both forms share one allocation (the written tag, then the expansion when
 /// there is one), so an `Option<NodeTag>` is as small as the `Option<String>`
@@ -497,7 +499,10 @@ impl NodeTag {
     /// The tag as written, resolved against `handles`, the `%TAG` handles of
     /// the document it sits in.
     pub fn resolving(written: String, handles: &crate::parser::TagHandles) -> Self {
-        if handles.is_empty() {
+        // A core verbatim tag (`!<tag:yaml.org,2002:int>`) resolves to its
+        // URI even without a directive, so it still needs the expansion.
+        let verbatim = written.starts_with("!<");
+        if handles.is_empty() && !verbatim {
             return Self::from(written);
         }
 

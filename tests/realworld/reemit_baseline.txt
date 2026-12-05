@@ -1638,7 +1638,6 @@ cloudfoundry/cf-deployment/iaas-support/vsphere/cloud-config.yml
 cloudfoundry/cf-deployment/operations/add-persistent-isolation-segment-diego-cell.yml
 cloudfoundry/cf-deployment/operations/addons/example-vars-files/vars-enable-component-syslog.yml
 cloudfoundry/cf-deployment/operations/backup-and-restore/enable-restore-smb-broker.yml
-cloudfoundry/cf-deployment/operations/backup-and-restore/example-vars-files/vars-enable-backup-restore-gcs.yml
 cloudfoundry/cf-deployment/operations/backup-and-restore/example-vars-files/vars-enable-backup-restore-s3-unversioned.yml
 cloudfoundry/cf-deployment/operations/enable-cc-v2-rate-limiting.yml
 cloudfoundry/cf-deployment/operations/enable-cc-worker-metrics.yml
@@ -2336,15 +2335,6 @@ esphome/esphome-core/tests/integration/fixtures/api_list_entities_backpressure.y
 esphome/esphome-core/tests/integration/fixtures/api_message_size_batching.yaml
 esphome/esphome-core/tests/integration/fixtures/duplicate_entities_on_different_devices.yaml
 esphome/esphome-core/tests/integration/fixtures/host_mode_empty_string_options.yaml
-esphome/esphome-core/tests/integration/fixtures/light_automations.yaml
-esphome/esphome-core/tests/integration/fixtures/light_binary_effect_off_phase.yaml
-esphome/esphome-core/tests/integration/fixtures/light_binary_zero_brightness_is_recoverable.yaml
-esphome/esphome-core/tests/integration/fixtures/light_calls.yaml
-esphome/esphome-core/tests/integration/fixtures/light_constant_brightness.yaml
-esphome/esphome-core/tests/integration/fixtures/light_control_action.yaml
-esphome/esphome-core/tests/integration/fixtures/light_effect_zero_brightness.yaml
-esphome/esphome-core/tests/integration/fixtures/light_initial_state.yaml
-esphome/esphome-core/tests/integration/fixtures/lock_automations.yaml
 esphome/esphome-core/tests/integration/fixtures/multi_device_preferences.yaml
 esphome/esphome-core/tests/integration/fixtures/object_id_no_friendly_name_no_mac_suffix.yaml
 esphome/esphome-core/tests/integration/fixtures/scheduler_pool.yaml
@@ -4150,7 +4140,6 @@ kubernetes/kubespray/tests/files/fedora44-calico.yml
 kubernetes/kubespray/tests/files/ubuntu24-calico-all-in-one-hardening.yml
 kubernetes/kubespray/tests/files/ubuntu24-calico-etcd-kubeadm-upgrade-ha.yml
 kubernetes/kubespray/tests/testcases/025_check-csr-request.yml
-kubernetes/kubespray/tests/testcases/030_check-network.yml
 kubernetes/kustomize/.github/ISSUE_TEMPLATE/bug_report.yaml
 kubernetes/kustomize/.github/ISSUE_TEMPLATE/feature_request.yaml
 kubernetes/kustomize/.github/dependabot.yml
@@ -4273,7 +4262,6 @@ kubernetes/kustomize/kyaml/kio/filters/testdata2/dataset1-remoteupdates/java/jav
 kubernetes/kustomize/kyaml/kio/filters/testdata2/dataset1-remoteupdates/java/java-deployment-2.resource.yaml
 kubernetes/kustomize/kyaml/kio/filters/testdata2/dataset1/java/java-deployment-1.resource.yaml
 kubernetes/kustomize/kyaml/kio/filters/testdata2/dataset1/java/java-deployment-2.resource.yaml
-kubernetes/kustomize/plugin/builtin/helmchartinflationgenerator/testdata/charts/issue4905/values.yaml
 kubernetes/kustomize/plugin/builtin/helmchartinflationgenerator/testdata/charts/values-merge/Chart.yaml
 kubernetes/kustomize/releasing/cloudbuild_kustomize_image.yaml
 kubernetes/kustomize/site/docker-compose.yaml
@@ -4834,7 +4822,6 @@ opentelemetry/collector-contrib/receiver/apachesparkreceiver/metadata.yaml
 opentelemetry/collector-contrib/receiver/awscloudwatchreceiver/testdata/sample-configs/metrics.yaml
 opentelemetry/collector-contrib/receiver/awsecscontainermetricsreceiver/metadata.yaml
 opentelemetry/collector-contrib/receiver/awss3receiver/metadata.yaml
-opentelemetry/collector-contrib/receiver/awsxrayreceiver/testdata/config.yaml
 opentelemetry/collector-contrib/receiver/azurefunctionsreceiver/metadata.yaml
 opentelemetry/collector-contrib/receiver/ciscoosreceiver/internal/scraper/interfacesscraper/internal/metadata/testdata/config.yaml
 opentelemetry/collector-contrib/receiver/ciscoosreceiver/internal/scraper/systemscraper/metadata.yaml
@@ -5131,7 +5118,6 @@ opentelemetry/demo/.chloggen/bump_otel_cpp_1_28_0.yaml
 opentelemetry/demo/.chloggen/fix_podman_issues.yaml
 opentelemetry/demo/.github/dependabot.yml
 opentelemetry/demo/.github/security-insights.yml
-opentelemetry/demo/.github/workflows/assign-reviewers.yml
 opentelemetry/demo/.github/workflows/codeql-analysis.yml
 opentelemetry/demo/.github/workflows/component-build-images.yml
 opentelemetry/demo/.github/workflows/dependabot-auto-update-protobuf-diff.yml
@@ -6218,7 +6204,6 @@ tekton/pipeline/.github/dependabot.config.yml
 tekton/pipeline/.github/dependabot.yml
 tekton/pipeline/.github/workflows/cherry-pick-command.yaml
 tekton/pipeline/.github/workflows/codeql-analysis.yml
-tekton/pipeline/.github/workflows/dependabot-regen.yml
 tekton/pipeline/.github/workflows/e2e-matrix.yml
 tekton/pipeline/.github/workflows/labels.yaml
 tekton/pipeline/.github/workflows/rebase-command.yaml
@@ -6379,8 +6364,6 @@ tekton/pipeline/vendor/github.com/hashicorp/go-retryablehttp/.golangci.yml
 tekton/pipeline/vendor/github.com/json-iterator/go/.codecov.yml
 tekton/pipeline/vendor/github.com/klauspost/compress/.goreleaser.yml
 tekton/pipeline/vendor/github.com/pkg/errors/appveyor.yml
-tekton/pipeline/vendor/github.com/shurcooL/githubv4/.travis.yml
-tekton/pipeline/vendor/github.com/shurcooL/graphql/.travis.yml
 tekton/pipeline/vendor/github.com/spf13/cast/.golangci.yaml
 tekton/pipeline/vendor/github.com/spf13/cobra/.golangci.yml
 tekton/pipeline/vendor/github.com/spf13/pflag/.golangci.yaml
@@ -6475,7 +6458,6 @@ tekton/triggers/vendor/github.com/go-openapi/jsonpointer/.golangci.yml
 tekton/triggers/vendor/github.com/go-openapi/swag/.golangci.yml
 tekton/triggers/vendor/github.com/json-iterator/go/.codecov.yml
 tekton/triggers/vendor/github.com/pkg/errors/appveyor.yml
-tekton/triggers/vendor/github.com/russross/blackfriday/v2/.travis.yml
 tekton/triggers/vendor/github.com/spf13/cobra/.golangci.yml
 tekton/triggers/vendor/github.com/spf13/pflag/.golangci.yaml
 tekton/triggers/vendor/github.com/x448/float16/.travis.yml

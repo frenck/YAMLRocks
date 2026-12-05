@@ -796,3 +796,13 @@ def test_a_key_a_merge_source_repeats_is_validated_with_its_last_value(source, v
 
     with pytest.raises(yamlrocks.YAMLRocksSchemaError):
         yamlrocks.loads(source, schema=STRING_VALUES)
+
+
+def test_empty_value_error_reports_the_value_position():
+    """A schema error on a value left out (`key:`) points just past its `:`."""
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksSchemaError, match=r"\$\.a \(line 2, column 3\)"
+    ):
+        yamlrocks.loads(b"x: 1\na:\nb: 2\n", schema=schema)

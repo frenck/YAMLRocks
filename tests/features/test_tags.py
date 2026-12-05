@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 import yamlrocks
 
 
@@ -457,3 +459,243 @@ def test_verbatim_tag_value_round_trips():
             yamlrocks.dumps(tag), option=yamlrocks.OPT_PASSTHROUGH_TAG
         )
         assert (reloaded.tag, reloaded.value) == (tag.tag, tag.value), src
+
+
+TAGGED_NONE = yamlrocks.YAMLRocksTag("!t", None)
+# What a tagged empty node loads as through `keep_tag`: the tag, and the empty
+# string a custom tag is handed for an empty node.
+TAGGED_EMPTY = ("!t", "")
+
+# A tagged `None` in each position `dumps` writes one, and how it comes out.
+# Under a tag, `null` and `~` are no longer the null keyword, so the tag stands
+# alone (the empty node) whatever the null style. In a flow collection or a key
+# the space after the tag stays, keeping the next indicator out of the tag.
+TAGGED_NONE_POSITIONS = [
+    pytest.param(
+        {"k": TAGGED_NONE}, 0, b"k: !t\n", {"k": TAGGED_EMPTY}, id="block-value"
+    ),
+    pytest.param(
+        {"k": TAGGED_NONE},
+        yamlrocks.OPT_FLOW_STYLE,
+        b"{k: !t }\n",
+        {"k": TAGGED_EMPTY},
+        id="flow-value",
+    ),
+    pytest.param(
+        [TAGGED_NONE, 1], 0, b"- !t\n- 1\n", [TAGGED_EMPTY, 1], id="block-item"
+    ),
+    pytest.param(
+        [TAGGED_NONE, 1],
+        yamlrocks.OPT_FLOW_STYLE,
+        b"[!t , 1]\n",
+        [TAGGED_EMPTY, 1],
+        id="flow-item",
+    ),
+    pytest.param({TAGGED_NONE: 1}, 0, b"!t : 1\n", {TAGGED_EMPTY: 1}, id="block-key"),
+    pytest.param(
+        {TAGGED_NONE: 1},
+        yamlrocks.OPT_FLOW_STYLE,
+        b"{!t : 1}\n",
+        {TAGGED_EMPTY: 1},
+        id="flow-key",
+    ),
+    pytest.param(
+        {"a": 1, TAGGED_NONE: 1},
+        0,
+        b"a: 1\n? !t\n: 1\n",
+        {"a": 1, TAGGED_EMPTY: 1},
+        id="explicit-key",
+    ),
+    pytest.param(TAGGED_NONE, 0, b"!t\n", TAGGED_EMPTY, id="root"),
+    pytest.param(
+        {"s": [{"k": TAGGED_NONE}]},
+        yamlrocks.OPT_INDENTLESS_SEQUENCES,
+        b"s:\n- k: !t\n",
+        {"s": [{"k": TAGGED_EMPTY}]},
+        id="indentless",
+    ),
+    pytest.param(
+        {"s": [TAGGED_NONE]},
+        yamlrocks.OPT_INDENT_4,
+        b"s:\n    - !t\n",
+        {"s": [TAGGED_EMPTY]},
+        id="indent-4",
+    ),
+    pytest.param(
+        {"b": TAGGED_NONE, "a": 1},
+        yamlrocks.OPT_SORT_KEYS,
+        b"a: 1\nb: !t\n",
+        {"a": 1, "b": TAGGED_EMPTY},
+        id="sort-keys",
+    ),
+]
+
+
+def keep_tag(tag, value):
+    """Keep a custom tag visible in the loaded data."""
+    return (tag, value)
+
+
+@pytest.mark.parametrize(
+    "null_style",
+    [0, yamlrocks.OPT_NULL_AS_KEYWORD, yamlrocks.OPT_NULL_AS_TILDE],
+    ids=["null-as-empty", "null-as-keyword", "null-as-tilde"],
+)
+@pytest.mark.parametrize(
+    ("data", "option", "expected", "reloaded"), TAGGED_NONE_POSITIONS
+)
+def test_dumps_tagged_none_is_the_tag_alone(
+    data, option, expected, reloaded, null_style
+):
+    """A tagged `None` is written as its tag alone in every position and null style."""
+    out = yamlrocks.dumps(data, option=option | null_style)
+
+    assert out == expected
+    assert yamlrocks.loads(out, tag_handler=keep_tag) == reloaded
+    deferred = yamlrocks.dumps(
+        data, option=option | null_style, represent=lambda _: None
+    )
+    assert deferred == out
+
+
+@pytest.mark.parametrize(
+    ("option", "expected"),
+    [
+        (yamlrocks.OPT_NULL_AS_KEYWORD, b"k: null\n"),
+        (yamlrocks.OPT_NULL_AS_TILDE, b"k: ~\n"),
+        (yamlrocks.OPT_NULL_AS_KEYWORD | yamlrocks.OPT_FLOW_STYLE, b"{k: null}\n"),
+    ],
+)
+def test_dumps_untagged_none_keeps_its_null_style(option, expected):
+    """An untagged `None` keeps its null token; only a tagged one is written bare."""
+    assert yamlrocks.dumps({"k": None}, option=option) == expected
+
+
+def test_dumps_tagged_none_reloads_as_the_tagged_empty_string():
+    """A dumped tagged `None` comes back through passthrough as the tag over `''`."""
+    out = yamlrocks.dumps({"k": TAGGED_NONE}, option=yamlrocks.OPT_NULL_AS_KEYWORD)
+    tagged = yamlrocks.loads(out, option=yamlrocks.OPT_PASSTHROUGH_TAG)["k"]
+
+    assert (tagged.tag, tagged.value) == ("!t", "")
+
+
+# Each core type written as a verbatim tag, next to its `!!` shorthand. The two
+# name the same tag, so they must load the same everywhere.
+VERBATIM_CORE_TAGS = [
+    pytest.param("int", "5", id="int"),
+    pytest.param("int", '"5"', id="int-quoted"),
+    pytest.param("int", "nope", id="int-nonconforming"),
+    pytest.param("float", "5", id="float"),
+    pytest.param("str", "5", id="str"),
+    pytest.param("bool", "true", id="bool"),
+    pytest.param("null", "", id="null-empty"),
+    pytest.param("null", "null", id="null"),
+    pytest.param("binary", "aGVsbG8=", id="binary"),
+    pytest.param("timestamp", "2001-12-14", id="timestamp"),
+    pytest.param("map", "{x: 1}", id="map"),
+    pytest.param("seq", "[1]", id="seq"),
+    pytest.param("set", "{x, y}", id="set"),
+    pytest.param("omap", "[{x: 1}]", id="omap"),
+]
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        0,
+        yamlrocks.OPT_PASSTHROUGH_TAG,
+        yamlrocks.OPT_YAML_1_1,
+        yamlrocks.OPT_TIMESTAMPS,
+        yamlrocks.OPT_ANNOTATED,
+    ],
+    ids=["default", "passthrough", "yaml-1.1", "timestamps", "annotated"],
+)
+@pytest.mark.parametrize(("name", "content"), VERBATIM_CORE_TAGS)
+def test_verbatim_core_tag_reads_like_its_shorthand(name, content, option):
+    """`!<tag:yaml.org,2002:x>` loads exactly like `!!x`, fast and round-trip."""
+    verbatim = f"a: !<tag:yaml.org,2002:{name}> {content}\n"
+    shorthand = f"a: !!{name} {content}\n"
+    expected = yamlrocks.loads(shorthand, option=option)
+
+    assert yamlrocks.loads(verbatim, option=option) == expected
+    doc = yamlrocks.loads(verbatim, option=yamlrocks.OPT_ROUND_TRIP | option)
+    assert (
+        doc.to_dict()
+        == yamlrocks.loads(
+            shorthand, option=yamlrocks.OPT_ROUND_TRIP | option
+        ).to_dict()
+    )
+
+
+def test_verbatim_int_resolves_and_skips_the_tag_handler():
+    """A verbatim core tag is applied, and never handed to a tag handler."""
+    seen = []
+    loaded = yamlrocks.loads(
+        b"a: !<tag:yaml.org,2002:int> 5\n",
+        tag_handler=lambda tag, value: seen.append(tag) or value,
+    )
+
+    assert loaded == {"a": 5}
+    assert seen == []
+
+
+def test_verbatim_merge_tag_merges():
+    """A verbatim merge-tagged key merges, like `<<` and `!!merge <<`."""
+    src = "b: &b {x: 1}\nm:\n  !<tag:yaml.org,2002:merge> <<: *b\n  y: 2\n"
+    expected = {"b": {"x": 1}, "m": {"x": 1, "y": 2}}
+
+    assert yamlrocks.loads(src) == expected
+    assert yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP).to_dict() == expected
+    assert yamlrocks.loads(src, option=yamlrocks.OPT_ANNOTATED) == expected
+
+
+def test_verbatim_core_tag_key_is_a_duplicate_of_its_plain_key():
+    """`!<tag:yaml.org,2002:str> a` repeats the key `a`, as `!!str a` does."""
+    src = b"!<tag:yaml.org,2002:str> a: 1\na: 2\n"
+
+    # Passthrough hands every custom tag to the caller, so a key under one is
+    # not compared with its plain spelling. A core tag is no custom tag.
+    for option in (0, yamlrocks.OPT_PASSTHROUGH_TAG):
+        with pytest.raises(yamlrocks.YAMLRocksDecodeError, match="duplicate"):
+            yamlrocks.loads(src, option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR | option)
+
+
+def test_verbatim_core_tag_reemits_byte_for_byte_after_an_edit():
+    """A round-trip edit keeps the verbatim spelling of a core tag as written."""
+    doc = yamlrocks.loads(
+        b"a: !<tag:yaml.org,2002:int> 5\nb: 1\n", option=yamlrocks.OPT_ROUND_TRIP
+    )
+    doc["b"] = 2
+
+    assert yamlrocks.dumps(doc) == b"a: !<tag:yaml.org,2002:int> 5\nb: 2\n"
+    assert doc.node["a"].tag == "!<tag:yaml.org,2002:int>"
+
+
+def test_verbatim_core_tag_overrides_a_redefined_secondary_handle():
+    """A verbatim core tag stays core when `%TAG !!` points elsewhere."""
+    src = b"%TAG !! tag:example.com,2000:\n---\na: !<tag:yaml.org,2002:int> 5\nb: !!int 5\n"
+
+    assert yamlrocks.loads(src) == {"a": 5, "b": "5"}
+
+
+@pytest.mark.parametrize(
+    ("tag", "handed"),
+    [
+        ("!<tag:example.com,2000:int>", "tag:example.com,2000:int"),
+        ("!<tag:yaml.org,2002>", "tag:yaml.org,2002"),
+        ("!<!int>", "!int"),
+        ("!<!>", "!"),
+    ],
+)
+def test_verbatim_tag_outside_the_core_namespace_stays_custom(tag, handed):
+    """Only `tag:yaml.org,2002:` verbatim tags are core; any other stays custom."""
+    src = f"a: {tag} 5\n"
+    seen = []
+
+    assert yamlrocks.loads(src) == {"a": "5"}
+    assert yamlrocks.loads(
+        src, tag_handler=lambda name, value: seen.append(name) or value
+    ) == {"a": "5"}
+    assert seen == [handed]
+    passthrough = yamlrocks.loads(src, option=yamlrocks.OPT_PASSTHROUGH_TAG)["a"]
+    assert passthrough.tag == tag

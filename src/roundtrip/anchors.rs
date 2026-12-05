@@ -1534,6 +1534,22 @@ mod tests {
     }
 
     #[test]
+    fn definition_reads_the_written_node_without_expanding_it() {
+        let r = roots("y: &y 2\nbase: &x [*y, 1]\nuse: *x\n");
+        let map = build_anchor_map(&r);
+        let written = map
+            .definition(at(&r, &[key("use")]))
+            .expect("alias resolves");
+
+        // The definition as written still holds its own alias.
+        let YamlNodeKind::Sequence(items) = &written.kind else {
+            panic!("expected the written sequence");
+        };
+        assert!(matches!(items[0].kind, YamlNodeKind::Alias(_)));
+        assert_eq!(map.expanded_len(), 0);
+    }
+
+    #[test]
     fn redefined_anchor_resolves_to_the_nearest_preceding_definition() {
         let r = roots("a: &x 1\nb: *x\nc: &x 2\nd: *x\n");
         let index = AnchorIndex::build(&r);

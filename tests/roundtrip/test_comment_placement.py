@@ -230,3 +230,229 @@ def test_mapping_first_key_reports_the_leading_block() -> None:
     doc = yamlrocks.loads(b"parent: # note\n  # leading\n  first: 1\n", option=RT)
     assert doc.node["parent"].comment == "note"
     assert doc.node["parent"]["first"].comment_before == "leading"
+
+
+# An entry left empty with only a comment after its introducer, and the same
+# document once a sibling is edited. The entry stays empty, with its comment
+# where it was: a `null` token would put text on a line the author left bare.
+COMMENTED_EMPTY_ENTRIES = [
+    pytest.param(b"-  # note\n- 1\n", [1], b"-  # note\n- 2\n", id="sequence-item"),
+    pytest.param(
+        b"a:  # note\nb: 1\n", ["b"], b"a:  # note\nb: 2\n", id="mapping-value"
+    ),
+    pytest.param(b"a: # note\nb: 1\n", ["b"], b"a: # note\nb: 2\n", id="one-space"),
+    pytest.param(b"a:  # note\r\nb: 1\r\n", ["b"], b"a:  # note\nb: 2\n", id="crlf"),
+    pytest.param(
+        b"x: 0\na:  # note\nb: 1\n",
+        ["b"],
+        b"x: 0\na:  # note\nb: 2\n",
+        id="not-on-the-first-line",
+    ),
+    pytest.param(
+        b"x:\n  a:   # note\n  b: 1\nc: 1\n",
+        ["c"],
+        b"x:\n  a:   # note\n  b: 1\nc: 2\n",
+        id="nested-mapping",
+    ),
+    pytest.param(
+        b"x:\n  -   # note\n  - 1\nc: 1\n",
+        ["c"],
+        b"x:\n  -   # note\n  - 1\nc: 2\n",
+        id="nested-sequence",
+    ),
+    pytest.param(
+        b"- a:  # note\n  b: 1\n- 2\n",
+        [1],
+        b"- a:  # note\n  b: 1\n- 3\n",
+        id="mapping-in-sequence",
+    ),
+    pytest.param(
+        b"a :  # note\nz: 1\n", ["z"], b"a:  # note\nz: 2\n", id="space-before-colon"
+    ),
+    pytest.param(
+        b"a   :  # note\nz: 1\n", ["z"], b"a:  # note\nz: 2\n", id="spaces-before-colon"
+    ),
+    pytest.param(
+        b"&x k: 1\n*x : # c\nz: 1\n",
+        ["z"],
+        b"&x k: 1\n*x : # c\nz: 2\n",
+        id="alias-key",
+    ),
+    pytest.param(b"{a}: # c\nz: 1\n", ["z"], b"{a: }: # c\nz: 2\n", id="flow-key"),
+    pytest.param(
+        b"a :  # note\n  v\nz: 1\n",
+        ["z"],
+        b"a:  # note\n  v\nz: 2\n",
+        id="value-below-the-key",
+    ),
+    pytest.param(
+        b"q: {a: , b: 1}\nz: 1\n",
+        ["z"],
+        b"q: {a: , b: 1}\nz: 2\n",
+        id="flow-mapping",
+    ),
+]
+
+
+@pytest.mark.parametrize(("source", "path", "expected"), COMMENTED_EMPTY_ENTRIES)
+def test_commented_empty_entry_stays_empty_after_a_sibling_edit(
+    source: bytes, path: list[str | int], expected: bytes
+) -> None:
+    """An empty entry keeps no token and its comment's spacing when a sibling changes."""
+    doc = yamlrocks.loads(source, option=RT)
+    before = doc.to_dict()
+    parent = doc
+    for step in path[:-1]:
+        parent = parent[step]
+    parent[path[-1]] = parent[path[-1]] + 1
+    out = doc.to_yaml()
+
+    assert out == expected
+    assert yamlrocks.loads(out) == doc.to_dict()
+    assert yamlrocks.loads(out, option=RT).to_dict() == doc.to_dict()
+    assert doc.to_dict() != before
+
+
+def test_commented_empty_value_owns_its_comment() -> None:
+    """A comment after an empty value's `:` is that value's, not the next key's."""
+    doc = yamlrocks.loads(b"x:\n  a:   # note\n  b: 1\n", option=RT)
+
+    assert doc.node["x"]["a"].comment == "note"
+    assert doc.node["x"]["b"].comment_before is None
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"x: 1\nq: {a: # note\n  , b: 1}\n", b"    a: # note\n", id="after-colon"
+        ),
+        pytest.param(
+            b"x: 1\nq: {a: , # note\n  b: 1}\n", b"    a: # note\n", id="after-comma"
+        ),
+        pytest.param(
+            b"x: 1\nq: {a:   # note\n  , b: 1}\n", b"    a:   # note\n", id="padded"
+        ),
+        pytest.param(
+            b"x: 1\nq: {a, # note\n  b: 1}\n", b"    a: # note\n", id="key-only"
+        ),
+    ],
+)
+def test_commented_empty_flow_value_keeps_its_comment(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment after an empty flow value stays with it when the next entry goes."""
+    doc = yamlrocks.loads(source, option=RT)
+    assert doc.node["q"]["a"].comment == "note"
+
+    del doc["q"]["b"]
+    assert expected in doc.to_yaml()
+
+
+def test_comment_after_a_flow_mapping_is_not_its_empty_value_s() -> None:
+    """A comment past the closing `}` trails the mapping, not its empty last value."""
+    doc = yamlrocks.loads(b"x: 1\nq: {a: } # note\n", option=RT)
+
+    assert doc.node["q"]["a"].comment is None
+    assert doc.node["q"].comment == "note"
+
+
+@pytest.mark.parametrize(
+    ("source", "owner", "data"),
+    [
+        (b"q: {a # note\n  }\nz: 1\n", "a", {"a": None}),
+        (b"q: {a, b # note\n  }\nz: 1\n", "b", {"a": None, "b": None}),
+        (b"q: {a\n  , # note\n  b: 1}\nz: 1\n", "a", {"a": None, "b": 1}),
+        (b"a: &k a\nq: {*k # note\n  }\nz: 1\n", "a", {"a": None}),
+    ],
+)
+def test_key_only_flow_entry_keeps_its_comment(
+    source: bytes, owner: str, data: dict[str, int | None]
+) -> None:
+    """A comment after a key with no `:` stays inside the braces with that key."""
+    doc = yamlrocks.loads(source, option=RT)
+    assert doc.node["q"][owner].comment == "note"
+    assert doc.node["q"].comment is None
+
+    del doc["z"]
+    output = doc.to_yaml()
+    assert output.index(b"# note") < output.index(b"}")
+    assert yamlrocks.loads(output)["q"] == data
+
+
+@pytest.mark.parametrize(
+    "source",
+    [b"? a # note\nb: 1\nc: 2\n", b"x:\n  ? a # note\n  b: 1\n  c: 2\n"],
+)
+def test_explicit_key_without_a_colon_keeps_its_comment(source: bytes) -> None:
+    """A comment after `? key` with no `:` stays with that entry when the next goes."""
+    doc = yamlrocks.loads(source, option=RT)
+    mapping = doc["x"] if source.startswith(b"x:") else doc
+
+    del mapping["b"]
+    assert b"# note" in doc.to_yaml()
+
+
+def test_non_breaking_space_before_a_comment_is_an_entry() -> None:
+    """A U+00A0 key between an empty value and a comment owns the comment."""
+    doc = yamlrocks.loads("x: 1\nq: {a: , \u00a0 # note\n  }\n".encode(), option=RT)
+    assert doc.node["q"]["a"].comment is None
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"? a\n# keep\n:\nb: 1\nc: 2\n", b"? a\n# keep\n:\nb: 1\n"),
+        (b"? a\n# keep\n: !t\nb: 1\nc: 2\n", b"? a\n# keep\n: !t\nb: 1\n"),
+        (
+            b"? a\n# keep\n: # inline\n# below\nb: 1\nc: 2\n",
+            b"? a\n# keep\n: # inline\n# below\nb: 1\n",
+        ),
+    ],
+)
+def test_comment_above_an_empty_explicit_value_survives_an_edit(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment between `? key` and an empty value's `:` stays above the `:`."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    del doc["c"]
+    assert doc.to_yaml() == expected
+
+
+def test_empty_flow_value_leaves_the_next_entry_s_comment_alone() -> None:
+    """A comment past the next entry is that entry's, so deleting the empty one keeps it."""
+    doc = yamlrocks.loads(b"x: 1\nq: {a: , b: 1 # note\n  }\n", option=RT)
+    assert doc.node["q"]["a"].comment is None
+    assert doc.node["q"]["b"].comment == "note"
+
+    del doc["q"]["a"]
+    assert b"b: 1 # note" in doc.to_yaml()
+
+
+@pytest.mark.parametrize("key", [b"a", b'"}"'])
+def test_empty_single_pair_value_owns_its_comment(key: bytes) -> None:
+    """An empty value of a flow sequence pair keeps its comment, a quoted `}` key or not."""
+    doc = yamlrocks.loads(b"x: 1\nq: [" + key + b": # note\n  , b]\n", option=RT)
+    pair = doc.node["q"][0]
+    assert pair[yamlrocks.loads(key)].comment == "note"
+
+    doc["q"][1] = "c"
+    assert b": # note" in doc.to_yaml()
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(b"a:  # note\nb: 1\n", b"a: null  # note\nb: 1\n", id="commented"),
+        pytest.param(b"a: 1\nb: 1\n", b"a:\nb: 1\n", id="bare"),
+    ],
+)
+def test_none_assigned_to_a_value_keeps_its_rendering(
+    source: bytes, expected: bytes
+) -> None:
+    """An assigned `None` is a new value: it follows the null rules, not the empty source."""
+    doc = yamlrocks.loads(source, option=RT)
+    doc["a"] = None
+
+    assert doc.to_yaml() == expected

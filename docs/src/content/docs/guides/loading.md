@@ -226,8 +226,10 @@ yamlrocks.loads(tagged)
 ```
 
 A tag something handles is another matter: the value is then whatever the
-handler returns, and on `loads` that value stays under `<<` instead of being
-merged. A `tags` entry handles its own tag. A `tag_handler` or
+handler returns, and on a plain `loads` or `loads_all` that value stays under
+`<<` instead of being merged. Loads with `OPT_ANNOTATED` or `OPT_INCLUDES`
+still merge the tagged mapping, and `OPT_ROUND_TRIP` runs no handler, so it
+always merges. A `tags` entry handles its own tag. A `tag_handler` or
 `OPT_PASSTHROUGH_TAG` handles every tag, including a `tag_handler` that returns
 the value unchanged for the tags it does not know, the pattern in the
 [custom tags](#custom-tags) example below.

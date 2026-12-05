@@ -12,7 +12,7 @@
 //! string `<<`: `"<<": a` next to `<<: {x: 1}` gives `to_dict()` both the key
 //! `'<<'` and the merged `'x'`. So it has an identity of its own,
 //! [`KeyId::Merge`]. A lookup by the string `"<<"` still reaches a merge
-//! directive when the mapping has no literal `<<` key (see [`lookup_str`]).
+//! directive when the mapping has no literal `<<` key.
 //!
 //! [`KeyId`] is that identity, owned, so a path into the tree can hold it.
 //! [`KeyId::matches`] compares it with a key node in place: the common case,
@@ -146,82 +146,6 @@ pub(crate) fn reads_as_str(key: &YamlNode, text: &str, reading: Reading) -> bool
     matches!(read(key, reading), Some(KeyRead::Str(other)) if other == text)
 }
 
-/// The position of the last key of `pairs` that reads as the string `text`
-/// under `reading`, the entry `to_dict()` keeps for it.
-///
-/// This is the hot loop of a lookup by `str`, so it compares spellings alone
-/// and resolves only a key spelled `text`. A key spelled otherwise reads as a
-/// string only when it is an empty key a tag makes the empty string
-/// (`? !!str`), so a lookup by `""` takes the full check.
-pub(crate) fn last_reading_as_str(
-    pairs: &[(YamlNode, YamlNode)],
-    text: &str,
-    reading: Reading,
-) -> Option<usize> {
-    if text.is_empty() {
-        return pairs
-            .iter()
-            .rposition(|(key, _)| reads_as_str(key, text, reading));
-    }
-
-    pairs.iter().rposition(|(key, _)| {
-        matches!(&key.kind, YamlNodeKind::Scalar(lexeme, _) if lexeme == text)
-            && reads_as_str(key, text, reading)
-    })
-}
-
-/// The position of the entry of `pairs` a lookup by the string `text`
-/// addresses: the last key that reads as `text`. A mapping with no literal
-/// `<<` key is looked up by `"<<"` at its last merge directive, so
-/// `doc["<<"]` keeps reaching `<<: *base`.
-pub(crate) fn lookup_str(
-    pairs: &[(YamlNode, YamlNode)],
-    text: &str,
-    reading: Reading,
-) -> Option<usize> {
-    last_reading_as_str(pairs, text, reading).or_else(|| last_merge(pairs, text, reading))
-}
-
-/// The position of the entry of `pairs` a lookup by `id` addresses, as
-/// [`lookup_str`] has it for a string.
-pub(crate) fn lookup(
-    pairs: &[(YamlNode, YamlNode)],
-    id: &KeyId,
-    reading: Reading,
-) -> Option<usize> {
-    match id {
-        KeyId::Str(text) => lookup_str(pairs, text, reading),
-        _ => pairs.iter().rposition(|(key, _)| id.matches(key, reading)),
-    }
-}
-
-/// Whether a lookup by the string `text` addresses a merge directive of
-/// `pairs`: `text` is `<<`, and no key of `pairs` is the literal string.
-pub(crate) fn str_addresses_merge(
-    pairs: &[(YamlNode, YamlNode)],
-    text: &str,
-    reading: Reading,
-) -> bool {
-    text == "<<" && !has_literal_merge_string(pairs, reading)
-}
-
-/// Whether a key of `pairs` is the literal string `<<`, which a lookup by
-/// `"<<"` then addresses instead of any merge directive.
-pub(crate) fn has_literal_merge_string(pairs: &[(YamlNode, YamlNode)], reading: Reading) -> bool {
-    last_reading_as_str(pairs, "<<", reading).is_some()
-}
-
-/// The last merge directive of `pairs`, when `text` is `<<`.
-fn last_merge(pairs: &[(YamlNode, YamlNode)], text: &str, reading: Reading) -> Option<usize> {
-    if text != "<<" {
-        return None;
-    }
-
-    pairs
-        .iter()
-        .rposition(|(key, _)| KeyId::Merge.matches(key, reading))
-}
-
 /// How the mapping key `node` reads under `reading`, the way the value
 /// conversion behind `to_dict()` reads it. `None` for a collection or an
 /// alias, which has no identity of its own here.
@@ -295,6 +219,9 @@ pub(crate) struct KeyStep {
     /// step made without one (only tests do), which lands on the last entry
     /// with the key, as a lookup does.
     pub(crate) origin: Option<NodeOrigin>,
+    /// Whether the key node the step was made from is an alias (`*k : v`),
+    /// whose identity only the document's anchors can read.
+    pub(crate) alias_key: bool,
 }
 
 impl KeyStep {
@@ -305,7 +232,38 @@ impl KeyStep {
             id: KeyId::of(key, reading)?,
             reading,
             origin: Some(key.origin()),
+            alias_key: false,
         })
+    }
+
+    /// The step to the entry keyed by the alias `key` (`*k : v`). The key
+    /// reads as `target`, the definition it refers to, as `to_dict()` reads
+    /// it; `None` when that definition is a collection.
+    pub(crate) fn of_alias_key(
+        key: &YamlNode,
+        target: &YamlNode,
+        reading: Reading,
+    ) -> Option<Self> {
+        Some(Self {
+            id: KeyId::of(target, reading)?,
+            reading,
+            origin: Some(key.origin()),
+            alias_key: true,
+        })
+    }
+
+    /// The step to the entry a mapping has under the string `<<` through a
+    /// merge, written at the key node `key` in the mapping merged in: a
+    /// literal `"<<"` there, or a merge directive whose value did not merge.
+    /// A key that is an alias (`*k : v` with `&k '<<'`) is recorded as one,
+    /// so the step goes stale once a key it was made from changes kind.
+    pub(crate) fn merge_string(key: &YamlNode, reading: Reading) -> Self {
+        Self {
+            id: KeyId::Str("<<".to_owned()),
+            reading,
+            origin: Some(key.origin()),
+            alias_key: matches!(key.kind, YamlNodeKind::Alias(_)),
+        }
     }
 
     /// The position in `pairs` of the entry this step lands on, or `None`
@@ -322,15 +280,24 @@ impl KeyStep {
         // key node it picks. A step most often leads to a late entry, so the
         // search starts at the end.
         let position = pairs.iter().rposition(|(key, _)| key.origin() == origin)?;
-        self.id
-            .matches(&pairs[position].0, self.reading)
-            .then_some(position)
+        let key = &pairs[position].0;
+
+        // An alias key reads as its definition, which only the document's
+        // anchors can find, so its origin alone names it, for a step made from
+        // that alias. A key turned into an alias (`make_alias`) keeps its
+        // origin, so a step made from the key it was is stale.
+        let same_key = if self.alias_key {
+            matches!(key.kind, YamlNodeKind::Alias(_))
+        } else {
+            self.id.matches(key, self.reading)
+        };
+        same_key.then_some(position)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{lookup_str, reads_as_str, KeyId, KeyStep};
+    use super::{reads_as_str, KeyId, KeyStep};
     use crate::key_text::Reading;
     use crate::resolver::bigint::Identity;
     use crate::resolver::Schema;
@@ -461,18 +428,6 @@ mod tests {
     }
 
     #[test]
-    fn a_lookup_by_the_merge_string_prefers_the_literal_key() {
-        let reading = reading(Schema::Yaml12);
-
-        let pairs = pairs_of("\"<<\": a\n<<: {x: 1}\n");
-        assert_eq!(lookup_str(&pairs, "<<", reading), Some(0));
-
-        let pairs = pairs_of("<<: {x: 1}\ny: 2\n");
-        assert_eq!(lookup_str(&pairs, "<<", reading), Some(0));
-        assert_eq!(lookup_str(&pairs, "x", reading), None);
-    }
-
-    #[test]
     fn a_step_lands_only_on_the_key_node_it_was_made_from() {
         let reading = reading(Schema::Yaml12);
         let mut pairs = pairs_of("1: first\n0x1: second\n");
@@ -508,6 +463,19 @@ mod tests {
 
         pairs[1].0 = created("2");
         assert_eq!(step.position(&pairs), None);
+    }
+
+    #[test]
+    fn a_step_to_an_alias_key_reads_as_its_definition() {
+        let reading = reading(Schema::Yaml12);
+        let pairs = pairs_of("&k a: 1\n*k : 2\n");
+        let step = KeyStep::of_alias_key(&pairs[1].0, &pairs[0].0, reading).unwrap();
+        assert_eq!(step.id, KeyId::Str("a".into()));
+        assert_eq!(step.position(&pairs), Some(1));
+
+        // A collection definition gives the key no identity to step by.
+        let pairs = pairs_of("? &k [a]\n: 1\n*k : 2\n");
+        assert!(KeyStep::of_alias_key(&pairs[1].0, &pairs[0].0, reading).is_none());
     }
 
     #[test]

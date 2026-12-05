@@ -6,6 +6,8 @@ a load → edit → emit cycle, and that unmodified content stays byte-identical
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 import yamlrocks
@@ -816,3 +818,825 @@ def test_get_default_is_optional_on_a_view():
     assert doc["m"].get("missing", default=0) == 0
     assert doc["l"].get(0) == "x"
     assert doc["l"].get(5) is None
+
+
+# -- Views read through aliases and merge keys, as to_dict() does -----------------
+
+ALIASED = "base: &x {v: 1}\nref: *x\nm: {<<: *x, w: 2}\n"
+
+
+def test_a_view_of_an_alias_reads_the_definition():
+    """`d["ref"]["v"]` reads through `ref: *x` into `&x`, as `to_dict()` does."""
+    doc = yamlrocks.loads(ALIASED, option=RT)
+    assert doc["ref"]["v"] == 1
+    assert doc["ref"].get("v") == 1
+    assert "v" in doc["ref"]
+    assert doc["ref"].keys() == ["v"]
+    assert len(doc["ref"]) == 1
+    assert doc["ref"].unwrap() == doc.to_dict()["ref"]
+
+
+def test_a_view_of_an_alias_misses_what_the_definition_lacks():
+    """A key the definition does not have is missing through the alias too."""
+    doc = yamlrocks.loads(ALIASED, option=RT)
+    with pytest.raises(KeyError):
+        doc["ref"]["w"]
+    assert doc["ref"].get("w") is None
+    assert "w" not in doc["ref"]
+
+
+def test_a_view_of_an_aliased_sequence_is_a_sequence():
+    """An alias of a sequence reads as a sequence: indexes, length, iteration."""
+    doc = yamlrocks.loads("s: &s [1, 2, {a: 3}]\nt: *s\n", option=RT)
+    assert doc["t"][0] == 1
+    assert doc["t"][2]["a"] == 3
+    assert len(doc["t"]) == 3
+    first, second, third = doc["t"]
+    assert (first, second, third.unwrap()) == (1, 2, {"a": 3})
+    with pytest.raises(IndexError):
+        doc["t"][3]
+
+
+def test_a_mapping_reads_the_keys_its_merge_brings_in():
+    """`d["m"]` has the merged `v` and its own `w`, in `to_dict()` order."""
+    doc = yamlrocks.loads(ALIASED, option=RT)
+    assert doc["m"]["v"] == 1
+    assert doc["m"]["w"] == 2
+    assert "v" in doc["m"]
+    assert doc["m"].get("v") == 1
+    assert len(doc["m"]) == 2
+    assert doc["m"].keys() == list(doc.to_dict()["m"]) == ["v", "w"]
+
+
+def test_a_top_level_merge_is_read_by_the_document():
+    """`doc[key]` sees a key the document root merges in."""
+    doc = yamlrocks.loads("base: &b {x: 1, y: 2}\n<<: *b\ny: 3\n", option=RT)
+    assert doc["x"] == 1
+    assert doc["y"] == 3
+    assert "x" in doc
+    assert doc.keys() == list(doc.to_dict())
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        pytest.param("a: &a {x: 1, y: 1}\nm: {x: 9, <<: *a}\n", id="explicit-first"),
+        pytest.param("a: &a {x: 1, y: 1}\nm: {<<: *a, x: 9}\n", id="explicit-last"),
+    ],
+)
+def test_an_explicit_key_wins_over_a_merged_one(src: str):
+    """An explicit key wins over the same key merged in, wherever it is written."""
+    doc = yamlrocks.loads(src, option=RT)
+    assert doc["m"]["x"] == 9
+    assert doc["m"]["y"] == 1
+    assert doc["m"].keys() == list(doc.to_dict()["m"])
+
+
+def test_an_earlier_merge_source_wins_over_a_later_one():
+    """In `<<: [*a, *b]` a key both have is read from `*a`."""
+    src = "a: &a {x: 1, y: 1}\nb: &b {y: 2, z: 2}\nm: {<<: [*a, *b]}\n"
+    doc = yamlrocks.loads(src, option=RT)
+    assert (doc["m"]["x"], doc["m"]["y"], doc["m"]["z"]) == (1, 1, 2)
+    assert dict(doc["m"].items()) == doc.to_dict()["m"]
+
+
+def test_a_merge_source_that_merges_is_read_whole():
+    """A merged mapping's own merge keys count too, its explicit keys first."""
+    src = "a: &a {x: 1, y: 1}\nb: &b {<<: *a, y: 2}\nm: {<<: *b, z: 3}\n"
+    doc = yamlrocks.loads(src, option=RT)
+    assert (doc["m"]["x"], doc["m"]["y"], doc["m"]["z"]) == (1, 2, 3)
+    assert doc["m"].keys() == list(doc.to_dict()["m"])
+
+
+def test_equal_numbers_through_a_merge_are_one_key():
+    """`1` merged in and an explicit `1.0` are one key, the explicit value wins."""
+    doc = yamlrocks.loads("a: &a {1: one}\nm: {<<: *a, 1.0: uno}\n", option=RT)
+    assert doc["m"][1] == "uno"
+    assert doc["m"][True] == "uno"
+    assert len(doc["m"]) == 1
+    assert dict(doc["m"].items()) == doc.to_dict()["m"]
+
+
+def test_a_nested_alias_is_followed_at_every_level():
+    """An alias inside an aliased mapping is followed too."""
+    doc = yamlrocks.loads("a: &a {x: 1}\nb: &b {inner: *a, y: 2}\nc: *b\n", option=RT)
+    assert doc["c"]["inner"]["x"] == 1
+    assert doc["c"]["y"] == 2
+
+
+def test_an_unmergeable_merge_value_stays_under_its_key():
+    """A scalar merge value stays under `<<`, as `to_dict()` keeps it."""
+    doc = yamlrocks.loads("m: {<<: 5, a: 1}\n", option=RT)
+    assert doc["m"].keys() == list(doc.to_dict()["m"]) == ["<<", "a"]
+    assert doc["m"]["<<"] == 5
+
+
+def test_reading_through_aliases_and_merges_changes_nothing():
+    """Reads through an alias or a merge leave the document byte for byte."""
+    src = ALIASED + "s: &s [1]\nt: *s\n"
+    doc = yamlrocks.loads(src, option=RT)
+    doc["m"].items()
+    list(doc["t"])
+    doc["ref"]["v"]
+    assert doc.to_yaml().decode() == src
+
+
+def test_reading_one_alias_does_not_need_the_others():
+    """Reads through one alias of a large anchor aliased many times stay cheap."""
+    big = "{" + ", ".join(f"k{i}: {i}" for i in range(2000)) + "}"
+    src = f"base: &b {big}\n" + "".join(f"r{i}: *b\n" for i in range(500))
+    doc = yamlrocks.loads(src, option=RT)
+    assert doc["r7"]["k1999"] == 1999
+    assert doc["r400"].get("k5") == 5
+
+
+# -- Writes through an alias are refused, a merged key is overridden here ----------
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(lambda doc: doc["ref"].__setitem__("v", 2), id="set"),
+        pytest.param(lambda doc: doc["ref"].__delitem__("v"), id="delete"),
+        pytest.param(lambda doc: doc["ref"].__setitem__("new", 2), id="add"),
+    ],
+)
+def test_a_write_through_an_alias_is_refused(edit):
+    """A write through `ref: *x` would change `&x`, so it raises and changes nothing."""
+    doc = yamlrocks.loads(ALIASED, option=RT)
+    with pytest.raises(ValueError, match=r"alias \*x.*detach\(\)"):
+        edit(doc)
+    assert doc.to_yaml().decode() == ALIASED
+
+
+def test_a_write_deep_through_an_alias_is_refused():
+    """A view taken below an alias refuses writes too."""
+    doc = yamlrocks.loads("a: &a {x: {y: 1}}\nb: *a\n", option=RT)
+    inner = doc["b"]["x"]
+    with pytest.raises(ValueError, match=r"alias \*a"):
+        inner["y"] = 2
+    assert doc.to_dict() == {"a": {"x": {"y": 1}}, "b": {"x": {"y": 1}}}
+
+
+def test_a_write_through_an_aliased_sequence_is_refused():
+    """Assigning or deleting an item of an aliased sequence is refused."""
+    doc = yamlrocks.loads("s: &s [1, 2]\nt: *s\n", option=RT)
+    with pytest.raises(ValueError, match=r"alias \*s"):
+        doc["t"][0] = 9
+    with pytest.raises(ValueError, match=r"alias \*s"):
+        del doc["t"][-1]
+
+
+def test_a_write_after_detach_is_allowed():
+    """Once the alias is detached, the copy takes writes of its own."""
+    doc = yamlrocks.loads(ALIASED, option=RT)
+    doc.node["ref"].detach()
+    doc["ref"]["v"] = 2
+    assert doc.to_dict()["ref"] == {"v": 2}
+    assert doc.to_dict()["base"] == {"v": 1}
+
+
+def test_a_view_below_a_detached_alias_goes_stale():
+    """A view taken below an alias never reaches the definition once it is detached."""
+    doc = yamlrocks.loads("a: &a {x: {y: 1}}\nb: *a\n", option=RT)
+    inner = doc["b"]["x"]
+    doc.node["b"].detach()
+    doc["b"]["x"]["y"] = 5
+    with pytest.raises(KeyError, match="stale view"):
+        inner["y"]
+    with pytest.raises(KeyError, match="stale view"):
+        inner["y"] = 7
+    assert doc.to_dict() == {"a": {"x": {"y": 1}}, "b": {"x": {"y": 5}}}
+
+
+def test_a_view_at_a_detached_alias_reads_the_copy():
+    """A view of the alias itself follows its path again, to the copy."""
+    doc = yamlrocks.loads("a: &a {x: 1}\nb: *a\n", option=RT)
+    view = doc["b"]
+    doc.node["b"].detach()
+    view["x"] = 2
+    assert doc.to_dict() == {"a": {"x": 1}, "b": {"x": 2}}
+
+
+MERGED_DEFAULTS = (
+    "defaults: &d {image: base, restart: always}\nweb:\n  <<: *d\n  port: 80\n"
+)
+
+
+def test_writing_a_merged_key_overrides_it_in_this_mapping():
+    """`web["image"] = x` adds an explicit key to `web`, and `defaults` stays."""
+    doc = yamlrocks.loads(MERGED_DEFAULTS, option=RT)
+    doc["web"]["image"] = "nginx"
+    assert doc.to_yaml().decode() == MERGED_DEFAULTS + "  image: nginx\n"
+    assert doc["web"]["image"] == "nginx"
+    assert yamlrocks.loads(doc.to_yaml()) == {
+        "defaults": {"image": "base", "restart": "always"},
+        "web": {"image": "nginx", "restart": "always", "port": 80},
+    }
+
+
+def test_deleting_a_merged_key_is_refused():
+    """`del web["image"]` has no entry of `web` to delete, so it raises."""
+    doc = yamlrocks.loads(MERGED_DEFAULTS, option=RT)
+    with pytest.raises(ValueError, match=r"cannot delete 'image'.*no entry here"):
+        del doc["web"]["image"]
+    assert doc.to_yaml().decode() == MERGED_DEFAULTS
+
+
+def test_a_write_into_a_merged_mapping_is_refused():
+    """A view of a mapping a merge brings in refuses writes into it."""
+    doc = yamlrocks.loads("m:\n  <<: {a: {b: 1}}\n  c: 2\n", option=RT)
+    with pytest.raises(ValueError, match="merge key"):
+        doc["m"]["a"]["b"] = 2
+
+
+def test_a_top_level_merged_key_is_overridden_at_the_top():
+    """A key the document root merges in is overridden at the root."""
+    doc = yamlrocks.loads("base: &b {x: 1}\n<<: *b\n", option=RT)
+    doc["x"] = 2
+    assert doc.to_dict() == {"base": {"x": 1}, "x": 2}
+
+
+def test_a_new_key_in_a_mapping_with_a_merge_is_added():
+    """A key the mapping does not have at all is added as usual."""
+    doc = yamlrocks.loads(ALIASED, option=RT)
+    doc["m"]["new"] = 3
+    assert doc.to_dict()["m"] == {"v": 1, "w": 2, "new": 3}
+    assert doc.to_yaml() == b"base: &x {v: 1}\nref: *x\nm: {<<: *x, w: 2, new: 3}\n"
+
+
+def test_an_explicit_key_next_to_a_merge_is_written():
+    """The mapping's own key is written and deleted as usual."""
+    doc = yamlrocks.loads(ALIASED, option=RT)
+    doc["m"]["w"] = 5
+    assert doc.to_dict()["m"] == {"v": 1, "w": 5}
+    del doc["m"]["w"]
+    assert doc.to_dict()["m"] == {"v": 1}
+
+
+def test_deleting_an_explicit_key_uncovers_the_merged_one():
+    """With the explicit key gone, the merged value reads through again."""
+    doc = yamlrocks.loads("a: &a {x: 1}\nm: {<<: *a, x: 9}\n", option=RT)
+    del doc["m"]["x"]
+    assert doc["m"]["x"] == 1
+    assert doc.to_dict()["m"] == {"x": 1}
+
+
+# -- Reads agree with to_dict() where no path reaches the node ---------------------
+
+
+def test_an_alias_of_a_definition_under_a_collection_key_reads_whole():
+    """`ref: *d` with `&d` under `? [k]` reads as its definition."""
+    doc = yamlrocks.loads("? [k]\n: &d {a: 1, b: 2}\nref: *d\n", option=RT)
+    ref = doc["ref"]
+    assert (len(ref), ref["a"], ref.keys()) == (2, 1, ["a", "b"])
+    assert dict(ref.items()) == ref.unwrap() == {"a": 1, "b": 2}
+    with pytest.raises(ValueError, match=r"alias \*d"):
+        ref["a"] = 2
+
+
+def test_a_merge_of_a_definition_under_a_collection_key_reads_whole():
+    """`<<: *d` with `&d` under `? [k]` brings its keys in for every read."""
+    doc = yamlrocks.loads("? [k]\n: &d {a: 1}\nm: {<<: *d}\n", option=RT)
+    m = doc["m"]
+    assert "a" in m
+    assert (m["a"], m.get("a"), m.items()) == (1, 1, [("a", 1)])
+
+
+def test_a_merge_through_an_alias_key_reads_whole():
+    """`*k : {a: 1}` with `&k <<` is a merge, for `[]` as for `keys()`."""
+    doc = yamlrocks.loads("k: &k <<\nm: {*k : {a: 1}}\n", option=RT)
+    assert doc.to_dict()["m"] == {"a": 1}
+    assert doc["m"].keys() == ["a"]
+    assert doc["m"]["a"] == 1
+
+
+def test_a_source_merged_twice_keeps_to_dict_order():
+    """A source reached twice gives the same keys, in the order `to_dict()` has."""
+    doc = yamlrocks.loads(
+        "s: &s [a]\nm: &m {<<: [*s], y: 1}\nn: {<<: [*s, *m]}\n", option=RT
+    )
+    assert doc["n"].keys() == list(doc.to_dict()["n"]) == ["<<", "y"]
+
+
+def test_a_merge_of_an_aliased_null_merges_nothing():
+    """`<<: *n` with `&n null` leaves no `<<` key, as `to_dict()` has it."""
+    doc = yamlrocks.loads("n: &n null\nm: {<<: *n, a: 1}\n", option=RT)
+    assert doc["m"].keys() == list(doc.to_dict()["m"]) == ["a"]
+
+
+def test_a_collection_key_is_listed_as_to_dict_keys_it():
+    """`keys()` gives a collection key as the tuple `to_dict()` keys it by."""
+    doc = yamlrocks.loads("? [a]\n: 1\nk: &k {x: 1}\n*k : 2\n", option=RT)
+    assert doc.keys() == list(doc.to_dict()) == [("a",), "k", (("x", 1),)]
+
+
+def test_items_of_a_large_merge_stay_linear():
+    """`items()` of a mapping merging 20,000 keys reads like `to_dict()`."""
+    big = "{" + ", ".join(f"k{i}: {i}" for i in range(20000)) + "}"
+    doc = yamlrocks.loads(f"base: &b {big}\nm: {{<<: *b, x: 1}}\n", option=RT)
+    assert dict(doc["m"].items()) == doc.to_dict()["m"]
+    assert doc["m"].values()[-1] == 1
+
+
+def test_a_long_merge_chain_reads_in_linear_time():
+    """`keys()` of the last of 20,000 mappings, each merging the one before, stays fast."""
+    links = ["a0: &a0 {k0: 0}"]
+    links += [f"a{i}: &a{i} {{<<: *a{i - 1}, k{i}: {i}}}" for i in range(1, 20000)]
+    doc = yamlrocks.loads("\n".join(links) + "\n", option=RT)
+    last = doc["a19999"]
+    assert last.keys() == [f"k{i}" for i in range(20000)]
+    assert last.values()[:2] == [0, 1]
+
+
+def test_a_merge_chain_with_overrides_reads_like_to_dict():
+    """Keys a chain of merges overrides on the way keep `to_dict()` order and values."""
+    doc = yamlrocks.loads(
+        "a: &a {x: 1, y: 1}\n"
+        "b: &b {y: 2, <<: *a, z: 2, x: 2}\n"
+        "c: &c {<<: [*b, *a], w: 3, y: 3}\n"
+        "d: {z: 4, <<: *c, <<: *a}\n",
+        option=RT,
+    )
+    for key in "abcd":
+        assert doc[key].items() == list(doc.to_dict()[key].items())
+
+
+def test_an_aliased_merge_directive_is_reached_by_its_string():
+    """`*k : {a: 1}` with `&k <<` is the merge directive `doc[...]["<<"]` reads and writes."""
+    doc = yamlrocks.loads("k: &k <<\nm: {*k : {a: 1}}\n", option=RT)
+    assert doc["m"]["<<"].unwrap() == {"a": 1}
+    assert doc.node["m"]["<<"].value == {"a": 1}
+    doc["m"]["<<"] = {"b": 2}
+    assert doc.to_yaml() == b"k: &k <<\nm: {*k : {b: 2}}\n"
+
+
+def test_deleting_an_aliased_literal_merge_string_keeps_the_merge():
+    """`del` of `"<<"` removes the aliased literal key `[]` reads, not the merge directive."""
+    doc = yamlrocks.loads("k: &k '<<'\nm: {*k : literal, <<: {x: 1}}\n", option=RT)
+    assert doc["m"]["<<"] == "literal"
+    del doc["m"]["<<"]
+    assert doc.to_yaml() == b"k: &k '<<'\nm: {<<: {x: 1}}\n"
+
+
+class _MergeString(str):
+    """A `str` subclass, which takes the Python `==` path of a lookup."""
+
+
+def test_a_str_subclass_finds_the_literal_next_to_an_aliased_merge():
+    """A `str` subclass `"<<"` reaches the literal key, not an aliased merge directive."""
+    doc = yamlrocks.loads("k: &k <<\nm: {'<<': literal, *k : {x: 1}}\n", option=RT)
+    assert doc["m"][_MergeString("<<")] == "literal"
+    del doc["m"][_MergeString("<<")]
+    assert doc.to_yaml() == b"k: &k <<\nm: {*k : {x: 1}}\n"
+
+
+def test_a_scalar_merge_value_leaves_a_literal_merge_string_be():
+    """`items()` keeps an explicit `"<<"` over a merge value that does not merge."""
+    doc = yamlrocks.loads("m: {'<<': literal, <<: 5}\n", option=RT)
+    assert doc["m"].items() == list(doc.to_dict()["m"].items()) == [("<<", "literal")]
+    assert doc["m"].values() == ["literal"]
+
+
+def test_a_tagged_empty_merge_value_stays_under_the_merge_key():
+    """`<<: !!str` is the empty string, kept under `<<` as `to_dict()` keeps it."""
+    doc = yamlrocks.loads("m:\n  <<: !!str\n  a: 1\n", option=RT)
+    assert doc["m"].keys() == list(doc.to_dict()["m"]) == ["<<", "a"]
+    assert len(doc["m"]) == 2
+    untagged = yamlrocks.loads("m:\n  <<:\n  a: 1\n", option=RT)
+    assert untagged["m"].keys() == ["a"]
+
+
+def test_a_view_through_a_key_made_an_alias_goes_stale():
+    """A view taken through a key that `make_alias` then rewrites does not write elsewhere."""
+    doc = yamlrocks.loads("seed: &k b\n&old a: {x: 1}\n", option=RT)
+    view = doc["a"]
+    doc.anchors["old"][0].make_alias("k")
+    with pytest.raises(KeyError, match="stale view"):
+        view["x"] = 2
+    assert doc.to_yaml() == b"seed: &k b\n*k : {x: 1}\n"
+
+
+def test_a_view_through_an_alias_key_goes_stale_when_its_definition_changes():
+    """A view taken through `*k :` stops working once `&k` reads as another key."""
+    doc = yamlrocks.loads("k: &k a\n*k : {x: 1}\n", option=RT)
+    view = doc["a"]
+    doc.node["k"].value = "b"
+    with pytest.raises(KeyError, match="stale view"):
+        view["x"]
+    with pytest.raises(KeyError, match="stale view"):
+        view["x"] = 2
+    assert doc.to_yaml() == b"k: &k b\n*k : {x: 1}\n"
+
+
+def test_a_view_past_an_alias_through_an_alias_key_goes_stale_too():
+    """The same holds for an alias key inside a definition a view reached through an alias."""
+    doc = yamlrocks.loads("k: &k a\nd: &d {*k : {x: 1}}\nr: *d\n", option=RT)
+    view = doc["r"]["a"]
+    assert view["x"] == 1
+    doc.node["k"].value = "b"
+    with pytest.raises(KeyError, match="stale view"):
+        view["x"]
+
+
+def test_walk_of_a_view_at_an_alias_is_one_leaf():
+    """`walk()` of a view at an alias lists it as `doc.walk()` does, one resolved leaf."""
+    doc = yamlrocks.loads("base: &x {v: 1}\nref: *x\n", option=RT)
+    assert doc["ref"].walk() == [((), {"v": 1})]
+    assert doc.walk()[-1] == (("ref",), {"v": 1})
+
+
+MERGED_LITERAL = "base: &b {'<<': literal, x: 1}\nm: {<<: *b}\n"
+
+
+def test_a_merged_literal_merge_string_is_read_like_any_merged_key():
+    """`"<<"` reads the literal a merge brings in, as `items()` and `to_dict()` do."""
+    doc = yamlrocks.loads(MERGED_LITERAL, option=RT)
+    assert doc["m"]["<<"] == doc["m"].get("<<") == doc.to_dict()["m"]["<<"] == "literal"
+    assert doc["m"][_MergeString("<<")] == "literal"
+    assert "<<" in doc["m"]
+
+
+def test_writing_a_merged_literal_merge_string_overrides_it_here():
+    """Assigning `"<<"` next to a merged literal adds a local override, keeping the merge."""
+    doc = yamlrocks.loads(MERGED_LITERAL, option=RT)
+    doc["m"]["<<"] = "mine"
+    assert doc.to_yaml() == (
+        b"base: &b {'<<': literal, x: 1}\nm: {<<: *b, \"<<\": mine}\n"
+    )
+    assert doc.to_dict()["m"] == {"<<": "mine", "x": 1}
+
+
+def test_deleting_a_merged_literal_merge_string_is_refused():
+    """`del` of a `"<<"` the mapping only has through a merge raises and keeps the merge."""
+    doc = yamlrocks.loads(MERGED_LITERAL, option=RT)
+    with pytest.raises(ValueError, match="only through a merge key"):
+        del doc["m"]["<<"]
+    assert doc.to_yaml() == MERGED_LITERAL.encode()
+
+
+KEPT_IN_SOURCE = "m: {<<: {<<: 5, x: 1}}\n"
+
+
+def test_a_merge_value_kept_in_a_merged_mapping_is_read_as_merged():
+    """`"<<"` reads the `<<: 5` a merged mapping keeps, as `items()` and `to_dict()` do."""
+    doc = yamlrocks.loads(KEPT_IN_SOURCE, option=RT)
+    assert (
+        doc["m"]["<<"] == doc["m"][_MergeString("<<")] == doc.to_dict()["m"]["<<"] == 5
+    )
+    assert doc["m"].items() == [("<<", 5), ("x", 1)]
+    assert doc.node["m"]["<<"].value == doc.locate(["m", "<<"]).value == 5
+
+
+def test_a_merge_value_kept_in_a_merged_mapping_is_overridden_not_replaced():
+    """Assigning that `"<<"` adds an override and keeps the merge; deleting it raises."""
+    doc = yamlrocks.loads(KEPT_IN_SOURCE, option=RT)
+    doc["m"]["<<"] = "mine"
+    assert doc.to_yaml() == b'm: {<<: {<<: 5, x: 1}, "<<": mine}\n'
+    assert doc.to_dict()["m"] == {"<<": "mine", "x": 1}
+
+    doc = yamlrocks.loads(KEPT_IN_SOURCE, option=RT)
+    with pytest.raises(ValueError, match="only through a merge key"):
+        del doc["m"]["<<"]
+    assert doc.to_yaml() == KEPT_IN_SOURCE.encode()
+
+
+def test_a_kept_merge_value_wins_over_a_later_merged_literal():
+    """A `<<: 5` that claimed `"<<"` first keeps it over a literal a later merge brings in."""
+    doc = yamlrocks.loads("base: &b {'<<': literal}\nm: {<<: 5, <<: *b}\n", option=RT)
+    assert doc["m"]["<<"] == doc.to_dict()["m"]["<<"] == 5
+    assert doc["m"].items() == [("<<", 5)]
+
+
+def test_a_merged_view_goes_stale_when_its_key_becomes_an_alias():
+    """A view of a merged key that `make_alias` then rewrites goes stale; a fresh one reads."""
+    doc = yamlrocks.loads(
+        "seed: &k a\nbase: &b {&old a: {x: 1}}\nm: {<<: *b}\n", option=RT
+    )
+    view = doc["m"]["a"]
+    doc.anchors["old"][0].make_alias("k")
+    with pytest.raises(KeyError, match="stale view"):
+        view["x"]
+    assert doc["m"]["a"]["x"] == 1
+
+
+@pytest.fixture
+def int_digit_limit():
+    """Pin Python's integer digit limit to 4300, whatever the environment sets."""
+    before = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        yield 4300
+    finally:
+        sys.set_int_max_str_digits(before)
+
+
+def test_a_local_key_reads_past_a_merged_key_python_cannot_build(int_digit_limit):
+    """A `str` subclass reads and writes a key of the mapping's own next to a huge merged key."""
+    big = "1" * (int_digit_limit + 10)
+    doc = yamlrocks.loads(
+        f"base: &b\n  ? {big}\n  : 1\nm: {{<<: *b, a: 2}}\n", option=RT
+    )
+    with pytest.raises(ValueError, match="digits"):
+        doc.to_dict()
+    assert doc["m"].get(_MergeString("a")) == 2
+    doc["m"][_MergeString("a")] = 3
+    assert doc["m"]["a"] == 3
+
+
+class _PickyKey(str):
+    """A `str` subclass whose `==` refuses to be compared with `"<<"`."""
+
+    def __eq__(self, other):
+        if other == "<<":
+            raise RuntimeError("compared with <<")
+        return str.__eq__(self, other)
+
+    __hash__ = str.__hash__
+
+
+def test_a_key_of_the_mapping_own_is_matched_before_the_merge_string():
+    """A key that is not `"<<"` finds its own entry without being compared with `"<<"`."""
+    doc = yamlrocks.loads("m: {'<<': keep, a: 2}\n", option=RT)
+    assert doc["m"][_PickyKey("a")] == doc["m"].get(_PickyKey("a")) == 2
+    doc["m"][_PickyKey("a")] = 3
+    del doc["m"][_PickyKey("a")]
+    assert doc.to_yaml() == b"m: {'<<': keep}\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("base: &b {<<: 5, <<: 6}\nm: {<<: *b}\n", [5, 6]),
+        ("m: {<<: {<<: 5, <<: 6, x: 1}}\n", [5, 6]),
+        ("m: {<<: {<<: 5, x: 1}}\n", 5),
+        ("m: {<<: 5, '<<': lit, <<: 6}\n", "lit"),
+        ("m: {<<: [x, {a: 1}]}\n", ["x"]),
+        ("m: {<<: [x, {a: 1}], <<: 7, <<: [[y, {b: 2}]]}\n", ["x", 7, ["y"]]),
+    ],
+)
+def test_merge_values_that_do_not_merge_read_as_to_dict_keeps_them(source, expected):
+    """`[]`, `items()` and `values()` give `"<<"` exactly as `to_dict()` collects it."""
+    doc = yamlrocks.loads(source, option=RT)
+    read = doc["m"]["<<"]
+    assert (read.unwrap() if hasattr(read, "unwrap") else read) == expected
+    assert doc.to_dict()["m"]["<<"] == expected
+    assert dict(doc["m"].items())["<<"] == expected
+    assert expected in doc["m"].values()
+
+
+def test_a_collected_merge_value_is_a_snapshot_without_a_cursor():
+    """A `"<<"` collected from several merge values reads as a plain list, with no node."""
+    doc = yamlrocks.loads("m: {<<: 5, <<: 6, x: 1}\n", option=RT)
+    assert type(doc["m"]["<<"]) is list
+    assert doc.locate(["m", "<<"]) is None
+    with pytest.raises(ValueError, match="no node holds"):
+        doc.node["m"]["<<"]
+
+
+def test_writing_a_collected_merge_value_adds_an_override():
+    """Assigning a collected `"<<"` adds a literal `"<<"`, which `to_dict()` then reads."""
+    doc = yamlrocks.loads("m: {<<: 5, <<: 6, x: 1}\n", option=RT)
+    doc["m"]["<<"] = "W"
+    assert doc.to_yaml() == b'm: {<<: 5, <<: 6, x: 1, "<<": W}\n'
+    assert doc.to_dict()["m"] == {"<<": "W", "x": 1}
+
+
+def test_deleting_a_collected_merge_value_removes_every_directive():
+    """`del` of a collected `"<<"` of the mapping's own removes each directive it came from."""
+    doc = yamlrocks.loads("m: {<<: 5, x: 1, <<: [y, {a: 2}]}\n", option=RT)
+    del doc["m"]["<<"]
+    assert doc.to_yaml() == b"m: {x: 1}\n"
+    assert "<<" not in doc.to_dict()["m"]
+
+
+def test_deleting_a_collected_merge_value_a_merge_brings_in_is_refused():
+    """A collected `"<<"` the mapping only has through a merge is not deleted here."""
+    doc = yamlrocks.loads("base: &b {<<: 5, <<: 6}\nm: {<<: *b}\n", option=RT)
+    with pytest.raises(ValueError, match="only through a merge key"):
+        del doc["m"]["<<"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "x: &x q\nbase: &b {<<: [*x]}\nm: {<<: *b}\n",
+        "m: {<<: {<<: [5]}}\n",
+    ],
+)
+def test_an_inherited_merge_list_is_the_same_view_in_items_and_item_access(source):
+    """`items()` and `values()` give the same protected view of an inherited `"<<"` as `[]`."""
+    doc = yamlrocks.loads(source, option=RT)
+    views = [doc["m"]["<<"], doc["m"].values()[0], doc["m"].items()[0][1]]
+    assert all(isinstance(view, yamlrocks.YAMLRocksDocumentView) for view in views)
+    assert all(view.unwrap() == doc.to_dict()["m"]["<<"] for view in views)
+    for view in views:
+        with pytest.raises(ValueError, match="merge key"):
+            view[0] = "changed"
+
+
+def test_a_merged_merge_string_view_goes_stale_when_its_key_becomes_an_alias():
+    """A view of a merged `"<<"` that `make_alias` then rewrites goes stale; a fresh one reads."""
+    doc = yamlrocks.loads(
+        "seed: &k '<<'\nbase: &b {&old '<<': {x: 1}}\nm: {<<: *b}\n", option=RT
+    )
+    view = doc["m"]["<<"]
+    doc.anchors["old"][0].make_alias("k")
+    with pytest.raises(KeyError, match="stale view"):
+        view["x"]
+    assert doc["m"]["<<"]["x"] == 1
+
+
+@pytest.mark.parametrize("hops", [99, 150])
+def test_a_kept_merge_list_reads_through_as_many_aliases_as_to_dict(hops):
+    """A list a merge list keeps reads through a long alias chain to its end, as `to_dict()` does."""
+    lines = ["a0: &a0 [leaf]"]
+    lines += [f"a{i}: &a{i} [*a{i - 1}]" for i in range(1, hops + 1)]
+    lines += [f"m: {{<<: [*a{hops}, {{}}]}}"]
+    doc = yamlrocks.loads("\n".join(lines) + "\n", option=RT)
+    expected = doc.to_dict()["m"]["<<"]
+
+    value = expected
+    for _ in range(hops + 2):
+        value = value[0]
+    assert value == "leaf"
+    assert doc["m"]["<<"] == expected
+    assert dict(doc["m"].items())["<<"] == expected
+
+
+def test_a_kept_merge_list_reads_aliases_to_converted_definitions_for_free():
+    """Aliases to definitions converted already cost nothing, so a kept list reads in budget."""
+    lines = ["a0: &a0 [leaf]"]
+    lines += [f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]" for i in range(1, 19)]
+    lines += ["m: {<<: [*a18, tail, {}]}"]
+    doc = yamlrocks.loads("\n".join(lines) + "\n", option=RT)
+    expected = doc.to_dict()["m"]["<<"]
+    assert len(expected) == 2
+    assert expected[1] == "tail"
+    assert doc["m"]["<<"] == expected
+    assert dict(doc["m"].items())["<<"] == expected
+
+
+# Each level repeats the last one twice, so the scalar `x` the first merge list
+# keeps is repeated 2**39 times under `m`'s `<<`. Building that just to know
+# which keys `m` has aborted the interpreter. Run in a subprocess, so a
+# regression fails this test instead of taking pytest down with it.
+_MERGE_LEFTOVER_BOMB = """
+import yamlrocks
+lines = ["a0: &a0 [x, {}]"]
+lines += [f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]" for i in range(1, 40)]
+lines += ["m: {<<: *a39, k: 1}"]
+doc = yamlrocks.loads("\\n".join(lines) + "\\n", option=yamlrocks.OPT_ROUND_TRIP)
+m = doc["m"]
+assert len(m) == 2
+assert m.keys() == ["<<", "k"]
+assert m["k"] == m.get("k") == doc.node["m"]["k"].value == 1
+assert "<<" in m
+assert doc.locate(["m", "<<"]) is None
+for read in (lambda: m["<<"], m.items, m.values):
+    try:
+        read()
+    except yamlrocks.YAMLRocksParseError as error:
+        assert "too many nodes" in str(error)
+    else:
+        raise AssertionError("the '<<' value was built")
+print("OK")
+"""
+
+
+def test_a_merge_list_aliases_repeat_reads_its_keys_without_building_it():
+    """Keys of a mapping whose `<<` keeps an alias-repeated list read without building it."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _MERGE_LEFTOVER_BOMB], capture_output=True, timeout=60
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK"
+
+
+# Every level keeps the one before inside a list of its own, so the `<<` value
+# nests 20,000 lists deep; reading and freeing it must not recurse that deep.
+_MERGE_LEFTOVER_DEEP = """
+import threading, yamlrocks
+lines = ["a0: &a0 [x, {}]"]
+lines += [f"a{i}: &a{i} [*a{i - 1}, {{}}]" for i in range(1, 20000)]
+lines += ["m: {<<: *a19999, k: 1}"]
+doc = yamlrocks.loads("\\n".join(lines) + "\\n", option=yamlrocks.OPT_ROUND_TRIP)
+# An exception in a thread does not fail the process, so the worker reports
+# that it got to the end, and only then is the run OK.
+finished = []
+def work():
+    assert len(doc["m"]) == 2
+    value = doc["m"]["<<"]
+    depth = 0
+    while isinstance(value, list):
+        value, depth = value[0], depth + 1
+    assert (value, depth) == ("x", 20000)
+    finished.append(True)
+threading.stack_size(256 * 1024)
+thread = threading.Thread(target=work)
+thread.start()
+thread.join()
+print("OK" if finished else "FAILED")
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
+def test_a_deeply_nested_merge_list_leftover_reads_on_a_small_stack():
+    """A `<<` value nested 20,000 lists deep reads and frees on a 256 KB thread stack."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _MERGE_LEFTOVER_DEEP], capture_output=True, timeout=60
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK"
+
+
+# -- Iteration and the mapping protocol ---------------------------------------------
+
+
+def test_iterating_a_mapping_document_yields_its_keys():
+    """`list(doc)` is the keys of a mapping document, as `list(dict)` is."""
+    doc = yamlrocks.loads("a: 1\nb: {c: 2}\n", option=RT)
+    assert list(doc) == ["a", "b"]
+    assert list(doc["b"]) == ["c"]
+
+
+def test_iterating_a_mapping_with_a_merge_yields_the_merged_keys():
+    """Iteration follows `to_dict()` order, merged keys included."""
+    doc = yamlrocks.loads(ALIASED, option=RT)
+    assert list(doc["m"]) == list(doc.to_dict()["m"])
+
+
+def test_iterating_a_sequence_document_yields_its_items():
+    """`list(doc)` is the items of a sequence document, containers as views."""
+    doc = yamlrocks.loads("- 1\n- {a: 2}\n", option=RT)
+    first, second = doc
+    assert first == 1
+    assert second["a"] == 2
+
+
+def test_items_and_values_follow_keys():
+    """`items()` and `values()` pair up with `keys()`, values as `[]` reads them."""
+    doc = yamlrocks.loads(ALIASED, option=RT)
+    assert [key for key, _ in doc.items()] == doc.keys()
+    assert doc["m"].values() == [1, 2]
+    assert dict(doc["m"].items()) == {"v": 1, "w": 2}
+
+
+def test_items_hands_out_live_views():
+    """A container from `items()` is a view: it writes to the document."""
+    doc = yamlrocks.loads("a: {b: 1}\n", option=RT)
+    ((_, view),) = doc.items()
+    view["b"] = 2
+    assert doc.to_dict() == {"a": {"b": 2}}
+
+
+def test_values_of_a_merged_container_refuse_writes():
+    """A container `values()` reads through a merge refuses writes, as `[]`'s does."""
+    doc = yamlrocks.loads("a: &a {x: {y: 1}}\nm: {<<: *a}\n", option=RT)
+    (merged,) = doc["m"].values()
+    with pytest.raises(ValueError, match="merge key"):
+        merged["y"] = 2
+
+
+def test_keys_values_and_items_need_a_mapping():
+    """`keys()`, `values()` and `items()` on a sequence raise `TypeError`."""
+    doc = yamlrocks.loads("l: [1]\n", option=RT)
+    for method in ("keys", "values", "items"):
+        with pytest.raises(TypeError, match="not a mapping"):
+            getattr(doc["l"], method)()
+
+
+# -- Negative indices -------------------------------------------------------------
+
+
+def test_a_negative_index_reads_from_the_end():
+    """`d[-1]` reads the last item, of a sequence document and of a view."""
+    doc = yamlrocks.loads("- a\n- [b, c]\n", option=RT)
+    assert doc[-1][-1] == "c"
+    assert doc[-2] == "a"
+    assert doc.get(-1)[0] == "b"
+
+
+def test_a_negative_index_writes_and_deletes_from_the_end():
+    """`d[-1] = x` and `del d[-1]` address the last item, as in a list."""
+    doc = yamlrocks.loads("l: [a, b, c]\n", option=RT)
+    doc["l"][-1] = "z"
+    del doc["l"][-3]
+    assert doc.to_dict() == {"l": ["b", "z"]}
+
+
+@pytest.mark.parametrize("index", [3, -4, 10**30, -(10**30)])
+def test_an_index_out_of_range_raises_index_error(index: int):
+    """An index past either end raises `IndexError` on read, write and delete."""
+    doc = yamlrocks.loads("l: [a, b, c]\n", option=RT)
+    with pytest.raises(IndexError):
+        doc["l"][index]
+    with pytest.raises(IndexError):
+        doc["l"][index] = 1
+    with pytest.raises(IndexError):
+        del doc["l"][index]
+    assert doc["l"].get(index) is None

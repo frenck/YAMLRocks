@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -18,8 +19,8 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyT
 use super::anchors::{
     alias_bindings, alias_bindings_and_use_of, alias_paths_of, alias_resolves, alias_target_path,
     build_anchor_map, collect_anchor_paths, collect_edited_nodes, detached_clone, entry_file,
-    find_anchor_path, first_rebound_alias, path_precedes, AnchorIndex, AnchorMap, Binding,
-    ReboundAlias,
+    find_anchor_path, first_rebound_alias, node_path, path_precedes, AnchorIndex, AnchorMap,
+    Binding, EntrySteps, ReboundAlias,
 };
 use super::ast::{
     Comments, DocumentLayout, EmptyDocument, EmptyDocuments, HeadComment, IncludeSource, Included,
@@ -27,11 +28,10 @@ use super::ast::{
 };
 use super::emit;
 use super::emit::{emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with};
-use super::key::{
-    has_literal_merge_string, lookup, lookup_str, reads_as_str, str_addresses_merge, KeyId, KeyStep,
-};
+use super::key::{reads_as_str, KeyId, KeyStep};
 use super::value::{
-    assigned_scalar, node_to_python_key, node_to_python_with, python_to_node, ObjectCache,
+    assigned_scalar, is_ast_merge_key, is_literal_merge_key_text, mapping_has_merge_key,
+    node_to_python_cached, node_to_python_key, node_to_python_with, python_to_node, ObjectCache,
     ScalarTarget,
 };
 use crate::encode::NullStyle;
@@ -69,17 +69,16 @@ pub(crate) enum PathSeg {
     Document { index: usize, documents: usize },
 }
 
-/// `key` as a position in a sequence: `Some` index, or `None` for a string,
-/// which is a key but names no position. A key that is neither is no key at
-/// all (missing, for `get()`), and one whose own `__index__` raised is a
-/// failed lookup.
-fn index_from_key(key: &Bound<'_, PyAny>) -> Result<Option<usize>, LookupFailure> {
+/// `key` as an index into a sequence: `Some` index, negative ones counting
+/// from the end (see [`position_of`]), or `None` for a string, which is a key
+/// but names no position. A key that is neither is no key at all (missing,
+/// for `get()`), and one whose own `__index__` raised is a failed lookup.
+fn index_from_key(key: &Bound<'_, PyAny>) -> Result<Option<i64>, LookupFailure> {
     if let Some(index) = index_of(key)? {
-        // A negative or oversized index is no position, as for any key that
-        // is neither an index nor a string.
-        if let Ok(index) = index.extract::<usize>() {
-            return Ok(Some(index));
-        }
+        // An index too large for an `i64` is past either end of any
+        // sequence, as out of range as one that fits.
+        let index = index.extract::<i64>().unwrap_or(i64::MAX);
+        return Ok(Some(index));
     } else if key.is_instance_of::<PyString>() {
         return Ok(None);
     }
@@ -256,17 +255,42 @@ impl YAMLRocksDocument {
 
     fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
         if self.nodes.len() == 1 {
-            let anchors = build_anchor_map(&self.nodes);
-            container_len(
-                py,
-                &self.nodes[0],
-                self.root_schema(&self.nodes[0]),
-                &anchors,
-                self.resolve_timestamps,
-            )
+            container_len(py, self, &[], stale_view)
         } else {
             Ok(self.nodes.len())
         }
+    }
+
+    /// Iterate a mapping document's keys, a sequence document's items, or
+    /// the documents of a stream.
+    fn __iter__(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
+        let this = read_document(slf)?;
+        if this.nodes.len() == 1 {
+            drop(this);
+            return iterate(py, slf, &[], stale_view);
+        }
+
+        let documents = this.nodes.len();
+        let items = this
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| {
+                // Anchors do not cross document boundaries.
+                let anchors = build_anchor_map(std::slice::from_ref(node));
+                wrap_node(
+                    py,
+                    slf,
+                    document_prefix(documents, index),
+                    node,
+                    &anchors,
+                    this.root_schema(node),
+                    this.resolve_timestamps,
+                )
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(PyList::new(py, items)?.try_iter()?.into_any().unbind())
     }
 
     fn __getitem__(slf: &Bound<'_, Self>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -290,10 +314,7 @@ impl YAMLRocksDocument {
         // Replace a whole document. The index and the value are converted with
         // no borrow held; the write then checks that no document was added,
         // removed or changed meanwhile, so the index still means the same one.
-        let idx: usize = key.extract()?;
-        if idx >= documents {
-            return Err(index_out_of_range());
-        }
+        let idx = sequence_position(key, documents)?;
         // The value is written the way the document it replaces reads.
         let target =
             read_unchanged(slf, revision)?.scalar_target_at(&document_prefix(documents, idx));
@@ -309,21 +330,18 @@ impl YAMLRocksDocument {
     }
 
     fn __delitem__(slf: &Bound<'_, Self>, key: &Bound<'_, PyAny>) -> PyResult<()> {
-        let revision = {
+        let (revision, documents) = {
             let this = read_document(slf)?;
             if this.nodes.len() == 1 {
                 drop(this);
                 return del_child(slf.py(), slf, &[], key, stale_view);
             }
-            this.revision
+            (this.revision, this.nodes.len())
         };
 
         // Delete a whole document, its index converted with no borrow held.
-        let idx: usize = key.extract()?;
+        let idx = sequence_position(key, documents)?;
         let mut this = write_unchanged(slf, revision)?;
-        if idx >= this.nodes.len() {
-            return Err(index_out_of_range());
-        }
         let removed = this.nodes.remove(idx);
         if let Some(empty_documents) = removed.empty_documents {
             keep_empty_documents(&mut this.nodes, idx, *empty_documents);
@@ -352,21 +370,27 @@ impl YAMLRocksDocument {
         lookup_item(slf, key).or_else(|failure| failure.or_default(slf.py(), default))
     }
 
+    /// The keys of a mapping document, in `to_dict()` order: the keys its
+    /// merge keys (`<<`) bring in included.
     fn keys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        if self.nodes.len() == 1 {
-            let anchors = build_anchor_map(&self.nodes);
-            node_keys(
-                py,
-                &self.nodes[0],
-                &anchors,
-                self.root_schema(&self.nodes[0]),
-                self.resolve_timestamps,
-            )
-        } else {
-            Err(pyo3::exceptions::PyTypeError::new_err(
-                "keys() is only available on a single mapping document",
-            ))
-        }
+        self.single_document("keys")?;
+        Ok(container_keys(py, self, &[], stale_view)?
+            .into_any()
+            .unbind())
+    }
+
+    /// The values of a mapping document, in `keys()` order, each as `[]`
+    /// reads it.
+    fn values(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        read_document(slf)?.single_document("values")?;
+        container_values(slf.py(), slf, &[], stale_view)
+    }
+
+    /// The `(key, value)` pairs of a mapping document, in `keys()` order,
+    /// each value as `[]` reads it.
+    fn items(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        read_document(slf)?.single_document("items")?;
+        container_pairs(slf.py(), slf, &[], stale_view)
     }
 
     /// Serialize the document back to YAML bytes, preserving structure.
@@ -471,13 +495,7 @@ impl YAMLRocksDocument {
     fn node(slf: &Bound<'_, Self>) -> PyResult<Py<YAMLRocksNode>> {
         let py = slf.py();
         let path = read_document(slf)?.first_document_path(Vec::new());
-        Py::new(
-            py,
-            YAMLRocksNode {
-                root: slf.clone().unbind(),
-                path,
-            },
-        )
+        Py::new(py, YAMLRocksNode::at(slf.clone().unbind(), path))
     }
 
     /// A mapping of every anchor name (`&name`) to the list of [`YAMLRocksNode`]s that
@@ -493,9 +511,10 @@ impl YAMLRocksDocument {
         let this = read_document(slf)?;
         let mut found: Vec<(String, Vec<PathSeg>)> = Vec::new();
         if let Some(root) = this.nodes.first() {
+            let reading = this.reading_at(&this.first_document_path(Vec::new()));
             collect_anchor_paths(
                 root,
-                this.reading_at(&this.first_document_path(Vec::new())),
+                &EntrySteps::new(root, reading),
                 &mut Vec::new(),
                 &mut found,
             );
@@ -507,10 +526,7 @@ impl YAMLRocksDocument {
         for (name, path) in found {
             let node = Py::new(
                 py,
-                YAMLRocksNode {
-                    root: slf.clone().unbind(),
-                    path: this.first_document_path(path),
-                },
+                YAMLRocksNode::at(slf.clone().unbind(), this.first_document_path(path)),
             )?;
             match dict.get_item(&name)? {
                 Some(definitions) => definitions.cast::<PyList>()?.append(node)?,
@@ -631,42 +647,86 @@ impl YAMLRocksDocument {
         }
 
         let this = read_document(slf)?;
-        let reading = this.reading_at(&this.first_document_path(Vec::new()));
-        let Some(mut node) = resolve_path(&this.nodes, &this.first_document_path(Vec::new()))
-        else {
+        let root_path = this.first_document_path(Vec::new());
+        let Ok(mut contents) = Contents::of(&this, &root_path, stale_node) else {
             return Ok(None);
         };
-        let mut steps = Vec::with_capacity(wanted.len());
+
+        // Each step reads through an alias and into the keys a merge brings
+        // in, as `[]` does, so a path taken from `to_dict()` data (a
+        // validator's) finds where its value is written.
+        let mut found: Option<Child<'_>> = None;
         for want in &wanted {
-            let step = match &node.kind {
-                // Two of its identities can each match a key, a hex and a
-                // long decimal spelling of one value: the later key wins, as
-                // it does for `[]`.
-                YamlNodeKind::Mapping(pairs) => want
-                    .keys
-                    .iter()
-                    .filter_map(|key| lookup(pairs, key, reading))
-                    .max()
-                    .and_then(|position| {
-                        KeyStep::of(&pairs[position].0, reading).map(PathSeg::Key)
-                    }),
-                YamlNodeKind::Sequence(_) => want.index.map(PathSeg::Index),
+            if let Some(child) = found.take() {
+                contents = contents.descend(child).followed();
+            }
+
+            let matched = match &contents.node.kind {
+                YamlNodeKind::Mapping(pairs) => {
+                    // Two of its identities can each match a key, a hex and
+                    // a long decimal spelling of one value: the later key
+                    // wins, as it does for `[]`. A merged key is only looked
+                    // for when the mapping has none of them itself.
+                    let known: Vec<KnownKey<'_>> = want.keys.iter().map(KnownKey::of).collect();
+                    if let [merge_string @ KnownKey::Text("<<")] = known.as_slice() {
+                        contents.known_match(merge_string, pairs)
+                    } else {
+                        let own = known
+                            .iter()
+                            .filter_map(|key| {
+                                key.last_in(pairs, contents.reading, &contents.anchors)
+                            })
+                            .max();
+                        own.map(Match::Own).or_else(|| {
+                            merged_position(pairs, &contents.anchors, |key_node| {
+                                known.iter().any(|key| {
+                                    key.matches_entry(key_node, contents.reading, &contents.anchors)
+                                })
+                            })
+                            .map(Match::Merged)
+                        })
+                    }
+                }
+                YamlNodeKind::Sequence(items) => want
+                    .index
+                    .and_then(|index| position_of(index, items.len()))
+                    .map(Match::Own),
                 _ => None,
             };
-            let Some(child) = step.as_ref().and_then(|step| child_ref(node, step)) else {
+            let Some(child) = matched.and_then(|matched| contents.child(&matched)) else {
                 return Ok(None);
             };
-            node = child;
-            steps.extend(step);
+            // A `<<` value no single node holds has no location.
+            if child.kept.is_some() {
+                return Ok(None);
+            }
+            found = Some(child);
         }
 
-        let path = this.first_document_path(steps);
+        // A node no cursor path reaches (one inside a collection used as a
+        // key) cannot be located, as a missing one cannot.
+        let place = match found.take() {
+            Some(child) => match contents.place_of(child) {
+                Ok(place) => place,
+                Err(_) => return Ok(None),
+            },
+            None => Place {
+                path: root_path,
+                merged: false,
+            },
+        };
+        // Empty by now, but its type borrows the document and frees a `<<`
+        // value on drop, so it has to go before the borrow does.
+        drop(found);
+        drop(contents);
         drop(this);
+
         let node = Py::new(
             slf.py(),
             YAMLRocksNode {
                 root: slf.clone().unbind(),
-                path,
+                path: place.path,
+                merged: place.merged,
             },
         )?;
         Ok(Some(node))
@@ -678,7 +738,8 @@ impl YAMLRocksDocument {
 struct LocateStep {
     /// Every identity a key equal to the segment can have, tried in order.
     keys: Vec<KeyId>,
-    index: Option<usize>,
+    /// The position it names, a negative one counting from the end.
+    index: Option<i64>,
 }
 
 impl LocateStep {
@@ -865,6 +926,17 @@ impl YAMLRocksDocument {
     pub fn with_resolve_timestamps(mut self, resolve_timestamps: bool) -> Self {
         self.resolve_timestamps = resolve_timestamps;
         self
+    }
+
+    /// Refuse a mapping-only call such as `keys()` on a stream of documents,
+    /// which is a sequence of them.
+    fn single_document(&self, method: &str) -> PyResult<()> {
+        if self.nodes.len() == 1 {
+            return Ok(());
+        }
+        Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "{method}() is only available on a single mapping document"
+        )))
     }
 
     /// The serialized bytes of the root document (verbatim when unmodified),
@@ -1103,26 +1175,83 @@ fn is_comment_or_blank_line(line: &[u8]) -> bool {
 ///
 /// A view never changes after it is made, so it is frozen: calls on it borrow
 /// only its document, never the view itself.
+///
+/// A view reads through aliases and merge keys the way `to_dict()` does. Its
+/// path is the one item access took, not where the node is written: each
+/// read follows it again (see [`Contents`]), through whatever alias or merge
+/// it passes now. A view whose path passes one addresses a node written
+/// elsewhere, shared with every other place that refers to it, so it refuses
+/// writes ([`Shared`]).
 #[pyclass(name = "YAMLRocksDocumentView", frozen)]
 pub struct YAMLRocksDocumentView {
     root: Py<YAMLRocksDocument>,
     path: Vec<PathSeg>,
 }
 
+/// How a path reached a node that is written in another part of the document.
+#[derive(Debug, Clone)]
+enum Shared {
+    /// Through the alias `*name`, into the definition `&name`.
+    Alias(String),
+    /// Through a merge key (`<<`), into the mapping merged in.
+    Merge,
+}
+
+impl Shared {
+    /// The error for a write through a view into a node reached this way.
+    fn refusal(&self) -> PyErr {
+        let message = match self {
+            Self::Alias(name) => format!(
+                "cannot write through the alias *{name}: the change would land in the \
+                 anchored definition &{name} and show up at every alias of it. Edit \
+                 &{name} itself, or detach() the alias first to give it its own copy"
+            ),
+            Self::Merge => "cannot write into a value a merge key (<<) brings in: it is \
+                 written in the mapping the merge reads from, so the change would land \
+                 there. Assign the whole key on this mapping to override it here, or \
+                 edit the merged mapping itself"
+                .to_owned(),
+        };
+        pyo3::exceptions::PyValueError::new_err(message)
+    }
+}
+
+/// The error for deleting `key` from a mapping that has it only through a
+/// merge key (`<<`): there is no entry of its own to delete.
+fn merged_key_refusal(key: &Bound<'_, PyAny>) -> PyErr {
+    let key = key
+        .repr()
+        .map_or_else(|_| "this key".to_owned(), |repr| repr.to_string());
+    pyo3::exceptions::PyValueError::new_err(format!(
+        "cannot delete {key}: this mapping has it only through a merge key (<<), so \
+         there is no entry here to delete. Delete it from the mapping it is merged \
+         from, or replace the merge"
+    ))
+}
+
+/// The error for a change through a cursor on a node a merge key (`<<`)
+/// brings in: the node is written in the mapping merged in, and so is the
+/// change, for every mapping that merges it.
+fn merged_node_refusal() -> PyErr {
+    pyo3::exceptions::PyValueError::new_err(
+        "cannot change this node: a merge key (<<) brings it in, so it is written in \
+         the mapping the merge reads from, and the change would land there. To \
+         override it in this mapping only, assign it through item access, like \
+         doc[...][key] = value",
+    )
+}
+
 #[pymethods]
 impl YAMLRocksDocumentView {
     fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
         let doc = read_document(self.root.bind(py))?;
-        let (document, node) =
-            resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_view)?;
-        let anchors = build_anchor_map(document);
-        container_len(
-            py,
-            node,
-            doc.schema_at(&self.path),
-            &anchors,
-            doc.resolve_timestamps,
-        )
+        container_len(py, &doc, &self.path, stale_view)
+    }
+
+    /// Iterate a mapping's keys, as `keys()` lists them, or a sequence's
+    /// items, as `[]` reads them.
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        iterate(py, self.root.bind(py), &self.path, stale_view)
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -1165,29 +1294,44 @@ impl YAMLRocksDocumentView {
             .or_else(|failure| failure.or_default(py, default))
     }
 
+    /// The keys of a mapping, in `to_dict()` order: the keys its merge keys
+    /// (`<<`) bring in included.
     fn keys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
-        let (document, node) =
-            resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_view)?;
-        let anchors = build_anchor_map(document);
-        node_keys(
-            py,
-            node,
-            &anchors,
-            doc.schema_at(&self.path),
-            doc.resolve_timestamps,
-        )
+        Ok(container_keys(py, &doc, &self.path, stale_view)?
+            .into_any()
+            .unbind())
+    }
+
+    /// The values of a mapping, in `keys()` order, each as `[]` reads it.
+    fn values(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        container_values(py, self.root.bind(py), &self.path, stale_view)
+    }
+
+    /// The `(key, value)` pairs of a mapping, in `keys()` order, each value
+    /// as `[]` reads it.
+    fn items(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        container_pairs(py, self.root.bind(py), &self.path, stale_view)
     }
 
     /// The [`YAMLRocksNode`] cursor for this view's node: a metadata-bearing handle
     /// exposing comments, source location, style, anchor, and tag.
+    ///
+    /// A cursor addresses a node where it is written, so a view reached
+    /// through an alias or a merge key gets the cursor of the node in the
+    /// definition or the mapping merged in.
     #[getter]
     fn node(&self, py: Python<'_>) -> PyResult<Py<YAMLRocksNode>> {
+        let doc = read_document(self.root.bind(py))?;
+        let place = Contents::walk(&doc, &self.path, stale_view)?.place()?;
+        drop(doc);
+
         Py::new(
             py,
             YAMLRocksNode {
                 root: self.root.clone_ref(py),
-                path: self.path.clone(),
+                path: place.path,
+                merged: place.merged,
             },
         )
     }
@@ -1195,15 +1339,13 @@ impl YAMLRocksDocumentView {
     /// The resolved plain-Python value of this node (dict/list/scalar).
     fn unwrap(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
-        let (document, node) =
-            resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_view)?;
-        let anchors = build_anchor_map(document);
+        let contents = Contents::of(&doc, &self.path, stale_view)?;
         node_to_python_with(
             py,
-            node,
-            doc.schema_at(&self.path),
+            contents.node,
+            contents.reading.schema,
             doc.resolve_timestamps,
-            &anchors,
+            &contents.anchors,
         )
     }
 
@@ -1216,25 +1358,24 @@ impl YAMLRocksDocumentView {
     /// end_col)`.
     fn range(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
-        let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_view)?;
-        Ok(node_range(py, node))
+        let contents = Contents::walk(&doc, &self.path, stale_view)?;
+        Ok(node_range(py, contents.node))
     }
 
     /// Walk every scalar leaf below this view, yielding ``(path, value)`` pairs
-    /// relative to this node.
+    /// relative to this node. A view at an alias is one leaf, its resolved
+    /// value, as `doc.walk()` lists it.
     fn walk(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
-        let (document, node) =
-            resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_view)?;
-        let anchors = build_anchor_map(document);
+        let contents = Contents::walk(&doc, &self.path, stale_view)?;
         let mut out: Vec<(Vec<Py<PyAny>>, Py<PyAny>)> = Vec::new();
         collect_leaves(
             py,
-            node,
+            contents.node,
             &mut Vec::new(),
             &mut out,
-            &anchors,
-            doc.schema_at(&self.path),
+            &contents.anchors,
+            contents.reading.schema,
             doc.resolve_timestamps,
         )?;
         leaves_to_list(py, out)
@@ -1243,10 +1384,12 @@ impl YAMLRocksDocumentView {
     /// Serialize just this nested node back to YAML bytes.
     fn to_yaml(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
-        let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_view)?;
-        Ok(PyBytes::new(py, &emit_roundtrip_with(node, doc.null_style))
-            .into_any()
-            .unbind())
+        let contents = Contents::walk(&doc, &self.path, stale_view)?;
+        Ok(
+            PyBytes::new(py, &emit_roundtrip_with(contents.node, doc.null_style))
+                .into_any()
+                .unbind(),
+        )
     }
 
     fn __repr__(&self, py: Python<'_>) -> String {
@@ -1265,7 +1408,8 @@ fn describe_target(root: &Bound<'_, YAMLRocksDocument>, path: &[PathSeg]) -> &'s
     let Ok(doc) = read_document(root) else {
         return "<in use>";
     };
-    resolve_path(&doc.nodes, path).map_or("<stale>", node_kind_name)
+    Contents::walk(&doc, path, stale_view)
+        .map_or("<stale>", |contents| node_kind_name(contents.node))
 }
 
 /// A metadata-bearing handle onto a single node of a [`YAMLRocksDocument`].
@@ -1285,10 +1429,39 @@ fn describe_target(root: &Bound<'_, YAMLRocksDocument>, path: &[PathSeg]) -> &'s
 ///
 /// Like a view, a cursor never changes after it is made (its setters write to
 /// the document), so it is frozen.
+///
+/// A cursor's path leads to where its node is written. Indexing follows an
+/// alias into its definition, and a write there changes the definition, as
+/// the cursor says it does. A key a merge key (`<<`) brings in is written in
+/// the mapping merged in, while the cursor was asked for it in the mapping
+/// that merges it. A write would land somewhere the caller did not point at,
+/// so such a cursor, and every cursor below it, reads but refuses to write.
 #[pyclass(name = "YAMLRocksNode", frozen)]
 pub struct YAMLRocksNode {
     root: Py<YAMLRocksDocument>,
     path: Vec<PathSeg>,
+    /// Whether the cursor was reached through a merge key.
+    merged: bool,
+}
+
+impl YAMLRocksNode {
+    /// A cursor at `path` of `root`, reached without a merge key.
+    fn at(root: Py<YAMLRocksDocument>, path: Vec<PathSeg>) -> Self {
+        Self {
+            root,
+            path,
+            merged: false,
+        }
+    }
+
+    /// Fail when a write through this cursor would land in a mapping a merge
+    /// key brings in (see [`YAMLRocksNode`]).
+    fn writable(&self) -> PyResult<()> {
+        if self.merged {
+            return Err(merged_node_refusal());
+        }
+        Ok(())
+    }
 }
 
 #[pymethods]
@@ -1312,6 +1485,8 @@ impl YAMLRocksNode {
     /// Replace this node's value, preserving its comments, anchor, and tag.
     #[setter]
     fn set_value(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.writable()?;
+
         let root = self.root.bind(py);
         let (revision, target) = {
             let doc = read_document(root)?;
@@ -1418,6 +1593,8 @@ impl YAMLRocksNode {
     /// the `key:`/`-` when the value is a block written on the lines below.
     #[setter]
     fn set_comment(&self, py: Python<'_>, text: Option<String>) -> PyResult<()> {
+        self.writable()?;
+
         let text = inline_comment_text(text)?;
         let mut doc = write_document(self.root.bind(py))?;
         let node = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
@@ -1447,6 +1624,8 @@ impl YAMLRocksNode {
     /// becomes one comment line per line; `None` removes it.
     #[setter]
     fn set_comment_before(&self, py: Python<'_>, text: Option<String>) -> PyResult<()> {
+        self.writable()?;
+
         let mut doc = write_document(self.root.bind(py))?;
         let (node, scope) = resolve_head_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
         // Replace only the part this cursor reads, and keep the other side of the
@@ -1501,6 +1680,8 @@ impl YAMLRocksNode {
     /// Clearing (`None`) is always allowed.
     #[setter]
     fn set_comment_after(&self, py: Python<'_>, text: Option<String>) -> PyResult<()> {
+        self.writable()?;
+
         let mut doc = write_document(self.root.bind(py))?;
         let (root, inner) =
             split_document_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
@@ -1547,6 +1728,8 @@ impl YAMLRocksNode {
     /// without its anchor, or fall back to an earlier one of the same name.
     #[setter]
     fn set_anchor(&self, py: Python<'_>, name: Option<String>) -> PyResult<()> {
+        self.writable()?;
+
         if name.as_deref() == Some("") {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "anchor name cannot be empty",
@@ -1657,6 +1840,8 @@ impl YAMLRocksNode {
     /// alias carries neither. A node written as a directive (`!include*`,
     /// `!secret`, `!env_var`) is refused: replace or remove the directive first.
     fn make_alias(&self, py: Python<'_>, name: String) -> PyResult<()> {
+        self.writable()?;
+
         let mut doc = write_document(self.root.bind(py))?;
 
         // A directive's value is written elsewhere: in the file an include
@@ -1820,10 +2005,7 @@ impl YAMLRocksNode {
         {
             return Ok(Some(Py::new(
                 py,
-                YAMLRocksNode {
-                    root: self.root.clone_ref(py),
-                    path: split.path_to(inner),
-                },
+                YAMLRocksNode::at(self.root.clone_ref(py), split.path_to(inner)),
             )?));
         }
         Ok(None)
@@ -1845,10 +2027,7 @@ impl YAMLRocksNode {
             .map(|inner| {
                 Py::new(
                     py,
-                    YAMLRocksNode {
-                        root: self.root.clone_ref(py),
-                        path: split.path_to(inner),
-                    },
+                    YAMLRocksNode::at(self.root.clone_ref(py), split.path_to(inner)),
                 )
             })
             .collect()
@@ -1860,6 +2039,8 @@ impl YAMLRocksNode {
     /// are expanded, so editing it no longer affects the original. Raises if
     /// this node is not an alias.
     fn detach(&self, py: Python<'_>) -> PyResult<Py<YAMLRocksNode>> {
+        self.writable()?;
+
         let mut doc = write_document(self.root.bind(py))?;
         let (document, node) =
             resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
@@ -1882,62 +2063,62 @@ impl YAMLRocksNode {
         // it, belongs to that file.
         place_in_file(&mut clone, node.span.file_id);
         clone.mark_modified();
+
+        // An alias used as a key is stepped to by its own key node; the copy
+        // replacing it is a key node of its own, so the cursor returned steps
+        // to that one. A copy that is a collection can no step name, so that
+        // cursor is stale, as the old one is.
+        let mut path = self.path.clone();
+        if let Some(PathSeg::KeyNode(step)) = path.last_mut() {
+            if let Some(copy) = KeyStep::of(&clone, step.reading) {
+                *step = copy;
+            }
+        }
+
         let slot = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
         *slot = clone;
-        Py::new(
-            py,
-            YAMLRocksNode {
-                root: self.root.clone_ref(py),
-                path: self.path.clone(),
-            },
-        )
+        Py::new(py, YAMLRocksNode::at(self.root.clone_ref(py), path))
     }
 
     /// Index into a child by mapping key or sequence index, returning its
     /// `YAMLRocksNode`. Indexing an alias transparently follows it to the anchor it
     /// points at, so the child is a live handle into the shared definition.
-    /// Scalars have no children, so indexing one raises.
+    /// A key a merge key (`<<`) brings in is read too, but its cursor refuses
+    /// writes (see [`YAMLRocksNode`]). Scalars have no children, so indexing
+    /// one raises.
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<YAMLRocksNode>> {
-        let root = self.root.bind(py);
-        let mut path = {
-            let doc = read_document(root)?;
-            alias_followed_path(&doc.nodes, &self.path, doc.reading_at(&self.path))
-        };
-
         // The child is found the way `[]` on a view finds it, any Python code
         // of the key's running with no borrow held.
-        let (doc, step) = find_step(py, root, &path, key, stale_node)?;
-        let node = resolve_path(&doc.nodes, &path).ok_or_else(stale_node)?;
-        // A key step is only made for an entry the lookup found, so only an
-        // index still has to be checked against the sequence's length.
-        let found = step.filter(|step| match step {
-            PathSeg::Index(_) => child_ref(node, step).is_some(),
-            _ => true,
-        });
-        let Some(step) = found else {
-            let in_sequence = matches!(node.kind, YamlNodeKind::Sequence(_));
-            drop(doc);
-            return Err(missing_child(in_sequence, key));
-        };
-        drop(doc);
+        let found = look_up(
+            py,
+            self.root.bind(py),
+            &self.path,
+            key,
+            false,
+            stale_node,
+            |_, contents, child| {
+                let in_sequence = contents.is_sequence();
+                Ok(match child {
+                    Some(child) if child.kept.is_some() => return Err(kept_has_no_node()),
+                    Some(child) => Ok(contents.place_of(child)?),
+                    None => Err(in_sequence),
+                })
+            },
+        )?;
+        let place = found.map_err(|in_sequence| missing_child(in_sequence, key))?;
 
-        path.push(step);
         Py::new(
             py,
             YAMLRocksNode {
                 root: self.root.clone_ref(py),
-                path,
+                path: place.path,
+                merged: self.merged || place.merged,
             },
         )
     }
 
     fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let root = self.root.bind(py);
-        let base = {
-            let doc = read_document(root)?;
-            alias_followed_path(&doc.nodes, &self.path, doc.reading_at(&self.path))
-        };
-        contains_child(py, root, &base, key, stale_node)
+        contains_child(py, self.root.bind(py), &self.path, key, stale_node)
     }
 
     fn __repr__(&self, py: Python<'_>) -> String {
@@ -1956,18 +2137,6 @@ fn stale_node() -> PyErr {
 /// Error for a `YAMLRocksDocumentView` whose target no longer exists.
 fn stale_view() -> PyErr {
     pyo3::exceptions::PyKeyError::new_err("stale view")
-}
-
-/// The path to index below for a cursor at `path`: the anchor an alias there
-/// points at, looked up in the alias's own document, or `path` itself for
-/// anything that is not an alias with a defined anchor.
-fn alias_followed_path(roots: &[YamlNode], path: &[PathSeg], reading: Reading) -> Vec<PathSeg> {
-    split_document(roots, path)
-        .and_then(|split| {
-            let inner = alias_target_path(split.document, split.inner, reading)?;
-            Some(split.path_to(inner))
-        })
-        .unwrap_or_else(|| path.to_vec())
 }
 
 /// The presentation-style name reported by `YAMLRocksNode.style`.
@@ -2308,8 +2477,13 @@ fn split_document<'a, 'p>(
 ) -> Option<DocumentPath<'a, 'p>> {
     let (index, selecting) = document_index(roots.len(), path)?;
     let (prefix, inner) = path.split_at(selecting);
+    let root = roots.get(index)?;
+    if !alias_keys_hold(root, inner) {
+        return None;
+    }
+
     Some(DocumentPath {
-        document: std::slice::from_ref(roots.get(index)?),
+        document: std::slice::from_ref(root),
         prefix,
         inner,
     })
@@ -2322,7 +2496,57 @@ fn split_document_mut<'a, 'p>(
     path: &'p [PathSeg],
 ) -> Option<(&'a mut YamlNode, &'p [PathSeg])> {
     let (index, selecting) = document_index(roots.len(), path)?;
-    Some((roots.get_mut(index)?, &path[selecting..]))
+    let (root, inner) = (roots.get_mut(index)?, &path[selecting..]);
+    alias_keys_hold(root, inner).then_some((root, inner))
+}
+
+/// Whether each step of `steps` below the document root `root` made from an
+/// alias key (`*k : v`) still lands on an alias that reads as the key it was
+/// made for. A step finds its entry by the key node's origin, and an alias
+/// key reads as whatever its definition reads as now, so a definition
+/// rewritten since (`k: &k a` made `b`) leaves the step leading to an entry
+/// with another key. Such a path is stale.
+///
+/// A path that does not lead anywhere is left to the walk that follows it to
+/// fail, and so is a view's path past an alias or a merge, which only
+/// [`Contents`] follows, checking the same thing as it goes.
+fn alias_keys_hold(root: &YamlNode, steps: &[PathSeg]) -> bool {
+    let is_alias_key =
+        |step: &PathSeg| matches!(step, PathSeg::Key(key) | PathSeg::KeyNode(key) if key.alias_key);
+    if !steps.iter().any(is_alias_key) {
+        return true;
+    }
+
+    let anchors = build_anchor_map(std::slice::from_ref(root));
+    let mut node = root;
+    for step in steps {
+        if let (YamlNodeKind::Mapping(pairs), PathSeg::Key(key) | PathSeg::KeyNode(key)) =
+            (&node.kind, step)
+        {
+            let holds = key
+                .position(pairs)
+                .is_none_or(|position| alias_key_holds(key, &pairs[position].0, &anchors));
+            if !holds {
+                return false;
+            }
+        }
+
+        let Some(child) = child_ref(node, step) else {
+            return true;
+        };
+        node = child;
+    }
+    true
+}
+
+/// Whether `key_node`, the key the step `step` lands on, still reads as the
+/// key the step was made for. Only a step made from an alias key needs the
+/// check: [`KeyStep::position`] reads every other key itself.
+fn alias_key_holds(step: &KeyStep, key_node: &YamlNode, anchors: &AnchorMap<'_>) -> bool {
+    !step.alias_key
+        || anchors
+            .definition(key_node)
+            .is_some_and(|definition| step.id.matches(definition, step.reading))
 }
 
 /// The node a path addresses, together with the one-root slice of the document
@@ -2512,12 +2736,32 @@ enum KeyLookup<'k> {
     /// A key whose identity is known without running any Python code, matched
     /// in Rust.
     Known(KnownKey<'k>),
-    /// Any other key, compared with Python `==` against each scalar or null
-    /// key as it reads. Holds each such key's position and value, taken under
-    /// the borrow so the comparisons can run after it is released. Building
-    /// this costs one Python object per key on every call, which only keys
-    /// that are not an exact `str`, `int`, `bool`, `float` or `None` pay.
-    Object(Vec<(usize, Py<PyAny>)>),
+    /// Any other key, compared with Python `==` against each key as it reads.
+    /// Building this costs one Python object per key on every call, which
+    /// only keys that are not an exact `str`, `int`, `bool`, `float` or
+    /// `None` pay.
+    Object(ObjectKeys),
+}
+
+/// The keys a key that is not a [`KnownKey`] is compared with, converted to
+/// Python under the borrow so the comparisons can run after it is released.
+struct ObjectKeys {
+    /// Each scalar or null key of the mapping itself (an alias key as the
+    /// definition it reads as), by its position in the mapping.
+    explicit: Vec<(usize, Py<PyAny>)>,
+    /// Where a key equal to `"<<"` leads, which neither list holds: see
+    /// [`MergeString`].
+    merge_string: MergeStringAt,
+    /// The pairs a delete by a key equal to `"<<"` removes.
+    merge_string_removes: Vec<usize>,
+}
+
+impl ObjectKeys {
+    /// Whether `key` is looked up as `"<<"`: where `"<<"` leads somewhere,
+    /// and the key equals it. Runs the key's `__eq__`.
+    fn is_merge_string(&self, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        Ok(self.merge_string != MergeStringAt::Absent && key.eq("<<")?)
+    }
 }
 
 /// A key matched in Rust.
@@ -2528,7 +2772,16 @@ enum KnownKey<'k> {
     Id(KeyId),
 }
 
-impl KnownKey<'_> {
+impl<'k> KnownKey<'k> {
+    /// The key with the identity `id`. A string is matched as text, so
+    /// `"<<"` reaches a merge directive as it does for a Python `str`.
+    fn of(id: &'k KeyId) -> Self {
+        match id {
+            KeyId::Str(text) => Self::Text(text),
+            id => Self::Id(id.clone()),
+        }
+    }
+
     /// Whether the mapping key `key_node` is this key in a document read
     /// under `reading`.
     fn matches(&self, key_node: &YamlNode, reading: Reading) -> bool {
@@ -2538,35 +2791,111 @@ impl KnownKey<'_> {
         }
     }
 
-    /// The position of the pair of `pairs` this key addresses: the last one
-    /// with this key, the one `to_dict()` keeps (see [`lookup_str`] for `"<<"`).
-    fn last_in(&self, pairs: &[(YamlNode, YamlNode)], reading: Reading) -> Option<usize> {
-        match self {
-            Self::Text(text) => lookup_str(pairs, text, reading),
-            Self::Id(id) => lookup(pairs, id, reading),
+    /// [`matches`](Self::matches), reading an alias key (`*k : v`) as the
+    /// definition it refers to, as `to_dict()` reads it.
+    fn matches_entry(
+        &self,
+        key_node: &YamlNode,
+        reading: Reading,
+        anchors: &AnchorMap<'_>,
+    ) -> bool {
+        match key_node.kind {
+            YamlNodeKind::Alias(_) => anchors
+                .definition(key_node)
+                .is_some_and(|definition| self.matches(definition, reading)),
+            _ => self.matches(key_node, reading),
         }
     }
 
-    /// This key as it addresses the pairs of `pairs`: itself, except `"<<"`
-    /// in a mapping with no literal `<<` key, which addresses its merge
-    /// directives, as [`last_in`](Self::last_in) does.
-    fn in_mapping(self, pairs: &[(YamlNode, YamlNode)], reading: Reading) -> Self {
+    /// The position of the pair of `pairs` this key addresses: the last one
+    /// with this key, the one `to_dict()` keeps. `"<<"` leads where
+    /// [`MergeString`] says, and to no pair of the mapping's own when that is
+    /// an entry a merge brings in.
+    ///
+    /// This is the hot loop of every lookup: a key spelled differently is
+    /// ruled out on its text alone, and only an alias key costs more.
+    fn last_in<'a>(
+        &self,
+        pairs: &'a [(YamlNode, YamlNode)],
+        reading: Reading,
+        anchors: &AnchorMap<'a>,
+    ) -> Option<usize> {
         match self {
-            Self::Text(text) if str_addresses_merge(pairs, text, reading) => Self::Id(KeyId::Merge),
-            known => known,
+            Self::Text("<<") => match MergeString::of(pairs, reading, anchors) {
+                MergeString::Own(position) => Some(position),
+                _ => None,
+            },
+            Self::Text(text) => Self::last_text_in(text, pairs, reading, anchors),
+            Self::Id(_) => pairs
+                .iter()
+                .rposition(|(key_node, _)| self.matches_entry(key_node, reading, anchors)),
         }
+    }
+
+    /// [`last_in`](Self::last_in) for the string `text`, without the merge
+    /// directive `"<<"` falls back to.
+    ///
+    /// A string key is by far the most common lookup, and the scan is the hot
+    /// loop of every one, so it runs in two steps. The scan only rules out
+    /// what cannot be `text` on sight, a scalar spelled otherwise, with one
+    /// comparison and no call. Each key it stops at (a scalar spelled `text`,
+    /// or any other kind of key, like an alias) then takes the full check,
+    /// and a miss resumes the scan where it stopped.
+    fn last_text_in(
+        text: &str,
+        pairs: &[(YamlNode, YamlNode)],
+        reading: Reading,
+        anchors: &AnchorMap<'_>,
+    ) -> Option<usize> {
+        let mut end = pairs.len();
+        loop {
+            let candidate =
+                pairs[..end]
+                    .iter()
+                    .rposition(|(key_node, _)| match &key_node.kind {
+                        YamlNodeKind::Scalar(lexeme, _) => lexeme == text,
+                        _ => true,
+                    })?;
+            if KnownKey::Text(text).matches_entry(&pairs[candidate].0, reading, anchors) {
+                return Some(candidate);
+            }
+            end = candidate;
+        }
+    }
+
+    /// Every position of `pairs` that holds this key, in order, as
+    /// [`last_in`](Self::last_in) matches it (for `"<<"`, see
+    /// [`MergeString::removes`]).
+    fn all_in<'a>(
+        &self,
+        pairs: &'a [(YamlNode, YamlNode)],
+        reading: Reading,
+        anchors: &AnchorMap<'a>,
+    ) -> Vec<usize> {
+        if let Self::Text("<<") = self {
+            return MergeString::of(pairs, reading, anchors).removes(pairs, reading, anchors);
+        }
+
+        pairs
+            .iter()
+            .enumerate()
+            .filter(|(_, (key_node, _))| self.matches_entry(key_node, reading, anchors))
+            .map(|(position, _)| position)
+            .collect()
     }
 }
 
 impl<'k> KeyLookup<'k> {
     /// Prepare to match `key` against `pairs` of a document read under
-    /// `reading`. Fails where `to_dict()` would: on a key Python refuses to
-    /// build (a decimal integer past `sys.get_int_max_str_digits()`).
-    fn new(
+    /// `reading`, whose anchors are `anchors`. Fails where `to_dict()` would:
+    /// on a key Python refuses to build (a decimal integer past
+    /// `sys.get_int_max_str_digits()`).
+    fn new<'a>(
         py: Python<'_>,
         key: &'k Bound<'_, PyAny>,
-        pairs: &[(YamlNode, YamlNode)],
+        pairs: &'a [(YamlNode, YamlNode)],
         reading: Reading,
+        anchors: &AnchorMap<'a>,
     ) -> PyResult<Self> {
         if let Some(text) = exact_text(key) {
             return Ok(Self::Known(KnownKey::Text(text)));
@@ -2575,35 +2904,173 @@ impl<'k> KeyLookup<'k> {
             return Ok(Self::Known(KnownKey::Id(id)));
         }
 
-        // A merge directive converts to the string `<<` too. Next to a literal
-        // `<<` key it is not that key, as an exact `str` finds it (see
-        // `lookup_str`), so it is no candidate; without one it is.
-        let merges_are_candidates = !has_literal_merge_string(pairs, reading);
-
-        // A scalar key never resolves an alias, so no anchor map is needed.
-        let no_anchors = AnchorMap::empty();
-        let keys = pairs
+        // Every key that reads as `"<<"`, a merge directive included, is
+        // looked up as `"<<"` is (see `MergeString`), so neither list has one.
+        let is_merge_string_key = |key_node: &YamlNode| {
+            is_ast_merge_key(key_node, anchors) || is_merge_string(key_node, reading, anchors)
+        };
+        let own_keys = pairs
             .iter()
             .enumerate()
-            // A null key (`~: x`, or the key `doc[None] = x` adds) is matched
-            // too, so assigning or deleting it again finds the pair it made.
-            .filter(|(_, (key_node, _))| {
-                matches!(key_node.kind, YamlNodeKind::Scalar(..) | YamlNodeKind::Null)
-                    && (merges_are_candidates || !KeyId::Merge.matches(key_node, reading))
-            })
-            .map(|(position, (key_node, _))| {
-                let value = node_to_python_with(
-                    py,
-                    key_node,
-                    reading.schema,
-                    reading.resolve_timestamps,
-                    &no_anchors,
-                )?;
-                Ok((position, value))
-            })
-            .collect::<PyResult<_>>()?;
-        Ok(Self::Object(keys))
+            .filter(|(_, (key_node, _))| !is_merge_string_key(key_node))
+            .map(|(position, (key_node, _))| (position, key_node));
+        let explicit = object_keys(py, own_keys, reading, anchors)?;
+
+        let merge_string = MergeString::of(pairs, reading, anchors);
+        Ok(Self::Object(ObjectKeys {
+            explicit,
+            merge_string: merge_string.at(),
+            merge_string_removes: merge_string.removes(pairs, reading, anchors),
+        }))
     }
+}
+
+/// Each scalar or null key the mapping at `path` of `root` has only through
+/// its merge keys, by its position in [`merged_entries`], converted to Python
+/// to compare a key that is not a [`KnownKey`] with.
+///
+/// Only a lookup the mapping's own keys missed asks for these, so a merged
+/// key Python refuses to build (a decimal integer past
+/// `sys.get_int_max_str_digits()`) fails no lookup of a key of its own. The
+/// document is read again, and must not have changed since `revision`, the
+/// one the own keys were matched in.
+fn merged_object_keys(
+    py: Python<'_>,
+    root: &Bound<'_, YAMLRocksDocument>,
+    path: &[PathSeg],
+    revision: u64,
+    stale: fn() -> PyErr,
+) -> PyResult<Vec<(usize, Py<PyAny>)>> {
+    let doc = read_unchanged(root, revision)?;
+    let contents = Contents::of(&doc, path, stale)?;
+    let YamlNodeKind::Mapping(pairs) = &contents.node.kind else {
+        return Err(stale());
+    };
+    // Only a mapping with a merge key pays for the keys it merges in.
+    if !mapping_has_merge_key(pairs, &contents.anchors) {
+        return Ok(Vec::new());
+    }
+
+    let (reading, anchors) = (contents.reading, &contents.anchors);
+    let entries = merged_entries(pairs, anchors);
+    let merged_keys = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, (key_node, _))| {
+            !is_ast_merge_key(key_node, anchors) && !is_merge_string(key_node, reading, anchors)
+        })
+        .map(|(position, (key_node, _))| (position, key_node));
+    object_keys(py, merged_keys, reading, anchors)
+}
+
+/// Convert the scalar and null keys among `keys` to Python, keeping each
+/// one's position. An alias key converts as the definition it reads as. A
+/// null key (`~: x`, or the key `doc[None] = x` adds) is matched too, so
+/// assigning or deleting it again finds the pair it made.
+fn object_keys<'a>(
+    py: Python<'_>,
+    keys: impl Iterator<Item = (usize, &'a YamlNode)>,
+    reading: Reading,
+    anchors: &AnchorMap<'a>,
+) -> PyResult<Vec<(usize, Py<PyAny>)>> {
+    // A scalar key resolves no alias, so it converts without the anchors.
+    let no_anchors = AnchorMap::empty();
+    let mut converted = Vec::new();
+    for (position, key_node) in keys {
+        let key_node = match key_node.kind {
+            YamlNodeKind::Alias(_) => match anchors.definition(key_node) {
+                Some(definition) => definition,
+                None => continue,
+            },
+            _ => key_node,
+        };
+        if !matches!(key_node.kind, YamlNodeKind::Scalar(..) | YamlNodeKind::Null) {
+            continue;
+        }
+
+        let value = node_to_python_with(
+            py,
+            key_node,
+            reading.schema,
+            reading.resolve_timestamps,
+            &no_anchors,
+        )?;
+        converted.push((position, value));
+    }
+    Ok(converted)
+}
+
+/// The entries a mapping holds only through its merge keys (`<<`), in the
+/// order a lookup tries them: the first that matches is the one `to_dict()`
+/// reads. That is each merged mapping in the order the merges are written (a
+/// list of them first to last), with a mapping's own entries, the last of a
+/// repeated key first, ahead of what it merges in itself.
+///
+/// The entries are the document's own nodes: an alias is followed to its
+/// definition, never expanded, so a merge of a large anchor costs a walk
+/// over its keys and nothing more.
+fn merged_entries<'a>(
+    pairs: &'a [(YamlNode, YamlNode)],
+    anchors: &AnchorMap<'a>,
+) -> Vec<&'a (YamlNode, YamlNode)> {
+    let mut entries = Vec::new();
+    let mut merged = std::collections::HashSet::new();
+    add_merges_of(pairs, anchors, &mut merged, &mut entries);
+    entries
+}
+
+/// Add the entries every merge key of `pairs` brings in to `entries`.
+fn add_merges_of<'a>(
+    pairs: &'a [(YamlNode, YamlNode)],
+    anchors: &AnchorMap<'a>,
+    merged: &mut std::collections::HashSet<*const YamlNode>,
+    entries: &mut Vec<&'a (YamlNode, YamlNode)>,
+) {
+    for (key_node, value) in pairs {
+        if is_ast_merge_key(key_node, anchors) {
+            add_merge_source(value, anchors, merged, entries);
+        }
+    }
+}
+
+/// Add the entries the merge value `source` brings in to `entries`: a
+/// mapping's, an alias's definition's, or each of a list's in turn.
+fn add_merge_source<'a>(
+    source: &'a YamlNode,
+    anchors: &AnchorMap<'a>,
+    merged: &mut std::collections::HashSet<*const YamlNode>,
+    entries: &mut Vec<&'a (YamlNode, YamlNode)>,
+) {
+    // A node merged in once has given all it has, and gave it first. An alias
+    // can also refer to a mapping it sits in, so without this a merge could
+    // follow itself round forever.
+    if !merged.insert(std::ptr::from_ref(source)) {
+        return;
+    }
+
+    // Recurses once per merge level over attacker-controlled depth.
+    crate::stack::guard(|| match &source.kind {
+        YamlNodeKind::Alias(_) => {
+            if let Some(definition) = anchors.definition(source) {
+                add_merge_source(definition, anchors, merged, entries);
+            }
+        }
+        YamlNodeKind::Mapping(pairs) => {
+            entries.extend(
+                pairs
+                    .iter()
+                    .rev()
+                    .filter(|(key_node, _)| !is_ast_merge_key(key_node, anchors)),
+            );
+            add_merges_of(pairs, anchors, merged, entries);
+        }
+        YamlNodeKind::Sequence(items) => {
+            for item in items {
+                add_merge_source(item, anchors, merged, entries);
+            }
+        }
+        _ => {}
+    });
 }
 
 /// The text of `key` when it is an exact `str`, the one key type matched
@@ -2700,21 +3167,20 @@ fn all_equal(
     Ok(positions)
 }
 
-/// The step from a mapping to the value of its pair at `position`, for a
-/// position Python `==` picked.
-fn key_step(pairs: &[(YamlNode, YamlNode)], position: usize, reading: Reading) -> Option<PathSeg> {
-    KeyStep::of(&pairs.get(position)?.0, reading).map(PathSeg::Key)
-}
-
-/// The step from a mapping to the value of the last pair `known` matches, the
-/// one `to_dict()` keeps.
-fn last_key_step(
-    known: &KnownKey<'_>,
-    pairs: &[(YamlNode, YamlNode)],
-    reading: Reading,
-) -> Option<PathSeg> {
-    let position = known.last_in(pairs, reading)?;
-    KeyStep::of(&pairs[position].0, reading).map(PathSeg::Key)
+/// The position of the first key in `keys` that `== key`, running each
+/// comparison once, in order, until one matches. A comparison that raises is
+/// raised, as in [`last_equal`].
+fn first_equal(
+    py: Python<'_>,
+    keys: &[(usize, Py<PyAny>)],
+    key: &Bound<'_, PyAny>,
+) -> PyResult<Option<usize>> {
+    for (position, candidate) in keys {
+        if candidate.bind(py).eq(key)? {
+            return Ok(Some(*position));
+        }
+    }
+    Ok(None)
 }
 
 /// Why a lookup returned nothing.
@@ -2753,64 +3219,134 @@ impl LookupFailure {
     }
 }
 
-/// Find the step from the container at `path` of `root` to its child `key`:
-/// the matching entry of a mapping, the item at an index of a sequence.
-/// Returns the step (`None` when there is no such child) with the document
-/// borrowed again, unchanged since the step was found, to follow it in.
-fn find_step<'py>(
+/// Where a key matched in a container.
+enum Match {
+    /// The mapping's own pair at this position, or the sequence's item.
+    Own(usize),
+    /// The entry at this position of the mapping's [`merged_entries`].
+    Merged(usize),
+    /// Where `"<<"` leads (see [`MergeString`]).
+    MergeString,
+}
+
+/// What is left to do for a lookup once the document is no longer borrowed.
+enum Pending {
+    /// Compare the key with these keys, with Python `==`.
+    Compare(ObjectKeys),
+    /// Turn the key into an index of a sequence of this length, with its own
+    /// `__index__`.
+    Index(usize),
+}
+
+/// Look `key` up in the container at `path` of `root`, the way `[]` reads it,
+/// and hand the container and the child found, if any, to `finish`, with the
+/// document borrowed. Returns what `finish` returns.
+///
+/// An alias at `path` is read as the definition it refers to, and a mapping
+/// with merge keys has the keys they bring in too, the way `to_dict()` reads
+/// them both. With `mapping_only`, a container that is not a mapping finds
+/// nothing, and the key is not turned into an index: `in` only asks a mapping.
+///
+/// A key's own Python code (its `__eq__`, its `__index__`) runs with no
+/// borrow held. A position it gives is only meaningful in the tree it was
+/// found in, so a write in between fails the lookup rather than reading what
+/// moved into that position.
+fn look_up<R>(
     py: Python<'_>,
-    root: &Bound<'py, YAMLRocksDocument>,
+    root: &Bound<'_, YAMLRocksDocument>,
     path: &[PathSeg],
     key: &Bound<'_, PyAny>,
+    mapping_only: bool,
     stale: fn() -> PyErr,
-) -> Result<(PyRef<'py, YAMLRocksDocument>, Option<PathSeg>), LookupFailure> {
+    finish: impl for<'d> FnOnce(&'d YAMLRocksDocument, &Contents<'d>, Option<Child<'d>>) -> PyResult<R>,
+) -> Result<R, LookupFailure> {
     // A stale handle is a failed lookup, not a miss: the container itself can
     // no longer be read, so `get()` raises the same error `[]` does.
     let doc = read_document(root)?;
-    let node = resolve_path(&doc.nodes, path).ok_or_else(stale)?;
-    let reading = doc.reading_at(path);
-
-    match &node.kind {
-        YamlNodeKind::Mapping(pairs) => match KeyLookup::new(py, key, pairs, reading)? {
-            KeyLookup::Known(known) => {
-                let step = last_key_step(&known, pairs, reading);
-                Ok((doc, step))
+    let pending = {
+        let contents = Contents::of(&doc, path, stale)?;
+        let found = match &contents.node.kind {
+            YamlNodeKind::Mapping(pairs) => {
+                match KeyLookup::new(py, key, pairs, contents.reading, &contents.anchors)? {
+                    KeyLookup::Known(known) => Ok(contents.known_match(&known, pairs)),
+                    KeyLookup::Object(keys) => Err(Pending::Compare(keys)),
+                }
             }
-            KeyLookup::Object(keys) => {
-                let revision = doc.revision;
-                drop(doc);
-                let position = last_equal(py, &keys, key)?;
+            YamlNodeKind::Sequence(items) if !mapping_only => {
+                if converts_without_python(key) {
+                    Ok(index_from_key(key)?
+                        .and_then(|index| position_of(index, items.len()))
+                        .map(Match::Own))
+                } else {
+                    Err(Pending::Index(items.len()))
+                }
+            }
+            _ => Ok(None),
+        };
 
-                // The position is only meaningful in the tree it was found in.
-                let doc = read_unchanged(root, revision)?;
-                let step =
-                    position.and_then(|position| match &resolve_path(&doc.nodes, path)?.kind {
-                        YamlNodeKind::Mapping(pairs) => key_step(pairs, position, reading),
-                        _ => None,
-                    });
-                Ok((doc, step))
+        match found {
+            Ok(matched) => {
+                let child = matched.and_then(|matched| contents.child(&matched));
+                return Ok(finish(&doc, &contents, child)?);
+            }
+            Err(pending) => pending,
+        }
+    };
+
+    let revision = doc.revision;
+    drop(doc);
+    let matched = match pending {
+        // The mapping's own keys first; `"<<"` only after they miss, so a
+        // key is compared with it only when it could be it.
+        Pending::Compare(keys) => match last_equal(py, &keys.explicit, key)? {
+            Some(position) => Some(Match::Own(position)),
+            None if keys.is_merge_string(key)? => Some(Match::MergeString),
+            None => {
+                let merged = merged_object_keys(py, root, path, revision, stale)?;
+                first_equal(py, &merged, key)?.map(Match::Merged)
             }
         },
-        _ if converts_without_python(key) => {
-            let step = index_from_key(key)?.map(PathSeg::Index);
-            Ok((doc, step))
-        }
-        _ => {
-            // The key's `__index__` runs with no borrow held. The position it
-            // gives is only meaningful in the tree it was taken for, so a
-            // write in between fails the read rather than hitting a shifted
-            // item.
-            let revision = doc.revision;
-            drop(doc);
-            let step = index_from_key(key)?.map(PathSeg::Index);
-            Ok((read_unchanged(root, revision)?, step))
-        }
+        Pending::Index(len) => index_from_key(key)?
+            .and_then(|index| position_of(index, len))
+            .map(Match::Own),
+    };
+
+    let doc = read_unchanged(root, revision)?;
+    let contents = Contents::of(&doc, path, stale)?;
+    let child = matched.and_then(|matched| contents.child(&matched));
+    Ok(finish(&doc, &contents, child)?)
+}
+
+/// The position in [`merged_entries`] of the first entry whose key node
+/// `matches`, the one `to_dict()` reads; `None` for a mapping without merge
+/// keys, which pays only for looking for one.
+fn merged_position<'a>(
+    pairs: &'a [(YamlNode, YamlNode)],
+    anchors: &AnchorMap<'a>,
+    matches: impl Fn(&YamlNode) -> bool,
+) -> Option<usize> {
+    if !mapping_has_merge_key(pairs, anchors) {
+        return None;
     }
+
+    merged_entries(pairs, anchors)
+        .iter()
+        .position(|(key_node, _)| matches(key_node))
+}
+
+/// `index` as a position among `len` items, a negative one counting from the
+/// end, as a `list` reads it. `None` when it is out of range.
+fn position_of(index: i64, len: usize) -> Option<usize> {
+    let len = i64::try_from(len).ok()?;
+    let position = if index < 0 { index + len } else { index };
+    usize::try_from(position)
+        .ok()
+        .filter(|&position| (position as u64) < len as u64)
 }
 
 /// Read `container[key]` for the container at `path` of `root`: a scalar
 /// resolves to plain Python, a mapping or sequence to a [`YAMLRocksDocumentView`]
-/// one step further down.
+/// at the child.
 fn get_child(
     py: Python<'_>,
     root: &Bound<'_, YAMLRocksDocument>,
@@ -2818,28 +3354,27 @@ fn get_child(
     key: &Bound<'_, PyAny>,
     stale: fn() -> PyErr,
 ) -> Result<Py<PyAny>, LookupFailure> {
-    let (doc, step) = find_step(py, root, path, key, stale)?;
+    let found = look_up(py, root, path, key, false, stale, |doc, contents, child| {
+        let Some(child) = child else {
+            return Ok(Err(contents.is_sequence()));
+        };
 
-    let (document, node) = resolve_in_document(&doc.nodes, path).ok_or_else(stale)?;
-    let found = step.and_then(|step| Some((child_ref(node, &step)?, step)));
-    let Some((child, step)) = found else {
-        let in_sequence = matches!(node.kind, YamlNodeKind::Sequence(_));
-        drop(doc);
-        return Err(LookupFailure::Missing(missing_child(in_sequence, key)));
-    };
+        let value = contents.read_child(py, root, doc.resolve_timestamps, child)?;
+        Ok(Ok(value))
+    })?;
 
-    let anchors = build_anchor_map(document);
-    let mut child_path = path.to_vec();
-    child_path.push(step);
-    Ok(wrap_node(
-        py,
-        root,
-        child_path,
-        child,
-        &anchors,
-        doc.schema_at(path),
-        doc.resolve_timestamps,
-    )?)
+    // Naming the key runs its `__str__`, so the error is built only now,
+    // with the document no longer borrowed.
+    found.map_err(|in_sequence| LookupFailure::Missing(missing_child(in_sequence, key)))
+}
+
+/// The error for a cursor asked for a `<<` value no single node holds.
+fn kept_has_no_node() -> PyErr {
+    pyo3::exceptions::PyValueError::new_err(
+        "no node holds this '<<' value: it is what is left of a merge list, or \
+         collected from several merge keys (<<), so it reads as a snapshot and \
+         has no cursor",
+    )
 }
 
 /// `key in container` for the container at `path` of `root`: whether a
@@ -2852,30 +3387,13 @@ fn contains_child(
     key: &Bound<'_, PyAny>,
     stale: fn() -> PyErr,
 ) -> PyResult<bool> {
-    let doc = read_document(root)?;
-    let node = resolve_path(&doc.nodes, path).ok_or_else(stale)?;
-    let YamlNodeKind::Mapping(pairs) = &node.kind else {
-        return Ok(false);
-    };
-
-    let reading = doc.reading_at(path);
-    match KeyLookup::new(py, key, pairs, reading)? {
-        KeyLookup::Known(known) => Ok(known.last_in(pairs, reading).is_some()),
-        KeyLookup::Object(keys) => {
-            let revision = doc.revision;
-            drop(doc);
-            let found = last_equal(py, &keys, key)?.is_some();
-
-            // A key's `__eq__` can edit the document; an answer about a tree
-            // that no longer exists is an error, as it is for `[]`.
-            read_unchanged(root, revision)?;
-            Ok(found)
-        }
-    }
+    Ok(look_up(py, root, path, key, true, stale, |_, _, child| {
+        Ok(child.is_some())
+    })?)
 }
 
 /// Wrap a node for return to Python: scalars as plain values, containers as
-/// live [`YAMLRocksDocumentView`] proxies.
+/// live [`YAMLRocksDocumentView`] proxies at `path`.
 fn wrap_node(
     py: Python<'_>,
     root: &Bound<'_, YAMLRocksDocument>,
@@ -2885,24 +3403,30 @@ fn wrap_node(
     schema: Schema,
     resolve_timestamps: bool,
 ) -> PyResult<Py<PyAny>> {
-    match &node.kind {
-        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) => {
-            let view = YAMLRocksDocumentView {
-                root: root.clone().unbind(),
-                path,
-            };
-            Ok(Py::new(py, view)?.into_any())
-        }
-        // An alias cannot resolve to a live view: it has no path of its own, so
-        // we follow it to its anchor and return a plain snapshot instead.
-        YamlNodeKind::Alias(_) => match anchors.resolve(node) {
-            Some((_, target)) => {
-                wrap_node(py, root, path, target, anchors, schema, resolve_timestamps)
-            }
-            None => Ok(py.None()),
-        },
-        _ => node_to_python_with(py, node, schema, resolve_timestamps, anchors),
+    let is_container = |node: &YamlNode| {
+        matches!(
+            node.kind,
+            YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
+        )
+    };
+
+    // An alias of a collection is a view at the alias, which reads through
+    // to the definition (see [`Contents`]); finding the definition is enough
+    // to tell, nothing is expanded. An alias of a scalar reads as that
+    // scalar.
+    let is_view = match &node.kind {
+        YamlNodeKind::Alias(_) => anchors.definition(node).is_some_and(is_container),
+        _ => is_container(node),
+    };
+    if is_view {
+        let view = YAMLRocksDocumentView {
+            root: root.clone().unbind(),
+            path,
+        };
+        return Ok(Py::new(py, view)?.into_any());
     }
+
+    node_to_python_with(py, node, schema, resolve_timestamps, anchors)
 }
 
 /// What a write or delete of `container[key]` found under its first, shared
@@ -2920,12 +3444,18 @@ enum Container<'k> {
     Sequence {
         len: usize,
     },
-    /// A scalar, null, or alias: nothing to write into or delete from.
+    /// A scalar or null: nothing to write into or delete from.
     Leaf,
 }
 
 /// Take the first, shared look at the container at `path` of `root`. Runs no
 /// Python code of the caller's.
+///
+/// A path through an alias or a merge key, or to an alias, reaches a node
+/// written in another part of the document, shared with every other place
+/// that refers to it. A write there would change all of them at once, so it
+/// is refused, before anything is converted. Every other path leads to where
+/// its node is written, so the write can follow it as it is.
 fn inspect<'k>(
     py: Python<'_>,
     root: &Bound<'_, YAMLRocksDocument>,
@@ -2934,19 +3464,26 @@ fn inspect<'k>(
     stale: fn() -> PyErr,
 ) -> PyResult<Inspection<'k>> {
     let doc = read_document(root)?;
-    let node = resolve_path(&doc.nodes, path).ok_or_else(stale)?;
-    let reading = doc.reading_at(path);
-    let container = match &node.kind {
-        YamlNodeKind::Mapping(pairs) => {
-            Container::Mapping(KeyLookup::new(py, key, pairs, reading)?)
-        }
+    let contents = Contents::of(&doc, path, stale)?;
+    if let Some(shared) = &contents.shared {
+        return Err(shared.refusal());
+    }
+
+    let container = match &contents.node.kind {
+        YamlNodeKind::Mapping(pairs) => Container::Mapping(KeyLookup::new(
+            py,
+            key,
+            pairs,
+            contents.reading,
+            &contents.anchors,
+        )?),
         YamlNodeKind::Sequence(items) => Container::Sequence { len: items.len() },
         _ => Container::Leaf,
     };
     Ok(Inspection {
         revision: doc.revision,
         target: doc.scalar_target_at(path),
-        reading,
+        reading: contents.reading,
         container,
     })
 }
@@ -2978,11 +3515,17 @@ fn new_key_node(
     Ok(node)
 }
 
-/// Where a write into a mapping lands.
-enum MappingSlot<'k> {
+/// Where a write into a mapping lands, as far as the first look tells.
+enum PlannedSlot<'k> {
     /// A key matched in Rust, still to be matched under the write borrow, and
     /// the key node a new pair gets when it is not there.
     Known(KnownKey<'k>, Box<YamlNode>),
+    /// A slot Python `==` settled before the write borrow.
+    Settled(MappingSlot),
+}
+
+/// Where a write into a mapping lands.
+enum MappingSlot {
     /// The value of the existing pair at this position.
     Replace(usize),
     /// A new pair with this key node.
@@ -3079,6 +3622,10 @@ fn holds_nested_anchor(node: &YamlNode) -> bool {
 /// The key and value are converted, each exactly once, with no borrow held.
 /// The write then happens under one write borrow that first checks the
 /// document's revision, so the slot found earlier is still the same slot.
+///
+/// A key the mapping has only through a merge key (`<<`) gets an entry of its
+/// own, added to this mapping: it overrides the merged value here, as an
+/// explicit key does in `to_dict()`, and leaves the mapping merged in alone.
 fn set_child(
     py: Python<'_>,
     root: &Bound<'_, YAMLRocksDocument>,
@@ -3107,19 +3654,49 @@ fn set_child(
                         }
                         KnownKey::Id(_) => python_to_node(py, key, target)?,
                     };
-                    MappingSlot::Known(known, Box::new(new_key))
+                    PlannedSlot::Known(known, Box::new(new_key))
                 }
-                KeyLookup::Object(keys) => match last_equal(py, &keys, key)? {
-                    Some(position) => MappingSlot::Replace(position),
-                    // No key matched: add one, building the key node from the
-                    // Python key so a non-string key (`doc[True] = ...`) emits
-                    // correctly.
-                    None => MappingSlot::Add(Box::new(new_key_node(py, key, target)?)),
+                // A key a merge brings in gets an override, as for any key.
+                KeyLookup::Object(keys) => match last_equal(py, &keys.explicit, key)? {
+                    Some(position) => PlannedSlot::Settled(MappingSlot::Replace(position)),
+                    // `"<<"` where it leads to a pair of the mapping's own; a
+                    // `"<<"` a merge brings in gets an override, as any key.
+                    None if keys.is_merge_string(key)? => {
+                        PlannedSlot::Settled(match keys.merge_string {
+                            MergeStringAt::Own(position) => MappingSlot::Replace(position),
+                            _ => MappingSlot::Add(Box::new(new_key_node(py, key, target)?)),
+                        })
+                    }
+                    // No key of the mapping's own matched: add one, building
+                    // the key node from the Python key so a non-string key
+                    // (`doc[True] = ...`) emits correctly.
+                    None => PlannedSlot::Settled(MappingSlot::Add(Box::new(new_key_node(
+                        py, key, target,
+                    )?))),
                 },
             };
 
             let mut guard = write_unchanged(root, revision)?;
             let doc = &mut *guard;
+
+            // A key matched in Rust is matched here, under the write borrow,
+            // with the anchors an alias key reads through. That runs no
+            // Python code of the caller's: the key is an exact built-in type.
+            let slot = match slot {
+                PlannedSlot::Known(known, new_key) => {
+                    let split = split_document(&doc.nodes, path).ok_or_else(stale)?;
+                    let YamlNodeKind::Mapping(pairs) = &split.node().ok_or_else(stale)?.kind else {
+                        return Err(stale());
+                    };
+                    let anchors = build_anchor_map(split.document);
+                    match known.last_in(pairs, reading, &anchors) {
+                        Some(position) => MappingSlot::Replace(position),
+                        None => MappingSlot::Add(new_key),
+                    }
+                }
+                PlannedSlot::Settled(slot) => slot,
+            };
+
             let (document_root, steps) =
                 split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
             let container = descend_mut(document_root, steps).ok_or_else(stale)?;
@@ -3144,32 +3721,10 @@ fn set_child(
                     place_added_entry_in_file(container);
                     Ok(())
                 }
-                MappingSlot::Known(known, new_key) => match known.last_in(pairs, reading) {
-                    Some(position) => {
-                        place_in_file(&mut new_val, entry_file(container, position));
-                        replace_entry(
-                            document_root,
-                            &doc.file_map,
-                            steps,
-                            position,
-                            new_val,
-                            stale,
-                        )
-                    }
-                    None => {
-                        pairs.push((marked_modified(*new_key), marked_modified(new_val)));
-                        note_entry_added(container);
-                        place_added_entry_in_file(container);
-                        Ok(())
-                    }
-                },
             }
         }
         Container::Sequence { len } => {
-            let index: usize = key.extract()?;
-            if index >= len {
-                return Err(index_out_of_range());
-            }
+            let index = sequence_position(key, len)?;
             let mut new_val = python_to_node(py, value, target)?;
 
             let mut guard = write_unchanged(root, revision)?;
@@ -3187,6 +3742,45 @@ fn set_child(
         }
         Container::Leaf => Err(not_a_container()),
     }
+}
+
+/// Whether a merge key of `pairs` brings in the key `known`.
+fn merges_in<'a>(
+    known: &KnownKey<'_>,
+    pairs: &'a [(YamlNode, YamlNode)],
+    reading: Reading,
+    anchors: &AnchorMap<'a>,
+) -> bool {
+    if let KnownKey::Text("<<") = known {
+        return MergeString::of(pairs, reading, anchors).is_merged();
+    }
+
+    mapping_has_merge_key(pairs, anchors)
+        && merged_entries(pairs, anchors)
+            .iter()
+            .any(|(key_node, _)| known.matches_entry(key_node, reading, anchors))
+}
+
+/// The item of a sequence of `len` items that `key` addresses for a write or
+/// delete, a negative index counting from the end, as a `list` reads it.
+/// Runs the key's `__index__`, so the caller holds no borrow.
+fn sequence_position(key: &Bound<'_, PyAny>, len: usize) -> PyResult<usize> {
+    let Some(index) = index_of(key)? else {
+        let name = key
+            .get_type()
+            .name()
+            .map_or_else(|_| "object".to_owned(), |name| name.to_string());
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "sequence indices must be integers, not {name}"
+        )));
+    };
+
+    // An index too large for an `i64` is past either end of any sequence.
+    index
+        .extract::<i64>()
+        .ok()
+        .and_then(|index| position_of(index, len))
+        .ok_or_else(index_out_of_range)
 }
 
 /// The node that opens a container's first entry, where the emitter reads the
@@ -3466,10 +4060,16 @@ fn rebound_alias_error(action: &str, rebound: &ReboundAlias, files: &[PathBuf]) 
     pyo3::exceptions::PyValueError::new_err(message)
 }
 
-/// What a delete removes, decided before the write borrow.
-enum Removal<'k> {
-    /// Every pair with this key, matched under the write borrow.
+/// What a delete removes, as far as the first look tells.
+enum PlannedRemoval<'k> {
+    /// Every pair with this key, still to be matched under the write borrow.
     Known(KnownKey<'k>),
+    /// A removal settled before the write borrow.
+    Settled(Removal),
+}
+
+/// What a delete removes.
+enum Removal {
     /// The pairs at these positions.
     Pairs(Vec<usize>),
     /// The sequence item at this index.
@@ -3478,8 +4078,11 @@ enum Removal<'k> {
 
 /// Delete `container[key]` for the container at `path` of `root`, with the
 /// same two steps as [`set_child`]: the key is matched or converted with no
-/// borrow held, then the removal happens under one write borrow that checks the
-/// document's revision first.
+/// borrow held, then the removal happens under one write borrow that checks
+/// the document's revision first.
+///
+/// A key the mapping has only through a merge key (`<<`) has no entry here to
+/// delete, so that is refused, naming the merge instead of a missing key.
 fn del_child(
     py: Python<'_>,
     root: &Bound<'_, YAMLRocksDocument>,
@@ -3496,14 +4099,51 @@ fn del_child(
     // Removing a key removes it from the logical mapping, so every duplicate
     // occurrence goes (otherwise a shadowed one would re-surface as the new
     // effective value).
-    let removal = match container {
-        Container::Mapping(KeyLookup::Known(known)) => Removal::Known(known),
-        Container::Mapping(KeyLookup::Object(keys)) => Removal::Pairs(all_equal(py, &keys, key)?),
-        Container::Sequence { .. } => Removal::Item(key.extract()?),
+    let planned = match container {
+        Container::Mapping(KeyLookup::Known(known)) => PlannedRemoval::Known(known),
+        Container::Mapping(KeyLookup::Object(keys)) => {
+            let mut positions = all_equal(py, &keys.explicit, key)?;
+            // `"<<"` only after the mapping's own keys missed (see `look_up`).
+            if positions.is_empty() && keys.is_merge_string(key)? {
+                if keys.merge_string == MergeStringAt::Merged {
+                    return Err(merged_key_refusal(key));
+                }
+                positions = keys.merge_string_removes;
+            } else if positions.is_empty() {
+                let merged = merged_object_keys(py, root, path, revision, stale)?;
+                if first_equal(py, &merged, key)?.is_some() {
+                    return Err(merged_key_refusal(key));
+                }
+            }
+            PlannedRemoval::Settled(Removal::Pairs(positions))
+        }
+        Container::Sequence { len } => {
+            PlannedRemoval::Settled(Removal::Item(sequence_position(key, len)?))
+        }
         Container::Leaf => return Err(not_a_container()),
     };
 
     let mut doc = write_unchanged(root, revision)?;
+
+    // A key matched in Rust is matched here, under the write borrow, with the
+    // anchors an alias key reads through. The key is an exact built-in type,
+    // so neither matching it nor naming it in an error runs Python code.
+    let removal = match planned {
+        PlannedRemoval::Known(known) => {
+            let split = split_document(&doc.nodes, path).ok_or_else(stale)?;
+            let YamlNodeKind::Mapping(pairs) = &split.node().ok_or_else(stale)?.kind else {
+                return Err(stale());
+            };
+            let anchors = build_anchor_map(split.document);
+            let positions = known.all_in(pairs, reading, &anchors);
+            if positions.is_empty() && merges_in(&known, pairs, reading, &anchors) {
+                return Err(merged_key_refusal(key));
+            }
+            Removal::Pairs(positions)
+        }
+        PlannedRemoval::Settled(removal) => removal,
+    };
+
     let (document_root, inner) = split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
     // Guard against orphaning an alias, or handing it to an earlier anchor of
     // its name: if the document has aliases, snapshot the tree, delete, then
@@ -3515,35 +4155,12 @@ fn del_child(
     let node = descend_mut(document_root, inner).ok_or_else(stale)?;
     let leading_blank_lines =
         first_entry(&mut node.kind).map(|entry| place_comments_mut(entry).blank_before);
-    let removal = match (&node.kind, removal) {
-        (YamlNodeKind::Mapping(pairs), Removal::Known(known)) => {
-            Removal::Known(known.in_mapping(pairs, reading))
-        }
-        (_, removal) => removal,
-    };
-    let removes_first = match (&node.kind, &removal) {
-        (YamlNodeKind::Mapping(pairs), Removal::Known(known)) => pairs
-            .first()
-            .is_some_and(|(key_node, _)| known.matches(key_node, reading)),
-        (_, Removal::Pairs(positions)) => positions.first() == Some(&0),
-        (_, Removal::Item(index)) => *index == 0,
-        _ => false,
+    let removes_first = match &removal {
+        Removal::Pairs(positions) => positions.first() == Some(&0),
+        Removal::Item(index) => *index == 0,
     };
 
     let removed = match (&mut node.kind, removal) {
-        (YamlNodeKind::Mapping(pairs), Removal::Known(known)) => {
-            let positions: Vec<usize> = pairs
-                .iter()
-                .enumerate()
-                .filter(|(_, (key_node, _))| known.matches(key_node, reading))
-                .map(|(position, _)| position)
-                .collect();
-            if positions.is_empty() {
-                return Err(pyo3::exceptions::PyKeyError::new_err(key.clone().unbind()));
-            }
-            remove_pairs(pairs, &positions);
-            positions
-        }
         (YamlNodeKind::Mapping(pairs), Removal::Pairs(positions)) => {
             if positions.is_empty() {
                 return Err(pyo3::exceptions::PyKeyError::new_err(key.clone().unbind()));
@@ -3643,79 +4260,1450 @@ fn remove_pairs(pairs: &mut Vec<(YamlNode, YamlNode)>, positions: &[usize]) {
     });
 }
 
-fn node_keys(
-    py: Python<'_>,
-    node: &YamlNode,
-    anchors: &AnchorMap<'_>,
-    schema: Schema,
-    resolve_timestamps: bool,
-) -> PyResult<Py<PyAny>> {
-    match &node.kind {
-        YamlNodeKind::Mapping(pairs) => {
-            Ok(
-                distinct_keys(py, pairs, schema, anchors, resolve_timestamps)?
-                    .into_any()
-                    .unbind(),
-            )
+/// One entry of a mapping as `to_dict()` reads it.
+struct MappingEntry<'a> {
+    /// The key as `to_dict()` keys its `dict` by it, which tells two keys
+    /// apart by Python equality (`1`, `1.0` and `true` are one key), and as
+    /// `keys()` lists it: from the first entry with this key, as a `dict`
+    /// keeps the key it was first given. A collection key is a tuple.
+    key: Py<PyAny>,
+    /// The key node of the pair the value comes from.
+    key_node: &'a YamlNode,
+    /// The value, as written in the document.
+    value: &'a YamlNode,
+    /// Whether the value comes through a merge key, written in the mapping
+    /// merged in rather than in this one.
+    merged: bool,
+    /// Whether this is the entry under the string `<<`, which
+    /// [`MergeStringReader`] settles.
+    merge_string: bool,
+}
+
+impl MappingEntry<'_> {
+    /// A copy of this entry, sharing its Python keys.
+    fn clone_ref(&self, py: Python<'_>) -> Self {
+        Self {
+            key: self.key.clone_ref(py),
+            key_node: self.key_node,
+            value: self.value,
+            merged: self.merged,
+            merge_string: self.merge_string,
         }
-        _ => Err(pyo3::exceptions::PyTypeError::new_err(
-            "node is not a mapping",
-        )),
     }
 }
 
-/// The distinct keys of a mapping's `pairs`, in first-appearance order, collapsed
-/// by their *resolved* value exactly as `to_dict` and `loads` collapse a
-/// duplicate key (last-wins). Deduping on the resolved value, not the raw lexeme,
-/// keeps `keys()`/`len()` consistent with `to_dict()` even when two keys are
-/// spelled differently but resolve equal (`yes`/`true` under 1.1, `1`/`0x1`). The
-/// kept key is returned in its ordinary (annotated) Python form.
-fn distinct_keys<'py>(
+/// Where an entry ranks among the entries with its key: the one with the
+/// lowest rank is the one `to_dict()` reads.
+///
+/// The walk reaches each mapping once, in the order `to_dict()` flattens
+/// them, and numbers it. A mapping's own keys outrank everything its merges
+/// bring in, which the walk reaches after it, and an earlier merge outranks
+/// a later one. Within one mapping the last repeat of a key wins.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    /// The number of the mapping the entry is written in.
+    mapping: usize,
+    /// How many pairs of that mapping come after the entry.
+    from_end: usize,
+}
+
+/// The entries of a mapping being read, with their keys indexed so a later
+/// entry finds the one it outranks or gives way to.
+struct Entries<'a, 'py> {
+    /// Each entry's key, to its position in `list`.
+    positions: Bound<'py, PyDict>,
+    list: Vec<MappingEntry<'a>>,
+    /// The rank of each entry of `list`.
+    ranks: Vec<Rank>,
+}
+
+impl<'a, 'py> Entries<'a, 'py> {
+    fn new(py: Python<'py>) -> Self {
+        Self {
+            positions: PyDict::new(py),
+            list: Vec::new(),
+            ranks: Vec::new(),
+        }
+    }
+
+    /// Add `entry` where the walk first meets its key, or let it replace the
+    /// value of the entry it outranks there.
+    fn offer(&mut self, entry: MappingEntry<'a>, rank: Rank) -> PyResult<()> {
+        let Some(position) = self
+            .positions
+            .get_item(entry.key.bind(self.positions.py()))?
+        else {
+            self.push(entry, rank)?;
+            return Ok(());
+        };
+
+        let position = position.extract::<usize>()?;
+        if rank < self.ranks[position] {
+            let kept = &mut self.list[position];
+            kept.key_node = entry.key_node;
+            kept.value = entry.value;
+            kept.merged = entry.merged;
+            self.ranks[position] = rank;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, entry: MappingEntry<'a>, rank: Rank) -> PyResult<()> {
+        self.positions
+            .set_item(entry.key.bind(self.positions.py()), self.list.len())?;
+        self.list.push(entry);
+        self.ranks.push(rank);
+        Ok(())
+    }
+}
+
+/// Reads the entries of a mapping the way `to_dict()` does: an explicit key
+/// overwrites, a merge key (`<<`) brings in the keys it does not have yet,
+/// earlier merges first. Only keys are converted to Python; the values are
+/// the document's own nodes, so a merge of a large anchor expands nothing.
+///
+/// `to_dict()` flattens each merged mapping into a `dict` of its own and
+/// copies that into the mapping merging it, so a chain of mappings, each
+/// merging the one before, copies its keys over and over. This walk reaches
+/// each mapping once instead and meets each pair once: a key takes its place
+/// where the walk first meets it, as in the copies, and its value from the
+/// entry that ranks first (see [`Rank`]).
+///
+/// The `<<` key is the exception. The walk only gives it its place; the
+/// entry it holds is the one [`MergeStringReader`] finds, the same one a
+/// lookup by `"<<"` reaches.
+struct EntryReader<'a, 'm, 'py> {
     py: Python<'py>,
-    pairs: &[(YamlNode, YamlNode)],
     schema: Schema,
-    anchors: &AnchorMap<'_>,
     resolve_timestamps: bool,
-) -> PyResult<Bound<'py, PyList>> {
-    let list = PyList::empty(py);
-    // The hashable resolved keys already emitted (`node_to_python_key` is the same
-    // conversion `to_dict` keys its dict by, so a collection key is a tuple here).
-    let seen = PyDict::new(py);
-    let mut cache: ObjectCache = HashMap::new();
-    for (k, _) in pairs {
-        let resolved = node_to_python_key(py, k, schema, resolve_timestamps, anchors, &mut cache)?;
-        let resolved = resolved.bind(py);
-        if !seen.contains(resolved)? {
-            seen.set_item(resolved, py.None())?;
-            list.append(node_to_python_with(
-                py,
-                k,
-                schema,
-                resolve_timestamps,
-                anchors,
-            )?)?;
-        }
-    }
-    Ok(list)
+    anchors: &'m AnchorMap<'a>,
+    cache: ObjectCache,
+    entries: Entries<'a, 'py>,
+    /// How many mappings the walk has reached.
+    reached: usize,
+    /// Where the `<<` key sits in `entries`, once the walk meets it.
+    merge_key_at: Option<usize>,
+    /// Whether each merge source read so far merged completely, by the
+    /// source node. A source merged again, from another mapping or another
+    /// merge list, has no new keys to give, so it is read once.
+    sources: HashMap<*const YamlNode, bool>,
+    /// The merge sources being read right now.
+    in_progress: std::collections::HashSet<*const YamlNode>,
 }
 
+impl<'a, 'py> EntryReader<'a, '_, 'py> {
+    /// The entries of the mapping `pairs`, in `to_dict()` order.
+    fn read(mut self, pairs: &'a [(YamlNode, YamlNode)]) -> PyResult<Vec<MappingEntry<'a>>> {
+        self.mapping(pairs)?;
+
+        let reading = self.reading();
+        let merge_key = MergeStringReader::new(reading, self.anchors).mapping(pairs);
+        let merge_key = match merge_key {
+            Some(found) => {
+                let merged = !pairs.iter().any(|(own, _)| std::ptr::eq(own, found.key));
+                let mut entry = self.entry(found.key, found.value, merged)?;
+                entry.merge_string = true;
+                Some(entry)
+            }
+            None => None,
+        };
+
+        let mut list = self.entries.list;
+        match (self.merge_key_at, merge_key) {
+            // The key object stays the one the walk met first, as a `dict`
+            // keeps the key it was first given.
+            (Some(position), Some(entry)) => {
+                let kept = &mut list[position];
+                kept.key_node = entry.key_node;
+                kept.value = entry.value;
+                kept.merged = entry.merged;
+                kept.merge_string = true;
+            }
+            (Some(position), None) => {
+                list.remove(position);
+            }
+            (None, Some(entry)) => list.push(entry),
+            (None, None) => {}
+        }
+        Ok(list)
+    }
+
+    /// Walk the mapping `pairs`, offering each of its own entries and reading
+    /// what its merges bring in.
+    fn mapping(&mut self, pairs: &'a [(YamlNode, YamlNode)]) -> PyResult<()> {
+        let number = self.reached;
+        self.reached += 1;
+        // Only the mapping being read has entries of its own; the walk reaches
+        // every other one through a merge.
+        let merged = number > 0;
+
+        for (index, (key_node, value)) in pairs.iter().enumerate() {
+            if !is_ast_merge_key(key_node, self.anchors) {
+                let entry = self.entry(key_node, value, merged)?;
+                if is_merge_string(key_node, self.reading(), self.anchors) {
+                    self.place_merge_key(&entry)?;
+                } else {
+                    let rank = Rank {
+                        mapping: number,
+                        from_end: pairs.len() - index,
+                    };
+                    self.entries.offer(entry, rank)?;
+                }
+                continue;
+            }
+
+            // What does not merge stays under the `<<` key.
+            if !self.merge_source(value)? {
+                let entry = self.entry(key_node, value, merged)?;
+                self.place_merge_key(&entry)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the keys the merge value `source` brings in, once per source
+    /// node. Returns whether all of it merged.
+    fn merge_source(&mut self, source: &'a YamlNode) -> PyResult<bool> {
+        // An alias only names its source; the definition is what is read.
+        let source = match &source.kind {
+            YamlNodeKind::Alias(_) => match self.anchors.definition(source) {
+                Some(definition) => definition,
+                // An alias that refers to nothing reads as null, which merges
+                // nothing.
+                None => return Ok(true),
+            },
+            _ => source,
+        };
+
+        let address = std::ptr::from_ref(source);
+        if let Some(&complete) = self.sources.get(&address) {
+            return Ok(complete);
+        }
+
+        // A source that is being read already, one merging itself, has
+        // nothing to add to what it is giving.
+        if !self.in_progress.insert(address) {
+            return Ok(true);
+        }
+        // Recurses once per merge level over attacker-controlled depth.
+        let complete = crate::stack::guard(|| self.read_source(source));
+        self.in_progress.remove(&address);
+        let complete = complete?;
+
+        self.sources.insert(address, complete);
+        Ok(complete)
+    }
+
+    /// Read the keys the merge source `source`, which is no alias, brings
+    /// in. Returns whether all of it merged.
+    fn read_source(&mut self, source: &'a YamlNode) -> PyResult<bool> {
+        match &source.kind {
+            YamlNodeKind::Mapping(pairs) => {
+                self.mapping(pairs)?;
+                Ok(true)
+            }
+            YamlNodeKind::Sequence(items) => {
+                let mut complete = true;
+                for item in items {
+                    complete &= self.merge_source(item)?;
+                }
+                Ok(complete)
+            }
+            YamlNodeKind::Scalar(..) | YamlNodeKind::Null => {
+                Ok(merges_completely(source, self.reading()))
+            }
+            // [`merge_source`](Self::merge_source) reads an alias as its
+            // definition.
+            YamlNodeKind::Alias(_) => Ok(true),
+        }
+    }
+
+    fn reading(&self) -> Reading {
+        Reading {
+            schema: self.schema,
+            resolve_timestamps: self.resolve_timestamps,
+        }
+    }
+
+    /// Give the `<<` key its place, where the walk first meets it. Which
+    /// entry it holds is settled once the walk is done.
+    fn place_merge_key(&mut self, entry: &MappingEntry<'a>) -> PyResult<()> {
+        if self.merge_key_at.is_none() {
+            self.merge_key_at = Some(self.entries.list.len());
+            let rank = Rank {
+                mapping: 0,
+                from_end: 0,
+            };
+            self.entries.push(entry.clone_ref(self.py), rank)?;
+        }
+        Ok(())
+    }
+
+    /// The entry of the pair `key_node: value`. Its key is converted the way
+    /// `to_dict()` converts it: a scalar as it reads, a collection key as a
+    /// tuple, the one form a `dict` can be keyed by.
+    fn entry(
+        &mut self,
+        key_node: &'a YamlNode,
+        value: &'a YamlNode,
+        merged: bool,
+    ) -> PyResult<MappingEntry<'a>> {
+        let key = node_to_python_key(
+            self.py,
+            key_node,
+            self.schema,
+            self.resolve_timestamps,
+            self.anchors,
+            &mut self.cache,
+        )?;
+
+        Ok(MappingEntry {
+            key,
+            key_node,
+            value,
+            merged,
+            merge_string: false,
+        })
+    }
+}
+
+/// The entries of the mapping `pairs` as `to_dict()` reads them, in its order.
+fn mapping_entries<'a>(
+    py: Python<'_>,
+    pairs: &'a [(YamlNode, YamlNode)],
+    reading: Reading,
+    anchors: &AnchorMap<'a>,
+) -> PyResult<Vec<MappingEntry<'a>>> {
+    let reader = EntryReader {
+        py,
+        schema: reading.schema,
+        resolve_timestamps: reading.resolve_timestamps,
+        anchors,
+        cache: HashMap::new(),
+        entries: Entries::new(py),
+        reached: 0,
+        merge_key_at: None,
+        sources: HashMap::new(),
+        in_progress: std::collections::HashSet::new(),
+    };
+    reader.read(pairs)
+}
+
+/// Whether the explicit key `key_node` reads as the string `<<` (an alias key
+/// as its definition).
+fn is_merge_string(key_node: &YamlNode, reading: Reading, anchors: &AnchorMap<'_>) -> bool {
+    KnownKey::Text("<<").matches_entry(key_node, reading, anchors)
+}
+
+/// Whether the scalar or empty merge value `source` merges completely: only
+/// one that reads as null (`<<: ~`, an empty `<<:`) does, by merging nothing.
+/// A tag can make an empty value something else (`<<: !!str` is "").
+fn merges_completely(source: &YamlNode, reading: Reading) -> bool {
+    KeyId::of(source, reading) == Some(KeyId::Null)
+}
+
+/// A value `to_dict()` keeps under `<<` for a merge value that did not merge,
+/// in document nodes: a node as written, or a list it built of such values.
+///
+/// The lists are shared, never copied: a merge list an alias repeats is read
+/// once, and every place that repeats it holds the same list. Aliases can
+/// repeat a list exponentially often (`a2: [*a1, *a1]`), so a copy each time
+/// would build what `to_dict()` builds just to tell which keys a mapping has.
+/// Only [`to_python`](Self::to_python) spells it out, and pays for that from
+/// the read's alias budget.
+#[derive(Clone)]
+enum Kept<'a> {
+    Node(&'a YamlNode),
+    /// A list of these values.
+    List(Rc<Vec<Kept<'a>>>),
+    /// The list `to_dict()` collects several kept values into: the items of
+    /// each part, flattened one level, in order.
+    Collected(Rc<Vec<Kept<'a>>>),
+}
+
+/// Lists nest as deep as merge lists do, which the input controls, so they
+/// are freed one at a time instead of recursing.
+impl Drop for Kept<'_> {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        self.release_into(&mut pending);
+        while let Some(mut kept) = pending.pop() {
+            kept.release_into(&mut pending);
+        }
+    }
+}
+
+impl<'a> Kept<'a> {
+    /// Move the items of this value's list into `pending`, when nothing else
+    /// shares the list, so dropping this value no longer drops them.
+    fn release_into(&mut self, pending: &mut Vec<Kept<'a>>) {
+        if let Kept::List(items) | Kept::Collected(items) = self {
+            if let Ok(items) = Rc::try_unwrap(std::mem::take(items)) {
+                pending.extend(items);
+            }
+        }
+    }
+
+    /// This value as plain Python, exactly as `to_dict()` gives it.
+    fn to_python(
+        &self,
+        py: Python<'_>,
+        reading: Reading,
+        anchors: &AnchorMap<'a>,
+    ) -> PyResult<Py<PyAny>> {
+        KeptReader {
+            py,
+            reading,
+            anchors,
+            cache: ObjectCache::new(),
+            nodes: HashMap::new(),
+        }
+        .value(self)
+    }
+
+    /// The first node this value holds, to say where an error is.
+    fn first_node(&self) -> Option<&'a YamlNode> {
+        let mut kept = self;
+        loop {
+            kept = match kept {
+                Kept::Node(node) => return Some(node),
+                Kept::List(items) => items.first()?,
+                Kept::Collected(parts) => parts.first()?,
+            };
+        }
+    }
+}
+
+/// Converts a [`Kept`] value to Python for one read, the way `to_dict()`
+/// converts it.
+///
+/// `to_dict()` converts the document front to back, so by the time it meets
+/// an alias, the definition it refers to is converted already, and the alias
+/// is that object. Converting a kept node on its own would expand its aliases
+/// instead, and an expansion stops after a hundred alias hops, where
+/// `to_dict()` does not. So each definition a kept node reaches is converted
+/// first, in document order, into the cache `to_dict()` keeps the same way.
+///
+/// Each list item is charged to the read's alias budget, so a list that
+/// aliases repeat past it is refused instead of filling memory. A node
+/// repeated that way is converted once and shared, as `to_dict()` shares it.
+struct KeptReader<'r, 'a, 'py> {
+    py: Python<'py>,
+    reading: Reading,
+    anchors: &'r AnchorMap<'a>,
+    /// The object of each definition converted so far.
+    cache: ObjectCache,
+    /// The object of each kept node converted so far, by node.
+    nodes: HashMap<*const YamlNode, Py<PyAny>>,
+}
+
+impl<'a> KeptReader<'_, 'a, '_> {
+    /// `kept` as plain Python.
+    fn value(&mut self, kept: &Kept<'a>) -> PyResult<Py<PyAny>> {
+        match kept {
+            Kept::Node(node) => self.node(node),
+            Kept::List(items) => {
+                let list = PyList::empty(self.py);
+                for item in items.iter() {
+                    list.append(self.item(item)?)?;
+                }
+                Ok(list.into_any().unbind())
+            }
+            Kept::Collected(parts) => {
+                let list = PyList::empty(self.py);
+                for part in parts.iter() {
+                    self.append_items(&list, part)?;
+                }
+                Ok(list.into_any().unbind())
+            }
+        }
+    }
+
+    /// Append the items `kept` adds to a collected list: a list's items,
+    /// flattened one level, or the value itself.
+    fn append_items(&mut self, list: &Bound<'_, PyList>, kept: &Kept<'a>) -> PyResult<()> {
+        match kept {
+            Kept::Node(node) => match &resolved(node, self.anchors).kind {
+                YamlNodeKind::Sequence(items) => {
+                    for item in items {
+                        list.append(self.item(&Kept::Node(item))?)?;
+                    }
+                }
+                _ => list.append(self.item(kept)?)?,
+            },
+            Kept::List(items) => {
+                for item in items.iter() {
+                    list.append(self.item(item)?)?;
+                }
+            }
+            Kept::Collected(parts) => {
+                for part in parts.iter() {
+                    self.append_items(list, part)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One item of a list, charged to the alias budget. Lists nest as deep
+    /// as merge lists do, which the input controls.
+    fn item(&mut self, kept: &Kept<'a>) -> PyResult<Py<PyAny>> {
+        if !self.anchors.spend(1) {
+            let span = kept.first_node().map(|node| node.span).unwrap_or_default();
+            return Err(crate::ffi::errors::decode_error(
+                self.py,
+                &crate::decode::too_many_nodes(span),
+                None,
+            ));
+        }
+        crate::stack::guard(|| self.value(kept))
+    }
+
+    /// The node `node` as plain Python, with the definitions it reaches
+    /// converted first.
+    fn node(&mut self, node: &'a YamlNode) -> PyResult<Py<PyAny>> {
+        let address = std::ptr::from_ref(node);
+        if let Some(object) = self.nodes.get(&address) {
+            return Ok(object.clone_ref(self.py));
+        }
+
+        for definition in self.definitions_reached(node) {
+            self.convert(definition)?;
+        }
+        let object = self.convert(node)?;
+        self.nodes.insert(address, object.clone_ref(self.py));
+        Ok(object)
+    }
+
+    fn convert(&mut self, node: &YamlNode) -> PyResult<Py<PyAny>> {
+        node_to_python_cached(
+            self.py,
+            node,
+            self.reading.schema,
+            self.reading.resolve_timestamps,
+            self.anchors,
+            &mut self.cache,
+        )
+    }
+
+    /// The definitions `node` reaches through its aliases, and theirs in
+    /// turn, that are not converted yet: in document order, so each one's
+    /// aliases find what they refer to converted before it. A definition
+    /// inside another is converted with it, so it is left out.
+    fn definitions_reached(&self, node: &'a YamlNode) -> Vec<&'a YamlNode> {
+        let mut seen = std::collections::HashSet::new();
+        // Anchored nodes walked so far. A definition nested in another is
+        // walked with it, and so is not walked again when an alias reaches it
+        // too, nor the other way around.
+        let mut walked = std::collections::HashSet::new();
+        let mut found = Vec::new();
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            if node.anchor.is_some() && !walked.insert(std::ptr::from_ref(node)) {
+                continue;
+            }
+
+            match &node.kind {
+                YamlNodeKind::Alias(_) => {
+                    let Some(definition) = self.anchors.definition(node) else {
+                        continue;
+                    };
+                    let Some(id) = self.anchors.definition_of(definition) else {
+                        continue;
+                    };
+                    if !self.cache.contains_key(&id) && seen.insert(id) {
+                        found.push((id, definition));
+                        pending.push(definition);
+                    }
+                    continue;
+                }
+                YamlNodeKind::Sequence(items) => pending.extend(items),
+                YamlNodeKind::Mapping(pairs) => {
+                    for (key, value) in pairs {
+                        pending.push(key);
+                        pending.push(value);
+                    }
+                }
+                YamlNodeKind::Scalar(..) | YamlNodeKind::Null => {}
+            }
+
+            // Walked here already, so an alias to it has nothing to add.
+            if node.anchor.is_some() {
+                if let Some(id) = self.anchors.definition_of(node) {
+                    seen.insert(id);
+                }
+            }
+        }
+
+        found.sort_unstable_by_key(|&(id, _)| id);
+        found
+            .into_iter()
+            .map(|(_, definition)| definition)
+            .collect()
+    }
+}
+
+/// `node`, or the definition it refers to when it is an alias.
+fn resolved<'a>(node: &'a YamlNode, anchors: &AnchorMap<'a>) -> &'a YamlNode {
+    match node.kind {
+        YamlNodeKind::Alias(_) => anchors.definition(node).unwrap_or(node),
+        _ => node,
+    }
+}
+
+/// A mapping's entry under the string `<<`: the pair that put it there, and
+/// what `to_dict()` holds under it when that is not the pair's value as
+/// written.
+#[derive(Clone)]
+struct MergeEntry<'a> {
+    key: &'a YamlNode,
+    value: &'a YamlNode,
+    /// What `to_dict()` holds instead of `value`: only part of a merge list
+    /// (what of it did not merge), or a list it collected from several merge
+    /// values that did not merge.
+    kept: Option<Kept<'a>>,
+}
+
+impl<'a> MergeEntry<'a> {
+    /// What `to_dict()` holds under `<<` for this entry.
+    fn into_kept(self) -> Kept<'a> {
+        self.kept.unwrap_or(Kept::Node(self.value))
+    }
+}
+
+/// What a merge source gives the mapping merging it toward its `<<` entry.
+#[derive(Clone)]
+struct SourceMergeString<'a> {
+    /// Its own entry under the string `<<`.
+    entry: Option<MergeEntry<'a>>,
+    /// What of it does not merge, to stay under the `<<` of the mapping
+    /// merging it; `None` when all of it merges.
+    leftover: Option<Kept<'a>>,
+}
+
+impl SourceMergeString<'_> {
+    /// A source that merges completely and has no `<<` entry.
+    fn nothing() -> Self {
+        Self {
+            entry: None,
+            leftover: None,
+        }
+    }
+}
+
+/// Finds the entry a mapping has under the string `<<`, the way `to_dict()`
+/// settles it (see `store_preserved_merge`), without converting anything to
+/// Python.
+///
+/// An explicit `"<<"` overwrites, as any key does. A merge brings in the
+/// `"<<"` of the mapping merged in, unless one is there already. What of a
+/// merge value does not merge (a scalar, or the scalars of a merge list)
+/// stays under `<<`, but an explicit `"<<"` is data and keeps its place. Each
+/// later value that does not merge either is collected with it into one list,
+/// in document order.
+///
+/// Both `items()` and a lookup by `"<<"` (see [`MergeString`]) read the entry
+/// here, so the two cannot disagree.
+struct MergeStringReader<'a, 'm> {
+    reading: Reading,
+    anchors: &'m AnchorMap<'a>,
+    /// What each merge source read so far gives, by the source node.
+    sources: HashMap<*const YamlNode, SourceMergeString<'a>>,
+    /// The merge sources being read right now.
+    in_progress: std::collections::HashSet<*const YamlNode>,
+}
+
+impl<'a, 'm> MergeStringReader<'a, 'm> {
+    fn new(reading: Reading, anchors: &'m AnchorMap<'a>) -> Self {
+        Self {
+            reading,
+            anchors,
+            sources: HashMap::new(),
+            in_progress: std::collections::HashSet::new(),
+        }
+    }
+
+    /// The entry of the mapping `pairs` under the string `<<`.
+    fn mapping(&mut self, pairs: &'a [(YamlNode, YamlNode)]) -> Option<MergeEntry<'a>> {
+        let mut entry: Option<MergeEntry<'a>> = None;
+        // Whether `entry` holds what merge values kept because they did not
+        // merge, rather than an explicit `"<<"`.
+        let mut preserved = false;
+        for (key, value) in pairs {
+            if !is_ast_merge_key(key, self.anchors) {
+                if is_merge_string(key, self.reading, self.anchors) {
+                    entry = Some(MergeEntry {
+                        key,
+                        value,
+                        kept: None,
+                    });
+                    if preserved && is_literal_merge_key_text(key, self.anchors) {
+                        preserved = false;
+                    }
+                }
+                continue;
+            }
+
+            let source = self.merge_source(value);
+            if entry.is_none() {
+                entry = source.entry;
+            }
+            let Some(leftover) = source.leftover else {
+                continue;
+            };
+
+            if preserved {
+                let collected = entry.take().map(|entry| {
+                    let (key, value) = (entry.key, entry.value);
+                    // The parts are flattened only when the value is read; a
+                    // list collected here is this mapping's alone, so it
+                    // grows in place.
+                    let mut kept = entry.into_kept();
+                    let mut parts = match &mut kept {
+                        Kept::Collected(parts) => Rc::unwrap_or_clone(std::mem::take(parts)),
+                        _ => Vec::new(),
+                    };
+                    if parts.is_empty() {
+                        parts.push(kept);
+                    }
+                    parts.push(leftover);
+                    MergeEntry {
+                        key,
+                        value,
+                        kept: Some(Kept::Collected(Rc::new(parts))),
+                    }
+                });
+                entry = collected;
+            } else if entry.is_none() {
+                // All of the value stays: it is the value as written.
+                let kept = match leftover {
+                    Kept::Node(node) if std::ptr::eq(node, resolved(value, self.anchors)) => None,
+                    leftover => Some(leftover),
+                };
+                entry = Some(MergeEntry { key, value, kept });
+                preserved = true;
+            }
+        }
+        entry
+    }
+
+    /// What the merge value `source` gives, once per source node.
+    fn merge_source(&mut self, source: &'a YamlNode) -> SourceMergeString<'a> {
+        let source = match &source.kind {
+            YamlNodeKind::Alias(_) => match self.anchors.definition(source) {
+                Some(definition) => definition,
+                None => return SourceMergeString::nothing(),
+            },
+            _ => source,
+        };
+
+        let address = std::ptr::from_ref(source);
+        if let Some(read) = self.sources.get(&address) {
+            return read.clone();
+        }
+        if !self.in_progress.insert(address) {
+            return SourceMergeString::nothing();
+        }
+        // Recurses once per merge level over attacker-controlled depth.
+        let read = crate::stack::guard(|| self.read_source(source));
+        self.in_progress.remove(&address);
+
+        self.sources.insert(address, read.clone());
+        read
+    }
+
+    /// What the merge source `source`, which is no alias, gives.
+    fn read_source(&mut self, source: &'a YamlNode) -> SourceMergeString<'a> {
+        match &source.kind {
+            YamlNodeKind::Mapping(pairs) => SourceMergeString {
+                entry: self.mapping(pairs),
+                leftover: None,
+            },
+            YamlNodeKind::Sequence(items) => {
+                let mut entry = None;
+                let mut leftovers = Vec::new();
+                for item in items {
+                    let item = self.merge_source(item);
+                    if entry.is_none() {
+                        entry = item.entry;
+                    }
+                    leftovers.extend(item.leftover);
+                }
+
+                // A list that keeps every item whole is the list as written.
+                let whole = leftovers.len() == items.len()
+                    && leftovers.iter().all(|item| matches!(item, Kept::Node(_)));
+                let leftover = if leftovers.is_empty() {
+                    None
+                } else if whole {
+                    Some(Kept::Node(source))
+                } else {
+                    Some(Kept::List(Rc::new(leftovers)))
+                };
+                SourceMergeString { entry, leftover }
+            }
+            YamlNodeKind::Scalar(..) | YamlNodeKind::Null => SourceMergeString {
+                entry: None,
+                leftover: (!merges_completely(source, self.reading)).then_some(Kept::Node(source)),
+            },
+            YamlNodeKind::Alias(_) => SourceMergeString::nothing(),
+        }
+    }
+}
+
+/// Where a lookup by the string `"<<"` leads in a mapping: to the entry
+/// `items()` and `to_dict()` give under `"<<"` (see [`MergeStringReader`]),
+/// and only when there is none, to the mapping's last merge directive, so
+/// `doc["<<"]` keeps reaching `<<: *base`.
+enum MergeString<'a> {
+    /// The pair at this position of the mapping's own: a literal `"<<"`, or
+    /// a merge directive whose value is the entry as written.
+    Own(usize),
+    /// A pair written in a mapping a merge brings in, as `(key node, value)`.
+    Merged(&'a YamlNode, &'a YamlNode),
+    /// A value no single node holds: part of a merge list, or a list
+    /// collected from several merge values. It reads as a snapshot.
+    Kept {
+        kept: Kept<'a>,
+        /// The pair the entry started at.
+        key: &'a YamlNode,
+        value: &'a YamlNode,
+        /// Whether that pair is the mapping's own.
+        own: bool,
+    },
+    /// No `"<<"` entry and no merge directive.
+    Absent,
+}
+
+impl<'a> MergeString<'a> {
+    /// Where `"<<"` leads in the mapping `pairs`.
+    fn of(pairs: &'a [(YamlNode, YamlNode)], reading: Reading, anchors: &AnchorMap<'a>) -> Self {
+        let Some(entry) = MergeStringReader::new(reading, anchors).mapping(pairs) else {
+            return pairs
+                .iter()
+                .rposition(|(key_node, _)| is_ast_merge_key(key_node, anchors))
+                .map_or(Self::Absent, Self::Own);
+        };
+
+        let own = pairs
+            .iter()
+            .position(|(key_node, _)| std::ptr::eq(key_node, entry.key));
+        match (entry.kept, own) {
+            (Some(kept), own) => Self::Kept {
+                kept,
+                key: entry.key,
+                value: entry.value,
+                own: own.is_some(),
+            },
+            (None, Some(position)) => Self::Own(position),
+            (None, None) => Self::Merged(entry.key, entry.value),
+        }
+    }
+
+    /// Every pair of `pairs` a delete by `"<<"` removes: each literal `"<<"`
+    /// when the lookup reaches one, and each merge directive when it reaches
+    /// what this mapping's own directives hold. A delete removes the key from
+    /// the mapping, so a value collected from several directives goes with
+    /// all of them, as one held by a single directive goes with it. An entry
+    /// a merge brings in has no pair here.
+    fn removes(
+        &self,
+        pairs: &[(YamlNode, YamlNode)],
+        reading: Reading,
+        anchors: &AnchorMap<'_>,
+    ) -> Vec<usize> {
+        let directives = match self {
+            Self::Own(position) => is_ast_merge_key(&pairs[*position].0, anchors),
+            Self::Kept { own: true, .. } => true,
+            _ => return Vec::new(),
+        };
+
+        pairs
+            .iter()
+            .enumerate()
+            .filter(|(_, (key_node, _))| {
+                if directives {
+                    is_ast_merge_key(key_node, anchors)
+                } else {
+                    !is_ast_merge_key(key_node, anchors)
+                        && is_merge_string(key_node, reading, anchors)
+                }
+            })
+            .map(|(position, _)| position)
+            .collect()
+    }
+
+    /// Whether the entry is only in a mapping a merge brings in.
+    fn is_merged(&self) -> bool {
+        matches!(self, Self::Merged(..) | Self::Kept { own: false, .. })
+    }
+
+    /// The same place, without the nodes, to keep past the borrow.
+    fn at(&self) -> MergeStringAt {
+        match self {
+            Self::Own(position) => MergeStringAt::Own(*position),
+            Self::Merged(..) | Self::Kept { own: false, .. } => MergeStringAt::Merged,
+            Self::Kept { own: true, .. } => MergeStringAt::Kept,
+            Self::Absent => MergeStringAt::Absent,
+        }
+    }
+}
+
+/// [`MergeString`] without the nodes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeStringAt {
+    /// A pair of the mapping's own.
+    Own(usize),
+    /// An entry a merge brings in.
+    Merged,
+    /// A value of the mapping's own directives no single node holds.
+    Kept,
+    Absent,
+}
+
+/// The node a view or cursor reads, found under the borrow of its document by
+/// following its path the way item access took it.
+///
+/// A view's path is the one item access took: through an alias into its
+/// definition, and into the keys a merge key (`<<`) brings in. So it is
+/// followed that way again on every read, and reads whatever the document
+/// holds there now. A cursor's path never passes an alias or a merge, so it
+/// is followed as it is. The anchors are indexed at most once for the whole
+/// read, and only when an alias or a merge needs them.
+struct Contents<'d> {
+    /// The path followed.
+    path: Vec<PathSeg>,
+    /// How many leading steps of `path` select the document.
+    prefix: usize,
+    /// The one-root slice of the document the node is in.
+    document: &'d [YamlNode],
+    /// The anchors of that document.
+    anchors: AnchorMap<'d>,
+    /// How that document reads scalars, and so keys.
+    reading: Reading,
+    /// The node the path leads to, or the definition of the alias there once
+    /// [`followed`](Self::followed).
+    node: &'d YamlNode,
+    /// The first alias or merge key the path passes through, if any: the node
+    /// is then written in another part of the document than the path says.
+    shared: Option<Shared>,
+    /// Whether the path passes through a merge key.
+    merged: bool,
+}
+
+/// A child of a node, found by [`Contents::child`] or [`Contents::step`].
+struct Child<'d> {
+    node: &'d YamlNode,
+    /// The step from the node to the child.
+    step: PathSeg,
+    /// Whether a merge key brings the child in.
+    merged: bool,
+    /// The value, when no single node holds it (see [`MergeString::Kept`]):
+    /// it reads as a snapshot, and no cursor reaches it.
+    kept: Option<Kept<'d>>,
+}
+
+/// Where a cursor sits: the path to where its node is written.
+struct Place {
+    path: Vec<PathSeg>,
+    /// Whether it was reached through a merge key (see [`YAMLRocksNode`]).
+    merged: bool,
+}
+
+impl<'d> Contents<'d> {
+    /// The contents of the node at `path`: an alias there is read as its
+    /// definition.
+    fn of(doc: &'d YAMLRocksDocument, path: &[PathSeg], stale: fn() -> PyErr) -> PyResult<Self> {
+        Ok(Self::walk(doc, path, stale)?.followed())
+    }
+
+    /// The node at `path` itself, an alias there kept as it is written.
+    fn walk(doc: &'d YAMLRocksDocument, path: &[PathSeg], stale: fn() -> PyErr) -> PyResult<Self> {
+        let split = split_document(&doc.nodes, path).ok_or_else(stale)?;
+        let mut contents = Self {
+            path: split.prefix.to_vec(),
+            prefix: split.prefix.len(),
+            document: split.document,
+            anchors: build_anchor_map(split.document),
+            reading: doc.reading_at(path),
+            node: split.document.first().ok_or_else(stale)?,
+            shared: None,
+            merged: false,
+        };
+
+        for step in split.inner {
+            let container = contents.followed();
+            let child = container.step(step).ok_or_else(stale)?;
+            contents = container.descend(child);
+        }
+        Ok(contents)
+    }
+
+    /// These contents, with an alias read as the definition it refers to.
+    fn followed(mut self) -> Self {
+        let node = self.node;
+        if let YamlNodeKind::Alias(name) = &node.kind {
+            if let Some(definition) = self.anchors.definition(node) {
+                self.shared
+                    .get_or_insert_with(|| Shared::Alias(name.clone()));
+                self.node = definition;
+            }
+        }
+        self
+    }
+
+    /// The contents of `child`, a child of this node.
+    fn descend(mut self, child: Child<'d>) -> Self {
+        self.path.push(child.step);
+        self.node = child.node;
+        if child.merged {
+            self.merged = true;
+            self.shared.get_or_insert(Shared::Merge);
+        }
+        self
+    }
+
+    /// The child the path step `step` leads to, read the way item access
+    /// took it: a key of the mapping's own, or one a merge key brings in.
+    fn step(&self, step: &PathSeg) -> Option<Child<'d>> {
+        let node = self.node;
+        if let (YamlNodeKind::Mapping(pairs), PathSeg::Key(key)) = (&node.kind, step) {
+            let (value, merged) = match key.position(pairs) {
+                Some(position) => {
+                    let (key_node, value) = &pairs[position];
+                    if !alias_key_holds(key, key_node, &self.anchors) {
+                        return None;
+                    }
+                    (value, false)
+                }
+                None => (self.merged_value(pairs, key)?, true),
+            };
+            return Some(Child {
+                node: value,
+                step: step.clone(),
+                merged,
+                kept: None,
+            });
+        }
+
+        Some(Child {
+            node: child_ref(node, step)?,
+            step: step.clone(),
+            merged: false,
+            kept: None,
+        })
+    }
+
+    /// The value the entry `key` names has in the mapping `pairs` through its
+    /// merge keys, when that entry is still the one `to_dict()` reads.
+    fn merged_value(
+        &self,
+        pairs: &'d [(YamlNode, YamlNode)],
+        key: &KeyStep,
+    ) -> Option<&'d YamlNode> {
+        // No merge brings in a merge key, and a key of the mapping's own
+        // overrides every merged one.
+        if key.id == KeyId::Merge {
+            return None;
+        }
+        // `"<<"` reads the entry `items()` gives it, which may be a value
+        // kept under a merge directive of the mapping merged in.
+        if key.id == KeyId::Str("<<".to_owned()) {
+            return match MergeString::of(pairs, self.reading, &self.anchors) {
+                MergeString::Merged(key_node, value) => {
+                    let same_kind =
+                        matches!(key_node.kind, YamlNodeKind::Alias(_)) == key.alias_key;
+                    (Some(key_node.origin()) == key.origin && same_kind).then_some(value)
+                }
+                _ => None,
+            };
+        }
+        let known = KnownKey::of(&key.id);
+        let is_key =
+            |key_node: &YamlNode| known.matches_entry(key_node, self.reading, &self.anchors);
+        if pairs.iter().any(|(key_node, _)| is_key(key_node)) {
+            return None;
+        }
+
+        let (key_node, value) = merged_entries(pairs, &self.anchors)
+            .into_iter()
+            .find(|(key_node, _)| is_key(key_node))?;
+
+        // The step was taken to one entry. Once another one wins, the value
+        // the step leads to is no longer the one `to_dict()` reads. A key
+        // turned into an alias keeps its origin, so a step made from the key
+        // it was is stale, as `KeyStep::position` has it for a key of the
+        // mapping's own.
+        let same_kind = matches!(key_node.kind, YamlNodeKind::Alias(_)) == key.alias_key;
+        (Some(key_node.origin()) == key.origin && same_kind).then_some(value)
+    }
+
+    /// The child `matched` names, found by a lookup in this node.
+    fn child(&self, matched: &Match) -> Option<Child<'d>> {
+        let node = self.node;
+        match (&node.kind, matched) {
+            (YamlNodeKind::Sequence(items), Match::Own(index)) => Some(Child {
+                node: items.get(*index)?,
+                step: PathSeg::Index(*index),
+                merged: false,
+                kept: None,
+            }),
+            (YamlNodeKind::Mapping(pairs), Match::Own(position)) => {
+                let (key_node, value) = pairs.get(*position)?;
+                Some(Child {
+                    node: value,
+                    step: self.key_step(key_node)?,
+                    merged: false,
+                    kept: None,
+                })
+            }
+            (YamlNodeKind::Mapping(pairs), Match::MergeString) => self.merge_string_child(pairs),
+            (YamlNodeKind::Mapping(pairs), Match::Merged(position)) => {
+                let (key_node, value) = *merged_entries(pairs, &self.anchors).get(*position)?;
+                Some(Child {
+                    node: value,
+                    step: self.key_step(key_node)?,
+                    merged: true,
+                    kept: None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The child `"<<"` leads to in the mapping `pairs` (see [`MergeString`]).
+    fn merge_string_child(&self, pairs: &'d [(YamlNode, YamlNode)]) -> Option<Child<'d>> {
+        match MergeString::of(pairs, self.reading, &self.anchors) {
+            MergeString::Own(position) => self.child(&Match::Own(position)),
+            MergeString::Merged(key_node, value) => Some(Child {
+                node: value,
+                step: PathSeg::Key(KeyStep::merge_string(key_node, self.reading)),
+                merged: true,
+                kept: None,
+            }),
+            MergeString::Kept {
+                kept,
+                key,
+                value,
+                own,
+            } => Some(Child {
+                node: value,
+                step: if own {
+                    self.key_step(key)?
+                } else {
+                    PathSeg::Key(KeyStep::merge_string(key, self.reading))
+                },
+                merged: !own,
+                kept: Some(kept),
+            }),
+            MergeString::Absent => None,
+        }
+    }
+
+    /// `child` of this node for Python, the way `[]` gives it: a scalar as
+    /// plain Python, a mapping or sequence as a view, and a value no single
+    /// node holds as a snapshot.
+    fn read_child(
+        &self,
+        py: Python<'_>,
+        root: &Bound<'_, YAMLRocksDocument>,
+        resolve_timestamps: bool,
+        child: Child<'d>,
+    ) -> PyResult<Py<PyAny>> {
+        if let Some(kept) = &child.kept {
+            return kept.to_python(py, self.reading, &self.anchors);
+        }
+
+        wrap_node(
+            py,
+            root,
+            self.child_path(child.step),
+            child.node,
+            &self.anchors,
+            self.reading.schema,
+            resolve_timestamps,
+        )
+    }
+
+    /// Where `key`, a key of this mapping or of one merged into it, matches
+    /// in the mapping `pairs`: the last pair of its own with that key, else
+    /// the first entry a merge brings in, the one `to_dict()` reads.
+    fn known_match(
+        &self,
+        known: &KnownKey<'_>,
+        pairs: &'d [(YamlNode, YamlNode)],
+    ) -> Option<Match> {
+        if let KnownKey::Text("<<") = known {
+            let found = MergeString::of(pairs, self.reading, &self.anchors);
+            return (!matches!(found, MergeString::Absent)).then_some(Match::MergeString);
+        }
+
+        known
+            .last_in(pairs, self.reading, &self.anchors)
+            .map(Match::Own)
+            .or_else(|| {
+                merged_position(pairs, &self.anchors, |key_node| {
+                    known.matches_entry(key_node, self.reading, &self.anchors)
+                })
+                .map(Match::Merged)
+            })
+    }
+
+    /// The step to the value of the pair keyed by `key_node`. An alias key
+    /// (`*k : v`) is stepped to by the definition it reads as. `None` for a
+    /// collection key, which no step can name.
+    fn key_step(&self, key_node: &YamlNode) -> Option<PathSeg> {
+        let step = match key_node.kind {
+            YamlNodeKind::Alias(_) => {
+                KeyStep::of_alias_key(key_node, self.anchors.definition(key_node)?, self.reading)
+            }
+            _ => KeyStep::of(key_node, self.reading),
+        };
+        step.map(PathSeg::Key)
+    }
+
+    /// The path one `step` below this node.
+    fn child_path(&self, step: PathSeg) -> Vec<PathSeg> {
+        let mut path = self.path.clone();
+        path.push(step);
+        path
+    }
+
+    /// The entries of this node's mapping `pairs`, in `to_dict()` order.
+    fn entries(
+        &self,
+        py: Python<'_>,
+        pairs: &'d [(YamlNode, YamlNode)],
+    ) -> PyResult<Vec<MappingEntry<'d>>> {
+        mapping_entries(py, pairs, self.reading, &self.anchors)
+    }
+
+    fn is_sequence(&self) -> bool {
+        matches!(self.node.kind, YamlNodeKind::Sequence(_))
+    }
+
+    /// The place of a cursor on this node, as [`walk`](Self::walk) found it.
+    fn place(self) -> PyResult<Place> {
+        if self.shared.is_none() {
+            return Ok(Place {
+                path: self.path,
+                merged: false,
+            });
+        }
+
+        Ok(Place {
+            path: self.path_of(self.node)?,
+            merged: self.merged,
+        })
+    }
+
+    /// The place of a cursor on `child`, a child of this node.
+    fn place_of(&self, child: Child<'d>) -> PyResult<Place> {
+        if self.shared.is_none() && !child.merged {
+            return Ok(Place {
+                path: self.child_path(child.step),
+                merged: false,
+            });
+        }
+
+        Ok(Place {
+            path: self.path_of(child.node)?,
+            merged: self.merged || child.merged,
+        })
+    }
+
+    /// The path to where `node` is written, for a node a path through an
+    /// alias or a merge reached. Walks the document, as only a cursor needs.
+    fn path_of(&self, node: &YamlNode) -> PyResult<Vec<PathSeg>> {
+        let inner = node_path(&self.document[0], node, self.reading).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(
+                "this node is inside a collection used as a mapping key, where no \
+                 cursor can reach it",
+            )
+        })?;
+
+        let mut path = self.path[..self.prefix].to_vec();
+        path.extend(inner);
+        Ok(path)
+    }
+}
+
+/// The error for a mapping-only call on something else.
+fn not_a_mapping() -> PyErr {
+    pyo3::exceptions::PyTypeError::new_err("node is not a mapping")
+}
+
+/// `len()` of the container at `path`: the keys `to_dict()` gives a mapping,
+/// the items of a sequence.
 fn container_len(
     py: Python<'_>,
-    node: &YamlNode,
-    schema: Schema,
-    anchors: &AnchorMap<'_>,
-    resolve_timestamps: bool,
+    doc: &YAMLRocksDocument,
+    path: &[PathSeg],
+    stale: fn() -> PyErr,
 ) -> PyResult<usize> {
-    Ok(match &node.kind {
-        // Count distinct keys, matching the last-wins logical mapping (so
-        // `len(doc) == len(doc.keys())` even with a duplicate key), by the same
-        // resolved-key rule as `distinct_keys`/`to_dict`.
-        YamlNodeKind::Mapping(pairs) => {
-            distinct_keys(py, pairs, schema, anchors, resolve_timestamps)?.len()
-        }
+    let contents = Contents::of(doc, path, stale)?;
+    Ok(match &contents.node.kind {
+        YamlNodeKind::Mapping(pairs) => contents.entries(py, pairs)?.len(),
         YamlNodeKind::Sequence(items) => items.len(),
         _ => 1,
     })
+}
+
+/// `keys()` of the mapping at `path`, in `to_dict()` order, the keys its merge
+/// keys bring in included.
+fn container_keys<'py>(
+    py: Python<'py>,
+    doc: &YAMLRocksDocument,
+    path: &[PathSeg],
+    stale: fn() -> PyErr,
+) -> PyResult<Bound<'py, PyList>> {
+    let contents = Contents::of(doc, path, stale)?;
+    let YamlNodeKind::Mapping(pairs) = &contents.node.kind else {
+        return Err(not_a_mapping());
+    };
+
+    let entries = contents.entries(py, pairs)?;
+    PyList::new(py, entries.into_iter().map(|entry| entry.key))
+}
+
+/// One entry of a container: a mapping's key (`None` for a sequence item) and
+/// its value.
+type ContainerItem = (Option<Py<PyAny>>, Py<PyAny>);
+
+/// The keys and values of the container at `path` of `root`, each value as
+/// `[]` reads it: `(key, value)` for a mapping, `(None, item)` for a
+/// sequence.
+fn container_items(
+    py: Python<'_>,
+    root: &Bound<'_, YAMLRocksDocument>,
+    path: &[PathSeg],
+    stale: fn() -> PyErr,
+) -> PyResult<Vec<ContainerItem>> {
+    let doc = read_document(root)?;
+    let contents = Contents::of(&doc, path, stale)?;
+    let wrap = |step: Option<PathSeg>, value: &YamlNode| match step {
+        Some(step) => wrap_node(
+            py,
+            root,
+            contents.child_path(step),
+            value,
+            &contents.anchors,
+            contents.reading.schema,
+            doc.resolve_timestamps,
+        ),
+        // A value no step leads to can still be read, as a snapshot.
+        None => node_to_python_with(
+            py,
+            value,
+            contents.reading.schema,
+            doc.resolve_timestamps,
+            &contents.anchors,
+        ),
+    };
+
+    match &contents.node.kind {
+        YamlNodeKind::Mapping(pairs) => contents
+            .entries(py, pairs)?
+            .into_iter()
+            .map(|entry| {
+                // The `<<` entry reads as `doc[...]["<<"]` does, so the two
+                // give the same view, or the same snapshot.
+                if entry.merge_string {
+                    if let Some(child) = contents.merge_string_child(pairs) {
+                        let value = contents.read_child(py, root, doc.resolve_timestamps, child)?;
+                        return Ok((Some(entry.key), value));
+                    }
+                }
+
+                let step = contents.key_step(entry.key_node);
+                Ok((Some(entry.key), wrap(step, entry.value)?))
+            })
+            .collect(),
+        YamlNodeKind::Sequence(items) => items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| Ok((None, wrap(Some(PathSeg::Index(index)), item)?)))
+            .collect(),
+        _ => Err(not_a_container()),
+    }
+}
+
+/// An iterator over the container at `path` of `root`: a mapping's keys as
+/// `keys()` lists them, a sequence's items as `[]` reads them.
+fn iterate(
+    py: Python<'_>,
+    root: &Bound<'_, YAMLRocksDocument>,
+    path: &[PathSeg],
+    stale: fn() -> PyErr,
+) -> PyResult<Py<PyAny>> {
+    let doc = read_document(root)?;
+    let is_mapping = matches!(
+        Contents::of(&doc, path, stale)?.node.kind,
+        YamlNodeKind::Mapping(_)
+    );
+
+    let list = if is_mapping {
+        container_keys(py, &doc, path, stale)?
+    } else {
+        drop(doc);
+        let items = container_items(py, root, path, stale)?;
+        PyList::new(py, items.into_iter().map(|(_, item)| item))?
+    };
+    Ok(list.try_iter()?.into_any().unbind())
+}
+
+/// `values()` of the mapping at `path` of `root`, in `keys()` order, each as
+/// `[]` reads it.
+fn container_values(
+    py: Python<'_>,
+    root: &Bound<'_, YAMLRocksDocument>,
+    path: &[PathSeg],
+    stale: fn() -> PyErr,
+) -> PyResult<Py<PyAny>> {
+    let items = mapping_items(py, root, path, stale)?;
+    Ok(PyList::new(py, items.into_iter().map(|(_, value)| value))?
+        .into_any()
+        .unbind())
+}
+
+/// `items()` of the mapping at `path` of `root`: `(key, value)` tuples in
+/// `keys()` order, each value as `[]` reads it.
+fn container_pairs(
+    py: Python<'_>,
+    root: &Bound<'_, YAMLRocksDocument>,
+    path: &[PathSeg],
+    stale: fn() -> PyErr,
+) -> PyResult<Py<PyAny>> {
+    let items = mapping_items(py, root, path, stale)?;
+    let tuples = items
+        .into_iter()
+        .map(|(key, value)| PyTuple::new(py, [key, value]))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(PyList::new(py, tuples)?.into_any().unbind())
+}
+
+/// The `(key, value)` pairs of the mapping at `path` of `root`; anything else
+/// raises the `TypeError` `keys()` raises.
+fn mapping_items(
+    py: Python<'_>,
+    root: &Bound<'_, YAMLRocksDocument>,
+    path: &[PathSeg],
+    stale: fn() -> PyErr,
+) -> PyResult<Vec<(Py<PyAny>, Py<PyAny>)>> {
+    {
+        let doc = read_document(root)?;
+        if !matches!(
+            Contents::of(&doc, path, stale)?.node.kind,
+            YamlNodeKind::Mapping(_)
+        ) {
+            return Err(not_a_mapping());
+        }
+    }
+
+    container_items(py, root, path, stale)?
+        .into_iter()
+        .map(|(key, value)| key.map(|key| (key, value)).ok_or_else(not_a_mapping))
+        .collect()
 }
 
 fn node_kind_name(node: &YamlNode) -> &'static str {
@@ -3746,13 +5734,13 @@ fn lookup_item(
     key: &Bound<'_, PyAny>,
 ) -> Result<Py<PyAny>, LookupFailure> {
     let py = slf.py();
-    let revision = {
+    let (revision, documents) = {
         let this = read_document(slf)?;
         if this.nodes.len() == 1 {
             drop(this);
             return get_child(py, slf, &[], key, stale_view);
         }
-        this.revision
+        (this.revision, this.nodes.len())
     };
 
     // The index is converted with no borrow held: an `__index__` method is
@@ -3763,10 +5751,16 @@ fn lookup_item(
             "multi-document access requires an integer index",
         ))
     };
-    let idx: usize = index_of(key)?
-        .and_then(|index| index.extract().ok())
-        .ok_or_else(not_an_index)?;
+    let index = index_of(key)?.ok_or_else(not_an_index)?;
     let this = read_unchanged(slf, revision)?;
+
+    // A negative index counts from the last document, as in a `list`, and
+    // one too large for an `i64` is past either end.
+    let idx = index
+        .extract::<i64>()
+        .ok()
+        .and_then(|index| position_of(index, documents))
+        .ok_or_else(|| LookupFailure::Missing(index_out_of_range()))?;
     let node = this
         .nodes
         .get(idx)
@@ -3913,11 +5907,14 @@ fn leaves_to_list(py: Python<'_>, leaves: Vec<(Vec<Py<PyAny>>, Py<PyAny>)>) -> P
 mod tests {
     use super::{
         document_index, document_prefix, keep_empty_documents, resolve_head, resolve_head_mut,
-        resolve_path, resolve_path_mut, stamp_yaml_1_2, HeadScope, PathSeg, YAMLRocksDocument,
+        resolve_path, resolve_path_mut, stamp_yaml_1_2, HeadScope, KnownKey, PathSeg,
+        YAMLRocksDocument,
     };
     use crate::encode::NullStyle;
     use crate::key_text::Reading;
     use crate::parser::ParseOptions;
+    use crate::resolver::Schema;
+    use crate::roundtrip::anchors::AnchorMap;
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
     use crate::roundtrip::composer::{compose, compose_stream_with};
     use crate::roundtrip::emit::emit_roundtrip_all_with;
@@ -4085,6 +6082,7 @@ mod tests {
             id: KeyId::Str(name.to_owned()),
             reading: Reading::default(),
             origin: None,
+            alias_key: false,
         })
     }
 
@@ -4187,5 +6185,30 @@ mod tests {
         let mut later_key = second;
         later_key.push(key("c"));
         assert!(resolve_head_mut(&mut roots, &later_key).is_some());
+    }
+
+    /// Where `doc["<<"]`-style lookup by the string `text` lands in the
+    /// mapping `src`.
+    fn last_str_in(src: &str, text: &str) -> Option<usize> {
+        let roots = compose(src).unwrap();
+        let YamlNodeKind::Mapping(pairs) = &roots[0].kind else {
+            panic!("not a mapping");
+        };
+        let reading = Reading {
+            schema: Schema::Yaml12,
+            resolve_timestamps: false,
+        };
+        KnownKey::Text(text).last_in(pairs, reading, &AnchorMap::empty())
+    }
+
+    #[test]
+    fn a_lookup_by_the_merge_string_prefers_the_literal_key() {
+        // A quoted `"<<"` is the string itself, so it wins over the directive.
+        assert_eq!(last_str_in("\"<<\": a\n<<: {x: 1}\n", "<<"), Some(0));
+
+        // Without one, `"<<"` reaches the merge directive, and a key the
+        // merge brings in is no pair of the mapping's own.
+        assert_eq!(last_str_in("<<: {x: 1}\ny: 2\n", "<<"), Some(0));
+        assert_eq!(last_str_in("<<: {x: 1}\ny: 2\n", "x"), None);
     }
 }

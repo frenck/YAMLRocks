@@ -351,3 +351,66 @@ def test_a_single_document_keeps_its_unprefixed_paths():
     assert doc[1] == "b"
     assert doc.node[1].value == "b"
     assert doc.locate([1]).value == "b"
+
+
+def test_a_negative_index_selects_a_document_from_the_end():
+    """`stream[-1]` is the last document, as for a list."""
+    doc = yamlrocks.loads(STREAM, option=RT)
+    assert doc[-1]["last"] is True
+    assert doc[-3]["name"] == "app"
+    with pytest.raises(IndexError):
+        doc[-4]
+    with pytest.raises(IndexError):
+        doc[3]
+
+
+def test_a_negative_index_replaces_and_deletes_a_document():
+    """`stream[-1] = x` and `del stream[-1]` address the last document."""
+    doc = yamlrocks.loads(b"a: 1\n---\nb: 2\n---\nc: 3\n", option=RT)
+    doc[-1] = {"z": 9}
+    del doc[-3]
+    assert yamlrocks.loads_all(doc.to_yaml()) == [{"b": 2}, {"z": 9}]
+    with pytest.raises(IndexError):
+        del doc[-3]
+
+
+def test_iterating_a_stream_yields_its_documents():
+    """`list(stream)` is the documents, each as `stream[i]` reads it."""
+    doc = yamlrocks.loads(STREAM, option=RT)
+    documents = list(doc)
+    assert len(documents) == 3
+    assert documents[1]["server"]["host"] == "localhost"
+    assert [document.unwrap() for document in documents] == doc.to_dict()
+
+
+def test_a_merge_reads_against_its_own_document():
+    """A merge key in a later document reads that document's anchor."""
+    doc = yamlrocks.loads(b"a: &a {x: 1}\n---\na: &a {x: 2}\nm: {<<: *a}\n", option=RT)
+    assert doc[-1]["m"]["x"] == 2
+    assert doc[1]["m"].keys() == ["x"]
+
+
+def test_keys_values_and_items_need_a_single_document():
+    """`keys()`, `values()` and `items()` on a stream raise `TypeError`."""
+    doc = yamlrocks.loads(STREAM, option=RT)
+    for method in ("keys", "values", "items"):
+        with pytest.raises(TypeError, match="single mapping document"):
+            getattr(doc, method)()
+
+
+def test_an_index_that_edits_the_stream_fails_the_read():
+    """An `__index__` that deletes a document fails `get()` rather than reporting a miss."""
+    stream = yamlrocks.loads(b"a: 1\n---\nb: 2\n", option=RT)
+
+    class Index:
+        """An index that deletes the first document while it converts."""
+
+        def __index__(self):
+            del stream[0]
+            return 2
+
+        def __hash__(self):
+            return 1
+
+    with pytest.raises(RuntimeError, match="changed"):
+        stream.get(Index(), "fallback")

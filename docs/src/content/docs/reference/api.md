@@ -506,11 +506,14 @@ to serialize.
 | `explicit_start: bool`    | Whether the document began with an explicit `---` marker. Read-only.                                    |
 | `__len__()`               | Number of top-level entries, or of documents in a stream of several.                                    |
 | `__getitem__(key)`        | Read a value. A nested mapping or sequence returns a [`YAMLRocksDocumentView`](#yamlrocksdocumentview). |
+| `__iter__()`              | Iterate the top-level keys of a mapping, the items of a sequence, or the documents of a stream.         |
 | `__setitem__(key, value)` | Set a value; the change is reflected by `to_yaml`.                                                      |
 | `__delitem__(key)`        | Delete a mapping key or sequence item; raises `KeyError`/`IndexError` if absent.                        |
 | `__contains__(key)`       | Membership test.                                                                                        |
 | `get(key, default=None)`  | Read with a fallback.                                                                                   |
 | `keys()`                  | List of top-level keys.                                                                                 |
+| `values()`                | List of top-level values, as `[]` reads them.                                                           |
+| `items()`                 | List of top-level `(key, value)` pairs.                                                                 |
 | `set_origin(path)`        | Set the path used by `save()`.                                                                          |
 | `save(path=None)`         | Write to `path` (or `origin`); returns the list of files written.                                       |
 | `range()`                 | `(start_line, start_col, end_line, end_col)`, all 1-based.                                              |
@@ -556,10 +559,24 @@ node.range()  # (1, 7, 1, 19)
 doc.locate(["missing"])  # None
 ```
 
+Reads agree with `to_dict()`. A key that a merge key (`<<`) brings in reads,
+counts, and iterates like any other key, an explicit key wins over a merged one,
+and an earlier merge source wins over a later one. A path through an alias or a
+merge resolves to the node where the value is written, and a negative index
+counts from the end. `keys()`, `values()`, and `items()` need a single mapping
+document and raise `TypeError` on a stream or a sequence.
+
+Writes stay local. Assigning a key the mapping only has through a merge adds
+it to the mapping, an override that wins over the merged value; the mapping
+merged in is untouched. Deleting such a key raises `ValueError`, as there is no
+entry of its own to delete. A [`YAMLRocksNode`](#yamlrocksnode) reached
+through a merge reads, but refuses every change with `ValueError`.
+
 When the stream holds several documents with content, the object behaves as a
-list of them: `len()` counts the documents, `doc[n]` reads the nth one (empty
-documents are not counted), `doc[n] = value` replaces it, `del doc[n]` removes
-it, and `to_dict()` returns a list. For a mapping or sequence document, `doc[n]`
+list of them: `len()` counts the documents, iterating yields them, `doc[n]` reads
+the nth one (empty documents are not counted, and `doc[-1]` is the last),
+`doc[n] = value` replaces it, `del doc[n]` removes it, and `to_dict()` returns a
+list. For a mapping or sequence document, `doc[n]`
 is a [`YAMLRocksDocumentView`](#yamlrocksdocumentview): everything you do through
 it, its nested views, and its `node` cursor reads and edits that document alone,
 with its own anchors. A scalar document reads as its plain value, which has no
@@ -592,11 +609,25 @@ A live proxy onto a nested mapping or sequence inside a `YAMLRocksDocument`. Ind
 `YAMLRocksDocument` into a nested node returns a `YAMLRocksDocumentView`, and edits write through
 to the underlying document.
 
-It supports the same navigation as `YAMLRocksDocument` (`__len__`, `__getitem__`,
-`__setitem__`, `__delitem__`, `__contains__`, `get`, `keys`, `range`, `to_yaml`,
-`to_dict`,
-`walk`) plus `unwrap()`, which returns the node as plain Python objects, and
-`node`, the [`YAMLRocksNode`](#yamlrocksnode) cursor at this view's position.
+It supports the same navigation as `YAMLRocksDocument` (`__len__`, `__iter__`,
+`__getitem__`, `__setitem__`, `__delitem__`, `__contains__`, `get`, `keys`,
+`values`, `items`, `range`, `to_yaml`, `to_dict`, `walk`) plus `unwrap()`, which
+returns the node as plain Python objects, and `node`, the
+[`YAMLRocksNode`](#yamlrocksnode) cursor at this view's position. Iterating a
+mapping view yields its keys and a sequence view its items, and sequence
+indices may be negative.
+
+A view follows aliases and merge keys the way `to_dict()` does: a value that is
+an alias of a mapping or sequence reads as a view of the anchored definition,
+and merged keys show up in `[]`, `in`, `len`, `get`, `keys`, and iteration.
+Writing through an alias raises `ValueError`, since the change would show up at
+every alias of the same anchor. Edit the anchored definition, or `detach()` the
+alias first to give it its own copy. A write into a value a merge brings in
+raises the same way, while assigning a merged key itself adds an override to
+the mapping. A view follows its path again on every read, so one taken below an
+alias never reads the definition once the alias is detached: it reads the copy
+where its path still leads there, and raises `KeyError` (`stale view`) where it
+does not.
 
 ```python
 import yamlrocks
@@ -634,7 +665,7 @@ the tree. See the [round-trip guide](/guides/round-trip/#the-node-cursor-comment
 | `aliases`          | For a definition, the alias `YAMLRocksNode`s referencing it (else `[]`).                                                    |
 | `make_alias(name)` | Replace this node with an alias of an earlier-defined anchor. Raises if none is defined yet, or if the node is a directive. |
 | `detach()`         | Replace an alias with an independent deep copy; returns the new `YAMLRocksNode`. Raises if not an alias.                    |
-| `__getitem__(key)` | Index a child by key or index, returning a `YAMLRocksNode`. Following an alias is transparent.                              |
+| `__getitem__(key)` | Index a child, returning a `YAMLRocksNode`. Follows aliases and merge keys; a negative index counts from the end.           |
 
 ```python
 import yamlrocks

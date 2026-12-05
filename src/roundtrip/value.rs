@@ -123,12 +123,17 @@ fn node_to_python_cached_inner(
     // it to its definition (that definition's cached object first, its expansion
     // as the fallback) and return without caching.
     if let YamlNodeKind::Alias(_) = &node.kind {
-        let Some((definition, target)) = anchors.resolve(node) else {
+        // The cache first: an expansion is a copy of the whole definition,
+        // drawn from the read's alias budget, and a converted one needs none.
+        let Some(definition) = anchors.definition_id(node) else {
             return Ok(py.None());
         };
         if let Some(obj) = cache.get(&definition) {
             return Ok(obj.clone_ref(py));
         }
+        let Some((_, target)) = anchors.resolve(node) else {
+            return Ok(py.None());
+        };
         // The expansion is a clone, which `definition_of` does not recognise for a
         // redefined name. Record the object here, so the next alias of this
         // definition gets the same instance.
@@ -256,10 +261,12 @@ pub(crate) fn is_ast_merge_key(key: &YamlNode, anchors: &AnchorMap<'_>) -> bool 
 }
 
 /// The node a mapping key stands for: the key itself, or for an alias key the
-/// node it refers to. `None` for an alias that refers to nothing.
+/// node it refers to, as written: whether a node is a merge key shows on the
+/// node itself, so nothing is expanded. `None` for an alias that refers to
+/// nothing.
 fn key_as_written<'a>(key: &'a YamlNode, anchors: &'a AnchorMap<'_>) -> Option<&'a YamlNode> {
     match &key.kind {
-        YamlNodeKind::Alias(_) => anchors.resolve(key).map(|(_, target)| target),
+        YamlNodeKind::Alias(_) => anchors.definition(key),
         _ => Some(key),
     }
 }

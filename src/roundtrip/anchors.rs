@@ -45,33 +45,106 @@ pub(crate) fn alias_target_path(
 }
 
 /// The path from `root` to the node `target` (compared by identity), or `None`
-/// when no addressable position holds it.
-fn node_path(root: &YamlNode, target: &YamlNode, reading: Reading) -> Option<Vec<PathSeg>> {
-    let mut found = None;
-    walk_node_path(root, target, reading, &mut Vec::new(), &mut found);
-    found
-}
-
-fn walk_node_path(
-    node: &YamlNode,
+/// when no addressable position holds it (inside a collection used as a key).
+///
+/// An entry keyed by an alias (`*k : v`) is stepped into by the key its
+/// definition reads as, so the anchors are indexed the first time the walk
+/// meets one.
+pub(crate) fn node_path(
+    root: &YamlNode,
     target: &YamlNode,
     reading: Reading,
-    prefix: &mut Vec<PathSeg>,
-    found: &mut Option<Vec<PathSeg>>,
-) {
-    // Recurses once per nesting level over attacker-controlled depth.
-    crate::stack::guard(|| {
-        if found.is_some() {
-            return;
+) -> Option<Vec<PathSeg>> {
+    let mut walk = NodePathWalk {
+        target,
+        steps: EntrySteps::new(root, reading),
+        found: None,
+    };
+    walk.visit(root, &mut Vec::new());
+    walk.found
+}
+
+/// The state of one [`node_path`] search.
+struct NodePathWalk<'a> {
+    target: &'a YamlNode,
+    steps: EntrySteps<'a>,
+    found: Option<Vec<PathSeg>>,
+}
+
+impl<'a> NodePathWalk<'a> {
+    fn visit(&mut self, node: &'a YamlNode, prefix: &mut Vec<PathSeg>) {
+        // Recurses once per nesting level over attacker-controlled depth.
+        crate::stack::guard(|| {
+            if self.found.is_some() {
+                return;
+            }
+            if std::ptr::eq(node, self.target) {
+                self.found = Some(prefix.clone());
+                return;
+            }
+
+            match &node.kind {
+                YamlNodeKind::Mapping(pairs) => {
+                    for (key, value) in pairs {
+                        let Some(step) = self.steps.key_step(key) else {
+                            continue;
+                        };
+
+                        // The key node first: an anchor may sit on it.
+                        prefix.push(PathSeg::KeyNode(step.clone()));
+                        self.visit(key, prefix);
+                        prefix.pop();
+                        prefix.push(PathSeg::Key(step));
+                        self.visit(value, prefix);
+                        prefix.pop();
+                    }
+                }
+                YamlNodeKind::Sequence(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        prefix.push(PathSeg::Index(index));
+                        self.visit(item, prefix);
+                        prefix.pop();
+                    }
+                }
+                _ => {}
+            }
+        })
+    }
+}
+
+/// Makes the path step into each entry of the mappings of one document.
+pub(crate) struct EntrySteps<'a> {
+    /// The root of the document.
+    root: &'a YamlNode,
+    reading: Reading,
+    /// The anchors of `root`, indexed the first time an alias key needs them.
+    anchors: OnceCell<AnchorIndex<'a>>,
+}
+
+impl<'a> EntrySteps<'a> {
+    /// The steps into the mappings of the document `root`, read under
+    /// `reading`.
+    pub(crate) fn new(root: &'a YamlNode, reading: Reading) -> Self {
+        Self {
+            root,
+            reading,
+            anchors: OnceCell::new(),
         }
-        if std::ptr::eq(node, target) {
-            *found = Some(prefix.clone());
-            return;
+    }
+
+    /// The step to the entry keyed by `key`, an alias key (`*k : v`) by the
+    /// definition it reads as. `None` for a collection key, which no step can
+    /// name.
+    pub(crate) fn key_step(&self, key: &YamlNode) -> Option<KeyStep> {
+        if !matches!(key.kind, YamlNodeKind::Alias(_)) {
+            return KeyStep::of(key, self.reading);
         }
-        for_each_child(node, reading, prefix, &mut |child, p| {
-            walk_node_path(child, target, reading, p, found)
-        });
-    })
+
+        let anchors = self
+            .anchors
+            .get_or_init(|| AnchorIndex::build(std::slice::from_ref(self.root)));
+        KeyStep::of_alias_key(key, anchors.target(key)?, self.reading)
+    }
 }
 
 /// Whether path `a` strictly precedes path `b` in document (emission) order.
@@ -123,27 +196,29 @@ pub(crate) fn find_anchor_path(
     name: &str,
     reading: Reading,
 ) -> Option<Vec<PathSeg>> {
+    let root = roots.first()?;
+    let steps = EntrySteps::new(root, reading);
     let mut found = None;
-    walk_anchor(roots.first()?, name, reading, &mut Vec::new(), &mut found);
+    walk_anchor(root, name, &steps, &mut Vec::new(), &mut found);
     found
 }
 
-pub(crate) fn walk_anchor(
+fn walk_anchor(
     node: &YamlNode,
     name: &str,
-    reading: Reading,
+    steps: &EntrySteps<'_>,
     prefix: &mut Vec<PathSeg>,
     found: &mut Option<Vec<PathSeg>>,
 ) {
     // Grow the native stack on demand: this recurses once per nesting level over
     // attacker-controlled AST depth. See [`crate::stack`].
-    crate::stack::guard(|| walk_anchor_inner(node, name, reading, prefix, found))
+    crate::stack::guard(|| walk_anchor_inner(node, name, steps, prefix, found))
 }
 
 fn walk_anchor_inner(
     node: &YamlNode,
     name: &str,
-    reading: Reading,
+    steps: &EntrySteps<'_>,
     prefix: &mut Vec<PathSeg>,
     found: &mut Option<Vec<PathSeg>>,
 ) {
@@ -154,15 +229,15 @@ fn walk_anchor_inner(
         *found = Some(prefix.clone());
         return;
     }
-    for_each_child(node, reading, prefix, &mut |child, p| {
-        walk_anchor(child, name, reading, p, found)
+    for_each_child(node, steps, prefix, &mut |child, p| {
+        walk_anchor(child, name, steps, p, found)
     });
 }
 
 /// Collect `(anchor_name, path)` for every `&name` definition in `node`.
 pub(crate) fn collect_anchor_paths(
     node: &YamlNode,
-    reading: Reading,
+    steps: &EntrySteps<'_>,
     prefix: &mut Vec<PathSeg>,
     out: &mut Vec<(String, Vec<PathSeg>)>,
 ) {
@@ -172,8 +247,8 @@ pub(crate) fn collect_anchor_paths(
         if let Some(name) = &node.anchor {
             out.push((name.clone(), prefix.clone()));
         }
-        for_each_child(node, reading, prefix, &mut |child, p| {
-            collect_anchor_paths(child, reading, p, out)
+        for_each_child(node, steps, prefix, &mut |child, p| {
+            collect_anchor_paths(child, steps, p, out)
         });
     });
 }
@@ -198,7 +273,7 @@ pub(crate) fn alias_paths_of(
         root,
         anchored,
         &index,
-        reading,
+        &EntrySteps::new(root, reading),
         &mut Vec::new(),
         &mut aliases,
     );
@@ -212,7 +287,7 @@ fn collect_alias_paths_to(
     node: &YamlNode,
     anchored: &YamlNode,
     index: &AnchorIndex<'_>,
-    reading: Reading,
+    steps: &EntrySteps<'_>,
     prefix: &mut Vec<PathSeg>,
     out: &mut Vec<Vec<PathSeg>>,
 ) {
@@ -229,8 +304,8 @@ fn collect_alias_paths_to(
     // Grow the native stack on demand: this recurses once per nesting level over
     // attacker-controlled AST depth. See [`crate::stack`].
     crate::stack::guard(|| {
-        for_each_child(node, reading, prefix, &mut |child, p| {
-            collect_alias_paths_to(child, anchored, index, reading, p, out)
+        for_each_child(node, steps, prefix, &mut |child, p| {
+            collect_alias_paths_to(child, anchored, index, steps, p, out)
         });
     });
 }
@@ -238,23 +313,24 @@ fn collect_alias_paths_to(
 /// Visit each child of `node` that anchor/alias traversal can address: a mapping
 /// key node (`PathSeg::KeyNode`), its value (`PathSeg::Key`), and a sequence
 /// element (`PathSeg::Index`), pushing the segment onto `prefix` for the call.
-/// The key is visited before its value, matching document order. Only scalar
-/// and null keys are addressable; a complex (mapping/sequence) or alias key
-/// and its value are skipped, as the path model has no segment for them.
+/// The key is visited before its value, matching document order. Scalar, null
+/// and alias keys are addressable (an alias key by the key its definition
+/// reads as); a complex (mapping/sequence) key and its value are skipped, as
+/// the path model has no segment for them.
 ///
 /// Every entry is visited, a key repeated later in its mapping too: its step
 /// names its own key node (see [`KeyStep`]), so an anchor on a shadowed entry
 /// has a path that leads to it.
 pub(crate) fn for_each_child(
     node: &YamlNode,
-    reading: Reading,
+    steps: &EntrySteps<'_>,
     prefix: &mut Vec<PathSeg>,
     visit: &mut dyn FnMut(&YamlNode, &mut Vec<PathSeg>),
 ) {
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
             for (key, val) in pairs {
-                let Some(step) = KeyStep::of(key, reading) else {
+                let Some(step) = steps.key_step(key) else {
                     continue;
                 };
 
@@ -1125,6 +1201,16 @@ impl<'a> AnchorMap<'a> {
         })
     }
 
+    /// The definition the alias node `alias` refers to, without expanding
+    /// it: a read that holds the definition's value already needs no copy.
+    pub(crate) fn definition_id(&self, alias: &YamlNode) -> Option<DefinitionId> {
+        if !matches!(alias.kind, YamlNodeKind::Alias(_)) {
+            return None;
+        }
+
+        self.indexed().index.resolve(alias)
+    }
+
     /// The definition the alias node `alias` refers to, and that definition's
     /// alias-free expansion.
     pub(crate) fn resolve(&self, alias: &YamlNode) -> Option<(DefinitionId, &YamlNode)> {
@@ -1197,6 +1283,31 @@ impl<'a> AnchorMap<'a> {
         self.indexed().expansions[definition]
             .get()
             .is_none_or(|expansion| expansion.whole)
+    }
+
+    /// Take `nodes` from the budget every expansion of this map draws from,
+    /// for a read that repeats what aliases point at without expanding them.
+    /// `false` once the budget is used up.
+    pub(crate) fn spend(&self, nodes: usize) -> bool {
+        let mut limits = self.limits.borrow_mut();
+        match limits.nodes_left.checked_sub(nodes) {
+            Some(left) => {
+                limits.nodes_left = left;
+                true
+            }
+            None => {
+                limits.nodes_left = 0;
+                false
+            }
+        }
+    }
+
+    /// The anchored node the alias node `alias` refers to, as it is written
+    /// in the document. Unlike [`resolve`](Self::resolve) this expands
+    /// nothing, so a read that only needs the definition's shape (the keys a
+    /// merge brings in) does not pay for a copy of everything below it.
+    pub(crate) fn definition(&self, alias: &YamlNode) -> Option<&'a YamlNode> {
+        self.indexed().index.target(alias)
     }
 
     /// Whether the map has built its index yet.
@@ -1328,7 +1439,7 @@ mod tests {
     use super::{
         alias_bindings, alias_paths_of, alias_target_path, build_anchor_map, collect_anchor_paths,
         detached_clone, expand_aliases, find_anchor_path, first_rebound_alias, path_precedes,
-        resolve_path, AnchorIndex, Binding, ExpansionLimits, PathSeg,
+        resolve_path, AnchorIndex, Binding, EntrySteps, ExpansionLimits, PathSeg,
     };
     use crate::key_text::Reading;
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
@@ -1348,6 +1459,7 @@ mod tests {
             id: KeyId::Str(name.to_owned()),
             reading: reading(),
             origin: None,
+            alias_key: false,
         }
     }
     fn key(name: &str) -> PathSeg {
@@ -1533,7 +1645,12 @@ mod tests {
     fn collects_anchor_and_alias_paths() {
         let r = roots("base: &x 1\nuse: *x\nalso: *x\n");
         let mut anchors = Vec::new();
-        collect_anchor_paths(&r[0], reading(), &mut Vec::new(), &mut anchors);
+        collect_anchor_paths(
+            &r[0],
+            &EntrySteps::new(&r[0], reading()),
+            &mut Vec::new(),
+            &mut anchors,
+        );
         assert!(anchors.iter().any(|(name, _)| name == "x"));
 
         let aliases = alias_paths_of(&r[0], at(&r, &[key("base")]), reading());
@@ -1559,7 +1676,12 @@ mod tests {
             .spawn(move || {
                 let r = roots(&source);
                 let mut anchors = Vec::new();
-                collect_anchor_paths(&r[0], reading(), &mut Vec::new(), &mut anchors);
+                collect_anchor_paths(
+                    &r[0],
+                    &EntrySteps::new(&r[0], reading()),
+                    &mut Vec::new(),
+                    &mut anchors,
+                );
                 let aliases = alias_paths_of(&r[0], at(&r, &[key("k0")]), reading());
                 let aliases = landing(&r, &aliases) == landing(&r, &[vec![key("z")]]);
                 (anchors.len(), aliases)
@@ -1577,7 +1699,12 @@ mod tests {
         // mirroring `AnchorIndex`, which sees key anchors too.
         let r = roots("&kanchor key: value\nother: &vanchor 1\n");
         let mut anchors = Vec::new();
-        collect_anchor_paths(&r[0], reading(), &mut Vec::new(), &mut anchors);
+        collect_anchor_paths(
+            &r[0],
+            &EntrySteps::new(&r[0], reading()),
+            &mut Vec::new(),
+            &mut anchors,
+        );
         let names: Vec<&str> = anchors.iter().map(|(n, _)| n.as_str()).collect();
         assert!(names.contains(&"kanchor"));
         assert!(names.contains(&"vanchor"));

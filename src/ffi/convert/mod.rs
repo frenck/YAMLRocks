@@ -15,6 +15,8 @@
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::decode::{HandledTags, TagLookup};
+
 mod annotate;
 mod decode;
 mod encode;
@@ -80,6 +82,68 @@ pub struct TagPolicy<'a, 'py> {
     pub handler: Option<&'a Bound<'py, PyAny>>,
     /// Whether to wrap custom-tagged values in `YAMLRocksTag` objects.
     pub passthrough: bool,
+}
+
+impl TagPolicy<'_, '_> {
+    /// Whether this policy turns a value under the custom `tag` into one of
+    /// its own, rather than dropping the tag and keeping the inner value.
+    pub fn handles(&self, tag: &str) -> PyResult<bool> {
+        if self.handler.is_some() || self.passthrough {
+            return Ok(true);
+        }
+
+        match self.registry {
+            Some(registry) => registry.contains(crate::decode::canonical_tag(tag)),
+            None => Ok(false),
+        }
+    }
+
+    /// The registry for [`TagPolicy::handled_tags`] to ask, when it is the
+    /// only thing that handles tags: a tag handler or passthrough handles
+    /// them all, and an empty registry none.
+    pub fn registry_lookup(&self) -> Option<RegistryLookup> {
+        if self.handler.is_some() || self.passthrough {
+            return None;
+        }
+
+        self.registry
+            .filter(|registry| !registry.is_empty())
+            .map(|registry| RegistryLookup {
+                registry: registry.clone().unbind(),
+            })
+    }
+
+    /// The custom tags this policy handles, as the decoder takes them, given
+    /// its [`TagPolicy::registry_lookup`].
+    pub fn handled_tags<'lookup>(
+        &self,
+        registry: Option<&'lookup RegistryLookup>,
+    ) -> HandledTags<'lookup> {
+        if self.handler.is_some() || self.passthrough {
+            return HandledTags::All;
+        }
+
+        match registry {
+            Some(lookup) => HandledTags::Some(lookup),
+            None => HandledTags::None,
+        }
+    }
+}
+
+/// A `tags` registry the decoder can ask about a tag with Python detached.
+/// It attaches only for the question, which comes up only for a tag on a
+/// merge source or a key it checks for duplicates, so a load without one
+/// never pays for it.
+pub struct RegistryLookup {
+    registry: Py<PyDict>,
+}
+
+impl TagLookup for RegistryLookup {
+    fn handles(&self, tag: &str) -> bool {
+        // A failing lookup counts as handled: the node is then left for the
+        // conversion, whose own lookup raises the same error.
+        Python::attach(|py| self.registry.bind(py).contains(tag).unwrap_or(true))
+    }
 }
 
 /// Conversion context for `dumps`.

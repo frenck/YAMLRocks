@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::decode::key_signature::{Collection, KeySignature, KeySignatures, SeenKeys};
-use crate::decode::DecodeError;
+use crate::decode::{DecodeError, HandledTags};
 use crate::parser::{
     node_start, Directives, Event, EventKind, Indicators, ParseOptions, Parser, Properties,
     TagHandles,
@@ -288,12 +288,16 @@ fn grammar_error(error: DecodeError) -> ScanError {
 /// `schema` is the one the load's options select; a document root with a
 /// `%YAML` directive of its own reads its keys under the schema that picks
 /// (see [`YamlNode::document_schema`]), as the fast decoder does.
+///
+/// A custom tag nothing in `handled` handles is transparent, so `!t a`
+/// repeats `a`, as it does once the mapping is a `dict`.
 pub fn check_duplicate_keys(
     nodes: &[YamlNode],
     schema: Schema,
     resolve_timestamps: bool,
+    handled: HandledTags<'_>,
 ) -> Result<(), ScanError> {
-    let mut signer = KeySigner::new(schema, resolve_timestamps);
+    let mut signer = KeySigner::new(schema, resolve_timestamps, handled);
     for node in nodes {
         signer.start_document(node);
         check_node_duplicate_keys(node, &mut signer)?;
@@ -348,13 +352,15 @@ fn check_node_duplicate_keys_inner<'tree>(
 /// counterpart to [`check_duplicate_keys`]: it walks the whole tree rather than
 /// stopping at the first duplicate, and never errors. Each message names the key
 /// and its 1-based line/column, for the caller to emit through Python logging.
-/// Each document root reads its keys under its own schema, as there.
+/// Each document root reads its keys under its own schema, and custom tags
+/// in `handled` stay part of a key, as there.
 pub fn collect_duplicate_keys(
     nodes: &[YamlNode],
     schema: Schema,
     resolve_timestamps: bool,
+    handled: HandledTags<'_>,
 ) -> Vec<String> {
-    let mut signer = KeySigner::new(schema, resolve_timestamps);
+    let mut signer = KeySigner::new(schema, resolve_timestamps, handled);
     let mut out = Vec::new();
     for node in nodes {
         signer.start_document(node);
@@ -482,6 +488,9 @@ struct KeySigner<'tree> {
     /// Read a plain, untagged timestamp as the date or datetime the value
     /// conversion gives Python, rather than as a string.
     resolve_timestamps: bool,
+    /// The custom tags the caller handles. Any other custom tag is
+    /// transparent to a key's identity.
+    handled: HandledTags<'tree>,
     signatures: KeySignatures,
     /// The signature of every collection signed so far, and of every node an
     /// alias led to, by its address.
@@ -503,7 +512,7 @@ struct KeySigner<'tree> {
 }
 
 impl<'tree> KeySigner<'tree> {
-    fn new(schema: Schema, resolve_timestamps: bool) -> Self {
+    fn new(schema: Schema, resolve_timestamps: bool, handled: HandledTags<'tree>) -> Self {
         let mut signatures = KeySignatures::default();
         let merge_key = scalar_signature(&mut signatures, ResolvedValue::String("<<".into()));
 
@@ -511,6 +520,7 @@ impl<'tree> KeySigner<'tree> {
             options_schema: schema,
             schema,
             resolve_timestamps,
+            handled,
             signatures,
             signed: HashMap::new(),
             merge_key,
@@ -640,10 +650,12 @@ impl<'tree> KeySigner<'tree> {
 
     /// `untagged`, the signature of `node`'s value, with its custom tag.
     fn tagged(&mut self, node: &YamlNode, untagged: KeySignature) -> KeySignature {
-        // A custom tag is part of the key: `!a 5` and `!b 5` are two keys, as
-        // they are for the fast decoder, which keeps the tag around the value.
+        // A custom tag nothing handles is dropped from the value, so it is not
+        // part of the key: `!t a` repeats `a`. A handled one is, since the
+        // handler decides what the key becomes: `!a 5` and `!b 5` are two
+        // keys, as they are for the fast decoder.
         match node.resolved_tag() {
-            Some(tag) if crate::decode::is_custom_tag(tag) => self
+            Some(tag) if crate::decode::is_custom_tag(tag) && self.handled.handles(tag) => self
                 .signatures
                 .collection(Collection::Tagged(tag.to_owned(), untagged)),
             _ => untagged,
@@ -2004,7 +2016,7 @@ fn collection_style(flow: bool) -> NodeStyle {
 
 #[cfg(test)]
 mod tests {
-    use super::{compose, compose_stream_with, ComposeState, KeySigner};
+    use super::{compose, compose_stream_with, ComposeState, HandledTags, KeySigner};
     use crate::encode::NullStyle;
     use crate::parser::ParseOptions;
     use crate::resolver::Schema;
@@ -2041,7 +2053,7 @@ mod tests {
             panic!("not a mapping");
         };
 
-        let mut signer = KeySigner::new(Schema::Yaml12, false);
+        let mut signer = KeySigner::new(Schema::Yaml12, false, HandledTags::None);
         signer.start_document(&nodes[0]);
         for (key, _) in pairs {
             signer.signature(key);
@@ -2070,7 +2082,7 @@ mod tests {
             panic!("not a mapping");
         };
 
-        let mut signer = KeySigner::new(Schema::Yaml12, false);
+        let mut signer = KeySigner::new(Schema::Yaml12, false, HandledTags::None);
         signer.start_document(&nodes[0]);
         for (key, _) in pairs {
             signer.signature(key);
@@ -2105,7 +2117,7 @@ mod tests {
             panic!("not a mapping");
         };
 
-        let mut signer = KeySigner::new(Schema::Yaml12, false);
+        let mut signer = KeySigner::new(Schema::Yaml12, false, HandledTags::None);
         signer.start_document(&nodes[0]);
         for (key, _) in pairs {
             signer.signature(key);
@@ -2708,8 +2720,10 @@ mod tests {
     /// check, in error mode and in warn mode. Both must agree.
     fn repeats_a_key(input: &str, schema: Schema) -> bool {
         let nodes = compose(input).expect("valid YAML");
-        let rejected = super::check_duplicate_keys(&nodes, schema, false).is_err();
-        let warned = !super::collect_duplicate_keys(&nodes, schema, false).is_empty();
+        let rejected =
+            super::check_duplicate_keys(&nodes, schema, false, HandledTags::None).is_err();
+        let warned =
+            !super::collect_duplicate_keys(&nodes, schema, false, HandledTags::None).is_empty();
 
         assert_eq!(rejected, warned, "{input:?}: the checks disagree");
         rejected
@@ -2728,6 +2742,11 @@ mod tests {
             "1: a\ntrue: b\n",
             ".nan: a\n.NaN: b\n",
             "!t 1: a\n!t 1: b\n",
+            // A custom tag nothing handles is dropped, so it is no part of
+            // the key.
+            "!t 1: a\n!u 1: b\n",
+            "!t [1]: a\n!u [1]: b\n",
+            "!t [1]: a\n[1]: b\n",
             "[1, 2]: a\n[1, 2.0]: b\n",
             "{a: 1}: x\n{a: true}: y\n",
             "[[1], {k: [2]}]: a\n[[1], {k: [2]}]: b\n",
@@ -2757,16 +2776,16 @@ mod tests {
             "'': a\n~: b\n",
             ".nan: a\n.inf: b\n",
             "2: a\ntrue: b\n",
+            "!!str 1: a\n1: b\n",
+            // A custom tag reads its scalar as a string, so `!t 1` is the
+            // string "1", not the integer.
             "!t 1: a\n1: b\n",
-            "!t 1: a\n!u 1: b\n",
             "!a:s b: 1\n!a s:b: 2\n",
             "[1, 2]: a\n[2, 1]: b\n",
             "[1]: a\n{1: null}: b\n",
             "[]: a\n{}: b\n",
             "{a: 1, b: 2}: x\n{b: 2, a: 1}: y\n",
             "[a, b]: 1\n['a, b']: 2\n",
-            "!t [1]: a\n!u [1]: b\n",
-            "!t [1]: a\n[1]: b\n",
             // An alias to a value, or to a later definition of its name,
             // is not the earlier key.
             "a: &x [1, 2]\n*x : b\n",
@@ -2791,13 +2810,14 @@ mod tests {
         let input = "2001-12-15 02:59:43Z: 1\n2001-12-15T02:59:43+00:00: 2\n";
         let nodes = compose(input).expect("valid YAML");
 
-        let error = super::check_duplicate_keys(&nodes, Schema::Yaml12, true).expect_err("repeats");
+        let error = super::check_duplicate_keys(&nodes, Schema::Yaml12, true, HandledTags::None)
+            .expect_err("repeats");
         assert_eq!(
             error.message,
             "duplicate mapping key: 2001-12-15T02:59:43+00:00"
         );
         assert_eq!(
-            super::collect_duplicate_keys(&nodes, Schema::Yaml12, true).len(),
+            super::collect_duplicate_keys(&nodes, Schema::Yaml12, true, HandledTags::None).len(),
             1
         );
 
@@ -2805,7 +2825,9 @@ mod tests {
         assert!(!repeats_a_key(input, Schema::Yaml12));
         let quoted = "'2001-12-15 02:59:43Z': 1\n2001-12-15T02:59:43+00:00: 2\n";
         let nodes = compose(quoted).expect("valid YAML");
-        assert!(super::check_duplicate_keys(&nodes, Schema::Yaml12, true).is_ok());
+        assert!(
+            super::check_duplicate_keys(&nodes, Schema::Yaml12, true, HandledTags::None).is_ok()
+        );
     }
 
     #[test]
@@ -2813,12 +2835,13 @@ mod tests {
         let input = "? [1, {a: 1}]\n: x\n? [1.0, {a: true}]\n: y\n";
         let nodes = compose(input).expect("valid YAML");
 
-        let error =
-            super::check_duplicate_keys(&nodes, Schema::Yaml12, false).expect_err("repeats");
+        let error = super::check_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None)
+            .expect_err("repeats");
         assert_eq!(error.message, "duplicate mapping key: [1.0, {a: true}]");
         assert_eq!((error.span.line, error.span.column), (2, 2));
 
-        let warnings = super::collect_duplicate_keys(&nodes, Schema::Yaml12, false);
+        let warnings =
+            super::collect_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None);
         assert_eq!(
             warnings,
             ["duplicate mapping key '[1.0, {a: true}]' at line 3, column 3; keeping the last value"]
@@ -2830,12 +2853,13 @@ mod tests {
         let input = "? &k [a]\n: 1\n*k : 2\n";
         let nodes = compose(input).expect("valid YAML");
 
-        let error =
-            super::check_duplicate_keys(&nodes, Schema::Yaml12, false).expect_err("repeats");
+        let error = super::check_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None)
+            .expect_err("repeats");
         assert_eq!(error.message, "duplicate mapping key: [a]");
         assert_eq!((error.span.line, error.span.column), (2, 0));
 
-        let warnings = super::collect_duplicate_keys(&nodes, Schema::Yaml12, false);
+        let warnings =
+            super::collect_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None);
         assert_eq!(
             warnings,
             ["duplicate mapping key '[a]' at line 3, column 1; keeping the last value"]
@@ -2848,8 +2872,8 @@ mod tests {
         // definition, not the first document's.
         let input = "&k a: 1\n--- \n&k b: 1\n? *k\n: 2\n";
         let nodes = compose(input).expect("valid YAML");
-        let error =
-            super::check_duplicate_keys(&nodes, Schema::Yaml12, false).expect_err("repeats");
+        let error = super::check_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None)
+            .expect_err("repeats");
         assert_eq!(error.message, "duplicate mapping key: b");
         assert_eq!(error.span.line, 3);
     }
@@ -2872,8 +2896,13 @@ mod tests {
         let nodes = compose(&input).expect("valid YAML");
 
         let before = crate::decode::key_signature::collections_signed();
-        assert!(super::check_duplicate_keys(&nodes, Schema::Yaml12, false).is_ok());
-        assert!(super::collect_duplicate_keys(&nodes, Schema::Yaml12, false).is_empty());
+        assert!(
+            super::check_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None).is_ok()
+        );
+        assert!(
+            super::collect_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None)
+                .is_empty()
+        );
         let signed = crate::decode::key_signature::collections_signed() - before;
         assert!(signed <= 4 * levels, "signed {signed} collections");
     }

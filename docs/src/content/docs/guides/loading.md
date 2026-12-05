@@ -207,6 +207,31 @@ yamlrocks.loads(merge)
 Explicit keys win over merged ones, and earlier merges win over later ones,
 matching PyYAML and ruamel.yaml.
 
+A tag nothing handles is dropped (see [custom tags](#custom-tags)), so a tag on
+the merged mapping changes nothing: it merges as it would untagged, written in
+place or through an alias.
+
+```python
+import yamlrocks
+
+tagged = """
+base: &b !defaults {x: 1}
+use:
+  <<: *b
+  y: 2
+"""
+
+yamlrocks.loads(tagged)
+# {'base': {'x': 1}, 'use': {'x': 1, 'y': 2}}
+```
+
+A tag something handles is another matter: the value is then whatever the
+handler returns, and on `loads` that value stays under `<<` instead of being
+merged. A `tags` entry handles its own tag. A `tag_handler` or
+`OPT_PASSTHROUGH_TAG` handles every tag, including a `tag_handler` that returns
+the value unchanged for the tags it does not know, the pattern in the
+[custom tags](#custom-tags) example below.
+
 :::caution[Alias expansion is bounded]
 A malicious document can use nested aliases to blow up exponentially (the
 "billion laughs" attack). YAMLRocks caps total node expansion and nesting depth, so
@@ -249,6 +274,11 @@ yamlrocks.loads(source, option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
 
 The merge key `<<` is exempt, since repeating it is how multiple mappings are
 merged.
+
+A key compares by the value it loads as, so a tag nothing handles is no part of
+it: `!t a` repeats `a`. A core tag is, since it decides the value (`!!str 1` and
+`1` are two keys), and so is a tag a handler resolves, since the handler decides
+what the key becomes.
 
 ## Long keys
 
@@ -334,6 +364,11 @@ too. It applies on every load path that builds Python values, plain `loads`,
 [annotated mode](/guides/annotated/), and custom-tag resolution, so they all
 produce the same key.
 
+A tag nothing handles changes nothing either: `!pair [a, b]: paired` gives the
+same `("a", "b")` key. That holds as long as no handler is registered for the
+tag: with one, the key is whatever the handler makes of it, and the paths do
+not all agree on that.
+
 :::note[More compliant than PyYAML]
 PyYAML's `SafeLoader` rejects a complex key with `found unhashable key`, which is a
 limitation of mapping YAML onto a Python `dict`, not a rule of the YAML spec.
@@ -366,8 +401,10 @@ except yamlrocks.YAMLRocksComplexKeyError as err:
 `.file`/`.line`/`.column` pointing at the offending key, including when the key is
 inside an [`!include`](/guides/includes/)d file. The flag rejects **any** complex
 key (both sequence and mapping keys), applies on the plain, annotated, and
-tag-resolving paths, and leaves scalar keys untouched. `OPT_ROUND_TRIP` is
-unaffected, since a `YAMLRocksDocument` models source bytes rather than Python containers.
+tag-resolving paths, and leaves scalar keys untouched. It looks through a tag: a
+tagged collection key is rejected too, whatever a `tag_handler` would turn it
+into. `OPT_ROUND_TRIP` is unaffected, since a `YAMLRocksDocument` models source
+bytes rather than Python containers.
 
 :::tip[The unquoted-template trap]
 The most common way to hit this by accident is an unquoted template that occupies

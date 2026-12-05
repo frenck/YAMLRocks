@@ -37,8 +37,8 @@ struct Measure {
     /// its node in one more.
     nodes: usize,
     /// The collection the value is, when it is one a key may not be: "a
-    /// mapping" or "a sequence". A custom tag makes it a tagged value, which
-    /// the decoder lets through as a key.
+    /// mapping" or "a sequence". A tag is transparent to structure, so a
+    /// tagged collection is one too.
     collection: Option<&'static str>,
 }
 
@@ -145,13 +145,9 @@ impl DataReading {
         })
     }
 
-    /// The collection `node` is as a key, if it is one: the alias case reads
-    /// what the alias stood for.
+    /// The collection `node` is as a key, if it is one, whatever its tag: the
+    /// alias case reads what the alias stood for.
     fn collection(&self, node: &YamlNode) -> Option<&'static str> {
-        if has_custom_tag(node) {
-            return None;
-        }
-
         match &node.kind {
             YamlNodeKind::Mapping(_) => Some("a mapping"),
             YamlNodeKind::Sequence(_) => Some("a sequence"),

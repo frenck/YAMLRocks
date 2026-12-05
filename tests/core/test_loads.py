@@ -480,6 +480,8 @@ def test_reject_flag_works_on_annotated_and_tag_paths():
         (b"a: &a [1]\n? *a\n: &a 1\n", 2, 1),  # the anchor redefined after it
         (b"[&x {a: 1}: v]\n", 1, 2),  # reported at the key's anchor
         (b"!!map {a: 1}: v\n", 1, 1),  # a core tag keeps it a mapping
+        (b"!t {a: 1}: v\n", 1, 1),  # so does a custom tag
+        (b"a: &a !t [1]\n? *a\n: v\n", 2, 1),  # and an alias to a tagged one
         (b"ok: 1\n---\n{a: 1}: v\n", 3, 1),  # in a later document
     ],
 )
@@ -502,8 +504,8 @@ def test_reject_flag_on_annotated_path_matches_loads(src, line, column):
 @pytest.mark.parametrize(
     "src",
     [
-        b"!t {a: 1}: v\n",  # a custom tag makes it a tagged value
-        b"a: &a !t [1]\n? *a\n: v\n",  # so does an alias to one
+        b"!t k: v\n",  # a custom tag on a scalar keeps it a scalar
+        b"a: &a !t 1\n? *a\n: v\n",  # so does an alias to one
         b"a: &a 1\n? *a\n: &a [1]\n",  # the alias read a scalar
     ],
 )

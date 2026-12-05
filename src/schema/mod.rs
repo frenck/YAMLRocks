@@ -307,7 +307,7 @@ fn is_merge_key_node(key: &YamlNode, _yaml_11: bool) -> bool {
 /// agrees with `loads()` (type-distinct: `1` and `"1"` are different keys).
 fn node_key_sig(key: &YamlNode, yaml_11: bool) -> String {
     let value = resolve_deep(key, yaml_11);
-    let signature = crate::decode::merge::key_sig(&value);
+    let signature = crate::decode::merge::key_sig(&value, crate::decode::HandledTags::None);
     // A complex key nests as deep as the input does; free it without
     // recursing. See [`crate::stack`].
     crate::stack::drop_value_tree(value);

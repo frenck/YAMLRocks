@@ -109,10 +109,18 @@ impl ParseOptions {
 /// mapping entry, and PyYAML rejects it too.
 pub(crate) const MISSING_COLON_MESSAGE: &str = "expected ':' after mapping key";
 
-/// The error for a block collection in mapping-key position. An implicit key
-/// must be a single-line node, so this is mis-indented content
-/// (`key:\n  ok: 1\n wrong: 2`), not a real key.
+/// The error for a block collection in mapping-key position: a block
+/// mapping, or a block sequence under properties of its own
+/// (`a: 1\n!t\n  - b`). An implicit key must be a single-line node, so this
+/// is mis-indented content (`key:\n  ok: 1\n wrong: 2`), not a real key.
 pub(crate) const BLOCK_COLLECTION_KEY_MESSAGE: &str = "a block collection cannot be a mapping key";
+
+/// The error for a bare `-` sequence entry in mapping-key position. It is no
+/// key at all: it is a sequence entry indented where it cannot belong to a
+/// sequence, such as one dedented below the value it was meant for
+/// (`o:\n  k:\n- a`).
+pub(crate) const SEQUENCE_ENTRY_KEY_MESSAGE: &str =
+    "expected a mapping key, but found a '-' sequence entry";
 
 /// The error for a node in a block sequence that has no `-` of its own
 /// (`- "a"\n  "b"`).
@@ -872,15 +880,29 @@ impl<'input> Parser<'input> {
 
     /// The error for a block mapping entry without a key marker, which can
     /// only be a node with no `:` after it. A block collection there has its
-    /// own message, at the collection's start; anything else is a missing
-    /// colon, at where the entry starts. The node's properties are skipped
-    /// unchecked, so an undefined tag handle on them does not win.
+    /// own message, at where it starts, and so does a bare `-` sequence entry;
+    /// anything else is a missing colon, at where the entry starts. The
+    /// node's properties are skipped unchecked, so an undefined tag handle on
+    /// them does not win.
     fn unkeyed_block_entry(&mut self, entry_span: Span) -> ScanError {
+        // Properties before a block sequence make it a node of its own, a
+        // collection in key position. Without them the `-` is only a
+        // misplaced sequence entry.
+        let mut has_properties = false;
         loop {
             match self.peek() {
-                Ok(Next::Anchor | Next::Tag) => self.skip(),
-                Ok(Next::BlockMappingStart | Next::BlockSequenceStart | Next::BlockEntry) => {
+                Ok(Next::Anchor | Next::Tag) => {
+                    has_properties = true;
+                    self.skip();
+                }
+                Ok(Next::BlockMappingStart) => {
                     return ScanError::new(BLOCK_COLLECTION_KEY_MESSAGE, self.peek_span());
+                }
+                Ok(Next::BlockSequenceStart) if has_properties => {
+                    return ScanError::new(BLOCK_COLLECTION_KEY_MESSAGE, self.peek_span());
+                }
+                Ok(Next::BlockSequenceStart | Next::BlockEntry) => {
+                    return ScanError::new(SEQUENCE_ENTRY_KEY_MESSAGE, self.peek_span());
                 }
                 Ok(_) => return ScanError::new(MISSING_COLON_MESSAGE, entry_span),
                 Err(error) => return error,

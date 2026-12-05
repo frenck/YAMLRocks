@@ -13,7 +13,7 @@
 3HFZ	3	1	unexpected content after document-end marker (...)
 4EJS	3	2	a tab cannot be used for indentation
 4H7K	2	12	unexpected content after flow collection
-4HVU	4	3	a block collection cannot be a mapping key
+4HVU	4	3	expected a mapping key, but found a '-' sequence entry
 4JVG	4	3	a node cannot have two anchors
 55WF	2	3	unknown escape character: '\.'
 5LLU	1	15	a leading empty line in a block scalar is indented more than the content

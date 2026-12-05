@@ -368,12 +368,16 @@ def test_a_directory_include_root_is_written_back_with_its_directives(include_di
 @pytest.mark.parametrize(
     ("src", "is_duplicate"),
     [
+        # A redefined `!!` makes both tags custom ones, which read their
+        # scalar as the string "5" and drop out of the key.
         pytest.param(
             "%TAG !! tag:example.com,2000:\n---\n!!int 5: a\n!!str 5: b\n",
-            False,
+            True,
             id="handle-redefined",
         ),
-        pytest.param("!foo 5: a\n!bar 5: b\n", False, id="two-custom-tags"),
+        pytest.param("!foo 5: a\n!bar 5: b\n", True, id="two-custom-tags"),
+        pytest.param("!foo 5: a\n'5': b\n", True, id="custom-tag-and-untagged"),
+        pytest.param("!!str 5: a\n5: b\n", False, id="core-tag"),
         pytest.param("!foo 5: a\n!foo 5: b\n", True, id="same-custom-tag"),
         pytest.param(
             "!foo:s a: one\n!foo s:a: two\n", False, id="colon-in-tag-and-value"
@@ -393,8 +397,8 @@ def test_a_directory_include_root_is_written_back_with_its_directives(include_di
         ),
     ],
 )
-def test_duplicate_key_check_counts_a_custom_tag_as_part_of_the_key(src, is_duplicate):
-    """Keys that differ only by a custom tag are two keys on every load path."""
+def test_duplicate_key_check_looks_through_a_custom_tag(src, is_duplicate):
+    """Keys that differ only by a custom tag nothing handles are one key on every load path."""
     strict = yamlrocks.OPT_DUPLICATE_KEYS_ERROR
     for option in (0, yamlrocks.OPT_ROUND_TRIP, yamlrocks.OPT_ANNOTATED):
         if is_duplicate:

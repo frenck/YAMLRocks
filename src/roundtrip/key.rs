@@ -20,9 +20,10 @@
 //! text alone and never allocates.
 //!
 //! The duplicate-key check signs keys its own way (the composer's
-//! `KeySigner`): it interns signatures for one compose, and a custom tag is
-//! part of the key there, as the fast decoder's warning sees it. A lookup
-//! needs neither, so the two stay apart.
+//! `KeySigner`): it interns signatures for one compose, and a custom tag a
+//! tag handler resolves is part of the key there. A round-trip document runs
+//! no handler, so there every custom tag is transparent, as it is here. A
+//! lookup needs no interning, so the two stay apart.
 
 use std::borrow::Cow;
 

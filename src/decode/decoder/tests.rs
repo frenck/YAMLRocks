@@ -37,6 +37,7 @@ fn decode(input: &str, options: Options) -> Result<(Vec<Value<'_>>, Vec<String>)
         options.resolve_timestamps,
         options.single_document,
         options.warn,
+        super::HandledTags::None,
     )
 }
 
@@ -289,7 +290,7 @@ fn duplicate_keys_are_reported_where_the_key_starts() {
             ("? [a]\n: 1\n? [a]\n: 2\n", "{[\"a\"]: 1, [\"a\"]: 2} | duplicate mapping key '[a]' at line 3, column 1; keeping the last value"),
             ("<<: {a: 1}\n<<: {b: 2}\n", "{\"a\": 1, \"b\": 2}"),
             ("- {a: 1, a: 2}\n- [a: 1, a: 2]\n", "[{\"a\": 1, \"a\": 2}, [{\"a\": 1}, {\"a\": 2}]] | duplicate mapping key 'a' at line 1, column 10; keeping the last value"),
-            ("a: 1\n&x a: 2\n!t a: 3\n", "{\"a\": 1, \"a\": 2, <!t> \"a\": 3} | duplicate mapping key 'a' at line 2, column 1; keeping the last value"),
+            ("a: 1\n&x a: 2\n!t a: 3\n", "{\"a\": 1, \"a\": 2, <!t> \"a\": 3} | duplicate mapping key 'a' at line 2, column 1; keeping the last value | duplicate mapping key '!t a' at line 3, column 1; keeping the last value"),
         ],
     );
 }

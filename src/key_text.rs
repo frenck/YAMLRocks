@@ -533,6 +533,7 @@ mod tests {
             reading.resolve_timestamps,
             false,
             WarnOptions::default(),
+            crate::decode::HandledTags::None,
         )
         .expect("valid YAML");
         let Value::Mapping(pairs) = &documents[0] else {
@@ -756,6 +757,7 @@ mod tests {
             false,
             false,
             WarnOptions::default(),
+            crate::decode::HandledTags::None,
         )
         .expect("valid YAML");
         let Value::Mapping(pairs) = &documents[0] else {

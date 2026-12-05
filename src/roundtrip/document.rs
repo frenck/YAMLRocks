@@ -35,6 +35,7 @@ use super::value::{
     ScalarTarget,
 };
 use crate::encode::NullStyle;
+use crate::include::ROOT_FILE_ID;
 use crate::key_text::Reading;
 use crate::resolver::bigint::{self, Identity};
 use crate::resolver::{ResolvedValue, Schema};
@@ -482,9 +483,10 @@ impl YAMLRocksDocument {
     /// A mapping of every anchor name (`&name`) to the list of [`YAMLRocksNode`]s that
     /// define it, in source order, for discovering and navigating the document's
     /// anchors. A name can be defined more than once: a document may define it
-    /// again, and every included file has anchors of its own. The list holds them
-    /// all, so it does not say which one an alias reads: a definition's
-    /// `YAMLRocksNode.aliases` (or an alias's `target`) does.
+    /// again, and every included file has anchors of its own. The list holds every
+    /// definition the node cursor can reach, so it does not say which one an alias
+    /// reads: a definition's `YAMLRocksNode.aliases` (or an alias's `target`) does.
+    /// A definition inside a collection used as a mapping key is not listed.
     #[getter]
     fn anchors(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
@@ -1627,15 +1629,9 @@ impl YAMLRocksNode {
                 // returned early above.
                 (None, None) => "changing this node's anchor".to_owned(),
             };
-            let root_file = document_root.span.file_id;
             let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
             node.anchor = old_anchor;
-            return Err(rebound_alias_error(
-                &action,
-                &rebound,
-                root_file,
-                &doc.file_map,
-            ));
+            return Err(rebound_alias_error(&action, &rebound, &doc.file_map));
         }
 
         // The anchor on a value an include directive resolved to is written
@@ -1718,7 +1714,6 @@ impl YAMLRocksNode {
         let new_alias = edited_nodes(alias);
         let rebound = first_rebound_alias(document_root, &new_alias, &before);
         let resolves = alias_resolves(document_root, alias);
-        let root_file = document_root.span.file_id;
 
         let node = slot.get_mut(document_root).ok_or_else(stale_node)?;
         if rebound.is_some() || !resolves {
@@ -1730,7 +1725,6 @@ impl YAMLRocksNode {
             return Err(rebound_alias_error(
                 "making this node an alias",
                 &rebound,
-                root_file,
                 &doc.file_map,
             ));
         }
@@ -3058,14 +3052,8 @@ fn replace_in_document(
     let Some(rebound) = first_rebound_alias(document_root, &replacing, &before) else {
         return Ok(());
     };
-    let root_file = document_root.span.file_id;
     *locate(document_root).ok_or_else(stale)? = old;
-    Err(rebound_alias_error(
-        "replacing this node",
-        &rebound,
-        root_file,
-        files,
-    ))
+    Err(rebound_alias_error("replacing this node", &rebound, files))
 }
 
 /// Whether an anchor is written anywhere below `node` itself.
@@ -3439,20 +3427,18 @@ fn edited_below(node: &YamlNode) -> std::collections::HashSet<*const YamlNode> {
 
 /// The error refusing an edit (`action`, as in "deleting this node") that
 /// would make the alias `rebound` refer to another definition than it does
-/// now. `root_file` is the `file_id` of the file the document is in, and
-/// `files` the paths of the files an include read, by `file_id`: an alias in
-/// an included file is said to be there.
-fn rebound_alias_error(
-    action: &str,
-    rebound: &ReboundAlias,
-    root_file: u32,
-    files: &[PathBuf],
-) -> PyErr {
+/// now. `files` holds the paths of the files an include read, by `file_id`:
+/// an alias in an included file is said to be there.
+///
+/// It compares with the entry file, not with the file of the document's root
+/// node: a root that is only `!include child.yaml` carries `child.yaml`'s
+/// `file_id`, and an alias there must still name `child.yaml`.
+fn rebound_alias_error(action: &str, rebound: &ReboundAlias, files: &[PathBuf]) -> PyErr {
     let name = &rebound.name;
     let line = rebound.span.line + 1;
     let column = rebound.span.column + 1;
     let file_id = rebound.span.file_id;
-    let place = if file_id == root_file {
+    let place = if file_id == ROOT_FILE_ID {
         format!("at line {line}, column {column}")
     } else {
         match files.get(file_id as usize) {
@@ -3616,12 +3602,10 @@ fn del_child(
         let rebound =
             first_rebound_alias(document_root, &std::collections::HashSet::new(), &before);
         if let Some(rebound) = rebound {
-            let root_file = document_root.span.file_id;
             *document_root = snapshot;
             return Err(rebound_alias_error(
                 "deleting this node",
                 &rebound,
-                root_file,
                 &doc.file_map,
             ));
         }

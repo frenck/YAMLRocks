@@ -2341,6 +2341,22 @@ def test_renaming_an_anchor_its_own_file_aliases_is_refused(tmp_path):
     assert doc.to_yaml().decode() == root
 
 
+def test_a_refusal_names_the_file_when_the_root_is_one_include(tmp_path):
+    """A refusal names the included file when the whole root is one `!include`."""
+    _write_files(
+        tmp_path,
+        {"root.yaml": "!include child.yaml\n", "child.yaml": "x: &a 1\ny: *a\n"},
+    )
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    with pytest.raises(ValueError) as refused:
+        doc.node["x"].anchor = "b"
+
+    child = tmp_path / "child.yaml"
+    assert f"alias '*a' at line 2, column 4 of {child};" in str(refused.value)
+    assert doc.node["x"].anchor == "a"
+
+
 def test_renaming_an_anchor_only_another_file_aliases_is_allowed(tmp_path):
     """Renaming an anchor is allowed when only another file aliases its name."""
     root = "value: &a 5\nref: *a\nnested: !include child.yaml\n"

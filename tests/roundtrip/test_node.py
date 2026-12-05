@@ -1086,6 +1086,7 @@ def test_changing_an_anchor_no_alias_uses_is_allowed(name):
     doc.node["k"].anchor = name
 
     assert doc.node["k"].anchor == name
+    assert load(doc.to_yaml()).node["k"].anchor == name
     assert yamlrocks.loads(doc.to_yaml()) == {"k": "plain", "j": 1}
 
 
@@ -1111,6 +1112,7 @@ def test_changing_an_anchor_only_aliases_after_a_redefinition_use_is_allowed(nam
 
     doc.node["p"].anchor = name
 
+    assert load(doc.to_yaml()).node["p"].anchor == name
     assert yamlrocks.loads(doc.to_yaml()) == {"p": 0, "a": {"c": 1}, "bad": 1}
 
 
@@ -1130,6 +1132,7 @@ def test_setting_an_anchor_that_would_take_over_an_alias_is_refused():
     ):
         doc.node["m"].anchor = "x"
 
+    assert doc.node["m"].anchor is None
     assert doc.to_yaml() == src
 
 

@@ -473,7 +473,7 @@ doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
 `YAMLRocksDocument.anchors` maps every anchor name to the list of `YAMLRocksNode`s
 that define it, in the order they appear in the source, and a definition's
 `aliases` lists the references that point back at it: the basis for "find
-usages", and for checking that nothing uses an anchor before you rename it:
+usages":
 
 ```python
 doc.anchors  # {'d': [YAMLRocksNode(mapping)]}
@@ -484,9 +484,10 @@ len(defaults.aliases)  # 2  (the `<<: *d` merge and `staging: *d`)
 
 The value is a list because the same name can be defined more than once: YAML
 lets a document define a name again, and with includes every file has anchors
-of its own. The list is every definition the document holds, across files and
-in source order, so it does not tell you which one a given alias reads. Ask the
-definition for its `aliases`, or the alias node for its `target`, for that:
+of its own. The list holds the definitions the node cursor can reach, across
+files and in source order, so it does not tell you which one a given alias
+reads. Ask the definition for its `aliases`, or the alias node for its
+`target`, for that:
 
 ```python
 import yamlrocks
@@ -498,6 +499,11 @@ redefined = yamlrocks.loads(
 [node.value for node in redefined.anchors["x"]]  # [1, 2]
 [len(node.aliases) for node in redefined.anchors["x"]]  # [1, 1]
 ```
+
+`anchors` and `aliases` only see nodes the cursor can reach. A definition or an
+alias inside a collection used as a mapping key (`? [a]`), or an alias used as a
+key (`*x : value`), is left out. So an empty `aliases` list does not prove that
+an anchor is unused; the edit guards below still see those aliases.
 
 On an alias node, `is_alias` is `True` and `target` is the defining `YAMLRocksNode`, so
 you can hop from a use to its definition (and read _its_ comment or line):
@@ -602,8 +608,10 @@ Creation is validated so it can never emit a broken document:
   node _inside_ included content can become an alias of an anchor in its own
   file.
 - Deleting an anchored node, replacing a value with an anchor inside it, or
-  renaming or clearing an anchor raises `ValueError` while an alias still uses
-  that anchor, and leaves the document as it was. The alias would have nothing
+  renaming or clearing an anchor raises `ValueError` while an alias that the
+  edit leaves in place still uses that anchor, and leaves the document as it
+  was. An alias inside what the edit removes does not count: deleting
+  `group: {base: &x 1, ref: *x}` as a whole is fine. The alias would have nothing
   left to point at, or, when the name is defined earlier too, it would quietly
   fall back to that earlier definition and read another value. The error names
   the alias and its line and column. Rewrite or `detach()` the alias first.
@@ -617,7 +625,9 @@ Renaming an anchor its aliases use is refused in one step, for the same
 reason: the aliases would be left behind on the old name. Remove or rewrite
 those aliases first (`detach()` each one in `aliases`, or delete them), then
 rename the anchor, and use `make_alias(new_name)` to point nodes at the new
-name again.
+name again. An alias the cursor cannot reach (one used as a mapping key, or
+inside a collection used as one) cannot be detached this way: edit the YAML
+source and load it again.
 
 ```python
 import yamlrocks

@@ -520,7 +520,7 @@ to serialize.
 | `locate(path)`            | The [`YAMLRocksNode`](#yamlrocksnode) at a data path (scalar leaves included), or `None` if unresolved. |
 | `node`                    | The root [`YAMLRocksNode`](#yamlrocksnode) cursor for metadata access (comments, location, style).      |
 | `to_tree()`               | An immutable [`YAMLRocksTreeNode`](#yamlrockstreenode) snapshot of the whole tree, or `None` if empty.  |
-| `anchors`                 | `dict[str, list[YAMLRocksNode]]`: each anchor name to its definitions, in source order.                 |
+| `anchors`                 | `dict[str, list[YAMLRocksNode]]`: each name to the definitions the cursor reaches, in source order.     |
 
 ```python
 import yamlrocks

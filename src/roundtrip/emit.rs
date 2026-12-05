@@ -1361,7 +1361,7 @@ impl RoundTripEmitter {
             }
             self.emit_flow_key(key, indent);
             self.buf.push(b' ');
-            self.emit_flow_node(val, indent);
+            self.emit_flow_value(val, indent);
         }
         self.flow_depth -= 1;
         self.buf.push(b'}');
@@ -1376,14 +1376,20 @@ impl RoundTripEmitter {
             return;
         }
 
-        // A value the author left out stays out (`{a: , b: 1}`), as it does
-        // in a block mapping.
-        if is_loaded_empty(node) {
+        self.emit_anchor_tag(node);
+        self.emit_inline_content(node, indent);
+    }
+
+    /// Write a flow mapping value. One the author left out stays out
+    /// (`{a: , b: 1}`), as it does in a block mapping. A flow sequence item
+    /// has no such form (`[, 1]` is invalid), so it goes through
+    /// `emit_flow_node` and keeps its null token.
+    fn emit_flow_value(&mut self, value: &YamlNode, indent: usize) {
+        if value.source.is_none() && is_loaded_empty(value) {
             return;
         }
 
-        self.emit_anchor_tag(node);
-        self.emit_inline_content(node, indent);
+        self.emit_flow_node(value, indent);
     }
 
     /// Write a flow mapping key and its `:`. A key the author wrote with `?`
@@ -1439,7 +1445,7 @@ impl RoundTripEmitter {
             self.write_indent(child_indent);
             self.emit_flow_key(key, child_indent);
             self.buf.push(b' ');
-            self.emit_flow_node(value, child_indent);
+            self.emit_flow_value(value, child_indent);
             if index + 1 < pairs.len() {
                 self.buf.push(b',');
             }

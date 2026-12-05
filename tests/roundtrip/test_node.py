@@ -612,6 +612,32 @@ def test_clear_anchor():
     assert b"&b" not in doc.to_yaml()
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"a: [&x ]\n",
+        b"a: [&x , 1]\n",
+        b"a: [&x , 1] # note\n",
+        b"a: [\n  &x , # note\n  1]\n",
+    ],
+)
+def test_clear_anchor_on_empty_flow_sequence_item_keeps_the_item(source: bytes):
+    """Clearing the anchor of an empty flow sequence item still writes the null."""
+    doc = load(source)
+    doc.node["a"][0].anchor = None
+
+    reloaded = yamlrocks.loads(doc.to_yaml(), option=RT)
+    assert reloaded.node["a"].value[0] is None
+    assert len(reloaded.node["a"].value) == len(doc.node["a"].value)
+
+
+def test_clear_anchor_on_empty_flow_mapping_value_leaves_it_out():
+    """Clearing the anchor of an empty flow mapping value writes it empty."""
+    doc = load(b"a: {b: &x , c: 1}\n")
+    doc.node["a"]["b"].anchor = None
+    assert doc.to_yaml() == b"a: {b: , c: 1}\n"
+
+
 def test_reassigning_same_anchor_name_to_its_node_is_allowed():
     """Setting a node's own existing anchor name again is not a conflict."""
     doc = load(b"base: &b\n  x: 1\n")

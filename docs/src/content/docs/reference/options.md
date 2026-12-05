@@ -45,7 +45,7 @@ document.
 | `OPT_ENV_VAR`                | Resolve `!env_var NAME [default]` against the process environment.                                                                                                                                                                                                                                                                                                                     |
 | `OPT_ENV_VAR_NOT_FOUND_WARN` | Downgrade a bare undefined `!env_var` (no default) from a hard error to a logged WARNING that resolves to `None`, so one pass reports every miss. Off by default; needs `OPT_ENV_VAR`. For a structured per-miss callback, see [`on_missing_env_var`](/reference/api/#loads).                                                                                                          |
 | `OPT_UPGRADE_1_1`            | Read as YAML 1.1 but always emit canonical 1.2, a bridge for [easing into 1.2](/guides/yaml-11-vs-12/#easing-into-yaml-12).                                                                                                                                                                                                                                                            |
-| `OPT_YAML_1_1_WARN`          | Log (on the `yamlrocks` logger) each scalar that resolves to a different type under 1.1 than 1.2, a migration aid. Pair with `OPT_YAML_1_1` or `OPT_UPGRADE_1_1`; a no-op without them.                                                                                                                                                                                                |
+| `OPT_YAML_1_1_WARN`          | Log (on the `yamlrocks` logger) each scalar that resolves to a different type under 1.1 than 1.2, a migration aid. Covers each document read as 1.1: by `OPT_YAML_1_1` or `OPT_UPGRADE_1_1`, or by its own `%YAML 1.1`.                                                                                                                                                                |
 | `OPT_PASSTHROUGH_TAG`        | Surface custom-tagged values as [`YAMLRocksTag`](/reference/api/#yamlrockstag) objects instead of dropping the tag.                                                                                                                                                                                                                                                                    |
 | `OPT_DUPLICATE_KEYS_ERROR`   | Raise `YAMLRocksDecodeError` on a repeated mapping key (default: last wins). The merge key `<<` is exempt.                                                                                                                                                                                                                                                                             |
 | `OPT_DUPLICATE_KEYS_WARN`    | Log a repeated mapping key on the `yamlrocks` logger (`WARNING`) but keep the last value. Ignored when `OPT_DUPLICATE_KEYS_ERROR` is also set.                                                                                                                                                                                                                                         |
@@ -152,7 +152,10 @@ yamlrocks.loads(source, option=yamlrocks.OPT_DUPLICATE_KEYS_WARN)
 When moving a YAML 1.1 codebase to 1.2, `OPT_YAML_1_1_WARN` (alongside
 `OPT_YAML_1_1` or `OPT_UPGRADE_1_1`) logs every scalar that the two schemas type
 differently, so you can find each `yes`/`no` boolean, `0777` octal, or
-sexagesimal that would silently become a plain string under 1.2:
+sexagesimal that would silently become a plain string under 1.2. In a
+multi-document stream it covers each document read as 1.1, and a document that
+declares `%YAML 1.2` has nothing to report, unless `OPT_PYYAML_COMPAT` is set,
+which reads every document as 1.1 whatever its directive says:
 
 ```python
 import yamlrocks

@@ -21,8 +21,8 @@ use super::anchors::{
     path_precedes, AnchorIndex, AnchorMap, AnchorScope,
 };
 use super::ast::{
-    Comments, EmptyDocument, EmptyDocuments, HeadComment, IncludeSource, NodeStyle, YamlNode,
-    YamlNodeKind,
+    Comments, DocumentLayout, EmptyDocument, EmptyDocuments, HeadComment, IncludeSource, Included,
+    NodeStyle, YamlNode, YamlNodeKind,
 };
 use super::emit;
 use super::emit::{emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with};
@@ -37,6 +37,7 @@ use crate::encode::NullStyle;
 use crate::key_text::Reading;
 use crate::resolver::bigint::{self, Identity};
 use crate::resolver::{ResolvedValue, Schema};
+use crate::version::declared_version;
 
 /// A single step along a path into the AST: a mapping value (by key), a sequence
 /// element (by index), or a mapping *key node* itself.
@@ -137,8 +138,14 @@ pub struct YAMLRocksDocument {
     /// The schema the document was loaded under. A freshly assigned scalar is
     /// quoted by this schema's rules so an edit stays the type it reads as (e.g.
     /// a string `y` keeps quotes under strict 1.1); loaded scalars keep their
-    /// original text. Defaults to 1.2.
+    /// original text. Defaults to 1.2. This is the first document's schema;
+    /// with [`Self::options_schema`] set, each document reads under its own
+    /// (see [`Self::root_schema`]).
     pub schema: Schema,
+    /// The schema the load's options select, which a document without a
+    /// `%YAML` directive of its own reads under. `None` for a document not
+    /// loaded from text, which reads everything under [`Self::schema`].
+    options_schema: Option<Schema>,
     /// Whether reads (`to_dict`, indexing, `walk`, `keys`) resolve a plain
     /// timestamp scalar to a `date`/`datetime` (`OPT_TIMESTAMPS`, or
     /// `OPT_PYYAML_COMPAT` which implies it). Off by default.
@@ -151,7 +158,9 @@ pub struct YAMLRocksDocument {
     /// Whether an include directive itself was edited, like an anchor set on
     /// the value it resolved to. Such an edit sits outside the content the
     /// modified flags track, so [`root_bytes`](Self::root_bytes) asks this
-    /// instead of looking at every directive on each call.
+    /// instead of looking at every directive on each call. An upgrade that
+    /// stamps `%YAML 1.2` on a later document sets it too (see
+    /// [`with_upgraded`](Self::with_upgraded)).
     directive_edited: bool,
     /// The empty documents of a stream without a single root, which has no
     /// root to carry them (see [`ComposedStream`]). Always empty when there
@@ -249,7 +258,7 @@ impl YAMLRocksDocument {
             container_len(
                 py,
                 &self.nodes[0],
-                self.schema,
+                self.root_schema(&self.nodes[0]),
                 &anchors,
                 self.resolve_timestamps,
             )
@@ -268,9 +277,9 @@ impl YAMLRocksDocument {
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let py = slf.py();
-        let (documents, revision, target) = {
+        let (documents, revision) = {
             let this = read_document(slf)?;
-            (this.nodes.len(), this.revision, this.scalar_target())
+            (this.nodes.len(), this.revision)
         };
         if documents == 1 {
             return set_child(py, slf, &[], key, value, stale_view);
@@ -283,13 +292,14 @@ impl YAMLRocksDocument {
         if idx >= documents {
             return Err(index_out_of_range());
         }
+        // The value is written the way the document it replaces reads.
+        let target =
+            read_unchanged(slf, revision)?.scalar_target_at(&document_prefix(documents, idx));
         let mut new_root = python_to_node(py, value, target)?;
 
         let mut this = write_unchanged(slf, revision)?;
         let node = this.nodes.get_mut(idx).ok_or_else(index_out_of_range)?;
-        // The empty documents around a root belong to the stream, not to
-        // the value being replaced.
-        new_root.empty_documents = node.empty_documents.take();
+        keep_document_header(node, &mut new_root);
         keep_directory_include(node, &mut new_root);
         *node = new_root;
         node.mark_modified();
@@ -347,7 +357,7 @@ impl YAMLRocksDocument {
                 py,
                 &self.nodes[0],
                 &anchors,
-                self.schema,
+                self.root_schema(&self.nodes[0]),
                 self.resolve_timestamps,
             )
         } else {
@@ -393,6 +403,25 @@ impl YAMLRocksDocument {
 
         let mut written: Vec<String> = Vec::new();
 
+        // The root file is written when an explicit path is given, or when
+        // root-level content (outside any include) changed. A directive edit,
+        // like an upgrade's `%YAML 1.2` on a later document, is root-level
+        // too, and no node's modified flag records it. Its destination is
+        // settled first, so a save that cannot write the root writes nothing.
+        let explicit = path.is_some();
+        let root_changed =
+            explicit || self.directive_edited || self.nodes.iter().any(emit::place_modified);
+        let root_target = if root_changed {
+            let target = path.or_else(|| self.origin_path.clone()).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "save() needs a path: this document was not loaded from a file",
+                )
+            })?;
+            Some(PathBuf::from(target))
+        } else {
+            None
+        };
+
         // 1. Included files whose own content changed.
         //    Conflicting edits to one file are refused before any write.
         let changed = crate::include::compute_changed_include_changes(&self.nodes, &self.file_map)
@@ -402,17 +431,8 @@ impl YAMLRocksDocument {
             written.push(target.to_string_lossy().into_owned());
         }
 
-        // 2. The root file: written when an explicit path is given, or when
-        //    root-level content (outside any include) changed.
-        let explicit = path.is_some();
-        let root_changed = explicit || self.nodes.iter().any(emit::place_modified);
-        if root_changed {
-            let target = path.or_else(|| self.origin_path.clone()).ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(
-                    "save() needs a path: this document was not loaded from a file",
-                )
-            })?;
-            let target = PathBuf::from(target);
+        // 2. The root file.
+        if let Some(target) = root_target {
             write_file(&target, &self.root_bytes())?;
             written.push(target.to_string_lossy().into_owned());
         }
@@ -467,7 +487,12 @@ impl YAMLRocksDocument {
         let this = read_document(slf)?;
         let mut found: Vec<(String, Vec<PathSeg>)> = Vec::new();
         if let Some(root) = this.nodes.first() {
-            collect_anchor_paths(root, this.reading(), &mut Vec::new(), &mut found);
+            collect_anchor_paths(
+                root,
+                this.reading_at(&this.first_document_path(Vec::new())),
+                &mut Vec::new(),
+                &mut found,
+            );
         }
         let dict = PyDict::new(py);
         for (name, path) in found {
@@ -493,7 +518,9 @@ impl YAMLRocksDocument {
         }
         self.nodes
             .first()
-            .map(|node| super::tree::snapshot(py, node, self.schema, self.resolve_timestamps))
+            .map(|node| {
+                super::tree::snapshot(py, node, self.root_schema(node), self.resolve_timestamps)
+            })
             .transpose()
     }
 
@@ -504,7 +531,7 @@ impl YAMLRocksDocument {
             node_to_python_with(
                 py,
                 &self.nodes[0],
-                self.schema,
+                self.root_schema(&self.nodes[0]),
                 self.resolve_timestamps,
                 &anchors,
             )
@@ -516,7 +543,7 @@ impl YAMLRocksDocument {
                 list.append(node_to_python_with(
                     py,
                     node,
-                    self.schema,
+                    self.root_schema(node),
                     self.resolve_timestamps,
                     &anchors,
                 )?)?;
@@ -547,7 +574,7 @@ impl YAMLRocksDocument {
                 &mut Vec::new(),
                 &mut out,
                 &anchors,
-                self.schema,
+                self.root_schema(root),
                 self.resolve_timestamps,
             )?;
         }
@@ -592,7 +619,7 @@ impl YAMLRocksDocument {
         }
 
         let this = read_document(slf)?;
-        let reading = this.reading();
+        let reading = this.reading_at(&this.first_document_path(Vec::new()));
         let Some(mut node) = resolve_path(&this.nodes, &this.first_document_path(Vec::new()))
         else {
             return Ok(None);
@@ -723,6 +750,7 @@ impl YAMLRocksDocument {
             resolve_timestamps: false,
             revision: 0,
             directive_edited: false,
+            options_schema: None,
             rootless_empty_documents: Vec::new(),
             rootless_leading_bom: false,
         }
@@ -748,6 +776,7 @@ impl YAMLRocksDocument {
             resolve_timestamps: false,
             revision: 0,
             directive_edited: false,
+            options_schema: None,
             rootless_empty_documents: Vec::new(),
             rootless_leading_bom: false,
         }
@@ -778,9 +807,23 @@ impl YAMLRocksDocument {
     }
 
     /// Mark the document as loaded with `OPT_UPGRADE_1_1` so re-emission stamps a
-    /// `%YAML 1.2` directive.
+    /// `%YAML 1.2` directive on every document of the stream.
+    ///
+    /// The first document gets its stamp on the way out (see [`Self::stamped`]).
+    /// A later one carries it in the tree, and then the stream re-emits from
+    /// the tree rather than the cached source, which has no such directive.
+    /// Call it after [`Self::with_rootless_stream`], so a stream of only empty
+    /// documents is stamped too.
     pub fn with_upgraded(mut self, upgraded: bool) -> Self {
         self.upgraded = upgraded;
+        if upgraded
+            && super::upgrade::stamp_documents_yaml_1_2(
+                &mut self.nodes,
+                &mut self.rootless_empty_documents,
+            )
+        {
+            self.directive_edited = true;
+        }
         self
     }
 
@@ -794,6 +837,14 @@ impl YAMLRocksDocument {
     /// an edit to a document loaded under YAML 1.1 stays 1.1-safe.
     pub fn with_schema(mut self, schema: Schema) -> Self {
         self.schema = schema;
+        self
+    }
+
+    /// Set the schema the load's options select, so each document of the
+    /// stream reads under its own `%YAML` directive, or under this one
+    /// without a directive (see [`Self::root_schema`]).
+    pub fn with_options_schema(mut self, options_schema: Schema) -> Self {
+        self.options_schema = Some(options_schema);
         self
     }
 
@@ -853,22 +904,93 @@ impl YAMLRocksDocument {
         path
     }
 
-    /// How this document reads scalars, and so which key a mapping entry has.
-    fn reading(&self) -> Reading {
+    /// The schema the document root `root` reads under.
+    ///
+    /// A `%YAML` directive covers only the document it opens, so in a stream
+    /// each root reads under its own, or under the options' schema without
+    /// one, as the load's checks read it. An upgraded stream reads as 1.2
+    /// throughout, every document declared so, and a document built without
+    /// options (a dump) reads everything under [`Self::schema`].
+    fn root_schema(&self, root: &YamlNode) -> Schema {
+        match self.options_schema {
+            Some(options_schema) if !self.upgraded => root.document_schema(options_schema),
+            _ => self.schema,
+        }
+    }
+
+    /// The schema of the document `path` addresses, see [`Self::root_schema`].
+    fn schema_at(&self, path: &[PathSeg]) -> Schema {
+        match split_document(&self.nodes, path) {
+            Some(split) => self.root_schema(&split.document[0]),
+            None => self.schema,
+        }
+    }
+
+    /// How the document `path` addresses reads scalars, and so which key a
+    /// mapping entry has.
+    fn reading_at(&self, path: &[PathSeg]) -> Reading {
         Reading {
-            schema: self.schema,
+            schema: self.schema_at(path),
             resolve_timestamps: self.resolve_timestamps,
         }
     }
 
-    /// How this document reads scalars, and so how a freshly assigned one must
-    /// be written into it.
-    fn scalar_target(&self) -> ScalarTarget {
+    /// How a scalar freshly assigned at `path` must be written, so that it
+    /// reads back as what was assigned. See [`Self::write_schema_at`].
+    fn scalar_target_at(&self, path: &[PathSeg]) -> ScalarTarget {
         ScalarTarget {
             double_quotes: self.double_quotes,
-            schema: self.schema,
+            schema: self.write_schema_at(path),
             resolve_timestamps: self.resolve_timestamps,
         }
+    }
+
+    /// The schema a value written at `path` is quoted for.
+    ///
+    /// The document reads it under its own schema, included content too. But
+    /// a value written into included content lands in that file, which reads
+    /// on its own under its own `%YAML` directive, or the load's options
+    /// without one. Quoting is safe under either, so the value is quoted for
+    /// a 1.1 schema when any file along the path reads under one: `1:20` is
+    /// then quoted, and comes back a string both in this document and from
+    /// the file on its own.
+    fn write_schema_at(&self, path: &[PathSeg]) -> Schema {
+        let document_schema = self.schema_at(path);
+        if document_schema.is_yaml_11() {
+            return document_schema;
+        }
+        let Some(split) = split_document(&self.nodes, path) else {
+            return document_schema;
+        };
+        let options_schema = self.options_schema.unwrap_or(self.schema);
+
+        // The node the path ends at counts too: a value is written into it,
+        // or in its place, and quoting is safe either way.
+        let mut node = &split.document[0];
+        let mut path_nodes = vec![node];
+        for step in split.inner {
+            let child = match (&node.kind, step) {
+                (YamlNodeKind::Mapping(pairs), PathSeg::Key(key)) => {
+                    key.position(pairs).map(|at| &pairs[at].1)
+                }
+                (YamlNodeKind::Mapping(pairs), PathSeg::KeyNode(key)) => {
+                    key.position(pairs).map(|at| &pairs[at].0)
+                }
+                (YamlNodeKind::Sequence(items), PathSeg::Index(at)) => items.get(*at),
+                _ => None,
+            };
+            let Some(child) = child else {
+                break;
+            };
+            node = child;
+            path_nodes.push(node);
+        }
+
+        path_nodes
+            .into_iter()
+            .filter_map(|node| node.source.as_ref())
+            .find_map(|source| included_yaml_11_schema(source, options_schema))
+            .unwrap_or(document_schema)
     }
 
     /// Re-emit the document from the AST (used when modified or sourceless).
@@ -982,7 +1104,13 @@ impl YAMLRocksDocumentView {
         let (document, node) =
             resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_view)?;
         let anchors = build_anchor_map(document);
-        container_len(py, node, doc.schema, &anchors, doc.resolve_timestamps)
+        container_len(
+            py,
+            node,
+            doc.schema_at(&self.path),
+            &anchors,
+            doc.resolve_timestamps,
+        )
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -1030,7 +1158,13 @@ impl YAMLRocksDocumentView {
         let (document, node) =
             resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_view)?;
         let anchors = build_anchor_map(document);
-        node_keys(py, node, &anchors, doc.schema, doc.resolve_timestamps)
+        node_keys(
+            py,
+            node,
+            &anchors,
+            doc.schema_at(&self.path),
+            doc.resolve_timestamps,
+        )
     }
 
     /// The [`YAMLRocksNode`] cursor for this view's node: a metadata-bearing handle
@@ -1052,7 +1186,13 @@ impl YAMLRocksDocumentView {
         let (document, node) =
             resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_view)?;
         let anchors = build_anchor_map(document);
-        node_to_python_with(py, node, doc.schema, doc.resolve_timestamps, &anchors)
+        node_to_python_with(
+            py,
+            node,
+            doc.schema_at(&self.path),
+            doc.resolve_timestamps,
+            &anchors,
+        )
     }
 
     /// Alias for [`unwrap`](Self::unwrap): the resolved plain-Python value.
@@ -1082,7 +1222,7 @@ impl YAMLRocksDocumentView {
             &mut Vec::new(),
             &mut out,
             &anchors,
-            doc.schema,
+            doc.schema_at(&self.path),
             doc.resolve_timestamps,
         )?;
         leaves_to_list(py, out)
@@ -1148,7 +1288,13 @@ impl YAMLRocksNode {
         let (document, node) =
             resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
         let anchors = build_anchor_map(document);
-        node_to_python_with(py, node, doc.schema, doc.resolve_timestamps, &anchors)
+        node_to_python_with(
+            py,
+            node,
+            doc.schema_at(&self.path),
+            doc.resolve_timestamps,
+            &anchors,
+        )
     }
 
     /// Replace this node's value, preserving its comments, anchor, and tag.
@@ -1158,7 +1304,7 @@ impl YAMLRocksNode {
         let (revision, target) = {
             let doc = read_document(root)?;
             resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-            (doc.revision, doc.scalar_target())
+            (doc.revision, doc.scalar_target_at(&self.path))
         };
         // Converting the value runs its own Python code, which may read this
         // document (or copy it, when the value is a view of it), so it happens
@@ -1403,7 +1549,9 @@ impl YAMLRocksNode {
             // Anchor names are scoped to their document: another document of
             // the stream may define the same name.
             let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-            if let Some(existing) = find_anchor_path(split.document, name, doc.reading()) {
+            if let Some(existing) =
+                find_anchor_path(split.document, name, doc.reading_at(&self.path))
+            {
                 if existing != split.inner {
                     return Err(pyo3::exceptions::PyValueError::new_err(format!(
                         "anchor name '{name}' is already used by another node"
@@ -1453,8 +1601,8 @@ impl YAMLRocksNode {
 
         // An alias can only refer to an anchor of its own document.
         let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        let anchor_path =
-            find_anchor_path(split.document, &name, doc.reading()).ok_or_else(|| {
+        let anchor_path = find_anchor_path(split.document, &name, doc.reading_at(&self.path))
+            .ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err(format!(
                     "no anchor '&{name}' is defined in this document"
                 ))
@@ -1591,7 +1739,9 @@ impl YAMLRocksNode {
         let doc = read_document(self.root.bind(py))?;
         let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
         split.node().ok_or_else(stale_node)?;
-        if let Some(inner) = alias_target_path(split.document, split.inner, doc.reading()) {
+        if let Some(inner) =
+            alias_target_path(split.document, split.inner, doc.reading_at(&self.path))
+        {
             return Ok(Some(Py::new(
                 py,
                 YAMLRocksNode {
@@ -1611,7 +1761,7 @@ impl YAMLRocksNode {
         let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
         let node = split.node().ok_or_else(stale_node)?;
         let paths = match split.document.first() {
-            Some(root) => alias_paths_of(root, node, doc.reading()),
+            Some(root) => alias_paths_of(root, node, doc.reading_at(&self.path)),
             None => Vec::new(),
         };
         paths
@@ -1675,7 +1825,7 @@ impl YAMLRocksNode {
         let root = self.root.bind(py);
         let mut path = {
             let doc = read_document(root)?;
-            alias_followed_path(&doc.nodes, &self.path, doc.reading())
+            alias_followed_path(&doc.nodes, &self.path, doc.reading_at(&self.path))
         };
 
         // The child is found the way `[]` on a view finds it, any Python code
@@ -1709,7 +1859,7 @@ impl YAMLRocksNode {
         let root = self.root.bind(py);
         let base = {
             let doc = read_document(root)?;
-            alias_followed_path(&doc.nodes, &self.path, doc.reading())
+            alias_followed_path(&doc.nodes, &self.path, doc.reading_at(&self.path))
         };
         contains_child(py, root, &base, key, stale_node)
     }
@@ -2036,6 +2186,42 @@ impl<'a> DocumentPath<'a, '_> {
     /// The node this path addresses, if it still exists.
     fn node(&self) -> Option<&'a YamlNode> {
         descend(self.document.first()?, self.inner)
+    }
+}
+
+/// A 1.1 schema one of the files an include directive read reads under on
+/// its own, if any does: under its own `%YAML` directive, or under
+/// `options_schema` without one. A file the content may come from counts,
+/// every one along a chain of includes and every document of a directory.
+fn included_yaml_11_schema(source: &IncludeSource, options_schema: Schema) -> Option<Schema> {
+    let own = |directives: &[String]| {
+        Some(options_schema.for_document(declared_version(directives)))
+            .filter(|schema| schema.is_yaml_11())
+    };
+
+    match source.included.as_deref() {
+        Some(Included::File(stream)) => own(&stream.directives).or_else(|| {
+            stream
+                .root_directive
+                .as_ref()
+                .and_then(|inner| included_yaml_11_schema(inner, options_schema))
+        }),
+        Some(Included::Directory(directory)) => directory
+            .members
+            .iter()
+            .flat_map(|member| &member.documents)
+            .find_map(|document| {
+                own(&document.stream.directives).or_else(|| match &document.layout {
+                    DocumentLayout::Merged { shell, .. } => shell
+                        .source
+                        .as_ref()
+                        .and_then(|inner| included_yaml_11_schema(inner, options_schema)),
+                    _ => None,
+                })
+            }),
+        // A plain include keeps nothing of its file's stream: no directive.
+        None if source.target_file_id.is_some() => own(&[]),
+        None => None,
     }
 }
 
@@ -2506,7 +2692,7 @@ fn find_step<'py>(
     // no longer be read, so `get()` raises the same error `[]` does.
     let doc = read_document(root)?;
     let node = resolve_path(&doc.nodes, path).ok_or_else(stale)?;
-    let reading = doc.reading();
+    let reading = doc.reading_at(path);
 
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => match KeyLookup::new(py, key, pairs, reading)? {
@@ -2575,7 +2761,7 @@ fn get_child(
         child_path,
         child,
         &anchors,
-        doc.schema,
+        doc.schema_at(path),
         doc.resolve_timestamps,
     )?)
 }
@@ -2596,7 +2782,7 @@ fn contains_child(
         return Ok(false);
     };
 
-    let reading = doc.reading();
+    let reading = doc.reading_at(path);
     match KeyLookup::new(py, key, pairs, reading)? {
         KeyLookup::Known(known) => Ok(known.last_in(pairs, reading).is_some()),
         KeyLookup::Object(keys) => {
@@ -2673,7 +2859,7 @@ fn inspect<'k>(
 ) -> PyResult<Inspection<'k>> {
     let doc = read_document(root)?;
     let node = resolve_path(&doc.nodes, path).ok_or_else(stale)?;
-    let reading = doc.reading();
+    let reading = doc.reading_at(path);
     let container = match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
             Container::Mapping(KeyLookup::new(py, key, pairs, reading)?)
@@ -2683,7 +2869,7 @@ fn inspect<'k>(
     };
     Ok(Inspection {
         revision: doc.revision,
-        target: doc.scalar_target(),
+        target: doc.scalar_target_at(path),
         reading,
         container,
     })
@@ -3029,12 +3215,24 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
     if new_val.tag.is_some() && matches!(new_val.kind, YamlNodeKind::Null) {
         new_val.synthetic = false;
     }
-    // Set only on a document root: the empty documents around it belong to
-    // the stream, so replacing the root's value keeps them.
-    new_val.empty_documents = target.empty_documents.take();
+    keep_document_header(target, &mut new_val);
     keep_directory_include(target, &mut new_val);
     new_val.mark_modified();
     *target = new_val;
+}
+
+/// Move the parts of a document root that belong to its place in the stream
+/// from `target` to `replacement`: the empty documents around it, its
+/// `%YAML`/`%TAG` directives and its `---`. A nested node has none of them.
+///
+/// The directives must stay with the document: its `%YAML` picks the schema
+/// the replacement was converted under, so dropping it would have the new
+/// value read back under another one (`1:20`, written as a 1.2 string, would
+/// come back as the 1.1 integer 80).
+fn keep_document_header(target: &mut YamlNode, replacement: &mut YamlNode) {
+    replacement.empty_documents = target.empty_documents.take();
+    replacement.directives = std::mem::take(&mut target.directives);
+    replacement.explicit_start = target.explicit_start;
 }
 
 /// Keep a directory include on the position when `target`, its content, is
@@ -3057,12 +3255,6 @@ fn keep_directory_include(target: &mut YamlNode, replacement: &mut YamlNode) {
 
     directory.note_replaced();
     replacement.source = target.source.take();
-
-    // On a document root the directive keeps the header it was written
-    // under: its tag can need a `%TAG` handle (`!e!include_dir_named d`), and
-    // a directive needs its `---`. A nested node has neither to move.
-    replacement.directives = std::mem::take(&mut target.directives);
-    replacement.explicit_start = target.explicit_start;
 }
 
 /// Note on the directory include that read `container`, if one did, that an
@@ -3460,7 +3652,7 @@ fn lookup_item(
         document_prefix(this.nodes.len(), idx),
         node,
         &anchors,
-        this.schema,
+        this.root_schema(node),
         this.resolve_timestamps,
     )?)
 }

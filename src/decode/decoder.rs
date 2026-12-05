@@ -28,6 +28,7 @@ use crate::parser::{
 };
 use crate::resolver::Schema;
 use crate::scanner::{ScalarStyle, Span};
+use crate::version::declared_version;
 
 use super::key_signature::{KeySigning, MappingBuilder, Node, SequenceBuilder};
 use super::merge::apply_merge_keys;
@@ -48,6 +49,12 @@ use super::{
 /// more than one document is rejected at the start of the second one, the way
 /// PyYAML's `safe_load` does, instead of the extra documents being decoded and
 /// then silently ignored.
+///
+/// `schema` is the one the load's options select. A document with a `%YAML`
+/// directive of its own reads under the schema that directive picks instead
+/// (see [`Schema::for_document`]), and only that document does. The
+/// `warn.yaml_1_1` diagnostic follows suit: it covers the documents that read
+/// under a 1.1 schema.
 pub(crate) fn decode_collecting(
     input: &str,
     schema: Schema,
@@ -111,13 +118,17 @@ fn extra_document_check(input: &str, schema: Schema) -> Option<DecodeError> {
 /// under, and the opt-in checks and diagnostics.
 #[derive(Clone, Copy)]
 struct Rules {
+    /// The schema of the document being read. It starts out as the one the
+    /// load's options select and changes per document with its `%YAML`
+    /// directive; see [`Rules::for_document`].
     schema: Schema,
     keys: KeyRules,
     /// Resolve a plain, untagged timestamp to a date or datetime.
     resolve_timestamps: bool,
     /// Reject a second document in the stream.
     single_document: bool,
-    /// Collect a diagnostic for each scalar typed differently in 1.1 and 1.2.
+    /// Collect a diagnostic for each scalar typed differently in 1.1 and 1.2,
+    /// in the documents read under a 1.1 schema.
     yaml_11_warn: bool,
 }
 
@@ -133,11 +144,22 @@ impl Rules {
             yaml_11_warn: false,
         }
     }
+
+    /// These rules for a document that reads under `schema`. Keys compare by
+    /// what they read as, so the duplicate-key check moves along with it.
+    fn for_document(mut self, schema: Schema) -> Self {
+        self.schema = schema;
+        self.keys.reading.schema = schema;
+        self
+    }
 }
 
 struct Decoder<'input> {
     parser: Parser<'input>,
     rules: Rules,
+    /// The schema the load's options select, for a document without a
+    /// `%YAML` directive of its own.
+    options_schema: Schema,
     /// Each anchor of the current document.
     anchors: Anchors<'input>,
     /// The `%TAG` handles of the current document, to expand tags with.
@@ -159,6 +181,7 @@ impl<'input> Decoder<'input> {
         Self {
             parser: Parser::new(input).with_options(ParseOptions::for_schema(rules.schema)),
             rules,
+            options_schema: rules.schema,
             anchors: Anchors::default(),
             tag_handles: TagHandles::new(),
             signing: KeySigning::new(rules.keys.checks_duplicates()),
@@ -186,7 +209,7 @@ impl<'input> Decoder<'input> {
         };
 
         if self.rules.single_document {
-            if let Some(error) = extra_document_check(input, self.rules.schema) {
+            if let Some(error) = extra_document_check(input, self.options_schema) {
                 if error.kind == DecodeErrorKind::ExtraDocument {
                     return error;
                 }
@@ -232,6 +255,14 @@ impl<'input> Decoder<'input> {
                 EventKind::StreamStart => {}
                 EventKind::StreamEnd => return Ok(()),
                 EventKind::DocumentStart { directives, .. } => {
+                    // A `%YAML` directive picks the schema of its own document
+                    // only, so each document starts from the options' schema.
+                    let version = directives
+                        .as_ref()
+                        .and_then(|directives| declared_version(&directives.texts));
+                    let schema = self.options_schema.for_document(version);
+                    self.rules = self.rules.for_document(schema);
+
                     // The handles are empty here, cleared after the previous
                     // document. Most documents have no directives, and an
                     // empty map is not worth making anew for each one.
@@ -354,7 +385,9 @@ impl<'input> Decoder<'input> {
             };
         }
 
-        if self.rules.yaml_11_warn {
+        // Only a document read as 1.1 has anything to warn about, so one read
+        // as 1.2 skips classifying each scalar a second time.
+        if self.rules.yaml_11_warn && self.rules.schema.is_yaml_11() {
             if let Some(warning) = yaml_11_warning(self.rules.schema, &text, style, tag, span) {
                 self.warnings.push(warning);
             }

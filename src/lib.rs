@@ -363,7 +363,9 @@ pub mod fuzz {
     /// objects, and the schema validator's `resolve_deep` drops collection tags
     /// and the value of a tagged empty node.
     ///
-    /// What it compares, under the YAML 1.2 core schema:
+    /// What it compares, under the YAML 1.2 core schema, or the schema the
+    /// document's own `%YAML` directive picks, as the decoder picks it per
+    /// document:
     ///
     /// - Scalar typing, through the same resolver with the tag the node
     ///   resolves to, as `node_to_python` resolves it. A tagged empty node
@@ -389,9 +391,6 @@ pub mod fuzz {
     ///   purpose: a `YamlNode` is much heavier than a `Value`. See
     ///   `MAX_ALIAS_NODES` in `src/roundtrip/anchors.rs`. Such a document is
     ///   not compared ([`ComposedData::AliasesCutShort`]).
-    /// - The schema a `%YAML 1.1` directive selects. Both readers take the
-    ///   schema from their caller; picking it from the directive is the FFI
-    ///   layer's job (`leading_yaml_version`), so both run under 1.2 here.
     /// - Timestamps, comments, styles and spans: not data, or off by default.
     ///
     /// [`AnchorMap`]: crate::roundtrip::anchors::AnchorMap
@@ -404,6 +403,7 @@ pub mod fuzz {
         let anchors = build_anchor_map(std::slice::from_ref(root));
         let mut reader = ComposedReader {
             anchors: &anchors,
+            schema: root.document_schema(Schema::Yaml12),
             nodes_left: node_cap,
             saw_merge: false,
             aliases_cut_short: false,
@@ -426,6 +426,8 @@ pub mod fuzz {
     /// The walk behind [`composed_data`], with what it learns on the way.
     struct ComposedReader<'a> {
         anchors: &'a AnchorMap<'a>,
+        /// The schema the document reads under.
+        schema: Schema,
         /// Nodes the walk may still produce, out of the cap it was given.
         nodes_left: usize,
         /// Whether a merge key turned up, so the merge pass has work to do.
@@ -449,7 +451,7 @@ pub mod fuzz {
                 let value = match &node.kind {
                     YamlNodeKind::Alias(_) => return self.alias(node),
                     YamlNodeKind::Null => match node.resolved_tag() {
-                        Some(tag) => resolved(Schema::Yaml12.resolve(
+                        Some(tag) => resolved(self.schema.resolve(
                             "",
                             crate::scanner::ScalarStyle::Plain,
                             Some(tag),
@@ -457,7 +459,7 @@ pub mod fuzz {
                         None => Value::Null,
                     },
                     YamlNodeKind::Scalar(text, style) => {
-                        resolved(Schema::Yaml12.resolve(text, *style, node.resolved_tag()))
+                        resolved(self.schema.resolve(text, *style, node.resolved_tag()))
                     }
                     YamlNodeKind::Sequence(items) => {
                         Value::Sequence(items.iter().map(|item| self.value(item)).collect())

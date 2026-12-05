@@ -1,6 +1,7 @@
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::resolver::Schema;
 use crate::scanner::{ScalarStyle, Span};
 
 /// A rich YAML node that preserves all structural information for round-tripping.
@@ -155,6 +156,13 @@ impl YamlNode {
     pub fn with_comments(mut self, comments: Comments) -> Self {
         self.comments = comments;
         self
+    }
+
+    /// The schema this document root reads under, given `options_schema`,
+    /// the one the load's options select: the schema its own `%YAML`
+    /// directive picks, when it has one (see [`Schema::for_document`]).
+    pub fn document_schema(&self, options_schema: Schema) -> Schema {
+        options_schema.for_document(crate::version::declared_version(&self.directives))
     }
 
     pub fn with_style(mut self, style: NodeStyle) -> Self {

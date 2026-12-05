@@ -95,11 +95,6 @@ pub(crate) fn is_decimal(literal: &str) -> bool {
     parts(literal).1 == 10
 }
 
-/// Whether a literal is written in binary, which YAML 1.2 cannot read.
-pub(crate) fn is_binary(literal: &str) -> bool {
-    parts(literal).1 == 2
-}
-
 /// The literal as hex (`0xff`, `-0x1f`): the spelling YAML 1.2 reads for a
 /// binary literal, which it has no syntax for.
 pub(crate) fn to_hex_literal(literal: &str) -> String {

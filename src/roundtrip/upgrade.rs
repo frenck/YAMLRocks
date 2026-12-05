@@ -13,32 +13,353 @@ use crate::emit_util::canonical_float;
 use crate::parser::{EventKind, Parser};
 use crate::resolver::{bigint, ResolvedValue, Schema};
 use crate::scanner::ScalarStyle;
+use crate::version::declared_version;
 
 use super::ast::{
-    DocumentLayout, IncludeSource, Included, IncludedDirectory, IncludedStream, NodeTag, YamlNode,
-    YamlNodeKind,
+    DocumentLayout, EmptyDocument, IncludeSource, Included, IncludedDirectory, IncludedStream,
+    NodeTag, YamlNode, YamlNodeKind,
 };
 use super::emit::local_modified;
+use super::value::assigned_string_style;
 
 /// Rewrite 1.1-only scalar spellings to canonical 1.2 across the document.
 /// `schema` is the 1.1 reading schema (spec or PyYAML), so under PyYAML-compat
 /// bare `y`/`n` are not booleans and are left untouched.
+///
+/// A document of the stream with a `%YAML` directive of its own is read under
+/// the schema that directive picks instead (see [`YamlNode::document_schema`]),
+/// so one already declared `%YAML 1.2` keeps its meaning and is left as is.
+///
+/// Included content is upgraded under the schema of the document that
+/// includes it, the one it is read under, and its file's `%YAML` directive is
+/// restamped only when that schema is 1.1 (see [`restamp_included_stream`]).
 pub fn upgrade_to_yaml_1_2(nodes: &mut [YamlNode], schema: Schema) {
     for node in nodes {
-        upgrade_node(node, schema);
-        for_each_included_stream(node, &mut |_, stream| {
-            upgrade_later_documents(stream, schema);
-        });
+        let document_schema = node.document_schema(schema);
+        upgrade_node(node, document_schema, schema);
     }
+}
+
+/// Declare every document of an upgraded stream `%YAML 1.2`, returning
+/// whether any document changed. `nodes` are the stream's roots, carrying
+/// the empty documents around them, and `rootless` the empty documents of a
+/// stream without a root.
+///
+/// A `%YAML` directive covers only the document it opens, so stamping the
+/// stream's first document leaves a later one to be read under the caller's
+/// options, which for an upgraded file are often still 1.1. Each document
+/// that does not already declare 1.2 gets the directive: an existing `%YAML`
+/// has its version rewritten in place, keeping any comment on its line, and
+/// otherwise `%YAML 1.2` goes first. The emitter closes the document before
+/// it with `...`.
+///
+/// The document that opens the stream is skipped: the byte-level stamp on
+/// the whole output (see `stamp_yaml_1_2`) declares it, keeping the comments
+/// and byte order mark above it where they are.
+pub fn stamp_documents_yaml_1_2(nodes: &mut [YamlNode], rootless: &mut [EmptyDocument]) -> bool {
+    let mut stamper = Stamper {
+        opened: false,
+        included_under: None,
+        changed: false,
+    };
+
+    for document in rootless {
+        stamper.empty_document(document);
+    }
+    stamper.roots(nodes);
+    stamper.changed
+}
+
+/// Upgrade the parts of the files an include directive read that are not in
+/// the tree, and restamp their `%YAML` directives: every file along a chain
+/// of includes, and every document of every file a directory include read.
+/// The content in the tree is upgraded by the caller under `parent`, the
+/// schema of the document that includes it.
+fn upgrade_include_streams(source: &mut IncludeSource, parent: Schema, options: Schema) {
+    match source.included.as_deref_mut() {
+        Some(Included::File(stream)) => {
+            upgrade_included_stream(stream, parent, options);
+            if let Some(inner) = &mut stream.root_directive {
+                upgrade_include_streams(inner, parent, options);
+            }
+        }
+        Some(Included::Directory(directory)) => {
+            for member in &mut directory.members {
+                for document in &mut member.documents {
+                    upgrade_included_stream(&mut document.stream, parent, options);
+
+                    let DocumentLayout::Merged { shell, .. } = &mut document.layout else {
+                        continue;
+                    };
+                    if let Some(inner) = &mut shell.source {
+                        upgrade_include_streams(inner, parent, options);
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+/// Upgrade an included file's later documents and restamp its `%YAML`
+/// directives, see [`restamp_included_stream`].
+fn upgrade_included_stream(stream: &mut IncludedStream, parent: Schema, options: Schema) {
+    upgrade_later_documents(stream, options);
+    restamp_included_stream(stream, parent, options);
+}
+
+/// Bring the `%YAML` directives of an included file up to date with its
+/// upgraded content, marking the file for rewrite when one changed. A
+/// directive is rewritten to 1.2 only for a document upgraded under a 1.1
+/// schema, keeping any comment on its line, so a file is never declared 1.2
+/// with content it does not hold.
+///
+/// The first document is the one in the tree, read and upgraded under
+/// `parent`, the schema of the document that includes it, whatever the file
+/// declares. The rest of the file is not in the tree: each of its documents
+/// is upgraded under its own directive, or under `options` without one (see
+/// [`upgrade_later_documents`]).
+///
+/// A document that declares no version is left without one: the upgraded
+/// spellings read the same under either version, and stamping every included
+/// file would rewrite files that never declared a version at all.
+fn restamp_included_stream(stream: &mut IncludedStream, parent: Schema, options: Schema) {
+    // No byte-level stamp covers an included file, so its first document is
+    // handled here too.
+    let mut stamper = Stamper {
+        opened: true,
+        included_under: Some(options),
+        changed: false,
+    };
+
+    if let Some(empty) = stream.empty_documents.as_deref_mut() {
+        for document in empty.before.iter_mut().chain(&mut empty.after) {
+            stamper.empty_document(document);
+        }
+    }
+    if parent.is_yaml_11() {
+        stamper.first_directives(&mut stream.directives);
+    }
+    stamper.roots(&mut stream.later_documents);
+    // A file with no root keeps all of its text as written, directives
+    // included. Without content, every `%` line in it is a directive.
+    if let Some(text) = &mut stream.rootless_text {
+        stamper.text_directives(text, false);
+    }
+
+    if stamper.changed {
+        stream.rewrite = true;
+    }
+}
+
+/// Walks a stream's documents in order for [`stamp_documents_yaml_1_2`] and
+/// [`restamp_included_stream`].
+struct Stamper {
+    /// Whether the document that opens the stream has gone by.
+    opened: bool,
+    /// For an included file, the schema the load's options select, which
+    /// with its directive picks the schema a document outside the tree was
+    /// upgraded under.
+    /// `None` for the upgraded stream itself, every document of which is
+    /// declared 1.2, with a directive added where it has none.
+    included_under: Option<Schema>,
+    /// Whether a document was stamped.
+    changed: bool,
+}
+
+impl Stamper {
+    /// Whether the next document is the one that opens the stream, which the
+    /// byte-level stamp covers.
+    fn opens_stream(&mut self) -> bool {
+        !std::mem::replace(&mut self.opened, true)
+    }
+
+    /// Whether a document whose `%YAML` directive is `directive` (its text
+    /// after the `%`) is restamped 1.2: one already declared 1.2 is not, and
+    /// in an included file only one upgraded under a 1.1 schema is.
+    fn restamps(&self, directive: &str) -> bool {
+        let declared = declared_version(&[directive]);
+        declared != Some((1, 2))
+            && self
+                .included_under
+                .is_none_or(|options| options.for_document(declared).is_yaml_11())
+    }
+
+    /// Restamp the directives of an included file's first document, upgraded
+    /// under a 1.1 schema: a version other than 1.2 becomes 1.2.
+    fn first_directives(&mut self, directives: &mut [String]) {
+        let Some(at) = directives
+            .iter()
+            .position(|text| declared_version(&[text]).is_some())
+        else {
+            return;
+        };
+        if declared_version(&[&directives[at]]) == Some((1, 2)) {
+            return;
+        }
+
+        directives[at] = with_version_1_2(&directives[at]);
+        self.changed = true;
+    }
+
+    /// Stamp each of `nodes`, document roots, and the empty documents around
+    /// them, in stream order.
+    fn roots(&mut self, nodes: &mut [YamlNode]) {
+        for root in nodes {
+            let mut empty_documents = root.empty_documents.take();
+            if let Some(empty) = empty_documents.as_deref_mut() {
+                for document in &mut empty.before {
+                    self.empty_document(document);
+                }
+            }
+
+            self.root(root);
+
+            if let Some(empty) = empty_documents.as_deref_mut() {
+                for document in &mut empty.after {
+                    self.empty_document(document);
+                }
+            }
+            root.empty_documents = empty_documents;
+        }
+    }
+
+    fn root(&mut self, root: &mut YamlNode) {
+        if self.opens_stream() {
+            return;
+        }
+
+        // A directive needs the `---` after it.
+        if self.directives(&mut root.directives) {
+            root.explicit_start = true;
+        }
+    }
+
+    /// Stamp a document's directives, as [`YamlNode::directives`] holds them,
+    /// returning whether they changed.
+    fn directives(&mut self, directives: &mut Vec<String>) -> bool {
+        let existing = directives
+            .iter()
+            .position(|text| declared_version(&[text]).is_some());
+        match existing {
+            Some(at) => {
+                if !self.restamps(&directives[at]) {
+                    return false;
+                }
+                directives[at] = with_version_1_2(&directives[at]);
+            }
+            None if self.included_under.is_none() => {
+                directives.insert(0, "YAML 1.2".to_owned());
+            }
+            None => return false,
+        }
+
+        self.changed = true;
+        true
+    }
+
+    /// Stamp an empty document, kept as its verbatim text. A document that is
+    /// not the first starts at its first directive or its `---`, so its
+    /// directives are the `%` lines before the `---`, with comment and blank
+    /// lines between them.
+    fn empty_document(&mut self, document: &mut EmptyDocument) {
+        if self.opens_stream() {
+            return;
+        }
+
+        if self.text_directives(&mut document.text, true) {
+            return;
+        }
+
+        if self.included_under.is_none() {
+            // A byte order mark stays the first thing in the stream.
+            document
+                .text
+                .insert_str(bom_length(&document.text), "%YAML 1.2\n");
+            document.has_directives = true;
+            self.changed = true;
+        }
+    }
+
+    /// Restamp the `%YAML` directives in `text`, kept verbatim, returning
+    /// whether it holds one. Directives are the `%` lines that start a line;
+    /// with `first_only`, the scan ends at the first `---` or `%YAML`, the
+    /// one document's directives.
+    fn text_directives(&mut self, text: &mut String, first_only: bool) -> bool {
+        let mut found = false;
+        // A byte order mark is not part of the first line's content, so a
+        // `%YAML` right after one still starts that line.
+        let mut line_start = bom_length(text);
+        while line_start < text.len() {
+            let rest = &text[line_start..];
+            let content_len = rest.find(['\n', '\r']).unwrap_or(rest.len());
+            let line = &rest[..content_len];
+            if first_only && line.starts_with("---") {
+                break;
+            }
+
+            if let Some(directive) = line.strip_prefix('%') {
+                if declared_version(&[directive]).is_some() {
+                    found = true;
+                    if self.restamps(directive) {
+                        let stamped = with_version_1_2(directive);
+                        text.replace_range(line_start + 1..line_start + content_len, &stamped);
+                        self.changed = true;
+                    }
+                    if first_only {
+                        break;
+                    }
+                }
+            }
+
+            line_start += line_length(&text[line_start..]);
+        }
+        found
+    }
+}
+
+/// The length of the byte order mark that opens `text`, if it has one.
+fn bom_length(text: &str) -> usize {
+    if text.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    }
+}
+
+/// The length of the first line of `text`, its line break included: `\n`,
+/// `\r\n`, or a lone `\r`, which YAML also reads as a line break.
+fn line_length(text: &str) -> usize {
+    match text.find(['\n', '\r']) {
+        Some(at) if text[at..].starts_with("\r\n") => at + 2,
+        Some(at) => at + 1,
+        None => text.len(),
+    }
+}
+
+/// A `%YAML` directive's text (after its `%`) with its version replaced by
+/// `1.2`, and everything around it, a comment included, kept as written.
+fn with_version_1_2(directive: &str) -> String {
+    let rest = directive.strip_prefix("YAML").unwrap_or(directive);
+    let start = directive.len() - rest.trim_start().len();
+    let token = &directive[start..];
+    let end = start + token.find(char::is_whitespace).unwrap_or(token.len());
+
+    let mut stamped = directive.to_owned();
+    stamped.replace_range(start..end, "1.2");
+    stamped
 }
 
 /// Upgrade the later documents of an included file (see
 /// [`IncludedStream::later_documents`]). They are not part of the tree, but
 /// they are written back with the file, so the file is rewritten when one
-/// of them changed.
-fn upgrade_later_documents(stream: &mut IncludedStream, schema: Schema) {
+/// of them changed. Each reads under its own `%YAML` directive, if it has
+/// one, and under `options_schema`, the one the load's options select,
+/// otherwise.
+fn upgrade_later_documents(stream: &mut IncludedStream, options_schema: Schema) {
     for document in &mut stream.later_documents {
-        upgrade_node(document, schema);
+        let schema = document.document_schema(options_schema);
+        upgrade_node(document, schema, options_schema);
         if local_modified(document) {
             stream.rewrite = true;
         }
@@ -286,7 +607,21 @@ fn mark_entries(kind: &mut YamlNodeKind, range: Range<usize>) {
     }
 }
 
-fn upgrade_node(node: &mut YamlNode, schema: Schema) {
+/// Upgrade `node` under `schema`, the one its document reads under. A value
+/// an include directive resolved to is read under that schema too, so it is
+/// upgraded under it, and the files it came from are restamped to match (see
+/// [`upgrade_include_streams`]); `options` is the schema the load's options
+/// select, which the parts of those files outside the tree read under.
+fn upgrade_node(node: &mut YamlNode, schema: Schema, options: Schema) {
+    if let Some(source) = &mut node.source {
+        upgrade_include_streams(source, schema, options);
+    }
+
+    upgrade_value(node, schema, options);
+}
+
+/// Upgrade `node`'s own value under `schema`, see [`upgrade_node`].
+fn upgrade_value(node: &mut YamlNode, schema: Schema, options: Schema) {
     match &mut node.kind {
         YamlNodeKind::Scalar(text, style) => {
             // An untagged quoted or block scalar is a string in both schemas.
@@ -298,25 +633,35 @@ fn upgrade_node(node: &mut YamlNode, schema: Schema) {
             let tag = node.tag.as_ref().map(NodeTag::resolved);
             let v11 = schema.resolve(text, *style, tag);
             let v12 = Schema::Yaml12.resolve(text, *style, tag);
-            if v11 != v12 {
-                if let Some(canonical) = canonical_1_2(&v11) {
-                    *text = canonical;
-                    node.comments.modified = true;
-                }
+            if v11 == v12 {
+                return;
             }
+
+            match canonical_1_2(&v11) {
+                Some(canonical) => *text = canonical,
+                // A string under 1.1 that 1.2 reads as something else, like
+                // `0o17` (the integer 15 under 1.2), stays that string only
+                // quoted. Left plain, the upgrade would change the value, and
+                // could make two different keys one.
+                None if *style == ScalarStyle::Plain && node.tag.is_none() => {
+                    *style = assigned_string_style(text, true, Schema::Yaml12);
+                }
+                None => return,
+            }
+            node.comments.modified = true;
         }
         // Grow the native stack on demand: a collection recurses once per
         // nesting level over attacker-controlled depth. A scalar is a leaf and
         // skips the check. See [`crate::stack`].
         YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
             for (key, val) in pairs.iter_mut() {
-                upgrade_node(key, schema);
-                upgrade_node(val, schema);
+                upgrade_node(key, schema, options);
+                upgrade_node(val, schema, options);
             }
         }),
         YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
             for item in items.iter_mut() {
-                upgrade_node(item, schema);
+                upgrade_node(item, schema, options);
             }
         }),
         _ => {}
@@ -324,17 +669,22 @@ fn upgrade_node(node: &mut YamlNode, schema: Schema) {
 }
 
 /// The canonical YAML 1.2 plain-scalar spelling of a resolved value, or `None`
-/// when no rewrite is needed (e.g. the value is already a string).
+/// when no rewrite is needed (the value is already a string, for one).
+///
+/// Every spelling reads as the same value under 1.1 too. A file without a
+/// `%YAML 1.2` of its own, like an included file that never declared a
+/// version, is read as 1.1 again the next time, and must not change then.
 fn canonical_1_2(value: &ResolvedValue) -> Option<String> {
     match value {
         ResolvedValue::Bool(true) => Some("true".to_owned()),
         ResolvedValue::Bool(false) => Some("false".to_owned()),
         ResolvedValue::Null => Some("null".to_owned()),
         ResolvedValue::Int(i) => Some(i.to_string()),
-        // A big integer keeps its radix (C-style `0777` already reads as
-        // `0o777`), except binary, which YAML 1.2 has no syntax for.
-        ResolvedValue::BigInt(s) if bigint::is_binary(s) => Some(bigint::to_hex_literal(s)),
-        ResolvedValue::BigInt(s) => Some(s.clone()),
+        // A big integer keeps a decimal spelling. Any other goes to hex, the
+        // one prefixed radix both versions read: 1.2 has no binary, and 1.1
+        // reads a `0o` octal as a string.
+        ResolvedValue::BigInt(s) if bigint::is_decimal(s) => Some(s.clone()),
+        ResolvedValue::BigInt(s) => Some(bigint::to_hex_literal(s)),
         ResolvedValue::Float(f) => Some(canonical_float(*f)),
         ResolvedValue::String(_) => None,
     }
@@ -342,7 +692,14 @@ fn canonical_1_2(value: &ResolvedValue) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{mark_lenient_only_files_modified, upgrade_to_yaml_1_2};
+    use super::{mark_lenient_only_files_modified, upgrade_to_yaml_1_2, with_version_1_2};
+
+    #[test]
+    fn restamping_a_directive_replaces_only_its_version() {
+        assert_eq!(with_version_1_2("YAML 1.1"), "YAML 1.2");
+        assert_eq!(with_version_1_2("YAML 1.1 # note"), "YAML 1.2 # note");
+        assert_eq!(with_version_1_2("YAML   1.1\r"), "YAML   1.2\r");
+    }
     use crate::emit_util::canonical_float;
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
     use crate::scanner::{ScalarStyle, Span};

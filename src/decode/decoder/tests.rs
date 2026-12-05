@@ -494,6 +494,90 @@ fn warnings_come_out_where_the_scalars_are() {
 }
 
 #[test]
+fn each_document_reads_under_its_own_yaml_directive() {
+    let warn = WarnOptions {
+        duplicate_keys: false,
+        yaml_1_1: true,
+    };
+
+    // A directive picks the schema of the one document after it, whatever the
+    // options select.
+    let mixed = [
+        (
+            "%YAML 1.1\n---\nyes\n...\n%YAML 1.2\n---\nyes\n",
+            "true; \"yes\" | YAML 1.1 syntax 'yes' resolves as bool in 1.1 but str in 1.2 at line 3, column 1",
+        ),
+        (
+            "%YAML 1.2\n---\nyes\n...\n%YAML 1.1\n---\nyes\n",
+            "\"yes\"; true | YAML 1.1 syntax 'yes' resolves as bool in 1.1 but str in 1.2 at line 7, column 1",
+        ),
+    ];
+    for schema in [Schema::Yaml12, Schema::Yaml11] {
+        let options = Options {
+            schema,
+            warn,
+            ..Options::default()
+        };
+        assert_outcomes(options, &mixed);
+    }
+
+    // A document without a directive, even right after a versioned one,
+    // reads under the options.
+    let unversioned = "%YAML 1.1\n---\non\n---\nno\n";
+    assert_outcomes(
+        Options {
+            schema: Schema::Yaml12,
+            warn,
+            ..Options::default()
+        },
+        &[(
+            unversioned,
+            "true; \"no\" | YAML 1.1 syntax 'on' resolves as bool in 1.1 but str in 1.2 at line 3, column 1",
+        )],
+    );
+    assert_outcomes(
+        Options {
+            schema: Schema::Yaml11,
+            warn,
+            ..Options::default()
+        },
+        &[(
+            unversioned,
+            "true; false | YAML 1.1 syntax 'on' resolves as bool in 1.1 but str in 1.2 at line 3, column 1 | YAML 1.1 syntax 'no' resolves as bool in 1.1 but str in 1.2 at line 5, column 1",
+        )],
+    );
+
+    // Keys compare by what they read as, so a document read as 1.1 repeats
+    // `yes` as `true`, and one read as 1.2 does not.
+    let rejecting = Options {
+        duplicate_keys_error: true,
+        ..Options::default()
+    };
+    assert_outcomes(
+        rejecting,
+        &[
+            (
+                "%YAML 1.1\n---\na\n...\n%YAML 1.2\n---\nyes: 1\ntrue: 2\n",
+                "\"a\"; {\"yes\": 1, true: 2}",
+            ),
+            (
+                "%YAML 1.2\n---\na\n...\n%YAML 1.1\n---\nyes: 1\ntrue: 2\n",
+                "DuplicateKey: duplicate mapping key: true at 8:1",
+            ),
+        ],
+    );
+
+    // PyYAML compat reads every document the PyYAML way, as it always has.
+    assert_outcomes(
+        Options {
+            schema: Schema::Yaml11PyYaml,
+            ..Options::default()
+        },
+        &[("%YAML 1.2\n---\nyes\n", "true")],
+    );
+}
+
+#[test]
 fn the_node_limit_holds() {
     // Nine levels of ten aliases each pass ten million nodes.
     let mut bomb = String::from("a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n");

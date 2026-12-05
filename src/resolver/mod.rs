@@ -38,6 +38,25 @@ impl Schema {
         }
     }
 
+    /// The schema a document reads under, with this one being what the load's
+    /// options select and `version` what the document's own `%YAML` directive
+    /// declares, if it has one.
+    ///
+    /// A directive wins over the options: `%YAML 1.1` selects the 1.1 schema
+    /// and any other version the 1.2 core schema. PyYAML compat is the
+    /// exception and keeps its own schema whatever the directive says, as it
+    /// always has: it stands for PyYAML's reader, which types every document
+    /// the 1.1 way.
+    pub fn for_document(self, version: Option<(u32, u32)>) -> Self {
+        match version {
+            Some(version) => Schema::new(
+                crate::version::selects_yaml_11(version),
+                self == Schema::Yaml11PyYaml,
+            ),
+            None => self,
+        }
+    }
+
     /// Whether this is one of the YAML 1.1 variants (spec or PyYAML).
     pub fn is_yaml_11(self) -> bool {
         !matches!(self, Schema::Yaml12)

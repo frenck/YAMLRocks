@@ -192,16 +192,30 @@ yamlrocks.upgrade(b"perm: 0777\n")
 # b'%YAML 1.2\n---\nperm: 511\n'
 ```
 
+It works the other way around too. A plain `0o17` is a string under 1.1 but the
+integer 15 under 1.2, so `upgrade` quotes it to keep it the string it was:
+
+```python
+import yamlrocks
+
+yamlrocks.upgrade(b"code: 0o17\n")
+# b'%YAML 1.2\n---\ncode: "0o17"\n'
+```
+
 The output opens with a **`%YAML 1.2` version directive**. That single line is
 what makes the migration stick: it declares the document as 1.2, so any later
 read interprets it with the modern schema, even a read that asks for 1.1. Without
 it, a file you upgrade today could be re-coerced tomorrow (more on that in
 [Staying upgraded](#staying-upgraded) below). Upgrading an already-stamped
-document is idempotent: the directive is never doubled.
+document is idempotent: the directive is never doubled. A directive covers only
+the document it opens, so in a multi-document stream every document gets its
+own `%YAML 1.2`, with a `...` closing the document before it.
 
 By default `upgrade` preserves comments, anchors, and layout, changing only the
 scalars that actually differ between the schemas (plus the directive). Pass
-`preserve_comments=False` to reformat the document from scratch instead.
+`preserve_comments=False` to reformat the document from scratch instead. That
+path returns only the first document of a multi-document stream, so the
+per-document stamp above applies to the default.
 
 :::tip[Migrating a codebase]
 `upgrade` is ideal for a one-time migration: run it over your old YAML files,
@@ -300,8 +314,28 @@ import yamlrocks
 yamlrocks.loads(b"%YAML 1.1\n---\nenabled: yes\n")  # {'enabled': True}
 ```
 
+A directive belongs to the one document that follows it. In a multi-document
+stream, each document is read under its own `%YAML` directive, and a document
+without one is read under your options, whatever the documents before it
+declared. A bare `---` starts a new document with no directives at all:
+
+```python
+import yamlrocks
+
+stream = b"%YAML 1.1\n---\na: yes\n...\n%YAML 1.2\n---\nb: yes\n---\nc: yes\n"
+
+yamlrocks.loads_all(stream)
+# [{'a': True}, {'b': 'yes'}, {'c': 'yes'}]
+yamlrocks.loads_all(stream, option=yamlrocks.OPT_YAML_1_1)
+# [{'a': True}, {'b': 'yes'}, {'c': True}]
+```
+
+`OPT_PYYAML_COMPAT` is the exception: it reads every document the way PyYAML
+does, directive or not.
+
 To check whether a file already carries a declaration, use `yaml_version`, a pure
-detector that reads only the stream header (no body parse, no I/O):
+detector that reads only the stream header (no body parse, no I/O), so it reports
+the first document's declaration:
 
 ```python
 import yamlrocks

@@ -30,7 +30,11 @@ pub use types::{YAMLRocksAnnotatedDict, YAMLRocksAnnotatedList, YAMLRocksTag};
 
 #[derive(Clone, Copy)]
 struct AstConvertOptions<'a, 'py> {
-    yaml_schema: Schema,
+    /// The schema the load's options select, for a document without a
+    /// `%YAML` directive of its own. The checks that cover every document
+    /// of the stream start from it, and so does the conversion of the first
+    /// document, which reads under its own directive when it has one.
+    options_schema: Schema,
     tag_policy: TagPolicy<'a, 'py>,
     /// Annotate numeric scalars (int/float) too, not just strings
     /// (`OPT_ANNOTATE_NUMBERS`).
@@ -286,14 +290,15 @@ pub fn loads(
     // PyYAML-compat is a 1.1 variant (it changes only the bool set), so it
     // implies the 1.1 schema. Upgrading also reads with the 1.1 schema first.
     let pyyaml_compat = opts & OPT_PYYAML_COMPAT != 0;
-    // A document's own `%YAML` directive is authoritative for schema selection
-    // and overrides the flags, so a file stamped `%YAML 1.2` (e.g. by `upgrade`)
-    // is read as 1.2 even under `OPT_UPGRADE_1_1`/`OPT_YAML_1_1`.
-    let yaml_11 = match crate::version::leading_yaml_version(&input) {
-        Some(version) => crate::version::selects_yaml_11(version),
-        None => opts & OPT_YAML_1_1 != 0 || upgrade || pyyaml_compat,
-    };
-    let yaml_schema = Schema::new(yaml_11, pyyaml_compat);
+    let options_yaml_11 = opts & OPT_YAML_1_1 != 0 || upgrade || pyyaml_compat;
+    // The schema the options select, for a document without a `%YAML`
+    // directive of its own. A document's own directive is authoritative and
+    // overrides the flags, so a file stamped `%YAML 1.2` (by `upgrade`, for
+    // one) is read as 1.2 even under `OPT_UPGRADE_1_1`/`OPT_YAML_1_1`. Every
+    // reader below takes that directive from the parse, each document's for
+    // that document alone (see `YamlNode::document_schema`), never from a scan
+    // of the text, so a check and the value it checks cannot disagree.
+    let options_schema = Schema::new(options_yaml_11, pyyaml_compat);
     let round_trip = opts & OPT_ROUND_TRIP != 0;
     let annotated = opts & OPT_ANNOTATED != 0;
     let resolve = resolve_tags(opts);
@@ -302,8 +307,9 @@ pub fn loads(
     let dup_error = opts & OPT_DUPLICATE_KEYS_ERROR != 0;
     // Non-fatal duplicate-key logging (ignored when the fatal flag wins).
     let dup_warn = !dup_error && opts & OPT_DUPLICATE_KEYS_WARN != 0;
-    // Log 1.1-only syntax as a migration aid; only meaningful in 1.1/upgrade mode.
-    let yaml_11_warn = yaml_11 && opts & OPT_YAML_1_1_WARN != 0;
+    // Log 1.1-only syntax as a migration aid. Only a document read as 1.1 has
+    // any, so each reader checks document by document.
+    let yaml_11_warn = opts & OPT_YAML_1_1_WARN != 0;
     // Whether `!include_dir_*` walks subdirectories (off by default).
     let dir_recursive = opts & OPT_INCLUDE_DIR_RECURSIVE != 0;
     // Reject a collection used as a mapping key instead of converting it.
@@ -333,7 +339,7 @@ pub fn loads(
             root_path,
             upgrade,
             schema,
-            yaml_schema,
+            options_schema,
             resolve_timestamps,
             dup_error,
             dup_warn,
@@ -356,7 +362,7 @@ pub fn loads(
             passthrough: opts & OPT_PASSTHROUGH_TAG != 0,
         };
         let convert = AstConvertOptions {
-            yaml_schema,
+            options_schema,
             tag_policy,
             annotate_numbers: opts & OPT_ANNOTATE_NUMBERS != 0,
             reject_complex_keys,
@@ -390,7 +396,7 @@ pub fn loads(
         .detach(|| {
             decode::decode_collecting(
                 &input,
-                yaml_schema,
+                options_schema,
                 dup_error,
                 reject_complex_keys,
                 resolve_timestamps,
@@ -411,13 +417,7 @@ pub fn loads(
     }
 
     if let Some(schema) = schema.as_ref() {
-        let validated = validate_schema(
-            py,
-            &input,
-            schema.bind(py),
-            yaml_11,
-            ParseOptions::for_schema(yaml_schema),
-        );
+        let validated = validate_schema(py, &input, schema.bind(py), options_schema);
         if let Err(error) = validated {
             // Free the decoded tree without recursing, as the success path
             // below does.
@@ -463,18 +463,21 @@ pub fn loads_all(
         ));
     }
     let pyyaml_compat = opts & OPT_PYYAML_COMPAT != 0;
-    // A leading `%YAML` directive overrides the flags (see `loads`). For a
-    // multi-document stream this honors the first document's declaration.
-    let yaml_11 = match crate::version::leading_yaml_version(&input) {
-        Some(version) => crate::version::selects_yaml_11(version),
-        None => opts & OPT_YAML_1_1 != 0 || opts & OPT_UPGRADE_1_1 != 0 || pyyaml_compat,
-    };
-    let yaml_schema = Schema::new(yaml_11, pyyaml_compat);
+    // The schema the options select. A `%YAML` directive overrides it (see
+    // `loads`), but only for the one document it opens, so every reader below
+    // picks the schema document by document. A document without a directive
+    // reads under this one, whatever the documents before it declared.
+    let options_schema = Schema::new(
+        opts & (OPT_YAML_1_1 | OPT_UPGRADE_1_1) != 0 || pyyaml_compat,
+        pyyaml_compat,
+    );
     let annotated = opts & OPT_ANNOTATED != 0;
     let annotate_numbers = opts & OPT_ANNOTATE_NUMBERS != 0;
     let dup_error = opts & OPT_DUPLICATE_KEYS_ERROR != 0;
     let dup_warn = !dup_error && opts & OPT_DUPLICATE_KEYS_WARN != 0;
-    let yaml_11_warn = yaml_11 && opts & OPT_YAML_1_1_WARN != 0;
+    // Only a document read as 1.1 has 1.1-only syntax to log; the readers
+    // check document by document.
+    let yaml_11_warn = opts & OPT_YAML_1_1_WARN != 0;
     let reject_complex_keys = opts & OPT_REJECT_COMPLEX_KEYS != 0;
     // PyYAML compat implies timestamp resolution; `OPT_TIMESTAMPS` opts in under
     // any schema. Strict YAML 1.1 alone does not resolve timestamps.
@@ -489,31 +492,23 @@ pub fn loads_all(
     };
 
     if opts & OPT_ROUND_TRIP != 0 {
-        let parse_options = ParseOptions::for_schema(yaml_schema);
+        let parse_options = ParseOptions::for_schema(options_schema);
         let documents = composer::compose_all_with_source(&input, parse_options)
             .map_err(|e| errors::parse_error(py, &e, None))?;
         let list = PyList::empty(py);
         for (node, source) in documents {
-            let document_schema = match crate::version::leading_yaml_version(&source) {
-                Some(version) => {
-                    Schema::new(crate::version::selects_yaml_11(version), pyyaml_compat)
-                }
-                None => Schema::new(
-                    opts & (OPT_YAML_1_1 | OPT_UPGRADE_1_1) != 0 || pyyaml_compat,
-                    pyyaml_compat,
-                ),
-            };
+            let document_schema = node.document_schema(options_schema);
             let mut nodes = vec![node];
             let upgrade = opts & OPT_UPGRADE_1_1 != 0;
             prepare_roundtrip_nodes(
                 py,
                 &mut nodes,
-                document_schema,
+                options_schema,
                 resolve_timestamps,
                 upgrade,
                 dup_error,
                 dup_warn,
-                opts & OPT_YAML_1_1_WARN != 0 && document_schema.is_yaml_11(),
+                yaml_11_warn,
             )?;
             if upgrade && parse_options.lenient_flow_indent {
                 crate::roundtrip::upgrade::mark_lenient_only_files_modified(
@@ -549,23 +544,24 @@ pub fn loads_all(
             reject_complex_keys,
         };
         let nodes =
-            composer::compose_all_data(&input, ParseOptions::for_schema(yaml_schema), rules)
+            composer::compose_all_data(&input, ParseOptions::for_schema(options_schema), rules)
                 .map_err(|e| errors::decode_error(py, &e, None))?;
         // Annotated mode reads a timestamp by the schema alone, so only
         // PyYAML compat makes two spellings of one instant the same key.
-        let annotated_timestamps = yaml_schema == Schema::Yaml11PyYaml;
+        // Compat holds whatever a document's directive says.
+        let annotated_timestamps = options_schema == Schema::Yaml11PyYaml;
         if dup_error {
-            composer::check_duplicate_keys(&nodes, yaml_schema, annotated_timestamps)
+            composer::check_duplicate_keys(&nodes, options_schema, annotated_timestamps)
                 .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
         } else if dup_warn {
             for warning in
-                composer::collect_duplicate_keys(&nodes, yaml_schema, annotated_timestamps)
+                composer::collect_duplicate_keys(&nodes, options_schema, annotated_timestamps)
             {
                 errors::log_warning(py, &warning);
             }
         }
         if yaml_11_warn {
-            for warning in composer::collect_yaml_11_divergences(&nodes, yaml_schema) {
+            for warning in composer::collect_yaml_11_divergences(&nodes, options_schema) {
                 errors::log_warning(py, &warning);
             }
         }
@@ -578,7 +574,7 @@ pub fn loads_all(
                 py,
                 node,
                 &[],
-                yaml_schema,
+                node.document_schema(options_schema),
                 tag_policy,
                 &anchors,
                 annotate_numbers,
@@ -596,7 +592,7 @@ pub fn loads_all(
         .detach(|| {
             decode::decode_collecting(
                 &input,
-                yaml_schema,
+                options_schema,
                 dup_error,
                 reject_complex_keys,
                 resolve_timestamps,
@@ -1088,19 +1084,21 @@ fn validate_schema(
     py: Python<'_>,
     input: &str,
     schema: &Bound<'_, PyAny>,
-    yaml_11: bool,
-    parse_options: ParseOptions,
+    options_schema: Schema,
 ) -> PyResult<()> {
-    let nodes = composer::compose_with(input, parse_options)
+    let nodes = composer::compose_with(input, ParseOptions::for_schema(options_schema))
         .map_err(|e| errors::parse_error(py, &e, None))?;
-    validate_schema_root(py, &nodes, Some(schema), yaml_11)
+    validate_schema_root(py, &nodes, Some(schema), options_schema)
 }
 
+/// Validate the first document of `nodes` against `schema`, reading its
+/// scalars under its own `%YAML` directive, or under `options_schema`, the
+/// one the load's options select, without one.
 fn validate_schema_root(
     py: Python<'_>,
     nodes: &[YamlNode],
     schema: Option<&Bound<'_, PyAny>>,
-    yaml_11: bool,
+    options_schema: Schema,
 ) -> PyResult<()> {
     let Some(schema) = schema else {
         return Ok(());
@@ -1108,6 +1106,7 @@ fn validate_schema_root(
     let Some(root) = nodes.first() else {
         return Ok(());
     };
+    let yaml_11 = root.document_schema(options_schema).is_yaml_11();
     validate_schema_node(py, root, schema, yaml_11)
 }
 
@@ -1173,14 +1172,22 @@ fn bind_registry<'py>(
 /// The checks and rewrites every round-trip document goes through after
 /// composing, shared by `loads` and `loads_all` so the two cannot drift apart.
 ///
-/// The order matters: 1.1-only syntax is flagged against the original nodes,
-/// before an upgrade rewrites them to canonical 1.2, and duplicate keys are
-/// checked on the nodes the document will actually hold.
+/// Every check reads the nodes as written, before an upgrade rewrites them to
+/// canonical 1.2, so each reads them under the schema they were written for:
+/// 1.1-only syntax is flagged and duplicate keys are found in what the user
+/// wrote. The upgrade keeps every scalar's value (see
+/// [`upgrade_to_yaml_1_2`](crate::roundtrip::upgrade::upgrade_to_yaml_1_2)),
+/// so it can neither make two keys one nor split a duplicate apart.
+///
+/// `options_schema` is the schema the load's options select. Each root of
+/// `nodes` with a `%YAML` directive of its own is checked and upgraded under
+/// the schema that directive picks instead, so a document already declared
+/// `%YAML 1.2` is never read as 1.1.
 #[allow(clippy::too_many_arguments)]
 fn prepare_roundtrip_nodes(
     py: Python<'_>,
     nodes: &mut [YamlNode],
-    yaml_schema: Schema,
+    options_schema: Schema,
     resolve_timestamps: bool,
     upgrade: bool,
     dup_error: bool,
@@ -1188,26 +1195,29 @@ fn prepare_roundtrip_nodes(
     yaml_11_warn: bool,
 ) -> PyResult<()> {
     if yaml_11_warn {
-        for warning in composer::collect_yaml_11_divergences(nodes, yaml_schema) {
+        for warning in composer::collect_yaml_11_divergences(nodes, options_schema) {
+            errors::log_warning(py, &warning);
+        }
+    }
+
+    if dup_error {
+        composer::check_duplicate_keys(nodes, options_schema, resolve_timestamps)
+            .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
+    } else if dup_warn {
+        for warning in composer::collect_duplicate_keys(nodes, options_schema, resolve_timestamps) {
             errors::log_warning(py, &warning);
         }
     }
 
     if upgrade {
-        crate::roundtrip::upgrade::upgrade_to_yaml_1_2(nodes, yaml_schema);
-    }
-
-    if dup_error {
-        composer::check_duplicate_keys(nodes, yaml_schema, resolve_timestamps)
-            .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
-    } else if dup_warn {
-        for warning in composer::collect_duplicate_keys(nodes, yaml_schema, resolve_timestamps) {
-            errors::log_warning(py, &warning);
-        }
+        crate::roundtrip::upgrade::upgrade_to_yaml_1_2(nodes, options_schema);
     }
     Ok(())
 }
 
+/// Load `input` as a round-trip document. `options_schema` is the schema the
+/// load's options select, which each document without a `%YAML` directive of
+/// its own reads under.
 #[allow(clippy::too_many_arguments)]
 fn loads_roundtrip(
     py: Python<'_>,
@@ -1217,7 +1227,7 @@ fn loads_roundtrip(
     root_path: Option<PathBuf>,
     upgrade: bool,
     schema: Option<&Bound<'_, PyAny>>,
-    yaml_schema: Schema,
+    options_schema: Schema,
     resolve_timestamps: bool,
     dup_error: bool,
     dup_warn: bool,
@@ -1227,7 +1237,7 @@ fn loads_roundtrip(
     null_style: NullStyle,
     double_quotes: bool,
 ) -> PyResult<Py<PyAny>> {
-    let parse_options = ParseOptions::for_schema(yaml_schema);
+    let parse_options = ParseOptions::for_schema(options_schema);
     let (mut nodes, file_map, file_sources) = if tags.any() {
         let base_dir = include_dir.unwrap_or_else(|| PathBuf::from("."));
         let mut resolver = IncludeResolver::new(base_dir, tags)
@@ -1270,7 +1280,7 @@ fn loads_roundtrip(
     prepare_roundtrip_nodes(
         py,
         &mut nodes,
-        yaml_schema,
+        options_schema,
         resolve_timestamps,
         upgrade,
         dup_error,
@@ -1286,12 +1296,18 @@ fn loads_roundtrip(
             &file_sources,
         );
     }
-    validate_schema_root(py, &nodes, schema, yaml_schema.is_yaml_11())?;
+    validate_schema_root(py, &nodes, schema, options_schema)?;
     // The schema governs how an edited-in scalar is quoted, so it must match what
     // the document re-emits as. An upgraded document is rewritten to canonical
     // YAML 1.2 (and stamped `%YAML 1.2`), so its edits quote by 1.2 rules even
-    // though it was read as 1.1; otherwise edits follow the loaded schema.
-    let emit_schema = if upgrade { Schema::Yaml12 } else { yaml_schema };
+    // though it was read as 1.1; otherwise edits follow the loaded schema, the
+    // one the first document reads under. A stream of only empty documents
+    // has no root to read the directive from, so its text is scanned.
+    let emit_schema = match nodes.first() {
+        _ if upgrade => Schema::Yaml12,
+        Some(root) => root.document_schema(options_schema),
+        None => options_schema.for_document(crate::version::leading_yaml_version(input)),
+    };
     let doc = YAMLRocksDocument::with_file_map(nodes, file_map, file_sources)
         .with_source(input.to_owned())
         .with_rootless_stream(rootless.empty_documents, rootless.leading_bom)
@@ -1299,6 +1315,9 @@ fn loads_roundtrip(
         .with_double_quotes(double_quotes)
         .with_upgraded(upgrade)
         .with_schema(emit_schema)
+        // A later document of the stream reads under its own `%YAML`
+        // directive, as the checks above read it, not under the first one's.
+        .with_options_schema(options_schema)
         .with_resolve_timestamps(resolve_timestamps);
     Ok(Py::new(py, doc)?.into_any())
 }
@@ -1349,7 +1368,7 @@ fn loads_via_ast(
         let checked = py.detach(|| {
             decode::decode_collecting(
                 input,
-                convert.yaml_schema,
+                convert.options_schema,
                 false,
                 convert.reject_complex_keys,
                 false,
@@ -1364,7 +1383,7 @@ fn loads_via_ast(
         }
     }
 
-    let parse_options = ParseOptions::for_schema(convert.yaml_schema);
+    let parse_options = ParseOptions::for_schema(convert.options_schema);
     let (nodes, file_map, file_sources) = if tags.any() {
         let base_dir = include_dir.unwrap_or_else(|| PathBuf::from("."));
         let mut resolver = IncludeResolver::new(base_dir, tags)
@@ -1419,7 +1438,7 @@ fn loads_via_ast(
             if let Some(content) = source {
                 let (documents, _) = decode::decode_collecting(
                     content,
-                    convert.yaml_schema,
+                    convert.options_schema,
                     false,
                     convert.reject_complex_keys,
                     false,
@@ -1443,49 +1462,48 @@ fn loads_via_ast(
     // Both conversions below read a timestamp by the schema alone (see
     // `annotate_node`), so only PyYAML compat makes two spellings of one
     // instant the same key.
-    let resolve_timestamps = convert.yaml_schema == Schema::Yaml11PyYaml;
+    let resolve_timestamps = convert.options_schema == Schema::Yaml11PyYaml;
+    // These checks cover every document of the stream, as the fast path's do,
+    // each under its own schema.
     if dup_error {
-        composer::check_duplicate_keys(&nodes, convert.yaml_schema, resolve_timestamps)
+        composer::check_duplicate_keys(&nodes, convert.options_schema, resolve_timestamps)
             .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
     } else if dup_warn {
         for warning in
-            composer::collect_duplicate_keys(&nodes, convert.yaml_schema, resolve_timestamps)
+            composer::collect_duplicate_keys(&nodes, convert.options_schema, resolve_timestamps)
         {
             errors::log_warning(py, &warning);
         }
     }
     if yaml_11_warn {
-        for warning in composer::collect_yaml_11_divergences(&nodes, convert.yaml_schema) {
+        for warning in composer::collect_yaml_11_divergences(&nodes, convert.options_schema) {
             errors::log_warning(py, &warning);
         }
     }
 
-    validate_schema_root(py, &nodes, schema, convert.yaml_schema.is_yaml_11())?;
+    validate_schema_root(py, &nodes, schema, convert.options_schema)?;
 
     let paths: Vec<String> = file_map
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
+    // The first document is the one returned, read under its own directive
+    // as the checks above read it.
+    let first_schema = nodes[0].document_schema(convert.options_schema);
     let anchors = crate::roundtrip::anchors::build_anchor_map(&nodes);
     if annotated {
         annotate_node(
             py,
             &nodes[0],
             &paths,
-            convert.yaml_schema,
+            first_schema,
             convert.tag_policy,
             &anchors,
             convert.annotate_numbers,
         )
     } else {
-        node_to_python_with_tags(
-            py,
-            &nodes[0],
-            convert.yaml_schema,
-            convert.tag_policy,
-            &anchors,
-        )
+        node_to_python_with_tags(py, &nodes[0], first_schema, convert.tag_policy, &anchors)
     }
 }
 

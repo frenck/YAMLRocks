@@ -284,6 +284,10 @@ fn grammar_error(error: DecodeError) -> ScanError {
 /// resolved value, so `1` and `"1"` are distinct but `1` and `0x1` are not.
 /// With `resolve_timestamps` set, a plain timestamp key compares by the
 /// date or datetime it reads as, so two spellings of one instant repeat.
+///
+/// `schema` is the one the load's options select; a document root with a
+/// `%YAML` directive of its own reads its keys under the schema that picks
+/// (see [`YamlNode::document_schema`]), as the fast decoder does.
 pub fn check_duplicate_keys(
     nodes: &[YamlNode],
     schema: Schema,
@@ -344,6 +348,7 @@ fn check_node_duplicate_keys_inner<'tree>(
 /// counterpart to [`check_duplicate_keys`]: it walks the whole tree rather than
 /// stopping at the first duplicate, and never errors. Each message names the key
 /// and its 1-based line/column, for the caller to emit through Python logging.
+/// Each document root reads its keys under its own schema, as there.
 pub fn collect_duplicate_keys(
     nodes: &[YamlNode],
     schema: Schema,
@@ -406,10 +411,17 @@ fn collect_node_duplicate_keys_inner<'tree>(
 /// between YAML 1.1 and 1.2 (the 1.1-only constructs a migration must find), for
 /// the caller to emit through Python logging. The AST-path counterpart to the
 /// fast decoder's per-scalar check; both share [`crate::resolver::yaml_11_divergence`].
+///
+/// `schema` is the one the load's options select. Only the documents that
+/// read under a 1.1 schema, by those options or by their own `%YAML`
+/// directive, have anything to report.
 pub fn collect_yaml_11_divergences(nodes: &[YamlNode], schema: Schema) -> Vec<String> {
     let mut out = Vec::new();
     for node in nodes {
-        collect_node_divergences(node, schema, &mut out);
+        let document_schema = node.document_schema(schema);
+        if document_schema.is_yaml_11() {
+            collect_node_divergences(node, document_schema, &mut out);
+        }
     }
     out
 }
@@ -462,6 +474,10 @@ fn collect_node_divergences(node: &YamlNode, schema: Schema, out: &mut Vec<Strin
 /// repeats the key `&k [a]`, as it does for the fast decoder, which reads the
 /// alias as a copy of its anchor's value.
 struct KeySigner<'tree> {
+    /// The schema the load's options select.
+    options_schema: Schema,
+    /// The schema of the document being signed: the options' one, or the
+    /// one its own `%YAML` directive picks.
     schema: Schema,
     /// Read a plain, untagged timestamp as the date or datetime the value
     /// conversion gives Python, rather than as a string.
@@ -492,6 +508,7 @@ impl<'tree> KeySigner<'tree> {
         let merge_key = scalar_signature(&mut signatures, ResolvedValue::String("<<".into()));
 
         Self {
+            options_schema: schema,
             schema,
             resolve_timestamps,
             signatures,
@@ -505,6 +522,7 @@ impl<'tree> KeySigner<'tree> {
 
     /// Start signing the keys of the document `root`.
     fn start_document(&mut self, root: &'tree YamlNode) {
+        self.schema = root.document_schema(self.options_schema);
         self.document = Some(root);
         self.anchors = None;
         self.written_targets.clear();

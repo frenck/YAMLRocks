@@ -403,6 +403,25 @@ impl YAMLRocksDocument {
 
         let mut written: Vec<String> = Vec::new();
 
+        // The root file is written when an explicit path is given, or when
+        // root-level content (outside any include) changed. A directive edit,
+        // like an upgrade's `%YAML 1.2` on a later document, is root-level
+        // too, and no node's modified flag records it. Its destination is
+        // settled first, so a save that cannot write the root writes nothing.
+        let explicit = path.is_some();
+        let root_changed =
+            explicit || self.directive_edited || self.nodes.iter().any(emit::place_modified);
+        let root_target = if root_changed {
+            let target = path.or_else(|| self.origin_path.clone()).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "save() needs a path: this document was not loaded from a file",
+                )
+            })?;
+            Some(PathBuf::from(target))
+        } else {
+            None
+        };
+
         // 1. Included files whose own content changed.
         //    Conflicting edits to one file are refused before any write.
         let changed = crate::include::compute_changed_include_changes(&self.nodes, &self.file_map)
@@ -412,20 +431,8 @@ impl YAMLRocksDocument {
             written.push(target.to_string_lossy().into_owned());
         }
 
-        // 2. The root file: written when an explicit path is given, or when
-        //    root-level content (outside any include) changed. A directive
-        //    edit, like an upgrade's `%YAML 1.2` on a later document, is
-        //    root-level too, and no node's modified flag records it.
-        let explicit = path.is_some();
-        let root_changed =
-            explicit || self.directive_edited || self.nodes.iter().any(emit::place_modified);
-        if root_changed {
-            let target = path.or_else(|| self.origin_path.clone()).ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(
-                    "save() needs a path: this document was not loaded from a file",
-                )
-            })?;
-            let target = PathBuf::from(target);
+        // 2. The root file.
+        if let Some(target) = root_target {
             write_file(&target, &self.root_bytes())?;
             written.push(target.to_string_lossy().into_owned());
         }

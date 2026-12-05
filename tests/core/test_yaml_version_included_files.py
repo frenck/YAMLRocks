@@ -177,3 +177,18 @@ def test_upgrade_keeps_a_big_octal_an_integer_in_an_unstamped_file(tmp_path):
         assert saved == b"---\nsize: 0x3ffffffffffffffff\n"
         assert yamlrocks.loads(saved, option=yamlrocks.OPT_YAML_1_1) == {"size": value}
         assert yamlrocks.loads(saved) == {"size": value}
+
+
+def test_a_save_that_cannot_write_the_root_writes_nothing(tmp_path):
+    """Without a destination for a changed root, `save()` writes no included file either."""
+    child = tmp_path / "child.yaml"
+    child.write_bytes(b"flag: yes\n")
+    doc = yamlrocks.loads(
+        b"a: 1\n---\nv: !include child.yaml\n",
+        option=yamlrocks.OPT_ROUND_TRIP | UPGRADE,
+        include_dir=tmp_path,
+    )
+
+    with pytest.raises(ValueError, match="needs a path"):
+        doc.save()
+    assert child.read_bytes() == b"flag: yes\n"

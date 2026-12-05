@@ -154,15 +154,17 @@ impl RegistryLookup {
         }
     }
 
-    /// The `str` keys of the registry, read without calling into Python.
+    /// The `str` keys of the registry, read without running Python code.
     fn tag_names(&self) -> &HashSet<String> {
         self.names.get_or_init(|| {
             Python::attach(|py| {
+                // Iterating the dict creates no Python object, unlike
+                // `keys()`, whose new list could set off a garbage collection
+                // and run finalizers right here.
                 self.registry
                     .bind(py)
-                    .keys()
                     .iter()
-                    .filter_map(|key| {
+                    .filter_map(|(key, _)| {
                         let key = key.cast_into::<PyString>().ok()?;
                         key.to_str().ok().map(str::to_owned)
                     })

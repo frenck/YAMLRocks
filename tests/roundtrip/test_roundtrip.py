@@ -6,6 +6,8 @@ a load → edit → emit cycle, and that unmodified content stays byte-identical
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 import yamlrocks
@@ -1271,6 +1273,63 @@ def test_deleting_a_merged_literal_merge_string_is_refused():
     with pytest.raises(ValueError, match="only through a merge key"):
         del doc["m"]["<<"]
     assert doc.to_yaml() == MERGED_LITERAL.encode()
+
+
+KEPT_IN_SOURCE = "m: {<<: {<<: 5, x: 1}}\n"
+
+
+def test_a_merge_value_kept_in_a_merged_mapping_is_read_as_merged():
+    """`"<<"` reads the `<<: 5` a merged mapping keeps, as `items()` and `to_dict()` do."""
+    doc = yamlrocks.loads(KEPT_IN_SOURCE, option=RT)
+    assert (
+        doc["m"]["<<"] == doc["m"][_MergeString("<<")] == doc.to_dict()["m"]["<<"] == 5
+    )
+    assert doc["m"].items() == [("<<", 5), ("x", 1)]
+    assert doc.node["m"]["<<"].value == doc.locate(["m", "<<"]).value == 5
+
+
+def test_a_merge_value_kept_in_a_merged_mapping_is_overridden_not_replaced():
+    """Assigning that `"<<"` adds an override and keeps the merge; deleting it raises."""
+    doc = yamlrocks.loads(KEPT_IN_SOURCE, option=RT)
+    doc["m"]["<<"] = "mine"
+    assert doc.to_yaml() == b'm: {<<: {<<: 5, x: 1}, "<<": mine}\n'
+    assert doc.to_dict()["m"] == {"<<": "mine", "x": 1}
+
+    doc = yamlrocks.loads(KEPT_IN_SOURCE, option=RT)
+    with pytest.raises(ValueError, match="only through a merge key"):
+        del doc["m"]["<<"]
+    assert doc.to_yaml() == KEPT_IN_SOURCE.encode()
+
+
+def test_a_kept_merge_value_wins_over_a_later_merged_literal():
+    """A `<<: 5` that claimed `"<<"` first keeps it over a literal a later merge brings in."""
+    doc = yamlrocks.loads("base: &b {'<<': literal}\nm: {<<: 5, <<: *b}\n", option=RT)
+    assert doc["m"]["<<"] == doc.to_dict()["m"]["<<"] == 5
+    assert doc["m"].items() == [("<<", 5)]
+
+
+def test_a_merged_view_goes_stale_when_its_key_becomes_an_alias():
+    """A view of a merged key that `make_alias` then rewrites goes stale; a fresh one reads."""
+    doc = yamlrocks.loads(
+        "seed: &k a\nbase: &b {&old a: {x: 1}}\nm: {<<: *b}\n", option=RT
+    )
+    view = doc["m"]["a"]
+    doc.anchors["old"][0].make_alias("k")
+    with pytest.raises(KeyError, match="stale view"):
+        view["x"]
+    assert doc["m"]["a"]["x"] == 1
+
+
+def test_a_local_key_reads_past_a_merged_key_python_cannot_build():
+    """A `str` subclass reads and writes a key of the mapping's own next to a huge merged key."""
+    limit = sys.get_int_max_str_digits()
+    big = "1" * (limit + 10)
+    doc = yamlrocks.loads(
+        f"base: &b\n  ? {big}\n  : 1\nm: {{<<: *b, a: 2}}\n", option=RT
+    )
+    assert doc["m"].get(_MergeString("a")) == 2
+    doc["m"][_MergeString("a")] = 3
+    assert doc["m"]["a"] == 3
 
 
 # -- Iteration and the mapping protocol ---------------------------------------------

@@ -1359,3 +1359,11 @@ def test_a_cursor_reads_a_merged_literal_merge_string_and_refuses_to_write_it():
     assert doc.node["m"]["<<"].value == doc.locate(["m", "<<"]).value == "literal"
     with pytest.raises(ValueError, match="merge key"):
         doc.node["m"]["<<"].value = "z"
+
+
+def test_an_anchor_on_a_value_keyed_by_an_alias_is_listed_and_usable():
+    """`&v` under an alias key is in `anchors` and `make_alias("v")` can point at it."""
+    doc = load(b"seed: &k a\n*k : &v {x: 1}\nref: *v\nout: 0\n")
+    assert "v" in doc.anchors
+    doc.node["out"].make_alias("v")
+    assert doc.to_yaml() == b"seed: &k a\n*k : &v {x: 1}\nref: *v\nout: *v\n"

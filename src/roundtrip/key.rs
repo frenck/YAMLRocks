@@ -252,6 +252,18 @@ impl KeyStep {
         })
     }
 
+    /// The step to the entry a mapping has under the string `<<` through a
+    /// merge, written at the key node `key` in the mapping merged in: a
+    /// literal `"<<"` there, or a merge directive whose value did not merge.
+    pub(crate) fn merge_string(key: &YamlNode, reading: Reading) -> Self {
+        Self {
+            id: KeyId::Str("<<".to_owned()),
+            reading,
+            origin: Some(key.origin()),
+            alias_key: false,
+        }
+    }
+
     /// The position in `pairs` of the entry this step lands on, or `None`
     /// when that entry is gone or its key node was rewritten.
     pub(crate) fn position(&self, pairs: &[(YamlNode, YamlNode)]) -> Option<usize> {

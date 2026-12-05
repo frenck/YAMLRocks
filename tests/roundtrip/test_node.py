@@ -13,6 +13,10 @@ comment sits above the key while the inline comment trails the value, so
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+
 import pytest
 
 import yamlrocks
@@ -460,10 +464,10 @@ staging: *d
 
 
 def test_document_anchors_lists_definitions():
-    """``YAMLRocksDocument.anchors`` maps each anchor name to its defining YAMLRocksNode."""
+    """``YAMLRocksDocument.anchors`` maps each anchor name to its defining YAMLRocksNodes."""
     anchors = load(ANCHORED).anchors
     assert set(anchors) == {"d"}
-    assert anchors["d"].value == {"retries": 3, "timeout": 30}
+    assert anchors["d"][0].value == {"retries": 3, "timeout": 30}
 
 
 def test_anchors_is_empty_without_anchors():
@@ -476,14 +480,14 @@ def test_anchors_includes_one_on_a_mapping_key():
     doc = load(b"&kanchor key: value\nother: &vanchor 1\n")
     assert set(doc.anchors) == {"kanchor", "vanchor"}
     # The key anchor's node is the key scalar itself.
-    assert doc.anchors["kanchor"].value == "key"
-    assert doc.anchors["kanchor"].anchor == "kanchor"
+    assert doc.anchors["kanchor"][0].value == "key"
+    assert doc.anchors["kanchor"][0].anchor == "kanchor"
 
 
 def test_aliases_of_a_key_anchor_are_found():
     """A key anchor's ``aliases`` list the ``*name`` nodes referencing it."""
     doc = load(b"&kanchor key: value\nuse: *kanchor\nalso: *kanchor\n")
-    assert len(doc.anchors["kanchor"].aliases) == 2
+    assert len(doc.anchors["kanchor"][0].aliases) == 2
 
 
 def test_alias_to_a_key_anchor_resolves():
@@ -662,13 +666,13 @@ def test_alias_made_of_an_anchored_mapping_key():
     doc = load(b"a: &x 1\n&y b: 2\nc: *y\n")
 
     with pytest.raises(ValueError, match="would remove anchor '&y'"):
-        doc.anchors["y"].make_alias("x")
+        doc.anchors["y"][0].make_alias("x")
 
     assert doc.to_yaml() == b"a: &x 1\n&y b: 2\nc: *y\n"
     assert set(doc.anchors) == {"x", "y"}
 
     doc = load(b"a: &x 1\n&y b: 2\n")
-    doc.anchors["y"].make_alias("x")
+    doc.anchors["y"][0].make_alias("x")
 
     assert doc.to_yaml() == b"a: &x 1\n*x : 2\n"
 
@@ -747,17 +751,16 @@ def test_refused_make_alias_keeps_the_node_tag():
         ),
     ],
 )
-def test_a_dangling_alias_going_away_does_not_hide_an_orphaned_one(src, edit):
-    """An edit that removes a dangling alias along with the anchor a survivor needs is refused."""
+def test_removing_a_redefinition_with_an_alias_inside_is_refused(src, edit):
+    """An edit removing a redefinition, alias inside and all, is refused while a later alias uses it."""
     doc = load(src)
-    # Dropping the first definition leaves the alias inside `a` dangling.
-    doc.node["p"].anchor = None
-    before = doc.to_yaml()
 
-    with pytest.raises(ValueError, match="would remove anchor '&x'"):
+    with pytest.raises(
+        ValueError, match=r"would remove anchor '&x'.*read an earlier '&x' instead"
+    ):
         edit(doc)
 
-    assert doc.to_yaml() == before
+    assert doc.to_yaml() == src
 
 
 def test_alias_to_ancestor_rejected_as_cycle():
@@ -962,22 +965,271 @@ def test_block_scalar_comment_goes_on_its_header_line(source, expected):
     assert yaml.safe_load(out) == yaml.safe_load(source)
 
 
+# -- Anchors: an edit never moves an alias to another definition --------------
+# An alias means the nearest `&name` before it. Removing or renaming that
+# definition does not only orphan the alias: with an earlier `&name` around, the
+# alias silently falls back to it and reads another value. Every guard below
+# refuses both, and a refusal leaves the document byte for byte as it was.
+
+REDEFINED = b"a: &x 1\nb: *x\nc: &x 2\nd: *x\n"
+
+
 @pytest.mark.parametrize(
     "edit",
     [
-        pytest.param(lambda doc: doc.__setitem__("a", 2), id="replace"),
-        pytest.param(lambda doc: doc.__delitem__("a"), id="delete"),
+        pytest.param(lambda doc: doc.__delitem__("c"), id="delete"),
+        pytest.param(lambda doc: doc.node["c"].make_alias("x"), id="make_alias"),
     ],
 )
-def test_an_alias_already_dangling_does_not_hide_a_new_one(edit):
-    """An edit that orphans an alias is refused even when another of that name already dangles."""
-    doc = load(b"p: &x 0\nbad: *x\na: {c: &x 1}\nb: *x\n")
-    # Dropping the first definition leaves `bad` without an anchor before it.
-    doc.node["p"].anchor = None
-    before = doc.to_yaml()
-    assert before == b"p: 0\nbad: *x\na: {c: &x 1}\nb: *x\n"
+def test_an_edit_removing_a_redefinition_a_later_alias_uses_is_refused(edit):
+    """Removing a redefinition a later alias uses is refused, though an earlier `&x` exists."""
+    doc = load(REDEFINED)
 
-    with pytest.raises(ValueError, match="would remove anchor '&x'"):
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"would remove anchor '&x', still referenced by an alias '\*x' at line 4, "
+            r"column 4; that alias would then read an earlier '&x' instead"
+        ),
+    ):
         edit(doc)
 
-    assert doc.to_yaml() == before
+    assert doc.to_yaml() == REDEFINED
+    assert doc["d"] == 2
+
+
+def test_replacing_a_value_holding_a_redefinition_a_later_alias_uses_is_refused():
+    """Replacing a value with a redefinition inside is refused while a later alias uses it."""
+    src = b"a: &x 1\nb: *x\nc: {k: &x 2}\nd: *x\n"
+    doc = load(src)
+
+    with pytest.raises(
+        ValueError, match="replacing this node would remove anchor '&x'"
+    ):
+        doc["c"] = 0
+
+    assert doc.to_yaml() == src
+    assert doc["d"] == 2
+
+
+def test_deleting_a_redefinition_no_later_alias_uses_is_allowed():
+    """Deleting a redefinition is allowed when no alias after it uses it."""
+    doc = load(b"a: &x 1\nb: *x\nc: &x 2\n")
+
+    del doc["c"]
+
+    assert doc.to_yaml() == b"a: &x 1\nb: *x\n"
+    assert yamlrocks.loads(doc.to_yaml()) == {"a": 1, "b": 1}
+
+
+def test_anchors_lists_every_definition_of_a_name_in_source_order():
+    """``anchors`` maps a name defined twice to both definitions, in source order."""
+    doc = load(b"a: &x 1\nb: *x\nc: &x 2\nd: &y 3\n")
+
+    anchors = doc.anchors
+
+    assert list(anchors) == ["x", "y"]
+    assert [node.value for node in anchors["x"]] == [1, 2]
+    assert [node.line for node in anchors["x"]] == [1, 3]
+    assert [node.value for node in anchors["y"]] == [3]
+
+
+def test_anchors_lists_a_nested_redefinition_after_the_one_around_it():
+    """A nested redefinition is listed after the outer one, though a later alias reads the outer."""
+    doc = load(b"a: &x [&x 1]\nb: *x\n")
+
+    assert [node.value for node in doc.anchors["x"]] == [[1], 1]
+    # The outer `&x` completes after the inner one, so it is the one in effect.
+    assert doc.node["b"].target.value == [1]
+
+
+@pytest.mark.parametrize(
+    ("name", "action"),
+    [
+        pytest.param("a", "renaming this node's anchor to '&a'", id="rename"),
+        pytest.param(None, "clearing this node's anchor", id="clear"),
+    ],
+)
+def test_changing_an_anchor_an_alias_uses_is_refused(name, action):
+    """Renaming or clearing an anchor an alias still uses is refused and names the alias."""
+    src = b"k: &x plain\nj: *x\n"
+    doc = load(src)
+
+    with pytest.raises(ValueError) as refused:
+        doc.node["k"].anchor = name
+
+    assert str(refused.value) == (
+        f"{action} would remove anchor '&x', still referenced by an alias '*x' at "
+        "line 2, column 4; the result would not re-parse. Remove or rewrite the "
+        "alias first."
+    )
+    assert doc.node["k"].anchor == "x"
+    assert doc.to_yaml() == src
+
+
+def test_renaming_an_anchor_a_merge_key_uses_is_refused():
+    """A merge key's ``<<: *x`` is an alias like any other: its anchor cannot be renamed away."""
+    src = b"base: &b {x: 1}\nuse:\n  <<: *b\n  y: 2\n"
+    doc = load(src)
+
+    with pytest.raises(ValueError, match=r"alias '\*b' at line 3, column 7"):
+        doc.node["base"].anchor = "c"
+
+    assert doc.to_yaml() == src
+
+
+@pytest.mark.parametrize("name", ["a", None], ids=["rename", "clear"])
+def test_changing_an_anchor_no_alias_uses_is_allowed(name):
+    """Renaming or clearing an anchor no alias uses goes through and reloads."""
+    doc = load(b"k: &x plain\nj: 1\n")
+
+    doc.node["k"].anchor = name
+
+    assert doc.node["k"].anchor == name
+    assert load(doc.to_yaml()).node["k"].anchor == name
+    assert yamlrocks.loads(doc.to_yaml()) == {"k": "plain", "j": 1}
+
+
+@pytest.mark.parametrize("name", ["q", None], ids=["rename", "clear"])
+def test_changing_an_anchor_an_alias_before_a_redefinition_uses_is_refused(name):
+    """An alias between two definitions means the first: changing that one is refused."""
+    src = b"p: &x 0\nbad: *x\na: {c: &x 1}\n"
+    doc = load(src)
+
+    with pytest.raises(
+        ValueError,
+        match=r"alias '\*x' at line 2, column 6; the result would not re-parse",
+    ):
+        doc.node["p"].anchor = name
+
+    assert doc.to_yaml() == src
+
+
+@pytest.mark.parametrize("name", ["q", None], ids=["rename", "clear"])
+def test_changing_an_anchor_only_aliases_after_a_redefinition_use_is_allowed(name):
+    """Aliases after a redefinition mean the redefinition, so the first definition can change."""
+    doc = load(b"p: &x 0\na: {c: &x 1}\nbad: *x\n")
+
+    doc.node["p"].anchor = name
+
+    assert load(doc.to_yaml()).node["p"].anchor == name
+    assert yamlrocks.loads(doc.to_yaml()) == {"p": 0, "a": {"c": 1}, "bad": 1}
+
+
+def test_setting_an_anchor_that_would_take_over_an_alias_is_refused():
+    """A new ``&x`` between an alias and the ``&x`` it means would capture it, so it is refused."""
+    # The first `&x` sits on a complex key, which the duplicate-name check
+    # cannot see, so this is the alias guard at work.
+    src = b"? &x [a]\n: 1\nm: 0\nb: *x\n"
+    doc = load(src)
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"setting anchor '&x' on this node would make the alias '\*x' at line 4, "
+            r"column 4 read this node instead of the earlier '&x' it reads now"
+        ),
+    ):
+        doc.node["m"].anchor = "x"
+
+    assert doc.node["m"].anchor is None
+    assert doc.to_yaml() == src
+
+
+def test_setting_an_anchor_name_already_defined_is_refused_before_it_can_capture():
+    """A plain ``&x`` defined earlier is caught by the duplicate-name rule first."""
+    src = b"a: &x 1\nm: 0\nb: *x\n"
+    doc = load(src)
+
+    with pytest.raises(ValueError, match="already used by another node"):
+        doc.node["m"].anchor = "x"
+
+    assert doc.to_yaml() == src
+
+
+def test_setting_an_anchor_on_an_alias_is_refused():
+    """An alias cannot carry an anchor (``&z *x`` is not YAML), so setting one is refused."""
+    src = b"a: &x 1\nb: *x\n"
+    doc = load(src)
+
+    with pytest.raises(
+        ValueError, match=r"cannot set anchor '&z' on an alias \('\*x'\)"
+    ):
+        doc.node["b"].anchor = "z"
+
+    assert doc.to_yaml() == src
+    assert doc.node["b"].anchor is None
+
+
+def test_an_empty_anchor_name_on_an_alias_is_refused_as_empty():
+    """An empty name on an alias gets the empty-name error, not the alias one."""
+    doc = load(b"a: &x 1\nb: *x\n")
+
+    with pytest.raises(ValueError, match="anchor name cannot be empty"):
+        doc.node["b"].anchor = ""
+
+
+def test_a_refused_make_alias_says_what_it_was_doing():
+    """A refused ``make_alias`` says it was making the node an alias, not replacing it."""
+    src = b"b: &y 2\na: &x 1\nc: *x\n"
+    doc = load(src)
+
+    with pytest.raises(
+        ValueError,
+        match=r"^making this node an alias would remove anchor '&x', still referenced",
+    ):
+        doc.node["a"].make_alias("y")
+
+    assert doc.to_yaml() == src
+
+
+def test_clearing_the_anchor_of_an_alias_changes_nothing():
+    """An alias has no anchor to clear, so setting ``None`` on one is a harmless no-op."""
+    src = b"a: &x 1\nb: *x\n"
+    doc = load(src)
+
+    doc.node["b"].anchor = None
+
+    assert doc.to_yaml() == src
+
+
+MANY_ANCHORS = (
+    b"defs:\n"
+    + b"".join(b"  - &a%d %d\n" % (i, i) for i in range(12))
+    + b"uses:\n"
+    + b"".join(b"  u%d: *a%d\n" % (i, i) for i in (7, 3, 11, 0, 5))
+)
+
+_REFUSE_IN_A_FRESH_PROCESS = """
+import sys
+import yamlrocks
+doc = yamlrocks.loads(sys.stdin.buffer.read(), option=yamlrocks.OPT_ROUND_TRIP)
+try:
+    del doc["defs"]
+except ValueError as err:
+    print(err)
+"""
+
+
+def test_a_refusal_names_the_first_alias_in_document_order_in_every_process():
+    """A refused delete names the first dangling alias in document order in every fresh process."""
+    # The old guard reported whichever alias a Rust hash map visited first,
+    # and Rust seeds its maps per process. The PYTHONHASHSEED values only make
+    # the runs differ on the Python side too.
+    messages = set()
+    for seed in ("0", "1", "2", "3", "random"):
+        result = subprocess.run(
+            [sys.executable, "-c", _REFUSE_IN_A_FRESH_PROCESS],
+            input=MANY_ANCHORS,
+            capture_output=True,
+            check=True,
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            timeout=60,
+        )
+        messages.add(result.stdout.decode().strip())
+
+    assert messages == {
+        "deleting this node would remove anchor '&a7', still referenced by an alias "
+        "'*a7' at line 15, column 7; the result would not re-parse. Remove or rewrite "
+        "the alias first."
+    }

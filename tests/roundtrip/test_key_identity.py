@@ -251,9 +251,9 @@ def test_an_alias_follows_the_node_its_anchor_is_on():
 
 
 def test_the_anchors_map_holds_the_anchored_node():
-    """`d.anchors["x"]` is the shadowed node carrying `&x`, and its aliases point back."""
+    """`d.anchors["x"][0]` is the shadowed node carrying `&x`, and its aliases point back."""
     doc = load(SHADOWED_ANCHOR)
-    anchored = doc.anchors["x"]
+    anchored = doc.anchors["x"][0]
     assert anchored.anchor == "x"
     assert anchored["v"].value == 1
     assert anchored.line == 1
@@ -279,10 +279,10 @@ def test_the_effective_entry_is_still_the_last_one():
 def test_a_handle_on_a_repeat_survives_renaming_another_repeat() -> None:
     """Renaming one repeat of a key leaves handles on another repeat on their own entry."""
     doc = load("&f a: &v {n: 1}\nb: x\n&l a: 2\n")
-    key = doc.anchors["f"]
-    value = doc.anchors["v"]
+    key = doc.anchors["f"][0]
+    value = doc.anchors["v"][0]
 
-    doc.anchors["l"].value = "c"
+    doc.anchors["l"][0].value = "c"
     assert key.value == "a"
     assert value["n"].value == 1
 
@@ -335,7 +335,7 @@ def test_an_empty_key_tagged_merge_is_the_key_merge() -> None:
 def test_an_anchor_under_an_empty_merge_key_is_reachable() -> None:
     """An anchored value under `? !!merge` resolves through the anchors to that value."""
     doc = load("? !!merge\n: &a [1]\nr: *a\n")
-    assert doc.anchors["a"].value == [1]
+    assert doc.anchors["a"][0].value == [1]
 
 
 # -- The literal key "<<" and a merge directive ----------------------------------
@@ -426,7 +426,7 @@ def test_a_new_merge_string_key_is_written_as_the_literal() -> None:
 def test_a_cursor_on_a_rewritten_key_goes_stale() -> None:
     """A key cursor whose key was rewritten never moves to another entry with the old key."""
     doc = load("1: first\n&k 0x1: second\n")
-    key = doc.anchors["k"]
+    key = doc.anchors["k"][0]
     key.value = 2
     assert doc.to_yaml() == b"1: first\n&k 2: second\n"
 
@@ -449,7 +449,7 @@ def test_a_handle_through_a_key_rewritten_elsewhere_goes_stale(
     doc = load(text)
     cursor = doc.node[key]
     view = doc[key]
-    doc.anchors["k"].value = "z"
+    doc.anchors["k"][0].value = "z"
 
     with pytest.raises(KeyError, match="stale node"):
         cursor["v"]
@@ -460,9 +460,9 @@ def test_a_handle_through_a_key_rewritten_elsewhere_goes_stale(
 def test_a_cursor_on_a_key_an_edit_wrote_never_moves_to_another() -> None:
     """Two keys an edit wrote stay apart, though neither has a source position."""
     doc = load("&x a: first\n&y b: second\n")
-    doc.anchors["x"].value = 1
-    doc.anchors["y"].value = 1
-    key = doc.anchors["y"]
+    doc.anchors["x"][0].value = 1
+    doc.anchors["y"][0].value = 1
+    key = doc.anchors["y"][0]
     key.value = 2
     assert doc.to_yaml() == b"&x 1: first\n&y 2: second\n"
 
@@ -474,8 +474,8 @@ def test_a_cursor_on_a_key_an_edit_wrote_never_moves_to_another() -> None:
 def test_handles_on_a_renamed_key_do_not_reach_a_new_key_of_its_old_name() -> None:
     """After a rename, handles taken through the old key do not land on a new key of that name."""
     doc = load("&a src: {v: old}\n")
-    doc.anchors["a"].value = "k"
-    key = doc.anchors["a"]
+    doc.anchors["a"][0].value = "k"
+    key = doc.anchors["a"][0]
     view = doc["k"]
     cursor = doc.node["k"]
 

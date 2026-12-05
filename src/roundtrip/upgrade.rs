@@ -272,7 +272,10 @@ impl Stamper {
         }
 
         if self.included_under.is_none() {
-            document.text.insert_str(0, "%YAML 1.2\n");
+            // A byte order mark stays the first thing in the stream.
+            document
+                .text
+                .insert_str(bom_length(&document.text), "%YAML 1.2\n");
             document.has_directives = true;
             self.changed = true;
         }
@@ -284,7 +287,9 @@ impl Stamper {
     /// one document's directives.
     fn text_directives(&mut self, text: &mut String, first_only: bool) -> bool {
         let mut found = false;
-        let mut line_start = 0;
+        // A byte order mark is not part of the first line's content, so a
+        // `%YAML` right after one still starts that line.
+        let mut line_start = bom_length(text);
         while line_start < text.len() {
             let rest = &text[line_start..];
             let content_len = rest.find(['\n', '\r']).unwrap_or(rest.len());
@@ -310,6 +315,15 @@ impl Stamper {
             line_start += line_length(&text[line_start..]);
         }
         found
+    }
+}
+
+/// The length of the byte order mark that opens `text`, if it has one.
+fn bom_length(text: &str) -> usize {
+    if text.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
     }
 }
 

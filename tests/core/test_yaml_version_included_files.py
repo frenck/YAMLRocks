@@ -150,15 +150,16 @@ def test_a_value_written_into_an_included_file_is_quoted_for_that_file(tmp_path,
     assert yamlrocks.loads(child.read_bytes()) == {"mode": value}
 
 
-def test_upgrade_restamps_an_included_file_without_a_root(tmp_path):
+@pytest.mark.parametrize("bom", [b"", "\ufeff".encode()], ids=["plain", "bom"])
+def test_upgrade_restamps_an_included_file_without_a_root(tmp_path, bom):
     """An included file of only directives and markers is restamped too."""
     root = tmp_path / "root.yaml"
     child = tmp_path / "child.yaml"
     root.write_bytes(b"%YAML 1.2\n---\nv: !include child.yaml\n")
-    child.write_bytes(b"%YAML 1.1 # keep\n---\n...\n%YAML 1.1\n---\n")
+    child.write_bytes(bom + b"%YAML 1.1 # keep\n---\n...\n%YAML 1.1\n---\n")
 
     assert _upgrade_and_save(root) == [str(child)]
-    assert child.read_bytes() == b"%YAML 1.2 # keep\n---\n...\n%YAML 1.2\n---\n"
+    assert child.read_bytes() == bom + b"%YAML 1.2 # keep\n---\n...\n%YAML 1.2\n---\n"
 
 
 def test_upgrade_keeps_a_big_octal_an_integer_in_an_unstamped_file(tmp_path):

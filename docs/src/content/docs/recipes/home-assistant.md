@@ -244,7 +244,9 @@ that have no single file to go to, which are refused rather than guessed.
 To see what would change without touching disk, use
 `yamlrocks.dump_includes_map(doc)`, which returns a `{path: bytes}` dict with the
 contents of every included file, edited or not (the root file is not in it).
-Compare it with the files on disk to see what an edit changes.
+Compare it with the files on disk to see what an edit changes. That holds
+as long as nothing else wrote to those files since the load: an unedited file
+comes back as the bytes read at load time, not as what is on disk now.
 `yamlrocks.dump_includes(doc, include_dir=workdir)` performs the
 same write as `save()` when you want to target an explicit directory.
 :::

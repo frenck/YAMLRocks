@@ -110,6 +110,7 @@ impl TagPolicy<'_, '_> {
             .filter(|registry| !registry.is_empty())
             .map(|registry| RegistryLookup {
                 registry: registry.clone().unbind(),
+                failure: std::sync::Mutex::new(None),
             })
     }
 
@@ -136,13 +137,47 @@ impl TagPolicy<'_, '_> {
 /// never pays for it.
 pub struct RegistryLookup {
     registry: Py<PyDict>,
+    /// The first error a lookup raised. The decoder cannot raise one itself,
+    /// so it is kept here for [`raise_lookup_failure`] once the decoder is
+    /// done. Kept rather than retried: a registry key with an `__eq__` that
+    /// raises once, or a `KeyboardInterrupt`, must not be lost when a later
+    /// lookup happens to succeed.
+    failure: std::sync::Mutex<Option<PyErr>>,
 }
 
 impl TagLookup for RegistryLookup {
     fn handles(&self, tag: &str) -> bool {
-        // A failing lookup counts as handled: the node is then left for the
-        // conversion, whose own lookup raises the same error.
-        Python::attach(|py| self.registry.bind(py).contains(tag).unwrap_or(true))
+        Python::attach(|py| match self.registry.bind(py).contains(tag) {
+            Ok(handled) => handled,
+            Err(error) => {
+                let mut failure = self
+                    .failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                failure.get_or_insert(error);
+
+                // The answer no longer matters: the load raises the error.
+                true
+            }
+        })
+    }
+}
+
+/// Raise the first error a `tags` registry lookup hit while the decoder or a
+/// duplicate-key check asked it about a tag, if any.
+pub fn raise_lookup_failure(lookup: Option<&RegistryLookup>) -> PyResult<()> {
+    let Some(lookup) = lookup else {
+        return Ok(());
+    };
+
+    let failure = lookup
+        .failure
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 

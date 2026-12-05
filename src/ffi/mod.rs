@@ -401,23 +401,30 @@ pub fn loads(
         duplicate_keys: dup_warn,
         yaml_1_1: yaml_11_warn,
     };
-    let (documents, warnings) = py
-        .detach(|| {
-            decode::decode_collecting(
-                &input,
-                options_schema,
-                dup_error,
-                reject_complex_keys,
-                resolve_timestamps,
-                // `loads` returns one document. PyYAML's `safe_load` raises on a
-                // stream with more, so compat mode does too rather than silently
-                // dropping the rest.
-                pyyaml_compat,
-                warn,
-                handled_tags,
-            )
-        })
-        .map_err(|e| errors::decode_error(py, &e, None))?;
+    let decoded = py.detach(|| {
+        decode::decode_collecting(
+            &input,
+            options_schema,
+            dup_error,
+            reject_complex_keys,
+            resolve_timestamps,
+            // `loads` returns one document. PyYAML's `safe_load` raises on a
+            // stream with more, so compat mode does too rather than silently
+            // dropping the rest.
+            pyyaml_compat,
+            warn,
+            handled_tags,
+        )
+    });
+    if let Err(error) = convert::raise_lookup_failure(registry_lookup.as_ref()) {
+        if let Ok((documents, _)) = decoded {
+            documents
+                .into_iter()
+                .for_each(crate::stack::drop_value_tree);
+        }
+        return Err(error);
+    }
+    let (documents, warnings) = decoded.map_err(|e| errors::decode_error(py, &e, None))?;
     for warning in &warnings {
         errors::log_warning(py, warning);
     }
@@ -557,15 +564,23 @@ pub fn loads_all(
         let registry_lookup = tag_policy.registry_lookup();
         let handled = tag_policy.handled_tags(registry_lookup.as_ref());
         if dup_error {
-            composer::check_duplicate_keys(&nodes, options_schema, annotated_timestamps, handled)
-                .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
-        } else if dup_warn {
-            for warning in composer::collect_duplicate_keys(
+            let checked = composer::check_duplicate_keys(
                 &nodes,
                 options_schema,
                 annotated_timestamps,
                 handled,
-            ) {
+            );
+            convert::raise_lookup_failure(registry_lookup.as_ref())?;
+            checked.map_err(|e| errors::duplicate_key_error(py, &e, None))?;
+        } else if dup_warn {
+            let warnings = composer::collect_duplicate_keys(
+                &nodes,
+                options_schema,
+                annotated_timestamps,
+                handled,
+            );
+            convert::raise_lookup_failure(registry_lookup.as_ref())?;
+            for warning in warnings {
                 errors::log_warning(py, &warning);
             }
         }
@@ -599,20 +614,27 @@ pub fn loads_all(
     let registry_lookup = tag_policy.registry_lookup();
     let handled_tags = tag_policy.handled_tags(registry_lookup.as_ref());
     // GIL-free scan/parse/resolve (see `loads`); materialization below re-takes it.
-    let (documents, warnings) = py
-        .detach(|| {
-            decode::decode_collecting(
-                &input,
-                options_schema,
-                dup_error,
-                reject_complex_keys,
-                resolve_timestamps,
-                false,
-                warn,
-                handled_tags,
-            )
-        })
-        .map_err(|e| errors::decode_error(py, &e, None))?;
+    let decoded = py.detach(|| {
+        decode::decode_collecting(
+            &input,
+            options_schema,
+            dup_error,
+            reject_complex_keys,
+            resolve_timestamps,
+            false,
+            warn,
+            handled_tags,
+        )
+    });
+    if let Err(error) = convert::raise_lookup_failure(registry_lookup.as_ref()) {
+        if let Ok((documents, _)) = decoded {
+            documents
+                .into_iter()
+                .for_each(crate::stack::drop_value_tree);
+        }
+        return Err(error);
+    }
+    let (documents, warnings) = decoded.map_err(|e| errors::decode_error(py, &e, None))?;
     for warning in &warnings {
         errors::log_warning(py, warning);
     }
@@ -1487,15 +1509,23 @@ fn loads_via_ast(
     let registry_lookup = convert.tag_policy.registry_lookup();
     let handled = convert.tag_policy.handled_tags(registry_lookup.as_ref());
     if dup_error {
-        composer::check_duplicate_keys(&nodes, convert.options_schema, resolve_timestamps, handled)
-            .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
-    } else if dup_warn {
-        for warning in composer::collect_duplicate_keys(
+        let checked = composer::check_duplicate_keys(
             &nodes,
             convert.options_schema,
             resolve_timestamps,
             handled,
-        ) {
+        );
+        convert::raise_lookup_failure(registry_lookup.as_ref())?;
+        checked.map_err(|e| errors::duplicate_key_error(py, &e, None))?;
+    } else if dup_warn {
+        let warnings = composer::collect_duplicate_keys(
+            &nodes,
+            convert.options_schema,
+            resolve_timestamps,
+            handled,
+        );
+        convert::raise_lookup_failure(registry_lookup.as_ref())?;
+        for warning in warnings {
             errors::log_warning(py, &warning);
         }
     }

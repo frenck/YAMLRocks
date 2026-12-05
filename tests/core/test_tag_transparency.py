@@ -356,3 +356,38 @@ def test_block_collection_under_properties_in_key_position(source, path, tmp_pat
     assert str(error.value) == (
         "a block collection cannot be a mapping key at line 3, column 3"
     )
+
+
+class _FlakyTagKey:
+    """A `tags` registry key that matches `!t` by hash, and whose first comparison raises."""
+
+    def __init__(self):
+        self.comparisons = 0
+
+    def __hash__(self):
+        return hash("!t")
+
+    def __eq__(self, other):
+        self.comparisons += 1
+        if self.comparisons == 1:
+            msg = "registry lookup failed"
+            raise RuntimeError(msg)
+        return False
+
+
+@pytest.mark.parametrize("path", DATA_PATHS)
+@pytest.mark.parametrize(
+    ("source", "option"),
+    [
+        ("<<: !t {a: 1}\nb: 2\n", 0),
+        ("!t a: 1\na: 2\n", yamlrocks.OPT_DUPLICATE_KEYS_ERROR),
+        ("!t a: 1\na: 2\n", yamlrocks.OPT_DUPLICATE_KEYS_WARN),
+    ],
+    ids=["merge", "duplicate-error", "duplicate-warn"],
+)
+def test_a_failing_registry_lookup_is_raised(source, option, path, tmp_path):
+    """An error from a `tags` registry lookup is raised, even when a later lookup succeeds."""
+    tags = {_FlakyTagKey(): str}
+
+    with pytest.raises(RuntimeError, match="registry lookup failed"):
+        LOAD_PATHS[path](source, option, tmp_path, tags=tags)

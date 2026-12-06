@@ -38,6 +38,12 @@ the same key, the file sorted later wins. This is a cross-file override, so
 not turn it into an error. Keep keys unique across a merged directory, or rely on
 the documented last-file-wins rule deliberately.
 
+A directive goes where a value goes, never in a mapping key. A key such as
+`!include leaf.yaml : 1` raises `YAMLRocksIncludeError`, with the file, line and
+column, rather than loading the key `leaf.yaml`. So does an alias in a key that
+stands for a directive (`*x : 1` after `a: &x !include leaf.yaml`). The same holds
+for `!secret` and `!env_var` when `OPT_SECRETS` or `OPT_ENV_VAR` resolves them.
+
 ## Reading a split configuration
 
 The example below is fully runnable: it builds a small configuration tree in a
@@ -317,10 +323,28 @@ Some edits have no single file to go to. A key added to or removed from an
 `!include_dir_named` directory would mean creating or deleting a file. An entry
 added to or removed from an `!include_dir_list` would move documents between
 files. A key or entry added to a merged directory could go into any of its files.
-And a directory value replaced as a whole cannot be split over its files. YAMLRocks
-does not guess: `save()`, `dump_includes()` and `dump_includes_map()` raise
-`YAMLRocksIncludeError`, naming the directory, before anything is written. The
-root document still emits the directive, so `to_yaml()` keeps working.
+YAMLRocks does not guess: `save()`, `dump_includes()` and `dump_includes_map()`
+raise `YAMLRocksIncludeError`, naming the directory, before anything is written.
+The root document still emits the directive, so `to_yaml()` keeps working.
+
+Replacing the whole value of a directory include is a different edit, and it works
+the way replacing any `!include` does: the new value is written inline, in place
+of the directive, in the file that holds it. The directive is gone, and the files
+the directory holds are left as they are, no longer part of the configuration.
+
+```python
+doc["light"] = {"porch": {"brightness": 10}}
+
+written = doc.save()
+# ['.../configuration.yaml']
+
+assert open(os.path.join(config, "configuration.yaml"), "rb").read() == (
+    b"light:\n  porch:\n    brightness: 10\n"
+)
+assert open(os.path.join(config, "lights", "porch.yaml"), "rb").read() == (
+    b"brightness: 40\n"
+)
+```
 
 ## A note on absolute paths
 

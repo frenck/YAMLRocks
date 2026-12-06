@@ -8,6 +8,7 @@ use super::ast::{YamlNode, YamlNodeKind};
 use super::document::{
     head_comment_text, head_scope_of_first_key, head_scope_of_item, node_style_name, HeadScope,
 };
+use super::emit::written_comments;
 use super::value::{is_ast_merge_key, is_written_merge_key, node_to_python_with};
 use crate::resolver::Schema;
 
@@ -59,7 +60,12 @@ pub fn snapshot(
         resolve_timestamps,
         anchors: build_anchor_map(std::slice::from_ref(root)),
     };
-    walk.node(root, head_comment_text(root, HeadScope::All), false, false)
+    walk.node(
+        root,
+        head_comment_text(written_comments(root), HeadScope::All),
+        false,
+        false,
+    )
 }
 
 /// The fixed inputs of one snapshot walk.
@@ -91,7 +97,8 @@ impl Walk<'_, '_> {
                     let children = items
                         .iter()
                         .map(|item| {
-                            let before = head_comment_text(item, head_scope_of_item(item));
+                            let before =
+                                head_comment_text(written_comments(item), head_scope_of_item(item));
                             self.node(item, before, true, false)
                         })
                         .collect::<PyResult<Vec<_>>>()?;
@@ -106,13 +113,13 @@ impl Walk<'_, '_> {
                             // comments are stored on the mapping itself.
                             let entry_before = if index == 0 {
                                 head_comment_text(
-                                    node,
+                                    &node.comments,
                                     head_scope_of_first_key(node, is_sequence_item),
                                 )
                             } else {
-                                head_comment_text(key, HeadScope::All)
+                                head_comment_text(&key.comments, HeadScope::All)
                             };
-                            let key_before = head_comment_text(key, HeadScope::All);
+                            let key_before = head_comment_text(&key.comments, HeadScope::All);
                             Ok((
                                 self.node(key, key_before, false, true)?,
                                 self.node(value, entry_before, false, false)?,
@@ -139,12 +146,12 @@ impl Walk<'_, '_> {
                     kind,
                     value,
                     style: node_style_name(node),
-                    tag: node.tag.as_deref().map(str::to_owned),
+                    tag: node.written_tag().map(str::to_owned),
                     anchor: node.anchor.clone(),
-                    comment: node.comments.inline.clone(),
+                    comment: written_comments(node).inline.clone(),
                     comment_before,
-                    comment_after: (!node.comments.foot.is_empty())
-                        .then(|| node.comments.foot.join("\n")),
+                    comment_after: (!written_comments(node).foot.is_empty())
+                        .then(|| written_comments(node).foot.join("\n")),
                     is_merge_key: if is_key {
                         is_ast_merge_key(node, &self.anchors)
                     } else {

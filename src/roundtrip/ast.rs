@@ -175,6 +175,17 @@ impl YamlNode {
         self.comments.modified = true;
     }
 
+    /// The tag written on this node in the file that holds it, as spelled
+    /// there. For a node a directive resolved to (`!include*`, `!secret`,
+    /// `!env_var`) that is the directive's tag: the content's own tag is
+    /// written in the file the directive reads.
+    pub fn written_tag(&self) -> Option<&str> {
+        match &self.source {
+            Some(source) => Some(&source.tag),
+            None => self.tag.as_deref(),
+        }
+    }
+
     /// The tag that produced this node, for provenance. A config-tag directive
     /// (`!secret`/`!env_var`/`!include*`, recorded by include resolution) takes
     /// priority; otherwise the node's own *custom* application tag (`!mytag`).
@@ -628,15 +639,6 @@ impl IncludeSource {
         }
     }
 
-    /// The files this source read, to keep up to date as the directory's
-    /// content is edited. See [`directory`](Self::directory).
-    pub fn directory_mut(&mut self) -> Option<&mut IncludedDirectory> {
-        match self.included.as_deref_mut()? {
-            Included::Directory(directory) => Some(directory),
-            Included::File(_) => None,
-        }
-    }
-
     /// The directory include that read the node's content: this source
     /// itself, or the one at the end of its chain (`!include mid.yaml`, where
     /// `mid.yaml` is `!include_dir_named d`). See
@@ -831,11 +833,6 @@ impl IncludedDirectory {
     /// it, so the content can no longer be written back.
     pub fn note_added(&mut self) {
         self.change.get_or_insert(DirectoryChange::Added);
-    }
-
-    /// Note that the whole of the directory's content was replaced.
-    pub fn note_replaced(&mut self) {
-        self.change.get_or_insert(DirectoryChange::Replaced);
     }
 
     /// Note that the entries at `positions`, in ascending order, were removed

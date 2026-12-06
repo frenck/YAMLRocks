@@ -268,6 +268,37 @@ def test_setting_comment_before_keeps_an_item_interior_comment():
     assert doc.to_yaml() == b"# section\n- # inline\n  # below\n  value\n- x\n"
 
 
+@pytest.mark.parametrize(
+    ("src", "path", "attribute"),
+    [
+        (
+            "parent: # note\n  # leading\n  first:   1\n",
+            ("parent", "first"),
+            "comment_before",
+        ),
+        ("- # dash\n  # below\n  k:   1\n", (0, "k"), "comment_before"),
+        ("- 0\n# above\n- # dash\n  # below\n  v\n", (1,), "comment_before"),
+        ("a:   1    #   note\n", ("a",), "comment"),
+        ("a:\n  b:   1\n  # foot\nc: 2\n", ("a",), "comment_after"),
+    ],
+    ids=["key line comment", "below a dash", "above a dash", "inline", "foot"],
+)
+def test_setting_a_comment_to_its_own_value_leaves_the_file_alone(
+    tmp_path, src, path, attribute
+):
+    """Assigning a comment the value it reads is no edit: save() writes nothing."""
+    (tmp_path / "doc.yaml").write_bytes(src.encode())
+    doc = yamlrocks.load(tmp_path / "doc.yaml", option=RT)
+    node = doc.node
+    for step in path:
+        node = node[step]
+
+    setattr(node, attribute, getattr(node, attribute))
+
+    assert doc.save() == []
+    assert doc.to_yaml() == src.encode()
+
+
 def test_comment_before_round_trips_through_the_api():
     """Reading ``comment_before`` and writing it back changes nothing."""
     src = b"- a\n# above\n- # inline\n  # below\n  value\n"

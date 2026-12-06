@@ -849,6 +849,16 @@ fn mark_dash_pad(node: &mut YamlNode, dash_span: Span) {
     }
 }
 
+/// The spaces between a mapping key's `:` and its value written on the same
+/// line, read from the source between the key's end, `key_end`, and the
+/// value's start, `value_start` (both byte offsets into `input`). `None`
+/// when that text holds no `:` to measure from.
+fn pad_after_colon(input: &str, key_end: usize, value_start: usize) -> Option<u32> {
+    let between = input.get(key_end..value_start)?;
+    let colon = between.find(':')?;
+    u32::try_from(between.len() - colon - 1).ok()
+}
+
 /// Count the blank source lines strictly between `prev` and `block_start`.
 fn blanks_between(
     blank_lines: &std::collections::HashSet<u32>,
@@ -1032,21 +1042,24 @@ fn visit_for_comments_inner(
             for (key, val) in pairs.iter_mut() {
                 let key_end = visit_for_comments(key, context, state, false, Intro::None);
                 // Padding between the key's `:` and an inline value sharing its
-                // line (`example:      true`). The colon sits just past the key,
-                // so the gap is the value column minus the key end, less one.
-                // Restricted to a plain scalar key (its end column equals its
-                // source width, with no quotes or escapes to throw off the math)
+                // line (`example:      true`). Measured from the colon itself,
+                // not from the key's end: `key : value` has a space in front of
+                // its colon, which the emitter does not write, and counting it
+                // after the colon would move it there. Restricted to a scalar key
                 // whose value carries no anchor or tag (those are emitted between
-                // the colon and the value, overcounting `val.span.column`).
-                let (key_end_line, key_end_col) = key_end;
-                let plain_key = matches!(&key.kind, YamlNodeKind::Scalar(_, ScalarStyle::Plain));
-                if plain_key
+                // the colon and the value, overcounting the gap).
+                let (key_end_line, _) = key_end;
+                let scalar_key = matches!(&key.kind, YamlNodeKind::Scalar(..));
+                if scalar_key
                     && key_end_line == val.span.line
-                    && val.span.column > key_end_col
                     && val.anchor.is_none()
                     && val.tag.is_none()
                 {
-                    val.comments.value_pad = val.span.column - key_end_col - 1;
+                    if let Some(pad) =
+                        pad_after_colon(context.input, key.end_offset, val.span.offset)
+                    {
+                        val.comments.value_pad = pad;
+                    }
                 }
                 // An explicit key (`? key`) carries its `:` on a line of its own,
                 // which the key's end position does not locate, and a flow mapping

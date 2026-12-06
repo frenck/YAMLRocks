@@ -2464,7 +2464,7 @@ fn node_has_comments(node: &YamlNode) -> bool {
 /// directive resolved to holds the comments of the file it was read from:
 /// they are written back with that file, so here it has the directive's own,
 /// the ones around it in this file.
-fn written_comments(node: &YamlNode) -> &Comments {
+pub(crate) fn written_comments(node: &YamlNode) -> &Comments {
     static NONE: LazyLock<Comments> = LazyLock::new(Comments::default);
 
     match &node.source {

@@ -667,6 +667,14 @@ the tree. See the [round-trip guide](/guides/round-trip/#the-node-cursor-comment
 | `detach()`         | Replace an alias with an independent deep copy (a new `YAMLRocksNode`). Raises on a non-alias, or a copy too big or deep.   |
 | `__getitem__(key)` | Index a child, returning a `YAMLRocksNode`. Follows aliases and merge keys; a negative index counts from the end.           |
 
+On a node a directive resolved to (`!include*`, `!secret`, `!env_var`), `comment`,
+`comment_before`, `comment_after`, and `tag` belong to the directive, in the file
+that holds it: `tag` is the directive's tag, such as `!include`, and a comment you
+set is written on the directive's line. The comments and tag inside the included
+file stay there. A directive is a single line, so it takes a `comment_after` only
+as the root of a document in its own file: the root file, or a file an
+`!include_dir_*` directive reads.
+
 ```python
 import yamlrocks
 

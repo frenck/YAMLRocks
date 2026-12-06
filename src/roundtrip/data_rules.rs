@@ -54,6 +54,17 @@ pub(crate) struct DataReading {
     /// an alias must use what the alias meant when it was read, not what its
     /// name means now.
     aliases: HashMap<usize, Measure>,
+    /// The nodes each anchored collection of the current document expands
+    /// to, by its source offset, counted when its anchor was defined. An
+    /// anchor around it counts it from here instead of walking it again, so
+    /// anchors nested inside one another cost one walk in all, not one per
+    /// level.
+    ///
+    /// Collections that start at one offset are nested in one another, and
+    /// the outer one is defined last, so the entry a walk finds is the one for
+    /// the node it reached: a walk that could reach the inner one stops at the
+    /// outer one first.
+    collections: HashMap<usize, usize>,
     /// The nodes every alias read so far expands to, over the whole stream.
     /// The decoder charges this one budget for every document, so this does
     /// too.
@@ -74,6 +85,7 @@ impl DataReading {
     pub(crate) fn start_document(&mut self) {
         self.anchors.clear();
         self.aliases.clear();
+        self.collections.clear();
     }
 
     /// Record `node`, just composed with the anchor `name`, as what that name
@@ -83,6 +95,9 @@ impl DataReading {
             nodes: self.count_nodes(node),
             collection: self.collection(node),
         };
+        if measure.collection.is_some() {
+            self.collections.insert(node.span.offset, measure.nodes);
+        }
         self.anchors.insert(name.to_owned(), measure);
     }
 
@@ -130,10 +145,10 @@ impl DataReading {
             let children: usize = match &node.kind {
                 YamlNodeKind::Mapping(pairs) => pairs
                     .iter()
-                    .map(|(key, value)| self.count_nodes(key) + self.count_nodes(value))
+                    .map(|(key, value)| self.count_child(key) + self.count_child(value))
                     .sum(),
                 YamlNodeKind::Sequence(items) => {
-                    items.iter().map(|item| self.count_nodes(item)).sum()
+                    items.iter().map(|item| self.count_child(item)).sum()
                 }
                 _ => 0,
             };
@@ -143,6 +158,18 @@ impl DataReading {
                 + usize::from(is_written_merge_key(node))
                 + children
         })
+    }
+
+    /// [`DataReading::count_nodes`] for a node inside the one being counted:
+    /// an anchored collection was counted when its anchor was defined.
+    fn count_child(&self, node: &YamlNode) -> usize {
+        let counted = match &node.kind {
+            YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) if node.anchor.is_some() => {
+                self.collections.get(&node.span.offset).copied()
+            }
+            _ => None,
+        };
+        counted.unwrap_or_else(|| self.count_nodes(node))
     }
 
     /// The collection `node` is as a key, if it is one, whatever its tag: the

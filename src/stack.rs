@@ -144,6 +144,8 @@ fn musl_growable_stack() -> Option<(usize, usize)> {
     Some((top.saturating_sub(reserved), top))
 }
 
+use std::sync::Arc;
+
 use crate::decode::Value;
 
 /// Drop a [`Value`] tree iteratively, never recursing.
@@ -156,11 +158,14 @@ use crate::decode::Value;
 /// of depth. Call it wherever an owned deep tree would otherwise drop on the
 /// stack (the build paths grow the stack on demand via [`guard`], but a drop
 /// happens after those return).
+///
+/// A shared node (an anchor and its aliases) is walked into only by the last
+/// hold on it; any other just lets go of its hold.
 pub(crate) fn drop_value_tree(value: Value<'_>) {
     // A scalar drops shallowly as it is, with no work list to allocate.
     if !matches!(
         value,
-        Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(..)
+        Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(..) | Value::Shared(_)
     ) {
         return;
     }
@@ -179,6 +184,11 @@ pub(crate) fn drop_value_tree(value: Value<'_>) {
                 }
             }
             Value::Tagged(_, inner) => work.push(*inner),
+            Value::Shared(shared) => {
+                if let Ok(shared) = Arc::try_unwrap(shared) {
+                    work.push(shared.into_inner());
+                }
+            }
             // A leaf (scalar/null/bool/int/float): its shell drops shallowly here.
             _ => {}
         }
@@ -220,6 +230,9 @@ fn release<const N: usize>(held: [&mut Value<'_>; N]) {
 /// ([`guard`]); a scalar is a leaf and copies without the check. The checks
 /// make it slower than the derived `clone`, so callers keep that one for a
 /// tree they know to be shallow.
+///
+/// A shared node (an anchor and its aliases) is not copied: the copy shares
+/// it too.
 pub(crate) fn clone_value_tree<'input>(value: &Value<'input>) -> Value<'input> {
     match value {
         Value::Sequence(items) => {
@@ -235,6 +248,32 @@ pub(crate) fn clone_value_tree<'input>(value: &Value<'input>) -> Value<'input> {
         }),
         Value::Tagged(tag, inner) => {
             guard(|| Value::Tagged(tag.clone(), Box::new(clone_value_tree(inner))))
+        }
+        leaf => leaf.clone(),
+    }
+}
+
+/// Deep-copy a [`Value`] tree like [`clone_value_tree`], but with each shared
+/// node (an anchor and its aliases) written out in full as a copy of its own,
+/// for code written for trees built from Python, which hold none: the fast
+/// emitter. The copy can be as large as the aliases expand to, which the
+/// decoder's node budget bounds.
+pub(crate) fn expand_value_tree<'input>(value: &Value<'input>) -> Value<'input> {
+    match value {
+        Value::Shared(shared) => expand_value_tree(shared.value()),
+        Value::Sequence(items) => {
+            guard(|| Value::Sequence(items.iter().map(expand_value_tree).collect()))
+        }
+        Value::Mapping(pairs) => guard(|| {
+            Value::Mapping(
+                pairs
+                    .iter()
+                    .map(|(key, val)| (expand_value_tree(key), expand_value_tree(val)))
+                    .collect(),
+            )
+        }),
+        Value::Tagged(tag, inner) => {
+            guard(|| Value::Tagged(tag.clone(), Box::new(expand_value_tree(inner))))
         }
         leaf => leaf.clone(),
     }

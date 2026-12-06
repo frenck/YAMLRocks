@@ -22,6 +22,7 @@
 mod tests;
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::parser::{
     expand_tag, node_start, Event, EventKind, NodeProperties, ParseOptions, Parser, TagHandles,
@@ -92,7 +93,7 @@ pub(crate) fn decode_collecting<'input>(
         Ok(mut documents) => {
             // The merge post-pass walks the whole tree; skip it unless a `<<`
             // was seen.
-            if decoder.saw_merge {
+            if decoder.merge_markers > 0 {
                 for document in &mut documents {
                     apply_merge_keys(document, handled_tags);
                 }
@@ -176,8 +177,10 @@ struct Decoder<'input, 'tags> {
     signing: KeySigning<'tags>,
     /// Non-fatal diagnostics, for the caller to log.
     warnings: Vec<String>,
-    /// Whether a merge key turned up, so the merge post-pass has work to do.
-    saw_merge: bool,
+    /// How many merge key markers turned up, made from a `<<` or brought in
+    /// by an alias, so the merge post-pass has work to do when there are
+    /// any, and an anchor can tell whether its node holds one.
+    merge_markers: usize,
     /// How many nodes deep the decoder is, to grow the native stack in time.
     depth: usize,
     /// How many nodes alias expansion has added, held to [`MAX_NODES`].
@@ -194,7 +197,7 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
             tag_handles: TagHandles::new(),
             signing: KeySigning::new(rules.keys.checks_duplicates(), handled_tags),
             warnings: Vec::new(),
-            saw_merge: false,
+            merge_markers: 0,
             depth: 0,
             nodes: 0,
         }
@@ -310,7 +313,8 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
 
     fn decode_node_inner(&mut self, event: Event<'input>) -> Result<Node<'input>, DecodeError> {
         let span = event.span;
-        let (node, anchor) = match event.kind {
+        let merge_markers = self.merge_markers;
+        let (mut node, anchor) = match event.kind {
             EventKind::Scalar {
                 value,
                 style,
@@ -355,9 +359,12 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
         };
 
         // An anchor binds once its node is complete, so a collection cannot
-        // hold an alias to itself.
+        // hold an alias to itself. The node moves into a shared node, which
+        // the tree and the anchor table both hold, so nothing is copied.
         if let Some(anchor) = anchor {
-            self.anchors.bind(anchor, &node.value);
+            let has_merge = self.merge_markers != merge_markers;
+            let value = std::mem::replace(&mut node.value, Value::Null);
+            node.value = self.anchors.bind(anchor, value, has_merge);
         }
         Ok(node)
     }
@@ -386,9 +393,14 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
         tag: Option<&str>,
         span: Span,
     ) -> Value<'input> {
+        let mut is_merge_key = false;
         if text.is_empty() && style == ScalarStyle::Plain {
             return match tag {
-                Some(tag) => tagged_empty_node(self.rules.schema, tag, &mut self.saw_merge),
+                Some(tag) => {
+                    let value = tagged_empty_node(self.rules.schema, tag, &mut is_merge_key);
+                    self.merge_markers += usize::from(is_merge_key);
+                    value
+                }
                 None => Value::Null,
             };
         }
@@ -400,28 +412,33 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
                 self.warnings.push(warning);
             }
         }
-        resolve_scalar(
+        let value = resolve_scalar(
             self.rules.schema,
             self.rules.resolve_timestamps,
             text,
             style,
             tag,
-            &mut self.saw_merge,
-        )
+            &mut is_merge_key,
+        );
+        self.merge_markers += usize::from(is_merge_key);
+        value
     }
 
-    /// A copy of the node an alias names, charged to the node budget before
-    /// it is made, so an alias bomb is refused without allocating it.
+    /// The node an alias names, shared. It is charged to the node budget for
+    /// every node it expands to, so an alias bomb is refused all the same.
     fn alias(&mut self, name: &str, span: Span) -> Result<Node<'input>, DecodeError> {
-        let Some(size) = self.anchors.size(name) else {
+        let Some(shared) = self.anchors.get(name) else {
             return Err(unknown_alias(name, span));
         };
 
-        self.nodes = self.nodes.saturating_add(size);
+        self.nodes = self.nodes.saturating_add(shared.nodes());
         if self.nodes > MAX_NODES {
             return Err(too_many_nodes(span));
         }
-        let value = self.anchors.copy(name).expect("anchor present");
+        // The node's merge key markers now turn up here too, for the anchors
+        // around the alias to see.
+        self.merge_markers += usize::from(shared.has_merge());
+        let value = Value::Shared(Arc::clone(shared));
         Ok(self.signing.node(value))
     }
 

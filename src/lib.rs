@@ -73,7 +73,11 @@ pub mod fuzz {
             if let Ok(documents) = loads_decode(input, schema) {
                 let options = EmitOptions::default();
                 for document in &documents {
-                    let _ = encode(document, &options);
+                    // The emitter takes trees built from Python, which share
+                    // no node, so the aliases are written out first.
+                    let expanded = crate::stack::expand_value_tree(document);
+                    let _ = encode(&expanded, &options);
+                    crate::stack::drop_value_tree(expanded);
                 }
             }
         }
@@ -690,7 +694,7 @@ pub mod fuzz {
     fn tags_fast_emittable(value: &crate::decode::Value<'_>) -> bool {
         use crate::decode::Value::{Mapping, Sequence, Tagged};
 
-        match value {
+        match value.resolved() {
             Tagged(tag, inner) => {
                 crate::encode::emittable_tag(tag).is_ok() && tags_fast_emittable(inner)
             }
@@ -762,7 +766,11 @@ pub mod fuzz {
         document: &crate::decode::Value<'_>,
         options: &EmitOptions,
     ) {
-        let emitted = encode(document, options);
+        // The emitter takes trees built from Python, which share no node, so
+        // the aliases are written out first.
+        let expanded = crate::stack::expand_value_tree(document);
+        let emitted = encode(&expanded, options);
+        crate::stack::drop_value_tree(expanded);
         let text = std::str::from_utf8(&emitted).unwrap_or_else(|e| {
             panic!("dumps emitted invalid UTF-8\n  options:  {options:?}\n  input:    {input:?}\n  error:    {e}")
         });
@@ -781,15 +789,16 @@ pub mod fuzz {
         );
     }
 
-    /// Structural equality of two decoded `Value` trees, identical to the
-    /// derived `PartialEq` except that two NaN floats compare equal. NaN arises
+    /// Structural equality of two decoded `Value` trees, identical to its
+    /// `PartialEq` except that two NaN floats compare equal. NaN arises
     /// from `.nan` and never round-trips under `==` (`NaN != NaN`), so without
     /// this every NaN-bearing document would be a spurious differential finding.
     fn values_equiv(a: &crate::decode::Value<'_>, b: &crate::decode::Value<'_>) -> bool {
         use crate::decode::Value::{
             BigInt, Bool, Float, Int, Mapping, Null, Sequence, String as Str, Tagged,
         };
-        match (a, b) {
+        // A shared node (an anchor or an alias) is the node it shares.
+        match (a.resolved(), b.resolved()) {
             (Null, Null) => true,
             (Bool(x), Bool(y)) => x == y,
             (Int(x), Int(y)) => x == y,

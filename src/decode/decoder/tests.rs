@@ -110,6 +110,7 @@ fn notation(value: &Value<'_>) -> String {
             format!("{{{}}}", pairs.join(", "))
         }
         Value::Tagged(tag, value) => format!("<{tag}> {}", notation(value)),
+        Value::Shared(shared) => notation(shared.value()),
     }
 }
 

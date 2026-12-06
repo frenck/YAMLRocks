@@ -207,3 +207,86 @@ def test_aliases_of_a_timestamp_share_one_object(option):
 
     assert data["a"] is data["b"]
     assert data["a"] == datetime.date(2025, 1, 1)
+
+
+_NESTED_ANCHORS = (
+    "outer: &outer {name: app, inner: &inner {port: 1, hosts: &hosts [a, b]}}\n"
+    "outer_copy: *outer\n"
+    "inner_copy: *inner\n"
+    "hosts_copy: *hosts\n"
+    "again: [*hosts, *inner]\n"
+)
+
+
+def test_aliases_to_nested_anchors_read_as_written():
+    """An alias to an anchor nested in another anchor reads as the node it names."""
+    data = yamlrocks.loads(_NESTED_ANCHORS)
+
+    hosts = ["a", "b"]
+    inner = {"port": 1, "hosts": hosts}
+    assert data["outer"] == {"name": "app", "inner": inner}
+    assert data["outer_copy"] == data["outer"]
+    assert data["inner_copy"] == inner
+    assert data["hosts_copy"] == hosts
+    assert data["again"] == [hosts, inner]
+
+
+def test_aliases_to_nested_anchors_are_independent_objects():
+    """Each alias to a nested anchor loads as an object of its own, so changing one leaves the others alone."""
+    data = yamlrocks.loads(_NESTED_ANCHORS)
+
+    lists = [
+        data["outer"]["inner"]["hosts"],
+        data["outer_copy"]["inner"]["hosts"],
+        data["inner_copy"]["hosts"],
+        data["hosts_copy"],
+        data["again"][0],
+        data["again"][1]["hosts"],
+    ]
+    assert len({id(hosts) for hosts in lists}) == len(lists)
+
+    data["hosts_copy"].append("c")
+    data["outer_copy"]["inner"]["port"] = 2
+    assert data["outer"]["inner"] == {"port": 1, "hosts": ["a", "b"]}
+    assert data["inner_copy"] == {"port": 1, "hosts": ["a", "b"]}
+    assert data["again"] == [["a", "b"], {"port": 1, "hosts": ["a", "b"]}]
+
+
+def test_anchor_redefined_inside_another_keeps_each_definition():
+    """An alias reads the definition before it, also when the name is defined again inside an outer anchor."""
+    source = "outer: &o [&a 1, *a, &a [2], *a]\ncopy: *o\nlast: *a\n"
+    expected = [1, 1, [2], [2]]
+
+    data = yamlrocks.loads(source)
+    assert data == {"outer": expected, "copy": expected, "last": [2]}
+    assert yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED) == data
+
+
+def test_merge_through_aliases_to_nested_anchors():
+    """A merge source reached through an alias to a nested anchor merges, and the anchor itself stays as written."""
+    source = (
+        "base: &base {a: 1, nested: &nested {b: 2, <<: {c: 3}}}\n"
+        "merged: {<<: *nested, d: 4}\n"
+        "twice: {<<: [*base, *nested]}\n"
+    )
+    nested = {"b": 2, "c": 3}
+    expected = {
+        "base": {"a": 1, "nested": nested},
+        "merged": {"b": 2, "c": 3, "d": 4},
+        "twice": {"a": 1, "nested": nested, "b": 2, "c": 3},
+    }
+
+    assert yamlrocks.loads(source) == expected
+    assert yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED) == expected
+    assert (
+        yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP).to_dict() == expected
+    )
+
+
+def test_duplicate_key_through_an_alias_to_a_nested_anchor_is_refused():
+    """An alias key that repeats a key through a nested anchor is a duplicate, as the key written out is."""
+    source = "a: &outer {k: &key [1, 2]}\nb: {*key : 1, [1, 2]: 2}\n"
+
+    with pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError, match=r"\[1, 2\]"):
+        yamlrocks.loads(source, option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
+    assert yamlrocks.loads(source)["b"] == {(1, 2): 2}

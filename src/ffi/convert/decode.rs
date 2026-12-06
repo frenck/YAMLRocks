@@ -184,7 +184,9 @@ fn value_to_python_inner<'tree>(
     scratch: &mut Scratch<'tree>,
     depth: usize,
 ) -> PyResult<Py<PyAny>> {
-    let obj = match value {
+    // An anchor and each alias to it share one node, but each converts to a
+    // Python object of its own, as it would written out in full.
+    let obj = match value.resolved() {
         Value::Null => py.None(),
         Value::Bool(b) => b.into_pyobject(py)?.to_owned().into_any().unbind(),
         Value::Int(i) => i.into_pyobject(py)?.into_any().unbind(),
@@ -208,6 +210,8 @@ fn value_to_python_inner<'tree>(
                 // (e.g. "name", "platform"), so interning shares one object and
                 // speeds up later dict lookups. The document-local cache interns
                 // each distinct key once and reuses it for the rest of the tree.
+                // An alias key is the key it names.
+                let key = key.resolved();
                 let py_key = match key {
                     Value::String(s) => match scratch.keys.get(s.as_ref()) {
                         Some(cached) => cached.clone_ref(py),
@@ -224,7 +228,7 @@ fn value_to_python_inner<'tree>(
                     // it into something else.
                     Value::Sequence(_) | Value::Mapping(_) => value_to_hashable_key(py, key, tags)?,
                     Value::Tagged(_, inner)
-                        if matches!(**inner, Value::Sequence(_) | Value::Mapping(_)) =>
+                        if matches!(inner.resolved(), Value::Sequence(_) | Value::Mapping(_)) =>
                     {
                         value_to_hashable_key(py, key, tags)?
                     }
@@ -247,6 +251,7 @@ fn value_to_python_inner<'tree>(
             let inner_py = value_to_python_cached(py, inner, tags, scratch, depth + 1)?;
             resolve_tagged(py, tag.as_str(), inner_py, tags)?
         }
+        Value::Shared(_) => unreachable!("resolved above"),
     };
     Ok(obj)
 }
@@ -256,10 +261,11 @@ fn value_to_python_inner<'tree>(
 /// Such a conversion never runs Python code, never allocates a GC-tracked
 /// object and never detaches the thread, which is what lets
 /// [`plain_scalar_list`] fill a list in place. A big integer is left out: its
-/// conversion can raise and clear an exception.
+/// conversion can raise and clear an exception. An anchored or aliased
+/// scalar counts too: it is the scalar it shares.
 fn is_plain_scalar(value: &Value<'_>) -> bool {
     matches!(
-        value,
+        value.resolved(),
         Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::String(_)
     )
 }
@@ -281,7 +287,7 @@ unsafe fn plain_scalar_new_ref(value: &Value<'_>) -> *mut ffi::PyObject {
     // SAFETY: the caller is attached, so the singletons and the constructors
     // may be used; each call returns a new (or NULL) reference.
     unsafe {
-        match value {
+        match value.resolved() {
             Value::Null => ffi::Py_NewRef(ffi::Py_None()),
             Value::Bool(true) => ffi::Py_NewRef(ffi::Py_True()),
             Value::Bool(false) => ffi::Py_NewRef(ffi::Py_False()),
@@ -460,7 +466,7 @@ fn value_to_hashable_key_inner(
     tags: TagPolicy<'_, '_>,
     depth: usize,
 ) -> PyResult<Py<PyAny>> {
-    let obj = match value {
+    let obj = match value.resolved() {
         Value::Sequence(items) => {
             let elems = items
                 .iter()

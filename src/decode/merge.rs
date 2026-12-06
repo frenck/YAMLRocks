@@ -5,7 +5,7 @@ use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use super::{HandledTags, Value};
+use super::{HandledTags, Shared, Value};
 use crate::resolver::bigint::{self, Identity};
 
 /// The resolved tag of a YAML merge key. A *plain* `<<` scalar resolves to this
@@ -135,6 +135,8 @@ fn write_key_sig(
                 write_key_sig(out, v, handled, equality);
             }
         }),
+        // An alias is the key it names.
+        Value::Shared(shared) => write_key_sig(out, shared.value(), handled, equality),
     }
 }
 
@@ -160,6 +162,13 @@ fn strip_merge_markers(value: &mut Value<'_>) {
     // A complex key can nest as deep as the nesting cap, so each level grows
     // the stack on demand (see [`crate::stack`]).
     crate::stack::guard(|| match value {
+        // A shared node without a marker has nothing to strip; one with a
+        // marker is unshared first, as stripping changes it.
+        Value::Shared(shared) if !shared.has_merge() => {}
+        Value::Shared(_) => {
+            value.unshare();
+            strip_merge_markers(value);
+        }
         Value::Tagged(tag, inner) => {
             if tag.as_str() == MERGE_TAG {
                 *value = literal_merge_key();
@@ -188,7 +197,7 @@ fn apply_merge_keys_inner(value: &mut Value<'_>, handled: HandledTags<'_>) {
                 // A scalar key holds no marker, so the common key skips the walk.
                 let complex = matches!(
                     key,
-                    Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(..)
+                    Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(..) | Value::Shared(_)
                 );
                 if complex && !is_merge_key(key) {
                     strip_merge_markers(key);
@@ -291,12 +300,21 @@ fn apply_merge_keys_inner(value: &mut Value<'_>, handled: HandledTags<'_>) {
                 apply_merge_keys(inner, handled);
             }
         }
+        // A shared node (an anchor or an alias) without a marker in it has
+        // nothing to merge, and stays shared. One with a marker is merged as
+        // a node of its own: the merge changes it, and every alias to it
+        // would otherwise see the change too, once per alias.
+        Value::Shared(shared) if !shared.has_merge() => {}
+        Value::Shared(_) => {
+            value.unshare();
+            apply_merge_keys_inner(value, handled);
+        }
         _ => {}
     }
 }
 
 pub(super) fn is_merge_key(key: &Value<'_>) -> bool {
-    matches!(key, Value::Tagged(tag, _) if tag == MERGE_TAG)
+    matches!(key.resolved(), Value::Tagged(tag, _) if tag == MERGE_TAG)
 }
 
 /// Collapse duplicate keys in a mapping's pairs to last-wins, keeping each key at
@@ -364,6 +382,9 @@ fn merge_into<'i>(
     handled: HandledTags<'_>,
 ) -> Option<Value<'i>> {
     match merge {
+        // An alias merges as the node it names: a mapping's pairs are moved
+        // out or copied, as the merge takes them.
+        Value::Shared(shared) => merge_into(result, index, Shared::into_value(shared), handled),
         Value::Tagged(tag, inner) if handled.is_transparent(&tag) => {
             merge_into(result, index, *inner, handled)
         }

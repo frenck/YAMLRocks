@@ -43,7 +43,7 @@ pub(crate) const MAX_CHARS: usize = 100;
 /// read back under `schema`.
 pub(crate) fn value_key_text(key: &Value<'_>, reading: Reading) -> String {
     let mut text = KeyText::new(reading);
-    match key {
+    match key.resolved() {
         Value::String(string) => text.push_bare_string(string),
         other => write_value(&mut text, other),
     }
@@ -383,6 +383,8 @@ fn write_value(text: &mut KeyText, value: &Value<'_>) {
                 write_value(text, inner);
             }
         }),
+        // An alias shows as the node it names, as the composer shows it.
+        Value::Shared(shared) => write_value(text, shared.value()),
     }
 }
 

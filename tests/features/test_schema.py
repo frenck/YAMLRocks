@@ -850,6 +850,7 @@ def test_merge_leftovers_share_the_one_literal_merge_key(source, kept, option):
     schema = {
         "properties": {
             "m": {
+                "required": ["<<"],
                 "maxProperties": len(loaded),
                 "properties": {"<<": {"const": kept}},
             }
@@ -875,6 +876,32 @@ def test_a_tagged_empty_merge_value_is_kept_as_loads_keeps_it(source, kept, opti
     assert ("<<" in yamlrocks.loads(source)["m"]) is kept
     schema = {
         "properties": {"m": {"required": ["<<"]} if kept else {"maxProperties": 1}}
+    }
+
+    yamlrocks.loads(source, option=option, schema=schema)
+
+
+@pytest.mark.parametrize("option", [0, yamlrocks.OPT_ROUND_TRIP])
+@pytest.mark.parametrize("directive", ["", "%YAML 1.1\n---\n"], ids=["1.2", "1.1"])
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    [
+        ("null", "keep"),
+        ("~", "keep"),
+        ("Null", "keep"),
+        ("NULL", "keep"),
+        ('"null"', ["null", "keep"]),
+        ("!t null", ["null", "keep"]),
+    ],
+)
+def test_a_null_merge_value_is_dropped_as_loads_drops_it(
+    value, kept, directive, option
+):
+    """A `<<` value that reads as null merges nothing and leaves nothing over; a quoted `"null"` stays."""
+    source = f"{directive}m:\n  <<: {value}\n  <<: keep\n"
+    assert yamlrocks.loads(source)["m"] == {"<<": kept}
+    schema = {
+        "properties": {"m": {"required": ["<<"], "properties": {"<<": {"const": kept}}}}
     }
 
     yamlrocks.loads(source, option=option, schema=schema)

@@ -598,7 +598,10 @@ pub(crate) fn key_is_collection(node: &YamlNode, anchors: &AnchorMap<'_>) -> boo
 /// repeat in it, as Python hashes a tuple by going through all of it. So a
 /// collection key with aliases in it is charged to the read's copy budget
 /// first, as the fast path charges the copy it makes, and a key that aliases
-/// repeat past it raises the alias bomb error.
+/// repeat past it raises the alias bomb error. Aliases can also nest a key
+/// deeper than anything the parser reads, and Python hashes a tuple by
+/// recursing into it, so a key nested past [`crate::parser::MAX_DEPTH`]
+/// raises the error `loads()` raises for nesting that deep.
 pub(crate) fn node_to_python_key(
     py: Python<'_>,
     node: &YamlNode,
@@ -615,7 +618,22 @@ pub(crate) fn node_to_python_key(
         }
     }
 
-    key_to_python(py, node, schema, resolve_timestamps, anchors, cache)
+    let key = KeyRead {
+        schema,
+        resolve_timestamps,
+        anchors,
+        at: node.span,
+    };
+    key_to_python(py, node, &key, 1, cache)
+}
+
+/// How [`key_to_python`] reads one key: under `schema`, resolving timestamps
+/// or not, through `anchors`, for the key `at` the given span.
+struct KeyRead<'k, 'a> {
+    schema: Schema,
+    resolve_timestamps: bool,
+    anchors: &'k AnchorMap<'a>,
+    at: crate::scanner::Span,
 }
 
 /// The nodes the aliases in the key `node` bring in, as written out. What is
@@ -635,21 +653,29 @@ fn aliased_key_size(node: &YamlNode, anchors: &AnchorMap<'_>) -> usize {
     })
 }
 
-/// [`node_to_python_key`], once the key is paid for.
+/// [`node_to_python_key`], once the key is paid for, for `node` at `depth`
+/// levels into the key (the key itself is level 1).
 fn key_to_python(
     py: Python<'_>,
     node: &YamlNode,
-    schema: Schema,
-    resolve_timestamps: bool,
-    anchors: &AnchorMap<'_>,
+    key: &KeyRead<'_, '_>,
+    depth: usize,
     cache: &mut ObjectCache,
 ) -> PyResult<Py<PyAny>> {
+    if depth > crate::parser::MAX_DEPTH {
+        return Err(crate::ffi::errors::parse_error(
+            py,
+            &crate::parser::nesting_too_deep(key.at),
+            None,
+        ));
+    }
+
     match &node.kind {
         // A `*alias` key resolves to its definition, then becomes hashable
         // like any other key. The key was measured before this started, so a
         // cycle cannot get here: it measures past every budget.
-        YamlNodeKind::Alias(_) => match anchors.definition(node) {
-            Some(target) => key_to_python(py, target, schema, resolve_timestamps, anchors, cache),
+        YamlNodeKind::Alias(_) => match key.anchors.definition(node) {
+            Some(target) => key_to_python(py, target, key, depth, cache),
             None => Ok(py.None()),
         },
         // Grow the native stack on demand: a collection key nests as deep as
@@ -657,7 +683,7 @@ fn key_to_python(
         YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
             let elems = items
                 .iter()
-                .map(|item| key_to_python(py, item, schema, resolve_timestamps, anchors, cache))
+                .map(|item| key_to_python(py, item, key, depth + 1, cache))
                 .collect::<PyResult<Vec<_>>>()?;
             Ok(PyTuple::new(py, elems)?.into_any().unbind())
         }),
@@ -665,15 +691,24 @@ fn key_to_python(
             let entries = pairs
                 .iter()
                 .map(|(k, v)| {
-                    let key = key_to_python(py, k, schema, resolve_timestamps, anchors, cache)?;
-                    let val = key_to_python(py, v, schema, resolve_timestamps, anchors, cache)?;
-                    Ok(PyTuple::new(py, [key, val])?.into_any().unbind())
+                    let entry_key = key_to_python(py, k, key, depth + 1, cache)?;
+                    let entry_value = key_to_python(py, v, key, depth + 1, cache)?;
+                    Ok(PyTuple::new(py, [entry_key, entry_value])?
+                        .into_any()
+                        .unbind())
                 })
                 .collect::<PyResult<Vec<_>>>()?;
             Ok(PyTuple::new(py, entries)?.into_any().unbind())
         }),
         // A scalar (or null) key is hashable already.
-        _ => node_to_python_cached(py, node, schema, resolve_timestamps, anchors, cache),
+        _ => node_to_python_cached(
+            py,
+            node,
+            key.schema,
+            key.resolve_timestamps,
+            key.anchors,
+            cache,
+        ),
     }
 }
 

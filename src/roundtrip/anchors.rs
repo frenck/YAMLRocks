@@ -1195,25 +1195,34 @@ impl<'a> AnchorMap<'a> {
     }
 
     /// The nodes a copy of `node` holds with every alias in it written out,
-    /// as the fast path's decoder counts a copy. Each definition is measured
-    /// once, so this takes time linear in the document, however often its
-    /// aliases repeat a definition. Saturates, and a definition holding an
-    /// alias of itself counts as `usize::MAX`.
+    /// as the fast path's decoder counts a copy: a node that value tree wraps
+    /// in a tag (a custom tag, or a merge key) counts once more, as the
+    /// composer's data rules count it too. Each definition is measured once,
+    /// so this takes time linear in the document, however often its aliases
+    /// repeat a definition. Saturates, and a definition holding an alias of
+    /// itself counts as `usize::MAX`.
     pub(crate) fn expanded_size(&self, node: &YamlNode) -> usize {
         // Nests as deep as the input does, or deeper through aliases.
-        crate::stack::guard(|| match &node.kind {
-            YamlNodeKind::Alias(_) => match self.definition_id(node) {
-                Some(definition) => self.definition_size(definition),
-                None => 1,
-            },
-            YamlNodeKind::Sequence(items) => items.iter().fold(1usize, |size, item| {
-                size.saturating_add(self.expanded_size(item))
-            }),
-            YamlNodeKind::Mapping(pairs) => pairs.iter().fold(1usize, |size, (key, value)| {
-                size.saturating_add(self.expanded_size(key))
-                    .saturating_add(self.expanded_size(value))
-            }),
-            YamlNodeKind::Scalar(..) | YamlNodeKind::Null => 1,
+        crate::stack::guard(|| {
+            let own =
+                1 + usize::from(
+                    node.resolved_tag()
+                        .is_some_and(crate::decode::is_custom_tag),
+                ) + usize::from(crate::roundtrip::value::is_written_merge_key(node));
+            match &node.kind {
+                YamlNodeKind::Alias(_) => match self.definition_id(node) {
+                    Some(definition) => self.definition_size(definition),
+                    None => 1,
+                },
+                YamlNodeKind::Sequence(items) => items.iter().fold(own, |size, item| {
+                    size.saturating_add(self.expanded_size(item))
+                }),
+                YamlNodeKind::Mapping(pairs) => pairs.iter().fold(own, |size, (key, value)| {
+                    size.saturating_add(self.expanded_size(key))
+                        .saturating_add(self.expanded_size(value))
+                }),
+                YamlNodeKind::Scalar(..) | YamlNodeKind::Null => own,
+            }
         })
     }
 

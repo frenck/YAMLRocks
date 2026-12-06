@@ -464,6 +464,38 @@ def test_many_aliased_secrets_resolve_the_file_once(tmp_path):
     assert proc.stdout.strip() == b"OK"
 
 
+# 40,000 anchors 500 lists deep in a secret nobody asks for. Finding them for
+# an aliased secret kept the full path to each, some 150 MB for this 0.4 MB
+# file; the steps they share are kept once.
+_DEEP_SECRET_ANCHORS_SCRIPT = """
+import pathlib, resource, sys, yamlrocks
+directory = pathlib.Path(sys.argv[1])
+deep = "[" * 500 + ", ".join(f"&a{i} x" for i in range(40_000)) + "]" * 500
+(directory / "secrets.yaml").write_text(f"unused: {deep}\\npw: &p hunter2\\ns: *p\\n")
+before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+loaded = yamlrocks.loads("k: !secret s\\n", option=yamlrocks.OPT_SECRETS, include_dir=directory)
+assert loaded == {"k": "hunter2"}
+grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before
+# Kilobytes on Linux, bytes on macOS.
+print(grown // (1024 * 1024 if sys.platform == "darwin" else 1024))
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no resource module")
+def test_secret_aliases_resolve_in_memory_linear_in_the_file(tmp_path):
+    """Resolving the aliases of a secrets file with deeply nested anchors takes memory linear in the file."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _DEEP_SECRET_ANCHORS_SCRIPT, str(tmp_path)],
+        capture_output=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    # Some 22 MB, and 34 MB on the release before secrets were read lazily.
+    assert int(proc.stdout) < 80
+
+
 def test_alias_bomb_in_an_included_file_names_that_file(tmp_path):
     """A schema check refusing an alias bomb in an included file reports it in that file."""
     lines = [*_nine_wide_laughs(9)]
@@ -566,6 +598,136 @@ def test_schema_merges_each_mapping_once():
         [sys.executable, "-c", _MERGE_PER_BRANCH_SCRIPT],
         capture_output=True,
         timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK"
+
+
+# 500 mappings merge one aliased list holding a mapping that merges 100
+# levels of written merges around 2,000 entries. Merging that item again for
+# every mapping took half a minute; merged once, it takes a fraction of one.
+_SHARED_MERGE_LIST_SCRIPT = """
+import yamlrocks
+entries = ", ".join(f"k{i}: {i}" for i in range(2000))
+chain = "{<<: " * 100 + "{" + entries + "}" + "}" * 100
+lines = [f"s: &s [{chain}]"] + [f"m{i}: {{<<: *s}}" for i in range(500)]
+yamlrocks.loads(
+    "\\n".join(lines) + "\\n",
+    option=yamlrocks.OPT_ROUND_TRIP,
+    schema={"additionalProperties": {"minProperties": 2000}},
+)
+print("OK")
+"""
+
+
+def test_schema_merges_the_items_of_a_shared_merge_list_once():
+    """Mappings merging one aliased list of merged mappings merge each item once, not once per mapping."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _SHARED_MERGE_LIST_SCRIPT],
+        capture_output=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK"
+
+
+# Each anchor nests the one before, and the last is a mapping key: 1,500
+# lists deep, past what the parser reads, from a document two deep. Python
+# hashes a tuple key by recursing into it, which ran out of stack on a small
+# thread (an abort, where the interpreter does not catch it).
+_DEEP_ALIASED_KEY_SCRIPT = """
+import threading, yamlrocks
+Y = yamlrocks
+lines = ["a0: &a0 [x]"] + [f"a{i}: &a{i} [*a{i - 1}]" for i in range(1, 1500)]
+source = "\\n".join(lines) + "\\n? *a1499\\n: v\\n"
+reads = {
+    "loads": lambda: Y.loads(source),
+    "annotated": lambda: Y.loads(source, option=Y.OPT_ANNOTATED),
+    "to_dict": lambda: Y.loads(source, option=Y.OPT_ROUND_TRIP).to_dict(),
+    "view": lambda: list(Y.loads(source, option=Y.OPT_ROUND_TRIP).keys()),
+}
+outcomes = []
+def run():
+    for name, read in reads.items():
+        try:
+            read()
+            outcomes.append(f"{name}: read")
+        except Y.YAMLRocksParseError as error:
+            if "maximum nesting depth (1000) exceeded" not in str(error):
+                outcomes.append(f"{name}: {error}")
+        except BaseException as error:
+            outcomes.append(f"{name}: {type(error).__name__}")
+threading.stack_size(128 * 1024)
+t = threading.Thread(target=run)
+t.start()
+t.join()
+print(outcomes or "OK")
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
+def test_a_key_aliases_nest_past_the_nesting_limit_is_refused():
+    """A mapping key aliases nest deeper than the parser reads is refused with its nesting error on every read path."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _DEEP_ALIASED_KEY_SCRIPT],
+        capture_output=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK"
+
+
+def test_a_key_aliases_nest_to_the_nesting_limit_reads():
+    """A mapping key aliases nest exactly as deep as the parser reads still reads, on every path."""
+    # `a998` is 999 lists around a scalar: 1,000 levels.
+    lines = ["a0: &a0 [x]"] + [f"a{i}: &a{i} [*a{i - 1}]" for i in range(1, 999)]
+    source = "\n".join(lines) + "\n? *a998\n: v\n"
+
+    expected = yamlrocks.loads(source)
+    key = next(key for key in expected if isinstance(key, tuple))
+    assert (
+        yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP).to_dict() == expected
+    )
+    assert yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED)[key] == "v"
+
+
+# Each alias repeats 2,001 nodes for the decoder: the list, and each scalar
+# under its tag. Counted without the tags, 5,000 of them fit. `loads()` builds
+# some 500 MB before it refuses, which the allocator keeps afterwards, so this
+# runs in its own process to keep the suite under its memory cap.
+_TAGGED_ALIAS_BUDGET_SCRIPT = """
+import yamlrocks
+tagged = ", ".join(["!t x"] * 1000)
+aliases = ", ".join(["*a"] * 5000)
+source = f"a: &a [{tagged}]\\nb: [{aliases}]\\n"
+
+for option, schema in ((0, None), (yamlrocks.OPT_ROUND_TRIP, {})):
+    try:
+        yamlrocks.loads(source, option=option, schema=schema)
+    except yamlrocks.YAMLRocksParseError as error:
+        assert "alias bomb" in str(error), error
+    else:
+        raise AssertionError(f"option {option} took the alias bomb")
+
+# A hundred fewer aliases fit.
+fewer = source.replace(", *a" * 100 + "]", "]")
+yamlrocks.loads(fewer, option=yamlrocks.OPT_ROUND_TRIP, schema={})
+print("OK")
+"""
+
+
+def test_schema_counts_aliases_of_custom_tagged_nodes_as_loads_does():
+    """A tag the decoder wraps a node in counts toward the alias budget, so the schema refuses what `loads()` refuses."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _TAGGED_ALIAS_BUDGET_SCRIPT],
+        capture_output=True,
+        timeout=120,
     )
     assert proc.returncode == 0, proc.stderr.decode()[-400:]
     assert proc.stdout.strip() == b"OK"

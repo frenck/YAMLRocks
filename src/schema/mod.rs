@@ -407,7 +407,20 @@ fn merge_into<'d>(
             let leftover: Vec<Data<'d>> = crate::stack::guard(|| {
                 items
                     .iter()
-                    .filter_map(|item| merge_into(result, seen, Data::read(item, ctx.anchors), ctx))
+                    .filter_map(|item| {
+                        // The items of a list an alias brings in come in as
+                        // often as the list does, so each keeps its merged
+                        // entries as an aliased mapping would.
+                        let mut item = Data::read(item, ctx.anchors);
+                        if let Data::Node {
+                            aliased: item_aliased,
+                            ..
+                        } = &mut item
+                        {
+                            *item_aliased |= aliased;
+                        }
+                        merge_into(result, seen, item, ctx)
+                    })
                     .collect()
             });
             (!leftover.is_empty()).then(|| Data::Kept {
@@ -415,16 +428,17 @@ fn merge_into<'d>(
                 items: Rc::new(Leftovers(leftover)),
             })
         }
-        // An alias to no anchor reads as null, and contributes nothing.
-        YamlNodeKind::Alias(_) => None,
-        // An empty merge value contributes nothing either, unless a tag makes
-        // it a value (`<<: !!str` is the empty string), which `loads()` keeps.
-        YamlNodeKind::Null => {
+        // A mapping merged above. An alias to no anchor reads as null, and
+        // contributes nothing.
+        YamlNodeKind::Mapping(_) | YamlNodeKind::Alias(_) => None,
+        // A null contributes nothing either, written (`<<: null`, `<<: ~`) or
+        // empty, as `loads()` drops it. A tag can make either a value
+        // (`<<: !!str` is the empty string), and a quoted `"null"` is a
+        // string: those cannot be merged, and are handed back as they are
+        // (with their span and tag) to preserve under `<<`.
+        YamlNodeKind::Null | YamlNodeKind::Scalar(..) => {
             (!matches!(resolve(&value, ctx.yaml_11), Value::Null)).then_some(value)
         }
-        // A scalar or custom-tagged value cannot be merged; hand it back as-is
-        // (with its original span/tag) to preserve under `<<`.
-        _ => Some(value),
     }
 }
 

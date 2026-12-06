@@ -242,51 +242,110 @@ impl SecretsFile {
     }
 }
 
-/// The definition each alias of a secrets document refers to, as the path of
-/// child positions that leads to it from the root: entry `i` of a mapping is
-/// `2i` for its key and `2i + 1` for its value, and item `i` of a sequence is
-/// `i`. A path, since the file owns the nodes and cannot also hold
-/// references into them.
+/// The definition each alias of a secrets document refers to. The file owns
+/// its nodes and cannot also hold references into them, so a definition is
+/// found by the steps that lead to it from the root: a step is a child
+/// position (entry `i` of a mapping is `2i` for its key and `2i + 1` for its
+/// value, item `i` of a sequence is `i`) and the step before it. Steps
+/// shared by definitions are stored once, so this takes space linear in the
+/// document, however deep its anchors sit.
 #[derive(Default)]
 struct AliasTargets {
-    /// The path to each anchored node.
-    paths: Vec<Vec<usize>>,
-    /// Each alias, by address, to the path of its definition in `paths`.
-    of_alias: HashMap<*const YamlNode, usize>,
+    /// Each step on the way to an anchored node: the step before it (`None`
+    /// at the root) and the child position it takes.
+    steps: Vec<(Option<usize>, usize)>,
+    /// Each alias, by address, to the last step to its definition (`None`
+    /// for the root itself).
+    of_alias: HashMap<*const YamlNode, Option<usize>>,
+}
+
+/// The walk behind [`AliasTargets::of`].
+struct TargetWalk<'i, 'a> {
+    index: &'i AnchorIndex<'a>,
+    targets: AliasTargets,
+    /// Each anchored node seen so far, by address, to its last step.
+    definitions: HashMap<*const YamlNode, Option<usize>>,
+    /// The child positions from the root to the node being visited, each
+    /// with its step once one is stored.
+    path: Vec<(usize, Option<usize>)>,
+    /// How many positions at the start of `path` have their step stored: a
+    /// step is stored with every step before it.
+    stored: usize,
 }
 
 impl AliasTargets {
     /// Resolve every alias of the document `root`.
     fn of(root: &YamlNode) -> Self {
         let index = AnchorIndex::build(std::slice::from_ref(root));
-        let mut targets = AliasTargets::default();
-        let mut definitions = HashMap::new();
-        targets.visit(root, &index, &mut definitions, &mut Vec::new());
-        targets
+        let mut walk = TargetWalk {
+            index: &index,
+            targets: AliasTargets::default(),
+            definitions: HashMap::new(),
+            path: Vec::new(),
+            stored: 0,
+        };
+        walk.visit(root);
+        walk.targets
     }
 
-    /// Record the anchors and aliases at and under `node`, at `path`. An
-    /// alias refers to a definition before it, which the walk, in document
-    /// order, has already recorded in `definitions`.
-    fn visit(
-        &mut self,
-        node: &YamlNode,
-        index: &AnchorIndex<'_>,
-        definitions: &mut HashMap<*const YamlNode, usize>,
-        path: &mut Vec<usize>,
-    ) {
+    /// `value`, a node of the document `root`, with its aliases expanded
+    /// against a budget of its own, or `None` past it.
+    fn expand(&self, root: &YamlNode, value: &YamlNode) -> Option<YamlNode> {
+        // Each definition is looked up by its steps once per expansion, not
+        // once per alias hop.
+        let found: RefCell<HashMap<Option<usize>, Option<&YamlNode>>> = RefCell::default();
+        let target = |alias: &YamlNode| {
+            let last = *self.of_alias.get(&std::ptr::from_ref(alias))?;
+            *found
+                .borrow_mut()
+                .entry(last)
+                .or_insert_with(|| self.node_at(root, last))
+        };
+        expand_aliases(value, &target, &mut { MAX_ALIAS_NODES })
+    }
+
+    /// The node under `root` that the steps ending at `last` lead to.
+    fn node_at<'r>(&self, root: &'r YamlNode, last: Option<usize>) -> Option<&'r YamlNode> {
+        let mut positions = Vec::new();
+        let mut step = last;
+        while let Some(at) = step {
+            let (before, position) = self.steps[at];
+            positions.push(position);
+            step = before;
+        }
+
+        positions
+            .iter()
+            .rev()
+            .try_fold(root, |node, &position| match &node.kind {
+                YamlNodeKind::Mapping(pairs) => {
+                    let (key, value) = pairs.get(position / 2)?;
+                    Some(if position % 2 == 0 { key } else { value })
+                }
+                YamlNodeKind::Sequence(items) => items.get(position),
+                _ => None,
+            })
+    }
+}
+
+impl TargetWalk<'_, '_> {
+    /// Record the anchors and aliases at and under `node`. An alias refers
+    /// to a definition before it, which the walk, in document order, has
+    /// already recorded.
+    fn visit(&mut self, node: &YamlNode) {
         // A secrets file nests as deep as its author wrote it. See
         // [`crate::stack`].
         crate::stack::guard(|| {
             if node.anchor.is_some() {
-                definitions.insert(std::ptr::from_ref(node), self.paths.len());
-                self.paths.push(path.clone());
+                let last = self.store_path();
+                self.definitions.insert(std::ptr::from_ref(node), last);
             }
-            if let Some(&at) = index
+            if let Some(&last) = self
+                .index
                 .target(node)
-                .and_then(|target| definitions.get(&std::ptr::from_ref(target)))
+                .and_then(|target| self.definitions.get(&std::ptr::from_ref(target)))
             {
-                self.of_alias.insert(std::ptr::from_ref(node), at);
+                self.targets.of_alias.insert(std::ptr::from_ref(node), last);
             }
 
             let children: Vec<&YamlNode> = match &node.kind {
@@ -297,41 +356,27 @@ impl AliasTargets {
                 _ => Vec::new(),
             };
             for (position, child) in children.into_iter().enumerate() {
-                path.push(position);
-                self.visit(child, index, definitions, path);
-                path.pop();
+                self.path.push((position, None));
+                self.visit(child);
+                self.path.pop();
+                self.stored = self.stored.min(self.path.len());
             }
         });
     }
 
-    /// `value`, a node of the document `root`, with its aliases expanded
-    /// against a budget of its own, or `None` past it.
-    fn expand(&self, root: &YamlNode, value: &YamlNode) -> Option<YamlNode> {
-        // Each definition is looked up by its path once per expansion, not
-        // once per alias hop.
-        let found: RefCell<HashMap<usize, Option<&YamlNode>>> = RefCell::default();
-        let target = |alias: &YamlNode| {
-            let at = *self.of_alias.get(&std::ptr::from_ref(alias))?;
-            *found
-                .borrow_mut()
-                .entry(at)
-                .or_insert_with(|| node_at(root, &self.paths[at]))
-        };
-        expand_aliases(value, &target, &mut { MAX_ALIAS_NODES })
+    /// Store the steps to the node being visited that are not stored yet,
+    /// and return its last one. Each position on the path is stored at most
+    /// once while it is on the path, so storing takes time and space linear
+    /// in the document.
+    fn store_path(&mut self) -> Option<usize> {
+        for at in self.stored..self.path.len() {
+            let before = at.checked_sub(1).and_then(|parent| self.path[parent].1);
+            self.path[at].1 = Some(self.targets.steps.len());
+            self.targets.steps.push((before, self.path[at].0));
+        }
+        self.stored = self.path.len();
+        self.path.last().and_then(|(_, step)| *step)
     }
-}
-
-/// The node at `path` (see [`AliasTargets`]) under `root`.
-fn node_at<'r>(root: &'r YamlNode, path: &[usize]) -> Option<&'r YamlNode> {
-    path.iter()
-        .try_fold(root, |node, &position| match &node.kind {
-            YamlNodeKind::Mapping(pairs) => {
-                let (key, value) = pairs.get(position / 2)?;
-                Some(if position % 2 == 0 { key } else { value })
-            }
-            YamlNodeKind::Sequence(items) => items.get(position),
-            _ => None,
-        })
 }
 
 /// The error for a secret of the `secrets.yaml` at `path` whose aliases

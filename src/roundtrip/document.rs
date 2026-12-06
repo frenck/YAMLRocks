@@ -3847,9 +3847,58 @@ fn holders_in_file(document_root: &YamlNode, steps: &[PathSeg], file_id: u32) ->
         let Some(child) = child_ref(holder, step) else {
             break;
         };
+        // A directory include that merges its files takes their root
+        // collections away, but each still holds its entries in its file.
+        if merged_member_of(holder, child) == Some(file_id) {
+            holders += 1;
+        }
         holder = child;
     }
     holders
+}
+
+/// The file whose root collection holds `child`, an entry of `container`,
+/// when `container` is the content of a directory include that merged the
+/// entries of that root into it (`!include_dir_merge_named`, or a sequence
+/// document of `!include_dir_merge_list`).
+fn merged_member_of(container: &YamlNode, child: &YamlNode) -> Option<u32> {
+    let directory = container.source.as_ref()?.content_source().directory()?;
+    let (position, entries) = match &container.kind {
+        YamlNodeKind::Mapping(pairs) => (
+            pairs
+                .iter()
+                .position(|(key, value)| std::ptr::eq(key, child) || std::ptr::eq(value, child))?,
+            pairs.len(),
+        ),
+        YamlNodeKind::Sequence(items) => (
+            items.iter().position(|item| std::ptr::eq(item, child))?,
+            items.len(),
+        ),
+        _ => return None,
+    };
+
+    // Entries line up with the files by position, unless an edit added one
+    // or replaced the content: then no file holds them (see
+    // `IncludedDirectory`).
+    let lines_up = matches!(
+        directory.change,
+        None | Some(crate::roundtrip::ast::DirectoryChange::Removed)
+    );
+    if !lines_up || directory.entry_count() != entries {
+        return None;
+    }
+    let mut first = 0;
+    for member in &directory.members {
+        for document in &member.documents {
+            let entries = document.layout.entry_count();
+            if position < first + entries {
+                return matches!(document.layout, DocumentLayout::Merged { .. })
+                    .then_some(member.file_id);
+            }
+            first += entries;
+        }
+    }
+    None
 }
 
 /// How many nodes deep `node` nests, itself included: a scalar is one, and a

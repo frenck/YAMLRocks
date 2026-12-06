@@ -638,16 +638,22 @@ def test_schema_merges_the_items_of_a_shared_merge_list_once():
 # hashes a tuple key by recursing into it, which ran out of stack on a small
 # thread (an abort, where the interpreter does not catch it).
 _DEEP_ALIASED_KEY_SCRIPT = """
-import threading, yamlrocks
+import platform, sys, threading, yamlrocks
 Y = yamlrocks
 lines = ["a0: &a0 [x]"] + [f"a{i}: &a{i} [*a{i - 1}]" for i in range(1, 1500)]
 source = "\\n".join(lines) + "\\n? *a1499\\n: v\\n"
 reads = {
     "loads": lambda: Y.loads(source),
-    "annotated": lambda: Y.loads(source, option=Y.OPT_ANNOTATED),
     "to_dict": lambda: Y.loads(source, option=Y.OPT_ROUND_TRIP).to_dict(),
     "view": lambda: list(Y.loads(source, option=Y.OPT_ROUND_TRIP).keys()),
 }
+# Freeing the annotated objects built before the limit recurses through
+# CPython's deallocators, which a 128 KB thread survives only from 3.14 on
+# glibc (see DEEP_PYTHON_OBJECTS below).
+if sys.version_info >= (3, 14) and (
+    sys.platform != "linux" or platform.libc_ver()[0] == "glibc"
+):
+    reads["annotated"] = lambda: Y.loads(source, option=Y.OPT_ANNOTATED)
 outcomes = []
 def run():
     for name, read in reads.items():

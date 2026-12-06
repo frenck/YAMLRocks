@@ -887,6 +887,49 @@ def test_schema_memory_stays_flat_on_nested_merge_sources():
     assert int(proc.stdout) < 64
 
 
+# Anchors written inside one another, 900 deep around 150,000 items, with no
+# alias anywhere. Binding each anchor copied what it holds, so the load took
+# memory for 135 million items, over 4 GB from a 450 KB document. Runs in a
+# subprocess under a memory cap, so a regression fails the test instead of
+# taking pytest down with it.
+_NESTED_ANCHORS_MEMORY_SCRIPT = """
+import sys, yamlrocks
+# Free-threaded CPython reserves far more address space (see conftest.py).
+gil_enabled = getattr(sys, "_is_gil_enabled", lambda: True)()
+limit = (1 if gil_enabled else 3) << 30
+try:
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+except (ImportError, ValueError, OSError):
+    pass
+levels, width = 900, 150_000
+source = (
+    "".join(f"{{k{i}: &a{i} " for i in range(levels))
+    + "[" + ", ".join(["x"] * width) + "]"
+    + "}" * levels + "\\n"
+)
+data = yamlrocks.loads(source)
+for i in range(levels):
+    data = data[f"k{i}"]
+assert data == ["x"] * width
+print("OK")
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+def test_nested_anchors_load_without_copying_what_they_hold():
+    """Anchors nested 900 deep load in memory for the document, not for a copy of it per anchor."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _NESTED_ANCHORS_MEMORY_SCRIPT],
+        capture_output=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK"
+
+
 @pytest.mark.parametrize("levels", [18, 19])
 def test_reads_of_part_of_a_document_match_to_dict(levels):
     """Each read of one entry gives what `to_dict()` holds there, past a million aliased nodes."""

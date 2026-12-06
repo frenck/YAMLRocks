@@ -102,7 +102,14 @@ impl Default for EmitOptions {
     }
 }
 
-/// Encode a single [`Value`] into YAML bytes.
+/// Why the emitter never meets a [`Value::Shared`]: it encodes trees built
+/// from Python objects. A decoded tree is expanded first, with
+/// [`crate::stack::expand_value_tree`].
+const SHARED_IS_DECODED_ONLY: &str =
+    "a shared node in the emitter: only a decoded tree holds one, and it is expanded first";
+
+/// Encode a single [`Value`] into YAML bytes. `value` holds no
+/// [`Value::Shared`] node (see [`SHARED_IS_DECODED_ONLY`]).
 pub fn encode(value: &Value<'_>, options: &EmitOptions) -> Vec<u8> {
     let mut emitter = Emitter::new(options);
     if options.explicit_start {
@@ -442,6 +449,7 @@ impl<'a> Emitter<'a> {
                     self.emit_inline(inner, in_flow);
                 }
             }
+            Value::Shared(_) => unreachable!("{SHARED_IS_DECODED_ONLY}"),
         }
     }
 
@@ -668,6 +676,7 @@ fn compare_keys(a: &Value, b: &Value) -> std::cmp::Ordering {
             // All complex keys share a rank so the stable sort leaves them in
             // input order (there is no meaningful cross-type ordering for them).
             Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(..) => 4,
+            Value::Shared(_) => unreachable!("{SHARED_IS_DECODED_ONLY}"),
         }
     }
 

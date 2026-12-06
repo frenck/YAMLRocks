@@ -66,6 +66,8 @@ fn write_value_inner(
         Value::Mapping(pairs) => write_object(out, pairs, options, depth)?,
         // JSON has no tags; emit the value the tag wraps.
         Value::Tagged(_, inner) => write_value(out, inner, options, depth)?,
+        // An alias is written out in full, like any other node.
+        Value::Shared(shared) => write_value(out, shared.value(), options, depth)?,
     }
     Ok(())
 }
@@ -162,6 +164,7 @@ fn key_string(key: &Value<'_>) -> Result<String, String> {
         Value::String(s) => Ok(s.as_ref().to_owned()),
         Value::Timestamp(ts) => Ok(ts.to_iso()),
         Value::Tagged(_, inner) => key_string(inner),
+        Value::Shared(shared) => key_string(shared.value()),
         Value::Sequence(_) | Value::Mapping(_) => {
             Err("a collection cannot be a JSON object key".to_owned())
         }

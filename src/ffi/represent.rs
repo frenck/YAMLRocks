@@ -1060,6 +1060,8 @@ impl Lower<'_, '_, '_> {
                 node.tag = Some(tag.into());
                 node
             }
+            // The value comes from Python objects, which never make one.
+            V::Shared(_) => unreachable!("a shared node outside a decoded tree"),
         }
     }
 }

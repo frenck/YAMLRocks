@@ -201,6 +201,24 @@ def deep_flow_nesting(depth: int, copies: int = 25) -> bytes:
     return b"".join(b"- " + b"[" * depth + b"]" * depth + b"\n" for _ in range(copies))
 
 
+def nested_anchors(depth: int, copies: int = 25) -> bytes:
+    """A block sequence of ``copies`` flow sequences, each nested ``depth`` levels deep with an anchor on every level.
+
+    No alias names any of them, so the work must stay in step with the text:
+    an anchor that measures or copies all it holds makes it grow with the
+    square of ``depth``. The large input needs ``depth`` of 124 or less (see
+    `deep_flow_nesting`).
+    """
+    return b"".join(
+        b"- "
+        + b"".join(b"&c%dd%d [" % (copy, level) for level in range(depth))
+        + b"0"
+        + b"]" * depth
+        + b"\n"
+        for copy in range(copies)
+    )
+
+
 def nested_complex_keys(depth: int, copies: int = 25) -> bytes:
     """A mapping of ``copies`` keys, each a mapping key nested ``depth`` levels deep.
 
@@ -376,6 +394,12 @@ LINEAR_CASES = [
         id="loads-deep-flow",
     ),
     pytest.param(
+        functools.partial(nested_anchors, copies=200),
+        fast_load,
+        100,
+        id="loads-nested-anchors",
+    ),
+    pytest.param(
         functools.partial(nested_complex_keys, copies=100),
         fast_load_rejecting_duplicate_keys,
         120,
@@ -428,6 +452,12 @@ LINEAR_CASES = [
     ),
     pytest.param(records, annotated_load, 500, id="annotated-records"),
     pytest.param(merge_keys, annotated_load, 1000, id="annotated-merge-keys"),
+    pytest.param(
+        functools.partial(nested_anchors, copies=40),
+        annotated_load,
+        120,
+        id="annotated-nested-anchors",
+    ),
     pytest.param(block_scalars, annotated_load, 1000, id="annotated-block-scalars"),
     pytest.param(
         long_flow_sequence, annotated_load, 20000, id="annotated-long-flow-sequence"

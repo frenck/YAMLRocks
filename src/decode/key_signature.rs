@@ -279,6 +279,8 @@ impl<'tags> KeySigning<'tags> {
             Value::Tagged(tag, inner) if self.handled.is_transparent(tag) => {
                 self.signature_of(inner)
             }
+            // An alias is the key it names.
+            Value::Shared(shared) => self.signature_of(shared.value()),
             Value::Tagged(tag, inner) => {
                 let inner = self.signature_of(inner);
                 self.signatures()

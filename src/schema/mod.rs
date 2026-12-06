@@ -627,6 +627,9 @@ fn type_name(value: &Value) -> &'static str {
         Value::Sequence(_) => "array",
         Value::Mapping(_) => "object",
         Value::Tagged(_, inner) => type_name(inner),
+        // The schema and the values it checks are built from Python objects
+        // and composed nodes, so this is never met; it reads as its node.
+        Value::Shared(shared) => type_name(shared.value()),
     }
 }
 

@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 mod decoder;
 pub(crate) mod key_signature;
@@ -141,9 +142,9 @@ impl TagLookup for HashSet<String> {
 }
 
 /// How far a value tree reaches: its node count, which bounds alias
-/// expansion, and its height, which decides how the anchor table copies and
-/// drops it (see [`Anchors`]).
-#[derive(Clone, Copy)]
+/// expansion, and its height, which decides how a [`Shared`] node is copied
+/// and dropped. Both count a shared node as everything it expands to.
+#[derive(Clone, Copy, Debug)]
 struct Extent {
     nodes: usize,
     height: usize,
@@ -156,22 +157,28 @@ impl Extent {
         height: 0,
     };
 
-    /// The extent of two sibling trees together.
+    /// The extent of two sibling trees together. Nested aliases can add up
+    /// to more nodes than a `usize` holds, long after the node budget refused
+    /// them, so the count saturates.
     fn and(self, other: Self) -> Self {
         Self {
-            nodes: self.nodes + other.nodes,
+            nodes: self.nodes.saturating_add(other.nodes),
             height: self.height.max(other.height),
         }
     }
 }
 
-/// Measure the [`Extent`] of a value tree. The tree is bounded by
-/// `MAX_DEPTH`, but a thread with a small stack could still overflow at that
-/// depth, so each level grows the native stack on demand (see
-/// [`crate::stack`]).
+/// Measure the [`Extent`] of a value tree. A shared node was measured when
+/// its anchor bound, so the walk stops at one and takes its stored extent:
+/// nested anchors cost one walk of the input in all, not one per level.
+///
+/// The tree is bounded by `MAX_DEPTH`, but a thread with a small stack could
+/// still overflow at that depth, so each level grows the native stack on
+/// demand (see [`crate::stack`]).
 fn measure(value: &Value<'_>) -> Extent {
     crate::stack::guard(|| {
         let children = match value {
+            Value::Shared(shared) => return shared.extent,
             Value::Sequence(items) => items.iter().map(measure).fold(Extent::EMPTY, Extent::and),
             Value::Mapping(pairs) => pairs
                 .iter()
@@ -182,89 +189,126 @@ fn measure(value: &Value<'_>) -> Extent {
         };
 
         Extent {
-            nodes: 1 + children.nodes,
+            nodes: children.nodes.saturating_add(1),
             height: 1 + children.height,
         }
     })
 }
 
-/// The height up to which the anchor table copies and drops a value with the
+/// The height up to which a [`Shared`] node is copied and dropped with the
 /// derived, recursive `clone` and drop. That many levels fit easily in the
 /// headroom the decoder's stack guard leaves, and a typical anchored block is
-/// far shallower; a deeper value takes the stack-safe walks instead, which
+/// far shallower; a deeper node takes the stack-safe walks instead, which
 /// are slower.
 const RECURSIVE_HEIGHT: usize = 32;
 
-/// Copy `value`, `height` levels tall, with the derived `clone` when it is
-/// shallow and the stack-safe walk otherwise.
-fn copy_value<'input>(value: &Value<'input>, height: usize) -> Value<'input> {
-    if height <= RECURSIVE_HEIGHT {
-        value.clone()
-    } else {
-        crate::stack::clone_value_tree(value)
-    }
-}
-
-/// An anchored value with its [`Extent`].
-struct Anchored<'input> {
+/// An anchored node, shared between the tree it is written in, every alias to
+/// it, and the decoder's anchor table.
+///
+/// Binding an anchor used to copy its node into the table, and every alias
+/// copied it again. Anchors nested inside one another then cost a full copy
+/// per level with no alias anywhere, so a 2 MB document could take
+/// gigabytes. Shared, binding an anchor and expanding an alias are both
+/// O(1). The node budget still charges an alias for every node it expands to
+/// (see [`MAX_NODES`]), so an alias bomb is refused as early as before.
+///
+/// The sharing ends at the value tree: every alias still converts to a
+/// Python object of its own.
+#[derive(Debug)]
+pub struct Shared<'input> {
+    /// The anchored node. Never a shared node itself: an alias cannot carry
+    /// an anchor.
     value: Value<'input>,
     extent: Extent,
+    /// Whether the node holds a merge key marker, written in it or brought in
+    /// by an alias. Only those need the merge post-pass; it leaves any other
+    /// shared node shared.
+    has_merge: bool,
 }
 
-impl Anchored<'_> {
-    /// Drop the value, with the stack-safe walk when it is deep.
-    fn release(self) {
-        if self.extent.height <= RECURSIVE_HEIGHT {
-            drop(self.value);
+impl<'input> Shared<'input> {
+    /// The anchored node.
+    pub(crate) fn value(&self) -> &Value<'input> {
+        &self.value
+    }
+
+    /// How many nodes the anchored node expands to, which an alias to it
+    /// charges to the node budget.
+    pub(crate) fn nodes(&self) -> usize {
+        self.extent.nodes
+    }
+
+    /// Whether the node holds a merge key marker for the merge post-pass.
+    pub(crate) fn has_merge(&self) -> bool {
+        self.has_merge
+    }
+
+    /// The anchored node, once nothing else holds it.
+    pub(crate) fn into_inner(self) -> Value<'input> {
+        self.value
+    }
+
+    /// The anchored node as a value of its own: moved out when nothing else
+    /// holds it, copied otherwise. A copy shares the shared nodes inside it.
+    pub(crate) fn into_value(shared: Arc<Self>) -> Value<'input> {
+        match Arc::try_unwrap(shared) {
+            Ok(shared) => shared.value,
+            Err(shared) if shared.extent.height <= RECURSIVE_HEIGHT => shared.value.clone(),
+            Err(shared) => crate::stack::clone_value_tree(&shared.value),
+        }
+    }
+
+    /// Let go of one hold on `shared`. The last one drops the node, with the
+    /// stack-safe walk when it is deep.
+    fn release(shared: Arc<Self>) {
+        if shared.extent.height <= RECURSIVE_HEIGHT {
+            drop(shared);
         } else {
-            crate::stack::drop_value_tree(self.value);
+            crate::stack::drop_value_tree(Value::Shared(shared));
         }
     }
 }
 
-/// The anchors of the document being decoded, each with its value and node
-/// count, so an alias is an O(1) budget check instead of a walk of the subtree
-/// on every reference (which also speeds up rejecting an alias bomb).
+/// The anchors of the document being decoded, each bound to its [`Shared`]
+/// node, so an alias is an O(1) budget check and an O(1) reference instead of
+/// a walk and a copy of the subtree.
 ///
-/// An anchored value can be as deep as `MAX_DEPTH`, and the derived `clone` and
-/// drop of a [`Value`] recurse once per level with no stack check. A deep
-/// anchor is therefore copied in and out of the table with
-/// [`clone_value_tree`](crate::stack::clone_value_tree), and let go of (when
-/// it is redefined, at the end of a document, and with the decoder itself on
-/// success or error) with [`drop_value_tree`](crate::stack::drop_value_tree),
-/// so it cannot overflow a small thread stack outside the decoder's guarded
-/// descent. A shallow one, the common case, keeps the faster derived ones.
+/// An anchored node can be as deep as `MAX_DEPTH`, and the derived drop of a
+/// [`Value`] recurses once per level with no stack check. The table holds the
+/// last reference to a node when the tree around it was let go of on an
+/// error, so a deep node leaves the table (when its anchor is redefined, at
+/// the end of a document, and with the decoder itself) through
+/// [`drop_value_tree`](crate::stack::drop_value_tree).
 #[derive(Default)]
 pub(crate) struct Anchors<'input> {
-    table: HashMap<String, Anchored<'input>>,
+    table: HashMap<String, Arc<Shared<'input>>>,
 }
 
 impl<'input> Anchors<'input> {
-    /// Bind `name` to a copy of `value`, replacing an earlier anchor of the
-    /// same name.
-    pub(crate) fn bind(&mut self, name: String, value: &Value<'input>) {
-        let extent = measure(value);
-        let anchored = Anchored {
-            value: copy_value(value, extent.height),
-            extent,
-        };
+    /// Bind `name` to `value`, replacing an earlier anchor of the same name,
+    /// and hand back the shared node that takes the place of `value` in the
+    /// tree. `has_merge` says whether `value` holds a merge key marker.
+    pub(crate) fn bind(
+        &mut self,
+        name: String,
+        value: Value<'input>,
+        has_merge: bool,
+    ) -> Value<'input> {
+        let shared = Arc::new(Shared {
+            extent: measure(&value),
+            value,
+            has_merge,
+        });
 
-        if let Some(replaced) = self.table.insert(name, anchored) {
-            replaced.release();
+        if let Some(replaced) = self.table.insert(name, Arc::clone(&shared)) {
+            Shared::release(replaced);
         }
+        Value::Shared(shared)
     }
 
-    /// How many nodes the anchor `name` expands to, or `None` when no such
-    /// anchor is bound.
-    pub(crate) fn size(&self, name: &str) -> Option<usize> {
-        self.table.get(name).map(|anchored| anchored.extent.nodes)
-    }
-
-    /// A copy of the value bound to `name`, for an alias to it.
-    pub(crate) fn copy(&self, name: &str) -> Option<Value<'input>> {
-        self.table
-            .get(name)
-            .map(|anchored| copy_value(&anchored.value, anchored.extent.height))
+    /// The node bound to `name`, or `None` when no such anchor is bound.
+    pub(crate) fn get(&self, name: &str) -> Option<&Arc<Shared<'input>>> {
+        self.table.get(name)
     }
 
     /// Forget every anchor, at the end of a document.
@@ -274,8 +318,8 @@ impl<'input> Anchors<'input> {
             return;
         }
 
-        for (_, anchored) in self.table.drain() {
-            anchored.release();
+        for (_, shared) in self.table.drain() {
+            Shared::release(shared);
         }
     }
 }
@@ -292,7 +336,10 @@ impl Drop for Anchors<'_> {
 /// fast path (single-line plain scalars) and is owned only when the scanner had
 /// to transform the text. Values built from Python objects (the `dumps` path)
 /// are always owned, i.e. `Value<'static>`.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Two values are equal when they hold the same data: a [`Value::Shared`]
+/// node equals the node it shares.
+#[derive(Debug, Clone)]
 pub enum Value<'input> {
     Null,
     Bool(bool),
@@ -310,6 +357,53 @@ pub enum Value<'input> {
     Sequence(Vec<Value<'input>>),
     Mapping(Vec<(Value<'input>, Value<'input>)>),
     Tagged(String, Box<Value<'input>>),
+    /// An anchored node, and every alias to it, in a decoded tree (see
+    /// [`Shared`]). Only the decoder makes one: a tree built from Python
+    /// objects never holds one.
+    Shared(Arc<Shared<'input>>),
+}
+
+impl<'input> Value<'input> {
+    /// The node this value stands for: the node a [`Value::Shared`] shares,
+    /// and any other value itself. Code that reads a decoded tree looks
+    /// through a shared node with this before it matches on the value.
+    #[inline]
+    pub(crate) fn resolved(&self) -> &Self {
+        match self {
+            Value::Shared(shared) => shared.value(),
+            value => value,
+        }
+    }
+
+    /// Turn a [`Value::Shared`] into the node it shares, to change it in
+    /// place: moved out when nothing else holds it, copied otherwise (see
+    /// [`Shared::into_value`]). Any other value is left as it is.
+    pub(crate) fn unshare(&mut self) {
+        if let Value::Shared(_) = self {
+            let Value::Shared(shared) = std::mem::replace(self, Value::Null) else {
+                unreachable!("checked to be shared above");
+            };
+            *self = Shared::into_value(shared);
+        }
+    }
+}
+
+impl PartialEq for Value<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.resolved(), other.resolved()) {
+            (Value::Null, Value::Null) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::BigInt(a), Value::BigInt(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::String(a), Value::String(b)) => a == b,
+            (Value::Timestamp(a), Value::Timestamp(b)) => a == b,
+            (Value::Sequence(a), Value::Sequence(b)) => a == b,
+            (Value::Mapping(a), Value::Mapping(b)) => a == b,
+            (Value::Tagged(tag_a, a), Value::Tagged(tag_b, b)) => tag_a == tag_b && a == b,
+            _ => false,
+        }
+    }
 }
 
 /// What kind of decode failure occurred, so the FFI layer can raise a precise
@@ -614,8 +708,8 @@ impl KeyRules {
         }
 
         // A node carries at most one tag, so looking through one is enough.
-        let node = match &*key {
-            Value::Tagged(_, inner) => &**inner,
+        let node = match key.resolved() {
+            Value::Tagged(_, inner) => inner.resolved(),
             node => node,
         };
         let kind = match node {
@@ -1006,10 +1100,12 @@ mod tests {
 
     /// Decode streams that anchor a value nested to the depth cap, on a
     /// thread with a 128 KiB stack (musl's default), and check each decodes
-    /// or fails as it should instead of overflowing the stack. Recording such
-    /// an anchor copies the value and every alias copies it again; the anchor
-    /// table, a collection cut short by an error, and the merge post-pass each
-    /// let go of such a copy, so every one of those steps is covered. So is
+    /// or fails as it should instead of overflowing the stack. Such an anchor
+    /// is shared between the tree, its aliases and the anchor table, and
+    /// whichever lets go of it last drops it: the tree, the anchor table, a
+    /// collection cut short by an error, or the merge post-pass, which also
+    /// copies one that holds a merge key. Every one of those steps is covered.
+    /// So is
     /// every error that leaves a deep key or value in the decoder's hands: a
     /// value that fails, a refused key, and the single-document probe.
     #[test]
@@ -1046,6 +1142,17 @@ mod tests {
             ),
             (format!("b: &b {{? {nested} : 1}}\nm: {{<<: *b}}\n"), true),
             (format!("b: &b [{nested}]\nm: {{<<: *b}}\n"), true),
+            // A deep anchor holding a merge key, which the merge post-pass
+            // copies for each alias, and deep anchors inside one another.
+            (
+                format!("b: &b {{<<: {{z: 1}}, k: {nested}}}\nm: *b\nn: *b\n"),
+                true,
+            ),
+            (format!("a: &x [&y [{nested}]]\nb: *y\nc: *x\n"), true),
+            (
+                format!("a: &x [&y [{nested}]]\nb: *y\nc: *missing\n"),
+                false,
+            ),
             // An explicit key overriding a merged one, and a merge source that
             // repeats a key, each leave a deep key unused.
             (

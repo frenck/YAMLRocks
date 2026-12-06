@@ -672,7 +672,8 @@ On a node a directive resolved to (`!include*`, `!secret`, `!env_var`), `comment
 that holds it: `tag` is the directive's tag, such as `!include`, and a comment you
 set is written on the directive's line. The comments and tag inside the included
 file stay there. A directive is a single line, so it takes a `comment_after` only
-as the document root.
+as the root of a document in its own file: the root file, or a file an
+`!include_dir_*` directive reads.
 
 ```python
 import yamlrocks

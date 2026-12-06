@@ -390,7 +390,7 @@ pub struct Comments {
 /// A section comment can sit above a `-` while the dash carries its own comment
 /// (`- # note`) and further comments follow underneath. They reach the node as
 /// one run, so each has to remember its own side to be re-emitted there.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct HeadComment {
     /// The comment text, without the leading `#`. A `Box<str>` rather than a
     /// `String`: the text never grows after attachment, and dropping the unused

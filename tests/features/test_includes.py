@@ -2289,6 +2289,71 @@ def test_a_nested_directive_has_no_comment_after_of_its_files(tmp_path, root, pa
         "m.yaml": "k: 1\n# mfoot\n",
         "d/one.yaml": "k: 1\n# mfoot\n",
     }
+    _check_no_comment_after(tmp_path, files, path)
+
+
+@pytest.mark.parametrize(
+    ("tag", "member", "path", "edited"),
+    [
+        (
+            "!include_dir_list",
+            "!include ../leaf.yaml\n# footer\n",
+            (0,),
+            "!include ../leaf.yaml\n# set\n",
+        ),
+        (
+            "!include_dir_named",
+            "!include ../leaf.yaml\n# footer\n",
+            ("one",),
+            "!include ../leaf.yaml\n# set\n",
+        ),
+        (
+            "!include_dir_merge_list",
+            "!include ../leaf.yaml\n# footer\n",
+            (0,),
+            "!include ../leaf.yaml\n# set\n",
+        ),
+        (
+            "!include_dir_list",
+            "x: 1\n---\n!include ../leaf.yaml\n# footer\n",
+            (1,),
+            "x: 1\n---\n!include ../leaf.yaml\n# set\n",
+        ),
+        ("!include_dir_list", "5\n# footer\n", (0,), "5\n# set\n"),
+    ],
+    ids=["list", "named", "merge_list", "second document", "scalar member"],
+)
+def test_a_directory_member_document_root_takes_a_comment_after(
+    tmp_path, tag, member, path, edited
+):
+    """The root of a directory member's document reads and sets its foot in that file only."""
+    files = {"root.yaml": f"a: {tag} d\n", "d/one.yaml": member, "leaf.yaml": "k: 1\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    node = _at(doc.node["a"], path)
+
+    assert node.comment_after == "footer"
+    node.comment_after = "footer"
+    assert _saved(doc) == []
+
+    node.comment_after = "set"
+    assert node.comment_after == "set"
+    assert _includes_map(doc)["one.yaml"] == edited
+    assert _saved(doc) == ["one.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "d/one.yaml": edited}
+
+
+def test_a_directive_nested_in_a_directory_member_refuses_a_comment_after(tmp_path):
+    """A directive inside a directory member's document is a single line, with no foot."""
+    files = {
+        "root.yaml": "a: !include_dir_list d\n",
+        "d/one.yaml": "x: !include ../leaf.yaml\n# footer\n",
+        "leaf.yaml": "k: 1\n",
+    }
+    _check_no_comment_after(tmp_path, files, ("a", 0, "x"))
+
+
+def _check_no_comment_after(tmp_path, files, path):
     _write_files(tmp_path, files)
     doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
     node = _at(doc.node, path)

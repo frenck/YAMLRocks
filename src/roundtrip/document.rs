@@ -1652,6 +1652,19 @@ impl YAMLRocksNode {
         } else {
             &node.comments
         };
+
+        // Setting the lines this cursor reads is no edit, whatever side of a
+        // dash they are stored on. See `set_comment`.
+        let lines = split_comment_lines(text)?;
+        let read: Vec<&str> = match scope {
+            HeadScope::All => current.head.iter().map(|comment| &*comment.text).collect(),
+            HeadScope::AboveDash => current.head_above_introducer().collect(),
+            HeadScope::BelowDash => current.head_below_introducer().collect(),
+        };
+        if read == lines {
+            return Ok(());
+        }
+
         // Replace only the part this cursor reads, and keep the other side of the
         // dash: the caller never saw it, so overwriting it would delete a comment
         // out from under them.
@@ -1664,22 +1677,16 @@ impl YAMLRocksNode {
                 .cloned()
                 .collect(),
         };
-        let written = split_comment_lines(text)?
-            .into_iter()
-            .map(|text| HeadComment {
-                text: text.into_boxed_str(),
-                below_introducer: scope == HeadScope::BelowDash,
-            });
+        let written = lines.into_iter().map(|text| HeadComment {
+            text: text.into_boxed_str(),
+            below_introducer: scope == HeadScope::BelowDash,
+        });
         // Source order: everything above the dash, then everything below it.
         let head: Vec<HeadComment> = if scope == HeadScope::BelowDash {
             kept.into_iter().chain(written).collect()
         } else {
             written.chain(kept).collect()
         };
-        // Setting the comments already there is no edit. See `set_comment`.
-        if head == current.head {
-            return Ok(());
-        }
 
         if !own {
             node.comments.head = head;
@@ -1729,11 +1736,15 @@ impl YAMLRocksNode {
         let in_root = written_in_root(&doc.nodes, &self.path);
         let (root, inner) =
             split_document_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
-        let is_document_root = inner.is_empty();
+        // A document root renders a foot for any node kind, and so does the
+        // root of a document a directory include read, in its own file.
+        // Elsewhere only a non-empty block mapping or sequence does, written
+        // in this file: a directive there is a single line.
+        let document_root = inner.is_empty()
+            || entry_at(root, inner)
+                .is_some_and(|(container, position)| is_member_document(container, position));
         let node = descend_mut(root, inner).ok_or_else(stale_node)?;
-        // A document root renders a foot for any node kind; elsewhere only a
-        // non-empty block mapping or sequence does, written in this file.
-        let renders = is_document_root || (node.source.is_none() && renders_foot(node));
+        let renders = document_root || (node.source.is_none() && renders_foot(node));
         if setting && !renders {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "comment_after is only supported on a block mapping, a block \
@@ -4078,6 +4089,14 @@ fn place_added_entry_in_file(container: &mut YamlNode) {
 /// written in: the file of the entry holding it in its parent. `None` for the
 /// document root itself, or a path that does not lead anywhere.
 fn file_at(document_root: &YamlNode, steps: &[PathSeg]) -> Option<u32> {
+    let (parent, position) = entry_at(document_root, steps)?;
+    Some(entry_file(parent, position))
+}
+
+/// The collection holding the node at `steps` below `document_root`, and the
+/// position of its entry there. `None` for the document root itself, or a
+/// path that does not lead anywhere.
+fn entry_at<'a>(document_root: &'a YamlNode, steps: &[PathSeg]) -> Option<(&'a YamlNode, usize)> {
     let (last, parent_steps) = steps.split_last()?;
     let parent = parent_steps.iter().try_fold(document_root, child_ref)?;
     let position = match (&parent.kind, last) {
@@ -4087,7 +4106,46 @@ fn file_at(document_root: &YamlNode, steps: &[PathSeg]) -> Option<u32> {
         (YamlNodeKind::Sequence(_), PathSeg::Index(index)) => *index,
         _ => return None,
     };
-    Some(entry_file(parent, position))
+    Some((parent, position))
+}
+
+/// Whether the entry at `position` of `container` is the whole of a
+/// document a directory include read: the value under a `_named` key, an
+/// item of a `_list`, or a `_merge_list` document that is no sequence. It is
+/// that document's root in the file it was read from.
+fn is_member_document(container: &YamlNode, position: usize) -> bool {
+    let Some(directory) = container
+        .source
+        .as_ref()
+        .and_then(|source| source.content_source().directory())
+    else {
+        return false;
+    };
+
+    // Content an edit left no longer lining up with the files has no
+    // document to go by.
+    let entries = match &container.kind {
+        YamlNodeKind::Mapping(pairs) => pairs.len(),
+        YamlNodeKind::Sequence(items) => items.len(),
+        _ => return false,
+    };
+    if directory.change.is_some() || entries != directory.entry_count() {
+        return false;
+    }
+
+    let mut rest = position;
+    for document in directory
+        .members
+        .iter()
+        .flat_map(|member| &member.documents)
+    {
+        let count = document.layout.entry_count();
+        if rest < count {
+            return matches!(document.layout, DocumentLayout::Whole);
+        }
+        rest -= count;
+    }
+    false
 }
 
 /// Replace `target` with `new_val`, keeping the metadata attached to the

@@ -1599,6 +1599,7 @@ impl YAMLRocksNode {
 
         let text = inline_comment_text(text)?;
         let mut doc = write_document(self.root.bind(py))?;
+        let in_root = written_in_root(&doc.nodes, &self.path);
         let node = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
         // Setting the comment the node already has is no edit: marking it
         // would re-emit its whole file for nothing.
@@ -1611,7 +1612,7 @@ impl YAMLRocksNode {
         // A freshly set comment uses default spacing (one space), not whatever
         // alignment padding the previous comment on this node happened to have.
         comments.inline_spaces = 0;
-        if mark_place_modified(node) {
+        if mark_place_modified(node) && in_root {
             doc.directive_edited = true;
         }
         Ok(())
@@ -1644,6 +1645,7 @@ impl YAMLRocksNode {
 
         let own = head_is_own(&self.path);
         let mut doc = write_document(self.root.bind(py))?;
+        let in_root = written_in_root(&doc.nodes, &self.path);
         let (node, scope) = resolve_head_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
         let current = if own {
             emit::written_comments(node)
@@ -1686,7 +1688,7 @@ impl YAMLRocksNode {
         }
 
         place_comments_mut(node).head = head;
-        if mark_place_modified(node) {
+        if mark_place_modified(node) && in_root {
             doc.directive_edited = true;
         }
         Ok(())
@@ -1724,6 +1726,7 @@ impl YAMLRocksNode {
         let setting = text.is_some();
         let foot = split_comment_lines(text)?;
         let mut doc = write_document(self.root.bind(py))?;
+        let in_root = written_in_root(&doc.nodes, &self.path);
         let (root, inner) =
             split_document_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
         let is_document_root = inner.is_empty();
@@ -1743,7 +1746,7 @@ impl YAMLRocksNode {
         }
 
         place_comments_mut(node).foot = foot;
-        if mark_place_modified(node) {
+        if mark_place_modified(node) && in_root {
             doc.directive_edited = true;
         }
         Ok(())
@@ -1868,8 +1871,9 @@ impl YAMLRocksNode {
 
         // The anchor on a value an include directive resolved to is written
         // with the directive, so the change is the including file's.
+        let in_root = file_at(document_root, steps).is_none_or(|file_id| file_id == 0);
         let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
-        if mark_place_modified(node) {
+        if mark_place_modified(node) && in_root {
             doc.directive_edited = true;
         }
         Ok(())
@@ -3884,7 +3888,8 @@ fn place_comments_mut(node: &mut YamlNode) -> &mut Comments {
 /// content would rewrite the included file instead, and leave the file
 /// holding the directive as it was. Returns whether it was a directive's,
 /// which no node's modified flag shows the root document, so the caller
-/// records it in [`YAMLRocksDocument::directive_edited`].
+/// records it in [`YAMLRocksDocument::directive_edited`] when the directive
+/// is written in the root file (see [`written_in_root`]).
 fn mark_place_modified(node: &mut YamlNode) -> bool {
     match node.source {
         Some(_) => {
@@ -3896,6 +3901,15 @@ fn mark_place_modified(node: &mut YamlNode) -> bool {
             false
         }
     }
+}
+
+/// Whether the node at `path` sits in the root file: a document root, or an
+/// entry of a collection written there. A directive in an included file is
+/// that file's to write, and its edit must not make `save()` write the root.
+fn written_in_root(roots: &[YamlNode], path: &[PathSeg]) -> bool {
+    split_document(roots, path).is_some_and(|document| {
+        file_at(&document.document[0], document.inner).is_none_or(|file_id| file_id == 0)
+    })
 }
 
 /// `node`, marked as modified so the document re-emits it.

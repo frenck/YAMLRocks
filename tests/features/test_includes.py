@@ -2176,6 +2176,35 @@ def test_a_comment_set_on_a_directive_in_an_included_file_lands_there(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("attribute", "written"),
+    [
+        ("comment", "q: 1\nb: !include t.yaml # set\n"),
+        ("comment_before", "q: 1\n# set\nb: !include t.yaml\n"),
+        ("anchor", "q: 1\nb: &set !include t.yaml\n"),
+    ],
+)
+def test_editing_a_directive_in_an_included_file_leaves_the_root_alone(
+    tmp_path, attribute, written
+):
+    """An edit to a directive inside an included file saves that file, never the root."""
+    files = {
+        "root.yaml": "a: !include mid.yaml\nz:   1\n",
+        "mid.yaml": "q: 1\nb: !include t.yaml\n",
+        **OWN_DIRECTIVE_TARGETS,
+    }
+    _write_files(tmp_path, files)
+    # Loaded from text, the root has no path: a save that wanted to write it
+    # would raise.
+    doc = yamlrocks.loads(files["root.yaml"], option=RT_INC, include_dir=str(tmp_path))
+    setattr(doc.node["a"]["b"], attribute, "set")
+
+    written_paths = doc.save()
+
+    assert [os.path.basename(path) for path in written_paths] == ["mid.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "mid.yaml": written}
+
+
+@pytest.mark.parametrize(
     ("root", "path", "edited"),
     [
         ("z: 1\na: !include t.yaml\n", ("a",), "z: 1\n# set\na: !include t.yaml\n"),

@@ -2606,16 +2606,23 @@ _DEEP = "[" * 998 + "x" + "]" * 998
     ],
     ids=["merge-named", "merge-list"],
 )
+@pytest.mark.parametrize("behind_include", [False, True], ids=["member", "included"])
 def test_a_detached_copy_nests_as_deep_as_its_merged_member_file_allows(
-    tmp_path, directive, member, fits, too_deep
+    tmp_path, directive, member, fits, too_deep, behind_include
 ):
     """A copy detached in a file a merging directory include read is held to that file's nesting limit."""
     # The member's root mapping or list is merged away, but still nests what
     # is in it in the file: 998 lists around a scalar fit there one level
-    # in, and not two.
-    _write_files(
-        tmp_path, {"root.yaml": f"all: {directive} members\n", "members/m.yaml": member}
-    )
+    # in, and not two. When the member's root is an `!include`, that root is
+    # in the file it includes, and so are the entries.
+    files = {"root.yaml": f"all: {directive} members\n"}
+    if behind_include:
+        files |= {"members/m.yaml": "!include ../child.yaml\n", "child.yaml": member}
+        holder = tmp_path / "child.yaml"
+    else:
+        files |= {"members/m.yaml": member}
+        holder = tmp_path / "members" / "m.yaml"
+    _write_files(tmp_path, files)
     doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
 
     def node(steps):
@@ -2626,12 +2633,12 @@ def test_a_detached_copy_nests_as_deep_as_its_merged_member_file_allows(
 
     with pytest.raises(yamlrocks.YAMLRocksParseError, match="nesting depth") as error:
         node(too_deep).detach()
-    assert error.value.file == str(tmp_path / "members" / "m.yaml")
+    assert error.value.file == str(holder)
     assert node(too_deep).is_alias
 
     node(fits).detach()
     doc.save()
-    yamlrocks.loads((tmp_path / "members" / "m.yaml").read_bytes())
+    yamlrocks.loads(holder.read_bytes())
 
 
 def test_an_alias_made_on_a_value_added_to_an_included_file_reads_that_file(tmp_path):

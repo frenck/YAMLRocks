@@ -24,7 +24,7 @@ use super::anchors::{
 };
 use super::ast::{
     Comments, DocumentLayout, EmptyDocument, EmptyDocuments, HeadComment, IncludeSource, Included,
-    NodeStyle, YamlNode, YamlNodeKind,
+    IncludedDirectory, NodeStyle, YamlNode, YamlNodeKind,
 };
 use super::emit;
 use super::emit::{emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with};
@@ -3860,7 +3860,7 @@ fn holders_in_file(document_root: &YamlNode, steps: &[PathSeg], file_id: u32) ->
 /// The file whose root collection holds `child`, an entry of `container`,
 /// when `container` is the content of a directory include that merged the
 /// entries of that root into it (`!include_dir_merge_named`, or a sequence
-/// document of `!include_dir_merge_list`).
+/// document of `!include_dir_merge_list`). See [`merged_root_file`].
 fn merged_member_of(container: &YamlNode, child: &YamlNode) -> Option<u32> {
     let directory = container.source.as_ref()?.content_source().directory()?;
     let (position, entries) = match &container.kind {
@@ -3877,6 +3877,19 @@ fn merged_member_of(container: &YamlNode, child: &YamlNode) -> Option<u32> {
         _ => return None,
     };
 
+    if directory.entry_count() != entries {
+        return None;
+    }
+    merged_root_file(directory, position)
+}
+
+/// The file whose root collection holds the entry at `position` of the
+/// content `directory` read, when the document it is from was merged into
+/// that content. That is the member file, unless the member's root is a
+/// directive: then the root collection, as `save()` writes it back, is in
+/// the file at the end of the directive's chain, or deeper still when that
+/// is a merging directory include in turn.
+fn merged_root_file(directory: &IncludedDirectory, position: usize) -> Option<u32> {
     // Entries line up with the files by position, unless an edit added one
     // or replaced the content: then no file holds them (see
     // `IncludedDirectory`).
@@ -3884,16 +3897,30 @@ fn merged_member_of(container: &YamlNode, child: &YamlNode) -> Option<u32> {
         directory.change,
         None | Some(crate::roundtrip::ast::DirectoryChange::Removed)
     );
-    if !lines_up || directory.entry_count() != entries {
+    if !lines_up {
         return None;
     }
+
     let mut first = 0;
     for member in &directory.members {
         for document in &member.documents {
             let entries = document.layout.entry_count();
             if position < first + entries {
-                return matches!(document.layout, DocumentLayout::Merged { .. })
-                    .then_some(member.file_id);
+                let DocumentLayout::Merged { shell, .. } = &document.layout else {
+                    return None;
+                };
+                let Some(directive) = &shell.source else {
+                    return Some(member.file_id);
+                };
+
+                let end = directive.content_source();
+                return match end.directory() {
+                    Some(inner) if inner.entry_count() == entries => {
+                        merged_root_file(inner, position - first)
+                    }
+                    Some(_) => None,
+                    None => end.target_file(),
+                };
             }
             first += entries;
         }

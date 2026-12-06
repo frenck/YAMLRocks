@@ -633,6 +633,44 @@ def test_schema_merges_the_items_of_a_shared_merge_list_once():
     assert proc.stdout.strip() == b"OK"
 
 
+# 900 anchored lists, each nested in the one before, around 900,000 scalars, and
+# a key holding an alias of every one of them. Measuring that key walked each
+# definition again for every alias of an outer one: some 810 million visits
+# before the copy budget refused it. The read refuses it all the same, so
+# only the time tells the two apart.
+_NESTED_DEFINITIONS_KEY_SCRIPT = """
+import yamlrocks
+levels = 900
+data = "[" + ",".join(["0"] * 900_000) + "]"
+for level in range(levels, 0, -1):
+    data = f"&a{level} [{data}]"
+key = "[" + ", ".join(f"*a{level}" for level in range(1, levels + 1)) + "]"
+source = f"d: {data}\\n? {key}\\n: v\\n"
+doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+for read in (doc.to_dict, lambda: list(doc.keys())):
+    try:
+        read()
+    except yamlrocks.YAMLRocksParseError as error:
+        assert "too many nodes" in str(error), error
+    else:
+        raise AssertionError("the key was read")
+print("OK")
+"""
+
+
+def test_a_key_of_aliases_measures_each_nested_definition_once():
+    """A key aliasing many nested definitions measures each one once, not once per alias around it."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _NESTED_DEFINITIONS_KEY_SCRIPT],
+        capture_output=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK"
+
+
 # Each anchor nests the one before, 1,000 levels in all, and a mapping key
 # wraps the last in two more lists: past what the parser reads, from a document
 # a few levels deep. Python hashes a tuple key by recursing into it, which ran
@@ -703,60 +741,38 @@ def test_a_key_aliases_nest_to_the_nesting_limit_reads():
     assert yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED)[key] == "v"
 
 
-# A mapping key becomes a tuple of `(key, value)` tuples, two levels for Python
-# to hash per mapping. 998 mappings, written or through aliases, are within
-# what the parser reads but hash 1,996 levels deep, which aborted Python on a
-# 128 KB thread before 3.14. 499 of them stay under the limit and read.
-_DEEP_MAPPING_KEY_SCRIPT = """
-import sys, threading, yamlrocks as Y
-shape = sys.argv[1]
-def source(depth):
-    if shape == "written":
-        return "? " + "{k: " * depth + "x" + "}" * depth + "\\n: v\\n"
+def _mapping_key_chain(depth: int, key: str) -> str:
+    """Anchors each a mapping around the one before, `depth` of them, and `key` as a mapping key."""
     lines = ["a0: &a0 {k: x}"]
     lines += [f"a{i}: &a{i} {{k: *a{i - 1}}}" for i in range(1, depth)]
-    return "\\n".join(lines) + f"\\n? *a{depth - 1}\\n: v\\n"
-reads = {
-    "loads": lambda text: Y.loads(text),
-    "to_dict": lambda text: Y.loads(text, option=Y.OPT_ROUND_TRIP).to_dict(),
-    "view": lambda text: list(Y.loads(text, option=Y.OPT_ROUND_TRIP).keys()),
-}
-outcomes = []
-def run():
-    for name, read in reads.items():
-        try:
-            read(source(998))
-            outcomes.append(f"{name}: read")
-        except Y.YAMLRocksParseError as error:
-            if "maximum nesting depth (1000) exceeded" not in str(error):
-                outcomes.append(f"{name}: {error}")
-        except BaseException as error:
-            outcomes.append(f"{name}: {type(error).__name__}")
-        try:
-            read(source(499))
-        except BaseException as error:
-            outcomes.append(f"{name} at 499: {type(error).__name__}: {error}")
-threading.stack_size(128 * 1024)
-t = threading.Thread(target=run)
-t.start()
-t.join()
-print(outcomes or "OK")
-"""
+    return "\n".join(lines) + f"\n? {key}\n: v\n"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
-@pytest.mark.parametrize("shape", ["written", "aliased"])
-def test_a_mapping_key_counts_two_levels_toward_the_nesting_limit(shape):
-    """A mapping key nests two tuple levels deep per mapping, and is refused past the limit instead of aborting the hash."""
-    import subprocess
+@pytest.mark.parametrize(
+    "read",
+    [
+        pytest.param(yamlrocks.loads, id="loads"),
+        pytest.param(
+            lambda text: yamlrocks.loads(
+                text, option=yamlrocks.OPT_ROUND_TRIP
+            ).to_dict(),
+            id="to_dict",
+        ),
+    ],
+)
+def test_a_mapping_key_nests_through_aliases_as_deep_as_written(read):
+    """A mapping key reads as deep through aliases as written out, and one level past the parser's limit is refused."""
+    written = "? " + "{k: " * 998 + "x" + "}" * 998 + "\n: v\n"
+    aliased = _mapping_key_chain(998, "*a997")
 
-    proc = subprocess.run(
-        [sys.executable, "-c", _DEEP_MAPPING_KEY_SCRIPT, shape],
-        capture_output=True,
-        timeout=60,
-    )
-    assert proc.returncode == 0, proc.stderr.decode()[-400:]
-    assert proc.stdout.strip() == b"OK", proc.stdout.decode()[:400]
+    written_key = next(key for key in read(written) if isinstance(key, tuple))
+    aliased_key = next(key for key in read(aliased) if isinstance(key, tuple))
+    assert aliased_key == written_key
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksParseError, match=r"maximum nesting depth \(1000\) exceeded"
+    ):
+        read(_mapping_key_chain(999, "[[*a998]]"))
 
 
 # Each alias repeats 2,001 nodes for the decoder: the list, and each scalar

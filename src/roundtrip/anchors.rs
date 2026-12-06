@@ -1202,6 +1202,22 @@ impl<'a> AnchorMap<'a> {
     /// repeat a definition. Saturates, and a definition holding an alias of
     /// itself counts as `usize::MAX`.
     pub(crate) fn expanded_size(&self, node: &YamlNode) -> usize {
+        // A definition met in place is measured once too: an alias of an
+        // outer definition walks through the inner ones, and aliases of each
+        // of those would otherwise walk them all over again. Only the
+        // indexed node itself counts, not a clone of it outside the tree.
+        if let Some(definition) = self.definition_of(node) {
+            if std::ptr::eq(self.index().definitions[definition], node) {
+                return self.definition_size(definition);
+            }
+        }
+
+        self.measure(node)
+    }
+
+    /// [`expanded_size`](Self::expanded_size) of `node` itself, with what it
+    /// holds measured through the memo.
+    fn measure(&self, node: &YamlNode) -> usize {
         // Nests as deep as the input does, or deeper through aliases.
         crate::stack::guard(|| {
             let own =
@@ -1235,7 +1251,7 @@ impl<'a> AnchorMap<'a> {
         // Recorded as past every budget while it is measured, so an alias of
         // itself inside it reads that instead of measuring forever.
         self.sizes.borrow_mut().insert(definition, usize::MAX);
-        let size = self.expanded_size(self.index().definitions[definition]);
+        let size = self.measure(self.index().definitions[definition]);
         self.sizes.borrow_mut().insert(definition, size);
         size
     }

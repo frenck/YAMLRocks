@@ -72,7 +72,7 @@ pub(crate) mod test_event;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use rules::MAX_DEPTH;
+pub(crate) use rules::{nesting_too_deep, MAX_DEPTH};
 pub(crate) use tags::{expand_tag, TagHandles};
 
 use std::borrow::Cow;

@@ -73,8 +73,8 @@ pub struct IncludeResolver {
     /// (parallel to `file_map`). Lets the writable-include path re-emit an
     /// unmodified included file byte-for-byte instead of from the AST.
     file_sources: Vec<Option<String>>,
-    /// Cache of loaded `secrets.yaml` files: directory path → (name → value).
-    secrets_cache: HashMap<PathBuf, HashMap<String, YamlNode>>,
+    /// Cache of loaded `secrets.yaml` files, by path.
+    secrets_cache: HashMap<PathBuf, secret::SecretsFile>,
     tags: ResolveTags,
     /// Whether `!include_dir_*` descends into subdirectories (`os.walk`-style).
     /// Off by default (top level only); enabled via `OPT_INCLUDE_DIR_RECURSIVE`.

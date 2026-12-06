@@ -6,12 +6,14 @@
 //! Assistant and ESPHome, not specific to any one of them; the exact resolution
 //! behavior matches home-assistant-libs/annotatedyaml, the de facto reference.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::roundtrip::anchors::{expand_aliases, AnchorIndex, ExpansionLimits};
+use crate::roundtrip::anchors::{expand_aliases, AnchorIndex, MAX_ALIAS_NODES};
 use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
 use crate::roundtrip::composer::compose_with_file_id;
+use crate::scanner::Span;
 
 use super::{
     directive_comments, directive_tag, scalar_text, target_style, IncludeError, IncludeErrorKind,
@@ -49,12 +51,12 @@ impl IncludeResolver {
             }
             let secrets_path = current.join("secrets.yaml");
             self.ensure_secrets_loaded(&secrets_path)?;
-            if let Some(value) = self
+            let found = self
                 .secrets_cache
-                .get(&secrets_path)
-                .and_then(|m| m.get(&name))
-            {
-                let mut resolved = value.clone();
+                .get_mut(&secrets_path)
+                .and_then(|file| file.secret(&name, &secrets_path));
+            if let Some(value) = found {
+                let mut resolved = value?;
                 resolved.span = node.span;
                 resolved.source = Some(IncludeSource {
                     tag: directive_tag(node, "!secret"),
@@ -96,13 +98,14 @@ impl IncludeResolver {
         })
     }
 
-    /// Load and cache a `secrets.yaml` file as a name → value map. A missing
-    /// file caches an empty map (so the search can continue upward).
+    /// Load and cache a `secrets.yaml` file (see [`SecretsFile`]). A missing
+    /// file caches an empty one (so the search can continue upward).
     fn ensure_secrets_loaded(&mut self, path: &Path) -> Result<(), IncludeError> {
         if self.secrets_cache.contains_key(path) {
             return Ok(());
         }
-        let mut map = HashMap::new();
+        let mut names = HashMap::new();
+        let mut roots = Vec::new();
         // Only read a secrets.yaml that canonicalizes inside the base tree. A
         // symlink escaping the base (or a missing file) is treated as absent, so
         // the upward search continues without ever reading outside the config.
@@ -128,13 +131,7 @@ impl IncludeResolver {
                     // An empty secrets.yaml (no document) is an empty secrets set.
                     None | Some(YamlNodeKind::Null) => {}
                     Some(YamlNodeKind::Mapping(pairs)) => {
-                        // A secret can be an alias of another one (`two: *pw`).
-                        // Each secret is handed out on its own, away from the
-                        // anchor it names, so aliases are expanded here, against
-                        // the whole file, with the usual alias limits.
-                        let anchors = AnchorIndex::build(&nodes);
-                        let mut limits = ExpansionLimits::new();
-                        for (key, val) in pairs {
+                        for (index, (key, val)) in pairs.iter().enumerate() {
                             // `secrets.yaml` is plain data: a `!secret` nested
                             // inside it is rejected at load time, not honored, so
                             // secrets cannot reference other secrets.
@@ -165,11 +162,8 @@ impl IncludeResolver {
                                                 .to_owned(),
                                         );
                                     }
-                                } else if contains_alias(val) {
-                                    let expanded = expand_aliases(val, &anchors, 0, &mut limits);
-                                    map.insert(key_name, expanded);
                                 } else {
-                                    map.insert(key_name, val.clone());
+                                    names.insert(key_name, index);
                                 }
                             }
                         }
@@ -186,10 +180,215 @@ impl IncludeResolver {
                         });
                     }
                 }
+                roots = nodes;
             }
         }
-        self.secrets_cache.insert(path.to_path_buf(), map);
+        self.secrets_cache.insert(
+            path.to_path_buf(),
+            SecretsFile {
+                roots,
+                names,
+                ..SecretsFile::default()
+            },
+        );
         Ok(())
+    }
+}
+
+/// A loaded `secrets.yaml`: its document, and where each secret is in it.
+#[derive(Default)]
+pub(super) struct SecretsFile {
+    /// The file's documents, kept as composed, so a secret that is an alias
+    /// (`two: *pw`) resolves against the anchors of the file.
+    roots: Vec<YamlNode>,
+    /// Each secret's position among the entries of the root mapping. A name
+    /// written twice is its last entry.
+    names: HashMap<String, usize>,
+    /// What the aliases of the file refer to, found the first time a secret
+    /// that holds one is asked for.
+    aliases: Option<AliasTargets>,
+    /// Each secret that holds an alias, by its position, once asked for:
+    /// its expansion, or `None` when that runs past the budget.
+    expanded: HashMap<usize, Option<YamlNode>>,
+}
+
+impl SecretsFile {
+    /// The secret `name` of this file at `path`, or `None` when the file
+    /// does not define it.
+    ///
+    /// A secret is handed out on its own, away from the anchors it names, so
+    /// its aliases are expanded when it is first asked for, against a budget
+    /// of its own. A secret past that budget raises the alias bomb error, and
+    /// one that is never asked for costs nothing: it cannot keep the others
+    /// from being read. The file's aliases are resolved once, however many
+    /// secrets are asked for, and each secret is expanded once, however often.
+    fn secret(&mut self, name: &str, path: &Path) -> Option<Result<YamlNode, IncludeError>> {
+        let index = *self.names.get(name)?;
+        let root = self.roots.first()?;
+        let YamlNodeKind::Mapping(pairs) = &root.kind else {
+            return None;
+        };
+        let value = &pairs.get(index)?.1;
+        if !contains_alias(value) {
+            return Some(Ok(value.clone()));
+        }
+
+        let expanded = self.expanded.entry(index).or_insert_with(|| {
+            self.aliases
+                .get_or_insert_with(|| AliasTargets::of(root))
+                .expand(root, value)
+        });
+        Some(expanded.clone().ok_or_else(|| alias_bomb(path, value.span)))
+    }
+}
+
+/// The definition each alias of a secrets document refers to. The file owns
+/// its nodes and cannot also hold references into them, so a definition is
+/// found by the steps that lead to it from the root: a step is a child
+/// position (entry `i` of a mapping is `2i` for its key and `2i + 1` for its
+/// value, item `i` of a sequence is `i`) and the step before it. Steps
+/// shared by definitions are stored once, so this takes space linear in the
+/// document, however deep its anchors sit.
+#[derive(Default)]
+struct AliasTargets {
+    /// Each step on the way to an anchored node: the step before it (`None`
+    /// at the root) and the child position it takes.
+    steps: Vec<(Option<usize>, usize)>,
+    /// Each alias, by address, to the last step to its definition (`None`
+    /// for the root itself).
+    of_alias: HashMap<*const YamlNode, Option<usize>>,
+}
+
+/// The walk behind [`AliasTargets::of`].
+struct TargetWalk<'i, 'a> {
+    index: &'i AnchorIndex<'a>,
+    targets: AliasTargets,
+    /// Each anchored node seen so far, by address, to its last step.
+    definitions: HashMap<*const YamlNode, Option<usize>>,
+    /// The child positions from the root to the node being visited, each
+    /// with its step once one is stored.
+    path: Vec<(usize, Option<usize>)>,
+    /// How many positions at the start of `path` have their step stored: a
+    /// step is stored with every step before it.
+    stored: usize,
+}
+
+impl AliasTargets {
+    /// Resolve every alias of the document `root`.
+    fn of(root: &YamlNode) -> Self {
+        let index = AnchorIndex::build(std::slice::from_ref(root));
+        let mut walk = TargetWalk {
+            index: &index,
+            targets: AliasTargets::default(),
+            definitions: HashMap::new(),
+            path: Vec::new(),
+            stored: 0,
+        };
+        walk.visit(root);
+        walk.targets
+    }
+
+    /// `value`, a node of the document `root`, with its aliases expanded
+    /// against a budget of its own, or `None` past it.
+    fn expand(&self, root: &YamlNode, value: &YamlNode) -> Option<YamlNode> {
+        // Each definition is looked up by its steps once per expansion, not
+        // once per alias hop.
+        let found: RefCell<HashMap<Option<usize>, Option<&YamlNode>>> = RefCell::default();
+        let target = |alias: &YamlNode| {
+            let last = *self.of_alias.get(&std::ptr::from_ref(alias))?;
+            *found
+                .borrow_mut()
+                .entry(last)
+                .or_insert_with(|| self.node_at(root, last))
+        };
+        expand_aliases(value, &target, &mut { MAX_ALIAS_NODES })
+    }
+
+    /// The node under `root` that the steps ending at `last` lead to.
+    fn node_at<'r>(&self, root: &'r YamlNode, last: Option<usize>) -> Option<&'r YamlNode> {
+        let mut positions = Vec::new();
+        let mut step = last;
+        while let Some(at) = step {
+            let (before, position) = self.steps[at];
+            positions.push(position);
+            step = before;
+        }
+
+        positions
+            .iter()
+            .rev()
+            .try_fold(root, |node, &position| match &node.kind {
+                YamlNodeKind::Mapping(pairs) => {
+                    let (key, value) = pairs.get(position / 2)?;
+                    Some(if position % 2 == 0 { key } else { value })
+                }
+                YamlNodeKind::Sequence(items) => items.get(position),
+                _ => None,
+            })
+    }
+}
+
+impl TargetWalk<'_, '_> {
+    /// Record the anchors and aliases at and under `node`. An alias refers
+    /// to a definition before it, which the walk, in document order, has
+    /// already recorded.
+    fn visit(&mut self, node: &YamlNode) {
+        // A secrets file nests as deep as its author wrote it. See
+        // [`crate::stack`].
+        crate::stack::guard(|| {
+            if node.anchor.is_some() {
+                let last = self.store_path();
+                self.definitions.insert(std::ptr::from_ref(node), last);
+            }
+            if let Some(&last) = self
+                .index
+                .target(node)
+                .and_then(|target| self.definitions.get(&std::ptr::from_ref(target)))
+            {
+                self.targets.of_alias.insert(std::ptr::from_ref(node), last);
+            }
+
+            let children: Vec<&YamlNode> = match &node.kind {
+                YamlNodeKind::Mapping(pairs) => {
+                    pairs.iter().flat_map(|(key, value)| [key, value]).collect()
+                }
+                YamlNodeKind::Sequence(items) => items.iter().collect(),
+                _ => Vec::new(),
+            };
+            for (position, child) in children.into_iter().enumerate() {
+                self.path.push((position, None));
+                self.visit(child);
+                self.path.pop();
+                self.stored = self.stored.min(self.path.len());
+            }
+        });
+    }
+
+    /// Store the steps to the node being visited that are not stored yet,
+    /// and return its last one. Each position on the path is stored at most
+    /// once while it is on the path, so storing takes time and space linear
+    /// in the document.
+    fn store_path(&mut self) -> Option<usize> {
+        for at in self.stored..self.path.len() {
+            let before = at.checked_sub(1).and_then(|parent| self.path[parent].1);
+            self.path[at].1 = Some(self.targets.steps.len());
+            self.targets.steps.push((before, self.path[at].0));
+        }
+        self.stored = self.path.len();
+        self.path.last().and_then(|(_, step)| *step)
+    }
+}
+
+/// The error for a secret of the `secrets.yaml` at `path` whose aliases
+/// expand past the budget, at the secret's `span`: the alias bomb error a
+/// root document raises, pointing into the secrets file.
+fn alias_bomb(path: &Path, span: Span) -> IncludeError {
+    IncludeError {
+        kind: IncludeErrorKind::Parse,
+        message: crate::decode::too_many_nodes(span).message,
+        path: path.to_path_buf(),
+        include_stack: Vec::new(),
+        span: Some(span),
     }
 }
 

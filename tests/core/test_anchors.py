@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime
+
 import pytest
 
 import yamlrocks
@@ -187,3 +189,21 @@ def test_empty_node_with_a_property_is_kept_on_every_path(source, expected):
         yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP).to_dict() == expected
     )
     assert yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED) == expected
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        yamlrocks.OPT_ANNOTATED | yamlrocks.OPT_PYYAML_COMPAT,
+        yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_PYYAML_COMPAT,
+    ],
+    ids=["annotated", "round-trip"],
+)
+def test_aliases_of_a_timestamp_share_one_object(option):
+    """Two aliases of an anchored timestamp read as one date object, as aliases of any anchor do."""
+    data = yamlrocks.loads(b"stamp: &t 2025-01-01\na: *t\nb: *t\n", option=option)
+    if option & yamlrocks.OPT_ROUND_TRIP:
+        data = data.to_dict()
+
+    assert data["a"] is data["b"]
+    assert data["a"] == datetime.date(2025, 1, 1)

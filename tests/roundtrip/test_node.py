@@ -571,6 +571,33 @@ def test_detach_on_non_alias_raises():
         load(ANCHORED).node["defaults"].detach()
 
 
+def test_detach_refuses_a_copy_nested_deeper_than_the_parser_reads():
+    """A copy that would nest past 1,000 levels is refused, and the document stays as it was."""
+    # Each anchor nests the one before, so the last nests 1,501 levels deep.
+    lines = ["a0: &a0 [x]"] + [f"a{i}: &a{i} [*a{i - 1}]" for i in range(1, 1500)]
+    doc = yamlrocks.loads("\n".join([*lines, "d: *a1499"]) + "\n", option=RT)
+    before = doc.to_yaml()
+
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match="nesting depth"):
+        doc.node["d"].detach()
+    assert doc.to_yaml() == before
+    assert doc.node["d"].is_alias
+
+
+def test_detach_counts_the_nesting_around_the_alias():
+    """A copy fits where its nesting plus that of the alias's place stays within 1,000 levels."""
+    definition = "[" * 997 + "x" + "]" * 997
+    source = f"a: &a {definition}\nb: *a\nc: [[*a]]\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    # `b` sits in the root mapping: 1 + 998 + the scalar is 1,000 levels.
+    doc.node["b"].detach()
+    assert yamlrocks.loads(doc.to_yaml()) == yamlrocks.loads(source)
+    # Two lists further in, the same copy is two levels too deep.
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match="nesting depth"):
+        doc.node["c"][0][0].detach()
+
+
 def test_detached_clone_expands_inner_aliases():
     """Aliases nested inside a detached block are expanded to copies."""
     src = b"a: &a 1\nbox: &box\n  inner: *a\nuse: *box\n"

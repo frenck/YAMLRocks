@@ -421,26 +421,50 @@ fn dict_insert_error(py: Python<'_>) -> PyErr {
 /// A custom tag the policy does not handle is transparent, so a tagged
 /// collection key converts as it would untagged. A handled tag, and every
 /// scalar, falls back to the ordinary conversion.
+///
+/// Aliases can nest a key deeper than anything the parser reads, and Python
+/// hashes a tuple by recursing into it, so a key nested past
+/// [`crate::parser::MAX_DEPTH`] raises the error the parser raises for
+/// nesting that deep. The value tree has no positions, so it says no where.
 fn value_to_hashable_key(
     py: Python<'_>,
     value: &Value<'_>,
     tags: TagPolicy<'_, '_>,
 ) -> PyResult<Py<PyAny>> {
+    value_to_hashable_key_at(py, value, tags, 1)
+}
+
+/// [`value_to_hashable_key`] for `value` at `depth` levels into the key (the
+/// key itself is level 1). A level is a YAML level, as the parser counts it.
+fn value_to_hashable_key_at(
+    py: Python<'_>,
+    value: &Value<'_>,
+    tags: TagPolicy<'_, '_>,
+    depth: usize,
+) -> PyResult<Py<PyAny>> {
+    if depth > crate::parser::MAX_DEPTH {
+        return Err(crate::ffi::errors::YAMLRocksParseError::new_err(format!(
+            "maximum nesting depth ({}) exceeded",
+            crate::parser::MAX_DEPTH
+        )));
+    }
+
     // Complex keys are rare, so unlike the value conversion above this guards
-    // every level; the depth is still bounded by the decoder's `MAX_DEPTH`.
-    crate::stack::guard(|| value_to_hashable_key_inner(py, value, tags))
+    // every level.
+    crate::stack::guard(|| value_to_hashable_key_inner(py, value, tags, depth))
 }
 
 fn value_to_hashable_key_inner(
     py: Python<'_>,
     value: &Value<'_>,
     tags: TagPolicy<'_, '_>,
+    depth: usize,
 ) -> PyResult<Py<PyAny>> {
     let obj = match value {
         Value::Sequence(items) => {
             let elems = items
                 .iter()
-                .map(|item| value_to_hashable_key(py, item, tags))
+                .map(|item| value_to_hashable_key_at(py, item, tags, depth + 1))
                 .collect::<PyResult<Vec<_>>>()?;
             PyTuple::new(py, elems)?.into_any().unbind()
         }
@@ -448,14 +472,17 @@ fn value_to_hashable_key_inner(
             let entries = pairs
                 .iter()
                 .map(|(k, v)| {
-                    let key = value_to_hashable_key(py, k, tags)?;
-                    let val = value_to_hashable_key(py, v, tags)?;
+                    let key = value_to_hashable_key_at(py, k, tags, depth + 1)?;
+                    let val = value_to_hashable_key_at(py, v, tags, depth + 1)?;
                     Ok(PyTuple::new(py, [key, val])?.into_any().unbind())
                 })
                 .collect::<PyResult<Vec<Py<PyAny>>>>()?;
             PyTuple::new(py, entries.iter())?.into_any().unbind()
         }
-        Value::Tagged(tag, inner) if !tags.handles(tag)? => value_to_hashable_key(py, inner, tags)?,
+        // A tag is no level of its own.
+        Value::Tagged(tag, inner) if !tags.handles(tag)? => {
+            value_to_hashable_key_at(py, inner, tags, depth)?
+        }
         other => value_to_python_with(py, other, tags)?,
     };
     Ok(obj)

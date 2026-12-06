@@ -7,9 +7,9 @@ use crate::ffi::types::{YAMLRocksAnnotatedDict, YAMLRocksAnnotatedList};
 use crate::resolver::{ResolvedValue, Schema};
 use crate::roundtrip::anchors::AnchorMap;
 use crate::roundtrip::value::{
-    is_ast_merge_key, is_literal_merge_key_text, key_is_collection, mapping_has_merge_key,
-    merge_converted_into, node_to_python_cached, node_to_python_key, store_preserved_merge,
-    MergeBudget, ObjectCache,
+    alias_bomb_error, is_ast_merge_key, is_literal_merge_key_text, key_is_collection,
+    mapping_has_merge_key, merge_converted_into, node_to_python_cached, node_to_python_key,
+    store_preserved_merge, MergeBudget, ObjectCache,
 };
 use crate::roundtrip::{YamlNode, YamlNodeKind};
 use crate::scanner::ScalarStyle;
@@ -184,39 +184,44 @@ fn annotate_node_cached_inner(
 ) -> PyResult<Py<PyAny>> {
     // An alias resolves to its anchor's existing object (the same instance),
     // never a fresh one. The cache usually holds it by the time the alias is
-    // reached; the expanded definition is the fallback for when it does not (a
-    // value converted before its key, or an invalid forward reference).
+    // reached; when it does not (a value converted before its key), the
+    // definition is converted as written, which records it, so a tag handler
+    // runs once per definition.
     if let YamlNodeKind::Alias(_) = &node.kind {
-        let Some((definition, target)) = anchors.resolve(node) else {
+        let (Some(definition), Some(target)) =
+            (anchors.definition_id(node), anchors.definition(node))
+        else {
             return Ok(py.None());
         };
         if let Some(obj) = cache.get(&definition) {
             return Ok(obj.clone_ref(py));
         }
-        // The expansion is a clone, which `definition_of` does not recognise for a
-        // redefined name. Record the object here, so the next alias of this
-        // definition gets the same instance and a tag handler runs once.
-        let obj = annotate_node_cached(
-            py,
-            target,
-            paths,
-            schema,
-            tags,
-            anchors,
-            annotate_numbers,
-            cache,
-        )?;
+
+        let obj = anchors
+            .converting(definition, || {
+                annotate_node_cached(
+                    py,
+                    target,
+                    paths,
+                    schema,
+                    tags,
+                    anchors,
+                    annotate_numbers,
+                    cache,
+                )
+            })
+            .unwrap_or_else(|| Err(alias_bomb_error(py, node.span)))?;
+        // Not every definition records itself (a plain timestamp under
+        // PyYAML compat returns early), so record it here as well, or every
+        // alias of it would make an object of its own.
         cache.insert(definition, obj.clone_ref(py));
         return Ok(obj);
     }
 
     // A definition an alias already converted (a key anchored after the value
     // that refers to it) is that same object, not a second one.
-    // Unless an alias limit cut its expansion short: what the alias left behind
-    // may then be truncated, and the definition is built whole instead.
     let definition = anchors.definition_of(node);
-    let reusable = definition.filter(|&id| anchors.expansion_is_whole(id));
-    if let Some(obj) = reusable.and_then(|id| cache.get(&id)) {
+    if let Some(obj) = definition.and_then(|id| cache.get(&id)) {
         return Ok(obj.clone_ref(py));
     }
 
@@ -511,29 +516,30 @@ fn node_to_python_with_tags_cached_inner(
     anchors: &AnchorMap<'_>,
     cache: &mut ObjectCache,
 ) -> PyResult<Py<PyAny>> {
+    // See `annotate_node_cached_inner`: an alias is its definition's object,
+    // converted as written the first time an alias reaches it.
     if let YamlNodeKind::Alias(_) = &node.kind {
-        // The cache first, as `to_dict()` does: an expansion is drawn from the
-        // read's alias budget, which a `<<` walk shares, and a converted
-        // definition needs none.
-        let Some(definition) = anchors.definition_id(node) else {
+        let (Some(definition), Some(target)) =
+            (anchors.definition_id(node), anchors.definition(node))
+        else {
             return Ok(py.None());
         };
         if let Some(obj) = cache.get(&definition) {
             return Ok(obj.clone_ref(py));
         }
-        let Some((_, target)) = anchors.resolve(node) else {
-            return Ok(py.None());
-        };
-        // See `annotate_node_cached_inner`: record the fallback object under its
-        // definition, so a tag handler runs once per definition.
-        let obj = node_to_python_with_tags_cached(py, target, schema, tags, anchors, cache)?;
+
+        let obj = anchors
+            .converting(definition, || {
+                node_to_python_with_tags_cached(py, target, schema, tags, anchors, cache)
+            })
+            .unwrap_or_else(|| Err(alias_bomb_error(py, node.span)))?;
+        // Recorded here too, as `annotate_node_cached_inner` records it.
         cache.insert(definition, obj.clone_ref(py));
         return Ok(obj);
     }
 
     let definition = anchors.definition_of(node);
-    let reusable = definition.filter(|&id| anchors.expansion_is_whole(id));
-    if let Some(obj) = reusable.and_then(|id| cache.get(&id)) {
+    if let Some(obj) = definition.and_then(|id| cache.get(&id)) {
         return Ok(obj.clone_ref(py));
     }
 

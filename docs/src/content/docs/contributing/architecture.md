@@ -171,7 +171,13 @@ Untrusted input is bounded at several points (see [security](/reference/security
   `src/decode/mod.rs`. Expansion is measured before an alias is cloned, so a
   "billion laughs" document is rejected instead of exhausting memory. An
   annotated load charges the same budget as the composer reads each alias
-  (`src/roundtrip/data_rules.rs`), and refuses the same documents.
+  (`src/roundtrip/data_rules.rs`), and refuses the same documents. A
+  round-trip read never copies an alias: it converts each definition once and
+  shares the object (`src/roundtrip/anchors.rs`), and charges what it does
+  copy (`<<` merges, collection keys) to the same budget. Schema validation
+  reads aliases in place, under that budget too. `detach()` and `secrets.yaml`,
+  which write a copy out, are held to a million nodes. Past a budget, every
+  path raises the alias bomb error; none hands back partial data.
 - **Include cycles** are rejected in `src/include/mod.rs`.
 - **No arbitrary object construction**: tags never instantiate Python objects.
   Unknown tags keep their underlying scalar unless a `tag_handler` or

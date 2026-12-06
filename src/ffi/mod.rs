@@ -1100,17 +1100,19 @@ fn validate_schema(
 ) -> PyResult<()> {
     let nodes = composer::compose_with(input, ParseOptions::for_schema(options_schema))
         .map_err(|e| errors::parse_error(py, &e, None))?;
-    validate_schema_root(py, &nodes, Some(schema), options_schema)
+    validate_schema_root(py, &nodes, Some(schema), options_schema, &[])
 }
 
 /// Validate the first document of `nodes` against `schema`, reading its
 /// scalars under its own `%YAML` directive, or under `options_schema`, the
-/// one the load's options select, without one.
+/// one the load's options select, without one. `files` are the paths of the
+/// files the load read, by `file_id`, to name the one an error is in.
 fn validate_schema_root(
     py: Python<'_>,
     nodes: &[YamlNode],
     schema: Option<&Bound<'_, PyAny>>,
     options_schema: Schema,
+    files: &[PathBuf],
 ) -> PyResult<()> {
     let Some(schema) = schema else {
         return Ok(());
@@ -1119,7 +1121,7 @@ fn validate_schema_root(
         return Ok(());
     };
     let yaml_11 = root.document_schema(options_schema).is_yaml_11();
-    validate_schema_node(py, root, schema, yaml_11)
+    validate_schema_node(py, root, schema, yaml_11, files)
 }
 
 fn validate_schema_node(
@@ -1127,12 +1129,23 @@ fn validate_schema_node(
     root: &YamlNode,
     schema: &Bound<'_, PyAny>,
     yaml_11: bool,
+    files: &[PathBuf],
 ) -> PyResult<()> {
     let schema_value = python_to_value(py, schema, EncodeCtx::default())?;
-    let schema_errors = crate::schema::validate(root, &schema_value, yaml_11);
+    let validated = crate::schema::validate(root, &schema_value, yaml_11);
     // The schema nests as deep as the caller built it; free it without
     // recursing. See [`crate::stack`].
     crate::stack::drop_value_tree(schema_value);
+    // An alias bomb can sit in an included file, and is then reported in it.
+    // The root document is left unnamed: a `load(path)` names it on the way
+    // out, and a string has no name.
+    let schema_errors = validated.map_err(|e| {
+        let file = (e.span.file_id != crate::include::ROOT_FILE_ID)
+            .then(|| files.get(e.span.file_id as usize))
+            .flatten()
+            .map(|path| path.to_string_lossy());
+        errors::decode_error(py, &e, file.as_deref())
+    })?;
     if let Some(e) = schema_errors.first() {
         return Err(errors::schema_error(
             py,
@@ -1313,7 +1326,7 @@ fn loads_roundtrip(
             &file_sources,
         );
     }
-    validate_schema_root(py, &nodes, schema, options_schema)?;
+    validate_schema_root(py, &nodes, schema, options_schema, &file_map)?;
     // The schema governs how an edited-in scalar is quoted, so it must match what
     // the document re-emits as. An upgraded document is rewritten to canonical
     // YAML 1.2 (and stamped `%YAML 1.2`), so its edits quote by 1.2 rules even
@@ -1505,7 +1518,7 @@ fn loads_via_ast(
         }
     }
 
-    validate_schema_root(py, &nodes, schema, convert.options_schema)?;
+    validate_schema_root(py, &nodes, schema, convert.options_schema, &file_map)?;
 
     let paths: Vec<String> = file_map
         .iter()

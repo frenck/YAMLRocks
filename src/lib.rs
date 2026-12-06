@@ -248,11 +248,18 @@ pub mod fuzz {
         let composed = compose_all(input, ParseOptions::for_schema(Schema::Yaml12));
 
         match (decoded, composed) {
-            (Ok(documents), Ok(roots)) => check_same_data(input, &documents, &roots),
+            (Ok(documents), Ok(roots)) => {
+                check_same_data(input, &documents, &roots);
+                // As deep as the input nests, or deeper once aliases expand,
+                // so freed without recursing.
+                documents
+                    .into_iter()
+                    .for_each(crate::stack::drop_value_tree);
+            }
             (Err(_), Err(_)) => {}
             // Not a disagreement: the decoder expands aliases as it reads and
             // gives up past its node limit, while the composer keeps an alias
-            // as a node and only its consumers expand it, under limits of
+            // as a node and only its consumers read through it, under limits of
             // their own. So the composer accepts every such document.
             (Err(error), Ok(_)) if is_node_limit_error(&error) => {}
             (Err(error), Ok(roots)) => panic!(
@@ -324,13 +331,16 @@ pub mod fuzz {
         for (document, (expected, root)) in decoded.iter().zip(roots).enumerate() {
             let composed = match composed_data(root) {
                 ComposedData::Data(value) => value,
-                // Nothing faithful to compare in either case; see the variants.
-                ComposedData::AliasesCutShort | ComposedData::TooLarge => continue,
+                // Nothing faithful to compare; see the variant.
+                ComposedData::TooLarge => continue,
             };
             assert!(
                 values_equiv(expected, &composed),
                 "the readers disagree on the data of document {document}\n  input:    {input:?}\n  decoder:  {expected:?}\n  composer: {composed:?}"
             );
+            // Aliases nest it deeper than the input; free it without
+            // recursing.
+            crate::stack::drop_value_tree(composed);
         }
     }
 
@@ -338,10 +348,6 @@ pub mod fuzz {
     enum ComposedData {
         /// The document's data, comparable with the decoder's.
         Data(crate::decode::Value<'static>),
-        /// An alias expansion hit the round-trip path's alias limits, which
-        /// are lower than the decoder's by design, so there is nothing
-        /// faithful to compare.
-        AliasesCutShort,
         /// The data grew past [`MAX_COMPOSED_NODES`], the cap on what this
         /// target builds for one document. Not a disagreement: the cap counts
         /// every node, while the decoder's limit counts only the copies an
@@ -374,8 +380,8 @@ pub mod fuzz {
     /// - Key order and duplicate keys: every pair is kept in source order, as
     ///   the decoder keeps it. Last-wins for a repeated key happens later, in
     ///   the Python layer, for both readers alike.
-    /// - Aliases, expanded through the round-trip [`AnchorMap`], the one
-    ///   `to_dict` and the annotated path use.
+    /// - Aliases, resolved through the round-trip [`AnchorMap`], the one
+    ///   `to_dict` and the annotated path use, and written out in full.
     /// - Merge keys: which keys are merge keys is decided by the composer
     ///   side's own rule (`is_ast_merge_key`); the merge itself then runs
     ///   through the decoder's `apply_merge_keys`. So this compares where the
@@ -387,11 +393,7 @@ pub mod fuzz {
     ///
     /// What it leaves out by design:
     ///
-    /// - Expansions past the round-trip alias limits (one million nodes, a
-    ///   hundred alias hops), which sit below the decoder's ten million on
-    ///   purpose: a `YamlNode` is much heavier than a `Value`. See
-    ///   `MAX_ALIAS_NODES` in `src/roundtrip/anchors.rs`. Such a document is
-    ///   not compared ([`ComposedData::AliasesCutShort`]).
+    /// - Documents past [`MAX_COMPOSED_NODES`] ([`ComposedData::TooLarge`]).
     /// - Timestamps, comments, styles and spans: not data, or off by default.
     ///
     /// [`AnchorMap`]: crate::roundtrip::anchors::AnchorMap
@@ -407,14 +409,13 @@ pub mod fuzz {
             schema: root.document_schema(Schema::Yaml12),
             nodes_left: node_cap,
             saw_merge: false,
-            aliases_cut_short: false,
         };
 
         let mut value = reader.value(root);
-        if reader.aliases_cut_short {
-            return ComposedData::AliasesCutShort;
-        }
         if reader.nodes_left == 0 {
+            // What was read up to the cap can nest as deep as aliases took
+            // it; free it without recursing.
+            crate::stack::drop_value_tree(value);
             return ComposedData::TooLarge;
         }
 
@@ -433,8 +434,6 @@ pub mod fuzz {
         nodes_left: usize,
         /// Whether a merge key turned up, so the merge pass has work to do.
         saw_merge: bool,
-        /// Whether an alias read an expansion the alias limits cut short.
-        aliases_cut_short: bool,
     }
 
     impl ComposedReader<'_> {
@@ -486,16 +485,13 @@ pub mod fuzz {
             self.value(key)
         }
 
-        /// The data an alias refers to: its definition's expansion. A node
-        /// inside that expansion is alias-free.
+        /// The data an alias refers to: its definition's, written out again.
+        /// The node cap bounds an alias bomb.
         fn alias(&mut self, alias: &YamlNode) -> crate::decode::Value<'static> {
             // The composer rejects an alias to no anchor, so this holds.
-            let Some((definition, target)) = self.anchors.resolve(alias) else {
+            let Some(target) = self.anchors.definition(alias) else {
                 return crate::decode::Value::Null;
             };
-            if !self.anchors.expansion_is_whole(definition) {
-                self.aliases_cut_short = true;
-            }
             // The alias itself is no node of its own: its target counts.
             self.nodes_left += 1;
             self.value(target)
@@ -802,16 +798,21 @@ pub mod fuzz {
             // sign flip on zero is not data loss); only NaN needs special care.
             (Float(x), Float(y)) => x == y || (x.is_nan() && y.is_nan()),
             (Str(x), Str(y)) => x == y,
-            (Sequence(x), Sequence(y)) => {
+            // Collections nest as deep as the input does, or deeper once
+            // aliases expand, so each level grows the stack on demand. See
+            // [`crate::stack`].
+            (Sequence(x), Sequence(y)) => crate::stack::guard(|| {
                 x.len() == y.len() && x.iter().zip(y).all(|(p, q)| values_equiv(p, q))
-            }
-            (Mapping(x), Mapping(y)) => {
+            }),
+            (Mapping(x), Mapping(y)) => crate::stack::guard(|| {
                 x.len() == y.len()
                     && x.iter()
                         .zip(y)
                         .all(|((pk, pv), (qk, qv))| values_equiv(pk, qk) && values_equiv(pv, qv))
+            }),
+            (Tagged(tx, vx), Tagged(ty, vy)) => {
+                tx == ty && crate::stack::guard(|| values_equiv(vx, vy))
             }
-            (Tagged(tx, vx), Tagged(ty, vy)) => tx == ty && values_equiv(vx, vy),
             _ => false,
         }
     }
@@ -836,6 +837,30 @@ pub mod fuzz {
                 composed_data_capped(&roots[0], 100),
                 ComposedData::Data(_)
             ));
+        }
+
+        #[test]
+        fn a_deep_document_cut_at_the_node_cap_is_freed_on_a_small_stack() {
+            // Each anchor nests the one before, so the cap is reached some
+            // 1,400 levels into the data: what was read up to there is
+            // freed without recursing.
+            let mut input = String::from("a0: &a0 [x]\n");
+            for level in 1..2000 {
+                input.push_str(&format!("a{level}: &a{level} [*a{}]\n", level - 1));
+            }
+            let roots = compose_all(&input, Default::default()).unwrap();
+
+            std::thread::Builder::new()
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    assert!(matches!(
+                        composed_data_capped(&roots[0], 1_000_000),
+                        ComposedData::TooLarge
+                    ));
+                })
+                .unwrap()
+                .join()
+                .unwrap();
         }
     }
 }
@@ -989,6 +1014,24 @@ mod tests {
         ] {
             crate::fuzz::reader_differential(input);
         }
+    }
+
+    #[test]
+    fn reader_differential_compares_a_deep_alias_chain_on_a_small_stack() {
+        // Each anchor nests the one before, so the data nests 1,000 levels
+        // deep from a document that nests two: comparing and freeing it must
+        // not recurse per level.
+        let mut input = String::from("a0: &a0 [x]\n");
+        for level in 1..1000 {
+            input.push_str(&format!("a{level}: &a{level} [*a{}]\n", level - 1));
+        }
+
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || crate::fuzz::reader_differential(&input))
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

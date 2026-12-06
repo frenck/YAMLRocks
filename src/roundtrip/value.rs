@@ -94,7 +94,12 @@ fn resolved_to_py(py: Python<'_>, resolved: ResolvedValue) -> PyResult<Py<PyAny>
 /// later `*alias` of that definition returns that same object (a new reference
 /// to it). When the definition was not converted in this walk (it lies outside
 /// the converted subtree, or is a key converted after its own value), the alias
-/// converts the definition's expansion from `anchors` instead.
+/// converts the definition as it is written, which records it in turn.
+///
+/// So every definition is converted once per walk, whatever part of the
+/// document the walk starts at, and a read of a subtree gives exactly what
+/// the same subtree of `to_dict()` holds. An alias bomb is one object per
+/// definition, never a copy per alias.
 pub(crate) fn node_to_python_cached(
     py: Python<'_>,
     node: &YamlNode,
@@ -119,36 +124,30 @@ fn node_to_python_cached_inner(
     anchors: &AnchorMap<'_>,
     cache: &mut ObjectCache,
 ) -> PyResult<Py<PyAny>> {
-    // An alias is a reference to an existing object, never a new one, so resolve
-    // it to its definition (that definition's cached object first, its expansion
-    // as the fallback) and return without caching.
+    // An alias is a reference to an existing object, never a new one: its
+    // definition's object, converted from the definition as written the first
+    // time an alias reaches it. Converting the definition records it.
     if let YamlNodeKind::Alias(_) = &node.kind {
-        // The cache first: an expansion is a copy of the whole definition,
-        // drawn from the read's alias budget, and a converted one needs none.
-        let Some(definition) = anchors.definition_id(node) else {
+        let (Some(definition), Some(target)) =
+            (anchors.definition_id(node), anchors.definition(node))
+        else {
             return Ok(py.None());
         };
         if let Some(obj) = cache.get(&definition) {
             return Ok(obj.clone_ref(py));
         }
-        let Some((_, target)) = anchors.resolve(node) else {
-            return Ok(py.None());
-        };
-        // The expansion is a clone, which `definition_of` does not recognise for a
-        // redefined name. Record the object here, so the next alias of this
-        // definition gets the same instance.
-        let obj = node_to_python_cached(py, target, schema, resolve_timestamps, anchors, cache)?;
-        cache.insert(definition, obj.clone_ref(py));
-        return Ok(obj);
+
+        return anchors
+            .converting(definition, || {
+                node_to_python_cached(py, target, schema, resolve_timestamps, anchors, cache)
+            })
+            .unwrap_or_else(|| Err(alias_bomb_error(py, node.span)));
     }
 
     // A definition an alias already converted (a key anchored after the value
     // that refers to it) is that same object, not a second one.
-    // Unless an alias limit cut its expansion short: what the alias left behind
-    // may then be truncated, and the definition is built whole instead.
     let definition = anchors.definition_of(node);
-    let reusable = definition.filter(|&id| anchors.expansion_is_whole(id));
-    if let Some(obj) = reusable.and_then(|id| cache.get(&id)) {
+    if let Some(obj) = definition.and_then(|id| cache.get(&id)) {
         return Ok(obj.clone_ref(py));
     }
 
@@ -471,7 +470,7 @@ fn merge_size(
 /// it, and what of a merge list does not merge is copied out, item by item,
 /// once per repeat. Where the fast path charges the copies an alias makes, a
 /// merge charges what it copies of what aliases bring in, to the same bound
-/// (see [`AnchorMap::spend_on_merges`]) and before it copies anything. So a
+/// (see [`AnchorMap::spend_on_copies`]) and before it copies anything. So a
 /// value that repeats the same list again and again through aliases raises
 /// the alias bomb error at once instead of filling memory, and a document
 /// without aliases is never refused for its merges.
@@ -487,16 +486,19 @@ impl MergeBudget<'_, '_> {
     /// Take `items` from the budget, or the alias bomb error once it is used
     /// up.
     fn charge(self, py: Python<'_>, items: usize) -> PyResult<()> {
-        if self.anchors.spend_on_merges(items) {
+        if self.anchors.spend_on_copies(items) {
             return Ok(());
         }
 
-        Err(crate::ffi::errors::decode_error(
-            py,
-            &crate::decode::too_many_nodes(self.at.span),
-            None,
-        ))
+        Err(alias_bomb_error(py, self.at.span))
     }
+}
+
+/// The error for a read that would copy more than its budget allows of what
+/// aliases repeat, raised where the copy starts: the one `loads()` raises for
+/// an alias bomb.
+pub(crate) fn alias_bomb_error(py: Python<'_>, span: crate::scanner::Span) -> PyErr {
+    crate::ffi::errors::decode_error(py, &crate::decode::too_many_nodes(span), None)
 }
 
 /// Store a preserved (deferred / unmergeable) `<<` value under the literal merge
@@ -574,8 +576,11 @@ pub(crate) fn is_literal_merge_key_text(key: &YamlNode, anchors: &AnchorMap<'_>)
 pub(crate) fn key_is_collection(node: &YamlNode, anchors: &AnchorMap<'_>) -> bool {
     match &node.kind {
         YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_) => true,
-        YamlNodeKind::Alias(_) => anchors.resolve(node).is_some_and(|(_, t)| {
-            matches!(t.kind, YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_))
+        YamlNodeKind::Alias(_) => anchors.definition(node).is_some_and(|definition| {
+            matches!(
+                definition.kind,
+                YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_)
+            )
         }),
         _ => false,
     }
@@ -588,6 +593,15 @@ pub(crate) fn key_is_collection(node: &YamlNode, anchors: &AnchorMap<'_>) -> boo
 /// `(key, value)` tuples (order-preserving and round-trip-stable), recursively.
 /// This mirrors the fast path's `value_to_hashable_key`, so both paths produce
 /// the same key. Scalar keys go through the ordinary conversion unchanged.
+///
+/// A tuple is built in full: unlike a value, a key cannot share what aliases
+/// repeat in it, as Python hashes a tuple by going through all of it. So a
+/// collection key with aliases in it is charged to the read's copy budget
+/// first, as the fast path charges the copy it makes, and a key that aliases
+/// repeat past it raises the alias bomb error. Aliases can also nest a key
+/// deeper than anything the parser reads, and Python hashes a tuple by
+/// recursing into it, so a key nested past [`crate::parser::MAX_DEPTH`]
+/// raises the error `loads()` raises for nesting that deep.
 pub(crate) fn node_to_python_key(
     py: Python<'_>,
     node: &YamlNode,
@@ -596,13 +610,73 @@ pub(crate) fn node_to_python_key(
     anchors: &AnchorMap<'_>,
     cache: &mut ObjectCache,
 ) -> PyResult<Py<PyAny>> {
+    // A scalar key copies nothing.
+    if key_is_collection(node, anchors) {
+        let copied = aliased_key_size(node, anchors);
+        if !anchors.spend_on_copies(copied) {
+            return Err(alias_bomb_error(py, node.span));
+        }
+    }
+
+    let key = KeyRead {
+        schema,
+        resolve_timestamps,
+        anchors,
+        at: node.span,
+    };
+    key_to_python(py, node, &key, 1, cache)
+}
+
+/// How [`key_to_python`] reads one key: under `schema`, resolving timestamps
+/// or not, through `anchors`, for the key `at` the given span.
+struct KeyRead<'k, 'a> {
+    schema: Schema,
+    resolve_timestamps: bool,
+    anchors: &'k AnchorMap<'a>,
+    at: crate::scanner::Span,
+}
+
+/// The nodes the aliases in the key `node` bring in, as written out. What is
+/// written is no larger than the input, so only those are charged.
+fn aliased_key_size(node: &YamlNode, anchors: &AnchorMap<'_>) -> usize {
+    // A collection key nests as deep as the input does.
+    crate::stack::guard(|| match &node.kind {
+        YamlNodeKind::Alias(_) => anchors.expanded_size(node),
+        YamlNodeKind::Sequence(items) => items.iter().fold(0usize, |size, item| {
+            size.saturating_add(aliased_key_size(item, anchors))
+        }),
+        YamlNodeKind::Mapping(pairs) => pairs.iter().fold(0usize, |size, (key, value)| {
+            size.saturating_add(aliased_key_size(key, anchors))
+                .saturating_add(aliased_key_size(value, anchors))
+        }),
+        YamlNodeKind::Scalar(..) | YamlNodeKind::Null => 0,
+    })
+}
+
+/// [`node_to_python_key`], once the key is paid for, for `node` at `depth`
+/// levels into the key (the key itself is level 1). A level is a YAML level, as
+/// the parser counts it.
+fn key_to_python(
+    py: Python<'_>,
+    node: &YamlNode,
+    key: &KeyRead<'_, '_>,
+    depth: usize,
+    cache: &mut ObjectCache,
+) -> PyResult<Py<PyAny>> {
+    if depth > crate::parser::MAX_DEPTH {
+        return Err(crate::ffi::errors::parse_error(
+            py,
+            &crate::parser::nesting_too_deep(key.at),
+            None,
+        ));
+    }
+
     match &node.kind {
-        // A `*alias` key resolves to its target, then becomes hashable like any
-        // other key. The anchor map holds alias-free clones, so this terminates.
-        YamlNodeKind::Alias(_) => match anchors.resolve(node) {
-            Some((_, target)) => {
-                node_to_python_key(py, target, schema, resolve_timestamps, anchors, cache)
-            }
+        // A `*alias` key resolves to its definition, then becomes hashable
+        // like any other key. The key was measured before this started, so a
+        // cycle cannot get here: it measures past every budget.
+        YamlNodeKind::Alias(_) => match key.anchors.definition(node) {
+            Some(target) => key_to_python(py, target, key, depth, cache),
             None => Ok(py.None()),
         },
         // Grow the native stack on demand: a collection key nests as deep as
@@ -610,9 +684,7 @@ pub(crate) fn node_to_python_key(
         YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
             let elems = items
                 .iter()
-                .map(|item| {
-                    node_to_python_key(py, item, schema, resolve_timestamps, anchors, cache)
-                })
+                .map(|item| key_to_python(py, item, key, depth + 1, cache))
                 .collect::<PyResult<Vec<_>>>()?;
             Ok(PyTuple::new(py, elems)?.into_any().unbind())
         }),
@@ -620,17 +692,24 @@ pub(crate) fn node_to_python_key(
             let entries = pairs
                 .iter()
                 .map(|(k, v)| {
-                    let key =
-                        node_to_python_key(py, k, schema, resolve_timestamps, anchors, cache)?;
-                    let val =
-                        node_to_python_key(py, v, schema, resolve_timestamps, anchors, cache)?;
-                    Ok(PyTuple::new(py, [key, val])?.into_any().unbind())
+                    let entry_key = key_to_python(py, k, key, depth + 1, cache)?;
+                    let entry_value = key_to_python(py, v, key, depth + 1, cache)?;
+                    Ok(PyTuple::new(py, [entry_key, entry_value])?
+                        .into_any()
+                        .unbind())
                 })
                 .collect::<PyResult<Vec<_>>>()?;
             Ok(PyTuple::new(py, entries)?.into_any().unbind())
         }),
         // A scalar (or null) key is hashable already.
-        _ => node_to_python_cached(py, node, schema, resolve_timestamps, anchors, cache),
+        _ => node_to_python_cached(
+            py,
+            node,
+            key.schema,
+            key.resolve_timestamps,
+            key.anchors,
+            cache,
+        ),
     }
 }
 

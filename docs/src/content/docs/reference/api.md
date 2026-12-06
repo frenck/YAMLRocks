@@ -519,7 +519,7 @@ to serialize.
 | `range()`                 | `(start_line, start_col, end_line, end_col)`, all 1-based.                                              |
 | `to_yaml()`               | Re-emit the document as `bytes`.                                                                        |
 | `to_dict()`               | A plain `dict`/`list` snapshot, without annotations.                                                    |
-| `walk()`                  | List of `(path_tuple, value)` pairs for every leaf.                                                     |
+| `walk()`                  | List of `(path_tuple, value)` pairs for every leaf; aliases of one anchor share one value object.       |
 | `locate(path)`            | The [`YAMLRocksNode`](#yamlrocksnode) at a data path (scalar leaves included), or `None` if unresolved. |
 | `node`                    | The root [`YAMLRocksNode`](#yamlrocksnode) cursor for metadata access (comments, location, style).      |
 | `to_tree()`               | An immutable [`YAMLRocksTreeNode`](#yamlrockstreenode) snapshot of the whole tree, or `None` if empty.  |
@@ -664,7 +664,7 @@ the tree. See the [round-trip guide](/guides/round-trip/#the-node-cursor-comment
 | `target`           | For an alias, the defining `YAMLRocksNode`; otherwise `None`.                                                               |
 | `aliases`          | For a definition, the alias `YAMLRocksNode`s referencing it (else `[]`).                                                    |
 | `make_alias(name)` | Replace this node with an alias of an earlier-defined anchor. Raises if none is defined yet, or if the node is a directive. |
-| `detach()`         | Replace an alias with an independent deep copy; returns the new `YAMLRocksNode`. Raises if not an alias.                    |
+| `detach()`         | Replace an alias with an independent deep copy (a new `YAMLRocksNode`). Raises on a non-alias, or a copy too big or deep.   |
 | `__getitem__(key)` | Index a child, returning a `YAMLRocksNode`. Follows aliases and merge keys; a negative index counts from the end.           |
 
 ```python

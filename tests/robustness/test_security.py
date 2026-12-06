@@ -633,15 +633,17 @@ def test_schema_merges_the_items_of_a_shared_merge_list_once():
     assert proc.stdout.strip() == b"OK"
 
 
-# Each anchor nests the one before, and the last is a mapping key: 1,500
-# lists deep, past what the parser reads, from a document two deep. Python
-# hashes a tuple key by recursing into it, which ran out of stack on a small
-# thread (an abort, where the interpreter does not catch it).
+# Each anchor nests the one before, 1,000 levels in all, and a mapping key
+# wraps the last in two more lists: past what the parser reads, from a document
+# a few levels deep. Python hashes a tuple key by recursing into it, which ran
+# out of stack on a small thread (an abort, where the interpreter does not catch
+# it). The values stay within the limit, so only the key is past it: an aliased
+# value much deeper than that cannot be freed on a 128 KB musl thread.
 _DEEP_ALIASED_KEY_SCRIPT = """
 import platform, sys, threading, yamlrocks
 Y = yamlrocks
-lines = ["a0: &a0 [x]"] + [f"a{i}: &a{i} [*a{i - 1}]" for i in range(1, 1500)]
-source = "\\n".join(lines) + "\\n? *a1499\\n: v\\n"
+lines = ["a0: &a0 [x]"] + [f"a{i}: &a{i} [*a{i - 1}]" for i in range(1, 999)]
+source = "\\n".join(lines) + "\\n? [[*a998]]\\n: v\\n"
 reads = {
     "loads": lambda: Y.loads(source),
     "to_dict": lambda: Y.loads(source, option=Y.OPT_ROUND_TRIP).to_dict(),

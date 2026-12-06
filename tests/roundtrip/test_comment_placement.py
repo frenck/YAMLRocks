@@ -19,6 +19,7 @@ import re
 import pytest
 import yaml
 
+import reemit
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -83,7 +84,9 @@ def test_no_edit_loses_a_comment(name: str, operation: str) -> None:
     source = SHAPES[name]
     doc = yamlrocks.loads(source, option=RT)
     _apply(operation, *_entries(doc, name))
-    emitted = doc.to_yaml()
+    # Rendered from the tree: setting a comment to its own value is no edit,
+    # so `to_yaml` would replay the cached source.
+    emitted = reemit.emit_from_tree(doc)
 
     assert sorted(COMMENT.findall(emitted)) == sorted(COMMENT.findall(source))
     yaml.safe_load(emitted)
@@ -198,9 +201,9 @@ def test_comment_before_writes_back_where_it_was_read(name: str, cursor: str) ->
     doc = yamlrocks.loads(source, option=RT)
     node = resolve(doc)
     node.comment_before = node.comment_before
-    # Force the AST path, so the source cache cannot hide a move.
-    doc.node.comment_after = doc.node.comment_after
     assert doc.to_yaml() == source
+    # Rendered from the tree, so the source cache cannot hide a move.
+    assert reemit.emit_from_tree(doc) == source
 
 
 @pytest.mark.parametrize(

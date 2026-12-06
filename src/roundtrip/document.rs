@@ -156,10 +156,10 @@ pub struct YAMLRocksDocument {
     /// writing it records this first and checks it again under the write
     /// borrow, so it never writes into a tree that changed in between.
     revision: u64,
-    /// Whether an include directive itself was edited, like an anchor set on
-    /// the value it resolved to. Such an edit sits outside the content the
-    /// modified flags track, so [`root_bytes`](Self::root_bytes) asks this
-    /// instead of looking at every directive on each call. An upgrade that
+    /// Whether an include directive itself was edited, like an anchor or a
+    /// comment set on the value it resolved to. Such an edit sits outside the
+    /// content the modified flags track, so [`root_bytes`](Self::root_bytes)
+    /// asks this instead of looking at every directive on each call. An upgrade that
     /// stamps `%YAML 1.2` on a later document sets it too (see
     /// [`with_upgraded`](Self::with_upgraded)).
     directive_edited: bool,
@@ -323,7 +323,6 @@ impl YAMLRocksDocument {
         let mut this = write_unchanged(slf, revision)?;
         let node = this.nodes.get_mut(idx).ok_or_else(index_out_of_range)?;
         keep_document_header(node, &mut new_root);
-        keep_directory_include(node, &mut new_root);
         *node = new_root;
         node.mark_modified();
         Ok(())
@@ -1580,11 +1579,15 @@ impl YAMLRocksNode {
     /// value starts on the line below, YAML puts that comment after the key
     /// instead (`servers: # the whole pool`), and it is read there. A sequence
     /// item written under its own dash (`- # note`) works the same way.
+    ///
+    /// On a value a directive resolved to (`!include*`, `!secret`,
+    /// `!env_var`) it is the comment on the directive's line, in the file that
+    /// holds the directive.
     #[getter]
     fn comment(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let doc = read_document(self.root.bind(py))?;
         let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        Ok(node.comments.inline.clone())
+        Ok(emit::written_comments(node).inline.clone())
     }
 
     /// Set or clear the trailing comment. Pass the bare text (no `#`) or `None`.
@@ -1597,11 +1600,20 @@ impl YAMLRocksNode {
         let text = inline_comment_text(text)?;
         let mut doc = write_document(self.root.bind(py))?;
         let node = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
-        node.comments.inline = text;
+        // Setting the comment the node already has is no edit: marking it
+        // would re-emit its whole file for nothing.
+        if emit::written_comments(node).inline == text {
+            return Ok(());
+        }
+
+        let comments = place_comments_mut(node);
+        comments.inline = text;
         // A freshly set comment uses default spacing (one space), not whatever
         // alignment padding the previous comment on this node happened to have.
-        node.comments.inline_spaces = 0;
-        node.mark_modified();
+        comments.inline_spaces = 0;
+        if mark_place_modified(node) {
+            doc.directive_edited = true;
+        }
         Ok(())
     }
 
@@ -1616,7 +1628,12 @@ impl YAMLRocksNode {
     fn comment_before(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let doc = read_document(self.root.bind(py))?;
         let (node, scope) = resolve_head(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        Ok(head_comment_text(node, scope))
+        let comments = if head_is_own(&self.path) {
+            emit::written_comments(node)
+        } else {
+            &node.comments
+        };
+        Ok(head_comment_text(comments, scope))
     }
 
     /// Set or clear the standalone comment above this node. A multi-line string
@@ -1625,15 +1642,20 @@ impl YAMLRocksNode {
     fn set_comment_before(&self, py: Python<'_>, text: Option<String>) -> PyResult<()> {
         self.writable()?;
 
+        let own = head_is_own(&self.path);
         let mut doc = write_document(self.root.bind(py))?;
         let (node, scope) = resolve_head_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
+        let current = if own {
+            emit::written_comments(node)
+        } else {
+            &node.comments
+        };
         // Replace only the part this cursor reads, and keep the other side of the
         // dash: the caller never saw it, so overwriting it would delete a comment
         // out from under them.
         let kept: Vec<HeadComment> = match scope {
             HeadScope::All => Vec::new(),
-            HeadScope::AboveDash | HeadScope::BelowDash => node
-                .comments
+            HeadScope::AboveDash | HeadScope::BelowDash => current
                 .head
                 .iter()
                 .filter(|comment| comment.below_introducer == (scope == HeadScope::AboveDash))
@@ -1647,12 +1669,26 @@ impl YAMLRocksNode {
                 below_introducer: scope == HeadScope::BelowDash,
             });
         // Source order: everything above the dash, then everything below it.
-        node.comments.head = if scope == HeadScope::BelowDash {
+        let head: Vec<HeadComment> = if scope == HeadScope::BelowDash {
             kept.into_iter().chain(written).collect()
         } else {
             written.chain(kept).collect()
         };
-        node.mark_modified();
+        // Setting the comments already there is no edit. See `set_comment`.
+        if head == current.head {
+            return Ok(());
+        }
+
+        if !own {
+            node.comments.head = head;
+            node.mark_modified();
+            return Ok(());
+        }
+
+        place_comments_mut(node).head = head;
+        if mark_place_modified(node) {
+            doc.directive_edited = true;
+        }
         Ok(())
     }
 
@@ -1660,11 +1696,14 @@ impl YAMLRocksNode {
     /// `None`. For a block collection this is the comment block at the end of the
     /// mapping or sequence, indented with its contents; for the document root it
     /// is the comment block at the end of the file.
+    ///
+    /// On a value a directive resolved to it is the directive's own, in the
+    /// file that holds the directive.
     #[getter]
     fn comment_after(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let doc = read_document(self.root.bind(py))?;
         let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        Ok(join_comment_lines(&node.comments.foot))
+        Ok(join_comment_lines(&emit::written_comments(node).foot))
     }
 
     /// Set or clear the trailing comment after this node. A multi-line string
@@ -1676,26 +1715,37 @@ impl YAMLRocksNode {
     /// collection or at the document root. Setting one on a scalar or a flow
     /// collection (anywhere but the root) has nowhere to emit, so it is rejected
     /// with `ValueError` rather than stored and silently dropped on re-emit.
-    /// Clearing (`None`) is always allowed.
+    /// Clearing (`None`) is always allowed. A directive is a single line in
+    /// the file that holds it, so it takes one only as the document root.
     #[setter]
     fn set_comment_after(&self, py: Python<'_>, text: Option<String>) -> PyResult<()> {
         self.writable()?;
 
+        let setting = text.is_some();
+        let foot = split_comment_lines(text)?;
         let mut doc = write_document(self.root.bind(py))?;
         let (root, inner) =
             split_document_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
         let is_document_root = inner.is_empty();
         let node = descend_mut(root, inner).ok_or_else(stale_node)?;
         // A document root renders a foot for any node kind; elsewhere only a
-        // non-empty block mapping or sequence does.
-        if text.is_some() && !is_document_root && !renders_foot(node) {
+        // non-empty block mapping or sequence does, written in this file.
+        let renders = is_document_root || (node.source.is_none() && renders_foot(node));
+        if setting && !renders {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "comment_after is only supported on a block mapping, a block \
                  sequence, or the document root",
             ));
         }
-        node.comments.foot = split_comment_lines(text)?;
-        node.mark_modified();
+        // Setting the comments already there is no edit. See `set_comment`.
+        if emit::written_comments(node).foot == foot {
+            return Ok(());
+        }
+
+        place_comments_mut(node).foot = foot;
+        if mark_place_modified(node) {
+            doc.directive_edited = true;
+        }
         Ok(())
     }
 
@@ -1817,16 +1867,10 @@ impl YAMLRocksNode {
         }
 
         // The anchor on a value an include directive resolved to is written
-        // with the directive, so the change is the including file's. Marking
-        // the content would rewrite the included file instead, and leave the
-        // file holding the directive as it was.
+        // with the directive, so the change is the including file's.
         let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
-        match node.source {
-            Some(_) => {
-                place_comments_mut(node).modified = true;
-                doc.directive_edited = true;
-            }
-            None => node.mark_modified(),
+        if mark_place_modified(node) {
+            doc.directive_edited = true;
         }
         Ok(())
     }
@@ -1932,12 +1976,14 @@ impl YAMLRocksNode {
         Ok(())
     }
 
-    /// The node's explicit tag (e.g. `!!str`, `!custom`), or `None`.
+    /// The node's explicit tag (e.g. `!!str`, `!custom`), or `None`. On a
+    /// value a directive resolved to, the directive's tag (`!include`), as
+    /// written in the file that holds it.
     #[getter]
     fn tag(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let doc = read_document(self.root.bind(py))?;
         let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        Ok(node.tag.as_deref().map(str::to_owned))
+        Ok(node.written_tag().map(str::to_owned))
     }
 
     /// The config/custom tag that produced this node (`!secret`, `!env_var`,
@@ -2174,23 +2220,20 @@ pub(crate) fn node_style_name(node: &YamlNode) -> &'static str {
     }
 }
 
-/// The `comment_before` text stored on `node` for the part `scope` addresses,
+/// The `comment_before` text `comments` hold for the part `scope` addresses,
 /// or `None`. The single definition shared by the cursor and the tree snapshot.
-pub(crate) fn head_comment_text(node: &YamlNode, scope: HeadScope) -> Option<String> {
+pub(crate) fn head_comment_text(comments: &Comments, scope: HeadScope) -> Option<String> {
     let lines: Vec<String> = match scope {
-        HeadScope::All => node
-            .comments
+        HeadScope::All => comments
             .head
             .iter()
             .map(|comment| comment.text.to_string())
             .collect(),
-        HeadScope::AboveDash => node
-            .comments
+        HeadScope::AboveDash => comments
             .head_above_introducer()
             .map(str::to_owned)
             .collect(),
-        HeadScope::BelowDash => node
-            .comments
+        HeadScope::BelowDash => comments
             .head_below_introducer()
             .map(str::to_owned)
             .collect(),
@@ -2357,11 +2400,20 @@ pub(crate) fn head_scope_of_first_key(mapping: &YamlNode, is_sequence_item: bool
 /// The scope for a cursor addressing a sequence item itself. Without a comment
 /// on its dash there is no dividing line, so the item owns its whole block.
 pub(crate) fn head_scope_of_item(item: &YamlNode) -> HeadScope {
-    if item.comments.inline_before_value {
+    if emit::written_comments(item).inline_before_value {
         HeadScope::AboveDash
     } else {
         HeadScope::All
     }
+}
+
+/// Whether the head comments a cursor at `path` reads are held by the node it
+/// addresses: a sequence item or a document root. A mapping value's are held
+/// by its key, or by the mapping around its first key, and neither is ever a
+/// directive. Only a node holding its own reads a directive's comments, when
+/// a directive resolved to it.
+fn head_is_own(path: &[PathSeg]) -> bool {
+    !matches!(path.last(), Some(PathSeg::Key(_)))
 }
 
 /// Mutable counterpart to [`resolve_head`], reporting the same scope.
@@ -3827,6 +3879,25 @@ fn place_comments_mut(node: &mut YamlNode) -> &mut Comments {
     }
 }
 
+/// Mark `node`'s place in the file being edited as changed. For a value an
+/// include directive resolved to, that place is the directive's: marking the
+/// content would rewrite the included file instead, and leave the file
+/// holding the directive as it was. Returns whether it was a directive's,
+/// which no node's modified flag shows the root document, so the caller
+/// records it in [`YAMLRocksDocument::directive_edited`].
+fn mark_place_modified(node: &mut YamlNode) -> bool {
+    match node.source {
+        Some(_) => {
+            place_comments_mut(node).modified = true;
+            true
+        }
+        None => {
+            node.mark_modified();
+            false
+        }
+    }
+}
+
 /// `node`, marked as modified so the document re-emits it.
 fn marked_modified(mut node: YamlNode) -> YamlNode {
     node.mark_modified();
@@ -4037,7 +4108,6 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
         new_val.synthetic = false;
     }
     keep_document_header(target, &mut new_val);
-    keep_directory_include(target, &mut new_val);
     new_val.mark_modified();
     *target = new_val;
 }
@@ -4054,28 +4124,6 @@ fn keep_document_header(target: &mut YamlNode, replacement: &mut YamlNode) {
     replacement.empty_documents = target.empty_documents.take();
     replacement.directives = std::mem::take(&mut target.directives);
     replacement.explicit_start = target.explicit_start;
-}
-
-/// Keep a directory include on the position when `target`, its content, is
-/// replaced by `replacement`. The new value cannot be split over the files the
-/// directory read, and dropping the directive would quietly cut them loose
-/// from the document, so it stays, marked replaced: write-back refuses it and
-/// the root keeps its directive.
-///
-/// Only a directory directive written at the position itself stays. A value
-/// behind `!include mid.yaml` is replaced as any included value is: the new
-/// value goes into the file that holds that line.
-fn keep_directory_include(target: &mut YamlNode, replacement: &mut YamlNode) {
-    let Some(directory) = target
-        .source
-        .as_mut()
-        .and_then(IncludeSource::directory_mut)
-    else {
-        return;
-    };
-
-    directory.note_replaced();
-    replacement.source = target.source.take();
 }
 
 /// Note on the directory include that read `container`, if one did, that an

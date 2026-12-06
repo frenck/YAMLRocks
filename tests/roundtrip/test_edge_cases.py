@@ -240,6 +240,25 @@ def test_edit_preserves_inline_comment_spacing_and_padding():
     assert doc.to_yaml() == b"port:    9090    # the listen port\nname: app\n"
 
 
+@pytest.mark.parametrize(
+    ("src", "edited"),
+    [
+        (b"k : 1\nb: 2\n", b"k: 1\nb: 3\n"),
+        (b"!t k : 1\nb: 2\n", b"!t k: 1\nb: 3\n"),
+        (b"&a k : 1\nb: 2\n", b"&a k: 1\nb: 3\n"),
+        (b"!include leaf.yaml : 1\nb: 2\n", b"!include leaf.yaml: 1\nb: 3\n"),
+        (b"k :   1\nb: 2\n", b"k:   1\nb: 3\n"),
+        (b'"k":   1\nb: 2\n', b'"k":   1\nb: 3\n'),
+    ],
+    ids=["plain", "tagged", "anchored", "include", "padded", "quoted"],
+)
+def test_edit_measures_the_value_gap_from_the_colon(src, edited):
+    """The gap kept after a key's colon is the one written after it, not the space in front of it."""
+    doc = yamlrocks.loads(src, option=RT)
+    doc["b"] = 3
+    assert doc.to_yaml() == edited
+
+
 def test_set_comment_via_api_uses_single_space():
     """A comment written through the API has no original spacing to keep, so it
     emits with a single space before the `#` (the one normalization)."""

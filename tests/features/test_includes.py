@@ -1129,10 +1129,6 @@ def _remove_item(doc):
     del doc["a"][0]
 
 
-def _replace_directory(doc):
-    doc["a"] = doc.to_dict()["a"]
-
-
 @pytest.mark.parametrize(
     ("tag", "files", "edit", "message"),
     [
@@ -1160,33 +1156,12 @@ def _replace_directory(doc):
             _add_key,
             "has a key that none of its files holds; write-back cannot choose a file",
         ),
-        (
-            "!include_dir_named",
-            {"d/one.yaml": "x: 1\n"},
-            _replace_directory,
-            "was replaced as a whole; write-back cannot split the new value",
-        ),
-        (
-            "!include_dir_merge_list",
-            {"d/one.yaml": "- 1\n"},
-            _replace_directory,
-            "was replaced as a whole; write-back cannot split the new value",
-        ),
-        (
-            "!include_dir_list",
-            {"d/one.yaml": "x: 1\n"},
-            _replace_directory,
-            "was replaced as a whole; write-back cannot split the new value",
-        ),
     ],
     ids=[
         "named key added",
         "named key removed",
         "list item removed",
         "merge_named key added",
-        "named replaced",
-        "merge_list replaced",
-        "list replaced",
     ],
 )
 def test_a_directory_edit_no_file_can_store_is_refused(
@@ -1213,6 +1188,80 @@ def test_a_directory_edit_no_file_can_store_is_refused(
     # The root still emits the directive it holds.
     assert doc.to_yaml().decode() == files["root.yaml"]
     assert yamlrocks.dumps(doc).decode() == files["root.yaml"]
+
+
+@pytest.mark.parametrize(
+    ("tag", "member", "value", "edited"),
+    [
+        ("!include_dir_named", "x: 1\n", {"q": 1}, "a:\n  q: 1\nb: 1\n"),
+        ("!include_dir_list", "x: 1\n", [5], "a:\n- 5\nb: 1\n"),
+        ("!include_dir_merge_named", "x: 1\n", {"x": 2}, "a:\n  x: 2\nb: 1\n"),
+        ("!include_dir_merge_list", "- 1\n", [1, 2], "a:\n- 1\n- 2\nb: 1\n"),
+        ("!include_dir_named", "x: 1\n", "text", "a: text\nb: 1\n"),
+    ],
+    ids=["named", "list", "merge_named", "merge_list", "named by a scalar"],
+)
+def test_a_directory_include_replaced_whole_goes_inline(
+    tmp_path, tag, member, value, edited
+):
+    """A directory include replaced as a whole is written inline in its place, leaving its files."""
+    files = {"root.yaml": f"a: {tag} d\nb: 1\n", "d/one.yaml": member}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"] = value
+
+    assert doc.to_yaml().decode() == edited
+    assert _includes_map(doc) == {}
+    assert _saved(doc) == ["root.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
+
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": value, "b": 1}
+
+
+def test_a_directory_include_replaced_whole_keeps_its_comment(tmp_path):
+    """A value replacing a directory include takes over the comment on its line."""
+    files = {"root.yaml": "a: !include_dir_named d  # lights\n", "d/one.yaml": "1\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"] = 5
+
+    assert doc.to_yaml().decode() == "a: 5  # lights\n"
+
+
+def test_a_directory_include_in_an_included_file_replaced_whole_goes_inline(tmp_path):
+    """A directory include replaced whole inside an included file goes inline in that file."""
+    files = {
+        "root.yaml": "a: !include mid.yaml\n",
+        "mid.yaml": "b: !include_dir_list d\nc: 1\n",
+        "d/one.yaml": "x: 1\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["b"] = [7]
+
+    edited = "b:\n- 7\nc: 1\n"
+    assert _saved(doc) == ["mid.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "mid.yaml": edited}
+
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": {"b": [7], "c": 1}}
+
+
+def test_a_value_behind_an_include_of_a_directory_include_goes_inline(tmp_path):
+    """A value behind an !include whose file is a directory include goes inline in the root."""
+    files = {
+        "root.yaml": "a: !include mid.yaml\n",
+        "mid.yaml": "!include_dir_named d\n",
+        "d/one.yaml": "1\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"] = {"new": 1}
+
+    edited = "a:\n  new: 1\n"
+    assert _saved(doc) == ["root.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
 
 
 def test_deleting_a_whole_directory_include_rewrites_only_the_root(tmp_path):
@@ -1528,34 +1577,34 @@ def test_a_merged_document_replaced_by_a_sequence_keeps_its_comments(
     assert reloaded.to_dict() == {"a": [value]}
 
 
-def test_a_kept_directory_directive_keeps_its_document_header(tmp_path):
-    """A replaced document root keeps the %TAG and --- its directory directive needs."""
+def test_a_replaced_directory_document_root_keeps_its_document_header(tmp_path):
+    """A directory include replaced as a document root goes inline under its %TAG and ---."""
     root = "%TAG !e! !\n---\n!e!include_dir_named d\n"
     _write_files(tmp_path, {"root.yaml": root, "d/one.yaml": "x: 1\n"})
     doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
     doc.node.value = {"q": 1}
 
-    assert doc.to_yaml().decode() == root
+    assert doc.to_yaml().decode() == "%TAG !e! !\n---\nq: 1\n"
 
 
-def test_a_kept_directory_directive_keeps_its_header_in_a_stream(tmp_path):
-    """A replaced document of a stream keeps the header its directory directive needs."""
+def test_a_replaced_directory_document_keeps_its_header_in_a_stream(tmp_path):
+    """A directory include replaced as a document of a stream goes inline under its header."""
     root = "k: 0\n...\n%TAG !e! !\n---\n!e!include_dir_list d\n"
     _write_files(tmp_path, {"root.yaml": root, "d/one.yaml": "x: 1\n"})
     doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
     doc[1] = [5]
 
-    assert doc.to_yaml().decode() == root
+    assert doc.to_yaml().decode() == "k: 0\n...\n%TAG !e! !\n---\n- 5\n"
 
 
-def test_a_kept_nested_directory_directive_gains_no_header(tmp_path):
-    """A nested directory directive kept on replacement adds no header to the document."""
+def test_a_replaced_nested_directory_directive_gains_no_header(tmp_path):
+    """A nested directory include replaced inline adds no header to the document."""
     root = "k: !include_dir_named d\n"
     _write_files(tmp_path, {"root.yaml": root, "d/one.yaml": "x: 1\n"})
     doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
     doc["k"] = {"q": 1}
 
-    assert doc.to_yaml().decode() == root
+    assert doc.to_yaml().decode() == "k:\n  q: 1\n"
 
 
 @pytest.mark.parametrize(
@@ -1942,6 +1991,475 @@ def test_a_replaced_directive_leaves_its_comment_not_its_files(
     assert doc.to_yaml().decode() == edited
     assert _saved(doc) == ["root.yaml"]
     assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
+
+
+# A root holding one commented directive of each kind, the path to it, and
+# the tag written on it. Each target file has comments and a tag of its own,
+# which the directive's node must not report.
+OWN_DIRECTIVES = {
+    "include": ("# above\na: !include t.yaml  # note\n", ("a",), "!include"),
+    "include as an item": (
+        "- 0\n# above\n- !include t.yaml  # note\n",
+        (1,),
+        "!include",
+    ),
+    "include as the root": ("# above\n!include t.yaml  # note\n", (), "!include"),
+    "include_dir_named": (
+        "a: !include_dir_named d  # note\n",
+        ("a",),
+        "!include_dir_named",
+    ),
+    "include_dir_list": (
+        "a: !include_dir_list d  # note\n",
+        ("a",),
+        "!include_dir_list",
+    ),
+    "include_dir_merge_named": (
+        "a: !include_dir_merge_named d  # note\n",
+        ("a",),
+        "!include_dir_merge_named",
+    ),
+    "include_dir_merge_list": (
+        "a: !include_dir_merge_list l  # note\n",
+        ("a",),
+        "!include_dir_merge_list",
+    ),
+    "secret": ("a: !secret pw  # note\n", ("a",), "!secret"),
+    "env_var": (
+        "a: !env_var YAMLROCKS_DIRECTIVE_COMMENT  # note\n",
+        ("a",),
+        "!env_var",
+    ),
+}
+
+
+def _tree_at(doc, path):
+    tree = doc.to_tree()
+    for step in path:
+        if isinstance(step, str):
+            tree = next(value for key, value in tree.value if key.value == step)
+        else:
+            tree = tree.value[step]
+    return tree
+
+
+OWN_DIRECTIVE_TARGETS = {
+    "t.yaml": "# head\n!t v # inner\n",
+    "d/one.yaml": "# head\n!t {x: 1} # inner\n",
+    "l/one.yaml": "# head\n!t [1] # inner\n",
+    "secrets.yaml": "pw: !t s # inner\n",
+}
+
+
+@pytest.mark.parametrize("shape", OWN_DIRECTIVES)
+def test_a_directive_reports_its_own_comment_and_tag(tmp_path, monkeypatch, shape):
+    """A directive's node reads the comment and tag on its own line, not those of what it read."""
+    monkeypatch.setenv("YAMLROCKS_DIRECTIVE_COMMENT", "value")
+    root, path, tag = OWN_DIRECTIVES[shape]
+    _write_files(tmp_path, {"root.yaml": root, **OWN_DIRECTIVE_TARGETS})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=DIRECTIVE_COMMENT_OPTION)
+
+    node = _at(doc.node, path)
+    assert node.comment == "note"
+    assert node.tag == tag
+
+    # The bulk snapshot reports what the cursor does.
+    tree = _tree_at(doc, path)
+    assert tree.comment == "note"
+    assert tree.tag == tag
+
+
+@pytest.mark.parametrize("shape", ["include as an item", "include as the root"])
+def test_a_directive_reports_its_own_comment_before(tmp_path, shape):
+    """A directive's node reads the comment above its own line, not its file's head comment."""
+    root, path, _ = OWN_DIRECTIVES[shape]
+    _write_files(tmp_path, {"root.yaml": root, **OWN_DIRECTIVE_TARGETS})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    assert _at(doc.node, path).comment_before == "above"
+    assert _tree_at(doc, path).comment_before == "above"
+
+
+@pytest.mark.parametrize(
+    ("root", "path", "edited"),
+    [
+        ("a: !include t.yaml\nb: 1\n", ("a",), "a: !include t.yaml # set\nb: 1\n"),
+        ("- !include t.yaml\n- 1\n", (0,), "- !include t.yaml # set\n- 1\n"),
+        ("!include t.yaml\n", (), "!include t.yaml # set\n"),
+        ("a: !include t.yaml  # was\n", ("a",), "a: !include t.yaml # set\n"),
+        (
+            "a: !include_dir_named d\n",
+            ("a",),
+            "a: !include_dir_named d # set\n",
+        ),
+        ("a: !include_dir_list d\n", ("a",), "a: !include_dir_list d # set\n"),
+        (
+            "a: !include_dir_merge_named d\n",
+            ("a",),
+            "a: !include_dir_merge_named d # set\n",
+        ),
+        (
+            "a: !include_dir_merge_list l\n",
+            ("a",),
+            "a: !include_dir_merge_list l # set\n",
+        ),
+        ("a: !secret pw\n", ("a",), "a: !secret pw # set\n"),
+        (
+            "a: !env_var YAMLROCKS_DIRECTIVE_COMMENT\n",
+            ("a",),
+            "a: !env_var YAMLROCKS_DIRECTIVE_COMMENT # set\n",
+        ),
+    ],
+    ids=[
+        "mapping value",
+        "sequence item",
+        "document root",
+        "replacing a comment",
+        "include_dir_named",
+        "include_dir_list",
+        "include_dir_merge_named",
+        "include_dir_merge_list",
+        "secret",
+        "env_var",
+    ],
+)
+def test_a_comment_set_on_a_directive_is_written_on_its_line(
+    tmp_path, monkeypatch, root, path, edited
+):
+    """A comment set on a directive's node is written on the directive's line, not in its file."""
+    monkeypatch.setenv("YAMLROCKS_DIRECTIVE_COMMENT", "value")
+    files = {"root.yaml": root, **OWN_DIRECTIVE_TARGETS}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=DIRECTIVE_COMMENT_OPTION)
+    data = doc.to_dict()
+    _at(doc.node, path).comment = "set"
+
+    assert _at(doc.node, path).comment == "set"
+    assert doc.to_yaml().decode() == edited
+    assert _saved(doc) == ["root.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
+
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=DIRECTIVE_COMMENT_OPTION)
+    assert reloaded.to_dict() == data
+    assert _at(reloaded.node, path).comment == "set"
+
+
+def test_a_comment_set_on_a_flow_directive_is_written_on_its_line(tmp_path):
+    """A comment set on a directive inside a flow mapping lands in the root, not in its file."""
+    files = {"root.yaml": "a: {x: !include t.yaml}\n", **OWN_DIRECTIVE_TARGETS}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc.node["a"]["x"].comment = "set"
+
+    assert "!include t.yaml # set" in doc.to_yaml().decode()
+    assert _saved(doc) == ["root.yaml"]
+    assert _read_files(tmp_path, files)["t.yaml"] == files["t.yaml"]
+
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == {"a": {"x": "v"}}
+    assert reloaded.node["a"]["x"].comment == "set"
+
+
+def test_a_comment_set_on_a_directive_in_an_included_file_lands_there(tmp_path):
+    """A comment set on a directive inside an included file is written in that file only."""
+    files = {
+        "root.yaml": "a: !include mid.yaml\n",
+        "mid.yaml": "b: !include t.yaml\n",
+        **OWN_DIRECTIVE_TARGETS,
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc.node["a"]["b"].comment = "set"
+
+    assert _includes_map(doc)["mid.yaml"] == "b: !include t.yaml # set\n"
+    assert _includes_map(doc)["t.yaml"] == files["t.yaml"]
+
+
+@pytest.mark.parametrize(
+    ("root", "path", "edited"),
+    [
+        ("z: 1\na: !include t.yaml\n", ("a",), "z: 1\n# set\na: !include t.yaml\n"),
+        ("a: !include t.yaml\n", ("a",), "# set\na: !include t.yaml\n"),
+        ("- 1\n- !include t.yaml\n", (1,), "- 1\n# set\n- !include t.yaml\n"),
+        ("!include t.yaml\n", (), "# set\n!include t.yaml\n"),
+        (
+            "z: 1\na: !include_dir_named d\n",
+            ("a",),
+            "z: 1\n# set\na: !include_dir_named d\n",
+        ),
+    ],
+    ids=[
+        "mapping value",
+        "first mapping value",
+        "sequence item",
+        "document root",
+        "include_dir_named",
+    ],
+)
+def test_a_comment_set_above_a_directive_is_written_above_its_line(
+    tmp_path, root, path, edited
+):
+    """A comment_before set on a directive's node is written above its line, not in its file."""
+    files = {"root.yaml": root, **OWN_DIRECTIVE_TARGETS}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    _at(doc.node, path).comment_before = "set"
+
+    assert _at(doc.node, path).comment_before == "set"
+    assert doc.to_yaml().decode() == edited
+    assert _saved(doc) == ["root.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
+
+
+def test_a_comment_before_the_first_key_of_an_included_mapping_stays_in_its_file(
+    tmp_path,
+):
+    """comment_before on the first key of an included item reads and writes that file's head."""
+    files = {"root.yaml": "- !include m.yaml\n", "m.yaml": "# top\nk: 1\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    assert doc.node[0].comment_before is None
+    assert doc.node[0]["k"].comment_before == "top"
+
+    doc.node[0]["k"].comment_before = "set"
+    assert _saved(doc) == ["m.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "m.yaml": "# set\nk: 1\n"}
+
+
+def test_a_root_directive_reports_and_sets_its_own_comment_after(tmp_path):
+    """comment_after on a root directive is the foot of the including file, not its file's."""
+    root = "# r\n!include m.yaml # c\n# rootfoot\n"
+    files = {"root.yaml": root, "m.yaml": "k: 1\n# mfoot\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    assert doc.node.comment_after == "rootfoot"
+    assert doc.to_tree().comment_after == "rootfoot"
+
+    doc.node.comment_after = "set"
+    edited = "# r\n!include m.yaml # c\n# set\n"
+    assert doc.to_yaml().decode() == edited
+    assert _saved(doc) == ["root.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
+
+
+@pytest.mark.parametrize(
+    ("root", "path"),
+    [
+        ("a: !include m.yaml\nb: 1\n", ("a",)),
+        ("- !include m.yaml\n- 1\n", (0,)),
+        ("a: !include_dir_merge_named d\nb: 1\n", ("a",)),
+    ],
+    ids=["mapping value", "sequence item", "include_dir_merge_named"],
+)
+def test_a_nested_directive_has_no_comment_after_of_its_files(tmp_path, root, path):
+    """A directive below the root reads no foot comment, and refuses one, leaving its file."""
+    files = {
+        "root.yaml": root,
+        "m.yaml": "k: 1\n# mfoot\n",
+        "d/one.yaml": "k: 1\n# mfoot\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    node = _at(doc.node, path)
+
+    assert node.comment_after is None
+    assert _tree_at(doc, path).comment_after is None
+    with pytest.raises(ValueError, match="comment_after is only supported"):
+        node.comment_after = "set"
+    node.comment_after = None
+
+    assert _saved(doc) == []
+    assert _read_files(tmp_path, files) == files
+
+
+def test_setting_a_directives_comments_to_what_they_are_changes_nothing(tmp_path):
+    """Setting a directive's comments to their current values leaves every file as it was."""
+    root = "a:   !include t.yaml    # c\nb:    [1,2]\nc:\n-   !include t.yaml\n"
+    files = {"root.yaml": root, "t.yaml": "k:    1   # inner\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    doc.node["a"].comment = "c"
+    doc.node["a"].comment_before = None
+    doc.node["a"].comment_after = None
+    doc.node["c"][0].comment = None
+    doc.node["c"][0].comment_before = None
+    doc.node["c"][0].comment_after = None
+
+    assert doc.to_yaml().decode() == root
+    assert _includes_map(doc) == {"t.yaml": files["t.yaml"]}
+    assert _saved(doc) == []
+    assert yamlrocks.dumps(doc).decode() == root
+
+
+INCLUDE_KEY_OPTIONS = {
+    "plain": yamlrocks.OPT_INCLUDES,
+    "annotated": yamlrocks.OPT_ANNOTATED | yamlrocks.OPT_INCLUDES,
+    "round trip": RT_INC,
+}
+
+
+@pytest.mark.parametrize("mode", INCLUDE_KEY_OPTIONS)
+@pytest.mark.parametrize(
+    ("key", "tag"),
+    [
+        ("!include leaf.yaml", "!include"),
+        ("!include_dir_named d", "!include_dir_named"),
+        ("!include_dir_list d", "!include_dir_list"),
+        ("!include_dir_merge_named d", "!include_dir_merge_named"),
+        ("!include_dir_merge_list d", "!include_dir_merge_list"),
+        ("!secret pw", "!secret"),
+        ("!env_var YAMLROCKS_DIRECTIVE_COMMENT", "!env_var"),
+    ],
+)
+def test_a_directive_as_a_mapping_key_is_refused(tmp_path, monkeypatch, mode, key, tag):
+    """A directive written as a mapping key raises an include error naming its place."""
+    monkeypatch.setenv("YAMLROCKS_DIRECTIVE_COMMENT", "value")
+    _write_files(
+        tmp_path,
+        {
+            "root.yaml": f"ok: 1\n{key} : 1\n",
+            "leaf.yaml": "v\n",
+            "d/one.yaml": "x: 1\n",
+            "secrets.yaml": "pw: s\n",
+        },
+    )
+    option = INCLUDE_KEY_OPTIONS[mode] | yamlrocks.OPT_SECRETS | yamlrocks.OPT_ENV_VAR
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError) as caught:
+        yamlrocks.load(tmp_path / "root.yaml", option=option)
+
+    # The position is the directive's argument, as for the other include errors.
+    assert f"{tag} cannot be used in a mapping key" in str(caught.value)
+    assert caught.value.file == str(tmp_path / "root.yaml")
+    assert (caught.value.line, caught.value.column) == (2, len(tag) + 2)
+
+
+@pytest.mark.parametrize(
+    "root",
+    [
+        "? [!include leaf.yaml]\n: 1\n",
+        "{!include leaf.yaml : 1}\n",
+        "? {k: !include leaf.yaml}\n: 1\n",
+    ],
+    ids=["in a flow sequence key", "in a flow mapping", "in a mapping key's value"],
+)
+def test_a_directive_inside_a_mapping_key_is_refused(tmp_path, root):
+    """A directive anywhere inside a complex mapping key raises an include error."""
+    _write_files(tmp_path, {"root.yaml": root, "leaf.yaml": "v\n"})
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeError,
+        match="!include cannot be used in a mapping key",
+    ):
+        yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+
+def test_a_directive_key_in_an_included_file_names_that_file(tmp_path):
+    """A directive key in an included file is refused with that file and its include chain."""
+    _write_files(
+        tmp_path,
+        {
+            "root.yaml": "a: !include mid.yaml\n",
+            "mid.yaml": "x: 1\n!include leaf.yaml : 1\n",
+            "leaf.yaml": "v\n",
+        },
+    )
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError) as caught:
+        yamlrocks.loads(
+            "a: !include mid.yaml\n",
+            option=yamlrocks.OPT_INCLUDES,
+            include_dir=str(tmp_path),
+        )
+
+    assert caught.value.file == os.path.realpath(tmp_path / "mid.yaml")
+    assert (caught.value.line, caught.value.column) == (2, 10)
+    assert len(caught.value.include_stack) == 1
+
+
+@pytest.mark.parametrize("mode", INCLUDE_KEY_OPTIONS)
+@pytest.mark.parametrize(
+    ("root", "position"),
+    [
+        ("a: &x !include t.yaml\n*x : 1\n", (2, 1)),
+        ("a: &x !include t.yaml\n? [*x]\n: 1\n", (2, 4)),
+        ("a: &x !include m.yaml\n? *x\n: 1\n", (2, 3)),
+        ("a: &x plain\nb: &x !include t.yaml\n*x : 1\n", (3, 1)),
+    ],
+    ids=["alias key", "alias in a flow key", "alias to a mapping", "redefined anchor"],
+)
+def test_an_alias_to_a_directive_as_a_mapping_key_is_refused(
+    tmp_path, mode, root, position
+):
+    """An alias in a mapping key that stands for a directive raises, pointing at the alias."""
+    _write_files(tmp_path, {"root.yaml": root, "t.yaml": "v\n", "m.yaml": "k: 1\n"})
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError) as caught:
+        yamlrocks.load(tmp_path / "root.yaml", option=INCLUDE_KEY_OPTIONS[mode])
+
+    message = "the alias *x stands for !include, which cannot be used in a mapping key"
+    assert message in str(caught.value)
+    assert (caught.value.line, caught.value.column) == position
+
+
+@pytest.mark.parametrize("mode", INCLUDE_KEY_OPTIONS)
+def test_an_alias_to_a_value_holding_a_directive_as_a_key_is_refused(tmp_path, mode):
+    """An alias key whose anchored value holds a directive raises too."""
+    _write_files(
+        tmp_path, {"root.yaml": "a: &y [!include t.yaml]\n*y : 1\n", "t.yaml": "v\n"}
+    )
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeError,
+        match=re.escape("the alias *y stands for !include"),
+    ):
+        yamlrocks.load(tmp_path / "root.yaml", option=INCLUDE_KEY_OPTIONS[mode])
+
+
+@pytest.mark.parametrize("mode", INCLUDE_KEY_OPTIONS)
+@pytest.mark.parametrize(
+    ("root", "expected"),
+    [
+        (
+            "a: &x !include t.yaml\nb: &x plain\n*x : 1\n",
+            {"a": "v", "b": "plain", "plain": 1},
+        ),
+        ("base: &b !include m.yaml\nc:\n  <<: *b\n", {"base": {"k": 1}, "c": {"k": 1}}),
+    ],
+    ids=["anchor redefined as plain", "merge key"],
+)
+def test_an_alias_that_stands_for_no_directive_in_a_key_loads(
+    tmp_path, mode, root, expected
+):
+    """An alias key bound to a plain redefinition, and a merged include, still load."""
+    _write_files(tmp_path, {"root.yaml": root, "t.yaml": "v\n", "m.yaml": "k: 1\n"})
+    loaded = yamlrocks.load(tmp_path / "root.yaml", option=INCLUDE_KEY_OPTIONS[mode])
+
+    if mode == "round trip":
+        loaded = loaded.to_dict()
+    assert loaded == expected
+
+
+def test_a_directive_key_under_a_tag_handle_names_the_resolved_tag(tmp_path):
+    """A directive key spelled through a %TAG handle is refused under the tag it resolves to."""
+    root = "%TAG !e! !include\n---\n!e! t.yaml : 1\n"
+    _write_files(tmp_path, {"root.yaml": root, "t.yaml": "v\n"})
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeError,
+        match=r"^!include cannot be used in a mapping key",
+    ):
+        yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+
+def test_a_directive_key_without_includes_loads_as_a_tagged_key():
+    """Without OPT_INCLUDES an !include key is an ordinary tagged key, as before."""
+    assert yamlrocks.loads("!include leaf.yaml : 1\n") == {"leaf.yaml": 1}
+    doc = yamlrocks.loads("!include leaf.yaml : 1\n", option=yamlrocks.OPT_ROUND_TRIP)
+    assert doc.to_dict() == {"leaf.yaml": 1}
 
 
 @pytest.mark.parametrize(

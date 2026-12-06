@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+import reemit
 import yamlrocks
 
 # One document per handle form, each also covered by the differential below.
@@ -343,10 +344,9 @@ def test_a_resolved_root_is_written_back_with_its_directives(src, monkeypatch):
     monkeypatch.setenv("YAMLROCKS_TAG_DIRECTIVE_TEST", "from-env")
     option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_ENV_VAR
     doc = yamlrocks.loads(src, option=option)
-    # Setting the comment it already has marks the root modified, so the
-    # emitter writes it instead of replaying the source.
-    doc.node.comment = doc.node.comment
-    out = doc.to_yaml()
+    # Rendered from the tree, so the emitter writes it instead of the
+    # cached source being replayed.
+    out = reemit.emit_from_tree(doc)
 
     assert out.startswith(src.split("---")[0].encode() + b"---")
     assert yamlrocks.loads(out, option=yamlrocks.OPT_ENV_VAR) == "from-env"
@@ -360,9 +360,10 @@ def test_a_directory_include_root_is_written_back_with_its_directives(include_di
     path.write_text("%TAG !e! !\n--- !e!include_dir_named parts\n")
     option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES
     doc = yamlrocks.load(path, option=option)
-    doc.node.comment = doc.node.comment
 
-    assert doc.to_yaml() == b"%TAG !e! !\n---\n!e!include_dir_named parts\n"
+    assert (
+        reemit.emit_from_tree(doc) == b"%TAG !e! !\n---\n!e!include_dir_named parts\n"
+    )
 
 
 @pytest.mark.parametrize(

@@ -4,8 +4,9 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::parser::ParseOptions;
 use crate::roundtrip::ast::{
-    Comments, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout, IncludeSource,
-    Included, IncludedDirectory, IncludedStream, MemberDocument, NodeTag, YamlNode, YamlNodeKind,
+    is_include_tag, Comments, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout,
+    IncludeSource, Included, IncludedDirectory, IncludedStream, MemberDocument, NodeTag, YamlNode,
+    YamlNodeKind,
 };
 use crate::roundtrip::composer::compose_with_file_id;
 use crate::roundtrip::emit::UnstorableEdit;
@@ -290,11 +291,14 @@ impl IncludeResolver {
         Ok(resolved)
     }
 
+    /// Resolve every directive in `node`, the root of a document a file
+    /// holds.
     fn resolve_node(
         &mut self,
         mut node: YamlNode,
         stack: &[(PathBuf, u32)],
     ) -> Result<YamlNode, IncludeError> {
+        self.refuse_directive_keys(&node, stack)?;
         self.resolve_in_place(&mut node, stack)?;
         Ok(node)
     }
@@ -346,32 +350,129 @@ impl IncludeResolver {
         Ok(())
     }
 
-    /// The value of the directive `node` is, or `None` when it is no
-    /// directive. Only the application tags whose flag is enabled are
-    /// expanded; a disabled one is left intact, to be handled later as a
+    /// Whether `tag` is an application tag this load expands: one whose flag
+    /// is enabled. A disabled one is left intact, to be handled later as a
     /// custom tag.
+    fn expands(&self, tag: &str) -> bool {
+        match tag {
+            "!env_var" => self.tags.env_var,
+            "!secret" => self.tags.secrets,
+            tag => self.tags.includes && is_include_tag(Some(tag)),
+        }
+    }
+
+    /// The value of the directive `node` is, or `None` when it is no
+    /// directive this load expands (see [`expands`](Self::expands)).
     fn resolve_directive(
         &mut self,
         node: &YamlNode,
         stack: &[(PathBuf, u32)],
     ) -> Option<Result<YamlNode, IncludeError>> {
-        let resolved = match node.resolved_tag()? {
-            "!include" if self.tags.includes => self.resolve_include(node, stack),
-            "!include_dir_named" if self.tags.includes => {
-                self.resolve_include_dir_named(node, stack)
-            }
-            "!include_dir_list" if self.tags.includes => self.resolve_include_dir_list(node, stack),
-            "!include_dir_merge_named" if self.tags.includes => {
-                self.resolve_include_dir_merge_named(node, stack)
-            }
-            "!include_dir_merge_list" if self.tags.includes => {
-                self.resolve_include_dir_merge_list(node, stack)
-            }
-            "!env_var" if self.tags.env_var => self.resolve_env_var(node, stack),
-            "!secret" if self.tags.secrets => self.resolve_secret(node, stack),
+        let tag = node.resolved_tag().filter(|tag| self.expands(tag))?;
+        let resolved = match tag {
+            "!include" => self.resolve_include(node, stack),
+            "!include_dir_named" => self.resolve_include_dir_named(node, stack),
+            "!include_dir_list" => self.resolve_include_dir_list(node, stack),
+            "!include_dir_merge_named" => self.resolve_include_dir_merge_named(node, stack),
+            "!include_dir_merge_list" => self.resolve_include_dir_merge_list(node, stack),
+            "!env_var" => self.resolve_env_var(node, stack),
+            "!secret" => self.resolve_secret(node, stack),
+            // `expands` names no other tag.
             _ => return None,
         };
         Some(resolved)
+    }
+
+    /// Refuse a directive this load expands in a mapping key of the document
+    /// `root`, written in the key or reached through an alias in it. A
+    /// directive stands for a value read from elsewhere, and a key is not
+    /// where one goes: an included mapping or sequence cannot be a key, and a
+    /// scalar read from a file, a secret, or the environment would make the
+    /// key say something its file does not. Left alone, the directive's
+    /// argument would load as the key, and an edit would write it back as a
+    /// directive again, so a mistake would pass unnoticed.
+    ///
+    /// Checked on the document as composed, before anything in it resolves:
+    /// an alias then still names the anchor its own file defines, not one an
+    /// included file brought along.
+    fn refuse_directive_keys(
+        &self,
+        root: &YamlNode,
+        stack: &[(PathBuf, u32)],
+    ) -> Result<(), IncludeError> {
+        let mut anchors = HashMap::new();
+        let Err(in_key) = self.first_directive(root, &mut anchors) else {
+            return Ok(());
+        };
+
+        let ReachedDirective { tag, at } = in_key;
+        let message = match &at.kind {
+            YamlNodeKind::Alias(name) => {
+                format!("the alias *{name} stands for {tag}, which cannot be used in a mapping key")
+            }
+            _ => format!("{tag} cannot be used in a mapping key"),
+        };
+        Err(IncludeError {
+            kind: IncludeErrorKind::Invalid,
+            message,
+            path: self.resolve_path_from_span(at.span),
+            include_stack: stack.to_vec(),
+            span: Some(at.span),
+        })
+    }
+
+    /// The first directive this load expands that `node`'s tree reaches, in
+    /// source order: written in it, or through an alias. `anchors` holds what
+    /// each anchor defined so far reaches, and the anchors in `node` are
+    /// added as the walk passes them, so an alias finds the nearest
+    /// definition before it, as YAML binds it. A mapping key that reaches a
+    /// directive is the error, carrying where it does.
+    fn first_directive<'a>(
+        &self,
+        node: &'a YamlNode,
+        anchors: &mut HashMap<&'a str, ReachedDirective<'a>>,
+    ) -> Result<Option<ReachedDirective<'a>>, ReachedDirective<'a>> {
+        // A document is as deep as the input makes it. See [`crate::stack`].
+        crate::stack::guard(|| {
+            let directive = node.resolved_tag().filter(|tag| self.expands(tag));
+            let reached = match (directive, &node.kind) {
+                (Some(tag), _) => Some(ReachedDirective { tag, at: node }),
+                (None, YamlNodeKind::Alias(name)) => {
+                    anchors.get(name.as_str()).map(|anchored| ReachedDirective {
+                        tag: anchored.tag,
+                        at: node,
+                    })
+                }
+                (None, YamlNodeKind::Mapping(pairs)) => {
+                    let mut first = None;
+                    for (key, value) in pairs {
+                        if let Some(in_key) = self.first_directive(key, anchors)? {
+                            return Err(in_key);
+                        }
+                        let in_value = self.first_directive(value, anchors)?;
+                        first = first.or(in_value);
+                    }
+                    first
+                }
+                (None, YamlNodeKind::Sequence(items)) => {
+                    let mut first = None;
+                    for item in items {
+                        first = first.or(self.first_directive(item, anchors)?);
+                    }
+                    first
+                }
+                (None, _) => None,
+            };
+
+            // A redefined anchor replaces the earlier definition from here on.
+            if let Some(anchor) = &node.anchor {
+                match reached {
+                    Some(reached) => anchors.insert(anchor, reached),
+                    None => anchors.remove(anchor.as_str()),
+                };
+            }
+            Ok(reached)
+        })
     }
 
     fn resolve_include(
@@ -1184,6 +1285,16 @@ struct IncludedFile {
     /// The file's text, when it holds no document root. See
     /// [`IncludedStream::rootless_text`].
     rootless_text: Option<String>,
+}
+
+/// A directive a node reaches: written on it, or through an alias it is.
+#[derive(Clone, Copy)]
+struct ReachedDirective<'a> {
+    /// The directive's tag, resolved (`!include` for a `!e!` written under
+    /// `%TAG !e! !include`).
+    tag: &'a str,
+    /// Where the node reaches it: the directive itself, or the alias.
+    at: &'a YamlNode,
 }
 
 /// The directory a `!include_dir_*` directive names.

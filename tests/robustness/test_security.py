@@ -701,6 +701,62 @@ def test_a_key_aliases_nest_to_the_nesting_limit_reads():
     assert yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED)[key] == "v"
 
 
+# A mapping key becomes a tuple of `(key, value)` tuples, two levels for Python
+# to hash per mapping. 998 mappings, written or through aliases, are within
+# what the parser reads but hash 1,996 levels deep, which aborted Python on a
+# 128 KB thread before 3.14. 499 of them stay under the limit and read.
+_DEEP_MAPPING_KEY_SCRIPT = """
+import sys, threading, yamlrocks as Y
+shape = sys.argv[1]
+def source(depth):
+    if shape == "written":
+        return "? " + "{k: " * depth + "x" + "}" * depth + "\\n: v\\n"
+    lines = ["a0: &a0 {k: x}"]
+    lines += [f"a{i}: &a{i} {{k: *a{i - 1}}}" for i in range(1, depth)]
+    return "\\n".join(lines) + f"\\n? *a{depth - 1}\\n: v\\n"
+reads = {
+    "loads": lambda text: Y.loads(text),
+    "to_dict": lambda text: Y.loads(text, option=Y.OPT_ROUND_TRIP).to_dict(),
+    "view": lambda text: list(Y.loads(text, option=Y.OPT_ROUND_TRIP).keys()),
+}
+outcomes = []
+def run():
+    for name, read in reads.items():
+        try:
+            read(source(998))
+            outcomes.append(f"{name}: read")
+        except Y.YAMLRocksParseError as error:
+            if "maximum nesting depth (1000) exceeded" not in str(error):
+                outcomes.append(f"{name}: {error}")
+        except BaseException as error:
+            outcomes.append(f"{name}: {type(error).__name__}")
+        try:
+            read(source(499))
+        except BaseException as error:
+            outcomes.append(f"{name} at 499: {type(error).__name__}: {error}")
+threading.stack_size(128 * 1024)
+t = threading.Thread(target=run)
+t.start()
+t.join()
+print(outcomes or "OK")
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
+@pytest.mark.parametrize("shape", ["written", "aliased"])
+def test_a_mapping_key_counts_two_levels_toward_the_nesting_limit(shape):
+    """A mapping key nests two tuple levels deep per mapping, and is refused past the limit instead of aborting the hash."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _DEEP_MAPPING_KEY_SCRIPT, shape],
+        capture_output=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK", proc.stdout.decode()[:400]
+
+
 # Each alias repeats 2,001 nodes for the decoder: the list, and each scalar
 # under its tag. Counted without the tags, 5,000 of them fit. `loads()` builds
 # some 500 MB before it refuses, which the allocator keeps afterwards, so this

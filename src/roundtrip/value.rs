@@ -654,7 +654,8 @@ fn aliased_key_size(node: &YamlNode, anchors: &AnchorMap<'_>) -> usize {
 }
 
 /// [`node_to_python_key`], once the key is paid for, for `node` at `depth`
-/// levels into the key (the key itself is level 1).
+/// tuple levels into the key (the key itself is level 1, and a mapping takes
+/// two).
 fn key_to_python(
     py: Python<'_>,
     node: &YamlNode,
@@ -687,12 +688,14 @@ fn key_to_python(
                 .collect::<PyResult<Vec<_>>>()?;
             Ok(PyTuple::new(py, elems)?.into_any().unbind())
         }),
+        // A mapping is two tuple levels for Python to hash: the tuple of its
+        // entries, and each `(key, value)` pair inside it.
         YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
             let entries = pairs
                 .iter()
                 .map(|(k, v)| {
-                    let entry_key = key_to_python(py, k, key, depth + 1, cache)?;
-                    let entry_value = key_to_python(py, v, key, depth + 1, cache)?;
+                    let entry_key = key_to_python(py, k, key, depth + 2, cache)?;
+                    let entry_value = key_to_python(py, v, key, depth + 2, cache)?;
                     Ok(PyTuple::new(py, [entry_key, entry_value])?
                         .into_any()
                         .unbind())

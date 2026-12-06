@@ -434,8 +434,8 @@ fn value_to_hashable_key(
     value_to_hashable_key_at(py, value, tags, 1)
 }
 
-/// [`value_to_hashable_key`] for `value` at `depth` levels into the key (the
-/// key itself is level 1).
+/// [`value_to_hashable_key`] for `value` at `depth` tuple levels into the key
+/// (the key itself is level 1, and a mapping takes two).
 fn value_to_hashable_key_at(
     py: Python<'_>,
     value: &Value<'_>,
@@ -468,12 +468,14 @@ fn value_to_hashable_key_inner(
                 .collect::<PyResult<Vec<_>>>()?;
             PyTuple::new(py, elems)?.into_any().unbind()
         }
+        // A mapping is two tuple levels for Python to hash: the tuple of its
+        // entries, and each `(key, value)` pair inside it.
         Value::Mapping(pairs) => {
             let entries = pairs
                 .iter()
                 .map(|(k, v)| {
-                    let key = value_to_hashable_key_at(py, k, tags, depth + 1)?;
-                    let val = value_to_hashable_key_at(py, v, tags, depth + 1)?;
+                    let key = value_to_hashable_key_at(py, k, tags, depth + 2)?;
+                    let val = value_to_hashable_key_at(py, v, tags, depth + 2)?;
                     Ok(PyTuple::new(py, [key, val])?.into_any().unbind())
                 })
                 .collect::<PyResult<Vec<Py<PyAny>>>>()?;

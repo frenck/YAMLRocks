@@ -1133,11 +1133,18 @@ fn stamp_yaml_1_2(buf: &mut Vec<u8>) {
     // handle after a document start and fail to reload. Comment and blank lines
     // are skipped too: a `---` after them is still the first document's marker,
     // and adding another one ahead of them would add a document.
+    //
+    // A stray `...` among those lines ends no document, but a directive only
+    // opens one after it, so the stamp goes past the last such marker.
     let mut cursor = at;
+    let mut stamp_at = at;
     loop {
         let rest = &buf[cursor..];
         let line_len = line_length(rest);
-        if rest.starts_with(b"%YAML") {
+        if is_document_end_line(&rest[..line_len]) {
+            cursor += line_len;
+            stamp_at = cursor;
+        } else if rest.starts_with(b"%YAML") {
             buf.drain(cursor..cursor + line_len);
         } else if rest.starts_with(b"%") || is_comment_or_blank_line(&rest[..line_len]) {
             if line_len == 0 {
@@ -1159,7 +1166,13 @@ fn stamp_yaml_1_2(buf: &mut Vec<u8>) {
         // `---`), so the marker can sit right after the version line.
         stamp.extend_from_slice(b"---\n");
     }
-    buf.splice(at..at, stamp);
+    buf.splice(stamp_at..stamp_at, stamp);
+}
+
+/// Whether `line` is a `...` document end marker, alone or before a comment.
+fn is_document_end_line(line: &[u8]) -> bool {
+    line.strip_prefix(b"...")
+        .is_some_and(|rest| is_comment_or_blank_line(rest) && rest.first() != Some(&b'#'))
 }
 
 /// The length of the first line of `text`, its line break included (`\n`,

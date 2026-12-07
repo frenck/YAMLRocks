@@ -736,3 +736,25 @@ def test_upgrade_reads_a_no_break_space_line_as_content():
     output = yamlrocks.loads(source, option=UPGRADE_RT).to_yaml()
 
     assert yamlrocks.loads_all(output) == [{"a": True}, "\u00a0 %YAML 1.1"]
+
+
+@pytest.mark.parametrize(
+    "opening",
+    ["...\n", "# c\n...\n", "...\n\n...\n", "...\n%YAML 1.1\n---\n"],
+)
+def test_upgrade_stamps_a_first_document_behind_stray_end_markers(opening):
+    """Stray `...` lines opening a stream stay ahead of the first document's stamp."""
+    source = f"{opening}a: 1\n---\nb: yes\n".encode()
+
+    output = yamlrocks.loads(source, option=UPGRADE_RT).to_yaml()
+
+    assert b"%YAML 1.1" not in output
+    assert yamlrocks.loads_all(output) == [{"a": 1}, {"b": True}]
+
+
+@pytest.mark.parametrize("opening", ["...\n", "# c\n...\n", "... # x\n"])
+def test_upgrade_stamps_a_single_document_behind_stray_end_markers(opening):
+    """A stray `...` opening a one-document stream does not become a document of its own."""
+    output = yamlrocks.loads(f"{opening}a: 1\n".encode(), option=UPGRADE_RT).to_yaml()
+
+    assert yamlrocks.loads_all(output) == [{"a": 1}]

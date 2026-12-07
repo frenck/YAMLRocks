@@ -206,7 +206,7 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
 fn without_leading_blank_lines(text: &str) -> &str {
     let mut rest = text;
     while let Some(break_at) = rest.find('\n') {
-        if !rest[..break_at].trim().is_empty() {
+        if !rest[..break_at].trim_matches([' ', '\t']).is_empty() {
             break;
         }
         rest = &rest[break_at + 1..];

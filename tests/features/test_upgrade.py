@@ -727,3 +727,12 @@ def test_upgrade_restamps_a_directive_behind_a_whitespace_only_line():
     assert output.count(b"%YAML") == 2
     assert b"%YAML 1.1" not in output
     assert yamlrocks.loads_all(output) == [{"a": True}, {"x": 1}]
+
+
+def test_upgrade_reads_a_no_break_space_line_as_content():
+    """A bare document opening on a no-break space keeps a later `%YAML` line as text."""
+    source = "a: yes\n...\n\u00a0\n%YAML 1.1\n".encode()
+
+    output = yamlrocks.loads(source, option=UPGRADE_RT).to_yaml()
+
+    assert yamlrocks.loads_all(output) == [{"a": True}, "\u00a0 %YAML 1.1"]

@@ -441,3 +441,15 @@ def test_an_index_that_edits_the_stream_fails_the_read():
 
     with pytest.raises(RuntimeError, match="changed"):
         stream.get(Index(), "fallback")
+
+
+@pytest.mark.parametrize("chomp", ["|+", ">+"])
+@pytest.mark.parametrize("lead", ["\n", "\n  \n", "\n# note\n"])
+def test_a_kept_document_does_not_extend_a_keep_chomped_scalar_before_it(chomp, lead):
+    """Blank lines before a kept document stay out of a rebuilt `|+` scalar."""
+    source = f"a: {chomp}\n  x\nb: 1\n{lead}---\nc: 2\n"
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+
+    del doc[0]["b"]
+
+    assert yamlrocks.loads_all(doc.to_yaml()) == [{"a": "x\n"}, {"c": 2}]

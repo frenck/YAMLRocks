@@ -156,7 +156,16 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
         // The lines that lead up to the document come before its empty
         // documents, where the source has them.
         if let Some(text) = text {
-            emitter.buf.extend_from_slice(text.lead.as_bytes());
+            // The document before may have been rebuilt and end in a
+            // keep-chomped block scalar (`|+`), which takes every blank line
+            // after it into its value. The source had other content between
+            // the two, so those blank lines were never part of it.
+            let lead = if emitter.follows_keep_chomped_scalar() {
+                without_leading_blank_lines(&text.lead)
+            } else {
+                &text.lead
+            };
+            emitter.buf.extend_from_slice(lead.as_bytes());
             if text.lead_ends_document {
                 stream_end = StreamEnd::ClosedDocument;
             }
@@ -191,6 +200,18 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
             stream_end = emitter.emit_empty_document(document, stream_end);
         }
     }
+}
+
+/// `text` from its first line that holds more than spaces or tabs.
+fn without_leading_blank_lines(text: &str) -> &str {
+    let mut rest = text;
+    while let Some(break_at) = rest.find('\n') {
+        if !rest[..break_at].trim().is_empty() {
+            break;
+        }
+        rest = &rest[break_at + 1..];
+    }
+    rest
 }
 
 /// Write a document that did not change as its source text, and return how

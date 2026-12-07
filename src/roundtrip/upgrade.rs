@@ -328,9 +328,10 @@ fn restamp_text(
 
         // A bare document has no `---`, so its content follows the
         // directives directly. A `%` line inside that content, like one in a
-        // multi-line quoted scalar, is text and not a directive.
+        // multi-line quoted scalar, is text and not a directive. A line of
+        // only spaces cannot start content, so it does not end the scan.
         let directive_prefix =
-            line.is_empty() || line.starts_with('%') || line.trim_start().starts_with('#');
+            line.trim().is_empty() || line.starts_with('%') || line.trim_start().starts_with('#');
         if first_only && !directive_prefix {
             break;
         }

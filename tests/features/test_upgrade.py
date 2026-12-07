@@ -716,3 +716,14 @@ def test_upgrade_leaves_a_directive_line_inside_a_bare_document_alone():
     output = yamlrocks.loads(source, option=UPGRADE_RT).to_yaml()
 
     assert yamlrocks.loads_all(output) == [{"a": True}, "one %YAML 1.1 two"]
+
+
+def test_upgrade_restamps_a_directive_behind_a_whitespace_only_line():
+    """A line of spaces between a later document's directives does not hide its `%YAML`."""
+    source = b"a: yes\n...\n%TAG !e! tag:example.org,2026:\n   \n%YAML 1.1\n---\nx: 1\n"
+
+    output = yamlrocks.loads(source, option=UPGRADE_RT).to_yaml()
+
+    assert output.count(b"%YAML") == 2
+    assert b"%YAML 1.1" not in output
+    assert yamlrocks.loads_all(output) == [{"a": True}, {"x": 1}]

@@ -329,10 +329,12 @@ fn restamp_text(
         // A bare document has no `---`, so its content follows the
         // directives directly. A `%` line inside that content, like one in a
         // multi-line quoted scalar, is text and not a directive. A line of
-        // only spaces or tabs cannot start content, so it does not end the scan.
+        // only spaces or tabs cannot start content, so it does not end the
+        // scan, and neither does a stray `...` opening the stream.
         let directive_prefix = line.trim_matches([' ', '\t']).is_empty()
             || line.starts_with('%')
-            || line.trim_start_matches([' ', '\t']).starts_with('#');
+            || line.trim_start_matches([' ', '\t']).starts_with('#')
+            || is_document_end_line(line);
         if first_only && !directive_prefix {
             break;
         }
@@ -358,8 +360,8 @@ fn restamp_text(
 /// Bring the source text of a document the stamper declared 1.2 in line with
 /// its directives, so the document can still be written as its text. The
 /// `%YAML` it has is rewritten in place, keeping any comment on its line;
-/// without one, `%YAML 1.2` goes first, with the `---` it needs when the
-/// document had none (`had_marker`).
+/// without one, `%YAML 1.2` goes first, past any stray `...` opening the
+/// stream, with the `---` it needs when the document had none (`had_marker`).
 fn stamp_document_text(text: &mut DocumentText, had_marker: bool) {
     if restamp_text(&mut text.own, true, |_| true) {
         return;
@@ -370,7 +372,40 @@ fn stamp_document_text(text: &mut DocumentText, had_marker: bool) {
     } else {
         "%YAML 1.2\n---\n"
     };
-    text.own.insert_str(0, stamp);
+    let at = past_opening_end_markers(&text.own);
+    text.own.insert_str(at, stamp);
+}
+
+/// Where the document in `text` starts past the stray `...` markers that
+/// open it, with the comment and blank lines among them. A directive only
+/// opens a document after such a marker, never ahead of it.
+fn past_opening_end_markers(text: &str) -> usize {
+    let mut past_marker = 0;
+    let mut line_start = 0;
+    while line_start < text.len() {
+        let line_len = line_length(&text[line_start..]);
+        let line = text[line_start..line_start + line_len].trim_end_matches(['\n', '\r']);
+        let blank_or_comment = line
+            .trim_start_matches([' ', '\t'])
+            .chars()
+            .next()
+            .is_none_or(|first| first == '#');
+        if is_document_end_line(line) {
+            past_marker = line_start + line_len;
+        } else if !blank_or_comment {
+            break;
+        }
+
+        line_start += line_len;
+    }
+    past_marker
+}
+
+/// Whether `line`, without its line break, is a `...` document end marker,
+/// alone or before a comment.
+fn is_document_end_line(line: &str) -> bool {
+    line.strip_prefix("...")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
 }
 
 /// The length of the byte order mark that opens `text`, if it has one.

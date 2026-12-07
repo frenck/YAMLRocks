@@ -758,3 +758,29 @@ def test_upgrade_stamps_a_single_document_behind_stray_end_markers(opening):
     output = yamlrocks.loads(f"{opening}a: 1\n".encode(), option=UPGRADE_RT).to_yaml()
 
     assert yamlrocks.loads_all(output) == [{"a": 1}]
+
+
+@pytest.mark.parametrize(
+    "included",
+    [
+        "...\n%YAML 1.1\n---\nx: 1\n",
+        "# c\n...\n%YAML 1.1\n---\nx: 1\n",
+        "...\n---\nx: 1\n",
+    ],
+)
+def test_upgrade_save_stamps_an_included_file_behind_stray_end_markers(
+    tmp_path, included
+):
+    """An included file opening on a stray `...` is stamped past it and still loads."""
+    (tmp_path / "f.yaml").write_text(included)
+    (tmp_path / "root.yaml").write_text("%YAML 1.1\n---\nr: !include f.yaml\nq: 1\n")
+    doc = yamlrocks.load(
+        str(tmp_path / "root.yaml"), option=UPGRADE_RT | yamlrocks.OPT_INCLUDES
+    )
+
+    doc["q"] = 2
+    doc.save(str(tmp_path / "root.yaml"))
+
+    written = (tmp_path / "f.yaml").read_text()
+    assert "%YAML 1.1" not in written
+    assert yamlrocks.loads_all(written) == [{"x": 1}]

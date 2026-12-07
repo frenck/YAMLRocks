@@ -10,9 +10,9 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use super::ast::{
-    Comments, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout, EmptyDocument,
-    IncludeSource, IncludedDirectory, IncludedStream, MemberDocument, NodeStyle, YamlNode,
-    YamlNodeKind,
+    Comments, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout, DocumentText,
+    EmptyDocument, IncludeSource, IncludedDirectory, IncludedStream, MemberDocument, NodeStyle,
+    YamlNode, YamlNodeKind,
 };
 use super::composer::ComposedStream;
 use crate::encode::NullStyle;
@@ -75,7 +75,19 @@ fn run_emitter(
 /// [`EmptyDocuments`]: super::ast::EmptyDocuments
 pub fn emit_roundtrip_all_with(nodes: &[YamlNode], null_style: NullStyle) -> Vec<u8> {
     run_emitter(null_style, DumpConfig::default(), |emitter| {
-        write_stream(emitter, nodes);
+        write_stream(emitter, nodes, Rebuild::All);
+    })
+}
+
+/// Like [`emit_roundtrip_all_with`], writing each document that did not
+/// change as its source text (see [`DocumentText`]), so only the documents
+/// that did change are rebuilt from the tree.
+///
+/// `nodes` must still be the stream the texts were split from: the same
+/// documents, in the same order.
+pub fn emit_changed_documents_with(nodes: &[YamlNode], null_style: NullStyle) -> Vec<u8> {
+    run_emitter(null_style, DumpConfig::default(), |emitter| {
+        write_stream(emitter, nodes, Rebuild::Changed);
     })
 }
 
@@ -116,14 +128,49 @@ pub fn emit_rootless_stream(empty_documents: &[EmptyDocument], leading_bom: bool
     emitter.finish()
 }
 
+/// Which documents [`write_stream`] rebuilds from the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rebuild {
+    /// Every document.
+    All,
+    /// Only the ones that changed. The rest are written as their source text.
+    Changed,
+}
+
 /// Write `nodes` as a stream of documents, with the empty documents they carry.
-fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode]) {
+fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Rebuild) {
     if nodes.first().is_some_and(|n| n.leading_bom) {
         emitter.buf.extend_from_slice(BOM);
     }
 
     let mut stream_end = StreamEnd::Nothing;
     for node in nodes {
+        let text = match rebuild {
+            Rebuild::Changed => node
+                .document_text
+                .as_deref()
+                .filter(|_| !place_modified(node)),
+            Rebuild::All => None,
+        };
+
+        // The lines that lead up to the document come before its empty
+        // documents, where the source has them.
+        if let Some(text) = text {
+            // The document before may have been rebuilt and end in a
+            // keep-chomped block scalar (`|+`), which takes the blank lines
+            // after it, and indented comment lines between them, into its
+            // value. The source had other content between the two, so a `...`
+            // closes that document before the lead is written as it was.
+            if emitter.follows_keep_chomped_scalar() && !text.lead.is_empty() {
+                emitter.buf.extend_from_slice(b"...\n");
+                stream_end = StreamEnd::ClosedDocument;
+            }
+            emitter.buf.extend_from_slice(text.lead.as_bytes());
+            if text.lead_ends_document {
+                stream_end = StreamEnd::ClosedDocument;
+            }
+        }
+
         let empty_documents = node.empty_documents.as_deref();
         for document in empty_documents.map_or(&[][..], |empty| &empty.before) {
             stream_end = emitter.emit_empty_document(document, stream_end);
@@ -144,11 +191,26 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode]) {
                 emitter.buf.extend_from_slice(b"---\n");
             }
         }
-        stream_end = emitter.emit_document(node);
+        stream_end = match text {
+            Some(text) => emit_document_text(emitter, text),
+            None => emitter.emit_document(node),
+        };
 
         for document in empty_documents.map_or(&[][..], |empty| &empty.after) {
             stream_end = emitter.emit_empty_document(document, stream_end);
         }
+    }
+}
+
+/// Write a document that did not change as its source text, and return how
+/// the stream ends after it. Its directives and `---` are part of the text,
+/// as is a `%YAML 1.2` the upgrade stamped on it.
+fn emit_document_text(emitter: &mut RoundTripEmitter, text: &DocumentText) -> StreamEnd {
+    emitter.buf.extend_from_slice(text.own.as_bytes());
+    if text.own_ends_document {
+        StreamEnd::ClosedDocument
+    } else {
+        StreamEnd::OpenDocument
     }
 }
 
@@ -1640,7 +1702,8 @@ impl IncludedFile<'_> {
     fn emit(&self) -> Vec<u8> {
         match self {
             Self::Directive { stream, inner } => {
-                let root = directive_root(inner, root_anchor(*stream));
+                let mut root = directive_root(inner, root_anchor(*stream));
+                root.document_text = stream.and_then(|stream| stream.document_text.clone());
                 emit_file(file_roots(root, *stream), *stream)
             }
             Self::Content { content, stream } => {
@@ -1649,6 +1712,13 @@ impl IncludedFile<'_> {
                 // own, or none.
                 let mut root = content.to_root();
                 root.anchor = root_anchor(*stream);
+
+                // The node is the file's first document as read, so while it
+                // is left alone it can be written as the file's text. Merged
+                // entries are not that document, only what it held.
+                if matches!(content, FileContent::Node(_)) {
+                    root.document_text = stream.and_then(|stream| stream.document_text.clone());
+                }
                 emit_file(file_roots(root, *stream), *stream)
             }
             Self::Member(file) => file.emit(),
@@ -1673,7 +1743,7 @@ fn rewritten(stream: Option<&IncludedStream>) -> bool {
 fn emit_file(roots: Vec<YamlNode>, stream: Option<&IncludedStream>) -> Vec<u8> {
     let rootless_text = stream.and_then(|stream| stream.rootless_text.as_deref());
     after_rootless_text(rootless_text, roots, |roots| {
-        emit_roundtrip_all_with(&roots, NullStyle::Null)
+        emit_changed_documents_with(&roots, NullStyle::Null)
     })
 }
 
@@ -1872,14 +1942,25 @@ impl<'a> MemberFile<'a> {
         // it: they go before the next document, or after the last one.
         let mut carried: Vec<EmptyDocument> = Vec::new();
 
+        // The documents' texts were split from the file as it was read. With
+        // one of its documents gone, the file is rebuilt from the tree.
+        let removed_any = self
+            .member
+            .documents
+            .iter()
+            .any(|document| matches!(document.layout, DocumentLayout::Removed));
+
         for (document, entries) in self.documents() {
-            let Some(root) = self.document_root(document, entries) else {
+            let Some(mut root) = self.document_root(document, entries) else {
                 if let Some(empty) = document.stream.empty_documents.as_deref() {
                     carried.extend(empty.before.iter().cloned());
                     carried.extend(empty.after.iter().cloned());
                 }
                 continue;
             };
+            if !removed_any {
+                root.document_text = document.stream.document_text.clone();
+            }
 
             let mut document_roots = file_roots(root, Some(&document.stream));
             if !carried.is_empty() {
@@ -1906,12 +1987,10 @@ impl<'a> MemberFile<'a> {
 
         after_rootless_text(rootless_text, roots, |roots| {
             // With no document left, the stream is only its empty documents.
-            let stream = ComposedStream {
-                roots,
-                empty_documents: carried,
-                leading_bom: false,
-            };
-            emit_stream_with(&stream, NullStyle::Null)
+            if roots.is_empty() {
+                return emit_rootless_stream(&carried, false);
+            }
+            emit_changed_documents_with(&roots, NullStyle::Null)
         })
     }
 
@@ -1964,14 +2043,14 @@ impl<'a> MemberFile<'a> {
 fn directive_root(source: &IncludeSource, anchor: Option<String>) -> YamlNode {
     let mut root = YamlNode::new(YamlNodeKind::Null, Span::default());
     root.anchor = anchor;
-    root.source = Some(IncludeSource {
+    root.source = Some(Box::new(IncludeSource {
         tag: source.tag.clone(),
         target: source.target.clone(),
         target_style: source.target_style,
         target_file_id: source.target_file_id,
         included: None,
         comments: source.comments.clone(),
-    });
+    }));
     root
 }
 
@@ -3295,7 +3374,7 @@ mod tests {
 
         let mut content = scalar("v");
         content.comments.inline = Some("from the included file".to_owned());
-        content.source = Some(IncludeSource {
+        content.source = Some(Box::new(IncludeSource {
             tag: "!include".into(),
             target: "leaf.yaml".into(),
             target_style: ScalarStyle::Plain,
@@ -3306,7 +3385,7 @@ mod tests {
                 inline_spaces: 2,
                 ..Comments::default()
             })),
-        });
+        }));
         pairs[0].1 = content;
         pairs[1].1 = scalar("2");
 

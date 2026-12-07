@@ -835,7 +835,7 @@ fn directory_entry_scopes(directory: &IncludedDirectory, scopes: &mut Vec<Anchor
         for (document, member_document) in (0..).zip(&member.documents) {
             let count = member_document.layout.entry_count();
             let directive = match &member_document.layout {
-                DocumentLayout::Merged { shell, .. } => shell.source.as_ref(),
+                DocumentLayout::Merged { shell, .. } => shell.source.as_deref(),
                 DocumentLayout::Whole | DocumentLayout::Removed => None,
             };
             let content = directive.map(IncludeSource::content_source);

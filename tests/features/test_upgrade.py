@@ -247,6 +247,79 @@ def test_upgrade_leaves_an_untagged_quoted_scalar_alone():
     assert doc.to_yaml() == b"%YAML 1.2\n---\na: 'yes'\nb: !!str 'yes'\n"
 
 
+@pytest.mark.parametrize(
+    ("src", "expected"),
+    [
+        pytest.param('d: !!int "0o17"\n', 'd: !!str "0o17"\n', id="quoted"),
+        pytest.param("d: !!int 0o17\n", "d: !!str 0o17\n", id="plain"),
+        pytest.param(
+            "d: !<tag:yaml.org,2002:int> 0o17\n",
+            "d: !<tag:yaml.org,2002:str> 0o17\n",
+            id="verbatim",
+        ),
+        pytest.param("!!int 0o17 : a\n", "!!str 0o17: a\n", id="key"),
+    ],
+)
+def test_upgrade_keeps_a_tagged_string_a_string(src, expected):
+    """A core-tagged scalar that 1.1 reads as a string keeps that string, under !!str."""
+    source = f"%YAML 1.1\n---\n{src}".encode()
+
+    out = yamlrocks.upgrade(source)
+
+    assert out == f"%YAML 1.2\n---\n{expected}".encode()
+    assert yamlrocks.loads(out) == yamlrocks.loads(source)
+
+
+def test_upgrade_spells_a_handle_tagged_string_verbatim():
+    """A string under a %TAG handle for the core types goes to the verbatim !!str."""
+    source = b"%YAML 1.1\n%TAG !e! tag:yaml.org,2002:\n---\nd: !e!int 0o17\n"
+
+    out = yamlrocks.upgrade(source)
+
+    assert out == (
+        b"%YAML 1.2\n%TAG !e! tag:yaml.org,2002:\n---\n"
+        b"d: !<tag:yaml.org,2002:str> 0o17\n"
+    )
+    assert yamlrocks.loads(out) == yamlrocks.loads(source) == {"d": "0o17"}
+
+
+@pytest.mark.parametrize(
+    "tag", ["!!int", "!!float", "!!bool", "!!null", "!<tag:yaml.org,2002:int>"]
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0o17",
+        '"0o17"',
+        "-0o17",
+        "017",
+        "0b101",
+        "1_000",
+        "1:30",
+        "1_000.5",
+        "0x1F",
+        "yes",
+        "'yes'",
+        "y",
+        "TRUE",
+        "~",
+        "1e3",
+        ".inf",
+        "0o777777777777777777777777",
+    ],
+)
+def test_upgrade_keeps_every_core_tagged_value(tag, value):
+    """A core-tagged scalar reads the same after the upgrade as under 1.1."""
+    source = f"%YAML 1.1\n---\nd: {tag} {value}\n".encode()
+    expected = yamlrocks.loads(source)
+
+    out = yamlrocks.upgrade(source)
+    got = yamlrocks.loads(out)
+
+    assert got == expected
+    assert type(got["d"]) is type(expected["d"])
+
+
 # A file a directory include read, before and after the upgrade, and a file in
 # the same directory the upgrade leaves alone. `_merge_list` merges sequences.
 DIRECTORY_MEMBERS = {
@@ -386,6 +459,147 @@ def test_upgrade_rewrites_a_later_document_of_an_included_file(
     assert len(yamlrocks.loads_all(written)) == 2
 
 
+# A document the emitter would rebuild in a layout of its own: a flow sequence
+# over several lines, padding inside a flow collection, a quoted scalar over
+# two lines.
+UNTOUCHED = "z: [\n  'a'\n  ]\nb: [ 1,   2 ]   # pad\nq: \"one\n  two\"\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            f"a: yes\n---\n{UNTOUCHED}",
+            f"a: true\n...\n%YAML 1.2\n---\n{UNTOUCHED}",
+            id="after",
+        ),
+        pytest.param(
+            f"{UNTOUCHED}---\na: yes\n",
+            f"{UNTOUCHED}...\n%YAML 1.2\n---\na: true\n",
+            id="before",
+        ),
+        pytest.param(
+            f"a: yes\n# between\n...\n---\n{UNTOUCHED}...\n",
+            f"a: true\n# between\n...\n%YAML 1.2\n---\n{UNTOUCHED}...\n",
+            id="closed",
+        ),
+        pytest.param(
+            f"a: yes\n...\n%YAML 1.1 # old\n---\n{UNTOUCHED}",
+            f"a: true\n...\n%YAML 1.2 # old\n---\n{UNTOUCHED}",
+            id="declared",
+        ),
+        pytest.param(
+            f"a: yes\n...\n{UNTOUCHED}",
+            f"a: true\n...\n%YAML 1.2\n---\n{UNTOUCHED}",
+            id="bare",
+        ),
+        pytest.param(
+            f"a: yes\n---\n# empty\n---\n{UNTOUCHED}",
+            f"a: true\n...\n%YAML 1.2\n---\n# empty\n...\n%YAML 1.2\n---\n{UNTOUCHED}",
+            id="empty-between",
+        ),
+    ],
+)
+def test_upgrade_keeps_the_documents_it_does_not_rewrite(source, expected):
+    """A document of a stream that needs no rewrite keeps its bytes, apart from its stamp."""
+    out = yamlrocks.upgrade(source)
+
+    assert out == STAMP + expected.encode()
+    assert yamlrocks.loads_all(out) == yamlrocks.loads_all(
+        source, option=yamlrocks.OPT_YAML_1_1
+    )
+    assert yamlrocks.upgrade(out) == out
+
+
+def test_upgrade_save_keeps_the_documents_it_does_not_rewrite(tmp_path):
+    """save() of an upgraded stream writes the documents it left alone as they were."""
+    path = tmp_path / "config.yaml"
+    path.write_bytes(f"{UNTOUCHED}---\na: yes\n".encode())
+    doc = yamlrocks.load(path, option=UPGRADE_RT)
+
+    doc.save()
+
+    assert path.read_bytes() == (
+        STAMP + f"{UNTOUCHED}...\n%YAML 1.2\n---\na: true\n".encode()
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "written"),
+    [
+        pytest.param(
+            f"{UNTOUCHED}---\non: yes\n",
+            f"{UNTOUCHED}---\ntrue: true\n",
+            id="first-untouched",
+        ),
+        pytest.param(
+            f"on: yes\n---\n{UNTOUCHED}",
+            f"true: true\n---\n{UNTOUCHED}",
+            id="later-untouched",
+        ),
+        pytest.param(
+            f"%YAML 1.1\n---\n{UNTOUCHED}",
+            f"%YAML 1.2\n---\n{UNTOUCHED}",
+            id="only-restamped",
+        ),
+        pytest.param(
+            f"{UNTOUCHED}...\n%YAML 1.1\n---\n{UNTOUCHED}",
+            f"{UNTOUCHED}...\n%YAML 1.2\n---\n{UNTOUCHED}",
+            id="later-restamped",
+        ),
+    ],
+)
+@pytest.mark.parametrize("shape", LATER_DOCUMENT_ROOTS)
+def test_upgrade_keeps_the_documents_of_an_included_file_it_does_not_rewrite(
+    tmp_path, shape, text, written
+):
+    """A document of an included file that needs no rewrite keeps its bytes on save."""
+    root, file = LATER_DOCUMENT_ROOTS[shape]
+    (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "root.yaml").write_bytes(root.encode())
+    (tmp_path / file).write_bytes(text.encode())
+    option = (
+        yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_UPGRADE_1_1
+    )
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=option)
+
+    assert {os.path.basename(path) for path in doc.save()} == {"f.yaml"}
+    assert (tmp_path / file).read_bytes() == written.encode()
+
+
+@pytest.mark.parametrize("newline", ["\r\n", "\r"], ids=["crlf", "cr"])
+@pytest.mark.parametrize("edited", [0, 1])
+def test_upgrade_writes_one_line_ending_for_a_carriage_return_stream(newline, edited):
+    """A stream in `\\r\\n` or `\\r` upgrades to `\\n` throughout, not a mix of both."""
+    documents = ["a: 1", "b: 2"]
+    documents[edited] = "a: yes"
+    source = f"{newline}---{newline}".join(documents) + newline
+
+    out = yamlrocks.upgrade(source)
+
+    expected = [document.replace("yes", "true") for document in documents]
+    assert out == STAMP + "\n...\n%YAML 1.2\n---\n".join(expected).encode() + b"\n"
+
+
+@pytest.mark.parametrize("newline", ["\r\n", "\r"], ids=["crlf", "cr"])
+@pytest.mark.parametrize("shape", LATER_DOCUMENT_ROOTS)
+def test_upgrade_writes_one_line_ending_for_a_carriage_return_included_file(
+    tmp_path, shape, newline
+):
+    """An included file in `\\r\\n` or `\\r` is written back in `\\n` throughout."""
+    root, file = LATER_DOCUMENT_ROOTS[shape]
+    (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "root.yaml").write_bytes(root.encode())
+    (tmp_path / file).write_bytes(f"x: 1{newline}---{newline}on: yes{newline}".encode())
+    option = (
+        yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_UPGRADE_1_1
+    )
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=option)
+
+    assert {os.path.basename(path) for path in doc.save()} == {"f.yaml"}
+    assert (tmp_path / file).read_bytes() == b"x: 1\n---\ntrue: true\n"
+
+
 def test_upgrade_rewrites_a_lenient_later_document_behind_a_directive(tmp_path):
     """A lenient later document of a member whose root is an !include is rewritten."""
     files = {
@@ -445,6 +659,32 @@ def test_reformatting_upgrade_keeps_a_stream_without_documents_empty(source):
     assert yamlrocks.loads_all(output) == []
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"a: yes\n---\nb: 0777\n",
+        b"a: 1\n---\n---\nb: on\n",
+        b"%YAML 1.1\n---\na: yes\n...\n%YAML 1.2\n---\nb: yes\n",
+        b"--- x\n--- |+\n  y\n\n",
+    ],
+)
+def test_reformatting_upgrade_returns_every_document(source):
+    """`upgrade(preserve_comments=False)` returns every document, as the default path does."""
+    output = yamlrocks.upgrade(source, preserve_comments=False)
+    expected = yamlrocks.loads_all(source, option=yamlrocks.OPT_YAML_1_1)
+
+    assert yamlrocks.loads_all(output) == expected
+    assert yamlrocks.loads_all(output) == yamlrocks.loads_all(yamlrocks.upgrade(source))
+    assert output.count(b"%YAML 1.2\n---\n") == len(expected)
+
+
+def test_reformatting_upgrade_separates_documents_as_the_default_path_does():
+    """Each reformatted document is stamped, and the one before it closed with `...`."""
+    output = yamlrocks.upgrade(b"a: yes\n---\nb: 0777\n", preserve_comments=False)
+
+    assert output == STAMP + b"a: true\n...\n" + STAMP + b"b: 511\n"
+
+
 @pytest.mark.parametrize("source", STREAMS_WITHOUT_DOCUMENTS)
 def test_upgrade_save_leaves_a_stream_without_documents_unchanged(tmp_path, source):
     """`save()` of an upgraded stream with no documents writes it back unstamped."""
@@ -467,3 +707,80 @@ def test_upgrade_stamps_a_stream_of_one_empty_document():
     reformatted = yamlrocks.upgrade(b"---\n", preserve_comments=False)
 
     assert yamlrocks.loads_all(reformatted) == [None]
+
+
+def test_upgrade_leaves_a_directive_line_inside_a_bare_document_alone():
+    """A `%YAML` line inside a bare later document's quoted scalar stays text."""
+    source = b'%YAML 1.1\n---\na: yes\n...\n"one\n%YAML 1.1\ntwo"\n'
+
+    output = yamlrocks.loads(source, option=UPGRADE_RT).to_yaml()
+
+    assert yamlrocks.loads_all(output) == [{"a": True}, "one %YAML 1.1 two"]
+
+
+def test_upgrade_restamps_a_directive_behind_a_whitespace_only_line():
+    """A line of spaces between a later document's directives does not hide its `%YAML`."""
+    source = b"a: yes\n...\n%TAG !e! tag:example.org,2026:\n   \n%YAML 1.1\n---\nx: 1\n"
+
+    output = yamlrocks.loads(source, option=UPGRADE_RT).to_yaml()
+
+    assert output.count(b"%YAML") == 2
+    assert b"%YAML 1.1" not in output
+    assert yamlrocks.loads_all(output) == [{"a": True}, {"x": 1}]
+
+
+def test_upgrade_reads_a_no_break_space_line_as_content():
+    """A bare document opening on a no-break space keeps a later `%YAML` line as text."""
+    source = "a: yes\n...\n\u00a0\n%YAML 1.1\n".encode()
+
+    output = yamlrocks.loads(source, option=UPGRADE_RT).to_yaml()
+
+    assert yamlrocks.loads_all(output) == [{"a": True}, "\u00a0 %YAML 1.1"]
+
+
+@pytest.mark.parametrize(
+    "opening",
+    ["...\n", "# c\n...\n", "...\n\n...\n", "...\n%YAML 1.1\n---\n"],
+)
+def test_upgrade_stamps_a_first_document_behind_stray_end_markers(opening):
+    """Stray `...` lines opening a stream stay ahead of the first document's stamp."""
+    source = f"{opening}a: 1\n---\nb: yes\n".encode()
+
+    output = yamlrocks.loads(source, option=UPGRADE_RT).to_yaml()
+
+    assert b"%YAML 1.1" not in output
+    assert yamlrocks.loads_all(output) == [{"a": 1}, {"b": True}]
+
+
+@pytest.mark.parametrize("opening", ["...\n", "# c\n...\n", "... # x\n"])
+def test_upgrade_stamps_a_single_document_behind_stray_end_markers(opening):
+    """A stray `...` opening a one-document stream does not become a document of its own."""
+    output = yamlrocks.loads(f"{opening}a: 1\n".encode(), option=UPGRADE_RT).to_yaml()
+
+    assert yamlrocks.loads_all(output) == [{"a": 1}]
+
+
+@pytest.mark.parametrize(
+    "included",
+    [
+        "...\n%YAML 1.1\n---\nx: 1\n",
+        "# c\n...\n%YAML 1.1\n---\nx: 1\n",
+        "...\n---\nx: 1\n",
+    ],
+)
+def test_upgrade_save_stamps_an_included_file_behind_stray_end_markers(
+    tmp_path, included
+):
+    """An included file opening on a stray `...` is stamped past it and still loads."""
+    (tmp_path / "f.yaml").write_text(included)
+    (tmp_path / "root.yaml").write_text("%YAML 1.1\n---\nr: !include f.yaml\nq: 1\n")
+    doc = yamlrocks.load(
+        str(tmp_path / "root.yaml"), option=UPGRADE_RT | yamlrocks.OPT_INCLUDES
+    )
+
+    doc["q"] = 2
+    doc.save(str(tmp_path / "root.yaml"))
+
+    written = (tmp_path / "f.yaml").read_text()
+    assert "%YAML 1.1" not in written
+    assert yamlrocks.loads_all(written) == [{"x": 1}]

@@ -27,7 +27,9 @@ use super::ast::{
     IncludedDirectory, NodeStyle, YamlNode, YamlNodeKind,
 };
 use super::emit;
-use super::emit::{emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with};
+use super::emit::{
+    emit_changed_documents_with, emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with,
+};
 use super::key::{reads_as_str, KeyId, KeyStep};
 use super::value::{
     alias_bomb_error, assigned_scalar, is_ast_merge_key, is_literal_merge_key_text,
@@ -940,10 +942,18 @@ impl YAMLRocksDocument {
 
     /// The serialized bytes of the root document (verbatim when unmodified),
     /// stamped with a `%YAML 1.2` directive when the document was upgraded.
+    ///
+    /// When something changed, only the documents of the stream that changed
+    /// are rebuilt from the tree; the others are written as their source text.
+    /// Deleting a document drops the cached source, and with it that: the
+    /// texts were split from the stream as it was loaded.
     fn root_bytes(&self) -> Vec<u8> {
         let bytes = match &self.source {
             Some(source) if !self.directive_edited && !nodes_modified(&self.nodes) => {
                 source.as_bytes().to_vec()
+            }
+            Some(_) if !self.nodes.is_empty() => {
+                emit_changed_documents_with(&self.nodes, self.null_style)
             }
             _ => self.emit_nodes(),
         };
@@ -1123,11 +1133,18 @@ fn stamp_yaml_1_2(buf: &mut Vec<u8>) {
     // handle after a document start and fail to reload. Comment and blank lines
     // are skipped too: a `---` after them is still the first document's marker,
     // and adding another one ahead of them would add a document.
+    //
+    // A stray `...` among those lines ends no document, but a directive only
+    // opens one after it, so the stamp goes past the last such marker.
     let mut cursor = at;
+    let mut stamp_at = at;
     loop {
         let rest = &buf[cursor..];
         let line_len = line_length(rest);
-        if rest.starts_with(b"%YAML") {
+        if is_document_end_line(&rest[..line_len]) {
+            cursor += line_len;
+            stamp_at = cursor;
+        } else if rest.starts_with(b"%YAML") {
             buf.drain(cursor..cursor + line_len);
         } else if rest.starts_with(b"%") || is_comment_or_blank_line(&rest[..line_len]) {
             if line_len == 0 {
@@ -1149,7 +1166,13 @@ fn stamp_yaml_1_2(buf: &mut Vec<u8>) {
         // `---`), so the marker can sit right after the version line.
         stamp.extend_from_slice(b"---\n");
     }
-    buf.splice(at..at, stamp);
+    buf.splice(stamp_at..stamp_at, stamp);
+}
+
+/// Whether `line` is a `...` document end marker, alone or before a comment.
+fn is_document_end_line(line: &[u8]) -> bool {
+    line.strip_prefix(b"...")
+        .is_some_and(|rest| is_comment_or_blank_line(rest) && rest.first() != Some(&b'#'))
 }
 
 /// The length of the first line of `text`, its line break included (`\n`,
@@ -4203,7 +4226,7 @@ fn keep_document_header(target: &mut YamlNode, replacement: &mut YamlNode) {
 fn note_entry_added(container: &mut YamlNode) {
     if let Some(directory) = container
         .source
-        .as_mut()
+        .as_deref_mut()
         .and_then(IncludeSource::content_directory_mut)
     {
         directory.note_added();
@@ -4436,7 +4459,7 @@ fn del_child(
     // came from, so an edit is written back to the right one.
     if let Some(directory) = node
         .source
-        .as_mut()
+        .as_deref_mut()
         .and_then(IncludeSource::content_directory_mut)
     {
         directory.note_removed(&removed);

@@ -277,6 +277,7 @@ impl IncludeResolver {
             let empty_documents = node.empty_documents.take();
             let directives = std::mem::take(&mut node.directives);
             let explicit_start = node.explicit_start;
+            let document_text = node.document_text.take();
             let mut root = self.resolve_node(node, &[])?;
             root.empty_documents = empty_documents;
 
@@ -286,6 +287,10 @@ impl IncludeResolver {
             // source, so they do not collide.
             root.directives = directives;
             root.explicit_start = explicit_start;
+
+            // And the document's own text, which writes the directive as the
+            // source does while the document is left alone.
+            root.document_text = document_text;
             resolved.push(root);
         }
         Ok(resolved)
@@ -531,14 +536,14 @@ impl IncludeResolver {
         // to this file, so it moves to this file's stream rather than being
         // overwritten: otherwise write-back puts the content here and never
         // reaches the file it came from.
-        file_stream.root_directive = resolved.source.take();
+        file_stream.root_directive = resolved.source.take().map(|source| *source);
 
         // So does the anchor on the file's root. The node takes the one
         // written on this directive instead (see `resolve_node_inner`).
         file_stream.root_anchor = resolved.anchor.take();
 
         // Remember the directive so it can be rewritten into its parent file.
-        resolved.source = Some(IncludeSource {
+        resolved.source = Some(Box::new(IncludeSource {
             tag: directive_tag(node, "!include"),
             target: filename.into_boxed_str(),
             target_style: target_style(node),
@@ -546,7 +551,7 @@ impl IncludeResolver {
             // Replayed when the included file itself is written back.
             included: Included::file(file_stream),
             comments: directive_comments(node),
-        });
+        }));
         Ok(resolved)
     }
 
@@ -1326,14 +1331,14 @@ impl DirectoryTarget {
         };
 
         let mut node = YamlNode::new(content, directive.span);
-        node.source = Some(IncludeSource {
+        node.source = Some(Box::new(IncludeSource {
             tag: directive_tag(directive, self.form.directive()),
             target: self.dirname.into_boxed_str(),
             target_style: self.target_style,
             target_file_id: None,
             included: Some(Box::new(Included::Directory(directory))),
             comments: directive_comments(directive),
-        });
+        }));
         node
     }
 }

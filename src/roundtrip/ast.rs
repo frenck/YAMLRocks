@@ -35,8 +35,9 @@ pub struct YamlNode {
     pub style: NodeStyle,
     /// If this node was produced by resolving an `!include` directive, records
     /// the original directive so it can be restored when writing the file that
-    /// contained it. `None` for ordinary nodes.
-    pub source: Option<IncludeSource>,
+    /// contained it. `None` for ordinary nodes, which is nearly all of them,
+    /// so it sits behind a box.
+    pub source: Option<Box<IncludeSource>>,
     /// Whether this document's source began with an explicit `---` marker. Only
     /// meaningful on a document root node; `false` for nested nodes. Preserved so
     /// re-emission (after an edit, or when writing an included file) keeps the
@@ -58,6 +59,10 @@ pub struct YamlNode {
     /// nested nodes and for a root with no empty neighbours. See
     /// [`EmptyDocuments`].
     pub empty_documents: Option<Box<EmptyDocuments>>,
+    /// The document's source text, which it is written back as while nothing
+    /// in it changed. Only set on a document root, and only by the round-trip
+    /// composer; `None` for nested nodes. See [`DocumentText`].
+    pub document_text: Option<Box<DocumentText>>,
     /// Whether this node was created from a Python value (an edit) rather than
     /// parsed from source. A *synthetic* null follows the document's null style on
     /// re-emission; a *loaded* null always re-emits in its original form so an
@@ -112,6 +117,7 @@ impl YamlNode {
             directives: Vec::new(),
             leading_bom: false,
             empty_documents: None,
+            document_text: None,
             synthetic: false,
             explicit_key: false,
             serial: 0,
@@ -245,6 +251,39 @@ pub struct EmptyDocuments {
     /// The empty documents after this root. Only the last root of a stream has
     /// any: an empty document between two roots belongs to the next one.
     pub after: Vec<EmptyDocument>,
+}
+
+/// The source text of a document root, split where the documents of its
+/// stream meet.
+///
+/// When one document of a stream changes, the stream is written from the
+/// tree, and the emitter rebuilds what the tree holds rather than every byte
+/// the author typed (the line breaks inside a flow collection, for one). A
+/// document that did not change is written as this text instead, so editing
+/// or upgrading one document leaves the others as they were.
+///
+/// The text runs from where the document before it ends to where this one
+/// ends, without the empty documents in between, which the root carries as
+/// [`EmptyDocuments`]. The split follows the comments: every comment the
+/// tree hands to this root is in this text, and no other, so a stream that
+/// mixes written and rebuilt documents holds each comment once.
+#[derive(Debug, Clone, Default)]
+pub struct DocumentText {
+    /// The lines between the document before this one and this one's empty
+    /// documents, or its own start: comments, blank lines, and the `...` that
+    /// closes the document before it. Empty for the first document.
+    pub lead: String,
+    /// Whether [`lead`](Self::lead) holds the `...` that closes the document
+    /// before this one.
+    pub lead_ends_document: bool,
+    /// The document itself: its directives, its `---`, its content, and the
+    /// rest of the line its content ends on. The first document also owns the
+    /// comments above it, and the last one everything after it up to the
+    /// empty documents that follow it, or the end of the stream.
+    pub own: String,
+    /// Whether [`own`](Self::own) ends with a `...` of its own, which only
+    /// the last document of a stream keeps there.
+    pub own_ends_document: bool,
 }
 
 /// One empty document, kept as its verbatim source.
@@ -698,6 +737,11 @@ pub struct IncludedStream {
     pub empty_documents: Option<Box<EmptyDocuments>>,
     /// The file's directives, as [`YamlNode::directives`] holds them.
     pub directives: Vec<String>,
+    /// The source text of the file's first document, as
+    /// [`YamlNode::document_text`] holds it. Its root is the included node,
+    /// which can land anywhere in the including stream, so the text that
+    /// belongs to the file stays here.
+    pub document_text: Option<Box<DocumentText>>,
     /// Whether the file opens its root with a `---`.
     pub explicit_start: bool,
     /// The directive that is the file's root, when its root is one.
@@ -735,12 +779,15 @@ impl IncludedStream {
             empty_documents: root.empty_documents.take(),
             directives: std::mem::take(&mut root.directives),
             explicit_start: std::mem::take(&mut root.explicit_start),
+            document_text: root.document_text.take(),
             ..Self::default()
         }
     }
 
     /// Whether there is nothing to keep: the usual file, which is just its
-    /// root.
+    /// root. Its text alone is no reason to keep a record: a file with
+    /// nothing else is written back only when its one document changed,
+    /// and then from the tree.
     pub fn is_empty(&self) -> bool {
         self.empty_documents.is_none()
             && self.directives.is_empty()
@@ -952,7 +999,7 @@ impl DocumentLayout {
                 // is the one rewritten.
                 let inner = shell
                     .source
-                    .as_mut()
+                    .as_deref_mut()
                     .and_then(IncludeSource::content_directory_mut);
                 if let Some(directory) = inner {
                     directory.note_removed(&[position]);
@@ -1093,11 +1140,12 @@ mod tests {
 
     /// A document holds one node per value, so the node's size is the memory
     /// cost of the round-trip tree. What only some nodes need lives behind a
-    /// box, like the files a directory include read.
+    /// box, like the include directive a resolved node came from, or the
+    /// files a directory include read.
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn a_node_stays_its_size() {
-        assert_eq!(std::mem::size_of::<YamlNode>(), 344);
+        assert_eq!(std::mem::size_of::<YamlNode>(), 296);
     }
 
     /// A tree far deeper than the nesting cap, alternating mappings and

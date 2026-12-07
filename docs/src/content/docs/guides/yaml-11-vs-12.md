@@ -202,6 +202,18 @@ yamlrocks.upgrade(b"code: 0o17\n")
 # b'%YAML 1.2\n---\ncode: "0o17"\n'
 ```
 
+An explicit core tag gets the same care. `!!int 017` is the integer 15 under 1.1
+and 17 under 1.2, so it becomes `!!int 15`. `!!int 0o17` is the string `0o17`
+under 1.1, where `0o` is no octal, but the integer 15 under 1.2. No spelling
+under `!!int` reads as that string, so the tag becomes `!!str`:
+
+```python
+import yamlrocks
+
+yamlrocks.upgrade(b"%YAML 1.1\n---\nmode: !!int 017\ncode: !!int 0o17\n")
+# b'%YAML 1.2\n---\nmode: !!int 15\ncode: !!str 0o17\n'
+```
+
 The output opens with a **`%YAML 1.2` version directive**. That single line is
 what makes the migration stick: it declares the document as 1.2, so any later
 read interprets it with the modern schema, even a read that asks for 1.1. Without
@@ -212,10 +224,11 @@ the document it opens, so in a multi-document stream every document gets its
 own `%YAML 1.2`, with a `...` closing the document before it.
 
 By default `upgrade` preserves comments, anchors, and layout, changing only the
-scalars that actually differ between the schemas (plus the directive). Pass
-`preserve_comments=False` to reformat the document from scratch instead. That
-path returns only the first document of a multi-document stream, so the
-per-document stamp above applies to the default.
+scalars that actually differ between the schemas (plus the directive). A
+document of a stream that needed no rewrite keeps its source text, apart from
+its stamp. A stream with `\r\n` or `\r` line endings, or with a comment that
+cannot be placed in a single document, is rebuilt whole. Pass `preserve_comments=False` to reformat every document from
+scratch instead.
 
 :::tip[Migrating a codebase]
 `upgrade` is ideal for a one-time migration: run it over your old YAML files,

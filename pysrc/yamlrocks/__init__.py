@@ -514,9 +514,10 @@ def upgrade(
 
     With ``preserve_comments=True`` (the default) the document is upgraded in
     place, keeping comments, anchors, and layout and changing only the scalars
-    that needed it, and every document of a multi-document stream is stamped
-    ``%YAML 1.2``. With ``preserve_comments=False`` the document is reformatted
-    from scratch, and only the first document of a stream is returned.
+    that needed it. With ``preserve_comments=False`` the document is
+    reformatted from scratch. Either way every document of a multi-document
+    stream is returned, each stamped ``%YAML 1.2`` and closed with ``...``
+    before the next one.
 
     Useful for migrations: e.g. updating Home Assistant configuration files off
     the deprecated YAML 1.1 boolean spellings while leaving everything else
@@ -537,7 +538,11 @@ def upgrade(
     if not documents:
         return b""
 
-    return b"%YAML 1.2\n---\n" + dumps(documents[0])
+    # A directive covers only the document it opens, so every document gets
+    # its own. One may only follow a document closed with `...`.
+    return b"...\n".join(
+        b"%YAML 1.2\n---\n" + dumps(document) for document in documents
+    )
 
 
 def dump(

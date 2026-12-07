@@ -1291,6 +1291,16 @@ fn loads_roundtrip(
         (nodes, Vec::new(), Vec::new())
     };
 
+    // A stream that is a single document never writes it as its own text:
+    // unmodified it is the cached source, edited it is rebuilt, and the
+    // upgrade stamps its directive on the bytes. The text would only double
+    // the memory a large file holds.
+    if let [root] = nodes.as_mut_slice() {
+        if root.empty_documents.is_none() {
+            root.document_text = None;
+        }
+    }
+
     // A stream of only empty documents (`---\n`, `--- # note\n`) has no root
     // to carry them, and the roots are all either branch above hands back. The
     // document keeps them itself, so its tree still holds every document. Such

@@ -67,18 +67,20 @@ def test_root_mapping_key_at_column_zero(src: str, expected: bytes):
 @pytest.mark.parametrize(
     ("src", "expected"),
     [
-        pytest.param("a: 1\n--- %x\n", b'a: 2\n---\n"%x"\n', id="on-the-marker-line"),
-        pytest.param("a: 1\n--- ... x\n", b'a: 2\n---\n"... x"\n', id="end-marker"),
-        pytest.param("a: 1\n---\n %x\n", b'a: 2\n---\n"%x"\n', id="below-the-marker"),
+        pytest.param("a: 1\n--- %x\n", b'a: 1\n---\n"%x"\n', id="on-the-marker-line"),
+        pytest.param("a: 1\n--- ... x\n", b'a: 1\n---\n"... x"\n', id="end-marker"),
+        pytest.param("a: 1\n---\n %x\n", b'a: 1\n---\n"%x"\n', id="below-the-marker"),
     ],
 )
 def test_root_scalar_of_a_later_document(src: str, expected: bytes):
     """A root scalar written below a ``---`` line follows the same rule."""
-    doc = yamlrocks.loads(src, option=RT)
-    doc[0] = {"a": 2}
+    doc = yamlrocks.loads("z: 0\n---\n" + src, option=RT)
+    # Deleting a document rebuilds the stream from the tree; an edit would
+    # leave the document holding the scalar as it was written.
+    del doc[0]
     out = doc.to_yaml()
-    assert out == expected
-    assert yamlrocks.loads_all(out) == [{"a": 2}, yamlrocks.loads_all(src)[1]]
+    assert out == b"---\n" + expected
+    assert yamlrocks.loads_all(out) == yamlrocks.loads_all(src)
 
 
 def test_value_keeps_its_plain_style():

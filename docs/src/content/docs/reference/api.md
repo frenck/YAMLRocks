@@ -436,11 +436,13 @@ layout, changing only the scalars that differ. With `preserve_comments=False` it
 reformats the document from scratch.
 
 The result is stamped with a `%YAML 1.2` version directive so it declares itself
-as 1.2 and is read back as such (not re-coerced under `OPT_UPGRADE_1_1`). With
-the default `preserve_comments=True`, each document of a multi-document stream
-is stamped, empty ones included. `preserve_comments=False` returns only the
-first document of a stream. Re-upgrading an already-stamped document is
-idempotent. See
+as 1.2 and is read back as such (not re-coerced under `OPT_UPGRADE_1_1`). Every
+document of a multi-document stream is returned and stamped, with a `...`
+closing the one before it. With the default `preserve_comments=True` that
+includes empty documents, and a document that needed no rewrite keeps its
+source text, unless the stream uses `\r\n` or `\r` line endings or holds a
+comment that cannot be placed in a single document.
+Re-upgrading an already-stamped document is idempotent. See
 [the upgrade path](/guides/yaml-11-vs-12/#the-upgrade-path).
 
 ```python

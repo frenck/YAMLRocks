@@ -112,6 +112,33 @@ def test_edit_through_a_view_keeps_the_other_documents_byte_for_byte():
     assert doc.to_yaml() == SECOND_EDITED
 
 
+@pytest.mark.parametrize("edited", [0, 1])
+def test_an_edit_keeps_a_layout_the_tree_cannot_rebuild_in_other_documents(edited):
+    """An edit to one document leaves the others as written, layout the tree drops included."""
+    untouched = b"z: [\n  'a'\n  ]\nb: [ 1,   2 ]   # pad\nq: \"one\n  two\"\n"
+    documents = [b"a: 1\n", b"# lead\n...\n---\n" + untouched]
+    if edited == 1:
+        documents = [untouched, b"---\na: 1\n"]
+    doc = load(b"".join(documents))
+
+    doc[edited]["a"] = 2
+
+    assert doc.to_yaml() == b"".join(documents).replace(b"a: 1", b"a: 2")
+
+
+@pytest.mark.parametrize("newline", ["\r\n", "\r"], ids=["crlf", "cr"])
+@pytest.mark.parametrize("edited", [0, 1])
+def test_an_edit_writes_one_line_ending_for_a_carriage_return_stream(newline, edited):
+    """An edit to a stream in `\\r\\n` or `\\r` writes it in `\\n` throughout, not a mix."""
+    doc = load(f"a: 1{newline}---{newline}a: 1{newline}".encode())
+
+    doc[edited]["a"] = 2
+
+    expected = ["a: 1", "a: 1"]
+    expected[edited] = "a: 2"
+    assert doc.to_yaml() == "\n---\n".join(expected).encode() + b"\n"
+
+
 def test_each_edit_kind_reaches_only_its_document():
     """Set, delete, and cursor writes through document N leave the rest intact."""
     doc = load()
@@ -414,3 +441,17 @@ def test_an_index_that_edits_the_stream_fails_the_read():
 
     with pytest.raises(RuntimeError, match="changed"):
         stream.get(Index(), "fallback")
+
+
+@pytest.mark.parametrize("chomp", ["|+", ">+"])
+@pytest.mark.parametrize(
+    "lead", ["\n", "\n  \n", "\n# note\n", "\n  # note\n", "  # note\n"]
+)
+def test_a_kept_document_does_not_extend_a_keep_chomped_scalar_before_it(chomp, lead):
+    """Blank lines before a kept document stay out of a rebuilt `|+` scalar."""
+    source = f"a: {chomp}\n  x\nb: 1\n{lead}---\nc: 2\n"
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+
+    del doc[0]["b"]
+
+    assert yamlrocks.loads_all(doc.to_yaml()) == [{"a": "x\n"}, {"c": 2}]

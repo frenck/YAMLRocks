@@ -134,12 +134,33 @@ def test_core_tags_on_empty_nodes_keep_their_meaning() -> None:
         ),
     ],
 )
-def test_tagged_empty_document_survives_upgrade(src: str, expected: str) -> None:
-    """A tagged empty node in a document ``upgrade()`` rebuilds still loads as empty."""
+def test_tagged_empty_document_survives_a_rebuilt_stream(
+    src: str, expected: str
+) -> None:
+    """A tagged empty node in a later document the stream rebuilds still loads as empty."""
+    doc = yamlrocks.loads("z: 0\n---\nx: 1\n" + src, option=RT)
+    # Deleting a document rebuilds the stream from the tree. An edit, or the
+    # upgrade, would leave a document it did not change as it was written.
+    del doc[0]
+    out = doc.to_yaml()
+
+    assert out == f"---\nx: 1\n{expected}".encode()
+    assert_same_data("x: 1\n" + src, out)
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        pytest.param("--- !t\n", id="tag-on-document-start"),
+        pytest.param("---\n- !!str\n-\n  !!null : a\n  b: !!str\n", id="sequence"),
+    ],
+)
+def test_tagged_empty_document_survives_upgrade(src: str) -> None:
+    """A tagged empty node in a document ``upgrade()`` leaves alone keeps its text."""
     out = yamlrocks.upgrade("x: yes\n" + src)
 
     # The upgrade declares the second document 1.2 too, closing the first.
-    assert out == f"%YAML 1.2\n---\nx: true\n...\n%YAML 1.2\n{expected}".encode()
+    assert out == f"%YAML 1.2\n---\nx: true\n...\n%YAML 1.2\n{src}".encode()
     assert_same_data("x: true\n" + src, out)
 
 

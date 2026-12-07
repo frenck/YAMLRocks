@@ -837,6 +837,10 @@ Round-trip mode keeps the parts of a document that carry human intent:
   comments included, so an edit never changes how many documents the stream
   holds. Indexing, `len()`, and `to_dict()` skip them and see only the
   documents with content.
+- The documents of a stream you did not edit keep their source text: only the
+  ones you changed are rebuilt. Deleting a document rebuilds the stream, and
+  so does an edit to a stream with `\r\n` or `\r` line endings, which then
+  comes out in `\n` throughout.
 - Blank lines and indentation
 - Anchors (`&name`), aliases (`*name`), and merge keys (`<<`)
 - Custom tags and `!include` directives (see [includes](/guides/includes/))

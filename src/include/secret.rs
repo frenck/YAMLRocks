@@ -58,14 +58,14 @@ impl IncludeResolver {
             if let Some(value) = found {
                 let mut resolved = value?;
                 resolved.span = node.span;
-                resolved.source = Some(IncludeSource {
+                resolved.source = Some(Box::new(IncludeSource {
                     tag: directive_tag(node, "!secret"),
                     target: name.into_boxed_str(),
                     target_style: target_style(node),
                     target_file_id: None,
                     included: None,
                     comments: directive_comments(node),
-                });
+                }));
                 return Ok(resolved);
             }
             if current == self.canonical_base {

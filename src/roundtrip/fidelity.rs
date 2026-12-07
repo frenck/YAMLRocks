@@ -201,3 +201,48 @@ fn suite_reemits_byte_identical() {
          FIDELITY_UNSTABLE (the baseline only shrinks): {now_stable:?}"
     );
 }
+
+/// The stream `input` composes to, written back from each root's source text
+/// and the empty documents around it: what an edit leaves of the documents
+/// it did not touch. `None` when a root has no text (see
+/// [`DocumentText`](crate::roundtrip::ast::DocumentText)), the stream has no
+/// root, or the input does not parse.
+fn joined_document_texts(input: &str) -> Option<String> {
+    let stream = compose_stream_with(input, ParseOptions::default()).ok()?;
+    if stream.roots.is_empty() {
+        return None;
+    }
+
+    let mut joined = String::new();
+    for root in &stream.roots {
+        let text = root.document_text.as_deref()?;
+        let empty = root.empty_documents.as_deref();
+        joined.push_str(&text.lead);
+        for document in empty.map_or(&[][..], |empty| &empty.before) {
+            joined.push_str(&document.text);
+        }
+        joined.push_str(&text.own);
+        for document in empty.map_or(&[][..], |empty| &empty.after) {
+            joined.push_str(&document.text);
+        }
+    }
+    Some(joined)
+}
+
+/// The source texts of a stream's documents add up to the stream: no byte is
+/// lost between two documents or kept by both. A document left alone while
+/// another one changes is written as its text, so a gap here would show up
+/// as a changed document that was never edited.
+#[test]
+fn document_texts_add_up_to_the_stream() {
+    for (name, input) in corpus_cases().into_iter().chain(suite_cases()) {
+        let Some(joined) = joined_document_texts(&input) else {
+            continue;
+        };
+        assert_eq!(
+            joined,
+            input.trim_start_matches('\u{feff}'),
+            "{name}: the document texts do not add up to the stream"
+        );
+    }
+}

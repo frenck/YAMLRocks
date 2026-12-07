@@ -12,7 +12,8 @@ use crate::scanner::{Comment, ScalarStyle, ScanError, Span};
 
 use super::anchors::AnchorIndex;
 use super::ast::{
-    EmptyDocument, EmptyDocuments, HeadComment, NodeStyle, NodeTag, YamlNode, YamlNodeKind,
+    DocumentText, EmptyDocument, EmptyDocuments, HeadComment, NodeStyle, NodeTag, YamlNode,
+    YamlNodeKind,
 };
 use super::data_rules::{DataReading, DataRules};
 use super::value::{is_written_merge_key, plain_timestamp};
@@ -80,13 +81,18 @@ impl<'input> Composition<'input> {
         had_bom: bool,
     ) -> Self {
         retain_node_comments(&mut comments, &state.empty_document_ranges);
-        attach_comments(
+        let claimed = attach_comments(
             &mut nodes,
             &comments,
             state.input,
             &state.line_starts,
             &state.dash_positions,
         );
+        // Only a round-trip document is ever written back. A read that hands
+        // the documents over as data has no use for their text.
+        if state.data.is_none() {
+            attach_document_texts(&mut nodes, &state, &comments, &claimed);
+        }
         mark_leading_bom(&mut nodes, had_bom);
         Self {
             nodes,
@@ -113,7 +119,12 @@ impl<'input> Composition<'input> {
         self.nodes
             .into_iter()
             .zip(starts.windows(2))
-            .map(|(node, range)| (node, input[range[0]..range[1]].to_owned()))
+            .map(|(mut node, range)| {
+                // Each document stands alone here, with its own source to
+                // replay, so the text it holds as part of the stream goes.
+                node.document_text = None;
+                (node, input[range[0]..range[1]].to_owned())
+            })
             .collect()
     }
 }
@@ -138,6 +149,118 @@ fn retain_node_comments(comments: &mut Vec<Comment>, empty_document_ranges: &[(u
             .peek()
             .is_some_and(|&&(start, end)| (start..end).contains(&offset))
     });
+}
+
+/// Give each root of `nodes` its source text (see [`DocumentText`]), split
+/// where the comment walk split the stream: `claimed` is the range of
+/// `comments` each root took.
+///
+/// A root's text ends with the line its content ends on. Past it, up to the
+/// next root, are only comment, blank and `...` lines, and the walk hands
+/// those comments to the next root, so the lines go with them. A comment can
+/// still land elsewhere, like one after a flow collection's closing bracket,
+/// which the walk hands on although it shares the bracket's line. No root
+/// gets a text then: the stream is rebuilt from the tree as a whole, as it
+/// always was, rather than write such a comment twice or not at all.
+fn attach_document_texts(
+    nodes: &mut [YamlNode],
+    state: &ComposeState<'_>,
+    comments: &[Comment],
+    claimed: &[std::ops::Range<usize>],
+) {
+    let extents = &state.document_extents;
+    if nodes.is_empty() || nodes.len() != extents.len() || claimed.len() != extents.len() {
+        return;
+    }
+
+    // The emitter writes `\n`, for the documents it rebuilds and for the
+    // `...` and directives between them. A text with `\r\n` or a lone `\r`
+    // next to those would leave the stream with mixed line endings, so such
+    // a stream is rebuilt as a whole, all of it in `\n`.
+    if state.input.contains('\r') {
+        return;
+    }
+
+    // Where each root's text starts and ends: one runs on where the one
+    // before it ends, and the last one up to the empty documents after it.
+    let mut bounds = Vec::with_capacity(extents.len());
+    let mut start = state.line_starts[0];
+    for (index, extent) in extents.iter().enumerate() {
+        let end = match extents.get(index + 1) {
+            Some(next) => own_end(state, extent, next.lead_end),
+            None => state.stream_tail,
+        };
+        let ordered = start <= extent.lead_end
+            && extent.lead_end <= extent.own_start
+            && extent.own_start <= end;
+        if !ordered {
+            return;
+        }
+        bounds.push(start..end);
+        start = end;
+    }
+
+    let split_holds = claimed.iter().zip(&bounds).all(|(taken, bound)| {
+        comments[taken.clone()]
+            .iter()
+            .all(|comment| bound.contains(&comment.span.offset))
+    });
+    if !split_holds {
+        return;
+    }
+
+    let input = state.input;
+    let last = extents.len() - 1;
+    for (index, (node, extent)) in nodes.iter_mut().zip(extents).enumerate() {
+        let bound = &bounds[index];
+        node.document_text = Some(Box::new(DocumentText {
+            lead: input[bound.start..extent.lead_end].to_owned(),
+            lead_ends_document: index > 0 && extents[index - 1].explicit_end,
+            own: input[extent.own_start..bound.end].to_owned(),
+            own_ends_document: index == last && extent.explicit_end,
+        }));
+    }
+}
+
+/// Where the text of the root `extent` describes ends, when the next root's
+/// lead ends at `limit`: past the line its content ends on, and before the
+/// comment, blank and `...` lines that lead up to `limit`.
+fn own_end(state: &ComposeState<'_>, extent: &DocumentExtent, limit: usize) -> usize {
+    let input = state.input;
+    let line_starts = &state.line_starts;
+
+    // The start of the line after the one the content ends on. Content that
+    // ends with its line break, as a block scalar does, ends right there.
+    let after_content = line_starts
+        .get(line_starts.partition_point(|&line_start| line_start < extent.content_end))
+        .copied()
+        .unwrap_or(input.len());
+    let floor = after_content.max(extent.own_start);
+
+    let mut end = limit;
+    while end > floor {
+        let line = line_starts.partition_point(|&line_start| line_start < end) - 1;
+        let line_start = line_starts[line];
+        if line_start < floor || !is_lead_line(&input[line_start..end]) {
+            break;
+        }
+        end = line_start;
+    }
+    end
+}
+
+/// Whether `line` (with its line break) can stand between two documents: a
+/// blank line, a comment line, or a `...` document end marker.
+fn is_lead_line(line: &str) -> bool {
+    let content = line.trim_end_matches(['\n', '\r']);
+    let indented = content.trim_start_matches([' ', '\t']);
+    if indented.is_empty() || indented.starts_with('#') {
+        return true;
+    }
+
+    content
+        .strip_prefix("...")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
 }
 
 /// The byte offset where the source line holding `offset` begins: just past the
@@ -702,13 +825,16 @@ fn scalar_signature(signatures: &mut KeySignatures, resolved: ResolvedValue) -> 
 ///
 /// Any comments left after the walk (trailing the final node) become foot
 /// comments on the last top-level node.
+///
+/// Returns the range of `comments` each root claimed, in order, for
+/// [`attach_document_texts`] to check its split against.
 fn attach_comments(
     nodes: &mut [YamlNode],
     comments: &[Comment],
     input: &str,
     line_starts: &[usize],
     dash_positions: &std::collections::HashSet<(u32, u32)>,
-) {
+) -> Vec<std::ops::Range<usize>> {
     // Unlike comment attachment, blank-line spacing must be recorded even for a
     // document with no comments at all, so this walk always runs.
     //
@@ -738,8 +864,15 @@ fn attach_comments(
         cursor: 0,
         prev_line: None,
     };
+    let mut claimed = Vec::with_capacity(nodes.len());
     for node in nodes.iter_mut() {
+        let first = state.cursor;
         visit_for_comments(node, &context, &mut state, true, Intro::None);
+        claimed.push(first..state.cursor);
+    }
+    // The comments after the last root are its own, as its foot.
+    if let Some(last) = claimed.last_mut() {
+        last.end = comments.len();
     }
     if state.cursor < comments.len() {
         if let Some(last) = nodes.last_mut() {
@@ -754,6 +887,7 @@ fn attach_comments(
             }
         }
     }
+    claimed
 }
 
 /// The node a trailing comment at `column` belongs to: the deepest block
@@ -1288,6 +1422,15 @@ struct ComposeState<'input> {
     /// The empty documents of a stream that turned out to have no root to
     /// carry them (see [`ComposedStream`]).
     rootless_empty_documents: Vec<EmptyDocument>,
+    /// Where the source of each document root lies, in step with the roots,
+    /// for [`attach_document_texts`].
+    document_extents: Vec<DocumentExtent>,
+    /// The furthest end of any content of the document being composed: a
+    /// scalar, an alias, or a flow collection's closing bracket.
+    content_end: usize,
+    /// Where the stream's last root ends: at the empty documents that follow
+    /// it, or at the end of the input.
+    stream_tail: usize,
     /// The decoder's data rules, for a load that hands the documents over as
     /// data. `None` for a round-trip document, which keeps aliases and complex
     /// keys as written.
@@ -1302,6 +1445,25 @@ struct EndCursor {
     offset: usize,
     line: usize,
     column: usize,
+}
+
+/// Where a document root's source lies, as the stream loop learns it. Its
+/// end is not known yet: that is settled once the comments are attached (see
+/// [`attach_document_texts`]).
+struct DocumentExtent {
+    /// Where the empty documents before the root start, or the root's own
+    /// start when it has none. The lines between the document before and
+    /// this point are the root's lead.
+    lead_end: usize,
+    /// Where the root's own document starts: its first directive, its `---`,
+    /// or the line its content starts on. The first root starts with the
+    /// stream, so the comments above it are its own.
+    own_start: usize,
+    /// The furthest end of the root's content. Its text never ends before
+    /// it, whatever the lines up to there look like.
+    content_end: usize,
+    /// Whether a `...` closed the document.
+    explicit_end: bool,
 }
 
 /// An empty document whose end is not known yet: it runs until the next
@@ -1332,6 +1494,9 @@ impl<'input> ComposeState<'input> {
             document_starts: Vec::new(),
             empty_document_ranges: Vec::new(),
             rootless_empty_documents: Vec::new(),
+            document_extents: Vec::new(),
+            content_end: 0,
+            stream_tail: input.len(),
             data,
         }
     }
@@ -1392,6 +1557,7 @@ impl<'input> ComposeState<'input> {
             return;
         }
 
+        self.stream_tail = run[0].start;
         let run = self.finish_empty_run(run, self.input.len());
         match documents.last_mut() {
             Some(last) => {
@@ -1401,6 +1567,30 @@ impl<'input> ComposeState<'input> {
             }
             None => self.rootless_empty_documents = run,
         }
+    }
+
+    /// Record where the root about to join `documents` lies. `start` is
+    /// where its document begins, and `run` holds the empty documents before
+    /// it, not yet handed to it.
+    fn push_document_extent(
+        &mut self,
+        documents: &[YamlNode],
+        run: &[PendingEmptyDocument],
+        start: usize,
+        explicit_end: bool,
+    ) {
+        let own_start = if documents.is_empty() && run.is_empty() {
+            // Past a byte order mark, which the emitter writes itself.
+            self.line_starts[0]
+        } else {
+            start
+        };
+        self.document_extents.push(DocumentExtent {
+            lead_end: run.first().map_or(own_start, |pending| pending.start),
+            own_start,
+            content_end: self.content_end,
+            explicit_end,
+        });
     }
 
     /// Where the document about to join `documents` starts, for the source
@@ -1724,10 +1914,23 @@ impl<'input> Composer<'input> {
     }
 
     fn next_event(&mut self) -> Result<Event<'input>, DecodeError> {
-        match self.peeked.take() {
-            Some(event) => Ok(event),
-            None => Ok(self.parser.next_event()?),
+        let event = match self.peeked.take() {
+            Some(event) => event,
+            None => self.parser.next_event()?,
+        };
+
+        // A node's text ends where its event does. A block collection's end,
+        // an empty node and the document markers take no text of their own:
+        // their end is where they start, or, for a `...`, not the content's.
+        let takes_text = event.end_offset > event.span.offset
+            && !matches!(
+                event.kind,
+                EventKind::DocumentStart { .. } | EventKind::DocumentEnd { .. }
+            );
+        if takes_text {
+            self.state.content_end = self.state.content_end.max(event.end_offset);
         }
+        Ok(event)
     }
 
     fn peek_event(&mut self) -> Result<&Event<'input>, DecodeError> {
@@ -1774,6 +1977,7 @@ impl<'input> Composer<'input> {
                 None => (marker_span.offset, Vec::new(), TagHandles::new()),
             };
             self.state.start_document(tag_handles);
+            self.state.content_end = 0;
 
             let root_event = self.next_event()?;
             let root = if is_missing_node(&root_event) {
@@ -1798,6 +2002,12 @@ impl<'input> Composer<'input> {
                 // before it end at the start of the line.
                 if let Some(mut node) = root {
                     let line_start = line_start_of(self.state.input, document_start);
+                    self.state.push_document_extent(
+                        &documents,
+                        &empty_run,
+                        line_start,
+                        explicit_end,
+                    );
                     self.state
                         .attach_empty_run(&mut node, &mut empty_run, line_start);
                     self.state.push_document_start(&documents, document_start);
@@ -1811,6 +2021,12 @@ impl<'input> Composer<'input> {
                     // Record the `---` so the marker is preserved on re-emission.
                     node.explicit_start = true;
                     node.directives = directive_texts;
+                    self.state.push_document_extent(
+                        &documents,
+                        &empty_run,
+                        document_start,
+                        explicit_end,
+                    );
                     self.state
                         .attach_empty_run(&mut node, &mut empty_run, document_start);
                     self.state.push_document_start(&documents, document_start);
@@ -1822,6 +2038,12 @@ impl<'input> Composer<'input> {
                     let mut node = YamlNode::new(YamlNodeKind::Null, marker_span);
                     node.explicit_start = true;
                     node.directives = directive_texts;
+                    self.state.push_document_extent(
+                        &documents,
+                        &empty_run,
+                        document_start,
+                        explicit_end,
+                    );
                     self.state.push_document_start(&documents, document_start);
                     documents.push(node);
                 }
@@ -3378,6 +3600,86 @@ emits "\u{feff}x:\n  é: 1\n  [a]: b\n""#,
             assert_eq!(
                 layout(input),
                 expected.trim_start_matches('\n'),
+                "{input:?}"
+            );
+        }
+    }
+
+    /// The stream `nodes` hold, put back together from each root's source
+    /// text and the empty documents around it.
+    fn joined_texts(nodes: &[YamlNode]) -> Option<String> {
+        let mut joined = String::new();
+        for node in nodes {
+            let text = node.document_text.as_deref()?;
+            let (before, after) = empty_texts(node);
+            joined.push_str(&text.lead);
+            joined.extend(before);
+            joined.push_str(&text.own);
+            joined.extend(after);
+        }
+        Some(joined)
+    }
+
+    #[test]
+    fn document_texts_split_the_stream_without_a_gap() {
+        // Every byte lands in exactly one root's text or empty document, so
+        // writing them all back gives the stream, a byte order mark aside.
+        for input in [
+            "a: 1\n---\nb: 2\n",
+            "# head\na: 1 # x\n\n# between\n...\n# after\n---\n# d\nb: [ 1,   2 ]   # y\n...\n# tail\n",
+            "a: |+\n  x\n\n---\nb: 1\n",
+            "a: |\n  # not a comment\n---\nb: 1\n",
+            "a: \"x\n  # not a comment either\"\n---\nb: 1\n",
+            "%YAML 1.1\n---\na: 1\n...\n%YAML 1.1\n---\nb: 1\n",
+            "a: 1\n--- # m\n---\n# z\nb: 1\n---\n# trailing empty\n",
+            "\u{feff}a: 1\n---\nb: 1",
+            "? a\n:\n# c\n---\nb: 1\n",
+            "z: [\n  'a'\n  ]\n---\nq: \"one\n  two\"\n",
+            "a: 1\n...\nb: 2\n",
+        ] {
+            let nodes = compose(input).unwrap();
+            assert_eq!(
+                joined_texts(&nodes).as_deref(),
+                Some(input.trim_start_matches('\u{feff}')),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn document_texts_follow_the_comments() {
+        // A comment above a `---` belongs to the document after it, in the
+        // tree, so it opens that document's text too.
+        let nodes = compose("a: 1\n# c\n...\n---\nb: 1\n").unwrap();
+        let first = nodes[0].document_text.as_deref().unwrap();
+        let second = nodes[1].document_text.as_deref().unwrap();
+        assert_eq!(first.own, "a: 1\n");
+        assert_eq!(second.lead, "# c\n...\n");
+        assert!(second.lead_ends_document);
+        assert_eq!(second.own, "---\nb: 1\n");
+    }
+
+    #[test]
+    fn a_comment_the_split_cannot_place_leaves_no_document_texts() {
+        // The comment after the bracket shares the first document's last
+        // line, but the tree gives it to the second document. No split can
+        // hold it once, so neither document keeps a text.
+        let nodes = compose("a: [\n  1\n  ] # c\n---\nb: 1\n").unwrap();
+        assert!(nodes.iter().all(|node| node.document_text.is_none()));
+    }
+
+    #[test]
+    fn a_stream_with_a_carriage_return_leaves_no_document_texts() {
+        // The emitter writes `\n`, so a text kept in `\r\n` or `\r` next to a
+        // rebuilt document would mix line endings. The stream is rebuilt whole.
+        for input in [
+            "a: 1\r\n---\r\nb: 2\r\n",
+            "a: 1\r---\rb: 2\r",
+            "a: 1\n---\nb: 2\r\n",
+        ] {
+            let nodes = compose(input).unwrap();
+            assert!(
+                nodes.iter().all(|node| node.document_text.is_none()),
                 "{input:?}"
             );
         }

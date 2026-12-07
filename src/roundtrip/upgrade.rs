@@ -16,8 +16,8 @@ use crate::scanner::ScalarStyle;
 use crate::version::declared_version;
 
 use super::ast::{
-    DocumentLayout, EmptyDocument, IncludeSource, Included, IncludedDirectory, IncludedStream,
-    NodeTag, YamlNode, YamlNodeKind,
+    DocumentLayout, DocumentText, EmptyDocument, IncludeSource, Included, IncludedDirectory,
+    IncludedStream, NodeTag, YamlNode, YamlNodeKind,
 };
 use super::emit::local_modified;
 use super::value::assigned_string_style;
@@ -138,7 +138,7 @@ fn restamp_included_stream(stream: &mut IncludedStream, parent: Schema, options:
         }
     }
     if parent.is_yaml_11() {
-        stamper.first_directives(&mut stream.directives);
+        stamper.first_directives(stream);
     }
     stamper.roots(&mut stream.later_documents);
     // A file with no root keeps all of its text as written, directives
@@ -187,7 +187,8 @@ impl Stamper {
 
     /// Restamp the directives of an included file's first document, upgraded
     /// under a 1.1 schema: a version other than 1.2 becomes 1.2.
-    fn first_directives(&mut self, directives: &mut [String]) {
+    fn first_directives(&mut self, stream: &mut IncludedStream) {
+        let directives = &mut stream.directives;
         let Some(at) = directives
             .iter()
             .position(|text| declared_version(&[text]).is_some())
@@ -199,6 +200,9 @@ impl Stamper {
         }
 
         directives[at] = with_version_1_2(&directives[at]);
+        if let Some(text) = stream.document_text.as_deref_mut() {
+            stamp_document_text(text, stream.explicit_start);
+        }
         self.changed = true;
     }
 
@@ -230,8 +234,12 @@ impl Stamper {
         }
 
         // A directive needs the `---` after it.
+        let had_marker = root.explicit_start;
         if self.directives(&mut root.directives) {
             root.explicit_start = true;
+            if let Some(text) = root.document_text.as_deref_mut() {
+                stamp_document_text(text, had_marker);
+            }
         }
     }
 
@@ -282,40 +290,75 @@ impl Stamper {
     }
 
     /// Restamp the `%YAML` directives in `text`, kept verbatim, returning
-    /// whether it holds one. Directives are the `%` lines that start a line;
-    /// with `first_only`, the scan ends at the first `---` or `%YAML`, the
-    /// one document's directives.
+    /// whether it holds one. See [`restamp_text`].
     fn text_directives(&mut self, text: &mut String, first_only: bool) -> bool {
-        let mut found = false;
-        // A byte order mark is not part of the first line's content, so a
-        // `%YAML` right after one still starts that line.
-        let mut line_start = bom_length(text);
-        while line_start < text.len() {
-            let rest = &text[line_start..];
-            let content_len = rest.find(['\n', '\r']).unwrap_or(rest.len());
-            let line = &rest[..content_len];
-            if first_only && line.starts_with("---") {
-                break;
-            }
+        let mut changed = false;
+        let found = restamp_text(text, first_only, |directive| {
+            let restamps = self.restamps(directive);
+            changed |= restamps;
+            restamps
+        });
 
-            if let Some(directive) = line.strip_prefix('%') {
-                if declared_version(&[directive]).is_some() {
-                    found = true;
-                    if self.restamps(directive) {
-                        let stamped = with_version_1_2(directive);
-                        text.replace_range(line_start + 1..line_start + content_len, &stamped);
-                        self.changed = true;
-                    }
-                    if first_only {
-                        break;
-                    }
-                }
-            }
-
-            line_start += line_length(&text[line_start..]);
-        }
+        self.changed |= changed;
         found
     }
+}
+
+/// Rewrite to 1.2 the version of each `%YAML` directive in `text`, kept
+/// verbatim, that `restamps` picks, and return whether `text` holds one.
+/// Directives are the `%` lines that start a line; with `first_only`, the
+/// scan ends at the first `---` or `%YAML`, the one document's directives.
+fn restamp_text(
+    text: &mut String,
+    first_only: bool,
+    mut restamps: impl FnMut(&str) -> bool,
+) -> bool {
+    let mut found = false;
+    // A byte order mark is not part of the first line's content, so a
+    // `%YAML` right after one still starts that line.
+    let mut line_start = bom_length(text);
+    while line_start < text.len() {
+        let rest = &text[line_start..];
+        let content_len = rest.find(['\n', '\r']).unwrap_or(rest.len());
+        let line = &rest[..content_len];
+        if first_only && line.starts_with("---") {
+            break;
+        }
+
+        if let Some(directive) = line.strip_prefix('%') {
+            if declared_version(&[directive]).is_some() {
+                found = true;
+                if restamps(directive) {
+                    let stamped = with_version_1_2(directive);
+                    text.replace_range(line_start + 1..line_start + content_len, &stamped);
+                }
+                if first_only {
+                    break;
+                }
+            }
+        }
+
+        line_start += line_length(&text[line_start..]);
+    }
+    found
+}
+
+/// Bring the source text of a document the stamper declared 1.2 in line with
+/// its directives, so the document can still be written as its text. The
+/// `%YAML` it has is rewritten in place, keeping any comment on its line;
+/// without one, `%YAML 1.2` goes first, with the `---` it needs when the
+/// document had none (`had_marker`).
+fn stamp_document_text(text: &mut DocumentText, had_marker: bool) {
+    if restamp_text(&mut text.own, true, |_| true) {
+        return;
+    }
+
+    let stamp = if had_marker {
+        "%YAML 1.2\n"
+    } else {
+        "%YAML 1.2\n---\n"
+    };
+    text.own.insert_str(0, stamp);
 }
 
 /// The length of the byte order mark that opens `text`, if it has one.
@@ -537,7 +580,7 @@ fn mark_include_boundaries(node: &mut YamlNode, files: &HashSet<u32>) {
 fn mark_directory_entries(node: &mut YamlNode, files: &HashSet<u32>) {
     let YamlNode { source, kind, .. } = node;
     let Some(directory) = source
-        .as_ref()
+        .as_deref()
         .map(IncludeSource::content_source)
         .and_then(IncludeSource::directory)
     else {
@@ -564,7 +607,7 @@ fn mark_member_entries(
             // are the content of what the directive includes: one file, or a
             // directory of its own that attributes them further.
             let directive = match &document.layout {
-                DocumentLayout::Merged { shell, .. } => shell.source.as_ref(),
+                DocumentLayout::Merged { shell, .. } => shell.source.as_deref(),
                 DocumentLayout::Whole | DocumentLayout::Removed => None,
             };
             let content_file = match directive.map(IncludeSource::content_source) {
@@ -643,10 +686,15 @@ fn upgrade_value(node: &mut YamlNode, schema: Schema, options: Schema) {
                 // `0o17` (the integer 15 under 1.2), stays that string only
                 // quoted. Left plain, the upgrade would change the value, and
                 // could make two different keys one.
-                None if *style == ScalarStyle::Plain && node.tag.is_none() => {
+                None if node.tag.is_none() => {
                     *style = assigned_string_style(text, true, Schema::Yaml12);
                 }
-                None => return,
+                // A core tag whose content does not fit it under 1.1 is that
+                // content as a string: `!!int 0o17` is the string "0o17",
+                // `0o` not being a 1.1 octal. Under 1.2 it is the integer 15,
+                // and no spelling under `!!int` reads as that string there.
+                // `!!str` does, under both, whatever the scalar's style.
+                None => node.tag = node.tag.as_ref().map(string_tag),
             }
             node.comments.modified = true;
         }
@@ -666,6 +714,26 @@ fn upgrade_value(node: &mut YamlNode, schema: Schema, options: Schema) {
         }),
         _ => {}
     }
+}
+
+/// The core string tag, spelled for a scalar that carried the core `tag`.
+/// `!!str` when `tag` is written with a `!!` that names the core types, as it
+/// does unless a `%TAG` directive gives it another meaning. Any other spelling
+/// goes to the verbatim `!<tag:yaml.org,2002:str>`, which names the core
+/// string tag under every directive.
+fn string_tag(tag: &NodeTag) -> NodeTag {
+    let core_handle = tag.written().strip_prefix("!!").is_some_and(|name| {
+        tag.resolved() == tag.written()
+            || tag.resolved().strip_prefix("tag:yaml.org,2002:") == Some(name)
+    });
+    if core_handle {
+        return NodeTag::from("!!str");
+    }
+
+    NodeTag::resolving(
+        "!<tag:yaml.org,2002:str>".to_owned(),
+        &crate::parser::TagHandles::new(),
+    )
 }
 
 /// The canonical YAML 1.2 plain-scalar spelling of a resolved value, or `None`

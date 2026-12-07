@@ -291,12 +291,14 @@ def test_keep_chomped_scalar_with_carriage_returns(src: str):
 
 def test_comment_after_an_unindented_root_block_scalar():
     """A root block scalar at column 0 keeps the ``...`` that ends it before a comment."""
-    src = "a: 1\n--- >\nfolded\ntext\n...\n# trailing\n"
+    src = "z: 0\n---\na: 1\n--- >\nfolded\ntext\n...\n# trailing\n"
     doc = yamlrocks.loads(src, option=RT)
-    doc[0] = {"a": 2}
+    # Deleting a document rebuilds the stream from the tree; an edit would
+    # leave the document holding the scalar as it was written.
+    del doc[0]
     out = doc.to_yaml()
-    assert out == b"a: 2\n---\n>\nfolded\ntext\n...\n# trailing\n"
-    assert yamlrocks.loads_all(out) == [{"a": 2}, "folded text\n"]
+    assert out == b"---\na: 1\n---\n>\nfolded\ntext\n...\n# trailing\n"
+    assert yamlrocks.loads_all(out) == [{"a": 1}, "folded text\n"]
 
 
 @pytest.mark.parametrize(

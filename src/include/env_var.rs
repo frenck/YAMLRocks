@@ -64,14 +64,14 @@ impl IncludeResolver {
             YamlNodeKind::Scalar(value, ScalarStyle::SingleQuoted),
             node.span,
         );
-        resolved.source = Some(IncludeSource {
+        resolved.source = Some(Box::new(IncludeSource {
             tag: directive_tag(node, "!env_var"),
             target: text.into_boxed_str(),
             target_style: target_style(node),
             target_file_id: None,
             included: None,
             comments: directive_comments(node),
-        });
+        }));
         Ok(resolved)
     }
 }

@@ -27,7 +27,9 @@ use super::ast::{
     IncludedDirectory, NodeStyle, YamlNode, YamlNodeKind,
 };
 use super::emit;
-use super::emit::{emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with};
+use super::emit::{
+    emit_changed_documents_with, emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with,
+};
 use super::key::{reads_as_str, KeyId, KeyStep};
 use super::value::{
     alias_bomb_error, assigned_scalar, is_ast_merge_key, is_literal_merge_key_text,
@@ -940,10 +942,18 @@ impl YAMLRocksDocument {
 
     /// The serialized bytes of the root document (verbatim when unmodified),
     /// stamped with a `%YAML 1.2` directive when the document was upgraded.
+    ///
+    /// When something changed, only the documents of the stream that changed
+    /// are rebuilt from the tree; the others are written as their source text.
+    /// Deleting a document drops the cached source, and with it that: the
+    /// texts were split from the stream as it was loaded.
     fn root_bytes(&self) -> Vec<u8> {
         let bytes = match &self.source {
             Some(source) if !self.directive_edited && !nodes_modified(&self.nodes) => {
                 source.as_bytes().to_vec()
+            }
+            Some(_) if !self.nodes.is_empty() => {
+                emit_changed_documents_with(&self.nodes, self.null_style)
             }
             _ => self.emit_nodes(),
         };
@@ -4203,7 +4213,7 @@ fn keep_document_header(target: &mut YamlNode, replacement: &mut YamlNode) {
 fn note_entry_added(container: &mut YamlNode) {
     if let Some(directory) = container
         .source
-        .as_mut()
+        .as_deref_mut()
         .and_then(IncludeSource::content_directory_mut)
     {
         directory.note_added();
@@ -4436,7 +4446,7 @@ fn del_child(
     // came from, so an edit is written back to the right one.
     if let Some(directory) = node
         .source
-        .as_mut()
+        .as_deref_mut()
         .and_then(IncludeSource::content_directory_mut)
     {
         directory.note_removed(&removed);

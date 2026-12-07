@@ -838,9 +838,11 @@ Round-trip mode keeps the parts of a document that carry human intent:
   holds. Indexing, `len()`, and `to_dict()` skip them and see only the
   documents with content.
 - The documents of a stream you did not edit keep their source text: only the
-  ones you changed are rebuilt. Deleting a document rebuilds the stream, and
-  so does an edit to a stream with `\r\n` or `\r` line endings, which then
-  comes out in `\n` throughout.
+  ones you changed are rebuilt. Deleting a document rebuilds the whole
+  stream. So does an edit to a stream with `\r\n` or `\r` line endings, or to
+  one with a comment yamlrocks cannot place in a single document. A rebuilt
+  stream writes `\n`, except in text it keeps as written, like a block
+  scalar or an empty document.
 - Blank lines and indentation
 - Anchors (`&name`), aliases (`*name`), and merge keys (`<<`)
 - Custom tags and `!include` directives (see [includes](/guides/includes/))

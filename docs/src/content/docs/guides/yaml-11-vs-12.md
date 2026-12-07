@@ -226,8 +226,8 @@ own `%YAML 1.2`, with a `...` closing the document before it.
 By default `upgrade` preserves comments, anchors, and layout, changing only the
 scalars that actually differ between the schemas (plus the directive). A
 document of a stream that needed no rewrite keeps its source text, apart from
-its stamp (a stream with `\r\n` or `\r` line endings is rebuilt whole, in
-`\n`). Pass `preserve_comments=False` to reformat every document from
+its stamp. A stream with `\r\n` or `\r` line endings, or with a comment that
+cannot be placed in a single document, is rebuilt whole. Pass `preserve_comments=False` to reformat every document from
 scratch instead.
 
 :::tip[Migrating a codebase]

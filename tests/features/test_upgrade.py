@@ -707,3 +707,12 @@ def test_upgrade_stamps_a_stream_of_one_empty_document():
     reformatted = yamlrocks.upgrade(b"---\n", preserve_comments=False)
 
     assert yamlrocks.loads_all(reformatted) == [None]
+
+
+def test_upgrade_leaves_a_directive_line_inside_a_bare_document_alone():
+    """A `%YAML` line inside a bare later document's quoted scalar stays text."""
+    source = b'%YAML 1.1\n---\na: yes\n...\n"one\n%YAML 1.1\ntwo"\n'
+
+    output = yamlrocks.loads(source, option=UPGRADE_RT).to_yaml()
+
+    assert yamlrocks.loads_all(output) == [{"a": True}, "one %YAML 1.1 two"]

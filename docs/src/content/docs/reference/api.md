@@ -440,7 +440,8 @@ as 1.2 and is read back as such (not re-coerced under `OPT_UPGRADE_1_1`). Every
 document of a multi-document stream is returned and stamped, with a `...`
 closing the one before it. With the default `preserve_comments=True` that
 includes empty documents, and a document that needed no rewrite keeps its
-source text, unless the stream uses `\r\n` or `\r` line endings.
+source text, unless the stream uses `\r\n` or `\r` line endings or holds a
+comment that cannot be placed in a single document.
 Re-upgrading an already-stamped document is idempotent. See
 [the upgrade path](/guides/yaml-11-vs-12/#the-upgrade-path).
 

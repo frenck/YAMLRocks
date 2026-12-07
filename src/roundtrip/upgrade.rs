@@ -307,7 +307,8 @@ impl Stamper {
 /// Rewrite to 1.2 the version of each `%YAML` directive in `text`, kept
 /// verbatim, that `restamps` picks, and return whether `text` holds one.
 /// Directives are the `%` lines that start a line; with `first_only`, the
-/// scan ends at the first `---` or `%YAML`, the one document's directives.
+/// scan ends at the first `---` or `%YAML`, the one document's directives,
+/// or at its first content line.
 fn restamp_text(
     text: &mut String,
     first_only: bool,
@@ -322,6 +323,15 @@ fn restamp_text(
         let content_len = rest.find(['\n', '\r']).unwrap_or(rest.len());
         let line = &rest[..content_len];
         if first_only && line.starts_with("---") {
+            break;
+        }
+
+        // A bare document has no `---`, so its content follows the
+        // directives directly. A `%` line inside that content, like one in a
+        // multi-line quoted scalar, is text and not a directive.
+        let directive_prefix =
+            line.is_empty() || line.starts_with('%') || line.trim_start().starts_with('#');
+        if first_only && !directive_prefix {
             break;
         }
 

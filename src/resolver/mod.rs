@@ -165,10 +165,11 @@ fn kind_name(kind: ScalarKind) -> &'static str {
 /// those are the 1.1-only constructs (yes/no booleans, `0777` octals,
 /// sexagesimals, underscore digit groups, ...) that a migration to 1.2 needs to
 /// find: each would silently become a plain string under 1.2. Quoted scalars
-/// resolve identically under both schemas. Tagged ones can still diverge
-/// (`!!int 017` is 15 under 1.1 and 17 under 1.2, `!!int 0o17` a string and
-/// 15), but the tag, not the plain-scalar rules, decides those, so they are
-/// not reported here; the upgrade rewrites them on its own.
+/// resolve identically under both schemas. A tagged one is reported by the
+/// same rule, like `!!bool yes` (a bool under 1.1, a string under 1.2). Two
+/// tagged divergences are not: `!!int 017` keeps its type (15 under 1.1, 17
+/// under 1.2), and `!!int 0o17` is a string under 1.1. The upgrade rewrites
+/// both on its own.
 pub fn yaml_11_divergence(
     schema: Schema,
     value: &str,

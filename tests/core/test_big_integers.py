@@ -192,6 +192,52 @@ def test_one_big_integer_in_decimal_and_hex_is_one_duplicate_key(option: int) ->
         yamlrocks.loads(text, option=option | yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
 
 
+@pytest.mark.parametrize(
+    "option",
+    [0, RT, yamlrocks.OPT_ANNOTATED],
+    ids=["fast", "round-trip", "annotated"],
+)
+@pytest.mark.parametrize(
+    ("float_key", "int_key"),
+    [
+        ("9223372036854775808.0", "9223372036854775808"),
+        ("-1e20", "-100000000000000000000"),
+        ("1e300", str(int(1e300))),
+        ("1.8446744073709551616e19", "0x10000000000000000"),
+    ],
+    ids=["just-past-i64", "negative", "huge", "hex-integer"],
+)
+def test_a_whole_float_and_the_big_integer_it_equals_repeat(
+    option: int, float_key: str, int_key: str
+) -> None:
+    """A whole float past 64 bits and the big integer it equals are one key, so it repeats."""
+    text = f"{float_key}: a\n{int_key}: b\n"
+    with pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError, match="at line 2"):
+        yamlrocks.loads(text, option=option | yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
+
+
+def test_a_whole_float_and_the_big_integer_it_equals_warn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """In warn mode the pair is reported, and loads as the one key a `dict` keeps."""
+    text = "9223372036854775808.0: a\n9223372036854775808: b\n"
+
+    with caplog.at_level("WARNING", logger="yamlrocks"):
+        loaded = yamlrocks.loads(text, option=yamlrocks.OPT_DUPLICATE_KEYS_WARN)
+
+    # The first spelling of the key stays, so it is still the float.
+    [(key, value)] = loaded.items()
+    assert (type(key), key, value) == (float, 2**63, "b")
+    assert "duplicate mapping key '9223372036854775808' at line 2" in caplog.text
+
+
+def test_a_merged_big_integer_does_not_override_the_whole_float_it_equals() -> None:
+    """A merge sees the float and the big integer as one key, so the explicit one wins."""
+    text = "9223372036854775808.0: a\n<<: {9223372036854775808: b}\n"
+
+    assert yamlrocks.loads(text) == {2**63: "a"}
+
+
 def test_one_big_integer_in_decimal_and_hex_is_one_key() -> None:
     """Without a duplicate check, decimal and hex spellings collapse like a `dict`."""
     value = 16**1000 - 1

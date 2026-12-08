@@ -41,6 +41,7 @@ use crate::include::ROOT_FILE_ID;
 use crate::key_text::Reading;
 use crate::resolver::bigint::{self, Identity};
 use crate::resolver::{ResolvedValue, Schema};
+use crate::scalar_key::{KeyEquality, ScalarKey};
 use crate::version::declared_version;
 
 /// A single step along a path into the AST: a mapping value (by key), a sequence
@@ -756,7 +757,7 @@ impl LocateStep {
                 index_of(item)?.and_then(|number| number.extract().ok())
             };
             return Ok(Self {
-                keys: vec![KeyId::Str(text.to_str()?.to_owned())],
+                keys: vec![KeyId::text(text.to_str()?)],
                 index,
             });
         }
@@ -793,7 +794,7 @@ fn huge_int_key_ids(number: &Bound<'_, PyInt>) -> Vec<KeyId> {
         .call_method1("__format__", ("x",))
         .and_then(|hex| hex.extract::<String>())
     {
-        keys.push(KeyId::BigInt(Identity::Big(hex)));
+        keys.push(KeyId::Scalar(ScalarKey::BigInt(Identity::Big(hex))));
     }
 
     let bits: u64 = number
@@ -802,7 +803,7 @@ fn huge_int_key_ids(number: &Bound<'_, PyInt>) -> Vec<KeyId> {
         .unwrap_or(0);
     if bits > bigint::HEX_IDENTITY_MAX_BITS {
         if let Ok(decimal) = number.str().and_then(|text| text.extract::<String>()) {
-            keys.push(KeyId::BigInt(Identity::Decimal(decimal)));
+            keys.push(KeyId::Scalar(ScalarKey::BigInt(Identity::Decimal(decimal))));
         }
     }
 
@@ -2889,7 +2890,7 @@ impl<'k> KnownKey<'k> {
     /// `"<<"` reaches a merge directive as it does for a Python `str`.
     fn of(id: &'k KeyId) -> Self {
         match id {
-            KeyId::Str(text) => Self::Text(text),
+            KeyId::Scalar(ScalarKey::Str(text)) => Self::Text(text),
             id => Self::Id(id.clone()),
         }
     }
@@ -3199,14 +3200,17 @@ fn exact_text<'k>(key: &'k Bound<'_, PyAny>) -> Option<&'k str> {
 /// general path, which finds nothing, as a `dict` would.
 fn exact_key_id(key: &Bound<'_, PyAny>) -> Option<KeyId> {
     if key.is_none() {
-        return Some(KeyId::Null);
+        return Some(KeyId::Scalar(ScalarKey::Null));
     }
     if let Ok(flag) = key.cast_exact::<PyBool>() {
-        return Some(KeyId::Int(i64::from(flag.is_true())));
+        return Some(KeyId::Scalar(ScalarKey::bool(
+            flag.is_true(),
+            KeyEquality::Python,
+        )));
     }
     if let Ok(number) = key.cast_exact::<PyInt>() {
         if let Ok(number) = number.extract::<i64>() {
-            return Some(KeyId::Int(number));
+            return Some(KeyId::Scalar(ScalarKey::Int(number)));
         }
 
         // A big integer key is identified by its hex digits, which Python
@@ -3222,11 +3226,12 @@ fn exact_key_id(key: &Bound<'_, PyAny>) -> Option<KeyId> {
             .ok()?
             .extract()
             .ok()?;
-        return Some(KeyId::BigInt(Identity::Big(hex)));
+        return Some(KeyId::Scalar(ScalarKey::BigInt(Identity::Big(hex))));
     }
     if let Ok(number) = key.cast_exact::<PyFloat>() {
         let number = number.value();
-        return (!number.is_nan()).then(|| KeyId::of_float(number));
+        return (!number.is_nan())
+            .then(|| KeyId::Scalar(ScalarKey::float(number, KeyEquality::Python)));
     }
     None
 }
@@ -4876,7 +4881,7 @@ fn is_merge_string(key_node: &YamlNode, reading: Reading, anchors: &AnchorMap<'_
 /// one that reads as null (`<<: ~`, an empty `<<:`) does, by merging nothing.
 /// A tag can make an empty value something else (`<<: !!str` is "").
 fn merges_completely(source: &YamlNode, reading: Reading) -> bool {
-    KeyId::of(source, reading) == Some(KeyId::Null)
+    KeyId::of(source, reading) == Some(KeyId::Scalar(ScalarKey::Null))
 }
 
 /// A value `to_dict()` keeps under `<<` for a merge value that did not merge,
@@ -5554,7 +5559,7 @@ impl<'d> Contents<'d> {
         }
         // `"<<"` reads the entry `items()` gives it, which may be a value
         // kept under a merge directive of the mapping merged in.
-        if key.id == KeyId::Str("<<".to_owned()) {
+        if key.id == KeyId::text("<<") {
             return match MergeString::of(pairs, self.reading, &self.anchors) {
                 MergeString::Merged(key_node, value) => {
                     let same_kind =
@@ -6334,7 +6339,7 @@ mod tests {
 
     fn key(name: &str) -> PathSeg {
         PathSeg::Key(KeyStep {
-            id: KeyId::Str(name.to_owned()),
+            id: KeyId::text(name),
             reading: Reading::default(),
             origin: None,
             alias_key: false,

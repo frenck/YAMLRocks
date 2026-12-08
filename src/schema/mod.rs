@@ -25,10 +25,12 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::decode::{DecodeError, Value};
+use crate::decode::key_signature::{KeySignature, KeySignatures};
+use crate::decode::{DecodeError, HandledTags, Value};
 use crate::resolver::ResolvedValue;
 use crate::roundtrip::anchors::{build_anchor_map, AnchorMap};
 use crate::roundtrip::{YamlNode, YamlNodeKind};
+use crate::scalar_key::KeyEquality;
 use crate::scanner::{ScalarStyle, Span};
 
 /// Maximum chain of `$ref` follows before validation gives up, fast-failing a
@@ -304,12 +306,16 @@ impl<'d> Data<'d> {
             // Seed the seen-set with the explicit keys so a merge never
             // overrides one; signatures match the decoder's, so dedup follows
             // the same equality.
-            let mut seen: HashSet<String> =
-                result.iter().map(|(key, _)| key_sig(key, ctx)).collect();
+            let mut keys = KeySignatures::default();
+            let mut seen: HashSet<KeySignature> = result
+                .iter()
+                .map(|(key, _)| key_signature(&mut keys, key, ctx))
+                .collect();
             // Where the leftovers of the merges are kept, once one is.
             let mut kept_at: Option<usize> = None;
             for (key, value) in merges {
-                let Some(unmerged) = merge_into(&mut result, &mut seen, value, ctx) else {
+                let Some(unmerged) = merge_into(&mut result, &mut keys, &mut seen, value, ctx)
+                else {
                     continue;
                 };
                 match kept_at {
@@ -322,7 +328,7 @@ impl<'d> Data<'d> {
                             text: Rc::from("<<"),
                             span: key.span(),
                         };
-                        if seen.insert(key_sig(&literal, ctx)) {
+                        if seen.insert(key_signature(&mut keys, &literal, ctx)) {
                             kept_at = Some(result.len());
                             result.push((literal, unmerged));
                         }
@@ -374,7 +380,8 @@ fn join_leftovers<'d>(kept: &mut Data<'d>, new: Data<'d>) {
 /// Mirrors the fast path's [`crate::decode::merge`] `merge_into`.
 fn merge_into<'d>(
     result: &mut Vec<(Data<'d>, Data<'d>)>,
-    seen: &mut HashSet<String>,
+    keys: &mut KeySignatures<'static>,
+    seen: &mut HashSet<KeySignature>,
     value: Data<'d>,
     ctx: Ctx<'_, '_, 'd>,
 ) -> Option<Data<'d>> {
@@ -383,12 +390,12 @@ fn merge_into<'d>(
         // A key this source repeats keeps its last value, as the loaded
         // `dict` does (`{1: ok, 1.0: 0}` loads as `{1: 0}`), while a key an
         // explicit entry or an earlier source already set stays theirs.
-        let mut added_here: HashMap<String, usize> = HashMap::new();
+        let mut added_here: HashMap<KeySignature, usize> = HashMap::new();
         for (key, entry) in entries.iter() {
-            let signature = key_sig(key, ctx);
+            let signature = key_signature(keys, key, ctx);
             if let Some(&index) = added_here.get(&signature) {
                 result[index].1 = entry.clone();
-            } else if seen.insert(signature.clone()) {
+            } else if seen.insert(signature) {
                 added_here.insert(signature, result.len());
                 result.push((key.clone(), entry.clone()));
             }
@@ -419,7 +426,7 @@ fn merge_into<'d>(
                         {
                             *item_aliased |= aliased;
                         }
-                        merge_into(result, seen, item, ctx)
+                        merge_into(result, keys, seen, item, ctx)
                     })
                     .collect()
             });
@@ -442,12 +449,17 @@ fn merge_into<'d>(
     }
 }
 
-/// A signature of a mapping key that matches the decoder's, so merge dedup here
-/// agrees with `loads()` (`1` and `1.0` are one key, `1` and `"1"` two). A key
-/// is read with no merge applied inside it, as `loads()` reads it.
-fn key_sig<'d>(key: &Data<'d>, ctx: Ctx<'_, '_, 'd>) -> String {
+/// The signature of a mapping key, from `keys`, the way the decoder's merge
+/// signs it, so merge dedup here agrees with `loads()` (`1` and `1.0` are one
+/// key, `1` and `"1"` two). A key is read with no merge applied inside it, as
+/// `loads()` reads it.
+fn key_signature<'d>(
+    keys: &mut KeySignatures<'static>,
+    key: &Data<'d>,
+    ctx: Ctx<'_, '_, 'd>,
+) -> KeySignature {
     let value = resolve_tree(key, ctx, false);
-    let signature = crate::decode::merge::key_sig(&value, crate::decode::HandledTags::None);
+    let signature = keys.value(&value, HandledTags::None, KeyEquality::Python);
     // A complex key nests as deep as the input does; free it without
     // recursing. See [`crate::stack`].
     crate::stack::drop_value_tree(value);

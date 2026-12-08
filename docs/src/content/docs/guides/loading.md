@@ -279,12 +279,22 @@ yamlrocks.loads(source, option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
 The merge key `<<` is exempt, since repeating it is how multiple mappings are
 merged.
 
-A key compares by the value it reads as, so a tag nothing handles is no part of
-it: `!t a` repeats `a`. A core tag is, since it decides the value (`!!str 1` and
-`1` are two keys). A handled tag is compared by its name and the content it
-tags, not by what the handler returns: the check runs before any handler, so
-`!a x` and `!b x` are two keys even when both handlers return `x`, and the
-second then replaces the first in the result.
+A key compares by the value it reads as, the way a Python `dict` compares its
+keys. So `1`, `1.0` and `true` are one key, and so are `9223372036854775808.0`
+and `9223372036854775808`. `1` and `"1"` are two.
+
+A tag nothing handles is no part of a key: `!t a` repeats `a`. A core tag is,
+since it decides the value (`!!str 1` and `1` are two keys). A handled tag is
+compared by its name and the content it tags, not by what the handler returns:
+the check runs before any handler, so `!a x` and `!b x` are two keys even when
+both handlers return `x`, and the second then replaces the first in the result.
+The handler sees the content as written, so inside it numbers also compare by
+type: `!t [1]` and `!t [1.0]` are two keys. A merge (`<<`) follows the same
+rules when it decides whether a key is already there.
+
+On `OPT_ANNOTATED` and include loads, a handler does not run inside a
+collection key. There the content under a handled tag still compares the
+Python way, so `!t [1]` and `!t [1.0]` are one key and repeat.
 
 ## Long keys
 

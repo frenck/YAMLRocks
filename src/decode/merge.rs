@@ -3,10 +3,10 @@
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-use std::fmt::Write as _;
 
+use super::key_signature::{KeySignature, KeySignatures};
 use super::{HandledTags, Shared, Value};
-use crate::resolver::bigint::{self, Identity};
+use crate::scalar_key::KeyEquality;
 
 /// The resolved tag of a YAML merge key. A *plain* `<<` scalar resolves to this
 /// (`ScalarKind::Merge`); a quoted `"<<"` is an ordinary string and never does.
@@ -32,111 +32,39 @@ fn literal_merge_key() -> Value<'static> {
     Value::String(Cow::Borrowed("<<"))
 }
 
-/// An injective string signature of a mapping key, so membership during a merge
-/// is O(1) via a hash map rather than an O(n) linear scan (a single `<<` over a
-/// large mapping was otherwise quadratic). It follows Python's equality, since
-/// the mapping becomes a `dict`: `true`, `1` and `1.0` are one key there, so a
-/// merged `1.0` must not count as new next to an explicit `1` (the `dict` would
-/// then overwrite the explicit value). `1` and `"1"` stay two keys. Strings are
-/// length-prefixed so no value can spoof another's signature.
+/// Where each key of a mapping being merged sits in it, by its
+/// [`KeySignature`], so membership is O(1) rather than a linear scan (a single
+/// `<<` over a large mapping was otherwise quadratic).
+///
+/// Keys compare as the duplicate-key check compares them, through
+/// [`KeySignatures`]: as Python's `dict` will, since the mapping becomes one.
+/// `true`, `1` and `1.0` are one key there, so a merged `1.0` must not count
+/// as new next to an explicit `1` (the `dict` would then overwrite the
+/// explicit value). `1` and `"1"` stay two keys.
 ///
 /// A custom tag nothing handles is transparent, so `!t a` and `a` are one key,
-/// as they are once the mapping is a `dict`. A handled tag stays part of it,
-/// and what it tags compares type-distinct: its handler sees `true` and `1` as
-/// written and may turn them into two keys.
-pub(crate) fn key_sig(value: &Value<'_>, handled: HandledTags<'_>) -> String {
-    let mut out = String::new();
-    write_key_sig(&mut out, value, handled, Equality::Python);
-    out
+/// as they are once the mapping is a `dict`. A handled tag stays part of the
+/// key, and what it tags compares by type and value, before its handler runs.
+struct KeyIndex<'i, 'h> {
+    handled: HandledTags<'h>,
+    signatures: KeySignatures<'i>,
+    /// The position in the merged mapping of each key placed so far.
+    slots: HashMap<KeySignature, usize, ahash::RandomState>,
 }
 
-/// The signature of the integer `literal`, which [`bigint::identity`] reads:
-/// one that fits an `i64` signs as that integer.
-fn write_big_integer_sig(out: &mut String, literal: &str) {
-    match bigint::identity(literal) {
-        Identity::Int(i) => {
-            let _ = write!(out, "2:{i};");
-        }
-        identity => {
-            let _ = write!(out, "3:{identity};");
+impl<'i, 'h> KeyIndex<'i, 'h> {
+    fn new(handled: HandledTags<'h>) -> Self {
+        Self {
+            handled,
+            signatures: KeySignatures::default(),
+            slots: HashMap::default(),
         }
     }
-}
 
-/// How [`write_key_sig`] compares numbers.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Equality {
-    /// As the `dict` will: `true`, `1` and `1.0` are one key.
-    Python,
-    /// Type-distinct, for content under a handled tag. The handler sees the
-    /// value as written, so `!t true` and `!t 1` may well become two keys.
-    Exact,
-}
-
-fn write_key_sig(
-    out: &mut String,
-    value: &Value<'_>,
-    handled: HandledTags<'_>,
-    equality: Equality,
-) {
-    match value {
-        Value::Null => out.push('0'),
-        // Python: `True == 1` and `False == 0`.
-        Value::Bool(b) if equality == Equality::Python => {
-            let _ = write!(out, "2:{};", u8::from(*b));
-        }
-        Value::Bool(b) => {
-            let _ = write!(out, "1{}", u8::from(*b));
-        }
-        Value::Int(i) => {
-            let _ = write!(out, "2:{i};");
-        }
-        // Every spelling of one big integer shares its identity, and one that
-        // fits an `i64` is that integer.
-        Value::BigInt(s) => write_big_integer_sig(out, s),
-        // An integral float is equal to that integer: `1.0 == 1`, and
-        // `9223372036854775808.0` equals that big integer too.
-        Value::Float(f) if equality == Equality::Python && f.is_finite() && f.fract() == 0.0 => {
-            if (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(f) {
-                let _ = write!(out, "2:{};", *f as i64);
-            } else {
-                // Its exact decimal digits, at most 309 of them for an `f64`.
-                write_big_integer_sig(out, &format!("{f:.0}"));
-            }
-        }
-        Value::Float(f) => {
-            let _ = write!(out, "4:{};", f.to_bits());
-        }
-        Value::String(s) => {
-            let _ = write!(out, "5:{}:{s}", s.len());
-        }
-        Value::Timestamp(ts) => {
-            let _ = write!(out, "9:{};", ts.to_iso());
-        }
-        // A complex key can nest as deep as the nesting cap, so each
-        // collection level grows the stack on demand (see [`crate::stack`]).
-        Value::Tagged(tag, inner) if handled.is_transparent(tag) => {
-            crate::stack::guard(|| write_key_sig(out, inner, handled, equality));
-        }
-        Value::Tagged(tag, inner) => crate::stack::guard(|| {
-            let _ = write!(out, "6:{}:{tag}", tag.len());
-            write_key_sig(out, inner, handled, Equality::Exact);
-        }),
-        Value::Sequence(items) => crate::stack::guard(|| {
-            let _ = write!(out, "7:{}:", items.len());
-            for item in items {
-                write_key_sig(out, item, handled, equality);
-            }
-        }),
-        Value::Mapping(pairs) => crate::stack::guard(|| {
-            let _ = write!(out, "8:{}:", pairs.len());
-            for (k, v) in pairs {
-                write_key_sig(out, k, handled, equality);
-                write_key_sig(out, v, handled, equality);
-            }
-        }),
-        // An alias is the key it names.
-        Value::Shared(shared) => write_key_sig(out, shared.value(), handled, equality),
+    /// The signature of the mapping key `key`.
+    fn signature(&mut self, key: &Value<'i>) -> KeySignature {
+        self.signatures
+            .value(key, self.handled, KeyEquality::Python)
     }
 }
 
@@ -217,14 +145,14 @@ fn apply_merge_keys_inner(value: &mut Value<'_>, handled: HandledTags<'_>) {
             // insertion. `index` maps a key signature to its slot in `result` for
             // O(1) membership, so a `<<` over a large mapping stays linear.
             let mut result: Vec<(Value<'_>, Value<'_>)> = Vec::with_capacity(pairs.len());
-            let mut index: HashMap<String, usize> = HashMap::new();
+            let mut index = KeyIndex::new(handled);
             // The slot holding a preserved (deferred) `<<` value, tracked apart
             // from `index` so a later preserved `<<` collects into it without a key
             // signature lookup that a literal quoted `"<<"` key could occupy.
             let mut preserved_slot: Option<usize> = None;
             for (key, val) in std::mem::take(pairs) {
                 if is_merge_key(&key) {
-                    if let Some(unmerged) = merge_into(&mut result, &mut index, val, handled) {
+                    if let Some(unmerged) = merge_into(&mut result, &mut index, val) {
                         // The `<<` value is not a mapping (or list of mappings) the
                         // parser can fold, e.g. a custom tag such as
                         // `<<: !include other.yaml` (a deferred marker resolved by
@@ -244,9 +172,8 @@ fn apply_merge_keys_inner(value: &mut Value<'_>, handled: HandledTags<'_>) {
                             // real data and wins (a mapping holds one `<<`), so keep
                             // it and drop the merge rather than corrupting it.
                             None => {
-                                if let Entry::Vacant(slot) =
-                                    index.entry(key_sig(&literal_merge_key(), handled))
-                                {
+                                let literal = index.signature(&literal_merge_key());
+                                if let Entry::Vacant(slot) = index.slots.entry(literal) {
                                     let idx = result.len();
                                     slot.insert(idx);
                                     preserved_slot = Some(idx);
@@ -258,8 +185,8 @@ fn apply_merge_keys_inner(value: &mut Value<'_>, handled: HandledTags<'_>) {
                         }
                     }
                 } else {
-                    let sig = key_sig(&key, handled);
-                    match index.get(&sig) {
+                    let signature = index.signature(&key);
+                    match index.slots.get(&signature) {
                         // An explicit key already merged in: override its value in
                         // place, keeping the position it first appeared at.
                         Some(&i) => {
@@ -277,7 +204,7 @@ fn apply_merge_keys_inner(value: &mut Value<'_>, handled: HandledTags<'_>) {
                             }
                         }
                         None => {
-                            index.insert(sig, result.len());
+                            index.slots.insert(signature, result.len());
                             result.push((key, val));
                         }
                     }
@@ -325,12 +252,13 @@ pub(super) fn is_merge_key(key: &Value<'_>) -> bool {
 /// small) merge source, so the extra pass is off the hot path.
 fn dedup_last_wins<'i>(
     pairs: Vec<(Value<'i>, Value<'i>)>,
-    handled: HandledTags<'_>,
+    index: &mut KeyIndex<'i, '_>,
 ) -> Vec<(Value<'i>, Value<'i>)> {
-    let mut seen: HashMap<String, usize> = HashMap::with_capacity(pairs.len());
+    let mut seen: HashMap<KeySignature, usize, ahash::RandomState> =
+        HashMap::with_capacity_and_hasher(pairs.len(), ahash::RandomState::new());
     let mut out: Vec<(Value<'i>, Value<'i>)> = Vec::with_capacity(pairs.len());
     for (key, val) in pairs {
-        match seen.entry(key_sig(&key, handled)) {
+        match seen.entry(index.signature(&key)) {
             // The value it replaces, and this key (the slot keeps the first
             // one), can be as deep as the nesting cap, so both drop without
             // recursing.
@@ -377,16 +305,15 @@ fn collect_preserved<'i>(existing: &mut Value<'i>, new: Value<'i>) {
 /// tag is transparent: the source merges as the node under it.
 fn merge_into<'i>(
     result: &mut Vec<(Value<'i>, Value<'i>)>,
-    index: &mut HashMap<String, usize>,
+    index: &mut KeyIndex<'i, '_>,
     merge: Value<'i>,
-    handled: HandledTags<'_>,
 ) -> Option<Value<'i>> {
     match merge {
         // An alias merges as the node it names: a mapping's pairs are moved
         // out or copied, as the merge takes them.
-        Value::Shared(shared) => merge_into(result, index, Shared::into_value(shared), handled),
-        Value::Tagged(tag, inner) if handled.is_transparent(&tag) => {
-            merge_into(result, index, *inner, handled)
+        Value::Shared(shared) => merge_into(result, index, Shared::into_value(shared)),
+        Value::Tagged(tag, inner) if index.handled.is_transparent(&tag) => {
+            merge_into(result, index, *inner)
         }
         Value::Mapping(pairs) => {
             // A merge source that repeats a key contributes that key's *last*
@@ -394,12 +321,13 @@ fn merge_into<'i>(
             // last-wins before merging. Without this the first duplicate would win
             // here, so `<<: *a` with `&a {x: 1, x: 2}` merged `x: 1` while the same
             // anchor materializes as `{x: 2}` everywhere else (and in PyYAML).
-            for (key, val) in dedup_last_wins(pairs, handled) {
+            for (key, val) in dedup_last_wins(pairs, index) {
                 // A key already present (an explicit key, or an earlier merge) is
                 // not overridden; only a missing key is pulled in, at its position.
                 // The pair left out can be as deep as the nesting cap, so it
                 // drops without recursing.
-                if let Entry::Vacant(slot) = index.entry(key_sig(&key, handled)) {
+                let signature = index.signature(&key);
+                if let Entry::Vacant(slot) = index.slots.entry(signature) {
                     slot.insert(result.len());
                     result.push((key, val));
                 } else {
@@ -416,7 +344,7 @@ fn merge_into<'i>(
         Value::Sequence(items) => crate::stack::guard(|| {
             let mut leftover = Vec::new();
             for item in items {
-                if let Some(unmerged) = merge_into(result, index, item, handled) {
+                if let Some(unmerged) = merge_into(result, index, item) {
                     leftover.push(unmerged);
                 }
             }

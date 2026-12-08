@@ -6,8 +6,8 @@ use crate::parser::{
     node_start, Directives, Event, EventKind, Indicators, ParseOptions, Parser, Properties,
     TagHandles,
 };
-use crate::resolver::bigint;
-use crate::resolver::{ResolvedValue, Schema};
+use crate::resolver::Schema;
+use crate::scalar_key::ScalarKey;
 use crate::scanner::{Comment, ScalarStyle, ScanError, Span};
 
 use super::anchors::AnchorIndex;
@@ -16,8 +16,9 @@ use super::ast::{
     YamlNodeKind,
 };
 use super::data_rules::{DataReading, DataRules};
-use super::value::{is_written_merge_key, plain_timestamp};
-use crate::key_text::{Aliases, WrittenTargets};
+use super::key::KeyIdentity;
+use super::value::is_written_merge_key;
+use crate::key_text::{Aliases, Reading, WrittenTargets};
 
 /// Compose a YAML string into a rich AST that preserves all structure,
 /// including comments reattached to their nearest nodes.
@@ -588,10 +589,11 @@ fn collect_node_divergences(node: &YamlNode, schema: Schema, out: &mut Vec<Strin
 
 /// Signs the mapping keys of one composed tree for the duplicate-key checks.
 ///
-/// A signature is canonical and type-tagged, so equal keys collide and
-/// differently-typed keys (`1` vs `"1"`) do not. Numeric keys collapse the way
-/// Python's `dict` does (`1`, `1.0`, and `True` are one key), so the check
-/// catches a collision that only appears once the mapping becomes a `dict`.
+/// A scalar signs by its [`ScalarKey`], read as a round-trip lookup reads it
+/// ([`KeyIdentity::read`]), so equal keys collide and differently-typed keys
+/// (`1` vs `"1"`) do not. Numeric keys collapse the way Python's `dict` does
+/// (`1`, `1.0`, and `True` are one key), so the check catches a collision
+/// that only appears once the mapping becomes a `dict`.
 ///
 /// A collection is signed from its children's signatures (see
 /// [`KeySignatures`]), once: its signature is remembered by the node's
@@ -614,7 +616,7 @@ struct KeySigner<'tree> {
     /// The custom tags the caller handles. Any other custom tag is
     /// transparent to a key's identity.
     handled: HandledTags<'tree>,
-    signatures: KeySignatures,
+    signatures: KeySignatures<'tree>,
     /// The signature of every collection signed so far, and of every node an
     /// alias led to, by its address.
     signed: HashMap<*const YamlNode, KeySignature>,
@@ -688,6 +690,14 @@ impl<'tree> KeySigner<'tree> {
     }
 
     /// The signature of `node`, a mapping key or part of one.
+    ///
+    /// Its scalars compare the way Python does, also under a tag a handler
+    /// resolves. The fast decoder compares those by type and value, since
+    /// its handler runs on them as written. The paths this check serves run
+    /// no handler inside a collection key (D3 in the audit plan), so there
+    /// the `dict` folds them, and comparing by type would let a repeat lose
+    /// a value silently. Once D3 is fixed, sign what a handled tag tags with
+    /// `KeyEquality::SameType` here too.
     fn signature(&mut self, node: &'tree YamlNode) -> KeySignature {
         let address: *const YamlNode = node;
         if let Some(&signature) = self.signed.get(&address) {
@@ -711,30 +721,20 @@ impl<'tree> KeySigner<'tree> {
             }),
             // The rest are cheap to sign again, and most keys are scalars, so
             // only collections are remembered.
-            YamlNodeKind::Scalar(text, style) => {
-                // Signed as the fast decoder signs a timestamp, so the two
-                // paths agree on which spellings are one key.
-                let timestamp =
-                    plain_timestamp(text, *style, node.resolved_tag(), self.resolve_timestamps);
-                if let Some(timestamp) = timestamp {
-                    return self
-                        .signatures
-                        .scalar(format_args!("ts:{}", timestamp.to_iso()));
-                }
-
-                let resolved = self.schema.resolve(text, *style, node.resolved_tag());
-                let untagged = scalar_signature(&mut self.signatures, resolved);
-                return self.tagged(node, untagged);
-            }
-            // An empty node is null unless a tag says otherwise: `? !!str`
-            // is the empty string, as the value conversion and the fast
-            // decoder read it, so it is not the same key as `? ~`.
-            YamlNodeKind::Null => {
-                let resolved = match node.resolved_tag() {
-                    Some(tag) => self.schema.resolve("", ScalarStyle::Plain, Some(tag)),
-                    None => ResolvedValue::Null,
+            YamlNodeKind::Scalar(..) | YamlNodeKind::Null => {
+                let reading = Reading {
+                    schema: self.schema,
+                    resolve_timestamps: self.resolve_timestamps,
                 };
-                let untagged = scalar_signature(&mut self.signatures, resolved);
+                let scalar = match KeyIdentity::read(node, reading) {
+                    Some(KeyIdentity::Scalar(scalar)) => scalar,
+                    // A merge directive is exempt from the check as a key of
+                    // its own (see [`KeySigner::is_merge_directive`]). Inside
+                    // a complex key it loads as the string `<<`.
+                    Some(KeyIdentity::Merge) => ScalarKey::Str("<<".into()),
+                    None => unreachable!("a scalar or an empty node always reads as a key"),
+                };
+                let untagged = self.signatures.scalar(scalar);
                 return self.tagged(node, untagged);
             }
             YamlNodeKind::Alias(name) => {
@@ -744,7 +744,7 @@ impl<'tree> KeySigner<'tree> {
 
                 // An alias with nothing to resolve to only repeats itself. The
                 // parser rejects one, so this is a tree built some other way.
-                let untagged = self.signatures.scalar(format_args!("alias:{name}"));
+                let untagged = self.signatures.collection(Collection::Alias(name.clone()));
                 return self.tagged(node, untagged);
             }
         };
@@ -772,44 +772,24 @@ impl<'tree> KeySigner<'tree> {
         signature
     }
 
+    /// The custom tag on `node` a handler resolves, if it has one.
+    fn handled_tag<'node>(&self, node: &'node YamlNode) -> Option<&'node str> {
+        node.resolved_tag()
+            .filter(|tag| crate::decode::is_custom_tag(tag) && self.handled.handles(tag))
+    }
+
     /// `untagged`, the signature of `node`'s value, with its custom tag.
     fn tagged(&mut self, node: &YamlNode, untagged: KeySignature) -> KeySignature {
         // A custom tag nothing handles is dropped from the value, so it is not
         // part of the key: `!t a` repeats `a`. A handled one is, since the
         // handler decides what the key becomes: `!a 5` and `!b 5` are two
         // keys, as they are for the fast decoder.
-        match node.resolved_tag() {
-            Some(tag) if crate::decode::is_custom_tag(tag) && self.handled.handles(tag) => self
+        match self.handled_tag(node) {
+            Some(tag) => self
                 .signatures
                 .collection(Collection::Tagged(tag.to_owned(), untagged)),
-            _ => untagged,
+            None => untagged,
         }
-    }
-}
-
-/// The signature of a resolved scalar, without its custom tag.
-fn scalar_signature(signatures: &mut KeySignatures, resolved: ResolvedValue) -> KeySignature {
-    match resolved {
-        ResolvedValue::Null => signatures.scalar(format_args!("null")),
-        // Python: `True == 1`, `False == 0`, so a bool collides with the matching
-        // integer; an integral float collides with the integer.
-        ResolvedValue::Bool(b) => signatures.scalar(format_args!("n:{}", i64::from(b))),
-        ResolvedValue::Int(i) => signatures.scalar(format_args!("n:{i}")),
-        // Every spelling of one big integer shares its identity, and one that
-        // fits an `i64` signs as that integer.
-        ResolvedValue::BigInt(s) => signatures.scalar(format_args!("n:{}", bigint::identity(&s))),
-        ResolvedValue::Float(f) => {
-            if f.is_finite()
-                && f.fract() == 0.0
-                && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&f)
-            {
-                signatures.scalar(format_args!("n:{}", f as i64))
-            } else {
-                signatures.scalar(format_args!("f:{}", f.to_bits()))
-            }
-        }
-        // The length marks where the string ends.
-        ResolvedValue::String(s) => signatures.scalar(format_args!("s:{}:{s}", s.len())),
     }
 }
 

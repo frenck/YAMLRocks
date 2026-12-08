@@ -2150,15 +2150,6 @@
     "expected_digest": "2debae36e51ea318",
     "expected": "None"
   },
-  "duplicate_keys_error | curated:key_big_float_and_int | walk()": {
-    "disagreements": [
-      "D5"
-    ],
-    "digest": "dbef5ed858aa944c",
-    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b'))]",
-    "expected_digest": "3443c49bdb838dcd",
-    "expected": "('map', ((('float', '9.223372036854776e+18'), ('str', 'b')),))"
-  },
   "duplicate_keys_error | curated:merge_after_own_key | walk()": {
     "disagreements": [
       "D5"
@@ -3117,10 +3108,10 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "dbef5ed858aa944c",
-    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b'))]",
-    "expected_digest": "3443c49bdb838dcd",
-    "expected": "('map', ((('float', '9.223372036854776e+18'), ('str', 'b')),))"
+    "digest": "ba05ab78d11b4c2a",
+    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b')...",
+    "expected_digest": "059648a0f427a1a1",
+    "expected": "('map', ((('float', '9.223372036854776e+18'), ('str', 'b')),)) log=[\"duplicate mapping key '9223372036854775808' at line 2, column 1; keeping the last value\"]"
   },
   "duplicate_keys_warn | curated:key_fold_bool_and_int | walk()": {
     "disagreements": [

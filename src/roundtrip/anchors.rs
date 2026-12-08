@@ -1362,7 +1362,7 @@ mod tests {
     }
     fn step(name: &str) -> KeyStep {
         KeyStep {
-            id: KeyId::Str(name.to_owned()),
+            id: KeyId::text(name),
             reading: reading(),
             origin: None,
             alias_key: false,

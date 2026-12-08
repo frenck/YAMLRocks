@@ -8,6 +8,7 @@ mod parser;
 mod resolver;
 mod roundtrip;
 mod safe_io;
+mod scalar_key;
 mod scanner;
 mod schema;
 mod stack;

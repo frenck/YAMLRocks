@@ -5,13 +5,14 @@
 //! the document's schema reads it, not its source text. So `"1"` and `1` are
 //! two keys, `yes` is `True` under YAML 1.1, `~`, `null` and an empty key are
 //! all `None`, and `1`, `1.0` and `true` (under 1.1) are one key, as they are
-//! in a Python `dict`. A custom tag does not change a key's identity, since
-//! `to_dict()` drops it too.
+//! in a Python `dict`. That identity is a [`ScalarKey`], the one every path
+//! that reads YAML into data compares scalar keys by. A custom tag does not
+//! change a key's identity, since `to_dict()` drops it too.
 //!
 //! A merge directive (a plain `<<`, or a key tagged `!!merge`) is not the
 //! string `<<`: `"<<": a` next to `<<: {x: 1}` gives `to_dict()` both the key
 //! `'<<'` and the merged `'x'`. So it has an identity of its own,
-//! [`KeyId::Merge`]. A lookup by the string `"<<"` still reaches a merge
+//! [`KeyIdentity::Merge`]. A lookup by the string `"<<"` still reaches a merge
 //! directive when the mapping has no literal `<<` key.
 //!
 //! [`KeyId`] is that identity, owned, so a path into the tree can hold it.
@@ -19,113 +20,117 @@
 //! a string key compared with keys of other spellings, decides on the source
 //! text alone and never allocates.
 //!
-//! The duplicate-key check signs keys its own way (the composer's
-//! `KeySigner`): it interns signatures for one compose, and a custom tag a
-//! tag handler resolves is part of the key there. A round-trip document runs
-//! no handler, so there every custom tag is transparent, as it is here. A
-//! lookup needs no interning, so the two stay apart.
+//! The duplicate-key check reads its scalar keys here too, through
+//! [`KeyIdentity::read`], and interns them for one compose (the composer's
+//! `KeySigner`). A custom tag a tag handler resolves is part of the key
+//! there. A round-trip document runs no handler, so there every custom tag
+//! is transparent, as it is for a lookup.
 
 use std::borrow::Cow;
 
 use crate::key_text::Reading;
-use crate::resolver::bigint::{self, Identity};
-use crate::resolver::{ResolvedValue, ScalarKind};
+use crate::resolver::ScalarKind;
 use crate::roundtrip::ast::NodeOrigin;
 use crate::roundtrip::value::plain_timestamp;
 use crate::roundtrip::{YamlNode, YamlNodeKind};
+use crate::scalar_key::{KeyEquality, ScalarKey};
 use crate::scanner::ScalarStyle;
 
-/// The identity of a scalar mapping key, as `to_dict()` would key it.
-///
-/// Equality follows Python's `==` on the converted keys: a bool, an int and
-/// an integral float are one number, so they are folded into one form when
-/// the identity is built. What is left of a float (a fraction, an infinity,
-/// a NaN) is kept by its bits, which makes a NaN key equal to itself: a path
-/// can then still address the entry it sits in, where Python could not look
-/// it up at all.
+/// The identity of a mapping key node, as `to_dict()` would key it: a
+/// scalar's [`ScalarKey`], or a merge directive. A string key borrows its
+/// text from the node it was read from, so a comparison with it allocates
+/// nothing; [`KeyId`] is the owned form.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum KeyId {
-    /// A key that reads as `None`.
-    Null,
-    /// A key that reads as a string.
-    Str(String),
-    /// A number that fits an `i64`, a bool included.
-    Int(i64),
-    /// An integer outside the `i64` range, by its [`bigint::Identity`]: as
-    /// Python's `format(value, "x")` writes it, which every spelling and
-    /// Python itself reach in linear time, or a very long decimal by its text.
-    BigInt(Identity),
-    /// A float that is not a whole number in the `i64` range, by its bits.
-    Float(u64),
-    /// A plain timestamp read as a date or datetime, by its ISO text.
-    Timestamp(String),
+pub(crate) enum KeyIdentity<'a> {
+    /// A scalar key, by its value.
+    Scalar(ScalarKey<'a>),
     /// A merge directive: a plain `<<`, or a key tagged `!!merge`.
     Merge,
 }
 
-/// A key node as it reads. A string key's text is borrowed from the node so a
-/// comparison with it allocates nothing; only an empty key a tag turns into a
-/// string (`? !!str`) owns the text it reads as.
-enum KeyRead<'a> {
-    Str(Cow<'a, str>),
-    Other(KeyId),
+/// A [`KeyIdentity`] that owns its text, so a path into the tree can hold it.
+pub(crate) type KeyId = KeyIdentity<'static>;
+
+impl<'a> KeyIdentity<'a> {
+    /// How the mapping key `node` reads under `reading`, the way the value
+    /// conversion behind `to_dict()` reads it. `None` for a collection or an
+    /// alias, which has no identity of its own here.
+    pub(crate) fn read(node: &'a YamlNode, reading: Reading) -> Option<Self> {
+        // No handler runs on a round-trip or composed key (D3 and D14 in the
+        // audit plan), so its numbers always fold the way the `dict` does.
+        let equality = KeyEquality::Python;
+        let tag = node.resolved_tag();
+        let scalar = match &node.kind {
+            YamlNodeKind::Scalar(text, style) => {
+                if let Some(timestamp) =
+                    plain_timestamp(text, *style, tag, reading.resolve_timestamps)
+                {
+                    return Some(Self::Scalar(ScalarKey::timestamp(&timestamp)));
+                }
+
+                match reading.schema.classify(text, *style, tag) {
+                    ScalarKind::Str => ScalarKey::Str(Cow::Borrowed(text)),
+                    ScalarKind::Merge => return Some(Self::Merge),
+                    ScalarKind::Null => ScalarKey::Null,
+                    ScalarKind::Bool(value) => ScalarKey::bool(value, equality),
+                    ScalarKind::Int(value) => ScalarKey::Int(value),
+                    ScalarKind::Float(value) => ScalarKey::float(value, equality),
+                    // Only the full resolve has the digits, and only for this
+                    // rare kind is it worth the allocation.
+                    ScalarKind::BigInt => {
+                        ScalarKey::of_resolved(reading.schema.resolve(text, *style, tag), equality)
+                    }
+                }
+            }
+            // An empty key is null unless a tag says otherwise (`? !!str` is the
+            // empty string, `? !!merge` a merge directive), as the value
+            // conversion reads it.
+            YamlNodeKind::Null => match tag {
+                Some(tag)
+                    if reading.schema.classify("", ScalarStyle::Plain, Some(tag))
+                        == ScalarKind::Merge =>
+                {
+                    return Some(Self::Merge);
+                }
+                Some(tag) => ScalarKey::of_resolved(
+                    reading.schema.resolve("", ScalarStyle::Plain, Some(tag)),
+                    equality,
+                ),
+                None => ScalarKey::Null,
+            },
+            YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) | YamlNodeKind::Alias(_) => {
+                return None
+            }
+        };
+        Some(Self::Scalar(scalar))
+    }
+
+    /// This identity, owning whatever text it borrowed.
+    pub(crate) fn into_owned(self) -> KeyId {
+        match self {
+            Self::Scalar(scalar) => KeyIdentity::Scalar(scalar.into_owned()),
+            Self::Merge => KeyIdentity::Merge,
+        }
+    }
 }
 
 impl KeyId {
     /// The identity of the mapping key `node` under `reading`, or `None` for a
     /// key that has none of its own: a collection, or an alias.
     pub(crate) fn of(node: &YamlNode, reading: Reading) -> Option<Self> {
-        Some(match read(node, reading)? {
-            KeyRead::Str(text) => Self::Str(text.into_owned()),
-            KeyRead::Other(id) => id,
-        })
+        KeyIdentity::read(node, reading).map(KeyIdentity::into_owned)
     }
 
-    /// The identity of a resolved scalar value.
-    fn of_resolved(value: ResolvedValue) -> Self {
-        match value {
-            ResolvedValue::Null => Self::Null,
-            ResolvedValue::Bool(value) => Self::Int(i64::from(value)),
-            ResolvedValue::Int(value) => Self::Int(value),
-            ResolvedValue::BigInt(literal) => Self::of_big_int(&literal),
-            ResolvedValue::Float(value) => Self::of_float(value),
-            ResolvedValue::String(text) => Self::Str(text),
-        }
-    }
-
-    /// The identity of a big integer literal. The resolver can call
-    /// `-9223372036854775808` big although it fits an `i64`, and a lookup by
-    /// that int arrives as a [`KeyId::Int`].
-    fn of_big_int(literal: &str) -> Self {
-        match bigint::identity(literal) {
-            Identity::Int(value) => Self::Int(value),
-            identity => Self::BigInt(identity),
-        }
-    }
-
-    /// The identity of a float: a whole number is the integer it equals.
-    pub(crate) fn of_float(value: f64) -> Self {
-        if !value.is_finite() || value.fract() != 0.0 {
-            return Self::Float(value.to_bits());
-        }
-
-        // The `i64` range is [-2^63, 2^63), exactly representable at both ends.
-        if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value) {
-            // A negative zero is the integer zero, as `-0.0 == 0` in Python.
-            #[allow(clippy::cast_possible_truncation)]
-            return Self::Int(value as i64);
-        }
-
-        // A whole float this large is an integer, and equals the big integer
-        // key with the same identity.
-        Self::BigInt(Identity::Big(bigint::float_identity(value)))
+    /// The identity of the string key `text`.
+    pub(crate) fn text(text: impl Into<String>) -> Self {
+        Self::Scalar(ScalarKey::text(text))
     }
 
     /// Whether the mapping key `key` has this identity under `reading`.
     pub(crate) fn matches(&self, key: &YamlNode, reading: Reading) -> bool {
         match self {
-            Self::Str(text) => reads_as_str(key, text, reading),
-            _ => matches!(read(key, reading), Some(KeyRead::Other(other)) if *self == other),
+            Self::Scalar(ScalarKey::Str(text)) => reads_as_str(key, text, reading),
+            _ => KeyIdentity::read(key, reading).is_some_and(|other| other == *self),
         }
     }
 }
@@ -143,56 +148,10 @@ pub(crate) fn reads_as_str(key: &YamlNode, text: &str, reading: Reading) -> bool
         }
     }
 
-    matches!(read(key, reading), Some(KeyRead::Str(other)) if other == text)
-}
-
-/// How the mapping key `node` reads under `reading`, the way the value
-/// conversion behind `to_dict()` reads it. `None` for a collection or an
-/// alias, which has no identity of its own here.
-fn read(node: &YamlNode, reading: Reading) -> Option<KeyRead<'_>> {
-    let tag = node.resolved_tag();
-    match &node.kind {
-        YamlNodeKind::Scalar(text, style) => {
-            if let Some(timestamp) = plain_timestamp(text, *style, tag, reading.resolve_timestamps)
-            {
-                return Some(KeyRead::Other(KeyId::Timestamp(timestamp.to_iso())));
-            }
-
-            Some(match reading.schema.classify(text, *style, tag) {
-                ScalarKind::Str => KeyRead::Str(Cow::Borrowed(text)),
-                ScalarKind::Merge => KeyRead::Other(KeyId::Merge),
-                ScalarKind::Null => KeyRead::Other(KeyId::Null),
-                ScalarKind::Bool(value) => KeyRead::Other(KeyId::Int(i64::from(value))),
-                ScalarKind::Int(value) => KeyRead::Other(KeyId::Int(value)),
-                ScalarKind::Float(value) => KeyRead::Other(KeyId::of_float(value)),
-                // Only the full resolve has the digits, and only for this
-                // rare kind is it worth the allocation.
-                ScalarKind::BigInt => KeyRead::Other(KeyId::of_resolved(
-                    reading.schema.resolve(text, *style, tag),
-                )),
-            })
-        }
-        // An empty key is null unless a tag says otherwise (`? !!str` is the
-        // empty string, `? !!merge` a merge directive), as the value
-        // conversion reads it.
-        YamlNodeKind::Null => Some(match tag {
-            Some(tag)
-                if reading.schema.classify("", ScalarStyle::Plain, Some(tag))
-                    == ScalarKind::Merge =>
-            {
-                KeyRead::Other(KeyId::Merge)
-            }
-            Some(tag) => {
-                match KeyId::of_resolved(reading.schema.resolve("", ScalarStyle::Plain, Some(tag)))
-                {
-                    KeyId::Str(text) => KeyRead::Str(Cow::Owned(text)),
-                    id => KeyRead::Other(id),
-                }
-            }
-            None => KeyRead::Other(KeyId::Null),
-        }),
-        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) | YamlNodeKind::Alias(_) => None,
-    }
+    matches!(
+        KeyIdentity::read(key, reading),
+        Some(KeyIdentity::Scalar(ScalarKey::Str(other))) if other == text
+    )
 }
 
 /// How a path step finds one entry of a mapping: the [`NodeOrigin`] of its
@@ -259,7 +218,7 @@ impl KeyStep {
     /// so the step goes stale once a key it was made from changes kind.
     pub(crate) fn merge_string(key: &YamlNode, reading: Reading) -> Self {
         Self {
-            id: KeyId::Str("<<".to_owned()),
+            id: KeyId::text("<<"),
             reading,
             origin: Some(key.origin()),
             alias_key: matches!(key.kind, YamlNodeKind::Alias(_)),
@@ -303,6 +262,7 @@ mod tests {
     use crate::resolver::Schema;
     use crate::roundtrip::composer::compose;
     use crate::roundtrip::{YamlNode, YamlNodeKind};
+    use crate::scalar_key::{KeyEquality, ScalarKey};
 
     fn pairs_of(src: &str) -> Vec<(YamlNode, YamlNode)> {
         let roots = compose(src).expect("compose");
@@ -329,8 +289,8 @@ mod tests {
     #[test]
     fn quoted_and_plain_numbers_are_different_keys() {
         let keys = ids("\"1\": a\n1: b\n", Schema::Yaml12);
-        assert_eq!(keys[0], Some(KeyId::Str("1".into())));
-        assert_eq!(keys[1], Some(KeyId::Int(1)));
+        assert_eq!(keys[0], Some(KeyId::text("1")));
+        assert_eq!(keys[1], Some(KeyId::Scalar(ScalarKey::Int(1))));
     }
 
     #[test]
@@ -338,29 +298,34 @@ mod tests {
         let keys = ids("1: a\n1.0: b\n0x1: c\n-0.0: d\n1.5: e\n", Schema::Yaml12);
         assert_eq!(keys[0], keys[1]);
         assert_eq!(keys[0], keys[2]);
-        assert_eq!(keys[3], Some(KeyId::Int(0)));
-        assert_eq!(keys[4], Some(KeyId::of_float(1.5)));
+        assert_eq!(keys[3], Some(KeyId::Scalar(ScalarKey::Int(0))));
+        assert_eq!(
+            keys[4],
+            Some(KeyId::Scalar(ScalarKey::float(1.5, KeyEquality::Python)))
+        );
     }
 
     #[test]
     fn booleans_follow_the_schema() {
-        assert_eq!(ids("yes: a\n", Schema::Yaml11)[0], Some(KeyId::Int(1)));
         assert_eq!(
-            ids("yes: a\n", Schema::Yaml12)[0],
-            Some(KeyId::Str("yes".into()))
+            ids("yes: a\n", Schema::Yaml11)[0],
+            Some(KeyId::Scalar(ScalarKey::Int(1)))
         );
+        assert_eq!(ids("yes: a\n", Schema::Yaml12)[0], Some(KeyId::text("yes")));
     }
 
     #[test]
     fn every_spelling_of_null_is_one_key() {
         let keys = ids("~: a\nnull: b\n? \n: c\n", Schema::Yaml12);
-        assert!(keys.iter().all(|key| *key == Some(KeyId::Null)));
+        assert!(keys
+            .iter()
+            .all(|key| *key == Some(KeyId::Scalar(ScalarKey::Null))));
     }
 
     #[test]
     fn a_collection_or_alias_key_has_no_identity() {
         let keys = ids("? [a]\n: 1\n&k x: 2\n*k : 3\n", Schema::Yaml12);
-        assert_eq!(keys, vec![None, Some(KeyId::Str("x".into())), None]);
+        assert_eq!(keys, vec![None, Some(KeyId::text("x")), None]);
     }
 
     #[test]
@@ -371,7 +336,9 @@ mod tests {
         );
         assert_eq!(
             keys[0],
-            Some(KeyId::BigInt(Identity::Big("10000000000000000".into())))
+            Some(KeyId::Scalar(ScalarKey::BigInt(Identity::Big(
+                "10000000000000000".into()
+            ))))
         );
         assert_eq!(keys[0], keys[1]);
     }
@@ -418,11 +385,11 @@ mod tests {
         assert_eq!(
             keys,
             vec![
-                Some(KeyId::Str("<<".into())),
+                Some(KeyId::text("<<")),
                 Some(KeyId::Merge),
                 Some(KeyId::Merge),
                 Some(KeyId::Merge),
-                Some(KeyId::Str("<<".into())),
+                Some(KeyId::text("<<")),
             ]
         );
     }
@@ -470,7 +437,7 @@ mod tests {
         let reading = reading(Schema::Yaml12);
         let pairs = pairs_of("&k a: 1\n*k : 2\n");
         let step = KeyStep::of_alias_key(&pairs[1].0, &pairs[0].0, reading).unwrap();
-        assert_eq!(step.id, KeyId::Str("a".into()));
+        assert_eq!(step.id, KeyId::text("a"));
         assert_eq!(step.position(&pairs), Some(1));
 
         // A collection definition gives the key no identity to step by.

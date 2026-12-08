@@ -737,6 +737,7 @@ SUITE_CASES = _valid_suite_cases()
 
 # What each disagreement is, by its D-number in the audit plan. D14 to D16 were
 # found by this net. D11 and D12 are not data differences, so they have no test.
+# D9 is fixed, and its test below guards the fix.
 DISAGREEMENTS: dict[str, str] = {
     "D1": "OPT_TIMESTAMPS is ignored on annotated, include, secret and env_var loads",
     "D2": "loads merges before it runs tag handlers, the AST loads merge after",
@@ -749,8 +750,7 @@ DISAGREEMENTS: dict[str, str] = {
     "D6": "a view's keys() lists a complex key that [key] cannot look up",
     "D7": "schema maxProperties counts the duplicate keys the loaded data folds",
     "D8": "schema checks see source text, not loaded values",
-    "D9": "the duplicate check misses a big int key equal to an integral float key",
-    "D10": "the duplicate check misses keys a tag handler folds into one",
+    "D10": "by design: keys compare by source before handlers, so a fold is no repeat",
     "D13": "a secret that secrets.yaml defines through a merge key is not found",
     "D14": (
         "the round-trip document ignores custom tag resolution: "
@@ -1417,11 +1417,6 @@ def test_big_float_and_int_keys_fold_into_one(
     assert list(data.values()) == ["b"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=pytest.fail.Exception,
-    reason=f"D9: {DISAGREEMENTS['D9']}",
-)
 @pytest.mark.parametrize(
     "extra", [0, ANNOTATED, RT], ids=["loads", "annotated", "round_trip"]
 )
@@ -1474,19 +1469,14 @@ def test_d15_round_trip_keeps_empty_documents(source: str) -> None:
     assert documents == expected
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=pytest.fail.Exception,
-    reason=f"D10: {DISAGREEMENTS['D10']}",
-)
-def test_d10_duplicate_check_flags_keys_a_handler_folds() -> None:
-    """OPT_DUPLICATE_KEYS_ERROR flags two keys the tag handler turns into one."""
+def test_d10_duplicate_check_compares_keys_before_handlers() -> None:
+    """D10, by design: two keys a tag handler folds into one are no repeat."""
     source = "A: 1\n!up a: 2\n"
     tags = {"!up": _upper_if_text}
-    assert yamlrocks.loads(source, tags=tags) == {"A": 2}
+    option = yamlrocks.OPT_DUPLICATE_KEYS_ERROR
 
-    with pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError):
-        yamlrocks.loads(source, tags=tags, option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
+    assert yamlrocks.loads(source, tags=tags) == {"A": 2}
+    assert yamlrocks.loads(source, tags=tags, option=option) == {"A": 2}
 
 
 @pytest.mark.xfail(

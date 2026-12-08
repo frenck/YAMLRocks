@@ -326,6 +326,92 @@ def test_duplicate_keys_keep_a_handled_tag(handling, path, tmp_path):
     assert loaded == {"a": 2}
 
 
+def _keep_as_text(value: Any) -> str:
+    """A handler that sees `1`, `1.0` and `true` as written, so they stay three keys."""
+    return repr(value)
+
+
+@pytest.mark.parametrize("path", ["loads", "loads_all"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "? !t [1]\n: x\n? !t [1.0]\n: y\n",
+        "? !t [1]\n: x\n? !t [true]\n: y\n",
+        "? !t [-0.0]\n: x\n? !t [0.0]\n: y\n",
+    ],
+    ids=["int-and-float", "int-and-bool", "signed-zeros"],
+)
+def test_duplicate_keys_under_a_handled_tag_compare_by_type(source, path, tmp_path):
+    """Under a handled tag, equal numbers of two types are two keys, not a repeat."""
+    option = yamlrocks.OPT_DUPLICATE_KEYS_ERROR
+
+    loaded = LOAD_PATHS[path](source, option, tmp_path, tags={"!t": _keep_as_text})
+
+    assert list(loaded.values()) == ["x", "y"]
+
+
+@pytest.mark.parametrize("path", ["annotated", "annotated_all", "includes"])
+@pytest.mark.parametrize(
+    "source",
+    ["? !t [1]\n: x\n? !t [1.0]\n: y\n", "? !t [1]\n: x\n? !t [true]\n: y\n"],
+    ids=["int-and-float", "int-and-bool"],
+)
+def test_duplicate_keys_fold_where_no_handler_runs_in_a_key(source, path, tmp_path):
+    """Where no handler runs inside a collection key (D3), its numbers fold, so they repeat."""
+    option = yamlrocks.OPT_DUPLICATE_KEYS_ERROR
+
+    with pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError, match="at line 3"):
+        LOAD_PATHS[path](source, option, tmp_path, tags={"!t": _keep_as_text})
+
+
+@pytest.mark.parametrize("path", DATA_PATHS)
+def test_a_mapping_under_a_handled_tag_still_folds_its_own_keys(path, tmp_path):
+    """A mapping inside a handled key folds its own keys as its `dict` will, so they repeat."""
+    option = yamlrocks.OPT_DUPLICATE_KEYS_ERROR
+    source = "? !t {1: a, 1.0: b}\n: x\n"
+
+    with pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError, match=r"1\.0"):
+        LOAD_PATHS[path](source, option, tmp_path, tags={"!t": _keep_as_text})
+
+
+@pytest.mark.parametrize("path", ["loads", "loads_all"])
+def test_duplicate_keys_under_a_handled_tag_repeat_by_value(path, tmp_path):
+    """Under a handled tag, two spellings of one value of one type still repeat."""
+    option = yamlrocks.OPT_DUPLICATE_KEYS_ERROR
+    source = "? !t [1]\n: x\n? !t [0x1]\n: y\n"
+
+    with pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError, match="at line 3"):
+        LOAD_PATHS[path](source, option, tmp_path, tags={"!t": _keep_as_text})
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("? !t [1]\n: x\n<<: {? !t [1.0] : y}\n", {"[1]": "x", "[1.0]": "y"}),
+        ("? !t [1]\n: x\n<<: {? !t [true] : y}\n", {"[1]": "x", "[True]": "y"}),
+        ("? !t [1]\n: x\n<<: {? !t [0x1] : y}\n", {"[1]": "x"}),
+        ("? !t [-0.0]\n: x\n<<: {? !t [0.0] : y}\n", {"[-0.0]": "x", "[0.0]": "y"}),
+    ],
+    ids=["int-and-float", "int-and-bool", "one-value", "signed-zeros"],
+)
+def test_merge_compares_keys_under_a_handled_tag_as_the_duplicate_check(
+    source, expected
+):
+    """A merge takes a key as new exactly when the duplicate check calls it no repeat."""
+    assert yamlrocks.loads(source, tags={"!t": _keep_as_text}) == expected
+
+
+def test_merge_compares_keys_before_the_handler_runs():
+    """A merged key the handler output equals is still a new key, as for the duplicate check."""
+    tags = {"!t": str.upper}
+    source = "!t a: 2\n<<: {A: 1}\n"
+
+    assert yamlrocks.loads(source, tags=tags) == {"A": 1}
+    assert yamlrocks.loads(
+        source, tags=tags, option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR
+    ) == {"A": 1}
+
+
 @pytest.mark.parametrize("path", LOAD_PATHS)
 @pytest.mark.parametrize(
     "source",

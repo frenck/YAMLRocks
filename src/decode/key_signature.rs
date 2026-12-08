@@ -1,10 +1,11 @@
-//! The signatures the duplicate-key checks compare mapping keys by.
+//! The signatures the duplicate-key checks and the merge compare mapping keys
+//! by.
 //!
 //! Two keys are the same key exactly when their signatures are equal. A
 //! signature is a number, handed out by [`KeySignatures`]: a scalar gets one
-//! for its value written out with its type, so equal values Python would put
-//! in one `dict` slot (`1`, `1.0` and `True`) share one. A collection gets one
-//! for the signatures of its direct children.
+//! for its [`ScalarKey`], so equal values Python would put in one `dict` slot
+//! (`1`, `1.0` and `True`) share one. A collection gets one for the
+//! signatures of its direct children.
 //!
 //! Why not write a collection out in full: that makes deep keys expensive
 //! twice over. A key nested `d` levels deep takes `d * d` work to write out,
@@ -15,12 +16,12 @@
 //! signatures, and signing each node once, keeps the check linear in the size
 //! of the input.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::fmt::{self, Write as _};
 use std::num::NonZeroUsize;
 
 use super::{DecodeError, HandledTags, KeyRules, Value};
-use crate::resolver::bigint;
+use crate::scalar_key::{KeyEquality, ScalarKey};
 use crate::scanner::Span;
 
 /// The signature of a mapping key, or of a node inside one. Signatures are
@@ -46,34 +47,50 @@ pub(crate) enum Collection {
     /// A node under a custom tag something handles, by the tag and the node.
     /// A tag nothing handles is transparent, so its node signs as untagged.
     Tagged(String, KeySignature),
+    /// An alias to no anchor, by its name, so it only repeats itself. The
+    /// parser rejects one, so only a tree built some other way holds it.
+    Alias(String),
 }
 
-/// Hands out a number for each distinct key one duplicate-key check meets, so
-/// a signature stays small however deep a key nests.
+/// Hands out a number for each distinct key one duplicate-key check or merge
+/// meets, so a signature stays small however deep a key nests. A scalar's
+/// [`ScalarKey`] can borrow its text for as long as `'k`.
 #[derive(Default)]
-pub(crate) struct KeySignatures {
-    /// Scalars, by their value written out with its type. Every scalar key
-    /// is looked up here, so this hashes with `ahash` too (see [`SeenKeys`]).
-    scalars: HashMap<String, KeySignature, ahash::RandomState>,
+pub(crate) struct KeySignatures<'k> {
+    /// Scalars, by their identity. Every scalar key is looked up here, so
+    /// this hashes with `ahash` too (see [`SeenKeys`]).
+    scalars: HashMap<ScalarKey<'k>, KeySignature, ahash::RandomState>,
+    /// String scalars, by their text. Kept apart from `scalars` so a lookup
+    /// can probe with a plain `&str` and copy an owned text (a quoted scalar
+    /// with escapes) only the first time it is seen, not on every alias of it.
+    strings: HashMap<Cow<'k, str>, KeySignature, ahash::RandomState>,
     collections: HashMap<Collection, KeySignature, ahash::RandomState>,
-    /// Where a scalar is written out before it is looked up, so signing a
-    /// scalar seen before allocates nothing.
-    text: String,
 }
 
-impl KeySignatures {
-    /// The signature of the scalar written out as `text`.
-    pub(crate) fn scalar(&mut self, text: fmt::Arguments<'_>) -> KeySignature {
-        self.text.clear();
-        // Writing to a `String` cannot fail.
-        let _ = self.text.write_fmt(text);
-
-        if let Some(&signature) = self.scalars.get(self.text.as_str()) {
-            return signature;
+impl<'k> KeySignatures<'k> {
+    /// The signature of the scalar `key`, the same for every equal one.
+    pub(crate) fn scalar(&mut self, key: ScalarKey<'k>) -> KeySignature {
+        if let ScalarKey::Str(text) = &key {
+            return self.string(text);
         }
-        let signature = self.next();
-        self.scalars.insert(self.text.clone(), signature);
-        signature
+
+        let next = self.next();
+        *self.scalars.entry(key).or_insert(next)
+    }
+
+    /// The signature of the string scalar `text`, the same for every equal
+    /// one. Copies an owned `text` only when it is new.
+    // It takes the `Cow`, not a `&str`, so a borrowed text stays borrowed
+    // when stored instead of being copied.
+    #[allow(clippy::ptr_arg)]
+    fn string(&mut self, text: &Cow<'k, str>) -> KeySignature {
+        if let Some(signature) = self.strings.get(text.as_ref()) {
+            return *signature;
+        }
+
+        let next = self.next();
+        self.strings.insert(text.clone(), next);
+        next
     }
 
     /// The signature of `collection`, the same for every equal one.
@@ -85,9 +102,58 @@ impl KeySignatures {
         *self.collections.entry(collection).or_insert(next)
     }
 
+    /// The signature of the decoded `value`, walked in full. A custom tag
+    /// `handled` handles is part of the key, and what it tags compares by
+    /// [`KeyEquality::SameType`]; any other custom tag is transparent.
+    /// `equality` is how the scalars around `value` compare.
+    pub(crate) fn value(
+        &mut self,
+        value: &Value<'k>,
+        handled: HandledTags<'_>,
+        equality: KeyEquality,
+    ) -> KeySignature {
+        match value {
+            Value::Null => self.scalar(ScalarKey::Null),
+            Value::Bool(value) => self.scalar(ScalarKey::bool(*value, equality)),
+            Value::Int(value) => self.scalar(ScalarKey::Int(*value)),
+            Value::BigInt(literal) => self.scalar(ScalarKey::big_int(literal)),
+            Value::Float(value) => self.scalar(ScalarKey::float(*value, equality)),
+            Value::String(text) => self.string(text),
+            Value::Timestamp(timestamp) => self.scalar(ScalarKey::timestamp(timestamp)),
+            // An alias is the key it names. A complex key, and an alias's copy
+            // of one, can be as deep as the document, so grow the native stack
+            // on the way down. See [`crate::stack`].
+            Value::Shared(shared) => {
+                crate::stack::guard(|| self.value(shared.value(), handled, equality))
+            }
+            Value::Tagged(tag, inner) if handled.is_transparent(tag) => {
+                crate::stack::guard(|| self.value(inner, handled, equality))
+            }
+            Value::Tagged(tag, inner) => crate::stack::guard(|| {
+                let inner = self.value(inner, handled, KeyEquality::SameType);
+                self.collection(Collection::Tagged(tag.clone(), inner))
+            }),
+            Value::Sequence(items) => crate::stack::guard(|| {
+                let items = items
+                    .iter()
+                    .map(|item| self.value(item, handled, equality))
+                    .collect();
+                self.collection(Collection::Sequence(items))
+            }),
+            Value::Mapping(pairs) => crate::stack::guard(|| {
+                let pairs = pairs
+                    .iter()
+                    .flat_map(|(key, value)| [key, value])
+                    .map(|node| self.value(node, handled, equality))
+                    .collect();
+                self.collection(Collection::Mapping(pairs))
+            }),
+        }
+    }
+
     /// A signature not handed out yet.
     fn next(&self) -> KeySignature {
-        let count = self.scalars.len() + self.collections.len();
+        let count = self.scalars.len() + self.strings.len() + self.collections.len();
         KeySignature(NonZeroUsize::MIN.saturating_add(count))
     }
 }
@@ -107,20 +173,58 @@ pub(crate) fn collections_signed() -> usize {
 }
 
 /// A decoded node and, while a key the duplicate-key check compares is being
-/// decoded, its signature.
+/// decoded, its signatures.
 pub(super) struct Node<'input> {
     pub(super) value: Value<'input>,
+    /// The signature the node has as part of the key it is in.
     pub(super) signature: Option<KeySignature>,
+    /// Inside a collection under a handled tag, where the key compares its
+    /// scalars by type, the signature the node has as Python compares it:
+    /// what the duplicate-key check of a mapping in there compares its own
+    /// keys by. `None` wherever the two are the same.
+    pub(super) python_signature: Option<KeySignature>,
+}
+
+impl Node<'_> {
+    /// The signature the duplicate-key check of the mapping this node is a
+    /// key of compares it by, when the check is on. A mapping folds its keys
+    /// the way its `dict` will, also inside a key under a handled tag.
+    fn signature_to_check(&self) -> Option<KeySignature> {
+        self.python_signature.or(self.signature)
+    }
+}
+
+/// The signatures of a collection's children, inside a key: as the key
+/// compares them, and, inside a collection under a handled tag, as Python
+/// compares them too. Outside a key both stay empty.
+#[derive(Default)]
+struct ChildSignatures {
+    signatures: Vec<KeySignature>,
+    python_signatures: Vec<KeySignature>,
+}
+
+impl ChildSignatures {
+    #[inline(always)]
+    fn push(&mut self, node: &Node<'_>) {
+        self.signatures.extend(node.signature);
+        self.python_signatures.extend(node.python_signature);
+    }
+
+    /// Take the last child's signatures back.
+    fn pop(&mut self) -> (Option<KeySignature>, Option<KeySignature>) {
+        (self.signatures.pop(), self.python_signatures.pop())
+    }
 }
 
 /// Signs the keys a decoder checks for duplicates, as it decodes them.
 ///
 /// A key is signed bottom up: a scalar from its value, and a collection from
 /// the signatures its children got as they were decoded. Every node of a key
-/// is signed once, however many mappings the key holds, which is what keeps a
-/// deeply nested key from being walked again at every level.
+/// is signed once (twice inside a collection under a handled tag, once per
+/// way of comparing), however many mappings the key holds, which is what
+/// keeps a deeply nested key from being walked again at every level.
 #[derive(Default)]
-pub(super) struct KeySigning<'tags> {
+pub(super) struct KeySigning<'tags, 'input> {
     /// Whether the duplicate-key check is on. Off, nothing is ever signed.
     enabled: bool,
     /// The custom tags the caller handles. Any other custom tag is
@@ -129,12 +233,15 @@ pub(super) struct KeySigning<'tags> {
     /// Whether the node being decoded is part of a key the check compares,
     /// so it needs a signature for that key's.
     in_key: bool,
+    /// How the scalars being decoded compare: by type and value inside a
+    /// collection under a handled tag, as Python compares them anywhere else.
+    equality: KeyEquality,
     /// Made on first use: with the check off, a decode never pays for
     /// the tables (or for seeding their hashers).
-    signatures: Option<KeySignatures>,
+    signatures: Option<KeySignatures<'input>>,
 }
 
-impl<'tags> KeySigning<'tags> {
+impl<'tags, 'input> KeySigning<'tags, 'input> {
     pub(super) fn new(enabled: bool, handled: HandledTags<'tags>) -> Self {
         Self {
             enabled,
@@ -144,7 +251,7 @@ impl<'tags> KeySigning<'tags> {
     }
 
     /// The tables signatures come from, made on first use.
-    fn signatures(&mut self) -> &mut KeySignatures {
+    fn signatures(&mut self) -> &mut KeySignatures<'input> {
         self.signatures.get_or_insert_with(KeySignatures::default)
     }
 
@@ -152,6 +259,14 @@ impl<'tags> KeySigning<'tags> {
     #[inline(always)]
     pub(super) fn in_key(&self) -> bool {
         self.in_key
+    }
+
+    /// Whether the node being decoded needs a signature as Python compares
+    /// it, apart from the one it has in its key: inside a collection under a
+    /// handled tag in a key.
+    #[inline(always)]
+    fn signs_twice(&self) -> bool {
+        self.in_key && self.equality == KeyEquality::SameType
     }
 
     /// Start decoding a key the duplicate-key check compares. Returns what
@@ -170,136 +285,127 @@ impl<'tags> KeySigning<'tags> {
         self.in_key = outer;
     }
 
+    /// Start decoding the children of a collection under `tag`. Inside a key,
+    /// under a tag a handler resolves, they compare by type and value, since
+    /// the handler sees them as written. Returns what
+    /// [`KeySigning::end_tagged`] restores.
+    #[inline(always)]
+    pub(super) fn start_tagged(&mut self, tag: Option<&str>) -> KeyEquality {
+        let outer = self.equality;
+        if let Some(tag) = tag {
+            if self.in_key && super::is_custom_tag(tag) && self.handled.handles(tag) {
+                self.equality = KeyEquality::SameType;
+            }
+        }
+        outer
+    }
+
+    /// Finish decoding a collection's children, back in the context
+    /// [`KeySigning::start_tagged`] returned.
+    #[inline(always)]
+    pub(super) fn end_tagged(&mut self, outer: KeyEquality) {
+        self.equality = outer;
+    }
+
     /// `value` as a node, signed inside a key by walking it: for a scalar, and
     /// for anything else whose children were not signed as they were decoded,
     /// such as an alias's copy of its anchor.
     #[inline(always)]
-    pub(super) fn node<'input>(&mut self, value: Value<'input>) -> Node<'input> {
-        let signature = self.in_key.then(|| self.signature_of(&value));
-        Node { value, signature }
-    }
-
-    /// A mapping of `pairs` as a node. Inside a key, `signatures` holds the
-    /// signatures of its keys and values in order; outside one it is empty.
-    #[inline]
-    pub(super) fn mapping<'input>(
-        &mut self,
-        pairs: Vec<(Value<'input>, Value<'input>)>,
-        signatures: Vec<KeySignature>,
-    ) -> Node<'input> {
+    pub(super) fn node(&mut self, value: Value<'input>) -> Node<'input> {
+        let handled = self.handled;
         let signature = self.in_key.then(|| {
-            debug_assert_eq!(signatures.len(), 2 * pairs.len());
+            let equality = self.equality;
+            self.signatures().value(&value, handled, equality)
+        });
+        let python_signature = self.signs_twice().then(|| {
             self.signatures()
-                .collection(Collection::Mapping(signatures))
+                .value(&value, handled, KeyEquality::Python)
         });
         Node {
-            value: Value::Mapping(pairs),
+            value,
             signature,
+            python_signature,
         }
     }
 
-    /// A sequence of `items` as a node. Inside a key, `signatures` holds the
-    /// signatures of its items in order; outside one it is empty.
-    #[inline]
-    pub(super) fn sequence<'input>(
+    /// A collection's signatures, from its children's: `shape` makes one
+    /// from a list of child signatures.
+    fn collection(
         &mut self,
-        items: Vec<Value<'input>>,
-        signatures: Vec<KeySignature>,
-    ) -> Node<'input> {
-        let signature = self.in_key.then(|| {
-            debug_assert_eq!(signatures.len(), items.len());
+        children: ChildSignatures,
+        shape: fn(Vec<KeySignature>) -> Collection,
+    ) -> (Option<KeySignature>, Option<KeySignature>) {
+        if !self.in_key {
+            return (None, None);
+        }
+
+        let python_signature = self.signs_twice().then(|| {
             self.signatures()
-                .collection(Collection::Sequence(signatures))
+                .collection(shape(children.python_signatures))
         });
+        let signature = self.signatures().collection(shape(children.signatures));
+        (Some(signature), python_signature)
+    }
+
+    /// A mapping of `pairs` as a node, from the signatures of its keys and
+    /// values in order.
+    #[inline]
+    fn mapping(
+        &mut self,
+        pairs: Vec<(Value<'input>, Value<'input>)>,
+        children: ChildSignatures,
+    ) -> Node<'input> {
+        debug_assert!(!self.in_key || children.signatures.len() == 2 * pairs.len());
+        let (signature, python_signature) = self.collection(children, Collection::Mapping);
+        Node {
+            value: Value::Mapping(pairs),
+            signature,
+            python_signature,
+        }
+    }
+
+    /// A sequence of `items` as a node, from the signatures of its items in
+    /// order.
+    #[inline]
+    fn sequence(&mut self, items: Vec<Value<'input>>, children: ChildSignatures) -> Node<'input> {
+        debug_assert!(!self.in_key || children.signatures.len() == items.len());
+        let (signature, python_signature) = self.collection(children, Collection::Sequence);
         Node {
             value: Value::Sequence(items),
             signature,
+            python_signature,
         }
     }
 
     /// A flow sequence's single-pair mapping (`[a: b]`) as a node. Its one key
     /// has nothing to repeat, so it is not checked.
-    pub(super) fn single_pair<'input>(
-        &mut self,
-        key: Node<'input>,
-        value: Node<'input>,
-    ) -> Node<'input> {
+    pub(super) fn single_pair(&mut self, key: Node<'input>, value: Node<'input>) -> Node<'input> {
         let mut mapping = MappingBuilder::new();
         mapping.push_unchecked(key, value);
         mapping.finish(self)
     }
 
     /// The collection `node` under `tag`, wrapped the way
-    /// [`super::with_custom_tag`] wraps it, its signature included. A tag
-    /// nothing handles leaves the signature as it was.
+    /// [`super::with_custom_tag`] wraps it, its signatures included. A tag
+    /// nothing handles leaves them as they were. Under a handled tag the node
+    /// compares by type whichever way the key around it compares, so it has
+    /// one signature.
     #[inline(always)]
-    pub(super) fn tagged<'input>(&mut self, tag: Option<&str>, node: Node<'input>) -> Node<'input> {
+    pub(super) fn tagged(&mut self, tag: Option<&str>, node: Node<'input>) -> Node<'input> {
         let value = super::with_custom_tag(tag, node.value);
-        let signature = match (&value, node.signature) {
-            (Value::Tagged(tag, _), Some(inner)) if !self.handled.is_transparent(tag) => Some(
-                self.signatures()
-                    .collection(Collection::Tagged(tag.clone(), inner)),
-            ),
-            (_, signature) => signature,
+        let (signature, python_signature) = match (&value, node.signature) {
+            (Value::Tagged(tag, _), Some(inner)) if !self.handled.is_transparent(tag) => {
+                let signature = self
+                    .signatures()
+                    .collection(Collection::Tagged(tag.clone(), inner));
+                (Some(signature), self.signs_twice().then_some(signature))
+            }
+            (_, signature) => (signature, node.python_signature),
         };
-        Node { value, signature }
-    }
-
-    /// The signature of `value`, walked in full.
-    fn signature_of(&mut self, value: &Value<'_>) -> KeySignature {
-        let signatures = self.signatures();
-        match value {
-            Value::Null => signatures.scalar(format_args!("null")),
-            // Python: `True == 1`, `False == 0` (equal and same hash), so a
-            // bool collides with the matching integer.
-            Value::Bool(b) => signatures.scalar(format_args!("n:{}", i64::from(*b))),
-            Value::Int(i) => signatures.scalar(format_args!("n:{i}")),
-            // Every spelling of one big integer shares its identity, and one
-            // that fits an `i64` signs as that integer.
-            Value::BigInt(s) => signatures.scalar(format_args!("n:{}", bigint::identity(s))),
-            // An integral, in-range float shares a signature with the equal
-            // integer (`1.0` collides with `1`); any other float keys off its
-            // bit pattern.
-            Value::Float(f) => {
-                if f.is_finite()
-                    && f.fract() == 0.0
-                    && (-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(f)
-                {
-                    signatures.scalar(format_args!("n:{}", *f as i64))
-                } else {
-                    signatures.scalar(format_args!("f:{}", f.to_bits()))
-                }
-            }
-            // The length marks where the string ends.
-            Value::String(s) => signatures.scalar(format_args!("s:{}:{s}", s.len())),
-            // A `date` and a `datetime` are distinct Python values (and
-            // unequal), and their ISO renderings differ, so the ISO text is a
-            // faithful equality key.
-            Value::Timestamp(ts) => signatures.scalar(format_args!("ts:{}", ts.to_iso())),
-            Value::Tagged(tag, inner) if self.handled.is_transparent(tag) => {
-                self.signature_of(inner)
-            }
-            // An alias is the key it names.
-            Value::Shared(shared) => self.signature_of(shared.value()),
-            Value::Tagged(tag, inner) => {
-                let inner = self.signature_of(inner);
-                self.signatures()
-                    .collection(Collection::Tagged(tag.clone(), inner))
-            }
-            // An alias's copy can be as deep as the document, so grow the
-            // native stack on the way down. See [`crate::stack`].
-            Value::Sequence(items) => crate::stack::guard(|| {
-                let items = items.iter().map(|item| self.signature_of(item)).collect();
-                self.signatures().collection(Collection::Sequence(items))
-            }),
-            Value::Mapping(pairs) => crate::stack::guard(|| {
-                let pairs = pairs
-                    .iter()
-                    .flat_map(|(key, value)| [key, value])
-                    .map(|node| self.signature_of(node))
-                    .collect();
-                self.signatures().collection(Collection::Mapping(pairs))
-            }),
+        Node {
+            value,
+            signature,
+            python_signature,
         }
     }
 }
@@ -313,7 +419,7 @@ pub(super) struct MappingBuilder<'input> {
     /// a mapping never builds (or seeds) one.
     seen: Option<SeenKeys>,
     /// Inside a key: the signatures of every key and value so far.
-    signatures: Vec<KeySignature>,
+    children: ChildSignatures,
 }
 
 impl<'input> MappingBuilder<'input> {
@@ -322,7 +428,7 @@ impl<'input> MappingBuilder<'input> {
         Self {
             pairs: Vec::new(),
             seen: None,
-            signatures: Vec::new(),
+            children: ChildSignatures::default(),
         }
     }
 
@@ -332,7 +438,7 @@ impl<'input> MappingBuilder<'input> {
     pub(super) fn push_checked(
         &mut self,
         rules: KeyRules,
-        signing: &KeySigning,
+        signing: &KeySigning<'_, 'input>,
         mut key: Node<'input>,
         mut value: Node<'input>,
         span: Span,
@@ -340,12 +446,12 @@ impl<'input> MappingBuilder<'input> {
     ) -> Result<(), DecodeError> {
         // Outside a key the checked key is signed for the check alone.
         if signing.in_key() {
-            self.signatures.extend(key.signature);
-            self.signatures.extend(value.signature);
+            self.children.push(&key);
+            self.children.push(&value);
         }
 
         // A key is signed exactly when the check is on.
-        if let Some(signature) = key.signature {
+        if let Some(signature) = key.signature_to_check() {
             let seen = self.seen.get_or_insert_with(SeenKeys::default);
             let checked = rules.check_duplicate_key(seen, &key.value, signature, span, warnings);
 
@@ -361,22 +467,22 @@ impl<'input> MappingBuilder<'input> {
     /// sequence's single-pair mapping (`[a: b]`) has nothing to repeat.
     #[inline]
     pub(super) fn push_unchecked(&mut self, key: Node<'input>, value: Node<'input>) {
-        self.signatures.extend(key.signature);
-        self.signatures.extend(value.signature);
+        self.children.push(&key);
+        self.children.push(&value);
         self.pairs.push((key.value, value.value));
     }
 
     /// The finished mapping, as a node.
     #[inline(always)]
-    pub(super) fn finish(self, signing: &mut KeySigning) -> Node<'input> {
+    pub(super) fn finish(self, signing: &mut KeySigning<'_, 'input>) -> Node<'input> {
         // The pairs move on into the node, so the error-path drop below has
         // nothing to do. Skipping it keeps that drop off the hot path, where
         // every finished collection would otherwise pay for it.
         let mut builder = std::mem::ManuallyDrop::new(self);
         let pairs = std::mem::take(&mut builder.pairs);
-        let signatures = std::mem::take(&mut builder.signatures);
+        let children = std::mem::take(&mut builder.children);
         builder.seen = None;
-        signing.mapping(pairs, signatures)
+        signing.mapping(pairs, children)
     }
 }
 
@@ -397,7 +503,7 @@ impl Drop for MappingBuilder<'_> {
 pub(super) struct SequenceBuilder<'input> {
     items: Vec<Value<'input>>,
     /// Inside a key: the signatures of every item so far.
-    signatures: Vec<KeySignature>,
+    children: ChildSignatures,
 }
 
 impl<'input> SequenceBuilder<'input> {
@@ -405,13 +511,13 @@ impl<'input> SequenceBuilder<'input> {
     pub(super) fn new() -> Self {
         Self {
             items: Vec::new(),
-            signatures: Vec::new(),
+            children: ChildSignatures::default(),
         }
     }
 
     #[inline(always)]
     pub(super) fn push(&mut self, item: Node<'input>) {
-        self.signatures.extend(item.signature);
+        self.children.push(&item);
         self.items.push(item.value);
     }
 
@@ -419,23 +525,25 @@ impl<'input> SequenceBuilder<'input> {
     /// (`[[a]: b]`).
     pub(super) fn pop(&mut self) -> Option<Node<'input>> {
         let value = self.items.pop()?;
-        // Items carry signatures exactly inside a key, so the last signature
-        // is the last item's.
+        // Items carry signatures exactly inside a key, so the last signatures
+        // are the last item's.
+        let (signature, python_signature) = self.children.pop();
         Some(Node {
             value,
-            signature: self.signatures.pop(),
+            signature,
+            python_signature,
         })
     }
 
     /// The finished sequence, as a node.
     #[inline(always)]
-    pub(super) fn finish(self, signing: &mut KeySigning) -> Node<'input> {
+    pub(super) fn finish(self, signing: &mut KeySigning<'_, 'input>) -> Node<'input> {
         // As for a mapping: the items move on into the node, so the error-path
         // drop below is skipped.
         let mut builder = std::mem::ManuallyDrop::new(self);
         let items = std::mem::take(&mut builder.items);
-        let signatures = std::mem::take(&mut builder.signatures);
-        signing.sequence(items, signatures)
+        let children = std::mem::take(&mut builder.children);
+        signing.sequence(items, children)
     }
 }
 
@@ -570,5 +678,40 @@ mod tests {
     fn scalar_keys_sign_no_collections() {
         let input = "a: 1\nb: [1, {c: 2}]\na: 3\n";
         assert_eq!(signed_by_each_check(input), [0; 4]);
+    }
+
+    #[test]
+    fn a_nested_key_under_a_handled_tag_is_signed_once_per_collection() {
+        // Inside a handled tag every node of a key is signed two ways, by
+        // type for the key and as Python compares it for each mapping's own
+        // check. Signing the mapping keys in there again at every level would
+        // walk all the levels below, and the alias, `depth` times over.
+        let depth = 200;
+        let alias_items = 20;
+        let anchor = format!("[{}]", vec!["[x]"; alias_items].join(", "));
+        let input = format!(
+            "a: &a {anchor}\n? !t [{}[*a]{}]\n: v\n",
+            "{? ".repeat(depth),
+            " : 1}".repeat(depth),
+        );
+
+        let before = collections_signed();
+        let result = decode_collecting(
+            &input,
+            Schema::Yaml12,
+            true,
+            false,
+            false,
+            false,
+            WarnOptions::default(),
+            HandledTags::All,
+        );
+        let signed = collections_signed() - before;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            signed <= 8 * (depth + alias_items),
+            "signed {signed} collections at depth {depth}"
+        );
     }
 }

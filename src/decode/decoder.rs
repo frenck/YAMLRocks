@@ -174,7 +174,7 @@ struct Decoder<'input, 'tags> {
     /// The `%TAG` handles of the current document, to expand tags with.
     tag_handles: TagHandles,
     /// Signs the keys the duplicate-key check compares, as they are decoded.
-    signing: KeySigning<'tags>,
+    signing: KeySigning<'tags, 'input>,
     /// Non-fatal diagnostics, for the caller to log.
     warnings: Vec<String>,
     /// How many merge key markers turned up, made from a `<<` or brought in
@@ -343,14 +343,18 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
                 // A single pair (`[a: b]`) can only hold one key, so there is
                 // nothing to repeat. Its key is checked where the pair starts.
                 let single_pair_key = single_pair.then_some(span);
-                let mapping = self.decode_mapping(single_pair_key)?;
-                (self.signing.tagged(tag.as_deref(), mapping), anchor)
+                let outer = self.signing.start_tagged(tag.as_deref());
+                let mapping = self.decode_mapping(single_pair_key);
+                self.signing.end_tagged(outer);
+                (self.signing.tagged(tag.as_deref(), mapping?), anchor)
             }
 
             EventKind::SequenceStart { properties, .. } => {
                 let (anchor, tag) = self.properties(properties);
-                let sequence = self.decode_sequence()?;
-                (self.signing.tagged(tag.as_deref(), sequence), anchor)
+                let outer = self.signing.start_tagged(tag.as_deref());
+                let sequence = self.decode_sequence();
+                self.signing.end_tagged(outer);
+                (self.signing.tagged(tag.as_deref(), sequence?), anchor)
             }
 
             EventKind::Alias { name, .. } => return self.alias(&name, span),

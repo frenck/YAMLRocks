@@ -308,7 +308,7 @@ pub(crate) fn mapping_has_merge_key(
 /// - A mapping merges its entries and returns `None`.
 /// - A sequence merges each element and returns only the elements that could not
 ///   be merged, as a list (`None` if all merged), so a mergeable element is not
-///   also duplicated under `<<`. Mirrors the fast path's `merge_into`.
+///   also duplicated under `<<`. Mirrors [`crate::merge_plan`].
 /// - A null value contributes nothing and returns `None` (dropped), so an empty
 ///   `<<:` leaves no key.
 /// - Anything else (a scalar or custom-tagged node) is returned as-is to
@@ -391,7 +391,7 @@ fn merge_unbudgeted<'py>(
     if source.is_none() {
         // A null merge value (`<<: ~`, an empty `<<:`, or a `null` element of a
         // merge list) contributes nothing and leaves no `<<` key, matching the
-        // fast path (`Value::Null => None` in `decode::merge`). Without this it
+        // fast path (`Value::Null` is `MergeSource::Nothing` there). Without this it
         // fell through to the preserve arm below and kept a literal `<<: None`.
         Ok(None)
     } else if let Ok(src) = source.cast::<PyDict>() {

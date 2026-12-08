@@ -4,6 +4,7 @@ mod encode;
 mod ffi;
 mod include;
 mod key_text;
+mod merge_plan;
 mod parser;
 mod resolver;
 mod roundtrip;

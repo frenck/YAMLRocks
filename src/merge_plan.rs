@@ -10,9 +10,13 @@
 //! kept under one literal `<<` key, in document order, unless a written or
 //! merged-in `"<<"` key holds that slot already: that one is data, and wins.
 //!
-//! Keys compare by their [`KeySignature`], so a merge agrees with the
-//! duplicate-key check and with the `dict` the mapping becomes on what counts
-//! as one key.
+//! Keys compare by the identity the duplicate-key check uses
+//! ([`crate::scalar_key::ScalarKey`], signed as a [`KeySignature`]), so a
+//! merge agrees with that check on what counts as one key. That identity
+//! follows the `dict` the mapping becomes, with the exceptions
+//! `crate::scalar_key` documents: a repeated `.nan` is one key, a timestamp
+//! compares by its ISO text, and a very long decimal big integer only equals
+//! another decimal spelling of itself.
 //!
 //! The algorithm lives here once, generic over the tree it reads through
 //! [`MergeTree`]: the fast path merges `Value` trees with it and the schema
@@ -98,27 +102,59 @@ pub(crate) fn merge_mapping<T: MergeTree>(
     tree: &mut T,
     pairs: impl ExactSizeIterator<Item = (T::Node, T::Node)>,
 ) -> Vec<(T::Node, T::Node)> {
-    let capacity = pairs.len();
-    Merge::new(tree, capacity, true).run(pairs)
+    let mut merge = Merge::new(tree, pairs.len());
+    for (key, value) in pairs {
+        if !merge.tree.is_merge_key(&key) {
+            merge.add_written(key, value);
+            continue;
+        }
+
+        if let Some(unmerged) = merge.merge(value) {
+            merge.keep(&key, unmerged);
+        }
+    }
+    merge.entries
 }
 
 /// Apply the merge keys of the mapping `pairs`, read through `tree`, and
 /// return only the entries the merges add (and the literal `<<` key holding
 /// their leftovers), in the order they were added. For a reader that takes
 /// the written entries as they are, so the merge does not keep them.
+///
+/// Every written key is placed before any merge runs, so a merge never
+/// brings in a key the mapping writes, wherever it writes it, and a written
+/// `"<<"` key holds the leftovers' slot from the start.
 pub(crate) fn merged_in<T: MergeTree>(
     tree: &mut T,
-    pairs: impl Iterator<Item = (T::Node, T::Node)>,
-) -> Vec<(T::Node, T::Node)> {
-    Merge::new(tree, 0, false).run(pairs)
+    pairs: &[(T::Node, T::Node)],
+) -> Vec<(T::Node, T::Node)>
+where
+    T::Node: Clone,
+{
+    let mut merge = Merge::new(tree, 0);
+    for (key, _) in pairs {
+        if !merge.tree.is_merge_key(key) {
+            let signature = merge.tree.sign(key);
+            merge.slots.insert(signature, Slot::WrittenElsewhere);
+        }
+    }
+
+    for (key, value) in pairs {
+        if !merge.tree.is_merge_key(key) {
+            continue;
+        }
+
+        if let Some(unmerged) = merge.merge(value.clone()) {
+            merge.keep(key, unmerged);
+        }
+    }
+
+    merge.entries
 }
 
 /// A merge of one mapping in progress.
 struct Merge<'t, T: MergeTree> {
     tree: &'t mut T,
-    /// Whether `entries` holds the written entries too, or only what the
-    /// merges add (see [`merged_in`]).
-    keep_written: bool,
     entries: Vec<(T::Node, T::Node)>,
     /// The position of each key placed so far, by its signature, so
     /// membership is O(1) rather than a linear scan (a single `<<` over a
@@ -132,52 +168,17 @@ struct Merge<'t, T: MergeTree> {
     /// apart from `slots` so a later leftover joins it without a signature
     /// lookup that a written `"<<"` key could hold.
     kept_at: Option<usize>,
-    /// The merged-in entries a later written key took over, when the caller
-    /// keeps the written entries (see [`merged_in`]): they are the written
-    /// key's now, so they are left out.
-    taken_over: Vec<usize>,
 }
 
 impl<'t, T: MergeTree> Merge<'t, T> {
-    fn new(tree: &'t mut T, capacity: usize, keep_written: bool) -> Self {
+    fn new(tree: &'t mut T, capacity: usize) -> Self {
         Self {
             tree,
-            keep_written,
             entries: Vec::with_capacity(capacity),
             slots: HashMap::default(),
             source_start: 0,
             kept_at: None,
-            taken_over: Vec::new(),
         }
-    }
-
-    /// Merge the mapping `pairs` and return its entries (see
-    /// [`merge_mapping`] and [`merged_in`]).
-    fn run(mut self, pairs: impl Iterator<Item = (T::Node, T::Node)>) -> Vec<(T::Node, T::Node)> {
-        for (key, value) in pairs {
-            if !self.tree.is_merge_key(&key) {
-                self.add_written(key, value);
-                continue;
-            }
-
-            if let Some(unmerged) = self.merge(value) {
-                self.keep(&key, unmerged);
-            }
-        }
-
-        if self.taken_over.is_empty() {
-            return self.entries;
-        }
-
-        let mut left_out = vec![false; self.entries.len()];
-        for index in self.taken_over {
-            left_out[index] = true;
-        }
-        self.entries
-            .into_iter()
-            .zip(left_out)
-            .filter_map(|(entry, left_out)| (!left_out).then_some(entry))
-            .collect()
     }
 
     /// Place a key written in the mapping. It wins over a merged-in key with
@@ -185,38 +186,24 @@ impl<'t, T: MergeTree> Merge<'t, T> {
     /// its last value at its first position.
     fn add_written(&mut self, key: T::Node, value: T::Node) {
         match self.slots.entry(self.tree.sign(&key)) {
-            Entry::Vacant(slot) if self.keep_written => {
+            Entry::Vacant(slot) => {
                 slot.insert(Slot::At(self.entries.len()));
                 self.entries.push((key, value));
             }
-            Entry::Vacant(slot) => {
-                slot.insert(Slot::WrittenElsewhere);
-                self.tree.discard(key);
-                self.tree.discard(value);
-            }
             Entry::Occupied(slot) => {
+                // Only `merged_in` places a written key it does not hold, and
+                // it never comes here.
                 let Slot::At(index) = *slot.get() else {
-                    // A repeated written key the caller keeps itself.
-                    self.tree.discard(key);
-                    self.tree.discard(value);
-                    return;
+                    unreachable!("a written key the merge does not hold");
                 };
+                let replaced = std::mem::replace(&mut self.entries[index].1, value);
+                self.tree.discard(replaced);
+                self.tree.discard(key);
 
                 // A written `"<<"` took over the leftovers' slot; it is data
                 // now, so later leftovers must not join it.
                 if self.kept_at == Some(index) {
                     self.kept_at = None;
-                }
-
-                if self.keep_written {
-                    let replaced = std::mem::replace(&mut self.entries[index].1, value);
-                    self.tree.discard(replaced);
-                    self.tree.discard(key);
-                } else {
-                    *slot.into_mut() = Slot::WrittenElsewhere;
-                    self.taken_over.push(index);
-                    self.tree.discard(key);
-                    self.tree.discard(value);
                 }
             }
         }

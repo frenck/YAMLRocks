@@ -309,7 +309,7 @@ impl<'d> Data<'d> {
                 ctx,
                 keys: KeySignatures::default(),
             };
-            merged_in(&mut tree, result.iter().cloned())
+            merged_in(&mut tree, &result)
         });
 
         // The written entries come first, as written (repeated keys and

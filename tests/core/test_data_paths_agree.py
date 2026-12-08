@@ -277,6 +277,14 @@ class RepeatedWalkPath(Exception):
     """``walk()`` listed the same path twice, which loaded data cannot hold."""
 
 
+class OverlappingWalkPath(Exception):
+    """``walk()`` listed a leaf at a path that another leaf goes through."""
+
+
+class WalkStepNotAnIndex(Exception):
+    """``walk()`` stepped into a sequence with something other than an ``int``."""
+
+
 def rebuild_from_walk(leaves: list[tuple[tuple[Any, ...], Any]], shape: Any) -> Any:
     """Nest ``walk()`` leaves back into data, guided by the reference for container kinds.
 
@@ -284,15 +292,27 @@ def rebuild_from_walk(leaves: list[tuple[tuple[Any, ...], Any]], shape: Any) -> 
     indexes a sequence or keys a mapping. The reference (in canonical form)
     answers that, so the rebuild follows its shape; a step the reference does
     not have becomes a mapping key, which then shows up as a mismatch. A path
-    listed twice raises, since a rebuild would quietly keep the last one.
+    listed twice, a leaf on the way to another leaf, and a sequence step that
+    is not an ``int`` all raise, since a rebuild would quietly paper over them.
     """
+    # The whole leaf list goes into these outcomes, so a change to any leaf
+    # still changes what is recorded, not only the offending paths.
+    listed = [(path, canonical(leaf)) for path, leaf in leaves]
     paths = [path for path, _leaf in leaves]
     if len(set(paths)) != len(paths):
-        # The whole leaf list goes into the outcome, so a change to any leaf
-        # still changes what is recorded, not only the repeated paths.
         repeated = sorted({repr(path) for path in paths if paths.count(path) > 1})
-        listed = [(path, canonical(leaf)) for path, leaf in leaves]
         raise RepeatedWalkPath(f"{', '.join(repeated)} in {listed!r}")
+
+    # Siblings like ('a', 'b') and ('a', 'c') are fine; ('a',) next to
+    # ('a', 'b') is not, in either order, since one would overwrite the other.
+    known_paths = set(paths)
+    overlapping = sorted(
+        repr(path)
+        for path in paths
+        if any(path[:depth] in known_paths for depth in range(len(path)))
+    )
+    if overlapping:
+        raise OverlappingWalkPath(f"{', '.join(overlapping)} in {listed!r}")
 
     if len(leaves) == 1 and leaves[0][0] == ():
         return _leaf_in_walk_shape(leaves[0][1])
@@ -300,12 +320,17 @@ def rebuild_from_walk(leaves: list[tuple[tuple[Any, ...], Any]], shape: Any) -> 
     root = _new_container(shape)
     for path, leaf in leaves:
         container, guide = root, shape
-        for step in path[:-1]:
+        for depth, step in enumerate(path):
+            # A position is a dict key here, and 0.0 or True would land on 0.
+            if isinstance(container, PositionedSequence) and type(step) is not int:
+                raise WalkStepNotAnIndex(f"{path[: depth + 1]!r} in {listed!r}")
+            if depth == len(path) - 1:
+                container[step] = _leaf_in_walk_shape(leaf)
+                break
             guide = _guide_child(guide, step)
             if step not in container:
                 container[step] = _new_container(guide)
             container = container[step]
-        container[path[-1]] = _leaf_in_walk_shape(leaf)
 
     return root
 
@@ -668,6 +693,8 @@ CURATED: dict[str, str] = {
     "duplicates": "a: 1\nb: 2\na: 3\n",
     "duplicates_nested": "m: {a: 1, a: 2}\n",
     "duplicates_folded": "1: a\n1.0: b\n",
+    "duplicate_replaces_collection": "a: {b: 1}\na: 2\n",
+    "duplicate_replaces_scalar": "a: 2\na: {b: 1}\n",
     # Streams and roots.
     "multi_document": "a: 1\n---\nb: [2]\n---\n- 3\n",
     "multi_document_empty_middle": "a: 1\n---\n---\nb: 2\n",
@@ -832,8 +859,11 @@ _CURATED_CUSTOM_TAGS = (
     "curated:tagged_scalars",
 )
 # Keys that walk() lists more than once: repeated in the source, or distinct
-# scalars that load as one Python key.
+# scalars that load as one Python key. A repeated key whose values differ in
+# kind shows up as one leaf on the way to another.
 _CURATED_REPEATED_KEYS = (
+    "curated:duplicate_replaces_collection",
+    "curated:duplicate_replaces_scalar",
     "curated:duplicates",
     "curated:duplicates_folded",
     "curated:duplicates_nested",
@@ -980,15 +1010,26 @@ for _key, _entry in RECORD.items():
 _FRESH_RECORD: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
 
 
+def _preview(outcome: Outcome) -> str:
+    """The start of an outcome's reading, enough to see what changed in a diff."""
+    shown = outcome.describe()
+    return shown if len(shown) <= 160 else shown[:157] + "..."
+
+
 def _record_entry(
-    option_name: str, input_key: str, path: str, got: Outcome
+    option_name: str, input_key: str, path: str, mismatch: Mismatch
 ) -> dict[str, Any]:
-    """One record entry: the causes, the fingerprint and a readable preview."""
-    preview = got.describe()
+    """One record entry: the causes, and fingerprints of both sides of the mismatch.
+
+    Pinning the expected side as well means a change to the reference fails
+    too, even when the disagreeing path itself still produces the same.
+    """
     return {
         "disagreements": causes_of(option_name, input_key, path),
-        "digest": got.digest(),
-        "outcome": preview if len(preview) <= 160 else preview[:157] + "...",
+        "digest": mismatch.got.digest(),
+        "outcome": _preview(mismatch.got),
+        "expected_digest": mismatch.expected.digest(),
+        "expected": _preview(mismatch.expected),
     }
 
 
@@ -1077,7 +1118,7 @@ def _assert_paths_agree(
         }
         assert not unexplained, f"paths disagree with no known cause: {unexplained}"
         _FRESH_RECORD[(option_name, input_key)] = {
-            path: _record_entry(option_name, input_key, path, mismatch.got)
+            path: _record_entry(option_name, input_key, path, mismatch)
             for path, mismatch in mismatches.items()
         }
         return
@@ -1090,9 +1131,16 @@ def _assert_paths_agree(
     }
     stale = sorted(path for path in recorded if path not in mismatches)
     changed = {
-        path: f"now {mismatch.got.describe()}; recorded {recorded[path]['outcome']}"
+        path: (
+            f"now {mismatch} ; recorded got {recorded[path]['outcome']}, "
+            f"expected {recorded[path]['expected']}"
+        )
         for path, mismatch in mismatches.items()
-        if path in recorded and mismatch.got.digest() != recorded[path]["digest"]
+        if path in recorded
+        and (
+            mismatch.got.digest() != recorded[path]["digest"]
+            or mismatch.expected.digest() != recorded[path]["expected_digest"]
+        )
     }
     assert not unexplained, f"paths disagree: {unexplained}"
     assert not stale, f"recorded disagreements now agree, regenerate: {stale}"
@@ -1128,9 +1176,16 @@ def test_record_and_rules_name_only_real_inputs_paths_and_options() -> None:
     """Every input, path and option set the rules and the record name exists."""
     named = {key.split(" | ")[1] for key in RECORD}
     named |= {input_key for entry in KNOWN_DISAGREEMENTS for input_key in entry.inputs}
+
+    unknown_prefix = sorted(
+        key for key in named if not key.startswith(("curated:", "suite:"))
+    )
+    assert not unknown_prefix, f"inputs with an unknown prefix: {unknown_prefix}"
+
     curated = {f"curated:{name}" for name in CURATED}
     assert not {key for key in named if key.startswith("curated:")} - curated
 
+    # Without the submodule there is nothing to check suite ids against.
     if SUITE_CASES:
         suite = {f"suite:{case_id}" for case_id in SUITE_CASES}
         assert not {key for key in named if key.startswith("suite:")} - suite
@@ -1143,6 +1198,17 @@ def test_record_and_rules_name_only_real_inputs_paths_and_options() -> None:
         assert entry.disagreement in DISAGREEMENTS
         assert set(entry.paths) <= set(PATHS), entry
         assert set(entry.options) <= set(OPTION_SETS), entry
+
+
+@pytest.mark.skipif(UPDATING_RECORD, reason="the record is being regenerated")
+def test_record_names_the_causes_the_rules_give() -> None:
+    """Each recorded disagreement carries exactly the D-numbers the rules give it now."""
+    drifted = {
+        key: (entry["disagreements"], causes_of(*key.split(" | ")))
+        for key, entry in RECORD.items()
+        if entry["disagreements"] != causes_of(*key.split(" | "))
+    }
+    assert not drifted, f"recorded causes differ from the rules, regenerate: {drifted}"
 
 
 # -- Targeted disagreements --------------------------------------------------

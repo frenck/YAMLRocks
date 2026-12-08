@@ -59,7 +59,7 @@ jobs:
         # reproducible across CI. Bump this deliberately.
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: cargo-llvm-cov@0.8.7
+          tool: cargo-llvm-cov@0.9.4
       - name: 🏗 Set up coverage environment
         # show-env emits shell `export KEY='VALUE'` lines. Drop the `export `
         # prefix and the surrounding single quotes so the raw values persist

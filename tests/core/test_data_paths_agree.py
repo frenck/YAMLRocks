@@ -169,14 +169,18 @@ def _collect_yamlrocks_log() -> Iterator[list[str]]:
     """Capture the ``yamlrocks`` log (duplicate-key warnings) without echoing it."""
     logger = logging.getLogger("yamlrocks")
     collector = _LogCollector()
-    propagate = logger.propagate
+    propagate, level = logger.propagate, logger.level
     logger.addHandler(collector)
     logger.propagate = False
+    # A stricter level set from outside (like pytest --log-level=ERROR) would
+    # drop the warnings before the collector sees them.
+    logger.setLevel(logging.WARNING)
     try:
         yield collector.messages
     finally:
         logger.removeHandler(collector)
         logger.propagate = propagate
+        logger.setLevel(level)
 
 
 def run_path(produce: Callable[[], Any], scrub: str = "") -> Outcome:
@@ -284,8 +288,11 @@ def rebuild_from_walk(leaves: list[tuple[tuple[Any, ...], Any]], shape: Any) -> 
     """
     paths = [path for path, _leaf in leaves]
     if len(set(paths)) != len(paths):
+        # The whole leaf list goes into the outcome, so a change to any leaf
+        # still changes what is recorded, not only the repeated paths.
         repeated = sorted({repr(path) for path in paths if paths.count(path) > 1})
-        raise RepeatedWalkPath(", ".join(repeated))
+        listed = [(path, canonical(leaf)) for path, leaf in leaves]
+        raise RepeatedWalkPath(f"{', '.join(repeated)} in {listed!r}")
 
     if len(leaves) == 1 and leaves[0][0] == ():
         return _leaf_in_walk_shape(leaves[0][1])
@@ -520,8 +527,16 @@ def _loads_all_first_expected(refs: References) -> Outcome | None:
     """``loads``, except where it rejects a stream ``loads_all`` reads."""
 
     # OPT_PYYAML_COMPAT makes ``loads`` reject a second document on purpose
-    # (like ``safe_load``), while ``loads_all`` reads them all.
-    if refs.first.error and not refs.stream.error:
+    # (like ``safe_load``), while ``loads_all`` reads them all. Any other
+    # error against a stream that loads is a disagreement to report.
+    rejects_second_document = (
+        refs.first.error is not None
+        and refs.first.error.startswith(
+            "YAMLRocksParseError: expected a single document in the stream"
+        )
+        and (refs.document_count or 0) > 1
+    )
+    if rejects_second_document:
         return None
     return refs.first
 

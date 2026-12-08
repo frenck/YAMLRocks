@@ -66,22 +66,22 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "dc95c99a43302856",
-    "outcome": "raised RepeatedWalkPath: ('a',)"
+    "digest": "3ce63c7e77a266f3",
+    "outcome": "raised RepeatedWalkPath: ('a',) in [(('a',), ('int', 1)), (('b',), ('int', 2)), (('a',), ('int', 3))]"
   },
   "annotate_numbers | curated:duplicates_folded | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "1b54f8e27f69c61d",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b'))]"
   },
   "annotate_numbers | curated:duplicates_nested | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "486cd0c452134ae3",
-    "outcome": "raised RepeatedWalkPath: ('m', 'a')"
+    "digest": "45712b32effa52d1",
+    "outcome": "raised RepeatedWalkPath: ('m', 'a') in [(('m', 'a'), ('int', 1)), (('m', 'a'), ('int', 2))]"
   },
   "annotate_numbers | curated:empty_key | walk()": {
     "disagreements": [
@@ -115,29 +115,29 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "c0b21136d486780e",
-    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,)"
+    "digest": "dbef5ed858aa944c",
+    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b'))]"
   },
   "annotate_numbers | curated:key_fold_bool_and_int | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "e8f1980a285dd871",
-    "outcome": "raised RepeatedWalkPath: (1,), (True,)"
+    "digest": "6bc7d8f81902f54f",
+    "outcome": "raised RepeatedWalkPath: (1,), (True,) in [((True,), ('str', 'a')), ((1,), ('str', 'b'))]"
   },
   "annotate_numbers | curated:key_fold_null | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "f496352f8d8f0214",
-    "outcome": "raised RepeatedWalkPath: (None,)"
+    "digest": "f0908605721ca4c2",
+    "outcome": "raised RepeatedWalkPath: (None,) in [((None,), ('str', 'a')), ((None,), ('str', 'b'))]"
   },
   "annotate_numbers | curated:key_fold_numbers | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "94e442aeb9e320d5",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b')), ((1,), ('str', 'c'))]"
   },
   "annotate_numbers | curated:merge_after_own_key | walk()": {
     "disagreements": [
@@ -843,22 +843,22 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "dc95c99a43302856",
-    "outcome": "raised RepeatedWalkPath: ('a',)"
+    "digest": "3ce63c7e77a266f3",
+    "outcome": "raised RepeatedWalkPath: ('a',) in [(('a',), ('int', 1)), (('b',), ('int', 2)), (('a',), ('int', 3))]"
   },
   "default | curated:duplicates_folded | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "1b54f8e27f69c61d",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b'))]"
   },
   "default | curated:duplicates_nested | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "486cd0c452134ae3",
-    "outcome": "raised RepeatedWalkPath: ('m', 'a')"
+    "digest": "45712b32effa52d1",
+    "outcome": "raised RepeatedWalkPath: ('m', 'a') in [(('m', 'a'), ('int', 1)), (('m', 'a'), ('int', 2))]"
   },
   "default | curated:empty_key | walk()": {
     "disagreements": [
@@ -892,29 +892,29 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "c0b21136d486780e",
-    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,)"
+    "digest": "dbef5ed858aa944c",
+    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b'))]"
   },
   "default | curated:key_fold_bool_and_int | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "e8f1980a285dd871",
-    "outcome": "raised RepeatedWalkPath: (1,), (True,)"
+    "digest": "6bc7d8f81902f54f",
+    "outcome": "raised RepeatedWalkPath: (1,), (True,) in [((True,), ('str', 'a')), ((1,), ('str', 'b'))]"
   },
   "default | curated:key_fold_null | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "f496352f8d8f0214",
-    "outcome": "raised RepeatedWalkPath: (None,)"
+    "digest": "f0908605721ca4c2",
+    "outcome": "raised RepeatedWalkPath: (None,) in [((None,), ('str', 'a')), ((None,), ('str', 'b'))]"
   },
   "default | curated:key_fold_numbers | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "94e442aeb9e320d5",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b')), ((1,), ('str', 'c'))]"
   },
   "default | curated:merge_after_own_key | walk()": {
     "disagreements": [
@@ -1648,8 +1648,8 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "c0b21136d486780e",
-    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,)"
+    "digest": "dbef5ed858aa944c",
+    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b'))]"
   },
   "duplicate_keys_error | curated:merge_after_own_key | walk()": {
     "disagreements": [
@@ -2334,22 +2334,22 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "6b5f54cd97767ee2",
-    "outcome": "raised RepeatedWalkPath: ('a',) log=[\"duplicate mapping key 'a' at line 3, column 1; keeping the last value\"]"
+    "digest": "955aba0936a57fbd",
+    "outcome": "raised RepeatedWalkPath: ('a',) in [(('a',), ('int', 1)), (('b',), ('int', 2)), (('a',), ('int', 3))] log=[\"duplicate mapping key 'a' at line 3, column 1; ke..."
   },
   "duplicate_keys_warn | curated:duplicates_folded | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "d95869f63d3306de",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) log=[\"duplicate mapping key '1.0' at line 2, column 1; keeping the last value\"]"
+    "digest": "71715fa383d50380",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b'))] log=[\"duplicate mapping key '1.0' at line 2, column 1; keeping the la..."
   },
   "duplicate_keys_warn | curated:duplicates_nested | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "939bcf77fcfcaa05",
-    "outcome": "raised RepeatedWalkPath: ('m', 'a') log=[\"duplicate mapping key 'a' at line 1, column 11; keeping the last value\"]"
+    "digest": "335c0b0ab5d4853f",
+    "outcome": "raised RepeatedWalkPath: ('m', 'a') in [(('m', 'a'), ('int', 1)), (('m', 'a'), ('int', 2))] log=[\"duplicate mapping key 'a' at line 1, column 11; keeping the..."
   },
   "duplicate_keys_warn | curated:empty_key | walk()": {
     "disagreements": [
@@ -2383,29 +2383,29 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "c0b21136d486780e",
-    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,)"
+    "digest": "dbef5ed858aa944c",
+    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b'))]"
   },
   "duplicate_keys_warn | curated:key_fold_bool_and_int | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "1c38a3e44db43e41",
-    "outcome": "raised RepeatedWalkPath: (1,), (True,) log=[\"duplicate mapping key '1' at line 2, column 1; keeping the last value\"]"
+    "digest": "df5716f5b510a8f1",
+    "outcome": "raised RepeatedWalkPath: (1,), (True,) in [((True,), ('str', 'a')), ((1,), ('str', 'b'))] log=[\"duplicate mapping key '1' at line 2, column 1; keeping the la..."
   },
   "duplicate_keys_warn | curated:key_fold_null | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "503e2e7a9cbe4f85",
-    "outcome": "raised RepeatedWalkPath: (None,) log=[\"duplicate mapping key 'null' at line 2, column 1; keeping the last value\"]"
+    "digest": "61e549d6aa6fd789",
+    "outcome": "raised RepeatedWalkPath: (None,) in [((None,), ('str', 'a')), ((None,), ('str', 'b'))] log=[\"duplicate mapping key 'null' at line 2, column 1; keeping the la..."
   },
   "duplicate_keys_warn | curated:key_fold_numbers | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "8c7d4d2b340506ec",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) log=[\"duplicate mapping key '1.0' at line 2, column 1; keeping the last value\", \"duplicate mapping key '1' at line 3, c..."
+    "digest": "b815b878e248c757",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b')), ((1,), ('str', 'c'))] log=[\"duplicate mapping key '1.0' at line 2, co..."
   },
   "duplicate_keys_warn | curated:merge_after_own_key | walk()": {
     "disagreements": [
@@ -3111,22 +3111,22 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "dc95c99a43302856",
-    "outcome": "raised RepeatedWalkPath: ('a',)"
+    "digest": "3ce63c7e77a266f3",
+    "outcome": "raised RepeatedWalkPath: ('a',) in [(('a',), ('int', 1)), (('b',), ('int', 2)), (('a',), ('int', 3))]"
   },
   "passthrough_tag | curated:duplicates_folded | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "1b54f8e27f69c61d",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b'))]"
   },
   "passthrough_tag | curated:duplicates_nested | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "486cd0c452134ae3",
-    "outcome": "raised RepeatedWalkPath: ('m', 'a')"
+    "digest": "45712b32effa52d1",
+    "outcome": "raised RepeatedWalkPath: ('m', 'a') in [(('m', 'a'), ('int', 1)), (('m', 'a'), ('int', 2))]"
   },
   "passthrough_tag | curated:empty_key | walk()": {
     "disagreements": [
@@ -3160,29 +3160,29 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "c0b21136d486780e",
-    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,)"
+    "digest": "dbef5ed858aa944c",
+    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b'))]"
   },
   "passthrough_tag | curated:key_fold_bool_and_int | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "e8f1980a285dd871",
-    "outcome": "raised RepeatedWalkPath: (1,), (True,)"
+    "digest": "6bc7d8f81902f54f",
+    "outcome": "raised RepeatedWalkPath: (1,), (True,) in [((True,), ('str', 'a')), ((1,), ('str', 'b'))]"
   },
   "passthrough_tag | curated:key_fold_null | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "f496352f8d8f0214",
-    "outcome": "raised RepeatedWalkPath: (None,)"
+    "digest": "f0908605721ca4c2",
+    "outcome": "raised RepeatedWalkPath: (None,) in [((None,), ('str', 'a')), ((None,), ('str', 'b'))]"
   },
   "passthrough_tag | curated:key_fold_numbers | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "94e442aeb9e320d5",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b')), ((1,), ('str', 'c'))]"
   },
   "passthrough_tag | curated:merge_after_own_key | walk()": {
     "disagreements": [
@@ -4794,22 +4794,22 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "dc95c99a43302856",
-    "outcome": "raised RepeatedWalkPath: ('a',)"
+    "digest": "3ce63c7e77a266f3",
+    "outcome": "raised RepeatedWalkPath: ('a',) in [(('a',), ('int', 1)), (('b',), ('int', 2)), (('a',), ('int', 3))]"
   },
   "pyyaml_compat | curated:duplicates_folded | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "1b54f8e27f69c61d",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b'))]"
   },
   "pyyaml_compat | curated:duplicates_nested | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "486cd0c452134ae3",
-    "outcome": "raised RepeatedWalkPath: ('m', 'a')"
+    "digest": "45712b32effa52d1",
+    "outcome": "raised RepeatedWalkPath: ('m', 'a') in [(('m', 'a'), ('int', 1)), (('m', 'a'), ('int', 2))]"
   },
   "pyyaml_compat | curated:empty_key | walk()": {
     "disagreements": [
@@ -4843,36 +4843,36 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "c0b21136d486780e",
-    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,)"
+    "digest": "dbef5ed858aa944c",
+    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b'))]"
   },
   "pyyaml_compat | curated:key_fold_1_1_bools | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "14bc68e2037adee9",
-    "outcome": "raised RepeatedWalkPath: (True,)"
+    "digest": "8100dc21ddfe5b8b",
+    "outcome": "raised RepeatedWalkPath: (True,) in [((True,), ('str', 'a')), ((True,), ('str', 'b')), ((True,), ('str', 'c'))]"
   },
   "pyyaml_compat | curated:key_fold_bool_and_int | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "e8f1980a285dd871",
-    "outcome": "raised RepeatedWalkPath: (1,), (True,)"
+    "digest": "6bc7d8f81902f54f",
+    "outcome": "raised RepeatedWalkPath: (1,), (True,) in [((True,), ('str', 'a')), ((1,), ('str', 'b'))]"
   },
   "pyyaml_compat | curated:key_fold_null | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "f496352f8d8f0214",
-    "outcome": "raised RepeatedWalkPath: (None,)"
+    "digest": "f0908605721ca4c2",
+    "outcome": "raised RepeatedWalkPath: (None,) in [((None,), ('str', 'a')), ((None,), ('str', 'b'))]"
   },
   "pyyaml_compat | curated:key_fold_numbers | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "94e442aeb9e320d5",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b')), ((1,), ('str', 'c'))]"
   },
   "pyyaml_compat | curated:merge_after_own_key | walk()": {
     "disagreements": [
@@ -5754,22 +5754,22 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "dc95c99a43302856",
-    "outcome": "raised RepeatedWalkPath: ('a',)"
+    "digest": "3ce63c7e77a266f3",
+    "outcome": "raised RepeatedWalkPath: ('a',) in [(('a',), ('int', 1)), (('b',), ('int', 2)), (('a',), ('int', 3))]"
   },
   "reject_complex_keys | curated:duplicates_folded | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "1b54f8e27f69c61d",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b'))]"
   },
   "reject_complex_keys | curated:duplicates_nested | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "486cd0c452134ae3",
-    "outcome": "raised RepeatedWalkPath: ('m', 'a')"
+    "digest": "45712b32effa52d1",
+    "outcome": "raised RepeatedWalkPath: ('m', 'a') in [(('m', 'a'), ('int', 1)), (('m', 'a'), ('int', 2))]"
   },
   "reject_complex_keys | curated:empty_key | walk()": {
     "disagreements": [
@@ -5803,29 +5803,29 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "c0b21136d486780e",
-    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,)"
+    "digest": "dbef5ed858aa944c",
+    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b'))]"
   },
   "reject_complex_keys | curated:key_fold_bool_and_int | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "e8f1980a285dd871",
-    "outcome": "raised RepeatedWalkPath: (1,), (True,)"
+    "digest": "6bc7d8f81902f54f",
+    "outcome": "raised RepeatedWalkPath: (1,), (True,) in [((True,), ('str', 'a')), ((1,), ('str', 'b'))]"
   },
   "reject_complex_keys | curated:key_fold_null | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "f496352f8d8f0214",
-    "outcome": "raised RepeatedWalkPath: (None,)"
+    "digest": "f0908605721ca4c2",
+    "outcome": "raised RepeatedWalkPath: (None,) in [((None,), ('str', 'a')), ((None,), ('str', 'b'))]"
   },
   "reject_complex_keys | curated:key_fold_numbers | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "94e442aeb9e320d5",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b')), ((1,), ('str', 'c'))]"
   },
   "reject_complex_keys | curated:merge_after_own_key | walk()": {
     "disagreements": [
@@ -7236,22 +7236,22 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "dc95c99a43302856",
-    "outcome": "raised RepeatedWalkPath: ('a',)"
+    "digest": "3ce63c7e77a266f3",
+    "outcome": "raised RepeatedWalkPath: ('a',) in [(('a',), ('int', 1)), (('b',), ('int', 2)), (('a',), ('int', 3))]"
   },
   "tag_handler | curated:duplicates_folded | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "1b54f8e27f69c61d",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b'))]"
   },
   "tag_handler | curated:duplicates_nested | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "486cd0c452134ae3",
-    "outcome": "raised RepeatedWalkPath: ('m', 'a')"
+    "digest": "45712b32effa52d1",
+    "outcome": "raised RepeatedWalkPath: ('m', 'a') in [(('m', 'a'), ('int', 1)), (('m', 'a'), ('int', 2))]"
   },
   "tag_handler | curated:empty_key | walk()": {
     "disagreements": [
@@ -7285,29 +7285,29 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "c0b21136d486780e",
-    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,)"
+    "digest": "dbef5ed858aa944c",
+    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b'))]"
   },
   "tag_handler | curated:key_fold_bool_and_int | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "e8f1980a285dd871",
-    "outcome": "raised RepeatedWalkPath: (1,), (True,)"
+    "digest": "6bc7d8f81902f54f",
+    "outcome": "raised RepeatedWalkPath: (1,), (True,) in [((True,), ('str', 'a')), ((1,), ('str', 'b'))]"
   },
   "tag_handler | curated:key_fold_null | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "f496352f8d8f0214",
-    "outcome": "raised RepeatedWalkPath: (None,)"
+    "digest": "f0908605721ca4c2",
+    "outcome": "raised RepeatedWalkPath: (None,) in [((None,), ('str', 'a')), ((None,), ('str', 'b'))]"
   },
   "tag_handler | curated:key_fold_numbers | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "94e442aeb9e320d5",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b')), ((1,), ('str', 'c'))]"
   },
   "tag_handler | curated:merge_after_own_key | walk()": {
     "disagreements": [
@@ -8841,22 +8841,22 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "dc95c99a43302856",
-    "outcome": "raised RepeatedWalkPath: ('a',)"
+    "digest": "3ce63c7e77a266f3",
+    "outcome": "raised RepeatedWalkPath: ('a',) in [(('a',), ('int', 1)), (('b',), ('int', 2)), (('a',), ('int', 3))]"
   },
   "tags_registry | curated:duplicates_folded | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "1b54f8e27f69c61d",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b'))]"
   },
   "tags_registry | curated:duplicates_nested | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "486cd0c452134ae3",
-    "outcome": "raised RepeatedWalkPath: ('m', 'a')"
+    "digest": "45712b32effa52d1",
+    "outcome": "raised RepeatedWalkPath: ('m', 'a') in [(('m', 'a'), ('int', 1)), (('m', 'a'), ('int', 2))]"
   },
   "tags_registry | curated:empty_key | walk()": {
     "disagreements": [
@@ -8890,29 +8890,29 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "c0b21136d486780e",
-    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,)"
+    "digest": "dbef5ed858aa944c",
+    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b'))]"
   },
   "tags_registry | curated:key_fold_bool_and_int | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "e8f1980a285dd871",
-    "outcome": "raised RepeatedWalkPath: (1,), (True,)"
+    "digest": "6bc7d8f81902f54f",
+    "outcome": "raised RepeatedWalkPath: (1,), (True,) in [((True,), ('str', 'a')), ((1,), ('str', 'b'))]"
   },
   "tags_registry | curated:key_fold_null | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "f496352f8d8f0214",
-    "outcome": "raised RepeatedWalkPath: (None,)"
+    "digest": "f0908605721ca4c2",
+    "outcome": "raised RepeatedWalkPath: (None,) in [((None,), ('str', 'a')), ((None,), ('str', 'b'))]"
   },
   "tags_registry | curated:key_fold_numbers | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "94e442aeb9e320d5",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b')), ((1,), ('str', 'c'))]"
   },
   "tags_registry | curated:merge_after_own_key | walk()": {
     "disagreements": [
@@ -9858,22 +9858,22 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "dc95c99a43302856",
-    "outcome": "raised RepeatedWalkPath: ('a',)"
+    "digest": "3ce63c7e77a266f3",
+    "outcome": "raised RepeatedWalkPath: ('a',) in [(('a',), ('int', 1)), (('b',), ('int', 2)), (('a',), ('int', 3))]"
   },
   "timestamps | curated:duplicates_folded | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "1b54f8e27f69c61d",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b'))]"
   },
   "timestamps | curated:duplicates_nested | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "486cd0c452134ae3",
-    "outcome": "raised RepeatedWalkPath: ('m', 'a')"
+    "digest": "45712b32effa52d1",
+    "outcome": "raised RepeatedWalkPath: ('m', 'a') in [(('m', 'a'), ('int', 1)), (('m', 'a'), ('int', 2))]"
   },
   "timestamps | curated:empty_key | walk()": {
     "disagreements": [
@@ -9907,29 +9907,29 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "c0b21136d486780e",
-    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,)"
+    "digest": "dbef5ed858aa944c",
+    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b'))]"
   },
   "timestamps | curated:key_fold_bool_and_int | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "e8f1980a285dd871",
-    "outcome": "raised RepeatedWalkPath: (1,), (True,)"
+    "digest": "6bc7d8f81902f54f",
+    "outcome": "raised RepeatedWalkPath: (1,), (True,) in [((True,), ('str', 'a')), ((1,), ('str', 'b'))]"
   },
   "timestamps | curated:key_fold_null | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "f496352f8d8f0214",
-    "outcome": "raised RepeatedWalkPath: (None,)"
+    "digest": "f0908605721ca4c2",
+    "outcome": "raised RepeatedWalkPath: (None,) in [((None,), ('str', 'a')), ((None,), ('str', 'b'))]"
   },
   "timestamps | curated:key_fold_numbers | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "94e442aeb9e320d5",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b')), ((1,), ('str', 'c'))]"
   },
   "timestamps | curated:merge_after_own_key | walk()": {
     "disagreements": [
@@ -10810,22 +10810,22 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "dc95c99a43302856",
-    "outcome": "raised RepeatedWalkPath: ('a',)"
+    "digest": "3ce63c7e77a266f3",
+    "outcome": "raised RepeatedWalkPath: ('a',) in [(('a',), ('int', 1)), (('b',), ('int', 2)), (('a',), ('int', 3))]"
   },
   "yaml_1_1 | curated:duplicates_folded | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "1b54f8e27f69c61d",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b'))]"
   },
   "yaml_1_1 | curated:duplicates_nested | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "486cd0c452134ae3",
-    "outcome": "raised RepeatedWalkPath: ('m', 'a')"
+    "digest": "45712b32effa52d1",
+    "outcome": "raised RepeatedWalkPath: ('m', 'a') in [(('m', 'a'), ('int', 1)), (('m', 'a'), ('int', 2))]"
   },
   "yaml_1_1 | curated:empty_key | walk()": {
     "disagreements": [
@@ -10859,36 +10859,36 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "c0b21136d486780e",
-    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,)"
+    "digest": "dbef5ed858aa944c",
+    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b'))]"
   },
   "yaml_1_1 | curated:key_fold_1_1_bools | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "14bc68e2037adee9",
-    "outcome": "raised RepeatedWalkPath: (True,)"
+    "digest": "8100dc21ddfe5b8b",
+    "outcome": "raised RepeatedWalkPath: (True,) in [((True,), ('str', 'a')), ((True,), ('str', 'b')), ((True,), ('str', 'c'))]"
   },
   "yaml_1_1 | curated:key_fold_bool_and_int | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "e8f1980a285dd871",
-    "outcome": "raised RepeatedWalkPath: (1,), (True,)"
+    "digest": "6bc7d8f81902f54f",
+    "outcome": "raised RepeatedWalkPath: (1,), (True,) in [((True,), ('str', 'a')), ((1,), ('str', 'b'))]"
   },
   "yaml_1_1 | curated:key_fold_null | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "f496352f8d8f0214",
-    "outcome": "raised RepeatedWalkPath: (None,)"
+    "digest": "f0908605721ca4c2",
+    "outcome": "raised RepeatedWalkPath: (None,) in [((None,), ('str', 'a')), ((None,), ('str', 'b'))]"
   },
   "yaml_1_1 | curated:key_fold_numbers | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "94e442aeb9e320d5",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b')), ((1,), ('str', 'c'))]"
   },
   "yaml_1_1 | curated:merge_after_own_key | walk()": {
     "disagreements": [
@@ -11594,22 +11594,22 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "dc95c99a43302856",
-    "outcome": "raised RepeatedWalkPath: ('a',)"
+    "digest": "3ce63c7e77a266f3",
+    "outcome": "raised RepeatedWalkPath: ('a',) in [(('a',), ('int', 1)), (('b',), ('int', 2)), (('a',), ('int', 3))]"
   },
   "yaml_1_1_timestamps | curated:duplicates_folded | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "1b54f8e27f69c61d",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b'))]"
   },
   "yaml_1_1_timestamps | curated:duplicates_nested | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "486cd0c452134ae3",
-    "outcome": "raised RepeatedWalkPath: ('m', 'a')"
+    "digest": "45712b32effa52d1",
+    "outcome": "raised RepeatedWalkPath: ('m', 'a') in [(('m', 'a'), ('int', 1)), (('m', 'a'), ('int', 2))]"
   },
   "yaml_1_1_timestamps | curated:empty_key | walk()": {
     "disagreements": [
@@ -11643,36 +11643,36 @@
     "disagreements": [
       "D5"
     ],
-    "digest": "c0b21136d486780e",
-    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,)"
+    "digest": "dbef5ed858aa944c",
+    "outcome": "raised RepeatedWalkPath: (9.223372036854776e+18,), (9223372036854775808,) in [((9.223372036854776e+18,), ('str', 'a')), ((9223372036854775808,), ('str', 'b'))]"
   },
   "yaml_1_1_timestamps | curated:key_fold_1_1_bools | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "14bc68e2037adee9",
-    "outcome": "raised RepeatedWalkPath: (True,)"
+    "digest": "8100dc21ddfe5b8b",
+    "outcome": "raised RepeatedWalkPath: (True,) in [((True,), ('str', 'a')), ((True,), ('str', 'b')), ((True,), ('str', 'c'))]"
   },
   "yaml_1_1_timestamps | curated:key_fold_bool_and_int | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "e8f1980a285dd871",
-    "outcome": "raised RepeatedWalkPath: (1,), (True,)"
+    "digest": "6bc7d8f81902f54f",
+    "outcome": "raised RepeatedWalkPath: (1,), (True,) in [((True,), ('str', 'a')), ((1,), ('str', 'b'))]"
   },
   "yaml_1_1_timestamps | curated:key_fold_null | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "f496352f8d8f0214",
-    "outcome": "raised RepeatedWalkPath: (None,)"
+    "digest": "f0908605721ca4c2",
+    "outcome": "raised RepeatedWalkPath: (None,) in [((None,), ('str', 'a')), ((None,), ('str', 'b'))]"
   },
   "yaml_1_1_timestamps | curated:key_fold_numbers | walk()": {
     "disagreements": [
       "D5"
     ],
-    "digest": "270892774e39e9e7",
-    "outcome": "raised RepeatedWalkPath: (1,), (1.0,)"
+    "digest": "94e442aeb9e320d5",
+    "outcome": "raised RepeatedWalkPath: (1,), (1.0,) in [((1,), ('str', 'a')), ((1.0,), ('str', 'b')), ((1,), ('str', 'c'))]"
   },
   "yaml_1_1_timestamps | curated:merge_after_own_key | walk()": {
     "disagreements": [

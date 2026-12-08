@@ -1,11 +1,10 @@
 //! YAML merge-key (`<<`) resolution for the fast decode path.
 
 use std::borrow::Cow;
-use std::collections::hash_map::Entry;
-use std::collections::HashMap;
 
 use super::key_signature::{KeySignature, KeySignatures};
 use super::{HandledTags, Shared, Value};
+use crate::merge_plan::{merge_mapping, MergeSource, MergeTree};
 use crate::scalar_key::KeyEquality;
 
 /// The resolved tag of a YAML merge key. A *plain* `<<` scalar resolves to this
@@ -32,9 +31,8 @@ fn literal_merge_key() -> Value<'static> {
     Value::String(Cow::Borrowed("<<"))
 }
 
-/// Where each key of a mapping being merged sits in it, by its
-/// [`KeySignature`], so membership is O(1) rather than a linear scan (a single
-/// `<<` over a large mapping was otherwise quadratic).
+/// A `Value` tree as a merge reads it (see [`crate::merge_plan`]). The merge
+/// moves the nodes it keeps and frees the rest.
 ///
 /// Keys compare as the duplicate-key check compares them, through
 /// [`KeySignatures`]: as Python's `dict` will, since the mapping becomes one.
@@ -45,26 +43,68 @@ fn literal_merge_key() -> Value<'static> {
 /// A custom tag nothing handles is transparent, so `!t a` and `a` are one key,
 /// as they are once the mapping is a `dict`. A handled tag stays part of the
 /// key, and what it tags compares by type and value, before its handler runs.
-struct KeyIndex<'i, 'h> {
+struct ValueTree<'i, 'h> {
     handled: HandledTags<'h>,
     signatures: KeySignatures<'i>,
-    /// The position in the merged mapping of each key placed so far.
-    slots: HashMap<KeySignature, usize, ahash::RandomState>,
 }
 
-impl<'i, 'h> KeyIndex<'i, 'h> {
-    fn new(handled: HandledTags<'h>) -> Self {
-        Self {
-            handled,
-            signatures: KeySignatures::default(),
-            slots: HashMap::default(),
+impl<'i> MergeTree for ValueTree<'i, '_> {
+    type Node = Value<'i>;
+    type Entries = Vec<(Value<'i>, Value<'i>)>;
+    type Place = ();
+
+    fn is_merge_key(&self, key: &Value<'i>) -> bool {
+        is_merge_key(key)
+    }
+
+    fn sign(&mut self, key: &Value<'i>) -> KeySignature {
+        self.signatures
+            .value(key, self.handled, KeyEquality::Python)
+    }
+
+    /// A mapping merges by its pairs, already merged themselves (the walk
+    /// merges a value before the mapping holding it). An alias merges as the
+    /// node it names, its pairs moved out or copied as the merge takes them.
+    /// A custom tag nothing handles is transparent; a source under a
+    /// `handled` tag stays under `<<` for the caller's handler.
+    fn source(&mut self, mut value: Value<'i>) -> MergeSource<Value<'i>, Self::Entries, ()> {
+        loop {
+            value = match value {
+                Value::Shared(shared) => Shared::into_value(shared),
+                Value::Tagged(tag, inner) if self.handled.is_transparent(&tag) => *inner,
+                Value::Mapping(pairs) => return MergeSource::Mapping(pairs),
+                Value::Sequence(items) => return MergeSource::List { items, place: () },
+                Value::Null => return MergeSource::Nothing,
+                other => return MergeSource::Unmergeable(other),
+            };
         }
     }
 
-    /// The signature of the mapping key `key`.
-    fn signature(&mut self, key: &Value<'i>) -> KeySignature {
-        self.signatures
-            .value(key, self.handled, KeyEquality::Python)
+    fn literal_merge_key(&mut self, _merge_key: &Value<'i>) -> Value<'i> {
+        literal_merge_key()
+    }
+
+    fn leftover_list(&mut self, items: Vec<Value<'i>>, _place: ()) -> Value<'i> {
+        Value::Sequence(items)
+    }
+
+    /// Nothing is merged here: the leftovers are deferred (a custom tag the
+    /// host resolves), so they are only gathered for the host to apply its
+    /// own merge semantics over the list, every value instead of just one.
+    fn join_leftovers(&mut self, kept: &mut Value<'i>, more: Value<'i>) {
+        let mut items = match std::mem::replace(kept, Value::Null) {
+            Value::Sequence(items) => items,
+            other => vec![other],
+        };
+        match more {
+            Value::Sequence(more) => items.extend(more),
+            other => items.push(other),
+        }
+        *kept = Value::Sequence(items);
+    }
+
+    fn discard(&mut self, node: Value<'i>) {
+        crate::stack::drop_value_tree(node);
     }
 }
 
@@ -135,82 +175,19 @@ fn apply_merge_keys_inner(value: &mut Value<'_>, handled: HandledTags<'_>) {
             if !pairs.iter().any(|(k, _)| is_merge_key(k)) {
                 return;
             }
-            // Rebuild the mapping in source order. An explicit (non-merge) key is
-            // inserted at its position, overriding in place a value merged in
-            // earlier if the same key was already pulled in (explicit keys win). A
-            // `<<` expands its mapping at its own position, contributing only keys
-            // not already present, so an explicit key and an earlier merge both
-            // win. This keeps the fast path's key order identical to the annotated
-            // and round-trip paths, which build the same shape through Python dict
-            // insertion. `index` maps a key signature to its slot in `result` for
-            // O(1) membership, so a `<<` over a large mapping stays linear.
-            let mut result: Vec<(Value<'_>, Value<'_>)> = Vec::with_capacity(pairs.len());
-            let mut index = KeyIndex::new(handled);
-            // The slot holding a preserved (deferred) `<<` value, tracked apart
-            // from `index` so a later preserved `<<` collects into it without a key
-            // signature lookup that a literal quoted `"<<"` key could occupy.
-            let mut preserved_slot: Option<usize> = None;
-            for (key, val) in std::mem::take(pairs) {
-                if is_merge_key(&key) {
-                    if let Some(unmerged) = merge_into(&mut result, &mut index, val) {
-                        // The `<<` value is not a mapping (or list of mappings) the
-                        // parser can fold, e.g. a custom tag such as
-                        // `<<: !include other.yaml` (a deferred marker resolved by
-                        // the host). Keep it under the literal `<<` key rather than
-                        // dropping it, so the host can run its own merge pass. (The
-                        // marker is internal; it must not escape into the data.)
-                        match preserved_slot {
-                            // A second preserved `<<` in the same mapping: a mapping
-                            // holds one `<<` slot, so collect into a single `<<`
-                            // sequence in document order rather than dropping all
-                            // but the first, matching the sequence form and the
-                            // annotated/round-trip paths. The host applies its own
-                            // merge semantics over the list.
-                            Some(idx) => collect_preserved(&mut result[idx].1, unmerged),
-                            // First preserved `<<`. Claim the literal slot only if
-                            // free: an explicit quoted `"<<"` key already there is
-                            // real data and wins (a mapping holds one `<<`), so keep
-                            // it and drop the merge rather than corrupting it.
-                            None => {
-                                let literal = index.signature(&literal_merge_key());
-                                if let Entry::Vacant(slot) = index.slots.entry(literal) {
-                                    let idx = result.len();
-                                    slot.insert(idx);
-                                    preserved_slot = Some(idx);
-                                    result.push((literal_merge_key(), unmerged));
-                                } else {
-                                    crate::stack::drop_value_tree(unmerged);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let signature = index.signature(&key);
-                    match index.slots.get(&signature) {
-                        // An explicit key already merged in: override its value in
-                        // place, keeping the position it first appeared at.
-                        Some(&i) => {
-                            // The value it replaces, and this key (the slot
-                            // keeps the first one), can be as deep as the
-                            // nesting cap, so both drop without recursing.
-                            let replaced = std::mem::replace(&mut result[i].1, val);
-                            crate::stack::drop_value_tree(replaced);
-                            crate::stack::drop_value_tree(key);
-                            // An explicit `"<<"` key overwrote the preserved slot; it
-                            // is plain data now, so later merges must not collect
-                            // into it.
-                            if preserved_slot == Some(i) {
-                                preserved_slot = None;
-                            }
-                        }
-                        None => {
-                            index.slots.insert(signature, result.len());
-                            result.push((key, val));
-                        }
-                    }
-                }
-            }
-            *pairs = result;
+
+            // Rebuild the mapping in source order, so the fast path's key
+            // order matches the annotated and round-trip paths, which build
+            // the same shape through Python dict insertion. A value that is
+            // not a mapping (or list of mappings) the parser can fold, such
+            // as `<<: !include other.yaml` (a deferred marker resolved by the
+            // host), stays under the literal `<<` key rather than being
+            // dropped, so the host can run its own merge pass.
+            let mut tree = ValueTree {
+                handled,
+                signatures: KeySignatures::default(),
+            };
+            *pairs = merge_mapping(&mut tree, std::mem::take(pairs).into_iter());
         }
         Value::Sequence(items) => {
             for item in items {
@@ -242,120 +219,6 @@ fn apply_merge_keys_inner(value: &mut Value<'_>, handled: HandledTags<'_>) {
 
 pub(super) fn is_merge_key(key: &Value<'_>) -> bool {
     matches!(key.resolved(), Value::Tagged(tag, _) if tag == MERGE_TAG)
-}
-
-/// Collapse duplicate keys in a mapping's pairs to last-wins, keeping each key at
-/// the position it first appeared, so the pairs read as the mapping's data value
-/// (a repeated key resolves to its last value, exactly as building a Python dict
-/// would). Only used for a `<<` merge source, where a duplicate would otherwise
-/// be resolved first-wins. Runs only when a `<<` is present, over the (typically
-/// small) merge source, so the extra pass is off the hot path.
-fn dedup_last_wins<'i>(
-    pairs: Vec<(Value<'i>, Value<'i>)>,
-    index: &mut KeyIndex<'i, '_>,
-) -> Vec<(Value<'i>, Value<'i>)> {
-    let mut seen: HashMap<KeySignature, usize, ahash::RandomState> =
-        HashMap::with_capacity_and_hasher(pairs.len(), ahash::RandomState::new());
-    let mut out: Vec<(Value<'i>, Value<'i>)> = Vec::with_capacity(pairs.len());
-    for (key, val) in pairs {
-        match seen.entry(index.signature(&key)) {
-            // The value it replaces, and this key (the slot keeps the first
-            // one), can be as deep as the nesting cap, so both drop without
-            // recursing.
-            Entry::Occupied(slot) => {
-                let replaced = std::mem::replace(&mut out[*slot.get()].1, val);
-                crate::stack::drop_value_tree(replaced);
-                crate::stack::drop_value_tree(key);
-            }
-            Entry::Vacant(slot) => {
-                slot.insert(out.len());
-                out.push((key, val));
-            }
-        }
-    }
-    out
-}
-
-/// Collect a later preserved `<<` value into the one already under the literal
-/// merge key, building a single `<<` sequence in document order. Nothing is
-/// merged here: the values are deferred (a custom tag the host resolves), so we
-/// only gather them so the host can apply its own merge semantics over the list.
-/// A sequence value is flattened one level, so repeated deferred `<<`
-/// (`<<: a` / `<<: b`) and the sequence form (`<<: [a, b]`) produce the same
-/// shape, and the host sees every value instead of silently losing all but one.
-fn collect_preserved<'i>(existing: &mut Value<'i>, new: Value<'i>) {
-    let mut items = match std::mem::replace(existing, Value::Null) {
-        Value::Sequence(items) => items,
-        other => vec![other],
-    };
-    match new {
-        Value::Sequence(more) => items.extend(more),
-        other => items.push(other),
-    }
-    *existing = Value::Sequence(items);
-}
-
-/// Merge a `<<` value (a mapping, or a sequence of mappings) into `result`,
-/// adding only keys that are not already present.
-///
-/// Returns `Some(value)` when the value could not be merged because it is not a
-/// mapping or list of mappings (a scalar, a source under a `handled` tag, ...),
-/// so the caller can preserve it under `<<` instead of dropping it. An empty
-/// (`null`) merge value contributes nothing and is ignored. Any other custom
-/// tag is transparent: the source merges as the node under it.
-fn merge_into<'i>(
-    result: &mut Vec<(Value<'i>, Value<'i>)>,
-    index: &mut KeyIndex<'i, '_>,
-    merge: Value<'i>,
-) -> Option<Value<'i>> {
-    match merge {
-        // An alias merges as the node it names: a mapping's pairs are moved
-        // out or copied, as the merge takes them.
-        Value::Shared(shared) => merge_into(result, index, Shared::into_value(shared)),
-        Value::Tagged(tag, inner) if index.handled.is_transparent(&tag) => {
-            merge_into(result, index, *inner)
-        }
-        Value::Mapping(pairs) => {
-            // A merge source that repeats a key contributes that key's *last*
-            // value (the value the mapping has as data), so collapse duplicates
-            // last-wins before merging. Without this the first duplicate would win
-            // here, so `<<: *a` with `&a {x: 1, x: 2}` merged `x: 1` while the same
-            // anchor materializes as `{x: 2}` everywhere else (and in PyYAML).
-            for (key, val) in dedup_last_wins(pairs, index) {
-                // A key already present (an explicit key, or an earlier merge) is
-                // not overridden; only a missing key is pulled in, at its position.
-                // The pair left out can be as deep as the nesting cap, so it
-                // drops without recursing.
-                let signature = index.signature(&key);
-                if let Entry::Vacant(slot) = index.slots.entry(signature) {
-                    slot.insert(result.len());
-                    result.push((key, val));
-                } else {
-                    crate::stack::drop_value_tree(key);
-                    crate::stack::drop_value_tree(val);
-                }
-            }
-            None
-        }
-        // Merge each mapping element; keep any non-mergeable elements so they
-        // can be preserved under `<<` rather than silently lost. A nested
-        // sequence recurses here, as deep as the nesting cap, so each level
-        // grows the stack on demand (see [`crate::stack`]).
-        Value::Sequence(items) => crate::stack::guard(|| {
-            let mut leftover = Vec::new();
-            for item in items {
-                if let Some(unmerged) = merge_into(result, index, item) {
-                    leftover.push(unmerged);
-                }
-            }
-            (!leftover.is_empty()).then_some(Value::Sequence(leftover))
-        }),
-        // An empty merge contributes nothing; drop it silently as before.
-        Value::Null => None,
-        // Anything else (a handled tag, a scalar, ...) is handed back to
-        // preserve.
-        other => Some(other),
-    }
 }
 
 #[cfg(test)]

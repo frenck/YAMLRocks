@@ -427,6 +427,7 @@ class References:
 
     first: Outcome
     stream: Outcome
+    pyyaml_compat: bool = False
 
     @property
     def document_count(self) -> int | None:
@@ -555,7 +556,8 @@ def _loads_all_first_expected(refs: References) -> Outcome | None:
     # (like ``safe_load``), while ``loads_all`` reads them all. Any other
     # error against a stream that loads is a disagreement to report.
     rejects_second_document = (
-        refs.first.error is not None
+        refs.pyyaml_compat
+        and refs.first.error is not None
         and refs.first.error.startswith(
             "YAMLRocksParseError: expected a single document in the stream"
         )
@@ -623,6 +625,7 @@ def compare_paths(call: LoadCall) -> dict[str, Mismatch]:
     refs = References(
         first=run_path(call.loads, scrub),
         stream=run_path(call.loads_all, scrub),
+        pyyaml_compat=bool(call.option_set.option & yamlrocks.OPT_PYYAML_COMPAT),
     )
 
     mismatches = {}

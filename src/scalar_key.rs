@@ -7,6 +7,13 @@
 //! `1` and `"1"` stay two. [`ScalarKey`] folds those values into one form
 //! when it is built, so equal keys are equal and hash alike as plain data.
 //!
+//! It follows Python with three known exceptions. A repeated `.nan` key is
+//! the same key here, where Python keeps two NaNs apart. A timestamp compares
+//! by its ISO text, so two that name the same moment with different offsets
+//! stay two keys, where Python folds them. And a decimal big integer longer
+//! than [`bigint::DECIMAL_IDENTITY_MAX_DIGITS`] digits only equals another
+//! decimal spelling of itself (see [`bigint::Identity::Decimal`]).
+//!
 //! The duplicate-key checks (on `loads` and on the composed tree), the merge
 //! (`<<`) and a round-trip document's key lookups all build their scalar keys
 //! here, so they cannot drift apart on what counts as the same key.
@@ -52,7 +59,7 @@ pub(crate) enum ScalarKey<'a> {
     /// An integer that fits an `i64`.
     Int(i64),
     /// An integer outside the `i64` range, by its [`bigint::Identity`], which
-    /// every spelling of it shares.
+    /// every spelling of it shares, up to the decimal length cutoff.
     BigInt(Identity),
     /// A float by its bits: one that is not a whole number, or any float
     /// under [`KeyEquality::SameType`], where `-0.0` and `0.0` stay apart. A

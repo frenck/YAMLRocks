@@ -16,6 +16,7 @@
 //! signatures, and signing each node once, keeps the check linear in the size
 //! of the input.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 
@@ -59,14 +60,37 @@ pub(crate) struct KeySignatures<'k> {
     /// Scalars, by their identity. Every scalar key is looked up here, so
     /// this hashes with `ahash` too (see [`SeenKeys`]).
     scalars: HashMap<ScalarKey<'k>, KeySignature, ahash::RandomState>,
+    /// String scalars, by their text. Kept apart from `scalars` so a lookup
+    /// can probe with a plain `&str` and copy an owned text (a quoted scalar
+    /// with escapes) only the first time it is seen, not on every alias of it.
+    strings: HashMap<Cow<'k, str>, KeySignature, ahash::RandomState>,
     collections: HashMap<Collection, KeySignature, ahash::RandomState>,
 }
 
 impl<'k> KeySignatures<'k> {
     /// The signature of the scalar `key`, the same for every equal one.
     pub(crate) fn scalar(&mut self, key: ScalarKey<'k>) -> KeySignature {
+        if let ScalarKey::Str(text) = &key {
+            return self.string(text);
+        }
+
         let next = self.next();
         *self.scalars.entry(key).or_insert(next)
+    }
+
+    /// The signature of the string scalar `text`, the same for every equal
+    /// one. Copies an owned `text` only when it is new.
+    // It takes the `Cow`, not a `&str`, so a borrowed text stays borrowed
+    // when stored instead of being copied.
+    #[allow(clippy::ptr_arg)]
+    fn string(&mut self, text: &Cow<'k, str>) -> KeySignature {
+        if let Some(signature) = self.strings.get(text.as_ref()) {
+            return *signature;
+        }
+
+        let next = self.next();
+        self.strings.insert(text.clone(), next);
+        next
     }
 
     /// The signature of `collection`, the same for every equal one.
@@ -94,7 +118,7 @@ impl<'k> KeySignatures<'k> {
             Value::Int(value) => self.scalar(ScalarKey::Int(*value)),
             Value::BigInt(literal) => self.scalar(ScalarKey::big_int(literal)),
             Value::Float(value) => self.scalar(ScalarKey::float(*value, equality)),
-            Value::String(text) => self.scalar(ScalarKey::Str(text.clone())),
+            Value::String(text) => self.string(text),
             Value::Timestamp(timestamp) => self.scalar(ScalarKey::timestamp(timestamp)),
             // An alias is the key it names. A complex key, and an alias's copy
             // of one, can be as deep as the document, so grow the native stack
@@ -129,7 +153,7 @@ impl<'k> KeySignatures<'k> {
 
     /// A signature not handed out yet.
     fn next(&self) -> KeySignature {
-        let count = self.scalars.len() + self.collections.len();
+        let count = self.scalars.len() + self.strings.len() + self.collections.len();
         KeySignature(NonZeroUsize::MIN.saturating_add(count))
     }
 }

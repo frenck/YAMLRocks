@@ -71,10 +71,11 @@ pub(crate) enum Scalar {
     /// The scalar's object, which goes through the tag handlers and stands
     /// for the node's aliases like any other.
     Object(Py<PyAny>),
-    /// An object made fresh for each read of the node: it goes to no tag
-    /// handler, and an alias read before it makes its own. Only annotated
-    /// loads under PyYAML compat give one, for a plain timestamp, which they
-    /// hand back as a plain `date`/`datetime` before any handler or cache.
+    /// An object the definition keeps to itself: it goes to no tag handler
+    /// and is not recorded, so the node's aliases share one object of their
+    /// own, made by the first alias read. Only annotated loads under PyYAML
+    /// compat give one, for a plain timestamp, which they hand back as a
+    /// plain `date`/`datetime` before any handler or cache.
     Unshared(Py<PyAny>),
 }
 
@@ -125,8 +126,8 @@ impl Sink for Plain {
 ///
 /// Two exceptions. A collection read as a mapping key becomes a `tuple`, built
 /// in full, never the `list` or `dict` its aliases in value position share
-/// (see [`NodeReader::plain_key`]). And a [`Scalar::Unshared`] scalar is never
-/// recorded, so its aliases do not share its object.
+/// (see [`NodeReader::plain_key`]). And a [`Scalar::Unshared`] definition is
+/// not recorded: its aliases share one object, but not the definition's.
 pub(crate) struct NodeReader<'r, 'a, 'py, S> {
     py: Python<'py>,
     sink: S,

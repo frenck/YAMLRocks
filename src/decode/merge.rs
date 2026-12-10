@@ -1,6 +1,8 @@
 //! YAML merge-key (`<<`) resolution for the fast decode path.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::key_signature::{KeySignature, KeySignatures};
 use super::{HandledTags, Shared, Value};
@@ -116,9 +118,11 @@ impl<'i> MergeTree for ValueTree<'i, '_> {
 /// tag is one of the `handled` ones: that source stays under `<<` for the
 /// caller's handler to turn into a value (see [`HandledTags`]).
 pub(crate) fn apply_merge_keys(value: &mut Value<'_>, handled: HandledTags<'_>) {
-    // Grow the native stack on demand so walking a deeply nested tree (bounded by
-    // `MAX_DEPTH`) cannot overflow a small thread stack. See [`crate::stack`].
-    crate::stack::guard(|| apply_merge_keys_inner(value, handled))
+    let mut pass = MergePass {
+        handled,
+        merged: HashMap::default(),
+    };
+    pass.apply(value);
 }
 
 /// Replace every internal merge marker in `value` with the literal string `<<`,
@@ -155,65 +159,148 @@ fn strip_merge_markers(value: &mut Value<'_>) {
     })
 }
 
-fn apply_merge_keys_inner(value: &mut Value<'_>, handled: HandledTags<'_>) {
-    match value {
-        Value::Mapping(pairs) => {
-            for (key, val) in pairs.iter_mut() {
-                // A *direct* `<<` marker key is a merge directive, resolved below.
-                // A marker nested inside a complex (mapping/sequence) key is just
-                // the literal string `<<`, so strip it here so it never escapes.
-                // A scalar key holds no marker, so the common key skips the walk.
-                let complex = matches!(
-                    key,
-                    Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(..) | Value::Shared(_)
-                );
-                if complex && !is_merge_key(key) {
-                    strip_merge_markers(key);
-                }
-                apply_merge_keys(val, handled);
-            }
-            if !pairs.iter().any(|(k, _)| is_merge_key(k)) {
-                return;
-            }
+/// One merge pass over a document.
+///
+/// A shared node with a merge in it is merged once, and every place that
+/// holds it takes that one result. Merging it again for each holder is what
+/// an anchor chain (`&b {<<: *a, ...}`, `&c {<<: *b, ...}`, and on) punishes:
+/// each link would re-merge every link below it, cubic in the length of the
+/// chain, with every alias used once. The node budget charges each alias for
+/// everything it expands to, which bounds what the merges produce; merged
+/// once, the work they take is bounded by that as well.
+struct MergePass<'i, 'h> {
+    handled: HandledTags<'h>,
+    /// The merged result of each shared node merged so far, by the address
+    /// of that node. The entry holds the node, so no other node can take its
+    /// address while the pass runs.
+    merged: HashMap<*const Shared<'i>, MergedShared<'i>, ahash::RandomState>,
+}
 
-            // Rebuild the mapping in source order, so the fast path's key
-            // order matches the annotated and round-trip paths, which build
-            // the same shape through Python dict insertion. A value that is
-            // not a mapping (or list of mappings) the parser can fold, such
-            // as `<<: !include other.yaml` (a deferred marker resolved by the
-            // host), stays under the literal `<<` key rather than being
-            // dropped, so the host can run its own merge pass.
-            let mut tree = ValueTree {
-                handled,
-                signatures: KeySignatures::default(),
-            };
-            *pairs = merge_mapping(&mut tree, std::mem::take(pairs).into_iter());
-        }
-        Value::Sequence(items) => {
-            for item in items {
-                apply_merge_keys(item, handled);
+/// A shared node with a merge in it, and that node merged.
+struct MergedShared<'i> {
+    original: Arc<Shared<'i>>,
+    merged: Arc<Shared<'i>>,
+}
+
+impl<'i> MergePass<'i, '_> {
+    /// Merge the merge keys in `value`. Each level grows the native stack on
+    /// demand, so walking a deeply nested tree (bounded by `MAX_DEPTH`) cannot
+    /// overflow a small thread stack. See [`crate::stack`].
+    fn apply(&mut self, value: &mut Value<'i>) {
+        crate::stack::guard(|| self.apply_inner(value))
+    }
+
+    fn apply_inner(&mut self, value: &mut Value<'i>) {
+        match value {
+            Value::Mapping(pairs) => {
+                for (key, val) in pairs.iter_mut() {
+                    // A *direct* `<<` marker key is a merge directive, resolved
+                    // below. A marker nested inside a complex (mapping/sequence)
+                    // key is just the literal string `<<`, so strip it here so it
+                    // never escapes. A scalar key holds no marker, so the common
+                    // key skips the walk.
+                    let complex = matches!(
+                        key,
+                        Value::Sequence(_)
+                            | Value::Mapping(_)
+                            | Value::Tagged(..)
+                            | Value::Shared(_)
+                    );
+                    if complex && !is_merge_key(key) {
+                        strip_merge_markers(key);
+                    }
+                    self.apply(val);
+                }
+                if !pairs.iter().any(|(k, _)| is_merge_key(k)) {
+                    return;
+                }
+
+                // Rebuild the mapping in source order, so the fast path's key
+                // order matches the annotated and round-trip paths, which build
+                // the same shape through Python dict insertion. A value that is
+                // not a mapping (or list of mappings) the parser can fold, such
+                // as `<<: !include other.yaml` (a deferred marker resolved by the
+                // host), stays under the literal `<<` key rather than being
+                // dropped, so the host can run its own merge pass.
+                let mut tree = ValueTree {
+                    handled: self.handled,
+                    signatures: KeySignatures::default(),
+                };
+                *pairs = merge_mapping(&mut tree, std::mem::take(pairs).into_iter());
             }
-        }
-        Value::Tagged(tag, inner) => {
-            if tag.as_str() == MERGE_TAG {
-                // A merge marker that survived outside key position (e.g. an
-                // anchored plain `<<` aliased into a value) is just the literal
-                // string `<<`, so normalize it before it reaches the FFI layer.
-                *value = literal_merge_key();
-            } else {
-                apply_merge_keys(inner, handled);
+            Value::Sequence(items) => {
+                for item in items {
+                    self.apply(item);
+                }
             }
+            Value::Tagged(tag, inner) => {
+                if tag.as_str() == MERGE_TAG {
+                    // A merge marker that survived outside key position (e.g. an
+                    // anchored plain `<<` aliased into a value) is just the
+                    // literal string `<<`, so normalize it before it reaches the
+                    // FFI layer.
+                    *value = literal_merge_key();
+                } else {
+                    self.apply(inner);
+                }
+            }
+            // A shared node (an anchor or an alias) without a marker in it has
+            // nothing to merge, and stays shared.
+            Value::Shared(shared) if !shared.has_merge() => {}
+            Value::Shared(_) => {
+                let Value::Shared(shared) = std::mem::replace(value, Value::Null) else {
+                    unreachable!("checked to be shared above");
+                };
+                *value = self.merge_shared(shared);
+            }
+            _ => {}
         }
-        // A shared node (an anchor or an alias) without a marker in it has
-        // nothing to merge, and stays shared. One with a marker is merged as
-        // a node of its own: the merge changes it, and every alias to it
-        // would otherwise see the change too, once per alias.
-        Value::Shared(shared) if !shared.has_merge() => {}
-        Value::Shared(_) => {
-            value.unshare();
-            apply_merge_keys_inner(value, handled);
+    }
+
+    /// The shared node `shared`, which holds a marker, merged. The merge
+    /// changes it, so it is merged as a node of its own: every other holder
+    /// would otherwise see the change too. The merged node is shared in turn,
+    /// and the next holder of `shared` takes it as it is.
+    fn merge_shared(&mut self, shared: Arc<Shared<'i>>) -> Value<'i> {
+        // Held nowhere else, so no one else asks for it: merge it in place
+        // rather than copy it.
+        if Arc::strong_count(&shared) == 1 {
+            let mut value = Shared::into_value(shared);
+            self.apply_inner(&mut value);
+            return value;
         }
-        _ => {}
+
+        let address = Arc::as_ptr(&shared);
+        if let Some(done) = self.merged.get(&address) {
+            let merged = Arc::clone(&done.merged);
+            Shared::release(shared);
+            return Value::Shared(merged);
+        }
+
+        let mut value = Shared::into_value(Arc::clone(&shared));
+        self.apply_inner(&mut value);
+
+        // Merged, the node holds no marker any more.
+        let merged = Arc::new(Shared::new(value, false));
+        self.merged.insert(
+            address,
+            MergedShared {
+                original: shared,
+                merged: Arc::clone(&merged),
+            },
+        );
+        Value::Shared(merged)
+    }
+}
+
+impl Drop for MergePass<'_, '_> {
+    /// A shared node can be as deep as the nesting cap, and the pass can hold
+    /// the last reference to one, so each leaves through the stack-safe drop.
+    fn drop(&mut self) {
+        for (_, done) in self.merged.drain() {
+            Shared::release(done.original);
+            Shared::release(done.merged);
+        }
     }
 }
 
@@ -379,6 +466,36 @@ mod tests {
         assert_eq!(pairs.len(), 2, "{pairs:?}");
         assert_eq!(pairs[0].1, Value::Int(2));
         assert_eq!(get(&doc, "b"), Some(&Value::Int(2)));
+    }
+
+    #[test]
+    fn a_shared_node_with_a_merge_is_merged_once_for_every_holder() {
+        // `b` is held by its own key and by both aliases. Merged once, all
+        // three hold the one merged node, rather than a merge each.
+        let source = "a: &a {x: 1}\nb: &b {<<: *a, y: 2}\nc: [*b, *b]\n";
+        let documents =
+            crate::decode::decode_with(source, crate::resolver::Schema::Yaml12, false, false)
+                .expect("a valid document");
+
+        let doc = &documents[0];
+        let Some(Value::Shared(merged)) = get(doc, "b") else {
+            panic!("expected `b` shared, got {doc:?}");
+        };
+        assert!(!merged.has_merge());
+        assert_eq!(
+            merged.value(),
+            &Value::Mapping(vec![(s("x"), Value::Int(1)), (s("y"), Value::Int(2))])
+        );
+
+        let Some(Value::Sequence(aliases)) = get(doc, "c") else {
+            panic!("expected `c` a sequence, got {doc:?}");
+        };
+        for alias in aliases {
+            let Value::Shared(shared) = alias else {
+                panic!("expected an alias shared, got {alias:?}");
+            };
+            assert!(std::sync::Arc::ptr_eq(shared, merged));
+        }
     }
 
     #[test]

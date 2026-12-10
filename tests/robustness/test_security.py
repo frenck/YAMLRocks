@@ -305,6 +305,45 @@ def test_merge_bomb_is_refused_on_the_data_path():
     )
 
 
+def _merge_chain(links: int) -> str:
+    """`links` anchored mappings, each merging the one before it and adding a key."""
+    lines = ["a0: &a0 {k0: 0}"]
+    lines += [f"a{i}: &a{i} {{<<: *a{i - 1}, k{i}: {i}}}" for i in range(1, links)]
+    return "\n".join(lines) + "\n"
+
+
+# Every read that merges, each an expression over `source`.
+_MERGE_CHAIN_READS = {
+    "loads": "yamlrocks.loads(source)",
+    "loads_all": "yamlrocks.loads_all(source)",
+    "schema": "yamlrocks.loads(source, schema={'type': 'object'})",
+    "annotated": "yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED)",
+    "round-trip to_dict": _MERGE_BOMB_READS["round-trip to_dict"],
+    "includes": _MERGE_BOMB_READS["includes"],
+}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("read", _MERGE_CHAIN_READS)
+def test_merge_chain_reads_in_time(read):
+    """A chain of anchors each merging the one before reads well within the timeout."""
+    # 1,999 links is the longest chain the fast path's node budget takes. Each alias is
+    # used once, so no single one comes near the budget, but `loads()` merged
+    # the whole chain below a link again for every link: cubic, over a minute.
+    printed = _read_merge_bomb(_MERGE_CHAIN_READS[read], _merge_chain(1999))
+    assert printed == "read without an error"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("read", _MERGE_CHAIN_READS)
+def test_merge_chain_past_the_budget_is_refused(read):
+    """A chain of merging anchors past the budget raises the alias bomb error."""
+    printed = _read_merge_bomb(_MERGE_CHAIN_READS[read], _merge_chain(5000))
+    assert printed.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
 def test_merges_loads_takes_are_not_refused_on_the_round_trip(tmp_path):
     """Merges copying more than a million entries, which `loads()` takes, read the same round-trip."""
     wide = "{" + ", ".join(f"k{i}: {i}" for i in range(4000)) + "}"

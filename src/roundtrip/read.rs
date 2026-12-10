@@ -122,6 +122,11 @@ impl Sink for Plain {
 /// value), the alias converts it as it is written, which records it in turn.
 /// So a read of a subtree gives exactly what the same subtree of `to_dict()`
 /// holds, and an alias bomb is one object per definition.
+///
+/// Two exceptions. A collection read as a mapping key becomes a `tuple`, built
+/// in full, never the `list` or `dict` its aliases in value position share
+/// (see [`NodeReader::plain_key`]). And a [`Scalar::Unshared`] scalar is never
+/// recorded, so its aliases do not share its object.
 pub(crate) struct NodeReader<'r, 'a, 'py, S> {
     py: Python<'py>,
     sink: S,

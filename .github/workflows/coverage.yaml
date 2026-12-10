@@ -57,7 +57,7 @@ jobs:
         # A prebuilt, checksum-verified binary instead of compiling it from
         # source on every run. Pin the tool version so coverage runs are
         # reproducible across CI. Bump this deliberately.
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-llvm-cov@0.9.4
       - name: 🏗 Set up coverage environment

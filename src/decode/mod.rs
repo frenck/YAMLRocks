@@ -227,6 +227,16 @@ pub struct Shared<'input> {
 }
 
 impl<'input> Shared<'input> {
+    /// Share `value`, measured once here. `has_merge` says whether it holds a
+    /// merge key marker.
+    fn new(value: Value<'input>, has_merge: bool) -> Self {
+        Self {
+            extent: measure(&value),
+            value,
+            has_merge,
+        }
+    }
+
     /// The anchored node.
     pub(crate) fn value(&self) -> &Value<'input> {
         &self.value
@@ -294,11 +304,7 @@ impl<'input> Anchors<'input> {
         value: Value<'input>,
         has_merge: bool,
     ) -> Value<'input> {
-        let shared = Arc::new(Shared {
-            extent: measure(&value),
-            value,
-            has_merge,
-        });
+        let shared = Arc::new(Shared::new(value, has_merge));
 
         if let Some(replaced) = self.table.insert(name, Arc::clone(&shared)) {
             Shared::release(replaced);

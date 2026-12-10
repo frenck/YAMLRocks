@@ -47,6 +47,30 @@ def test_nested_merge():
     assert result["services"]["web"] == {"timeout": 30, "retries": 3, "port": 80}
 
 
+def test_chained_merges_hold_every_link_and_alias_apart():
+    """Anchors each merging the one before hold every link, and each alias is its own dict."""
+    src = (
+        "a: &a {x: 1}\n"
+        "b: &b {<<: *a, y: 2}\n"
+        "c: &c {<<: *b, z: 3, x: 0}\n"
+        "d: {<<: *c}\n"
+        "e: [*b, *b]\n"
+    )
+    result = yamlrocks.loads(src)
+    assert result == {
+        "a": {"x": 1},
+        "b": {"x": 1, "y": 2},
+        "c": {"x": 0, "y": 2, "z": 3},
+        "d": {"x": 0, "y": 2, "z": 3},
+        "e": [{"x": 1, "y": 2}, {"x": 1, "y": 2}],
+    }
+
+    # The merged anchor is shared while decoding, but not as Python objects.
+    result["e"][0]["y"] = 99
+    assert result["b"]["y"] == 2
+    assert result["e"][1]["y"] == 2
+
+
 def test_no_merge_key_unaffected():
     """A mapping without merge keys loads unchanged."""
     assert yamlrocks.loads(b"a: 1\nb: 2\n") == {"a": 1, "b": 2}

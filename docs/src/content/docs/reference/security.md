@@ -18,6 +18,7 @@ exhaustion), or crashing the interpreter. The mitigations below cover each.
 | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | Arbitrary object construction (`!!python/object/apply:os.system`) | No constructor exists; tags never instantiate Python objects.                               |
 | "Billion laughs" alias bomb                                       | Alias expansion is charged against a node budget and rejected before the copy is allocated. |
+| Merge key (`<<`) chains between anchors                           | Aliases a merge reads are charged to that budget; each anchor is merged only once.          |
 | Deeply nested input (`[[[[...`)                                   | A maximum nesting depth is enforced in both decode paths.                                   |
 | Circular `!include` files                                         | Include cycles are detected and rejected with a clear error.                                |
 | Malformed or invalid UTF-8                                        | Rejected with `YAMLRocksDecodeError`; never crashes.                                        |

@@ -169,7 +169,11 @@ Untrusted input is bounded at several points (see [security](/reference/security
   from deeply nested input.
 - **Alias expansion** is bounded by a node budget, `MAX_NODES = 10_000_000` in
   `src/decode/mod.rs`. Expansion is measured before an alias is cloned, so a
-  "billion laughs" document is rejected instead of exhausting memory. An
+  "billion laughs" document is rejected instead of exhausting memory. The
+  `<<` merge pass merges an anchored node once and shares the result with
+  every alias to it (`src/decode/merge.rs`), so a chain of anchors that each
+  merge the one before costs what the merged data holds, which that budget
+  already bounds, rather than a merge of the whole chain per link. An
   annotated load charges the same budget as the composer reads each alias
   (`src/roundtrip/data_rules.rs`), and refuses the same documents. A
   round-trip read never copies an alias: it converts each definition once and

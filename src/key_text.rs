@@ -32,7 +32,7 @@ use crate::encode::{has_flow_indicator, needs_quoting};
 use crate::resolver::timestamp::Timestamp;
 use crate::resolver::{ResolvedValue, Schema};
 use crate::roundtrip::anchors::AnchorIndex;
-use crate::roundtrip::value::plain_timestamp;
+use crate::roundtrip::read::plain_timestamp;
 use crate::roundtrip::{YamlNode, YamlNodeKind};
 use crate::scanner::ScalarStyle;
 

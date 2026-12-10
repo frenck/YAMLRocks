@@ -31,7 +31,7 @@ use std::borrow::Cow;
 use crate::key_text::Reading;
 use crate::resolver::ScalarKind;
 use crate::roundtrip::ast::NodeOrigin;
-use crate::roundtrip::value::plain_timestamp;
+use crate::roundtrip::read::plain_timestamp;
 use crate::roundtrip::{YamlNode, YamlNodeKind};
 use crate::scalar_key::{KeyEquality, ScalarKey};
 use crate::scanner::ScalarStyle;

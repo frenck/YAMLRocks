@@ -31,10 +31,10 @@ use super::emit::{
     emit_changed_documents_with, emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with,
 };
 use super::key::{reads_as_str, KeyId, KeyStep};
+use super::read::{node_to_python_cached, node_to_python_key, node_to_python_with, ObjectCache};
 use super::value::{
     alias_bomb_error, assigned_scalar, is_ast_merge_key, is_literal_merge_key_text,
-    mapping_has_merge_key, node_to_python_cached, node_to_python_key, node_to_python_with,
-    python_to_node, ObjectCache, ScalarTarget,
+    mapping_has_merge_key, python_to_node, ScalarTarget,
 };
 use crate::encode::NullStyle;
 use crate::include::ROOT_FILE_ID;

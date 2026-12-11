@@ -54,7 +54,7 @@ pub(crate) fn timestamp_to_py(py: Python<'_>, ts: &Timestamp) -> PyResult<Py<PyA
 }
 
 // -- Value -> Python (fast path) --
-pub(super) fn resolve_tagged(
+pub(crate) fn resolve_tagged(
     py: Python<'_>,
     tag: &str,
     inner: Py<PyAny>,

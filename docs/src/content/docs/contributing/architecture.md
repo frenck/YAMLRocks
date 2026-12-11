@@ -91,6 +91,13 @@ and `document.rs` backs the Python `YAMLRocksDocument`/`YAMLRocksDocumentView` t
 document returns its original source verbatim; only changed nodes are
 re-rendered. `upgrade.rs` implements `yamlrocks.upgrade()` on top of this AST.
 
+Every read of the AST as Python data goes through one walk, `NodeReader` in
+`read.rs`: `to_dict()` and the views, annotated loads, and include loads. It
+follows aliases (one object per anchor), applies `<<` merges, reads mapping
+keys, and hands custom tags to the load's tag handlers. What it builds for
+each node is up to its sink: plain `dict`/`list`/scalars, or the annotated
+types (`src/ffi/convert/annotate.rs`).
+
 The composer also serves `OPT_ANNOTATED`, which needs the source spans the
 `Value` tree omits but hands the document over as data, so it must reject what
 `loads` rejects. Besides the parser's grammar and stream rules, it then holds the
@@ -124,7 +131,7 @@ The PyO3 module lives here:
   builds containers with raw CPython calls (`PyList_New` + `PyList_SET_ITEM`,
   `PyDict_New` + `PyDict_SetItem`) to avoid per-element overhead, then hands back
   owned `Py` handles. `convert/encode.rs` is the reverse direction for `dumps`,
-  and `convert/annotate.rs` produces
+  and `convert/annotate.rs` is the sink of the round-trip AST walk that produces
   `YAMLRocksAnnotatedDict`/`YAMLRocksAnnotatedList`/`YAMLRocksAnnotatedStr`.
 - `types.rs`: the Python-facing `#[pyclass]` types defined here are `YAMLRocksTag`
   and the annotated containers `YAMLRocksAnnotatedDict`/`YAMLRocksAnnotatedList`

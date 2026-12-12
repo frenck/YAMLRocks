@@ -11,9 +11,18 @@
 //! document order, unless a written or merged-in `"<<"` key holds that slot
 //! already: that one is data, and wins.
 //!
-//! The algorithm lives here once, in [`Merge`], generic over the tree it
-//! merges through [`MergeTree`]. Each tree says what counts as one key, and
-//! holds the entries the way its result wants them:
+//! The rules live here in two formulations, held to each other by a test:
+//!
+//! - [`Merge`] builds the merged mapping. It copies the entries of each source,
+//!   already flattened, into the mapping merging it.
+//! - [`ranked_entries`] only looks at it, for a view of a document that stays
+//!   as it is. It meets each source once, where `Merge` would copy a chain of
+//!   mappings that each merge the one before over and over, and ranks the
+//!   entries instead.
+//!
+//! `Merge` is generic over the tree it merges through [`MergeTree`]. Each tree
+//! says what counts as one key, and holds the entries the way its result wants
+//! them:
 //!
 //! - The fast path merges its `Value` trees (`crate::decode::merge`) and the
 //!   schema validator the AST as `loads()` would see it, both into
@@ -28,6 +37,10 @@
 //!   AST reads, and a fast path mapping whose merge waits for a tag handler.
 //!   They merge straight into the `dict` they return, so keys compare as it
 //!   compares them, and a key a handler made compares as Python sees it.
+
+mod walk;
+
+pub(crate) use walk::{ranked_entries, Kept, RankedEntries, RankedEntry, WalkSource, WalkTree};
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;

@@ -7,7 +7,7 @@ use crate::parser::{
     TagHandles,
 };
 use crate::resolver::Schema;
-use crate::scalar_key::ScalarKey;
+use crate::scalar_key::{KeyEquality, ScalarKey};
 use crate::scanner::{Comment, ScalarStyle, ScanError, Span};
 
 use super::anchors::AnchorIndex;
@@ -691,13 +691,13 @@ impl<'tree> KeySigner<'tree> {
 
     /// The signature of `node`, a mapping key or part of one.
     ///
-    /// Its scalars compare the way Python does, also under a tag a handler
-    /// resolves. The fast decoder compares those by type and value, since
-    /// its handler runs on them as written. The paths this check serves run
-    /// no handler inside a collection key (D3 in the audit plan), so there
-    /// the `dict` folds them, and comparing by type would let a repeat lose
-    /// a value silently. Once D3 is fixed, sign what a handled tag tags with
-    /// `KeyEquality::SameType` here too.
+    /// It compares the way Python does, also under a tag a handler resolves.
+    /// The fast decoder compares what is under one by type, since its handler
+    /// runs on it as written. The paths this check serves run no handler
+    /// inside a collection key (D3 in the audit plan), so there the `dict`
+    /// folds it, and comparing by type would let a repeat lose a value
+    /// silently. Once D3 is fixed, sign what a handled tag tags with
+    /// [`KeyEquality::SameType`] here too.
     fn signature(&mut self, node: &'tree YamlNode) -> KeySignature {
         let address: *const YamlNode = node;
         if let Some(&signature) = self.signed.get(&address) {
@@ -709,15 +709,16 @@ impl<'tree> KeySigner<'tree> {
             // the way down. See [`crate::stack`].
             YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
                 let items = items.iter().map(|item| self.signature(item)).collect();
-                self.signatures.collection(Collection::Sequence(items))
+                self.signatures.sequence(items)
             }),
             YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
-                let pairs = pairs
+                let keys_and_values = pairs
                     .iter()
                     .flat_map(|(key, value)| [key, value])
                     .map(|node| self.signature(node))
                     .collect();
-                self.signatures.collection(Collection::Mapping(pairs))
+                self.signatures
+                    .mapping(keys_and_values, KeyEquality::Python)
             }),
             // The rest are cheap to sign again, and most keys are scalars, so
             // only collections are remembered.
@@ -3082,6 +3083,9 @@ mod tests {
             "!t [1]: a\n[1]: b\n",
             "[1, 2]: a\n[1, 2.0]: b\n",
             "{a: 1}: x\n{a: true}: y\n",
+            // A mapping is the tuple of its pairs to the `dict`.
+            "[]: a\n{}: b\n",
+            "{a: 1, b: {}}: x\n[[a, 1], [b, []]]: y\n",
             "[[1], {k: [2]}]: a\n[[1], {k: [2]}]: b\n",
             "!t [1]: a\n!t [1.0]: b\n",
             "? !t {a: [1]}\n: x\n? !t {a: [1]}\n: y\n",
@@ -3116,7 +3120,7 @@ mod tests {
             "!a:s b: 1\n!a s:b: 2\n",
             "[1, 2]: a\n[2, 1]: b\n",
             "[1]: a\n{1: null}: b\n",
-            "[]: a\n{}: b\n",
+            "[a, 1]: x\n{a: 1}: y\n",
             "{a: 1, b: 2}: x\n{b: 2, a: 1}: y\n",
             "[a, b]: 1\n['a, b']: 2\n",
             // An alias to a value, or to a later definition of its name,

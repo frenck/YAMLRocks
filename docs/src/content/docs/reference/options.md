@@ -131,6 +131,10 @@ anchor is on: `&k [a]: 1` followed by `*k : 2` is a duplicate, named `[a]`. The
 alias refers to the nearest `&k` before it, so a redefined anchor counts as its
 latest definition.
 
+Keys compare as they do in the `dict` you get back. A collection key becomes a
+tuple there, and a mapping becomes a tuple of its pairs, so `{a: 1}` and
+`[[a, 1]]` are the same key, and so are `{}` and `[]`.
+
 For a non-fatal middle ground, `OPT_DUPLICATE_KEYS_WARN` keeps the last value but
 logs each duplicate on the `yamlrocks` logger, so you can surface them through
 your existing logging configuration without catching an exception:

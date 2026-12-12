@@ -5,7 +5,8 @@
 //! signature is a number, handed out by [`KeySignatures`]: a scalar gets one
 //! for its [`ScalarKey`], so equal values Python would put in one `dict` slot
 //! (`1`, `1.0` and `True`) share one. A collection gets one for the
-//! signatures of its direct children.
+//! signatures of its direct children, and follows the `dict` as well: there a
+//! mapping is the tuple of its pairs, so `{a: 1}` and `[[a, 1]]` share one.
 //!
 //! Why not write a collection out in full: that makes deep keys expensive
 //! twice over. A key nested `d` levels deep takes `d * d` work to write out,
@@ -39,10 +40,11 @@ pub(crate) type SeenKeys = HashSet<KeySignature, ahash::RandomState>;
 /// when these are equal.
 #[derive(PartialEq, Eq, Hash)]
 pub(crate) enum Collection {
-    /// A sequence, by its items in order.
+    /// A sequence, by its items in order. A mapping Python compares is one
+    /// too (see [`KeySignatures::mapping`]).
     Sequence(Vec<KeySignature>),
-    /// A mapping, by its keys and values in order: key, value, key, value.
-    /// Order counts, as it always has for these checks.
+    /// A mapping a handler sees as written, so not the sequence of its pairs,
+    /// by its keys and values in order: key, value, key, value.
     Mapping(Vec<KeySignature>),
     /// A node under a custom tag something handles, by the tag and the node.
     /// A tag nothing handles is transparent, so its node signs as untagged.
@@ -102,6 +104,36 @@ impl<'k> KeySignatures<'k> {
         *self.collections.entry(collection).or_insert(next)
     }
 
+    /// The signature of a sequence, from those of its items in order.
+    pub(crate) fn sequence(&mut self, items: Vec<KeySignature>) -> KeySignature {
+        self.collection(Collection::Sequence(items))
+    }
+
+    /// The signature of a mapping, from those of its keys and values in order:
+    /// key, value, key, value.
+    ///
+    /// As a `dict` key a mapping is the tuple of its pairs, so to Python it is
+    /// the very key a sequence of those pairs is: `{}` and `[]` are both `()`.
+    /// A handler still sees a mapping apart from a sequence, so the two differ
+    /// where keys compare by [`KeyEquality::SameType`]. Order counts in both.
+    pub(crate) fn mapping(
+        &mut self,
+        keys_and_values: Vec<KeySignature>,
+        equality: KeyEquality,
+    ) -> KeySignature {
+        if equality == KeyEquality::SameType {
+            return self.collection(Collection::Mapping(keys_and_values));
+        }
+
+        let pairs = keys_and_values
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| self.sequence(pair.to_vec()))
+            .collect();
+        self.sequence(pairs)
+    }
+
     /// The signature of the decoded `value`, walked in full. A custom tag
     /// `handled` handles is part of the key, and what it tags compares by
     /// [`KeyEquality::SameType`]; any other custom tag is transparent.
@@ -138,15 +170,15 @@ impl<'k> KeySignatures<'k> {
                     .iter()
                     .map(|item| self.value(item, handled, equality))
                     .collect();
-                self.collection(Collection::Sequence(items))
+                self.sequence(items)
             }),
             Value::Mapping(pairs) => crate::stack::guard(|| {
-                let pairs = pairs
+                let keys_and_values = pairs
                     .iter()
                     .flat_map(|(key, value)| [key, value])
                     .map(|node| self.value(node, handled, equality))
                     .collect();
-                self.collection(Collection::Mapping(pairs))
+                self.mapping(keys_and_values, equality)
             }),
         }
     }
@@ -328,22 +360,26 @@ impl<'tags, 'input> KeySigning<'tags, 'input> {
         }
     }
 
-    /// A collection's signatures, from its children's: `shape` makes one
-    /// from a list of child signatures.
+    /// A collection's signatures, from its children's: `sign` makes one from
+    /// a list of child signatures and how they compare.
     fn collection(
         &mut self,
         children: ChildSignatures,
-        shape: fn(Vec<KeySignature>) -> Collection,
+        sign: fn(&mut KeySignatures<'input>, Vec<KeySignature>, KeyEquality) -> KeySignature,
     ) -> (Option<KeySignature>, Option<KeySignature>) {
         if !self.in_key {
             return (None, None);
         }
 
+        let equality = self.equality;
         let python_signature = self.signs_twice().then(|| {
-            self.signatures()
-                .collection(shape(children.python_signatures))
+            sign(
+                self.signatures(),
+                children.python_signatures,
+                KeyEquality::Python,
+            )
         });
-        let signature = self.signatures().collection(shape(children.signatures));
+        let signature = sign(self.signatures(), children.signatures, equality);
         (Some(signature), python_signature)
     }
 
@@ -356,7 +392,7 @@ impl<'tags, 'input> KeySigning<'tags, 'input> {
         children: ChildSignatures,
     ) -> Node<'input> {
         debug_assert!(!self.in_key || children.signatures.len() == 2 * pairs.len());
-        let (signature, python_signature) = self.collection(children, Collection::Mapping);
+        let (signature, python_signature) = self.collection(children, KeySignatures::mapping);
         Node {
             value: Value::Mapping(pairs),
             signature,
@@ -369,7 +405,8 @@ impl<'tags, 'input> KeySigning<'tags, 'input> {
     #[inline]
     fn sequence(&mut self, items: Vec<Value<'input>>, children: ChildSignatures) -> Node<'input> {
         debug_assert!(!self.in_key || children.signatures.len() == items.len());
-        let (signature, python_signature) = self.collection(children, Collection::Sequence);
+        let (signature, python_signature) =
+            self.collection(children, |signatures, items, _| signatures.sequence(items));
         Node {
             value: Value::Sequence(items),
             signature,
@@ -638,12 +675,13 @@ mod tests {
     #[test]
     fn a_nested_key_is_signed_once_per_collection() {
         // Signing a key again at every level it nests signs about
-        // `depth * depth` collections here; signing each once, a few per level.
+        // `depth * depth` collections here; signing each once, a few per level
+        // (a mapping signs its pairs as well as itself).
         let depth = 200;
         for input in nested_keys(depth) {
             for (check, signed) in signed_by_each_check(&input).into_iter().enumerate() {
                 assert!(
-                    signed <= 4 * depth,
+                    signed <= 8 * depth,
                     "check {check} signed {signed} collections at depth {depth}: {input:.40}"
                 );
             }

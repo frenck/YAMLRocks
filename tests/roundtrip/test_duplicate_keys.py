@@ -308,3 +308,31 @@ def test_alias_key_repeats_inside_an_included_file(option, tmp_path):
             option=option | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_DUPLICATE_KEYS_ERROR,
             include_dir=str(tmp_path),
         )
+
+
+@pytest.mark.parametrize(
+    "option", [0, RT, yamlrocks.OPT_ANNOTATED], ids=["fast", "round-trip", "annotated"]
+)
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("{}", "[]"), ("[[a, 1]]", "{a: 1}"), ("[{a: {}}]", "[[[a, []]]]")],
+)
+def test_a_mapping_key_repeats_the_sequence_of_its_pairs(first, second, option):
+    """Both are the same tuple in the ``dict``, so the second would replace the first."""
+    src = f"? {first}\n: 1\n? {second}\n: 2\n"
+    with pytest.raises(
+        yamlrocks.YAMLRocksDuplicateKeyError,
+        match=f"^duplicate mapping key: {re.escape(second)} at line 3",
+    ):
+        yamlrocks.loads(src, option=option | yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
+
+
+def test_a_mapping_key_and_a_sequence_key_under_a_handled_tag_are_two_keys():
+    """A handler sees a mapping apart from a sequence, so neither repeats the other."""
+    src = "? !kind {}\n: 1\n? !kind []\n: 2\n"
+    result = yamlrocks.loads(
+        src,
+        option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR,
+        tags={"!kind": lambda value: type(value).__name__},
+    )
+    assert len(result) == 2

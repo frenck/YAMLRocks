@@ -699,3 +699,13 @@ def test_an_alias_bomb_in_a_key_is_refused_as_keys_refuses_it() -> None:
         check=True,
         timeout=60,
     )
+
+
+def test_a_write_below_a_merged_key_does_not_suggest_an_impossible_override() -> None:
+    """The refusals for a merged value say a collection key can't be overridden."""
+    doc = load("base: &b\n  ? [a]\n  : {n: 1}\nall:\n  <<: *b\n")
+
+    with pytest.raises(ValueError, match="not possible for a key that is a collection"):
+        doc["all"][("a",)]["n"] = 2
+    with pytest.raises(ValueError, match="not possible for a key that is a collection"):
+        doc.node["all"][("a",)]["n"].value = 2

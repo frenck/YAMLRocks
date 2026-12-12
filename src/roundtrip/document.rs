@@ -1238,8 +1238,9 @@ impl Shared {
             ),
             Self::Merge => "cannot write into a value a merge key (<<) brings in: it is \
                  written in the mapping the merge reads from, so the change would land \
-                 there. Assign the whole key on this mapping to override it here, or \
-                 edit the merged mapping itself"
+                 there. Edit the merged mapping itself, or assign the whole key on \
+                 this mapping to override it here (not possible for a key that is a \
+                 collection)"
                 .to_owned(),
         };
         pyo3::exceptions::PyValueError::new_err(message)
@@ -1267,7 +1268,7 @@ fn merged_node_refusal() -> PyErr {
         "cannot change this node: a merge key (<<) brings it in, so it is written in \
          the mapping the merge reads from, and the change would land there. To \
          override it in this mapping only, assign it through item access, like \
-         doc[...][key] = value",
+         doc[...][key] = value (not possible for a key that is a collection)",
     )
 }
 

@@ -855,3 +855,36 @@ def test_a_source_list_changing_while_it_merges_ends(change, path, tmp_path):
 
     assert ("b" in loaded) == (change == "grow")
     assert "new" not in loaded
+
+
+# A collection key becomes a tuple, a mapping the tuple of its pairs, so these
+# are one key to the `dict` though one is a mapping and the other a sequence.
+SAME_TUPLE = [
+    ("{}", "[]"),
+    ("{a: 1}", "[[a, 1]]"),
+    ("{a: 1, b: {c: 2}}", "[[a, 1], [b, [[c, 2]]]]"),
+    ("[{}]", "[[]]"),
+    ("{{}: 1}", "[[[], 1.0]]"),
+]
+
+
+@pytest.mark.parametrize("option", [0, yamlrocks.OPT_ROUND_TRIP], ids=["fast", "rt"])
+@pytest.mark.parametrize(("mapping", "sequence"), SAME_TUPLE)
+def test_a_mapping_key_and_the_sequence_of_its_pairs_merge_as_one_key(
+    mapping, sequence, option
+):
+    """The mapping's own key wins over a merged one that is the same tuple."""
+    for own, merged in [(mapping, sequence), (sequence, mapping)]:
+        src = f"? {own}\n: own\n<<:\n  ? {merged}\n  : merged\n"
+        result = yamlrocks.loads(src, option=option)
+        if option:
+            result = result.to_dict()
+
+        assert list(result.values()) == ["own"], src
+
+
+def test_a_mapping_key_and_a_sequence_key_under_a_handled_tag_merge_as_two():
+    """A handler sees a mapping apart from a sequence, so what it makes of them can differ."""
+    src = "? !kind {}\n: own\n<<:\n  ? !kind []\n  : merged\n"
+    result = yamlrocks.loads(src, tags={"!kind": lambda value: type(value).__name__})
+    assert list(result.values()) == ["own", "merged"]

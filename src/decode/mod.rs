@@ -1395,6 +1395,9 @@ mod tests {
             "!t [1]: a\n[1]: b\n",
             "[1, 2]: a\n[1, 2.0]: b\n",
             "{a: 1}: x\n{a: true}: y\n",
+            // A mapping is the tuple of its pairs to the `dict`.
+            "[]: a\n{}: b\n",
+            "{a: 1, b: {}}: x\n[[a, 1], [b, []]]: y\n",
             "[[1], {k: [2]}]: a\n[[1], {k: [2]}]: b\n",
             "!t [1]: a\n!t [1.0]: b\n",
             "? !t {a: [1]}\n: x\n? !t {a: [1]}\n: y\n",
@@ -1427,7 +1430,7 @@ mod tests {
             "2001-12-14: a\n'2001-12-14': b\n",
             "[1, 2]: a\n[2, 1]: b\n",
             "[1]: a\n{1: null}: b\n",
-            "[]: a\n{}: b\n",
+            "[a, 1]: x\n{a: 1}: y\n",
             "{a: 1, b: 2}: x\n{b: 2, a: 1}: y\n",
             "[a, b]: 1\n['a, b']: 2\n",
             "[[a]]: 1\n[a]: 2\n",

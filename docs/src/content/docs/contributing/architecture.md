@@ -96,7 +96,7 @@ re-rendered. `upgrade.rs` implements `yamlrocks.upgrade()` on top of this AST.
 Every read of the AST as Python data goes through one walk, `NodeReader` in
 `read.rs`: `to_dict()` and the views, annotated loads, and include loads. It
 follows aliases (one object per anchor), applies `<<` merges (by the rules all
-paths share, in `src/merge_plan.rs`), reads mapping
+paths share, in `src/merge_plan/`), reads mapping
 keys, and hands custom tags to the load's tag handlers. What it builds for
 each node is up to its sink: plain `dict`/`list`/scalars, or the annotated
 types (`src/ffi/convert/annotate.rs`).

@@ -66,19 +66,6 @@ pub(crate) fn alias_bomb_error(py: Python<'_>, span: crate::scanner::Span) -> Py
     crate::ffi::errors::decode_error(py, &crate::decode::too_many_nodes(span), None)
 }
 
-/// Whether a mapping-key node is a literal `"<<"` (a quoted scalar whose text is
-/// `<<`), as opposed to a plain `<<` merge directive (which [`is_ast_merge_key`]
-/// catches). An alias key is read as the node it refers to, as it is there.
-/// A view uses it to clear the preserved-merge slot flag when such an explicit
-/// key overwrites the `<<` slot, so a later preserved `<<` does not collect into
-/// real data.
-pub(crate) fn is_literal_merge_key_text(key: &YamlNode, anchors: &AnchorMap<'_>) -> bool {
-    key_as_written(key, anchors).is_some_and(|key| {
-        matches!(&key.kind, YamlNodeKind::Scalar(text, _) if text == "<<")
-            && !is_written_merge_key(key)
-    })
-}
-
 /// Maximum object nesting depth when building an AST node from a Python value.
 /// Bounds recursion so a deeply nested or cyclic (self-referential) value raises
 /// instead of overflowing the native stack. Mirrors the encoder's limit.

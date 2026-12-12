@@ -703,7 +703,7 @@ _SCHEMA_OPTIONS = {"loads": 0, "annotated": yamlrocks.OPT_ANNOTATED}
 
 @pytest.mark.parametrize("option", _SCHEMA_OPTIONS.values(), ids=_SCHEMA_OPTIONS)
 def test_a_schema_sees_a_handled_merge_source_as_written(option):
-    """Validation runs before the handlers, so a handled source is a `<<` key to the schema."""
+    """Validation runs before the handlers, so the schema sees what is written under the tag."""
     source = "{<<: !load map, b: 2}"
     as_written = {
         "required": ["<<", "b"],
@@ -716,6 +716,42 @@ def test_a_schema_sees_a_handled_merge_source_as_written(option):
 
     with pytest.raises(yamlrocks.YAMLRocksSchemaError):
         yamlrocks.loads(source, option=option, tags=TAGS, schema={"required": ["a"]})
+
+    # A mapping under the tag is merged as it is written.
+    source = "{<<: !load {written: 1}, b: 2}"
+    written = {"required": ["written"], "properties": {"<<": False}}
+    loaded = yamlrocks.loads(source, option=option, tags=TAGS, schema=written)
+    assert "<<" not in loaded
+
+
+@pytest.mark.parametrize("path", TAG_PATHS)
+def test_an_error_hashing_a_key_after_a_leftover_is_raised(path, tmp_path):
+    """A handler's key that fails to hash once raises that error, not only when it keeps failing."""
+
+    class FailsOnce:
+        failed = False
+
+        def __hash__(self):
+            if not self.failed:
+                self.failed = True
+                raise ValueError("no hash yet")
+            return 1
+
+    tags = {"!keep": lambda _: "kept", "!key": lambda _: FailsOnce()}
+
+    with pytest.raises(ValueError, match="no hash yet"):
+        _read(path, "{<<: !keep v, !key k: 1}", tmp_path, tags=tags)
+
+
+@pytest.mark.parametrize("path", TAG_PATHS)
+def test_handlers_run_for_merged_values_the_mapping_overrides(path, tmp_path):
+    """Merging a handler's result reads every source first, so overridden values reach their handler."""
+    seen = []
+    tags = {"!see": seen.append, "!none": lambda _: None}
+    source = "{x: 2, <<: {x: !see v}, <<: !none v}"
+
+    assert _read(path, source, tmp_path, tags=tags) == {"x": 2}
+    assert seen == ["v"]
 
 
 @pytest.mark.parametrize("path", TAG_PATHS)

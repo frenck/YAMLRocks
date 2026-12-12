@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::dict::BoundDictIterator;
 use pyo3::types::list::BoundListIterator;
@@ -111,15 +111,19 @@ impl<'py> MergeTree for DictTree<'py> {
     }
 
     /// Two keys are one to a `dict` when they hash alike and are equal. A key
-    /// that does not hash is none the `dict` holds. Putting it in raises the
-    /// error, with the words the `dict` has for it.
+    /// that is unhashable is none the `dict` holds. Putting it in raises the
+    /// `TypeError`, with the words the `dict` has for it. Any other error a
+    /// handler's key raises while it hashes is the caller's to see.
     fn is_same_key(
         &mut self,
         one: &Bound<'py, PyAny>,
         other: &Bound<'py, PyAny>,
     ) -> PyResult<bool> {
-        let (Ok(one_hash), Ok(other_hash)) = (one.hash(), other.hash()) else {
-            return Ok(false);
+        let one_hash = one.hash()?;
+        let other_hash = match other.hash() {
+            Ok(hash) => hash,
+            Err(error) if error.is_instance_of::<PyTypeError>(other.py()) => return Ok(false),
+            Err(error) => return Err(error),
         };
         Ok(one_hash == other_hash && one.eq(other)?)
     }

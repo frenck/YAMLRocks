@@ -231,10 +231,19 @@ merges each mapping in it, and `None` merges nothing, like an empty `<<:`, so th
 key is gone from the result. Anything else, such as a string or an
 `OPT_PASSTHROUGH_TAG` wrapper, stays under `<<`. Every load returns the same
 data: `loads`, `loads_all`, a load with a schema, and loads with `OPT_ANNOTATED`
-or `OPT_INCLUDES`. Schema validation itself runs on the document as written,
-before any handler, so to a schema the key is still `<<` there and the entries a
-handler brings in are not checked. `OPT_ROUND_TRIP` runs no handler, so it always merges the
-tagged mapping. A `tags` entry handles its own tag. A `tag_handler` or
+or `OPT_INCLUDES`. `OPT_ROUND_TRIP` runs no handler, so it always merges the
+tagged mapping.
+
+A merge that takes in what a handler returns happens after every value in the
+mapping and its merge sources is read. So the handlers of merged-in values run
+too, even for a key that the mapping overrides.
+
+Schema validation runs on the document as written, before any handler, so it
+never checks what a handler brings in. To a schema, `<<: !defaults {x: 1}`
+merges the written `x`, and `<<: !load defaults.yaml` is a `<<` key holding a
+string.
+
+A `tags` entry handles its own tag. A `tag_handler` or
 `OPT_PASSTHROUGH_TAG` handles every tag, including a `tag_handler` that returns
 the value unchanged for the tags it does not know, the pattern in the
 [custom tags](#custom-tags) example below.

@@ -22,6 +22,7 @@ use super::MergeSource;
 
 /// A tree the walk reads where it is.
 pub(crate) trait WalkTree<'a> {
+    /// A node of the tree. The walk only borrows it.
     type Node: 'a;
 
     /// Whether `key` is a merge key (`<<`), not a literal `"<<"`.
@@ -256,6 +257,7 @@ where
 /// repeat a list exponentially often (`a2: [*a1, *a1]`), so a copy each time
 /// would build the whole merged value just to tell which keys a mapping has.
 pub(crate) enum Kept<'a, N> {
+    /// This node, as written.
     Node(&'a N),
     /// A list of these values.
     List(Rc<Vec<Kept<'a, N>>>),

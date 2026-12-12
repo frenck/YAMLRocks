@@ -30,8 +30,10 @@ use super::emit;
 use super::emit::{
     emit_changed_documents_with, emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with,
 };
-use super::key::{reads_as_str, KeyId, KeyStep};
-use super::read::{node_to_python_cached, node_to_python_key, node_to_python_with, ObjectCache};
+use super::key::{is_collection, reads_as_str, KeyId, KeyStep, StepKey};
+use super::read::{
+    key_is_collection, node_to_python_cached, node_to_python_key, node_to_python_with, ObjectCache,
+};
 use super::value::{
     alias_bomb_error, assigned_scalar, is_ast_merge_key, mapping_has_merge_key, python_to_node,
     ScalarTarget,
@@ -637,6 +639,8 @@ impl YAMLRocksDocument {
         slf: &Bound<'_, Self>,
         path: &Bound<'_, PyAny>,
     ) -> PyResult<Option<Py<YAMLRocksNode>>> {
+        let py = slf.py();
+
         // A bare string is iterable, so accepting one would silently walk its
         // characters; reject it so the `str | int` segments are explicit.
         if path.is_instance_of::<PyString>() {
@@ -653,7 +657,7 @@ impl YAMLRocksDocument {
 
         let this = read_document(slf)?;
         let root_path = this.first_document_path(Vec::new());
-        let Ok(mut contents) = Contents::of(&this, &root_path, stale_node) else {
+        let Ok(mut contents) = Contents::of(py, &this, &root_path, stale_node) else {
             return Ok(None);
         };
 
@@ -727,7 +731,7 @@ impl YAMLRocksDocument {
         drop(this);
 
         let node = Py::new(
-            slf.py(),
+            py,
             YAMLRocksNode {
                 root: slf.clone().unbind(),
                 path: place.path,
@@ -1349,7 +1353,7 @@ impl YAMLRocksDocumentView {
     #[getter]
     fn node(&self, py: Python<'_>) -> PyResult<Py<YAMLRocksNode>> {
         let doc = read_document(self.root.bind(py))?;
-        let place = Contents::walk(&doc, &self.path, stale_view)?.place()?;
+        let place = Contents::walk(py, &doc, &self.path, stale_view)?.place()?;
         drop(doc);
 
         Py::new(
@@ -1365,7 +1369,7 @@ impl YAMLRocksDocumentView {
     /// The resolved plain-Python value of this node (dict/list/scalar).
     fn unwrap(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
-        let contents = Contents::of(&doc, &self.path, stale_view)?;
+        let contents = Contents::of(py, &doc, &self.path, stale_view)?;
         node_to_python_with(
             py,
             contents.node,
@@ -1384,7 +1388,7 @@ impl YAMLRocksDocumentView {
     /// end_col)`.
     fn range(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
-        let contents = Contents::walk(&doc, &self.path, stale_view)?;
+        let contents = Contents::walk(py, &doc, &self.path, stale_view)?;
         Ok(node_range(py, contents.node))
     }
 
@@ -1394,7 +1398,7 @@ impl YAMLRocksDocumentView {
     /// object there too.
     fn walk(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
-        let contents = Contents::walk(&doc, &self.path, stale_view)?;
+        let contents = Contents::walk(py, &doc, &self.path, stale_view)?;
         let mut out: Vec<(Vec<Py<PyAny>>, Py<PyAny>)> = Vec::new();
         let mut reader = LeafReader {
             anchors: &contents.anchors,
@@ -1409,7 +1413,7 @@ impl YAMLRocksDocumentView {
     /// Serialize just this nested node back to YAML bytes.
     fn to_yaml(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
-        let contents = Contents::walk(&doc, &self.path, stale_view)?;
+        let contents = Contents::walk(py, &doc, &self.path, stale_view)?;
         Ok(
             PyBytes::new(py, &emit_roundtrip_with(contents.node, doc.null_style))
                 .into_any()
@@ -1430,10 +1434,11 @@ impl YAMLRocksDocumentView {
 /// cannot be read right now. A `repr()` that raised would get in the way of
 /// the very error messages and debuggers that call it.
 fn describe_target(root: &Bound<'_, YAMLRocksDocument>, path: &[PathSeg]) -> &'static str {
+    let py = root.py();
     let Ok(doc) = read_document(root) else {
         return "<in use>";
     };
-    Contents::walk(&doc, path, stale_view)
+    Contents::walk(py, &doc, path, stale_view)
         .map_or("<stale>", |contents| node_kind_name(contents.node))
 }
 
@@ -2176,8 +2181,8 @@ impl YAMLRocksNode {
 
         // An alias used as a key is stepped to by its own key node; the copy
         // replacing it is a key node of its own, so the cursor returned steps
-        // to that one. A copy that is a collection can no step name, so that
-        // cursor is stale, as the old one is.
+        // to that one. Such a copy is a scalar: no cursor stands on a key that
+        // reads as a collection.
         let mut path = self.path.clone();
         if let Some(PathSeg::KeyNode(step)) = path.last_mut() {
             if let Some(copy) = KeyStep::of(&clone, step.reading) {
@@ -2662,7 +2667,7 @@ fn alias_key_holds(step: &KeyStep, key_node: &YamlNode, anchors: &AnchorMap<'_>)
     !step.alias_key
         || anchors
             .definition(key_node)
-            .is_some_and(|definition| step.id.matches(definition, step.reading))
+            .is_some_and(|definition| step.key.matches(definition, step.reading))
 }
 
 /// The node a path addresses, together with the one-root slice of the document
@@ -2840,8 +2845,9 @@ fn child_ref_mut<'a>(node: &'a mut YamlNode, seg: &PathSeg) -> Option<&'a mut Ya
 // schema, the key `to_dict()` gives it (see [`super::key`]). So `doc[True]`
 // reaches a `yes:` entry under YAML 1.1 (and `doc['yes']` does not), `doc["1"]`
 // and `doc[1]` are two different entries, and `doc[None]` is the `~:` one, as
-// in the `dict` that `to_dict()` returns. Scalar and null keys are matched this
-// way; a collection key is not. On a duplicate key the last occurrence wins,
+// in the `dict` that `to_dict()` returns. A collection key reads as a `tuple`
+// there, so a `tuple` finds it, by Python `==`, and no other key is compared
+// with one. On a duplicate key the last occurrence wins,
 // the entry `loads()` keeps. Every way in (`[]`, `get()`, `in`, a write, a
 // delete, the node cursor) matches through [`KeyLookup`], and the path step it
 // takes to the entry is that entry's own [`KeyStep`], so following the path
@@ -2859,11 +2865,37 @@ enum KeyLookup<'k> {
     Object(ObjectKeys),
 }
 
+/// The kind of key of a mapping a key that is not a [`KnownKey`] is compared
+/// with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComparedKeys {
+    /// Scalar and null keys.
+    Scalars,
+    /// Collection keys, for an exact `tuple`, which equals no scalar.
+    Collections,
+    /// Both, for a `tuple` subclass, whose own `__eq__` can equal anything.
+    All,
+}
+
+impl ComparedKeys {
+    /// What `key` is compared with. A collection key reads as a `tuple`, so
+    /// only a `tuple` is worth converting one for.
+    fn of(key: &Bound<'_, PyAny>) -> Self {
+        if key.is_exact_instance_of::<PyTuple>() {
+            Self::Collections
+        } else if key.is_instance_of::<PyTuple>() {
+            Self::All
+        } else {
+            Self::Scalars
+        }
+    }
+}
+
 /// The keys a key that is not a [`KnownKey`] is compared with, converted to
 /// Python under the borrow so the comparisons can run after it is released.
 struct ObjectKeys {
-    /// Each scalar or null key of the mapping itself (an alias key as the
-    /// definition it reads as), by its position in the mapping.
+    /// Each of the [`ComparedKeys`] of the mapping itself, by its position in
+    /// the mapping.
     explicit: Vec<(usize, Py<PyAny>)>,
     /// Where a key equal to `"<<"` leads, which neither list holds: see
     /// [`MergeString`].
@@ -3002,7 +3034,8 @@ impl<'k> KeyLookup<'k> {
     /// Prepare to match `key` against `pairs` of a document read under
     /// `reading`, whose anchors are `anchors`. Fails where `to_dict()` would:
     /// on a key Python refuses to build (a decimal integer past
-    /// `sys.get_int_max_str_digits()`).
+    /// `sys.get_int_max_str_digits()`), or a collection key that aliases
+    /// repeat past the read's copy budget.
     fn new<'a>(
         py: Python<'_>,
         key: &'k Bound<'_, PyAny>,
@@ -3027,7 +3060,7 @@ impl<'k> KeyLookup<'k> {
             .enumerate()
             .filter(|(_, (key_node, _))| !is_merge_string_key(key_node))
             .map(|(position, (key_node, _))| (position, key_node));
-        let explicit = object_keys(py, own_keys, reading, anchors)?;
+        let explicit = object_keys(py, ComparedKeys::of(key), own_keys, reading, anchors)?;
 
         let merge_string = MergeString::of(pairs, reading, anchors);
         Ok(Self::Object(ObjectKeys {
@@ -3038,10 +3071,10 @@ impl<'k> KeyLookup<'k> {
     }
 }
 
-/// Each scalar or null key the mapping at `path` of `root` has only through
-/// its merge keys, by its [rank](RankedEntry::rank), converted to Python to
-/// compare a key that is not a [`KnownKey`] with. In the order a lookup tries
-/// them: the first that matches is the one `to_dict()` reads.
+/// Each key the mapping at `path` of `root` has only through its merge keys
+/// that `key`, which is not a [`KnownKey`], is compared with, by its
+/// [rank](RankedEntry::rank) and converted to Python. In the order a lookup
+/// tries them: the first that matches is the one `to_dict()` reads.
 ///
 /// Only a lookup the mapping's own keys missed asks for these, so a merged
 /// key Python refuses to build (a decimal integer past
@@ -3052,11 +3085,12 @@ fn merged_object_keys(
     py: Python<'_>,
     root: &Bound<'_, YAMLRocksDocument>,
     path: &[PathSeg],
+    key: &Bound<'_, PyAny>,
     revision: u64,
     stale: fn() -> PyErr,
 ) -> PyResult<Vec<(usize, Py<PyAny>)>> {
     let doc = read_unchanged(root, revision)?;
-    let contents = Contents::of(&doc, path, stale)?;
+    let contents = Contents::of(py, &doc, path, stale)?;
     let YamlNodeKind::Mapping(pairs) = &contents.node.kind else {
         return Err(stale());
     };
@@ -3074,41 +3108,52 @@ fn merged_object_keys(
     .by_rank()
     .into_iter()
     .map(|entry| (entry.rank, entry.key));
-    object_keys(py, merged_keys, reading, anchors)
+    object_keys(py, ComparedKeys::of(key), merged_keys, reading, anchors)
 }
 
-/// Convert the scalar and null keys among `keys` to Python, keeping each
-/// one's position. An alias key converts as the definition it reads as. A
-/// null key (`~: x`, or the key `doc[None] = x` adds) is matched too, so
-/// assigning or deleting it again finds the pair it made.
+/// Convert the `compared` keys among `keys` to Python, as `to_dict()` keys a
+/// `dict` by them, keeping each one's position. An alias key converts as the
+/// definition it reads as. A null key (`~: x`, or the key `doc[None] = x` adds)
+/// is matched too, so assigning or deleting it again finds the pair it made.
 fn object_keys<'a>(
     py: Python<'_>,
+    compared: ComparedKeys,
     keys: impl Iterator<Item = (usize, &'a YamlNode)>,
     reading: Reading,
     anchors: &AnchorMap<'a>,
 ) -> PyResult<Vec<(usize, Py<PyAny>)>> {
-    // A scalar key resolves no alias, so it converts without the anchors.
-    let no_anchors = AnchorMap::empty();
+    let (schema, resolve_timestamps) = (reading.schema, reading.resolve_timestamps);
+    let mut cache = ObjectCache::new();
     let mut converted = Vec::new();
     for (position, key_node) in keys {
-        let key_node = match key_node.kind {
-            YamlNodeKind::Alias(_) => match anchors.definition(key_node) {
-                Some(definition) => definition,
-                None => continue,
-            },
-            _ => key_node,
+        let definition = resolved(key_node, anchors);
+        let value = match definition.kind {
+            YamlNodeKind::Scalar(..) | YamlNodeKind::Null
+                if compared != ComparedKeys::Collections =>
+            {
+                node_to_python_cached(
+                    py,
+                    definition,
+                    schema,
+                    resolve_timestamps,
+                    anchors,
+                    &mut cache,
+                )?
+            }
+            YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
+                if compared != ComparedKeys::Scalars =>
+            {
+                node_to_python_key(
+                    py,
+                    key_node,
+                    schema,
+                    resolve_timestamps,
+                    anchors,
+                    &mut cache,
+                )?
+            }
+            _ => continue,
         };
-        if !matches!(key_node.kind, YamlNodeKind::Scalar(..) | YamlNodeKind::Null) {
-            continue;
-        }
-
-        let value = node_to_python_with(
-            py,
-            key_node,
-            reading.schema,
-            reading.resolve_timestamps,
-            &no_anchors,
-        )?;
         converted.push((position, value));
     }
     Ok(converted)
@@ -3392,7 +3437,7 @@ fn look_up<R>(
     // no longer be read, so `get()` raises the same error `[]` does.
     let doc = read_document(root)?;
     let pending = {
-        let contents = Contents::of(&doc, path, stale)?;
+        let contents = Contents::of(py, &doc, path, stale)?;
         let found = match &contents.node.kind {
             YamlNodeKind::Mapping(pairs) => {
                 match KeyLookup::new(py, key, pairs, contents.reading, &contents.anchors)? {
@@ -3430,7 +3475,7 @@ fn look_up<R>(
             Some(position) => Some(Match::Own(position)),
             None if keys.is_merge_string(key)? => Some(Match::MergeString),
             None => {
-                let merged = merged_object_keys(py, root, path, revision, stale)?;
+                let merged = merged_object_keys(py, root, path, key, revision, stale)?;
                 first_equal(py, &merged, key)?.map(Match::Merged)
             }
         },
@@ -3440,7 +3485,7 @@ fn look_up<R>(
     };
 
     let doc = read_unchanged(root, revision)?;
-    let contents = Contents::of(&doc, path, stale)?;
+    let contents = Contents::of(py, &doc, path, stale)?;
     let child = matched.and_then(|matched| contents.child(&matched));
     Ok(finish(&doc, &contents, child)?)
 }
@@ -3514,20 +3559,13 @@ fn wrap_node(
     schema: Schema,
     resolve_timestamps: bool,
 ) -> PyResult<Py<PyAny>> {
-    let is_container = |node: &YamlNode| {
-        matches!(
-            node.kind,
-            YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
-        )
-    };
-
     // An alias of a collection is a view at the alias, which reads through
     // to the definition (see [`Contents`]); finding the definition is enough
     // to tell, nothing is expanded. An alias of a scalar reads as that
     // scalar.
     let is_view = match &node.kind {
-        YamlNodeKind::Alias(_) => anchors.definition(node).is_some_and(is_container),
-        _ => is_container(node),
+        YamlNodeKind::Alias(_) => anchors.definition(node).is_some_and(is_collection),
+        _ => is_collection(node),
     };
     if is_view {
         let view = YAMLRocksDocumentView {
@@ -3575,7 +3613,7 @@ fn inspect<'k>(
     stale: fn() -> PyErr,
 ) -> PyResult<Inspection<'k>> {
     let doc = read_document(root)?;
-    let contents = Contents::of(&doc, path, stale)?;
+    let contents = Contents::of(py, &doc, path, stale)?;
     if let Some(shared) = &contents.shared {
         return Err(shared.refusal());
     }
@@ -3601,9 +3639,9 @@ fn inspect<'k>(
 
 /// The key node for a new pair keyed by `key`. A key that converts into a
 /// collection (a `list`, a `dict`) is refused, as a `dict` refuses it: no
-/// lookup matches a collection key, so the pair could be written but never
-/// read, replaced or deleted again. Decided by what the key converts to, so
-/// the key's own `__hash__` is never called, as on every other path.
+/// lookup by that key finds the pair again (only a `tuple` finds a collection
+/// key). Decided by what the key converts to, so the key's own `__hash__` is
+/// never called, as on every other path.
 fn new_key_node(
     py: Python<'_>,
     key: &Bound<'_, PyAny>,
@@ -3617,13 +3655,36 @@ fn new_key_node(
     }
 
     let node = python_to_node(py, key, target)?;
-    if matches!(
-        node.kind,
-        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
-    ) {
+    if is_collection(&node) {
         return Err(unhashable_key(key));
     }
     Ok(node)
+}
+
+/// The error for assigning to the `tuple` `key` in a mapping without an entry
+/// of its own for it. A `tuple` stands for a collection key, but not for how
+/// to write one: `('a', 1)` is the sequence `[a, 1]`, `(('a', 1),)` both
+/// `[[a, 1]]` and `{a: 1}`. So nothing is added, not even to override an
+/// entry a merge key brings in (`merged`).
+fn new_collection_key_refusal(key: &Bound<'_, PyAny>, merged: bool) -> PyErr {
+    let key = key
+        .repr()
+        .map_or_else(|_| "this key".to_owned(), |repr| repr.to_string());
+    let message = if merged {
+        format!(
+            "cannot assign to {key}: this mapping has it only through a merge key \
+             (<<), and a collection key can't be added this way to override it, as a \
+             tuple doesn't say whether it is a sequence or a mapping. Assign to it in \
+             the mapping it is merged from"
+        )
+    } else {
+        format!(
+            "cannot add {key}: a collection key can't be added this way, as a tuple \
+             doesn't say whether it is a sequence or a mapping. Only the value of a \
+             collection key the mapping already has can be assigned"
+        )
+    };
+    pyo3::exceptions::PyTypeError::new_err(message)
 }
 
 /// Where a write into a mapping lands, as far as the first look tells.
@@ -3737,6 +3798,7 @@ fn holds_nested_anchor(node: &YamlNode) -> bool {
 /// A key the mapping has only through a merge key (`<<`) gets an entry of its
 /// own, added to this mapping: it overrides the merged value here, as an
 /// explicit key does in `to_dict()`, and leaves the mapping merged in alone.
+/// A `tuple` gets no new entry (see [`new_collection_key_refusal`]).
 fn set_child(
     py: Python<'_>,
     root: &Bound<'_, YAMLRocksDocument>,
@@ -3777,6 +3839,11 @@ fn set_child(
                             MergeStringAt::Own(position) => MappingSlot::Replace(position),
                             _ => MappingSlot::Add(Box::new(new_key_node(py, key, target)?)),
                         })
+                    }
+                    None if key.is_instance_of::<PyTuple>() => {
+                        let merged = merged_object_keys(py, root, path, key, revision, stale)?;
+                        let is_merged = first_equal(py, &merged, key)?.is_some();
+                        return Err(new_collection_key_refusal(key, is_merged));
                     }
                     // No key of the mapping's own matched: add one, building
                     // the key node from the Python key so a non-string key
@@ -4386,7 +4453,7 @@ fn del_child(
                 }
                 positions = keys.merge_string_removes;
             } else if positions.is_empty() {
-                let merged = merged_object_keys(py, root, path, revision, stale)?;
+                let merged = merged_object_keys(py, root, path, key, revision, stale)?;
                 if first_equal(py, &merged, key)?.is_some() {
                     return Err(merged_key_refusal(key));
                 }
@@ -4439,7 +4506,9 @@ fn del_child(
     let removed = match (&mut node.kind, removal) {
         (YamlNodeKind::Mapping(pairs), Removal::Pairs(positions)) => {
             if positions.is_empty() {
-                return Err(pyo3::exceptions::PyKeyError::new_err(key.clone().unbind()));
+                return Err(pyo3::exceptions::PyKeyError::new_err((key
+                    .clone()
+                    .unbind(),)));
             }
             remove_pairs(pairs, &positions);
             positions
@@ -4879,12 +4948,22 @@ struct Place {
 impl<'d> Contents<'d> {
     /// The contents of the node at `path`: an alias there is read as its
     /// definition.
-    fn of(doc: &'d YAMLRocksDocument, path: &[PathSeg], stale: fn() -> PyErr) -> PyResult<Self> {
-        Ok(Self::walk(doc, path, stale)?.followed())
+    fn of(
+        py: Python<'_>,
+        doc: &'d YAMLRocksDocument,
+        path: &[PathSeg],
+        stale: fn() -> PyErr,
+    ) -> PyResult<Self> {
+        Ok(Self::walk(py, doc, path, stale)?.followed())
     }
 
     /// The node at `path` itself, an alias there kept as it is written.
-    fn walk(doc: &'d YAMLRocksDocument, path: &[PathSeg], stale: fn() -> PyErr) -> PyResult<Self> {
+    fn walk(
+        py: Python<'_>,
+        doc: &'d YAMLRocksDocument,
+        path: &[PathSeg],
+        stale: fn() -> PyErr,
+    ) -> PyResult<Self> {
         let split = split_document(&doc.nodes, path).ok_or_else(stale)?;
         let mut contents = Self {
             path: split.prefix.to_vec(),
@@ -4899,7 +4978,7 @@ impl<'d> Contents<'d> {
 
         for step in split.inner {
             let container = contents.followed();
-            let child = container.step(step).ok_or_else(stale)?;
+            let child = container.step(py, step)?.ok_or_else(stale)?;
             contents = container.descend(child);
         }
         Ok(contents)
@@ -4931,70 +5010,115 @@ impl<'d> Contents<'d> {
 
     /// The child the path step `step` leads to, read the way item access
     /// took it: a key of the mapping's own, or one a merge key brings in.
-    fn step(&self, step: &PathSeg) -> Option<Child<'d>> {
+    /// Fails only on a merged collection key that cannot be compared (see
+    /// [`merged_collection_value`](Self::merged_collection_value)).
+    fn step(&self, py: Python<'_>, step: &PathSeg) -> PyResult<Option<Child<'d>>> {
         let node = self.node;
-        if let (YamlNodeKind::Mapping(pairs), PathSeg::Key(key)) = (&node.kind, step) {
-            let (value, merged) = match key.position(pairs) {
+        let (value, merged) = match (&node.kind, step) {
+            (YamlNodeKind::Mapping(pairs), PathSeg::Key(key)) => match key.position(pairs) {
                 Some(position) => {
                     let (key_node, value) = &pairs[position];
-                    if !alias_key_holds(key, key_node, &self.anchors) {
-                        return None;
-                    }
-                    (value, false)
+                    let holds = alias_key_holds(key, key_node, &self.anchors);
+                    (holds.then_some(value), false)
                 }
-                None => (self.merged_value(pairs, key)?, true),
-            };
-            return Some(Child {
-                node: value,
-                step: step.clone(),
-                merged,
-                kept: None,
-            });
-        }
+                None => (self.merged_value(py, pairs, key)?, true),
+            },
+            _ => (child_ref(node, step), false),
+        };
 
-        Some(Child {
-            node: child_ref(node, step)?,
+        Ok(value.map(|node| Child {
+            node,
             step: step.clone(),
-            merged: false,
+            merged,
             kept: None,
-        })
+        }))
     }
 
     /// The value the entry `key` names has in the mapping `pairs` through its
     /// merge keys, when that entry is still the one `to_dict()` reads.
     fn merged_value(
         &self,
+        py: Python<'_>,
         pairs: &'d [(YamlNode, YamlNode)],
         key: &KeyStep,
-    ) -> Option<&'d YamlNode> {
-        // No merge brings in a merge key, and a key of the mapping's own
-        // overrides every merged one.
-        if key.id == KeyId::Merge {
-            return None;
-        }
+    ) -> PyResult<Option<&'d YamlNode>> {
+        let id = match &key.key {
+            // No merge brings in a merge key.
+            StepKey::Id(KeyId::Merge) => return Ok(None),
+            StepKey::Id(id) => id,
+            StepKey::Collection(_) => return self.merged_collection_value(py, pairs, key),
+        };
+
         // `"<<"` reads the entry `items()` gives it, which may be a value
-        // kept under a merge directive of the mapping merged in.
-        let known = KnownKey::of(&key.id);
+        // kept under a merge directive of the mapping merged in. A key of the
+        // mapping's own overrides every merged one.
+        let known = KnownKey::of(id);
         let is_key =
             |key_node: &YamlNode| known.matches_entry(key_node, self.reading, &self.anchors);
         let entry = if let KnownKey::Text("<<") = known {
             match MergeString::of(pairs, self.reading, &self.anchors) {
-                MergeString::Entry(entry) if entry.merged && entry.kept.is_none() => entry,
-                _ => return None,
+                MergeString::Entry(entry) if entry.merged && entry.kept.is_none() => Some(entry),
+                _ => None,
             }
         } else if pairs.iter().any(|(key_node, _)| is_key(key_node)) {
-            return None;
+            None
         } else {
-            merged_entry(pairs, self.reading, &self.anchors, is_key)?
+            merged_entry(pairs, self.reading, &self.anchors, is_key)
         };
 
         // The step was taken to one entry. Once another one wins, the value
-        // the step leads to is no longer the one `to_dict()` reads. A key
-        // turned into an alias keeps its origin, so a step made from the key
-        // it was is stale, as `KeyStep::position` has it for a key of the
-        // mapping's own.
-        let same_kind = matches!(entry.key.kind, YamlNodeKind::Alias(_)) == key.alias_key;
-        (Some(entry.key.origin()) == key.origin && same_kind).then_some(entry.value)
+        // the step leads to is no longer the one `to_dict()` reads.
+        Ok(entry
+            .filter(|entry| made_from(key, entry.key))
+            .map(|entry| entry.value))
+    }
+
+    /// [`merged_value`](Self::merged_value) for a collection key: the value of
+    /// the entry the step was made from, while no entry that outranks it has
+    /// an equal key.
+    ///
+    /// Keys are equal as `to_dict()`'s `dict` has them equal, so the keys that
+    /// outrank this one are converted to the built-in tuples they read as and
+    /// compared in Python. That runs no code of the caller's, and is charged
+    /// to the read's copy budget as `keys()` charges it.
+    fn merged_collection_value(
+        &self,
+        py: Python<'_>,
+        pairs: &'d [(YamlNode, YamlNode)],
+        key: &KeyStep,
+    ) -> PyResult<Option<&'d YamlNode>> {
+        let entries = merge_walk(pairs, self.reading, &self.anchors, |entry| {
+            key_is_collection(entry.key, &self.anchors)
+        })
+        .by_rank();
+        let Some(at) = entries.iter().position(|entry| {
+            entry.merged
+                && made_from(key, entry.key)
+                && key
+                    .key
+                    .matches(resolved(entry.key, &self.anchors), self.reading)
+        }) else {
+            return Ok(None);
+        };
+
+        let mut cache = ObjectCache::new();
+        let mut read_key = |key_node: &YamlNode| {
+            node_to_python_key(
+                py,
+                key_node,
+                self.reading.schema,
+                self.reading.resolve_timestamps,
+                &self.anchors,
+                &mut cache,
+            )
+        };
+        let wanted = read_key(entries[at].key)?;
+        for entry in &entries[..at] {
+            if read_key(entry.key)?.bind(py).eq(&wanted)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(entries[at].value))
     }
 
     /// The child `matched` names, found by a lookup in this node.
@@ -5097,8 +5221,8 @@ impl<'d> Contents<'d> {
     }
 
     /// The step to the value of the pair keyed by `key_node`. An alias key
-    /// (`*k : v`) is stepped to by the definition it reads as. `None` for a
-    /// collection key, which no step can name.
+    /// (`*k : v`) is stepped to by the definition it reads as. `None` when
+    /// that alias refers to nothing.
     fn key_step(&self, key_node: &YamlNode) -> Option<PathSeg> {
         let step = match key_node.kind {
             YamlNodeKind::Alias(_) => {
@@ -5212,6 +5336,14 @@ impl<'d> Contents<'d> {
     }
 }
 
+/// Whether the step `step` was made from the key node `key_node`. A key turned
+/// into an alias keeps its origin, so a step made from the key it was is stale,
+/// as [`KeyStep::position`] has it for a key of the mapping's own.
+fn made_from(step: &KeyStep, key_node: &YamlNode) -> bool {
+    let same_kind = matches!(key_node.kind, YamlNodeKind::Alias(_)) == step.alias_key;
+    same_kind && step.origin == Some(key_node.origin())
+}
+
 /// The error for a mapping-only call on something else.
 fn not_a_mapping() -> PyErr {
     pyo3::exceptions::PyTypeError::new_err("node is not a mapping")
@@ -5225,7 +5357,7 @@ fn container_len(
     path: &[PathSeg],
     stale: fn() -> PyErr,
 ) -> PyResult<usize> {
-    let contents = Contents::of(doc, path, stale)?;
+    let contents = Contents::of(py, doc, path, stale)?;
     Ok(match &contents.node.kind {
         YamlNodeKind::Mapping(pairs) => contents.entries(py, pairs)?.len(),
         YamlNodeKind::Sequence(items) => items.len(),
@@ -5241,7 +5373,7 @@ fn container_keys<'py>(
     path: &[PathSeg],
     stale: fn() -> PyErr,
 ) -> PyResult<Bound<'py, PyList>> {
-    let contents = Contents::of(doc, path, stale)?;
+    let contents = Contents::of(py, doc, path, stale)?;
     let YamlNodeKind::Mapping(pairs) = &contents.node.kind else {
         return Err(not_a_mapping());
     };
@@ -5264,7 +5396,7 @@ fn container_items(
     stale: fn() -> PyErr,
 ) -> PyResult<Vec<ContainerItem>> {
     let doc = read_document(root)?;
-    let contents = Contents::of(&doc, path, stale)?;
+    let contents = Contents::of(py, &doc, path, stale)?;
     let wrap = |step: Option<PathSeg>, value: &YamlNode| match step {
         Some(step) => wrap_node(
             py,
@@ -5275,7 +5407,8 @@ fn container_items(
             contents.reading.schema,
             doc.resolve_timestamps,
         ),
-        // A value no step leads to can still be read, as a snapshot.
+        // A value no step leads to, its key an alias that refers to nothing,
+        // can still be read, as a snapshot.
         None => node_to_python_with(
             py,
             value,
@@ -5316,7 +5449,7 @@ fn iterate(
 ) -> PyResult<Py<PyAny>> {
     let doc = read_document(root)?;
     let is_mapping = matches!(
-        Contents::of(&doc, path, stale)?.node.kind,
+        Contents::of(py, &doc, path, stale)?.node.kind,
         YamlNodeKind::Mapping(_)
     );
 
@@ -5371,7 +5504,7 @@ fn mapping_items(
     {
         let doc = read_document(root)?;
         if !matches!(
-            Contents::of(&doc, path, stale)?.node.kind,
+            Contents::of(py, &doc, path, stale)?.node.kind,
             YamlNodeKind::Mapping(_)
         ) {
             return Err(not_a_mapping());
@@ -5605,7 +5738,7 @@ mod tests {
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
     use crate::roundtrip::composer::{compose, compose_stream_with};
     use crate::roundtrip::emit::emit_roundtrip_all_with;
-    use crate::roundtrip::key::{KeyId, KeyStep};
+    use crate::roundtrip::key::{KeyId, KeyStep, StepKey};
 
     /// Remove root `idx` the way `del doc[idx]` does and re-emit the stream.
     fn delete_root(input: &str, idx: usize) -> String {
@@ -5766,7 +5899,7 @@ mod tests {
 
     fn key(name: &str) -> PathSeg {
         PathSeg::Key(KeyStep {
-            id: KeyId::text(name),
+            key: StepKey::Id(KeyId::text(name)),
             reading: Reading::default(),
             origin: None,
             alias_key: false,

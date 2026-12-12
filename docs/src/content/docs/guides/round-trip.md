@@ -142,11 +142,33 @@ doc.to_yaml()  # b'"1": a\n1: z\n~: c\n'
 When a mapping repeats a key, the last entry wins, the same one `loads()` keeps.
 
 This covers scalar and null keys, and an alias used as a key: `*k : 1` with
-`&k a` is the key `"a"`, as it is in `to_dict()`. A collection used as a key
-(`? [a]`) is the exception. `keys()` and `items()` list it as the tuple
-`to_dict()` keys it by, `('a',)`, but `doc[("a",)]` cannot address it. A
-collection under such a key comes back from `items()` and `values()` as a plain
-snapshot, not a live view, so a change to it is not written back.
+`&k a` is the key `"a"`, as it is in `to_dict()`.
+
+A collection used as a key (`? [a, b]`) is the tuple `to_dict()` keys it by, and
+that tuple addresses its entry. A mapping reads as a tuple of its pairs, so
+`{a: 1}` is `(("a", 1),)`:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"? [a, b]\n: 1  # pair\n? {a: 1}\n: {x: 1}\n", option=yamlrocks.OPT_ROUND_TRIP
+)
+
+doc["a", "b"]  # 1
+("a", "b") in doc  # True
+doc[(("a", 1),)]["x"] = 2
+doc.to_yaml()  # b'? [a, b]\n: 1  # pair\n? {a: 1}\n: {x: 2}\n'
+```
+
+Assigning replaces the value and leaves the key as it is written. Deleting
+removes the entry. A tuple cannot _add_ an entry, though: it does not say
+whether the key is a sequence or a mapping. Assigning to a tuple the mapping has
+no entry for raises `TypeError`, also when a merge key brings that key in.
+
+`items()` and `values()` give a live view for a collection under such a key, as
+they do for any other, so a change through it is written back. `locate()` takes
+only strings and indices, and `walk()` skips these entries.
 
 A quoted `"<<"` is the string `<<`, while a plain `<<` (or a key tagged
 `!!merge`) is a merge directive, so `doc["<<"]` reaches the literal key when the
@@ -592,10 +614,11 @@ redefined = yamlrocks.loads(
 ```
 
 `anchors` and `aliases` only see nodes the cursor can reach. An alias used as a
-key (`*x : value`) is one of them, listed under the definition it reads as, but
-a definition or an alias inside a collection used as a mapping key (`? [*x]`)
-is left out. So an empty `aliases` list does not prove that an anchor is
-unused; the edit guards below still see those aliases.
+key (`*x : value`) is one of them, listed under the definition it reads as, and
+so is the value under a collection used as a mapping key. The collection key
+itself is left out: its own anchor (`? &x [a]`), an alias standing for it, and
+whatever is inside it (`? [*x]`). So an empty `aliases` list does not prove that
+an anchor is unused; the edit guards below still see those aliases.
 
 On an alias node, `is_alias` is `True` and `target` is the defining `YAMLRocksNode`, so
 you can hop from a use to its definition (and read _its_ comment or line):

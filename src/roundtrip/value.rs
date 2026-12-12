@@ -89,6 +89,9 @@ pub(crate) struct ScalarTarget {
 ///
 /// A round-trip object (a document, view, or node cursor) is not plain data
 /// and is refused (see [`round_trip_object_error`]).
+///
+/// Every node gets a serial of its own, so a path step can tell it apart from
+/// another assigned key in the same mapping.
 pub(crate) fn python_to_node(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
@@ -160,7 +163,7 @@ fn python_to_node_depth_inner(
         for item in &snapshot {
             items.push(python_to_node_depth(py, item, target, depth + 1)?);
         }
-        return Ok(YamlNode::new(YamlNodeKind::Sequence(items), span));
+        return Ok(YamlNode::new(YamlNodeKind::Sequence(items), span).with_fresh_serial());
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
         // Snapshot the entries before converting any: conversion runs arbitrary
@@ -175,7 +178,7 @@ fn python_to_node_depth_inner(
                 python_to_node_depth(py, v, target, depth + 1)?,
             ));
         }
-        return Ok(YamlNode::new(YamlNodeKind::Mapping(pairs), span));
+        return Ok(YamlNode::new(YamlNodeKind::Mapping(pairs), span).with_fresh_serial());
     }
     if let Some(error) = round_trip_object_error(obj) {
         return Err(error);
@@ -212,9 +215,7 @@ fn round_trip_object_error(obj: &Bound<'_, PyAny>) -> Option<PyErr> {
 }
 
 /// A freshly assigned null. It is marked synthetic so re-emission applies the
-/// document's null style without disturbing loaded (untouched) nulls. Like
-/// every assigned scalar it gets a serial of its own, so a path step can tell
-/// it apart from another assigned key in the same mapping.
+/// document's null style without disturbing loaded (untouched) nulls.
 pub(crate) fn assigned_null() -> YamlNode {
     let mut node =
         YamlNode::new(YamlNodeKind::Null, crate::scanner::Span::default()).with_fresh_serial();

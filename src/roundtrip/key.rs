@@ -166,13 +166,17 @@ pub(crate) fn reads_as_str(key: &YamlNode, text: &str, reading: Reading) -> bool
 /// count of repeats is needed, which would change when another repeat is
 /// renamed or removed.
 ///
+/// So a collection key (`? [a, b]`), which has no [`KeyId`], is stepped to by
+/// its origin alone (see [`StepKey`]).
+///
 /// A key can be rewritten through a cursor on the key node (`node.value = 2`).
 /// The new key node has an origin of its own, so a step to the old one is
 /// stale instead of quietly reaching another entry. The identity is checked
 /// too, so a key node that reads as another key no longer counts either.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct KeyStep {
-    pub(crate) id: KeyId,
+    /// What the key reads as.
+    pub(crate) key: StepKey,
     pub(crate) reading: Reading,
     /// Where the key node the step was made from came from, or `None` for a
     /// step made without one (only tests do), which lands on the last entry
@@ -183,12 +187,55 @@ pub(crate) struct KeyStep {
     pub(crate) alias_key: bool,
 }
 
+/// What the key a [`KeyStep`] was made from reads as, as far as following the
+/// step checks it again.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum StepKey {
+    /// A scalar key or a merge directive, by its identity.
+    Id(KeyId),
+    /// A collection, by where its node came from. Comparing what it holds
+    /// would mean reading all of it, anchors included, each time the path is
+    /// followed. An alias inside a key (`? [*x]`) can read differently after
+    /// an edit of its definition; the entry is still the one the step was
+    /// made to, so the step stays on it.
+    ///
+    /// Boxed so a step to a scalar key, by far the common one, stays small.
+    Collection(Box<NodeOrigin>),
+}
+
+impl StepKey {
+    /// What the mapping key `node` reads as under `reading`. `None` for an
+    /// alias, which reads as its definition does.
+    fn of(node: &YamlNode, reading: Reading) -> Option<Self> {
+        match KeyId::of(node, reading) {
+            Some(id) => Some(Self::Id(id)),
+            None => is_collection(node).then(|| Self::Collection(Box::new(node.origin()))),
+        }
+    }
+
+    /// Whether the mapping key `node` still reads as this.
+    pub(crate) fn matches(&self, node: &YamlNode, reading: Reading) -> bool {
+        match self {
+            Self::Id(id) => id.matches(node, reading),
+            Self::Collection(origin) => is_collection(node) && node.origin() == **origin,
+        }
+    }
+}
+
+/// Whether `node` is written as a mapping or a sequence.
+pub(crate) fn is_collection(node: &YamlNode) -> bool {
+    matches!(
+        node.kind,
+        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
+    )
+}
+
 impl KeyStep {
     /// The step to the entry keyed by the key node `key`, or `None` when the
-    /// key has no identity (a collection or an alias key).
+    /// key is an alias (see [`of_alias_key`](Self::of_alias_key)).
     pub(crate) fn of(key: &YamlNode, reading: Reading) -> Option<Self> {
         Some(Self {
-            id: KeyId::of(key, reading)?,
+            key: StepKey::of(key, reading)?,
             reading,
             origin: Some(key.origin()),
             alias_key: false,
@@ -197,14 +244,14 @@ impl KeyStep {
 
     /// The step to the entry keyed by the alias `key` (`*k : v`). The key
     /// reads as `target`, the definition it refers to, as `to_dict()` reads
-    /// it; `None` when that definition is a collection.
+    /// it.
     pub(crate) fn of_alias_key(
         key: &YamlNode,
         target: &YamlNode,
         reading: Reading,
     ) -> Option<Self> {
         Some(Self {
-            id: KeyId::of(target, reading)?,
+            key: StepKey::of(target, reading)?,
             reading,
             origin: Some(key.origin()),
             alias_key: true,
@@ -218,11 +265,16 @@ impl KeyStep {
     /// so the step goes stale once a key it was made from changes kind.
     pub(crate) fn merge_string(key: &YamlNode, reading: Reading) -> Self {
         Self {
-            id: KeyId::text("<<"),
+            key: StepKey::Id(KeyId::text("<<")),
             reading,
             origin: Some(key.origin()),
             alias_key: matches!(key.kind, YamlNodeKind::Alias(_)),
         }
+    }
+
+    /// Whether the key the step was made from reads as a collection.
+    pub(crate) fn is_collection(&self) -> bool {
+        matches!(self.key, StepKey::Collection(_))
     }
 
     /// The position in `pairs` of the entry this step lands on, or `None`
@@ -231,7 +283,7 @@ impl KeyStep {
         let Some(origin) = self.origin else {
             return pairs
                 .iter()
-                .rposition(|(key, _)| self.id.matches(key, self.reading));
+                .rposition(|(key, _)| self.key.matches(key, self.reading));
         };
 
         // Every path is followed again on each access, so the cheap origin
@@ -248,7 +300,7 @@ impl KeyStep {
         let same_key = if self.alias_key {
             matches!(key.kind, YamlNodeKind::Alias(_))
         } else {
-            self.id.matches(key, self.reading)
+            self.key.matches(key, self.reading)
         };
         same_key.then_some(position)
     }
@@ -256,7 +308,7 @@ impl KeyStep {
 
 #[cfg(test)]
 mod tests {
-    use super::{reads_as_str, KeyId, KeyStep};
+    use super::{reads_as_str, KeyId, KeyStep, StepKey};
     use crate::key_text::Reading;
     use crate::resolver::bigint::Identity;
     use crate::resolver::Schema;
@@ -437,12 +489,39 @@ mod tests {
         let reading = reading(Schema::Yaml12);
         let pairs = pairs_of("&k a: 1\n*k : 2\n");
         let step = KeyStep::of_alias_key(&pairs[1].0, &pairs[0].0, reading).unwrap();
-        assert_eq!(step.id, KeyId::text("a"));
+        assert_eq!(step.key, StepKey::Id(KeyId::text("a")));
         assert_eq!(step.position(&pairs), Some(1));
 
-        // A collection definition gives the key no identity to step by.
+        // A collection definition is one too, told apart by its origin.
         let pairs = pairs_of("? &k [a]\n: 1\n*k : 2\n");
-        assert!(KeyStep::of_alias_key(&pairs[1].0, &pairs[0].0, reading).is_none());
+        let step = KeyStep::of_alias_key(&pairs[1].0, &pairs[0].0, reading).unwrap();
+        assert!(step.is_collection());
+        assert_eq!(step.position(&pairs), Some(1));
+        assert!(step.key.matches(&pairs[0].0, reading));
+        assert!(!step.key.matches(&pairs[1].0, reading));
+    }
+
+    #[test]
+    fn a_step_to_a_collection_key_is_stale_once_the_key_is_rewritten() {
+        let reading = reading(Schema::Yaml12);
+        let mut pairs = pairs_of("? [a]\n: 1\n? [a]\n: 2\n? {a: 1}\n: 3\n");
+        let steps: Vec<KeyStep> = pairs
+            .iter()
+            .map(|(key, _)| KeyStep::of(key, reading).unwrap())
+            .collect();
+        for (position, step) in steps.iter().enumerate() {
+            assert_eq!(step.position(&pairs), Some(position));
+        }
+
+        // The same collection, written anew, is another key node.
+        let kind = pairs[1].0.kind.clone();
+        pairs[1].0 = YamlNode::new(kind, Default::default()).with_fresh_serial();
+        assert_eq!(steps[1].position(&pairs), None);
+
+        // A key node that is no collection any more, whatever its origin.
+        pairs[2].0.kind = YamlNodeKind::Null;
+        assert_eq!(steps[2].position(&pairs), None);
+        assert_eq!(steps[0].position(&pairs), Some(0));
     }
 
     #[test]

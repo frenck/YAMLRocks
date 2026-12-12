@@ -90,10 +90,14 @@ impl<'a> NodePathWalk<'a> {
                             continue;
                         };
 
-                        // The key node first: an anchor may sit on it.
-                        prefix.push(PathSeg::KeyNode(step.clone()));
-                        self.visit(key, prefix);
-                        prefix.pop();
+                        // The key node first: an anchor may sit on it. A
+                        // collection key is no addressable position, and
+                        // neither is anything in it.
+                        if !step.is_collection() {
+                            prefix.push(PathSeg::KeyNode(step.clone()));
+                            self.visit(key, prefix);
+                            prefix.pop();
+                        }
                         prefix.push(PathSeg::Key(step));
                         self.visit(value, prefix);
                         prefix.pop();
@@ -133,8 +137,7 @@ impl<'a> EntrySteps<'a> {
     }
 
     /// The step to the entry keyed by `key`, an alias key (`*k : v`) by the
-    /// definition it reads as. `None` for a collection key, which no step can
-    /// name.
+    /// definition it reads as. `None` for an alias that refers to nothing.
     pub(crate) fn key_step(&self, key: &YamlNode) -> Option<KeyStep> {
         if !matches!(key.kind, YamlNodeKind::Alias(_)) {
             return KeyStep::of(key, self.reading);
@@ -315,8 +318,8 @@ fn collect_alias_paths_to(
 /// element (`PathSeg::Index`), pushing the segment onto `prefix` for the call.
 /// The key is visited before its value, matching document order. Scalar, null
 /// and alias keys are addressable (an alias key by the key its definition
-/// reads as); a complex (mapping/sequence) key and its value are skipped, as
-/// the path model has no segment for them.
+/// reads as). Of an entry keyed by a collection, or by an alias of one, only
+/// the value is: the key node itself, and what is inside it, is skipped.
 ///
 /// Every entry is visited, a key repeated later in its mapping too: its step
 /// names its own key node (see [`KeyStep`]), so an anchor on a shadowed entry
@@ -335,9 +338,11 @@ pub(crate) fn for_each_child(
                 };
 
                 // The key node first: an anchor may sit on it (`&a foo: bar`).
-                prefix.push(PathSeg::KeyNode(step.clone()));
-                visit(key, prefix);
-                prefix.pop();
+                if !step.is_collection() {
+                    prefix.push(PathSeg::KeyNode(step.clone()));
+                    visit(key, prefix);
+                    prefix.pop();
+                }
                 prefix.push(PathSeg::Key(step));
                 visit(val, prefix);
                 prefix.pop();
@@ -1350,7 +1355,7 @@ mod tests {
     use crate::key_text::Reading;
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
     use crate::roundtrip::composer::compose;
-    use crate::roundtrip::key::{KeyId, KeyStep};
+    use crate::roundtrip::key::{KeyId, KeyStep, StepKey};
     use crate::scanner::Span;
     use std::collections::HashSet;
 
@@ -1362,7 +1367,7 @@ mod tests {
     }
     fn step(name: &str) -> KeyStep {
         KeyStep {
-            id: KeyId::text(name),
+            key: StepKey::Id(KeyId::text(name)),
             reading: reading(),
             origin: None,
             alias_key: false,

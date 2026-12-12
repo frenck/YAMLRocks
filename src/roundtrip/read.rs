@@ -536,7 +536,7 @@ fn apply_tag_policy(
 /// Whether a mapping-key node is (or, for an alias, resolves to) a collection.
 /// Such a key is unhashable as a plain Python container and must be read as
 /// a [`plain_key`](NodeReader::plain_key), as a tuple.
-fn key_is_collection(node: &YamlNode, anchors: &AnchorMap<'_>) -> bool {
+pub(crate) fn key_is_collection(node: &YamlNode, anchors: &AnchorMap<'_>) -> bool {
     match &node.kind {
         YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_) => true,
         YamlNodeKind::Alias(_) => anchors.definition(node).is_some_and(|definition| {

@@ -453,6 +453,26 @@ def test_a_merge_source_list_holding_itself_is_refused(source, read, make):
 @pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
 @pytest.mark.parametrize("read", _HANDLED_LIST_READS)
 @pytest.mark.parametrize(
+    ("written", "returned"),
+    [("x", "wide"), ("{a: 1}", "wide"), ("[{a: 1}]", "[wide]")],
+    ids=["scalar", "mapping", "list"],
+)
+def test_a_wide_mapping_a_handler_returns_is_charged_at_every_merge(
+    written, returned, read
+):
+    """A handler's wide mapping merged on many lines is refused, whatever is written under the tag."""
+    make = f"wide = {{f'k{{i}}': i for i in range(50_000)}}; made = {returned}"
+    source = "".join(f"m{i}: {{<<: !t {written}}}\n" for i in range(250))
+
+    printed = _read_handled_list(_HANDLED_LIST_READS[read], make, source, 256 * 1024)
+    assert printed.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("read", _HANDLED_LIST_READS)
+@pytest.mark.parametrize(
     ("innermost", "expected"),
     [("{'a': 1}", "read ['a', 'b']"), ("'kept'", "read ['<<', 'b']")],
     ids=["merges", "stays"],

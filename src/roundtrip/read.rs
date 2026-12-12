@@ -426,11 +426,11 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
     /// [`AnchorMap::spend_on_copies`]) and before it copies anything. So a
     /// value that repeats the same list again and again through aliases
     /// raises the alias bomb error at once instead of filling memory. What a
-    /// document writes out is never charged. What a tag handler made in
-    /// another shape than written is, aliased or not: each short `<<: !t x`
-    /// can bring in any number of entries.
+    /// document writes out is never charged. What a tag handler returned is,
+    /// aliased or not: each short `<<: !t x` can bring in any number of
+    /// entries.
     fn charge_merge(&self, at: &YamlNode, value: &Bound<'py, PyAny>) -> PyResult<()> {
-        let copied = aliased_merge_size(at, value, &mut HashMap::new());
+        let copied = aliased_merge_size(at, value, self.tags, &mut HashMap::new())?;
         if self.anchors.spend_on_copies(copied) {
             return Ok(());
         }
@@ -573,14 +573,22 @@ fn aliased_key_size(node: &YamlNode, anchors: &AnchorMap<'_>) -> usize {
 /// What is written out is not counted. It is no larger than the input, and a
 /// mapping, even one built by merges of its own, is converted once and so
 /// merged once per place the input names it. Only an alias repeats a value
-/// without writing it again. A value a tag handler gave back in another shape
-/// than written is counted whole, as nothing says what it repeats.
+/// without writing it again. A value a tag handler returned is counted whole:
+/// the handler can bring in any number of entries, whatever is written under
+/// the tag.
 fn aliased_merge_size(
     node: &YamlNode,
     value: &Bound<'_, PyAny>,
+    tags: Option<TagPolicy<'_, '_>>,
     sizes: &mut HashMap<*mut pyo3::ffi::PyObject, usize>,
-) -> usize {
-    match &node.kind {
+) -> PyResult<usize> {
+    if let (Some(tags), Some(tag)) = (tags, node.resolved_tag()) {
+        if crate::decode::is_custom_tag(tag) && tags.handles(tag)? {
+            return Ok(merge_size(value, sizes));
+        }
+    }
+
+    let size = match &node.kind {
         // A list one alias repeats is counted once: a merge list of aliases
         // to the same wide list would otherwise go through it per alias.
         YamlNodeKind::Alias(_) => match value.cast::<PyList>() {
@@ -601,10 +609,11 @@ fn aliased_merge_size(
                     items
                         .iter()
                         .zip(list.iter())
-                        .fold(0usize, |size, (item, value)| {
-                            size.saturating_add(aliased_merge_size(item, &value, sizes))
+                        .try_fold(0usize, |size, (item, value)| {
+                            let item_size = aliased_merge_size(item, &value, tags, sizes)?;
+                            PyResult::Ok(size.saturating_add(item_size))
                         })
-                })
+                })?
             }
             _ => merge_size(value, sizes),
         },
@@ -613,7 +622,8 @@ fn aliased_merge_size(
             merge_size(value, sizes)
         }
         _ => 0,
-    }
+    };
+    Ok(size)
 }
 
 /// Resolve a scalar node to a Python object, honoring timestamp resolution. When

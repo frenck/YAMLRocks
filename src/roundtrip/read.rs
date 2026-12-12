@@ -584,24 +584,12 @@ fn aliased_merge_size(
 ) -> PyResult<usize> {
     if let (Some(tags), Some(tag)) = (tags, node.resolved_tag()) {
         if crate::decode::is_custom_tag(tag) && tags.handles(tag)? {
-            return Ok(merge_size(value, sizes));
+            return Ok(counted_merge_size(value, sizes));
         }
     }
 
     let size = match &node.kind {
-        // A list one alias repeats is counted once: a merge list of aliases
-        // to the same wide list would otherwise go through it per alias.
-        YamlNodeKind::Alias(_) => match value.cast::<PyList>() {
-            Ok(list) => match sizes.get(&list.as_ptr()) {
-                Some(&counted) => counted,
-                None => {
-                    let counted = merge_size(value, sizes);
-                    sizes.insert(list.as_ptr(), counted);
-                    counted
-                }
-            },
-            Err(_) => merge_size(value, sizes),
-        },
+        YamlNodeKind::Alias(_) => counted_merge_size(value, sizes),
         YamlNodeKind::Sequence(items) => match value.cast::<PyList>() {
             Ok(list) if list.len() == items.len() => {
                 // Merge lists nest as deep as the input does.
@@ -615,15 +603,35 @@ fn aliased_merge_size(
                         })
                 })?
             }
-            _ => merge_size(value, sizes),
+            _ => counted_merge_size(value, sizes),
         },
         YamlNodeKind::Mapping(_) if value.is_instance_of::<PyDict>() => 0,
         _ if value.is_instance_of::<PyDict>() || value.is_instance_of::<PyList>() => {
-            merge_size(value, sizes)
+            counted_merge_size(value, sizes)
         }
         _ => 0,
     };
     Ok(size)
+}
+
+/// The [`merge_size`] of `value`, counting a list once however often it comes
+/// up. A merge list can hold one wide list many times over, through aliases or
+/// through a tag handler that returns the same one for each item, and would
+/// otherwise go through all of it each time before the budget is checked.
+fn counted_merge_size(
+    value: &Bound<'_, PyAny>,
+    sizes: &mut HashMap<*mut pyo3::ffi::PyObject, usize>,
+) -> usize {
+    let Ok(list) = value.cast::<PyList>() else {
+        return merge_size(value, sizes);
+    };
+    if let Some(&counted) = sizes.get(&list.as_ptr()) {
+        return counted;
+    }
+
+    let counted = merge_size(value, sizes);
+    sizes.insert(list.as_ptr(), counted);
+    counted
 }
 
 /// Resolve a scalar node to a Python object, honoring timestamp resolution. When

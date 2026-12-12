@@ -399,21 +399,27 @@ _SELF_HOLDING_LISTS = {
 
 _HANDLED_LIST_SCRIPT = """
 import sys, threading, yamlrocks
+# Free-threaded CPython reserves far more address space (see conftest.py).
+gil_enabled = getattr(sys, "_is_gil_enabled", lambda: True)()
+limit = (1 if gil_enabled else 3) << 30
 try:
     import resource
-    resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 except (ImportError, ValueError, OSError):
     pass
 {make}
 source = sys.stdin.read()
 tags = {{"!t": lambda value: made}}
+# What was read is freed on the main thread. CPython 3.13 itself overflows a
+# small stack when it frees a list nested this deep.
+loaded = []
 def read():
     try:
-        loaded = {read}
+        loaded.append({read})
     except yamlrocks.YAMLRocksParseError as error:
         print(error)
     else:
-        print("read", list(loaded))
+        print("read", list(loaded[0]))
 threading.stack_size({stack})
 thread = threading.Thread(target=read)
 thread.start()
@@ -465,6 +471,20 @@ def test_a_wide_mapping_a_handler_returns_is_charged_at_every_merge(
     source = "".join(f"m{i}: {{<<: !t {written}}}\n" for i in range(250))
 
     printed = _read_handled_list(_HANDLED_LIST_READS[read], make, source, 256 * 1024)
+    assert printed.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("read", _HANDLED_LIST_READS)
+def test_one_wide_list_a_handler_returns_for_many_sources_is_counted_once(read):
+    """A handler's wide list at every item of a merge list is refused without going through it per item."""
+    source = "{<<: [" + ", ".join(["!t 1"] * 20_000) + "]}"
+
+    printed = _read_handled_list(
+        _HANDLED_LIST_READS[read], "made = ['x'] * 1_000_000", source, 256 * 1024
+    )
     assert printed.startswith(
         "document expands to too many nodes (possible alias bomb)"
     )

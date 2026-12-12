@@ -3123,6 +3123,9 @@ fn object_keys<'a>(
     anchors: &AnchorMap<'a>,
 ) -> PyResult<Vec<(usize, Py<PyAny>)>> {
     let (schema, resolve_timestamps) = (reading.schema, reading.resolve_timestamps);
+    // A scalar key resolves no alias, so it converts without the anchors. One
+    // that carries an anchor would have the whole document indexed for nothing.
+    let no_anchors = AnchorMap::empty();
     let mut cache = ObjectCache::new();
     let mut converted = Vec::new();
     for (position, key_node) in keys {
@@ -3131,14 +3134,7 @@ fn object_keys<'a>(
             YamlNodeKind::Scalar(..) | YamlNodeKind::Null
                 if compared != ComparedKeys::Collections =>
             {
-                node_to_python_cached(
-                    py,
-                    definition,
-                    schema,
-                    resolve_timestamps,
-                    anchors,
-                    &mut cache,
-                )?
+                node_to_python_with(py, definition, schema, resolve_timestamps, &no_anchors)?
             }
             YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
                 if compared != ComparedKeys::Scalars =>
@@ -3843,6 +3839,9 @@ fn set_child(
                     None if key.is_instance_of::<PyTuple>() => {
                         let merged = merged_object_keys(py, root, path, key, revision, stale)?;
                         let is_merged = first_equal(py, &merged, key)?.is_some();
+                        // The comparisons can have changed what the refusal
+                        // is about.
+                        read_unchanged(root, revision)?;
                         return Err(new_collection_key_refusal(key, is_merged));
                     }
                     // No key of the mapping's own matched: add one, building
@@ -4449,12 +4448,16 @@ fn del_child(
             // `"<<"` only after the mapping's own keys missed (see `look_up`).
             if positions.is_empty() && keys.is_merge_string(key)? {
                 if keys.merge_string == MergeStringAt::Merged {
+                    read_unchanged(root, revision)?;
                     return Err(merged_key_refusal(key));
                 }
                 positions = keys.merge_string_removes;
             } else if positions.is_empty() {
                 let merged = merged_object_keys(py, root, path, key, revision, stale)?;
                 if first_equal(py, &merged, key)?.is_some() {
+                    // The comparisons can have changed what the refusal is
+                    // about.
+                    read_unchanged(root, revision)?;
                     return Err(merged_key_refusal(key));
                 }
             }

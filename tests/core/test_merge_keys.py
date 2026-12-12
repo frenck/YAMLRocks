@@ -79,25 +79,24 @@ def test_no_merge_key_unaffected():
 # -- Merge value that cannot be merged is preserved, not dropped ---------------
 
 
-def test_merge_with_custom_tag_value_is_preserved():
-    """A `<<` whose value is a custom tag is kept under `<<`, not dropped, so a
-    host application can resolve it (e.g. ESPHome's deferred `!include`)."""
+def test_merge_with_a_handled_tag_merges_the_handler_output():
+    """A `<<` source under a handled tag merges the mapping its handler returns."""
     out = yamlrocks.loads(
         b"base:\n  existing: value\n  <<: !t foo\n",
         option=yamlrocks.OPT_YAML_1_1,
         tags={"!t": lambda v: {"merged": "yes"}},
     )["base"]
-    assert out == {"existing": "value", "<<": {"merged": "yes"}}
+    assert out == {"existing": "value", "merged": "yes"}
 
 
-def test_merge_with_tag_preserved_in_loads_all():
-    """The same preservation holds on the loads_all (multi-doc) path."""
+def test_merge_with_a_handled_tag_merges_in_loads_all():
+    """The handler output merges on the loads_all (multi-doc) path too."""
     out = yamlrocks.loads_all(
         b"base:\n  e: v\n  <<: !t x\n",
         option=yamlrocks.OPT_YAML_1_1,
         tags={"!t": lambda v: {"m": 1}},
     )[0]["base"]
-    assert out == {"e": "v", "<<": {"m": 1}}
+    assert out == {"e": "v", "m": 1}
 
 
 def test_plain_mapping_merge_still_works():
@@ -448,3 +447,411 @@ def test_python_equal_content_under_a_handled_tag_stays_two_keys():
     loaded = yamlrocks.loads(source, tags=tags)
 
     assert loaded == {"bool": "explicit", "int": "merged"}
+
+
+# -- A tag handler on a merge source (D2) -------------------------------------
+
+
+class Deferred:
+    """A marker a handler returns for the host to resolve in its own merge pass."""
+
+    def __init__(self, value: object) -> None:
+        self.value = value
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Deferred) and other.value == self.value
+
+    def __hash__(self) -> int:
+        return hash(repr(self.value))
+
+
+def _load(value: object) -> object:
+    """An `!include`-like handler: a mapping for `map`, a list for `list`, else a marker."""
+    if value == "map":
+        return {"a": "included", "x": 1}
+    if value == "list":
+        return [{"a": "first", "y": 1}, "kept", {"a": "second", "z": 2}]
+    if value == "boom":
+        raise ValueError("cannot include boom")
+    if isinstance(value, dict):
+        return {key.upper(): item for key, item in value.items()}
+    return Deferred(value)
+
+
+TAGS = {"!load": _load}
+
+
+def _read(path: str, source: str, tmp_path, option: int = 0, **kwargs):
+    """Load `source` through the read `path` names, with `option` on top."""
+    if path == "loads":
+        return yamlrocks.loads(source, option=option, **kwargs)
+    if path == "loads_all":
+        return yamlrocks.loads_all(source, option=option, **kwargs)[0]
+    if path == "schema":
+        return yamlrocks.loads(
+            source, option=option, schema={"type": "object"}, **kwargs
+        )
+    if path == "annotated":
+        return yamlrocks.loads(
+            source, option=option | yamlrocks.OPT_ANNOTATED, **kwargs
+        )
+    if path == "annotated_all":
+        return yamlrocks.loads_all(
+            source, option=option | yamlrocks.OPT_ANNOTATED, **kwargs
+        )[0]
+    return yamlrocks.loads(
+        source,
+        option=option | yamlrocks.OPT_INCLUDES,
+        include_dir=tmp_path,
+        **kwargs,
+    )
+
+
+TAG_PATHS = ["loads", "loads_all", "schema", "annotated", "annotated_all", "includes"]
+HANDLERS = {
+    "tags": {"tags": TAGS},
+    "tag_handler": {"tag_handler": lambda tag, value: _load(value)},
+}
+
+
+@pytest.mark.parametrize("handler", HANDLERS)
+@pytest.mark.parametrize("path", TAG_PATHS)
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            "m:\n  <<: !load map\n  a: written\n",
+            {"m": {"a": "written", "x": 1}},
+        ),
+        (
+            "base: &b !load map\nm:\n  <<: *b\n  y: 2\n",
+            {"base": {"a": "included", "x": 1}, "m": {"a": "included", "x": 1, "y": 2}},
+        ),
+        (
+            "m:\n  <<: [!load map, {a: later, w: 3}]\n",
+            {"m": {"a": "included", "x": 1, "w": 3}},
+        ),
+        (
+            "m:\n  <<: [{a: earlier}, [!load map]]\n",
+            {"m": {"a": "earlier", "x": 1}},
+        ),
+        (
+            "m:\n  <<: !load list\n",
+            {"m": {"a": "first", "y": 1, "z": 2, "<<": ["kept"]}},
+        ),
+        (
+            "m:\n  <<: !load {k: v}\n",
+            {"m": {"K": "v"}},
+        ),
+        (
+            "m:\n  <<: {<<: !load map, n: 1}\n  o: 2\n",
+            {"m": {"a": "included", "x": 1, "n": 1, "o": 2}},
+        ),
+        (
+            "m:\n  <<: !load deferred\n  a: 1\n",
+            {"m": {"<<": Deferred("deferred"), "a": 1}},
+        ),
+        (
+            "m:\n  <<: [!load one, {b: 2}, !load two]\n",
+            {"m": {"b": 2, "<<": [Deferred("one"), Deferred("two")]}},
+        ),
+    ],
+    ids=[
+        "inline",
+        "alias",
+        "earlier-handled-source-wins",
+        "nested-list",
+        "list-of-mappings",
+        "handler-on-a-mapping",
+        "waiting-mapping-as-source",
+        "marker-stays",
+        "markers-collect",
+    ],
+)
+def test_a_handled_merge_source_merges_what_its_handler_returns(
+    source, expected, path, handler, tmp_path
+):
+    """A handler's mapping, or list of mappings, merges; anything else stays under `<<`."""
+    loaded = _read(path, source, tmp_path, **HANDLERS[handler])
+
+    assert loaded == expected
+    assert [list(value) for value in loaded.values()] == [
+        list(value) for value in expected.values()
+    ]
+
+
+@pytest.mark.parametrize("path", TAG_PATHS)
+def test_a_marker_for_a_tag_resolved_later_stays_under_the_merge_key(path, tmp_path):
+    """A host resolving `<<: !include {...}` itself finds its marker under `<<`."""
+    tag = "!include" if path != "includes" else "!package"
+    source = (
+        "substitutions: {x: 7}\n"
+        "content:\n"
+        "  before: Content before\n"
+        f"  <<: {tag} {{file: inc3.yaml, vars: {{y: 8}}}}\n"
+        "  after: Content after\n"
+    )
+
+    def handler(tag_name: str, value: object) -> object:
+        return Deferred(value) if tag_name == tag else value
+
+    loaded = _read(path, source, tmp_path, tag_handler=handler)
+
+    marker = Deferred({"file": "inc3.yaml", "vars": {"y": 8}})
+    assert loaded["content"] == {
+        "before": "Content before",
+        "<<": marker,
+        "after": "Content after",
+    }
+    assert list(loaded["content"]) == ["before", "<<", "after"]
+
+
+@pytest.mark.parametrize("path", TAG_PATHS)
+def test_a_raising_handler_on_a_merge_source_raises(path, tmp_path):
+    """A handler raising on a merge source fails the load with its own error."""
+    with pytest.raises(ValueError, match="cannot include boom"):
+        _read(path, "m:\n  <<: !load boom\n", tmp_path, tags=TAGS)
+
+
+@pytest.mark.parametrize("path", TAG_PATHS)
+def test_passthrough_keeps_an_unresolved_merge_source_under_the_merge_key(
+    path, tmp_path
+):
+    """Under passthrough a tag nothing resolves stays a `YAMLRocksTag` under `<<`; a registered one merges."""
+    source = "m:\n  <<: [!other x, !load map, {b: 2}]\n"
+
+    loaded = _read(
+        path, source, tmp_path, option=yamlrocks.OPT_PASSTHROUGH_TAG, tags=TAGS
+    )
+
+    kept = loaded["m"].pop("<<")
+    assert loaded["m"] == {"a": "included", "x": 1, "b": 2}
+    assert isinstance(kept, list)
+    assert [(tag.tag, tag.value) for tag in kept] == [("!other", "x")]
+
+
+def test_a_handled_merge_source_runs_its_handler_once_per_alias():
+    """Each place an alias merges a handled source runs the handler, as for any alias on loads."""
+    calls = []
+
+    def load(value):
+        calls.append(value)
+        return {"x": len(calls)}
+
+    source = "b: &b !load v\nm: {<<: *b}\nn: {<<: *b}\n"
+    loaded = yamlrocks.loads(source, tags={"!load": load})
+
+    assert loaded == {"b": {"x": 1}, "m": {"x": 2}, "n": {"x": 3}}
+
+
+def test_keys_from_a_handler_compare_as_the_dict_compares_them():
+    """A merged key the handler made that Python calls equal to a written key loses to it."""
+    source = "m:\n  1: written\n  <<: !load v\n"
+    loaded = yamlrocks.loads(
+        source, tags={"!load": lambda _: {1.0: "merged", 2: "new"}}
+    )
+
+    assert loaded == {"m": {1: "written", 2: "new"}}
+    assert list(loaded["m"].values()) == ["written", "new"]
+
+
+class _SpelledKey:
+    """A key that Python calls equal to the text it spells."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __hash__(self) -> int:
+        return hash(self.text)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _SpelledKey):
+            return other.text == self.text
+        return other == self.text
+
+
+@pytest.mark.parametrize(
+    "option",
+    [0, yamlrocks.OPT_ANNOTATED],
+    ids=["loads", "annotated"],
+)
+def test_a_handler_key_equal_to_a_written_text_key_loses_to_it(option):
+    """A merged object key that equals a written `str` key is that key, so the written value wins."""
+    source = "m:\n  <<: !load v\n  a: written\n"
+    loaded = yamlrocks.loads(
+        source,
+        option=option,
+        tags={"!load": lambda _: {_SpelledKey("a"): "merged", "b": "new"}},
+    )
+
+    assert loaded == {"m": {"a": "written", "b": "new"}}
+    assert [type(key) for key in loaded["m"]] == [_SpelledKey, str]
+
+
+@pytest.mark.parametrize("path", TAG_PATHS)
+@pytest.mark.parametrize("source", ["{<<: !load x, a: 1}", "{<<: [!load x, {a: 1}]}"])
+def test_a_handler_returning_none_merges_nothing(source, path, tmp_path):
+    """A handler's `None` merges nothing and leaves no `<<` key, like an empty `<<:`."""
+    loaded = _read(path, source, tmp_path, tags={"!load": lambda _: None})
+
+    assert loaded == {"a": 1}
+
+
+# The paths that validate a schema next to running handlers.
+_SCHEMA_OPTIONS = {"loads": 0, "annotated": yamlrocks.OPT_ANNOTATED}
+
+
+@pytest.mark.parametrize("option", _SCHEMA_OPTIONS.values(), ids=_SCHEMA_OPTIONS)
+def test_a_schema_sees_a_handled_merge_source_as_written(option):
+    """Validation runs before the handlers, so the schema sees what is written under the tag."""
+    source = "{<<: !load map, b: 2}"
+    as_written = {
+        "required": ["<<", "b"],
+        "properties": {"<<": {"const": "map"}, "b": {}},
+        "additionalProperties": False,
+    }
+
+    loaded = yamlrocks.loads(source, option=option, tags=TAGS, schema=as_written)
+    assert loaded == {"a": "included", "x": 1, "b": 2}
+
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError):
+        yamlrocks.loads(source, option=option, tags=TAGS, schema={"required": ["a"]})
+
+    # A mapping under the tag is merged as it is written.
+    source = "{<<: !load {written: 1}, b: 2}"
+    written = {"required": ["written"], "properties": {"<<": False}}
+    loaded = yamlrocks.loads(source, option=option, tags=TAGS, schema=written)
+    assert "<<" not in loaded
+
+
+@pytest.mark.parametrize("path", TAG_PATHS)
+def test_an_error_hashing_a_key_after_a_leftover_is_raised(path, tmp_path):
+    """A handler's key that fails to hash once raises that error, not only when it keeps failing."""
+
+    class FailsOnce:
+        failed = False
+
+        def __hash__(self):
+            if not self.failed:
+                self.failed = True
+                raise ValueError("no hash yet")
+            return 1
+
+    tags = {"!keep": lambda _: "kept", "!key": lambda _: FailsOnce()}
+
+    with pytest.raises(ValueError, match="no hash yet"):
+        _read(path, "{<<: !keep v, !key k: 1}", tmp_path, tags=tags)
+
+
+@pytest.mark.parametrize("path", TAG_PATHS)
+def test_handlers_run_for_merged_values_the_mapping_overrides(path, tmp_path):
+    """Merging a handler's result reads every source first, so overridden values reach their handler."""
+    seen = []
+    tags = {"!see": seen.append, "!none": lambda _: None}
+    source = "{x: 2, <<: {x: !see v}, <<: !none v}"
+
+    assert _read(path, source, tmp_path, tags=tags) == {"x": 2}
+    assert seen == ["v"]
+
+
+@pytest.mark.parametrize("path", TAG_PATHS)
+def test_leftovers_around_a_quoted_merge_key_a_handler_renames_collect(path, tmp_path):
+    """A `"<<"` key its handler turns into another key leaves the leftovers' `<<` alone."""
+    source = '{<<: x, !k "<<": 1, <<: z}'
+
+    loaded = _read(path, source, tmp_path, tags={"!k": lambda _: "foo"})
+
+    assert loaded == {"<<": ["x", "z"], "foo": 1}
+    assert list(loaded) == ["<<", "foo"]
+
+
+@pytest.mark.parametrize("path", TAG_PATHS)
+def test_a_key_a_handler_turns_into_the_merge_key_text_is_data(path, tmp_path):
+    """A key its handler turns into `"<<"` wins over the leftovers, and none joins its value."""
+    source = "{<<: x, !k q: 1, <<: z}"
+
+    loaded = _read(path, source, tmp_path, tags={"!k": lambda _: "<<"})
+
+    assert loaded == {"<<": 1}
+
+
+def _unhashable_key_text() -> str:
+    """What Python says about a list as a `dict` key."""
+    with pytest.raises(TypeError) as error:
+        {}[[]] = None
+    return str(error.value)
+
+
+@pytest.mark.parametrize("path", TAG_PATHS)
+@pytest.mark.parametrize("merge", ["<<: x", "<<: !load map"])
+def test_an_unhashable_key_next_to_a_merge_raises_as_the_dict_does(
+    merge, path, tmp_path
+):
+    """A handler's unhashable key raises what the `dict` raises for it, after leftovers too."""
+    tags = {**TAGS, "!u": lambda _: []}
+
+    with pytest.raises((TypeError, yamlrocks.YAMLRocksDecodeError)) as error:
+        _read(path, f"{{{merge}, !u k: 1}}", tmp_path, tags=tags)
+
+    raised = error.value.__cause__ or error.value
+    assert str(raised) == _unhashable_key_text()
+
+
+class _MeddlingKey:
+    """A key equal to nothing that runs `meddle` when it is compared."""
+
+    def __init__(self, meddle) -> None:
+        self.meddle = meddle
+
+    def __hash__(self) -> int:
+        return hash("a")
+
+    def __eq__(self, other: object) -> bool:
+        self.meddle()
+        return False
+
+
+@pytest.mark.parametrize("path", TAG_PATHS)
+@pytest.mark.parametrize("entries_after", [0, 2])
+def test_a_source_changing_size_while_it_merges_raises(entries_after, path, tmp_path):
+    """A key whose comparison grows the source it is in raises Python's own error."""
+    merged: dict = {}
+    merged[_MeddlingKey(lambda: merged.update({len(merged): 0}))] = 1
+    merged.update({f"k{i}": i for i in range(entries_after)})
+
+    with pytest.raises(RuntimeError, match="dictionary changed size during iteration"):
+        _read(path, "{a: 1, <<: !load x}", tmp_path, tags={"!load": lambda _: merged})
+
+
+@pytest.mark.parametrize("path", TAG_PATHS)
+def test_a_source_swapping_keys_while_it_merges_ends(path, tmp_path):
+    """A key whose comparison swaps another key of the source ends the merge without a panic."""
+    merged: dict = {}
+
+    def swap() -> None:
+        merged.pop("k0", None)
+        merged["new"] = 0
+
+    merged["k0"] = 0
+    merged[_MeddlingKey(swap)] = 1
+
+    loaded = _read(
+        path, "{a: 1, <<: !load x}", tmp_path, tags={"!load": lambda _: merged}
+    )
+    assert loaded["a"] == 1
+
+
+@pytest.mark.parametrize("path", TAG_PATHS)
+@pytest.mark.parametrize("change", ["grow", "clear"])
+def test_a_source_list_changing_while_it_merges_ends(change, path, tmp_path):
+    """A key whose comparison grows or empties the list merging it ends the merge."""
+    sources: list = []
+    meddle = sources.clear if change == "clear" else lambda: sources.append({"new": 0})
+    sources += [{_MeddlingKey(meddle): 1}, {"b": 2}]
+
+    loaded = _read(
+        path, "{a: 1, <<: !load x}", tmp_path, tags={"!load": lambda _: sources}
+    )
+
+    assert ("b" in loaded) == (change == "grow")
+    assert "new" not in loaded

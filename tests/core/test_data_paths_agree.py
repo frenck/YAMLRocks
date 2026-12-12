@@ -737,10 +737,9 @@ SUITE_CASES = _valid_suite_cases()
 
 # What each disagreement is, by its D-number in the audit plan. D14 to D16 were
 # found by this net. D11 and D12 are not data differences, so they have no test.
-# D9 is fixed, and its test below guards the fix.
+# D2 and D9 are fixed, and their tests below guard the fixes.
 DISAGREEMENTS: dict[str, str] = {
     "D1": "OPT_TIMESTAMPS is ignored on annotated, include, secret and env_var loads",
-    "D2": "loads merges before it runs tag handlers, the AST loads merge after",
     "D3": "tag resolution does not run inside collection keys on the AST loads",
     "D4": "loads copies an alias, the other paths share one object",
     "D5": (
@@ -887,12 +886,6 @@ _TIMESTAMP_INPUTS = (
 KNOWN_DISAGREEMENTS: list[Known] = [
     Known("D1", EAGER_PATHS, _TIMESTAMP_INPUTS, TIMESTAMP_OPTIONS),
     Known(
-        "D2",
-        EAGER_PATHS,
-        ("curated:merge_tagged_source",),
-        ("tags_registry", "tag_handler"),
-    ),
-    Known(
         "D3",
         EAGER_PATHS,
         ("curated:tagged_inside_complex_key",),
@@ -934,8 +927,8 @@ KNOWN_DISAGREEMENTS: list[Known] = [
     ),
     Known("D6", ("view[key]",), _CURATED_COMPLEX_KEYS + _SUITE_COMPLEX_KEYS),
     # Round-trip reads skip tag resolution as a whole, which on the tagged merge
-    # source also means they merge where loads keeps '<<' (that is D14 there,
-    # not D2: the order of merge and handler never comes up).
+    # source also means they merge through a tag that loads keeps under '<<'
+    # (the passthrough object does not merge).
     Known(
         "D14",
         ROUND_TRIP_PATHS,
@@ -1265,9 +1258,6 @@ def test_d1_timestamps_on_annotated_loads() -> None:
     assert canonical(got) == canonical(expected)
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason=f"D2: {DISAGREEMENTS['D2']}"
-)
 @pytest.mark.parametrize("path_name", ["annotated", "includes"])
 def test_d2_handled_tag_on_merge_source(path_name: str, tmp_path: pathlib.Path) -> None:
     """A tag handler on a merge source gives the same data on the AST loads as on loads."""

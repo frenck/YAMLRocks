@@ -74,9 +74,11 @@ a single parser with a dual resolver.
 
 The decoder (`decoder.rs`) pulls events from the parser and builds a compact
 `Value` tree (an internal enum) as they come, which is then materialized into
-Python objects. Merge keys (`<<`) are resolved here. This path
-is allocation-light and never touches comments, which is why it carries the bulk
-of the throughput advantage over PyYAML and ruamel.
+Python objects. Merge keys (`<<`) are resolved here, except in a mapping whose
+merge source has a tag a handler resolves: that one merges as it materializes,
+once the handler ran. This path is allocation-light and never touches comments,
+which is why it carries the bulk of the throughput advantage over PyYAML and
+ruamel.
 
 `src/encode/` is the reverse: native Python objects to YAML bytes for `dumps`.
 
@@ -93,7 +95,8 @@ re-rendered. `upgrade.rs` implements `yamlrocks.upgrade()` on top of this AST.
 
 Every read of the AST as Python data goes through one walk, `NodeReader` in
 `read.rs`: `to_dict()` and the views, annotated loads, and include loads. It
-follows aliases (one object per anchor), applies `<<` merges, reads mapping
+follows aliases (one object per anchor), applies `<<` merges (by the rules all
+paths share, in `src/merge_plan.rs`), reads mapping
 keys, and hands custom tags to the load's tag handlers. What it builds for
 each node is up to its sink: plain `dict`/`list`/scalars, or the annotated
 types (`src/ffi/convert/annotate.rs`).

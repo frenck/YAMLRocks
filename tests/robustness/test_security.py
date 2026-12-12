@@ -202,9 +202,10 @@ _WIDE_LIST_MERGED_PER_LINE = _merged_per_line(
 )
 
 # The reads that merged without a budget, each an expression over `source`:
-# `to_dict()` and the converter of a load that resolves tags.
+# `to_dict()`, the converter of a load that resolves tags, and annotated loads.
 _MERGE_BOMB_READS = {
     "round-trip to_dict": "yamlrocks.loads(source, option=RT).to_dict()",
+    "annotated": "yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED)",
     "round-trip loads_all": "[d.to_dict() for d in yamlrocks.loads_all(source, option=RT)]",
     "includes": "yamlrocks.loads(source, option=yamlrocks.OPT_INCLUDES, include_dir='.')",
     "secrets": "yamlrocks.loads(source, option=yamlrocks.OPT_SECRETS)",
@@ -260,7 +261,7 @@ def test_merge_bomb_is_refused(read, bomb):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
-@pytest.mark.parametrize("read", ["round-trip to_dict", "includes"])
+@pytest.mark.parametrize("read", ["round-trip to_dict", "includes", "annotated"])
 def test_wide_anchor_merged_per_line_is_refused(read):
     """Merging a wide anchor on every line past the budget raises the alias bomb error."""
     printed = _read_merge_bomb(_MERGE_BOMB_READS[read], _WIDE_LIST_MERGED_PER_LINE)
@@ -281,7 +282,7 @@ def test_merge_bomb_past_the_count_s_range_is_refused_through_a_view():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
-@pytest.mark.parametrize("read", ["round-trip to_dict", "includes"])
+@pytest.mark.parametrize("read", ["round-trip to_dict", "includes", "annotated"])
 def test_one_wide_list_aliased_across_a_merge_list_is_counted_once(read):
     """A merge list naming one wide list 100,000 times is refused without going through it each time."""
     wide = "[" + ", ".join(["x"] * 100_000) + "]"
@@ -342,6 +343,170 @@ def test_merge_chain_past_the_budget_is_refused(read):
     assert printed.startswith(
         "document expands to too many nodes (possible alias bomb)"
     )
+
+
+def _waiting_merge_chain(links: int) -> str:
+    """A merge chain whose first anchor is under a tag a handler resolves."""
+    return _merge_chain(links).replace("&a0 {k0: 0}", "&a0 !t {k0: 0}", 1)
+
+
+# Loads with a handler for the chain's first anchor. Every link waits for it,
+# and `loads()` converts each alias on its own, so each link merges the chain
+# below it again.
+_WAITING_CHAIN_READS = {
+    "loads": "yamlrocks.loads(source, tags={'!t': dict})",
+    "loads_all": "yamlrocks.loads_all(source, tag_handler=lambda tag, value: value)",
+}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("read", _WAITING_CHAIN_READS)
+def test_merge_chain_waiting_for_a_handler_is_refused_past_the_budget(read):
+    """A chain of merges waiting for a handler stops at the merge budget instead of taking cubic time."""
+    printed = _read_merge_bomb(_WAITING_CHAIN_READS[read], _waiting_merge_chain(1999))
+    assert printed == "document expands to too many nodes (possible alias bomb)"
+
+
+def test_merge_chain_waiting_for_a_handler_reads_as_annotated_within_the_budget():
+    """A short chain of merges waiting for a handler reads the same on loads as annotated."""
+    source = _waiting_merge_chain(100)
+    tags = {"!t": dict}
+
+    assert yamlrocks.loads(source, tags=tags) == yamlrocks.loads(
+        source, option=yamlrocks.OPT_ANNOTATED, tags=tags
+    )
+
+
+# Loads of `source` with a handler returning `made` for `!t`.
+_HANDLED_LIST_READS = {
+    "loads": "yamlrocks.loads(source, tags=tags)",
+    "loads_all": "yamlrocks.loads_all(source, tags=tags)[0]",
+    "schema": "yamlrocks.loads(source, tags=tags, schema={})",
+    "annotated": "yamlrocks.loads(source, tags=tags, option=yamlrocks.OPT_ANNOTATED)",
+    "includes": (
+        "yamlrocks.loads(source, tags=tags, option=yamlrocks.OPT_INCLUDES,"
+        " include_dir='.')"
+    ),
+}
+
+# Lists a tag handler can return that hold themselves, directly, more than
+# once, or through another list.
+_SELF_HOLDING_LISTS = {
+    "itself": "made = []; made.append(made)",
+    "itself-twice": "made = []; made += [made, made]",
+    "through-another": "made = []; made += [{'a': 1}, [[made], 'x']]",
+}
+
+_HANDLED_LIST_SCRIPT = """
+import sys, threading, yamlrocks
+# Free-threaded CPython reserves far more address space (see conftest.py).
+gil_enabled = getattr(sys, "_is_gil_enabled", lambda: True)()
+limit = (1 if gil_enabled else 3) << 30
+try:
+    import resource
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+except (ImportError, ValueError, OSError):
+    pass
+{make}
+source = sys.stdin.read()
+tags = {{"!t": lambda value: made}}
+# What was read is freed on the main thread. CPython 3.13 itself overflows a
+# small stack when it frees a list nested this deep.
+loaded = []
+def read():
+    try:
+        loaded.append({read})
+    except yamlrocks.YAMLRocksParseError as error:
+        print(error)
+    else:
+        print("read", list(loaded[0]))
+threading.stack_size({stack})
+thread = threading.Thread(target=read)
+thread.start()
+thread.join()
+"""
+
+
+def _read_handled_list(read: str, make: str, source: str, stack: int) -> str:
+    """Run `read` on a thread with a `stack` of that size, in a capped subprocess; what it printed."""
+    import subprocess
+
+    script = _HANDLED_LIST_SCRIPT.format(read=read, make=make, stack=stack)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        input=source.encode(),
+        capture_output=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    return proc.stdout.decode().strip()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("make", _SELF_HOLDING_LISTS)
+@pytest.mark.parametrize("read", _HANDLED_LIST_READS)
+@pytest.mark.parametrize("source", ["{<<: !t 1}", "{<<: !t [1]}", "{<<: [!t 1, x]}"])
+def test_a_merge_source_list_holding_itself_is_refused(source, read, make):
+    """A handler's list that holds itself merges endlessly, so it raises the alias bomb error."""
+    printed = _read_handled_list(
+        _HANDLED_LIST_READS[read], _SELF_HOLDING_LISTS[make], source, 256 * 1024
+    )
+    assert printed.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("read", _HANDLED_LIST_READS)
+@pytest.mark.parametrize(
+    ("written", "returned"),
+    [("x", "wide"), ("{a: 1}", "wide"), ("[{a: 1}]", "[wide]")],
+    ids=["scalar", "mapping", "list"],
+)
+def test_a_wide_mapping_a_handler_returns_is_charged_at_every_merge(
+    written, returned, read
+):
+    """A handler's wide mapping merged on many lines is refused, whatever is written under the tag."""
+    make = f"wide = {{f'k{{i}}': i for i in range(50_000)}}; made = {returned}"
+    source = "".join(f"m{i}: {{<<: !t {written}}}\n" for i in range(250))
+
+    printed = _read_handled_list(_HANDLED_LIST_READS[read], make, source, 256 * 1024)
+    assert printed.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("read", _HANDLED_LIST_READS)
+def test_one_wide_list_a_handler_returns_for_many_sources_is_counted_once(read):
+    """A handler's wide list at every item of a merge list is refused without going through it per item."""
+    source = "{<<: [" + ", ".join(["!t 1"] * 20_000) + "]}"
+
+    printed = _read_handled_list(
+        _HANDLED_LIST_READS[read], "made = ['x'] * 1_000_000", source, 256 * 1024
+    )
+    assert printed.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("read", _HANDLED_LIST_READS)
+@pytest.mark.parametrize(
+    ("innermost", "expected"),
+    [("{'a': 1}", "read ['a', 'b']"), ("'kept'", "read ['<<', 'b']")],
+    ids=["merges", "stays"],
+)
+def test_a_deeply_nested_merge_source_list_reads_on_a_small_stack(
+    innermost, expected, read
+):
+    """A handler's list nested 100,000 deep merges, or stays under `<<`, on a small thread stack."""
+    make = f"made = {innermost}\nfor _ in range(100_000): made = [made]"
+
+    printed = _read_handled_list(
+        _HANDLED_LIST_READS[read], make, "{<<: !t 1, b: 2}", 256 * 1024
+    )
+    assert printed == expected
 
 
 def test_merges_loads_takes_are_not_refused_on_the_round_trip(tmp_path):

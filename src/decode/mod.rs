@@ -81,6 +81,11 @@ pub(crate) fn canonical_tag(tag: &str) -> &str {
 /// handler, a `tags` registry, or `OPT_PASSTHROUGH_TAG`. Any other custom tag
 /// is transparent to structure, so its node reads as it would untagged.
 ///
+/// Of the handled tags, only those a handler or the registry resolves can
+/// become data, such as a mapping a merge takes in (see
+/// [`HandledTags::resolves`]). Passthrough keeps the rest as `YAMLRocksTag`
+/// objects.
+///
 /// A merge looks through a transparent tag, so `<<: !t {a: 1}` merges like
 /// `<<: {a: 1}`, and so does the duplicate-key check, so `!t a` repeats `a`.
 /// Both leave a handled tag alone: what that node is depends on what the
@@ -90,12 +95,15 @@ pub enum HandledTags<'a> {
     /// No custom tag is handled; every one is transparent.
     #[default]
     None,
-    /// Every custom tag: a tag handler or passthrough sees them all.
+    /// Every custom tag, resolved by a tag handler.
     All,
     /// The tags a lookup names, such as a `tags` registry. It is asked only
     /// for a tag that turns up where the answer matters, so a load that meets
     /// none never pays for it.
     Some(&'a dyn TagLookup),
+    /// Every custom tag, under passthrough: the tags `resolved` names (a
+    /// `tags` registry) resolve, and the rest stay `YAMLRocksTag` objects.
+    Passthrough { resolved: Option<&'a dyn TagLookup> },
 }
 
 impl HandledTags<'_> {
@@ -104,8 +112,22 @@ impl HandledTags<'_> {
     pub fn handles(self, tag: &str) -> bool {
         match self {
             Self::None => false,
-            Self::All => true,
+            Self::All | Self::Passthrough { .. } => true,
             Self::Some(lookup) => lookup.handles(canonical_tag(tag)),
+        }
+    }
+
+    /// Whether a handler resolves the custom `tag`, so what its node becomes
+    /// is up to that handler: a tag passthrough only wraps is handled, but
+    /// never resolved.
+    pub fn resolves(self, tag: &str) -> bool {
+        match self {
+            Self::None | Self::Passthrough { resolved: None } => false,
+            Self::All => true,
+            Self::Some(lookup)
+            | Self::Passthrough {
+                resolved: Some(lookup),
+            } => lookup.handles(canonical_tag(tag)),
         }
     }
 
@@ -122,6 +144,7 @@ impl std::fmt::Debug for HandledTags<'_> {
             Self::None => "None",
             Self::All => "All",
             Self::Some(_) => "Some(..)",
+            Self::Passthrough { .. } => "Passthrough",
         })
     }
 }
@@ -488,11 +511,14 @@ impl From<ScanError> for DecodeError {
 /// same budget (see `roundtrip::data_rules`).
 pub(crate) const MAX_NODES: usize = 10_000_000;
 
+/// What a document whose aliases expand past [`MAX_NODES`] raises.
+pub(crate) const TOO_MANY_NODES: &str = "document expands to too many nodes (possible alias bomb)";
+
 /// The error for a stream whose aliases expand past [`MAX_NODES`].
 pub(crate) fn too_many_nodes(span: Span) -> DecodeError {
     DecodeError {
         kind: DecodeErrorKind::Parse,
-        message: "document expands to too many nodes (possible alias bomb)".to_owned(),
+        message: TOO_MANY_NODES.to_owned(),
         span,
     }
 }

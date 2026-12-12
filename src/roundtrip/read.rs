@@ -3,7 +3,8 @@
 //! Every read of a composed document turns its `YamlNode` tree into Python the
 //! same way: `to_dict()` and the views, `OPT_ROUND_TRIP` data reads, annotated
 //! loads and include loads. [`NodeReader`] is that walk. It follows aliases
-//! (one object per anchor, under the read's alias budget), applies `<<` merges,
+//! (one object per anchor, under the read's alias budget), applies `<<` merges
+//! (by the one merge plan, `crate::merge_plan`, over the objects it built),
 //! reads mapping keys, and hands custom-tagged values to the load's tag
 //! handlers. What it builds for each node is up to its [`Sink`]:
 //!
@@ -20,15 +21,14 @@ use std::collections::HashMap;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyList, PyString, PyTuple};
 
+use crate::ffi::convert::merge::{merge_size, DictTree};
 use crate::ffi::convert::{resolve_tagged, TagPolicy};
+use crate::merge_plan::Merge;
 use crate::resolver::timestamp::Timestamp;
 use crate::resolver::{ResolvedValue, Schema};
 use crate::roundtrip::anchors::{AnchorMap, DefinitionId};
 use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
-use crate::roundtrip::value::{
-    alias_bomb_error, is_ast_merge_key, is_literal_merge_key_text, mapping_has_merge_key,
-    merge_converted_into, store_preserved_merge, MergeBudget,
-};
+use crate::roundtrip::value::{alias_bomb_error, is_ast_merge_key, mapping_has_merge_key};
 use crate::scanner::{ScalarStyle, Span};
 
 /// A per-read cache from anchor definition to the single Python object built
@@ -42,10 +42,6 @@ pub(crate) type ObjectCache = HashMap<DefinitionId, Py<PyAny>>;
 /// becomes. Everything else about a read (aliases, merges, keys, tag handlers)
 /// is the [`NodeReader`]'s, the same for every sink.
 pub(crate) trait Sink {
-    /// Whether a `<<` merge is charged to the read's copy budget (see
-    /// [`MergeBudget`]).
-    const CHARGES_MERGES: bool;
-
     /// An empty `dict` (or `dict` subclass) for the mapping `node`.
     fn mapping<'py>(&self, py: Python<'py>, node: &YamlNode) -> PyResult<Bound<'py, PyDict>>;
 
@@ -84,8 +80,6 @@ pub(crate) enum Scalar {
 pub(crate) struct Plain;
 
 impl Sink for Plain {
-    const CHARGES_MERGES: bool = true;
-
     fn mapping<'py>(&self, py: Python<'py>, _node: &YamlNode) -> PyResult<Bound<'py, PyDict>> {
         Ok(PyDict::new(py))
     }
@@ -367,47 +361,81 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
         let py = self.py;
         let anchors = self.anchors;
         let dict = self.sink.mapping(py, node)?;
-        let has_merge = mapping_has_merge_key(pairs, anchors);
 
-        // A read of a document's own data converts a key before its value, the
-        // order `to_dict()` has always read a mapping without `<<` in. It
-        // decides which of a failing key and value raises.
-        if self.tags.is_none() && !has_merge {
-            for (key, value) in pairs {
-                dict.set_item(self.key(key)?, self.read(value)?)?;
+        if !mapping_has_merge_key(pairs, anchors) {
+            // A read of a document's own data converts a key before its
+            // value, the order `to_dict()` has always read a mapping without
+            // `<<` in. It decides which of a failing key and value raises.
+            if self.tags.is_none() {
+                for (key, value) in pairs {
+                    dict.set_item(self.key(key)?, self.read(value)?)?;
+                }
+            } else {
+                for (key, value) in pairs {
+                    let value = self.read(value)?;
+                    dict.set_item(self.key(key)?, value)?;
+                }
             }
             return Ok(dict.into_any().unbind());
         }
 
-        let mut preserved_merge = false;
-        for (key, value) in pairs {
-            let py_value = self.read(value)?;
-            if has_merge && is_ast_merge_key(key, anchors) {
-                // Fold the merge value's keys in, keeping any explicit key
-                // already set. A non-mergeable value stays under the literal
-                // `<<`, as the fast path preserves it.
-                let budget = S::CHARGES_MERGES.then_some(MergeBudget { anchors, at: value });
-                if let Some(preserve) = merge_converted_into(&dict, py_value.bind(py), budget)? {
-                    let py_key = self.key(key)?;
-                    store_preserved_merge(
-                        &dict,
-                        py_key.into_bound(py),
-                        preserve,
-                        &mut preserved_merge,
-                    )?;
-                }
-                continue;
-            }
+        self.merged_mapping(dict, pairs)
+    }
 
-            // An explicit key wins over a merge, so it overwrites.
-            dict.set_item(self.key(key)?, py_value)?;
-            // An explicit `"<<"` overwrote the preserved slot; it is plain
-            // data now, so later merges must not collect into it.
-            if preserved_merge && is_literal_merge_key_text(key, anchors) {
-                preserved_merge = false;
+    /// The mapping `pairs`, which has a `<<` key, read into `dict` with its
+    /// merges applied.
+    ///
+    /// A value is read before its key and before it merges, so a source
+    /// merges as what its tag handler made of it. A `<<` key is read only
+    /// when leftovers need it.
+    ///
+    /// A call of its own: in line, the merge costs the read of every mapping
+    /// that has none.
+    #[inline(never)]
+    fn merged_mapping(
+        &mut self,
+        dict: Bound<'py, PyDict>,
+        pairs: &[(YamlNode, YamlNode)],
+    ) -> PyResult<Py<PyAny>> {
+        let py = self.py;
+        let anchors = self.anchors;
+        let mut tree = DictTree(dict);
+        let mut merge = Merge::new(&mut tree);
+        for (key, value) in pairs {
+            let py_value = self.read(value)?.into_bound(py);
+            if is_ast_merge_key(key, anchors) {
+                self.charge_merge(value, &py_value)?;
+                merge.merge(py_value, || Ok(self.key(key)?.into_bound(py)))?;
+            } else {
+                merge.write(self.key(key)?.into_bound(py), py_value)?;
             }
         }
-        Ok(dict.into_any().unbind())
+        Ok(tree.0.into_any().unbind())
+    }
+
+    /// Charge merging the `<<` value `at`, read as `value`, to the read's copy
+    /// budget, or raise the alias bomb error once it is used up.
+    ///
+    /// A converted alias is the object of its definition, not a copy of it,
+    /// so a `<<` value repeating something through aliases is small in
+    /// memory. Merging it is not: each mapping it merges adds its entries to
+    /// the mapping merging it, and what of a merge list does not merge is
+    /// copied out, item by item, once per repeat. Where the fast path charges
+    /// the copies an alias makes, a merge charges what it copies of what
+    /// aliases bring in, to the same bound (see
+    /// [`AnchorMap::spend_on_copies`]) and before it copies anything. So a
+    /// value that repeats the same list again and again through aliases
+    /// raises the alias bomb error at once instead of filling memory. What a
+    /// document writes out is never charged. What a tag handler returned is,
+    /// aliased or not: each short `<<: !t x` can bring in any number of
+    /// entries.
+    fn charge_merge(&self, at: &YamlNode, value: &Bound<'py, PyAny>) -> PyResult<()> {
+        let copied = aliased_merge_size(at, value, self.tags, &mut HashMap::new())?;
+        if self.anchors.spend_on_copies(copied) {
+            return Ok(());
+        }
+
+        Err(alias_bomb_error(self.py, at.span))
     }
 
     /// The mapping key `key` as Python.
@@ -536,6 +564,74 @@ fn aliased_key_size(node: &YamlNode, anchors: &AnchorMap<'_>) -> usize {
         }),
         YamlNodeKind::Scalar(..) | YamlNodeKind::Null => 0,
     })
+}
+
+/// The entries merging `value`, converted from the `<<` value `node`, reads
+/// of what aliases bring in: the [`merge_size`] of every alias in a merge
+/// list as written, or of the whole value when it is one.
+///
+/// What is written out is not counted. It is no larger than the input, and a
+/// mapping, even one built by merges of its own, is converted once and so
+/// merged once per place the input names it. Only an alias repeats a value
+/// without writing it again. A value a tag handler returned is counted whole:
+/// the handler can bring in any number of entries, whatever is written under
+/// the tag.
+fn aliased_merge_size(
+    node: &YamlNode,
+    value: &Bound<'_, PyAny>,
+    tags: Option<TagPolicy<'_, '_>>,
+    sizes: &mut HashMap<*mut pyo3::ffi::PyObject, usize>,
+) -> PyResult<usize> {
+    if let (Some(tags), Some(tag)) = (tags, node.resolved_tag()) {
+        if crate::decode::is_custom_tag(tag) && tags.handles(tag)? {
+            return Ok(counted_merge_size(value, sizes));
+        }
+    }
+
+    let size = match &node.kind {
+        YamlNodeKind::Alias(_) => counted_merge_size(value, sizes),
+        YamlNodeKind::Sequence(items) => match value.cast::<PyList>() {
+            Ok(list) if list.len() == items.len() => {
+                // Merge lists nest as deep as the input does.
+                crate::stack::guard(|| {
+                    items
+                        .iter()
+                        .zip(list.iter())
+                        .try_fold(0usize, |size, (item, value)| {
+                            let item_size = aliased_merge_size(item, &value, tags, sizes)?;
+                            PyResult::Ok(size.saturating_add(item_size))
+                        })
+                })?
+            }
+            _ => counted_merge_size(value, sizes),
+        },
+        YamlNodeKind::Mapping(_) if value.is_instance_of::<PyDict>() => 0,
+        _ if value.is_instance_of::<PyDict>() || value.is_instance_of::<PyList>() => {
+            counted_merge_size(value, sizes)
+        }
+        _ => 0,
+    };
+    Ok(size)
+}
+
+/// The [`merge_size`] of `value`, counting a list once however often it comes
+/// up. A merge list can hold one wide list many times over, through aliases or
+/// through a tag handler that returns the same one for each item, and would
+/// otherwise go through all of it each time before the budget is checked.
+fn counted_merge_size(
+    value: &Bound<'_, PyAny>,
+    sizes: &mut HashMap<*mut pyo3::ffi::PyObject, usize>,
+) -> usize {
+    let Ok(list) = value.cast::<PyList>() else {
+        return merge_size(value, sizes);
+    };
+    if let Some(&counted) = sizes.get(&list.as_ptr()) {
+        return counted;
+    }
+
+    let counted = merge_size(value, sizes);
+    sizes.insert(list.as_ptr(), counted);
+    counted
 }
 
 /// Resolve a scalar node to a Python object, honoring timestamp resolution. When

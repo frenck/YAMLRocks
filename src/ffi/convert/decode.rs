@@ -1,13 +1,18 @@
+use std::collections::HashMap;
+
 use pyo3::exceptions::PyTypeError;
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyDate, PyDateTime, PyDelta, PyFloat, PyString, PyTuple, PyTzInfo};
+use pyo3::types::{PyDate, PyDateTime, PyDelta, PyDict, PyFloat, PyString, PyTuple, PyTzInfo};
 
+use crate::decode::merge::{is_merge_key, waiting_merge};
 use crate::decode::Value;
 use crate::ffi::errors;
 use crate::ffi::types::YAMLRocksTag;
+use crate::merge_plan::Merge;
 use crate::resolver::timestamp::Timestamp;
 
+use super::merge::{merge_size, DictTree};
 use super::TagPolicy;
 
 /// Build a Python `datetime.date`/`datetime.datetime` from a resolved timestamp.
@@ -95,8 +100,9 @@ pub(crate) fn resolve_tagged(
 /// lives as long as the `Value` tree being materialized.
 type KeyCache<'tree> = std::collections::HashMap<&'tree str, Py<PyAny>, ahash::RandomState>;
 
-/// Scratch state shared by one fast-path conversion: the interned-key cache and
-/// a stack of converted sequence items.
+/// Scratch state shared by one fast-path conversion: the interned-key cache, a
+/// stack of converted sequence items, and the budget of the merges that wait
+/// for tag handlers.
 ///
 /// A sequence's children are converted onto `items` first and only then moved
 /// into a new list, so the list is never observable half built. A list is
@@ -111,6 +117,9 @@ type KeyCache<'tree> = std::collections::HashMap<&'tree str, Py<PyAny>, ahash::R
 struct Scratch<'tree> {
     keys: KeyCache<'tree>,
     items: Vec<Py<PyAny>>,
+    /// The entries the merges of the document still may copy (see
+    /// [`merged_mapping`]).
+    merge_copies_left: usize,
 }
 
 impl Scratch<'_> {
@@ -122,6 +131,23 @@ impl Scratch<'_> {
             // Allocated on first use: a document whose sequences hold only
             // plain scalars never needs it.
             items: Vec::new(),
+            merge_copies_left: crate::decode::MAX_NODES,
+        }
+    }
+
+    /// Take what merging the `<<` value `source` copies from the budget, or
+    /// raise the alias bomb error once it is used up. The value tree has no
+    /// positions, so the error says no where.
+    fn charge_merge(&mut self, source: &Bound<'_, PyAny>) -> PyResult<()> {
+        let copied = merge_size(source, &mut HashMap::new());
+        match self.merge_copies_left.checked_sub(copied) {
+            Some(left) => {
+                self.merge_copies_left = left;
+                Ok(())
+            }
+            None => Err(errors::YAMLRocksParseError::new_err(
+                crate::decode::TOO_MANY_NODES,
+            )),
         }
     }
 }
@@ -156,7 +182,11 @@ pub fn value_to_python_stream(
 ) -> PyResult<Vec<Py<PyAny>>> {
     let mut scratch = Scratch::new();
     docs.iter()
-        .map(|doc| value_to_python_cached(py, doc, tags, &mut scratch, 0))
+        .map(|doc| {
+            // The merge budget is per document, as the node budget is.
+            scratch.merge_copies_left = crate::decode::MAX_NODES;
+            value_to_python_cached(py, doc, tags, &mut scratch, 0)
+        })
         .collect()
 }
 
@@ -207,10 +237,10 @@ fn value_to_python_inner<'tree>(
             let dict = unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyDict_New())? };
             for (key, val) in pairs {
                 // Intern string keys: YAML configs reuse the same keys heavily
-                // (e.g. "name", "platform"), so interning shares one object and
-                // speeds up later dict lookups. The document-local cache interns
-                // each distinct key once and reuses it for the rest of the tree.
-                // An alias key is the key it names.
+                // (such as "name" and "platform"), so interning shares one
+                // object and speeds up later dict lookups. The document-local
+                // cache interns each distinct key once and reuses it for the
+                // rest of the tree. An alias key is the key it names.
                 let key = key.resolved();
                 let py_key = match key {
                     Value::String(s) => match scratch.keys.get(s.as_ref()) {
@@ -221,18 +251,7 @@ fn value_to_python_inner<'tree>(
                             interned
                         }
                     },
-                    // A collection used as a key is unhashable as a Python
-                    // `list`/`dict`; convert it to its hashable counterpart (a
-                    // sequence becomes a tuple, a mapping a tuple of pairs).
-                    // So is one under a custom tag, unless a tag handler turns
-                    // it into something else.
-                    Value::Sequence(_) | Value::Mapping(_) => value_to_hashable_key(py, key, tags)?,
-                    Value::Tagged(_, inner)
-                        if matches!(inner.resolved(), Value::Sequence(_) | Value::Mapping(_)) =>
-                    {
-                        value_to_hashable_key(py, key, tags)?
-                    }
-                    other => value_to_python_cached(py, other, tags, scratch, depth + 1)?,
+                    other => other_key(py, other, tags, scratch, depth)?,
                 };
                 let py_val = value_to_python_cached(py, val, tags, scratch, depth + 1)?;
                 // `PyDict_SetItem` does not steal references; it increments its
@@ -247,13 +266,88 @@ fn value_to_python_inner<'tree>(
             }
             dict.into_any().unbind()
         }
-        Value::Tagged(tag, inner) => {
-            let inner_py = value_to_python_cached(py, inner, tags, scratch, depth + 1)?;
-            resolve_tagged(py, tag.as_str(), inner_py, tags)?
-        }
+        Value::Tagged(tag, inner) => match waiting_merge(tag, inner) {
+            Some(pairs) => merged_mapping(py, pairs, tags, scratch, depth)?,
+            None => {
+                let inner_py = value_to_python_cached(py, inner, tags, scratch, depth + 1)?;
+                resolve_tagged(py, tag.as_str(), inner_py, tags)?
+            }
+        },
         Value::Shared(_) => unreachable!("resolved above"),
     };
     Ok(obj)
+}
+
+/// The mapping key `key`, resolved and not a string, as Python.
+#[inline(always)]
+fn other_key<'tree>(
+    py: Python<'_>,
+    key: &'tree Value<'_>,
+    tags: TagPolicy<'_, '_>,
+    scratch: &mut Scratch<'tree>,
+    depth: usize,
+) -> PyResult<Py<PyAny>> {
+    match key {
+        // A collection used as a key is unhashable as a Python `list`/`dict`;
+        // convert it to its hashable counterpart (a sequence becomes a tuple,
+        // a mapping a tuple of pairs). So is one under a custom tag, unless a
+        // tag handler turns it into something else.
+        Value::Sequence(_) | Value::Mapping(_) => value_to_hashable_key(py, key, tags),
+        Value::Tagged(_, inner)
+            if matches!(inner.resolved(), Value::Sequence(_) | Value::Mapping(_)) =>
+        {
+            value_to_hashable_key(py, key, tags)
+        }
+        other => value_to_python_cached(py, other, tags, scratch, depth + 1),
+    }
+}
+
+/// The mapping `pairs`, whose `<<` merges waited for its tag handlers (see
+/// [`waiting_merge`]), as a `dict`. It merges as it converts, over the
+/// objects (see [`super::merge`]), so a source merges as what its handler
+/// made of it.
+///
+/// Each place an alias names such a mapping converts it again, as every
+/// alias converts to objects of its own, and so merges it again. A chain of
+/// anchors each merging the one before repeats the merges below every link,
+/// which is cubic in its length, so what these merges copy is charged to a
+/// budget the size of the node budget. That refuses a chain of one-key links
+/// past about 390 of them, where the AST reads, which share one object per
+/// anchor, take any chain the node budget does.
+#[inline(never)]
+fn merged_mapping<'tree>(
+    py: Python<'_>,
+    pairs: &'tree [(Value<'_>, Value<'_>)],
+    tags: TagPolicy<'_, '_>,
+    scratch: &mut Scratch<'tree>,
+    depth: usize,
+) -> PyResult<Py<PyAny>> {
+    // A frame of its own between two conversion levels, which the
+    // conversion's guard every eighth level does not count on.
+    crate::stack::guard(|| {
+        let mut tree = DictTree(PyDict::new(py));
+        let mut merge = Merge::new(&mut tree);
+        for (key, value) in pairs {
+            let merged = if is_merge_key(key) {
+                let source = value_to_python_cached(py, value, tags, scratch, depth + 1)?;
+                let source = source.into_bound(py);
+                scratch.charge_merge(&source)?;
+                merge.merge(source, || Ok(PyString::intern(py, "<<").into_any()))
+            } else {
+                // Interned past the key cache: the same objects, and the
+                // cache stays in line in the conversion of every other
+                // mapping.
+                let py_key = match key.resolved() {
+                    Value::String(s) => PyString::intern(py, s).into_any(),
+                    other => other_key(py, other, tags, scratch, depth)?.into_bound(py),
+                };
+                let py_value = value_to_python_cached(py, value, tags, scratch, depth + 1)?;
+                merge.write(py_key, py_value.into_bound(py))
+            };
+            merged.map_err(|error| unhashable_key_error(py, error))?;
+        }
+        Ok(tree.0.into_any().unbind())
+    })
 }
 
 /// Whether `value` is a plain scalar: one whose conversion only calls a CPython
@@ -396,15 +490,20 @@ fn collection_list<'tree>(
     Ok(list.into_any().unbind())
 }
 
-/// The error to raise after `PyDict_SetItem` failed while building a mapping.
+/// The error to raise after `PyDict_SetItem` failed while building a mapping
+/// (see [`unhashable_key_error`]).
+fn dict_insert_error(py: Python<'_>) -> PyErr {
+    unhashable_key_error(py, PyErr::fetch(py))
+}
+
+/// The error to raise for `original`, raised putting a key into a mapping.
 ///
 /// A key can be unhashable (a tag callback may return a `list`), which CPython
 /// reports as a `TypeError`; only that one becomes a clean decode error, with
 /// the original kept as its cause. Anything else, such as a `KeyboardInterrupt`
 /// or a `MemoryError` raised from a key's `__hash__` or `__eq__`, says nothing
 /// about the document and propagates unchanged.
-fn dict_insert_error(py: Python<'_>) -> PyErr {
-    let original = PyErr::fetch(py);
+fn unhashable_key_error(py: Python<'_>, original: PyErr) -> PyErr {
     if !original.is_instance_of::<PyTypeError>(py) {
         return original;
     }

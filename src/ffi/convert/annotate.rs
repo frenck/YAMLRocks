@@ -115,10 +115,6 @@ struct Annotated<'p> {
 }
 
 impl Sink for Annotated<'_> {
-    // Annotated mode holds the document to the decoder's data rules, which
-    // already bound what a merge can copy.
-    const CHARGES_MERGES: bool = false;
-
     fn mapping<'py>(&self, py: Python<'py>, node: &YamlNode) -> PyResult<Bound<'py, PyDict>> {
         let at = Location::of(node, self.paths);
         let init = PyClassInitializer::from(YAMLRocksAnnotatedDict {

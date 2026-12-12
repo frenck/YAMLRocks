@@ -5143,7 +5143,7 @@ impl SourceMergeString<'_> {
 }
 
 /// Finds the entry a mapping has under the string `<<`, the way `to_dict()`
-/// settles it (see `store_preserved_merge`), without converting anything to
+/// settles it (see [`crate::merge_plan`]), without converting anything to
 /// Python.
 ///
 /// An explicit `"<<"` overwrites, as any key does. A merge brings in the

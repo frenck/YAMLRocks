@@ -23,11 +23,12 @@ pub use directive::schema_ref;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::rc::Rc;
 
 use crate::decode::key_signature::{KeySignature, KeySignatures};
 use crate::decode::{DecodeError, HandledTags, Value};
-use crate::merge_plan::{merged_in, MergeSource, MergeTree};
+use crate::merge_plan::{Merge, MergeSource, MergeTree, SignedEntries, SourceOf};
 use crate::resolver::ResolvedValue;
 use crate::roundtrip::anchors::{build_anchor_map, AnchorMap};
 use crate::roundtrip::{YamlNode, YamlNodeKind};
@@ -308,8 +309,29 @@ impl<'d> Data<'d> {
             let mut tree = DataTree {
                 ctx,
                 keys: KeySignatures::default(),
+                added: SignedEntries::with_capacity(0),
             };
-            merged_in(&mut tree, &result)
+
+            // The validator keeps the written entries itself, so the merge
+            // only adds to them. Every written key is blocked before any
+            // merge runs: wherever the mapping writes it, no merge brings it
+            // in, and a written `"<<"` holds the leftovers' slot.
+            for (key, _) in result.iter().filter(|(key, _)| !key.is_merge_key()) {
+                let signature = tree.sign(key);
+                tree.added.block(signature);
+            }
+
+            let mut merge = Merge::new(&mut tree);
+            for (key, value) in result.iter().filter(|(key, _)| key.is_merge_key()) {
+                let literal = || {
+                    Ok(Data::Text {
+                        text: Rc::from("<<"),
+                        span: key.span(),
+                    })
+                };
+                let Ok(()) = merge.merge(value.clone(), literal);
+            }
+            tree.added.into_entries()
         });
 
         // The written entries come first, as written (repeated keys and
@@ -350,20 +372,22 @@ impl<'d> Iterator for SharedEntries<'d> {
 struct DataTree<'a, 'v, 'd> {
     ctx: Ctx<'a, 'v, 'd>,
     keys: KeySignatures<'static>,
+    /// The entries the merges add, next to the written ones.
+    added: SignedEntries<KeySignature, Data<'d>>,
+}
+
+impl<'d> DataTree<'_, '_, 'd> {
+    fn sign(&mut self, key: &Data<'d>) -> KeySignature {
+        key_signature(&mut self.keys, key, self.ctx)
+    }
 }
 
 impl<'d> MergeTree for DataTree<'_, '_, 'd> {
     type Node = Data<'d>;
     type Entries = SharedEntries<'d>;
+    type Items = Vec<Data<'d>>;
     type Place = Span;
-
-    fn is_merge_key(&self, key: &Data<'d>) -> bool {
-        key.is_merge_key()
-    }
-
-    fn sign(&mut self, key: &Data<'d>) -> KeySignature {
-        key_signature(&mut self.keys, key, self.ctx)
-    }
+    type Error = Infallible;
 
     /// A mapping merges by its entries, its own merges applied. An alias is
     /// read as its definition. A null contributes nothing, written
@@ -371,16 +395,17 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
     /// either a value (`<<: !!str` is the empty string), and a quoted
     /// `"null"` is a string: those cannot be merged, and are kept as they
     /// are (with their span and tag) under `<<`.
-    fn source(&mut self, value: Data<'d>) -> MergeSource<Data<'d>, Self::Entries, Span> {
+    fn source(&mut self, value: Data<'d>) -> Result<SourceOf<Self>, Infallible> {
         let aliased = matches!(value, Data::Node { aliased: true, .. });
         if let Some(entries) = value.entries(self.ctx, aliased) {
-            return MergeSource::Mapping(SharedEntries { entries, next: 0 });
+            self.added.start_source(entries.len());
+            return Ok(MergeSource::Mapping(SharedEntries { entries, next: 0 }));
         }
 
         let Data::Node { node, span, .. } = value else {
-            return MergeSource::Unmergeable(value);
+            return Ok(MergeSource::Unmergeable(value));
         };
-        match &node.kind {
+        let source = match &node.kind {
             YamlNodeKind::Sequence(items) => {
                 // The items of a list an alias brings in come in as often as
                 // the list does, so each keeps its merged entries as an
@@ -409,24 +434,52 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
                     _ => MergeSource::Unmergeable(value),
                 }
             }
-        }
+        };
+        Ok(source)
     }
 
-    fn literal_merge_key(&mut self, merge_key: &Data<'d>) -> Data<'d> {
-        Data::Text {
-            text: Rc::from("<<"),
-            span: merge_key.span(),
-        }
+    fn next_entry(
+        &mut self,
+        entries: &mut SharedEntries<'d>,
+    ) -> Result<Option<(Data<'d>, Data<'d>)>, Infallible> {
+        Ok(entries.next())
     }
 
-    fn leftover_list(&mut self, items: Vec<Data<'d>>, place: Span) -> Data<'d> {
-        Data::Kept {
+    fn put(&mut self, key: Data<'d>, value: Data<'d>) -> Result<(), Infallible> {
+        let signature = self.sign(&key);
+        // A `Data` is a handle, so what is left out needs no care.
+        drop(self.added.put(signature, key, value));
+        Ok(())
+    }
+
+    fn add(&mut self, key: Data<'d>, value: Data<'d>) -> Result<(), Infallible> {
+        let signature = self.sign(&key);
+        drop(self.added.add(signature, key, value));
+        Ok(())
+    }
+
+    fn add_if_absent(&mut self, key: Data<'d>, value: Data<'d>) -> Result<bool, Infallible> {
+        let signature = self.sign(&key);
+        Ok(self.added.add_if_absent(signature, key, value).is_none())
+    }
+
+    fn is_same_key(&mut self, one: &Data<'d>, other: &Data<'d>) -> Result<bool, Infallible> {
+        Ok(self.sign(one) == self.sign(other))
+    }
+
+    fn leftover_list(&mut self, items: Vec<Data<'d>>, place: Span) -> Result<Data<'d>, Infallible> {
+        Ok(Data::Kept {
             span: place,
             items: Rc::new(Leftovers(items)),
-        }
+        })
     }
 
-    fn join_leftovers(&mut self, kept: &mut Data<'d>, more: Data<'d>) {
+    fn join_leftovers(&mut self, literal: &Data<'d>, more: Data<'d>) -> Result<(), Infallible> {
+        let signature = self.sign(literal);
+        let kept = self
+            .added
+            .value_mut(&signature)
+            .expect("the literal `<<` key holds the leftovers");
         if !matches!(kept, Data::Kept { .. }) {
             let first = kept.clone();
             *kept = Data::Kept {
@@ -441,6 +494,7 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
                 other => items.push(other),
             }
         }
+        Ok(())
     }
 }
 

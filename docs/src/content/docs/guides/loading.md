@@ -226,15 +226,34 @@ yamlrocks.loads(tagged)
 ```
 
 A tag something handles is another matter: the value is then whatever the
-handler returns, and on a plain `loads` or `loads_all` that value stays under
-`<<` instead of being merged. Loads with `OPT_ANNOTATED` or `OPT_INCLUDES`
-merge what the handler returns when it is a mapping or a list of mappings;
-anything else, such as a string or an `OPT_PASSTHROUGH_TAG` wrapper, stays
-under `<<` there too. `OPT_ROUND_TRIP` runs no handler, so it always merges the
+handler returns, and that is what merges. A mapping merges its entries, a list
+merges each mapping in it, and `None` merges nothing, like an empty `<<:`, so the
+key is gone from the result. Anything else, such as a string or an
+`OPT_PASSTHROUGH_TAG` wrapper, stays under `<<`. Every load returns the same
+data: `loads`, `loads_all`, a load with a schema, and loads with `OPT_ANNOTATED`
+or `OPT_INCLUDES`. Schema validation itself runs on the document as written,
+before any handler, so to a schema the key is still `<<` there and the entries a
+handler brings in are not checked. `OPT_ROUND_TRIP` runs no handler, so it always merges the
 tagged mapping. A `tags` entry handles its own tag. A `tag_handler` or
 `OPT_PASSTHROUGH_TAG` handles every tag, including a `tag_handler` that returns
 the value unchanged for the tags it does not know, the pattern in the
 [custom tags](#custom-tags) example below.
+
+```python
+import yamlrocks
+
+source = """
+use:
+  <<: !defaults {x: 1}
+  y: 2
+"""
+
+yamlrocks.loads(source, tags={"!defaults": lambda value: {**value, "z": 3}})
+# {'use': {'x': 1, 'z': 3, 'y': 2}}
+
+yamlrocks.loads(source, tags={"!defaults": lambda value: "nope"})
+# {'use': {'<<': 'nope', 'y': 2}}
+```
 
 :::caution[Alias expansion is bounded]
 A malicious document can use nested aliases to blow up exponentially (the
@@ -290,7 +309,10 @@ the check runs before any handler, so `!a x` and `!b x` are two keys even when
 both handlers return `x`, and the second then replaces the first in the result.
 The handler sees the content as written, so inside it numbers also compare by
 type: `!t [1]` and `!t [1.0]` are two keys. A merge (`<<`) follows the same
-rules when it decides whether a key is already there.
+rules when it decides whether a key is already there, with one exception: a
+mapping that merges what a handler returned compares its keys after the
+handlers ran, the way a Python `dict` compares them, since by then they are
+Python values.
 
 On `OPT_ANNOTATED` and include loads, a handler does not run inside a
 collection key. There the content under a handled tag still compares the
@@ -453,6 +475,16 @@ yamlrocks.loads(
 )
 # {'value': 10}
 ```
+
+:::caution[A mapping you pass through merges under `<<`]
+A handler that returns the value unchanged, like the one above does for every
+other tag, hands a tagged mapping on a `<<` back as a mapping, so it merges. To
+resolve such a tag yourself later, like ESPHome does with
+`<<: !include {file: ..., vars: ...}`, return a marker object for it, or use
+`OPT_PASSTHROUGH_TAG`: its wrapper stays under `<<`. See
+[`tag_handler`](/guides/tags/#tag_handler-interpret-tags-yourself) for an
+example.
+:::
 
 ## Async loading: off the event loop
 

@@ -8,6 +8,7 @@
 //!   carrying source locations.
 //! * [`encode`] turns arbitrary Python objects (datetime, uuid, Decimal, Enum,
 //!   dataclasses, and, opt-in, numpy) into a `Value` tree for emission.
+//! * [`merge`] applies `<<` merges to the Python objects a load built.
 //!
 //! The two context types shared across those modules ([`TagPolicy`] and
 //! [`EncodeCtx`]) live here.
@@ -22,6 +23,7 @@ use crate::decode::{HandledTags, TagLookup};
 mod annotate;
 mod decode;
 mod encode;
+pub(crate) mod merge;
 
 pub use annotate::{annotate_node, node_to_python_with_tags};
 pub(crate) use decode::{resolve_tagged, timestamp_to_py};
@@ -100,11 +102,11 @@ impl TagPolicy<'_, '_> {
         }
     }
 
-    /// The registry for [`TagPolicy::handled_tags`] to ask, when it is the
-    /// only thing that handles tags: a tag handler or passthrough handles
-    /// them all, and an empty registry none.
+    /// The registry for [`TagPolicy::handled_tags`] to ask, when it decides
+    /// which tags resolve: a tag handler resolves them all, and an empty
+    /// registry none.
     pub fn registry_lookup(&self) -> Option<RegistryLookup> {
-        if self.handler.is_some() || self.passthrough {
+        if self.handler.is_some() {
             return None;
         }
 
@@ -119,10 +121,14 @@ impl TagPolicy<'_, '_> {
         &self,
         registry: Option<&'lookup RegistryLookup>,
     ) -> HandledTags<'lookup> {
-        if self.handler.is_some() || self.passthrough {
+        if self.handler.is_some() {
             return HandledTags::All;
         }
 
+        let registry = registry.map(|lookup| lookup as &dyn TagLookup);
+        if self.passthrough {
+            return HandledTags::Passthrough { resolved: registry };
+        }
         match registry {
             Some(lookup) => HandledTags::Some(lookup),
             None => HandledTags::None,

@@ -9565,104 +9565,15 @@
     "expected_digest": "bf3819cbb19c4880",
     "expected": "('map', ((('str', 'a'), ('map', ((('str', 'x'), ('int', 1)),))), (('str', 'm'), ('map', ((('str', 'x'), ('int', 1)), (('str', 'y'), ('int', 2)))))))"
   },
-  "tag_handler | curated:merge_tagged_source | annotated": {
+  "tag_handler | curated:merge_tagged_source | walk()": {
     "disagreements": [
-      "D2"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tag_handler | curated:merge_tagged_source | annotated_all": {
-    "disagreements": [
-      "D2"
-    ],
-    "digest": "3b9326c3c3f902f0",
-    "outcome": "('seq', (('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2)))),))",
-    "expected_digest": "131d9106be56d6d9",
-    "expected": "('seq', (('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2)))),))"
-  },
-  "tag_handler | curated:merge_tagged_source | env_var": {
-    "disagreements": [
-      "D2"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tag_handler | curated:merge_tagged_source | includes": {
-    "disagreements": [
-      "D2"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tag_handler | curated:merge_tagged_source | round_trip.node.value": {
-    "disagreements": [
+      "D5",
       "D14"
     ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tag_handler | curated:merge_tagged_source | round_trip.to_dict": {
-    "disagreements": [
-      "D14"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tag_handler | curated:merge_tagged_source | round_trip_all.to_dict": {
-    "disagreements": [
-      "D14"
-    ],
-    "digest": "3b9326c3c3f902f0",
-    "outcome": "('seq', (('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2)))),))",
-    "expected_digest": "131d9106be56d6d9",
-    "expected": "('seq', (('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2)))),))"
-  },
-  "tag_handler | curated:merge_tagged_source | secrets": {
-    "disagreements": [
-      "D2"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tag_handler | curated:merge_tagged_source | view.items()": {
-    "disagreements": [
-      "D14"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tag_handler | curated:merge_tagged_source | view.unwrap()": {
-    "disagreements": [
-      "D14"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tag_handler | curated:merge_tagged_source | view[key]": {
-    "disagreements": [
-      "D14"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
+    "digest": "24d9b8e16181d4fa",
+    "outcome": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))",
+    "expected_digest": "79de795604983fd1",
+    "expected": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))"
   },
   "tag_handler | curated:multi_document_empty_middle | round_trip.to_dict": {
     "disagreements": [
@@ -11646,104 +11557,15 @@
     "expected_digest": "bf3819cbb19c4880",
     "expected": "('map', ((('str', 'a'), ('map', ((('str', 'x'), ('int', 1)),))), (('str', 'm'), ('map', ((('str', 'x'), ('int', 1)), (('str', 'y'), ('int', 2)))))))"
   },
-  "tags_registry | curated:merge_tagged_source | annotated": {
+  "tags_registry | curated:merge_tagged_source | walk()": {
     "disagreements": [
-      "D2"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tags_registry | curated:merge_tagged_source | annotated_all": {
-    "disagreements": [
-      "D2"
-    ],
-    "digest": "3b9326c3c3f902f0",
-    "outcome": "('seq', (('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2)))),))",
-    "expected_digest": "131d9106be56d6d9",
-    "expected": "('seq', (('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2)))),))"
-  },
-  "tags_registry | curated:merge_tagged_source | env_var": {
-    "disagreements": [
-      "D2"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tags_registry | curated:merge_tagged_source | includes": {
-    "disagreements": [
-      "D2"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tags_registry | curated:merge_tagged_source | round_trip.node.value": {
-    "disagreements": [
+      "D5",
       "D14"
     ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tags_registry | curated:merge_tagged_source | round_trip.to_dict": {
-    "disagreements": [
-      "D14"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tags_registry | curated:merge_tagged_source | round_trip_all.to_dict": {
-    "disagreements": [
-      "D14"
-    ],
-    "digest": "3b9326c3c3f902f0",
-    "outcome": "('seq', (('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2)))),))",
-    "expected_digest": "131d9106be56d6d9",
-    "expected": "('seq', (('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2)))),))"
-  },
-  "tags_registry | curated:merge_tagged_source | secrets": {
-    "disagreements": [
-      "D2"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tags_registry | curated:merge_tagged_source | view.items()": {
-    "disagreements": [
-      "D14"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tags_registry | curated:merge_tagged_source | view.unwrap()": {
-    "disagreements": [
-      "D14"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
-  },
-  "tags_registry | curated:merge_tagged_source | view[key]": {
-    "disagreements": [
-      "D14"
-    ],
-    "digest": "79de795604983fd1",
-    "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
-    "expected_digest": "24d9b8e16181d4fa",
-    "expected": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))"
+    "digest": "24d9b8e16181d4fa",
+    "outcome": "('map', ((('str', '<<'), ('map', ((('str', 'a'), ('str', 'x')),))), (('str', 'b'), ('int', 2))))",
+    "expected_digest": "79de795604983fd1",
+    "expected": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))"
   },
   "tags_registry | curated:multi_document_empty_middle | round_trip.to_dict": {
     "disagreements": [

@@ -115,6 +115,44 @@ A common pattern is to leave unknown tags as-is by returning the value unchanged
 and only act on the tags you recognize, as both examples above do with their
 `else` branch.
 
+:::caution[A mapping you pass through merges under `<<`]
+What a handler returns for the value of a [merge
+key](/guides/loading/#anchors-aliases-and-merge-keys) merges when it is a
+mapping or a list of mappings. That includes a mapping the handler returns
+unchanged. If your application resolves the tag itself later, like ESPHome does
+with `<<: !include {file: ..., vars: ...}`, return a marker object for it
+instead. A marker cannot merge, so it stays under `<<` for you to find:
+
+```python
+import yamlrocks
+
+
+class Include:
+    def __init__(self, spec):
+        self.spec = spec
+
+
+def handler(tag, value):
+    if tag == "!include":
+        return Include(value)
+    return value
+
+
+source = """
+sensor:
+  <<: !include {file: base.yaml, vars: {pin: 4}}
+  name: Garage
+"""
+
+loaded = yamlrocks.loads(source, tag_handler=handler)
+loaded["sensor"]["<<"].spec
+# {'file': 'base.yaml', 'vars': {'pin': 4}}
+```
+
+Or use [`OPT_PASSTHROUGH_TAG`](#opt_passthrough_tag-get-yamlrockstag-objects-back):
+its `YAMLRocksTag` wrapper stays under `<<` as well.
+:::
+
 :::note[Core tags are resolved before the handler]
 The `tag_handler` is only called for application tags. Core-schema tags such as
 `!!str` and `!!int` are resolved by the parser itself and never reach your

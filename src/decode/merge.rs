@@ -1,12 +1,18 @@
 //! YAML merge-key (`<<`) resolution for the fast decode path.
+//!
+//! The merge runs on the decoded `Value` tree, before anything reaches
+//! Python, with one exception: a merge source under a tag the caller handles
+//! is only known once its handler ran, so the mapping holding it waits, and
+//! merges as it converts to Python (`crate::ffi::convert::decode`).
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use super::key_signature::{KeySignature, KeySignatures};
 use super::{HandledTags, Shared, Value};
-use crate::merge_plan::{merge_mapping, MergeSource, MergeTree};
+use crate::merge_plan::{Merge, MergeSource, MergeTree, SignedEntries, SourceOf};
 use crate::scalar_key::KeyEquality;
 
 /// The resolved tag of a YAML merge key. A *plain* `<<` scalar resolves to this
@@ -33,6 +39,45 @@ fn literal_merge_key() -> Value<'static> {
     Value::String(Cow::Borrowed("<<"))
 }
 
+/// The tag the merge pass wraps a mapping in when its merge waits for a tag
+/// handler (see [`waiting_merge`]). It lives in the core tag namespace, where
+/// the decoder resolves every tag a document writes on a collection away, so
+/// no document can spell it.
+const WAITING_MERGE_TAG: &str = "tag:yaml.org,2002:merge-after-handlers";
+
+/// The pairs of a mapping whose `<<` merge waits for its tag handlers, when
+/// `tag` and the node it tags, `inner`, are one: its merge keys are still
+/// there, and its leftovers are not gathered yet. It merges as it converts to
+/// Python, once its handled sources are values.
+pub(crate) fn waiting_merge<'v, 'i>(
+    tag: &str,
+    inner: &'v Value<'i>,
+) -> Option<&'v [(Value<'i>, Value<'i>)]> {
+    match inner {
+        Value::Mapping(pairs) if tag == WAITING_MERGE_TAG => Some(pairs),
+        _ => None,
+    }
+}
+
+/// Whether the `<<` value `value` can only merge once a tag handler ran: it
+/// is a source under a tag a handler resolves, a mapping whose own merge
+/// waits for one, or a merge list holding either. A source passthrough only
+/// wraps never merges, so it waits for nothing.
+fn waits_for_handlers(value: &Value<'_>, handled: HandledTags<'_>) -> bool {
+    match value.resolved() {
+        Value::Tagged(tag, _) if tag == WAITING_MERGE_TAG => true,
+        Value::Tagged(tag, inner) if handled.is_transparent(tag) => {
+            waits_for_handlers(inner, handled)
+        }
+        Value::Tagged(tag, _) => handled.resolves(tag),
+        // Merge lists nest as deep as the input does. See [`crate::stack`].
+        Value::Sequence(items) => {
+            crate::stack::guard(|| items.iter().any(|item| waits_for_handlers(item, handled)))
+        }
+        _ => false,
+    }
+}
+
 /// A `Value` tree as a merge reads it (see [`crate::merge_plan`]). The merge
 /// moves the nodes it keeps and frees the rest.
 ///
@@ -48,52 +93,111 @@ fn literal_merge_key() -> Value<'static> {
 struct ValueTree<'i, 'h> {
     handled: HandledTags<'h>,
     signatures: KeySignatures<'i>,
+    entries: SignedEntries<KeySignature, Value<'i>>,
 }
 
-impl<'i> MergeTree for ValueTree<'i, '_> {
-    type Node = Value<'i>;
-    type Entries = Vec<(Value<'i>, Value<'i>)>;
-    type Place = ();
-
-    fn is_merge_key(&self, key: &Value<'i>) -> bool {
-        is_merge_key(key)
-    }
-
+impl<'i> ValueTree<'i, '_> {
     fn sign(&mut self, key: &Value<'i>) -> KeySignature {
         self.signatures
             .value(key, self.handled, KeyEquality::Python)
     }
+}
+
+/// Free the key and value a merge left out, each as deep as the nesting cap
+/// at most, without recursing.
+fn discard(left_out: Option<(Value<'_>, Value<'_>)>) {
+    if let Some((key, value)) = left_out {
+        crate::stack::drop_value_tree(key);
+        crate::stack::drop_value_tree(value);
+    }
+}
+
+impl<'i> MergeTree for ValueTree<'i, '_> {
+    type Node = Value<'i>;
+    type Entries = std::vec::IntoIter<(Value<'i>, Value<'i>)>;
+    type Items = Vec<Value<'i>>;
+    type Place = ();
+    type Error = Infallible;
 
     /// A mapping merges by its pairs, already merged themselves (the walk
     /// merges a value before the mapping holding it). An alias merges as the
     /// node it names, its pairs moved out or copied as the merge takes them.
-    /// A custom tag nothing handles is transparent; a source under a
-    /// `handled` tag stays under `<<` for the caller's handler.
-    fn source(&mut self, mut value: Value<'i>) -> MergeSource<Value<'i>, Self::Entries, ()> {
+    /// A custom tag nothing handles is transparent. A source under a tag a
+    /// handler resolves never gets here: the mapping holding it waits for
+    /// the handler (see [`waits_for_handlers`]). One passthrough only wraps
+    /// stays under `<<`, as the `YAMLRocksTag` it becomes.
+    fn source(&mut self, mut value: Value<'i>) -> Result<SourceOf<Self>, Infallible> {
         loop {
             value = match value {
                 Value::Shared(shared) => Shared::into_value(shared),
                 Value::Tagged(tag, inner) if self.handled.is_transparent(&tag) => *inner,
-                Value::Mapping(pairs) => return MergeSource::Mapping(pairs),
-                Value::Sequence(items) => return MergeSource::List { items, place: () },
-                Value::Null => return MergeSource::Nothing,
-                other => return MergeSource::Unmergeable(other),
+                Value::Mapping(pairs) => {
+                    self.entries.start_source(pairs.len());
+                    return Ok(MergeSource::Mapping(pairs.into_iter()));
+                }
+                Value::Sequence(items) => return Ok(MergeSource::List { items, place: () }),
+                Value::Null => return Ok(MergeSource::Nothing),
+                other => return Ok(MergeSource::Unmergeable(other)),
             };
         }
     }
 
-    fn literal_merge_key(&mut self, _merge_key: &Value<'i>) -> Value<'i> {
-        literal_merge_key()
+    fn next_entry(
+        &mut self,
+        entries: &mut Self::Entries,
+    ) -> Result<Option<(Value<'i>, Value<'i>)>, Infallible> {
+        Ok(entries.next())
     }
 
-    fn leftover_list(&mut self, items: Vec<Value<'i>>, _place: ()) -> Value<'i> {
-        Value::Sequence(items)
+    fn put(&mut self, key: Value<'i>, value: Value<'i>) -> Result<(), Infallible> {
+        let signature = self.sign(&key);
+        discard(self.entries.put(signature, key, value));
+        Ok(())
     }
 
-    /// Nothing is merged here: the leftovers are deferred (a custom tag the
-    /// host resolves), so they are only gathered for the host to apply its
-    /// own merge semantics over the list, every value instead of just one.
-    fn join_leftovers(&mut self, kept: &mut Value<'i>, more: Value<'i>) {
+    /// Always inlined: it runs for every entry of every source, and a call
+    /// moves the key and value once more.
+    #[inline(always)]
+    fn add(&mut self, key: Value<'i>, value: Value<'i>) -> Result<(), Infallible> {
+        let signature = self.sign(&key);
+        discard(self.entries.add(signature, key, value));
+        Ok(())
+    }
+
+    fn add_if_absent(&mut self, key: Value<'i>, value: Value<'i>) -> Result<bool, Infallible> {
+        let signature = self.sign(&key);
+        let left_out = self.entries.add_if_absent(signature, key, value);
+        let added = left_out.is_none();
+        discard(left_out);
+        Ok(added)
+    }
+
+    fn is_same_key(&mut self, one: &Value<'i>, other: &Value<'i>) -> Result<bool, Infallible> {
+        // The common pair: two strings are one key when their text is.
+        if let (Value::String(one), Value::String(other)) = (one, other) {
+            return Ok(one == other);
+        }
+
+        Ok(self.sign(one) == self.sign(other))
+    }
+
+    fn leftover_list(
+        &mut self,
+        items: Vec<Value<'i>>,
+        _place: (),
+    ) -> Result<Value<'i>, Infallible> {
+        Ok(Value::Sequence(items))
+    }
+
+    /// Nothing is merged here: the leftovers are scalars a merge cannot
+    /// fold, so they are only gathered for the host to apply its own merge
+    /// semantics over the list, every value instead of just one.
+    fn join_leftovers(&mut self, literal: &Value<'i>, more: Value<'i>) -> Result<(), Infallible> {
+        let signature = self.sign(literal);
+        let kept = self
+            .entries
+            .value_mut(&signature)
+            .expect("the literal `<<` key holds the leftovers");
         let mut items = match std::mem::replace(kept, Value::Null) {
             Value::Sequence(items) => items,
             other => vec![other],
@@ -103,10 +207,7 @@ impl<'i> MergeTree for ValueTree<'i, '_> {
             other => items.push(other),
         }
         *kept = Value::Sequence(items);
-    }
-
-    fn discard(&mut self, node: Value<'i>) {
-        crate::stack::drop_value_tree(node);
+        Ok(())
     }
 }
 
@@ -115,8 +216,9 @@ impl<'i> MergeTree for ValueTree<'i, '_> {
 /// written keys taking precedence and earlier merges winning over later ones.
 ///
 /// A merge source under a custom tag merges as it would untagged, unless the
-/// tag is one of the `handled` ones: that source stays under `<<` for the
-/// caller's handler to turn into a value (see [`HandledTags`]).
+/// tag is one of the `handled` ones (see [`HandledTags`]): what that source
+/// merges as is up to its handler, so the mapping holding it is left to merge
+/// once the handler ran (see [`waiting_merge`]).
 pub(crate) fn apply_merge_keys(value: &mut Value<'_>, handled: HandledTags<'_>) {
     let mut pass = MergePass {
         handled,
@@ -215,18 +317,40 @@ impl<'i> MergePass<'i, '_> {
                     return;
                 }
 
+                // A source a tag handler resolves, such as `<<: !include
+                // other.yaml`, merges as whatever the handler makes of it,
+                // so the whole mapping waits: an earlier source has to win
+                // over a later one, whichever of them the handler gives.
+                let waits = !matches!(self.handled, HandledTags::None)
+                    && pairs
+                        .iter()
+                        .any(|(k, v)| is_merge_key(k) && waits_for_handlers(v, self.handled));
+                if waits {
+                    let waiting = Value::Mapping(std::mem::take(pairs));
+                    *value = Value::Tagged(WAITING_MERGE_TAG.to_owned(), Box::new(waiting));
+                    return;
+                }
+
                 // Rebuild the mapping in source order, so the fast path's key
                 // order matches the annotated and round-trip paths, which build
                 // the same shape through Python dict insertion. A value that is
-                // not a mapping (or list of mappings) the parser can fold, such
-                // as `<<: !include other.yaml` (a deferred marker resolved by the
-                // host), stays under the literal `<<` key rather than being
-                // dropped, so the host can run its own merge pass.
+                // not a mapping (or list of mappings), such as a scalar, stays
+                // under the literal `<<` key rather than being dropped, so the
+                // host can run its own merge pass.
                 let mut tree = ValueTree {
                     handled: self.handled,
                     signatures: KeySignatures::default(),
+                    entries: SignedEntries::with_capacity(pairs.len()),
                 };
-                *pairs = merge_mapping(&mut tree, std::mem::take(pairs).into_iter());
+                let mut merge = Merge::new(&mut tree);
+                for (key, value) in std::mem::take(pairs) {
+                    let Ok(()) = if is_merge_key(&key) {
+                        merge.merge(value, || Ok(literal_merge_key()))
+                    } else {
+                        merge.write(key, value)
+                    };
+                }
+                *pairs = tree.entries.into_entries();
             }
             Value::Sequence(items) => {
                 for item in items {
@@ -304,7 +428,7 @@ impl Drop for MergePass<'_, '_> {
     }
 }
 
-pub(super) fn is_merge_key(key: &Value<'_>) -> bool {
+pub(crate) fn is_merge_key(key: &Value<'_>) -> bool {
     matches!(key.resolved(), Value::Tagged(tag, _) if tag == MERGE_TAG)
 }
 
@@ -408,24 +532,28 @@ mod tests {
     }
 
     #[test]
-    fn preserves_non_mapping_merge_value() {
-        // A `<<` whose value is under a handled tag (or any non-mapping) is
-        // preserved under `<<`, not dropped, so a host can resolve it later.
-        let tagged = Value::Tagged("!t".to_owned(), Box::new(s("foo")));
-        let mut doc = Value::Mapping(vec![(s("existing"), s("value")), (merge_key(), tagged)]);
-        apply_merge_keys(&mut doc, HandledTags::All);
+    fn preserves_a_scalar_merge_value() {
+        // A `<<` whose value is a scalar is preserved under `<<`, not
+        // dropped, so a host can resolve it later.
+        let mut doc = Value::Mapping(vec![(s("existing"), s("value")), (merge_key(), s("foo"))]);
+        apply_merge_keys(&mut doc, HandledTags::None);
         assert_eq!(get(&doc, "existing"), Some(&s("value")));
-        match get(&doc, "<<") {
-            Some(Value::Tagged(tag, _)) => assert_eq!(tag, "!t"),
-            other => panic!("expected the << key preserved with its tag, got {other:?}"),
+        assert_eq!(get(&doc, "<<"), Some(&s("foo")));
+    }
+
+    /// The pairs of `doc` when its merge waits for a tag handler.
+    fn waiting<'a>(doc: &'a Value<'static>) -> Option<&'a [(Value<'static>, Value<'static>)]> {
+        match doc {
+            Value::Tagged(tag, inner) => super::waiting_merge(tag, inner),
+            _ => None,
         }
     }
 
     #[test]
     fn merges_through_a_transparent_tag_only() {
         // A tag is transparent to structure: `<<: !t {a: 1}` merges like
-        // `<<: {a: 1}`. A tag the caller handles keeps the source under `<<`
-        // for its handler.
+        // `<<: {a: 1}`. A tag the caller handles leaves the mapping to merge
+        // once its handler ran, as written.
         let source = || {
             let base = Value::Mapping(vec![(s("a"), Value::Int(1))]);
             Value::Tagged("!t".to_owned(), Box::new(base))
@@ -443,12 +571,54 @@ mod tests {
         for handled in [HandledTags::All, HandledTags::Some(&handled_tags)] {
             let mut doc = Value::Mapping(vec![(merge_key(), source())]);
             apply_merge_keys(&mut doc, handled);
-            assert_eq!(get(&doc, "a"), None, "{handled:?}");
-            assert!(
-                matches!(get(&doc, "<<"), Some(Value::Tagged(..))),
+            assert_eq!(
+                waiting(&doc),
+                Some([(merge_key(), source())].as_slice()),
                 "{handled:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_source_passthrough_only_wraps_stays_under_the_merge_key() {
+        // Passthrough makes the source a `YAMLRocksTag`, which never merges,
+        // so nothing waits: the source is kept under `<<` as it is.
+        let tagged = Value::Tagged("!t".to_owned(), Box::new(s("foo")));
+        let mut doc = Value::Mapping(vec![(s("existing"), s("value")), (merge_key(), tagged)]);
+        apply_merge_keys(&mut doc, HandledTags::Passthrough { resolved: None });
+        assert_eq!(get(&doc, "existing"), Some(&s("value")));
+        match get(&doc, "<<") {
+            Some(Value::Tagged(tag, _)) => assert_eq!(tag, "!t"),
+            other => panic!("expected the << key preserved with its tag, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_handled_source_anywhere_in_a_merge_list_makes_the_mapping_wait() {
+        // An earlier source wins over a later one, so a later mapping cannot
+        // merge before the handled source ahead of it is a value.
+        let handled = Value::Tagged("!t".to_owned(), Box::new(s("x")));
+        let base = Value::Mapping(vec![(s("a"), Value::Int(1))]);
+        let list = Value::Sequence(vec![Value::Sequence(vec![handled]), base]);
+        let mut doc = Value::Mapping(vec![(merge_key(), list), (s("b"), Value::Int(2))]);
+        apply_merge_keys(&mut doc, HandledTags::All);
+
+        let pairs = waiting(&doc).expect("the mapping waits");
+        assert_eq!(pairs.len(), 2);
+        assert!(super::is_merge_key(&pairs[0].0));
+    }
+
+    #[test]
+    fn a_mapping_merging_a_waiting_mapping_waits_too() {
+        // `{<<: {<<: !t x}}`: the inner mapping is only known once the handler
+        // ran, so the outer one cannot merge it any sooner.
+        let handled = Value::Tagged("!t".to_owned(), Box::new(s("x")));
+        let inner = Value::Mapping(vec![(merge_key(), handled)]);
+        let mut doc = Value::Mapping(vec![(merge_key(), inner), (s("b"), Value::Int(2))]);
+        apply_merge_keys(&mut doc, HandledTags::All);
+
+        let pairs = waiting(&doc).expect("the outer mapping waits");
+        assert!(waiting(&pairs[0].1).is_some(), "{pairs:?}");
     }
 
     #[test]

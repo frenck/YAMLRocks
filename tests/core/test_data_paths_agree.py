@@ -737,7 +737,7 @@ SUITE_CASES = _valid_suite_cases()
 
 # What each disagreement is, by its D-number in the audit plan. D14 to D16 were
 # found by this net. D11 and D12 are not data differences, so they have no test.
-# D2 and D9 are fixed, and their tests below guard the fixes.
+# D2, D6 and D9 are fixed, and their tests below guard the fixes.
 DISAGREEMENTS: dict[str, str] = {
     "D1": "OPT_TIMESTAMPS is ignored on annotated, include, secret and env_var loads",
     "D3": "tag resolution does not run inside collection keys on the AST loads",
@@ -746,7 +746,6 @@ DISAGREEMENTS: dict[str, str] = {
         "walk() applies no merges, keeps repeated keys, "
         "and drops complex, alias and empty keys"
     ),
-    "D6": "a view's keys() lists a complex key that [key] cannot look up",
     "D7": "schema maxProperties counts the duplicate keys the loaded data folds",
     "D8": "schema checks see source text, not loaded values",
     "D10": "by design: keys compare by source before handlers, so a fold is no repeat",
@@ -925,7 +924,6 @@ KNOWN_DISAGREEMENTS: list[Known] = [
             "suite:WZ62",
         ),
     ),
-    Known("D6", ("view[key]",), _CURATED_COMPLEX_KEYS + _SUITE_COMPLEX_KEYS),
     # Round-trip reads skip tag resolution as a whole, which on the tagged merge
     # source also means they merge through a tag that loads keeps under '<<'
     # (the passthrough object does not merge).
@@ -1334,7 +1332,6 @@ def test_d5_walk_lists_the_loaded_data(source: str, expected: list[Any]) -> None
     assert yamlrocks.loads(source, option=RT).walk() == expected
 
 
-@pytest.mark.xfail(strict=True, raises=KeyError, reason=f"D6: {DISAGREEMENTS['D6']}")
 def test_d6_document_looks_up_every_key_it_lists() -> None:
     """Every key a round-trip document lists can be looked up with [key]."""
     doc = yamlrocks.loads("? [k]\n: t\n", option=RT)

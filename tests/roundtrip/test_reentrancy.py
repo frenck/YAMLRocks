@@ -6,6 +6,7 @@ being edited. Every such sequence either works or raises an ordinary exception;
 none may escape as a ``PanicException``, which ``except Exception`` cannot catch.
 """
 
+import operator
 import threading
 
 import pytest
@@ -388,6 +389,38 @@ def test_a_key_that_changes_the_document_on_delete_removes_nothing():
     with pytest.raises(RuntimeError, match="changed while"):
         del doc[Writes()]
     assert reread(doc) == {"a": [1], "b": {"x": 1}, "other": 1}
+
+
+@pytest.mark.parametrize(
+    ("merged", "in_tuple", "edit"),
+    [
+        pytest.param('"<<": 1', False, operator.delitem, id="delete_merge_string"),
+        pytest.param("k: 1", False, operator.delitem, id="delete_scalar"),
+        pytest.param("? [k]\n  : 1", True, operator.delitem, id="delete_collection"),
+        pytest.param(
+            "? [k]\n  : 1",
+            True,
+            lambda view, key: operator.setitem(view, key, 2),
+            id="assign_collection",
+        ),
+    ],
+)
+def test_a_merged_key_is_not_refused_for_a_document_its_key_changed(
+    merged, in_tuple, edit
+):
+    """An edit of a merged key raises when the key's `__eq__` changed the document."""
+    doc = load(f"base: &b\n  {merged}\nz:\n  <<: *b\nother: 1\n")
+
+    class Meddling:
+        def __eq__(self, other):
+            doc["other"] = 2
+            return other in ("<<", "k")
+
+        __hash__ = None
+
+    key = (Meddling(),) if in_tuple else Meddling()
+    with pytest.raises(RuntimeError, match="changed while"):
+        edit(doc["z"], key)
 
 
 def test_get_raises_when_the_key_changed_the_document():

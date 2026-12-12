@@ -8,15 +8,6 @@
     "expected_digest": "aebe2776996bdae2",
     "expected": "('map', ((('str', 'x'), ('str', 'a')), (('str', 'a'), ('int', 1))))"
   },
-  "annotate_numbers | curated:complex_key_alias | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "ca0a8d165ffdb5c1",
-    "expected": "('map', ((('str', 'k'), ('seq', (('str', 'a'),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
   "annotate_numbers | curated:complex_key_alias | walk()": {
     "disagreements": [
       "D5"
@@ -25,15 +16,6 @@
     "outcome": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))),))",
     "expected_digest": "4affa43c314dc187",
     "expected": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
-  "annotate_numbers | curated:complex_key_mapping | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "28c1d6f58812f1a8",
-    "outcome": "raised KeyError: \"(('a', 1),)\"",
-    "expected_digest": "bad97e47ea7e2a33",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
   "annotate_numbers | curated:complex_key_mapping | walk()": {
     "disagreements": [
@@ -44,15 +26,6 @@
     "expected_digest": "bad97e47ea7e2a33",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
-  "annotate_numbers | curated:complex_key_nested | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e44826a5bc90561b",
-    "outcome": "raised KeyError: \"('a', (('b', ('c',)),))\"",
-    "expected_digest": "be112e47a2ce15b5",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
   "annotate_numbers | curated:complex_key_nested | walk()": {
     "disagreements": [
       "D5"
@@ -61,15 +34,6 @@
     "outcome": "('map', ())",
     "expected_digest": "be112e47a2ce15b5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
-  "annotate_numbers | curated:complex_key_sequence | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "dd47fe605e332e80",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('int', 1)),))"
   },
   "annotate_numbers | curated:complex_key_sequence | walk()": {
     "disagreements": [
@@ -287,15 +251,6 @@
     "expected_digest": "1c456adb8e380a85",
     "expected": "('seq', (('map', ((('str', 'a'), ('int', 1)),)), None, ('map', ((('str', 'b'), ('int', 2)),))))"
   },
-  "annotate_numbers | curated:tagged_inside_complex_key | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6739134f7ae37ac9",
-    "outcome": "raised KeyError: \"('foo',)\"",
-    "expected_digest": "bc2822c4098fae86",
-    "expected": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))"
-  },
   "annotate_numbers | curated:tagged_inside_complex_key | walk()": {
     "disagreements": [
       "D5"
@@ -341,15 +296,6 @@
     "expected_digest": "b28bd53f28cdb911",
     "expected": "('map', ((None, ('str', 'b')),))"
   },
-  "annotate_numbers | suite:4FJ6 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "5d23966ba3cf6146",
-    "outcome": "raised KeyError: \"('a', ((((('b', 'c'),), 'd'),), 'e'))\"",
-    "expected_digest": "6e8cc7e354f1407c",
-    "expected": "('seq', (('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd'))),)), ('str'..."
-  },
   "annotate_numbers | suite:4FJ6 | walk()": {
     "disagreements": [
       "D5"
@@ -358,15 +304,6 @@
     "outcome": "('positioned', ())",
     "expected_digest": "830ae80f0a2f8b3b",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd')))..."
-  },
-  "annotate_numbers | suite:6BFJ | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e4bac171d68337bd",
-    "outcome": "raised KeyError: \"('a', 'b', 'c')\"",
-    "expected_digest": "cf8d4b84bc0e0549",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'), ('str', 'c'))), ('str', 'value')),))"
   },
   "annotate_numbers | suite:6BFJ | walk()": {
     "disagreements": [
@@ -385,15 +322,6 @@
     "outcome": "('map', ((('str', 'a'), ('str', 'b')),))",
     "expected_digest": "c544a0e88fd9e66a",
     "expected": "('map', ((('str', 'a'), ('str', 'b')), (None, ('str', 'a'))))"
-  },
-  "annotate_numbers | suite:6PBE | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "0921e9659aaa5860",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'd')))),))"
   },
   "annotate_numbers | suite:6PBE | walk()": {
     "disagreements": [
@@ -476,15 +404,6 @@
     "expected_digest": "e389fe0a023f52ab",
     "expected": "('seq', (('map', ((('str', 'Mapping'), ('str', 'Document')),)), None, ('map', ((('str', 'matches %'), ('int', 20)),))))"
   },
-  "annotate_numbers | suite:9MMW | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "551a4a7d4fbf903c",
-    "outcome": "raised KeyError: \"(('JSON', 'like'),)\"",
-    "expected_digest": "36bbda5501abdf21",
-    "expected": "('seq', (('seq', (('map', ((('str', 'YAML'), ('str', 'separate')),)),)), ('seq', (('map', ((('str', 'JSON like'), ('str', 'adjacent')),)),)), ('seq', (('map'..."
-  },
   "annotate_numbers | suite:9MMW | walk()": {
     "disagreements": [
       "D5"
@@ -566,15 +485,6 @@
     "expected_digest": "daeca1c7c51748d7",
     "expected": "('map', ((('str', 'foo'), None), (None, ('str', 'bar'))))"
   },
-  "annotate_numbers | suite:KK5P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "2566bde767b0edd6",
-    "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
   "annotate_numbers | suite:KK5P | walk()": {
     "disagreements": [
       "D5"
@@ -583,15 +493,6 @@
     "outcome": "('map', ((('str', 'complex4'), ('map', ((('str', 'a\\n'), None),))),))",
     "expected_digest": "01c11cdbae7bb146",
     "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
-  "annotate_numbers | suite:LX3P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "bfe3a025b8a9e7ef",
-    "outcome": "raised KeyError: \"('flow',)\"",
-    "expected_digest": "ca2377a4374cc18e",
-    "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
   "annotate_numbers | suite:LX3P | walk()": {
     "disagreements": [
@@ -602,15 +503,6 @@
     "expected_digest": "ca2377a4374cc18e",
     "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
-  "annotate_numbers | suite:M2N8/00 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "55bb8f5f4cc683be",
-    "outcome": "raised KeyError: \"((None, 'x'),)\"",
-    "expected_digest": "71aa16222c221de3",
-    "expected": "('seq', (('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),)),))"
-  },
   "annotate_numbers | suite:M2N8/00 | walk()": {
     "disagreements": [
       "D5"
@@ -620,15 +512,6 @@
     "expected_digest": "55a34600164ff3a9",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),))),))"
   },
-  "annotate_numbers | suite:M2N8/01 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "917495c23ff6484a",
-    "outcome": "raised KeyError: \"(((), 'x'),)\"",
-    "expected_digest": "561aeb81b881e48f",
-    "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
-  },
   "annotate_numbers | suite:M2N8/01 | walk()": {
     "disagreements": [
       "D5"
@@ -637,15 +520,6 @@
     "outcome": "('map', ())",
     "expected_digest": "561aeb81b881e48f",
     "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
-  },
-  "annotate_numbers | suite:M5DY | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "b2ac725594a0c521",
-    "outcome": "raised KeyError: \"('Detroit Tigers', 'Chicago cubs')\"",
-    "expected_digest": "7041e5fbe50b46fe",
-    "expected": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('str', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('str..."
   },
   "annotate_numbers | suite:M5DY | walk()": {
     "disagreements": [
@@ -836,15 +710,6 @@
     "expected_digest": "ad686d6f2c7539da",
     "expected": "('positioned', ((0, None), (1, ('str', 'a')), (2, ('map', ((None, ('str', 'a')), (('str', 'b'), None)))), (3, ('map', ((None, None),))), (4, ('map', ((None, ..."
   },
-  "annotate_numbers | suite:Q9WF | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6efb268f47046b9f",
-    "outcome": "raised KeyError: \"(('first', 'Sammy'), ('last', 'Sosa'))\"",
-    "expected_digest": "92d68cff446d71f8",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
   "annotate_numbers | suite:Q9WF | walk()": {
     "disagreements": [
       "D5"
@@ -853,15 +718,6 @@
     "outcome": "('map', ())",
     "expected_digest": "92d68cff446d71f8",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
-  "annotate_numbers | suite:RZP5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "annotate_numbers | suite:RZP5 | walk()": {
     "disagreements": [
@@ -880,15 +736,6 @@
     "outcome": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))",
     "expected_digest": "e09d86142acdbb28",
     "expected": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (None, None), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))"
-  },
-  "annotate_numbers | suite:SBG9 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "1c8d5ba25f523092",
-    "outcome": "raised KeyError: \"('d', 'e')\"",
-    "expected_digest": "97ae28e15e3daff3",
-    "expected": "('map', ((('str', 'a'), ('seq', (('str', 'b'), ('str', 'c')))), (('tuple', (('str', 'd'), ('str', 'e'))), ('str', 'f'))))"
   },
   "annotate_numbers | suite:SBG9 | walk()": {
     "disagreements": [
@@ -935,15 +782,6 @@
     "expected_digest": "e32a82bfe09891c2",
     "expected": "('seq', (('map', ((('str', 'matches %'), ('int', 20)),)), None))"
   },
-  "annotate_numbers | suite:V9D5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7347951636213e6a",
-    "outcome": "raised KeyError: \"(('earth', 'blue'),)\"",
-    "expected_digest": "ac8380e2140ee653",
-    "expected": "('seq', (('map', ((('str', 'sun'), ('str', 'yellow')),)), ('map', ((('tuple', (('tuple', (('str', 'earth'), ('str', 'blue'))),)), ('map', ((('str', 'moon'), ..."
-  },
   "annotate_numbers | suite:V9D5 | walk()": {
     "disagreements": [
       "D5"
@@ -980,15 +818,6 @@
     "expected_digest": "c573654e9def7c1d",
     "expected": "('map', ((('str', 'foo'), ('str', '')), (('str', ''), ('str', 'bar'))))"
   },
-  "annotate_numbers | suite:X38W | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "fdfce513ff69905f",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'b'), ('str', 'd')))),))"
-  },
   "annotate_numbers | suite:X38W | walk()": {
     "disagreements": [
       "D5"
@@ -997,15 +826,6 @@
     "outcome": "('map', ())",
     "expected_digest": "a7cf4e6b82613aa5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('positioned', ((0, ('str', 'c')), (1, ('str', 'b')), (2, ('str', 'd'))))),))"
-  },
-  "annotate_numbers | suite:XW4D | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "annotate_numbers | suite:XW4D | walk()": {
     "disagreements": [
@@ -1025,15 +845,6 @@
     "expected_digest": "aebe2776996bdae2",
     "expected": "('map', ((('str', 'x'), ('str', 'a')), (('str', 'a'), ('int', 1))))"
   },
-  "default | curated:complex_key_alias | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "ca0a8d165ffdb5c1",
-    "expected": "('map', ((('str', 'k'), ('seq', (('str', 'a'),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
   "default | curated:complex_key_alias | walk()": {
     "disagreements": [
       "D5"
@@ -1042,15 +853,6 @@
     "outcome": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))),))",
     "expected_digest": "4affa43c314dc187",
     "expected": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
-  "default | curated:complex_key_mapping | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "28c1d6f58812f1a8",
-    "outcome": "raised KeyError: \"(('a', 1),)\"",
-    "expected_digest": "bad97e47ea7e2a33",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
   "default | curated:complex_key_mapping | walk()": {
     "disagreements": [
@@ -1061,15 +863,6 @@
     "expected_digest": "bad97e47ea7e2a33",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
-  "default | curated:complex_key_nested | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e44826a5bc90561b",
-    "outcome": "raised KeyError: \"('a', (('b', ('c',)),))\"",
-    "expected_digest": "be112e47a2ce15b5",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
   "default | curated:complex_key_nested | walk()": {
     "disagreements": [
       "D5"
@@ -1078,15 +871,6 @@
     "outcome": "('map', ())",
     "expected_digest": "be112e47a2ce15b5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
-  "default | curated:complex_key_sequence | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "dd47fe605e332e80",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('int', 1)),))"
   },
   "default | curated:complex_key_sequence | walk()": {
     "disagreements": [
@@ -1304,15 +1088,6 @@
     "expected_digest": "1c456adb8e380a85",
     "expected": "('seq', (('map', ((('str', 'a'), ('int', 1)),)), None, ('map', ((('str', 'b'), ('int', 2)),))))"
   },
-  "default | curated:tagged_inside_complex_key | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6739134f7ae37ac9",
-    "outcome": "raised KeyError: \"('foo',)\"",
-    "expected_digest": "bc2822c4098fae86",
-    "expected": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))"
-  },
   "default | curated:tagged_inside_complex_key | walk()": {
     "disagreements": [
       "D5"
@@ -1358,15 +1133,6 @@
     "expected_digest": "b28bd53f28cdb911",
     "expected": "('map', ((None, ('str', 'b')),))"
   },
-  "default | suite:4FJ6 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "5d23966ba3cf6146",
-    "outcome": "raised KeyError: \"('a', ((((('b', 'c'),), 'd'),), 'e'))\"",
-    "expected_digest": "6e8cc7e354f1407c",
-    "expected": "('seq', (('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd'))),)), ('str'..."
-  },
   "default | suite:4FJ6 | walk()": {
     "disagreements": [
       "D5"
@@ -1375,15 +1141,6 @@
     "outcome": "('positioned', ())",
     "expected_digest": "830ae80f0a2f8b3b",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd')))..."
-  },
-  "default | suite:6BFJ | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e4bac171d68337bd",
-    "outcome": "raised KeyError: \"('a', 'b', 'c')\"",
-    "expected_digest": "cf8d4b84bc0e0549",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'), ('str', 'c'))), ('str', 'value')),))"
   },
   "default | suite:6BFJ | walk()": {
     "disagreements": [
@@ -1402,15 +1159,6 @@
     "outcome": "('map', ((('str', 'a'), ('str', 'b')),))",
     "expected_digest": "c544a0e88fd9e66a",
     "expected": "('map', ((('str', 'a'), ('str', 'b')), (None, ('str', 'a'))))"
-  },
-  "default | suite:6PBE | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "0921e9659aaa5860",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'd')))),))"
   },
   "default | suite:6PBE | walk()": {
     "disagreements": [
@@ -1493,15 +1241,6 @@
     "expected_digest": "e389fe0a023f52ab",
     "expected": "('seq', (('map', ((('str', 'Mapping'), ('str', 'Document')),)), None, ('map', ((('str', 'matches %'), ('int', 20)),))))"
   },
-  "default | suite:9MMW | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "551a4a7d4fbf903c",
-    "outcome": "raised KeyError: \"(('JSON', 'like'),)\"",
-    "expected_digest": "36bbda5501abdf21",
-    "expected": "('seq', (('seq', (('map', ((('str', 'YAML'), ('str', 'separate')),)),)), ('seq', (('map', ((('str', 'JSON like'), ('str', 'adjacent')),)),)), ('seq', (('map'..."
-  },
   "default | suite:9MMW | walk()": {
     "disagreements": [
       "D5"
@@ -1583,15 +1322,6 @@
     "expected_digest": "daeca1c7c51748d7",
     "expected": "('map', ((('str', 'foo'), None), (None, ('str', 'bar'))))"
   },
-  "default | suite:KK5P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "2566bde767b0edd6",
-    "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
   "default | suite:KK5P | walk()": {
     "disagreements": [
       "D5"
@@ -1600,15 +1330,6 @@
     "outcome": "('map', ((('str', 'complex4'), ('map', ((('str', 'a\\n'), None),))),))",
     "expected_digest": "01c11cdbae7bb146",
     "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
-  "default | suite:LX3P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "bfe3a025b8a9e7ef",
-    "outcome": "raised KeyError: \"('flow',)\"",
-    "expected_digest": "ca2377a4374cc18e",
-    "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
   "default | suite:LX3P | walk()": {
     "disagreements": [
@@ -1619,15 +1340,6 @@
     "expected_digest": "ca2377a4374cc18e",
     "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
-  "default | suite:M2N8/00 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "55bb8f5f4cc683be",
-    "outcome": "raised KeyError: \"((None, 'x'),)\"",
-    "expected_digest": "71aa16222c221de3",
-    "expected": "('seq', (('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),)),))"
-  },
   "default | suite:M2N8/00 | walk()": {
     "disagreements": [
       "D5"
@@ -1637,15 +1349,6 @@
     "expected_digest": "55a34600164ff3a9",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),))),))"
   },
-  "default | suite:M2N8/01 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "917495c23ff6484a",
-    "outcome": "raised KeyError: \"(((), 'x'),)\"",
-    "expected_digest": "561aeb81b881e48f",
-    "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
-  },
   "default | suite:M2N8/01 | walk()": {
     "disagreements": [
       "D5"
@@ -1654,15 +1357,6 @@
     "outcome": "('map', ())",
     "expected_digest": "561aeb81b881e48f",
     "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
-  },
-  "default | suite:M5DY | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "b2ac725594a0c521",
-    "outcome": "raised KeyError: \"('Detroit Tigers', 'Chicago cubs')\"",
-    "expected_digest": "7041e5fbe50b46fe",
-    "expected": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('str', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('str..."
   },
   "default | suite:M5DY | walk()": {
     "disagreements": [
@@ -1853,15 +1547,6 @@
     "expected_digest": "ad686d6f2c7539da",
     "expected": "('positioned', ((0, None), (1, ('str', 'a')), (2, ('map', ((None, ('str', 'a')), (('str', 'b'), None)))), (3, ('map', ((None, None),))), (4, ('map', ((None, ..."
   },
-  "default | suite:Q9WF | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6efb268f47046b9f",
-    "outcome": "raised KeyError: \"(('first', 'Sammy'), ('last', 'Sosa'))\"",
-    "expected_digest": "92d68cff446d71f8",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
   "default | suite:Q9WF | walk()": {
     "disagreements": [
       "D5"
@@ -1870,15 +1555,6 @@
     "outcome": "('map', ())",
     "expected_digest": "92d68cff446d71f8",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
-  "default | suite:RZP5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "default | suite:RZP5 | walk()": {
     "disagreements": [
@@ -1897,15 +1573,6 @@
     "outcome": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))",
     "expected_digest": "e09d86142acdbb28",
     "expected": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (None, None), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))"
-  },
-  "default | suite:SBG9 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "1c8d5ba25f523092",
-    "outcome": "raised KeyError: \"('d', 'e')\"",
-    "expected_digest": "97ae28e15e3daff3",
-    "expected": "('map', ((('str', 'a'), ('seq', (('str', 'b'), ('str', 'c')))), (('tuple', (('str', 'd'), ('str', 'e'))), ('str', 'f'))))"
   },
   "default | suite:SBG9 | walk()": {
     "disagreements": [
@@ -1952,15 +1619,6 @@
     "expected_digest": "e32a82bfe09891c2",
     "expected": "('seq', (('map', ((('str', 'matches %'), ('int', 20)),)), None))"
   },
-  "default | suite:V9D5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7347951636213e6a",
-    "outcome": "raised KeyError: \"(('earth', 'blue'),)\"",
-    "expected_digest": "ac8380e2140ee653",
-    "expected": "('seq', (('map', ((('str', 'sun'), ('str', 'yellow')),)), ('map', ((('tuple', (('tuple', (('str', 'earth'), ('str', 'blue'))),)), ('map', ((('str', 'moon'), ..."
-  },
   "default | suite:V9D5 | walk()": {
     "disagreements": [
       "D5"
@@ -1997,15 +1655,6 @@
     "expected_digest": "c573654e9def7c1d",
     "expected": "('map', ((('str', 'foo'), ('str', '')), (('str', ''), ('str', 'bar'))))"
   },
-  "default | suite:X38W | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "fdfce513ff69905f",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'b'), ('str', 'd')))),))"
-  },
   "default | suite:X38W | walk()": {
     "disagreements": [
       "D5"
@@ -2014,15 +1663,6 @@
     "outcome": "('map', ())",
     "expected_digest": "a7cf4e6b82613aa5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('positioned', ((0, ('str', 'c')), (1, ('str', 'b')), (2, ('str', 'd'))))),))"
-  },
-  "default | suite:XW4D | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "default | suite:XW4D | walk()": {
     "disagreements": [
@@ -2042,15 +1682,6 @@
     "expected_digest": "aebe2776996bdae2",
     "expected": "('map', ((('str', 'x'), ('str', 'a')), (('str', 'a'), ('int', 1))))"
   },
-  "duplicate_keys_error | curated:complex_key_alias | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "ca0a8d165ffdb5c1",
-    "expected": "('map', ((('str', 'k'), ('seq', (('str', 'a'),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
   "duplicate_keys_error | curated:complex_key_alias | walk()": {
     "disagreements": [
       "D5"
@@ -2059,15 +1690,6 @@
     "outcome": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))),))",
     "expected_digest": "4affa43c314dc187",
     "expected": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
-  "duplicate_keys_error | curated:complex_key_mapping | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "28c1d6f58812f1a8",
-    "outcome": "raised KeyError: \"(('a', 1),)\"",
-    "expected_digest": "bad97e47ea7e2a33",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
   "duplicate_keys_error | curated:complex_key_mapping | walk()": {
     "disagreements": [
@@ -2078,15 +1700,6 @@
     "expected_digest": "bad97e47ea7e2a33",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
-  "duplicate_keys_error | curated:complex_key_nested | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e44826a5bc90561b",
-    "outcome": "raised KeyError: \"('a', (('b', ('c',)),))\"",
-    "expected_digest": "be112e47a2ce15b5",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
   "duplicate_keys_error | curated:complex_key_nested | walk()": {
     "disagreements": [
       "D5"
@@ -2095,15 +1708,6 @@
     "outcome": "('map', ())",
     "expected_digest": "be112e47a2ce15b5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
-  "duplicate_keys_error | curated:complex_key_sequence | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "dd47fe605e332e80",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('int', 1)),))"
   },
   "duplicate_keys_error | curated:complex_key_sequence | walk()": {
     "disagreements": [
@@ -2240,15 +1844,6 @@
     "expected_digest": "1c456adb8e380a85",
     "expected": "('seq', (('map', ((('str', 'a'), ('int', 1)),)), None, ('map', ((('str', 'b'), ('int', 2)),))))"
   },
-  "duplicate_keys_error | curated:tagged_inside_complex_key | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6739134f7ae37ac9",
-    "outcome": "raised KeyError: \"('foo',)\"",
-    "expected_digest": "bc2822c4098fae86",
-    "expected": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))"
-  },
   "duplicate_keys_error | curated:tagged_inside_complex_key | walk()": {
     "disagreements": [
       "D5"
@@ -2285,15 +1880,6 @@
     "expected_digest": "a169d124d7b80746",
     "expected": "('map', ((('str', 'top1'), ('map', ((('str', 'key1'), ('str', 'scalar1')),))), (('str', 'top2'), ('map', ((('str', 'key2'), ('str', 'scalar2')),))), (('str',..."
   },
-  "duplicate_keys_error | suite:4FJ6 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "5d23966ba3cf6146",
-    "outcome": "raised KeyError: \"('a', ((((('b', 'c'),), 'd'),), 'e'))\"",
-    "expected_digest": "6e8cc7e354f1407c",
-    "expected": "('seq', (('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd'))),)), ('str'..."
-  },
   "duplicate_keys_error | suite:4FJ6 | walk()": {
     "disagreements": [
       "D5"
@@ -2302,15 +1888,6 @@
     "outcome": "('positioned', ())",
     "expected_digest": "830ae80f0a2f8b3b",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd')))..."
-  },
-  "duplicate_keys_error | suite:6BFJ | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e4bac171d68337bd",
-    "outcome": "raised KeyError: \"('a', 'b', 'c')\"",
-    "expected_digest": "cf8d4b84bc0e0549",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'), ('str', 'c'))), ('str', 'value')),))"
   },
   "duplicate_keys_error | suite:6BFJ | walk()": {
     "disagreements": [
@@ -2329,15 +1906,6 @@
     "outcome": "('map', ((('str', 'a'), ('str', 'b')),))",
     "expected_digest": "c544a0e88fd9e66a",
     "expected": "('map', ((('str', 'a'), ('str', 'b')), (None, ('str', 'a'))))"
-  },
-  "duplicate_keys_error | suite:6PBE | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "0921e9659aaa5860",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'd')))),))"
   },
   "duplicate_keys_error | suite:6PBE | walk()": {
     "disagreements": [
@@ -2420,15 +1988,6 @@
     "expected_digest": "e389fe0a023f52ab",
     "expected": "('seq', (('map', ((('str', 'Mapping'), ('str', 'Document')),)), None, ('map', ((('str', 'matches %'), ('int', 20)),))))"
   },
-  "duplicate_keys_error | suite:9MMW | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "551a4a7d4fbf903c",
-    "outcome": "raised KeyError: \"(('JSON', 'like'),)\"",
-    "expected_digest": "36bbda5501abdf21",
-    "expected": "('seq', (('seq', (('map', ((('str', 'YAML'), ('str', 'separate')),)),)), ('seq', (('map', ((('str', 'JSON like'), ('str', 'adjacent')),)),)), ('seq', (('map'..."
-  },
   "duplicate_keys_error | suite:9MMW | walk()": {
     "disagreements": [
       "D5"
@@ -2510,15 +2069,6 @@
     "expected_digest": "daeca1c7c51748d7",
     "expected": "('map', ((('str', 'foo'), None), (None, ('str', 'bar'))))"
   },
-  "duplicate_keys_error | suite:KK5P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "2566bde767b0edd6",
-    "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
   "duplicate_keys_error | suite:KK5P | walk()": {
     "disagreements": [
       "D5"
@@ -2527,15 +2077,6 @@
     "outcome": "('map', ((('str', 'complex4'), ('map', ((('str', 'a\\n'), None),))),))",
     "expected_digest": "01c11cdbae7bb146",
     "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
-  "duplicate_keys_error | suite:LX3P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "bfe3a025b8a9e7ef",
-    "outcome": "raised KeyError: \"('flow',)\"",
-    "expected_digest": "ca2377a4374cc18e",
-    "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
   "duplicate_keys_error | suite:LX3P | walk()": {
     "disagreements": [
@@ -2546,15 +2087,6 @@
     "expected_digest": "ca2377a4374cc18e",
     "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
-  "duplicate_keys_error | suite:M2N8/00 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "55bb8f5f4cc683be",
-    "outcome": "raised KeyError: \"((None, 'x'),)\"",
-    "expected_digest": "71aa16222c221de3",
-    "expected": "('seq', (('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),)),))"
-  },
   "duplicate_keys_error | suite:M2N8/00 | walk()": {
     "disagreements": [
       "D5"
@@ -2564,15 +2096,6 @@
     "expected_digest": "55a34600164ff3a9",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),))),))"
   },
-  "duplicate_keys_error | suite:M2N8/01 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "917495c23ff6484a",
-    "outcome": "raised KeyError: \"(((), 'x'),)\"",
-    "expected_digest": "561aeb81b881e48f",
-    "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
-  },
   "duplicate_keys_error | suite:M2N8/01 | walk()": {
     "disagreements": [
       "D5"
@@ -2581,15 +2104,6 @@
     "outcome": "('map', ())",
     "expected_digest": "561aeb81b881e48f",
     "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
-  },
-  "duplicate_keys_error | suite:M5DY | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "b2ac725594a0c521",
-    "outcome": "raised KeyError: \"('Detroit Tigers', 'Chicago cubs')\"",
-    "expected_digest": "7041e5fbe50b46fe",
-    "expected": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('str', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('str..."
   },
   "duplicate_keys_error | suite:M5DY | walk()": {
     "disagreements": [
@@ -2780,15 +2294,6 @@
     "expected_digest": "ad686d6f2c7539da",
     "expected": "('positioned', ((0, None), (1, ('str', 'a')), (2, ('map', ((None, ('str', 'a')), (('str', 'b'), None)))), (3, ('map', ((None, None),))), (4, ('map', ((None, ..."
   },
-  "duplicate_keys_error | suite:Q9WF | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6efb268f47046b9f",
-    "outcome": "raised KeyError: \"(('first', 'Sammy'), ('last', 'Sosa'))\"",
-    "expected_digest": "92d68cff446d71f8",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
   "duplicate_keys_error | suite:Q9WF | walk()": {
     "disagreements": [
       "D5"
@@ -2797,15 +2302,6 @@
     "outcome": "('map', ())",
     "expected_digest": "92d68cff446d71f8",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
-  "duplicate_keys_error | suite:RZP5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "duplicate_keys_error | suite:RZP5 | walk()": {
     "disagreements": [
@@ -2824,15 +2320,6 @@
     "outcome": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))",
     "expected_digest": "e09d86142acdbb28",
     "expected": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (None, None), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))"
-  },
-  "duplicate_keys_error | suite:SBG9 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "1c8d5ba25f523092",
-    "outcome": "raised KeyError: \"('d', 'e')\"",
-    "expected_digest": "97ae28e15e3daff3",
-    "expected": "('map', ((('str', 'a'), ('seq', (('str', 'b'), ('str', 'c')))), (('tuple', (('str', 'd'), ('str', 'e'))), ('str', 'f'))))"
   },
   "duplicate_keys_error | suite:SBG9 | walk()": {
     "disagreements": [
@@ -2879,15 +2366,6 @@
     "expected_digest": "e32a82bfe09891c2",
     "expected": "('seq', (('map', ((('str', 'matches %'), ('int', 20)),)), None))"
   },
-  "duplicate_keys_error | suite:V9D5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7347951636213e6a",
-    "outcome": "raised KeyError: \"(('earth', 'blue'),)\"",
-    "expected_digest": "ac8380e2140ee653",
-    "expected": "('seq', (('map', ((('str', 'sun'), ('str', 'yellow')),)), ('map', ((('tuple', (('tuple', (('str', 'earth'), ('str', 'blue'))),)), ('map', ((('str', 'moon'), ..."
-  },
   "duplicate_keys_error | suite:V9D5 | walk()": {
     "disagreements": [
       "D5"
@@ -2924,15 +2402,6 @@
     "expected_digest": "c573654e9def7c1d",
     "expected": "('map', ((('str', 'foo'), ('str', '')), (('str', ''), ('str', 'bar'))))"
   },
-  "duplicate_keys_error | suite:XW4D | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
-  },
   "duplicate_keys_error | suite:XW4D | walk()": {
     "disagreements": [
       "D5"
@@ -2951,15 +2420,6 @@
     "expected_digest": "aebe2776996bdae2",
     "expected": "('map', ((('str', 'x'), ('str', 'a')), (('str', 'a'), ('int', 1))))"
   },
-  "duplicate_keys_warn | curated:complex_key_alias | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "ca0a8d165ffdb5c1",
-    "expected": "('map', ((('str', 'k'), ('seq', (('str', 'a'),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
   "duplicate_keys_warn | curated:complex_key_alias | walk()": {
     "disagreements": [
       "D5"
@@ -2968,15 +2428,6 @@
     "outcome": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))),))",
     "expected_digest": "4affa43c314dc187",
     "expected": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
-  "duplicate_keys_warn | curated:complex_key_mapping | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "28c1d6f58812f1a8",
-    "outcome": "raised KeyError: \"(('a', 1),)\"",
-    "expected_digest": "bad97e47ea7e2a33",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
   "duplicate_keys_warn | curated:complex_key_mapping | walk()": {
     "disagreements": [
@@ -2987,15 +2438,6 @@
     "expected_digest": "bad97e47ea7e2a33",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
-  "duplicate_keys_warn | curated:complex_key_nested | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e44826a5bc90561b",
-    "outcome": "raised KeyError: \"('a', (('b', ('c',)),))\"",
-    "expected_digest": "be112e47a2ce15b5",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
   "duplicate_keys_warn | curated:complex_key_nested | walk()": {
     "disagreements": [
       "D5"
@@ -3004,15 +2446,6 @@
     "outcome": "('map', ())",
     "expected_digest": "be112e47a2ce15b5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
-  "duplicate_keys_warn | curated:complex_key_sequence | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "dd47fe605e332e80",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('int', 1)),))"
   },
   "duplicate_keys_warn | curated:complex_key_sequence | walk()": {
     "disagreements": [
@@ -3230,15 +2663,6 @@
     "expected_digest": "1c456adb8e380a85",
     "expected": "('seq', (('map', ((('str', 'a'), ('int', 1)),)), None, ('map', ((('str', 'b'), ('int', 2)),))))"
   },
-  "duplicate_keys_warn | curated:tagged_inside_complex_key | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6739134f7ae37ac9",
-    "outcome": "raised KeyError: \"('foo',)\"",
-    "expected_digest": "bc2822c4098fae86",
-    "expected": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))"
-  },
   "duplicate_keys_warn | curated:tagged_inside_complex_key | walk()": {
     "disagreements": [
       "D5"
@@ -3284,15 +2708,6 @@
     "expected_digest": "3444a34ae3fb3781",
     "expected": "('map', ((None, ('str', 'b')),)) log=[\"duplicate mapping key 'null' at line 2, column 1; keeping the last value\"]"
   },
-  "duplicate_keys_warn | suite:4FJ6 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "5d23966ba3cf6146",
-    "outcome": "raised KeyError: \"('a', ((((('b', 'c'),), 'd'),), 'e'))\"",
-    "expected_digest": "6e8cc7e354f1407c",
-    "expected": "('seq', (('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd'))),)), ('str'..."
-  },
   "duplicate_keys_warn | suite:4FJ6 | walk()": {
     "disagreements": [
       "D5"
@@ -3301,15 +2716,6 @@
     "outcome": "('positioned', ())",
     "expected_digest": "830ae80f0a2f8b3b",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd')))..."
-  },
-  "duplicate_keys_warn | suite:6BFJ | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e4bac171d68337bd",
-    "outcome": "raised KeyError: \"('a', 'b', 'c')\"",
-    "expected_digest": "cf8d4b84bc0e0549",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'), ('str', 'c'))), ('str', 'value')),))"
   },
   "duplicate_keys_warn | suite:6BFJ | walk()": {
     "disagreements": [
@@ -3328,15 +2734,6 @@
     "outcome": "('map', ((('str', 'a'), ('str', 'b')),))",
     "expected_digest": "c544a0e88fd9e66a",
     "expected": "('map', ((('str', 'a'), ('str', 'b')), (None, ('str', 'a'))))"
-  },
-  "duplicate_keys_warn | suite:6PBE | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "0921e9659aaa5860",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'd')))),))"
   },
   "duplicate_keys_warn | suite:6PBE | walk()": {
     "disagreements": [
@@ -3419,15 +2816,6 @@
     "expected_digest": "e389fe0a023f52ab",
     "expected": "('seq', (('map', ((('str', 'Mapping'), ('str', 'Document')),)), None, ('map', ((('str', 'matches %'), ('int', 20)),))))"
   },
-  "duplicate_keys_warn | suite:9MMW | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "551a4a7d4fbf903c",
-    "outcome": "raised KeyError: \"(('JSON', 'like'),)\"",
-    "expected_digest": "36bbda5501abdf21",
-    "expected": "('seq', (('seq', (('map', ((('str', 'YAML'), ('str', 'separate')),)),)), ('seq', (('map', ((('str', 'JSON like'), ('str', 'adjacent')),)),)), ('seq', (('map'..."
-  },
   "duplicate_keys_warn | suite:9MMW | walk()": {
     "disagreements": [
       "D5"
@@ -3509,15 +2897,6 @@
     "expected_digest": "daeca1c7c51748d7",
     "expected": "('map', ((('str', 'foo'), None), (None, ('str', 'bar'))))"
   },
-  "duplicate_keys_warn | suite:KK5P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "2566bde767b0edd6",
-    "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
   "duplicate_keys_warn | suite:KK5P | walk()": {
     "disagreements": [
       "D5"
@@ -3526,15 +2905,6 @@
     "outcome": "('map', ((('str', 'complex4'), ('map', ((('str', 'a\\n'), None),))),))",
     "expected_digest": "01c11cdbae7bb146",
     "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
-  "duplicate_keys_warn | suite:LX3P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "bfe3a025b8a9e7ef",
-    "outcome": "raised KeyError: \"('flow',)\"",
-    "expected_digest": "ca2377a4374cc18e",
-    "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
   "duplicate_keys_warn | suite:LX3P | walk()": {
     "disagreements": [
@@ -3545,15 +2915,6 @@
     "expected_digest": "ca2377a4374cc18e",
     "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
-  "duplicate_keys_warn | suite:M2N8/00 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "55bb8f5f4cc683be",
-    "outcome": "raised KeyError: \"((None, 'x'),)\"",
-    "expected_digest": "71aa16222c221de3",
-    "expected": "('seq', (('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),)),))"
-  },
   "duplicate_keys_warn | suite:M2N8/00 | walk()": {
     "disagreements": [
       "D5"
@@ -3563,15 +2924,6 @@
     "expected_digest": "55a34600164ff3a9",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),))),))"
   },
-  "duplicate_keys_warn | suite:M2N8/01 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "917495c23ff6484a",
-    "outcome": "raised KeyError: \"(((), 'x'),)\"",
-    "expected_digest": "561aeb81b881e48f",
-    "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
-  },
   "duplicate_keys_warn | suite:M2N8/01 | walk()": {
     "disagreements": [
       "D5"
@@ -3580,15 +2932,6 @@
     "outcome": "('map', ())",
     "expected_digest": "561aeb81b881e48f",
     "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
-  },
-  "duplicate_keys_warn | suite:M5DY | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "b2ac725594a0c521",
-    "outcome": "raised KeyError: \"('Detroit Tigers', 'Chicago cubs')\"",
-    "expected_digest": "7041e5fbe50b46fe",
-    "expected": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('str', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('str..."
   },
   "duplicate_keys_warn | suite:M5DY | walk()": {
     "disagreements": [
@@ -3779,15 +3122,6 @@
     "expected_digest": "ad686d6f2c7539da",
     "expected": "('positioned', ((0, None), (1, ('str', 'a')), (2, ('map', ((None, ('str', 'a')), (('str', 'b'), None)))), (3, ('map', ((None, None),))), (4, ('map', ((None, ..."
   },
-  "duplicate_keys_warn | suite:Q9WF | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6efb268f47046b9f",
-    "outcome": "raised KeyError: \"(('first', 'Sammy'), ('last', 'Sosa'))\"",
-    "expected_digest": "92d68cff446d71f8",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
   "duplicate_keys_warn | suite:Q9WF | walk()": {
     "disagreements": [
       "D5"
@@ -3796,15 +3130,6 @@
     "outcome": "('map', ())",
     "expected_digest": "92d68cff446d71f8",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
-  "duplicate_keys_warn | suite:RZP5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "duplicate_keys_warn | suite:RZP5 | walk()": {
     "disagreements": [
@@ -3823,15 +3148,6 @@
     "outcome": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))",
     "expected_digest": "e09d86142acdbb28",
     "expected": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (None, None), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))"
-  },
-  "duplicate_keys_warn | suite:SBG9 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "1c8d5ba25f523092",
-    "outcome": "raised KeyError: \"('d', 'e')\"",
-    "expected_digest": "97ae28e15e3daff3",
-    "expected": "('map', ((('str', 'a'), ('seq', (('str', 'b'), ('str', 'c')))), (('tuple', (('str', 'd'), ('str', 'e'))), ('str', 'f'))))"
   },
   "duplicate_keys_warn | suite:SBG9 | walk()": {
     "disagreements": [
@@ -3878,15 +3194,6 @@
     "expected_digest": "e32a82bfe09891c2",
     "expected": "('seq', (('map', ((('str', 'matches %'), ('int', 20)),)), None))"
   },
-  "duplicate_keys_warn | suite:V9D5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7347951636213e6a",
-    "outcome": "raised KeyError: \"(('earth', 'blue'),)\"",
-    "expected_digest": "ac8380e2140ee653",
-    "expected": "('seq', (('map', ((('str', 'sun'), ('str', 'yellow')),)), ('map', ((('tuple', (('tuple', (('str', 'earth'), ('str', 'blue'))),)), ('map', ((('str', 'moon'), ..."
-  },
   "duplicate_keys_warn | suite:V9D5 | walk()": {
     "disagreements": [
       "D5"
@@ -3923,15 +3230,6 @@
     "expected_digest": "c573654e9def7c1d",
     "expected": "('map', ((('str', 'foo'), ('str', '')), (('str', ''), ('str', 'bar'))))"
   },
-  "duplicate_keys_warn | suite:X38W | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "32dd6648f47bb8ae",
-    "outcome": "raised KeyError: \"('a', 'b')\" log=[\"duplicate mapping key '[a, b]' at line 1, column 21; keeping the last value\"]",
-    "expected_digest": "5187bdd4c75dfa47",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'b'), ('str', 'd')))),)) log=[\"duplicate mapping key '[a, b]' at line 1, co..."
-  },
   "duplicate_keys_warn | suite:X38W | walk()": {
     "disagreements": [
       "D5"
@@ -3940,15 +3238,6 @@
     "outcome": "('map', ()) log=[\"duplicate mapping key '[a, b]' at line 1, column 21; keeping the last value\"]",
     "expected_digest": "1b2ccfe8542e72c9",
     "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('positioned', ((0, ('str', 'c')), (1, ('str', 'b')), (2, ('str', 'd'))))),)) log=[\"duplicate mapping key ..."
-  },
-  "duplicate_keys_warn | suite:XW4D | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "duplicate_keys_warn | suite:XW4D | walk()": {
     "disagreements": [
@@ -3968,15 +3257,6 @@
     "expected_digest": "aebe2776996bdae2",
     "expected": "('map', ((('str', 'x'), ('str', 'a')), (('str', 'a'), ('int', 1))))"
   },
-  "passthrough_tag | curated:complex_key_alias | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "ca0a8d165ffdb5c1",
-    "expected": "('map', ((('str', 'k'), ('seq', (('str', 'a'),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
   "passthrough_tag | curated:complex_key_alias | walk()": {
     "disagreements": [
       "D5"
@@ -3985,15 +3265,6 @@
     "outcome": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))),))",
     "expected_digest": "4affa43c314dc187",
     "expected": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
-  "passthrough_tag | curated:complex_key_mapping | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "28c1d6f58812f1a8",
-    "outcome": "raised KeyError: \"(('a', 1),)\"",
-    "expected_digest": "bad97e47ea7e2a33",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
   "passthrough_tag | curated:complex_key_mapping | walk()": {
     "disagreements": [
@@ -4004,15 +3275,6 @@
     "expected_digest": "bad97e47ea7e2a33",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
-  "passthrough_tag | curated:complex_key_nested | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e44826a5bc90561b",
-    "outcome": "raised KeyError: \"('a', (('b', ('c',)),))\"",
-    "expected_digest": "be112e47a2ce15b5",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
   "passthrough_tag | curated:complex_key_nested | walk()": {
     "disagreements": [
       "D5"
@@ -4021,15 +3283,6 @@
     "outcome": "('map', ())",
     "expected_digest": "be112e47a2ce15b5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
-  "passthrough_tag | curated:complex_key_sequence | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "dd47fe605e332e80",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('int', 1)),))"
   },
   "passthrough_tag | curated:complex_key_sequence | walk()": {
     "disagreements": [
@@ -4457,11 +3710,10 @@
   },
   "passthrough_tag | curated:tagged_inside_complex_key | view[key]": {
     "disagreements": [
-      "D6",
       "D14"
     ],
-    "digest": "6739134f7ae37ac9",
-    "outcome": "raised KeyError: \"('foo',)\"",
+    "digest": "bc2822c4098fae86",
+    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
     "expected_digest": "d85adcbe863240de",
     "expected": "('map', ((('tuple', (('tag', '!up', ('str', 'foo')),)), ('int', 1)),))"
   },
@@ -4637,15 +3889,6 @@
     "expected_digest": "b28bd53f28cdb911",
     "expected": "('map', ((None, ('str', 'b')),))"
   },
-  "passthrough_tag | suite:4FJ6 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "5d23966ba3cf6146",
-    "outcome": "raised KeyError: \"('a', ((((('b', 'c'),), 'd'),), 'e'))\"",
-    "expected_digest": "6e8cc7e354f1407c",
-    "expected": "('seq', (('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd'))),)), ('str'..."
-  },
   "passthrough_tag | suite:4FJ6 | walk()": {
     "disagreements": [
       "D5"
@@ -4736,15 +3979,6 @@
     "expected_digest": "382fd80245e3f1dc",
     "expected": "('tag', '!my-light', ('str', 'fluorescent'))"
   },
-  "passthrough_tag | suite:6BFJ | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e4bac171d68337bd",
-    "outcome": "raised KeyError: \"('a', 'b', 'c')\"",
-    "expected_digest": "cf8d4b84bc0e0549",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'), ('str', 'c'))), ('str', 'value')),))"
-  },
   "passthrough_tag | suite:6BFJ | walk()": {
     "disagreements": [
       "D5"
@@ -4825,15 +4059,6 @@
     "outcome": "('map', ((('str', 'a'), ('str', 'b')),))",
     "expected_digest": "c544a0e88fd9e66a",
     "expected": "('map', ((('str', 'a'), ('str', 'b')), (None, ('str', 'a'))))"
-  },
-  "passthrough_tag | suite:6PBE | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "0921e9659aaa5860",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'd')))),))"
   },
   "passthrough_tag | suite:6PBE | walk()": {
     "disagreements": [
@@ -5059,15 +4284,6 @@
     "outcome": "('seq', (('map', ((('str', 'Mapping'), ('str', 'Document')),)), ('map', ((('str', 'matches %'), ('int', 20)),))))",
     "expected_digest": "e389fe0a023f52ab",
     "expected": "('seq', (('map', ((('str', 'Mapping'), ('str', 'Document')),)), None, ('map', ((('str', 'matches %'), ('int', 20)),))))"
-  },
-  "passthrough_tag | suite:9MMW | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "551a4a7d4fbf903c",
-    "outcome": "raised KeyError: \"(('JSON', 'like'),)\"",
-    "expected_digest": "36bbda5501abdf21",
-    "expected": "('seq', (('seq', (('map', ((('str', 'YAML'), ('str', 'separate')),)),)), ('seq', (('map', ((('str', 'JSON like'), ('str', 'adjacent')),)),)), ('seq', (('map'..."
   },
   "passthrough_tag | suite:9MMW | walk()": {
     "disagreements": [
@@ -5330,15 +4546,6 @@
     "expected_digest": "daeca1c7c51748d7",
     "expected": "('map', ((('str', 'foo'), None), (None, ('str', 'bar'))))"
   },
-  "passthrough_tag | suite:KK5P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "2566bde767b0edd6",
-    "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
   "passthrough_tag | suite:KK5P | walk()": {
     "disagreements": [
       "D5"
@@ -5347,15 +4554,6 @@
     "outcome": "('map', ((('str', 'complex4'), ('map', ((('str', 'a\\n'), None),))),))",
     "expected_digest": "01c11cdbae7bb146",
     "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
-  "passthrough_tag | suite:LX3P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "bfe3a025b8a9e7ef",
-    "outcome": "raised KeyError: \"('flow',)\"",
-    "expected_digest": "ca2377a4374cc18e",
-    "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
   "passthrough_tag | suite:LX3P | walk()": {
     "disagreements": [
@@ -5366,15 +4564,6 @@
     "expected_digest": "ca2377a4374cc18e",
     "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
-  "passthrough_tag | suite:M2N8/00 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "55bb8f5f4cc683be",
-    "outcome": "raised KeyError: \"((None, 'x'),)\"",
-    "expected_digest": "71aa16222c221de3",
-    "expected": "('seq', (('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),)),))"
-  },
   "passthrough_tag | suite:M2N8/00 | walk()": {
     "disagreements": [
       "D5"
@@ -5383,15 +4572,6 @@
     "outcome": "('positioned', ())",
     "expected_digest": "55a34600164ff3a9",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),))),))"
-  },
-  "passthrough_tag | suite:M2N8/01 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "917495c23ff6484a",
-    "outcome": "raised KeyError: \"(((), 'x'),)\"",
-    "expected_digest": "561aeb81b881e48f",
-    "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
   },
   "passthrough_tag | suite:M2N8/01 | walk()": {
     "disagreements": [
@@ -5464,15 +4644,6 @@
     "outcome": "('map', ((('str', 'literal'), ('str', 'value\\n')), (('str', 'folded'), ('str', 'value\\n'))))",
     "expected_digest": "e494fbdcf0a9f333",
     "expected": "('map', ((('str', 'literal'), ('str', 'value\\n')), (('str', 'folded'), ('tag', '!foo', ('str', 'value\\n')))))"
-  },
-  "passthrough_tag | suite:M5DY | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "b2ac725594a0c521",
-    "outcome": "raised KeyError: \"('Detroit Tigers', 'Chicago cubs')\"",
-    "expected_digest": "7041e5fbe50b46fe",
-    "expected": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('str', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('str..."
   },
   "passthrough_tag | suite:M5DY | walk()": {
     "disagreements": [
@@ -5699,15 +4870,6 @@
     "expected_digest": "ad686d6f2c7539da",
     "expected": "('positioned', ((0, None), (1, ('str', 'a')), (2, ('map', ((None, ('str', 'a')), (('str', 'b'), None)))), (3, ('map', ((None, None),))), (4, ('map', ((None, ..."
   },
-  "passthrough_tag | suite:Q9WF | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6efb268f47046b9f",
-    "outcome": "raised KeyError: \"(('first', 'Sammy'), ('last', 'Sosa'))\"",
-    "expected_digest": "92d68cff446d71f8",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
   "passthrough_tag | suite:Q9WF | walk()": {
     "disagreements": [
       "D5"
@@ -5716,15 +4878,6 @@
     "outcome": "('map', ())",
     "expected_digest": "92d68cff446d71f8",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
-  "passthrough_tag | suite:RZP5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "passthrough_tag | suite:RZP5 | walk()": {
     "disagreements": [
@@ -5806,15 +4959,6 @@
     "outcome": "('positioned', ((0, ('str', '12')), (1, ('int', 12)), (2, ('str', '12'))))",
     "expected_digest": "e8c77fab14e0cdc1",
     "expected": "('positioned', ((0, ('str', '12')), (1, ('int', 12)), (2, ('tag', '!', ('str', '12')))))"
-  },
-  "passthrough_tag | suite:SBG9 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "1c8d5ba25f523092",
-    "outcome": "raised KeyError: \"('d', 'e')\"",
-    "expected_digest": "97ae28e15e3daff3",
-    "expected": "('map', ((('str', 'a'), ('seq', (('str', 'b'), ('str', 'c')))), (('tuple', (('str', 'd'), ('str', 'e'))), ('str', 'f'))))"
   },
   "passthrough_tag | suite:SBG9 | walk()": {
     "disagreements": [
@@ -5933,15 +5077,6 @@
     "expected_digest": "e32a82bfe09891c2",
     "expected": "('seq', (('map', ((('str', 'matches %'), ('int', 20)),)), None))"
   },
-  "passthrough_tag | suite:V9D5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7347951636213e6a",
-    "outcome": "raised KeyError: \"(('earth', 'blue'),)\"",
-    "expected_digest": "ac8380e2140ee653",
-    "expected": "('seq', (('map', ((('str', 'sun'), ('str', 'yellow')),)), ('map', ((('tuple', (('tuple', (('str', 'earth'), ('str', 'blue'))),)), ('map', ((('str', 'moon'), ..."
-  },
   "passthrough_tag | suite:V9D5 | walk()": {
     "disagreements": [
       "D5"
@@ -5978,15 +5113,6 @@
     "expected_digest": "c573654e9def7c1d",
     "expected": "('map', ((('str', 'foo'), ('str', '')), (('str', ''), ('str', 'bar'))))"
   },
-  "passthrough_tag | suite:X38W | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "fdfce513ff69905f",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'b'), ('str', 'd')))),))"
-  },
   "passthrough_tag | suite:X38W | walk()": {
     "disagreements": [
       "D5"
@@ -5995,15 +5121,6 @@
     "outcome": "('map', ())",
     "expected_digest": "a7cf4e6b82613aa5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('positioned', ((0, ('str', 'c')), (1, ('str', 'b')), (2, ('str', 'd'))))),))"
-  },
-  "passthrough_tag | suite:XW4D | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "passthrough_tag | suite:XW4D | walk()": {
     "disagreements": [
@@ -6149,15 +5266,6 @@
     "expected_digest": "aebe2776996bdae2",
     "expected": "('map', ((('str', 'x'), ('str', 'a')), (('str', 'a'), ('int', 1))))"
   },
-  "pyyaml_compat | curated:complex_key_alias | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "ca0a8d165ffdb5c1",
-    "expected": "('map', ((('str', 'k'), ('seq', (('str', 'a'),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
   "pyyaml_compat | curated:complex_key_alias | walk()": {
     "disagreements": [
       "D5"
@@ -6166,15 +5274,6 @@
     "outcome": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))),))",
     "expected_digest": "4affa43c314dc187",
     "expected": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
-  "pyyaml_compat | curated:complex_key_mapping | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "28c1d6f58812f1a8",
-    "outcome": "raised KeyError: \"(('a', 1),)\"",
-    "expected_digest": "bad97e47ea7e2a33",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
   "pyyaml_compat | curated:complex_key_mapping | walk()": {
     "disagreements": [
@@ -6185,15 +5284,6 @@
     "expected_digest": "bad97e47ea7e2a33",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
-  "pyyaml_compat | curated:complex_key_nested | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e44826a5bc90561b",
-    "outcome": "raised KeyError: \"('a', (('b', ('c',)),))\"",
-    "expected_digest": "be112e47a2ce15b5",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
   "pyyaml_compat | curated:complex_key_nested | walk()": {
     "disagreements": [
       "D5"
@@ -6202,15 +5292,6 @@
     "outcome": "('map', ())",
     "expected_digest": "be112e47a2ce15b5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
-  "pyyaml_compat | curated:complex_key_sequence | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "dd47fe605e332e80",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('int', 1)),))"
   },
   "pyyaml_compat | curated:complex_key_sequence | walk()": {
     "disagreements": [
@@ -6437,15 +5518,6 @@
     "expected_digest": "1c456adb8e380a85",
     "expected": "('seq', (('map', ((('str', 'a'), ('int', 1)),)), None, ('map', ((('str', 'b'), ('int', 2)),))))"
   },
-  "pyyaml_compat | curated:tagged_inside_complex_key | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6739134f7ae37ac9",
-    "outcome": "raised KeyError: \"('foo',)\"",
-    "expected_digest": "bc2822c4098fae86",
-    "expected": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))"
-  },
   "pyyaml_compat | curated:tagged_inside_complex_key | walk()": {
     "disagreements": [
       "D5"
@@ -6491,15 +5563,6 @@
     "expected_digest": "b28bd53f28cdb911",
     "expected": "('map', ((None, ('str', 'b')),))"
   },
-  "pyyaml_compat | suite:4FJ6 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "5d23966ba3cf6146",
-    "outcome": "raised KeyError: \"('a', ((((('b', 'c'),), 'd'),), 'e'))\"",
-    "expected_digest": "6e8cc7e354f1407c",
-    "expected": "('seq', (('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd'))),)), ('str'..."
-  },
   "pyyaml_compat | suite:4FJ6 | walk()": {
     "disagreements": [
       "D5"
@@ -6508,15 +5571,6 @@
     "outcome": "('positioned', ())",
     "expected_digest": "830ae80f0a2f8b3b",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd')))..."
-  },
-  "pyyaml_compat | suite:6BFJ | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e4bac171d68337bd",
-    "outcome": "raised KeyError: \"('a', 'b', 'c')\"",
-    "expected_digest": "cf8d4b84bc0e0549",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'), ('str', 'c'))), ('str', 'value')),))"
   },
   "pyyaml_compat | suite:6BFJ | walk()": {
     "disagreements": [
@@ -6535,15 +5589,6 @@
     "outcome": "('map', ((('str', 'a'), ('str', 'b')),))",
     "expected_digest": "c544a0e88fd9e66a",
     "expected": "('map', ((('str', 'a'), ('str', 'b')), (None, ('str', 'a'))))"
-  },
-  "pyyaml_compat | suite:6PBE | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "0921e9659aaa5860",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'd')))),))"
   },
   "pyyaml_compat | suite:6PBE | walk()": {
     "disagreements": [
@@ -6626,15 +5671,6 @@
     "expected_digest": "e389fe0a023f52ab",
     "expected": "('seq', (('map', ((('str', 'Mapping'), ('str', 'Document')),)), None, ('map', ((('str', 'matches %'), ('int', 20)),))))"
   },
-  "pyyaml_compat | suite:9MMW | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "551a4a7d4fbf903c",
-    "outcome": "raised KeyError: \"(('JSON', 'like'),)\"",
-    "expected_digest": "36bbda5501abdf21",
-    "expected": "('seq', (('seq', (('map', ((('str', 'YAML'), ('str', 'separate')),)),)), ('seq', (('map', ((('str', 'JSON like'), ('str', 'adjacent')),)),)), ('seq', (('map'..."
-  },
   "pyyaml_compat | suite:9MMW | walk()": {
     "disagreements": [
       "D5"
@@ -6716,15 +5752,6 @@
     "expected_digest": "daeca1c7c51748d7",
     "expected": "('map', ((('str', 'foo'), None), (None, ('str', 'bar'))))"
   },
-  "pyyaml_compat | suite:KK5P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "2566bde767b0edd6",
-    "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
   "pyyaml_compat | suite:KK5P | walk()": {
     "disagreements": [
       "D5"
@@ -6733,15 +5760,6 @@
     "outcome": "('map', ((('str', 'complex4'), ('map', ((('str', 'a\\n'), None),))),))",
     "expected_digest": "01c11cdbae7bb146",
     "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
-  "pyyaml_compat | suite:LX3P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "bfe3a025b8a9e7ef",
-    "outcome": "raised KeyError: \"('flow',)\"",
-    "expected_digest": "ca2377a4374cc18e",
-    "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
   "pyyaml_compat | suite:LX3P | walk()": {
     "disagreements": [
@@ -6752,15 +5770,6 @@
     "expected_digest": "ca2377a4374cc18e",
     "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
-  "pyyaml_compat | suite:M2N8/00 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "55bb8f5f4cc683be",
-    "outcome": "raised KeyError: \"((None, 'x'),)\"",
-    "expected_digest": "71aa16222c221de3",
-    "expected": "('seq', (('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),)),))"
-  },
   "pyyaml_compat | suite:M2N8/00 | walk()": {
     "disagreements": [
       "D5"
@@ -6770,15 +5779,6 @@
     "expected_digest": "55a34600164ff3a9",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),))),))"
   },
-  "pyyaml_compat | suite:M2N8/01 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "917495c23ff6484a",
-    "outcome": "raised KeyError: \"(((), 'x'),)\"",
-    "expected_digest": "561aeb81b881e48f",
-    "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
-  },
   "pyyaml_compat | suite:M2N8/01 | walk()": {
     "disagreements": [
       "D5"
@@ -6787,15 +5787,6 @@
     "outcome": "('map', ())",
     "expected_digest": "561aeb81b881e48f",
     "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
-  },
-  "pyyaml_compat | suite:M5DY | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "b2ac725594a0c521",
-    "outcome": "raised KeyError: \"('Detroit Tigers', 'Chicago cubs')\"",
-    "expected_digest": "417cf01395e34818",
-    "expected": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('date', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('st..."
   },
   "pyyaml_compat | suite:M5DY | walk()": {
     "disagreements": [
@@ -6986,15 +5977,6 @@
     "expected_digest": "ad686d6f2c7539da",
     "expected": "('positioned', ((0, None), (1, ('str', 'a')), (2, ('map', ((None, ('str', 'a')), (('str', 'b'), None)))), (3, ('map', ((None, None),))), (4, ('map', ((None, ..."
   },
-  "pyyaml_compat | suite:Q9WF | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6efb268f47046b9f",
-    "outcome": "raised KeyError: \"(('first', 'Sammy'), ('last', 'Sosa'))\"",
-    "expected_digest": "92d68cff446d71f8",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
   "pyyaml_compat | suite:Q9WF | walk()": {
     "disagreements": [
       "D5"
@@ -7003,15 +5985,6 @@
     "outcome": "('map', ())",
     "expected_digest": "92d68cff446d71f8",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
-  "pyyaml_compat | suite:RZP5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "pyyaml_compat | suite:RZP5 | walk()": {
     "disagreements": [
@@ -7030,15 +6003,6 @@
     "outcome": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))",
     "expected_digest": "e09d86142acdbb28",
     "expected": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (None, None), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))"
-  },
-  "pyyaml_compat | suite:SBG9 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "1c8d5ba25f523092",
-    "outcome": "raised KeyError: \"('d', 'e')\"",
-    "expected_digest": "97ae28e15e3daff3",
-    "expected": "('map', ((('str', 'a'), ('seq', (('str', 'b'), ('str', 'c')))), (('tuple', (('str', 'd'), ('str', 'e'))), ('str', 'f'))))"
   },
   "pyyaml_compat | suite:SBG9 | walk()": {
     "disagreements": [
@@ -7085,15 +6049,6 @@
     "expected_digest": "e32a82bfe09891c2",
     "expected": "('seq', (('map', ((('str', 'matches %'), ('int', 20)),)), None))"
   },
-  "pyyaml_compat | suite:V9D5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7347951636213e6a",
-    "outcome": "raised KeyError: \"(('earth', 'blue'),)\"",
-    "expected_digest": "ac8380e2140ee653",
-    "expected": "('seq', (('map', ((('str', 'sun'), ('str', 'yellow')),)), ('map', ((('tuple', (('tuple', (('str', 'earth'), ('str', 'blue'))),)), ('map', ((('str', 'moon'), ..."
-  },
   "pyyaml_compat | suite:V9D5 | walk()": {
     "disagreements": [
       "D5"
@@ -7130,15 +6085,6 @@
     "expected_digest": "c573654e9def7c1d",
     "expected": "('map', ((('str', 'foo'), ('str', '')), (('str', ''), ('str', 'bar'))))"
   },
-  "pyyaml_compat | suite:X38W | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "fdfce513ff69905f",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'b'), ('str', 'd')))),))"
-  },
   "pyyaml_compat | suite:X38W | walk()": {
     "disagreements": [
       "D5"
@@ -7147,15 +6093,6 @@
     "outcome": "('map', ())",
     "expected_digest": "a7cf4e6b82613aa5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('positioned', ((0, ('str', 'c')), (1, ('str', 'b')), (2, ('str', 'd'))))),))"
-  },
-  "pyyaml_compat | suite:XW4D | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "pyyaml_compat | suite:XW4D | walk()": {
     "disagreements": [
@@ -7231,11 +6168,10 @@
   },
   "reject_complex_keys | curated:complex_key_alias | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
+    "digest": "ca0a8d165ffdb5c1",
+    "outcome": "('map', ((('str', 'k'), ('seq', (('str', 'a'),))), (('tuple', (('str', 'a'),)), ('int', 1))))",
     "expected_digest": "f44d8e6a3c686db3",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 2, column 1"
   },
@@ -7305,11 +6241,10 @@
   },
   "reject_complex_keys | curated:complex_key_mapping | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "28c1d6f58812f1a8",
-    "outcome": "raised KeyError: \"(('a', 1),)\"",
+    "digest": "bad97e47ea7e2a33",
+    "outcome": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))",
     "expected_digest": "33b4dc058987b69e",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a mapping used as a key) at line 1, column 1"
   },
@@ -7379,11 +6314,10 @@
   },
   "reject_complex_keys | curated:complex_key_nested | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "e44826a5bc90561b",
-    "outcome": "raised KeyError: \"('a', (('b', ('c',)),))\"",
+    "digest": "be112e47a2ce15b5",
+    "outcome": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))",
     "expected_digest": "727d23c844a10cb4",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 1"
   },
@@ -7453,11 +6387,10 @@
   },
   "reject_complex_keys | curated:complex_key_sequence | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
+    "digest": "dd47fe605e332e80",
+    "outcome": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('int', 1)),))",
     "expected_digest": "727d23c844a10cb4",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 1"
   },
@@ -7734,11 +6667,10 @@
   },
   "reject_complex_keys | curated:tagged_inside_complex_key | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "6739134f7ae37ac9",
-    "outcome": "raised KeyError: \"('foo',)\"",
+    "digest": "bc2822c4098fae86",
+    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
     "expected_digest": "727d23c844a10cb4",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 1"
   },
@@ -7811,8 +6743,8 @@
     "disagreements": [
       "D16"
     ],
-    "digest": "5d23966ba3cf6146",
-    "outcome": "raised KeyError: \"('a', ((((('b', 'c'),), 'd'),), 'e'))\"",
+    "digest": "6e8cc7e354f1407c",
+    "outcome": "('seq', (('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd'))),)), ('str'...",
     "expected_digest": "b3dee37be13b4d8a",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 3, column 10"
   },
@@ -7845,11 +6777,10 @@
   },
   "reject_complex_keys | suite:4FJ6 | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "5d23966ba3cf6146",
-    "outcome": "raised KeyError: \"('a', ((((('b', 'c'),), 'd'),), 'e'))\"",
+    "digest": "6e8cc7e354f1407c",
+    "outcome": "('seq', (('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd'))),)), ('str'...",
     "expected_digest": "b3dee37be13b4d8a",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 3, column 10"
   },
@@ -7919,11 +6850,10 @@
   },
   "reject_complex_keys | suite:6BFJ | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "e4bac171d68337bd",
-    "outcome": "raised KeyError: \"('a', 'b', 'c')\"",
+    "digest": "cf8d4b84bc0e0549",
+    "outcome": "('map', ((('tuple', (('str', 'a'), ('str', 'b'), ('str', 'c'))), ('str', 'value')),))",
     "expected_digest": "23caddd05cf5ea3f",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 3, column 1"
   },
@@ -8002,11 +6932,10 @@
   },
   "reject_complex_keys | suite:6PBE | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
+    "digest": "0921e9659aaa5860",
+    "outcome": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'd')))),))",
     "expected_digest": "f44d8e6a3c686db3",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 2, column 1"
   },
@@ -8114,8 +7043,8 @@
     "disagreements": [
       "D16"
     ],
-    "digest": "551a4a7d4fbf903c",
-    "outcome": "raised KeyError: \"(('JSON', 'like'),)\"",
+    "digest": "36bbda5501abdf21",
+    "outcome": "('seq', (('seq', (('map', ((('str', 'YAML'), ('str', 'separate')),)),)), ('seq', (('map', ((('str', 'JSON like'), ('str', 'adjacent')),)),)), ('seq', (('map'...",
     "expected_digest": "68631d5d9e387f59",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a mapping used as a key) at line 3, column 5"
   },
@@ -8148,11 +7077,10 @@
   },
   "reject_complex_keys | suite:9MMW | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "551a4a7d4fbf903c",
-    "outcome": "raised KeyError: \"(('JSON', 'like'),)\"",
+    "digest": "36bbda5501abdf21",
+    "outcome": "('seq', (('seq', (('map', ((('str', 'YAML'), ('str', 'separate')),)),)), ('seq', (('map', ((('str', 'JSON like'), ('str', 'adjacent')),)),)), ('seq', (('map'...",
     "expected_digest": "68631d5d9e387f59",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a mapping used as a key) at line 3, column 5"
   },
@@ -8294,11 +7222,10 @@
   },
   "reject_complex_keys | suite:KK5P | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
+    "digest": "2566bde767b0edd6",
+    "outcome": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))...",
     "expected_digest": "163b872f7bed524b",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 2, column 3"
   },
@@ -8368,11 +7295,10 @@
   },
   "reject_complex_keys | suite:LX3P | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "bfe3a025b8a9e7ef",
-    "outcome": "raised KeyError: \"('flow',)\"",
+    "digest": "ca2377a4374cc18e",
+    "outcome": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))",
     "expected_digest": "727d23c844a10cb4",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 1"
   },
@@ -8408,8 +7334,8 @@
     "disagreements": [
       "D16"
     ],
-    "digest": "55bb8f5f4cc683be",
-    "outcome": "raised KeyError: \"((None, 'x'),)\"",
+    "digest": "71aa16222c221de3",
+    "outcome": "('seq', (('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),)),))",
     "expected_digest": "c44c89cd60bda3ab",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a mapping used as a key) at line 1, column 3"
   },
@@ -8442,11 +7368,10 @@
   },
   "reject_complex_keys | suite:M2N8/00 | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "55bb8f5f4cc683be",
-    "outcome": "raised KeyError: \"((None, 'x'),)\"",
+    "digest": "71aa16222c221de3",
+    "outcome": "('seq', (('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),)),))",
     "expected_digest": "c44c89cd60bda3ab",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a mapping used as a key) at line 1, column 3"
   },
@@ -8516,11 +7441,10 @@
   },
   "reject_complex_keys | suite:M2N8/01 | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "917495c23ff6484a",
-    "outcome": "raised KeyError: \"(((), 'x'),)\"",
+    "digest": "561aeb81b881e48f",
+    "outcome": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))",
     "expected_digest": "c10666d00c2c0a0f",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 3"
   },
@@ -8590,11 +7514,10 @@
   },
   "reject_complex_keys | suite:M5DY | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "b2ac725594a0c521",
-    "outcome": "raised KeyError: \"('Detroit Tigers', 'Chicago cubs')\"",
+    "digest": "7041e5fbe50b46fe",
+    "outcome": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('str', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('str...",
     "expected_digest": "727d23c844a10cb4",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 1"
   },
@@ -8844,11 +7767,10 @@
   },
   "reject_complex_keys | suite:Q9WF | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "6efb268f47046b9f",
-    "outcome": "raised KeyError: \"(('first', 'Sammy'), ('last', 'Sosa'))\"",
+    "digest": "92d68cff446d71f8",
+    "outcome": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),...",
     "expected_digest": "33b4dc058987b69e",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a mapping used as a key) at line 1, column 1"
   },
@@ -8918,11 +7840,10 @@
   },
   "reject_complex_keys | suite:RZP5 | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
+    "digest": "2c6b7574ddce3ff0",
+    "outcome": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se...",
     "expected_digest": "c15ac3935d6540a6",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 7, column 1"
   },
@@ -9001,11 +7922,10 @@
   },
   "reject_complex_keys | suite:SBG9 | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "1c8d5ba25f523092",
-    "outcome": "raised KeyError: \"('d', 'e')\"",
+    "digest": "97ae28e15e3daff3",
+    "outcome": "('map', ((('str', 'a'), ('seq', (('str', 'b'), ('str', 'c')))), (('tuple', (('str', 'd'), ('str', 'e'))), ('str', 'f'))))",
     "expected_digest": "9a67be0082523fce",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 13"
   },
@@ -9077,8 +7997,8 @@
     "disagreements": [
       "D16"
     ],
-    "digest": "7347951636213e6a",
-    "outcome": "raised KeyError: \"(('earth', 'blue'),)\"",
+    "digest": "ac8380e2140ee653",
+    "outcome": "('seq', (('map', ((('str', 'sun'), ('str', 'yellow')),)), ('map', ((('tuple', (('tuple', (('str', 'earth'), ('str', 'blue'))),)), ('map', ((('str', 'moon'), ...",
     "expected_digest": "d9639ee969115904",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a mapping used as a key) at line 2, column 3"
   },
@@ -9111,11 +8031,10 @@
   },
   "reject_complex_keys | suite:V9D5 | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "7347951636213e6a",
-    "outcome": "raised KeyError: \"(('earth', 'blue'),)\"",
+    "digest": "ac8380e2140ee653",
+    "outcome": "('seq', (('map', ((('str', 'sun'), ('str', 'yellow')),)), ('map', ((('tuple', (('tuple', (('str', 'earth'), ('str', 'blue'))),)), ('map', ((('str', 'moon'), ...",
     "expected_digest": "d9639ee969115904",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a mapping used as a key) at line 2, column 3"
   },
@@ -9212,11 +8131,10 @@
   },
   "reject_complex_keys | suite:X38W | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
+    "digest": "fdfce513ff69905f",
+    "outcome": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'b'), ('str', 'd')))),))",
     "expected_digest": "c10666d00c2c0a0f",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 3"
   },
@@ -9286,11 +8204,10 @@
   },
   "reject_complex_keys | suite:XW4D | view[key]": {
     "disagreements": [
-      "D6",
       "D16"
     ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
+    "digest": "2c6b7574ddce3ff0",
+    "outcome": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se...",
     "expected_digest": "c15ac3935d6540a6",
     "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 7, column 1"
   },
@@ -9313,15 +8230,6 @@
     "expected_digest": "aebe2776996bdae2",
     "expected": "('map', ((('str', 'x'), ('str', 'a')), (('str', 'a'), ('int', 1))))"
   },
-  "tag_handler | curated:complex_key_alias | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "ca0a8d165ffdb5c1",
-    "expected": "('map', ((('str', 'k'), ('seq', (('str', 'a'),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
   "tag_handler | curated:complex_key_alias | walk()": {
     "disagreements": [
       "D5"
@@ -9330,15 +8238,6 @@
     "outcome": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))),))",
     "expected_digest": "4affa43c314dc187",
     "expected": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
-  "tag_handler | curated:complex_key_mapping | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "28c1d6f58812f1a8",
-    "outcome": "raised KeyError: \"(('a', 1),)\"",
-    "expected_digest": "bad97e47ea7e2a33",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
   "tag_handler | curated:complex_key_mapping | walk()": {
     "disagreements": [
@@ -9349,15 +8248,6 @@
     "expected_digest": "bad97e47ea7e2a33",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
-  "tag_handler | curated:complex_key_nested | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e44826a5bc90561b",
-    "outcome": "raised KeyError: \"('a', (('b', ('c',)),))\"",
-    "expected_digest": "be112e47a2ce15b5",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
   "tag_handler | curated:complex_key_nested | walk()": {
     "disagreements": [
       "D5"
@@ -9366,15 +8256,6 @@
     "outcome": "('map', ())",
     "expected_digest": "be112e47a2ce15b5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
-  "tag_handler | curated:complex_key_sequence | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "dd47fe605e332e80",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('int', 1)),))"
   },
   "tag_handler | curated:complex_key_sequence | walk()": {
     "disagreements": [
@@ -9685,11 +8566,10 @@
   },
   "tag_handler | curated:tagged_inside_complex_key | view[key]": {
     "disagreements": [
-      "D6",
       "D14"
     ],
-    "digest": "6739134f7ae37ac9",
-    "outcome": "raised KeyError: \"('foo',)\"",
+    "digest": "bc2822c4098fae86",
+    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
     "expected_digest": "152c97f344af943e",
     "expected": "('map', ((('tuple', (('str', '!up=foo'),)), ('int', 1)),))"
   },
@@ -9865,15 +8745,6 @@
     "expected_digest": "b28bd53f28cdb911",
     "expected": "('map', ((None, ('str', 'b')),))"
   },
-  "tag_handler | suite:4FJ6 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "5d23966ba3cf6146",
-    "outcome": "raised KeyError: \"('a', ((((('b', 'c'),), 'd'),), 'e'))\"",
-    "expected_digest": "6e8cc7e354f1407c",
-    "expected": "('seq', (('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd'))),)), ('str'..."
-  },
   "tag_handler | suite:4FJ6 | walk()": {
     "disagreements": [
       "D5"
@@ -9964,15 +8835,6 @@
     "expected_digest": "be3b67f61adc29ee",
     "expected": "('str', '!my-light=fluorescent')"
   },
-  "tag_handler | suite:6BFJ | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e4bac171d68337bd",
-    "outcome": "raised KeyError: \"('a', 'b', 'c')\"",
-    "expected_digest": "cf8d4b84bc0e0549",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'), ('str', 'c'))), ('str', 'value')),))"
-  },
   "tag_handler | suite:6BFJ | walk()": {
     "disagreements": [
       "D5"
@@ -10053,15 +8915,6 @@
     "outcome": "('map', ((('str', 'a'), ('str', 'b')),))",
     "expected_digest": "c544a0e88fd9e66a",
     "expected": "('map', ((('str', 'a'), ('str', 'b')), (None, ('str', 'a'))))"
-  },
-  "tag_handler | suite:6PBE | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "0921e9659aaa5860",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'd')))),))"
   },
   "tag_handler | suite:6PBE | walk()": {
     "disagreements": [
@@ -10288,15 +9141,6 @@
     "expected_digest": "e389fe0a023f52ab",
     "expected": "('seq', (('map', ((('str', 'Mapping'), ('str', 'Document')),)), None, ('map', ((('str', 'matches %'), ('int', 20)),))))"
   },
-  "tag_handler | suite:9MMW | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "551a4a7d4fbf903c",
-    "outcome": "raised KeyError: \"(('JSON', 'like'),)\"",
-    "expected_digest": "36bbda5501abdf21",
-    "expected": "('seq', (('seq', (('map', ((('str', 'YAML'), ('str', 'separate')),)),)), ('seq', (('map', ((('str', 'JSON like'), ('str', 'adjacent')),)),)), ('seq', (('map'..."
-  },
   "tag_handler | suite:9MMW | walk()": {
     "disagreements": [
       "D5"
@@ -10522,15 +9366,6 @@
     "expected_digest": "daeca1c7c51748d7",
     "expected": "('map', ((('str', 'foo'), None), (None, ('str', 'bar'))))"
   },
-  "tag_handler | suite:KK5P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "2566bde767b0edd6",
-    "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
   "tag_handler | suite:KK5P | walk()": {
     "disagreements": [
       "D5"
@@ -10539,15 +9374,6 @@
     "outcome": "('map', ((('str', 'complex4'), ('map', ((('str', 'a\\n'), None),))),))",
     "expected_digest": "01c11cdbae7bb146",
     "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
-  "tag_handler | suite:LX3P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "bfe3a025b8a9e7ef",
-    "outcome": "raised KeyError: \"('flow',)\"",
-    "expected_digest": "ca2377a4374cc18e",
-    "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
   "tag_handler | suite:LX3P | walk()": {
     "disagreements": [
@@ -10558,15 +9384,6 @@
     "expected_digest": "ca2377a4374cc18e",
     "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
-  "tag_handler | suite:M2N8/00 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "55bb8f5f4cc683be",
-    "outcome": "raised KeyError: \"((None, 'x'),)\"",
-    "expected_digest": "71aa16222c221de3",
-    "expected": "('seq', (('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),)),))"
-  },
   "tag_handler | suite:M2N8/00 | walk()": {
     "disagreements": [
       "D5"
@@ -10575,15 +9392,6 @@
     "outcome": "('positioned', ())",
     "expected_digest": "55a34600164ff3a9",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),))),))"
-  },
-  "tag_handler | suite:M2N8/01 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "917495c23ff6484a",
-    "outcome": "raised KeyError: \"(((), 'x'),)\"",
-    "expected_digest": "561aeb81b881e48f",
-    "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
   },
   "tag_handler | suite:M2N8/01 | walk()": {
     "disagreements": [
@@ -10656,15 +9464,6 @@
     "outcome": "('map', ((('str', 'literal'), ('str', 'value\\n')), (('str', 'folded'), ('str', 'value\\n'))))",
     "expected_digest": "a26b7af19df98971",
     "expected": "('map', ((('str', 'literal'), ('str', 'value\\n')), (('str', 'folded'), ('str', '!foo=value\\n'))))"
-  },
-  "tag_handler | suite:M5DY | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "b2ac725594a0c521",
-    "outcome": "raised KeyError: \"('Detroit Tigers', 'Chicago cubs')\"",
-    "expected_digest": "7041e5fbe50b46fe",
-    "expected": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('str', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('str..."
   },
   "tag_handler | suite:M5DY | walk()": {
     "disagreements": [
@@ -10891,15 +9690,6 @@
     "expected_digest": "ad686d6f2c7539da",
     "expected": "('positioned', ((0, None), (1, ('str', 'a')), (2, ('map', ((None, ('str', 'a')), (('str', 'b'), None)))), (3, ('map', ((None, None),))), (4, ('map', ((None, ..."
   },
-  "tag_handler | suite:Q9WF | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6efb268f47046b9f",
-    "outcome": "raised KeyError: \"(('first', 'Sammy'), ('last', 'Sosa'))\"",
-    "expected_digest": "92d68cff446d71f8",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
   "tag_handler | suite:Q9WF | walk()": {
     "disagreements": [
       "D5"
@@ -10908,15 +9698,6 @@
     "outcome": "('map', ())",
     "expected_digest": "92d68cff446d71f8",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
-  "tag_handler | suite:RZP5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "tag_handler | suite:RZP5 | walk()": {
     "disagreements": [
@@ -10999,15 +9780,6 @@
     "expected_digest": "4e38761d68e15578",
     "expected": "('positioned', ((0, ('str', '12')), (1, ('int', 12)), (2, ('str', '!=12'))))"
   },
-  "tag_handler | suite:SBG9 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "1c8d5ba25f523092",
-    "outcome": "raised KeyError: \"('d', 'e')\"",
-    "expected_digest": "97ae28e15e3daff3",
-    "expected": "('map', ((('str', 'a'), ('seq', (('str', 'b'), ('str', 'c')))), (('tuple', (('str', 'd'), ('str', 'e'))), ('str', 'f'))))"
-  },
   "tag_handler | suite:SBG9 | walk()": {
     "disagreements": [
       "D5"
@@ -11089,15 +9861,6 @@
     "expected_digest": "e32a82bfe09891c2",
     "expected": "('seq', (('map', ((('str', 'matches %'), ('int', 20)),)), None))"
   },
-  "tag_handler | suite:V9D5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7347951636213e6a",
-    "outcome": "raised KeyError: \"(('earth', 'blue'),)\"",
-    "expected_digest": "ac8380e2140ee653",
-    "expected": "('seq', (('map', ((('str', 'sun'), ('str', 'yellow')),)), ('map', ((('tuple', (('tuple', (('str', 'earth'), ('str', 'blue'))),)), ('map', ((('str', 'moon'), ..."
-  },
   "tag_handler | suite:V9D5 | walk()": {
     "disagreements": [
       "D5"
@@ -11134,15 +9897,6 @@
     "expected_digest": "c573654e9def7c1d",
     "expected": "('map', ((('str', 'foo'), ('str', '')), (('str', ''), ('str', 'bar'))))"
   },
-  "tag_handler | suite:X38W | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "fdfce513ff69905f",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'b'), ('str', 'd')))),))"
-  },
   "tag_handler | suite:X38W | walk()": {
     "disagreements": [
       "D5"
@@ -11151,15 +9905,6 @@
     "outcome": "('map', ())",
     "expected_digest": "a7cf4e6b82613aa5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('positioned', ((0, ('str', 'c')), (1, ('str', 'b')), (2, ('str', 'd'))))),))"
-  },
-  "tag_handler | suite:XW4D | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "tag_handler | suite:XW4D | walk()": {
     "disagreements": [
@@ -11305,15 +10050,6 @@
     "expected_digest": "aebe2776996bdae2",
     "expected": "('map', ((('str', 'x'), ('str', 'a')), (('str', 'a'), ('int', 1))))"
   },
-  "tags_registry | curated:complex_key_alias | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "ca0a8d165ffdb5c1",
-    "expected": "('map', ((('str', 'k'), ('seq', (('str', 'a'),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
   "tags_registry | curated:complex_key_alias | walk()": {
     "disagreements": [
       "D5"
@@ -11322,15 +10058,6 @@
     "outcome": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))),))",
     "expected_digest": "4affa43c314dc187",
     "expected": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
-  "tags_registry | curated:complex_key_mapping | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "28c1d6f58812f1a8",
-    "outcome": "raised KeyError: \"(('a', 1),)\"",
-    "expected_digest": "bad97e47ea7e2a33",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
   "tags_registry | curated:complex_key_mapping | walk()": {
     "disagreements": [
@@ -11341,15 +10068,6 @@
     "expected_digest": "bad97e47ea7e2a33",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
-  "tags_registry | curated:complex_key_nested | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e44826a5bc90561b",
-    "outcome": "raised KeyError: \"('a', (('b', ('c',)),))\"",
-    "expected_digest": "be112e47a2ce15b5",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
   "tags_registry | curated:complex_key_nested | walk()": {
     "disagreements": [
       "D5"
@@ -11358,15 +10076,6 @@
     "outcome": "('map', ())",
     "expected_digest": "be112e47a2ce15b5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
-  "tags_registry | curated:complex_key_sequence | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "dd47fe605e332e80",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('int', 1)),))"
   },
   "tags_registry | curated:complex_key_sequence | walk()": {
     "disagreements": [
@@ -11677,11 +10386,10 @@
   },
   "tags_registry | curated:tagged_inside_complex_key | view[key]": {
     "disagreements": [
-      "D6",
       "D14"
     ],
-    "digest": "6739134f7ae37ac9",
-    "outcome": "raised KeyError: \"('foo',)\"",
+    "digest": "bc2822c4098fae86",
+    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
     "expected_digest": "ca72373e7abe77ff",
     "expected": "('map', ((('tuple', (('str', 'FOO'),)), ('int', 1)),))"
   },
@@ -11857,15 +10565,6 @@
     "expected_digest": "b28bd53f28cdb911",
     "expected": "('map', ((None, ('str', 'b')),))"
   },
-  "tags_registry | suite:4FJ6 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "5d23966ba3cf6146",
-    "outcome": "raised KeyError: \"('a', ((((('b', 'c'),), 'd'),), 'e'))\"",
-    "expected_digest": "6e8cc7e354f1407c",
-    "expected": "('seq', (('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd'))),)), ('str'..."
-  },
   "tags_registry | suite:4FJ6 | walk()": {
     "disagreements": [
       "D5"
@@ -11874,15 +10573,6 @@
     "outcome": "('positioned', ())",
     "expected_digest": "830ae80f0a2f8b3b",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd')))..."
-  },
-  "tags_registry | suite:6BFJ | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e4bac171d68337bd",
-    "outcome": "raised KeyError: \"('a', 'b', 'c')\"",
-    "expected_digest": "cf8d4b84bc0e0549",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'), ('str', 'c'))), ('str', 'value')),))"
   },
   "tags_registry | suite:6BFJ | walk()": {
     "disagreements": [
@@ -11901,15 +10591,6 @@
     "outcome": "('map', ((('str', 'a'), ('str', 'b')),))",
     "expected_digest": "c544a0e88fd9e66a",
     "expected": "('map', ((('str', 'a'), ('str', 'b')), (None, ('str', 'a'))))"
-  },
-  "tags_registry | suite:6PBE | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "0921e9659aaa5860",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'd')))),))"
   },
   "tags_registry | suite:6PBE | walk()": {
     "disagreements": [
@@ -11992,15 +10673,6 @@
     "expected_digest": "e389fe0a023f52ab",
     "expected": "('seq', (('map', ((('str', 'Mapping'), ('str', 'Document')),)), None, ('map', ((('str', 'matches %'), ('int', 20)),))))"
   },
-  "tags_registry | suite:9MMW | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "551a4a7d4fbf903c",
-    "outcome": "raised KeyError: \"(('JSON', 'like'),)\"",
-    "expected_digest": "36bbda5501abdf21",
-    "expected": "('seq', (('seq', (('map', ((('str', 'YAML'), ('str', 'separate')),)),)), ('seq', (('map', ((('str', 'JSON like'), ('str', 'adjacent')),)),)), ('seq', (('map'..."
-  },
   "tags_registry | suite:9MMW | walk()": {
     "disagreements": [
       "D5"
@@ -12082,15 +10754,6 @@
     "expected_digest": "daeca1c7c51748d7",
     "expected": "('map', ((('str', 'foo'), None), (None, ('str', 'bar'))))"
   },
-  "tags_registry | suite:KK5P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "2566bde767b0edd6",
-    "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
   "tags_registry | suite:KK5P | walk()": {
     "disagreements": [
       "D5"
@@ -12099,15 +10762,6 @@
     "outcome": "('map', ((('str', 'complex4'), ('map', ((('str', 'a\\n'), None),))),))",
     "expected_digest": "01c11cdbae7bb146",
     "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
-  "tags_registry | suite:LX3P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "bfe3a025b8a9e7ef",
-    "outcome": "raised KeyError: \"('flow',)\"",
-    "expected_digest": "ca2377a4374cc18e",
-    "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
   "tags_registry | suite:LX3P | walk()": {
     "disagreements": [
@@ -12118,15 +10772,6 @@
     "expected_digest": "ca2377a4374cc18e",
     "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
-  "tags_registry | suite:M2N8/00 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "55bb8f5f4cc683be",
-    "outcome": "raised KeyError: \"((None, 'x'),)\"",
-    "expected_digest": "71aa16222c221de3",
-    "expected": "('seq', (('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),)),))"
-  },
   "tags_registry | suite:M2N8/00 | walk()": {
     "disagreements": [
       "D5"
@@ -12136,15 +10781,6 @@
     "expected_digest": "55a34600164ff3a9",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),))),))"
   },
-  "tags_registry | suite:M2N8/01 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "917495c23ff6484a",
-    "outcome": "raised KeyError: \"(((), 'x'),)\"",
-    "expected_digest": "561aeb81b881e48f",
-    "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
-  },
   "tags_registry | suite:M2N8/01 | walk()": {
     "disagreements": [
       "D5"
@@ -12153,15 +10789,6 @@
     "outcome": "('map', ())",
     "expected_digest": "561aeb81b881e48f",
     "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
-  },
-  "tags_registry | suite:M5DY | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "b2ac725594a0c521",
-    "outcome": "raised KeyError: \"('Detroit Tigers', 'Chicago cubs')\"",
-    "expected_digest": "7041e5fbe50b46fe",
-    "expected": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('str', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('str..."
   },
   "tags_registry | suite:M5DY | walk()": {
     "disagreements": [
@@ -12352,15 +10979,6 @@
     "expected_digest": "ad686d6f2c7539da",
     "expected": "('positioned', ((0, None), (1, ('str', 'a')), (2, ('map', ((None, ('str', 'a')), (('str', 'b'), None)))), (3, ('map', ((None, None),))), (4, ('map', ((None, ..."
   },
-  "tags_registry | suite:Q9WF | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6efb268f47046b9f",
-    "outcome": "raised KeyError: \"(('first', 'Sammy'), ('last', 'Sosa'))\"",
-    "expected_digest": "92d68cff446d71f8",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
   "tags_registry | suite:Q9WF | walk()": {
     "disagreements": [
       "D5"
@@ -12369,15 +10987,6 @@
     "outcome": "('map', ())",
     "expected_digest": "92d68cff446d71f8",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
-  "tags_registry | suite:RZP5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "tags_registry | suite:RZP5 | walk()": {
     "disagreements": [
@@ -12396,15 +11005,6 @@
     "outcome": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))",
     "expected_digest": "e09d86142acdbb28",
     "expected": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (None, None), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))"
-  },
-  "tags_registry | suite:SBG9 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "1c8d5ba25f523092",
-    "outcome": "raised KeyError: \"('d', 'e')\"",
-    "expected_digest": "97ae28e15e3daff3",
-    "expected": "('map', ((('str', 'a'), ('seq', (('str', 'b'), ('str', 'c')))), (('tuple', (('str', 'd'), ('str', 'e'))), ('str', 'f'))))"
   },
   "tags_registry | suite:SBG9 | walk()": {
     "disagreements": [
@@ -12451,15 +11051,6 @@
     "expected_digest": "e32a82bfe09891c2",
     "expected": "('seq', (('map', ((('str', 'matches %'), ('int', 20)),)), None))"
   },
-  "tags_registry | suite:V9D5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7347951636213e6a",
-    "outcome": "raised KeyError: \"(('earth', 'blue'),)\"",
-    "expected_digest": "ac8380e2140ee653",
-    "expected": "('seq', (('map', ((('str', 'sun'), ('str', 'yellow')),)), ('map', ((('tuple', (('tuple', (('str', 'earth'), ('str', 'blue'))),)), ('map', ((('str', 'moon'), ..."
-  },
   "tags_registry | suite:V9D5 | walk()": {
     "disagreements": [
       "D5"
@@ -12496,15 +11087,6 @@
     "expected_digest": "c573654e9def7c1d",
     "expected": "('map', ((('str', 'foo'), ('str', '')), (('str', ''), ('str', 'bar'))))"
   },
-  "tags_registry | suite:X38W | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "fdfce513ff69905f",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'b'), ('str', 'd')))),))"
-  },
   "tags_registry | suite:X38W | walk()": {
     "disagreements": [
       "D5"
@@ -12513,15 +11095,6 @@
     "outcome": "('map', ())",
     "expected_digest": "a7cf4e6b82613aa5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('positioned', ((0, ('str', 'c')), (1, ('str', 'b')), (2, ('str', 'd'))))),))"
-  },
-  "tags_registry | suite:XW4D | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "tags_registry | suite:XW4D | walk()": {
     "disagreements": [
@@ -12541,15 +11114,6 @@
     "expected_digest": "aebe2776996bdae2",
     "expected": "('map', ((('str', 'x'), ('str', 'a')), (('str', 'a'), ('int', 1))))"
   },
-  "timestamps | curated:complex_key_alias | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "ca0a8d165ffdb5c1",
-    "expected": "('map', ((('str', 'k'), ('seq', (('str', 'a'),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
   "timestamps | curated:complex_key_alias | walk()": {
     "disagreements": [
       "D5"
@@ -12558,15 +11122,6 @@
     "outcome": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))),))",
     "expected_digest": "4affa43c314dc187",
     "expected": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
-  "timestamps | curated:complex_key_mapping | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "28c1d6f58812f1a8",
-    "outcome": "raised KeyError: \"(('a', 1),)\"",
-    "expected_digest": "bad97e47ea7e2a33",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
   "timestamps | curated:complex_key_mapping | walk()": {
     "disagreements": [
@@ -12577,15 +11132,6 @@
     "expected_digest": "bad97e47ea7e2a33",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
-  "timestamps | curated:complex_key_nested | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e44826a5bc90561b",
-    "outcome": "raised KeyError: \"('a', (('b', ('c',)),))\"",
-    "expected_digest": "be112e47a2ce15b5",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
   "timestamps | curated:complex_key_nested | walk()": {
     "disagreements": [
       "D5"
@@ -12594,15 +11140,6 @@
     "outcome": "('map', ())",
     "expected_digest": "be112e47a2ce15b5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
-  "timestamps | curated:complex_key_sequence | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "dd47fe605e332e80",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('int', 1)),))"
   },
   "timestamps | curated:complex_key_sequence | walk()": {
     "disagreements": [
@@ -12820,15 +11357,6 @@
     "expected_digest": "1c456adb8e380a85",
     "expected": "('seq', (('map', ((('str', 'a'), ('int', 1)),)), None, ('map', ((('str', 'b'), ('int', 2)),))))"
   },
-  "timestamps | curated:tagged_inside_complex_key | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6739134f7ae37ac9",
-    "outcome": "raised KeyError: \"('foo',)\"",
-    "expected_digest": "bc2822c4098fae86",
-    "expected": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))"
-  },
   "timestamps | curated:tagged_inside_complex_key | walk()": {
     "disagreements": [
       "D5"
@@ -12964,15 +11492,6 @@
     "expected_digest": "b28bd53f28cdb911",
     "expected": "('map', ((None, ('str', 'b')),))"
   },
-  "timestamps | suite:4FJ6 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "5d23966ba3cf6146",
-    "outcome": "raised KeyError: \"('a', ((((('b', 'c'),), 'd'),), 'e'))\"",
-    "expected_digest": "6e8cc7e354f1407c",
-    "expected": "('seq', (('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd'))),)), ('str'..."
-  },
   "timestamps | suite:4FJ6 | walk()": {
     "disagreements": [
       "D5"
@@ -12981,15 +11500,6 @@
     "outcome": "('positioned', ())",
     "expected_digest": "830ae80f0a2f8b3b",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd')))..."
-  },
-  "timestamps | suite:6BFJ | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e4bac171d68337bd",
-    "outcome": "raised KeyError: \"('a', 'b', 'c')\"",
-    "expected_digest": "cf8d4b84bc0e0549",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'), ('str', 'c'))), ('str', 'value')),))"
   },
   "timestamps | suite:6BFJ | walk()": {
     "disagreements": [
@@ -13008,15 +11518,6 @@
     "outcome": "('map', ((('str', 'a'), ('str', 'b')),))",
     "expected_digest": "c544a0e88fd9e66a",
     "expected": "('map', ((('str', 'a'), ('str', 'b')), (None, ('str', 'a'))))"
-  },
-  "timestamps | suite:6PBE | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "0921e9659aaa5860",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'd')))),))"
   },
   "timestamps | suite:6PBE | walk()": {
     "disagreements": [
@@ -13099,15 +11600,6 @@
     "expected_digest": "e389fe0a023f52ab",
     "expected": "('seq', (('map', ((('str', 'Mapping'), ('str', 'Document')),)), None, ('map', ((('str', 'matches %'), ('int', 20)),))))"
   },
-  "timestamps | suite:9MMW | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "551a4a7d4fbf903c",
-    "outcome": "raised KeyError: \"(('JSON', 'like'),)\"",
-    "expected_digest": "36bbda5501abdf21",
-    "expected": "('seq', (('seq', (('map', ((('str', 'YAML'), ('str', 'separate')),)),)), ('seq', (('map', ((('str', 'JSON like'), ('str', 'adjacent')),)),)), ('seq', (('map'..."
-  },
   "timestamps | suite:9MMW | walk()": {
     "disagreements": [
       "D5"
@@ -13189,15 +11681,6 @@
     "expected_digest": "daeca1c7c51748d7",
     "expected": "('map', ((('str', 'foo'), None), (None, ('str', 'bar'))))"
   },
-  "timestamps | suite:KK5P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "2566bde767b0edd6",
-    "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
   "timestamps | suite:KK5P | walk()": {
     "disagreements": [
       "D5"
@@ -13206,15 +11689,6 @@
     "outcome": "('map', ((('str', 'complex4'), ('map', ((('str', 'a\\n'), None),))),))",
     "expected_digest": "01c11cdbae7bb146",
     "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
-  "timestamps | suite:LX3P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "bfe3a025b8a9e7ef",
-    "outcome": "raised KeyError: \"('flow',)\"",
-    "expected_digest": "ca2377a4374cc18e",
-    "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
   "timestamps | suite:LX3P | walk()": {
     "disagreements": [
@@ -13225,15 +11699,6 @@
     "expected_digest": "ca2377a4374cc18e",
     "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
-  "timestamps | suite:M2N8/00 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "55bb8f5f4cc683be",
-    "outcome": "raised KeyError: \"((None, 'x'),)\"",
-    "expected_digest": "71aa16222c221de3",
-    "expected": "('seq', (('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),)),))"
-  },
   "timestamps | suite:M2N8/00 | walk()": {
     "disagreements": [
       "D5"
@@ -13242,15 +11707,6 @@
     "outcome": "('positioned', ())",
     "expected_digest": "55a34600164ff3a9",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),))),))"
-  },
-  "timestamps | suite:M2N8/01 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "917495c23ff6484a",
-    "outcome": "raised KeyError: \"(((), 'x'),)\"",
-    "expected_digest": "561aeb81b881e48f",
-    "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
   },
   "timestamps | suite:M2N8/01 | walk()": {
     "disagreements": [
@@ -13303,15 +11759,6 @@
     ],
     "digest": "7041e5fbe50b46fe",
     "outcome": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('str', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('str...",
-    "expected_digest": "417cf01395e34818",
-    "expected": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('date', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('st..."
-  },
-  "timestamps | suite:M5DY | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "b2ac725594a0c521",
-    "outcome": "raised KeyError: \"('Detroit Tigers', 'Chicago cubs')\"",
     "expected_digest": "417cf01395e34818",
     "expected": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('date', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('st..."
   },
@@ -13504,15 +11951,6 @@
     "expected_digest": "ad686d6f2c7539da",
     "expected": "('positioned', ((0, None), (1, ('str', 'a')), (2, ('map', ((None, ('str', 'a')), (('str', 'b'), None)))), (3, ('map', ((None, None),))), (4, ('map', ((None, ..."
   },
-  "timestamps | suite:Q9WF | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6efb268f47046b9f",
-    "outcome": "raised KeyError: \"(('first', 'Sammy'), ('last', 'Sosa'))\"",
-    "expected_digest": "92d68cff446d71f8",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
   "timestamps | suite:Q9WF | walk()": {
     "disagreements": [
       "D5"
@@ -13521,15 +11959,6 @@
     "outcome": "('map', ())",
     "expected_digest": "92d68cff446d71f8",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
-  "timestamps | suite:RZP5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "timestamps | suite:RZP5 | walk()": {
     "disagreements": [
@@ -13593,15 +12022,6 @@
     "outcome": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))",
     "expected_digest": "e09d86142acdbb28",
     "expected": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (None, None), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))"
-  },
-  "timestamps | suite:SBG9 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "1c8d5ba25f523092",
-    "outcome": "raised KeyError: \"('d', 'e')\"",
-    "expected_digest": "97ae28e15e3daff3",
-    "expected": "('map', ((('str', 'a'), ('seq', (('str', 'b'), ('str', 'c')))), (('tuple', (('str', 'd'), ('str', 'e'))), ('str', 'f'))))"
   },
   "timestamps | suite:SBG9 | walk()": {
     "disagreements": [
@@ -13693,15 +12113,6 @@
     "expected_digest": "e32a82bfe09891c2",
     "expected": "('seq', (('map', ((('str', 'matches %'), ('int', 20)),)), None))"
   },
-  "timestamps | suite:V9D5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7347951636213e6a",
-    "outcome": "raised KeyError: \"(('earth', 'blue'),)\"",
-    "expected_digest": "ac8380e2140ee653",
-    "expected": "('seq', (('map', ((('str', 'sun'), ('str', 'yellow')),)), ('map', ((('tuple', (('tuple', (('str', 'earth'), ('str', 'blue'))),)), ('map', ((('str', 'moon'), ..."
-  },
   "timestamps | suite:V9D5 | walk()": {
     "disagreements": [
       "D5"
@@ -13738,15 +12149,6 @@
     "expected_digest": "c573654e9def7c1d",
     "expected": "('map', ((('str', 'foo'), ('str', '')), (('str', ''), ('str', 'bar'))))"
   },
-  "timestamps | suite:X38W | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "fdfce513ff69905f",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'b'), ('str', 'd')))),))"
-  },
   "timestamps | suite:X38W | walk()": {
     "disagreements": [
       "D5"
@@ -13755,15 +12157,6 @@
     "outcome": "('map', ())",
     "expected_digest": "a7cf4e6b82613aa5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('positioned', ((0, ('str', 'c')), (1, ('str', 'b')), (2, ('str', 'd'))))),))"
-  },
-  "timestamps | suite:XW4D | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "2c6b7574ddce3ff0",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "timestamps | suite:XW4D | walk()": {
     "disagreements": [
@@ -13783,15 +12176,6 @@
     "expected_digest": "aebe2776996bdae2",
     "expected": "('map', ((('str', 'x'), ('str', 'a')), (('str', 'a'), ('int', 1))))"
   },
-  "yaml_1_1 | curated:complex_key_alias | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "ca0a8d165ffdb5c1",
-    "expected": "('map', ((('str', 'k'), ('seq', (('str', 'a'),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
   "yaml_1_1 | curated:complex_key_alias | walk()": {
     "disagreements": [
       "D5"
@@ -13800,15 +12184,6 @@
     "outcome": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))),))",
     "expected_digest": "4affa43c314dc187",
     "expected": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
-  "yaml_1_1 | curated:complex_key_mapping | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "28c1d6f58812f1a8",
-    "outcome": "raised KeyError: \"(('a', 1),)\"",
-    "expected_digest": "bad97e47ea7e2a33",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
   "yaml_1_1 | curated:complex_key_mapping | walk()": {
     "disagreements": [
@@ -13819,15 +12194,6 @@
     "expected_digest": "bad97e47ea7e2a33",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
-  "yaml_1_1 | curated:complex_key_nested | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e44826a5bc90561b",
-    "outcome": "raised KeyError: \"('a', (('b', ('c',)),))\"",
-    "expected_digest": "be112e47a2ce15b5",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
   "yaml_1_1 | curated:complex_key_nested | walk()": {
     "disagreements": [
       "D5"
@@ -13836,15 +12202,6 @@
     "outcome": "('map', ())",
     "expected_digest": "be112e47a2ce15b5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
-  "yaml_1_1 | curated:complex_key_sequence | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "dd47fe605e332e80",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('int', 1)),))"
   },
   "yaml_1_1 | curated:complex_key_sequence | walk()": {
     "disagreements": [
@@ -14071,15 +12428,6 @@
     "expected_digest": "1c456adb8e380a85",
     "expected": "('seq', (('map', ((('str', 'a'), ('int', 1)),)), None, ('map', ((('str', 'b'), ('int', 2)),))))"
   },
-  "yaml_1_1 | curated:tagged_inside_complex_key | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6739134f7ae37ac9",
-    "outcome": "raised KeyError: \"('foo',)\"",
-    "expected_digest": "bc2822c4098fae86",
-    "expected": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))"
-  },
   "yaml_1_1 | curated:tagged_inside_complex_key | walk()": {
     "disagreements": [
       "D5"
@@ -14125,15 +12473,6 @@
     "expected_digest": "b28bd53f28cdb911",
     "expected": "('map', ((None, ('str', 'b')),))"
   },
-  "yaml_1_1 | suite:4FJ6 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "5d23966ba3cf6146",
-    "outcome": "raised KeyError: \"('a', ((((('b', 'c'),), 'd'),), 'e'))\"",
-    "expected_digest": "6e8cc7e354f1407c",
-    "expected": "('seq', (('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd'))),)), ('str'..."
-  },
   "yaml_1_1 | suite:4FJ6 | walk()": {
     "disagreements": [
       "D5"
@@ -14142,15 +12481,6 @@
     "outcome": "('positioned', ())",
     "expected_digest": "830ae80f0a2f8b3b",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd')))..."
-  },
-  "yaml_1_1 | suite:6BFJ | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e4bac171d68337bd",
-    "outcome": "raised KeyError: \"('a', 'b', 'c')\"",
-    "expected_digest": "cf8d4b84bc0e0549",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'), ('str', 'c'))), ('str', 'value')),))"
   },
   "yaml_1_1 | suite:6BFJ | walk()": {
     "disagreements": [
@@ -14169,15 +12499,6 @@
     "outcome": "('map', ((('str', 'a'), ('str', 'b')),))",
     "expected_digest": "c544a0e88fd9e66a",
     "expected": "('map', ((('str', 'a'), ('str', 'b')), (None, ('str', 'a'))))"
-  },
-  "yaml_1_1 | suite:6PBE | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "0921e9659aaa5860",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'd')))),))"
   },
   "yaml_1_1 | suite:6PBE | walk()": {
     "disagreements": [
@@ -14260,15 +12581,6 @@
     "expected_digest": "e389fe0a023f52ab",
     "expected": "('seq', (('map', ((('str', 'Mapping'), ('str', 'Document')),)), None, ('map', ((('str', 'matches %'), ('int', 20)),))))"
   },
-  "yaml_1_1 | suite:9MMW | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "551a4a7d4fbf903c",
-    "outcome": "raised KeyError: \"(('JSON', 'like'),)\"",
-    "expected_digest": "36bbda5501abdf21",
-    "expected": "('seq', (('seq', (('map', ((('str', 'YAML'), ('str', 'separate')),)),)), ('seq', (('map', ((('str', 'JSON like'), ('str', 'adjacent')),)),)), ('seq', (('map'..."
-  },
   "yaml_1_1 | suite:9MMW | walk()": {
     "disagreements": [
       "D5"
@@ -14350,15 +12662,6 @@
     "expected_digest": "daeca1c7c51748d7",
     "expected": "('map', ((('str', 'foo'), None), (None, ('str', 'bar'))))"
   },
-  "yaml_1_1 | suite:KK5P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "2566bde767b0edd6",
-    "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
   "yaml_1_1 | suite:KK5P | walk()": {
     "disagreements": [
       "D5"
@@ -14367,15 +12670,6 @@
     "outcome": "('map', ((('str', 'complex4'), ('map', ((('str', 'a\\n'), None),))),))",
     "expected_digest": "01c11cdbae7bb146",
     "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
-  "yaml_1_1 | suite:LX3P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "bfe3a025b8a9e7ef",
-    "outcome": "raised KeyError: \"('flow',)\"",
-    "expected_digest": "ca2377a4374cc18e",
-    "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
   "yaml_1_1 | suite:LX3P | walk()": {
     "disagreements": [
@@ -14386,15 +12680,6 @@
     "expected_digest": "ca2377a4374cc18e",
     "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
-  "yaml_1_1 | suite:M2N8/00 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "55bb8f5f4cc683be",
-    "outcome": "raised KeyError: \"((None, 'x'),)\"",
-    "expected_digest": "71aa16222c221de3",
-    "expected": "('seq', (('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),)),))"
-  },
   "yaml_1_1 | suite:M2N8/00 | walk()": {
     "disagreements": [
       "D5"
@@ -14404,15 +12689,6 @@
     "expected_digest": "55a34600164ff3a9",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),))),))"
   },
-  "yaml_1_1 | suite:M2N8/01 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "917495c23ff6484a",
-    "outcome": "raised KeyError: \"(((), 'x'),)\"",
-    "expected_digest": "561aeb81b881e48f",
-    "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
-  },
   "yaml_1_1 | suite:M2N8/01 | walk()": {
     "disagreements": [
       "D5"
@@ -14421,15 +12697,6 @@
     "outcome": "('map', ())",
     "expected_digest": "561aeb81b881e48f",
     "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
-  },
-  "yaml_1_1 | suite:M5DY | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "b2ac725594a0c521",
-    "outcome": "raised KeyError: \"('Detroit Tigers', 'Chicago cubs')\"",
-    "expected_digest": "7041e5fbe50b46fe",
-    "expected": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('str', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('str..."
   },
   "yaml_1_1 | suite:M5DY | walk()": {
     "disagreements": [
@@ -14620,15 +12887,6 @@
     "expected_digest": "ad686d6f2c7539da",
     "expected": "('positioned', ((0, None), (1, ('str', 'a')), (2, ('map', ((None, ('str', 'a')), (('str', 'b'), None)))), (3, ('map', ((None, None),))), (4, ('map', ((None, ..."
   },
-  "yaml_1_1 | suite:Q9WF | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6efb268f47046b9f",
-    "outcome": "raised KeyError: \"(('first', 'Sammy'), ('last', 'Sosa'))\"",
-    "expected_digest": "92d68cff446d71f8",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
   "yaml_1_1 | suite:Q9WF | walk()": {
     "disagreements": [
       "D5"
@@ -14637,15 +12895,6 @@
     "outcome": "('map', ())",
     "expected_digest": "92d68cff446d71f8",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
-  "yaml_1_1 | suite:RZP5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "17e97acece6e098b",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "yaml_1_1 | suite:RZP5 | walk()": {
     "disagreements": [
@@ -14664,15 +12913,6 @@
     "outcome": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))",
     "expected_digest": "e09d86142acdbb28",
     "expected": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (None, None), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))"
-  },
-  "yaml_1_1 | suite:SBG9 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "1c8d5ba25f523092",
-    "outcome": "raised KeyError: \"('d', 'e')\"",
-    "expected_digest": "97ae28e15e3daff3",
-    "expected": "('map', ((('str', 'a'), ('seq', (('str', 'b'), ('str', 'c')))), (('tuple', (('str', 'd'), ('str', 'e'))), ('str', 'f'))))"
   },
   "yaml_1_1 | suite:SBG9 | walk()": {
     "disagreements": [
@@ -14719,15 +12959,6 @@
     "expected_digest": "e32a82bfe09891c2",
     "expected": "('seq', (('map', ((('str', 'matches %'), ('int', 20)),)), None))"
   },
-  "yaml_1_1 | suite:V9D5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7347951636213e6a",
-    "outcome": "raised KeyError: \"(('earth', 'blue'),)\"",
-    "expected_digest": "ac8380e2140ee653",
-    "expected": "('seq', (('map', ((('str', 'sun'), ('str', 'yellow')),)), ('map', ((('tuple', (('tuple', (('str', 'earth'), ('str', 'blue'))),)), ('map', ((('str', 'moon'), ..."
-  },
   "yaml_1_1 | suite:V9D5 | walk()": {
     "disagreements": [
       "D5"
@@ -14764,15 +12995,6 @@
     "expected_digest": "c573654e9def7c1d",
     "expected": "('map', ((('str', 'foo'), ('str', '')), (('str', ''), ('str', 'bar'))))"
   },
-  "yaml_1_1 | suite:X38W | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "fdfce513ff69905f",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'b'), ('str', 'd')))),))"
-  },
   "yaml_1_1 | suite:X38W | walk()": {
     "disagreements": [
       "D5"
@@ -14781,15 +13003,6 @@
     "outcome": "('map', ())",
     "expected_digest": "a7cf4e6b82613aa5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('positioned', ((0, ('str', 'c')), (1, ('str', 'b')), (2, ('str', 'd'))))),))"
-  },
-  "yaml_1_1 | suite:XW4D | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "17e97acece6e098b",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "yaml_1_1 | suite:XW4D | walk()": {
     "disagreements": [
@@ -14809,15 +13022,6 @@
     "expected_digest": "aebe2776996bdae2",
     "expected": "('map', ((('str', 'x'), ('str', 'a')), (('str', 'a'), ('int', 1))))"
   },
-  "yaml_1_1_timestamps | curated:complex_key_alias | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "ca0a8d165ffdb5c1",
-    "expected": "('map', ((('str', 'k'), ('seq', (('str', 'a'),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
   "yaml_1_1_timestamps | curated:complex_key_alias | walk()": {
     "disagreements": [
       "D5"
@@ -14826,15 +13030,6 @@
     "outcome": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))),))",
     "expected_digest": "4affa43c314dc187",
     "expected": "('map', ((('str', 'k'), ('positioned', ((0, ('str', 'a')),))), (('tuple', (('str', 'a'),)), ('int', 1))))"
-  },
-  "yaml_1_1_timestamps | curated:complex_key_mapping | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "28c1d6f58812f1a8",
-    "outcome": "raised KeyError: \"(('a', 1),)\"",
-    "expected_digest": "bad97e47ea7e2a33",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
   "yaml_1_1_timestamps | curated:complex_key_mapping | walk()": {
     "disagreements": [
@@ -14845,15 +13040,6 @@
     "expected_digest": "bad97e47ea7e2a33",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'a'), ('int', 1))),)), ('int', 2)),))"
   },
-  "yaml_1_1_timestamps | curated:complex_key_nested | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e44826a5bc90561b",
-    "outcome": "raised KeyError: \"('a', (('b', ('c',)),))\"",
-    "expected_digest": "be112e47a2ce15b5",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
   "yaml_1_1_timestamps | curated:complex_key_nested | walk()": {
     "disagreements": [
       "D5"
@@ -14862,15 +13048,6 @@
     "outcome": "('map', ())",
     "expected_digest": "be112e47a2ce15b5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('str', 'b'), ('tuple', (('str', 'c'),)))),)))), ('int', 1)),))"
-  },
-  "yaml_1_1_timestamps | curated:complex_key_sequence | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "dd47fe605e332e80",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('int', 1)),))"
   },
   "yaml_1_1_timestamps | curated:complex_key_sequence | walk()": {
     "disagreements": [
@@ -15097,15 +13274,6 @@
     "expected_digest": "1c456adb8e380a85",
     "expected": "('seq', (('map', ((('str', 'a'), ('int', 1)),)), None, ('map', ((('str', 'b'), ('int', 2)),))))"
   },
-  "yaml_1_1_timestamps | curated:tagged_inside_complex_key | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6739134f7ae37ac9",
-    "outcome": "raised KeyError: \"('foo',)\"",
-    "expected_digest": "bc2822c4098fae86",
-    "expected": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))"
-  },
   "yaml_1_1_timestamps | curated:tagged_inside_complex_key | walk()": {
     "disagreements": [
       "D5"
@@ -15241,15 +13409,6 @@
     "expected_digest": "b28bd53f28cdb911",
     "expected": "('map', ((None, ('str', 'b')),))"
   },
-  "yaml_1_1_timestamps | suite:4FJ6 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "5d23966ba3cf6146",
-    "outcome": "raised KeyError: \"('a', ((((('b', 'c'),), 'd'),), 'e'))\"",
-    "expected_digest": "6e8cc7e354f1407c",
-    "expected": "('seq', (('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd'))),)), ('str'..."
-  },
   "yaml_1_1_timestamps | suite:4FJ6 | walk()": {
     "disagreements": [
       "D5"
@@ -15258,15 +13417,6 @@
     "outcome": "('positioned', ())",
     "expected_digest": "830ae80f0a2f8b3b",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('str', 'a'), ('tuple', (('tuple', (('tuple', (('tuple', (('tuple', (('str', 'b'), ('str', 'c'))),)), ('str', 'd')))..."
-  },
-  "yaml_1_1_timestamps | suite:6BFJ | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "e4bac171d68337bd",
-    "outcome": "raised KeyError: \"('a', 'b', 'c')\"",
-    "expected_digest": "cf8d4b84bc0e0549",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'), ('str', 'c'))), ('str', 'value')),))"
   },
   "yaml_1_1_timestamps | suite:6BFJ | walk()": {
     "disagreements": [
@@ -15285,15 +13435,6 @@
     "outcome": "('map', ((('str', 'a'), ('str', 'b')),))",
     "expected_digest": "c544a0e88fd9e66a",
     "expected": "('map', ((('str', 'a'), ('str', 'b')), (None, ('str', 'a'))))"
-  },
-  "yaml_1_1_timestamps | suite:6PBE | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "0921e9659aaa5860",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'd')))),))"
   },
   "yaml_1_1_timestamps | suite:6PBE | walk()": {
     "disagreements": [
@@ -15376,15 +13517,6 @@
     "expected_digest": "e389fe0a023f52ab",
     "expected": "('seq', (('map', ((('str', 'Mapping'), ('str', 'Document')),)), None, ('map', ((('str', 'matches %'), ('int', 20)),))))"
   },
-  "yaml_1_1_timestamps | suite:9MMW | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "551a4a7d4fbf903c",
-    "outcome": "raised KeyError: \"(('JSON', 'like'),)\"",
-    "expected_digest": "36bbda5501abdf21",
-    "expected": "('seq', (('seq', (('map', ((('str', 'YAML'), ('str', 'separate')),)),)), ('seq', (('map', ((('str', 'JSON like'), ('str', 'adjacent')),)),)), ('seq', (('map'..."
-  },
   "yaml_1_1_timestamps | suite:9MMW | walk()": {
     "disagreements": [
       "D5"
@@ -15466,15 +13598,6 @@
     "expected_digest": "daeca1c7c51748d7",
     "expected": "('map', ((('str', 'foo'), None), (None, ('str', 'bar'))))"
   },
-  "yaml_1_1_timestamps | suite:KK5P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "c230c16bb897e329",
-    "outcome": "raised KeyError: \"('a',)\"",
-    "expected_digest": "2566bde767b0edd6",
-    "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
   "yaml_1_1_timestamps | suite:KK5P | walk()": {
     "disagreements": [
       "D5"
@@ -15483,15 +13606,6 @@
     "outcome": "('map', ((('str', 'complex4'), ('map', ((('str', 'a\\n'), None),))),))",
     "expected_digest": "01c11cdbae7bb146",
     "expected": "('map', ((('str', 'complex1'), ('map', ((('tuple', (('str', 'a'),)), None),))), (('str', 'complex2'), ('map', ((('tuple', (('str', 'a'),)), ('str', 'b')),)))..."
-  },
-  "yaml_1_1_timestamps | suite:LX3P | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "bfe3a025b8a9e7ef",
-    "outcome": "raised KeyError: \"('flow',)\"",
-    "expected_digest": "ca2377a4374cc18e",
-    "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
   "yaml_1_1_timestamps | suite:LX3P | walk()": {
     "disagreements": [
@@ -15502,15 +13616,6 @@
     "expected_digest": "ca2377a4374cc18e",
     "expected": "('map', ((('tuple', (('str', 'flow'),)), ('str', 'block')),))"
   },
-  "yaml_1_1_timestamps | suite:M2N8/00 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "55bb8f5f4cc683be",
-    "outcome": "raised KeyError: \"((None, 'x'),)\"",
-    "expected_digest": "71aa16222c221de3",
-    "expected": "('seq', (('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),)),))"
-  },
   "yaml_1_1_timestamps | suite:M2N8/00 | walk()": {
     "disagreements": [
       "D5"
@@ -15519,15 +13624,6 @@
     "outcome": "('positioned', ())",
     "expected_digest": "55a34600164ff3a9",
     "expected": "('positioned', ((0, ('map', ((('tuple', (('tuple', (None, ('str', 'x'))),)), None),))),))"
-  },
-  "yaml_1_1_timestamps | suite:M2N8/01 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "917495c23ff6484a",
-    "outcome": "raised KeyError: \"(((), 'x'),)\"",
-    "expected_digest": "561aeb81b881e48f",
-    "expected": "('map', ((('tuple', (('tuple', (('tuple', ()), ('str', 'x'))),)), None),))"
   },
   "yaml_1_1_timestamps | suite:M2N8/01 | walk()": {
     "disagreements": [
@@ -15580,15 +13676,6 @@
     ],
     "digest": "7041e5fbe50b46fe",
     "outcome": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('str', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('str...",
-    "expected_digest": "417cf01395e34818",
-    "expected": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('date', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('st..."
-  },
-  "yaml_1_1_timestamps | suite:M5DY | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "b2ac725594a0c521",
-    "outcome": "raised KeyError: \"('Detroit Tigers', 'Chicago cubs')\"",
     "expected_digest": "417cf01395e34818",
     "expected": "('map', ((('tuple', (('str', 'Detroit Tigers'), ('str', 'Chicago cubs'))), ('seq', (('date', '2001-07-23'),))), (('tuple', (('str', 'New York Yankees'), ('st..."
   },
@@ -15781,15 +13868,6 @@
     "expected_digest": "ad686d6f2c7539da",
     "expected": "('positioned', ((0, None), (1, ('str', 'a')), (2, ('map', ((None, ('str', 'a')), (('str', 'b'), None)))), (3, ('map', ((None, None),))), (4, ('map', ((None, ..."
   },
-  "yaml_1_1_timestamps | suite:Q9WF | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "6efb268f47046b9f",
-    "outcome": "raised KeyError: \"(('first', 'Sammy'), ('last', 'Sosa'))\"",
-    "expected_digest": "92d68cff446d71f8",
-    "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
   "yaml_1_1_timestamps | suite:Q9WF | walk()": {
     "disagreements": [
       "D5"
@@ -15798,15 +13876,6 @@
     "outcome": "('map', ())",
     "expected_digest": "92d68cff446d71f8",
     "expected": "('map', ((('tuple', (('tuple', (('str', 'first'), ('str', 'Sammy'))), ('tuple', (('str', 'last'), ('str', 'Sosa'))))), ('map', ((('str', 'hr'), ('int', 65)),..."
-  },
-  "yaml_1_1_timestamps | suite:RZP5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "17e97acece6e098b",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "yaml_1_1_timestamps | suite:RZP5 | walk()": {
     "disagreements": [
@@ -15870,15 +13939,6 @@
     "outcome": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))",
     "expected_digest": "e09d86142acdbb28",
     "expected": "('map', ((('str', 'plain key'), ('str', 'in-line value')), (None, None), (('str', 'quoted key'), ('positioned', ((0, ('str', 'entry')),)))))"
-  },
-  "yaml_1_1_timestamps | suite:SBG9 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "1c8d5ba25f523092",
-    "outcome": "raised KeyError: \"('d', 'e')\"",
-    "expected_digest": "97ae28e15e3daff3",
-    "expected": "('map', ((('str', 'a'), ('seq', (('str', 'b'), ('str', 'c')))), (('tuple', (('str', 'd'), ('str', 'e'))), ('str', 'f'))))"
   },
   "yaml_1_1_timestamps | suite:SBG9 | walk()": {
     "disagreements": [
@@ -15970,15 +14030,6 @@
     "expected_digest": "e32a82bfe09891c2",
     "expected": "('seq', (('map', ((('str', 'matches %'), ('int', 20)),)), None))"
   },
-  "yaml_1_1_timestamps | suite:V9D5 | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7347951636213e6a",
-    "outcome": "raised KeyError: \"(('earth', 'blue'),)\"",
-    "expected_digest": "ac8380e2140ee653",
-    "expected": "('seq', (('map', ((('str', 'sun'), ('str', 'yellow')),)), ('map', ((('tuple', (('tuple', (('str', 'earth'), ('str', 'blue'))),)), ('map', ((('str', 'moon'), ..."
-  },
   "yaml_1_1_timestamps | suite:V9D5 | walk()": {
     "disagreements": [
       "D5"
@@ -16015,15 +14066,6 @@
     "expected_digest": "c573654e9def7c1d",
     "expected": "('map', ((('str', 'foo'), ('str', '')), (('str', ''), ('str', 'bar'))))"
   },
-  "yaml_1_1_timestamps | suite:X38W | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "705f3518825064b1",
-    "outcome": "raised KeyError: \"('a', 'b')\"",
-    "expected_digest": "fdfce513ff69905f",
-    "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('seq', (('str', 'c'), ('str', 'b'), ('str', 'd')))),))"
-  },
   "yaml_1_1_timestamps | suite:X38W | walk()": {
     "disagreements": [
       "D5"
@@ -16032,15 +14074,6 @@
     "outcome": "('map', ())",
     "expected_digest": "a7cf4e6b82613aa5",
     "expected": "('map', ((('tuple', (('str', 'a'), ('str', 'b'))), ('positioned', ((0, ('str', 'c')), (1, ('str', 'b')), (2, ('str', 'd'))))),))"
-  },
-  "yaml_1_1_timestamps | suite:XW4D | view[key]": {
-    "disagreements": [
-      "D6"
-    ],
-    "digest": "7970ce457879f9e5",
-    "outcome": "raised KeyError: \"('seq1',)\"",
-    "expected_digest": "17e97acece6e098b",
-    "expected": "('map', ((('str', 'a'), ('str', 'double quotes')), (('str', 'b'), ('str', 'plain value')), (('str', 'c'), ('str', 'd')), (('tuple', (('str', 'seq1'),)), ('se..."
   },
   "yaml_1_1_timestamps | suite:XW4D | walk()": {
     "disagreements": [

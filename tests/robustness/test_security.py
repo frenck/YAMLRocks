@@ -575,6 +575,20 @@ def test_read_of_an_alias_bomb_is_refused(read):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+def test_walk_of_merges_deep_in_a_document_is_refused():
+    """The paths `walk()` repeats for merged entries count towards the budget too."""
+    depth = 900
+    anchor = "s: &s {" + ", ".join(f"k{i}: 1" for i in range(1000)) + "}\n"
+    merges = ", ".join(["{<<: *s}"] * 500)
+    source = f"{anchor}d: {'[' * depth}{merges}{']' * depth}\n"
+
+    printed = _read_merge_bomb("yamlrocks.loads(source, option=RT).walk()", source)
+    assert printed.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
 def test_collection_key_alias_bomb_is_refused():
     """A collection key that aliases repeat past the budget raises the alias bomb error."""
     source = "\n".join(_merge_list_bomb(24).splitlines()[:-1]) + "\nk: {? *a24 : v}\n"
@@ -1148,7 +1162,7 @@ def test_reads_of_part_of_a_document_match_to_dict(levels):
 
     leaves = dict(doc.walk())
     assert leaves[("w",)] == data["w"]
-    assert doc["m"].walk() == [(("<<",), data[f"a{levels}"])]
+    assert doc["m"].walk() == [(("<<",), data["m"]["<<"])]
 
 
 def test_schema_validates_aliases_past_a_million_nodes_in_full():

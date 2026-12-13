@@ -142,3 +142,66 @@ def test_view_node_bridges_to_node():
     """A view's node property returns a YAMLRocksNode at the same path."""
     doc = yamlrocks.loads(SOURCE, option=RT)
     assert repr(doc["server"].node) == "YAMLRocksNode(mapping)"
+
+
+MERGED = b"""\
+base: &base
+  host: CHANGE_ME
+  db: {name: CHANGE_ME}
+prod:
+  <<: *base
+  port: 1
+"""
+
+
+def test_walk_lists_what_a_merge_brings_in_as_whole_leaves():
+    """A merged-in value is one leaf, a collection too, in the order to_dict() has."""
+    doc = yamlrocks.loads(MERGED, option=RT)
+    assert doc["prod"].walk() == [
+        (("host",), "CHANGE_ME"),
+        (("db",), {"name": "CHANGE_ME"}),
+        (("port",), 1),
+    ]
+
+
+def test_walk_shares_a_merged_collection_between_its_paths():
+    """Mappings that merge one anchor list its values as the same objects."""
+    doc = yamlrocks.loads(b"b: &b {k: [1]}\nc: {<<: *b}\nd: {<<: *b}\n", option=RT)
+    leaves = dict(doc.walk())
+    assert leaves[("c", "k")] is leaves[("d", "k")]
+
+
+def test_walk_bulk_edit_of_a_merged_value_adds_no_override():
+    """Checking the value again before assigning leaves the merging mapping alone."""
+    doc = yamlrocks.loads(MERGED, option=RT)
+    for path, value in doc.walk():
+        if value == "CHANGE_ME":
+            node = doc
+            for key in path[:-1]:
+                node = node[key]
+            if node[path[-1]] == "CHANGE_ME":
+                node[path[-1]] = "db.internal"
+
+    assert doc.to_yaml() == MERGED.replace(b"CHANGE_ME", b"db.internal")
+
+
+def test_walk_steps_into_a_value_that_overrides_a_merge():
+    """The mapping's own value wins over the merged one, and is walked as its own."""
+    doc = yamlrocks.loads(
+        b"b: &b {db: {name: x}}\nm:\n  <<: *b\n  db: {port: 1}\n", option=RT
+    )
+    assert doc["m"].walk() == [(("db", "port"), 1)]
+
+
+def test_walk_steps_into_a_value_under_a_collection_key():
+    """A collection key is a tuple in the path, which item access takes."""
+    doc = yamlrocks.loads(b"? [a, b]\n: {c: 1}\n", option=RT)
+    assert doc.walk() == [((("a", "b"), "c"), 1)]
+    assert doc[("a", "b")]["c"] == 1
+
+
+def test_walk_lists_what_did_not_merge_under_the_merge_key():
+    """What to_dict() keeps under ``<<`` is a leaf there."""
+    doc = yamlrocks.loads(b"m:\n  <<: [x, {a: 1}]\n  b: 2\n", option=RT)
+    assert doc["m"].walk() == [(("a",), 1), (("<<",), ["x"]), (("b",), 2)]
+    assert doc["m"].to_dict() == {"a": 1, "<<": ["x"], "b": 2}

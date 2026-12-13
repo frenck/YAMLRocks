@@ -521,7 +521,7 @@ to serialize.
 | `range()`                 | `(start_line, start_col, end_line, end_col)`, all 1-based.                                              |
 | `to_yaml()`               | Re-emit the document as `bytes`.                                                                        |
 | `to_dict()`               | A plain `dict`/`list` snapshot, without annotations.                                                    |
-| `walk()`                  | List of `(path_tuple, value)` pairs for every leaf; aliases of one anchor share one value object.       |
+| `walk()`                  | List of `(path_tuple, value)` pairs for every leaf; an alias or a merged-in value is one leaf.          |
 | `locate(path)`            | The [`YAMLRocksNode`](#yamlrocksnode) at a data path (scalar leaves included), or `None` if unresolved. |
 | `node`                    | The root [`YAMLRocksNode`](#yamlrocksnode) cursor for metadata access (comments, location, style).      |
 | `to_tree()`               | An immutable [`YAMLRocksTreeNode`](#yamlrockstreenode) snapshot of the whole tree, or `None` if empty.  |

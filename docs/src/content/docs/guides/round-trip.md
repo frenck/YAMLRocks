@@ -168,7 +168,8 @@ no entry for raises `TypeError`, also when a merge key brings that key in.
 
 `items()` and `values()` give a live view for a collection under such a key, as
 they do for any other, so a change through it is written back. `locate()` takes
-only strings and indices, and `walk()` skips these entries.
+only strings and indices, while `walk()` lists these entries with the tuple in
+their path.
 
 A quoted `"<<"` is the string `<<`, while a plain `<<` (or a key tagged
 `!!merge`) is a merge directive, so `doc["<<"]` reaches the literal key when the
@@ -409,6 +410,25 @@ leaves = dict(doc.walk())
 leaves[("b",)] is leaves[("c", 0)]
 # True
 ```
+
+`walk()` lists the same data `to_dict()` gives, so merge keys are applied. What a
+merge brings in is a leaf too, whole, as an alias is:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"base: &b {host: a, db: {name: x}}\nprod:\n  <<: *b\n  port: 1\n",
+    option=yamlrocks.OPT_ROUND_TRIP,
+)
+
+doc["prod"].walk()
+# [(('host',), 'a'), (('db',), {'name': 'x'}), (('port',), 1)]
+```
+
+`name` is listed where it is written, at `('base', 'db', 'name')`. That is also
+the place to change it: assigning to a path a merge brings in adds an override to
+the mapping that merges, as `doc["prod"]["host"] = "b"` would.
 
 ## Source locations with `range()`
 

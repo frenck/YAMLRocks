@@ -142,6 +142,21 @@ pub(crate) struct NodeReader<'r, 'a, 'py, S> {
     cache: &'r mut ObjectCache,
 }
 
+/// An entry of a mapping, as [`NodeReader::entries`] lists it.
+pub(crate) enum Entry<'n> {
+    /// The mapping writes the value itself, at this node.
+    Own(&'n YamlNode),
+    /// A merge key brings the value in. It is the object the mapping merged
+    /// in holds, or what did not merge and is kept under `<<`.
+    Merged(Py<PyAny>),
+}
+
+/// Stands for the value a mapping writes at this position of its pairs, while
+/// [`NodeReader::entries`] merges. A class of its own, so it is never taken
+/// for a value a merge brought in.
+#[pyclass(frozen)]
+struct WrittenAt(usize);
+
 impl<'r, 'a, 'py> NodeReader<'r, 'a, 'py, Plain> {
     /// A read of a document's own data, into plain objects: no tag handlers,
     /// scalars under `schema`, plain timestamps resolved when
@@ -162,6 +177,58 @@ impl<'r, 'a, 'py> NodeReader<'r, 'a, 'py, Plain> {
             tags: None,
             cache,
         }
+    }
+
+    /// The entries of the mapping `pairs` as `to_dict()` has them: each key
+    /// once, in its order, with its merges applied. A value the mapping writes
+    /// itself stays a node, so the caller decides how to read it.
+    ///
+    /// This is the merge [`merged_mapping`](Self::merged_mapping) does, with a
+    /// placeholder for each of those values. A mapping merged in is read once
+    /// and its values are shared, so listing the entries of every mapping in
+    /// a long chain of merges takes no more than converting it.
+    pub(crate) fn entries<'n>(
+        &mut self,
+        pairs: &'n [(YamlNode, YamlNode)],
+    ) -> PyResult<Vec<(Bound<'py, PyAny>, Entry<'n>)>> {
+        let py = self.py;
+        let mut tree = DictTree(PyDict::new(py));
+        let mut merge = Merge::new(&mut tree);
+        for (position, (key, value)) in pairs.iter().enumerate() {
+            if is_ast_merge_key(key, self.anchors) {
+                let source = self.read(value)?.into_bound(py);
+                self.charge_merge(value, &source)?;
+                merge.merge(source, || Ok(self.key(key)?.into_bound(py)))?;
+            } else {
+                let written = Bound::new(py, WrittenAt(position))?.into_any();
+                merge.write(self.key(key)?.into_bound(py), written)?;
+            }
+        }
+
+        let entries = tree.0.iter().map(|(key, value)| {
+            let entry = match value.cast::<WrittenAt>() {
+                Ok(written) => Entry::Own(&pairs[written.get().0].1),
+                Err(_) => Entry::Merged(value.unbind()),
+            };
+            (key, entry)
+        });
+        Ok(entries.collect())
+    }
+
+    /// Charge the path of `steps` steps `walk()` writes out for a value the
+    /// mapping `at` merges in, to the read's copy budget.
+    ///
+    /// The merge charged the entry itself. The path holds the steps to the
+    /// mapping once more for each, so merges deep in a document would multiply
+    /// its depth by every entry they bring in. A path of usual length weighs
+    /// less than the entry, and is free.
+    pub(crate) fn charge_path(&self, at: &YamlNode, steps: usize) -> PyResult<()> {
+        const STEPS_PER_NODE: usize = 8;
+        if self.anchors.spend_on_copies(steps / STEPS_PER_NODE) {
+            return Ok(());
+        }
+
+        Err(alias_bomb_error(self.py, at.span))
     }
 
     /// Convert a mapping-key node to a Python object that can actually index a

@@ -277,8 +277,13 @@ impl<S: Eq + Hash, N> SignedEntries<S, N> {
         }
     }
 
-    /// Add an entry at the end whatever its key is, for a repeated key that
-    /// may still become a key of its own.
+    /// Whether the key `signature` signs is held.
+    pub(crate) fn holds(&self, signature: &S) -> bool {
+        self.positions.contains_key(signature)
+    }
+
+    /// Add an entry at the end whatever its key is, for a key that signs like
+    /// a held one but may still be a key of its own.
     pub(crate) fn push(&mut self, key: N, value: N) {
         self.entries.push((key, value));
     }

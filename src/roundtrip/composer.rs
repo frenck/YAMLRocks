@@ -765,11 +765,7 @@ impl<'tree> KeySigner<'tree> {
                 self.signatures.mapping(keys_and_values, self.equality)
             }),
             YamlNodeKind::Scalar(..) | YamlNodeKind::Null => {
-                let reading = Reading {
-                    schema: self.schema,
-                    resolve_timestamps: self.resolve_timestamps,
-                };
-                let scalar = match KeyIdentity::read_as(node, reading, self.equality) {
+                let scalar = match KeyIdentity::read_as(node, self.reading(), self.equality) {
                     Some(KeyIdentity::Scalar(scalar)) => scalar,
                     // A merge directive is exempt from the check as a key of
                     // its own (see [`KeySigner::is_merge_directive`]). Inside
@@ -814,10 +810,22 @@ impl<'tree> KeySigner<'tree> {
     /// Whether `node`, a mapping key, is or holds a node under a custom tag
     /// the caller handles, so what the key becomes is not known here.
     pub(crate) fn holds_handled_tag(&mut self, node: &'tree YamlNode) -> bool {
-        if matches!(self.handled, HandledTags::None) {
-            return false;
-        }
-        if self.handled_tag(node).is_some() {
+        !matches!(self.handled, HandledTags::None)
+            && self.any_in_key(node, |signer, node| signer.handled_tag(node).is_some())
+    }
+
+    /// Whether `node`, a mapping key, is or holds a NaN. Such keys sign alike,
+    /// but Python keeps them apart: a NaN does not equal another one.
+    pub(crate) fn holds_nan(&mut self, node: &'tree YamlNode) -> bool {
+        self.any_in_key(node, |signer, node| {
+            let identity = KeyIdentity::read(node, signer.reading());
+            matches!(identity, Some(KeyIdentity::Scalar(key)) if key.is_nan())
+        })
+    }
+
+    /// Whether `matches` holds for `node`, a mapping key, or a node in it.
+    fn any_in_key(&mut self, node: &'tree YamlNode, matches: fn(&Self, &YamlNode) -> bool) -> bool {
+        if matches(self, node) {
             return true;
         }
 
@@ -825,13 +833,23 @@ impl<'tree> KeySigner<'tree> {
         crate::stack::guard(|| match &node.kind {
             YamlNodeKind::Alias(_) => self
                 .alias_target(node)
-                .is_some_and(|target| self.holds_handled_tag(target)),
-            YamlNodeKind::Sequence(items) => items.iter().any(|item| self.holds_handled_tag(item)),
-            YamlNodeKind::Mapping(pairs) => pairs
-                .iter()
-                .any(|(key, value)| self.holds_handled_tag(key) || self.holds_handled_tag(value)),
+                .is_some_and(|target| self.any_in_key(target, matches)),
+            YamlNodeKind::Sequence(items) => {
+                items.iter().any(|item| self.any_in_key(item, matches))
+            }
+            YamlNodeKind::Mapping(pairs) => pairs.iter().any(|(key, value)| {
+                self.any_in_key(key, matches) || self.any_in_key(value, matches)
+            }),
             YamlNodeKind::Scalar(..) | YamlNodeKind::Null => false,
         })
+    }
+
+    /// How the scalars of the document being signed read.
+    fn reading(&self) -> Reading {
+        Reading {
+            schema: self.schema,
+            resolve_timestamps: self.resolve_timestamps,
+        }
     }
 }
 

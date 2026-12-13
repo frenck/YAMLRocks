@@ -1042,3 +1042,24 @@ def test_a_repeated_passthrough_key_is_checked_every_time(key, extra):
     assert count == (3 if extra else 2)
 
     assert _is_valid(source, {"minProperties": count}, option=option)
+
+
+@LOADS_THAT_VALIDATE
+@pytest.mark.parametrize(
+    "source",
+    [
+        ".nan: text\n.nan: 2\n",
+        "[.nan]: text\n[.nan]: 2\n",
+        "{a: .nan}: text\n{a: .nan}: 2\n",
+        "<<: {.nan: text}\n.nan: 2\n",
+        "<<: {.nan: text, .nan: 2}\n",
+        "<<: [{.nan: 2}, {.nan: text}]\n",
+    ],
+    ids=["scalar", "sequence", "mapping", "over-a-merge", "in-a-merge", "two-merges"],
+)
+def test_every_nan_key_is_checked(source, option):
+    """Two NaN keys stay two keys in a `dict`, so the values of both are checked."""
+    assert _is_valid(source, {"minProperties": 2}, option=option)
+    if "[.nan]" not in source and "{a:" not in source:
+        schema = {"additionalProperties": {"type": "integer"}}
+        assert not _is_valid(source, schema, option=option)

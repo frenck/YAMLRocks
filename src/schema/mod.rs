@@ -118,12 +118,20 @@ impl<'d> Mappings<'d> {
         }
     }
 
-    /// Whether the written `key`, which repeats an earlier one, may still be a
-    /// key of its own in the loaded data. What a handled tag makes of each is
-    /// up to the caller (two `!t a` keys stay two `YAMLRocksTag` keys under
-    /// passthrough), and data must not go unchecked, so both are kept.
+    /// Whether the written `key`, which signs like one written before it, may
+    /// still be a key of its own in the loaded data. What a handled tag makes
+    /// of each is up to the caller (two `!t a` keys stay two `YAMLRocksTag`
+    /// keys under passthrough), and data must not go unchecked, so both are
+    /// kept. So are NaNs ([`Mappings::never_folds`]).
     fn may_stay_apart(&mut self, key: &Data<'d>) -> bool {
         matches!(key, Data::Node { node, .. } if self.keys.holds_handled_tag(node))
+            || self.never_folds(key)
+    }
+
+    /// Whether the data keeps `key` next to any key that signs like it,
+    /// written or merged in: a `dict` holds as many NaNs as it is given.
+    fn never_folds(&mut self, key: &Data<'d>) -> bool {
+        matches!(key, Data::Node { node, .. } if self.keys.holds_nan(node))
     }
 
     /// Whether a key of `entries` repeats an earlier one the loaded data folds
@@ -338,7 +346,7 @@ impl<'d> Data<'d> {
 
     /// The entries of a mapping as `loads()` returns them, each key once: a
     /// repeated key keeps its first spelling and its last value, as in a
-    /// `dict`, unless a handled tag may keep the two apart
+    /// `dict`, unless the data may keep the two apart
     /// ([`Mappings::may_stay_apart`]).
     ///
     /// Its `<<` merge keys are applied by the one merge `loads()` applies too
@@ -517,9 +525,18 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
 
     fn put(&mut self, key: Data<'d>, value: Data<'d>) -> Result<(), Infallible> {
         let signature = self.sign(&key);
-        if !self.written.insert(signature) && self.ctx.mappings.borrow_mut().may_stay_apart(&key) {
-            self.entries.push(key, value);
-            return Ok(());
+        let repeats_written = !self.written.insert(signature);
+        if self.entries.holds(&signature) {
+            let mut mappings = self.ctx.mappings.borrow_mut();
+            let apart = if repeats_written {
+                mappings.may_stay_apart(&key)
+            } else {
+                mappings.never_folds(&key)
+            };
+            if apart {
+                self.entries.push(key, value);
+                return Ok(());
+            }
         }
 
         // A `Data` is a handle, so what is left out needs no care.
@@ -529,6 +546,11 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
 
     fn add(&mut self, key: Data<'d>, value: Data<'d>) -> Result<(), Infallible> {
         let signature = self.sign(&key);
+        if self.entries.holds(&signature) && self.ctx.mappings.borrow_mut().never_folds(&key) {
+            self.entries.push(key, value);
+            return Ok(());
+        }
+
         drop(self.entries.add(signature, key, value));
         Ok(())
     }

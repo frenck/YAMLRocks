@@ -151,7 +151,7 @@ impl<'k> KeySignatures<'k> {
             Value::BigInt(literal) => self.scalar(ScalarKey::big_int(literal)),
             Value::Float(value) => self.scalar(ScalarKey::float(*value, equality)),
             Value::String(text) => self.string(text),
-            Value::Timestamp(timestamp) => self.scalar(ScalarKey::timestamp(timestamp)),
+            Value::Timestamp(timestamp) => self.scalar(ScalarKey::timestamp(timestamp, equality)),
             // An alias is the key it names. A complex key, and an alias's copy
             // of one, can be as deep as the document, so grow the native stack
             // on the way down. See [`crate::stack`].

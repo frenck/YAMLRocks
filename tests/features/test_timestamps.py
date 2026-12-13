@@ -128,8 +128,7 @@ def test_round_trip_with_standalone_flag_resolves():
 
 @pytest.mark.parametrize("option", [TS, CO], ids=["timestamps", "compat"])
 def test_annotated_gives_plain_date_without_line(option):
-    """Annotated mode resolves to a plain date/datetime, which carries no source
-    location (documented)."""
+    """Annotated mode gives a plain date, which carries no source location."""
     data = yamlrocks.loads(b"d: 2024-01-15\nq: '2024-01-15'\n", option=AN | option)
     assert type(data["d"]) is dt.date
     assert data["d"] == dt.date(2024, 1, 15)

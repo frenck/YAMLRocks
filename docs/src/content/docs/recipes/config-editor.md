@@ -89,7 +89,7 @@ doc["features"].range()  # (6, 3, 7, 12) - the features list spans lines 6-7
 ```
 
 Combine `range()` with `walk()` to drive a "jump to definition" or inline-error
-feature. `walk()` yields every scalar leaf as `(path_tuple, value)`, and you can
+feature. `walk()` yields every leaf as `(path_tuple, value)`, and you can
 re-index by the path to get that node's view and span:
 
 ```python
@@ -117,7 +117,9 @@ span_at(doc, ("server",))  # (3, 3, 4, 13)
 ## Bulk edits with walk()
 
 Because `walk()` exposes every leaf with its path, a find-and-replace or audit
-pass is straightforward. Re-index by the path's parent to assign the new value:
+pass is straightforward. Re-index by the path's parent to assign the new value.
+Check the value once more first: a merge key (`<<`) lists a value again at every
+mapping that merges it, and those change along with the place it is written.
 
 ```python
 template = b"""# Provision me
@@ -135,7 +137,8 @@ for path, value in doc.walk():
         node = doc
         for key in path[:-1]:
             node = node[key]
-        node[path[-1]] = "db.internal"
+        if node[path[-1]] == "CHANGE_ME":
+            node[path[-1]] = "db.internal"
 
 doc.to_yaml()
 # both CHANGE_ME placeholders are now db.internal; comments are preserved

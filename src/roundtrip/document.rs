@@ -32,7 +32,8 @@ use super::emit::{
 };
 use super::key::{is_collection, reads_as_str, KeyId, KeyStep, StepKey};
 use super::read::{
-    key_is_collection, node_to_python_cached, node_to_python_key, node_to_python_with, ObjectCache,
+    key_is_collection, node_to_python_cached, node_to_python_key, node_to_python_with, Entry,
+    NodeReader, ObjectCache, Plain,
 };
 use super::value::{
     alias_bomb_error, assigned_scalar, is_ast_merge_key, mapping_has_merge_key, python_to_node,
@@ -587,11 +588,12 @@ impl YAMLRocksDocument {
         }
     }
 
-    /// Walk every scalar leaf, yielding ``(path, value)`` pairs where ``path``
-    /// is a tuple of mapping keys and sequence indices. An alias is one leaf,
-    /// its resolved value, and the leaves of every alias of one anchor are the
-    /// same object, as `to_dict()` shares them. Combine with item access to
-    /// perform bulk edits:
+    /// Walk every leaf, yielding ``(path, value)`` pairs where ``path`` is a
+    /// tuple of mapping keys and sequence indices, with the keys and values
+    /// `to_dict()` has. An alias is one leaf, its resolved value, and so is each
+    /// value a merge key (`<<`) brings in. The leaves of every alias of one
+    /// anchor are the same object, as `to_dict()` shares them. Combine with item
+    /// access to perform bulk edits:
     ///
     /// ```python
     /// for path, value in doc.walk():
@@ -599,21 +601,21 @@ impl YAMLRocksDocument {
     ///         node = doc
     ///         for key in path[:-1]:
     ///             node = node[key]
-    ///         node[path[-1]] = "done"
+    ///         # An earlier edit can have changed it through a merge key.
+    ///         if node[path[-1]] == "TODO":
+    ///             node[path[-1]] = "done"
     /// ```
     fn walk(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let mut out: Vec<(Vec<Py<PyAny>>, Py<PyAny>)> = Vec::new();
+        let leaves = PyList::empty(py);
         if let Some(root) = self.nodes.first() {
             let anchors = build_anchor_map(std::slice::from_ref(root));
-            let mut reader = LeafReader {
-                anchors: &anchors,
-                schema: self.root_schema(root),
-                resolve_timestamps: self.resolve_timestamps,
-                cache: ObjectCache::new(),
-            };
-            collect_leaves(py, root, &mut Vec::new(), &mut out, &mut reader)?;
+            let schema = self.root_schema(root);
+            let mut cache = ObjectCache::new();
+            let mut reader =
+                NodeReader::data(py, schema, self.resolve_timestamps, &anchors, &mut cache);
+            collect_leaves(py, root, &mut Vec::new(), &leaves, &mut reader)?;
         }
-        leaves_to_list(py, out)
+        Ok(leaves.into_any().unbind())
     }
 
     /// Resolve a data path to the [`YAMLRocksNode`] at that location, scalar leaves
@@ -1393,22 +1395,24 @@ impl YAMLRocksDocumentView {
         Ok(node_range(py, contents.node))
     }
 
-    /// Walk every scalar leaf below this view, yielding ``(path, value)`` pairs
+    /// Walk every leaf below this view, yielding ``(path, value)`` pairs
     /// relative to this node. A view at an alias is one leaf, its resolved
     /// value, as `doc.walk()` lists it, and aliases of one anchor share one
     /// object there too.
     fn walk(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
         let contents = Contents::walk(py, &doc, &self.path, stale_view)?;
-        let mut out: Vec<(Vec<Py<PyAny>>, Py<PyAny>)> = Vec::new();
-        let mut reader = LeafReader {
-            anchors: &contents.anchors,
-            schema: contents.reading.schema,
-            resolve_timestamps: doc.resolve_timestamps,
-            cache: ObjectCache::new(),
-        };
-        collect_leaves(py, contents.node, &mut Vec::new(), &mut out, &mut reader)?;
-        leaves_to_list(py, out)
+        let leaves = PyList::empty(py);
+        let mut cache = ObjectCache::new();
+        let mut reader = NodeReader::data(
+            py,
+            contents.reading.schema,
+            doc.resolve_timestamps,
+            &contents.anchors,
+            &mut cache,
+        );
+        collect_leaves(py, contents.node, &mut Vec::new(), &leaves, &mut reader)?;
+        Ok(leaves.into_any().unbind())
     }
 
     /// Serialize just this nested node back to YAML bytes.
@@ -5649,82 +5653,56 @@ fn node_modified(node: &YamlNode) -> bool {
 
 // -- Traversal --
 
-/// How [`collect_leaves`] reads a document: its anchors, how it reads
-/// scalars, and the object of every definition converted so far, so the
-/// leaves of one walk share them as `to_dict()` does.
-struct LeafReader<'r, 'a> {
-    anchors: &'r AnchorMap<'a>,
-    schema: Schema,
-    resolve_timestamps: bool,
-    cache: ObjectCache,
-}
-
-impl LeafReader<'_, '_> {
-    /// `node` as plain Python.
-    fn convert(&mut self, py: Python<'_>, node: &YamlNode) -> PyResult<Py<PyAny>> {
-        node_to_python_cached(
-            py,
-            node,
-            self.schema,
-            self.resolve_timestamps,
-            self.anchors,
-            &mut self.cache,
-        )
-    }
-}
-
-/// Recursively collect `(path, value)` for every scalar leaf under `node`.
-fn collect_leaves(
-    py: Python<'_>,
+/// Recursively collect `(path, value)` for every leaf under `node`, as
+/// `to_dict()` has them.
+///
+/// A leaf is a scalar, or a value written somewhere else: an alias, or what a
+/// merge key brings in, whole. Stepping into those would list the leaves of
+/// one definition again at every place that uses it, which nested aliases and
+/// merges repeat exponentially, under paths an edit is refused at.
+fn collect_leaves<'py>(
+    py: Python<'py>,
     node: &YamlNode,
-    path: &mut Vec<Py<PyAny>>,
-    out: &mut Vec<(Vec<Py<PyAny>>, Py<PyAny>)>,
-    reader: &mut LeafReader<'_, '_>,
+    path: &mut Vec<Bound<'py, PyAny>>,
+    out: &Bound<'py, PyList>,
+    reader: &mut NodeReader<'_, '_, 'py, Plain>,
 ) -> PyResult<()> {
     // Grow the native stack on demand so walking a deeply nested document cannot
     // overflow a small thread stack. See [`crate::stack`].
     crate::stack::guard(|| collect_leaves_inner(py, node, path, out, reader))
 }
 
-fn collect_leaves_inner(
-    py: Python<'_>,
+fn collect_leaves_inner<'py>(
+    py: Python<'py>,
     node: &YamlNode,
-    path: &mut Vec<Py<PyAny>>,
-    out: &mut Vec<(Vec<Py<PyAny>>, Py<PyAny>)>,
-    reader: &mut LeafReader<'_, '_>,
+    path: &mut Vec<Bound<'py, PyAny>>,
+    out: &Bound<'py, PyList>,
+    reader: &mut NodeReader<'_, '_, 'py, Plain>,
 ) -> PyResult<()> {
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
-            for (key, val) in pairs {
-                if let YamlNodeKind::Scalar(_, _) = &key.kind {
-                    // Resolve the path key under the schema so `walk()` paths match
-                    // `keys()` and indexed access (a `yes:` key is `True` under 1.1).
-                    path.push(reader.convert(py, key)?);
-                    collect_leaves(py, val, path, out, reader)?;
-                    path.pop();
+            for (key, entry) in reader.entries(pairs)? {
+                path.push(key);
+                match entry {
+                    Entry::Own(value) => collect_leaves(py, value, path, out, reader)?,
+                    Entry::Merged(value) => {
+                        reader.charge_path(node, path.len())?;
+                        out.append((PyTuple::new(py, &*path)?, value))?;
+                    }
                 }
+                path.pop();
             }
         }
         YamlNodeKind::Sequence(items) => {
             for (i, item) in items.iter().enumerate() {
-                path.push(i.into_pyobject(py)?.into_any().unbind());
+                path.push(i.into_pyobject(py)?.into_any());
                 collect_leaves(py, item, path, out, reader)?;
                 path.pop();
             }
         }
-        _ => out.push((path.clone(), reader.convert(py, node)?)),
+        _ => out.append((PyTuple::new(py, &*path)?, reader.read(node)?))?,
     }
     Ok(())
-}
-
-/// Convert collected leaves into a list of `(path_tuple, value)` tuples.
-fn leaves_to_list(py: Python<'_>, leaves: Vec<(Vec<Py<PyAny>>, Py<PyAny>)>) -> PyResult<Py<PyAny>> {
-    let list = PyList::empty(py);
-    for (path, value) in leaves {
-        let tuple = PyTuple::new(py, path)?;
-        list.append((tuple, value))?;
-    }
-    Ok(list.into_any().unbind())
 }
 
 #[cfg(test)]

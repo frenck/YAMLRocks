@@ -737,15 +737,11 @@ SUITE_CASES = _valid_suite_cases()
 
 # What each disagreement is, by its D-number in the audit plan. D14 to D16 were
 # found by this net. D11 and D12 are not data differences, so they have no test.
-# D2, D6 and D9 are fixed, and their tests below guard the fixes.
+# D2, D5, D6 and D9 are fixed, and their tests below guard the fixes.
 DISAGREEMENTS: dict[str, str] = {
     "D1": "OPT_TIMESTAMPS is ignored on annotated, include, secret and env_var loads",
     "D3": "tag resolution does not run inside collection keys on the AST loads",
     "D4": "loads copies an alias, the other paths share one object",
-    "D5": (
-        "walk() applies no merges, keeps repeated keys, "
-        "and drops complex, alias and empty keys"
-    ),
     "D7": "schema maxProperties counts the duplicate keys the loaded data folds",
     "D8": "schema checks see source text, not loaded values",
     "D10": "by design: keys compare by source before handlers, so a fold is no repeat",
@@ -859,21 +855,6 @@ _CURATED_CUSTOM_TAGS = (
     "curated:tagged_keys",
     "curated:tagged_scalars",
 )
-# Keys that walk() lists more than once: repeated in the source, or distinct
-# scalars that load as one Python key. A repeated key whose values differ in
-# kind shows up as one leaf on the way to another.
-_CURATED_REPEATED_KEYS = (
-    "curated:duplicate_replaces_collection",
-    "curated:duplicate_replaces_scalar",
-    "curated:duplicates",
-    "curated:duplicates_folded",
-    "curated:duplicates_nested",
-    "curated:key_big_float_and_int",
-    "curated:key_fold_1_1_bools",
-    "curated:key_fold_bool_and_int",
-    "curated:key_fold_null",
-    "curated:key_fold_numbers",
-)
 _TIMESTAMP_INPUTS = (
     "curated:timestamp_key",
     "curated:timestamps",
@@ -889,40 +870,6 @@ KNOWN_DISAGREEMENTS: list[Known] = [
         EAGER_PATHS,
         ("curated:tagged_inside_complex_key",),
         TAG_RESOLUTION_OPTIONS,
-    ),
-    Known(
-        "D5",
-        ("walk()",),
-        (
-            "curated:alias_key",
-            "curated:empty_key",
-            "curated:merge_after_own_key",
-            "curated:merge_alias",
-            "curated:merge_in_sequence",
-            "curated:merge_inline",
-            "curated:merge_list",
-            "curated:merge_nested",
-            "curated:merge_repeated",
-            "curated:merge_tagged_source",
-            *_CURATED_COMPLEX_KEYS,
-            *_CURATED_REPEATED_KEYS,
-            *_SUITE_COMPLEX_KEYS,
-            # Merges, alias keys and empty keys.
-            "suite:26DV",
-            "suite:6M2F",
-            "suite:CFD4",
-            "suite:DFF7",
-            "suite:E76Z",
-            "suite:FH7J",
-            "suite:FRK4",
-            "suite:NHX8",
-            "suite:NKF9",
-            "suite:PW8X",
-            "suite:S3PD",
-            "suite:SM9W/01",
-            "suite:UKK6/00",
-            "suite:WZ62",
-        ),
     ),
     # Round-trip reads skip tag resolution as a whole, which on the tagged merge
     # source also means they merge through a tag that loads keeps under '<<'
@@ -1310,9 +1257,6 @@ def test_d4_alias_identity(path_name: str, tmp_path: pathlib.Path) -> None:
     assert _alias_shares_its_anchor(data) is expected
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason=f"D5: {DISAGREEMENTS['D5']}"
-)
 @pytest.mark.parametrize(
     ("source", "expected"),
     [

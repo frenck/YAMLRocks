@@ -273,6 +273,22 @@ def test_a_handled_key_nested_up_to_the_limit_by_aliases_loads(path, tmp_path):
     assert len(loaded) == 1000
 
 
+@pytest.mark.parametrize("path", ["annotated", "annotated_all", "includes"])
+def test_a_key_inside_a_handled_key_is_charged_once(path, tmp_path):
+    """Aliases in a key inside a handled key count once towards the alias budget."""
+    # `a5` expands to 1.1 million nodes: five of them fit the budget of 10
+    # million, ten do not.
+    chain = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n" + "".join(
+        f"a{level}: &a{level} [{', '.join([f'*a{level - 1}'] * 10)}]\n"
+        for level in range(1, 6)
+    )
+    source = f"{chain}? !t {{? !t [*a5, *a5, *a5, *a5, *a5] : 1}}\n: 1\n"
+
+    loaded = LOAD_PATHS[path](source, 0, tmp_path, tags={"!t": lambda _: "key"})
+
+    assert loaded["key"] == 1
+
+
 def test_a_handler_gets_annotated_objects_inside_a_key():
     """On an annotated load a handler sees where the part of a key it gets was written."""
     seen = []

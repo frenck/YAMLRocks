@@ -219,15 +219,6 @@ impl<'t, T: MergeTree> Merge<'t, T> {
     }
 }
 
-/// Where a key placed so far lives.
-#[derive(Clone, Copy)]
-enum Slot {
-    /// At this position in the entries.
-    At(usize),
-    /// A written key the entries leave out (see [`SignedEntries::block`]).
-    WrittenElsewhere,
-}
-
 /// The entries of a merged mapping for a tree in memory, each key found by
 /// its signature: two keys are one key exactly when their signatures are
 /// equal.
@@ -240,7 +231,7 @@ pub(crate) struct SignedEntries<S, N> {
     /// The position of each key placed so far, by its signature, so
     /// membership is O(1) rather than a linear scan (a single `<<` over a
     /// large mapping would otherwise be quadratic).
-    slots: HashMap<S, Slot, ahash::RandomState>,
+    positions: HashMap<S, usize, ahash::RandomState>,
     /// Where the entries of the merge source being merged start. Entries are
     /// only ever appended, so an entry at or past it came from that source.
     source_start: usize,
@@ -251,7 +242,7 @@ impl<S: Eq + Hash, N> SignedEntries<S, N> {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: Vec::with_capacity(capacity),
-            slots: HashMap::with_capacity_and_hasher(capacity, ahash::RandomState::default()),
+            positions: HashMap::with_capacity_and_hasher(capacity, ahash::RandomState::default()),
             source_start: 0,
         }
     }
@@ -260,17 +251,11 @@ impl<S: Eq + Hash, N> SignedEntries<S, N> {
         self.entries
     }
 
-    /// Hold a key without an entry for it, for a reader that keeps the
-    /// written entries itself. It blocks merged-in keys like any written key.
-    pub(crate) fn block(&mut self, signature: S) {
-        self.slots.insert(signature, Slot::WrittenElsewhere);
-    }
-
     /// The `expected` entries of one merge source follow. Makes room for them
     /// at once, rather than growing as they come.
     pub(crate) fn start_source(&mut self, expected: usize) {
         self.entries.reserve(expected);
-        self.slots.reserve(expected);
+        self.positions.reserve(expected);
         self.source_start = self.entries.len();
     }
 
@@ -279,20 +264,28 @@ impl<S: Eq + Hash, N> SignedEntries<S, N> {
     #[must_use]
     #[inline(always)]
     pub(crate) fn put(&mut self, signature: S, key: N, value: N) -> Option<(N, N)> {
-        match self.slots.entry(signature) {
-            Entry::Vacant(slot) => {
-                slot.insert(Slot::At(self.entries.len()));
+        match self.positions.entry(signature) {
+            Entry::Vacant(position) => {
+                position.insert(self.entries.len());
                 self.entries.push((key, value));
                 None
             }
-            Entry::Occupied(slot) => match *slot.get() {
-                Slot::At(index) => {
-                    let replaced = std::mem::replace(&mut self.entries[index].1, value);
-                    Some((key, replaced))
-                }
-                Slot::WrittenElsewhere => Some((key, value)),
-            },
+            Entry::Occupied(position) => {
+                let held = &mut self.entries[*position.get()].1;
+                Some((key, std::mem::replace(held, value)))
+            }
         }
+    }
+
+    /// Whether the key `signature` signs is held.
+    pub(crate) fn holds(&self, signature: &S) -> bool {
+        self.positions.contains_key(signature)
+    }
+
+    /// Add an entry at the end whatever its key is, for a key that signs like
+    /// a held one but may still be a key of its own.
+    pub(crate) fn push(&mut self, key: N, value: N) {
+        self.entries.push((key, value));
     }
 
     /// See [`MergeTree::add`]. Hands back what it left out: the entry when
@@ -300,20 +293,18 @@ impl<S: Eq + Hash, N> SignedEntries<S, N> {
     #[must_use]
     #[inline(always)]
     pub(crate) fn add(&mut self, signature: S, key: N, value: N) -> Option<(N, N)> {
-        match self.slots.entry(signature) {
-            Entry::Vacant(slot) => {
-                slot.insert(Slot::At(self.entries.len()));
+        match self.positions.entry(signature) {
+            Entry::Vacant(position) => {
+                position.insert(self.entries.len());
                 self.entries.push((key, value));
                 None
             }
-            Entry::Occupied(slot) => match *slot.get() {
-                Slot::At(index) if index >= self.source_start => {
-                    let replaced = std::mem::replace(&mut self.entries[index].1, value);
-                    Some((key, replaced))
-                }
-                // Placed by a written key or an earlier source, which wins.
-                Slot::At(_) | Slot::WrittenElsewhere => Some((key, value)),
-            },
+            Entry::Occupied(position) if *position.get() >= self.source_start => {
+                let held = &mut self.entries[*position.get()].1;
+                Some((key, std::mem::replace(held, value)))
+            }
+            // Placed by a written key or an earlier source, which wins.
+            Entry::Occupied(_) => Some((key, value)),
         }
     }
 
@@ -321,9 +312,9 @@ impl<S: Eq + Hash, N> SignedEntries<S, N> {
     /// held.
     #[must_use]
     pub(crate) fn add_if_absent(&mut self, signature: S, key: N, value: N) -> Option<(N, N)> {
-        match self.slots.entry(signature) {
-            Entry::Vacant(slot) => {
-                slot.insert(Slot::At(self.entries.len()));
+        match self.positions.entry(signature) {
+            Entry::Vacant(position) => {
+                position.insert(self.entries.len());
                 self.entries.push((key, value));
                 None
             }
@@ -331,12 +322,9 @@ impl<S: Eq + Hash, N> SignedEntries<S, N> {
         }
     }
 
-    /// The value held under the key `signature` signs, unless it has none
-    /// here.
+    /// The value held under the key `signature` signs, if it is held.
     pub(crate) fn value_mut(&mut self, signature: &S) -> Option<&mut N> {
-        match self.slots.get(signature) {
-            Some(Slot::At(index)) => Some(&mut self.entries[*index].1),
-            Some(Slot::WrittenElsewhere) | None => None,
-        }
+        let position = *self.positions.get(signature)?;
+        Some(&mut self.entries[position].1)
     }
 }

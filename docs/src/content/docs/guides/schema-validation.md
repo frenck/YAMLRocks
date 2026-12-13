@@ -277,9 +277,46 @@ yamlrocks.loads(source, schema=schema)
 # {'name': 'web-app', 'port_http': 80, 'port_https': 443}
 ```
 
-A property name is always treated as a string, so `propertyNames` and a
-`patternProperties` key match a numeric-looking key like `123` as the text
-`"123"`.
+## How keys and dates are read
+
+The schema checks the data `loads` returns: aliases are followed and `<<` merges
+are applied. A repeated key is one property with its last value, so a value that
+is not in your data is never checked:
+
+```python
+import yamlrocks
+
+schema = {
+    "type": "object",
+    "properties": {"port": {"type": "integer"}},
+    "maxProperties": 1,
+}
+
+source = """
+port: none yet
+port: 8080
+"""
+
+yamlrocks.loads(source, schema=schema)
+# {'port': 8080}
+```
+
+To reject a repeated key instead, add
+[`OPT_DUPLICATE_KEYS_ERROR`](/reference/options/).
+
+JSON has no words for some of what YAML can hold, so two things are read by their
+text:
+
+- **Property names.** A key is named by how it is written. `123` is the property
+  `"123"`, and `on` is the property `"on"`, also under YAML 1.1 where it loads as
+  `True`. Two spellings of one key, such as `1` and `1.0`, are one property under
+  the first spelling, the one the `dict` keeps.
+- **Dates.** A timestamp is a `string`, also when `OPT_TIMESTAMPS` loads it as a
+  `date` or `datetime`, so `type: string` and `pattern` work on it.
+
+No tag handler runs before validation, so a tagged node is checked as written.
+When something handles the tag, `!t a` and `a` are two properties, both named
+`a`, and a repeated `!t a` is checked each time.
 
 ## Supported keywords
 

@@ -79,6 +79,11 @@ pub(crate) enum ScalarKey<'a> {
 }
 
 impl<'a> ScalarKey<'a> {
+    /// Whether this is a NaN, which is one key here and never one in Python.
+    pub(crate) fn is_nan(&self) -> bool {
+        matches!(self, Self::Float(bits) if f64::from_bits(*bits).is_nan())
+    }
+
     /// The identity of a bool.
     pub(crate) fn bool(value: bool, equality: KeyEquality) -> Self {
         match equality {

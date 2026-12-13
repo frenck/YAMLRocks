@@ -851,6 +851,42 @@ def test_schema_merges_the_items_of_a_shared_merge_list_once():
     assert proc.stdout.strip() == b"OK"
 
 
+# One 300,000 digit integer, aliased 100,000 times in keys that repeat. The
+# validator read the digits again for every alias, to tell whether the data
+# keeps such keys apart: over half a minute.
+_LONG_KEY_SCRIPT = """
+import yamlrocks
+keys = {keys}
+source = "a: &k 0x" + "f" * 300_000 + "\\nb:\\n"
+source += "".join(f"  ? {{key}}\\n  : 1\\n" for key in keys)
+schema = {{"properties": {{"b": {{"maxProperties": len(set(keys))}}}}}}
+yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP, schema=schema)
+print("OK")
+"""
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        '["*k"] * 100_000',
+        '[f"[*k, {i}]" for i in range(50_000)] * 2',
+        '["[" + ", ".join(["*k"] * 50_000) + "]"] * 2',
+    ],
+    ids=["whole", "in-other-keys", "many-in-one-key"],
+)
+def test_schema_reads_a_long_aliased_key_once(keys):
+    """A long key behind many aliases costs the validator its length once."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _LONG_KEY_SCRIPT.format(keys=keys)],
+        capture_output=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK"
+
+
 # 900 anchored lists, each nested in the one before, around 900,000 scalars, and
 # a key holding an alias of every one of them. Measuring that key walked each
 # definition again for every alias of an outer one: some 810 million visits

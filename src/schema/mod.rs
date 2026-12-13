@@ -22,17 +22,18 @@ mod directive;
 pub use directive::schema_ref;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::rc::Rc;
 
-use crate::decode::key_signature::{KeySignature, KeySignatures};
+use crate::decode::key_signature::{KeySignature, SeenKeys};
 use crate::decode::{DecodeError, HandledTags, Value};
+use crate::key_text::Reading;
 use crate::merge_plan::{Merge, MergeSource, MergeTree, SignedEntries, SourceOf};
 use crate::resolver::ResolvedValue;
 use crate::roundtrip::anchors::{build_anchor_map, AnchorMap};
+use crate::roundtrip::composer::KeySigner;
 use crate::roundtrip::{YamlNode, YamlNodeKind};
-use crate::scalar_key::KeyEquality;
 use crate::scanner::{ScalarStyle, Span};
 
 /// Maximum chain of `$ref` follows before validation gives up, fast-failing a
@@ -50,17 +51,15 @@ const MAX_REF_FOLLOWS: usize = 100_000;
 
 /// Validation context threaded through the recursive walk: the root schema (for
 /// resolving `#/...` `$ref` pointers, which are document-relative), the
-/// document's anchors, its merged mappings and the scalar schema to read it
-/// with, the current `$ref` chain depth, and a shared total-follow budget.
+/// document's anchors, what is known of its mappings and the scalar schema to
+/// read it with, the current `$ref` chain depth, and a shared total-follow budget.
 /// Cheap to copy (references plus two scalars); the budget is a shared cell so
 /// every branch of the walk draws from one pool.
 #[derive(Clone, Copy)]
 struct Ctx<'a, 'v, 'd> {
     root: &'a Value<'v>,
     anchors: &'a AnchorMap<'d>,
-    /// The entries of each mapping with merge keys, merged once per
-    /// validation (see [`Data::entries`]).
-    merged: &'a RefCell<HashMap<*const YamlNode, Entries<'d>>>,
+    mappings: &'a RefCell<Mappings<'d>>,
     yaml_11: bool,
     ref_depth: usize,
     ref_budget: &'a std::cell::Cell<usize>,
@@ -78,6 +77,69 @@ impl<'a, 'v, 'd> Ctx<'a, 'v, 'd> {
     }
 }
 
+/// What one validation knows of the document's mappings, so each is worked out
+/// once however many schema branches visit it (see [`Data::entries`]). A
+/// mapping is known by the address of its node, which stays put while the
+/// document is borrowed.
+struct Mappings<'d> {
+    /// Signs the keys, to tell which ones the loaded data folds into one.
+    keys: KeySigner<'d>,
+    /// The mappings whose entries are what they write: no repeated key folds,
+    /// and nothing merges.
+    as_written: HashSet<*const YamlNode, ahash::RandomState>,
+    /// The entries of the others.
+    folded: HashMap<*const YamlNode, Entries<'d>>,
+}
+
+impl<'d> Mappings<'d> {
+    fn new(root: &'d YamlNode, reading: Reading, handled: HandledTags<'d>) -> Self {
+        let mut keys = KeySigner::new(reading.schema, reading.resolve_timestamps, handled);
+        keys.start_document(root);
+        Self {
+            keys,
+            as_written: HashSet::default(),
+            folded: HashMap::new(),
+        }
+    }
+
+    /// The signature of a mapping key: two keys are one key to `loads()`
+    /// exactly when these are equal (`1` and `1.0` are, `1` and `"1"` not).
+    fn sign(&mut self, key: &Data<'d>) -> KeySignature {
+        match key {
+            // However often a long key is aliased, it is signed once.
+            Data::Node {
+                node,
+                aliased: true,
+                ..
+            } => self.keys.target_signature(node),
+            Data::Node { node, .. } => self.keys.signature(node),
+            Data::Text { text, .. } => self.keys.text_signature(text),
+            Data::Kept { .. } => unreachable!("the leftovers of a merge are a value, not a key"),
+        }
+    }
+
+    /// Whether the written `key`, which repeats an earlier one, may still be a
+    /// key of its own in the loaded data. What a handled tag makes of each is
+    /// up to the caller (two `!t a` keys stay two `YAMLRocksTag` keys under
+    /// passthrough), and data must not go unchecked, so both are kept.
+    fn may_stay_apart(&mut self, key: &Data<'d>) -> bool {
+        matches!(key, Data::Node { node, .. } if self.keys.holds_handled_tag(node))
+    }
+
+    /// Whether a key of `entries` repeats an earlier one the loaded data folds
+    /// it into.
+    fn repeats_a_key(&mut self, entries: &[(Data<'d>, Data<'d>)]) -> bool {
+        if entries.len() < 2 {
+            return false;
+        }
+
+        let mut seen = SeenKeys::with_capacity_and_hasher(entries.len(), Default::default());
+        entries
+            .iter()
+            .any(|(key, _)| !seen.insert(self.sign(key)) && !self.may_stay_apart(key))
+    }
+}
+
 /// A single schema validation failure.
 pub struct SchemaError {
     pub message: String,
@@ -87,12 +149,17 @@ pub struct SchemaError {
 
 /// Validate `node` against `schema`, returning all collected errors.
 ///
-/// `yaml_11` selects the scalar schema used to resolve leaf values, so a YAML
-/// 1.1 document is type-checked the way it actually parses (`yes` as a boolean,
-/// `0777` as an octal int).
+/// `reading` is how the load reads the scalars of the document, so a YAML 1.1
+/// document is type-checked the way it actually parses (`yes` as a boolean,
+/// `0777` as an octal int). `handled` are the custom tags the caller handles:
+/// no handler runs here, but under one `!t a` and `a` are two keys.
 ///
 /// The validator sees the data `loads()` returns: an alias reads as the value
-/// it refers to, and a `<<` merge key as the entries it brings in. Both are
+/// it refers to, a `<<` merge key as the entries it brings in, and a repeated
+/// key as one entry with its last value. Two things are read as written
+/// instead, since JSON has no word for them: a property is named by the text
+/// of its key (`on`, also where that is a boolean), and a timestamp is a
+/// string, also where the load makes it a date. Aliases and merges are
 /// read off the document as written, never copied, so validating an alias
 /// costs time but no memory. The time is bounded up front: a document whose
 /// aliases repeat more than the fast path's `MAX_NODES` nodes is refused with
@@ -103,7 +170,8 @@ pub struct SchemaError {
 pub fn validate(
     node: &YamlNode,
     schema: &Value,
-    yaml_11: bool,
+    reading: Reading,
+    handled: HandledTags<'_>,
 ) -> Result<Vec<SchemaError>, DecodeError> {
     let roots = std::slice::from_ref(node);
     let anchors = build_anchor_map(roots);
@@ -112,12 +180,12 @@ pub fn validate(
 
     let mut errors = Vec::new();
     let ref_budget = std::cell::Cell::new(MAX_REF_FOLLOWS);
-    let merged = RefCell::new(HashMap::new());
+    let mappings = RefCell::new(Mappings::new(node, reading, handled));
     let ctx = Ctx {
         root: schema,
         anchors: &anchors,
-        merged: &merged,
-        yaml_11,
+        mappings: &mappings,
+        yaml_11: reading.schema.is_yaml_11(),
         ref_depth: 0,
         ref_budget: &ref_budget,
     };
@@ -268,11 +336,15 @@ impl<'d> Data<'d> {
         ))
     }
 
-    /// The entries of a mapping, with its `<<` merge keys applied by the one
-    /// merge `loads()` applies too ([`crate::merge_plan`]): explicitly written
-    /// keys win, and an earlier merge wins over a later one (only missing keys
-    /// are pulled in). What does not merge stays under one literal `<<` key,
-    /// as `loads()` keeps it.
+    /// The entries of a mapping as `loads()` returns them, each key once: a
+    /// repeated key keeps its first spelling and its last value, as in a
+    /// `dict`, unless a handled tag may keep the two apart
+    /// ([`Mappings::may_stay_apart`]).
+    ///
+    /// Its `<<` merge keys are applied by the one merge `loads()` applies too
+    /// ([`crate::merge_plan`]): explicitly written keys win, and an earlier
+    /// merge wins over a later one (only missing keys are pulled in). What does
+    /// not merge stays under one literal `<<` key, as `loads()` keeps it.
     ///
     /// A mapping the validator reads, or one an alias brings in, is merged
     /// once per validation and `keep`s its entries, however many schema
@@ -290,62 +362,59 @@ impl<'d> Data<'d> {
             return None;
         };
         let address: *const YamlNode = *node;
-        if let Some(merged) = ctx.merged.borrow().get(&address) {
-            return Some(Rc::clone(merged));
+        if let Some(folded) = ctx.mappings.borrow().folded.get(&address) {
+            return Some(Rc::clone(folded));
         }
 
-        let mut result: Vec<_> = pairs
+        let written: Vec<_> = pairs
             .iter()
             .map(|(key, value)| (Data::read(key, ctx.anchors), Data::read(value, ctx.anchors)))
             .collect();
-        if !result.iter().any(|(key, _)| key.is_merge_key()) {
-            return Some(Rc::new(result));
+        if !written.iter().any(|(key, _)| key.is_merge_key()) {
+            let mut mappings = ctx.mappings.borrow_mut();
+            if mappings.as_written.contains(&address) {
+                return Some(Rc::new(written));
+            }
+            if !mappings.repeats_a_key(&written) {
+                mappings.as_written.insert(address);
+                return Some(Rc::new(written));
+            }
         }
 
         // A merged mapping merges its own merges first, as deep as merges
         // nest, which the input controls. See [`crate::stack`]. A `Data` is a
         // handle, so the copies the merge reads cost no more than a read.
-        let merged = crate::stack::guard(|| {
+        let folded = crate::stack::guard(|| {
             let mut tree = DataTree {
                 ctx,
-                keys: KeySignatures::default(),
-                added: SignedEntries::with_capacity(0),
+                entries: SignedEntries::with_capacity(written.len()),
+                written: SeenKeys::default(),
             };
 
-            // The validator keeps the written entries itself, so the merge
-            // only adds to them. Every written key is blocked before any
-            // merge runs: wherever the mapping writes it, no merge brings it
-            // in, and a written `"<<"` holds the leftovers' slot.
-            for (key, _) in result.iter().filter(|(key, _)| !key.is_merge_key()) {
-                let signature = tree.sign(key);
-                tree.added.block(signature);
-            }
-
             let mut merge = Merge::new(&mut tree);
-            for (key, value) in result.iter().filter(|(key, _)| key.is_merge_key()) {
+            for (key, value) in written {
+                if !key.is_merge_key() {
+                    let Ok(()) = merge.write(key, value);
+                    continue;
+                }
+
                 let literal = || {
                     Ok(Data::Text {
                         text: Rc::from("<<"),
                         span: key.span(),
                     })
                 };
-                let Ok(()) = merge.merge(value.clone(), literal);
+                let Ok(()) = merge.merge(value, literal);
             }
-            tree.added.into_entries()
+            tree.entries.into_entries()
         });
 
-        // The written entries come first, as written (repeated keys and
-        // all), and what the merges add comes after them. That is not the
-        // order `loads()` gives, but it is the order the validator always
-        // had (and so the order of its errors), kept as it is on purpose.
-        result.retain(|(key, _)| !key.is_merge_key());
-        result.extend(merged);
-
-        let merged = Rc::new(result);
+        let folded = Rc::new(folded);
         if keep {
-            ctx.merged.borrow_mut().insert(address, Rc::clone(&merged));
+            let mut mappings = ctx.mappings.borrow_mut();
+            mappings.folded.insert(address, Rc::clone(&folded));
         }
-        Some(merged)
+        Some(folded)
     }
 }
 
@@ -371,14 +440,15 @@ impl<'d> Iterator for SharedEntries<'d> {
 /// [`Data`] handle, so the merge copies nothing out of the document.
 struct DataTree<'a, 'v, 'd> {
     ctx: Ctx<'a, 'v, 'd>,
-    keys: KeySignatures<'static>,
-    /// The entries the merges add, next to the written ones.
-    added: SignedEntries<KeySignature, Data<'d>>,
+    /// The entries of the merged mapping so far.
+    entries: SignedEntries<KeySignature, Data<'d>>,
+    /// The keys the mapping writes itself so far.
+    written: SeenKeys,
 }
 
 impl<'d> DataTree<'_, '_, 'd> {
     fn sign(&mut self, key: &Data<'d>) -> KeySignature {
-        key_signature(&mut self.keys, key, self.ctx)
+        self.ctx.mappings.borrow_mut().sign(key)
     }
 }
 
@@ -398,7 +468,7 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
     fn source(&mut self, value: Data<'d>) -> Result<SourceOf<Self>, Infallible> {
         let aliased = matches!(value, Data::Node { aliased: true, .. });
         if let Some(entries) = value.entries(self.ctx, aliased) {
-            self.added.start_source(entries.len());
+            self.entries.start_source(entries.len());
             return Ok(MergeSource::Mapping(SharedEntries { entries, next: 0 }));
         }
 
@@ -447,20 +517,25 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
 
     fn put(&mut self, key: Data<'d>, value: Data<'d>) -> Result<(), Infallible> {
         let signature = self.sign(&key);
+        if !self.written.insert(signature) && self.ctx.mappings.borrow_mut().may_stay_apart(&key) {
+            self.entries.push(key, value);
+            return Ok(());
+        }
+
         // A `Data` is a handle, so what is left out needs no care.
-        drop(self.added.put(signature, key, value));
+        drop(self.entries.put(signature, key, value));
         Ok(())
     }
 
     fn add(&mut self, key: Data<'d>, value: Data<'d>) -> Result<(), Infallible> {
         let signature = self.sign(&key);
-        drop(self.added.add(signature, key, value));
+        drop(self.entries.add(signature, key, value));
         Ok(())
     }
 
     fn add_if_absent(&mut self, key: Data<'d>, value: Data<'d>) -> Result<bool, Infallible> {
         let signature = self.sign(&key);
-        Ok(self.added.add_if_absent(signature, key, value).is_none())
+        Ok(self.entries.add_if_absent(signature, key, value).is_none())
     }
 
     fn is_same_key(&mut self, one: &Data<'d>, other: &Data<'d>) -> Result<bool, Infallible> {
@@ -477,7 +552,7 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
     fn join_leftovers(&mut self, literal: &Data<'d>, more: Data<'d>) -> Result<(), Infallible> {
         let signature = self.sign(literal);
         let kept = self
-            .added
+            .entries
             .value_mut(&signature)
             .expect("the literal `<<` key holds the leftovers");
         if !matches!(kept, Data::Kept { .. }) {
@@ -496,23 +571,6 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
         }
         Ok(())
     }
-}
-
-/// The signature of a mapping key, from `keys`, the way the decoder's merge
-/// signs it, so merge dedup here agrees with `loads()` (`1` and `1.0` are one
-/// key, `1` and `"1"` two). A key is read with no merge applied inside it, as
-/// `loads()` reads it.
-fn key_signature<'d>(
-    keys: &mut KeySignatures<'static>,
-    key: &Data<'d>,
-    ctx: Ctx<'_, '_, 'd>,
-) -> KeySignature {
-    let value = resolve_tree(key, ctx, false);
-    let signature = keys.value(&value, HandledTags::None, KeyEquality::Python);
-    // A complex key nests as deep as the input does; free it without
-    // recursing. See [`crate::stack`].
-    crate::stack::drop_value_tree(value);
-    signature
 }
 
 fn validate_node<'d>(
@@ -1343,7 +1401,8 @@ fn err(node: &Data<'_>, path: &str, message: &str) -> SchemaError {
 #[cfg(test)]
 mod tests {
     use super::validate;
-    use crate::decode::Value;
+    use crate::decode::{HandledTags, Value};
+    use crate::key_text::Reading;
     use crate::roundtrip::composer::compose;
     use crate::roundtrip::YamlNode;
 
@@ -1357,7 +1416,7 @@ mod tests {
         Value::Mapping(pairs.into_iter().map(|(k, v)| (s(k), v)).collect())
     }
     fn errors(src: &str, schema: &Value) -> usize {
-        validate(&node(src), schema, false)
+        validate(&node(src), schema, Reading::default(), HandledTags::None)
             .expect("no alias bomb")
             .len()
     }
@@ -1402,7 +1461,13 @@ mod tests {
                 obj(vec![("port", obj(vec![("type", s("integer"))]))]),
             ),
         ]);
-        let report = validate(&node("port: not_an_int\n"), &schema, false).expect("no alias bomb");
+        let report = validate(
+            &node("port: not_an_int\n"),
+            &schema,
+            Reading::default(),
+            HandledTags::None,
+        )
+        .expect("no alias bomb");
         assert_eq!(report.len(), 1);
         assert_eq!(report[0].path, "$.port");
     }
@@ -1459,9 +1524,14 @@ mod tests {
         }
         source.push_str("top: *a8\n");
 
-        let error = validate(&node(&source), &obj(vec![]), false)
-            .err()
-            .expect("an alias bomb");
+        let error = validate(
+            &node(&source),
+            &obj(vec![]),
+            Reading::default(),
+            HandledTags::None,
+        )
+        .err()
+        .expect("an alias bomb");
         assert_eq!(
             error.message,
             "document expands to too many nodes (possible alias bomb)"

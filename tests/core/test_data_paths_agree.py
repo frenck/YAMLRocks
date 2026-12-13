@@ -737,11 +737,10 @@ SUITE_CASES = _valid_suite_cases()
 
 # What each disagreement is, by its D-number in the audit plan. D14 to D16 were
 # found by this net. D11 and D12 are not data differences, so they have no test.
-# D1, D2, D3, D5, D6 and D9 are fixed, and their tests below guard the fixes.
+# D1, D2, D3, D5, D6, D7 and D9 are fixed, and their tests below guard the
+# fixes. D8 is how a schema is meant to read names and dates, and has a test too.
 DISAGREEMENTS: dict[str, str] = {
     "D4": "loads copies an alias, the other paths share one object",
-    "D7": "schema maxProperties counts the duplicate keys the loaded data folds",
-    "D8": "schema checks see source text, not loaded values",
     "D10": "by design: keys compare by source before handlers, so a fold is no repeat",
     "D13": "a secret that secrets.yaml defines through a merge key is not found",
     "D14": (
@@ -1254,11 +1253,6 @@ def test_d6_document_looks_up_every_key_it_lists() -> None:
     assert [doc[key] for key in doc.keys()] == ["t"]  # noqa: SIM118
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=yamlrocks.YAMLRocksSchemaError,
-    reason=f"D7: {DISAGREEMENTS['D7']}",
-)
 @pytest.mark.parametrize(
     "source", ["a: 1\na: 2\n", "1: x\n1.0: y\n"], ids=["repeated", "folded"]
 )
@@ -1269,11 +1263,6 @@ def test_d7_schema_counts_loaded_keys(source: str) -> None:
     yamlrocks.loads(source, schema={"type": "object", "maxProperties": 1})
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=pytest.fail.Exception,
-    reason=f"D8: {DISAGREEMENTS['D8']} (may be kept by design)",
-)
 @pytest.mark.parametrize(
     ("source", "option", "schema"),
     [
@@ -1291,12 +1280,11 @@ def test_d7_schema_counts_loaded_keys(source: str) -> None:
         ),
     ],
 )
-def test_d8_schema_sees_loaded_values(
+def test_d8_schema_reads_names_and_dates_as_text(
     source: str, option: int, schema: dict[str, Any]
 ) -> None:
-    """A schema rejects data whose loaded key or value does not match, whatever its text."""
-    with pytest.raises(yamlrocks.YAMLRocksSchemaError):
-        yamlrocks.loads(source, option=option, schema=schema)
+    """A schema names a key by its text and takes a date as a string, whatever they load as."""
+    yamlrocks.loads(source, option=option, schema=schema)
 
 
 BIG_FLOAT_AND_INT_KEYS = "9223372036854775808.0: a\n9223372036854775808: b\n"

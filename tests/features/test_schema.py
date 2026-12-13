@@ -905,3 +905,140 @@ def test_a_null_merge_value_is_dropped_as_loads_drops_it(
     }
 
     yamlrocks.loads(source, option=option, schema=schema)
+
+
+LOADS_THAT_VALIDATE = pytest.mark.parametrize(
+    "option",
+    [
+        0,
+        yamlrocks.OPT_ROUND_TRIP,
+        yamlrocks.OPT_ANNOTATED,
+        yamlrocks.OPT_INCLUDES,
+    ],
+    ids=["plain", "round-trip", "annotated", "includes"],
+)
+
+
+def _is_valid(source, schema, **kwargs):
+    """Whether `source` passes `schema`."""
+    try:
+        yamlrocks.loads(source, schema=schema, **kwargs)
+    except yamlrocks.YAMLRocksSchemaError:
+        return False
+    return True
+
+
+@LOADS_THAT_VALIDATE
+@pytest.mark.parametrize(
+    ("source", "schema", "valid"),
+    [
+        ("a: text\na: 2\n", {"properties": {"a": {"type": "integer"}}}, True),
+        ("a: 2\na: text\n", {"properties": {"a": {"type": "integer"}}}, False),
+        ("a: 1\na: 2\n", {"const": {"a": 2}}, True),
+        ("a: 1\na: 2\n", {"enum": [{"a": 2}]}, True),
+        ("a: 1\na: 2\n", {"maxProperties": 1}, True),
+        ("a: 1\na: 2\n", {"minProperties": 2}, False),
+        ("- {a: 1, a: 2}\n- {a: 2}\n", {"uniqueItems": True}, False),
+        ("<<: {a: 1}\na: x\na: 3\n", {"const": {"a": 3}}, True),
+    ],
+    ids=[
+        "value-last-good",
+        "value-last-bad",
+        "const",
+        "enum",
+        "maxProperties",
+        "minProperties",
+        "uniqueItems",
+        "next-to-a-merge",
+    ],
+)
+def test_a_repeated_key_is_validated_once_with_its_last_value(
+    source, schema, valid, option
+):
+    """A schema sees a repeated key as the data has it: one entry, with the last value."""
+    assert _is_valid(source, schema, option=option) is valid
+
+
+@LOADS_THAT_VALIDATE
+@pytest.mark.parametrize(
+    ("source", "name", "gone"),
+    [
+        ("1: x\n1.0: y\n", "1", "1.0"),
+        ("1.0: x\n1: y\n", "1.0", "1"),
+        # A written key takes over the value of a merged-in one, not its place
+        # or its spelling, as in the `dict`.
+        ("<<: {1.0: x}\n1: y\n", "1.0", "1"),
+        ("1: y\n<<: {1.0: x}\n", "1", "1.0"),
+    ],
+    ids=["int-first", "float-first", "merged-first", "written-first"],
+)
+def test_equal_keys_go_by_the_name_the_data_keeps(source, name, gone, option):
+    """Two spellings of one key are one property, under the first spelling."""
+    (key,) = yamlrocks.loads(source)
+    assert str(key) == name
+
+    schema = {
+        "required": [name],
+        "properties": {name: {"const": "y"}, gone: False},
+        "propertyNames": {"enum": [name]},
+    }
+
+    assert _is_valid(source, schema, option=option)
+    assert not _is_valid(source, {"required": [gone]}, option=option)
+
+
+def test_two_spellings_of_a_moment_are_one_property():
+    """With OPT_TIMESTAMPS, keys that load as one datetime count as one."""
+    source = "2020-01-01T00:00:00Z: x\n2020-01-01 00:00:00Z: y\n"
+
+    assert _is_valid(source, {"maxProperties": 1}, option=yamlrocks.OPT_TIMESTAMPS)
+    assert not _is_valid(source, {"maxProperties": 1})
+
+
+def test_a_repeated_key_error_points_at_the_last_value():
+    """A schema error on a repeated key is reported where its last value is."""
+    schema = {"properties": {"a": {"type": "integer"}}}
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksSchemaError, match=r"\$\.a \(line 3, column 4\)"
+    ):
+        yamlrocks.loads("a: 1\nb: 2\na: text\n", schema=schema)
+
+
+HANDLED_TAGS = pytest.mark.parametrize(
+    "handling",
+    [
+        {"tags": {"!t": lambda value: ("t", value)}},
+        {"tag_handler": lambda tag, value: (tag, value)},
+        {"option": yamlrocks.OPT_PASSTHROUGH_TAG},
+    ],
+    ids=["tags", "tag_handler", "passthrough"],
+)
+
+
+@HANDLED_TAGS
+@pytest.mark.parametrize(
+    "source",
+    ["!t a: text\na: 2\n", "<<: {!t a: text}\na: 2\n", "a: 2\n<<: {!t a: text}\n"],
+    ids=["written", "merged-first", "merged-last"],
+)
+def test_a_key_under_a_handled_tag_is_a_property_of_its_own(source, handling):
+    """A value under `!t a` is checked next to `a` when the data has both."""
+    schema = {"properties": {"a": {"type": "integer"}}}
+    assert len(yamlrocks.loads(source, **handling)) == 2
+    assert len(yamlrocks.loads(source)) == 1
+
+    assert not _is_valid(source, schema, **handling)
+    assert _is_valid(source, schema)
+
+
+@pytest.mark.parametrize("extra", ["", "<<: {b: 1}\n"], ids=["alone", "with-a-merge"])
+@pytest.mark.parametrize("key", ["!t a", "[!t a]", "{!t a: 1}"])
+def test_a_repeated_passthrough_key_is_checked_every_time(key, extra):
+    """Passthrough keeps two equal tagged keys apart on annotated loads, so neither goes unchecked."""
+    option = yamlrocks.OPT_PASSTHROUGH_TAG | yamlrocks.OPT_ANNOTATED
+    source = f"{extra}{key}: 1\n{key}: 2\n"
+    count = len(yamlrocks.loads(source, option=option))
+    assert count == (3 if extra else 2)
+
+    assert _is_valid(source, {"minProperties": count}, option=option)

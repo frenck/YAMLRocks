@@ -432,7 +432,16 @@ pub fn loads(
     }
 
     if let Some(schema) = schema.as_ref() {
-        let validated = validate_schema(py, &input, schema.bind(py), options_schema);
+        let validated = validate_schema(
+            py,
+            &input,
+            schema.bind(py),
+            Reading {
+                schema: options_schema,
+                resolve_timestamps,
+            },
+            handled_tags,
+        );
         if let Err(error) = validated {
             // Free the decoded tree without recursing, as the success path
             // below does.
@@ -1100,22 +1109,25 @@ fn validate_schema(
     py: Python<'_>,
     input: &str,
     schema: &Bound<'_, PyAny>,
-    options_schema: Schema,
+    options: Reading,
+    handled: decode::HandledTags<'_>,
 ) -> PyResult<()> {
-    let nodes = composer::compose_with(input, ParseOptions::for_schema(options_schema))
+    let nodes = composer::compose_with(input, ParseOptions::for_schema(options.schema))
         .map_err(|e| errors::parse_error(py, &e, None))?;
-    validate_schema_root(py, &nodes, Some(schema), options_schema, &[])
+    validate_schema_root(py, &nodes, Some(schema), options, handled, &[])
 }
 
 /// Validate the first document of `nodes` against `schema`, reading its
-/// scalars under its own `%YAML` directive, or under `options_schema`, the
-/// one the load's options select, without one. `files` are the paths of the
-/// files the load read, by `file_id`, to name the one an error is in.
+/// scalars as `options`, the load's, say, though under its own `%YAML`
+/// directive when it has one. `handled` are the custom tags the load hands to
+/// the caller. `files` are the paths of the files the load read, by
+/// `file_id`, to name the one an error is in.
 fn validate_schema_root(
     py: Python<'_>,
     nodes: &[YamlNode],
     schema: Option<&Bound<'_, PyAny>>,
-    options_schema: Schema,
+    options: Reading,
+    handled: decode::HandledTags<'_>,
     files: &[PathBuf],
 ) -> PyResult<()> {
     let Some(schema) = schema else {
@@ -1124,19 +1136,23 @@ fn validate_schema_root(
     let Some(root) = nodes.first() else {
         return Ok(());
     };
-    let yaml_11 = root.document_schema(options_schema).is_yaml_11();
-    validate_schema_node(py, root, schema, yaml_11, files)
+    let reading = Reading {
+        schema: root.document_schema(options.schema),
+        ..options
+    };
+    validate_schema_node(py, root, schema, reading, handled, files)
 }
 
 fn validate_schema_node(
     py: Python<'_>,
     root: &YamlNode,
     schema: &Bound<'_, PyAny>,
-    yaml_11: bool,
+    reading: Reading,
+    handled: decode::HandledTags<'_>,
     files: &[PathBuf],
 ) -> PyResult<()> {
     let schema_value = python_to_value(py, schema, EncodeCtx::default())?;
-    let validated = crate::schema::validate(root, &schema_value, yaml_11);
+    let validated = crate::schema::validate(root, &schema_value, reading, handled);
     // The schema nests as deep as the caller built it; free it without
     // recursing. See [`crate::stack`].
     crate::stack::drop_value_tree(schema_value);
@@ -1340,7 +1356,14 @@ fn loads_roundtrip(
             &file_sources,
         );
     }
-    validate_schema_root(py, &nodes, schema, options_schema, &file_map)?;
+    // A round-trip document runs no tag handler (see
+    // [`prepare_roundtrip_nodes`]).
+    let options = Reading {
+        schema: options_schema,
+        resolve_timestamps,
+    };
+    let handled = decode::HandledTags::None;
+    validate_schema_root(py, &nodes, schema, options, handled, &file_map)?;
     // The schema governs how an edited-in scalar is quoted, so it must match what
     // the document re-emits as. An upgraded document is rewritten to canonical
     // YAML 1.2 (and stamped `%YAML 1.2`), so its edits quote by 1.2 rules even
@@ -1533,7 +1556,11 @@ fn loads_via_ast(
         }
     }
 
-    validate_schema_root(py, &nodes, schema, convert.options_schema, &file_map)?;
+    let options = Reading {
+        schema: convert.options_schema,
+        resolve_timestamps: convert.resolve_timestamps,
+    };
+    validate_schema_root(py, &nodes, schema, options, handled, &file_map)?;
 
     let paths: Vec<String> = file_map
         .iter()

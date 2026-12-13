@@ -1128,13 +1128,41 @@ pub struct AnchorMap<'a> {
     /// that holds an alias of itself would be converted forever; the
     /// composer and `make_alias` refuse one, and this makes sure.
     converting: RefCell<HashSet<DefinitionId>>,
-    /// The size of each definition measured so far (see
-    /// [`expanded_size`](Self::expanded_size)).
-    sizes: RefCell<HashMap<DefinitionId, usize>>,
+    /// Each definition measured so far.
+    expansions: RefCell<HashMap<DefinitionId, Expansion>>,
     /// What this read may still copy of what aliases repeat. A read copies
     /// what `loads()` copies too, so it is held to the fast path's bound,
     /// and a document `loads()` takes is never refused here.
     copies_left: CopiesLeft,
+}
+
+/// What a node measures with every alias in it written out (see
+/// [`AnchorMap::expanded_size`] and [`AnchorMap::expanded_height`]).
+#[derive(Clone, Copy)]
+struct Expansion {
+    size: usize,
+    height: usize,
+}
+
+impl Expansion {
+    /// A definition that holds an alias of itself.
+    const ENDLESS: Self = Self {
+        size: usize::MAX,
+        height: usize::MAX,
+    };
+
+    /// A node that holds nothing, counted as `size` nodes.
+    fn leaf(size: usize) -> Self {
+        Self { size, height: 1 }
+    }
+
+    /// This collection, with `child` in it as well.
+    fn holding(self, child: Self) -> Self {
+        Self {
+            size: self.size.saturating_add(child.size),
+            height: self.height.max(child.height.saturating_add(1)),
+        }
+    }
 }
 
 /// The nodes the copies of one read may still hold, starting at the fast
@@ -1207,22 +1235,34 @@ impl<'a> AnchorMap<'a> {
     /// repeat a definition. Saturates, and a definition holding an alias of
     /// itself counts as `usize::MAX`.
     pub(crate) fn expanded_size(&self, node: &YamlNode) -> usize {
+        self.expansion(node).size
+    }
+
+    /// The levels `node` nests with every alias in it written out, itself
+    /// included: 1 for a scalar or an empty collection. An alias and a tag are
+    /// no level of their own. Measured as [`expanded_size`](Self::expanded_size)
+    /// is.
+    pub(crate) fn expanded_height(&self, node: &YamlNode) -> usize {
+        self.expansion(node).height
+    }
+
+    fn expansion(&self, node: &YamlNode) -> Expansion {
         // A definition met in place is measured once too: an alias of an
         // outer definition walks through the inner ones, and aliases of each
         // of those would otherwise walk them all over again. Only the
         // indexed node itself counts, not a clone of it outside the tree.
         if let Some(definition) = self.definition_of(node) {
             if std::ptr::eq(self.index().definitions[definition], node) {
-                return self.definition_size(definition);
+                return self.definition_expansion(definition);
             }
         }
 
         self.measure(node)
     }
 
-    /// [`expanded_size`](Self::expanded_size) of `node` itself, with what it
-    /// holds measured through the memo.
-    fn measure(&self, node: &YamlNode) -> usize {
+    /// [`expansion`](Self::expansion) of `node` itself, with what it holds
+    /// measured through the memo.
+    fn measure(&self, node: &YamlNode) -> Expansion {
         // Nests as deep as the input does, or deeper through aliases.
         crate::stack::guard(|| {
             let own =
@@ -1232,33 +1272,42 @@ impl<'a> AnchorMap<'a> {
                 ) + usize::from(crate::roundtrip::value::is_written_merge_key(node));
             match &node.kind {
                 YamlNodeKind::Alias(_) => match self.definition_id(node) {
-                    Some(definition) => self.definition_size(definition),
-                    None => 1,
+                    Some(definition) => self.definition_expansion(definition),
+                    None => Expansion::leaf(1),
                 },
-                YamlNodeKind::Sequence(items) => items.iter().fold(own, |size, item| {
-                    size.saturating_add(self.expanded_size(item))
-                }),
-                YamlNodeKind::Mapping(pairs) => pairs.iter().fold(own, |size, (key, value)| {
-                    size.saturating_add(self.expanded_size(key))
-                        .saturating_add(self.expanded_size(value))
-                }),
-                YamlNodeKind::Scalar(..) | YamlNodeKind::Null => own,
+                YamlNodeKind::Sequence(items) => {
+                    items.iter().fold(Expansion::leaf(own), |expansion, item| {
+                        expansion.holding(self.expansion(item))
+                    })
+                }
+                YamlNodeKind::Mapping(pairs) => {
+                    pairs
+                        .iter()
+                        .fold(Expansion::leaf(own), |expansion, (key, value)| {
+                            expansion
+                                .holding(self.expansion(key))
+                                .holding(self.expansion(value))
+                        })
+                }
+                YamlNodeKind::Scalar(..) | YamlNodeKind::Null => Expansion::leaf(own),
             }
         })
     }
 
-    /// The [`expanded_size`](Self::expanded_size) of `definition`.
-    fn definition_size(&self, definition: DefinitionId) -> usize {
-        if let Some(&size) = self.sizes.borrow().get(&definition) {
-            return size;
+    /// The [`expansion`](Self::expansion) of `definition`.
+    fn definition_expansion(&self, definition: DefinitionId) -> Expansion {
+        if let Some(&expansion) = self.expansions.borrow().get(&definition) {
+            return expansion;
         }
 
         // Recorded as past every budget while it is measured, so an alias of
         // itself inside it reads that instead of measuring forever.
-        self.sizes.borrow_mut().insert(definition, usize::MAX);
-        let size = self.measure(self.index().definitions[definition]);
-        self.sizes.borrow_mut().insert(definition, size);
-        size
+        self.expansions
+            .borrow_mut()
+            .insert(definition, Expansion::ENDLESS);
+        let expansion = self.measure(self.index().definitions[definition]);
+        self.expansions.borrow_mut().insert(definition, expansion);
+        expansion
     }
 
     /// Take `nodes` from the budget the copies of this read draw from, for a

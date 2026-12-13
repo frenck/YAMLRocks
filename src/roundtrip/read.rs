@@ -29,7 +29,7 @@ use crate::resolver::{ResolvedValue, Schema};
 use crate::roundtrip::anchors::{AnchorMap, DefinitionId};
 use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
 use crate::roundtrip::value::{alias_bomb_error, is_ast_merge_key, mapping_has_merge_key};
-use crate::scanner::{ScalarStyle, Span};
+use crate::scanner::ScalarStyle;
 
 /// A per-read cache from anchor definition to the single Python object built
 /// for the anchored node. Sharing this across a whole-document walk makes
@@ -462,42 +462,38 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
     /// repeat past it raises the alias bomb error. Aliases can also nest a key
     /// deeper than anything the parser reads, and Python hashes a tuple by
     /// recursing into it, so a key nested past [`crate::parser::MAX_DEPTH`]
-    /// raises the error `loads()` raises for nesting that deep.
+    /// raises the error `loads()` raises for nesting that deep. That goes for
+    /// what a tag handler gets too, as it can return a tuple at every level.
     pub(crate) fn key(&mut self, node: &YamlNode) -> PyResult<Py<PyAny>> {
         // A scalar key copies nothing.
         if !key_is_collection(node, self.anchors) {
             return self.read(node);
         }
 
-        let copied = aliased_key_size(node, self.anchors);
-        if !self.anchors.spend_on_copies(copied) {
-            return Err(alias_bomb_error(self.py, node.span));
+        // The outermost key is paid for and measured with the keys inside it.
+        if !self.in_key {
+            let copied = aliased_key_size(node, self.anchors);
+            if !self.anchors.spend_on_copies(copied) {
+                return Err(alias_bomb_error(self.py, node.span));
+            }
+            if self.anchors.expanded_height(node) > crate::parser::MAX_DEPTH {
+                return Err(crate::ffi::errors::parse_error(
+                    self.py,
+                    &crate::parser::nesting_too_deep(node.span),
+                    None,
+                ));
+            }
         }
-        self.key_part(node, node.span, 1, &mut ObjectCache::new())
+        self.key_part(node, &mut ObjectCache::new())
     }
 
-    /// [`key`](Self::key), once the collection key at the span `at` is paid
-    /// for, for `node` at `depth` levels into it (the key itself is level 1).
-    /// A level is a YAML level, as the parser counts it.
+    /// [`key`](Self::key) for `node`, a part of a collection key that is paid
+    /// for and measured.
     ///
     /// `plain` shares the objects of the key's plain scalars within the key. A
     /// load with tag handlers keeps them out of its own cache: a plain object
     /// must not stand in for a definition that is annotated elsewhere.
-    fn key_part(
-        &mut self,
-        node: &YamlNode,
-        at: Span,
-        depth: usize,
-        plain: &mut ObjectCache,
-    ) -> PyResult<Py<PyAny>> {
-        if depth > crate::parser::MAX_DEPTH {
-            return Err(crate::ffi::errors::parse_error(
-                self.py,
-                &crate::parser::nesting_too_deep(at),
-                None,
-            ));
-        }
-
+    fn key_part(&mut self, node: &YamlNode, plain: &mut ObjectCache) -> PyResult<Py<PyAny>> {
         let py = self.py;
 
         if has_handled_tag(node, self.tags)? {
@@ -512,7 +508,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             // like any other key. The key was measured before this started, so a
             // cycle cannot get here: it measures past every budget.
             YamlNodeKind::Alias(_) => match self.anchors.definition(node) {
-                Some(target) => self.key_part(target, at, depth, plain),
+                Some(target) => self.key_part(target, plain),
                 None => Ok(py.None()),
             },
             // Grow the native stack on demand: a collection key nests as deep as
@@ -520,7 +516,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
                 let elements = items
                     .iter()
-                    .map(|item| self.key_part(item, at, depth + 1, plain))
+                    .map(|item| self.key_part(item, plain))
                     .collect::<PyResult<Vec<_>>>()?;
                 Ok(PyTuple::new(py, elements)?.into_any().unbind())
             }),
@@ -528,8 +524,8 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
                 let entries = pairs
                     .iter()
                     .map(|(key, value)| {
-                        let entry_key = self.key_part(key, at, depth + 1, plain)?;
-                        let entry_value = self.key_part(value, at, depth + 1, plain)?;
+                        let entry_key = self.key_part(key, plain)?;
+                        let entry_value = self.key_part(value, plain)?;
                         Ok(PyTuple::new(py, [entry_key, entry_value])?
                             .into_any()
                             .unbind())

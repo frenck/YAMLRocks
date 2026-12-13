@@ -246,6 +246,33 @@ def test_a_handler_making_an_unhashable_key_raises(source, path, tmp_path):
     assert isinstance(raised.value.__cause__, TypeError)
 
 
+@pytest.mark.parametrize("path", DATA_PATHS)
+@pytest.mark.parametrize("key", ["*last", "[*last]", "!vec {*last : x}"])
+def test_a_handled_key_nested_past_the_limit_by_aliases_raises(key, path, tmp_path):
+    """Aliases cannot nest a handled key past the limit, as hashing its tuples recurses."""
+    chain = "a0: &a0 !vec [x]\n" + "".join(
+        f"a{level}: &{'last' if level == 1000 else f'a{level}'} !vec [*a{level - 1}]\n"
+        for level in range(1, 1001)
+    )
+
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match="maximum nesting depth"):
+        LOAD_PATHS[path](f"{chain}? {key}\n: 1\n", 0, tmp_path, tags={"!vec": tuple})
+
+
+@pytest.mark.parametrize("path", DATA_PATHS)
+def test_a_handled_key_nested_up_to_the_limit_by_aliases_loads(path, tmp_path):
+    """A handled key of exactly the nesting the parser reads still loads."""
+    chain = "a0: &a0 !vec [x]\n" + "".join(
+        f"a{level}: &a{level} !vec [*a{level - 1}]\n" for level in range(1, 999)
+    )
+
+    loaded = LOAD_PATHS[path](
+        f"{chain}? *a998\n: 1\n", 0, tmp_path, tags={"!vec": tuple}
+    )
+
+    assert len(loaded) == 1000
+
+
 def test_a_handler_gets_annotated_objects_inside_a_key():
     """On an annotated load a handler sees where the part of a key it gets was written."""
     seen = []

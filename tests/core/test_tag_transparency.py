@@ -193,15 +193,146 @@ def test_only_the_registered_tag_is_kept_from_a_merge(option):
     assert loaded == {"x": {"a": 1}, "y": {"<<": "seen"}}
 
 
-def test_a_handled_collection_key_goes_to_its_registered_handler():
-    """A registered tag on a sequence key still turns the key into the handler's value."""
-    # Only the fast path runs a handler on a collection key. The annotated path
-    # converts the key as written: a known difference, out of scope here.
-    loaded = yamlrocks.loads(
-        "? !t [a, b]\n: v\n", tags={"!t": lambda value: "-".join(value)}
+@pytest.mark.parametrize("path", DATA_PATHS)
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("? !t [a, b]\n: v\n", {"['a', 'b']": "v"}),
+        ("? !t {a: b}\n: v\n", {"{'a': 'b'}": "v"}),
+        ("? [1, !t b]\n: v\n", {(1, "'b'"): "v"}),
+        ("? {a: !t [b]}\n: v\n", {(("a", "['b']"),): "v"}),
+        ("? !t [!t a]\n: v\n", {"[\"'a'\"]": "v"}),
+        ("a: &a !t [b]\n? *a\n: v\n", {"a": "['b']", "['b']": "v"}),
+        ("b:\n  <<: {? !t [a] : v}\n", {"b": {"['a']": "v"}}),
+    ],
+    ids=["sequence", "mapping", "scalar-in", "nested-in", "both", "alias", "merged"],
+)
+@pytest.mark.parametrize("as_registry", [True, False], ids=["registry", "handler"])
+def test_a_handler_runs_on_and_in_a_collection_key(
+    source, expected, as_registry, path, tmp_path
+):
+    """Every load path hands a tag on or inside a collection key to its handler."""
+    handling = (
+        {"tags": {"!t": repr}}
+        if as_registry
+        else {"tag_handler": lambda _tag, value: repr(value)}
     )
 
-    assert loaded == {"a-b": "v"}
+    assert LOAD_PATHS[path](source, 0, tmp_path, **handling) == expected
+
+
+@pytest.mark.parametrize("path", DATA_PATHS)
+def test_passthrough_wraps_a_tag_on_and_in_a_collection_key(path, tmp_path):
+    """`OPT_PASSTHROUGH_TAG` keeps the tags of a collection key, so two stay two keys."""
+    option = yamlrocks.OPT_PASSTHROUGH_TAG
+    source = "? !a [1]\n: x\n? !b [1]\n: y\n? [!c 1]\n: z\n"
+
+    tagged_a, tagged_b, (inner,) = LOAD_PATHS[path](source, option, tmp_path)
+
+    assert [(key.tag, key.value) for key in (tagged_a, tagged_b)] == [
+        ("!a", [1]),
+        ("!b", [1]),
+    ]
+    assert inner.tag == "!c"
+
+
+@pytest.mark.parametrize("path", DATA_PATHS)
+@pytest.mark.parametrize("source", ["? !t [a]\n: v\n", "!t k: v\n"], ids=["seq", "str"])
+def test_a_handler_making_an_unhashable_key_raises(source, path, tmp_path):
+    """A key a handler turns into a `list` is a decode error, with Python's as its cause."""
+    with pytest.raises(yamlrocks.YAMLRocksDecodeError, match="not hashable") as raised:
+        LOAD_PATHS[path](source, 0, tmp_path, tags={"!t": lambda value: [value]})
+
+    assert isinstance(raised.value.__cause__, TypeError)
+
+
+@pytest.mark.parametrize("path", DATA_PATHS)
+@pytest.mark.parametrize("key", ["*last", "[*last]", "!vec {*last : x}"])
+def test_a_handled_key_nested_past_the_limit_by_aliases_raises(key, path, tmp_path):
+    """Aliases cannot nest a handled key past the limit, as hashing its tuples recurses."""
+    chain = "a0: &a0 !vec [x]\n" + "".join(
+        f"a{level}: &{'last' if level == 1000 else f'a{level}'} !vec [*a{level - 1}]\n"
+        for level in range(1, 1001)
+    )
+
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match="maximum nesting depth"):
+        LOAD_PATHS[path](f"{chain}? {key}\n: 1\n", 0, tmp_path, tags={"!vec": tuple})
+
+
+@pytest.mark.parametrize("path", DATA_PATHS)
+def test_a_handled_key_nested_up_to_the_limit_by_aliases_loads(path, tmp_path):
+    """A handled key of exactly the nesting the parser reads still loads."""
+    chain = "a0: &a0 !vec [x]\n" + "".join(
+        f"a{level}: &a{level} !vec [*a{level - 1}]\n" for level in range(1, 999)
+    )
+
+    loaded = LOAD_PATHS[path](
+        f"{chain}? *a998\n: 1\n", 0, tmp_path, tags={"!vec": tuple}
+    )
+
+    assert len(loaded) == 1000
+
+
+@pytest.mark.parametrize("path", ["annotated", "annotated_all", "includes"])
+def test_a_key_inside_a_handled_key_is_charged_once(path, tmp_path):
+    """Aliases in a key inside a handled key count once towards the alias budget."""
+    # `a5` expands to 1.1 million nodes: five of them fit the budget of 10
+    # million, ten do not.
+    chain = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n" + "".join(
+        f"a{level}: &a{level} [{', '.join([f'*a{level - 1}'] * 10)}]\n"
+        for level in range(1, 6)
+    )
+    source = f"{chain}? !t {{? !t [*a5, *a5, *a5, *a5, *a5] : 1}}\n: 1\n"
+
+    loaded = LOAD_PATHS[path](source, 0, tmp_path, tags={"!t": lambda _: "key"})
+
+    assert loaded["key"] == 1
+
+
+def test_a_handler_gets_annotated_objects_inside_a_key():
+    """On an annotated load a handler sees where the part of a key it gets was written."""
+    seen = []
+
+    def keep(value):
+        seen.append(value)
+        return "key"
+
+    loaded = yamlrocks.loads(
+        "a: 1\n? [x, !t [b]]\n: v\n",
+        option=yamlrocks.OPT_ANNOTATED,
+        tags={"!t": keep},
+    )
+
+    assert loaded == {"a": 1, ("x", "key"): "v"}
+    assert type(next(key for key in loaded if key != "a")[0]) is str
+    (value,) = seen
+    assert (value.__line__, value[0].__line__) == (2, 2)
+
+
+def test_a_passed_through_collection_key_and_its_alias_are_one_key_when_annotated():
+    """An anchored key and its alias are one object, so the later value wins."""
+    source = "? &k !t [a]\n: 1\n? *k\n: 2\n"
+
+    loaded = yamlrocks.loads(
+        source, option=yamlrocks.OPT_ANNOTATED | yamlrocks.OPT_PASSTHROUGH_TAG
+    )
+
+    assert list(loaded.values()) == [2]
+
+
+@pytest.mark.parametrize("path", DATA_PATHS)
+def test_a_merge_stays_as_written_in_what_a_handler_gets_inside_a_key(path, tmp_path):
+    """A `<<` merges in a value and not in a key, also when one anchor is used as both."""
+    source = "a: &a {x: 1}\nb: &b {<<: *a}\n? !t [*b]\n: v\nc: !t [*b]\n"
+
+    loaded = LOAD_PATHS[path](source, 0, tmp_path, tags={"!t": repr})
+
+    assert loaded == {
+        "a": {"x": 1},
+        "b": {"x": 1},
+        "[{'<<': {'x': 1}}]": "v",
+        "c": "[{'x': 1}]",
+    }
 
 
 @pytest.mark.parametrize("path", LOAD_PATHS)
@@ -331,7 +462,7 @@ def _keep_as_text(value: Any) -> str:
     return repr(value)
 
 
-@pytest.mark.parametrize("path", ["loads", "loads_all"])
+@pytest.mark.parametrize("path", DATA_PATHS)
 @pytest.mark.parametrize(
     "source",
     [
@@ -350,20 +481,6 @@ def test_duplicate_keys_under_a_handled_tag_compare_by_type(source, path, tmp_pa
     assert list(loaded.values()) == ["x", "y"]
 
 
-@pytest.mark.parametrize("path", ["annotated", "annotated_all", "includes"])
-@pytest.mark.parametrize(
-    "source",
-    ["? !t [1]\n: x\n? !t [1.0]\n: y\n", "? !t [1]\n: x\n? !t [true]\n: y\n"],
-    ids=["int-and-float", "int-and-bool"],
-)
-def test_duplicate_keys_fold_where_no_handler_runs_in_a_key(source, path, tmp_path):
-    """Where no handler runs inside a collection key (D3), its numbers fold, so they repeat."""
-    option = yamlrocks.OPT_DUPLICATE_KEYS_ERROR
-
-    with pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError, match="at line 3"):
-        LOAD_PATHS[path](source, option, tmp_path, tags={"!t": _keep_as_text})
-
-
 @pytest.mark.parametrize("path", DATA_PATHS)
 def test_a_mapping_under_a_handled_tag_still_folds_its_own_keys(path, tmp_path):
     """A mapping inside a handled key folds its own keys as its `dict` will, so they repeat."""
@@ -374,7 +491,7 @@ def test_a_mapping_under_a_handled_tag_still_folds_its_own_keys(path, tmp_path):
         LOAD_PATHS[path](source, option, tmp_path, tags={"!t": _keep_as_text})
 
 
-@pytest.mark.parametrize("path", ["loads", "loads_all"])
+@pytest.mark.parametrize("path", DATA_PATHS)
 def test_duplicate_keys_under_a_handled_tag_repeat_by_value(path, tmp_path):
     """Under a handled tag, two spellings of one value of one type still repeat."""
     option = yamlrocks.OPT_DUPLICATE_KEYS_ERROR

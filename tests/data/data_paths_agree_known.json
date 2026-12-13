@@ -1574,42 +1574,6 @@
     "expected_digest": "feb579e5d65e934e",
     "expected": "('map', ((('str', 'a'), ('tag', '!up', ('seq', (('str', 'x'),)))), (('str', 'b'), ('tag', '!other', ('map', ((('str', 'k'), ('str', 'v')),))))))"
   },
-  "passthrough_tag | curated:tagged_inside_complex_key | annotated": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "bc2822c4098fae86",
-    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
-    "expected_digest": "d85adcbe863240de",
-    "expected": "('map', ((('tuple', (('tag', '!up', ('str', 'foo')),)), ('int', 1)),))"
-  },
-  "passthrough_tag | curated:tagged_inside_complex_key | annotated_all": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "dd717addfc4e2977",
-    "outcome": "('seq', (('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),)),))",
-    "expected_digest": "5870ca81e94efd88",
-    "expected": "('seq', (('map', ((('tuple', (('tag', '!up', ('str', 'foo')),)), ('int', 1)),)),))"
-  },
-  "passthrough_tag | curated:tagged_inside_complex_key | env_var": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "bc2822c4098fae86",
-    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
-    "expected_digest": "d85adcbe863240de",
-    "expected": "('map', ((('tuple', (('tag', '!up', ('str', 'foo')),)), ('int', 1)),))"
-  },
-  "passthrough_tag | curated:tagged_inside_complex_key | includes": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "bc2822c4098fae86",
-    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
-    "expected_digest": "d85adcbe863240de",
-    "expected": "('map', ((('tuple', (('tag', '!up', ('str', 'foo')),)), ('int', 1)),))"
-  },
   "passthrough_tag | curated:tagged_inside_complex_key | round_trip.node.value": {
     "disagreements": [
       "D14"
@@ -1636,15 +1600,6 @@
     "outcome": "('seq', (('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),)),))",
     "expected_digest": "5870ca81e94efd88",
     "expected": "('seq', (('map', ((('tuple', (('tag', '!up', ('str', 'foo')),)), ('int', 1)),)),))"
-  },
-  "passthrough_tag | curated:tagged_inside_complex_key | secrets": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "bc2822c4098fae86",
-    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
-    "expected_digest": "d85adcbe863240de",
-    "expected": "('map', ((('tuple', (('tag', '!up', ('str', 'foo')),)), ('int', 1)),))"
   },
   "passthrough_tag | curated:tagged_inside_complex_key | view.items()": {
     "disagreements": [
@@ -5129,42 +5084,6 @@
     "expected_digest": "1c456adb8e380a85",
     "expected": "('seq', (('map', ((('str', 'a'), ('int', 1)),)), None, ('map', ((('str', 'b'), ('int', 2)),))))"
   },
-  "tag_handler | curated:tagged_inside_complex_key | annotated": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "bc2822c4098fae86",
-    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
-    "expected_digest": "152c97f344af943e",
-    "expected": "('map', ((('tuple', (('str', '!up=foo'),)), ('int', 1)),))"
-  },
-  "tag_handler | curated:tagged_inside_complex_key | annotated_all": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "dd717addfc4e2977",
-    "outcome": "('seq', (('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),)),))",
-    "expected_digest": "a4f3b38abfdb5585",
-    "expected": "('seq', (('map', ((('tuple', (('str', '!up=foo'),)), ('int', 1)),)),))"
-  },
-  "tag_handler | curated:tagged_inside_complex_key | env_var": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "bc2822c4098fae86",
-    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
-    "expected_digest": "152c97f344af943e",
-    "expected": "('map', ((('tuple', (('str', '!up=foo'),)), ('int', 1)),))"
-  },
-  "tag_handler | curated:tagged_inside_complex_key | includes": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "bc2822c4098fae86",
-    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
-    "expected_digest": "152c97f344af943e",
-    "expected": "('map', ((('tuple', (('str', '!up=foo'),)), ('int', 1)),))"
-  },
   "tag_handler | curated:tagged_inside_complex_key | round_trip.node.value": {
     "disagreements": [
       "D14"
@@ -5191,15 +5110,6 @@
     "outcome": "('seq', (('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),)),))",
     "expected_digest": "a4f3b38abfdb5585",
     "expected": "('seq', (('map', ((('tuple', (('str', '!up=foo'),)), ('int', 1)),)),))"
-  },
-  "tag_handler | curated:tagged_inside_complex_key | secrets": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "bc2822c4098fae86",
-    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
-    "expected_digest": "152c97f344af943e",
-    "expected": "('map', ((('tuple', (('str', '!up=foo'),)), ('int', 1)),))"
   },
   "tag_handler | curated:tagged_inside_complex_key | view.items()": {
     "disagreements": [
@@ -6470,42 +6380,6 @@
     "expected_digest": "1c456adb8e380a85",
     "expected": "('seq', (('map', ((('str', 'a'), ('int', 1)),)), None, ('map', ((('str', 'b'), ('int', 2)),))))"
   },
-  "tags_registry | curated:tagged_inside_complex_key | annotated": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "bc2822c4098fae86",
-    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
-    "expected_digest": "ca72373e7abe77ff",
-    "expected": "('map', ((('tuple', (('str', 'FOO'),)), ('int', 1)),))"
-  },
-  "tags_registry | curated:tagged_inside_complex_key | annotated_all": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "dd717addfc4e2977",
-    "outcome": "('seq', (('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),)),))",
-    "expected_digest": "a54e6a084b8053dd",
-    "expected": "('seq', (('map', ((('tuple', (('str', 'FOO'),)), ('int', 1)),)),))"
-  },
-  "tags_registry | curated:tagged_inside_complex_key | env_var": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "bc2822c4098fae86",
-    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
-    "expected_digest": "ca72373e7abe77ff",
-    "expected": "('map', ((('tuple', (('str', 'FOO'),)), ('int', 1)),))"
-  },
-  "tags_registry | curated:tagged_inside_complex_key | includes": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "bc2822c4098fae86",
-    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
-    "expected_digest": "ca72373e7abe77ff",
-    "expected": "('map', ((('tuple', (('str', 'FOO'),)), ('int', 1)),))"
-  },
   "tags_registry | curated:tagged_inside_complex_key | round_trip.node.value": {
     "disagreements": [
       "D14"
@@ -6532,15 +6406,6 @@
     "outcome": "('seq', (('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),)),))",
     "expected_digest": "a54e6a084b8053dd",
     "expected": "('seq', (('map', ((('tuple', (('str', 'FOO'),)), ('int', 1)),)),))"
-  },
-  "tags_registry | curated:tagged_inside_complex_key | secrets": {
-    "disagreements": [
-      "D3"
-    ],
-    "digest": "bc2822c4098fae86",
-    "outcome": "('map', ((('tuple', (('str', 'foo'),)), ('int', 1)),))",
-    "expected_digest": "ca72373e7abe77ff",
-    "expected": "('map', ((('tuple', (('str', 'FOO'),)), ('int', 1)),))"
   },
   "tags_registry | curated:tagged_inside_complex_key | view.items()": {
     "disagreements": [

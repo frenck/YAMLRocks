@@ -55,10 +55,19 @@ impl<'a> KeyIdentity<'a> {
     /// How the mapping key `node` reads under `reading`, the way the value
     /// conversion behind `to_dict()` reads it. `None` for a collection or an
     /// alias, which has no identity of its own here.
+    ///
+    /// No handler runs on the keys of a round-trip document, so numbers fold
+    /// the way the `dict` folds them.
     pub(crate) fn read(node: &'a YamlNode, reading: Reading) -> Option<Self> {
-        // No handler runs on a round-trip or composed key (D3 and D14 in the
-        // audit plan), so its numbers always fold the way the `dict` does.
-        let equality = KeyEquality::Python;
+        Self::read_as(node, reading, KeyEquality::Python)
+    }
+
+    /// [`read`](Self::read), with numbers comparing by `equality`.
+    pub(crate) fn read_as(
+        node: &'a YamlNode,
+        reading: Reading,
+        equality: KeyEquality,
+    ) -> Option<Self> {
         let tag = node.resolved_tag();
         let scalar = match &node.kind {
             YamlNodeKind::Scalar(text, style) => {

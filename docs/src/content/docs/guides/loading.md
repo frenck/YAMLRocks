@@ -323,10 +323,6 @@ mapping that merges what a handler returned compares its keys after the
 handlers ran, the way a Python `dict` compares them, since by then they are
 Python values.
 
-On `OPT_ANNOTATED` and include loads, a handler does not run inside a
-collection key. There the content under a handled tag still compares the
-Python way, so `!t [1]` and `!t [1.0]` are one key and repeat.
-
 ## Long keys
 
 An implicit key, the everyday `key: value` form, can be at most 1024 characters
@@ -413,8 +409,10 @@ produce the same key.
 
 A tag nothing handles changes nothing either: `!pair [a, b]: paired` gives the
 same `("a", "b")` key. That holds as long as no handler is registered for the
-tag: with one, the key is whatever the handler makes of it, and the paths do
-not all agree on that.
+tag: with one, the key is whatever the handler makes of it, also for a tag
+deeper inside the key. A handler has to return something hashable there, or the
+load raises a `YAMLRocksDecodeError`. A `<<` inside a collection key does not
+merge, so a handler sees it as an ordinary key.
 
 :::note[More compliant than PyYAML]
 PyYAML's `SafeLoader` rejects a complex key with `found unhashable key`, which is a

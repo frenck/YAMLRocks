@@ -120,6 +120,9 @@ struct Scratch<'tree> {
     /// The entries the merges of the document still may copy (see
     /// [`merged_mapping`]).
     merge_copies_left: usize,
+    /// Whether this converts what a tag handler gets inside a collection key,
+    /// whose nesting is measured already (see [`value_to_hashable_key`]).
+    in_key: bool,
 }
 
 impl Scratch<'_> {
@@ -132,6 +135,7 @@ impl Scratch<'_> {
             // plain scalars never needs it.
             items: Vec::new(),
             merge_copies_left: crate::decode::MAX_NODES,
+            in_key: false,
         }
     }
 
@@ -292,11 +296,13 @@ fn other_key<'tree>(
         // convert it to its hashable counterpart (a sequence becomes a tuple,
         // a mapping a tuple of pairs). So is one under a custom tag, unless a
         // tag handler turns it into something else.
-        Value::Sequence(_) | Value::Mapping(_) => value_to_hashable_key(py, key, tags),
+        Value::Sequence(_) | Value::Mapping(_) => {
+            value_to_hashable_key(py, key, tags, scratch.in_key)
+        }
         Value::Tagged(_, inner)
             if matches!(inner.resolved(), Value::Sequence(_) | Value::Mapping(_)) =>
         {
-            value_to_hashable_key(py, key, tags)
+            value_to_hashable_key(py, key, tags, scratch.in_key)
         }
         other => value_to_python_cached(py, other, tags, scratch, depth + 1),
     }
@@ -503,7 +509,7 @@ fn dict_insert_error(py: Python<'_>) -> PyErr {
 /// the original kept as its cause. Anything else, such as a `KeyboardInterrupt`
 /// or a `MemoryError` raised from a key's `__hash__` or `__eq__`, says nothing
 /// about the document and propagates unchanged.
-fn unhashable_key_error(py: Python<'_>, original: PyErr) -> PyErr {
+pub(crate) fn unhashable_key_error(py: Python<'_>, original: PyErr) -> PyErr {
     if !original.is_instance_of::<PyTypeError>(py) {
         return original;
     }
@@ -531,45 +537,59 @@ fn unhashable_key_error(py: Python<'_>, original: PyErr) -> PyErr {
 /// hashes a tuple by recursing into it, so a key nested past
 /// [`crate::parser::MAX_DEPTH`] raises the error the parser raises for
 /// nesting that deep. The value tree has no positions, so it says no where.
+/// That goes for what a tag handler gets too, as it can return a tuple at every
+/// level. A key is measured whole, so one inside it (`in_key`) is not again.
 fn value_to_hashable_key(
     py: Python<'_>,
     value: &Value<'_>,
     tags: TagPolicy<'_, '_>,
+    in_key: bool,
 ) -> PyResult<Py<PyAny>> {
-    value_to_hashable_key_at(py, value, tags, 1)
-}
-
-/// [`value_to_hashable_key`] for `value` at `depth` levels into the key (the
-/// key itself is level 1). A level is a YAML level, as the parser counts it.
-fn value_to_hashable_key_at(
-    py: Python<'_>,
-    value: &Value<'_>,
-    tags: TagPolicy<'_, '_>,
-    depth: usize,
-) -> PyResult<Py<PyAny>> {
-    if depth > crate::parser::MAX_DEPTH {
+    if !in_key && nests_deeper_than(value, crate::parser::MAX_DEPTH) {
         return Err(crate::ffi::errors::YAMLRocksParseError::new_err(format!(
             "maximum nesting depth ({}) exceeded",
             crate::parser::MAX_DEPTH
         )));
     }
 
-    // Complex keys are rare, so unlike the value conversion above this guards
-    // every level.
-    crate::stack::guard(|| value_to_hashable_key_inner(py, value, tags, depth))
+    key_part(py, value, tags)
 }
 
-fn value_to_hashable_key_inner(
+/// Whether `value` nests more than `levels` levels, itself included, with its
+/// aliases written out. A level is a YAML level, as the parser counts it: an
+/// alias and a tag are none of their own.
+fn nests_deeper_than(value: &Value<'_>, levels: usize) -> bool {
+    if levels == 0 {
+        return true;
+    }
+
+    crate::stack::guard(|| match value.resolved() {
+        Value::Sequence(items) => items.iter().any(|item| nests_deeper_than(item, levels - 1)),
+        Value::Mapping(pairs) => pairs.iter().any(|(key, value)| {
+            nests_deeper_than(key, levels - 1) || nests_deeper_than(value, levels - 1)
+        }),
+        Value::Tagged(_, inner) => nests_deeper_than(inner, levels),
+        _ => false,
+    })
+}
+
+/// [`value_to_hashable_key`] for a part of a key that is measured.
+fn key_part(py: Python<'_>, value: &Value<'_>, tags: TagPolicy<'_, '_>) -> PyResult<Py<PyAny>> {
+    // Complex keys are rare, so unlike the value conversion above this guards
+    // every level.
+    crate::stack::guard(|| key_part_inner(py, value, tags))
+}
+
+fn key_part_inner(
     py: Python<'_>,
     value: &Value<'_>,
     tags: TagPolicy<'_, '_>,
-    depth: usize,
 ) -> PyResult<Py<PyAny>> {
     let obj = match value.resolved() {
         Value::Sequence(items) => {
             let elems = items
                 .iter()
-                .map(|item| value_to_hashable_key_at(py, item, tags, depth + 1))
+                .map(|item| key_part(py, item, tags))
                 .collect::<PyResult<Vec<_>>>()?;
             PyTuple::new(py, elems)?.into_any().unbind()
         }
@@ -577,18 +597,19 @@ fn value_to_hashable_key_inner(
             let entries = pairs
                 .iter()
                 .map(|(k, v)| {
-                    let key = value_to_hashable_key_at(py, k, tags, depth + 1)?;
-                    let val = value_to_hashable_key_at(py, v, tags, depth + 1)?;
+                    let key = key_part(py, k, tags)?;
+                    let val = key_part(py, v, tags)?;
                     Ok(PyTuple::new(py, [key, val])?.into_any().unbind())
                 })
                 .collect::<PyResult<Vec<Py<PyAny>>>>()?;
             PyTuple::new(py, entries.iter())?.into_any().unbind()
         }
-        // A tag is no level of its own.
-        Value::Tagged(tag, inner) if !tags.handles(tag)? => {
-            value_to_hashable_key_at(py, inner, tags, depth)?
+        Value::Tagged(tag, inner) if !tags.handles(tag)? => key_part(py, inner, tags)?,
+        other => {
+            let mut scratch = Scratch::new();
+            scratch.in_key = true;
+            value_to_python_cached(py, other, tags, &mut scratch, 0)?
         }
-        other => value_to_python_with(py, other, tags)?,
     };
     Ok(obj)
 }

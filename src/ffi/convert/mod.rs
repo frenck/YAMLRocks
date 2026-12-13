@@ -26,7 +26,7 @@ mod encode;
 pub(crate) mod merge;
 
 pub use annotate::{annotate_node, node_to_python_with_tags};
-pub(crate) use decode::{resolve_tagged, timestamp_to_py};
+pub(crate) use decode::{resolve_tagged, timestamp_to_py, unhashable_key_error};
 pub use decode::{value_to_python_stream, value_to_python_with};
 pub use encode::python_to_value;
 pub(crate) use encode::{

@@ -787,14 +787,13 @@ def _unhashable_key_text() -> str:
 def test_an_unhashable_key_next_to_a_merge_raises_as_the_dict_does(
     merge, path, tmp_path
 ):
-    """A handler's unhashable key raises what the `dict` raises for it, after leftovers too."""
+    """A handler's unhashable key is a decode error caused by what the `dict` raises, after leftovers too."""
     tags = {**TAGS, "!u": lambda _: []}
 
-    with pytest.raises((TypeError, yamlrocks.YAMLRocksDecodeError)) as error:
+    with pytest.raises(yamlrocks.YAMLRocksDecodeError) as error:
         _read(path, f"{{{merge}, !u k: 1}}", tmp_path, tags=tags)
 
-    raised = error.value.__cause__ or error.value
-    assert str(raised) == _unhashable_key_text()
+    assert str(error.value.__cause__) == _unhashable_key_text()
 
 
 class _MeddlingKey:

@@ -503,7 +503,7 @@ fn dict_insert_error(py: Python<'_>) -> PyErr {
 /// the original kept as its cause. Anything else, such as a `KeyboardInterrupt`
 /// or a `MemoryError` raised from a key's `__hash__` or `__eq__`, says nothing
 /// about the document and propagates unchanged.
-fn unhashable_key_error(py: Python<'_>, original: PyErr) -> PyErr {
+pub(crate) fn unhashable_key_error(py: Python<'_>, original: PyErr) -> PyErr {
     if !original.is_instance_of::<PyTypeError>(py) {
         return original;
     }

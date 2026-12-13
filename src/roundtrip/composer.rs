@@ -617,9 +617,13 @@ struct KeySigner<'tree> {
     /// transparent to a key's identity.
     handled: HandledTags<'tree>,
     signatures: KeySignatures<'tree>,
+    /// How the scalars being signed compare: by type and value inside a node
+    /// under a handled tag, as Python compares them anywhere else.
+    equality: KeyEquality,
     /// The signature of every collection signed so far, and of every node an
-    /// alias led to, by its address.
-    signed: HashMap<*const YamlNode, KeySignature>,
+    /// alias led to, by its address and how it compares: a mapping inside a
+    /// key under a handled tag checks its own keys the way its `dict` does.
+    signed: HashMap<(*const YamlNode, KeyEquality), KeySignature>,
     /// The document whose keys are being signed. Anchors never reach across
     /// a document boundary, so its aliases resolve against it alone.
     document: Option<&'tree YamlNode>,
@@ -641,6 +645,7 @@ impl<'tree> KeySigner<'tree> {
             resolve_timestamps,
             handled,
             signatures: KeySignatures::default(),
+            equality: KeyEquality::Python,
             signed: HashMap::new(),
             document: None,
             anchors: None,
@@ -691,20 +696,49 @@ impl<'tree> KeySigner<'tree> {
 
     /// The signature of `node`, a mapping key or part of one.
     ///
-    /// It compares the way Python does, also under a tag a handler resolves.
-    /// The fast decoder compares what is under one by type, since its handler
-    /// runs on it as written. The paths this check serves run no handler
-    /// inside a collection key (D3 in the audit plan), so there the `dict`
-    /// folds it, and comparing by type would let a repeat lose a value
-    /// silently. Once D3 is fixed, sign what a handled tag tags with
-    /// [`KeyEquality::SameType`] here too.
+    /// It compares the way Python does, except under a tag a handler resolves:
+    /// the handler runs on what is in there as written, so that compares by
+    /// type, as it does for the fast decoder.
     fn signature(&mut self, node: &'tree YamlNode) -> KeySignature {
-        let address: *const YamlNode = node;
-        if let Some(&signature) = self.signed.get(&address) {
+        if matches!(node.kind, YamlNodeKind::Alias(_)) {
+            if let Some(target) = self.alias_target(node) {
+                return self.target_signature(target);
+            }
+        }
+        let memo = (std::ptr::from_ref(node), self.equality);
+        if let Some(&signature) = self.signed.get(&memo) {
             return signature;
         }
 
-        let untagged = match &node.kind {
+        // A custom tag nothing handles is dropped from the value, so it is not
+        // part of the key: `!t a` repeats `a`. A handled one is, since the
+        // handler decides what the key becomes: `!a 5` and `!b 5` are two
+        // keys, as they are for the fast decoder.
+        let signature = match self.handled_tag(node) {
+            Some(tag) => {
+                let outer = std::mem::replace(&mut self.equality, KeyEquality::SameType);
+                let untagged = self.untagged_signature(node);
+                self.equality = outer;
+                self.signatures
+                    .collection(Collection::Tagged(tag.to_owned(), untagged))
+            }
+            None => self.untagged_signature(node),
+        };
+
+        // The rest are cheap to sign again, and most keys are scalars, so only
+        // collections are remembered.
+        if matches!(
+            node.kind,
+            YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_)
+        ) {
+            self.signed.insert(memo, signature);
+        }
+        signature
+    }
+
+    /// The signature of `node` without its tag.
+    fn untagged_signature(&mut self, node: &'tree YamlNode) -> KeySignature {
+        match &node.kind {
             // A key can be as deep as the document, so grow the native stack on
             // the way down. See [`crate::stack`].
             YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
@@ -717,17 +751,14 @@ impl<'tree> KeySigner<'tree> {
                     .flat_map(|(key, value)| [key, value])
                     .map(|node| self.signature(node))
                     .collect();
-                self.signatures
-                    .mapping(keys_and_values, KeyEquality::Python)
+                self.signatures.mapping(keys_and_values, self.equality)
             }),
-            // The rest are cheap to sign again, and most keys are scalars, so
-            // only collections are remembered.
             YamlNodeKind::Scalar(..) | YamlNodeKind::Null => {
                 let reading = Reading {
                     schema: self.schema,
                     resolve_timestamps: self.resolve_timestamps,
                 };
-                let scalar = match KeyIdentity::read(node, reading) {
+                let scalar = match KeyIdentity::read_as(node, reading, self.equality) {
                     Some(KeyIdentity::Scalar(scalar)) => scalar,
                     // A merge directive is exempt from the check as a key of
                     // its own (see [`KeySigner::is_merge_directive`]). Inside
@@ -735,24 +766,14 @@ impl<'tree> KeySigner<'tree> {
                     Some(KeyIdentity::Merge) => ScalarKey::Str("<<".into()),
                     None => unreachable!("a scalar or an empty node always reads as a key"),
                 };
-                let untagged = self.signatures.scalar(scalar);
-                return self.tagged(node, untagged);
+                self.signatures.scalar(scalar)
             }
+            // An alias with nothing to resolve to only repeats itself. The
+            // parser rejects one, so this is a tree built some other way.
             YamlNodeKind::Alias(name) => {
-                if let Some(target) = self.alias_target(node) {
-                    return self.target_signature(target);
-                }
-
-                // An alias with nothing to resolve to only repeats itself. The
-                // parser rejects one, so this is a tree built some other way.
-                let untagged = self.signatures.collection(Collection::Alias(name.clone()));
-                return self.tagged(node, untagged);
+                self.signatures.collection(Collection::Alias(name.clone()))
             }
-        };
-
-        let signature = self.tagged(node, untagged);
-        self.signed.insert(address, signature);
-        signature
+        }
     }
 
     /// The signature of `target`, the node an alias refers to.
@@ -763,13 +784,13 @@ impl<'tree> KeySigner<'tree> {
     /// however many aliases name it, and aliases nested in aliases (an alias
     /// bomb) cost one signature per definition, never their expansion.
     fn target_signature(&mut self, target: &'tree YamlNode) -> KeySignature {
-        let address: *const YamlNode = target;
-        if let Some(&signature) = self.signed.get(&address) {
+        let memo = (std::ptr::from_ref(target), self.equality);
+        if let Some(&signature) = self.signed.get(&memo) {
             return signature;
         }
 
         let signature = self.signature(target);
-        self.signed.insert(address, signature);
+        self.signed.insert(memo, signature);
         signature
     }
 
@@ -777,20 +798,6 @@ impl<'tree> KeySigner<'tree> {
     fn handled_tag<'node>(&self, node: &'node YamlNode) -> Option<&'node str> {
         node.resolved_tag()
             .filter(|tag| crate::decode::is_custom_tag(tag) && self.handled.handles(tag))
-    }
-
-    /// `untagged`, the signature of `node`'s value, with its custom tag.
-    fn tagged(&mut self, node: &YamlNode, untagged: KeySignature) -> KeySignature {
-        // A custom tag nothing handles is dropped from the value, so it is not
-        // part of the key: `!t a` repeats `a`. A handled one is, since the
-        // handler decides what the key becomes: `!a 5` and `!b 5` are two
-        // keys, as they are for the fast decoder.
-        match self.handled_tag(node) {
-            Some(tag) => self
-                .signatures
-                .collection(Collection::Tagged(tag.to_owned(), untagged)),
-            None => untagged,
-        }
     }
 }
 

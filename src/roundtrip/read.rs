@@ -22,7 +22,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyList, PyString, PyTuple};
 
 use crate::ffi::convert::merge::{merge_size, DictTree};
-use crate::ffi::convert::{resolve_tagged, TagPolicy};
+use crate::ffi::convert::{resolve_tagged, unhashable_key_error, TagPolicy};
 use crate::merge_plan::Merge;
 use crate::resolver::timestamp::Timestamp;
 use crate::resolver::{ResolvedValue, Schema};
@@ -35,8 +35,10 @@ use crate::scanner::{ScalarStyle, Span};
 /// for the anchored node. Sharing this across a whole-document walk makes
 /// every `*alias` resolve to the *same* Python object as its `&anchor`, matching
 /// PyYAML (so `d['base'] is d['ref']`), instead of an independent copy. Keyed by
-/// definition rather than name, because a redefined name has several.
-pub(crate) type ObjectCache = HashMap<DefinitionId, Py<PyAny>>;
+/// definition rather than name, because a redefined name has several, and by
+/// whether it is a collection read inside a key: a `<<` merges in a value and
+/// not in a key, so there one definition can be two different mappings.
+pub(crate) type ObjectCache = HashMap<(DefinitionId, bool), Py<PyAny>>;
 
 /// What a read builds for each node: its containers, and the object a scalar
 /// becomes. Everything else about a read (aliases, merges, keys, tag handlers)
@@ -121,7 +123,7 @@ impl Sink for Plain {
 ///
 /// Two exceptions. A collection read as a mapping key becomes a `tuple`, built
 /// in full, never the `list` or `dict` its aliases in value position share
-/// (see [`NodeReader::plain_key`]). And a [`Scalar::Unshared`] definition is
+/// (see [`NodeReader::key`]). And a [`Scalar::Unshared`] definition is
 /// not recorded, so it shares its aliases' object only when one of them was
 /// read first.
 pub(crate) struct NodeReader<'r, 'a, 'py, S> {
@@ -135,11 +137,13 @@ pub(crate) struct NodeReader<'r, 'a, 'py, S> {
     /// budget too.
     anchors: &'r AnchorMap<'a>,
     /// The load's tag handlers, or `None` for a read of a document's own data
-    /// (`to_dict()`, the views): no tag goes to a handler there, and every key
-    /// reads as [`NodeReader::plain_key`] reads it.
+    /// (`to_dict()`, the views): no tag goes to a handler there.
     tags: Option<TagPolicy<'r, 'py>>,
     /// The object of each definition converted so far.
     cache: &'r mut ObjectCache,
+    /// Whether this reads what a tag handler gets inside a collection key,
+    /// where a `<<` stays an ordinary key (see [`NodeReader::key`]).
+    in_key: bool,
 }
 
 /// An entry of a mapping, as [`NodeReader::entries`] lists it.
@@ -176,6 +180,7 @@ impl<'r, 'a, 'py> NodeReader<'r, 'a, 'py, Plain> {
             anchors,
             tags: None,
             cache,
+            in_key: false,
         }
     }
 
@@ -230,82 +235,6 @@ impl<'r, 'a, 'py> NodeReader<'r, 'a, 'py, Plain> {
 
         Err(alias_bomb_error(self.py, at.span))
     }
-
-    /// Convert a mapping-key node to a Python object that can actually index a
-    /// `dict`. A collection key (a sequence or mapping, which YAML permits) is
-    /// unhashable as a Python `list`/`dict`, so it is rendered as its hashable
-    /// counterpart: a sequence becomes a `tuple`, and a mapping a `tuple` of
-    /// `(key, value)` tuples (order-preserving and round-trip-stable),
-    /// recursively. This mirrors the fast path's `value_to_hashable_key`, so
-    /// both paths produce the same key. Scalar keys read as any scalar does.
-    ///
-    /// A tuple is built in full: unlike a value, a key cannot share what aliases
-    /// repeat in it, as Python hashes a tuple by going through all of it. So a
-    /// collection key with aliases in it is charged to the read's copy budget
-    /// first, as the fast path charges the copy it makes, and a key that aliases
-    /// repeat past it raises the alias bomb error. Aliases can also nest a key
-    /// deeper than anything the parser reads, and Python hashes a tuple by
-    /// recursing into it, so a key nested past [`crate::parser::MAX_DEPTH`]
-    /// raises the error `loads()` raises for nesting that deep.
-    pub(crate) fn plain_key(&mut self, node: &YamlNode) -> PyResult<Py<PyAny>> {
-        // A scalar key copies nothing.
-        if key_is_collection(node, self.anchors) {
-            let copied = aliased_key_size(node, self.anchors);
-            if !self.anchors.spend_on_copies(copied) {
-                return Err(alias_bomb_error(self.py, node.span));
-            }
-        }
-
-        self.key_part(node, node.span, 1)
-    }
-
-    /// [`plain_key`](Self::plain_key), once the key at the span `at` is paid
-    /// for, for `node` at `depth` levels into it (the key itself is level 1).
-    /// A level is a YAML level, as the parser counts it.
-    fn key_part(&mut self, node: &YamlNode, at: Span, depth: usize) -> PyResult<Py<PyAny>> {
-        if depth > crate::parser::MAX_DEPTH {
-            return Err(crate::ffi::errors::parse_error(
-                self.py,
-                &crate::parser::nesting_too_deep(at),
-                None,
-            ));
-        }
-
-        let py = self.py;
-        match &node.kind {
-            // A `*alias` key resolves to its definition, then becomes hashable
-            // like any other key. The key was measured before this started, so a
-            // cycle cannot get here: it measures past every budget.
-            YamlNodeKind::Alias(_) => match self.anchors.definition(node) {
-                Some(target) => self.key_part(target, at, depth),
-                None => Ok(py.None()),
-            },
-            // Grow the native stack on demand: a collection key nests as deep as
-            // the input does. See [`crate::stack`].
-            YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
-                let elements = items
-                    .iter()
-                    .map(|item| self.key_part(item, at, depth + 1))
-                    .collect::<PyResult<Vec<_>>>()?;
-                Ok(PyTuple::new(py, elements)?.into_any().unbind())
-            }),
-            YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
-                let entries = pairs
-                    .iter()
-                    .map(|(key, value)| {
-                        let entry_key = self.key_part(key, at, depth + 1)?;
-                        let entry_value = self.key_part(value, at, depth + 1)?;
-                        Ok(PyTuple::new(py, [entry_key, entry_value])?
-                            .into_any()
-                            .unbind())
-                    })
-                    .collect::<PyResult<Vec<_>>>()?;
-                Ok(PyTuple::new(py, entries)?.into_any().unbind())
-            }),
-            // A scalar (or null) key is hashable already.
-            _ => self.read(node),
-        }
-    }
 }
 
 impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
@@ -329,6 +258,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             anchors,
             tags: Some(tags),
             cache,
+            in_key: false,
         }
     }
 
@@ -354,7 +284,8 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             else {
                 return Ok(py.None());
             };
-            if let Some(obj) = self.cache.get(&definition) {
+            let slot = (definition, self.in_key && is_collection(target));
+            if let Some(obj) = self.cache.get(&slot) {
                 return Ok(obj.clone_ref(py));
             }
 
@@ -364,14 +295,16 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             // Not every definition records itself (see `Scalar::Unshared`),
             // so record it here as well, or every alias of it would make an
             // object of its own.
-            self.cache.insert(definition, obj.clone_ref(py));
+            self.cache.insert(slot, obj.clone_ref(py));
             return Ok(obj);
         }
 
         // A definition an alias already converted (a key anchored after the value
         // that refers to it) is that same object, not a second one.
-        let definition = anchors.definition_of(node);
-        if let Some(obj) = definition.and_then(|id| self.cache.get(&id)) {
+        let slot = anchors
+            .definition_of(node)
+            .map(|definition| (definition, self.in_key && is_collection(node)));
+        if let Some(obj) = slot.and_then(|slot| self.cache.get(&slot)) {
             return Ok(obj.clone_ref(py));
         }
 
@@ -414,8 +347,8 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             None => obj,
         };
         // Record this anchor's object so a later alias yields the same instance.
-        if let Some(definition) = definition {
-            self.cache.insert(definition, obj.clone_ref(py));
+        if let Some(slot) = slot {
+            self.cache.insert(slot, obj.clone_ref(py));
         }
         Ok(obj)
     }
@@ -429,7 +362,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
         let anchors = self.anchors;
         let dict = self.sink.mapping(py, node)?;
 
-        if !mapping_has_merge_key(pairs, anchors) {
+        if self.in_key || !mapping_has_merge_key(pairs, anchors) {
             // A read of a document's own data converts a key before its
             // value, the order `to_dict()` has always read a mapping without
             // `<<` in. It decides which of a failing key and value raises.
@@ -440,7 +373,8 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             } else {
                 for (key, value) in pairs {
                     let value = self.read(value)?;
-                    dict.set_item(self.key(key)?, value)?;
+                    dict.set_item(self.key(key)?, value)
+                        .map_err(|error| unhashable_key_error(py, error))?;
                 }
             }
             return Ok(dict.into_any().unbind());
@@ -470,12 +404,13 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
         let mut merge = Merge::new(&mut tree);
         for (key, value) in pairs {
             let py_value = self.read(value)?.into_bound(py);
-            if is_ast_merge_key(key, anchors) {
+            let merged = if is_ast_merge_key(key, anchors) {
                 self.charge_merge(value, &py_value)?;
-                merge.merge(py_value, || Ok(self.key(key)?.into_bound(py)))?;
+                merge.merge(py_value, || Ok(self.key(key)?.into_bound(py)))
             } else {
-                merge.write(self.key(key)?.into_bound(py), py_value)?;
-            }
+                merge.write(self.key(key)?.into_bound(py), py_value)
+            };
+            merged.map_err(|error| unhashable_key_error(py, error))?;
         }
         Ok(tree.0.into_any().unbind())
     }
@@ -505,39 +440,115 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
         Err(alias_bomb_error(self.py, at.span))
     }
 
-    /// The mapping key `key` as Python.
+    /// Convert a mapping-key node to a Python object that can actually index a
+    /// `dict`. A scalar key reads as the scalar does as a value: a tag handler
+    /// runs on it, and an annotated key carries where it was written (still
+    /// hashable, and equal to the plain key, as the annotated scalars subclass
+    /// `str`, `int` and `float`).
     ///
-    /// A read of a document's own data reads every key as
-    /// [`plain_key`](NodeReader::plain_key) does, sharing the read's objects.
-    /// A load with tag handlers reads a scalar key as it reads a value, so a
-    /// handler runs on it and an annotated key carries where it was written
-    /// (still hashable, and equal to the plain key, as the annotated scalars
-    /// subclass `str`, `int` and `float`). A collection key cannot be an
-    /// unhashable container, so it reads as a plain key there too, with a cache
-    /// of its own: a plain object must not stand in for a definition that is
-    /// annotated or handed to a tag handler elsewhere.
-    fn key(&mut self, key: &YamlNode) -> PyResult<Py<PyAny>> {
-        // A plain key reads its scalars as a data read does (plain, no tag
-        // handlers), so it goes through one; the two plain cases differ only
-        // in the cache it shares.
-        let mut own_cache;
-        let cache = if self.tags.is_none() {
-            &mut *self.cache
-        } else if key_is_collection(key, self.anchors) {
-            own_cache = ObjectCache::new();
-            &mut own_cache
-        } else {
-            return self.read(key);
-        };
+    /// A collection key (a sequence or mapping, which YAML permits) is
+    /// unhashable as a Python `list`/`dict`, so it is rendered as its hashable
+    /// counterpart: a sequence becomes a `tuple`, and a mapping a `tuple` of
+    /// `(key, value)` tuples (order-preserving and round-trip-stable),
+    /// recursively. This mirrors the fast path's `value_to_hashable_key`, so
+    /// both paths produce the same key. What a tag handler resolves in there,
+    /// the key itself included, is whatever the handler makes of it. A `<<`
+    /// inside a collection key does not merge, also not in what a handler gets.
+    ///
+    /// A tuple is built in full: unlike a value, a key cannot share what aliases
+    /// repeat in it, as Python hashes a tuple by going through all of it. So a
+    /// collection key with aliases in it is charged to the read's copy budget
+    /// first, as the fast path charges the copy it makes, and a key that aliases
+    /// repeat past it raises the alias bomb error. Aliases can also nest a key
+    /// deeper than anything the parser reads, and Python hashes a tuple by
+    /// recursing into it, so a key nested past [`crate::parser::MAX_DEPTH`]
+    /// raises the error `loads()` raises for nesting that deep.
+    pub(crate) fn key(&mut self, node: &YamlNode) -> PyResult<Py<PyAny>> {
+        // A scalar key copies nothing.
+        if !key_is_collection(node, self.anchors) {
+            return self.read(node);
+        }
 
-        NodeReader::data(
-            self.py,
-            self.schema,
-            self.resolve_timestamps,
-            self.anchors,
-            cache,
-        )
-        .plain_key(key)
+        let copied = aliased_key_size(node, self.anchors);
+        if !self.anchors.spend_on_copies(copied) {
+            return Err(alias_bomb_error(self.py, node.span));
+        }
+        self.key_part(node, node.span, 1, &mut ObjectCache::new())
+    }
+
+    /// [`key`](Self::key), once the collection key at the span `at` is paid
+    /// for, for `node` at `depth` levels into it (the key itself is level 1).
+    /// A level is a YAML level, as the parser counts it.
+    ///
+    /// `plain` shares the objects of the key's plain scalars within the key. A
+    /// load with tag handlers keeps them out of its own cache: a plain object
+    /// must not stand in for a definition that is annotated elsewhere.
+    fn key_part(
+        &mut self,
+        node: &YamlNode,
+        at: Span,
+        depth: usize,
+        plain: &mut ObjectCache,
+    ) -> PyResult<Py<PyAny>> {
+        if depth > crate::parser::MAX_DEPTH {
+            return Err(crate::ffi::errors::parse_error(
+                self.py,
+                &crate::parser::nesting_too_deep(at),
+                None,
+            ));
+        }
+
+        let py = self.py;
+
+        if has_handled_tag(node, self.tags)? {
+            let outer = std::mem::replace(&mut self.in_key, true);
+            let handled = self.read(node);
+            self.in_key = outer;
+            return handled;
+        }
+
+        match &node.kind {
+            // A `*alias` key resolves to its definition, then becomes hashable
+            // like any other key. The key was measured before this started, so a
+            // cycle cannot get here: it measures past every budget.
+            YamlNodeKind::Alias(_) => match self.anchors.definition(node) {
+                Some(target) => self.key_part(target, at, depth, plain),
+                None => Ok(py.None()),
+            },
+            // Grow the native stack on demand: a collection key nests as deep as
+            // the input does. See [`crate::stack`].
+            YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
+                let elements = items
+                    .iter()
+                    .map(|item| self.key_part(item, at, depth + 1, plain))
+                    .collect::<PyResult<Vec<_>>>()?;
+                Ok(PyTuple::new(py, elements)?.into_any().unbind())
+            }),
+            YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
+                let entries = pairs
+                    .iter()
+                    .map(|(key, value)| {
+                        let entry_key = self.key_part(key, at, depth + 1, plain)?;
+                        let entry_value = self.key_part(value, at, depth + 1, plain)?;
+                        Ok(PyTuple::new(py, [entry_key, entry_value])?
+                            .into_any()
+                            .unbind())
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                Ok(PyTuple::new(py, entries)?.into_any().unbind())
+            }),
+            // A scalar (or null) is hashable already, and plain inside a tuple
+            // on every load.
+            _ if self.tags.is_none() => self.read(node),
+            _ => NodeReader::data(
+                py,
+                self.schema,
+                self.resolve_timestamps,
+                self.anchors,
+                plain,
+            )
+            .read(node),
+        }
     }
 }
 
@@ -569,7 +580,7 @@ pub(crate) fn node_to_python_cached(
 }
 
 /// The mapping key `node` as `to_dict()` keys a `dict` with it (see
-/// [`NodeReader::plain_key`]), sharing the objects of definitions with the
+/// [`NodeReader::key`]), sharing the objects of definitions with the
 /// other reads that use `cache`.
 pub(crate) fn node_to_python_key(
     py: Python<'_>,
@@ -579,7 +590,7 @@ pub(crate) fn node_to_python_key(
     anchors: &AnchorMap<'_>,
     cache: &mut ObjectCache,
 ) -> PyResult<Py<PyAny>> {
-    NodeReader::data(py, schema, resolve_timestamps, anchors, cache).plain_key(node)
+    NodeReader::data(py, schema, resolve_timestamps, anchors, cache).key(node)
 }
 
 /// Hand a custom-tagged node's object to the load's tag handlers (see
@@ -600,20 +611,31 @@ fn apply_tag_policy(
     resolve_tagged(py, tag, obj, tags)
 }
 
+/// Whether `node` carries a custom tag the load's `tags` handle. No tag is
+/// handled on a read of a document's own data, which has none.
+fn has_handled_tag(node: &YamlNode, tags: Option<TagPolicy<'_, '_>>) -> PyResult<bool> {
+    match (tags, node.resolved_tag()) {
+        (Some(tags), Some(tag)) if crate::decode::is_custom_tag(tag) => tags.handles(tag),
+        _ => Ok(false),
+    }
+}
+
 /// Whether a mapping-key node is (or, for an alias, resolves to) a collection.
 /// Such a key is unhashable as a plain Python container and must be read as
-/// a [`plain_key`](NodeReader::plain_key), as a tuple.
+/// a [`key`](NodeReader::key), as a tuple.
 pub(crate) fn key_is_collection(node: &YamlNode, anchors: &AnchorMap<'_>) -> bool {
     match &node.kind {
-        YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_) => true,
-        YamlNodeKind::Alias(_) => anchors.definition(node).is_some_and(|definition| {
-            matches!(
-                definition.kind,
-                YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_)
-            )
-        }),
-        _ => false,
+        YamlNodeKind::Alias(_) => anchors.definition(node).is_some_and(is_collection),
+        _ => is_collection(node),
     }
+}
+
+/// Whether `node` itself is a sequence or mapping.
+fn is_collection(node: &YamlNode) -> bool {
+    matches!(
+        node.kind,
+        YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_)
+    )
 }
 
 /// The nodes the aliases in the key `node` bring in, as written out. What is
@@ -649,10 +671,8 @@ fn aliased_merge_size(
     tags: Option<TagPolicy<'_, '_>>,
     sizes: &mut HashMap<*mut pyo3::ffi::PyObject, usize>,
 ) -> PyResult<usize> {
-    if let (Some(tags), Some(tag)) = (tags, node.resolved_tag()) {
-        if crate::decode::is_custom_tag(tag) && tags.handles(tag)? {
-            return Ok(counted_merge_size(value, sizes));
-        }
+    if has_handled_tag(node, tags)? {
+        return Ok(counted_merge_size(value, sizes));
     }
 
     let size = match &node.kind {

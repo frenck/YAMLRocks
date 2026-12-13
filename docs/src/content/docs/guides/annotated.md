@@ -189,7 +189,8 @@ A [complex key](/guides/loading/#complex-keys) (a sequence or mapping used as a
 mapping key) is rendered the same way as on the plain path, a `tuple` (a mapping
 key becomes a `tuple` of its pairs), since a Python `dict` cannot key on an
 unhashable annotated container. Scalar keys are still annotated; only collection
-keys convert.
+keys convert. A [tag handler](/guides/tags/) that runs on or inside such a key does
+get the annotated objects, so it can still tell where they were written.
 
 ### Knowing how a string was written: `__style__`
 

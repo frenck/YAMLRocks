@@ -737,9 +737,8 @@ SUITE_CASES = _valid_suite_cases()
 
 # What each disagreement is, by its D-number in the audit plan. D14 to D16 were
 # found by this net. D11 and D12 are not data differences, so they have no test.
-# D2, D3, D5, D6 and D9 are fixed, and their tests below guard the fixes.
+# D1, D2, D3, D5, D6 and D9 are fixed, and their tests below guard the fixes.
 DISAGREEMENTS: dict[str, str] = {
-    "D1": "OPT_TIMESTAMPS is ignored on annotated, include, secret and env_var loads",
     "D4": "loads copies an alias, the other paths share one object",
     "D7": "schema maxProperties counts the duplicate keys the loaded data folds",
     "D8": "schema checks see source text, not loaded values",
@@ -755,8 +754,6 @@ DISAGREEMENTS: dict[str, str] = {
 
 ALL_OPTIONS = tuple(OPTION_SETS)
 TAG_RESOLUTION_OPTIONS = ("tags_registry", "tag_handler", "passthrough_tag")
-TIMESTAMP_OPTIONS = ("timestamps", "yaml_1_1_timestamps")
-EAGER_PATHS = ("annotated", "annotated_all", "includes", "secrets", "env_var")
 ROUND_TRIP_DOCUMENT_PATHS = (
     "round_trip.to_dict",
     "round_trip_all.to_dict",
@@ -854,16 +851,8 @@ _CURATED_CUSTOM_TAGS = (
     "curated:tagged_keys",
     "curated:tagged_scalars",
 )
-_TIMESTAMP_INPUTS = (
-    "curated:timestamp_key",
-    "curated:timestamps",
-    "suite:M5DY",
-    "suite:RZT7",
-    "suite:UGM3",
-)
 
 KNOWN_DISAGREEMENTS: list[Known] = [
-    Known("D1", EAGER_PATHS, _TIMESTAMP_INPUTS, TIMESTAMP_OPTIONS),
     # Round-trip reads skip tag resolution as a whole, which on the tagged merge
     # source also means they merge through a tag that loads keeps under '<<'
     # (the passthrough object does not merge).
@@ -1167,9 +1156,6 @@ def _ast_load(
     return yamlrocks.loads(source, option=option, include_dir=tmp_path, **kwargs)
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason=f"D1: {DISAGREEMENTS['D1']}"
-)
 @pytest.mark.parametrize("path_name", ["includes", "secrets", "env_var"])
 def test_d1_timestamps_on_config_tag_loads(
     path_name: str, tmp_path: pathlib.Path
@@ -1182,11 +1168,6 @@ def test_d1_timestamps_on_config_tag_loads(
     assert canonical(got) == canonical(expected)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=f"D1: {DISAGREEMENTS['D1']} (annotated: documented, may stay by design)",
-)
 def test_d1_timestamps_on_annotated_loads() -> None:
     """OPT_TIMESTAMPS types a date on an annotated load as on loads."""
     source = "a: 2020-01-01\n"

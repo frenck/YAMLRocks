@@ -126,12 +126,68 @@ def test_round_trip_with_standalone_flag_resolves():
     assert doc.to_yaml() == src
 
 
-def test_annotated_compat_gives_plain_date_without_line():
-    """Annotated mode under compat resolves to a plain date/datetime, which carries
-    no source location (documented)."""
-    data = yamlrocks.loads(b"d: 2024-01-15\n", option=AN | CO)
+@pytest.mark.parametrize("option", [TS, CO], ids=["timestamps", "compat"])
+def test_annotated_gives_plain_date_without_line(option):
+    """Annotated mode resolves to a plain date/datetime, which carries no source
+    location (documented)."""
+    data = yamlrocks.loads(b"d: 2024-01-15\nq: '2024-01-15'\n", option=AN | option)
+    assert type(data["d"]) is dt.date
     assert data["d"] == dt.date(2024, 1, 15)
-    assert not hasattr(data["d"], "__line__")
+    # A quoted one stays an annotated string.
+    assert data["q"] == "2024-01-15"
+    assert data["q"].__line__ == 2
+
+
+@pytest.mark.parametrize("mode", [0, AN, RT], ids=["plain", "annotated", "round-trip"])
+@pytest.mark.parametrize("option", [TS, CO], ids=["timestamps", "compat"])
+def test_config_tags_resolve_timestamps(option, mode, tmp_path, monkeypatch):
+    """Included files and secrets resolve too. An environment variable is a string."""
+    (tmp_path / "day.yaml").write_text("2024-01-15\n")
+    (tmp_path / "secrets.yaml").write_text("day: 2024-01-15\n")
+    monkeypatch.setenv("YAMLROCKS_DAY", "2024-01-15")
+    source = (
+        "here: 2024-01-15\n"
+        "included: !include day.yaml\n"
+        "secret: !secret day\n"
+        "env: !env_var YAMLROCKS_DAY\n"
+    )
+
+    loaded = yamlrocks.loads(
+        source,
+        option=option
+        | mode
+        | yamlrocks.OPT_INCLUDES
+        | yamlrocks.OPT_SECRETS
+        | yamlrocks.OPT_ENV_VAR,
+        include_dir=str(tmp_path),
+    )
+
+    day = dt.date(2024, 1, 15)
+    data = loaded.to_dict() if mode == RT else loaded
+    assert data == {
+        "here": day,
+        "included": day,
+        "secret": day,
+        "env": "2024-01-15",
+    }
+
+
+@pytest.mark.parametrize("load", ["annotated_all", "secrets"])
+def test_duplicate_timestamp_keys_compare_by_value(load, tmp_path):
+    """Two spellings of one timestamp repeat a key only where they resolve."""
+    source = "2024-01-15 10:00:00: a\n2024-01-15T10:00:00: b\n"
+
+    def read(option):
+        option |= yamlrocks.OPT_DUPLICATE_KEYS_ERROR
+        if load == "annotated_all":
+            return yamlrocks.loads_all(source, option=option | AN)[0]
+        return yamlrocks.loads(
+            source, option=option | yamlrocks.OPT_SECRETS, include_dir=str(tmp_path)
+        )
+
+    assert len(read(0)) == 2
+    with pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError, match="at line 2"):
+        read(TS)
 
 
 def test_dumped_date_round_trips_under_compat():

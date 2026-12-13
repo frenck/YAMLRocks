@@ -23,6 +23,7 @@ use pyo3::types::{PyDict, PyFloat, PyList, PyString, PyTuple};
 
 use crate::ffi::convert::merge::{merge_size, DictTree};
 use crate::ffi::convert::{resolve_tagged, unhashable_key_error, TagPolicy};
+use crate::key_text::Reading;
 use crate::merge_plan::Merge;
 use crate::resolver::timestamp::Timestamp;
 use crate::resolver::{ResolvedValue, Schema};
@@ -73,7 +74,7 @@ pub(crate) enum Scalar {
     /// aliases share one object, made by the first alias read; the definition
     /// shares it only when an alias was read before it (`&a 2024-01-15: *a`
     /// reads the value first), and otherwise keeps its own. Only annotated
-    /// loads under PyYAML compat give one, for a plain timestamp, which they
+    /// loads that resolve timestamps give one, for a plain timestamp, which they
     /// hand back as a plain `date`/`datetime` before any handler or cache.
     Unshared(Py<PyAny>),
 }
@@ -239,13 +240,10 @@ impl<'r, 'a, 'py> NodeReader<'r, 'a, 'py, Plain> {
 
 impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
     /// A read for a load with tag handlers `tags`, building through `sink`.
-    ///
-    /// Such a load reads a plain timestamp by the schema alone: only PyYAML
-    /// compat resolves one, whatever `OPT_TIMESTAMPS` says.
     pub(crate) fn with_tags(
         py: Python<'py>,
         sink: S,
-        schema: Schema,
+        reading: Reading,
         tags: TagPolicy<'r, 'py>,
         anchors: &'r AnchorMap<'a>,
         cache: &'r mut ObjectCache,
@@ -253,8 +251,8 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
         Self {
             py,
             sink,
-            schema,
-            resolve_timestamps: schema == Schema::Yaml11PyYaml,
+            schema: reading.schema,
+            resolve_timestamps: reading.resolve_timestamps,
             anchors,
             tags: Some(tags),
             cache,

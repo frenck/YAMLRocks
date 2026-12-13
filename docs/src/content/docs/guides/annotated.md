@@ -269,14 +269,17 @@ tag instead comes back as a [`YAMLRocksTag`](/reference/api/#yamlrockstag) objec
 :::
 
 :::note[Timestamps, decimals, and UUIDs decode as strings]
-YAMLRocks only ever loads seven kinds of value: `dict`, `list`, `str`, `int`,
+By default, YAMLRocks loads seven kinds of value: `dict`, `list`, `str`, `int`,
 `float`, `bool`, and `None`. A scalar that looks like a timestamp
 (`2024-01-01T12:00:00`), a decimal, or a UUID is decoded as a plain string, so it
 comes back as a `YAMLRocksAnnotatedStr` and carries its location like any other string.
-This is the same asymmetry as [`dumps`](/guides/dumping/), which can _write_ a
-`datetime`, `Decimal`, or `UUID` but never reconstructs one on load. There is
-therefore no annotated `datetime` (or annotated dataclass): those types simply
-never appear on the load path.
+[`dumps`](/guides/dumping/) can _write_ a `Decimal` or `UUID`, but a load never
+reconstructs one.
+
+Timestamps are the exception you can opt into, with
+[`OPT_TIMESTAMPS`](/reference/options/#timestamps) (or `OPT_PYYAML_COMPAT`, which
+implies it). A timestamp then comes back as a plain `date` or `datetime`, without
+`__line__` and the other attributes. There is no annotated `datetime`.
 :::
 
 Sequence elements are annotated individually, so you can locate any item:

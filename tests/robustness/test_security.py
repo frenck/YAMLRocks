@@ -851,6 +851,31 @@ def test_schema_merges_the_items_of_a_shared_merge_list_once():
     assert proc.stdout.strip() == b"OK"
 
 
+# One 300,000 digit key, repeated through 100,000 aliases. The validator read the
+# digits again for every repeat, to tell whether the data keeps the key apart:
+# over half a minute.
+_REPEATED_LONG_KEY_SCRIPT = """
+import yamlrocks
+source = "a: &k 0x" + "f" * 300_000 + "\\nb:\\n" + "  *k : 1\\n" * 100_000
+schema = {"properties": {"b": {"maxProperties": 1}}}
+yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP, schema=schema)
+print("OK")
+"""
+
+
+def test_schema_reads_a_long_repeated_key_once():
+    """Repeating one long key through aliases costs the validator its length once."""
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _REPEATED_LONG_KEY_SCRIPT],
+        capture_output=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK"
+
+
 # 900 anchored lists, each nested in the one before, around 900,000 scalars, and
 # a key holding an alias of every one of them. Measuring that key walked each
 # definition again for every alias of an outer one: some 810 million visits

@@ -89,6 +89,21 @@ struct Mappings<'d> {
     as_written: HashSet<*const YamlNode, ahash::RandomState>,
     /// The entries of the others.
     folded: HashMap<*const YamlNode, Entries<'d>>,
+    /// How each key met twice folds, by its signature.
+    foldings: HashMap<KeySignature, Folding, ahash::RandomState>,
+}
+
+/// Whether keys that sign alike are one key in the loaded data. Data must not
+/// go unchecked, so where it may keep them apart, each is checked.
+#[derive(Clone, Copy, PartialEq)]
+enum Folding {
+    Always,
+    /// Not when the mapping writes both. What a handled tag makes of each is
+    /// up to the caller: two `!t a` keys stay two `YAMLRocksTag` keys under
+    /// passthrough.
+    NotWhenWritten,
+    /// A `dict` holds as many NaNs as it is given, written or merged in.
+    Never,
 }
 
 impl<'d> Mappings<'d> {
@@ -99,6 +114,7 @@ impl<'d> Mappings<'d> {
             keys,
             as_written: HashSet::default(),
             folded: HashMap::new(),
+            foldings: HashMap::default(),
         }
     }
 
@@ -118,20 +134,25 @@ impl<'d> Mappings<'d> {
         }
     }
 
-    /// Whether the written `key`, which signs like one written before it, may
-    /// still be a key of its own in the loaded data. What a handled tag makes
-    /// of each is up to the caller (two `!t a` keys stay two `YAMLRocksTag`
-    /// keys under passthrough), and data must not go unchecked, so both are
-    /// kept. So are NaNs ([`Mappings::never_folds`]).
-    fn may_stay_apart(&mut self, key: &Data<'d>) -> bool {
-        matches!(key, Data::Node { node, .. } if self.keys.holds_handled_tag(node))
-            || self.never_folds(key)
-    }
+    /// Whether the data folds `key`, signed as `signature`, and another key
+    /// that signs like it into one. Worked out once per signature: keys that
+    /// sign alike hold the same, and one long key can be aliased thousands of
+    /// times.
+    fn folding(&mut self, signature: KeySignature, key: &Data<'d>) -> Folding {
+        let Data::Node { node, .. } = key else {
+            return Folding::Always;
+        };
 
-    /// Whether the data keeps `key` next to any key that signs like it,
-    /// written or merged in: a `dict` holds as many NaNs as it is given.
-    fn never_folds(&mut self, key: &Data<'d>) -> bool {
-        matches!(key, Data::Node { node, .. } if self.keys.holds_nan(node))
+        let keys = &mut self.keys;
+        *self.foldings.entry(signature).or_insert_with(|| {
+            if keys.holds_nan(node) {
+                Folding::Never
+            } else if keys.holds_handled_tag(node) {
+                Folding::NotWhenWritten
+            } else {
+                Folding::Always
+            }
+        })
     }
 
     /// Whether a key of `entries` repeats an earlier one the loaded data folds
@@ -142,9 +163,10 @@ impl<'d> Mappings<'d> {
         }
 
         let mut seen = SeenKeys::with_capacity_and_hasher(entries.len(), Default::default());
-        entries
-            .iter()
-            .any(|(key, _)| !seen.insert(self.sign(key)) && !self.may_stay_apart(key))
+        entries.iter().any(|(key, _)| {
+            let signature = self.sign(key);
+            !seen.insert(signature) && self.folding(signature, key) == Folding::Always
+        })
     }
 }
 
@@ -346,8 +368,7 @@ impl<'d> Data<'d> {
 
     /// The entries of a mapping as `loads()` returns them, each key once: a
     /// repeated key keeps its first spelling and its last value, as in a
-    /// `dict`, unless the data may keep the two apart
-    /// ([`Mappings::may_stay_apart`]).
+    /// `dict`, unless the data may keep the two apart ([`Folding`]).
     ///
     /// Its `<<` merge keys are applied by the one merge `loads()` applies too
     /// ([`crate::merge_plan`]): explicitly written keys win, and an earlier
@@ -527,13 +548,12 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
         let signature = self.sign(&key);
         let repeats_written = !self.written.insert(signature);
         if self.entries.holds(&signature) {
-            let mut mappings = self.ctx.mappings.borrow_mut();
-            let apart = if repeats_written {
-                mappings.may_stay_apart(&key)
-            } else {
-                mappings.never_folds(&key)
+            let folds = match self.ctx.mappings.borrow_mut().folding(signature, &key) {
+                Folding::Always => true,
+                Folding::NotWhenWritten => !repeats_written,
+                Folding::Never => false,
             };
-            if apart {
+            if !folds {
                 self.entries.push(key, value);
                 return Ok(());
             }
@@ -546,9 +566,12 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
 
     fn add(&mut self, key: Data<'d>, value: Data<'d>) -> Result<(), Infallible> {
         let signature = self.sign(&key);
-        if self.entries.holds(&signature) && self.ctx.mappings.borrow_mut().never_folds(&key) {
-            self.entries.push(key, value);
-            return Ok(());
+        if self.entries.holds(&signature) {
+            let folding = self.ctx.mappings.borrow_mut().folding(signature, &key);
+            if folding == Folding::Never {
+                self.entries.push(key, value);
+                return Ok(());
+            }
         }
 
         drop(self.entries.add(signature, key, value));

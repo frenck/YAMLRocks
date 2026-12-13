@@ -4,6 +4,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyList};
 
 use crate::ffi::types::{YAMLRocksAnnotatedDict, YAMLRocksAnnotatedList};
+use crate::key_text::Reading;
 use crate::resolver::{ResolvedValue, Schema};
 use crate::roundtrip::anchors::AnchorMap;
 use crate::roundtrip::read::{
@@ -156,7 +157,7 @@ impl Sink for Annotated<'_> {
         schema: Schema,
         resolve_timestamps: bool,
     ) -> PyResult<Scalar> {
-        // Under PyYAML compat, a plain untagged timestamp resolves to a plain
+        // Where timestamps resolve, a plain untagged one is a plain
         // `date`/`datetime`. It is deliberately not annotated: `date`/
         // `datetime` cannot carry `__line__`, and the value matters more than
         // the location here (documented behavior).
@@ -213,7 +214,7 @@ pub fn annotate_node(
     py: Python<'_>,
     node: &YamlNode,
     paths: &[String],
-    schema: Schema,
+    reading: Reading,
     tags: TagPolicy<'_, '_>,
     anchors: &AnchorMap<'_>,
     annotate_numbers: bool,
@@ -223,7 +224,7 @@ pub fn annotate_node(
         annotate_numbers,
     };
     let mut cache = ObjectCache::new();
-    NodeReader::with_tags(py, sink, schema, tags, anchors, &mut cache).read(node)
+    NodeReader::with_tags(py, sink, reading, tags, anchors, &mut cache).read(node)
 }
 
 /// Convert an AST node into plain Python objects, applying custom tag
@@ -232,10 +233,10 @@ pub fn annotate_node(
 pub fn node_to_python_with_tags(
     py: Python<'_>,
     node: &YamlNode,
-    schema: Schema,
+    reading: Reading,
     tags: TagPolicy<'_, '_>,
     anchors: &AnchorMap<'_>,
 ) -> PyResult<Py<PyAny>> {
     let mut cache = ObjectCache::new();
-    NodeReader::with_tags(py, Plain, schema, tags, anchors, &mut cache).read(node)
+    NodeReader::with_tags(py, Plain, reading, tags, anchors, &mut cache).read(node)
 }

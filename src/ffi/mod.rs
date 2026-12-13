@@ -14,6 +14,7 @@ use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString};
 use crate::decode;
 use crate::encode::{self, EmitOptions, NullStyle};
 use crate::include::{IncludeResolver, ResolveTags};
+use crate::key_text::Reading;
 use crate::parser::ParseOptions;
 use crate::resolver::Schema;
 use crate::roundtrip::data_rules::DataRules;
@@ -35,6 +36,9 @@ struct AstConvertOptions<'a, 'py> {
     /// of the stream start from it, and so does the conversion of the first
     /// document, which reads under its own directive when it has one.
     options_schema: Schema,
+    /// Read a plain timestamp as a `date`/`datetime` (`OPT_TIMESTAMPS`, or
+    /// implied by `OPT_PYYAML_COMPAT`).
+    resolve_timestamps: bool,
     tag_policy: TagPolicy<'a, 'py>,
     /// Annotate numeric scalars (int/float) too, not just strings
     /// (`OPT_ANNOTATE_NUMBERS`).
@@ -363,6 +367,7 @@ pub fn loads(
         };
         let convert = AstConvertOptions {
             options_schema,
+            resolve_timestamps,
             tag_policy,
             annotate_numbers: opts & OPT_ANNOTATE_NUMBERS != 0,
             reject_complex_keys,
@@ -550,20 +555,16 @@ pub fn loads_all(
         let nodes =
             composer::compose_all_data(&input, ParseOptions::for_schema(options_schema), rules)
                 .map_err(|e| errors::decode_error(py, &e, None))?;
-        // Annotated mode reads a timestamp by the schema alone, so only
-        // PyYAML compat makes two spellings of one instant the same key.
-        // Compat holds whatever a document's directive says.
-        let annotated_timestamps = options_schema == Schema::Yaml11PyYaml;
         let registry_lookup = tag_policy.registry_lookup();
         let handled = tag_policy.handled_tags(registry_lookup.as_ref());
         if dup_error {
-            composer::check_duplicate_keys(&nodes, options_schema, annotated_timestamps, handled)
+            composer::check_duplicate_keys(&nodes, options_schema, resolve_timestamps, handled)
                 .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
         } else if dup_warn {
             for warning in composer::collect_duplicate_keys(
                 &nodes,
                 options_schema,
-                annotated_timestamps,
+                resolve_timestamps,
                 handled,
             ) {
                 errors::log_warning(py, &warning);
@@ -583,7 +584,10 @@ pub fn loads_all(
                 py,
                 node,
                 &[],
-                node.document_schema(options_schema),
+                Reading {
+                    schema: node.document_schema(options_schema),
+                    resolve_timestamps,
+                },
                 tag_policy,
                 &anchors,
                 annotate_numbers,
@@ -1501,22 +1505,23 @@ fn loads_via_ast(
         return Ok(py.None());
     }
 
-    // Both conversions below read a timestamp by the schema alone (see
-    // `annotate_node`), so only PyYAML compat makes two spellings of one
-    // instant the same key.
-    let resolve_timestamps = convert.options_schema == Schema::Yaml11PyYaml;
     // These checks cover every document of the stream, as the fast path's do,
     // each under its own schema.
     let registry_lookup = convert.tag_policy.registry_lookup();
     let handled = convert.tag_policy.handled_tags(registry_lookup.as_ref());
     if dup_error {
-        composer::check_duplicate_keys(&nodes, convert.options_schema, resolve_timestamps, handled)
-            .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
+        composer::check_duplicate_keys(
+            &nodes,
+            convert.options_schema,
+            convert.resolve_timestamps,
+            handled,
+        )
+        .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
     } else if dup_warn {
         for warning in composer::collect_duplicate_keys(
             &nodes,
             convert.options_schema,
-            resolve_timestamps,
+            convert.resolve_timestamps,
             handled,
         ) {
             errors::log_warning(py, &warning);
@@ -1537,20 +1542,23 @@ fn loads_via_ast(
 
     // The first document is the one returned, read under its own directive
     // as the checks above read it.
-    let first_schema = nodes[0].document_schema(convert.options_schema);
+    let reading = Reading {
+        schema: nodes[0].document_schema(convert.options_schema),
+        resolve_timestamps: convert.resolve_timestamps,
+    };
     let anchors = crate::roundtrip::anchors::build_anchor_map(&nodes);
     if annotated {
         annotate_node(
             py,
             &nodes[0],
             &paths,
-            first_schema,
+            reading,
             convert.tag_policy,
             &anchors,
             convert.annotate_numbers,
         )
     } else {
-        node_to_python_with_tags(py, &nodes[0], first_schema, convert.tag_policy, &anchors)
+        node_to_python_with_tags(py, &nodes[0], reading, convert.tag_policy, &anchors)
     }
 }
 

@@ -72,6 +72,44 @@ impl Timestamp {
             }
         }
     }
+
+    /// The moment a zone-aware date-time names, in microseconds since
+    /// 1970-01-01T00:00:00Z. `None` for a date and a naive date-time, which
+    /// name none.
+    pub fn instant(&self) -> Option<i64> {
+        let Timestamp::DateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            microsecond,
+            offset_minutes: Some(offset),
+        } = self
+        else {
+            return None;
+        };
+
+        let hours = days_since_epoch(*year, *month, *day) * 24 + i64::from(*hour);
+        let minutes = hours * 60 + i64::from(*minute) - i64::from(*offset);
+        let seconds = minutes * 60 + i64::from(*second);
+        Some(seconds * 1_000_000 + i64::from(*microsecond))
+    }
+}
+
+/// The days from 1970-01-01 to a date in the proleptic Gregorian calendar, the
+/// one Python's `datetime` uses.
+fn days_since_epoch(year: i32, month: u8, day: u8) -> i64 {
+    const DAYS_BEFORE_1970: i64 = 719_162;
+
+    let years = i64::from(year) - 1;
+    let leap_days = years / 4 - years / 100 + years / 400;
+    let days_before_month: i64 = (1..month)
+        .map(|month| i64::from(days_in_month(year, month)))
+        .sum();
+
+    years * 365 + leap_days + days_before_month + i64::from(day) - 1 - DAYS_BEFORE_1970
 }
 
 /// Parse a plain scalar as a PyYAML-style timestamp, or `None` if it is not one
@@ -363,6 +401,30 @@ mod tests {
             parse("2024-01-15  13:30:45  +02:00"),
             Some(dt(2024, 1, 15, 13, 30, 45, 0, Some(120)))
         );
+    }
+
+    #[test]
+    fn instants() {
+        let instant = |text: &str| parse(text).and_then(|timestamp| timestamp.instant());
+
+        assert_eq!(instant("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(instant("1970-01-01T01:00:00.000001+01:00"), Some(1));
+        assert_eq!(instant("1969-12-31T23:59:59Z"), Some(-1_000_000));
+        // Both sides of a leap day, in a century that has one.
+        assert_eq!(instant("2000-02-29T00:00:00Z"), Some(951_782_400_000_000));
+        assert_eq!(instant("2000-03-01T00:00:00Z"), Some(951_868_800_000_000));
+        // The offset can carry the moment out of the years Python has.
+        assert_eq!(
+            instant("0001-01-01T00:00:00+23:59"),
+            Some(-62_135_683_140_000_000)
+        );
+        assert_eq!(
+            instant("9999-12-31T23:59:59-23:59"),
+            Some(253_402_387_139_000_000)
+        );
+        // Without a zone there is no moment.
+        assert_eq!(instant("2024-01-15T10:00:00"), None);
+        assert_eq!(instant("2024-01-15"), None);
     }
 
     #[test]

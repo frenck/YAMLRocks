@@ -7,12 +7,11 @@
 //! `1` and `"1"` stay two. [`ScalarKey`] folds those values into one form
 //! when it is built, so equal keys are equal and hash alike as plain data.
 //!
-//! It follows Python with three known exceptions. A repeated `.nan` key is
-//! the same key here, where Python keeps two NaNs apart. A timestamp compares
-//! by its ISO text, so two that name the same moment with different offsets
-//! stay two keys, where Python folds them. And a decimal big integer longer
-//! than [`bigint::DECIMAL_IDENTITY_MAX_DIGITS`] digits only equals another
-//! decimal spelling of itself (see [`bigint::Identity::Decimal`]).
+//! It follows Python with two known exceptions. A repeated `.nan` key is
+//! the same key here, where Python keeps two NaNs apart. And a decimal big
+//! integer longer than [`bigint::DECIMAL_IDENTITY_MAX_DIGITS`] digits only
+//! equals another decimal spelling of itself (see
+//! [`bigint::Identity::Decimal`]).
 //!
 //! The duplicate-key checks (on `loads` and on the composed tree), the merge
 //! (`<<`) and a round-trip document's key lookups all build their scalar keys
@@ -33,12 +32,13 @@ use crate::resolver::ResolvedValue;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum KeyEquality {
     /// As a Python `dict` compares its keys: a bool, an int and a whole
-    /// float that are equal numbers are one key.
+    /// float that are equal numbers are one key, and so are two timestamps
+    /// that name one moment with different offsets.
     #[default]
     Python,
     /// By type and value, for a key under a custom tag a handler resolves:
     /// the handler sees `true`, `1` and `1.0` as written, and may make them
-    /// three keys.
+    /// three keys. A timestamp keeps its offset for the same reason.
     SameType,
 }
 
@@ -68,8 +68,13 @@ pub(crate) enum ScalarKey<'a> {
     Float(u64),
     /// A key that reads as a string, borrowed where the reader allows.
     Str(Cow<'a, str>),
-    /// A timestamp read as a `date` or `datetime`, by its ISO text. A `date`
-    /// and a `datetime` are unequal in Python, and their texts differ too.
+    /// A `datetime` with a timezone, by the moment it names (see
+    /// [`Timestamp::instant`]).
+    Instant(i64),
+    /// Any other timestamp read as a `date` or `datetime`, by its ISO text. A
+    /// `date` and a `datetime` are unequal in Python, and their texts differ
+    /// too, as do those of a `datetime` with and without a timezone. Under
+    /// [`KeyEquality::SameType`] this is every timestamp, offset included.
     Timestamp(String),
 }
 
@@ -115,8 +120,11 @@ impl<'a> ScalarKey<'a> {
     }
 
     /// The identity of a timestamp read as a `date` or `datetime`.
-    pub(crate) fn timestamp(value: &Timestamp) -> Self {
-        Self::Timestamp(value.to_iso())
+    pub(crate) fn timestamp(value: &Timestamp, equality: KeyEquality) -> Self {
+        match (equality, value.instant()) {
+            (KeyEquality::Python, Some(instant)) => Self::Instant(instant),
+            _ => Self::Timestamp(value.to_iso()),
+        }
     }
 
     /// The identity of a resolved scalar value.
@@ -145,6 +153,7 @@ impl<'a> ScalarKey<'a> {
             Self::BigInt(identity) => ScalarKey::BigInt(identity),
             Self::Float(bits) => ScalarKey::Float(bits),
             Self::Str(text) => ScalarKey::Str(Cow::Owned(text.into_owned())),
+            Self::Instant(instant) => ScalarKey::Instant(instant),
             Self::Timestamp(iso) => ScalarKey::Timestamp(iso),
         }
     }
@@ -154,6 +163,7 @@ impl<'a> ScalarKey<'a> {
 mod tests {
     use super::{KeyEquality, ScalarKey};
     use crate::resolver::bigint::Identity;
+    use crate::resolver::timestamp;
 
     const PYTHON: KeyEquality = KeyEquality::Python;
     const SAME_TYPE: KeyEquality = KeyEquality::SameType;
@@ -200,6 +210,28 @@ mod tests {
         assert_eq!(
             ScalarKey::float(1.5, SAME_TYPE),
             ScalarKey::float(1.5, SAME_TYPE)
+        );
+    }
+
+    #[test]
+    fn timestamps_compare_by_the_moment_they_name() {
+        let key = |text: &str, equality| {
+            let timestamp = timestamp::parse(text).expect("a timestamp");
+            ScalarKey::timestamp(&timestamp, equality)
+        };
+        let (utc, offset) = ("2024-01-15T10:00:00Z", "2024-01-15T12:00:00+02:00");
+
+        assert_eq!(key(utc, PYTHON), key(offset, PYTHON));
+        assert_ne!(key(utc, PYTHON), key("2024-01-15T10:00:00", PYTHON));
+        assert_ne!(
+            key("2024-01-15", PYTHON),
+            key("2024-01-15T00:00:00", PYTHON)
+        );
+        // A handler sees the offset, so it can tell the two apart.
+        assert_ne!(key(utc, SAME_TYPE), key(offset, SAME_TYPE));
+        assert_eq!(
+            key(utc, SAME_TYPE),
+            key("2024-01-15 10:00:00+00:00", SAME_TYPE)
         );
     }
 

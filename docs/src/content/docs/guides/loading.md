@@ -309,7 +309,10 @@ merged.
 
 A key compares by the value it reads as, the way a Python `dict` compares its
 keys. So `1`, `1.0` and `true` are one key, and so are `9223372036854775808.0`
-and `9223372036854775808`. `1` and `"1"` are two.
+and `9223372036854775808`. `1` and `"1"` are two. With
+[`OPT_TIMESTAMPS`](/reference/options/#timestamps), two timestamps that name the
+same moment in different time zones are one key as well, such as
+`2024-01-15T10:00:00Z` and `2024-01-15T12:00:00+02:00`.
 
 A tag nothing handles is no part of a key: `!t a` repeats `a`. A core tag is,
 since it decides the value (`!!str 1` and `1` are two keys). A handled tag is
@@ -317,7 +320,8 @@ compared by its name and the content it tags, not by what the handler returns:
 the check runs before any handler, so `!a x` and `!b x` are two keys even when
 both handlers return `x`, and the second then replaces the first in the result.
 The handler sees the content as written, so inside it numbers also compare by
-type: `!t [1]` and `!t [1.0]` are two keys. A merge (`<<`) follows the same
+type: `!t [1]` and `!t [1.0]` are two keys. Timestamps keep their time zone there
+for the same reason. A merge (`<<`) follows the same
 rules when it decides whether a key is already there, with one exception: a
 mapping that merges what a handler returned compares its keys after the
 handlers ran, the way a Python `dict` compares them, since by then they are

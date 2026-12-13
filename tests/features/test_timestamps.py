@@ -189,6 +189,83 @@ def test_duplicate_timestamp_keys_compare_by_value(load, tmp_path):
         read(TS)
 
 
+# One moment, in two time zones.
+NOON_UTC = "2024-01-15T12:00:00Z"
+NOON_UTC_IN_INDIA = "2024-01-15T17:30:00+05:30"
+
+
+def _load(path, source, option, tmp_path, **kwargs):
+    """Load `source` on `path`, as plain data."""
+    if path == "secrets":
+        option |= yamlrocks.OPT_SECRETS
+        kwargs["include_dir"] = str(tmp_path)
+    option |= {"annotated": AN, "round-trip": RT, "compat": CO}.get(path, 0) | TS
+    loaded = yamlrocks.loads(source, option=option, **kwargs)
+    return loaded.to_dict() if path == "round-trip" else loaded
+
+
+ALL_LOADS = ["loads", "annotated", "secrets", "compat", "round-trip"]
+
+
+@pytest.mark.parametrize("path", ALL_LOADS)
+@pytest.mark.parametrize("key", ["{}", "? [{}]\n"], ids=["scalar", "sequence"])
+def test_one_moment_in_two_time_zones_repeats_a_key(key, path, tmp_path):
+    """The duplicate check reports two keys Python keeps one of."""
+    source = "".join(
+        f"{key.format(moment)}: x\n" for moment in (NOON_UTC, NOON_UTC_IN_INDIA)
+    )
+
+    assert len(_load(path, source, 0, tmp_path)) == 1
+    with pytest.raises(
+        yamlrocks.YAMLRocksDuplicateKeyError, match=r"2024-01-15T17:30:00\+05:30"
+    ):
+        _load(path, source, yamlrocks.OPT_DUPLICATE_KEYS_ERROR, tmp_path)
+
+
+@pytest.mark.parametrize("path", ALL_LOADS)
+@pytest.mark.parametrize(
+    "other",
+    ["2024-01-15T12:00:00", "2024-01-15T12:00:00+05:30", "2024-01-15"],
+    ids=["no-zone", "other-moment", "date"],
+)
+def test_other_timestamps_are_keys_of_their_own(other, path, tmp_path):
+    """A timestamp without a zone, a date and another moment do not repeat a key."""
+    source = f"{NOON_UTC}: x\n{other}: y\n"
+
+    loaded = _load(path, source, yamlrocks.OPT_DUPLICATE_KEYS_ERROR, tmp_path)
+
+    assert list(loaded.values()) == ["x", "y"]
+
+
+@pytest.mark.parametrize("path", ALL_LOADS)
+@pytest.mark.parametrize("merge_first", [True, False])
+def test_an_own_key_wins_over_the_same_moment_merged_in(merge_first, path, tmp_path):
+    """A merge does not replace a key that names the same moment in another zone."""
+    entries = ["<<: *base", f"{NOON_UTC}: own"]
+    if not merge_first:
+        entries.reverse()
+    source = (
+        f"base: &base\n  {NOON_UTC_IN_INDIA}: merged\n"
+        f"data:\n  {entries[0]}\n  {entries[1]}\n"
+    )
+
+    data = _load(path, source, 0, tmp_path)["data"]
+
+    assert list(data.values()) == ["own"]
+
+
+@pytest.mark.parametrize("path", ["loads", "annotated", "secrets", "compat"])
+def test_a_handler_can_tell_time_zones_apart(path, tmp_path):
+    """Under a handled tag timestamps keep their zone, so two zones are two keys."""
+    source = f"? !t [{NOON_UTC}]\n: x\n? !t [{NOON_UTC_IN_INDIA}]\n: y\n"
+
+    loaded = _load(
+        path, source, yamlrocks.OPT_DUPLICATE_KEYS_ERROR, tmp_path, tags={"!t": repr}
+    )
+
+    assert list(loaded.values()) == ["x", "y"]
+
+
 def test_dumped_date_round_trips_under_compat():
     """A Python date/datetime dumps to a timestamp scalar that reloads to the same
     value under compat."""

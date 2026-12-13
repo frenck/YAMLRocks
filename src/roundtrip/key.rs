@@ -62,7 +62,7 @@ impl<'a> KeyIdentity<'a> {
         Self::read_as(node, reading, KeyEquality::Python)
     }
 
-    /// [`read`](Self::read), with numbers comparing by `equality`.
+    /// [`read`](Self::read), with scalars comparing by `equality`.
     pub(crate) fn read_as(
         node: &'a YamlNode,
         reading: Reading,
@@ -74,7 +74,7 @@ impl<'a> KeyIdentity<'a> {
                 if let Some(timestamp) =
                     plain_timestamp(text, *style, tag, reading.resolve_timestamps)
                 {
-                    return Some(Self::Scalar(ScalarKey::timestamp(&timestamp)));
+                    return Some(Self::Scalar(ScalarKey::timestamp(&timestamp, equality)));
                 }
 
                 match reading.schema.classify(text, *style, tag) {

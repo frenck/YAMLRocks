@@ -89,8 +89,6 @@ struct Mappings<'d> {
     as_written: HashSet<*const YamlNode, ahash::RandomState>,
     /// The entries of the others.
     folded: HashMap<*const YamlNode, Entries<'d>>,
-    /// How each key met twice folds, by its signature.
-    foldings: HashMap<KeySignature, Folding, ahash::RandomState>,
 }
 
 /// Whether keys that sign alike are one key in the loaded data. Data must not
@@ -114,7 +112,6 @@ impl<'d> Mappings<'d> {
             keys,
             as_written: HashSet::default(),
             folded: HashMap::new(),
-            foldings: HashMap::default(),
         }
     }
 
@@ -134,25 +131,21 @@ impl<'d> Mappings<'d> {
         }
     }
 
-    /// Whether the data folds `key`, signed as `signature`, and another key
-    /// that signs like it into one. Worked out once per signature: keys that
-    /// sign alike hold the same, and one long key can be aliased thousands of
-    /// times.
-    fn folding(&mut self, signature: KeySignature, key: &Data<'d>) -> Folding {
+    /// Whether the data folds `key` and another key that signs like it into
+    /// one.
+    fn folding(&mut self, key: &Data<'d>) -> Folding {
         let Data::Node { node, .. } = key else {
             return Folding::Always;
         };
 
-        let keys = &mut self.keys;
-        *self.foldings.entry(signature).or_insert_with(|| {
-            if keys.holds_nan(node) {
-                Folding::Never
-            } else if keys.holds_handled_tag(node) {
-                Folding::NotWhenWritten
-            } else {
-                Folding::Always
-            }
-        })
+        let traits = self.keys.key_traits(node);
+        if traits.nan {
+            Folding::Never
+        } else if traits.handled_tag {
+            Folding::NotWhenWritten
+        } else {
+            Folding::Always
+        }
     }
 
     /// Whether a key of `entries` repeats an earlier one the loaded data folds
@@ -163,10 +156,9 @@ impl<'d> Mappings<'d> {
         }
 
         let mut seen = SeenKeys::with_capacity_and_hasher(entries.len(), Default::default());
-        entries.iter().any(|(key, _)| {
-            let signature = self.sign(key);
-            !seen.insert(signature) && self.folding(signature, key) == Folding::Always
-        })
+        entries
+            .iter()
+            .any(|(key, _)| !seen.insert(self.sign(key)) && self.folding(key) == Folding::Always)
     }
 }
 
@@ -548,7 +540,7 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
         let signature = self.sign(&key);
         let repeats_written = !self.written.insert(signature);
         if self.entries.holds(&signature) {
-            let folds = match self.ctx.mappings.borrow_mut().folding(signature, &key) {
+            let folds = match self.ctx.mappings.borrow_mut().folding(&key) {
                 Folding::Always => true,
                 Folding::NotWhenWritten => !repeats_written,
                 Folding::Never => false,
@@ -567,7 +559,7 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
     fn add(&mut self, key: Data<'d>, value: Data<'d>) -> Result<(), Infallible> {
         let signature = self.sign(&key);
         if self.entries.holds(&signature) {
-            let folding = self.ctx.mappings.borrow_mut().folding(signature, &key);
+            let folding = self.ctx.mappings.borrow_mut().folding(&key);
             if folding == Folding::Never {
                 self.entries.push(key, value);
                 return Ok(());

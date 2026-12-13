@@ -587,6 +587,27 @@ fn collect_node_divergences(node: &YamlNode, schema: Schema, out: &mut Vec<Strin
     }
 }
 
+/// What a mapping key is or holds that can keep it and a key with the same
+/// signature apart in the loaded data.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct KeyTraits {
+    /// A NaN, which equals no other NaN in Python.
+    pub(crate) nan: bool,
+    /// A node under a custom tag the caller handles, so what the key becomes
+    /// is not known here.
+    pub(crate) handled_tag: bool,
+}
+
+impl KeyTraits {
+    /// What two parts of one key hold together.
+    fn and(self, other: Self) -> Self {
+        Self {
+            nan: self.nan || other.nan,
+            handled_tag: self.handled_tag || other.handled_tag,
+        }
+    }
+}
+
 /// Signs the mapping keys of one composed tree, for the duplicate-key checks
 /// and for the schema validator, which reads the keys the loaded data has.
 ///
@@ -625,6 +646,9 @@ pub(crate) struct KeySigner<'tree> {
     /// alias led to, by its address and how it compares: a mapping inside a
     /// key under a handled tag checks its own keys the way its `dict` does.
     signed: HashMap<(*const YamlNode, KeyEquality), KeySignature>,
+    /// The traits of every node asked about so far (see
+    /// [`KeySigner::key_traits`]).
+    traits: HashMap<*const YamlNode, KeyTraits, ahash::RandomState>,
     /// The document whose keys are being signed. Anchors never reach across
     /// a document boundary, so its aliases resolve against it alone.
     document: Option<&'tree YamlNode>,
@@ -652,6 +676,7 @@ impl<'tree> KeySigner<'tree> {
             signatures: KeySignatures::default(),
             equality: KeyEquality::Python,
             signed: HashMap::new(),
+            traits: HashMap::default(),
             document: None,
             anchors: None,
             written_targets: WrittenTargets::default(),
@@ -807,41 +832,45 @@ impl<'tree> KeySigner<'tree> {
             .filter(|tag| crate::decode::is_custom_tag(tag) && self.handled.handles(tag))
     }
 
-    /// Whether `node`, a mapping key, is or holds a node under a custom tag
-    /// the caller handles, so what the key becomes is not known here.
-    pub(crate) fn holds_handled_tag(&mut self, node: &'tree YamlNode) -> bool {
-        !matches!(self.handled, HandledTags::None)
-            && self.any_in_key(node, |signer, node| signer.handled_tag(node).is_some())
-    }
-
-    /// Whether `node`, a mapping key, is or holds a NaN. Such keys sign alike,
-    /// but Python keeps them apart: a NaN does not equal another one.
-    pub(crate) fn holds_nan(&mut self, node: &'tree YamlNode) -> bool {
-        self.any_in_key(node, |signer, node| {
-            let identity = KeyIdentity::read(node, signer.reading());
-            matches!(identity, Some(KeyIdentity::Scalar(key)) if key.is_nan())
-        })
-    }
-
-    /// Whether `matches` holds for `node`, a mapping key, or a node in it.
-    fn any_in_key(&mut self, node: &'tree YamlNode, matches: fn(&Self, &YamlNode) -> bool) -> bool {
-        if matches(self, node) {
-            return true;
+    /// What `node`, a mapping key or part of one, is or holds that can keep
+    /// keys with one signature apart.
+    ///
+    /// Remembered by address for every node: a key can be as long as the
+    /// document, and aliases can repeat it, whole or in other keys, thousands
+    /// of times.
+    pub(crate) fn key_traits(&mut self, node: &'tree YamlNode) -> KeyTraits {
+        let address = std::ptr::from_ref(node);
+        if let Some(&traits) = self.traits.get(&address) {
+            return traits;
         }
 
         // A key can be as deep as the document. See [`crate::stack`].
-        crate::stack::guard(|| match &node.kind {
-            YamlNodeKind::Alias(_) => self
-                .alias_target(node)
-                .is_some_and(|target| self.any_in_key(target, matches)),
-            YamlNodeKind::Sequence(items) => {
-                items.iter().any(|item| self.any_in_key(item, matches))
-            }
-            YamlNodeKind::Mapping(pairs) => pairs.iter().any(|(key, value)| {
-                self.any_in_key(key, matches) || self.any_in_key(value, matches)
-            }),
-            YamlNodeKind::Scalar(..) | YamlNodeKind::Null => false,
-        })
+        let mut traits = crate::stack::guard(|| match &node.kind {
+            YamlNodeKind::Alias(_) => match self.alias_target(node) {
+                Some(target) => self.key_traits(target),
+                None => KeyTraits::default(),
+            },
+            YamlNodeKind::Sequence(items) => items
+                .iter()
+                .map(|item| self.key_traits(item))
+                .fold(KeyTraits::default(), KeyTraits::and),
+            YamlNodeKind::Mapping(pairs) => pairs
+                .iter()
+                .flat_map(|(key, value)| [key, value])
+                .map(|node| self.key_traits(node))
+                .fold(KeyTraits::default(), KeyTraits::and),
+            YamlNodeKind::Scalar(..) | YamlNodeKind::Null => KeyTraits {
+                nan: matches!(
+                    KeyIdentity::read(node, self.reading()),
+                    Some(KeyIdentity::Scalar(key)) if key.is_nan()
+                ),
+                handled_tag: false,
+            },
+        });
+        traits.handled_tag |= self.handled_tag(node).is_some();
+
+        self.traits.insert(address, traits);
+        traits
     }
 
     /// How the scalars of the document being signed read.

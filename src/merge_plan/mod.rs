@@ -30,9 +30,8 @@
 //!   uses ([`crate::scalar_key::ScalarKey`]), so a merge agrees with that
 //!   check on what counts as one key. That identity follows the `dict` the
 //!   mapping becomes, with the exceptions `crate::scalar_key` documents: a
-//!   repeated `.nan` is one key, a timestamp compares by its ISO text, and a
-//!   very long decimal big integer only equals another decimal spelling of
-//!   itself.
+//!   repeated `.nan` is one key, and a very long decimal big integer only
+//!   equals another decimal spelling of itself.
 //! - The reads that merge Python objects (`crate::ffi::convert::merge`): the
 //!   AST reads, and a fast path mapping whose merge waits for a tag handler.
 //!   They merge straight into the `dict` they return, so keys compare as it

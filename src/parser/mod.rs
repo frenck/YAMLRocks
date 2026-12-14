@@ -145,6 +145,9 @@ pub(crate) struct Properties {
     pub tag: Option<String>,
     /// Where the first property starts, which is where the node starts.
     pub span: Span,
+    /// Just past the last property. An empty node stands there: the parser
+    /// finds it missing at the next token, which can sit lines further down.
+    pub end: Span,
 }
 
 /// The properties of a node, if it has any.
@@ -1004,7 +1007,7 @@ impl<'input> Parser<'input> {
             }
             _ => {
                 // Only properties, so an empty node (`[&a , b]`, `[&a : b]`).
-                let node = self.empty_scalar(span, properties);
+                let node = self.empty_node(span, properties);
                 self.state = State::FlowSequenceEntry { comma_owed: true };
                 self.after_flow_sequence_node(node)
             }
@@ -1101,7 +1104,7 @@ impl<'input> Parser<'input> {
             }
             _ => {
                 self.state = after;
-                Ok(self.empty_scalar(span, properties))
+                Ok(self.empty_node(span, properties))
             }
         }
     }
@@ -1132,6 +1135,8 @@ impl<'input> Parser<'input> {
                     if slot.anchor.is_some() {
                         return Err(rules::two_anchors(token.span));
                     }
+                    // The `&` is not part of the name.
+                    slot.end = past_text(token.span, "&", &name);
                     slot.anchor = Some(name);
                 }
                 Next::Tag => {
@@ -1140,9 +1145,9 @@ impl<'input> Parser<'input> {
                         unreachable!("peeked a tag")
                     };
                     rules::check_tag_handle(&tag, &self.tag_handles, token.span)?;
-                    properties
-                        .get_or_insert_with(|| new_properties(token.span))
-                        .tag = Some(tag);
+                    let slot = properties.get_or_insert_with(|| new_properties(token.span));
+                    slot.end = past_text(token.span, "", &tag);
+                    slot.tag = Some(tag);
                 }
                 _ => return Ok(properties),
             }
@@ -1262,6 +1267,15 @@ impl<'input> Parser<'input> {
         Event::new(kind, span, end_offset)
     }
 
+    /// The empty node found missing at the next token, `next`. It stands right
+    /// after its properties, if it has any.
+    fn empty_node(&mut self, next: Span, properties: NodeProperties) -> Event<'input> {
+        let span = properties
+            .as_deref()
+            .map_or(next, |properties| properties.end);
+        self.empty_scalar(span, properties)
+    }
+
     fn empty_scalar(&mut self, span: Span, properties: NodeProperties) -> Event<'input> {
         let indicators = self.take_indicators();
         Event::empty(
@@ -1374,7 +1388,19 @@ fn new_properties(span: Span) -> Box<Properties> {
         anchor: None,
         tag: None,
         span,
+        end: span,
     })
+}
+
+/// Just past `indicator` and `text`, which stand on one line from `start`.
+fn past_text(start: Span, indicator: &str, text: &str) -> Span {
+    let columns = indicator.len() + text.chars().count();
+    Span::new(
+        start.file_id,
+        start.line,
+        start.column + columns as u32,
+        start.offset + indicator.len() + text.len(),
+    )
 }
 
 /// Where a node starts: at its properties, if it has any.

@@ -1321,12 +1321,24 @@ fn visit_for_comments_inner(
                 // `,` can sit between it and the `#` (`{a: , # note`): its
                 // padding is the blanks right in front of the `#`.
                 let (end_line, end_col) = end;
-                if is_bare_empty(node) {
-                    node.comments.inline_spaces = blanks_before(comment, context.input);
-                } else if end_line == comment.span.line && comment.span.column > end_col {
-                    node.comments.inline_spaces = comment.span.column - end_col;
+                let empty = matches!(node.kind, YamlNodeKind::Null);
+                if empty && node.comments.inline.is_some() {
+                    // The introducer's own comment already trails this entry
+                    // (`key: # note`, then `!t # this one` below it). An empty
+                    // value is written on the introducer's line, so this one
+                    // goes on the line below.
+                    node.comments.head.push(HeadComment {
+                        text: comment.text.as_str().into(),
+                        below_introducer: true,
+                    });
+                } else {
+                    if empty {
+                        node.comments.inline_spaces = blanks_before(comment, context.input);
+                    } else if end_line == comment.span.line && comment.span.column > end_col {
+                        node.comments.inline_spaces = comment.span.column - end_col;
+                    }
+                    node.comments.inline = Some(comment.text.clone());
                 }
-                node.comments.inline = Some(comment.text.clone());
                 state.cursor += 1;
             }
         }
@@ -1372,10 +1384,11 @@ fn approximate_end(node: &YamlNode, children_end: Option<(u32, u32)>) -> (u32, u
 /// and `comment`. Only blanks and the `,` that ends the entry may
 /// (`{a: , # note`). Past a `}` the comment trails the collection
 /// (`{a: } # note`), and past the next entry it is that entry's
-/// (`{a: , b: 1 # note`). A written value, and an empty item placed by its
-/// dash, are left alone.
+/// (`{a: , b: 1 # note`). An empty value with properties ends past those, so
+/// the same goes for it (`{a: !t } # note`). A written value, and an empty
+/// item placed by its dash, are left alone.
 fn content_before(node: &YamlNode, comment: &Comment, input: &str) -> bool {
-    is_bare_empty(node)
+    matches!(node.kind, YamlNodeKind::Null)
         && input
             .get(node.span.offset..comment.span.offset)
             .is_some_and(|between| {
@@ -1784,15 +1797,35 @@ impl<'input> ComposeState<'input> {
         Ok(())
     }
 
+    /// Record where `node` ends: at byte `offset`, and the line and column that
+    /// is.
+    ///
+    /// An alias is one line of text, so its end counts on from its start, a
+    /// position the scanner already placed. Counting the line instead would
+    /// cost the line's length per alias on one long line of them (an alias
+    /// bomb written as one flow sequence).
+    /// `aliases_end_where_the_line_count_puts_them` holds the two alike.
+    fn set_end(&mut self, node: &mut YamlNode, offset: usize) {
+        let (end_line, end_column) = if let YamlNodeKind::Alias(name) = &node.kind {
+            let columns = 1 + name.chars().count();
+            (node.span.line, node.span.column + columns as u32)
+        } else {
+            self.end_position(offset)
+        };
+        node.end_offset = offset;
+        node.end_line = end_line;
+        node.end_column = end_column;
+    }
+
     /// Give a composed node its anchor and tag, and what follows from its
     /// source: where it ends, and the verbatim text a scalar the emitter cannot
-    /// rebuild replays. `event_end` is where its event's source ends.
+    /// rebuild replays. `source_end` is where its source ends.
     fn finish_node(
         &mut self,
         node: &mut YamlNode,
         anchor: Option<String>,
         tag: Option<String>,
-        event_end: usize,
+        source_end: usize,
     ) {
         // Record this node's anchor only now, after its children are composed, so
         // a self-referential alias (`&a [*a]`) is still an unknown reference when
@@ -1807,54 +1840,19 @@ impl<'input> ComposeState<'input> {
             data.define_anchor(name, node);
         }
 
-        let span = node.span;
-
-        // Record the node's exact source end. A scalar event carries its own end;
-        // a collection spans to the furthest end of any child (matching the
-        // line/column basis of [`approximate_end`]); everything else is
-        // zero-width.
-        node.end_offset = match &node.kind {
-            YamlNodeKind::Scalar(..) => event_end,
-            YamlNodeKind::Mapping(pairs) => pairs
-                .iter()
-                .flat_map(|(k, v)| [k.end_offset, v.end_offset])
-                .max()
-                .unwrap_or(span.offset),
-            YamlNodeKind::Sequence(items) => items
-                .iter()
-                .map(|child| child.end_offset)
-                .max()
-                .unwrap_or(span.offset),
-            _ => span.offset,
-        };
-
-        // Exact end line/column, derived from the exact end byte offset. Unlike
-        // `approximate_end`, this is correct for quoted and escaped scalars (it
-        // lands past the closing quote, not at the unescaped value's length).
-        //
-        // An alias ends where it starts, a position the scanner already placed.
-        // Taking that position skips counting the line from its start, which on
-        // one long line of aliases (an alias bomb written as one flow sequence)
-        // would cost the line's length per alias.
-        // `aliases_end_where_the_line_count_puts_them` holds the two alike.
-        let (end_line, end_column) = if matches!(node.kind, YamlNodeKind::Alias(_)) {
-            (span.line, span.column)
-        } else {
-            self.end_position(node.end_offset)
-        };
-        node.end_line = end_line;
-        node.end_column = end_column;
+        let start = node.span.offset;
 
         // A block scalar cannot be reconstructed (folding a `>` discards the
         // original line breaks), so keep its verbatim source for the emitter to
-        // replay.
+        // replay. It ends with that source, before the next line's indentation.
         if let YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) = &node.kind {
-            if event_end > span.offset {
-                node.comments.raw = self.input.get(span.offset..event_end).map(|raw| {
-                    without_next_line_indent(raw, event_end < self.input.len()).to_owned()
-                });
-            }
+            let followed = source_end < self.input.len();
+            let raw = without_next_line_indent(&self.input[start..source_end], followed);
+            node.comments.raw = Some(raw.to_owned());
+            self.set_end(node, start + raw.len());
+            return;
         }
+        self.set_end(node, source_end);
 
         // A plain or quoted scalar written across several lines loses those line
         // breaks once folded into its value, so keep its source too. The emitter
@@ -1867,7 +1865,7 @@ impl<'input> ComposeState<'input> {
         {
             node.comments.raw = self
                 .input
-                .get(span.offset..event_end)
+                .get(start..source_end)
                 .filter(|raw| raw.contains(['\n', '\r']))
                 .map(str::to_owned);
         }
@@ -2151,7 +2149,7 @@ impl<'input> Composer<'input> {
         let event_end = event.end_offset;
         let empty = is_empty_node(&event);
 
-        let (properties, mut node) = match event.kind {
+        let (properties, mut node, end) = match event.kind {
             EventKind::Scalar {
                 value,
                 style,
@@ -2169,31 +2167,35 @@ impl<'input> Composer<'input> {
                     // outlives the borrowed input).
                     YamlNodeKind::Scalar(value.into_owned(), style)
                 };
-                (properties, YamlNode::new(kind, span))
+                (properties, YamlNode::new(kind, span), event_end)
             }
 
             EventKind::MappingStart {
                 properties, flow, ..
             } => {
-                let pairs = self.compose_mapping(flow)?;
+                let (pairs, end) = self.compose_mapping(flow)?;
                 let node = YamlNode::new(YamlNodeKind::Mapping(pairs), span)
                     .with_style(collection_style(flow));
-                (properties, node)
+                (properties, node, end)
             }
 
             EventKind::SequenceStart {
                 properties, flow, ..
             } => {
-                let items = self.compose_sequence(flow)?;
+                let (items, end) = self.compose_sequence(flow)?;
                 let node = YamlNode::new(YamlNodeKind::Sequence(items), span)
                     .with_style(collection_style(flow));
-                (properties, node)
+                (properties, node, end)
             }
 
             // The parser refuses an alias with properties of its own.
             EventKind::Alias { name, .. } => {
                 self.state.read_alias(&name, span)?;
-                (None, YamlNode::new(YamlNodeKind::Alias(name), span))
+                (
+                    None,
+                    YamlNode::new(YamlNodeKind::Alias(name), span),
+                    event_end,
+                )
             }
 
             other => unreachable!("not a node event: {other:?}"),
@@ -2206,12 +2208,13 @@ impl<'input> Composer<'input> {
             }
             None => (None, None),
         };
-        self.state.finish_node(&mut node, anchor, tag, event_end);
+        self.state.finish_node(&mut node, anchor, tag, end);
         Ok(node)
     }
 
-    /// The entries of a mapping, up to and including its `MappingEnd`. Keys
-    /// and values alternate.
+    /// The entries of a mapping, up to and including its `MappingEnd`, and
+    /// where its source ends (see [`collection_end`]). Keys and values
+    /// alternate.
     ///
     /// A key or value the source leaves out is a null placed where the
     /// composer always placed it: an empty implicit key (`: v`) at its `:`,
@@ -2219,27 +2222,32 @@ impl<'input> Composer<'input> {
     /// or, in a flow mapping with no `:`, at the `,` that ends its entry, and
     /// an empty explicit key (`?` alone) or any other missing value at no
     /// position (`Span::default()`).
-    fn compose_mapping(&mut self, flow: bool) -> Result<Vec<(YamlNode, YamlNode)>, DecodeError> {
+    fn compose_mapping(
+        &mut self,
+        flow: bool,
+    ) -> Result<(Vec<(YamlNode, YamlNode)>, usize), DecodeError> {
         let mut pairs = Vec::new();
+        let mut entries_end = 0;
 
-        loop {
+        let end_event = loop {
             let key_event = self.next_event()?;
             if matches!(key_event.kind, EventKind::MappingEnd) {
-                break;
+                break key_event;
             }
 
             // The decoder reports a problem with a key at its `?`, or where
             // the key starts, its properties included.
             let explicit = explicit_key_of(&key_event);
             let key_span = explicit.unwrap_or_else(|| node_start(&key_event));
-            // Where a scalar or alias key ends, for placing a value it goes
-            // without.
-            let inline_key_end = matches!(
-                key_event.kind,
-                EventKind::Scalar { .. } | EventKind::Alias { .. }
-            )
-            .then_some(key_event.end_offset);
-            let mut key = if is_missing_node(&key_event) {
+            // Where a scalar or alias key ends, or the `?` of an empty one, for
+            // placing a value it goes without.
+            let missing = is_missing_node(&key_event);
+            let inline_key_end = match key_event.kind {
+                _ if missing && explicit.is_some() => Some(past_indicator(explicit)),
+                EventKind::Scalar { .. } | EventKind::Alias { .. } => Some(key_event.end_offset),
+                _ => None,
+            };
+            let mut key = if missing {
                 if explicit.is_some() {
                     // With no position, only a serial tells it apart from
                     // another empty `?` key of this mapping.
@@ -2270,8 +2278,7 @@ impl<'input> Composer<'input> {
                 {
                     value_event.span
                 } else if let Some(end) = inline_key_end {
-                    let (line, column) = self.state.end_position(end);
-                    Span::new(value_event.span.file_id, line, column, end)
+                    self.after_key(end, value_event.span.file_id)
                 } else {
                     Span::default()
                 };
@@ -2281,20 +2288,26 @@ impl<'input> Composer<'input> {
             };
 
             self.state.check_key(&key, key_span)?;
+            entries_end = entries_end
+                .max(past_indicator(explicit))
+                .max(key.end_offset)
+                .max(value.end_offset);
             pairs.push((key, value));
-        }
+        };
 
-        Ok(pairs)
+        Ok((pairs, collection_end(flow, &end_event, entries_end)))
     }
 
-    /// The items of a sequence, up to and including its `SequenceEnd`.
-    fn compose_sequence(&mut self, flow: bool) -> Result<Vec<YamlNode>, DecodeError> {
+    /// The items of a sequence, up to and including its `SequenceEnd`, and
+    /// where its source ends (see [`collection_end`]).
+    fn compose_sequence(&mut self, flow: bool) -> Result<(Vec<YamlNode>, usize), DecodeError> {
         let mut items = Vec::new();
+        let mut entries_end = 0;
 
-        loop {
+        let end_event = loop {
             let item_event = self.next_event()?;
             match &item_event.kind {
-                EventKind::SequenceEnd => break,
+                EventKind::SequenceEnd => break item_event,
                 // In a flow sequence `a: b` is a one-entry mapping (`[a: b]` is
                 // `[{a: b}]`), kept as such so the structure survives the
                 // round-trip.
@@ -2330,20 +2343,18 @@ impl<'input> Composer<'input> {
                 node = self.compose_retroactive_pair(node, key_span)?;
             }
 
+            entries_end = entries_end.max(past_indicator(dash)).max(node.end_offset);
             items.push(node);
-        }
+        };
 
-        Ok(items)
+        Ok((items, collection_end(flow, &end_event, entries_end)))
     }
 
-    /// Where a single pair's missing value goes: just past its `:`, where the
-    /// parser placed it (`[a: , b]`), or at `pair_span` with no `:` at all.
-    fn missing_value_span(&self, value_event: &Event<'_>, pair_span: Span) -> Span {
-        if follows_colon(self.state.input, value_event.span) {
-            value_event.span
-        } else {
-            pair_span
-        }
+    /// Where a mapping value left out goes when its entry has no `:` either:
+    /// right after the key, which ends at `key_end`.
+    fn after_key(&mut self, key_end: usize, file_id: u32) -> Span {
+        let (line, column) = self.state.end_position(key_end);
+        Span::new(file_id, line, column, key_end)
     }
 
     /// The single-pair mapping of a flow sequence whose key, `key`, was read
@@ -2358,40 +2369,35 @@ impl<'input> Composer<'input> {
         let pair_span = key.span;
         let value_event = self.next_event()?;
         let value = if is_missing_node(&value_event) {
-            YamlNode::new(
-                YamlNodeKind::Null,
-                self.missing_value_span(&value_event, pair_span),
-            )
+            // The `:` is what made this a pair, so the value is placed past it.
+            YamlNode::new(YamlNodeKind::Null, value_event.span)
         } else {
             self.compose_node(value_event)?
         };
         self.expect_mapping_end()?;
 
         self.state.check_key(&key, key_span)?;
-        Ok(
-            YamlNode::new(YamlNodeKind::Mapping(vec![(key, value)]), pair_span)
-                .with_style(NodeStyle::Flow),
-        )
+        Ok(self.single_pair(key, value, pair_span, None))
     }
 
     /// A flow sequence's `key: value` entry, after its `MappingStart` at
     /// `pair_span`: where its `?` stands, or where its key starts.
     fn compose_single_pair(&mut self, pair_span: Span) -> Result<YamlNode, DecodeError> {
         let key_event = self.next_event()?;
-        let explicit = explicit_key_of(&key_event).is_some();
+        let explicit = explicit_key_of(&key_event);
         let missing = is_missing_node(&key_event);
         let mut key = if missing {
             YamlNode::new(YamlNodeKind::Null, pair_span)
         } else {
             self.compose_node(key_event)?
         };
-        key.explicit_key = explicit;
+        key.explicit_key = explicit.is_some();
 
         // The pair sits at its `?`, or at the `:` of a key the source leaves
         // out (`[: v]`). Any other key opens the pair itself, so the pair sits
         // where the key does: at its own token, past any properties
         // (`[&c c: d]`, `[!t : v]`).
-        let pair_span = if explicit || missing {
+        let pair_span = if explicit.is_some() || missing {
             pair_span
         } else {
             key.span
@@ -2399,20 +2405,39 @@ impl<'input> Composer<'input> {
 
         let value_event = self.next_event()?;
         let value = if is_missing_node(&value_event) {
-            YamlNode::new(
-                YamlNodeKind::Null,
-                self.missing_value_span(&value_event, pair_span),
-            )
+            let span = if follows_colon(self.state.input, value_event.span) {
+                value_event.span
+            } else {
+                let key_end = past_indicator(explicit).max(key.end_offset);
+                self.after_key(key_end, value_event.span.file_id)
+            };
+            YamlNode::new(YamlNodeKind::Null, span)
         } else {
             self.compose_node(value_event)?
         };
         self.expect_mapping_end()?;
 
         self.state.check_key(&key, pair_span)?;
-        Ok(
-            YamlNode::new(YamlNodeKind::Mapping(vec![(key, value)]), pair_span)
-                .with_style(NodeStyle::Flow),
-        )
+        Ok(self.single_pair(key, value, pair_span, explicit))
+    }
+
+    /// The single-pair mapping at `span` of `key` and `value`. It has no
+    /// bracket of its own, so it ends where its entry does. `explicit` is
+    /// where its `?` stands, if it has one.
+    fn single_pair(
+        &mut self,
+        key: YamlNode,
+        value: YamlNode,
+        span: Span,
+        explicit: Option<Span>,
+    ) -> YamlNode {
+        let end = past_indicator(explicit)
+            .max(key.end_offset)
+            .max(value.end_offset);
+        let mut pair = YamlNode::new(YamlNodeKind::Mapping(vec![(key, value)]), span)
+            .with_style(NodeStyle::Flow);
+        self.state.set_end(&mut pair, end);
+        pair
     }
 
     /// Read the `MappingEnd` that closes a single-pair mapping.
@@ -2424,6 +2449,24 @@ impl<'input> Composer<'input> {
             end.kind
         );
         Ok(())
+    }
+}
+
+/// Just past the one-byte indicator (`?` or `-`) at `indicator`. An entry with
+/// nothing after it ends there. Without an indicator it is the start of the
+/// source, which never is the furthest end.
+fn past_indicator(indicator: Option<Span>) -> usize {
+    indicator.map_or(0, |span| span.offset + 1)
+}
+
+/// Where a collection's source ends. A flow collection ends past its closing
+/// bracket, which is its end event. A block collection has no end of its own
+/// in the source, so it ends with its entries, at `entries_end`.
+fn collection_end(flow: bool, end_event: &Event<'_>, entries_end: usize) -> usize {
+    if flow {
+        end_event.end_offset
+    } else {
+        entries_end
     }
 }
 
@@ -2654,17 +2697,69 @@ mod tests {
             }
 
             for node in nodes {
-                // An alias ends where it starts (see `ComposeState::finish_node`).
-                let offset = if matches!(node.kind, YamlNodeKind::Alias(_)) {
-                    node.span.offset
-                } else {
-                    node.end_offset
-                };
                 assert_eq!(
                     (node.end_line, node.end_column),
-                    counted_position(input, offset),
-                    "{input:?} at offset {offset}"
+                    counted_position(input, node.end_offset),
+                    "{input:?} at offset {}",
+                    node.end_offset
                 );
+            }
+        }
+    }
+
+    /// Check that `node` lies inside `outer`, and that its children lie inside
+    /// it one after the other. Returns where it ends.
+    fn check_extent(node: &YamlNode, outer: std::ops::Range<usize>, input: &str) -> usize {
+        // A value with no `:` after a collection key has no place in the
+        // source (see `Composer::compose_mapping`).
+        if matches!(node.kind, YamlNodeKind::Null) && node.span == super::Span::default() {
+            return outer.start;
+        }
+
+        let extent = node.span.offset..node.end_offset;
+        assert!(
+            extent.start <= extent.end && outer.start <= extent.start && extent.end <= outer.end,
+            "{input:?}: {:?} at {extent:?} is not inside {outer:?}",
+            node.kind
+        );
+
+        let children: Vec<&YamlNode> = match &node.kind {
+            YamlNodeKind::Mapping(pairs) => {
+                pairs.iter().flat_map(|(key, value)| [key, value]).collect()
+            }
+            YamlNodeKind::Sequence(items) => items.iter().collect(),
+            _ => Vec::new(),
+        };
+        let mut start = extent.start;
+        for child in children {
+            start = check_extent(child, start..extent.end, input);
+        }
+        extent.end
+    }
+
+    #[test]
+    fn nodes_lie_inside_their_collection_in_order() {
+        // Copying the source around an edited node only works when no node
+        // claims source of its collection's neighbours, or of its own.
+        let inputs = POSITION_INPUTS.iter().copied().chain([
+            "?\n\nb: 1\n",
+            "a: 1\n?\n# note\n",
+            "a: &x\n\n# note\nb: !t\n\nc: 1\n",
+            "- &x\n\n- !t &y\n# note\n- 1\n",
+            "r:\n  a: &x\n\nb: 1\n",
+            "r:\n- a:\n-\n\nb: 1\n",
+            "[? a, : b, c: , &x : , ? !t , d]\n",
+            "[[a]: b, {c: 1}: , [d]]\n",
+            "? [a]\n? {b: 1}\n: c\n",
+            "&a k: 1\n? &b\n: 2\n",
+            "{a: 1}: b\n[c]: d\n",
+            "r:\n  a: |\n    x\n\n  b: >+\n    y\n\nc: 1\n",
+            "r:\n  a: |\n  b: 1\n",
+        ]);
+
+        for input in inputs {
+            for root in compose(input).expect("valid YAML") {
+                check_extent(&root, 0..input.len(), input);
             }
         }
     }
@@ -2700,10 +2795,10 @@ mod tests {
 
     #[test]
     fn aliases_end_where_the_line_count_puts_them() {
-        // An alias takes its end from the position the scanner gave it, not
-        // from counting its line (see `ComposeState::finish_node`). The two must agree on
-        // every line layout: after a byte order mark, after `\r\n` and `\r`
-        // breaks, past multibyte characters and tabs, in flow and block.
+        // An alias counts its end on from the position the scanner gave it, not
+        // from the start of its line (see `ComposeState::set_end`). The two must
+        // agree on every line layout: after a byte order mark, after `\r\n` and
+        // `\r` breaks, past multibyte characters and tabs, in flow and block.
         for input in [
             "a: &a 1\nb: *a\n",
             "\u{feff}a: &a 1\nb: [*a, *a]\n",
@@ -2713,6 +2808,7 @@ mod tests {
             "a: &a 1\nb:\t*a\n",
             "- &a [1, 2]\n- - *a\n  - *a\n",
             "a: &a 1\n? *a\n: *a\n",
+            "a: &é 1\nb: [*é, *é]\n",
         ] {
             let roots = compose(input).expect("valid YAML");
 
@@ -2725,9 +2821,9 @@ mod tests {
             for alias in found {
                 assert_eq!(
                     (alias.end_line, alias.end_column),
-                    counted_position(input, alias.span.offset),
+                    counted_position(input, alias.end_offset),
                     "{input:?} at offset {}",
-                    alias.span.offset
+                    alias.end_offset
                 );
             }
         }
@@ -3492,7 +3588,7 @@ emits ": v\n""#,
             (
                 "{a, b: , : c}\n",
                 r#"
-map 0:0@0..0:12@12 Flow | start false directives [] bom false None
+map 0:0@0..0:13@13 Flow | start false directives [] bom false None
   "a" Plain 0:1@1..0:2@2
   null 0:2@2..0:2@2
   "b" Plain 0:4@4..0:5@5
@@ -3504,43 +3600,43 @@ emits "{a: , b: , : c}\n""#,
             (
                 "[a: , : b, ? c]\n",
                 r#"
-seq 0:0@0..0:11@11 Flow | start false directives [] bom false None
-  map 0:1@1..0:1@1 Flow
+seq 0:0@0..0:15@15 Flow | start false directives [] bom false None
+  map 0:1@1..0:3@3 Flow
     "a" Plain 0:1@1..0:2@2
     null 0:3@3..0:3@3
-  map 0:6@6..0:6@6 Flow
+  map 0:6@6..0:9@9 Flow
     null 0:6@6..0:6@6
     "b" Plain 0:8@8..0:9@9
-  map 0:11@11..0:11@11 Flow
+  map 0:11@11..0:14@14 Flow
     "c" Plain 0:13@13..0:14@14 explicit-key
-    null 0:11@11..0:11@11
+    null 0:14@14..0:14@14
 emits "[{a: }, {: b}, {? c: }]\n""#,
             ),
             (
                 "[[a]: b, {c: d}: , [e]]\n",
                 r#"
-seq 0:0@0..0:21@21 Flow | start false directives [] bom false None
-  map 0:1@1..0:1@1 Flow
-    seq 0:1@1..0:3@3 Flow
+seq 0:0@0..0:23@23 Flow | start false directives [] bom false None
+  map 0:1@1..0:7@7 Flow
+    seq 0:1@1..0:4@4 Flow
       "a" Plain 0:2@2..0:3@3
     "b" Plain 0:6@6..0:7@7
-  map 0:9@9..0:9@9 Flow
-    map 0:9@9..0:14@14 Flow
+  map 0:9@9..0:16@16 Flow
+    map 0:9@9..0:15@15 Flow
       "c" Plain 0:10@10..0:11@11
       "d" Plain 0:13@13..0:14@14 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
     null 0:16@16..0:16@16
-  seq 0:19@19..0:21@21 Flow
+  seq 0:19@19..0:22@22 Flow
     "e" Plain 0:20@20..0:21@21
 emits "[{[a]: b}, {{c: d}: }, [e]]\n""#,
             ),
             (
                 "[&c c: d, !t e: f]\n",
                 r#"
-seq 0:0@0..0:13@13 Flow | start false directives [] bom false None
-  map 0:4@4..0:4@4 Flow
+seq 0:0@0..0:18@18 Flow | start false directives [] bom false None
+  map 0:4@4..0:8@8 Flow
     "c" Plain 0:4@4..0:5@5 &c
     "d" Plain 0:7@7..0:8@8 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
-  map 0:13@13..0:13@13 Flow
+  map 0:13@13..0:17@17 Flow
     "e" Plain 0:13@13..0:14@14 "!t"
     "f" Plain 0:16@16..0:17@17 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
 emits "[{&c c: d}, {!t e: f}]\n""#,
@@ -3548,24 +3644,24 @@ emits "[{&c c: d}, {!t e: f}]\n""#,
             (
                 "[!t : x, &a\r: y, ? !t : z]\n",
                 r#"
-seq 0:0@0..1:5@17 Flow | start false directives [] bom false None
-  map 0:4@4..0:4@4 Flow
-    null 0:4@4..0:4@4 "!t"
+seq 0:0@0..1:14@26 Flow | start false directives [] bom false None
+  map 0:3@3..0:7@7 Flow
+    null 0:3@3..0:3@3 "!t"
     "x" Plain 0:6@6..0:7@7
-  map 1:0@12..1:0@12 Flow
-    null 1:0@12..1:0@12 &a
+  map 0:11@11..1:3@15 Flow
+    null 0:11@11..0:11@11 &a
     "y" Plain 1:2@14..1:3@15
-  map 1:5@17..1:5@17 Flow
-    null 1:10@22..1:10@22 "!t" explicit-key
+  map 1:5@17..1:13@25 Flow
+    null 1:9@21..1:9@21 "!t" explicit-key
     "z" Plain 1:12@24..1:13@25
 emits "[{!t : x}, {&a : y}, {? !t : z}]\n""#,
             ),
             (
                 "[!:\r:]\n",
                 r#"
-seq 0:0@0..1:0@4 Flow | start false directives [] bom false None
-  map 1:0@4..1:0@4 Flow
-    null 1:0@4..1:0@4 "!:"
+seq 0:0@0..1:2@6 Flow | start false directives [] bom false None
+  map 0:3@3..1:1@5 Flow
+    null 0:3@3..0:3@3 "!:"
     null 1:1@5..1:1@5
 emits "[{!: : }]\n""#,
             ),
@@ -3595,13 +3691,13 @@ emits "k:\n-\n- x\nq:\n""#,
             (
                 "a: &x\nb: !t\nc: *x\n",
                 r#"
-map 0:0@0..2:3@15 Block | start false directives [] bom false None
+map 0:0@0..2:5@17 Block | start false directives [] bom false None
   "a" Plain 0:0@0..0:1@1
-  null 1:0@6..1:0@6 &x
+  null 0:5@5..0:5@5 &x
   "b" Plain 1:0@6..1:1@7
-  null 2:0@12..2:0@12 "!t"
+  null 1:5@11..1:5@11 "!t"
   "c" Plain 2:0@12..2:1@13
-  *x 2:3@15..2:3@15 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+  *x 2:3@15..2:5@17 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
 emits "a: &x\nb: !t\nc: *x\n""#,
             ),
             (
@@ -3639,8 +3735,8 @@ emits "a: |\n  x\n\n  y\nb: >-\n  z\n  w\nc: one\n  two\n""#,
             (
                 "{a: 1}: b\n",
                 r#"
-map 0:0@6..0:9@9 Block | start false directives [] bom false None
-  map 0:0@0..0:5@5 Flow
+map 0:0@0..0:9@9 Block | start false directives [] bom false None
+  map 0:0@0..0:6@6 Flow
     "a" Plain 0:1@1..0:2@2
     "1" Plain 0:4@4..0:5@5 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
   "b" Plain 0:8@8..0:9@9
@@ -3650,7 +3746,7 @@ emits "{a: 1}: b\n""#,
                 "? [1]\n: v\n",
                 r#"
 map 0:0@0..1:3@9 Block | start false directives [] bom false None
-  seq 0:2@2..0:4@4 Flow explicit-key
+  seq 0:2@2..0:5@5 Flow explicit-key
     "1" Plain 0:3@3..0:4@4
   "v" Plain 1:2@8..1:3@9
 emits "? [1]\n: v\n""#,
@@ -3663,7 +3759,7 @@ map 0:0@3..2:8@24 Block | start false directives [] bom true None
   map 1:2@9..2:8@24 Block
     "é" Plain 1:2@9..1:3@11
     "1" Plain 1:5@13..1:6@14 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
-    seq 2:2@18..2:4@20 Flow
+    seq 2:2@18..2:5@21 Flow
       "a" Plain 2:3@19..2:4@20
     "b" Plain 2:7@23..2:8@24
 emits "\u{feff}x:\n  é: 1\n  [a]: b\n""#,

@@ -9,10 +9,11 @@ use crate::scanner::{ScalarStyle, Span};
 pub struct YamlNode {
     pub kind: YamlNodeKind,
     pub span: Span,
-    /// Byte offset just past this node's source content (the exact end). For a
-    /// scalar it is the scanner's recorded content end (past the closing quote, or
-    /// the last plain/block-scalar character); for a collection it is the furthest
-    /// end of any child; for an empty or synthetic node it equals `span.offset`.
+    /// Byte offset just past this node's source content (the exact end). A
+    /// scalar ends past its closing quote or last character, a block scalar
+    /// past the line break of its last line, an alias past its name and a flow
+    /// collection past its closing bracket. A block collection ends where its
+    /// last entry does. An empty or synthetic node ends at `span.offset`.
     /// Lets a consumer slice the exact source bytes of a node (`src[offset..end]`),
     /// which line/column alone cannot do.
     pub end_offset: usize,

@@ -107,9 +107,57 @@ def test_offset_and_end_offset_slice_exact_source():
     q = root["quoted"]
     assert src[q.offset : q.end_offset] == b'"two words"'
     assert src[root["num"].offset : root["num"].end_offset] == b"42"
-    # A collection spans to the furthest end of any child.
+    # A block collection ends with its last entry.
     items = root["items"]
     assert src[items.offset : items.end_offset] == b"- a\n  - bb"
+
+
+@pytest.mark.parametrize(
+    ("src", "path", "expected"),
+    [
+        pytest.param(b"a: [1, 2]\n", ("a",), b"[1, 2]", id="flow-sequence"),
+        pytest.param(b"a: [1, 2, ] # x\n", ("a",), b"[1, 2, ]", id="trailing-comma"),
+        pytest.param(b"a: {b: 1 }\n", ("a",), b"{b: 1 }", id="flow-mapping"),
+        pytest.param(b"a: []\n", ("a",), b"[]", id="empty-flow-sequence"),
+        pytest.param(b"a: [{b: [1]}]\n", ("a", 0), b"{b: [1]}", id="nested-flow"),
+        pytest.param(b"a: [b: 1, c]\n", ("a", 0), b"b: 1", id="flow-pair"),
+        pytest.param(b"a: [b: , c]\n", ("a", 0), b"b:", id="flow-pair-no-value"),
+        pytest.param(b"{a: 1}: b\n", (), b"{a: 1}: b", id="flow-key-first"),
+        pytest.param(b"r:\n  - a\n  -\nb: 1\n", ("r",), b"- a\n  -", id="empty-item"),
+        pytest.param(b"r:\n  a: !t\n\nb: 1\n", ("r",), b"a: !t", id="tag-alone"),
+        pytest.param(b"r:\n  a: &x\n\nb: 1\n", ("r",), b"a: &x", id="anchor-alone"),
+        pytest.param(b"r:\n  ?\n\nb: 1\n", ("r",), b"?", id="empty-explicit-key"),
+        pytest.param(
+            b"r:\n  a: |\n    x\n  b: 1\n", ("r", "a"), b"|\n    x\n", id="block-scalar"
+        ),
+    ],
+)
+def test_range_covers_the_whole_node(
+    src: bytes, path: tuple[str | int, ...], expected: bytes
+) -> None:
+    """A node's range holds its closing bracket, and nothing of what follows it."""
+    node = yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP).node
+    for key in path:
+        node = node[key]
+
+    assert src[node.offset : node.end_offset] == expected
+
+
+def test_alias_range_covers_its_name() -> None:
+    """An alias ends past its name, in bytes and in characters."""
+    src = "a: &é 1\nb: [*é, 2]\n".encode()
+    alias = yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP).node["b"][0]
+
+    assert src[alias.offset : alias.end_offset] == "*é".encode()
+    assert alias.range() == (2, 5, 2, 7)
+
+
+def test_empty_value_with_a_tag_sits_after_the_tag() -> None:
+    """A value that is only a tag is placed on its own line, not at the next key."""
+    node = yamlrocks.loads(b"port: !t\n\nhost: 1\n", option=RT).node["port"]
+
+    assert (node.line, node.column) == (1, 9)
+    assert node.range() == (1, 9, 1, 9)
 
 
 def test_file_tracks_included_source(tmp_path):

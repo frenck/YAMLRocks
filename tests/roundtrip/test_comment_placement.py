@@ -14,6 +14,7 @@ whole matrix rather than case by case:
 
 from __future__ import annotations
 
+import pathlib
 import re
 
 import pytest
@@ -459,3 +460,31 @@ def test_none_assigned_to_a_value_keeps_its_rendering(
     doc["a"] = None
 
     assert doc.to_yaml() == expected
+
+
+@pytest.mark.parametrize("key", ["a", "!t", "&x", "!t a", "[a]", "|\n  a"])
+@pytest.mark.parametrize(
+    "value", [" 1", " &y 1", " [1]", " |\n  text", " 1 # note", ""]
+)
+def test_comment_between_an_explicit_key_and_its_value_stays(
+    key: str, value: str
+) -> None:
+    """A comment above an explicit entry's `:` is written back there on an edit."""
+    src = f"? {key}\n# keep\n# both\n:{value}\nz: 1\n"
+    doc = yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP)
+
+    doc["z"] = 2
+
+    assert doc.to_yaml().decode() == src.replace("z: 1", "z: 2")
+
+
+def test_comment_above_an_explicit_entrys_include_stays(tmp_path: pathlib.Path) -> None:
+    """The comment above the `:` of an included value stays in the including file."""
+    main = tmp_path / "main.yaml"
+    main.write_text("? a\n# keep\n: !include child.yaml\nz: 1\n")
+    (tmp_path / "child.yaml").write_text("# own\nkey: 1\n")
+    doc = yamlrocks.load(main, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES)
+
+    doc["z"] = 2
+
+    assert doc.to_yaml() == b"? a\n# keep\n: !include child.yaml\nz: 2\n"

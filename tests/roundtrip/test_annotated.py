@@ -379,6 +379,19 @@ def test_annotated_byte_offsets_slice_exact_source():
     assert src[items.__offset__ : items.__end_offset__] == b"- a\n- bb"
 
 
+def test_annotated_flow_collection_ends_past_its_bracket():
+    """A flow collection's end includes its closing bracket."""
+    src = b"a: [1, 2]\nb: {c: 1}\n"
+    data = yamlrocks.loads(src, option=ANN)
+
+    items = data["a"]
+    assert src[items.__offset__ : items.__end_offset__] == b"[1, 2]"
+    assert (items.__end_line__, items.__end_column__) == (1, 10)
+
+    mapping = data["b"]
+    assert src[mapping.__offset__ : mapping.__end_offset__] == b"{c: 1}"
+
+
 def test_byte_offsets_survive_pickle_and_deepcopy():
     """The byte offsets are preserved through pickle and deepcopy."""
     data = yamlrocks.loads(b"a:\n  b: c\n", option=ANN)

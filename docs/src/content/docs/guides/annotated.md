@@ -49,9 +49,10 @@ without adjusting them.
 :::
 
 The start and end together give a full span you can underline. For a scalar the
-end is just past its last character; for a mapping or sequence it reaches the end
-of the block (the furthest point of any child). This mirrors the start/end marks
-PyYAML exposes as `node.start_mark`/`node.end_mark`.
+end is just past its last character. A mapping or sequence in flow style
+(`[1, 2]`) ends just past its closing bracket, and one in block style ends with
+its last entry. This mirrors the start/end marks PyYAML exposes as
+`node.start_mark`/`node.end_mark`.
 
 ```python
 import yamlrocks

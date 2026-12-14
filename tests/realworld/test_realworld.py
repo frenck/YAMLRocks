@@ -16,6 +16,10 @@ It asserts the two guarantees that matter most for adoption:
    source, so each file is also rendered from its tree, through a private
    hook. That must read back as the same data, and be byte-for-byte unless the
    file is on the ``reemit_baseline.txt`` burn-down list.
+4. **An edit stays where it was made.** Each file gets a few edits (a value
+   replaced, an entry deleted, a key added, a comment set), and everything
+   around the edited entry must come out byte-for-byte, unless the file is on
+   the ``edit_baseline.txt`` burn-down list for that edit.
 
 Each file is its own parametrized test, with an id of ``ecosystem/repo/path``, so
 a failure names the exact file and you can select an ecosystem with, e.g.,
@@ -39,6 +43,7 @@ import pathlib
 
 import pytest
 
+import edits
 import reemit
 import yamlrocks
 
@@ -570,6 +575,10 @@ KNOWN_INVALID.update(
 #: A burn-down list, see the header of the file.
 REEMIT_BASELINE = pathlib.Path(__file__).with_name("reemit_baseline.txt")
 
+#: The edits that still change a file elsewhere too, per file. A burn-down list
+#: as well, see the header of the file.
+EDIT_BASELINE = pathlib.Path(__file__).with_name("edit_baseline.txt")
+
 #: Files whose tree re-emit does not read back as the same data: real bugs,
 #: listed with what goes wrong. Each is a strict xfail, so a fix fails the suite
 #: until its entry is removed.
@@ -734,6 +743,45 @@ else:
             name=rel,
             baseline=REEMIT_BASELINE,
         )
+
+    # -- Edits: what they change besides the edited entry ----------------------
+
+    def _read_edit_baseline() -> dict[str, set[str]]:
+        """The edits listed for each file, from its `add,delete path` lines."""
+        lines = (line.split(" ", 1) for line in reemit.read_baseline(EDIT_BASELINE))
+        return {rel: set(names.split(",")) for names, rel in lines}
+
+    _EDITS_THAT_SPREAD = _read_edit_baseline()
+
+    @pytest.mark.parametrize("path", _reemit_params())
+    def test_edits_stay_local(path: pathlib.Path) -> None:
+        """An edit of a real config file changes the edited entry only, unless baselined."""
+        rel = _rel(path)
+        spread = edits.edits_that_spread(path.read_bytes())
+        listed = _EDITS_THAT_SPREAD.get(rel, set())
+
+        assert spread <= listed, (
+            f"{rel}: {sorted(spread - listed)} changed more than the edited entry"
+        )
+        assert spread == listed, (
+            f"{rel}: {sorted(listed - spread)} now changes the edited entry only; "
+            f"update its line in {EDIT_BASELINE.name}"
+        )
+
+    def test_edit_baseline_names_checked_out_files() -> None:
+        """The edit list is sorted by file, and names known edits and files of the corpus."""
+        entries = EDIT_BASELINE.read_text(encoding="utf-8").splitlines()
+        listed = [line.split(" ", 1) for line in entries if not line.startswith("#")]
+        files = [rel for _, rel in listed]
+        assert files == sorted(set(files)), "keep the baseline sorted and unique"
+
+        for names, rel in listed:
+            in_order = [name for name in edits.EDITS if name in names.split(",")]
+            assert names == ",".join(in_order), f"unknown or unsorted edits for {rel}"
+
+        discovered = {_rel(path) for path in _FILES}
+        stale = [rel for rel in files if rel not in discovered and _checked_out(rel)]
+        assert not stale, f"listed files that are not in the corpus: {stale}"
 
     def _checked_out(rel: str) -> bool:
         """Whether the part of the corpus that holds ``rel`` is checked out.

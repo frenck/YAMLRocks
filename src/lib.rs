@@ -18,7 +18,8 @@ mod version;
 
 /// Entry points for fuzz harnesses (see `fuzz/`). Hidden from the public surface
 /// and present only so a libFuzzer target can drive the pure-Rust engine without
-/// going through the Python layer. Not part of any stable API.
+/// going through the Python layer, or, for one target, drive that layer too. Not
+/// part of any stable API.
 #[doc(hidden)]
 pub mod fuzz {
     use crate::decode::{DecodeError, Value, WarnOptions};
@@ -26,7 +27,7 @@ pub mod fuzz {
     use crate::parser::test_event::read_events;
     use crate::parser::ParseOptions;
     use crate::resolver::Schema;
-    use crate::roundtrip::anchors::{build_anchor_map, AnchorMap};
+    use crate::roundtrip::anchors::build_anchor_map;
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
     use crate::roundtrip::composer::{
         compose, compose_all, compose_all_data, compose_stream_with, ComposedStream,
@@ -57,6 +58,91 @@ pub mod fuzz {
             crate::decode::HandledTags::None,
         )
         .map(|(documents, _)| documents)
+    }
+
+    /// How many nodes the documents of an input may hold with their aliases
+    /// written out for [`load_paths`] to load it. Far more than an input a
+    /// fuzzer writes holds on its own, so only an alias bomb reaches it, which
+    /// takes Python seconds and gigabytes to build long before the decoder
+    /// refuses it.
+    const MAX_LOADED_NODES: usize = 20_000;
+
+    /// The function [`load_paths`] hands its input to.
+    static LOAD_PATHS_CHECK: std::sync::OnceLock<pyo3::Py<pyo3::PyAny>> =
+        std::sync::OnceLock::new();
+
+    /// Start the Python in `home` for [`load_paths`], with this crate as its
+    /// `yamlrocks` extension module. `checks` is Python source that defines the
+    /// function `check`. Call it once, in a process without a Python.
+    pub fn start_python(checks: &str, home: &std::path::Path) {
+        use crate::_yamlrocks;
+        use pyo3::prelude::*;
+
+        std::env::set_var("PYTHONHOME", home);
+        // The package next to this crate. A packaged target has it among its
+        // Python's own modules instead.
+        let package = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pysrc");
+        std::env::set_var("PYTHONPATH", package);
+        // Python's own allocator would hide a bad access from AddressSanitizer.
+        std::env::set_var("PYTHONMALLOC", "malloc");
+
+        pyo3::append_to_inittab!(_yamlrocks);
+        Python::initialize();
+
+        let check = Python::attach(|py| -> PyResult<Py<PyAny>> {
+            // Python only finds a built-in module under its bare name, so it
+            // is put in the package by hand.
+            py.import("sys")?
+                .getattr("modules")?
+                .set_item("yamlrocks._yamlrocks", py.import("_yamlrocks")?)?;
+
+            let source = std::ffi::CString::new(checks)?;
+            let module = PyModule::from_code(py, &source, c"load_paths.py", c"load_paths")?;
+            Ok(module.getattr("check")?.unbind())
+        });
+        match check {
+            Ok(check) => LOAD_PATHS_CHECK.get_or_init(|| check),
+            Err(error) => {
+                Python::attach(|py| error.print(py));
+                panic!("the checks do not load, see the Python error above");
+            }
+        };
+    }
+
+    /// Load path differential: load `input` through the real Python module in
+    /// every way there is, and panic when two disagree. The comparing is done
+    /// by the Python source [`start_python`] was given.
+    pub fn load_paths(input: &str) {
+        use pyo3::prelude::*;
+
+        if loaded_nodes(input) > MAX_LOADED_NODES {
+            return;
+        }
+
+        let check = LOAD_PATHS_CHECK
+            .get()
+            .expect("`start_python` runs before the first input");
+        Python::attach(|py| {
+            if let Err(error) = check.call1(py, (input,)) {
+                error.print(py);
+                panic!("the load paths disagree, see the Python error above");
+            }
+        });
+    }
+
+    /// The nodes all documents of `input` hold with their aliases written out.
+    /// Zero for an input that is no YAML, which holds no data to build.
+    fn loaded_nodes(input: &str) -> usize {
+        // The lenient reading composes whatever any of the options does.
+        let lenient = ParseOptions::for_schema(Schema::Yaml11PyYaml);
+        let Ok(roots) = compose_all(input, lenient) else {
+            return 0;
+        };
+
+        let anchors = build_anchor_map(&roots);
+        roots.iter().fold(0, |nodes: usize, root| {
+            nodes.saturating_add(anchors.expanded_size(root))
+        })
     }
 
     /// Run arbitrary text through the full scanner → parser → composer pipeline.
@@ -227,14 +313,9 @@ pub mod fuzz {
     /// Reader differential: the fast decoder (behind `loads`) and the
     /// round-trip composer (behind `OPT_ROUND_TRIP`, `OPT_ANNOTATED`, includes,
     /// secrets and env-var loads) each read the parser's event stream on their
-    /// own, and must agree on it. Either both accept the input or both reject
-    /// it. When both accept, they hold as many documents, each with the same
-    /// data.
-    ///
-    /// The composer builds a tree, not data, so [`composed_data`] reads each
-    /// composed document the way the composer's consumers do (`to_dict`, the
-    /// annotated path), into the decoder's own `Value` type. What that covers,
-    /// and what it leaves out on purpose, is listed there.
+    /// own, and must agree on it: either both accept the input or both reject
+    /// it. That they read the same data from it is for [`load_paths`], which
+    /// compares the Python objects the real loads build.
     ///
     /// The grammar and the stream-level rules are the parser's, so any
     /// disagreement panics, in either direction, with one exception: the
@@ -255,7 +336,11 @@ pub mod fuzz {
 
         match (decoded, composed) {
             (Ok(documents), Ok(roots)) => {
-                check_same_data(input, &documents, &roots);
+                assert_eq!(
+                    documents.len(),
+                    roots.len(),
+                    "the readers disagree on the number of documents\n  input: {input:?}"
+                );
                 // As deep as the input nests, or deeper once aliases expand,
                 // so freed without recursing.
                 documents
@@ -319,221 +404,6 @@ pub mod fuzz {
     /// rejection, so the message is what names it; a test pins it.
     pub(crate) fn is_node_limit_error(error: &crate::decode::DecodeError) -> bool {
         error.message == "document expands to too many nodes (possible alias bomb)"
-    }
-
-    /// Assert the composed `roots` hold what the decoder read into `decoded`:
-    /// as many documents, each with the same data.
-    pub(crate) fn check_same_data(
-        input: &str,
-        decoded: &[crate::decode::Value<'_>],
-        roots: &[YamlNode],
-    ) {
-        assert_eq!(
-            decoded.len(),
-            roots.len(),
-            "the readers disagree on the number of documents\n  input:    {input:?}\n  decoder:  {decoded:?}"
-        );
-
-        for (document, (expected, root)) in decoded.iter().zip(roots).enumerate() {
-            let composed = match composed_data(root) {
-                ComposedData::Data(value) => value,
-                // Nothing faithful to compare; see the variant.
-                ComposedData::TooLarge => continue,
-            };
-            assert!(
-                values_equiv(expected, &composed),
-                "the readers disagree on the data of document {document}\n  input:    {input:?}\n  decoder:  {expected:?}\n  composer: {composed:?}"
-            );
-            // Aliases nest it deeper than the input; free it without
-            // recursing.
-            crate::stack::drop_value_tree(composed);
-        }
-    }
-
-    /// What [`composed_data`] made of a composed document.
-    enum ComposedData {
-        /// The document's data, comparable with the decoder's.
-        Data(crate::decode::Value<'static>),
-        /// The data grew past [`MAX_COMPOSED_NODES`], the cap on what this
-        /// target builds for one document. Not a disagreement: the cap counts
-        /// every node, while the decoder's limit counts only the copies an
-        /// alias makes, so a document the decoder accepts can be larger.
-        TooLarge,
-    }
-
-    /// How many nodes this target builds for one composed document before it
-    /// gives up on comparing it. It only bounds the target's own memory. The
-    /// number is the decoder's node limit, but the two count differently (see
-    /// [`ComposedData::TooLarge`]), so reaching it says nothing about the
-    /// readers.
-    const MAX_COMPOSED_NODES: usize = 10_000_000;
-
-    /// Read a composed document root into the decoder's `Value` type, the way
-    /// the composer's consumers read it into Python (`node_to_python` behind
-    /// `to_dict` and the round-trip snapshot, and the annotated path), so the
-    /// two readers' data can be compared without the Python layer. No such
-    /// Rust-only route exists in the crate: those consumers build Python
-    /// objects, and the schema validator's `resolve_deep` drops collection tags
-    /// and the value of a tagged empty node.
-    ///
-    /// What it compares, under the YAML 1.2 core schema, or the schema the
-    /// document's own `%YAML` directive picks, as the decoder picks it per
-    /// document:
-    ///
-    /// - Scalar typing, through the same resolver with the tag the node
-    ///   resolves to, as `node_to_python` resolves it. A tagged empty node
-    ///   resolves its tag against empty content, as both readers do.
-    /// - Key order and duplicate keys: every pair is kept in source order, as
-    ///   the decoder keeps it. Last-wins for a repeated key happens later, in
-    ///   the Python layer, for both readers alike.
-    /// - Aliases, resolved through the round-trip [`AnchorMap`], the one
-    ///   `to_dict` and the annotated path use, and written out in full.
-    /// - Merge keys: which keys are merge keys is decided by the composer
-    ///   side's own rule (`is_ast_merge_key`); the merge itself then runs
-    ///   through the decoder's `apply_merge_keys`. So this compares where the
-    ///   readers see a merge, not two merge implementations.
-    /// - Custom tags, which the decoder keeps as `Value::Tagged`, named by
-    ///   what they resolve to under the document's `%TAG` directives, as the
-    ///   decoder names them. This compares which tag a node carries, not how
-    ///   the source spells it.
-    ///
-    /// What it leaves out by design:
-    ///
-    /// - Documents past [`MAX_COMPOSED_NODES`] ([`ComposedData::TooLarge`]).
-    /// - Timestamps, comments, styles and spans: not data, or off by default.
-    ///
-    /// [`AnchorMap`]: crate::roundtrip::anchors::AnchorMap
-    fn composed_data(root: &YamlNode) -> ComposedData {
-        composed_data_capped(root, MAX_COMPOSED_NODES)
-    }
-
-    /// [`composed_data`], building at most `node_cap` nodes.
-    fn composed_data_capped(root: &YamlNode, node_cap: usize) -> ComposedData {
-        let anchors = build_anchor_map(std::slice::from_ref(root));
-        let mut reader = ComposedReader {
-            anchors: &anchors,
-            schema: root.document_schema(Schema::Yaml12),
-            nodes_left: node_cap,
-            saw_merge: false,
-        };
-
-        let mut value = reader.value(root);
-        if reader.nodes_left == 0 {
-            // What was read up to the cap can nest as deep as aliases took
-            // it; free it without recursing.
-            crate::stack::drop_value_tree(value);
-            return ComposedData::TooLarge;
-        }
-
-        if reader.saw_merge {
-            crate::decode::merge::apply_merge_keys(&mut value, crate::decode::HandledTags::None);
-        }
-        ComposedData::Data(value)
-    }
-
-    /// The walk behind [`composed_data`], with what it learns on the way.
-    struct ComposedReader<'a> {
-        anchors: &'a AnchorMap<'a>,
-        /// The schema the document reads under.
-        schema: Schema,
-        /// Nodes the walk may still produce, out of the cap it was given.
-        nodes_left: usize,
-        /// Whether a merge key turned up, so the merge pass has work to do.
-        saw_merge: bool,
-    }
-
-    impl ComposedReader<'_> {
-        /// The data `node` holds.
-        fn value(&mut self, node: &YamlNode) -> crate::decode::Value<'static> {
-            use crate::decode::Value;
-
-            // As deep as the input nests, or deeper through aliases.
-            crate::stack::guard(|| {
-                if self.nodes_left == 0 {
-                    return Value::Null;
-                }
-                self.nodes_left -= 1;
-
-                let value = match &node.kind {
-                    YamlNodeKind::Alias(_) => return self.alias(node),
-                    YamlNodeKind::Null => match node.resolved_tag() {
-                        Some(tag) => resolved(self.schema.resolve(
-                            "",
-                            crate::scanner::ScalarStyle::Plain,
-                            Some(tag),
-                        )),
-                        None => Value::Null,
-                    },
-                    YamlNodeKind::Scalar(text, style) => {
-                        resolved(self.schema.resolve(text, *style, node.resolved_tag()))
-                    }
-                    YamlNodeKind::Sequence(items) => {
-                        Value::Sequence(items.iter().map(|item| self.value(item)).collect())
-                    }
-                    YamlNodeKind::Mapping(pairs) => Value::Mapping(
-                        pairs
-                            .iter()
-                            .map(|(key, value)| (self.key(key), self.value(value)))
-                            .collect(),
-                    ),
-                };
-                self.with_custom_tag(node, value)
-            })
-        }
-
-        /// The data a mapping key holds. A merge key becomes the decoder's
-        /// merge marker, so the merge pass treats it as the decoder's would.
-        fn key(&mut self, key: &YamlNode) -> crate::decode::Value<'static> {
-            if crate::roundtrip::value::is_ast_merge_key(key, self.anchors) {
-                self.saw_merge = true;
-                return crate::decode::merge::merge_key_marker();
-            }
-            self.value(key)
-        }
-
-        /// The data an alias refers to: its definition's, written out again.
-        /// The node cap bounds an alias bomb.
-        fn alias(&mut self, alias: &YamlNode) -> crate::decode::Value<'static> {
-            // The composer rejects an alias to no anchor, so this holds.
-            let Some(target) = self.anchors.definition(alias) else {
-                return crate::decode::Value::Null;
-            };
-            // The alias itself is no node of its own: its target counts.
-            self.nodes_left += 1;
-            self.value(target)
-        }
-
-        /// Wrap `value` in the tag `node` resolves to when it is a custom one,
-        /// as the decoder keeps it. A core tag is already reflected in the
-        /// value.
-        fn with_custom_tag(
-            &self,
-            node: &YamlNode,
-            value: crate::decode::Value<'static>,
-        ) -> crate::decode::Value<'static> {
-            match node.resolved_tag() {
-                Some(tag) if crate::decode::is_custom_tag(tag) => {
-                    crate::decode::Value::Tagged(tag.to_owned(), Box::new(value))
-                }
-                _ => value,
-            }
-        }
-    }
-
-    /// A resolved scalar as the decoder's `Value`.
-    fn resolved(value: crate::resolver::ResolvedValue) -> crate::decode::Value<'static> {
-        use crate::decode::Value;
-        use crate::resolver::ResolvedValue;
-        use std::borrow::Cow;
-
-        match value {
-            ResolvedValue::Null => Value::Null,
-            ResolvedValue::Bool(boolean) => Value::Bool(boolean),
-            ResolvedValue::Int(int) => Value::Int(int),
-            ResolvedValue::BigInt(digits) => Value::BigInt(Cow::Owned(digits)),
-            ResolvedValue::Float(float) => Value::Float(float),
-            ResolvedValue::String(text) => Value::String(Cow::Owned(text)),
-        }
     }
 
     /// Event check: the parser's events for `input` must be well-formed
@@ -827,53 +697,6 @@ pub mod fuzz {
             _ => false,
         }
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::{composed_data_capped, ComposedData};
-        use crate::roundtrip::composer::compose_all;
-
-        #[test]
-        fn a_document_past_the_node_cap_is_too_large_to_compare() {
-            // The cap counts every node, the decoder's limit only alias
-            // copies, so a document the decoder accepts can pass the cap.
-            // Reaching it must read as "too large", never as data.
-            let roots = compose_all("[a, b, c]\n", Default::default()).unwrap();
-
-            assert!(matches!(
-                composed_data_capped(&roots[0], 2),
-                ComposedData::TooLarge
-            ));
-            assert!(matches!(
-                composed_data_capped(&roots[0], 100),
-                ComposedData::Data(_)
-            ));
-        }
-
-        #[test]
-        fn a_deep_document_cut_at_the_node_cap_is_freed_on_a_small_stack() {
-            // Each anchor nests the one before, so the cap is reached some
-            // 1,400 levels into the data: what was read up to there is
-            // freed without recursing.
-            let mut input = String::from("a0: &a0 [x]\n");
-            for level in 1..2000 {
-                input.push_str(&format!("a{level}: &a{level} [*a{}]\n", level - 1));
-            }
-            let roots = compose_all(&input, Default::default()).unwrap();
-
-            std::thread::Builder::new()
-                .stack_size(128 * 1024)
-                .spawn(move || {
-                    assert!(matches!(
-                        composed_data_capped(&roots[0], 1_000_000),
-                        ComposedData::TooLarge
-                    ));
-                })
-                .unwrap()
-                .join()
-                .unwrap();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1007,9 +830,8 @@ mod tests {
     }
 
     #[test]
-    fn reader_differential_agrees_on_data() {
-        // Both readers accept these, and the comparison has to see the same
-        // data through every feature that shapes it.
+    fn reader_differential_accepts_what_both_readers_do() {
+        // One input for every feature that shapes the data.
         for input in [
             "a: 1\nb: [true, null, 1.5, .nan, 0x1F, 123456789012345678901234567890]\n",
             "base: &b {x: 1, y: 2}\nuse:\n  <<: *b\n  y: 3\n",
@@ -1028,9 +850,9 @@ mod tests {
     }
 
     #[test]
-    fn reader_differential_compares_a_deep_alias_chain_on_a_small_stack() {
+    fn reader_differential_reads_a_deep_alias_chain_on_a_small_stack() {
         // Each anchor nests the one before, so the data nests 1,000 levels
-        // deep from a document that nests two: comparing and freeing it must
+        // deep from a document that nests two: reading and freeing it must
         // not recurse per level.
         let mut input = String::from("a0: &a0 [x]\n");
         for level in 1..1000 {
@@ -1043,17 +865,6 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
-    }
-
-    #[test]
-    #[should_panic(expected = "the readers disagree on the data of document 0")]
-    fn reader_differential_reports_different_data() {
-        // The comparison is not vacuous: two documents that differ in one
-        // scalar are a finding.
-        let decoded = crate::fuzz::loads_decode("a: 1\n", crate::resolver::Schema::Yaml12).unwrap();
-        let composed =
-            crate::roundtrip::composer::compose_all("a: 2\n", Default::default()).unwrap();
-        crate::fuzz::check_same_data("a: 1\n", &decoded, &composed);
     }
 
     #[test]

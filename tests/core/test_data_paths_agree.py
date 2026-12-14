@@ -657,6 +657,10 @@ CURATED: dict[str, str] = {
     "merge_leftover_scalar_list": "<<: [1, 2]\na: 1\n",
     "merge_leftover_alias": "s: &s [1]\nm:\n  <<: *s\n  a: 1\n",
     "merge_tagged_source": "<<: !up {a: x}\nb: 2\n",
+    "merge_by_tag": "b: 2\n!!merge x: {a: 1}\n",
+    "merge_tag_on_a_collection_is_a_key": "!!merge [x]: {a: 1}\nb: 2\n",
+    "merge_alias_to_merge_key": "k: &m <<\n? *m\n: {a: 1}\n",
+    "merge_alias_to_tagged_merge_key": "k: &m !!merge x\n? *m\n: {a: 1}\n",
     # Aliases and anchors.
     "alias_scalar": "a: &x 1\nb: *x\n",
     "alias_collection": "a: &x [1, {b: 2}]\nb: *x\nc: *x\n",
@@ -692,6 +696,9 @@ CURATED: dict[str, str] = {
     "tagged_collections": "a: !up [x]\nb: !other {k: v}\n",
     "tagged_keys": "!up k: v\n!other o: w\n",
     "tagged_inside_complex_key": "? [!up foo]\n: 1\n",
+    "tagged_empty": "- !!str\n- !other\n- &a\n- *a\n",
+    "tag_core_handle_redefined": "%TAG !! tag:example.com,2000:\n--- !!int 5\n",
+    "tag_core_by_other_handle": "%TAG !e! tag:yaml.org,2002:\n--- !e!int '5'\n",
     # Duplicate keys.
     "duplicates": "a: 1\nb: 2\na: 3\n",
     "duplicates_nested": "m: {a: 1, a: 2}\n",
@@ -842,11 +849,14 @@ _CURATED_COMPLEX_KEYS = (
     "curated:complex_key_mapping",
     "curated:complex_key_nested",
     "curated:complex_key_sequence",
+    "curated:merge_tag_on_a_collection_is_a_key",
     "curated:tagged_inside_complex_key",
 )
 _CURATED_CUSTOM_TAGS = (
     "curated:merge_tagged_source",
+    "curated:tag_core_handle_redefined",
     "curated:tagged_collections",
+    "curated:tagged_empty",
     "curated:tagged_inside_complex_key",
     "curated:tagged_keys",
     "curated:tagged_scalars",

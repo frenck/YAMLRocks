@@ -143,7 +143,7 @@ how to read them.
 ## Fuzzing
 
 `tests/robustness/test_fuzz.py` is a fast, always-on property check. For deeper,
-coverage-guided fuzzing of the Rust parser there are nine
+coverage-guided fuzzing of the Rust parser there are ten
 [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) targets under `fuzz/`:
 
 | Target                   | What it drives                                                    | Contract                                          |
@@ -154,7 +154,8 @@ coverage-guided fuzzing of the Rust parser there are nine
 | `differential`           | `loads(dumps(loads(x)))` must equal `loads(x)`                    | never silently corrupt data                       |
 | `differential_options`   | the same, under a matrix of non-default emit options              | never silently corrupt data                       |
 | `roundtrip_differential` | compose → emit → `loads`, unmodified and with scalars modified    | never silently corrupt data                       |
-| `reader_differential`    | the decoder and the round-trip composer read the same input       | accept and reject alike; read the same data       |
+| `reader_differential`    | the decoder and the round-trip composer read the same input       | accept and reject alike                           |
+| `load_paths`             | `loads` and `loads_all` in a real Python, in every mode           | accept and reject alike; read the same data       |
 | `events`                 | the parser's events, strict and lenient, and the decoder on them  | well-formed events; accept and reject alike       |
 | `include`                | `!include`/`!include_dir_*`/`!secret`/`!env_var` over a temp tree | never panic or hang; no read escapes the base dir |
 
@@ -171,12 +172,14 @@ edited document's `to_yaml`, never writes YAML which `loads` reads back as
 _different_ data (a mis-quoted string re-resolving to a bool, a float losing
 precision). That shows up as wrong values, not a panic, so only comparing the
 two trees surfaces it. `reader_differential` compares the two readers of the
-parser: the fast decoder and the round-trip path must accept and reject
-the same input, and read the same data from it. The one allowed difference is
-an alias bomb, which the decoder refuses at its node limit while the round-trip
+parser: the fast decoder and the round-trip path must accept and reject the same
+input. The one allowed difference is an alias bomb, which the decoder refuses at its node limit while the round-trip
 path keeps each alias as a reference. Under the decoder's data rules, as an
 annotated load reads, the composer must reject exactly what the decoder
 rejects, with the same error at the same position, alias bombs included.
+`load_paths` compares what the loads hand to Python: it runs the real module in
+an embedded Python and checks that plain, annotated, secrets and round-trip
+loads read the same data from the same input.
 `events` holds the parser to itself and to the decoder: well-formed events
 under the strict reading and under PyYAML's lenient flow indentation, the same
 events under both where the strict one accepts, and the decoder behind `loads`
@@ -188,7 +191,7 @@ one exception.
 target, fuzzes the ones a pull request's code change reaches for a few minutes,
 and runs a longer batch every day. A `parse`/`decode`/`roundtrip` crash is a
 parser bug; a `differential`, `differential_options`, `roundtrip_differential`,
-`reader_differential` or `events` failure is a correctness bug.
+`reader_differential`, `load_paths` or `events` failure is a correctness bug.
 
 ## Code quality
 

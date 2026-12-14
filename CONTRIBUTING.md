@@ -161,7 +161,8 @@ under `fuzz/`:
 | `differential`           | `loads(dumps(loads(x)))` must equal `loads(x)`                      | never silently corrupt data                    |
 | `differential_options`   | the same, under a matrix of non-default emit options                | never silently corrupt data                    |
 | `roundtrip_differential` | compose → emit → `loads`, unmodified and with scalars modified      | never silently corrupt data                    |
-| `reader_differential`    | the decoder and the round-trip composer read the same input         | accept and reject alike; read the same data    |
+| `reader_differential`    | the decoder and the round-trip composer read the same input         | accept and reject alike                        |
+| `load_paths`             | `loads` and `loads_all` in a real Python, in every mode             | accept and reject alike; read the same data    |
 | `events`                 | the parser's events, strict and lenient, and the decoder on them    | well-formed events; accept and reject alike    |
 | `include`                | `!include`/`!include_dir_*`/`!secret`/`!env_var` over a temp tree   | never panic/hang; no read escapes the base dir |
 
@@ -200,16 +201,23 @@ caught as a confinement error rather than a read outside the tree.
 `reader_differential` holds the two readers of the parser to each other.
 The fast decoder behind `loads` and the round-trip composer behind
 `OPT_ROUND_TRIP`, `OPT_ANNOTATED`, includes, secrets and env vars each read the
-event stream on their own. Both must accept an input or both reject it, and when both accept,
-every document must hold the same data. The grammar and the stream-level
-rules are the parser's (`src/parser/`), so any disagreement is a finding, with
-one exception: an alias bomb. The decoder expands aliases as it
+event stream on their own. Both must accept an input or both reject it. The
+grammar and the stream-level rules are the parser's (`src/parser/`), so any
+disagreement is a finding, with one exception: an alias bomb. The decoder expands aliases as it
 reads and gives up past its node limit, while the composer keeps an alias as a
 reference, so it accepts that document. The target also composes every input
 under the decoder's data rules (`src/roundtrip/data_rules.rs`), the way an
 annotated load does, with complex keys allowed and rejected. There the
 exception goes: the composer must reject exactly what the decoder rejects, with
 the same error kind, message and position.
+
+`load_paths` compares what those loads hand to Python. It runs the real
+`yamlrocks` module in an embedded Python and loads each input plain, annotated,
+with secrets on and round-trip, under one of eight option sets. All must accept
+or reject the input alike and read the same data. The comparison, and the known
+differences it leaves out, is in `fuzz/load_paths.py`. The target links the
+Python PyO3 finds, so that one needs its shared library (one that uv installs
+has it); set `PYO3_PYTHON` to pick another.
 
 `events` holds the parser (`src/parser/`) to itself and to the decoder. Its
 events must be well-formed (every collection closes, a document holds one
@@ -234,9 +242,9 @@ automatically). A `parse`, `decode`, `roundtrip`, or `include` crash is an engin
 bug (it may reject malformed input with an error, but must never panic or hang);
 a `differential`, `differential_options`, or `roundtrip_differential` failure is
 a correctness bug (a document that does not survive a `dumps`/`loads` or a
-re-emit/`loads` round-trip), and a `reader_differential` failure is one too (the
-same input reads differently depending on the load path). An `events` failure
-is a bug in the parser, or in the decoder's reading of it.
+re-emit/`loads` round-trip), and a `reader_differential` or `load_paths` failure
+is one too (the same input reads differently depending on the load path). An
+`events` failure is a bug in the parser, or in the decoder's reading of it.
 
 ## Code quality
 

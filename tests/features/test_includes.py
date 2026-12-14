@@ -7,6 +7,7 @@ import re
 
 import pytest
 
+import deep
 import reemit
 import yamlrocks
 
@@ -3194,7 +3195,7 @@ def test_a_detached_copy_nests_as_deep_as_its_own_file_allows(tmp_path):
     doc.node["inc"]["b"].detach()
     doc.save()
     data = yamlrocks.loads((tmp_path / "child.yaml").read_bytes())
-    assert data["b"] == data["a"]
+    assert deep.equal(data["b"], data["a"])
 
 
 _DEEP = "[" * 998 + "x" + "]" * 998

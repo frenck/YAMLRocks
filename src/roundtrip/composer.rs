@@ -1321,12 +1321,24 @@ fn visit_for_comments_inner(
                 // `,` can sit between it and the `#` (`{a: , # note`): its
                 // padding is the blanks right in front of the `#`.
                 let (end_line, end_col) = end;
-                if matches!(node.kind, YamlNodeKind::Null) {
-                    node.comments.inline_spaces = blanks_before(comment, context.input);
-                } else if end_line == comment.span.line && comment.span.column > end_col {
-                    node.comments.inline_spaces = comment.span.column - end_col;
+                let empty = matches!(node.kind, YamlNodeKind::Null);
+                if empty && node.comments.inline.is_some() {
+                    // The introducer's own comment already trails this entry
+                    // (`key: # note`, then `!t # this one` below it). An empty
+                    // value is written on the introducer's line, so this one
+                    // goes on the line below.
+                    node.comments.head.push(HeadComment {
+                        text: comment.text.as_str().into(),
+                        below_introducer: true,
+                    });
+                } else {
+                    if empty {
+                        node.comments.inline_spaces = blanks_before(comment, context.input);
+                    } else if end_line == comment.span.line && comment.span.column > end_col {
+                        node.comments.inline_spaces = comment.span.column - end_col;
+                    }
+                    node.comments.inline = Some(comment.text.clone());
                 }
-                node.comments.inline = Some(comment.text.clone());
                 state.cursor += 1;
             }
         }

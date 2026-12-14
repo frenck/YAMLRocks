@@ -98,6 +98,21 @@ def test_tagged_empty_node_reemits_as_written(src: str, option: int) -> None:
             id="sequence-item-comment-below",
         ),
         pytest.param(
+            "a: 2\nk: # first\n  !t # second\nz: 1\n",
+            "a: 2\nk: !t # first\n  # second\nz: 1\n",
+            id="mapping-value-two-comments",
+        ),
+        pytest.param(
+            "a: 2\nk: # first\n  # middle\n  &x # second\nz: 1\n",
+            "a: 2\nk: &x # first\n  # middle\n  # second\nz: 1\n",
+            id="anchor-value-three-comments",
+        ),
+        pytest.param(
+            "a: 2\ns:\n- # first\n  !t # second\n- 2\n",
+            "a: 2\ns:\n- !t # first\n  # second\n- 2\n",
+            id="sequence-item-two-comments",
+        ),
+        pytest.param(
             "a: 2\nf: [\n  !t , # note\n  b\n  ]\n",
             "a: 2\nf: [\n    !t , # note\n    b\n  ]\n",
             id="commented-flow-sequence",

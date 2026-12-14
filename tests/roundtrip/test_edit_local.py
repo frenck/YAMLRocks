@@ -420,6 +420,25 @@ def test_blank_lines_stay_when_a_kept_text_was_deleted() -> None:
     assert doc.to_yaml() == b"b: 5\n\nc:  1\n"
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"a: &s |+\n  x\n\nb: 1",
+        b"a: &s |+\n  x\n\nb: 1\n\n\nc: 1\n",
+        b"a: &s |\n  x\nb: 1",
+    ],
+)
+def test_a_copied_text_keeps_its_line_breaks(source: bytes) -> None:
+    """A text at the end of the new value does not read on into the source."""
+    doc = edits.load(source)
+    doc["b"] = {"k": 0}
+    doc.node["b"]["k"].make_alias("s")
+    doc.node["b"]["k"].detach()
+
+    text = doc["a"]
+    assert yamlrocks.loads(doc.to_yaml())["b"] == {"k": text}
+
+
 def test_several_values_replaced() -> None:
     """Each goes in its own place, and one replaced twice is written once."""
     doc = edits.load(b"a :  1\n---\nb: {x: 1,y: 2}\nc:\n    - 1\n")

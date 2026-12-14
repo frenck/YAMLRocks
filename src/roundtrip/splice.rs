@@ -133,6 +133,9 @@ impl Splicer<'_> {
         if is_block_scalar && !in_flow {
             return None;
         }
+        if !in_flow && reads_on_behind_it(node) {
+            return None;
+        }
 
         // A block scalar can start below its key in a column no other value
         // can (`key:\n|\n  text`).
@@ -573,6 +576,22 @@ fn length_without_last_line_break(text: &str, keeps_line_breaks: bool) -> usize 
         .strip_suffix("\r\n")
         .unwrap_or(&through_line_break[..through_line_break.len() - 1]);
     without.len()
+}
+
+/// Whether the text of `node` ends in a block scalar that reads the line
+/// breaks behind it as its own. Those are the source's, not the new value's.
+fn reads_on_behind_it(node: &YamlNode) -> bool {
+    let mut last = node;
+    loop {
+        last = match &last.kind {
+            YamlNodeKind::Mapping(pairs) if !pairs.is_empty() => &pairs[pairs.len() - 1].1,
+            YamlNodeKind::Sequence(items) if !items.is_empty() => &items[items.len() - 1],
+            YamlNodeKind::Scalar(text, ScalarStyle::Literal | ScalarStyle::Folded) => {
+                return text.is_empty() || text.ends_with('\n');
+            }
+            _ => return false,
+        };
+    }
 }
 
 /// The dash of the block sequence item whose value starts at `value_start`,

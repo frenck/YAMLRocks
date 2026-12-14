@@ -733,12 +733,12 @@ impl RoundTripEmitter {
                 self.end_line();
             }
         }
-        // An empty value starts on its `:` line, so the comments written
-        // between the key and that line are its head (`? a`, `# note`, `:`).
-        // An empty entry only writes the ones below its introducer; these go
-        // back above the `:`, where they were.
-        if val.source.is_none() && self.is_empty_entry(val) {
-            for comment in val.comments.head.iter().filter(|c| !c.below_introducer) {
+        // The comments written between the key and the `:` are the value's head
+        // (`? a`, `# note`, `: 1`). They go back above the `:`, where they were.
+        // Only a block collection writes its head itself, above its first entry.
+        let comments = written_comments(val);
+        if val.source.is_some() || !is_filled_block_collection(val) {
+            for comment in comments.head.iter().filter(|c| !c.below_introducer) {
                 self.emit_comment_line(&comment.text, indent);
             }
         }
@@ -2537,6 +2537,17 @@ fn block_header_keeps(raw: &str) -> bool {
 fn node_has_comments(node: &YamlNode) -> bool {
     let comments = written_comments(node);
     !comments.head.is_empty() || comments.inline.is_some() || !comments.foot.is_empty()
+}
+
+/// Whether `node` is a block mapping or sequence with entries, which starts on
+/// the line below its introducer.
+fn is_filled_block_collection(node: &YamlNode) -> bool {
+    node.style == NodeStyle::Block
+        && match &node.kind {
+            YamlNodeKind::Mapping(pairs) => !pairs.is_empty(),
+            YamlNodeKind::Sequence(items) => !items.is_empty(),
+            _ => false,
+        }
 }
 
 /// The comments a node carries in the file being written. A node an include

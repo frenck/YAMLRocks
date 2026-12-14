@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 
+import reemit
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -196,7 +197,7 @@ def test_edit_one_value_keeps_comments_and_layout():
     )
     doc = yamlrocks.loads(src.encode(), option=RT)
     doc["database"]["port"] = 5433
-    out = doc.to_yaml().decode()
+    out = reemit.emit_both_ways(doc).decode()
     assert "# Application configuration" in out
     assert "# the app name" in out
     assert "# db host" in out
@@ -214,14 +215,14 @@ def test_explicit_question_mark_key_survives_edit():
     """An author's explicit `? key` survives a re-emit after an unrelated edit."""
     doc = yamlrocks.loads(b"? explicit\n: value\nother: 1\n", option=RT)
     doc["other"] = 2
-    assert doc.to_yaml() == b"? explicit\n: value\nother: 2\n"
+    assert reemit.emit_both_ways(doc) == b"? explicit\n: value\nother: 2\n"
 
 
 def test_implicit_key_does_not_gain_question_mark_on_edit():
     """An ordinary implicit key must not sprout a `?` when the document is edited."""
     doc = yamlrocks.loads(b"a: 1\nother: 1\n", option=RT)
     doc["other"] = 2
-    assert doc.to_yaml() == b"a: 1\nother: 2\n"
+    assert reemit.emit_both_ways(doc) == b"a: 1\nother: 2\n"
 
 
 def test_edit_preserves_sequence_item_comment():
@@ -237,7 +238,9 @@ def test_edit_preserves_inline_comment_spacing_and_padding():
     only the value itself changes."""
     doc = yamlrocks.loads(b"port:    8080    # the listen port\nname: app\n", option=RT)
     doc["port"] = 9090
-    assert doc.to_yaml() == b"port:    9090    # the listen port\nname: app\n"
+    assert (
+        reemit.emit_both_ways(doc) == b"port:    9090    # the listen port\nname: app\n"
+    )
 
 
 @pytest.mark.parametrize(
@@ -256,7 +259,7 @@ def test_edit_measures_the_value_gap_from_the_colon(src, edited):
     """The gap kept after a key's colon is the one written after it, not the space in front of it."""
     doc = yamlrocks.loads(src, option=RT)
     doc["b"] = 3
-    assert doc.to_yaml() == edited
+    assert reemit.emit_from_tree(doc) == edited
 
 
 def test_set_comment_via_api_uses_single_space():
@@ -312,7 +315,7 @@ def test_edit_in_a_1_1_document_is_quoted_1_1_safely(value):
     """An edit into a 1.1-loaded document is quoted so it re-reads as a string under 1.1."""
     doc = yamlrocks.loads(b"k: hello\n", option=RT | yamlrocks.OPT_YAML_1_1)
     doc["k"] = value
-    out = doc.to_yaml()
+    out = reemit.emit_both_ways(doc)
     assert b'"' in out
     assert yamlrocks.loads(out, option=yamlrocks.OPT_YAML_1_1) == {"k": value}
 
@@ -321,7 +324,7 @@ def test_edit_in_a_default_document_stays_bare():
     """The same edit in a 1.2 document stays unquoted (1.2 reads `y` as a string)."""
     doc = yamlrocks.loads(b"k: hello\n", option=RT)
     doc["k"] = "y"
-    assert doc.to_yaml() == b"k: y\n"
+    assert reemit.emit_both_ways(doc) == b"k: y\n"
 
 
 # -- Round-trip projection resolves under the document's loaded schema --------
@@ -374,7 +377,8 @@ def test_round_trip_assign_by_resolved_key_updates_the_entry():
     """Assigning by the resolved key updates the matching entry in place; a new bool key emits a bool scalar."""
     doc = yamlrocks.loads(b"yes: 1\n", option=RT | yamlrocks.OPT_YAML_1_1)
     doc[True] = 9
-    assert doc.to_yaml() == b"yes: 9\n"  # existing entry updated, lexeme kept
+    # The existing entry is updated, with its key as written.
+    assert reemit.emit_both_ways(doc) == b"yes: 9\n"
     doc[False] = 7  # a new bool key
     assert yamlrocks.loads(doc.to_yaml(), option=yamlrocks.OPT_YAML_1_1) == {
         True: 9,
@@ -393,6 +397,6 @@ def test_edit_into_flow_collection_quotes_indicators(value):
     doc = yamlrocks.loads(b"seq: [1, 2]\nmap: {x: 1}\n", option=RT)
     doc["seq"][0] = value
     doc["map"]["x"] = value
-    out = doc.to_yaml()
+    out = reemit.emit_both_ways(doc)
     reloaded = yamlrocks.loads(out)
     assert reloaded == {"seq": [value, 2], "map": {"x": value}}

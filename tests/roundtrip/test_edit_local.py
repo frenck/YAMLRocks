@@ -10,6 +10,7 @@ runs on every file: each has to notice a change outside the edited entry.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -25,24 +26,29 @@ LAYOUTS = [
     pytest.param(b"a: 1\n\n\nb: 2\nc: 3\n", id="blank-lines-between-entries"),
     pytest.param(b"# top\na: 1 # one\nb: 2\n# above c\nc: 3\n", id="comments"),
     pytest.param(b"a:     1\nb: 2\n", id="aligned-value"),
-    pytest.param(b"a: [1,2]\nb: 2\n", id="tight-flow", marks=REWRITTEN),
-    pytest.param(b"a: { x: 1 }\nb: 2\n", id="padded-flow", marks=REWRITTEN),
-    pytest.param(b"a: [1,\n\n  2]\nb: 2\n", id="multi-line-flow", marks=REWRITTEN),
-    pytest.param(b"#top\na: 1\nb: 2\n", id="tight-comment", marks=REWRITTEN),
-    pytest.param(b"a: \n  x: 1\nb: 2\n", id="trailing-space", marks=REWRITTEN),
-    pytest.param(b"a :  1\nb: 2\n", id="space-before-colon", marks=REWRITTEN),
-    pytest.param(b"a:\n    x: 1\nb: 2\n", id="four-space-indent", marks=REWRITTEN),
-    pytest.param(b"a:\n  1\nb: 2\n", id="value-below-its-key", marks=REWRITTEN),
-    pytest.param(b"a:\n\n  x: 1\nb: 2\n", id="blank-below-a-key", marks=REWRITTEN),
-    pytest.param(b"# top\n\na: 1\nb: 2\n", id="blank-below-a-comment", marks=REWRITTEN),
-    pytest.param(b"---\n\na: 1\nb: 2\n", id="blank-below-the-start", marks=REWRITTEN),
-    pytest.param(b"b: 2\na: 1\n\n\n", id="blank-lines-at-the-end", marks=REWRITTEN),
-    pytest.param(b"b: 2\na: 1", id="no-final-line-break", marks=REWRITTEN),
-    pytest.param(b"a: 1\r\nb: 2\r\nc: 3\r\n", id="crlf", marks=REWRITTEN),
+]
+
+#: The same, in a layout the tree does not hold. A replaced value leaves it
+#: alone already; any other edit still rewrites it.
+UNUSUAL_LAYOUTS = [
+    pytest.param(b"a: [1,2]\nb: 2\n", id="tight-flow"),
+    pytest.param(b"a: { x: 1 }\nb: 2\n", id="padded-flow"),
+    pytest.param(b"a: [1,\n\n  2]\nb: 2\n", id="multi-line-flow"),
+    pytest.param(b"#top\na: 1\nb: 2\n", id="tight-comment"),
+    pytest.param(b"a: \n  x: 1\nb: 2\n", id="trailing-space"),
+    pytest.param(b"a :  1\nb: 2\n", id="space-before-colon"),
+    pytest.param(b"a:\n    x: 1\nb: 2\n", id="four-space-indent"),
+    pytest.param(b"a:\n  1\nb: 2\n", id="value-below-its-key"),
+    pytest.param(b"a:\n\n  x: 1\nb: 2\n", id="blank-below-a-key"),
+    pytest.param(b"# top\n\na: 1\nb: 2\n", id="blank-below-a-comment"),
+    pytest.param(b"---\n\na: 1\nb: 2\n", id="blank-below-the-start"),
+    pytest.param(b"b: 2\na: 1\n\n\n", id="blank-lines-at-the-end"),
+    pytest.param(b"b: 2\na: 1", id="no-final-line-break"),
+    pytest.param(b"a: 1\r\nb: 2\r\nc: 3\r\n", id="crlf"),
 ]
 
 
-@pytest.mark.parametrize("source", LAYOUTS)
+@pytest.mark.parametrize("source", [*LAYOUTS, *UNUSUAL_LAYOUTS])
 def test_replacing_a_value_keeps_the_layout(source: bytes) -> None:
     """A replaced value is the only text that changes."""
     doc = edits.load(source)
@@ -50,7 +56,16 @@ def test_replacing_a_value_keeps_the_layout(source: bytes) -> None:
     assert doc.to_yaml() == source.replace(b"b: 2", b"b: 5")
 
 
-@pytest.mark.parametrize("source", LAYOUTS)
+@pytest.mark.parametrize(
+    "source",
+    [
+        *LAYOUTS,
+        *(
+            pytest.param(*layout.values, id=layout.id, marks=REWRITTEN)
+            for layout in UNUSUAL_LAYOUTS
+        ),
+    ],
+)
 def test_setting_a_comment_keeps_the_layout(source: bytes) -> None:
     """A new comment is the only text that changes."""
     doc = edits.load(source)
@@ -129,12 +144,197 @@ def test_adding_a_key_keeps_the_layout(
     assert doc.to_yaml() == expected
 
 
-@REWRITTEN
-def test_replacing_a_block_scalar_keeps_its_header_comment() -> None:
-    """The comment behind a block scalar's indicator stays when its value goes."""
-    doc = edits.load(b"a: | # note\n  text\nb: 2\n")
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(b"b: |\n  x\n\nc:  1\n", b"b: 5\n\nc:  1\n", id="clip"),
+        pytest.param(b"b: >-\n  x\n\n\nc:  1\n", b"b: 5\n\n\nc:  1\n", id="strip"),
+        pytest.param(b"b: |+\n  x\n\nc:  1\n", b"b: 5\nc:  1\n", id="keep"),
+        pytest.param(
+            b"b: | # note\n  x\nc:  1\n", b"b: 5 # note\nc:  1\n", id="comment"
+        ),
+        pytest.param(b"b: | \n  x\nc:  1\n", b"b: 5\nc:  1\n", id="trailing-space"),
+        pytest.param(b"b: |\r\n  x\r\nc:  1\r\n", b"b: 5\r\nc:  1\r\n", id="crlf"),
+        pytest.param(b"c:  1\nb: |\n  x", b"c:  1\nb: 5", id="no-final-line-break"),
+        pytest.param(b"b:\n|\n x\nc:  1\n", b"b: 5\nc:  1\n", id="below-its-key"),
+    ],
+)
+def test_replacing_a_block_scalar_takes_its_lines(
+    source: bytes, expected: bytes
+) -> None:
+    """Its text goes; the comment on its first line and blank lines below it stay."""
+    doc = edits.load(source)
+    doc["b"] = 5
+    assert doc.to_yaml() == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "expected"),
+    [
+        pytest.param(b"b:\nc:  1\n", ["b"], b"b: 5\nc:  1\n", id="key"),
+        pytest.param(b"b: \nc:  1\n", ["b"], b"b: 5\nc:  1\n", id="trailing-space"),
+        pytest.param(b"b:  # n\nc:  1\n", ["b"], b"b: 5  # n\nc:  1\n", id="comment"),
+        pytest.param(b"b: !t\nc:  1\n", ["b"], b"b: !t 5\nc:  1\n", id="tag"),
+        pytest.param(b"-\n-  1\n", [0], b"- 5\n-  1\n", id="item"),
+        pytest.param(b"- &a\n-  1\n", [0], b"- &a 5\n-  1\n", id="anchored-item"),
+        pytest.param(b"{b: , c:  1}\n", ["b"], b"{b: 5, c:  1}\n", id="flow"),
+        pytest.param(b"{b: !t , c:  1}", ["b"], b"{b: !t 5, c:  1}", id="tag-in-flow"),
+        pytest.param(b"b:\r\nc:  1\r\n", ["b"], b"b: 5\r\nc:  1\r\n", id="crlf"),
+    ],
+)
+def test_giving_an_empty_entry_a_value(
+    source: bytes, path: list[str | int], expected: bytes
+) -> None:
+    """A value goes where one was left out, ahead of a comment there."""
+    doc = edits.load(source)
+    edits.node_at(doc, tuple(path)).value = 5
+    assert doc.to_yaml() == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "expected"),
+    [
+        pytest.param(b"b: 2\nc:  1\n", ["b"], b"b:\nc:  1\n", id="key"),
+        pytest.param(b"b: !t 2 # n\nc:  1", ["b"], b"b: !t # n\nc:  1", id="tag"),
+        pytest.param(b"-  2\n-  1\n", [0], b"-\n-  1\n", id="item"),
+        pytest.param(b"{b: 2,c:  1}\n", ["b"], b"{b: null,c:  1}\n", id="flow"),
+        pytest.param(b"[!t 2, 1]\n", [0], b"[!t , 1]\n", id="tag-in-flow"),
+        pytest.param(b"b: |\n  x\nc:  1\n", ["b"], b"b:\nc:  1\n", id="block-scalar"),
+        pytest.param(b"b:\n    x: 1\nc:  1\n", ["b"], b"b:\nc:  1\n", id="mapping"),
+    ],
+)
+def test_emptying_an_entry(
+    source: bytes, path: list[str | int], expected: bytes
+) -> None:
+    """`None` is written as nothing, and leaves no blanks behind."""
+    doc = edits.load(source)
+    edits.node_at(doc, tuple(path)).value = None
+    assert doc.to_yaml() == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "value", "expected"),
+    [
+        pytest.param(
+            b"c:  1\nb: 2 # n\nd:  1\n",
+            ["b"],
+            {"x": [1]},
+            b"c:  1\nb: # n\n  x:\n  - 1\nd:  1\n",
+            id="scalar-to-mapping",
+        ),
+        pytest.param(
+            b"b:\n    x: 1\n    y: 2 # gone\n\n# about c\nc:  1\n",
+            ["b"],
+            5,
+            b"b: 5\n\n# about c\nc:  1\n",
+            id="mapping-to-scalar",
+        ),
+        pytest.param(
+            b"b:\n  - 1\n  - |\n    x\n\nc:  1\n",
+            ["b"],
+            [7],
+            b"b:\n- 7\n\nc:  1\n",
+            id="sequence-to-sequence",
+        ),
+        pytest.param(
+            b"b: | # n\n  x\nc:  1\n",
+            ["b"],
+            [7],
+            b"b: # n\n- 7\nc:  1\n",
+            id="block-scalar-to-sequence",
+        ),
+        pytest.param(
+            b"b: [1, # one\n  2] # n\nc:  1\n",
+            ["b"],
+            [7],
+            b"b: # n\n- 7\nc:  1\n",
+            id="flow-with-comments-to-sequence",
+        ),
+        pytest.param(
+            b"b: {x: [1,2],y:  1}\n",
+            ["b", "x"],
+            [7, {"k": 8}],
+            b"b: {x: [7, {k: 8}],y:  1}\n",
+            id="inside-a-flow-collection",
+        ),
+        pytest.param(
+            b"-  1\n- - 2\n  -  3\n",
+            [1, 0],
+            {"x": 1, "y": 2},
+            b"-  1\n- - x: 1\n    y: 2\n  -  3\n",
+            id="item-of-a-nested-sequence",
+        ),
+        pytest.param(
+            b"k:\n   - &a\n     x: 1\n   -  2\n",
+            ["k", 0],
+            [7],
+            b"k:\n   - &a\n     - 7\n   -  2\n",
+            id="anchored-item",
+        ),
+        pytest.param(
+            b"\xef\xbb\xbf- 1\r\n-  2\r\n",
+            [0],
+            {"x": 1, "y": 2},
+            b"\xef\xbb\xbf- x: 1\r\n  y: 2\r\n-  2\r\n",
+            id="crlf-below-a-byte-order-mark",
+        ),
+        pytest.param(
+            b"c:  1\nb: 2", ["b"], [1, 2], b"c:  1\nb:\n- 1\n- 2", id="no-line-break"
+        ),
+    ],
+)
+def test_replacing_a_collection_or_by_one(
+    source: bytes, path: list[str | int], value: Any, expected: bytes
+) -> None:
+    """The entry is laid out anew, over the lines of the old value only."""
+    doc = edits.load(source)
+    edits.node_at(doc, tuple(path)).value = value
+    assert doc.to_yaml() == expected
+
+
+def test_several_values_replaced() -> None:
+    """Each goes in its own place, and one replaced twice is written once."""
+    doc = edits.load(b"a :  1\n---\nb: {x: 1,y: 2}\nc:\n    - 1\n")
+    doc[1]["c"] = {"k": 1}
+    doc[1]["c"] = 5
+    doc[1]["b"]["y"] = [1]
+    doc[0]["a"] = "x"
+    assert doc.to_yaml() == b"a :  x\n---\nb: {x: 1,y: [1]}\nc: 5\n"
+
+
+def test_editing_a_new_value() -> None:
+    """Keys added to a value that took the place of another are written with it."""
+    doc = edits.load(b"a :  1\nb: 2\nc :  1\n")
+    doc["b"] = {}
+    doc["b"]["x"] = 1
+    doc["b"]["x"] = 2
+    assert doc.to_yaml() == b"a :  1\nb:\n  x: 2\nc :  1\n"
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(lambda doc: setattr(doc.node["a"], "comment", "n"), id="comment"),
+        pytest.param(lambda doc: setattr(doc.node["a"], "anchor", "n"), id="anchor"),
+        pytest.param(lambda doc: doc.__setitem__("n", 1), id="added-key"),
+        pytest.param(lambda doc: doc.__delitem__("c"), id="deleted-key"),
+    ],
+)
+@pytest.mark.parametrize("replace_first", [True, False])
+def test_another_edit_next_to_a_replaced_value(
+    edit: Callable[[Any], None], replace_first: bool
+) -> None:
+    """The whole document is written from its tree then, with both edits."""
+    doc = edits.load(b"a :  1\nb: 2\nc: 3\n")
+    if replace_first:
+        doc["a"] = 5
+    edit(doc)
     doc["a"] = 5
-    assert doc.to_yaml() == b"a: 5 # note\nb: 2\n"
+    doc["b"] = 6
+
+    expected = edits.load(b"a:  5\nb: 6\nc: 3\n")
+    edit(expected)
+    assert doc.to_yaml() == expected.to_yaml()
 
 
 # -- The checks themselves -----------------------------------------------------

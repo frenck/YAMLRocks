@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+import reemit
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -187,7 +188,7 @@ def test_replacing_through_a_node_cursor_keeps_the_blank_lines(
     assert node is not None
     node.value = 3
 
-    assert doc.to_yaml() == expected
+    assert reemit.emit_both_ways(doc) == expected
 
 
 def test_a_copied_entry_brings_no_blank_lines_of_its_own():
@@ -195,7 +196,7 @@ def test_a_copied_entry_brings_no_blank_lines_of_its_own():
     doc = yamlrocks.loads(b"- 1\n- 2\n\n- 3\n", option=RT)
     doc[1] = doc[2]
 
-    assert doc.to_yaml() == b"- 1\n- 3\n\n- 3\n"
+    assert reemit.emit_both_ways(doc) == b"- 1\n- 3\n\n- 3\n"
 
 
 @pytest.mark.parametrize(

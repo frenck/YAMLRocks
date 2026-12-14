@@ -245,7 +245,7 @@ impl Stamper {
 
     /// Stamp a document's directives, as [`YamlNode::directives`] holds them,
     /// returning whether they changed.
-    fn directives(&mut self, directives: &mut Vec<String>) -> bool {
+    fn directives(&mut self, directives: &mut Box<[String]>) -> bool {
         let existing = directives
             .iter()
             .position(|text| declared_version(&[text]).is_some());
@@ -257,7 +257,8 @@ impl Stamper {
                 directives[at] = with_version_1_2(&directives[at]);
             }
             None if self.included_under.is_none() => {
-                directives.insert(0, "YAML 1.2".to_owned());
+                let stamp = std::iter::once("YAML 1.2".to_owned());
+                *directives = stamp.chain(std::mem::take(directives)).collect();
             }
             None => return false,
         }

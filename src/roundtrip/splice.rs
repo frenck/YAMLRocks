@@ -1,0 +1,476 @@
+//! Writing an edited document as its source, with only the replaced values
+//! written anew.
+//!
+//! A value an edit replaced remembers the piece of source it took over (see
+//! [`ReplacedText`]). When such values are all that changed, the source around
+//! them is copied as it was typed and each new value goes in the place of the
+//! old one, so nothing else in the file moves.
+//!
+//! Any other change, and any place where a new value does not fit as it is,
+//! gives `None`. The caller then rebuilds the document from its tree, which is
+//! always possible but also normalizes the layout around the edit.
+
+use std::ops::Range;
+
+use super::ast::{Comments, NodeStyle, ReplacedText, YamlNode, YamlNodeKind};
+use super::emit::{self, local_modified, place_modified};
+use crate::encode::NullStyle;
+use crate::scanner::ScalarStyle;
+
+/// Not a character of the first line: columns are counted without it.
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
+/// `source`, the text `nodes` were read from, with the values that were
+/// replaced written in their place. `None` when that cannot hold every change.
+pub fn replace_in_source(
+    nodes: &[YamlNode],
+    source: &str,
+    null_style: NullStyle,
+) -> Option<Vec<u8>> {
+    let mut splicer = Splicer {
+        source,
+        null_style,
+        line_break: first_line_break(source),
+        output: Vec::with_capacity(source.len()),
+        copied: 0,
+    };
+    for root in nodes {
+        // A replaced root has no entry around it to be written in.
+        if root.source.is_none() && root.comments.modified {
+            return None;
+        }
+        splicer.visit(root, Place::Root, false)?;
+    }
+
+    splicer.copy_up_to(source.len())?;
+    Some(splicer.output)
+}
+
+/// Where a node sits in the collection that holds it.
+#[derive(Clone, Copy)]
+enum Place<'a> {
+    Root,
+    /// The value of `key`, in a mapping whose keys start at `column`.
+    Value {
+        key: &'a YamlNode,
+        column: usize,
+    },
+    /// An item of a sequence. In a block sequence, `column` is that of its
+    /// dashes.
+    Item {
+        column: usize,
+    },
+}
+
+struct Splicer<'a> {
+    source: &'a str,
+    null_style: NullStyle,
+    /// The line break the source uses, which new lines get as well.
+    line_break: &'static str,
+    output: Vec<u8>,
+    /// How far the source has been copied or replaced.
+    copied: usize,
+}
+
+impl Splicer<'_> {
+    /// Write the changes in `node` and below it, in source order.
+    fn visit(&mut self, node: &YamlNode, place: Place<'_>, in_flow: bool) -> Option<()> {
+        // The content of a directive is in the file it reads, which is
+        // written on its own.
+        if node.source.is_some() {
+            return (!place_modified(node)).then_some(());
+        }
+        if node.comments.modified {
+            let replaced = node.replaced.as_deref()?;
+            return self.write_replacement(node, replaced, place, in_flow);
+        }
+
+        let in_flow = in_flow || node.style == NodeStyle::Flow;
+        let column = node.span.column as usize;
+        // Grow the native stack on demand: this recurses once per nesting
+        // level over attacker-controlled depth. See [`crate::stack`].
+        match &node.kind {
+            YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
+                for (key, value) in pairs {
+                    if local_modified(key) {
+                        return None;
+                    }
+                    self.visit(value, Place::Value { key, column }, in_flow)?;
+                }
+                Some(())
+            }),
+            YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
+                for item in items {
+                    self.visit(item, Place::Item { column }, in_flow)?;
+                }
+                Some(())
+            }),
+            _ => Some(()),
+        }
+    }
+
+    fn write_replacement(
+        &mut self,
+        node: &YamlNode,
+        replaced: &ReplacedText,
+        place: Place<'_>,
+        in_flow: bool,
+    ) -> Option<()> {
+        let old = OldValue::find(self.source, node, replaced, place, in_flow)?;
+
+        // Its body would have to be laid out for where it sits.
+        let is_block_scalar = matches!(
+            node.kind,
+            YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded)
+        );
+        if is_block_scalar && !in_flow {
+            return None;
+        }
+
+        // A block scalar can start below its key in a column no other value
+        // can (`key:\n|\n  text`).
+        let new_is_block = !in_flow && node.is_filled_block_collection();
+        let needs_own_lines = match old.form {
+            OldForm::Empty | OldForm::Inline => false,
+            OldForm::BlockScalar => starts_line(self.source, old.range.start),
+            OldForm::BlockCollection => true,
+        };
+        if new_is_block || needs_own_lines {
+            self.write_lines(node, &old, place)
+        } else {
+            self.write_inline(node, &old, in_flow)
+        }
+    }
+
+    /// Write `node` on the line of the old value, around which nothing
+    /// changes.
+    fn write_inline(&mut self, node: &YamlNode, old: &OldValue, in_flow: bool) -> Option<()> {
+        let Range { start, end } = old.range;
+        let opens_line = start == 0 || self.source[..start].ends_with(['\n', '\r']);
+        let text = emit::emit_inline_value(node, self.null_style, in_flow, opens_line);
+
+        // Comments set inside a new flow collection spread it over lines.
+        if text.contains(&b'\n') {
+            return None;
+        }
+
+        // Another entry on the line of an empty one (`: &x ? a: b`) can have
+        // been told apart by there being nothing in front of it.
+        let after = self.source[start..].trim_start_matches([' ', '\t']);
+        if old.form == OldForm::Empty
+            && !in_flow
+            && !after.is_empty()
+            && !after.starts_with(['#', '\n', '\r'])
+        {
+            return None;
+        }
+
+        self.copy_up_to(start)?;
+        match old.form {
+            OldForm::Empty if text.is_empty() => return Some(()),
+            OldForm::Empty => {
+                self.output.push(b' ');
+                self.output.extend_from_slice(&text);
+
+                // Blanks that separated the empty value from what follows it
+                // are only still needed ahead of a comment.
+                let blanks = blanks_at(self.source, start);
+                if !self.source[start + blanks..].starts_with('#') {
+                    self.copied += blanks;
+                }
+                return Some(());
+            }
+            // A comment can follow the indicator (`key: | # note`), and is
+            // not part of the value.
+            OldForm::BlockScalar => {
+                self.output.extend_from_slice(&text);
+                let header = first_line(&self.source[start..end]);
+                let indicator_end = header.find([' ', '\t']).unwrap_or(header.len());
+                let comment = header[indicator_end..].trim_end_matches([' ', '\t']);
+                if text.is_empty() {
+                    self.drop_blanks_before_nothing()?;
+                }
+                self.output.extend_from_slice(comment.as_bytes());
+            }
+            OldForm::Inline | OldForm::BlockCollection => {
+                self.output.extend_from_slice(&text);
+                // Inside a flow collection the blank has to stay: an anchor or
+                // a tag would run on into the `,` after it.
+                if text.is_empty() && !in_flow {
+                    self.drop_blanks_before_nothing()?;
+                }
+            }
+        }
+        self.copied = end;
+        Some(())
+    }
+
+    /// Write `node` as the emitter lays out a whole entry, over the lines of
+    /// the old value: from behind its `key:`, or from its dash, through the
+    /// end of its last line.
+    fn write_lines(&mut self, node: &YamlNode, old: &OldValue, place: Place<'_>) -> Option<()> {
+        let source = self.source;
+        let (start, column) = match place {
+            Place::Root => return None,
+            Place::Value { key, column } => {
+                if key.explicit_key || key.source.is_some() {
+                    return None;
+                }
+                let colon = key.end_offset + blanks_at(source, key.end_offset);
+                if !source[colon..].starts_with(':') {
+                    return None;
+                }
+                (colon + 1, column)
+            }
+            Place::Item { column } => {
+                let dash = find_dash(source, old.range.start, column)?;
+                // A comment between the two that is not on the dash's line is
+                // written above the dash, which is out of reach here.
+                let comments = &node.comments;
+                if !comments.inline_before_value
+                    && !comments.head.is_empty()
+                    && source[dash..old.range.start].contains('#')
+                {
+                    return None;
+                }
+                (dash, column)
+            }
+        };
+
+        let rest_of_line = first_line(&source[old.range.end..]);
+        let follows = rest_of_line.trim_start_matches([' ', '\t']);
+        if !follows.is_empty() && !follows.starts_with('#') {
+            return None;
+        }
+
+        // The comments below the last entry stay in the source.
+        let mut entry = node.clone();
+        entry.comments.foot.clear();
+        let commented_line = match old.form {
+            OldForm::BlockCollection => "",
+            OldForm::BlockScalar => first_line(&source[old.range.clone()]),
+            OldForm::Empty | OldForm::Inline => rest_of_line,
+        };
+        keep_comment_of(commented_line, &mut entry.comments)?;
+
+        let text = match place {
+            Place::Item { .. } => emit::emit_item(&entry, self.null_style, column),
+            _ => emit::emit_mapping_value(&entry, self.null_style, column),
+        };
+
+        self.copy_up_to(start)?;
+        let line_end = old.range.end + rest_of_line.len();
+        let line_break = line_break_at(source, line_end);
+        self.push_lines(&text, !line_break.is_empty());
+        self.copied = line_end + line_break.len();
+        Some(())
+    }
+
+    /// Write `text`, whose lines all end in `\n`, with the line breaks of the
+    /// source, and without one at its end where the source had none.
+    fn push_lines(&mut self, text: &[u8], ends_line: bool) {
+        for line in text.split_inclusive(|&byte| byte == b'\n') {
+            self.output
+                .extend_from_slice(line.strip_suffix(b"\n").unwrap_or(line));
+            self.output.extend_from_slice(self.line_break.as_bytes());
+        }
+        if !ends_line {
+            self.output
+                .truncate(self.output.len() - self.line_break.len());
+        }
+    }
+
+    /// Drop the blanks written last, ahead of a value that is written as
+    /// nothing at all (`key:`). Not when that value has a line of its own.
+    fn drop_blanks_before_nothing(&mut self) -> Option<()> {
+        while matches!(self.output.last(), Some(b' ' | b'\t')) {
+            self.output.pop();
+        }
+        (!matches!(self.output.last(), None | Some(b'\n' | b'\r'))).then_some(())
+    }
+
+    /// Copy the source up to `offset`. `None` when that part was written
+    /// already, so the changes are not in source order.
+    fn copy_up_to(&mut self, offset: usize) -> Option<()> {
+        let text = self.source.get(self.copied..offset)?;
+        self.output.extend_from_slice(text.as_bytes());
+        self.copied = offset;
+        Some(())
+    }
+}
+
+/// Have `comments` hold the comment at the end of `line`, which is about to be
+/// rewritten.
+///
+/// Usually they do, as a new value takes over the comment of the old one. A
+/// comment the tree keeps as part of the old value's own text (`key: | # note`)
+/// is added. `None` when there is another comment already: the two were on
+/// lines of their own, and only one place is left.
+fn keep_comment_of(line: &str, comments: &mut Comments) -> Option<()> {
+    let Some((before, comment)) = line.split_once('#') else {
+        return Some(());
+    };
+
+    let comment = comment.strip_prefix(' ').unwrap_or(comment).trim_end();
+    if let Some(kept) = &comments.inline {
+        return (kept == comment).then_some(());
+    }
+    comments.inline_spaces = (before.len() - before.trim_end_matches(' ').len()) as u32;
+    comments.inline = Some(comment.to_owned());
+    Some(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OldForm {
+    /// Nothing was written there, as in `key:`.
+    Empty,
+    /// Text within its line or lines: a plain or quoted scalar, an alias, or
+    /// a flow collection.
+    Inline,
+    BlockScalar,
+    BlockCollection,
+}
+
+/// The text of a value that was replaced.
+struct OldValue {
+    form: OldForm,
+    /// Without its anchor and tag, which the new value keeps, and without the
+    /// line break that ends it. An empty value has its range where a value
+    /// would go.
+    range: Range<usize>,
+}
+
+impl OldValue {
+    fn find(
+        source: &str,
+        node: &YamlNode,
+        replaced: &ReplacedText,
+        place: Place<'_>,
+        in_flow: bool,
+    ) -> Option<Self> {
+        let Range { start, end } = replaced.range;
+        let text = source.get(start..end)?;
+
+        if text.is_empty() {
+            let at = empty_value_position(source, start, node, place)?;
+            return Some(Self {
+                form: OldForm::Empty,
+                range: at..at,
+            });
+        }
+
+        let form = if in_flow {
+            OldForm::Inline
+        } else if replaced.is_block_collection {
+            OldForm::BlockCollection
+        } else if text.starts_with(['|', '>']) {
+            OldForm::BlockScalar
+        } else {
+            OldForm::Inline
+        };
+        let length = length_without_last_line_break(text, replaced.keeps_line_breaks);
+        Some(Self {
+            form,
+            range: start..start + length,
+        })
+    }
+}
+
+/// Where a value goes that the source left out, whose node is at `offset`.
+fn empty_value_position(
+    source: &str,
+    offset: usize,
+    node: &YamlNode,
+    place: Place<'_>,
+) -> Option<usize> {
+    if node.anchor.is_some() || node.tag.is_some() {
+        return Some(offset);
+    }
+
+    match place {
+        // An entry without its `:` (`{a}`, `? a`) has no place for a value.
+        Place::Value { key, .. } => {
+            let after_key = source.get(key.end_offset..offset)?;
+            (after_key.trim() == ":").then_some(offset)
+        }
+        Place::Item { .. } => source[offset..].starts_with('-').then_some(offset + 1),
+        Place::Root => None,
+    }
+}
+
+/// The length of `text` up to the line break that ends its last line, when it
+/// ends with one: only a block scalar does. Blank lines below that scalar are
+/// spacing, and stay, unless `keeps_line_breaks` says they are in its value.
+fn length_without_last_line_break(text: &str, keeps_line_breaks: bool) -> usize {
+    // It can run on into the indentation of the line below it.
+    let through_line_break = text.trim_end_matches(' ');
+    if !through_line_break.ends_with(['\n', '\r']) {
+        return text.len();
+    }
+
+    if !keeps_line_breaks {
+        return text.trim_end_matches([' ', '\n', '\r']).len();
+    }
+    let without = through_line_break
+        .strip_suffix("\r\n")
+        .unwrap_or(&through_line_break[..through_line_break.len() - 1]);
+    without.len()
+}
+
+/// The dash of the block sequence item whose value starts at `value_start`,
+/// given the column of the sequence's dashes. The two can be lines apart.
+fn find_dash(source: &str, value_start: usize, column: usize) -> Option<usize> {
+    let mut line_end = value_start;
+    loop {
+        let line_start = source[..line_end]
+            .rfind(['\n', '\r'])
+            .map_or(0, |at| at + 1);
+        let line = &source[line_start..value_start];
+        let line = line.strip_prefix(BYTE_ORDER_MARK).unwrap_or(line);
+        // Other dashes can come first on the line, as in `- - 1`.
+        let opens_item = line.as_bytes().get(column) == Some(&b'-')
+            && line
+                .bytes()
+                .take(column)
+                .all(|byte| matches!(byte, b' ' | b'-' | b'?' | b':'));
+        if opens_item {
+            return Some(value_start - line.len() + column);
+        }
+        line_end = line_start.checked_sub(1)?;
+    }
+}
+
+/// Whether only blanks stand in front of `offset` on its line.
+fn starts_line(source: &str, offset: usize) -> bool {
+    let before = source[..offset].trim_end_matches([' ', '\t']);
+    before.is_empty() || before.ends_with(['\n', '\r'])
+}
+
+/// `text` up to its first line break.
+fn first_line(text: &str) -> &str {
+    &text[..text.find(['\n', '\r']).unwrap_or(text.len())]
+}
+
+/// How many spaces and tabs `source` has at `offset`.
+fn blanks_at(source: &str, offset: usize) -> usize {
+    source.as_bytes()[offset..]
+        .iter()
+        .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
+        .count()
+}
+
+/// The line break `source` has at `offset`, or nothing.
+fn line_break_at(source: &str, offset: usize) -> &'static str {
+    let rest = &source[offset..];
+    ["\r\n", "\n", "\r"]
+        .into_iter()
+        .find(|line_break| rest.starts_with(line_break))
+        .unwrap_or("")
+}
+
+fn first_line_break(source: &str) -> &'static str {
+    match source.find(['\n', '\r']) {
+        Some(offset) => line_break_at(source, offset),
+        None => "\n",
+    }
+}

@@ -10,6 +10,7 @@ import sys
 
 import pytest
 
+import reemit
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -78,7 +79,7 @@ def test_nested_final_block_foot_keeps_indent_on_edit():
     """
     doc = yamlrocks.loads(b"parent:\n  a: 1\n  b: 2\n  # end of parent\n", option=RT)
     doc["parent"]["b"] = 9
-    assert doc.to_yaml() == b"parent:\n  a: 1\n  b: 9\n  # end of parent\n"
+    assert reemit.emit_both_ways(doc) == b"parent:\n  a: 1\n  b: 9\n  # end of parent\n"
 
 
 def test_sequence_comments_preserved():
@@ -96,28 +97,30 @@ def test_key_line_comment_stays_on_the_key_after_an_edit():
     """
     doc = yamlrocks.loads(b"servers: # the pool\n  - alpha\nport: 80\n", option=RT)
     doc["port"] = 8080
-    assert doc.to_yaml() == b"servers: # the pool\n  - alpha\nport: 8080\n"
+    assert reemit.emit_both_ways(doc) == b"servers: # the pool\n  - alpha\nport: 8080\n"
 
 
 def test_key_line_comment_survives_an_edit_for_a_scalar_below_the_key():
     """The same for a plain scalar written under its key, where it was dropped."""
     doc = yamlrocks.loads(b"name: # explain\n  app\nport: 80\n", option=RT)
     doc["port"] = 8080
-    assert doc.to_yaml() == b"name: # explain\n  app\nport: 8080\n"
+    assert reemit.emit_both_ways(doc) == b"name: # explain\n  app\nport: 8080\n"
 
 
 def test_key_line_comment_keeps_its_alignment_padding():
     """The gap between the `:` and the `#` survives the AST path."""
     doc = yamlrocks.loads(b"servers:    # the pool\n  - alpha\nport: 80\n", option=RT)
     doc["port"] = 8080
-    assert doc.to_yaml() == b"servers:    # the pool\n  - alpha\nport: 8080\n"
+    assert (
+        reemit.emit_both_ways(doc) == b"servers:    # the pool\n  - alpha\nport: 8080\n"
+    )
 
 
 def test_dash_line_comment_stays_on_the_dash_after_an_edit():
     """A comment after a `-` keeps its place, with the item below it."""
     doc = yamlrocks.loads(b"- # the first one\n  a: 1\n- b: 2\n", option=RT)
     doc[1]["b"] = 9
-    assert doc.to_yaml() == b"- # the first one\n  a: 1\n- b: 9\n"
+    assert reemit.emit_both_ways(doc) == b"- # the first one\n  a: 1\n- b: 9\n"
 
 
 def test_comments_below_a_dash_line_comment_stay_below_it():
@@ -125,21 +128,21 @@ def test_comments_below_a_dash_line_comment_stay_below_it():
     src = b"- # first\n  # second\n  a: 1\n- b: 2\n"
     doc = yamlrocks.loads(src, option=RT)
     doc[1]["b"] = 9
-    assert doc.to_yaml() == b"- # first\n  # second\n  a: 1\n- b: 9\n"
+    assert reemit.emit_both_ways(doc) == b"- # first\n  # second\n  a: 1\n- b: 9\n"
 
 
 def test_key_line_comment_kept_when_the_value_itself_is_replaced():
     """Replacing a block value keeps the comment on the key line."""
     doc = yamlrocks.loads(b"servers: # the pool\n  - alpha\n", option=RT)
     doc.node["servers"].value = ["beta", "gamma"]
-    assert doc.to_yaml().startswith(b"servers: # the pool\n")
+    assert reemit.emit_both_ways(doc).startswith(b"servers: # the pool\n")
 
 
 def test_replacing_a_value_below_its_key_keeps_the_comment_there():
     """A replaced scalar stays under the key, with the comment above it."""
     doc = yamlrocks.loads(b"name: # explain\n  app\nport: 80\n", option=RT)
     doc.node["name"].value = "web"
-    assert doc.to_yaml() == b"name: # explain\n  web\nport: 80\n"
+    assert reemit.emit_both_ways(doc) == b"name: # explain\n  web\nport: 80\n"
 
 
 def test_replacing_an_item_keeps_its_comments_in_order():
@@ -151,21 +154,21 @@ def test_replacing_an_item_keeps_its_comments_in_order():
     """
     doc = yamlrocks.loads(b"- # first\n  # second\n  a: 1\n- b: 2\n", option=RT)
     doc.node[0].value = {"a": 9}
-    assert doc.to_yaml() == b"- # first\n  # second\n  a: 9\n- b: 2\n"
+    assert reemit.emit_both_ways(doc) == b"- # first\n  # second\n  a: 9\n- b: 2\n"
 
 
 def test_blank_line_above_a_commented_dash_survives():
     """Section spacing before `- # note` is measured from the dash, not the item."""
     doc = yamlrocks.loads(b"- one\n\n- # note\n  two\n", option=RT)
     doc.node[0].value = "ONE"
-    assert doc.to_yaml() == b"- ONE\n\n- # note\n  two\n"
+    assert reemit.emit_both_ways(doc) == b"- ONE\n\n- # note\n  two\n"
 
 
 def test_a_commented_dash_does_not_invent_a_leading_blank_line():
     """A blank line *inside* the entry is not re-emitted above its dash."""
     doc = yamlrocks.loads(b"- # note\n\n  two\n- x\n", option=RT)
     doc.node[1].value = "X"
-    assert doc.to_yaml() == b"- # note\n  two\n- X\n"
+    assert reemit.emit_from_tree(doc) == b"- # note\n  two\n- X\n"
 
 
 def test_clearing_a_dash_line_comment_keeps_the_comments_below_it():
@@ -179,7 +182,7 @@ def test_anchor_stays_on_the_key_line_beside_its_comment():
     """An anchor written before the comment stays there, not on the value's line."""
     doc = yamlrocks.loads(b"key: &a # note\n  value\nz: 1\n", option=RT)
     doc.node["z"].value = 2
-    assert doc.to_yaml() == b"key: &a # note\n  value\nz: 2\n"
+    assert reemit.emit_both_ways(doc) == b"key: &a # note\n  value\nz: 2\n"
 
 
 def test_tag_stays_on_the_key_line_beside_its_comment():
@@ -188,7 +191,7 @@ def test_tag_stays_on_the_key_line_beside_its_comment():
         b"key: !t # note\n  value\nz: 1\n", option=RT | yamlrocks.OPT_PASSTHROUGH_TAG
     )
     doc.node["z"].value = 2
-    assert doc.to_yaml() == b"key: !t # note\n  value\nz: 2\n"
+    assert reemit.emit_both_ways(doc) == b"key: !t # note\n  value\nz: 2\n"
 
 
 def test_section_comment_above_a_commented_dash_stays_above_it():
@@ -202,7 +205,7 @@ def test_section_comment_above_a_commented_dash_stays_above_it():
     doc = yamlrocks.loads(src, option=RT)
     assert doc.node[1].comment == "inline"
     doc.node[0].value = "A"
-    assert doc.to_yaml() == b"- A\n# about next\n- # inline\n  b: 1\n"
+    assert reemit.emit_both_ways(doc) == b"- A\n# about next\n- # inline\n  b: 1\n"
 
 
 def test_comments_on_both_sides_of_a_commented_dash_survive():
@@ -210,11 +213,15 @@ def test_comments_on_both_sides_of_a_commented_dash_survive():
     src = b"- a\n# above\n- # inline\n  # below\n  b: 1\n"
     doc = yamlrocks.loads(src, option=RT)
     doc.node[0].value = "A"
-    assert doc.to_yaml() == b"- A\n# above\n- # inline\n  # below\n  b: 1\n"
+    assert (
+        reemit.emit_both_ways(doc) == b"- A\n# above\n- # inline\n  # below\n  b: 1\n"
+    )
     # The split travels with the comments when the item itself is replaced.
     doc = yamlrocks.loads(src, option=RT)
     doc.node[1].value = {"b": 9}
-    assert doc.to_yaml() == b"- a\n# above\n- # inline\n  # below\n  b: 9\n"
+    assert (
+        reemit.emit_both_ways(doc) == b"- a\n# above\n- # inline\n  # below\n  b: 9\n"
+    )
 
 
 def test_a_scalar_item_does_not_repeat_the_comment_above_its_dash():
@@ -226,14 +233,16 @@ def test_a_scalar_item_does_not_repeat_the_comment_above_its_dash():
     """
     doc = yamlrocks.loads(b"- a\n# above\n- # inline\n  value\n", option=RT)
     doc.node[0].value = "A"
-    assert doc.to_yaml() == b"- A\n# above\n- # inline\n  value\n"
+    assert reemit.emit_both_ways(doc) == b"- A\n# above\n- # inline\n  value\n"
 
 
 def test_a_scalar_item_keeps_comments_on_both_sides_of_its_dash():
     """The same item still emits the comments written below the dash."""
     doc = yamlrocks.loads(b"- a\n# above\n- # inline\n  # below\n  value\n", option=RT)
     doc.node[0].value = "A"
-    assert doc.to_yaml() == b"- A\n# above\n- # inline\n  # below\n  value\n"
+    assert (
+        reemit.emit_both_ways(doc) == b"- A\n# above\n- # inline\n  # below\n  value\n"
+    )
 
 
 def test_a_long_comment_block_below_a_dash_stays_below_it():
@@ -242,7 +251,10 @@ def test_a_long_comment_block_below_a_dash_stays_below_it():
     src = b"- a\n# above\n- # inline\n" + below + b"  value\n"
     doc = yamlrocks.loads(src, option=RT)
     doc.node[0].value = "A"
-    assert doc.to_yaml() == b"- A\n# above\n- # inline\n" + below + b"  value\n"
+    assert (
+        reemit.emit_both_ways(doc)
+        == b"- A\n# above\n- # inline\n" + below + b"  value\n"
+    )
 
 
 def test_comment_before_on_an_item_lands_above_its_dash():
@@ -261,9 +273,9 @@ def test_empty_implicit_key_introduces_from_its_own_colon():
     """
     src = b"a: 1\n: # note\n  child: v\n"
     doc = yamlrocks.loads(src, option=RT)
-    assert doc.to_yaml() == src
+    assert reemit.emit_both_ways(doc) == src
     doc.node["a"].value = 2
-    assert doc.to_yaml() == b"a: 2\n: # note\n  child: v\n"
+    assert reemit.emit_both_ways(doc) == b"a: 2\n: # note\n  child: v\n"
 
 
 def test_quoting_styles_preserved():
@@ -307,7 +319,7 @@ def test_edit_top_level_value():
     """Editing a top-level value updates only that key on emit."""
     doc = yamlrocks.loads(b"key: value\nother: thing\n", option=RT)
     doc["key"] = "newvalue"
-    out = doc.to_yaml().decode()
+    out = reemit.emit_both_ways(doc).decode()
     assert out == "key: newvalue\nother: thing\n"
 
 
@@ -348,7 +360,7 @@ def test_edit_assigns_injection_prone_value(value):
     """
     doc = yamlrocks.loads(b"a: 1\nb: 2\n", option=RT)
     doc["a"] = value
-    reloaded = yamlrocks.loads(doc.to_yaml(), option=RT).to_dict()
+    reloaded = yamlrocks.loads(reemit.emit_both_ways(doc), option=RT).to_dict()
     assert reloaded == {"a": value, "b": 2}
 
 
@@ -356,7 +368,7 @@ def test_edit_preserves_surrounding_comments():
     """Editing a value keeps surrounding comments intact on emit."""
     doc = yamlrocks.loads(b"# config\nname: app  # the name\nport: 8080\n", option=RT)
     doc["port"] = 9090
-    out = doc.to_yaml().decode()
+    out = reemit.emit_both_ways(doc).decode()
     assert "# config" in out
     assert "# the name" in out
     assert "port: 9090" in out
@@ -371,14 +383,14 @@ def test_explicit_document_start_preserved_on_edit():
     """
     doc = yamlrocks.loads(b"---\n# a comment\nkey: value\n", option=RT)
     doc["key"] = "changed"
-    assert doc.to_yaml() == b"---\n# a comment\nkey: changed\n"
+    assert reemit.emit_both_ways(doc) == b"---\n# a comment\nkey: changed\n"
 
 
 def test_no_document_start_is_not_invented():
     """A document without `---` does not gain one on re-emission."""
     doc = yamlrocks.loads(b"# c\nkey: value\n", option=RT)
     doc["key"] = "x"
-    assert doc.to_yaml() == b"# c\nkey: x\n"
+    assert reemit.emit_both_ways(doc) == b"# c\nkey: x\n"
 
 
 def test_explicit_start_byte_identical_unmodified():
@@ -394,7 +406,7 @@ def test_deep_edit_mapping_and_sequence():
     )
     doc["server"]["host"] = "example.com"
     doc["server"]["ports"][1] = 8443
-    out = doc.to_yaml().decode()
+    out = reemit.emit_both_ways(doc).decode()
     assert "host: example.com" in out
     assert "8443" in out
 
@@ -548,35 +560,35 @@ def test_flow_sequence_reemitted_after_edit():
     """A flow sequence keeps its `[...]` form when the document is re-emitted."""
     doc = yamlrocks.loads(b"a: [1, 2, 3]\nb: 0\n", option=RT)
     doc["b"] = 9
-    assert doc.to_yaml() == b"a: [1, 2, 3]\nb: 9\n"
+    assert reemit.emit_both_ways(doc) == b"a: [1, 2, 3]\nb: 9\n"
 
 
 def test_flow_mapping_reemitted_after_edit():
     """A flow mapping keeps its `{...}` form when the document is re-emitted."""
     doc = yamlrocks.loads(b"a: {x: 1, y: 2}\nb: 0\n", option=RT)
     doc["b"] = 9
-    assert doc.to_yaml() == b"a: {x: 1, y: 2}\nb: 9\n"
+    assert reemit.emit_both_ways(doc) == b"a: {x: 1, y: 2}\nb: 9\n"
 
 
 def test_literal_block_reemitted_after_edit():
     """A literal block scalar re-emits with its `|` marker after an edit."""
     doc = yamlrocks.loads(b"text: |\n  l1\n  l2\nz: 0\n", option=RT)
     doc["z"] = 9
-    assert doc.to_yaml() == b"text: |\n  l1\n  l2\nz: 9\n"
+    assert reemit.emit_both_ways(doc) == b"text: |\n  l1\n  l2\nz: 9\n"
 
 
 def test_literal_block_strip_chomp_reemitted():
     """A strip-chomped literal block re-emits with its `|-` marker after edit."""
     doc = yamlrocks.loads(b"text: |-\n  l1\n  l2\nz: 0\n", option=RT)
     doc["z"] = 9
-    assert doc.to_yaml() == b"text: |-\n  l1\n  l2\nz: 9\n"
+    assert reemit.emit_both_ways(doc) == b"text: |-\n  l1\n  l2\nz: 9\n"
 
 
 def test_literal_block_keep_chomp_reemitted():
     """A keep-chomped literal block preserves trailing blanks on re-emit."""
     doc = yamlrocks.loads(b"text: |+\n  l1\n\n\nz: 0\n", option=RT)
     doc["z"] = 9
-    assert doc.to_yaml() == b"text: |+\n  l1\n\n\nz: 9\n"
+    assert reemit.emit_both_ways(doc) == b"text: |+\n  l1\n\n\nz: 9\n"
 
 
 @pytest.mark.parametrize("header", ["|", "|-", "|+", ">"])
@@ -592,7 +604,7 @@ def test_nested_block_scalar_reemits_without_stray_indent(header, blank):
     )
     doc = yamlrocks.loads(source, option=RT)
     doc["z"] = 9
-    assert doc.to_yaml() == source.replace(b"z: 0", b"z: 9")
+    assert reemit.emit_both_ways(doc) == source.replace(b"z: 0", b"z: 9")
 
 
 def test_nested_block_scalar_with_lone_cr_reemits_without_stray_indent():
@@ -601,9 +613,14 @@ def test_nested_block_scalar_with_lone_cr_reemits_without_stray_indent():
         b"a:\r  desc: |\r    line one\r  type: string\rz: 0\r", option=RT
     )
     doc["z"] = 9
-    lines = doc.to_yaml().replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
+    lines = (
+        reemit.emit_from_tree(doc)
+        .replace(b"\r\n", b"\n")
+        .replace(b"\r", b"\n")
+        .split(b"\n")
+    )
     assert not [line for line in lines if line and not line.strip()]
-    assert yamlrocks.loads(doc.to_yaml()) == {
+    assert yamlrocks.loads(reemit.emit_from_tree(doc)) == {
         "a": {"desc": "line one\n", "type": "string"},
         "z": 9,
     }
@@ -615,7 +632,7 @@ def test_block_scalar_at_end_of_input_keeps_whitespace_content():
     assert yamlrocks.loads(source)["a"] == "x\n "
     doc = yamlrocks.loads(source, option=RT)
     doc["z"] = 9
-    assert yamlrocks.loads(doc.to_yaml()) == {"z": 9, "a": "x\n "}
+    assert yamlrocks.loads(reemit.emit_both_ways(doc)) == {"z": 9, "a": "x\n "}
 
 
 @pytest.mark.parametrize(
@@ -636,50 +653,50 @@ def test_keep_block_scalar_at_end_of_input_keeps_its_value(source):
     else:
         doc["z"] = 9
         expected = source.replace(b"z: 0", b"z: 9", 1)
-    assert doc.to_yaml() == expected
-    assert yamlrocks.loads(doc.to_yaml()) == yamlrocks.loads(expected)
+    assert reemit.emit_both_ways(doc) == expected
+    assert yamlrocks.loads(reemit.emit_both_ways(doc)) == yamlrocks.loads(expected)
 
 
 def test_empty_key_reemitted_after_edit():
     """A key with no value re-emits as bare `key:` after a sibling edit."""
     doc = yamlrocks.loads(b"a:\nb: 1\n", option=RT)
     doc["b"] = 9
-    assert doc.to_yaml() == b"a:\nb: 9\n"
+    assert reemit.emit_both_ways(doc) == b"a:\nb: 9\n"
 
 
 def test_nested_sequence_in_sequence_reemitted():
     """A sequence nested inside a sequence re-emits in block form after edit."""
     doc = yamlrocks.loads(b"m:\n  - - 1\n    - 2\nz: 0\n", option=RT)
     doc["z"] = 9
-    assert yamlrocks.loads(doc.to_yaml()) == {"m": [[1, 2]], "z": 9}
+    assert yamlrocks.loads(reemit.emit_both_ways(doc)) == {"m": [[1, 2]], "z": 9}
 
 
 def test_single_quote_apostrophe_reemitted():
     """A single-quoted scalar with an embedded apostrophe re-emits doubled."""
     doc = yamlrocks.loads(b"x: 'it''s'\ny: 0\n", option=RT)
     doc["y"] = 9
-    assert doc.to_yaml() == b"x: 'it''s'\ny: 9\n"
+    assert reemit.emit_both_ways(doc) == b"x: 'it''s'\ny: 9\n"
 
 
 def test_double_quote_reemitted_after_edit():
     """A double-quoted scalar keeps its quoting when re-emitted after an edit."""
     doc = yamlrocks.loads(b'x: "dq"\ny: 0\n', option=RT)
     doc["y"] = 9
-    assert doc.to_yaml() == b'x: "dq"\ny: 9\n'
+    assert reemit.emit_both_ways(doc) == b'x: "dq"\ny: 9\n'
 
 
 def test_top_level_tagged_mapping_reemitted():
     """A tag on the top-level mapping re-emits on its own line after an edit."""
     doc = yamlrocks.loads(b"!mytag\nx: 1\n", option=RT)
     doc["x"] = 9
-    assert doc.to_yaml() == b"!mytag\nx: 9\n"
+    assert reemit.emit_both_ways(doc) == b"!mytag\nx: 9\n"
 
 
 def test_block_collection_tag_and_anchor_reemitted():
     """A block mapping carrying both a tag and an anchor re-emits both."""
     doc = yamlrocks.loads(b"data: &a !mytag\n  x: 1\nz: 0\n", option=RT)
     doc["z"] = 9
-    assert doc.to_yaml() == b"data: !mytag &a\n  x: 1\nz: 9\n"
+    assert reemit.emit_from_tree(doc) == b"data: !mytag &a\n  x: 1\nz: 9\n"
 
 
 def test_assign_none_emits_empty_value():
@@ -687,24 +704,24 @@ def test_assign_none_emits_empty_value():
     matching how configurations are usually hand-written)."""
     doc = yamlrocks.loads(b"x: 1\n", option=RT)
     doc["x"] = None
-    assert doc.to_yaml() == b"x:\n"
+    assert reemit.emit_both_ways(doc) == b"x:\n"
 
 
 def test_assign_none_with_tilde_flag_emits_tilde():
     """OPT_NULL_AS_TILDE renders an assigned None as `~` on re-emission."""
     doc = yamlrocks.loads(b"x: 1\n", option=RT | yamlrocks.OPT_NULL_AS_TILDE)
     doc["x"] = None
-    assert doc.to_yaml() == b"x: ~\n"
+    assert reemit.emit_both_ways(doc) == b"x: ~\n"
     new = yamlrocks.loads(b"a: 1\n", option=RT | yamlrocks.OPT_NULL_AS_TILDE)
     new["b"] = None
-    assert new.to_yaml() == b"a: 1\nb: ~\n"
+    assert reemit.emit_both_ways(new) == b"a: 1\nb: ~\n"
 
 
 def test_assign_none_with_keyword_flag_emits_null():
     """OPT_NULL_AS_KEYWORD renders an assigned None as the explicit `null`."""
     doc = yamlrocks.loads(b"x: 1\n", option=RT | yamlrocks.OPT_NULL_AS_KEYWORD)
     doc["x"] = None
-    assert doc.to_yaml() == b"x: null\n"
+    assert reemit.emit_both_ways(doc) == b"x: null\n"
 
 
 def test_loaded_nulls_keep_their_form_when_a_sibling_is_edited():
@@ -714,7 +731,7 @@ def test_loaded_nulls_keep_their_form_when_a_sibling_is_edited():
     src = b"a:\nb: null\nc: ~\nd: 1\n"
     doc = yamlrocks.loads(src, option=RT | yamlrocks.OPT_NULL_AS_TILDE)
     doc["d"] = 2
-    assert doc.to_yaml() == b"a:\nb: null\nc: ~\nd: 2\n"
+    assert reemit.emit_both_ways(doc) == b"a:\nb: null\nc: ~\nd: 2\n"
 
 
 def test_null_style_flags_mutually_exclusive_on_load():
@@ -730,14 +747,14 @@ def test_assign_bool_emits_keyword():
     """Assigning a bool emits the canonical true/false keyword."""
     doc = yamlrocks.loads(b"x: 0\n", option=RT)
     doc["x"] = True
-    assert doc.to_yaml() == b"x: true\n"
+    assert reemit.emit_both_ways(doc) == b"x: true\n"
 
 
 def test_assign_float_emits_decimal():
     """Assigning a float emits its decimal form."""
     doc = yamlrocks.loads(b"x: 0\n", option=RT)
     doc["x"] = 3.14
-    assert doc.to_yaml() == b"x: 3.14\n"
+    assert reemit.emit_both_ways(doc) == b"x: 3.14\n"
 
 
 def test_assign_infinity_emits_inf():
@@ -745,7 +762,7 @@ def test_assign_infinity_emits_inf():
     doc = yamlrocks.loads(b"x: 0\ny: 0\n", option=RT)
     doc["x"] = float("inf")
     doc["y"] = float("-inf")
-    out = doc.to_yaml()
+    out = reemit.emit_both_ways(doc)
     assert b"x: .inf" in out
     assert b"y: -.inf" in out
 
@@ -754,35 +771,35 @@ def test_assign_nan_emits_nan():
     """Assigning NaN emits the .nan spelling."""
     doc = yamlrocks.loads(b"x: 0\n", option=RT)
     doc["x"] = float("nan")
-    assert doc.to_yaml() == b"x: .nan\n"
+    assert reemit.emit_both_ways(doc) == b"x: .nan\n"
 
 
 def test_assign_string_needing_quotes_is_quoted():
     """Assigning a string that resolves to a keyword is double-quoted by default."""
     doc = yamlrocks.loads(b"x: 0\n", option=RT)
     doc["x"] = "yes"
-    assert doc.to_yaml() == b'x: "yes"\n'
+    assert reemit.emit_both_ways(doc) == b'x: "yes"\n'
 
 
 def test_assign_string_with_single_quotes_flag():
     """OPT_SINGLE_QUOTES makes an assigned forced-quote string single-quoted."""
     doc = yamlrocks.loads(b"x: 0\n", option=RT | yamlrocks.OPT_SINGLE_QUOTES)
     doc["x"] = "yes"
-    assert doc.to_yaml() == b"x: 'yes'\n"
+    assert reemit.emit_both_ways(doc) == b"x: 'yes'\n"
 
 
 def test_assign_list_emits_block_sequence():
     """Assigning a list emits a block sequence under the key."""
     doc = yamlrocks.loads(b"x: 0\n", option=RT)
     doc["x"] = [1, 2, "three"]
-    assert yamlrocks.loads(doc.to_yaml()) == {"x": [1, 2, "three"]}
+    assert yamlrocks.loads(reemit.emit_both_ways(doc)) == {"x": [1, 2, "three"]}
 
 
 def test_assign_dict_emits_nested_mapping():
     """Assigning a dict emits a nested mapping under the key."""
     doc = yamlrocks.loads(b"x: 0\n", option=RT)
     doc["x"] = {"a": 1, "b": 2}
-    assert yamlrocks.loads(doc.to_yaml()) == {"x": {"a": 1, "b": 2}}
+    assert yamlrocks.loads(reemit.emit_both_ways(doc)) == {"x": {"a": 1, "b": 2}}
 
 
 def test_assign_unsupported_type_raises_type_error():
@@ -1168,7 +1185,7 @@ def test_an_aliased_merge_directive_is_reached_by_its_string():
     assert doc["m"]["<<"].unwrap() == {"a": 1}
     assert doc.node["m"]["<<"].value == {"a": 1}
     doc["m"]["<<"] = {"b": 2}
-    assert doc.to_yaml() == b"k: &k <<\nm: {*k : {b: 2}}\n"
+    assert reemit.emit_both_ways(doc) == b"k: &k <<\nm: {*k : {b: 2}}\n"
 
 
 def test_deleting_an_aliased_literal_merge_string_keeps_the_merge():
@@ -1226,7 +1243,7 @@ def test_a_view_through_an_alias_key_goes_stale_when_its_definition_changes():
         view["x"]
     with pytest.raises(KeyError, match="stale view"):
         view["x"] = 2
-    assert doc.to_yaml() == b"k: &k b\n*k : {x: 1}\n"
+    assert reemit.emit_both_ways(doc) == b"k: &k b\n*k : {x: 1}\n"
 
 
 def test_a_view_past_an_alias_through_an_alias_key_goes_stale_too():

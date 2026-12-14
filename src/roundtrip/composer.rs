@@ -2087,7 +2087,7 @@ impl<'input> Composer<'input> {
                 Some(mut node) => {
                     // Record the `---` so the marker is preserved on re-emission.
                     node.explicit_start = true;
-                    node.directives = directive_texts;
+                    node.directives = directive_texts.into_boxed_slice();
                     self.state.push_document_extent(
                         &documents,
                         &empty_run,
@@ -2104,7 +2104,7 @@ impl<'input> Composer<'input> {
                     // (a null one) when the caller counts documents.
                     let mut node = YamlNode::new(YamlNodeKind::Null, marker_span);
                     node.explicit_start = true;
-                    node.directives = directive_texts;
+                    node.directives = directive_texts.into_boxed_slice();
                     self.state.push_document_extent(
                         &documents,
                         &empty_run,

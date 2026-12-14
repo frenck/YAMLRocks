@@ -22,6 +22,18 @@ def emit_from_tree(doc: yamlrocks.YAMLRocksDocument) -> bytes:
     return yamlrocks._yamlrocks._dumps_from_tree(doc)
 
 
+def emit_both_ways(doc: yamlrocks.YAMLRocksDocument) -> bytes:
+    """What `to_yaml` gives, checked to be what the tree renders as.
+
+    Where an edit only replaced values, `to_yaml` copies the rest from the
+    source. A test about how the emitter writes that rest reaches it this way,
+    and covers the copy along with it.
+    """
+    output = doc.to_yaml()
+    assert emit_from_tree(doc) == output
+    return output
+
+
 def emit_includes_from_tree(doc: yamlrocks.YAMLRocksDocument) -> dict[str, bytes]:
     """Every included file of the document rendered from its tree."""
     return yamlrocks._yamlrocks._dump_includes_map_from_tree(doc)

@@ -91,6 +91,49 @@ pub fn emit_changed_documents_with(nodes: &[YamlNode], null_style: NullStyle) ->
     })
 }
 
+/// The text of `node` without its anchor and tag, as written within a line:
+/// empty for a value that is written as nothing (`key:`).
+///
+/// `in_flow` says the line is inside a flow collection, and `opens_line` that
+/// nothing is in front of the value on it, which a plain scalar can need
+/// quotes for.
+pub fn emit_inline_value(
+    node: &YamlNode,
+    null_style: NullStyle,
+    in_flow: bool,
+    opens_line: bool,
+) -> Vec<u8> {
+    let mut emitter = RoundTripEmitter::new(null_style, DumpConfig::default());
+    if !in_flow && emitter.is_empty_entry(node) {
+        return Vec::new();
+    }
+
+    emitter.flow_depth = usize::from(in_flow);
+    if opens_line {
+        emitter.emit_inline_content(node, 0);
+        return emitter.finish();
+    }
+    emitter.buf.push(b' ');
+    emitter.emit_inline_content(node, 0);
+    emitter.finish().split_off(1)
+}
+
+/// Everything behind the `:` of a mapping entry with the value `node`, through
+/// the end of its last line, in a block mapping at the column `indent`.
+pub fn emit_mapping_value(node: &YamlNode, null_style: NullStyle, indent: usize) -> Vec<u8> {
+    run_emitter(null_style, DumpConfig::default(), |emitter| {
+        emitter.emit_value_after_colon(node, indent);
+    })
+}
+
+/// The block sequence item `node` with its dash, through the end of its last
+/// line, in a sequence at the column `indent`.
+pub fn emit_item(node: &YamlNode, null_style: NullStyle, indent: usize) -> Vec<u8> {
+    run_emitter(null_style, DumpConfig::default(), |emitter| {
+        emitter.emit_sequence_item_body(node, indent);
+    })
+}
+
 /// Emit a whole composed stream, rendering synthetic nulls in `null_style`.
 /// Its roots are written as [`emit_roundtrip_all_with`] writes them. A stream
 /// without a root still holds its empty documents, which are replayed instead,
@@ -737,7 +780,7 @@ impl RoundTripEmitter {
         // (`? a`, `# note`, `: 1`). They go back above the `:`, where they were.
         // Only a block collection writes its head itself, above its first entry.
         let comments = written_comments(val);
-        if val.source.is_some() || !is_filled_block_collection(val) {
+        if val.source.is_some() || !val.is_filled_block_collection() {
             for comment in comments.head.iter().filter(|c| !c.below_introducer) {
                 self.emit_comment_line(&comment.text, indent);
             }
@@ -2070,7 +2113,7 @@ fn file_roots(mut root: YamlNode, stream: Option<&IncludedStream>) -> Vec<YamlNo
 fn apply_stream(root: &mut YamlNode, stream: Option<&IncludedStream>) {
     let Some(stream) = stream else {
         root.empty_documents = None;
-        root.directives = Vec::new();
+        root.directives = Box::default();
         root.explicit_start = false;
         return;
     };
@@ -2527,7 +2570,7 @@ fn detected_block_indent(raw: &str) -> Option<usize> {
 /// Whether a block scalar's source (`raw`, from its `|`/`>` header on) has a
 /// keep chomping indicator (`|+`, `>2+`), so its trailing line breaks are part
 /// of its value.
-fn block_header_keeps(raw: &str) -> bool {
+pub(super) fn block_header_keeps(raw: &str) -> bool {
     raw.bytes()
         .skip(1)
         .take_while(|&byte| !matches!(byte, b' ' | b'\t' | b'#' | b'\n' | b'\r'))
@@ -2537,17 +2580,6 @@ fn block_header_keeps(raw: &str) -> bool {
 fn node_has_comments(node: &YamlNode) -> bool {
     let comments = written_comments(node);
     !comments.head.is_empty() || comments.inline.is_some() || !comments.foot.is_empty()
-}
-
-/// Whether `node` is a block mapping or sequence with entries, which starts on
-/// the line below its introducer.
-fn is_filled_block_collection(node: &YamlNode) -> bool {
-    node.style == NodeStyle::Block
-        && match &node.kind {
-            YamlNodeKind::Mapping(pairs) => !pairs.is_empty(),
-            YamlNodeKind::Sequence(items) => !items.is_empty(),
-            _ => false,
-        }
 }
 
 /// The comments a node carries in the file being written. A node an include

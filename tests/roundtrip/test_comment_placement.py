@@ -107,7 +107,7 @@ def test_an_unrelated_edit_keeps_every_comment_on_its_line(name: str) -> None:
             for found in COMMENT.findall(line)
         }
 
-    assert lines(doc.to_yaml()) == lines(source)
+    assert lines(reemit.emit_both_ways(doc)) == lines(source)
 
 
 # Every combination of a sequence item with or without a comment on its dash,
@@ -309,7 +309,7 @@ def test_commented_empty_entry_stays_empty_after_a_sibling_edit(
     for step in path[:-1]:
         parent = parent[step]
     parent[path[-1]] = parent[path[-1]] + 1
-    out = doc.to_yaml()
+    out = reemit.emit_from_tree(doc)
 
     assert out == expected
     assert yamlrocks.loads(out) == doc.to_dict()
@@ -442,7 +442,7 @@ def test_empty_single_pair_value_owns_its_comment(key: bytes) -> None:
     assert pair[yamlrocks.loads(key)].comment == "note"
 
     doc["q"][1] = "c"
-    assert b": # note" in doc.to_yaml()
+    assert b": # note" in reemit.emit_from_tree(doc)
 
 
 @pytest.mark.parametrize(
@@ -459,7 +459,7 @@ def test_none_assigned_to_a_value_keeps_its_rendering(
     doc = yamlrocks.loads(source, option=RT)
     doc["a"] = None
 
-    assert doc.to_yaml() == expected
+    assert reemit.emit_both_ways(doc) == expected
 
 
 @pytest.mark.parametrize("key", ["a", "!t", "&x", "!t a", "[a]", "|\n  a"])
@@ -475,7 +475,7 @@ def test_comment_between_an_explicit_key_and_its_value_stays(
 
     doc["z"] = 2
 
-    assert doc.to_yaml().decode() == src.replace("z: 1", "z: 2")
+    assert reemit.emit_both_ways(doc).decode() == src.replace("z: 1", "z: 2")
 
 
 def test_comment_above_an_explicit_entrys_include_stays(tmp_path: pathlib.Path) -> None:
@@ -487,4 +487,4 @@ def test_comment_above_an_explicit_entrys_include_stays(tmp_path: pathlib.Path) 
 
     doc["z"] = 2
 
-    assert doc.to_yaml() == b"? a\n# keep\n: !include child.yaml\nz: 2\n"
+    assert reemit.emit_both_ways(doc) == b"? a\n# keep\n: !include child.yaml\nz: 2\n"

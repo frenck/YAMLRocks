@@ -121,21 +121,31 @@ def test_an_edit_keeps_a_layout_the_tree_cannot_rebuild_in_other_documents(edite
         documents = [untouched, b"---\na: 1\n"]
     doc = load(b"".join(documents))
 
-    doc[edited]["a"] = 2
+    doc[edited].node["a"].comment = "note"
 
-    assert doc.to_yaml() == b"".join(documents).replace(b"a: 1", b"a: 2")
+    assert doc.to_yaml() == b"".join(documents).replace(b"a: 1", b"a: 1 # note")
 
 
 @pytest.mark.parametrize("newline", ["\r\n", "\r"], ids=["crlf", "cr"])
 @pytest.mark.parametrize("edited", [0, 1])
 def test_an_edit_writes_one_line_ending_for_a_carriage_return_stream(newline, edited):
-    """An edit to a stream in `\\r\\n` or `\\r` writes it in `\\n` throughout, not a mix."""
-    doc = load(f"a: 1{newline}---{newline}a: 1{newline}".encode())
+    """An edit to a stream in `\\r\\n` or `\\r` writes no mix of line endings.
 
-    doc[edited]["a"] = 2
-
+    A replaced value leaves the rest of the source alone. After any other edit
+    the stream is in `\\n` throughout.
+    """
+    source = f"a: 1{newline}---{newline}a: 1{newline}".encode()
     expected = ["a: 1", "a: 1"]
+
+    doc = load(source)
+    doc[edited]["a"] = 2
     expected[edited] = "a: 2"
+    written = f"{newline}---{newline}".join(expected) + newline
+    assert doc.to_yaml() == written.encode()
+
+    doc = load(source)
+    doc[edited].node["a"].comment = "note"
+    expected[edited] = "a: 1 # note"
     assert doc.to_yaml() == "\n---\n".join(expected).encode() + b"\n"
 
 

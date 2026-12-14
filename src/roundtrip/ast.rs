@@ -1,4 +1,5 @@
 use std::num::NonZeroU32;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::resolver::Schema;
@@ -50,7 +51,7 @@ pub struct YamlNode {
     /// so re-emission after an edit keeps a `%TAG` handle in scope (dropping it
     /// would leave a `!e!foo` node with an undefined handle that no longer
     /// reloads).
-    pub directives: Vec<String>,
+    pub directives: Box<[String]>,
     /// Whether the stream began with a UTF-8 byte order mark. Only meaningful on
     /// the first document root; `false` otherwise. Preserved so re-emission keeps
     /// the mark and a round-trip stays byte-for-byte.
@@ -83,6 +84,23 @@ pub struct YamlNode {
     /// path step needs that to stay on the key node it was made from (see
     /// [`origin`](Self::origin)). A clone keeps it. The emitter never reads it.
     pub serial: u64,
+    /// For a value an edit put in the place of another: the source text of the
+    /// value it replaced, which it is written over. Any other change to this
+    /// node drops it, as the text around it no longer says what the node does.
+    /// See [`ReplacedText`].
+    pub replaced: Option<Box<ReplacedText>>,
+}
+
+/// The source text of a value that an edit replaced.
+#[derive(Debug, Clone)]
+pub struct ReplacedText {
+    /// The old value, without its anchor and tag.
+    pub range: Range<usize>,
+    /// Whether it was a block mapping or sequence with entries.
+    pub is_block_collection: bool,
+    /// Whether it ended in a keep-chomped block scalar (`|+`), so the blank
+    /// lines at its end were part of its value.
+    pub keeps_line_breaks: bool,
 }
 
 /// Where a node came from, as far as telling it apart from the other keys of
@@ -115,13 +133,14 @@ impl YamlNode {
             style: NodeStyle::Block,
             source: None,
             explicit_start: false,
-            directives: Vec::new(),
+            directives: Box::default(),
             leading_bom: false,
             empty_documents: None,
             document_text: None,
             synthetic: false,
             explicit_key: false,
             serial: 0,
+            replaced: None,
         }
     }
 
@@ -180,6 +199,52 @@ impl YamlNode {
     /// Mark this node as modified (for diff-based emission).
     pub fn mark_modified(&mut self) {
         self.comments.modified = true;
+        self.replaced = None;
+    }
+
+    /// The source text a value taking the place of this one is written over.
+    /// `None` when there is none to point at: this node was changed or created
+    /// by an edit, or is the content of an include directive.
+    pub fn replaced_text(&mut self) -> Option<Box<ReplacedText>> {
+        if self.source.is_some() {
+            return None;
+        }
+        if self.comments.modified {
+            return self.replaced.take();
+        }
+
+        Some(Box::new(ReplacedText {
+            range: self.span.offset..self.end_offset,
+            is_block_collection: self.is_filled_block_collection(),
+            keeps_line_breaks: self.ends_in_kept_line_breaks(),
+        }))
+    }
+
+    /// Whether this is a block mapping or sequence with entries, which starts
+    /// on the line below its introducer.
+    pub fn is_filled_block_collection(&self) -> bool {
+        self.style == NodeStyle::Block
+            && match &self.kind {
+                YamlNodeKind::Mapping(pairs) => !pairs.is_empty(),
+                YamlNodeKind::Sequence(items) => !items.is_empty(),
+                _ => false,
+            }
+    }
+
+    /// Whether the text of this node ends in a keep-chomped block scalar.
+    fn ends_in_kept_line_breaks(&self) -> bool {
+        let mut last = self;
+        loop {
+            last = match &last.kind {
+                YamlNodeKind::Mapping(pairs) if !pairs.is_empty() => &pairs[pairs.len() - 1].1,
+                YamlNodeKind::Sequence(items) if !items.is_empty() => &items[items.len() - 1],
+                YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) => {
+                    let raw = last.comments.raw.as_deref();
+                    return raw.is_some_and(super::emit::block_header_keeps);
+                }
+                _ => return false,
+            };
+        }
     }
 
     /// The tag written on this node in the file that holds it, as spelled
@@ -737,7 +802,7 @@ pub struct IncludedStream {
     /// The empty documents around the file's root.
     pub empty_documents: Option<Box<EmptyDocuments>>,
     /// The file's directives, as [`YamlNode::directives`] holds them.
-    pub directives: Vec<String>,
+    pub directives: Box<[String]>,
     /// The source text of the file's first document, as
     /// [`YamlNode::document_text`] holds it. Its root is the included node,
     /// which can land anywhere in the including stream, so the text that

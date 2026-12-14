@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+import reemit
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -26,10 +27,10 @@ def keep_tag(tag: str, value: Any) -> tuple[str, Any]:
 
 
 def edited(src: str, option: int = 0) -> bytes:
-    """Load ``src`` for round-trip, set its top-level `a` to 2, and re-emit."""
+    """Load ``src`` for round-trip, set its top-level `a` to 2, and render its tree."""
     doc = yamlrocks.loads(src, option=RT | option)
     doc["a"] = 2
-    return doc.to_yaml()
+    return reemit.emit_from_tree(doc)
 
 
 def assert_same_data(src: str, out: bytes) -> None:
@@ -203,7 +204,7 @@ def test_empty_item_before_empty_key_survives_an_edit_to_its_sequence() -> None:
     src = "k:\n- b\n-\n: v\n"
     doc = yamlrocks.loads(src, option=RT)
     doc["k"][0] = "c"
-    out = doc.to_yaml()
+    out = reemit.emit_both_ways(doc)
 
     assert out == b"k:\n- c\n-\n: v\n"
     assert yamlrocks.loads(out) == {"k": ["c", None], None: "v"}
@@ -234,7 +235,7 @@ def test_empty_keys_reemit_from_a_file(tmp_path: Path) -> None:
     doc = yamlrocks.loads(path.read_bytes(), option=RT)
     doc["a"] = 2
 
-    assert doc.to_yaml() == b"a: 2\n: v\n?\n: w\n"
+    assert reemit.emit_both_ways(doc) == b"a: 2\n: v\n?\n: w\n"
 
 
 def test_detached_copy_of_an_unterminated_keep_scalar_keeps_both_values():

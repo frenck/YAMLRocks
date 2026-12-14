@@ -43,6 +43,7 @@ from typing import Any
 
 import pytest
 
+import edits
 import reemit
 import yamlrocks
 
@@ -330,6 +331,35 @@ def test_valid_case_reemits_from_tree(case_id):
         name=case_id,
         baseline=REEMIT_BASELINE,
     )
+
+
+#: One of every shape a replaced value is written in: nothing at all, plain
+#: text, quoted text, and a collection.
+REPLACEMENTS = [None, 5, "x: y", [1, {"k": [None]}]]
+
+
+@pytest.mark.parametrize("case_id", VALID_IDS)
+def test_valid_case_survives_a_replaced_value(case_id):
+    """Replacing any one value reads back as it does when the whole tree is rendered.
+
+    The edit is written into a copy of the source, so each odd layout in the
+    suite is a place where a new value could end up reading as something else.
+    """
+    inp = case_bytes(case_id)
+    doc = yamlrocks.loads(inp, option=yamlrocks.OPT_ROUND_TRIP)
+    for path in [path for path, _ in doc.walk()]:
+        for value in REPLACEMENTS:
+            doc = yamlrocks.loads(inp, option=yamlrocks.OPT_ROUND_TRIP)
+            try:
+                edits.node_at(doc, path).value = value
+            except ValueError:
+                # An alias, or the anchor that one still refers to.
+                continue
+
+            output, from_tree = doc.to_yaml(), reemit.emit_from_tree(doc)
+            assert reemit.data_of(output) == reemit.data_of(from_tree), (
+                f"{case_id}: {path} set to {value!r} wrote {output!r}"
+            )
 
 
 def test_reemit_lists_name_valid_cases():

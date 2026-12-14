@@ -6,6 +6,7 @@ pub mod document;
 pub mod emit;
 pub(crate) mod key;
 pub(crate) mod read;
+pub mod splice;
 pub mod tree;
 pub mod upgrade;
 pub(crate) mod value;

@@ -46,6 +46,9 @@ REST_OF_LINE = re.compile(rb"[ \t]*(?:[ \t]#[^\r\n]*)?(?:\r\n?|\n|\Z)")
 #: The line break a text ends with, if any.
 LINE_BREAK = re.compile(rb"(?:\r\n?|\n)?\Z")
 
+#: The header of a keep-chomped block scalar.
+KEEPS_LINE_BREAKS = re.compile(rb"[|>]\d?\+")
+
 #: A line that holds no data: blank, or only a comment.
 TRIVIA_LINE = re.compile(rb"[ \t]*(?:#[^\r\n]*)?(?:\r\n?|\n)?\Z")
 
@@ -130,14 +133,18 @@ def scalars(source: bytes, doc: Document) -> Iterator[Scalar]:
             continue
 
         start, end = node.offset, node.end_offset
-        # A block scalar's range holds the line break that ends its last line,
-        # and can run on into the indentation of the line after it. Without
-        # that line break, spaces at the end are part of its text.
+        # A block scalar's range holds the line break that ends its last line
+        # and the blank lines below it, and can run on into the indentation of
+        # the line after those. Only under keep chomping (`|+`) are the blank
+        # lines part of its value. Without a line break, spaces at the end are
+        # part of its text.
         if source[start : start + 1] in (b"|", b">"):
             through_line_break = source[start:end].rstrip(b" ")
             line_break = LINE_BREAK.search(through_line_break)[0]
-            if line_break:
+            if line_break and KEEPS_LINE_BREAKS.match(through_line_break):
                 end = start + len(through_line_break) - len(line_break)
+            elif line_break:
+                end = start + len(through_line_break.rstrip(b" \r\n"))
 
         # A value a merge key brings in sits outside the mapping it shows up in.
         holder = node_at(doc, path[:-1])

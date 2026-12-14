@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+import reemit
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -31,10 +32,10 @@ def keep_tag(tag: str, value: Any) -> tuple[str, Any]:
 
 
 def edited(src: str, option: int = 0) -> bytes:
-    """Load ``src`` for round-trip, change its top-level `a`, and re-emit."""
+    """Load ``src`` for round-trip, change its top-level `a`, and render its tree."""
     doc = yamlrocks.loads(src, option=RT | option)
     doc["a"] = 2
-    return doc.to_yaml()
+    return reemit.emit_from_tree(doc)
 
 
 def assert_same_data(src: str, out: bytes) -> None:
@@ -206,7 +207,7 @@ def test_assigned_none_still_follows_the_null_style(option: int, token: str) -> 
     doc = yamlrocks.loads("a: 1\nk: !t\n", option=RT | option)
     doc["a"] = None
 
-    assert doc.to_yaml() == f"a:{token}\nk: !t\n".encode()
+    assert reemit.emit_both_ways(doc) == f"a:{token}\nk: !t\n".encode()
 
 
 # A `None` assigned where a tag sits keeps the tag, so the position holds a
@@ -240,7 +241,7 @@ def test_none_assigned_under_a_tag_reloads_as_the_tagged_empty_node(
     for step in path[:-1]:
         parent = parent[step]
     parent[path[-1]] = None
-    out = doc.to_yaml()
+    out = reemit.emit_both_ways(doc)
 
     assert out == expected.encode()
     assert_same_data(expected, out)
@@ -252,7 +253,7 @@ def test_none_assigned_to_a_tagged_value_through_its_node() -> None:
     """Setting ``node.value = None`` on a tagged value writes the tag alone, not ``!t null``."""
     doc = yamlrocks.loads("k: !t x # note\n", option=RT | yamlrocks.OPT_NULL_AS_KEYWORD)
     doc.node["k"].value = None
-    out = doc.to_yaml()
+    out = reemit.emit_both_ways(doc)
 
     assert out == b"k: !t # note\n"
     assert yamlrocks.loads(out) == doc.to_dict() == {"k": ""}

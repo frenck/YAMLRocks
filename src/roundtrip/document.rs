@@ -126,6 +126,9 @@ fn index_of<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyInt>>>
 pub struct YAMLRocksDocument {
     pub nodes: Vec<YamlNode>,
     pub source: Option<String>,
+    /// Where [`source`](Self::source) starts in the text the nodes count their
+    /// offsets from: a document of `loads_all` holds its part of the stream.
+    source_start: usize,
     /// Source files indexed by `file_id`; empty when includes are not used.
     pub file_map: Vec<PathBuf>,
     /// Original source text of each included file, indexed by `file_id`
@@ -825,6 +828,7 @@ impl YAMLRocksDocument {
         Self {
             nodes,
             source: None,
+            source_start: 0,
             file_map: Vec::new(),
             file_sources: Vec::new(),
             origin_path: None,
@@ -851,6 +855,7 @@ impl YAMLRocksDocument {
         Self {
             nodes,
             source: None,
+            source_start: 0,
             file_map,
             file_sources,
             origin_path: None,
@@ -867,8 +872,11 @@ impl YAMLRocksDocument {
         }
     }
 
-    pub fn with_source(mut self, source: String) -> Self {
+    /// Keep the text the document was read from, which starts at `start` in
+    /// the text its nodes count their offsets from.
+    pub fn with_source(mut self, source: String, start: usize) -> Self {
         self.source = Some(source);
+        self.source_start = start;
         self
     }
 
@@ -981,7 +989,7 @@ impl YAMLRocksDocument {
         if self.directive_edited || self.upgraded {
             return None;
         }
-        replace_in_source(&self.nodes, source, self.null_style)
+        replace_in_source(&self.nodes, source, self.source_start, self.null_style)
     }
 
     /// The serialized bytes of the root document, always rendered from the
@@ -5870,7 +5878,7 @@ mod tests {
         let stream = compose_stream_with(input, ParseOptions::default()).unwrap();
 
         YAMLRocksDocument::new(stream.roots)
-            .with_source(input.to_owned())
+            .with_source(input.to_owned(), 0)
             .with_rootless_stream(stream.empty_documents, stream.leading_bom)
             .with_upgraded(upgraded)
     }

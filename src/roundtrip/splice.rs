@@ -22,13 +22,18 @@ const BYTE_ORDER_MARK: char = '\u{feff}';
 
 /// `source`, the text `nodes` were read from, with the values that were
 /// replaced written in their place. `None` when that cannot hold every change.
+///
+/// `source` starts at `source_start` in the text the nodes count their offsets
+/// from, which for one document of a stream is the whole stream.
 pub fn replace_in_source(
     nodes: &[YamlNode],
     source: &str,
+    source_start: usize,
     null_style: NullStyle,
 ) -> Option<Vec<u8>> {
     let mut splicer = Splicer {
         source,
+        source_start,
         null_style,
         line_break: first_line_break(source),
         output: Vec::with_capacity(source.len()),
@@ -64,6 +69,8 @@ enum Place<'a> {
 
 struct Splicer<'a> {
     source: &'a str,
+    /// Where `source` starts in the text the nodes count their offsets from.
+    source_start: usize,
     null_style: NullStyle,
     /// The line break the source uses, which new lines get as well.
     line_break: &'static str,
@@ -116,7 +123,7 @@ impl Splicer<'_> {
         place: Place<'_>,
         in_flow: bool,
     ) -> Option<()> {
-        let old = OldValue::find(self.source, node, replaced, place, in_flow)?;
+        let old = self.old_value(node, replaced, place, in_flow)?;
 
         // Its body would have to be laid out for where it sits.
         let is_block_scalar = matches!(
@@ -216,7 +223,8 @@ impl Splicer<'_> {
                 if key.explicit_key || key.source.is_some() {
                     return None;
                 }
-                let colon = key.end_offset + blanks_at(source, key.end_offset);
+                let key_end = self.in_source(key.end_offset)?;
+                let colon = key_end + blanks_at(source, key_end);
                 if !source[colon..].starts_with(':') {
                     return None;
                 }
@@ -289,6 +297,72 @@ impl Splicer<'_> {
         (!matches!(self.output.last(), None | Some(b'\n' | b'\r'))).then_some(())
     }
 
+    /// Where the node offset `offset` is in the source.
+    fn in_source(&self, offset: usize) -> Option<usize> {
+        offset.checked_sub(self.source_start)
+    }
+
+    /// The text of the value `node` replaced, as `replaced` recorded it.
+    fn old_value(
+        &self,
+        node: &YamlNode,
+        replaced: &ReplacedText,
+        place: Place<'_>,
+        in_flow: bool,
+    ) -> Option<OldValue> {
+        let start = self.in_source(replaced.range.start)?;
+        let end = self.in_source(replaced.range.end)?;
+        let text = self.source.get(start..end)?;
+
+        if text.is_empty() {
+            let at = self.empty_value_position(start, node, place)?;
+            return Some(OldValue {
+                form: OldForm::Empty,
+                range: at..at,
+            });
+        }
+
+        let form = if in_flow {
+            OldForm::Inline
+        } else if replaced.is_block_collection {
+            OldForm::BlockCollection
+        } else if text.starts_with(['|', '>']) {
+            OldForm::BlockScalar
+        } else {
+            OldForm::Inline
+        };
+        let length = length_without_last_line_break(text, replaced.keeps_line_breaks);
+        Some(OldValue {
+            form,
+            range: start..start + length,
+        })
+    }
+
+    /// Where a value goes that the source left out, given where its node is.
+    fn empty_value_position(
+        &self,
+        position: usize,
+        node: &YamlNode,
+        place: Place<'_>,
+    ) -> Option<usize> {
+        if node.anchor.is_some() || node.tag.is_some() {
+            return Some(position);
+        }
+
+        match place {
+            // An entry without its `:` (`{a}`, `? a`) has no place for a value.
+            Place::Value { key, .. } => {
+                let key_end = self.in_source(key.end_offset)?;
+                let after_key = self.source.get(key_end..position)?;
+                (after_key.trim() == ":").then_some(position)
+            }
+            Place::Item { .. } => self.source[position..]
+                .starts_with('-')
+                .then_some(position + 1),
+            Place::Root => None,
+        }
+    }
+
     /// Copy the source up to `offset`. `None` when that part was written
     /// already, so the changes are not in source order.
     fn copy_up_to(&mut self, offset: usize) -> Option<()> {
@@ -338,64 +412,6 @@ struct OldValue {
     /// line break that ends it. An empty value has its range where a value
     /// would go.
     range: Range<usize>,
-}
-
-impl OldValue {
-    fn find(
-        source: &str,
-        node: &YamlNode,
-        replaced: &ReplacedText,
-        place: Place<'_>,
-        in_flow: bool,
-    ) -> Option<Self> {
-        let Range { start, end } = replaced.range;
-        let text = source.get(start..end)?;
-
-        if text.is_empty() {
-            let at = empty_value_position(source, start, node, place)?;
-            return Some(Self {
-                form: OldForm::Empty,
-                range: at..at,
-            });
-        }
-
-        let form = if in_flow {
-            OldForm::Inline
-        } else if replaced.is_block_collection {
-            OldForm::BlockCollection
-        } else if text.starts_with(['|', '>']) {
-            OldForm::BlockScalar
-        } else {
-            OldForm::Inline
-        };
-        let length = length_without_last_line_break(text, replaced.keeps_line_breaks);
-        Some(Self {
-            form,
-            range: start..start + length,
-        })
-    }
-}
-
-/// Where a value goes that the source left out, whose node is at `offset`.
-fn empty_value_position(
-    source: &str,
-    offset: usize,
-    node: &YamlNode,
-    place: Place<'_>,
-) -> Option<usize> {
-    if node.anchor.is_some() || node.tag.is_some() {
-        return Some(offset);
-    }
-
-    match place {
-        // An entry without its `:` (`{a}`, `? a`) has no place for a value.
-        Place::Value { key, .. } => {
-            let after_key = source.get(key.end_offset..offset)?;
-            (after_key.trim() == ":").then_some(offset)
-        }
-        Place::Item { .. } => source[offset..].starts_with('-').then_some(offset + 1),
-        Place::Root => None,
-    }
 }
 
 /// The length of `text` up to the line break that ends its last line, when it

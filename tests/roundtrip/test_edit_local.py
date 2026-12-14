@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 import edits
+import yamlrocks
 
 REWRITTEN = pytest.mark.xfail(
     strict=True, reason="an edit still rewrites the layout of the whole document"
@@ -300,6 +301,33 @@ def test_several_values_replaced() -> None:
     doc[1]["b"]["y"] = [1]
     doc[0]["a"] = "x"
     assert doc.to_yaml() == b"a :  x\n---\nb: {x: 1,y: [1]}\nc: 5\n"
+
+
+@pytest.mark.parametrize("lead", [b"", b"\xef\xbb\xbf"])
+def test_a_document_of_a_stream_on_its_own(lead: bytes) -> None:
+    """Each document `loads_all` gives holds its own part of the source."""
+    source = lead + b"a :  1\n---\nb:\nc : [1,2]  # n\nd: |\n  x\n---\n-  - 1\n"
+    docs = yamlrocks.loads_all(source, option=yamlrocks.OPT_ROUND_TRIP)
+    docs[0]["a"] = 5
+    docs[1]["b"] = 5
+    docs[1]["c"][1] = 5
+    docs[1]["d"] = [5]
+    docs[2][0][0] = {"k": 5}
+
+    assert docs[0].to_yaml() == lead + b"a :  5\n"
+    assert docs[1].to_yaml() == b"---\nb: 5\nc : [1,5]  # n\nd:\n- 5\n"
+    assert docs[2].to_yaml() == b"---\n-  - k: 5\n"
+
+
+def test_an_indented_document_of_a_stream_on_its_own() -> None:
+    """It keeps the indentation of its first line, with and without an edit."""
+    source = b"a: 1\n...\n  b: 1\n  c: 2\n"
+    first, second = yamlrocks.loads_all(source, option=yamlrocks.OPT_ROUND_TRIP)
+    assert first.to_yaml() + second.to_yaml() == source
+    assert second.to_yaml() == b"  b: 1\n  c: 2\n"
+
+    second["b"] = 5
+    assert second.to_yaml() == b"  b: 5\n  c: 2\n"
 
 
 def test_editing_a_new_value() -> None:

@@ -35,6 +35,7 @@ here, not hidden in a baseline file.
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import pathlib
@@ -346,20 +347,28 @@ def test_valid_case_survives_a_replaced_value(case_id):
     suite is a place where a new value could end up reading as something else.
     """
     inp = case_bytes(case_id)
-    doc = yamlrocks.loads(inp, option=yamlrocks.OPT_ROUND_TRIP)
-    for path in [path for path, _ in doc.walk()]:
-        for value in REPLACEMENTS:
-            doc = yamlrocks.loads(inp, option=yamlrocks.OPT_ROUND_TRIP)
-            try:
-                edits.node_at(doc, path).value = value
-            except ValueError:
-                # An alias, or the anchor that one still refers to.
-                continue
 
-            output, from_tree = doc.to_yaml(), reemit.emit_from_tree(doc)
-            assert reemit.data_of(output) == reemit.data_of(from_tree), (
-                f"{case_id}: {path} set to {value!r} wrote {output!r}"
-            )
+    def load() -> list[yamlrocks.YAMLRocksDocument]:
+        """The stream as one document, and each of its documents on its own."""
+        option = yamlrocks.OPT_ROUND_TRIP
+        return [
+            yamlrocks.loads(inp, option=option),
+            *yamlrocks.loads_all(inp, option=option),
+        ]
+
+    places = [(at, path) for at, doc in enumerate(load()) for path, _ in doc.walk()]
+    for (at, path), value in itertools.product(places, REPLACEMENTS):
+        doc = load()[at]
+        try:
+            edits.node_at(doc, path).value = value
+        except ValueError:
+            # An alias, or the anchor that one still refers to.
+            continue
+
+        output, from_tree = doc.to_yaml(), reemit.emit_from_tree(doc)
+        assert reemit.data_of(output) == reemit.data_of(from_tree), (
+            f"{case_id}: {path} set to {value!r} wrote {output!r}"
+        )
 
 
 def test_reemit_lists_name_valid_cases():

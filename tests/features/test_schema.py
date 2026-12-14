@@ -1063,3 +1063,30 @@ def test_every_nan_key_is_checked(source, option):
     if "[.nan]" not in source and "{a:" not in source:
         schema = {"additionalProperties": {"type": "integer"}}
         assert not _is_valid(source, schema, option=option)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        pytest.param(0, id="loads"),
+        pytest.param(yamlrocks.OPT_ANNOTATED, id="annotated"),
+        pytest.param(yamlrocks.OPT_SECRETS, id="secrets"),
+    ],
+)
+def test_schema_checks_the_document_the_load_returns(option):
+    """An empty first document loads as None, without validating the one after it."""
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+
+    assert yamlrocks.loads("---\n---\na: 1\n", option=option, schema=schema) is None
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="expected type string"):
+        yamlrocks.loads("---\na: 1\n---\n", option=option, schema=schema)
+
+
+def test_round_trip_schema_checks_the_first_document_with_content():
+    """A round-trip document skips its empty documents, and so does the schema."""
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="expected type string"):
+        yamlrocks.loads(
+            "---\n---\na: 1\n", option=yamlrocks.OPT_ROUND_TRIP, schema=schema
+        )

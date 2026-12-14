@@ -124,10 +124,11 @@ yamlrocks.loads_all(source)
 # [{'a': 1}, {'b': 2}]
 ```
 
-`loads` on the same stream returns only the first document. Under
-`OPT_PYYAML_COMPAT` it raises a `YAMLRocksParseError` instead, pointing at the
-second document, the way PyYAML's `safe_load` does. (With `OPT_ROUND_TRIP`, the
-returned document keeps every document of the stream, so nothing is dropped.)
+`loads` on the same stream returns only the first document, or `None` when that
+one is empty (as in `"---\n---\na: 1"`). Under `OPT_PYYAML_COMPAT` it raises a
+`YAMLRocksParseError` instead, pointing at the second document, the way PyYAML's
+`safe_load` does. (With `OPT_ROUND_TRIP`, the returned document keeps every
+document of the stream, so nothing is dropped.)
 
 ```python
 import yamlrocks

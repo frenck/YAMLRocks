@@ -700,6 +700,7 @@ CURATED: dict[str, str] = {
     "duplicate_replaces_scalar": "a: 2\na: {b: 1}\n",
     # Streams and roots.
     "multi_document": "a: 1\n---\nb: [2]\n---\n- 3\n",
+    "multi_document_empty_first": "---\n---\na: 1\n",
     "multi_document_empty_middle": "a: 1\n---\n---\nb: 2\n",
     "multi_document_explicit_end": "a: 1\n...\n---\nb: 2\n...\n",
     "explicit_empty_document": "---\n",
@@ -866,6 +867,7 @@ KNOWN_DISAGREEMENTS: list[Known] = [
         ("round_trip.to_dict", "round_trip.node.value", "round_trip[i]", "walk()"),
         (
             "curated:explicit_empty_document",
+            "curated:multi_document_empty_first",
             "curated:multi_document_empty_middle",
             "curated:trailing_empty_document",
             *_SUITE_EMPTY_DOCUMENT_STREAMS,

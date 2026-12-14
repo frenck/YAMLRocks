@@ -1114,26 +1114,46 @@ fn validate_schema(
 ) -> PyResult<()> {
     let nodes = composer::compose_with(input, ParseOptions::for_schema(options.schema))
         .map_err(|e| errors::parse_error(py, &e, None))?;
-    validate_schema_root(py, &nodes, Some(schema), options, handled, &[])
+    validate_schema_root(
+        py,
+        first_document(&nodes),
+        Some(schema),
+        options,
+        handled,
+        &[],
+    )
 }
 
-/// Validate the first document of `nodes` against `schema`, reading its
+/// The root of the first document of a stream, the one a load returns as data.
+/// `None` when that document is empty, also when a later one is not.
+///
+/// The composer gives an empty document no root of its own: the next root
+/// carries it. So the first of `nodes` is the first document only when no
+/// empty one comes before it.
+fn first_document(nodes: &[YamlNode]) -> Option<&YamlNode> {
+    let root = nodes.first()?;
+    let follows_empty = root
+        .empty_documents
+        .as_deref()
+        .is_some_and(|empty| !empty.before.is_empty());
+    (!follows_empty).then_some(root)
+}
+
+/// Validate the document `root` is the root of against `schema`, reading its
 /// scalars as `options`, the load's, say, though under its own `%YAML`
 /// directive when it has one. `handled` are the custom tags the load hands to
 /// the caller. `files` are the paths of the files the load read, by
-/// `file_id`, to name the one an error is in.
+/// `file_id`, to name the one an error is in. An empty document has no root,
+/// and nothing to validate.
 fn validate_schema_root(
     py: Python<'_>,
-    nodes: &[YamlNode],
+    root: Option<&YamlNode>,
     schema: Option<&Bound<'_, PyAny>>,
     options: Reading,
     handled: decode::HandledTags<'_>,
     files: &[PathBuf],
 ) -> PyResult<()> {
-    let Some(schema) = schema else {
-        return Ok(());
-    };
-    let Some(root) = nodes.first() else {
+    let (Some(root), Some(schema)) = (root, schema) else {
         return Ok(());
     };
     let reading = Reading {
@@ -1363,7 +1383,9 @@ fn loads_roundtrip(
         resolve_timestamps,
     };
     let handled = decode::HandledTags::None;
-    validate_schema_root(py, &nodes, schema, options, handled, &file_map)?;
+    // The document's root is its first one with content, so that is the one
+    // validated, also behind an empty document.
+    validate_schema_root(py, nodes.first(), schema, options, handled, &file_map)?;
     // The schema governs how an edited-in scalar is quoted, so it must match what
     // the document re-emits as. An upgraded document is rewritten to canonical
     // YAML 1.2 (and stamped `%YAML 1.2`), so its edits quote by 1.2 rules even
@@ -1524,10 +1546,6 @@ fn loads_via_ast(
         }
     }
 
-    if nodes.is_empty() {
-        return Ok(py.None());
-    }
-
     // These checks cover every document of the stream, as the fast path's do,
     // each under its own schema.
     let registry_lookup = convert.tag_policy.registry_lookup();
@@ -1560,24 +1578,29 @@ fn loads_via_ast(
         schema: convert.options_schema,
         resolve_timestamps: convert.resolve_timestamps,
     };
-    validate_schema_root(py, &nodes, schema, options, handled, &file_map)?;
+    let root = first_document(&nodes);
+    validate_schema_root(py, root, schema, options, handled, &file_map)?;
+
+    // The first document is the one returned. An empty one reads as `None`.
+    let Some(root) = root else {
+        return Ok(py.None());
+    };
 
     let paths: Vec<String> = file_map
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
-    // The first document is the one returned, read under its own directive
-    // as the checks above read it.
+    // It is read under its own directive, as the checks above read it.
     let reading = Reading {
-        schema: nodes[0].document_schema(convert.options_schema),
+        schema: root.document_schema(convert.options_schema),
         resolve_timestamps: convert.resolve_timestamps,
     };
     let anchors = crate::roundtrip::anchors::build_anchor_map(&nodes);
     if annotated {
         annotate_node(
             py,
-            &nodes[0],
+            root,
             &paths,
             reading,
             convert.tag_policy,
@@ -1585,7 +1608,7 @@ fn loads_via_ast(
             convert.annotate_numbers,
         )
     } else {
-        node_to_python_with_tags(py, &nodes[0], reading, convert.tag_policy, &anchors)
+        node_to_python_with_tags(py, root, reading, convert.tag_policy, &anchors)
     }
 }
 

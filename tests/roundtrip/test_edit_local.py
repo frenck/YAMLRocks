@@ -155,6 +155,7 @@ def test_adding_a_key_keeps_the_layout(
             b"b: | # note\n  x\nc:  1\n", b"b: 5 # note\nc:  1\n", id="comment"
         ),
         pytest.param(b"b: | \n  x\nc:  1\n", b"b: 5\nc:  1\n", id="trailing-space"),
+        pytest.param(b"b: |-\n  x \n\nc: 1\n", b"b: 5\n\nc: 1\n", id="space-in-text"),
         pytest.param(b"b: |\r\n  x\r\nc:  1\r\n", b"b: 5\r\nc:  1\r\n", id="crlf"),
         pytest.param(b"c:  1\nb: |\n  x", b"c:  1\nb: 5", id="no-final-line-break"),
         pytest.param(b"b:\n|\n x\nc:  1\n", b"b: 5\nc:  1\n", id="below-its-key"),
@@ -259,6 +260,20 @@ def test_emptying_an_entry(
             id="inside-a-flow-collection",
         ),
         pytest.param(
+            b"[b]: # n\n  - 1\nc:  1\n",
+            [("b",)],
+            [7],
+            b"[b]: # n\n- 7\nc:  1\n",
+            id="comment-behind-a-collection-key",
+        ),
+        pytest.param(
+            b"b: &a#b 1 # n\nc:  1\n",
+            ["b"],
+            [7],
+            b"b: &a#b # n\n- 7\nc:  1\n",
+            id="number-sign-in-an-anchor",
+        ),
+        pytest.param(
             b"-  1\n- - 2\n  -  3\n",
             [1, 0],
             {"x": 1, "y": 2},
@@ -285,11 +300,31 @@ def test_emptying_an_entry(
     ],
 )
 def test_replacing_a_collection_or_by_one(
-    source: bytes, path: list[str | int], value: Any, expected: bytes
+    source: bytes, path: list[Any], value: Any, expected: bytes
 ) -> None:
     """The entry is laid out anew, over the lines of the old value only."""
     doc = edits.load(source)
     edits.node_at(doc, tuple(path)).value = value
+    assert doc.to_yaml() == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "value", "expected"),
+    [
+        (b"{a:[],b:  1}\n", 5, b"{a: 5,b:  1}\n"),
+        (b"{a:{x: 1},b:  1}\n", "x", b"{a: x,b:  1}\n"),
+        (b"{a:[],b:  1}\n", None, b"{a: null,b:  1}\n"),
+        (b"{a:[],b:  1}\n", [5], b"{a:[5],b:  1}\n"),
+        (b'{"a":[],b:  1}\n', 5, b'{"a":5,b:  1}\n'),
+        (b'{"a":"x",b:  1}\n', 5, b'{"a":5,b:  1}\n'),
+    ],
+)
+def test_a_value_right_behind_its_key(
+    source: bytes, value: Any, expected: bytes
+) -> None:
+    """A scalar gets a space where it would otherwise become part of the key."""
+    doc = edits.load(source)
+    doc["a"] = value
     assert doc.to_yaml() == expected
 
 

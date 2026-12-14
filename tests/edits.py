@@ -145,6 +145,7 @@ def scalars(source: bytes, doc: Document) -> Iterator[Scalar]:
                 end = start + len(through_line_break) - len(line_break)
             elif line_break:
                 end = start + len(through_line_break.rstrip(b" \r\n"))
+                end += len(re.match(rb" *", source[end:])[0])
 
         # A value a merge key brings in sits outside the mapping it shows up in.
         holder = node_at(doc, path[:-1])

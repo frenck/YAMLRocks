@@ -145,13 +145,19 @@ impl Splicer<'_> {
         if new_is_block || needs_own_lines {
             self.write_lines(node, &old, place)
         } else {
-            self.write_inline(node, &old, in_flow)
+            self.write_inline(node, &old, place, in_flow)
         }
     }
 
     /// Write `node` on the line of the old value, around which nothing
     /// changes.
-    fn write_inline(&mut self, node: &YamlNode, old: &OldValue, in_flow: bool) -> Option<()> {
+    fn write_inline(
+        &mut self,
+        node: &YamlNode,
+        old: &OldValue,
+        place: Place<'_>,
+        in_flow: bool,
+    ) -> Option<()> {
         let Range { start, end } = old.range;
         let opens_line = start == 0 || self.source[..start].ends_with(['\n', '\r']);
         let text = emit::emit_inline_value(node, self.null_style, in_flow, opens_line);
@@ -200,6 +206,12 @@ impl Splicer<'_> {
                 self.output.extend_from_slice(comment.as_bytes());
             }
             OldForm::Inline | OldForm::BlockCollection => {
+                if !text.starts_with(b"[")
+                    && !text.starts_with(b"{")
+                    && self.needs_blank(start, place)
+                {
+                    self.output.push(b' ');
+                }
                 self.output.extend_from_slice(&text);
                 // Inside a flow collection the blank has to stay: an anchor or
                 // a tag would run on into the `,` after it.
@@ -254,6 +266,10 @@ impl Splicer<'_> {
         // The comments below the last entry stay in the source.
         let mut entry = node.clone();
         entry.comments.foot.clear();
+        // A comment behind the `:` or the dash can also be one the tree gave
+        // to the key (`[a]: # note`).
+        let introducer_line = first_line(&source[start..old.range.start]);
+        keep_comment_of(introducer_line, &mut entry.comments)?;
         let commented_line = match old.form {
             OldForm::BlockCollection => "",
             OldForm::BlockScalar => first_line(&source[old.range.clone()]),
@@ -286,6 +302,28 @@ impl Splicer<'_> {
             self.output
                 .truncate(self.output.len() - self.line_break.len());
         }
+    }
+
+    /// Whether a scalar at `start` needs a blank in front of it to stay apart
+    /// from its key. A collection can follow a plain key without one
+    /// (`{a:[]}`), where `{a:5}` is the key `a:5`. After a quoted key or a
+    /// collection, the `:` ends the key by itself (`{"a":5}`).
+    fn needs_blank(&self, start: usize, place: Place<'_>) -> bool {
+        let Place::Value { key, .. } = place else {
+            return false;
+        };
+        if !self.source[..start].ends_with(':') {
+            return false;
+        }
+
+        let ends_at_colon = match &key.kind {
+            YamlNodeKind::Scalar(_, style) => {
+                matches!(style, ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted)
+            }
+            YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_) => true,
+            YamlNodeKind::Alias(_) | YamlNodeKind::Null => false,
+        };
+        !ends_at_colon || self.in_source(key.end_offset) != Some(start - 1)
     }
 
     /// Drop the blanks written last, ahead of a value that is written as
@@ -381,9 +419,14 @@ impl Splicer<'_> {
 /// is added. `None` when there is another comment already: the two were on
 /// lines of their own, and only one place is left.
 fn keep_comment_of(line: &str, comments: &mut Comments) -> Option<()> {
-    let Some((before, comment)) = line.split_once('#') else {
+    // An anchor or a tag can hold a `#`: only one behind a blank opens a
+    // comment.
+    let opens_comment = |at: &usize| line[..*at].ends_with([' ', '\t']);
+    let mut signs = line.match_indices('#').map(|(at, _)| at);
+    let Some(at) = signs.find(opens_comment) else {
         return Some(());
     };
+    let (before, comment) = (&line[..at], &line[at + 1..]);
 
     let comment = comment.strip_prefix(' ').unwrap_or(comment).trim_end();
     if let Some(kept) = &comments.inline {
@@ -425,7 +468,9 @@ fn length_without_last_line_break(text: &str, keeps_line_breaks: bool) -> usize 
     }
 
     if !keeps_line_breaks {
-        return text.trim_end_matches([' ', '\n', '\r']).len();
+        // Spaces at the end of its last line are part of the text.
+        let content = text.trim_end_matches([' ', '\n', '\r']).len();
+        return content + first_line(&text[content..]).len();
     }
     let without = through_line_break
         .strip_suffix("\r\n")

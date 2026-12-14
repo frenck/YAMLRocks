@@ -112,10 +112,26 @@ impl<'input> Composition<'input> {
     }
 
     /// Each document with its verbatim source slice, which runs up to where
-    /// the next document starts.
-    fn into_documents_with_source(self) -> Vec<(YamlNode, String)> {
+    /// the next document starts, and where that slice starts in the stream.
+    fn into_documents_with_source(self) -> Vec<(YamlNode, String, usize)> {
         let input = self.state.input;
-        let mut starts = self.state.document_starts;
+        // A document without a `---` starts at its first key or dash. The
+        // indentation in front of that belongs to it: without it, its first
+        // line would not line up with the ones below.
+        let mut starts: Vec<usize> = self
+            .state
+            .document_starts
+            .iter()
+            .map(|&start| {
+                let before = input[..start].trim_end_matches(' ');
+                let indented = before.is_empty() || before.ends_with(['\n', '\r']);
+                if indented {
+                    before.len()
+                } else {
+                    start
+                }
+            })
+            .collect();
         starts.push(input.len());
         self.nodes
             .into_iter()
@@ -124,7 +140,7 @@ impl<'input> Composition<'input> {
                 // Each document stands alone here, with its own source to
                 // replay, so the text it holds as part of the stream goes.
                 node.document_text = None;
-                (node, input[range[0]..range[1]].to_owned())
+                (node, input[range[0]..range[1]].to_owned(), range[0])
             })
             .collect()
     }
@@ -323,12 +339,13 @@ fn compose_all_reading(
     Ok(composition.nodes)
 }
 
-/// Compose every document together with its verbatim source slice. Boundaries
+/// Compose every document together with its verbatim source slice and where
+/// that starts, which the positions of its nodes do not count from. Boundaries
 /// come from the parser's document/directive events, never from scanning lines.
 pub fn compose_all_with_source(
     input: &str,
     options: ParseOptions,
-) -> Result<Vec<(YamlNode, String)>, ScanError> {
+) -> Result<Vec<(YamlNode, String, usize)>, ScanError> {
     Composer::new(input, 0, options, None)
         .compose(true)
         .map(Composition::into_documents_with_source)
@@ -2087,7 +2104,7 @@ impl<'input> Composer<'input> {
                 Some(mut node) => {
                     // Record the `---` so the marker is preserved on re-emission.
                     node.explicit_start = true;
-                    node.directives = directive_texts;
+                    node.directives = directive_texts.into_boxed_slice();
                     self.state.push_document_extent(
                         &documents,
                         &empty_run,
@@ -2104,7 +2121,7 @@ impl<'input> Composer<'input> {
                     // (a null one) when the caller counts documents.
                     let mut node = YamlNode::new(YamlNodeKind::Null, marker_span);
                     node.explicit_start = true;
-                    node.directives = directive_texts;
+                    node.directives = directive_texts.into_boxed_slice();
                     self.state.push_document_extent(
                         &documents,
                         &empty_run,

@@ -1187,7 +1187,7 @@ def test_a_directory_edit_no_file_can_store_is_refused(
     assert _read_files(tmp_path, files) == files
 
     # The root still emits the directive it holds.
-    assert doc.to_yaml().decode() == files["root.yaml"]
+    assert reemit.emit_both_ways(doc).decode() == files["root.yaml"]
     assert yamlrocks.dumps(doc).decode() == files["root.yaml"]
 
 
@@ -1629,7 +1629,7 @@ def test_a_rewritten_directive_keeps_how_its_target_is_written(tmp_path, target)
     doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
     doc["b"] = 2
 
-    assert doc.to_yaml().decode() == root.replace("b: 1", "b: 2")
+    assert reemit.emit_both_ways(doc).decode() == root.replace("b: 1", "b: 2")
     assert _saved(doc) == ["root.yaml"]
     reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
     assert reloaded.to_dict() == {"a": {"v": 1}, "b": 2}
@@ -1654,7 +1654,7 @@ def test_secret_env_var_and_directory_targets_keep_their_quotes(tmp_path, monkey
     doc = yamlrocks.load(tmp_path / "root.yaml", option=option)
     doc["z"] = 2
 
-    assert doc.to_yaml().decode() == root.replace("z: 1", "z: 2")
+    assert reemit.emit_both_ways(doc).decode() == root.replace("z: 1", "z: 2")
     assert _saved(doc) == ["root.yaml"]
     reloaded = yamlrocks.load(tmp_path / "root.yaml", option=option)
     assert reloaded.to_dict() == {"a": "s", "b": "x #y", "c": {"one": {"x": 1}}, "z": 2}
@@ -1733,13 +1733,13 @@ FLOW_DIRECTIVES = {
         [[2, {"k": 1}]],
     ),
     "beside a commented entry": (
-        "a: {\n  # above\n  x: !include leaf.yaml,\n  y: 1 # note\n  }\n",
+        "a: {\n    # above\n    x: !include leaf.yaml,\n    y: 1 # note\n  }\n",
         ("a", "y"),
         "a: {\n    # above\n    x: !include leaf.yaml,\n    y: 2 # note\n  }\n",
         {"a": {"x": {"k": 1}, "y": 2}},
     ),
     "beside a commented item": (
-        "a: [\n  !include leaf.yaml,\n  1 # note\n  ]\n",
+        "a: [\n    !include leaf.yaml,\n    1 # note\n  ]\n",
         ("a", 1),
         "a: [\n    !include leaf.yaml,\n    2 # note\n  ]\n",
         {"a": [{"k": 1}, 2]},
@@ -1756,7 +1756,7 @@ def test_a_directive_in_a_flow_collection_survives_an_edit(tmp_path, shape):
     doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
     _at(doc, path[:-1])[path[-1]] = 2
 
-    assert doc.to_yaml().decode() == edited
+    assert reemit.emit_both_ways(doc).decode() == edited
     assert _saved(doc) == ["root.yaml"]
     assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
     reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
@@ -1810,7 +1810,7 @@ def test_a_root_directive_keeps_no_comment_of_its_file(tmp_path):
     doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
     doc["k"] = 2
 
-    assert doc.to_yaml().decode() == "!include leaf.yaml\n"
+    assert reemit.emit_both_ways(doc).decode() == "!include leaf.yaml\n"
     doc.save()
     edited = "# head\nk: 2 # inline\n# foot\n"
     assert _read_files(tmp_path, files) == {**files, "leaf.yaml": edited}
@@ -1880,7 +1880,7 @@ def test_a_directive_keeps_its_own_comment_on_an_edit(tmp_path, monkeypatch, sha
 
     _at(doc, path[:-1])[path[-1]] = 2
     edited = root.removesuffix("1\n") + "2\n"
-    assert doc.to_yaml().decode() == edited
+    assert reemit.emit_both_ways(doc).decode() == edited
     assert _saved(doc) == ["root.yaml"]
     assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
 
@@ -1895,7 +1895,7 @@ def test_a_root_directive_keeps_its_own_comment(tmp_path):
     assert reemit.emit_from_tree(doc).decode() == root
 
     doc["k"] = 2
-    assert doc.to_yaml().decode() == root
+    assert reemit.emit_both_ways(doc).decode() == root
     doc.save()
     edited = "# head\nk: 2 # inline\n# foot\n"
     assert _read_files(tmp_path, files) == {**files, "leaf.yaml": edited}
@@ -1946,7 +1946,7 @@ def test_a_flow_directive_keeps_its_comment(tmp_path):
     doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
     doc["b"] = 2
 
-    edited = doc.to_yaml().decode()
+    edited = reemit.emit_from_tree(doc).decode()
     assert "# note" in edited
     assert "# head" not in edited
     assert "# inline" not in edited
@@ -2687,7 +2687,7 @@ def test_an_anchored_directive_keeps_its_anchor_on_an_edit(
 
     _at(doc, path[:-1])[path[-1]] = 2
     edited = root.removesuffix("1\n") + "2\n"
-    assert doc.to_yaml().decode() == edited
+    assert reemit.emit_both_ways(doc).decode() == edited
     assert _saved(doc) == ["root.yaml"]
     assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
 
@@ -2707,7 +2707,7 @@ def test_an_anchored_root_directive_keeps_its_anchor(tmp_path):
     assert _includes_map(doc) == {"leaf.yaml": files["leaf.yaml"]}
 
     doc["k"] = 2
-    assert doc.to_yaml().decode() == root
+    assert reemit.emit_both_ways(doc).decode() == root
     assert _saved(doc) == ["leaf.yaml"]
     assert _read_files(tmp_path, files) == {**files, "leaf.yaml": "&inner\nk: 2\n"}
 
@@ -3370,7 +3370,7 @@ def test_every_directive_in_a_flow_collection_keeps_its_target(tmp_path, monkeyp
     doc["b"][3] = 2
 
     edited = root.replace("z: 1", "z: 2").replace(", 1]", ", 2]")
-    assert doc.to_yaml().decode() == edited
+    assert reemit.emit_both_ways(doc).decode() == edited
     assert _saved(doc) == ["root.yaml"]
     assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
     reloaded = yamlrocks.load(tmp_path / "root.yaml", option=option)
@@ -3426,7 +3426,7 @@ def test_an_edit_behind_a_flow_directive_goes_to_its_file(tmp_path):
     doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
     doc["a"]["x"]["k"] = 2
 
-    assert doc.to_yaml().decode() == files["root.yaml"]
+    assert reemit.emit_both_ways(doc).decode() == files["root.yaml"]
     assert _saved(doc) == ["leaf.yaml"]
     assert _read_files(tmp_path, files) == {**files, "leaf.yaml": "k: 2\n"}
     reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)

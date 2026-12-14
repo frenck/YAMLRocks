@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+import reemit
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -184,7 +185,7 @@ def test_items_gives_a_live_view_under_a_collection_key() -> None:
     dict(doc.items())[("a",)]["x"] = 2
     doc.values()[1][0] = 3
 
-    assert doc.to_yaml() == b"? [a]\n: {x: 2}\n? [b]\n: [3]\n"
+    assert reemit.emit_both_ways(doc) == b"? [a]\n: {x: 2}\n? [b]\n: [3]\n"
 
 
 def test_a_document_of_a_stream_is_addressed_the_same() -> None:
@@ -193,7 +194,7 @@ def test_a_document_of_a_stream_is_addressed_the_same() -> None:
 
     doc[1][("a",)]["x"] = 3
 
-    assert doc.to_yaml() == b"? [a]\n: 1\n---\n? [a]\n: {x: 3}\n"
+    assert reemit.emit_both_ways(doc) == b"? [a]\n: 1\n---\n? [a]\n: {x: 3}\n"
 
 
 # -- Repeated and merged keys -------------------------------------------------
@@ -205,10 +206,12 @@ def test_the_last_repeat_wins_and_a_delete_removes_them_all() -> None:
     assert doc[("a",)] == 4
 
     doc[("a",)] = 5
-    assert doc.to_yaml() == b"? [a]\n: 1\nb: 2\n[a]: 3\nk: &k [a]\n*k : 5\n"
+    assert (
+        reemit.emit_both_ways(doc) == b"? [a]\n: 1\nb: 2\n[a]: 3\nk: &k [a]\n*k : 5\n"
+    )
 
     del doc[("a",)]
-    assert doc.to_yaml() == b"b: 2\nk: &k [a]\n"
+    assert reemit.emit_both_ways(doc) == b"b: 2\nk: &k [a]\n"
 
 
 MERGED = """\
@@ -338,7 +341,7 @@ def test_a_view_stays_on_an_entry_whose_key_holds_an_edited_alias() -> None:
     view["x"] = 2
 
     assert ("a",) not in doc
-    assert doc.to_yaml() == b"k: &k b\n? [*k]\n: {x: 2}\n"
+    assert reemit.emit_both_ways(doc) == b"k: &k b\n? [*k]\n: {x: 2}\n"
 
 
 def test_a_scalar_key_turned_into_a_collection_makes_its_view_stale() -> None:
@@ -490,7 +493,10 @@ def test_a_replaced_value_keeps_its_anchor_comment_and_place() -> None:
 
     doc[("k",)] = 2
 
-    assert doc.to_yaml() == b"a: 0\n\n# above\n? [k]\n: &x 2 # trailing\nb: *x\n"
+    assert (
+        reemit.emit_both_ways(doc)
+        == b"a: 0\n\n# above\n? [k]\n: &x 2 # trailing\nb: *x\n"
+    )
     assert doc["b"] == 2
 
 
@@ -507,7 +513,9 @@ def test_anchors_and_aliases_under_a_collection_key_are_listed() -> None:
     assert target is not None
     target["v"].value = 2
     assert doc[("a",)]["v"] == 2
-    assert doc.to_yaml() == (b"? &key [a]\n: &x {v: 2}\n? [*x]\n: *x\nref: [*x]\n")
+    assert reemit.emit_both_ways(doc) == (
+        b"? &key [a]\n: &x {v: 2}\n? [*x]\n: *x\nref: [*x]\n"
+    )
 
 
 def test_an_alias_can_be_made_and_detached_under_a_collection_key() -> None:

@@ -35,6 +35,7 @@ use super::read::{
     key_is_collection, node_to_python_cached, node_to_python_key, node_to_python_with, Entry,
     NodeReader, ObjectCache, Plain,
 };
+use super::splice::replace_in_source;
 use super::value::{
     alias_bomb_error, assigned_scalar, is_ast_merge_key, mapping_has_merge_key, python_to_node,
     ScalarTarget,
@@ -125,6 +126,9 @@ fn index_of<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyInt>>>
 pub struct YAMLRocksDocument {
     pub nodes: Vec<YamlNode>,
     pub source: Option<String>,
+    /// Where [`source`](Self::source) starts in the text the nodes count their
+    /// offsets from: a document of `loads_all` holds its part of the stream.
+    source_start: usize,
     /// Source files indexed by `file_id`; empty when includes are not used.
     pub file_map: Vec<PathBuf>,
     /// Original source text of each included file, indexed by `file_id`
@@ -824,6 +828,7 @@ impl YAMLRocksDocument {
         Self {
             nodes,
             source: None,
+            source_start: 0,
             file_map: Vec::new(),
             file_sources: Vec::new(),
             origin_path: None,
@@ -850,6 +855,7 @@ impl YAMLRocksDocument {
         Self {
             nodes,
             source: None,
+            source_start: 0,
             file_map,
             file_sources,
             origin_path: None,
@@ -866,8 +872,11 @@ impl YAMLRocksDocument {
         }
     }
 
-    pub fn with_source(mut self, source: String) -> Self {
+    /// Keep the text the document was read from, which starts at `start` in
+    /// the text its nodes count their offsets from.
+    pub fn with_source(mut self, source: String, start: usize) -> Self {
         self.source = Some(source);
+        self.source_start = start;
         self
     }
 
@@ -953,8 +962,10 @@ impl YAMLRocksDocument {
     /// The serialized bytes of the root document (verbatim when unmodified),
     /// stamped with a `%YAML 1.2` directive when the document was upgraded.
     ///
-    /// When something changed, only the documents of the stream that changed
-    /// are rebuilt from the tree; the others are written as their source text.
+    /// When values were replaced and nothing else changed, the rest of the
+    /// source is kept around them. After any other change, the documents of the
+    /// stream that changed are rebuilt from the tree; the others are written as
+    /// their source text.
     /// Deleting a document drops the cached source, and with it that: the
     /// texts were split from the stream as it was loaded.
     fn root_bytes(&self) -> Vec<u8> {
@@ -962,12 +973,23 @@ impl YAMLRocksDocument {
             Some(source) if !self.directive_edited && !nodes_modified(&self.nodes) => {
                 source.as_bytes().to_vec()
             }
-            Some(_) if !self.nodes.is_empty() => {
-                emit_changed_documents_with(&self.nodes, self.null_style)
-            }
+            Some(source) if !self.nodes.is_empty() => self
+                .source_with_replacements(source)
+                .unwrap_or_else(|| emit_changed_documents_with(&self.nodes, self.null_style)),
             _ => self.emit_nodes(),
         };
         self.stamped(bytes)
+    }
+
+    /// `source` with the replaced values written in their place, or `None`
+    /// when more than that changed. See [`splice`](super::splice).
+    fn source_with_replacements(&self, source: &str) -> Option<Vec<u8>> {
+        // Neither the edit of a directive nor an upgrade, which changes tags,
+        // shows in the text of the values alone.
+        if self.directive_edited || self.upgraded {
+            return None;
+        }
+        replace_in_source(&self.nodes, source, self.source_start, self.null_style)
     }
 
     /// The serialized bytes of the root document, always rendered from the
@@ -4248,6 +4270,8 @@ fn is_member_document(container: &YamlNode, position: usize) -> bool {
 /// and tag. An edit then does not silently drop nearby spacing, comments or
 /// markup. [`Comments::adopt_position_from`] says which trivia moves over.
 fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
+    let replaced = target.replaced_text();
+
     // A value an include directive resolved to carries the comments of the
     // file it was read from. The position's own are the directive's: those
     // around `!include x.yaml` here, which the new value takes over.
@@ -4276,6 +4300,7 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
     }
     keep_document_header(target, &mut new_val);
     new_val.mark_modified();
+    new_val.replaced = replaced;
     *target = new_val;
 }
 
@@ -5853,7 +5878,7 @@ mod tests {
         let stream = compose_stream_with(input, ParseOptions::default()).unwrap();
 
         YAMLRocksDocument::new(stream.roots)
-            .with_source(input.to_owned())
+            .with_source(input.to_owned(), 0)
             .with_rootless_stream(stream.empty_documents, stream.leading_bom)
             .with_upgraded(upgraded)
     }

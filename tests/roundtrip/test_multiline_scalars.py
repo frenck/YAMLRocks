@@ -12,16 +12,17 @@ from __future__ import annotations
 
 import pytest
 
+import reemit
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
 
 
 def edited(src: str, key: str | int = "a", value: object = 2) -> bytes:
-    """Load ``src`` for round-trip, replace one top-level value, and re-emit."""
+    """Load ``src`` for round-trip, replace one top-level value, and render its tree."""
     doc = yamlrocks.loads(src, option=RT)
     doc[key] = value
-    return doc.to_yaml()
+    return reemit.emit_from_tree(doc)
 
 
 def expected(src: str, key: str | int = "a", value: object = 2) -> object:
@@ -184,7 +185,7 @@ def test_edited_plain_value_with_a_line_break_is_double_quoted() -> None:
     """A plain scalar edited to hold a line break re-emits double-quoted."""
     doc = yamlrocks.loads("a: 1\nb: text\n\n  more\n", option=RT)
     doc.node["b"].value = "new\nvalue"
-    emitted = doc.to_yaml()
+    emitted = reemit.emit_both_ways(doc)
 
     assert emitted == b'a: 1\nb: "new\\nvalue"\n'
     assert yamlrocks.loads(emitted) == {"a": 1, "b": "new\nvalue"}

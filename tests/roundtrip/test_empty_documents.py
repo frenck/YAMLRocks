@@ -56,7 +56,7 @@ def test_edit_keeps_empty_documents(source, expected):
     doc = yamlrocks.loads(source, option=RT)
     edit_first_mapping(doc)
 
-    output = doc.to_yaml()
+    output = reemit.emit_both_ways(doc)
 
     assert output == expected
     assert len(yamlrocks.loads_all(output)) == len(yamlrocks.loads_all(source))
@@ -67,7 +67,7 @@ def test_ended_document_keeps_the_empty_one_after_it():
     doc = yamlrocks.loads(b"a: 1\n...\n---\n", option=RT)
     doc["a"] = 2
 
-    assert yamlrocks.loads_all(doc.to_yaml()) == [{"a": 2}, None]
+    assert yamlrocks.loads_all(reemit.emit_from_tree(doc)) == [{"a": 2}, None]
 
 
 def test_empty_document_comment_stays_out_of_a_block_scalar():
@@ -164,7 +164,7 @@ def test_included_file_keeps_its_empty_documents_to_itself(tmp_path):
     )
     doc["a"] = 2
 
-    output = doc.to_yaml()
+    output = reemit.emit_both_ways(doc)
 
     assert b"part note" not in output
     assert len(yamlrocks.loads_all(output, option=yamlrocks.OPT_PASSTHROUGH_TAG)) == 1
@@ -184,7 +184,7 @@ def test_bare_root_after_a_closed_empty_document(source, expected):
     doc = yamlrocks.loads(source, option=RT)
     edit_first_mapping(doc)
 
-    output = doc.to_yaml()
+    output = reemit.emit_from_tree(doc)
 
     assert output == expected
     assert yamlrocks.loads_all(output) == [None, yamlrocks.loads_all(expected)[1]]
@@ -222,7 +222,7 @@ def test_bare_root_after_a_closed_empty_document_with_crlf():
     doc = yamlrocks.loads(b"---\r\n...\r\n  a: 1\r\n", option=RT)
     doc["a"] = 2
 
-    output = doc.to_yaml()
+    output = reemit.emit_from_tree(doc)
 
     assert output.startswith(b"---\r\n...\r\na: 2")
     assert yamlrocks.loads_all(output) == [None, {"a": 2}]

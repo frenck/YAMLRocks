@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+import reemit
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -259,7 +260,7 @@ def test_reemitted_block_scalars_read_back(style: str):
             unrelated_edit(doc)
             edited = yamlrocks.loads(src)
             unrelated_edit(edited)
-            out = doc.to_yaml()
+            out = reemit.emit_both_ways(doc)
             assert yamlrocks.loads(out) == edited, (value, src, out)
 
             if path is None:
@@ -270,7 +271,7 @@ def test_reemitted_block_scalars_read_back(style: str):
             for attribute, setting in (("comment", "t"), ("anchor", "a")):
                 doc = yamlrocks.loads(src, option=RT)
                 setattr(doc.locate(path), attribute, setting)
-                out = doc.to_yaml()
+                out = reemit.emit_both_ways(doc)
                 assert yamlrocks.loads(out) == expected, (value, src, out)
 
 
@@ -286,7 +287,10 @@ def test_keep_chomped_scalar_with_carriage_returns(src: str):
     """A ``|+`` scalar whose lines end in a lone ``\\r`` keeps its empty lines."""
     doc = yamlrocks.loads(src, option=RT)
     doc["b"] = 2
-    assert yamlrocks.loads(doc.to_yaml()) == {**yamlrocks.loads(src), "b": 2}
+    assert yamlrocks.loads(reemit.emit_from_tree(doc)) == {
+        **yamlrocks.loads(src),
+        "b": 2,
+    }
 
 
 def test_comment_after_an_unindented_root_block_scalar():
@@ -315,4 +319,4 @@ def test_keep_chomped_scalar_gains_no_blank_line(src: str):
     doc[2] = "edited"
     expected = yamlrocks.loads(src)
     expected[2] = "edited"
-    assert yamlrocks.loads(doc.to_yaml()) == expected
+    assert yamlrocks.loads(reemit.emit_from_tree(doc)) == expected

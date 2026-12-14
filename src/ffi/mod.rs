@@ -514,7 +514,7 @@ pub fn loads_all(
         let documents = composer::compose_all_with_source(&input, parse_options)
             .map_err(|e| errors::parse_error(py, &e, None))?;
         let list = PyList::empty(py);
-        for (node, source) in documents {
+        for (node, source, source_start) in documents {
             let document_schema = node.document_schema(options_schema);
             let mut nodes = vec![node];
             let upgrade = opts & OPT_UPGRADE_1_1 != 0;
@@ -536,7 +536,7 @@ pub fn loads_all(
                 );
             }
             let doc = YAMLRocksDocument::new(nodes)
-                .with_source(source)
+                .with_source(source, source_start)
                 .with_null_style(null_style_from_opts(opts)?)
                 .with_double_quotes(opts & OPT_SINGLE_QUOTES == 0)
                 .with_upgraded(upgrade)
@@ -1398,7 +1398,7 @@ fn loads_roundtrip(
         None => options_schema.for_document(crate::version::leading_yaml_version(input)),
     };
     let doc = YAMLRocksDocument::with_file_map(nodes, file_map, file_sources)
-        .with_source(input.to_owned())
+        .with_source(input.to_owned(), 0)
         .with_rootless_stream(rootless.empty_documents, rootless.leading_bom)
         .with_null_style(null_style)
         .with_double_quotes(double_quotes)

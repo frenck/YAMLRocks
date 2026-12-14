@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 
+import reemit
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -59,7 +60,7 @@ def test_root_mapping_key_at_column_zero(src: str, expected: bytes):
     doc = yamlrocks.loads(src, option=RT)
     first_key = next(iter(doc.to_dict()))
     doc[first_key] = 2
-    out = doc.to_yaml()
+    out = reemit.emit_from_tree(doc)
     assert out == expected
     assert yamlrocks.loads(out) == {**yamlrocks.loads(src), first_key: 2}
 
@@ -87,7 +88,7 @@ def test_value_keeps_its_plain_style():
     """Text that is only unsafe at column 0 stays plain as a mapping value."""
     doc = yamlrocks.loads("a: 1\nb: %x\nc: --- y\n", option=RT)
     doc["a"] = 2
-    assert doc.to_yaml() == b"a: 2\nb: %x\nc: --- y\n"
+    assert reemit.emit_both_ways(doc) == b"a: 2\nb: %x\nc: --- y\n"
 
 
 def test_multiline_root_scalar_keeps_its_lines():

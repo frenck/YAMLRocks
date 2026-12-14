@@ -203,9 +203,10 @@ def test_a_replaced_value_keeps_its_tag_and_what_it_expands_to():
     doc = yamlrocks.loads(NAMED_CORE, option=yamlrocks.OPT_ROUND_TRIP)
     doc["a"] = 7
 
-    assert doc.to_yaml() == NAMED_CORE.replace("!e!int 5", "!e!int 7").encode()
+    out = reemit.emit_both_ways(doc)
+    assert out == NAMED_CORE.replace("!e!int 5", "!e!int 7").encode()
     assert typed(doc["a"]) == typed(7)
-    assert typed(doc.to_dict()) == typed(yamlrocks.loads(doc.to_yaml()))
+    assert typed(doc.to_dict()) == typed(yamlrocks.loads(out))
 
 
 def test_schema_validation_checks_the_expanded_type():
@@ -440,14 +441,15 @@ def test_a_root_include_keeps_each_files_own_header(
 ):
     """Editing through a root ``!include`` writes each file back with its own directives."""
     part = include_dir / "part.yaml"
-    part.write_text(child)
+    # Bytes, as `write_text` turns each newline into CRLF on Windows.
+    part.write_bytes(child.encode())
     path = include_dir / "root.yaml"
-    path.write_text(root)
+    path.write_bytes(root.encode())
     option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES
     doc = yamlrocks.load(path, option=option)
     doc["x"] = 2
 
-    assert doc.to_yaml() == root_after
+    assert reemit.emit_both_ways(doc) == root_after
     assert yamlrocks.dump_includes_map(doc) == {str(part): child_after}
 
     part.write_bytes(child_after)

@@ -9,6 +9,11 @@ keyword. If the document conforms, you get the parsed value back exactly as
 without a schema. If it does not, YAMLRocks raises `YAMLRocksDecodeError` with a
 precise source location and a JSON path to the offending node.
 
+In a stream of several documents, the schema checks the first one, the document
+`loads` returns. An empty document has no value to check, so it passes and loads
+as `None`. With [`OPT_ROUND_TRIP`](/guides/round-trip/), the schema checks the
+first document that is not empty.
+
 Validation runs against the rich syntax tree (the same structure that powers
 round-trip mode), so every node still knows its source line and column. That is
 how a schema failure can point at an exact `line, column` rather than just

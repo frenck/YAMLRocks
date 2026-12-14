@@ -26,6 +26,42 @@
     "expected_digest": "2debae36e51ea318",
     "expected": "None"
   },
+  "annotate_numbers | curated:multi_document_empty_first | round_trip.node.value": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "annotate_numbers | curated:multi_document_empty_first | round_trip.to_dict": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "annotate_numbers | curated:multi_document_empty_first | round_trip[i]": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "b4af88952f55b765",
+    "outcome": "raised KeyError: '0'",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "annotate_numbers | curated:multi_document_empty_first | walk()": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
   "annotate_numbers | curated:multi_document_empty_middle | round_trip.to_dict": {
     "disagreements": [
       "D15"
@@ -374,6 +410,42 @@
     ],
     "digest": "52a54aab3c6d4bee",
     "outcome": "('map', ())",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "default | curated:multi_document_empty_first | round_trip.node.value": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "default | curated:multi_document_empty_first | round_trip.to_dict": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "default | curated:multi_document_empty_first | round_trip[i]": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "b4af88952f55b765",
+    "outcome": "raised KeyError: '0'",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "default | curated:multi_document_empty_first | walk()": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
     "expected_digest": "2debae36e51ea318",
     "expected": "None"
   },
@@ -728,6 +800,42 @@
     "expected_digest": "2debae36e51ea318",
     "expected": "None"
   },
+  "duplicate_keys_error | curated:multi_document_empty_first | round_trip.node.value": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "duplicate_keys_error | curated:multi_document_empty_first | round_trip.to_dict": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "duplicate_keys_error | curated:multi_document_empty_first | round_trip[i]": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "b4af88952f55b765",
+    "outcome": "raised KeyError: '0'",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "duplicate_keys_error | curated:multi_document_empty_first | walk()": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
   "duplicate_keys_error | curated:multi_document_empty_middle | round_trip.to_dict": {
     "disagreements": [
       "D15"
@@ -1076,6 +1184,42 @@
     ],
     "digest": "52a54aab3c6d4bee",
     "outcome": "('map', ())",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "duplicate_keys_warn | curated:multi_document_empty_first | round_trip.node.value": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "duplicate_keys_warn | curated:multi_document_empty_first | round_trip.to_dict": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "duplicate_keys_warn | curated:multi_document_empty_first | round_trip[i]": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "b4af88952f55b765",
+    "outcome": "raised KeyError: '0'",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "duplicate_keys_warn | curated:multi_document_empty_first | walk()": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
     "expected_digest": "2debae36e51ea318",
     "expected": "None"
   },
@@ -1492,6 +1636,42 @@
     "outcome": "('map', ((('str', 'a'), ('str', 'x')), (('str', 'b'), ('int', 2))))",
     "expected_digest": "8dd666ab45915afa",
     "expected": "('map', ((('str', '<<'), ('tag', '!up', ('map', ((('str', 'a'), ('str', 'x')),)))), (('str', 'b'), ('int', 2))))"
+  },
+  "passthrough_tag | curated:multi_document_empty_first | round_trip.node.value": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "passthrough_tag | curated:multi_document_empty_first | round_trip.to_dict": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "passthrough_tag | curated:multi_document_empty_first | round_trip[i]": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "b4af88952f55b765",
+    "outcome": "raised KeyError: '0'",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "passthrough_tag | curated:multi_document_empty_first | walk()": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
   },
   "passthrough_tag | curated:multi_document_empty_middle | round_trip.to_dict": {
     "disagreements": [
@@ -2924,6 +3104,42 @@
     "expected_digest": "2debae36e51ea318",
     "expected": "None"
   },
+  "pyyaml_compat | curated:multi_document_empty_first | round_trip.node.value": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "pyyaml_compat | curated:multi_document_empty_first | round_trip.to_dict": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "pyyaml_compat | curated:multi_document_empty_first | round_trip[i]": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "b4af88952f55b765",
+    "outcome": "raised KeyError: '0'",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "pyyaml_compat | curated:multi_document_empty_first | walk()": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
   "pyyaml_compat | curated:multi_document_empty_middle | round_trip.to_dict": {
     "disagreements": [
       "D15"
@@ -3560,6 +3776,42 @@
     ],
     "digest": "52a54aab3c6d4bee",
     "outcome": "('map', ())",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "reject_complex_keys | curated:multi_document_empty_first | round_trip.node.value": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "reject_complex_keys | curated:multi_document_empty_first | round_trip.to_dict": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "reject_complex_keys | curated:multi_document_empty_first | round_trip[i]": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "b4af88952f55b765",
+    "outcome": "raised KeyError: '0'",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "reject_complex_keys | curated:multi_document_empty_first | walk()": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
     "expected_digest": "2debae36e51ea318",
     "expected": "None"
   },
@@ -5066,6 +5318,42 @@
     "expected_digest": "2debae36e51ea318",
     "expected": "None"
   },
+  "tag_handler | curated:multi_document_empty_first | round_trip.node.value": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "tag_handler | curated:multi_document_empty_first | round_trip.to_dict": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "tag_handler | curated:multi_document_empty_first | round_trip[i]": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "b4af88952f55b765",
+    "outcome": "raised KeyError: '0'",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "tag_handler | curated:multi_document_empty_first | walk()": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
   "tag_handler | curated:multi_document_empty_middle | round_trip.to_dict": {
     "disagreements": [
       "D15"
@@ -6362,6 +6650,42 @@
     "expected_digest": "2debae36e51ea318",
     "expected": "None"
   },
+  "tags_registry | curated:multi_document_empty_first | round_trip.node.value": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "tags_registry | curated:multi_document_empty_first | round_trip.to_dict": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "tags_registry | curated:multi_document_empty_first | round_trip[i]": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "b4af88952f55b765",
+    "outcome": "raised KeyError: '0'",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "tags_registry | curated:multi_document_empty_first | walk()": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
   "tags_registry | curated:multi_document_empty_middle | round_trip.to_dict": {
     "disagreements": [
       "D15"
@@ -6902,6 +7226,42 @@
     "expected_digest": "2debae36e51ea318",
     "expected": "None"
   },
+  "timestamps | curated:multi_document_empty_first | round_trip.node.value": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "timestamps | curated:multi_document_empty_first | round_trip.to_dict": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "timestamps | curated:multi_document_empty_first | round_trip[i]": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "b4af88952f55b765",
+    "outcome": "raised KeyError: '0'",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "timestamps | curated:multi_document_empty_first | walk()": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
   "timestamps | curated:multi_document_empty_middle | round_trip.to_dict": {
     "disagreements": [
       "D15"
@@ -7253,6 +7613,42 @@
     "expected_digest": "2debae36e51ea318",
     "expected": "None"
   },
+  "yaml_1_1 | curated:multi_document_empty_first | round_trip.node.value": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "yaml_1_1 | curated:multi_document_empty_first | round_trip.to_dict": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "yaml_1_1 | curated:multi_document_empty_first | round_trip[i]": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "b4af88952f55b765",
+    "outcome": "raised KeyError: '0'",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "yaml_1_1 | curated:multi_document_empty_first | walk()": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
   "yaml_1_1 | curated:multi_document_empty_middle | round_trip.to_dict": {
     "disagreements": [
       "D15"
@@ -7601,6 +7997,42 @@
     ],
     "digest": "52a54aab3c6d4bee",
     "outcome": "('map', ())",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "yaml_1_1_timestamps | curated:multi_document_empty_first | round_trip.node.value": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "2debae36e51ea318",
+    "expected": "None"
+  },
+  "yaml_1_1_timestamps | curated:multi_document_empty_first | round_trip.to_dict": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "yaml_1_1_timestamps | curated:multi_document_empty_first | round_trip[i]": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "b4af88952f55b765",
+    "outcome": "raised KeyError: '0'",
+    "expected_digest": "f63641d45b72a409",
+    "expected": "('seq', (None, ('map', ((('str', 'a'), ('int', 1)),))))"
+  },
+  "yaml_1_1_timestamps | curated:multi_document_empty_first | walk()": {
+    "disagreements": [
+      "D15"
+    ],
+    "digest": "cfeefa95efec24b0",
+    "outcome": "('map', ((('str', 'a'), ('int', 1)),))",
     "expected_digest": "2debae36e51ea318",
     "expected": "None"
   },

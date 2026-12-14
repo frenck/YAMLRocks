@@ -481,7 +481,8 @@ def test_comment_between_an_explicit_key_and_its_value_stays(
 def test_comment_above_an_explicit_entrys_include_stays(tmp_path: pathlib.Path) -> None:
     """The comment above the `:` of an included value stays in the including file."""
     main = tmp_path / "main.yaml"
-    main.write_text("? a\n# keep\n: !include child.yaml\nz: 1\n")
+    # Bytes, as `write_text` turns each newline into CRLF on Windows.
+    main.write_bytes(b"? a\n# keep\n: !include child.yaml\nz: 1\n")
     (tmp_path / "child.yaml").write_text("# own\nkey: 1\n")
     doc = yamlrocks.load(main, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES)
 

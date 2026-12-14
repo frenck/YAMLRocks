@@ -441,9 +441,10 @@ def test_a_root_include_keeps_each_files_own_header(
 ):
     """Editing through a root ``!include`` writes each file back with its own directives."""
     part = include_dir / "part.yaml"
-    part.write_text(child)
+    # Bytes, as `write_text` turns each newline into CRLF on Windows.
+    part.write_bytes(child.encode())
     path = include_dir / "root.yaml"
-    path.write_text(root)
+    path.write_bytes(root.encode())
     option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES
     doc = yamlrocks.load(path, option=option)
     doc["x"] = 2

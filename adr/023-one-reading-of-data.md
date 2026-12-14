@@ -30,7 +30,10 @@ loaded, and each rule behind that meaning lives in one place:
   are one key. It follows the Python `dict` the mapping becomes. The
   duplicate-key checks, the merges over a tree and the key lookups on a
   round-trip document all use it. A merge that builds a `dict` lets that `dict`
-  compare the keys.
+  compare the keys. Keys under a tag that a handler resolves are the exception:
+  they compare by type and value as written, before the handler runs. `!t [1]`
+  and `!t [1.0]` are no duplicates, even when the handler makes equal keys of
+  them.
 - **Merges**: `src/merge_plan/` holds the `<<` rules. `Merge` builds a merged
   mapping, for loads and for schema validation. `ranked_entries` answers the
   same question for a view of a document without copying anything. A test holds
@@ -74,12 +77,13 @@ validation (#751) and the fuzz target (#754).
   document to the same ten million nodes (`MAX_NODES`) and raises the same error.
   Plain `loads` gives each alias an object of its own, so it counts everything
   an alias repeats, and annotated loads and schema validation refuse the same
-  documents. A round-trip read, and a plain load with includes, secrets or
-  environment variables, shares one object per anchor, so it counts only what it
-  does copy: merges and collection keys. Those paths can therefore take a
-  document that `loads` refuses. We looked at counting the same way everywhere
-  and left it out: it would either refuse documents that load today or need plain
-  `loads` to share alias objects.
+  documents. A round-trip read, and a load with includes, secrets or environment
+  variables, shares one object per anchor, so it counts only what it does copy:
+  merges and collection keys. Those paths can therefore take a document that
+  `loads` refuses, unless the load also sets `OPT_ANNOTATED` or
+  `OPT_REJECT_COMPLEX_KEYS`: then it counts as `loads` does. We looked at counting
+  the same way everywhere and left it out: it would either refuse documents that
+  load today or need plain `loads` to share alias objects.
 - Known differences that remain:
   - Plain `loads` copies an aliased collection, where the other paths return one
     shared object. Sharing it would let a change to one show up in the other, so

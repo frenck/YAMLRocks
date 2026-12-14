@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use libfuzzer_sys::fuzz_target;
 
+#[cfg(leak_sanitizer)]
 extern "C" {
     fn __lsan_disable();
     fn __lsan_enable();
@@ -19,9 +20,15 @@ fuzz_target!(
     init: {
         // PyO3 and Python keep some memory they allocate while starting for
         // good. Only what a load leaks is a finding.
-        unsafe { __lsan_disable() };
+        #[cfg(leak_sanitizer)]
+        unsafe {
+            __lsan_disable()
+        };
         _yamlrocks::fuzz::start_python(include_str!("../load_paths.py"), &python_home());
-        unsafe { __lsan_enable() };
+        #[cfg(leak_sanitizer)]
+        unsafe {
+            __lsan_enable()
+        };
     },
     |data: &[u8]| {
         if let Ok(text) = std::str::from_utf8(data) {

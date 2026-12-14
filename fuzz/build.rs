@@ -1,4 +1,5 @@
-//! Link the `load_paths` target against the Python it embeds.
+//! Link the `load_paths` target against the Python it embeds, and tell it
+//! whether the build checks for leaks.
 //!
 //! The extension module never links libpython itself, as the interpreter that
 //! imports it brings the symbols. A target that is its own interpreter needs
@@ -9,6 +10,16 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PYO3_PYTHON");
+
+    // `cfg(sanitize)` is unstable in source, but Cargo passes it on here.
+    println!("cargo:rustc-check-cfg=cfg(leak_sanitizer)");
+    let sanitizers = std::env::var("CARGO_CFG_SANITIZE").unwrap_or_default();
+    if sanitizers
+        .split(',')
+        .any(|name| matches!(name, "address" | "leak"))
+    {
+        println!("cargo:rustc-cfg=leak_sanitizer");
+    }
 
     let python = std::env::var("PYO3_PYTHON").unwrap_or_else(|_| "python3".to_owned());
     let script = "import sys, sysconfig; \

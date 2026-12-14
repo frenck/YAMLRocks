@@ -3,7 +3,7 @@
 Runs inside the ``load_paths`` fuzz target, which calls ``check`` with each
 input and reports any exception it raises as a finding.
 
-Five known differences are left out, so a finding is a new one:
+Six known differences are left out, so a finding is a new one:
 
 * a round-trip document resolves no custom tags and rejects no complex keys, so
   it is not compared under the options for those;
@@ -13,6 +13,9 @@ Five known differences are left out, so a finding is a new one:
   where ``loads_all`` reads on;
 * an integer with more digits than Python converts fails the load that builds
   it, so one in a later document fails ``loads_all`` and not ``loads``;
+* under ``OPT_PASSTHROUGH_TAG`` two equal tagged keys, repeated through an alias
+  or a merge, are one entry on some paths and two on others, so a mapping with a
+  tagged key is not compared;
 * under ``OPT_DUPLICATE_KEYS_ERROR`` the position of a repeated key, or which of
   two errors comes first, can differ, so only the rejection itself is compared.
 """
@@ -20,6 +23,7 @@ Five known differences are left out, so a finding is a new one:
 from __future__ import annotations
 
 import datetime
+import os
 import zlib
 from collections.abc import Callable
 from typing import Any
@@ -66,8 +70,10 @@ def check(text: str) -> None:
 
     same_message = option != yamlrocks.OPT_DUPLICATE_KEYS_ERROR
 
-    def loads(mode: int = 0) -> Any:
-        return outcome(lambda: yamlrocks.loads(text, option=option | mode))
+    def loads(mode: int = 0, include_dir: str | None = None) -> Any:
+        return outcome(
+            lambda: yamlrocks.loads(text, option=option | mode, include_dir=include_dir)
+        )
 
     def loads_all(mode: int = 0) -> Any:
         return outcome(lambda: yamlrocks.loads_all(text, option=option | mode))
@@ -80,7 +86,8 @@ def check(text: str) -> None:
     annotated = loads(yamlrocks.OPT_ANNOTATED)
     compare("annotated loads", annotated, plain, message=same_message)
 
-    secrets = loads(yamlrocks.OPT_SECRETS)
+    # Never a directory, so a `secrets.yaml` nearby cannot resolve a secret.
+    secrets = loads(yamlrocks.OPT_SECRETS, include_dir=os.devnull)
     if not rejects_a_secret(secrets):
         compare("loads with secrets", secrets, plain, message=False)
 
@@ -144,6 +151,9 @@ def same_data(left: Any, right: Any) -> bool:
             return False
 
         if kind is dict:
+            if has_a_tagged_key(left) and has_a_tagged_key(right):
+                continue
+
             left, right = list(left.items()), list(right.items())
 
         if kind in (dict, list, tuple):
@@ -167,6 +177,18 @@ def same_data(left: Any, right: Any) -> bool:
             return False
 
     return True
+
+
+def has_a_tagged_key(mapping: dict[Any, Any]) -> bool:
+    """Whether a key of ``mapping`` is, or holds, a ``YAMLRocksTag``."""
+    pending = list(mapping)
+    while pending:
+        key = pending.pop()
+        if isinstance(key, yamlrocks.YAMLRocksTag):
+            return True
+        if isinstance(key, tuple):
+            pending.extend(key)
+    return False
 
 
 def plain_type(value: Any) -> type:

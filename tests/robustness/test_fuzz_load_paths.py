@@ -48,6 +48,25 @@ def test_loads_that_agree_pass(load_paths, source):
     load_paths.check(source)
 
 
+def test_a_secrets_file_nearby_is_not_read(load_paths, monkeypatch, tmp_path):
+    """A finding does not depend on the directory the target runs in."""
+    (tmp_path / "secrets.yaml").write_text("a: resolved\n")
+    monkeypatch.chdir(tmp_path)
+
+    load_paths.check("b: !secret a\n")
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["? &a !t k\n: 1\n? *a\n: 2\n", "? [!t k]\n: 1\n<<: {? [!t k] : 2}\n"],
+)
+def test_a_mapping_with_a_tagged_key_is_not_compared(load_paths, monkeypatch, source):
+    """Whether two equal tagged keys are one entry is a known difference."""
+    monkeypatch.setattr(load_paths, "OPTIONS", [yamlrocks.OPT_PASSTHROUGH_TAG])
+
+    load_paths.check(source)
+
+
 @pytest.mark.parametrize(
     ("function", "mode"),
     [
@@ -62,8 +81,8 @@ def test_one_load_that_differs_is_a_finding(load_paths, monkeypatch, function, m
     """A difference in any one of the compared loads is reported."""
     real = getattr(yamlrocks, function)
 
-    def other_document(text, *, option):
-        return real("a: 2\n" if option == mode else text, option=option)
+    def other_document(text, *, option, **rest):
+        return real("a: 2\n" if option == mode else text, option=option, **rest)
 
     monkeypatch.setattr(yamlrocks, function, other_document)
     with pytest.raises(AssertionError, match="disagree"):

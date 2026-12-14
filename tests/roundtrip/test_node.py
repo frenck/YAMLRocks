@@ -19,6 +19,7 @@ import sys
 
 import pytest
 
+import deep
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -623,7 +624,7 @@ def test_detach_counts_the_nesting_around_the_alias():
 
     # `b` sits in the root mapping: 1 + 998 + the scalar is 1,000 levels.
     doc.node["b"].detach()
-    assert yamlrocks.loads(doc.to_yaml()) == yamlrocks.loads(source)
+    assert deep.equal(yamlrocks.loads(doc.to_yaml()), yamlrocks.loads(source))
     # Two lists further in, the same copy is two levels too deep.
     with pytest.raises(yamlrocks.YAMLRocksParseError, match="nesting depth"):
         doc.node["c"][0][0].detach()

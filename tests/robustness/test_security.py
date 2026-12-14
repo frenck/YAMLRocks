@@ -20,6 +20,7 @@ import sys
 
 import pytest
 
+import deep
 import yamlrocks
 
 # -- Arbitrary code execution (the PyYAML RCE CVEs) --------------------------
@@ -988,11 +989,11 @@ def test_a_key_aliases_nest_to_the_nesting_limit_reads():
     source = "\n".join(lines) + "\n? *a998\n: v\n"
 
     expected = yamlrocks.loads(source)
-    key = next(key for key in expected if isinstance(key, tuple))
-    assert (
-        yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP).to_dict() == expected
-    )
-    assert yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED)[key] == "v"
+    assert list(expected.values())[-1] == "v"
+    document = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    assert deep.equal(document.to_dict(), expected)
+    annotated = yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED)
+    assert deep.equal(annotated, expected)
 
 
 def _mapping_key_chain(depth: int, key: str) -> str:
@@ -1021,7 +1022,7 @@ def test_a_mapping_key_nests_through_aliases_as_deep_as_written(read):
 
     written_key = next(key for key in read(written) if isinstance(key, tuple))
     aliased_key = next(key for key in read(aliased) if isinstance(key, tuple))
-    assert aliased_key == written_key
+    assert deep.equal(aliased_key, written_key)
 
     with pytest.raises(
         yamlrocks.YAMLRocksParseError, match=r"maximum nesting depth \(1000\) exceeded"

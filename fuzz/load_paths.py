@@ -42,6 +42,8 @@ OPTIONS = [
 ]
 NOT_IN_ROUND_TRIP = yamlrocks.OPT_PASSTHROUGH_TAG | yamlrocks.OPT_REJECT_COMPLEX_KEYS
 
+SECOND_DOCUMENT = "expected a single document in the stream"
+
 
 class Rejected:
     """A load that raised."""
@@ -105,6 +107,8 @@ def check(text: str) -> None:
         compare("loads_all", stream, plain, message=not one_document)
     elif not one_document or len(stream) < 2:
         compare("the first of loads_all", stream[0] if stream else None, plain)
+    elif not rejects_a_second_document(plain):
+        compare("loads", plain, Rejected(ValueError(SECOND_DOCUMENT)))
 
 
 def outcome(load: Callable[[], Any]) -> Any:
@@ -119,6 +123,11 @@ def is_too_long_an_integer(loaded: Any) -> bool:
     """Whether a load failed on an integer past Python's limit on digits."""
     # Python's own error, the one every load raises for it.
     return isinstance(loaded, Rejected) and type(loaded.error) is ValueError
+
+
+def rejects_a_second_document(loaded: Any) -> bool:
+    """Whether a load rejected the input for holding more than one document."""
+    return isinstance(loaded, Rejected) and SECOND_DOCUMENT in str(loaded.error)
 
 
 def rejects_a_secret(loaded: Any) -> bool:

@@ -89,6 +89,19 @@ def test_one_load_that_differs_is_a_finding(load_paths, monkeypatch, function, m
         load_paths.check("a: 1\n")
 
 
+@pytest.mark.parametrize("source", ["a: 2\n", "a: [\n"])
+def test_compat_loads_must_reject_a_second_document(load_paths, monkeypatch, source):
+    """Only the rejection of the second document itself is a known difference."""
+    monkeypatch.setattr(load_paths, "OPTIONS", [yamlrocks.OPT_PYYAML_COMPAT])
+    stream = "a: 1\n---\nb: 2\n"
+    load_paths.check(stream)
+
+    real = yamlrocks.loads
+    monkeypatch.setattr(yamlrocks, "loads", lambda text, **rest: real(source, **rest))
+    with pytest.raises(AssertionError, match=r"^loads disagrees"):
+        load_paths.check(stream)
+
+
 @pytest.mark.parametrize(
     ("left", "right"),
     [

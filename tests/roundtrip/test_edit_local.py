@@ -191,6 +191,31 @@ def test_a_duplicated_key_is_not_deleted() -> None:
     assert edits.delete_entry(source, edits.find_places(source)) is None
 
 
+def test_the_range_of_a_crlf_block_scalar_leaves_its_line_break() -> None:
+    """A replaced value keeps the whole line break, not only its line feed."""
+    source = b"a: |\r\n  text\r\nb: 2\r\n"
+    scalar = next(
+        scalar for scalar in edits.find_places(source).scalars if scalar.path == ("a",)
+    )
+    assert source[scalar.start : scalar.end] == b"|\r\n  text"
+
+
+def test_integer_keys_are_mapping_entries() -> None:
+    """A path step that is an int can be a key as well as a position."""
+    places = edits.find_places(b"1: one\n2: two\n")
+    assert [entry.scalar.path for entry in places.entries] == [(2,), (1,)]
+    assert all(entry.in_mapping for entry in places.entries)
+
+
+@pytest.mark.parametrize("empty", [b"{}", b"[]"])
+def test_an_empty_collection_counts_as_a_sibling(empty: bytes) -> None:
+    """An entry next to one can be deleted without emptying the mapping."""
+    source = b"a: x\nb: " + empty + b"\n"
+    places = edits.find_places(source)
+    assert [entry.siblings for entry in places.entries] == [2]
+    assert edits.delete_entry(source, places) is True
+
+
 @pytest.mark.parametrize(
     ("output", "is_local"),
     [

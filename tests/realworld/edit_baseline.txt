@@ -1283,7 +1283,7 @@ replace cloud-init/cloud-init/doc/module-docs/cc_set_passwords/example1.yaml
 add,comment,delete,replace cloud-init/cloud-init/doc/module-docs/cc_set_passwords/example2.yaml
 add,comment,delete,replace cloud-init/cloud-init/doc/module-docs/cc_set_passwords/example3.yaml
 add,comment,delete,replace cloud-init/cloud-init/doc/module-docs/cc_snap/example1.yaml
-replace cloud-init/cloud-init/doc/module-docs/cc_snap/example2.yaml
+add,comment,delete,replace cloud-init/cloud-init/doc/module-docs/cc_snap/example2.yaml
 comment,delete,replace cloud-init/cloud-init/doc/module-docs/cc_snap/example3.yaml
 comment,delete,replace cloud-init/cloud-init/doc/module-docs/cc_snap/example4.yaml
 replace cloud-init/cloud-init/doc/module-docs/cc_spacewalk/example1.yaml
@@ -3893,7 +3893,7 @@ add,comment,delete,replace kubernetes/kubespray/roles/kubernetes/control-plane/d
 add,comment,delete,replace kubernetes/kubespray/roles/kubernetes/control-plane/tasks/kubeadm-setup.yml
 add,comment,delete,replace kubernetes/kubespray/roles/kubernetes/control-plane/tasks/main.yml
 add,comment,delete,replace kubernetes/kubespray/roles/kubernetes/control-plane/tasks/pre-upgrade.yml
-add,comment,replace kubernetes/kubespray/roles/kubernetes/kubeadm_common/defaults/main.yml
+add,comment,delete,replace kubernetes/kubespray/roles/kubernetes/kubeadm_common/defaults/main.yml
 add,comment,delete,replace kubernetes/kubespray/roles/kubernetes/node-label/tasks/main.yml
 add,comment,delete,replace kubernetes/kubespray/roles/kubernetes/node/defaults/main.yml
 add,comment,delete,replace kubernetes/kubespray/roles/kubernetes/node/tasks/kubelet.yml
@@ -4614,9 +4614,9 @@ comment,delete,replace opentelemetry/collector-contrib/receiver/azurefunctionsre
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/ciscoosreceiver/internal/scraper/interfacesscraper/internal/metadata/testdata/config.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/ciscoosreceiver/internal/scraper/systemscraper/metadata.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/dnscheckreceiver/internal/metadata/testdata/config.yaml
-add,comment,replace opentelemetry/collector-contrib/receiver/dockerstatsreceiver/internal/metadata/testdata/config.yaml
+add,comment,delete,replace opentelemetry/collector-contrib/receiver/dockerstatsreceiver/internal/metadata/testdata/config.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/dockerstatsreceiver/metadata.yaml
-add,comment,replace opentelemetry/collector-contrib/receiver/elasticsearchreceiver/internal/metadata/testdata/config.yaml
+add,comment,delete,replace opentelemetry/collector-contrib/receiver/elasticsearchreceiver/internal/metadata/testdata/config.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/elasticsearchreceiver/metadata.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/elasticsearchreceiver/testdata/config.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/faroreceiver/metadata.yaml
@@ -4715,7 +4715,7 @@ add,comment,delete,replace opentelemetry/collector-contrib/receiver/nsxtreceiver
 comment,delete,replace opentelemetry/collector-contrib/receiver/ntpreceiver/model/attributes.yaml
 comment,delete,replace opentelemetry/collector-contrib/receiver/ntpreceiver/model/registry_manifest.yaml
 comment,delete,replace opentelemetry/collector-contrib/receiver/ntpreceiver/templates/registry/metadata/weaver.yaml
-add,comment,replace opentelemetry/collector-contrib/receiver/oracledbreceiver/internal/metadata/testdata/config.yaml
+add,comment,delete,replace opentelemetry/collector-contrib/receiver/oracledbreceiver/internal/metadata/testdata/config.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/oracledbreceiver/metadata.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/oracledbreceiver/testdata/config.yaml
 comment,delete,replace opentelemetry/collector-contrib/receiver/otelarrowreceiver/testdata/deprecated.yaml
@@ -4737,7 +4737,7 @@ add,comment,replace opentelemetry/collector-contrib/receiver/prometheusreceiver/
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/rabbitmqreceiver/testdata/expected_metrics/metrics_golden_queues_nodes.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/redfishreceiver/internal/metadata/testdata/config.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/redfishreceiver/metadata.yaml
-add,comment,replace opentelemetry/collector-contrib/receiver/redisreceiver/internal/metadata/testdata/config.yaml
+add,comment,delete,replace opentelemetry/collector-contrib/receiver/redisreceiver/internal/metadata/testdata/config.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/riakreceiver/testdata/scraper/expected_disabled.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/saphanareceiver/internal/metadata/testdata/config.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/simpleprometheusreceiver/testdata/config.yaml
@@ -4745,7 +4745,7 @@ delete,replace opentelemetry/collector-contrib/receiver/skywalkingreceiver/metad
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/snowflakereceiver/internal/metadata/testdata/config.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/snowflakereceiver/testdata/config.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/solacereceiver/testdata/config.yaml
-add,comment,replace opentelemetry/collector-contrib/receiver/splunkenterprisereceiver/internal/metadata/testdata/config.yaml
+add,comment,delete,replace opentelemetry/collector-contrib/receiver/splunkenterprisereceiver/internal/metadata/testdata/config.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/splunkenterprisereceiver/metadata.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/splunkenterprisereceiver/testdata/config.yaml
 add,comment,delete,replace opentelemetry/collector-contrib/receiver/sqlqueryreceiver/testdata/config-invalid-missing-driver.yaml
@@ -4863,7 +4863,7 @@ add,comment,delete,replace opentelemetry/collector/confmap/testdata/merge-append
 add,comment,delete,replace opentelemetry/collector/confmap/testdata/merge-append-scenarios.yaml
 add,comment,delete,replace opentelemetry/collector/distributions.yaml
 add,comment,delete,replace opentelemetry/collector/exporter/debugexporter/testdata/config_output_paths.yaml
-add,comment,replace opentelemetry/collector/exporter/debugexporter/testdata/config_output_paths_empty.yaml
+add,comment,delete,replace opentelemetry/collector/exporter/debugexporter/testdata/config_output_paths_empty.yaml
 add,comment,delete,replace opentelemetry/collector/exporter/exporterhelper/internal/queuebatch/testdata/batch_set_nonempty_explicit_sizer.yaml
 add,comment,delete,replace opentelemetry/collector/exporter/exporterhelper/internal/queuebatch/testdata/batch_set_nonempty_no_explicit_sizer.yaml
 add,comment,delete,replace opentelemetry/collector/exporter/exporterhelper/metadata.yaml

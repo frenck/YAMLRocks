@@ -43,6 +43,9 @@ SEQUENCE_ENTRY = re.compile(rb"(?P<indent> *)-[ \t]+" + PROPERTIES + rb"\Z")
 #: What may follow such a value on its line.
 REST_OF_LINE = re.compile(rb"[ \t]*(?:[ \t]#[^\n]*)?\r?(?:\n|\Z)")
 
+#: The line break a text ends with, if any.
+LINE_BREAK = re.compile(rb"(?:\r?\n)?\Z")
+
 #: A line that holds no data: blank, or only a comment.
 TRIVIA_LINE = re.compile(rb"[ \t]*(?:#[^\n]*)?\r?\n?\Z")
 
@@ -131,7 +134,7 @@ def scalars(source: bytes, doc: Document) -> Iterator[Scalar]:
         # after it, and it holds the line break that ends its own last line.
         if source[start : start + 1] in (b"|", b">"):
             end = start + len(source[start:end].rstrip(b" "))
-            end -= source[start:end].endswith(b"\n")
+            end -= len(LINE_BREAK.search(source[start:end])[0])
         # A value a merge key brings in sits outside the mapping it shows up in.
         holder = node_at(doc, path[:-1])
         if end > start and holder.offset <= start < holder.end_offset:
@@ -140,7 +143,6 @@ def scalars(source: bytes, doc: Document) -> Iterator[Scalar]:
 
 def entries(source: bytes, doc: Document) -> Iterator[Entry]:
     """The scalars of `doc` that are block entries on a line of their own."""
-    paths = {path for path, _ in doc.walk()}
     for scalar in scalars(source, doc):
         line_start = source.rfind(b"\n", 0, scalar.start) + 1
         rest = REST_OF_LINE.match(source, scalar.end)
@@ -153,9 +155,10 @@ def entries(source: bytes, doc: Document) -> Iterator[Entry]:
         if holder.style != "block":
             continue
 
+        # Not by the path: an integer there can be a key as well as a position.
         before_value = source[line_start : scalar.start]
-        in_mapping = not isinstance(scalar.path[-1], int)
-        opening = (MAPPING_ENTRY if in_mapping else SEQUENCE_ENTRY).match(before_value)
+        mapping_entry = MAPPING_ENTRY.match(before_value)
+        opening = mapping_entry or SEQUENCE_ENTRY.match(before_value)
         if opening is None:
             continue
 
@@ -164,16 +167,13 @@ def entries(source: bytes, doc: Document) -> Iterator[Entry]:
         if len(opening["indent"]) != holder.column - 1:
             continue
 
-        depth = len(scalar.path)
         yield Entry(
             scalar=scalar,
             line_start=line_start,
             line_end=rest.end(),
             indent=opening["indent"],
-            in_mapping=in_mapping,
-            siblings=len(
-                {path[:depth] for path in paths if path[: depth - 1] == parent}
-            ),
+            in_mapping=mapping_entry is not None,
+            siblings=len(container_at(doc, parent)),
         )
 
 

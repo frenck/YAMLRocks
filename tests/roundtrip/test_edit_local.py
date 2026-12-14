@@ -439,6 +439,15 @@ def test_a_copied_text_keeps_its_line_breaks(source: bytes) -> None:
     assert yamlrocks.loads(doc.to_yaml())["b"] == {"k": text}
 
 
+def test_a_copied_text_keeps_its_carriage_returns() -> None:
+    """Its lines already end the way those of the source do."""
+    doc = edits.load(b"a: &s {q: 'x\r\n  y'}\r\nb: 1\r\n")
+    doc["b"] = [0]
+    doc.node["b"][0].make_alias("s")
+    doc.node["b"][0].detach()
+    assert doc.to_yaml() == (b"a: &s {q: 'x\r\n  y'}\r\nb:\r\n- {q: 'x\r\n  y'}\r\n")
+
+
 def test_several_values_replaced() -> None:
     """Each goes in its own place, and one replaced twice is written once."""
     doc = edits.load(b"a :  1\n---\nb: {x: 1,y: 2}\nc:\n    - 1\n")

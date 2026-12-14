@@ -235,6 +235,10 @@ impl YamlNode {
     fn ends_in_kept_line_breaks(&self) -> bool {
         let mut last = self;
         loop {
+            // The text there is still that of the value an edit replaced.
+            if let Some(replaced) = &last.replaced {
+                return replaced.keeps_line_breaks;
+            }
             last = match &last.kind {
                 YamlNodeKind::Mapping(pairs) if !pairs.is_empty() => &pairs[pairs.len() - 1].1,
                 YamlNodeKind::Sequence(items) if !items.is_empty() => &items[items.len() - 1],

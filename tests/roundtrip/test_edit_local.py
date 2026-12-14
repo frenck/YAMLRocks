@@ -330,6 +330,14 @@ def test_an_indented_document_of_a_stream_on_its_own() -> None:
     assert second.to_yaml() == b"  b: 5\n  c: 2\n"
 
 
+def test_replacing_a_value_around_a_replaced_one() -> None:
+    """The text taken over is the source's, whatever was replaced inside it before."""
+    doc = edits.load(b"b:\n- |+\n  x\n\n\nc:  1\n")
+    doc["b"][0] = 9
+    doc["b"] = 5
+    assert doc.to_yaml() == b"b: 5\nc:  1\n"
+
+
 def test_editing_a_new_value() -> None:
     """Keys added to a value that took the place of another are written with it."""
     doc = edits.load(b"a :  1\nb: 2\nc :  1\n")

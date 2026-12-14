@@ -328,6 +328,98 @@ def test_a_value_right_behind_its_key(
     assert doc.to_yaml() == expected
 
 
+@pytest.mark.parametrize(
+    ("source", "key", "value", "expected"),
+    [
+        pytest.param(
+            b"a:\n  # n\n  x: 1\nb:  2\n",
+            "a",
+            3,
+            b"a:\n  # n\n  3\nb:  2\n",
+            id="scalar-for-a-mapping",
+        ),
+        pytest.param(
+            b"a:\n# n\n- 1 # o\nb:  2\n",
+            "a",
+            3,
+            b"a:\n# n\n  3\nb:  2\n",
+            id="scalar-for-a-list-below-its-key",
+        ),
+        pytest.param(
+            b"a:\n  # n\n  x: 1\nb:  2\n",
+            "a",
+            None,
+            b"a:\n  # n\nb:  2\n",
+            id="nothing-for-a-mapping",
+        ),
+        pytest.param(
+            b"a:\n  # n\n  x\nb:  2\n",
+            "a",
+            None,
+            b"a:\n  # n\nb:  2\n",
+            id="nothing-for-a-scalar",
+        ),
+        pytest.param(
+            b"a:\r  # n\r  x: 1\rb:  2\r",
+            "a",
+            3,
+            b"a:\r  # n\r  3\rb:  2\r",
+            id="lone-carriage-returns",
+        ),
+        pytest.param(
+            b"-\n  # n\n  x: 1\n-  2\n",
+            0,
+            3,
+            b"-\n  # n\n  3\n-  2\n",
+            id="in-a-list",
+        ),
+        pytest.param(
+            b"a:  # n\n\n    # o\n  x: 1\nb:  2\n",
+            "a",
+            {"y": 3},
+            b"a:  # n\n\n    # o\n  y: 3\nb:  2\n",
+            id="mapping-for-a-mapping",
+        ),
+    ],
+)
+def test_lines_between_a_key_and_its_value_stay(
+    source: bytes, key: str | int, value: Any, expected: bytes
+) -> None:
+    """Comments and blank lines ahead of the old value are not part of it."""
+    doc = edits.load(source)
+    doc[key] = value
+    assert doc.to_yaml() == expected
+
+
+def test_replacing_a_pair_whose_key_has_a_tag() -> None:
+    """The tag goes with the key, and does not end up on the new value."""
+    doc = edits.load(b"[!!str k: v, a]\n")
+    doc[0] = 2
+    assert doc.to_yaml() == b"[2, a]\n"
+
+
+def test_a_header_comment_keeps_the_blanks_behind_it() -> None:
+    """Text behind the comment of a block scalar is outside the value."""
+    doc = edits.load(b"a: | # n  \n  x\nb:  2\n")
+    doc["a"] = 3
+    assert doc.to_yaml() == b"a: 3 # n  \nb:  2\n"
+
+
+def test_the_line_break_behind_the_old_value_stays() -> None:
+    """Also in a file that mixes the two kinds."""
+    doc = edits.load(b"a: 1\nb: 2\r\n")
+    doc["b"] = {"k": 3}
+    assert doc.to_yaml() == b"a: 1\nb:\n  k: 3\r\n"
+
+
+def test_blank_lines_stay_when_a_kept_text_was_deleted() -> None:
+    """What is left of the old value does not say whose they are."""
+    doc = edits.load(b"b:\n  i:\n    k: |+\n      x\n\nc:  1\n")
+    del doc["b"]["i"]["k"]
+    doc["b"] = 5
+    assert doc.to_yaml() == b"b: 5\n\nc:  1\n"
+
+
 def test_several_values_replaced() -> None:
     """Each goes in its own place, and one replaced twice is written once."""
     doc = edits.load(b"a :  1\n---\nb: {x: 1,y: 2}\nc:\n    - 1\n")

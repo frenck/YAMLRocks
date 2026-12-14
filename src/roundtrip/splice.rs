@@ -142,6 +142,16 @@ impl Splicer<'_> {
             OldForm::BlockScalar => starts_line(self.source, old.range.start),
             OldForm::BlockCollection => true,
         };
+        // Its line would be left with nothing on it.
+        let empties_line = old.form == OldForm::Inline
+            && !in_flow
+            && first_line(&self.source[old.range.end..]).trim().is_empty()
+            && emit::emit_inline_value(node, self.null_style, false, false).is_empty();
+        if (needs_own_lines || empties_line) && !new_is_block {
+            if let Some(column) = self.column_below_comments(&old, place) {
+                return self.write_below_comments(node, &old, column);
+            }
+        }
         if new_is_block || needs_own_lines {
             self.write_lines(node, &old, place)
         } else {
@@ -199,7 +209,10 @@ impl Splicer<'_> {
                 self.output.extend_from_slice(&text);
                 let header = first_line(&self.source[start..end]);
                 let indicator_end = header.find([' ', '\t']).unwrap_or(header.len());
-                let comment = header[indicator_end..].trim_end_matches([' ', '\t']);
+                let mut comment = &header[indicator_end..];
+                if !comment.contains('#') {
+                    comment = "";
+                }
                 if text.is_empty() {
                     self.drop_blanks_before_nothing()?;
                 }
@@ -221,6 +234,69 @@ impl Splicer<'_> {
             }
         }
         self.copied = end;
+        Some(())
+    }
+
+    /// The column for a value on a line of its own, below the comments that
+    /// stand between its key or dash and the old value. `None` when there are
+    /// none.
+    fn column_below_comments(&self, old: &OldValue, place: Place<'_>) -> Option<usize> {
+        let start = old.range.start;
+        let line_start = start - blanks_before(self.source, start);
+        let (introducer, column) = match place {
+            Place::Root => return None,
+            Place::Value { key, column } => (self.in_source(key.end_offset)?, column),
+            Place::Item { column } => (find_dash(self.source, start, column)?, column),
+        };
+
+        // An anchor or a tag can be in front of the old value.
+        if !starts_line(self.source, start) {
+            return None;
+        }
+        let between = self.source.get(introducer..line_start)?;
+        let has_comment = between
+            .split(['\n', '\r'])
+            .skip(1)
+            .any(|line| line.trim_start().starts_with('#'));
+
+        // A sequence can sit in the column of its key, where nothing else can.
+        let old_column = start - line_start;
+        has_comment.then_some(if old_column > column {
+            old_column
+        } else {
+            column + 2
+        })
+    }
+
+    /// Write `node` at `column` on the first line of the old value, and
+    /// nothing on the rest of its lines.
+    fn write_below_comments(
+        &mut self,
+        node: &YamlNode,
+        old: &OldValue,
+        column: usize,
+    ) -> Option<()> {
+        let Range { start, end } = old.range;
+        let text = emit::emit_inline_value(node, self.null_style, false, false);
+        let has_header_comment =
+            old.form == OldForm::BlockScalar && first_line(&self.source[start..end]).contains('#');
+        if text.contains(&b'\n') || has_header_comment {
+            return None;
+        }
+
+        let indentation = blanks_before(self.source, start);
+        self.copy_up_to(start - indentation)?;
+        if !text.is_empty() {
+            self.output.resize(self.output.len() + column, b' ');
+            self.output.extend_from_slice(&text);
+        }
+
+        // A comment behind the last entry goes with it, and so does the line
+        // itself when nothing is on it.
+        self.copied = end + first_line(&self.source[end..]).len();
+        if text.is_empty() {
+            self.copied += line_break_at(self.source, self.copied).len();
+        }
         Some(())
     }
 
@@ -266,6 +342,21 @@ impl Splicer<'_> {
         // The comments below the last entry stay in the source.
         let mut entry = node.clone();
         entry.comments.foot.clear();
+
+        // One block collection for another: the lines between the key and the
+        // first entry stay as well.
+        let keeps_lines_between = matches!(place, Place::Value { .. })
+            && old.form == OldForm::BlockCollection
+            && node.is_filled_block_collection()
+            && starts_line(source, old.range.start);
+        if keeps_lines_between {
+            entry.comments.head.clear();
+            let text = emit::emit_mapping_value(&entry, self.null_style, column);
+            let key_line_end = text.iter().position(|&byte| byte == b'\n')?;
+            let first_entry = old.range.start - blanks_before(source, old.range.start);
+            return self.write_over_lines(&text[key_line_end + 1..], first_entry, old.range.end);
+        }
+
         // A comment behind the `:` or the dash can also be one the tree gave
         // to the key (`[a]: # note`).
         let introducer_line = first_line(&source[start..old.range.start]);
@@ -282,26 +373,32 @@ impl Splicer<'_> {
             _ => emit::emit_mapping_value(&entry, self.null_style, column),
         };
 
+        self.write_over_lines(&text, start, old.range.end)
+    }
+
+    /// Write the lines of `text` over the source from `start` through the end
+    /// of the line that `end` is on.
+    fn write_over_lines(&mut self, text: &[u8], start: usize, end: usize) -> Option<()> {
         self.copy_up_to(start)?;
-        let line_end = old.range.end + rest_of_line.len();
-        let line_break = line_break_at(source, line_end);
-        self.push_lines(&text, !line_break.is_empty());
+        let line_end = end + first_line(&self.source[end..]).len();
+        let line_break = line_break_at(self.source, line_end);
+        self.push_lines(text, line_break);
         self.copied = line_end + line_break.len();
         Some(())
     }
 
     /// Write `text`, whose lines all end in `\n`, with the line breaks of the
-    /// source, and without one at its end where the source had none.
-    fn push_lines(&mut self, text: &[u8], ends_line: bool) {
+    /// source, and `last_line_break` at its end: the one the old text had
+    /// there, which is none at the end of some files.
+    fn push_lines(&mut self, text: &[u8], last_line_break: &str) {
         for line in text.split_inclusive(|&byte| byte == b'\n') {
             self.output
                 .extend_from_slice(line.strip_suffix(b"\n").unwrap_or(line));
             self.output.extend_from_slice(self.line_break.as_bytes());
         }
-        if !ends_line {
-            self.output
-                .truncate(self.output.len() - self.line_break.len());
-        }
+        self.output
+            .truncate(self.output.len() - self.line_break.len());
+        self.output.extend_from_slice(last_line_break.as_bytes());
     }
 
     /// Whether a scalar at `start` needs a blank in front of it to stay apart
@@ -518,6 +615,12 @@ fn blanks_at(source: &str, offset: usize) -> usize {
         .iter()
         .take_while(|&&byte| matches!(byte, b' ' | b'\t'))
         .count()
+}
+
+/// How many spaces and tabs `source` has in front of `offset`.
+fn blanks_before(source: &str, offset: usize) -> usize {
+    let before = &source[..offset];
+    before.len() - before.trim_end_matches([' ', '\t']).len()
 }
 
 /// The line break `source` has at `offset`, or nothing.

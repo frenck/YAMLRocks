@@ -882,13 +882,15 @@ Round-trip mode keeps the parts of a document that carry human intent:
   documents with content.
 - Everything around a value you replaced: the new value is written into a copy
   of the source, so the rest of the file keeps its exact text and its line
-  endings. Any other change, like adding or deleting a key or setting a
-  comment, rebuilds the document it is in. So does any change in a file read
-  through an `!include`. Rebuilding keeps all of the above, but normalizes the
+  endings. In a few places the new value cannot be written over the old one,
+  like a list as the value of an explicit `? key`, or a new `|` block scalar:
+  those rebuild the document they are in. So does any other change, like adding
+  or deleting a key or setting a comment, and any change in a file read through
+  an `!include`. Rebuilding keeps all of the above, but normalizes the
   finer layout, like the spacing inside `[1,2]`.
 - The documents of a stream you did not edit keep their source text: only the
   ones you changed are rebuilt. Deleting a document rebuilds the whole stream.
-  So does a change other than a replaced value in a stream with `\r\n` or `\r`
+  So does a change that rebuilds a document in a stream with `\r\n` or `\r`
   line endings, or in one with a comment yamlrocks cannot place in a single
   document. A rebuilt stream writes `\n`, except in text it keeps as written,
   like a block scalar or an empty document.

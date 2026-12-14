@@ -204,7 +204,9 @@ impl YamlNode {
 
     /// The source text a value taking the place of this one is written over.
     /// `None` when there is none to point at: this node was changed or created
-    /// by an edit, or is the content of an include directive.
+    /// by an edit, is the content of an include directive, or is a flow pair
+    /// whose key has an anchor or a tag (`[!t k: v]`), which the pair's own
+    /// text starts behind.
     pub fn replaced_text(&mut self) -> Option<Box<ReplacedText>> {
         if self.source.is_some() {
             return None;
@@ -212,12 +214,30 @@ impl YamlNode {
         if self.comments.modified {
             return self.replaced.take();
         }
+        if self.starts_behind_key_properties() {
+            return None;
+        }
 
         Some(Box::new(ReplacedText {
             range: self.span.offset..self.end_offset,
             is_block_collection: self.is_filled_block_collection(),
             keeps_line_breaks: self.ends_in_kept_line_breaks(),
         }))
+    }
+
+    /// Whether this is a pair in a flow sequence that starts where its key
+    /// does, past the anchor or tag of that key.
+    fn starts_behind_key_properties(&self) -> bool {
+        let YamlNodeKind::Mapping(pairs) = &self.kind else {
+            return false;
+        };
+        let Some((key, _)) = pairs.first() else {
+            return false;
+        };
+
+        self.style == NodeStyle::Flow
+            && key.span.offset == self.span.offset
+            && (key.anchor.is_some() || key.tag.is_some())
     }
 
     /// Whether this is a block mapping or sequence with entries, which starts
@@ -238,6 +258,10 @@ impl YamlNode {
             // The text there is still that of the value an edit replaced.
             if let Some(replaced) = &last.replaced {
                 return replaced.keeps_line_breaks;
+            }
+            // Its last entry may be gone, and the one left says nothing.
+            if last.comments.modified {
+                return false;
             }
             last = match &last.kind {
                 YamlNodeKind::Mapping(pairs) if !pairs.is_empty() => &pairs[pairs.len() - 1].1,

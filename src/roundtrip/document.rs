@@ -1564,7 +1564,8 @@ impl YAMLRocksNode {
     /// The node's 1-based ``(start_line, start_col, end_line, end_col)`` source
     /// range, for underlining the exact span in an editor. The start matches
     /// [`line`](Self::line)/[`column`](Self::column); the end is the node's source
-    /// end (a collection spans to the furthest end of any child).
+    /// end (past the closing bracket of a flow collection, at the end of the
+    /// last entry of a block collection).
     fn range(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
         let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
@@ -1588,7 +1589,8 @@ impl YAMLRocksNode {
     ///
     /// Exact (not the approximation [`range`](Self::range) derives from the
     /// post-scan text): the scanner records each scalar's true source end, and a
-    /// collection spans to the furthest end of any child.
+    /// flow collection ends past its closing bracket. A block collection ends
+    /// with its last entry.
     #[getter]
     fn end_offset(&self, py: Python<'_>) -> PyResult<usize> {
         let doc = read_document(self.root.bind(py))?;
@@ -5613,8 +5615,8 @@ fn write_file(path: &std::path::Path, bytes: &[u8]) -> PyResult<()> {
 ///
 /// The end position is the node's exact source end (`end_line`/`end_column`,
 /// derived by the composer from the true end byte offset), so it is correct for
-/// quoted and escaped scalars, not just plain ones, and is the furthest child end
-/// for a collection.
+/// quoted and escaped scalars, not just plain ones, and lands past the closing
+/// bracket of a flow collection.
 fn node_range(py: Python<'_>, node: &YamlNode) -> Py<PyAny> {
     let range = (
         node.span.line + 1,

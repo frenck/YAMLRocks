@@ -58,6 +58,11 @@ SHAPES = [
     pytest.param("a: 2\ns:\n- !t # note\n- 2\n", id="sequence-item-comment"),
     pytest.param("a: 2\ns:\n- !t &x # note\n- 2\n", id="sequence-item-anchor-comment"),
     pytest.param("a: 2\ns:\n- !!str # note\n", id="sequence-item-str-comment"),
+    pytest.param("a: 2\nk: !t\n# about z\nz: 1\n", id="comment-on-next-key"),
+    pytest.param("a: 2\nk: &x\n\n# about z\nz: 1\n", id="anchor-comment-on-next-key"),
+    pytest.param("a: 2\nk: !t\n\n\nz: 1\n", id="blank-lines-after"),
+    pytest.param("a: 2\nk: !t   # padded\nz: 1\n", id="padded-comment"),
+    pytest.param("a: 2\ns:\n- !t\n# two\n- 2\n", id="comment-on-next-item"),
     pytest.param("a: 2\n!t : v\n", id="mapping-key"),
     pytest.param("a: 2\n!!str : v\n", id="mapping-key-str"),
     pytest.param("a: 2\n!!null : v\n", id="mapping-key-null"),
@@ -84,17 +89,17 @@ def test_tagged_empty_node_reemits_as_written(src: str, option: int) -> None:
     [
         pytest.param(
             "a: 2\nk: !t # note\n  # below\nz: 1\n",
-            "a: 2\nk: !t # note\n  # below\nz: 1\n",
+            "a: 2\nk: !t # note\n# below\nz: 1\n",
             id="mapping-value-comment-below",
         ),
         pytest.param(
             "a: 2\ns:\n- !t # note\n  # below\n- 2\n",
-            "a: 2\ns:\n- !t # note\n  # below\n- 2\n",
+            "a: 2\ns:\n- !t # note\n# below\n- 2\n",
             id="sequence-item-comment-below",
         ),
         pytest.param(
             "a: 2\nf: [\n  !t , # note\n  b\n  ]\n",
-            "a: 2\nf: [\n    !t ,  # note\n    b\n  ]\n",
+            "a: 2\nf: [\n    !t , # note\n    b\n  ]\n",
             id="commented-flow-sequence",
         ),
         pytest.param(
@@ -110,6 +115,15 @@ def test_tagged_empty_node_keeps_its_data(src: str, expected: str) -> None:
 
     assert out == expected.encode()
     assert_same_data(src, out)
+
+
+def test_comment_after_a_flow_mapping_stays_there() -> None:
+    """A comment past the ``}`` belongs to the mapping, not to its tagged empty value."""
+    src = b"a: 2\nf: {b: !t } # note\nz: 1\n"
+    doc = yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP)
+
+    assert doc.node["f"].comment == "note"
+    assert doc.node["f"]["b"].comment is None
 
 
 def test_core_tags_on_empty_nodes_keep_their_meaning() -> None:

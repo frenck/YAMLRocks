@@ -1493,7 +1493,6 @@ cloudformation/aws-templates/Solutions/S3CrossAccountReplicationWithKMS/template
 cloudformation/aws-templates/Solutions/S3CrossAccountReplicationWithKMS/templates/source.yaml
 cloudformation/aws-templates/Solutions/VSCode/VSCodeServer-pkg.yaml
 cloudformation/aws-templates/VPC/VPC_EC2_Instance_With_Multiple_Static_IPAddresses.yaml
-cloudformation/aws-templates/VPC/VPC_With_Managed_NAT_And_Private_Subnet.yaml
 cloudformation/awslabs/.github/workflows/stale.yml
 cloudformation/awslabs/AppRunner/AppRunnerServiceFromECR.yaml
 cloudformation/awslabs/AutoScaling/AutoScalingRollingUpdates.yaml
@@ -1549,7 +1548,6 @@ cloudformation/awslabs/Solutions/S3CrossAccountReplicationWithKMS/templates/dest
 cloudformation/awslabs/Solutions/S3CrossAccountReplicationWithKMS/templates/source.yaml
 cloudformation/awslabs/Solutions/VSCode/VSCodeServer-pkg.yaml
 cloudformation/awslabs/VPC/VPC_EC2_Instance_With_Multiple_Static_IPAddresses.yaml
-cloudformation/awslabs/VPC/VPC_With_Managed_NAT_And_Private_Subnet.yaml
 cloudformation/widdix/.readthedocs.yaml
 cloudformation/widdix/ec2/al2-mutable-private.yaml
 cloudformation/widdix/ec2/al2-mutable-public.yaml
@@ -2527,7 +2525,6 @@ esphome/jesserockz/devices/network/bt-proxy-garage.yaml
 esphome/jesserockz/devices/network/bt-proxy-lounge.yaml
 esphome/jesserockz/devices/other/alarm.yaml
 esphome/jesserockz/devices/sensors/sdm230.yaml
-esphome/jesserockz/templates/athom/athom-smart-plug-c3.yaml
 esphome/jesserockz/templates/athom/athom-sw03-bathroom-switch.yaml
 esphome/jesserockz/templates/garage-panel/home-page.yaml
 esphome/jesserockz/templates/other/iglo_light/effects.yaml

@@ -1187,11 +1187,6 @@ impl<'input> Scanner<'input> {
                 // Insert the mapping-start and key marker retroactively at the
                 // key's own column, before its buffered tokens.
                 let key_col = key.span.column as i32;
-                let key_span = Span {
-                    line: key.span.line,
-                    column: key.span.column,
-                    ..span
-                };
                 let mut at = key.token_index;
                 if key_col > self.current_indent {
                     self.indent_stack.push(self.current_indent);
@@ -1199,11 +1194,11 @@ impl<'input> Scanner<'input> {
                     self.current_indent = key_col;
                     self.current_is_seq = false;
                     self.tokens
-                        .insert(at, Token::new(TokenKind::BlockMappingStart, key_span));
+                        .insert(at, Token::new(TokenKind::BlockMappingStart, key.span));
                     at += 1;
                 }
                 self.tokens
-                    .insert(at, Token::new(TokenKind::Key { explicit: false }, key_span));
+                    .insert(at, Token::new(TokenKind::Key { explicit: false }, key.span));
             } else {
                 let column = self.reader.column() as i32;
                 self.roll_indent(column, span, TokenKind::BlockMappingStart)?;

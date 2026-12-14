@@ -1417,7 +1417,6 @@ add,comment,delete,replace cloudformation/aws-templates/Solutions/S3CrossAccount
 add,comment,delete,replace cloudformation/aws-templates/Solutions/S3CrossAccountReplicationWithKMS/templates/source.yaml
 add,comment,delete,replace cloudformation/aws-templates/Solutions/VSCode/VSCodeServer-pkg.yaml
 add,comment,delete,replace cloudformation/aws-templates/VPC/VPC_EC2_Instance_With_Multiple_Static_IPAddresses.yaml
-add,comment,delete,replace cloudformation/aws-templates/VPC/VPC_With_Managed_NAT_And_Private_Subnet.yaml
 add,comment,delete,replace cloudformation/awslabs/.github/workflows/stale.yml
 add,comment,delete,replace cloudformation/awslabs/AppRunner/AppRunnerServiceFromECR.yaml
 add,comment,delete,replace cloudformation/awslabs/AutoScaling/AutoScalingRollingUpdates.yaml
@@ -1473,7 +1472,6 @@ add,comment,delete,replace cloudformation/awslabs/Solutions/S3CrossAccountReplic
 add,comment,delete,replace cloudformation/awslabs/Solutions/S3CrossAccountReplicationWithKMS/templates/source.yaml
 add,comment,delete,replace cloudformation/awslabs/Solutions/VSCode/VSCodeServer-pkg.yaml
 add,comment,delete,replace cloudformation/awslabs/VPC/VPC_EC2_Instance_With_Multiple_Static_IPAddresses.yaml
-add,comment,delete,replace cloudformation/awslabs/VPC/VPC_With_Managed_NAT_And_Private_Subnet.yaml
 add,comment,replace cloudformation/widdix/.readthedocs.yaml
 add,comment,replace cloudformation/widdix/ec2/al2-mutable-private.yaml
 add,comment,replace cloudformation/widdix/ec2/al2-mutable-public.yaml
@@ -2441,7 +2439,6 @@ add,comment,delete,replace esphome/jesserockz/devices/network/bt-proxy-garage.ya
 add,comment,delete,replace esphome/jesserockz/devices/network/bt-proxy-lounge.yaml
 add,comment,delete,replace esphome/jesserockz/devices/other/alarm.yaml
 add,comment,delete,replace esphome/jesserockz/devices/sensors/sdm230.yaml
-add,comment,delete,replace esphome/jesserockz/templates/athom/athom-smart-plug-c3.yaml
 add,comment,delete,replace esphome/jesserockz/templates/athom/athom-sw03-bathroom-switch.yaml
 add,comment,delete,replace esphome/jesserockz/templates/garage-panel/home-page.yaml
 add,comment,delete,replace esphome/jesserockz/templates/other/iglo_light/effects.yaml

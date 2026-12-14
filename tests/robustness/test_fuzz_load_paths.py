@@ -6,6 +6,7 @@ that comparison to finding a difference between two ways to load.
 
 from __future__ import annotations
 
+import datetime
 import importlib.util
 import pathlib
 from types import ModuleType
@@ -15,6 +16,7 @@ import pytest
 import yamlrocks
 
 CHECKS = pathlib.Path(__file__).resolve().parents[2] / "fuzz" / "load_paths.py"
+_HOUR = datetime.timedelta(hours=1)
 
 
 @pytest.fixture
@@ -37,6 +39,8 @@ def load_paths(monkeypatch) -> ModuleType:
         "!secret a: 1\n",
         "a: [\n",
         "",
+        pytest.param("9" * 5000, id="too-long-integer"),
+        pytest.param("a: 1\n---\n" + "9" * 5000, id="too-long-integer-later"),
     ],
 )
 def test_loads_that_agree_pass(load_paths, source):
@@ -76,6 +80,10 @@ def test_one_load_that_differs_is_a_finding(load_paths, monkeypatch, function, m
         ([1], [1, 2]),
         ({"a": 1, "b": 2}, {"b": 2, "a": 1}),
         ({"a": [1]}, {"a": [2]}),
+        (
+            datetime.datetime(2024, 1, 15, 12, tzinfo=datetime.UTC),
+            datetime.datetime(2024, 1, 15, 13, tzinfo=datetime.timezone(_HOUR)),
+        ),
         (yamlrocks.YAMLRocksTag("!a", 1), yamlrocks.YAMLRocksTag("!b", 1)),
         (yamlrocks.YAMLRocksTag("!a", 1), yamlrocks.YAMLRocksTag("!a", 2)),
     ],

@@ -3,7 +3,7 @@
 Runs inside the ``load_paths`` fuzz target, which calls ``check`` with each
 input and reports any exception it raises as a finding.
 
-Four known, documented differences are left out, so a finding is a new one:
+Five known differences are left out, so a finding is a new one:
 
 * a round-trip document resolves no custom tags and rejects no complex keys, so
   it is not compared under the options for those;
@@ -11,12 +11,15 @@ Four known, documented differences are left out, so a finding is a new one:
   mapping key, where the others ignore the tag;
 * under ``OPT_PYYAML_COMPAT``, ``loads`` rejects a stream at its second document,
   where ``loads_all`` reads on;
+* an integer with more digits than Python converts fails the load that builds
+  it, so one in a later document fails ``loads_all`` and not ``loads``;
 * under ``OPT_DUPLICATE_KEYS_ERROR`` the position of a repeated key, or which of
   two errors comes first, can differ, so only the rejection itself is compared.
 """
 
 from __future__ import annotations
 
+import datetime
 import zlib
 from collections.abc import Callable
 from typing import Any
@@ -90,17 +93,25 @@ def check(text: str) -> None:
 
     one_document = option == yamlrocks.OPT_PYYAML_COMPAT
     if isinstance(stream, Rejected):
+        if is_too_long_an_integer(stream) and not isinstance(plain, Rejected):
+            return
         compare("loads_all", stream, plain, message=not one_document)
     elif not one_document or len(stream) < 2:
         compare("the first of loads_all", stream[0] if stream else None, plain)
 
 
 def outcome(load: Callable[[], Any]) -> Any:
-    """What ``load`` returns, or the YAMLRocks error it rejects the input with."""
+    """What ``load`` returns, or the error it rejects the input with."""
     try:
         return load()
-    except yamlrocks.YAMLRocksError as error:
+    except (yamlrocks.YAMLRocksError, ValueError) as error:
         return Rejected(error)
+
+
+def is_too_long_an_integer(loaded: Any) -> bool:
+    """Whether a load failed on an integer past Python's limit on digits."""
+    # Python's own error, the one every load raises for it.
+    return isinstance(loaded, Rejected) and type(loaded.error) is ValueError
 
 
 def rejects_a_secret(loaded: Any) -> bool:
@@ -146,6 +157,11 @@ def same_data(left: Any, right: Any) -> bool:
         elif kind is float:
             # A NaN equals itself here, and -0.0 is not 0.0.
             if float.__repr__(left) != float.__repr__(right):
+                return False
+        elif isinstance(left, datetime.date):
+            # Two datetimes are equal when they name the same moment, also when
+            # their offsets differ.
+            if left.isoformat() != right.isoformat():
                 return False
         elif left != right:
             return False

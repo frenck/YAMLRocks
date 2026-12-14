@@ -1,0 +1,375 @@
+"""Helpers that check what one edit does to the rest of a round-trip document.
+
+Changing one thing in a document should change that thing and nothing else.
+Each edit here is made to one scalar of a document, and the output is compared
+with the source: the edited entry may change, everything around it has to be
+there still, byte for byte.
+
+The scalar is picked the same way every time, from the middle of the document
+on, so a file always gets the same edits and a failure can be reproduced.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import itertools
+import re
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import reemit
+import yamlrocks
+
+#: What the edits write. The value is an int in every schema and the texts are
+#: plain, so nothing about quoting gets in the way.
+NEW_VALUE = 424242
+NEW_KEY = "added_by_edit"
+NEW_COMMENT = "written by edit"
+
+#: How many scalars or entries an edit may try before the document counts as
+#: having no place for it.
+MAX_ATTEMPTS = 25
+
+#: The anchor and tag a value can have in front of it on its line.
+PROPERTIES = rb"(?:[&!][^\s]*[ \t]+)*"
+
+#: What stands before a value that shares its line with its key or its dash,
+#: and with nothing else.
+MAPPING_ENTRY = re.compile(
+    rb"(?P<indent> *)(?![ \-?#\[{])[^\n]*?:[ \t]+" + PROPERTIES + rb"\Z"
+)
+SEQUENCE_ENTRY = re.compile(rb"(?P<indent> *)-[ \t]+" + PROPERTIES + rb"\Z")
+
+#: What may follow such a value on its line.
+REST_OF_LINE = re.compile(rb"[ \t]*(?:[ \t]#[^\r\n]*)?(?:\r\n?|\n|\Z)")
+
+#: The line break a text ends with, if any.
+LINE_BREAK = re.compile(rb"(?:\r\n?|\n)?\Z")
+
+#: A line that holds no data: blank, or only a comment.
+TRIVIA_LINE = re.compile(rb"[ \t]*(?:#[^\r\n]*)?(?:\r\n?|\n)?\Z")
+
+Document = yamlrocks.YAMLRocksDocument
+
+
+@dataclasses.dataclass(frozen=True)
+class Scalar:
+    """One scalar of a document: its path, and the bytes of its own text."""
+
+    path: tuple[Any, ...]
+    start: int
+    end: int
+
+
+@dataclasses.dataclass(frozen=True)
+class Entry:
+    """A block entry on one line: its scalar, and that line in the source."""
+
+    scalar: Scalar
+    line_start: int
+    line_end: int
+    indent: bytes
+    in_mapping: bool
+    siblings: int
+
+
+@dataclasses.dataclass(frozen=True)
+class Places:
+    """Where a document can be edited: its first scalars and entries to try."""
+
+    scalars: list[Scalar]
+    entries: list[Entry]
+
+
+def load(source: bytes) -> Document:
+    """`source` as a round-trip document."""
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    assert isinstance(doc, Document)
+    return doc
+
+
+def node_at(doc: Document, path: tuple[Any, ...]) -> yamlrocks.YAMLRocksNode:
+    """The node of `doc` at `path`."""
+    node = doc.node
+    for key in path:
+        node = node[key]
+    return node
+
+
+def container_at(doc: Document, path: tuple[Any, ...]) -> Any:
+    """The mapping or sequence of `doc` at `path`, to add to or delete from.
+
+    A stream is a list of its documents, so a path starts in the first one.
+    """
+    single = repr(doc) == "YAMLRocksDocument(documents=1)"
+    container: Any = doc if single else doc[0]
+    for key in path:
+        container = container[key]
+    return container
+
+
+def scalars(source: bytes, doc: Document) -> Iterator[Scalar]:
+    """The scalars of `doc` that can be edited, from the middle one on.
+
+    In a stream that is its first document, the one `doc.node` addresses. A
+    scalar read through an alias or a merge key is left out: it is written
+    elsewhere, so an edit there is another kind of edit.
+    """
+    paths = [path for path, _ in doc.walk() if path]
+    middle = len(paths) // 2
+    for path in itertools.chain(paths[middle:], paths[:middle]):
+        node = doc.node
+        try:
+            for key in path:
+                node = node[key]
+                if node.is_alias:
+                    break
+        except (KeyError, IndexError, ValueError):
+            continue
+        if node.is_alias or node.style in ("block", "flow"):
+            continue
+
+        start, end = node.offset, node.end_offset
+        # A block scalar's range holds the line break that ends its last line,
+        # and can run on into the indentation of the line after it. Without
+        # that line break, spaces at the end are part of its text.
+        if source[start : start + 1] in (b"|", b">"):
+            through_line_break = source[start:end].rstrip(b" ")
+            line_break = LINE_BREAK.search(through_line_break)[0]
+            if line_break:
+                end = start + len(through_line_break) - len(line_break)
+
+        # A value a merge key brings in sits outside the mapping it shows up in.
+        holder = node_at(doc, path[:-1])
+        if end > start and holder.offset <= start < holder.end_offset:
+            yield Scalar(path, start, end)
+
+
+def entries(source: bytes, doc: Document) -> Iterator[Entry]:
+    """The scalars of `doc` that are block entries on a line of their own."""
+    for scalar in scalars(source, doc):
+        line_start = 1 + max(
+            source.rfind(b"\n", 0, scalar.start), source.rfind(b"\r", 0, scalar.start)
+        )
+        rest = REST_OF_LINE.match(source, scalar.end)
+        if rest is None or len(lines_of(source[scalar.start : scalar.end])) > 1:
+            continue
+
+        # A flow collection can put its entries on lines of their own too.
+        parent = scalar.path[:-1]
+        holder = node_at(doc, parent)
+        if holder.style != "block":
+            continue
+
+        # Not by the path: an integer there can be a key as well as a position.
+        before_value = source[line_start : scalar.start]
+        mapping_entry = MAPPING_ENTRY.match(before_value)
+        opening = mapping_entry or SEQUENCE_ENTRY.match(before_value)
+        if opening is None:
+            continue
+
+        # In another column than the collection it is read from, the entry is
+        # one of a mapping written under a merge key (`<<:`) there.
+        if len(opening["indent"]) != holder.column - 1:
+            continue
+
+        yield Entry(
+            scalar=scalar,
+            line_start=line_start,
+            line_end=rest.end(),
+            indent=opening["indent"],
+            in_mapping=mapping_entry is not None,
+            siblings=len(container_at(doc, parent)),
+        )
+
+
+def find_places(source: bytes) -> Places:
+    """The places to edit `source`, at most `MAX_ATTEMPTS` of each kind."""
+    doc = load(source)
+    return Places(
+        scalars=list(itertools.islice(scalars(source, doc), MAX_ATTEMPTS)),
+        entries=list(itertools.islice(entries(source, doc), MAX_ATTEMPTS)),
+    )
+
+
+# -- What an edit may change ---------------------------------------------------
+
+
+def only_entry_removed(source: bytes, output: bytes, entry: Entry) -> bool:
+    """Whether only the line of `entry` went, with comment and blank lines next to it.
+
+    Which of those lines belong to the entry is for the tests that spell out
+    their output to say.
+    """
+    before, after = lines_of(source), lines_of(output)
+    gone = len(before) - len(after)
+    line = line_of(source, entry)
+
+    # The lines that went are next to each other, the entry's among them.
+    for first in range(max(0, line - gone + 1), line + 1):
+        if after == before[:first] + before[first + gone :]:
+            others = before[first:line] + before[line + 1 : first + gone]
+            return all(TRIVIA_LINE.match(other) for other in others)
+    return False
+
+
+def only_key_added(source: bytes, output: bytes, entry: Entry) -> bool:
+    """Whether the new key is one new line, below `entry` and in its column."""
+    before, after = lines_of(source), lines_of(output)
+    ending = LINE_BREAK.search(before[0])[0] or b"\n"
+    added = entry.indent + f"{NEW_KEY}: {NEW_VALUE}".encode()
+    position = next(
+        (at for at, line in enumerate(after) if line.rstrip(b"\r\n") == added), 0
+    )
+    if position <= line_of(source, entry):
+        return False
+
+    # A last line without a line break gets one when the key comes below it.
+    # The key is the last line then, and may go without one itself.
+    allowed = [added + ending]
+    if position == len(before) and not LINE_BREAK.search(before[-1])[0]:
+        before[-1] += ending
+        allowed.append(added)
+    return (
+        after[position] in allowed
+        and after[:position] + after[position + 1 :] == before
+    )
+
+
+def only_comment_set(source: bytes, output: bytes, entry: Entry) -> bool:
+    """Whether only what follows the value of `entry` on its line changed."""
+    above = source[: entry.scalar.end]
+    below = source[entry.line_end :]
+    ending = LINE_BREAK.search(source[entry.line_start : entry.line_end])[0]
+
+    # A last line without a line break may get one.
+    written = rb"[ \t]+# " + NEW_COMMENT.encode() + (ending or rb"\n?")
+    return (
+        output.startswith(above)
+        and output.endswith(below)
+        and re.fullmatch(written, output[len(above) : len(output) - len(below)])
+        is not None
+    )
+
+
+def line_of(source: bytes, entry: Entry) -> int:
+    """The index of the line `entry` is on."""
+    return len(lines_of(source[: entry.line_start]))
+
+
+def lines_of(source: bytes) -> list[bytes]:
+    """The lines of `source`, each with its line break: every kind YAML has.
+
+    Not `bytes.splitlines`, which also splits on characters that end no line
+    in YAML.
+    """
+    return re.findall(rb"[^\r\n]*(?:\r\n?|\n)|[^\r\n]+", source)
+
+
+# -- The edits -----------------------------------------------------------------
+
+
+def replace_value(source: bytes, places: Places) -> bool | None:
+    """Give one scalar a new value; only the bytes of the old value may go."""
+    for scalar in places.scalars:
+        doc = load(source)
+        try:
+            node_at(doc, scalar.path).value = NEW_VALUE
+        except ValueError:
+            continue
+
+        # A comment behind a block scalar's indicator (`key: | # note`) sits
+        # within its range, but is no part of its value.
+        old = source[scalar.start : scalar.end]
+        header = re.match(rb"[|>][^\s]*([ \t]+#[^\r\n]*)", old)
+        new = str(NEW_VALUE).encode() + (header[1] if header else b"")
+        expected = source[: scalar.start] + new + source[scalar.end :]
+
+        output = doc.to_yaml()
+        if output != expected:
+            assert reemit.data_of(output) == reemit.data_of(expected), (
+                f"replacing {scalar.path} changed other data too"
+            )
+        return output == expected
+    return None
+
+
+def delete_entry(source: bytes, places: Places) -> bool | None:
+    """Delete one entry; see :func:`only_entry_removed`."""
+
+    def delete(doc: Document, entry: Entry) -> None:
+        del container_at(doc, entry.scalar.path[:-1])[entry.scalar.path[-1]]
+
+    # A duplicated key goes everywhere it is written, not on one line only.
+    try:
+        yamlrocks.loads_all(source, option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
+    except yamlrocks.YAMLRocksDecodeError:
+        return None
+
+    # Deleting the only entry leaves an empty collection to write.
+    candidates = [entry for entry in places.entries if entry.siblings > 1]
+    return edit_entry(source, delete, only_entry_removed, candidates)
+
+
+def add_key(source: bytes, places: Places) -> bool | None:
+    """Add a key to one mapping; see :func:`only_key_added`."""
+
+    def add(doc: Document, entry: Entry) -> None:
+        container_at(doc, entry.scalar.path[:-1])[NEW_KEY] = NEW_VALUE
+
+    candidates = [entry for entry in places.entries if entry.in_mapping]
+    return edit_entry(source, add, only_key_added, candidates)
+
+
+def set_comment(source: bytes, places: Places) -> bool | None:
+    """Set the comment behind one value; see :func:`only_comment_set`."""
+
+    def comment(doc: Document, entry: Entry) -> None:
+        node_at(doc, entry.scalar.path).comment = NEW_COMMENT
+
+    return edit_entry(source, comment, only_comment_set, places.entries)
+
+
+def edit_entry(
+    source: bytes,
+    edit: Callable[[Document, Entry], None],
+    is_local: Callable[[bytes, bytes, Entry], bool],
+    candidates: list[Entry],
+) -> bool | None:
+    """Make `edit` to the first of `candidates` that does not refuse it.
+
+    An edit that would break an alias is refused, which is no concern here.
+    """
+    for entry in candidates:
+        doc = load(source)
+        try:
+            edit(doc, entry)
+        except ValueError:
+            continue
+
+        # What the edit means is settled by rendering the whole tree, so a
+        # piece of source copied in the wrong place cannot go unnoticed.
+        output = doc.to_yaml()
+        from_tree = reemit.emit_from_tree(doc)
+        if output != from_tree:
+            assert reemit.data_of(output) == reemit.data_of(from_tree), (
+                f"the edit at {entry.scalar.path} changed other data too"
+            )
+        return is_local(source, output, entry)
+    return None
+
+
+#: Every edit, by the name a baseline lists it under. Each returns whether it
+#: left the rest of the document alone, or `None` without a place to make it.
+EDITS: dict[str, Callable[[bytes, Places], bool | None]] = {
+    "add": add_key,
+    "comment": set_comment,
+    "delete": delete_entry,
+    "replace": replace_value,
+}
+
+
+def edits_that_spread(source: bytes) -> set[str]:
+    """The names of the edits that change more of `source` than they should."""
+    places = find_places(source)
+    return {name for name, edit in EDITS.items() if edit(source, places) is False}

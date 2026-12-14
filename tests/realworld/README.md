@@ -30,6 +30,13 @@ in `reemit_baseline.txt`, a sorted burn-down list: a listed file that becomes
 byte-identical fails the suite until its line is removed. Files whose data the
 re-emit changes are real bugs, kept as strict xfails in the test module.
 
+An edit should change what was edited and nothing else. So each file also gets a
+few edits (`test_edits_stay_local`): a value replaced, an entry deleted, a key
+added and a comment set, each on a scalar from the middle of the file. Everything
+around the edited entry must come out byte-for-byte, unless `edit_baseline.txt`
+lists the file for that edit. That list burns down the same way: an edit that no
+longer changes anything else fails the suite until it is removed from its line.
+
 ## Structure
 
 Configs are pulled in as **git submodules**, kept apart from the test code in the

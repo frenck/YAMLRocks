@@ -41,13 +41,13 @@ MAPPING_ENTRY = re.compile(
 SEQUENCE_ENTRY = re.compile(rb"(?P<indent> *)-[ \t]+" + PROPERTIES + rb"\Z")
 
 #: What may follow such a value on its line.
-REST_OF_LINE = re.compile(rb"[ \t]*(?:[ \t]#[^\n]*)?\r?(?:\n|\Z)")
+REST_OF_LINE = re.compile(rb"[ \t]*(?:[ \t]#[^\r\n]*)?(?:\r\n?|\n|\Z)")
 
 #: The line break a text ends with, if any.
-LINE_BREAK = re.compile(rb"(?:\r?\n)?\Z")
+LINE_BREAK = re.compile(rb"(?:\r\n?|\n)?\Z")
 
 #: A line that holds no data: blank, or only a comment.
-TRIVIA_LINE = re.compile(rb"[ \t]*(?:#[^\n]*)?\r?\n?\Z")
+TRIVIA_LINE = re.compile(rb"[ \t]*(?:#[^\r\n]*)?(?:\r\n?|\n)?\Z")
 
 Document = yamlrocks.YAMLRocksDocument
 
@@ -130,11 +130,15 @@ def scalars(source: bytes, doc: Document) -> Iterator[Scalar]:
             continue
 
         start, end = node.offset, node.end_offset
-        # A block scalar's range can run on into the indentation of the line
-        # after it, and it holds the line break that ends its own last line.
+        # A block scalar's range holds the line break that ends its last line,
+        # and can run on into the indentation of the line after it. Without
+        # that line break, spaces at the end are part of its text.
         if source[start : start + 1] in (b"|", b">"):
-            end = start + len(source[start:end].rstrip(b" "))
-            end -= len(LINE_BREAK.search(source[start:end])[0])
+            through_line_break = source[start:end].rstrip(b" ")
+            line_break = LINE_BREAK.search(through_line_break)[0]
+            if line_break:
+                end = start + len(through_line_break) - len(line_break)
+
         # A value a merge key brings in sits outside the mapping it shows up in.
         holder = node_at(doc, path[:-1])
         if end > start and holder.offset <= start < holder.end_offset:
@@ -144,9 +148,11 @@ def scalars(source: bytes, doc: Document) -> Iterator[Scalar]:
 def entries(source: bytes, doc: Document) -> Iterator[Entry]:
     """The scalars of `doc` that are block entries on a line of their own."""
     for scalar in scalars(source, doc):
-        line_start = source.rfind(b"\n", 0, scalar.start) + 1
+        line_start = 1 + max(
+            source.rfind(b"\n", 0, scalar.start), source.rfind(b"\r", 0, scalar.start)
+        )
         rest = REST_OF_LINE.match(source, scalar.end)
-        if rest is None or b"\n" in source[scalar.start : scalar.end]:
+        if rest is None or len(lines_of(source[scalar.start : scalar.end])) > 1:
             continue
 
         # A flow collection can put its entries on lines of their own too.
@@ -210,7 +216,7 @@ def only_entry_removed(source: bytes, output: bytes, entry: Entry) -> bool:
 def only_key_added(source: bytes, output: bytes, entry: Entry) -> bool:
     """Whether the new key is one new line, below `entry` and in its column."""
     before, after = lines_of(source), lines_of(output)
-    ending = b"\r\n" if before[0].endswith(b"\r\n") else b"\n"
+    ending = LINE_BREAK.search(before[0])[0] or b"\n"
     added = entry.indent + f"{NEW_KEY}: {NEW_VALUE}".encode()
     position = next(
         (at for at, line in enumerate(after) if line.rstrip(b"\r\n") == added), 0
@@ -220,22 +226,24 @@ def only_key_added(source: bytes, output: bytes, entry: Entry) -> bool:
 
     # A last line without a line break gets one when the key comes below it.
     # The key is the last line then, and may go without one itself.
-    if position == len(before) and not before[-1].endswith(b"\n"):
+    allowed = [added + ending]
+    if position == len(before) and not LINE_BREAK.search(before[-1])[0]:
         before[-1] += ending
-    elif after[position] != added + ending:
-        return False
-    return after[:position] + after[position + 1 :] == before
+        allowed.append(added)
+    return (
+        after[position] in allowed
+        and after[:position] + after[position + 1 :] == before
+    )
 
 
 def only_comment_set(source: bytes, output: bytes, entry: Entry) -> bool:
     """Whether only what follows the value of `entry` on its line changed."""
     above = source[: entry.scalar.end]
     below = source[entry.line_end :]
-    ending = re.search(rb"\r?\n?\Z", source[: entry.line_end])
-    assert ending is not None
+    ending = LINE_BREAK.search(source[entry.line_start : entry.line_end])[0]
 
     # A last line without a line break may get one.
-    written = rb"[ \t]+# " + NEW_COMMENT.encode() + (ending[0] or rb"\n?")
+    written = rb"[ \t]+# " + NEW_COMMENT.encode() + (ending or rb"\n?")
     return (
         output.startswith(above)
         and output.endswith(below)
@@ -246,16 +254,16 @@ def only_comment_set(source: bytes, output: bytes, entry: Entry) -> bool:
 
 def line_of(source: bytes, entry: Entry) -> int:
     """The index of the line `entry` is on."""
-    return source.count(b"\n", 0, entry.line_start)
+    return len(lines_of(source[: entry.line_start]))
 
 
 def lines_of(source: bytes) -> list[bytes]:
-    """The lines of `source`, each with its line break.
+    """The lines of `source`, each with its line break: every kind YAML has.
 
-    Only a line feed ends a line here: `bytes.splitlines` splits on a lone
-    carriage return as well, which can sit inside a quoted scalar.
+    Not `bytes.splitlines`, which also splits on characters that end no line
+    in YAML.
     """
-    return re.findall(rb"[^\n]*\n|[^\n]+", source)
+    return re.findall(rb"[^\r\n]*(?:\r\n?|\n)|[^\r\n]+", source)
 
 
 # -- The edits -----------------------------------------------------------------

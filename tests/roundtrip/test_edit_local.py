@@ -191,13 +191,21 @@ def test_a_duplicated_key_is_not_deleted() -> None:
     assert edits.delete_entry(source, edits.find_places(source)) is None
 
 
-def test_the_range_of_a_crlf_block_scalar_leaves_its_line_break() -> None:
-    """A replaced value keeps the whole line break, not only its line feed."""
-    source = b"a: |\r\n  text\r\nb: 2\r\n"
-    scalar = next(
-        scalar for scalar in edits.find_places(source).scalars if scalar.path == ("a",)
-    )
-    assert source[scalar.start : scalar.end] == b"|\r\n  text"
+@pytest.mark.parametrize(
+    ("source", "text"),
+    [
+        pytest.param(b"a: |\n  text\nb: 2\n", b"|\n  text", id="line-feed"),
+        pytest.param(b"a: |\r\n  text\r\nb: 2\r\n", b"|\r\n  text", id="crlf"),
+        pytest.param(b"a: |\r  text\rb: 2\r", b"|\r  text", id="carriage-return"),
+        pytest.param(b"k:\n  a: |\n    text\n  b: 2\n", b"|\n    text", id="nested"),
+        pytest.param(b"a: |\n  text  ", b"|\n  text  ", id="spaces-at-the-end"),
+    ],
+)
+def test_the_range_of_a_block_scalar(source: bytes, text: bytes) -> None:
+    """It ends before the line break of its last line, and holds that whole line."""
+    places = edits.find_places(source)
+    scalar = next(scalar for scalar in places.scalars if scalar.path[-1] == "a")
+    assert source[scalar.start : scalar.end] == text
 
 
 def test_integer_keys_are_mapping_entries() -> None:
@@ -228,10 +236,13 @@ def test_an_empty_collection_counts_as_a_sibling(empty: bytes) -> None:
         pytest.param(b"a: 1\n# about b\nc: 3\n", False, id="lines-apart"),
     ],
 )
-def test_only_entry_removed(output: bytes, is_local: bool) -> None:
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"])
+def test_only_entry_removed(output: bytes, is_local: bool, ending: bytes) -> None:
     """A delete may take one run of lines: the entry and the trivia next to it."""
-    entry = entry_at(SOURCE, "b")
-    assert edits.only_entry_removed(SOURCE, output, entry) is is_local
+    source = SOURCE.replace(b"\n", ending)
+    output = output.replace(b"\n", ending)
+    entry = entry_at(source, "b")
+    assert edits.only_entry_removed(source, output, entry) is is_local
 
 
 @pytest.mark.parametrize(
@@ -242,7 +253,12 @@ def test_only_entry_removed(output: bytes, is_local: bool) -> None:
         pytest.param(b"a: 1", b"a: 1\n+\n", True, id="source-without-line-break"),
         pytest.param(b"a: 1", b"a: 1\n+", True, id="neither-has-a-line-break"),
         pytest.param(b"a: 1\r\n", b"a: 1\r\n+\r\n", True, id="crlf"),
+        pytest.param(b"a: 1\r", b"a: 1\r+\r", True, id="carriage-return"),
         pytest.param(b"a: 1\r\n", b"a: 1\r\n+\n", False, id="other-line-break"),
+        pytest.param(b"b: 1\r\na: 1", b"b: 1\r\na: 1\r\n+\r\n", True, id="crlf-above"),
+        pytest.param(
+            b"b: 1\r\na: 1", b"b: 1\r\na: 1\r\n+\n", False, id="not-the-crlf-above"
+        ),
         pytest.param(b"a: 1\n", b"a: 1\n", False, id="nothing-added"),
         pytest.param(b"a: 1\n", b"+\na: 1\n", False, id="above-the-entry"),
         pytest.param(b"a: 1\n", b"a: 1\n  +\n", False, id="other-column"),
@@ -263,6 +279,7 @@ def test_only_key_added(source: bytes, output: bytes, is_local: bool) -> None:
         pytest.param(b"a: 1\nb: 2\n", b"a: 1 +\nb: 2\n", True, id="new"),
         pytest.param(b"a: 1 # x\nb: 2\n", b"a: 1 +\nb: 2\n", True, id="replaced"),
         pytest.param(b"a: 1\r\nb: 2\r\n", b"a: 1 +\r\nb: 2\r\n", True, id="crlf"),
+        pytest.param(b"a: 1\rb: 2\r", b"a: 1 +\rb: 2\r", True, id="carriage-return"),
         pytest.param(b"a: 1", b"a: 1 +", True, id="no-line-break"),
         pytest.param(b"a: 1\r\nb: 2\r\n", b"a: 1 +\nb: 2\r\n", False, id="other-break"),
         pytest.param(b"a: 1\nb: 2\n", b"a: 1\nb: 2\n", False, id="nothing-set"),

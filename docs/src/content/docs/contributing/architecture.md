@@ -100,6 +100,8 @@ paths share, in `src/merge_plan/`), reads mapping
 keys, and hands custom tags to the load's tag handlers. What it builds for
 each node is up to its sink: plain `dict`/`list`/scalars, or the annotated
 types (`src/ffi/convert/annotate.rs`).
+[ADR-023](https://github.com/frenck/yamlrocks/blob/main/adr/023-one-reading-of-data.md)
+records how every path came to read the same data, and which differences remain.
 
 The composer also serves `OPT_ANNOTATED`, which needs the source spans the
 `Value` tree omits but hands the document over as data, so it must reject what

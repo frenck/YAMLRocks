@@ -1,0 +1,86 @@
+"""The comparison behind the ``load_paths`` fuzz target.
+
+The target only reports what ``fuzz/load_paths.py`` notices, so these tests hold
+that comparison to finding a difference between two ways to load.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import pathlib
+from types import ModuleType
+
+import pytest
+
+import yamlrocks
+
+CHECKS = pathlib.Path(__file__).resolve().parents[2] / "fuzz" / "load_paths.py"
+
+
+@pytest.fixture
+def load_paths(monkeypatch) -> ModuleType:
+    """The module the fuzz target runs, held to the default options."""
+    spec = importlib.util.spec_from_file_location("load_paths", CHECKS)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "OPTIONS", [0])
+    return module
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "a: 1\nb: [true, 1.5, .nan, {c: d}]\n",
+        "a: &x [1]\nb: *x\n",
+        "---\n---\na: 1\n",
+        "a: !secret missing\n",
+        "!secret a: 1\n",
+        "a: [\n",
+        "",
+    ],
+)
+def test_loads_that_agree_pass(load_paths, source):
+    """Inputs every load reads or rejects alike are no finding."""
+    load_paths.check(source)
+
+
+@pytest.mark.parametrize(
+    ("function", "mode"),
+    [
+        ("loads", yamlrocks.OPT_ANNOTATED),
+        ("loads", yamlrocks.OPT_SECRETS),
+        ("loads_all", yamlrocks.OPT_ANNOTATED),
+        ("loads_all", yamlrocks.OPT_ROUND_TRIP),
+        ("loads_all", 0),
+    ],
+)
+def test_one_load_that_differs_is_a_finding(load_paths, monkeypatch, function, mode):
+    """A difference in any one of the compared loads is reported."""
+    real = getattr(yamlrocks, function)
+
+    def other_document(text, *, option):
+        return real("a: 2\n" if option == mode else text, option=option)
+
+    monkeypatch.setattr(yamlrocks, function, other_document)
+    with pytest.raises(AssertionError, match="disagree"):
+        load_paths.check("a: 1\n")
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        (1, True),
+        (1, 1.0),
+        (0.0, -0.0),
+        ([1], (1,)),
+        ([1], [1, 2]),
+        ({"a": 1, "b": 2}, {"b": 2, "a": 1}),
+        ({"a": [1]}, {"a": [2]}),
+        (yamlrocks.YAMLRocksTag("!a", 1), yamlrocks.YAMLRocksTag("!b", 1)),
+        (yamlrocks.YAMLRocksTag("!a", 1), yamlrocks.YAMLRocksTag("!a", 2)),
+    ],
+)
+def test_data_compares_strictly(load_paths, left, right):
+    """Values that only ``==`` calls equal, or that differ deeper down, are not the same data."""
+    assert not load_paths.same_data(left, right)
+    assert load_paths.same_data(left, left)

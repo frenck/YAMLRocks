@@ -1691,6 +1691,42 @@
     "expected_digest": "1c456adb8e380a85",
     "expected": "('seq', (('map', ((('str', 'a'), ('int', 1)),)), None, ('map', ((('str', 'b'), ('int', 2)),))))"
   },
+  "passthrough_tag | curated:tag_core_handle_redefined | round_trip.node.value": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "a29a183b082552cb",
+    "outcome": "('str', '5')",
+    "expected_digest": "eb91ec79d536c793",
+    "expected": "('tag', 'tag:example.com,2000:int', ('str', '5'))"
+  },
+  "passthrough_tag | curated:tag_core_handle_redefined | round_trip.to_dict": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "a29a183b082552cb",
+    "outcome": "('str', '5')",
+    "expected_digest": "eb91ec79d536c793",
+    "expected": "('tag', 'tag:example.com,2000:int', ('str', '5'))"
+  },
+  "passthrough_tag | curated:tag_core_handle_redefined | round_trip_all.to_dict": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "9b41b8297cb92a43",
+    "outcome": "('seq', (('str', '5'),))",
+    "expected_digest": "75f53d2d2d586c5f",
+    "expected": "('seq', (('tag', 'tag:example.com,2000:int', ('str', '5')),))"
+  },
+  "passthrough_tag | curated:tag_core_handle_redefined | walk()": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "a29a183b082552cb",
+    "outcome": "('str', '5')",
+    "expected_digest": "eb91ec79d536c793",
+    "expected": "('tag', 'tag:example.com,2000:int', ('str', '5'))"
+  },
   "passthrough_tag | curated:tagged_collections | round_trip.node.value": {
     "disagreements": [
       "D14"
@@ -1753,6 +1789,69 @@
     "outcome": "('map', ((('str', 'a'), ('map', ((('int', 0), ('str', 'x')),))), (('str', 'b'), ('map', ((('str', 'k'), ('str', 'v')),)))))",
     "expected_digest": "feb579e5d65e934e",
     "expected": "('map', ((('str', 'a'), ('tag', '!up', ('seq', (('str', 'x'),)))), (('str', 'b'), ('tag', '!other', ('map', ((('str', 'k'), ('str', 'v')),))))))"
+  },
+  "passthrough_tag | curated:tagged_empty | round_trip.node.value": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "d321b3b64013a983",
+    "outcome": "('seq', (('str', ''), ('str', ''), None, None))",
+    "expected_digest": "dcd7b3d51bcbeb59",
+    "expected": "('seq', (('str', ''), ('tag', '!other', ('str', '')), None, None))"
+  },
+  "passthrough_tag | curated:tagged_empty | round_trip.to_dict": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "d321b3b64013a983",
+    "outcome": "('seq', (('str', ''), ('str', ''), None, None))",
+    "expected_digest": "dcd7b3d51bcbeb59",
+    "expected": "('seq', (('str', ''), ('tag', '!other', ('str', '')), None, None))"
+  },
+  "passthrough_tag | curated:tagged_empty | round_trip_all.to_dict": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "35ee42e19ee01824",
+    "outcome": "('seq', (('seq', (('str', ''), ('str', ''), None, None)),))",
+    "expected_digest": "d70365ea214c32c2",
+    "expected": "('seq', (('seq', (('str', ''), ('tag', '!other', ('str', '')), None, None)),))"
+  },
+  "passthrough_tag | curated:tagged_empty | view.items()": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "d321b3b64013a983",
+    "outcome": "('seq', (('str', ''), ('str', ''), None, None))",
+    "expected_digest": "dcd7b3d51bcbeb59",
+    "expected": "('seq', (('str', ''), ('tag', '!other', ('str', '')), None, None))"
+  },
+  "passthrough_tag | curated:tagged_empty | view.unwrap()": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "d321b3b64013a983",
+    "outcome": "('seq', (('str', ''), ('str', ''), None, None))",
+    "expected_digest": "dcd7b3d51bcbeb59",
+    "expected": "('seq', (('str', ''), ('tag', '!other', ('str', '')), None, None))"
+  },
+  "passthrough_tag | curated:tagged_empty | view[key]": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "d321b3b64013a983",
+    "outcome": "('seq', (('str', ''), ('str', ''), None, None))",
+    "expected_digest": "dcd7b3d51bcbeb59",
+    "expected": "('seq', (('str', ''), ('tag', '!other', ('str', '')), None, None))"
+  },
+  "passthrough_tag | curated:tagged_empty | walk()": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "6c8e7049ba0e644c",
+    "outcome": "('positioned', ((0, ('str', '')), (1, ('str', '')), (2, None), (3, None)))",
+    "expected_digest": "c26ef5011913f967",
+    "expected": "('positioned', ((0, ('str', '')), (1, ('tag', '!other', ('str', ''))), (2, None), (3, None)))"
   },
   "passthrough_tag | curated:tagged_inside_complex_key | round_trip.node.value": {
     "disagreements": [
@@ -3779,6 +3878,78 @@
     "expected_digest": "2debae36e51ea318",
     "expected": "None"
   },
+  "reject_complex_keys | curated:merge_tag_on_a_collection_is_a_key | round_trip.node.value": {
+    "disagreements": [
+      "D16"
+    ],
+    "digest": "57fa6e9422ec7303",
+    "outcome": "('map', ((('tuple', (('str', 'x'),)), ('map', ((('str', 'a'), ('int', 1)),))), (('str', 'b'), ('int', 2))))",
+    "expected_digest": "727d23c844a10cb4",
+    "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 1"
+  },
+  "reject_complex_keys | curated:merge_tag_on_a_collection_is_a_key | round_trip.to_dict": {
+    "disagreements": [
+      "D16"
+    ],
+    "digest": "57fa6e9422ec7303",
+    "outcome": "('map', ((('tuple', (('str', 'x'),)), ('map', ((('str', 'a'), ('int', 1)),))), (('str', 'b'), ('int', 2))))",
+    "expected_digest": "727d23c844a10cb4",
+    "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 1"
+  },
+  "reject_complex_keys | curated:merge_tag_on_a_collection_is_a_key | round_trip[i]": {
+    "disagreements": [
+      "D16"
+    ],
+    "digest": "b4af88952f55b765",
+    "outcome": "raised KeyError: '0'",
+    "expected_digest": "727d23c844a10cb4",
+    "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 1"
+  },
+  "reject_complex_keys | curated:merge_tag_on_a_collection_is_a_key | round_trip_all.to_dict": {
+    "disagreements": [
+      "D16"
+    ],
+    "digest": "db66f7f40a7b3366",
+    "outcome": "('seq', (('map', ((('tuple', (('str', 'x'),)), ('map', ((('str', 'a'), ('int', 1)),))), (('str', 'b'), ('int', 2)))),))",
+    "expected_digest": "727d23c844a10cb4",
+    "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 1"
+  },
+  "reject_complex_keys | curated:merge_tag_on_a_collection_is_a_key | view.items()": {
+    "disagreements": [
+      "D16"
+    ],
+    "digest": "57fa6e9422ec7303",
+    "outcome": "('map', ((('tuple', (('str', 'x'),)), ('map', ((('str', 'a'), ('int', 1)),))), (('str', 'b'), ('int', 2))))",
+    "expected_digest": "727d23c844a10cb4",
+    "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 1"
+  },
+  "reject_complex_keys | curated:merge_tag_on_a_collection_is_a_key | view.unwrap()": {
+    "disagreements": [
+      "D16"
+    ],
+    "digest": "57fa6e9422ec7303",
+    "outcome": "('map', ((('tuple', (('str', 'x'),)), ('map', ((('str', 'a'), ('int', 1)),))), (('str', 'b'), ('int', 2))))",
+    "expected_digest": "727d23c844a10cb4",
+    "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 1"
+  },
+  "reject_complex_keys | curated:merge_tag_on_a_collection_is_a_key | view[key]": {
+    "disagreements": [
+      "D16"
+    ],
+    "digest": "57fa6e9422ec7303",
+    "outcome": "('map', ((('tuple', (('str', 'x'),)), ('map', ((('str', 'a'), ('int', 1)),))), (('str', 'b'), ('int', 2))))",
+    "expected_digest": "727d23c844a10cb4",
+    "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 1"
+  },
+  "reject_complex_keys | curated:merge_tag_on_a_collection_is_a_key | walk()": {
+    "disagreements": [
+      "D16"
+    ],
+    "digest": "57fa6e9422ec7303",
+    "outcome": "('map', ((('tuple', (('str', 'x'),)), ('map', ((('str', 'a'), ('int', 1)),))), (('str', 'b'), ('int', 2))))",
+    "expected_digest": "727d23c844a10cb4",
+    "expected": "raised YAMLRocksComplexKeyError: complex mapping key (a sequence used as a key) at line 1, column 1"
+  },
   "reject_complex_keys | curated:multi_document_empty_first | round_trip.node.value": {
     "disagreements": [
       "D15"
@@ -5371,6 +5542,105 @@
     "outcome": "('seq', (('map', ((('str', 'a'), ('int', 1)),)), ('map', ((('str', 'b'), ('int', 2)),))))",
     "expected_digest": "1c456adb8e380a85",
     "expected": "('seq', (('map', ((('str', 'a'), ('int', 1)),)), None, ('map', ((('str', 'b'), ('int', 2)),))))"
+  },
+  "tag_handler | curated:tag_core_handle_redefined | round_trip.node.value": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "a29a183b082552cb",
+    "outcome": "('str', '5')",
+    "expected_digest": "f51cb70df613a23b",
+    "expected": "('str', 'tag:example.com,2000:int=5')"
+  },
+  "tag_handler | curated:tag_core_handle_redefined | round_trip.to_dict": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "a29a183b082552cb",
+    "outcome": "('str', '5')",
+    "expected_digest": "f51cb70df613a23b",
+    "expected": "('str', 'tag:example.com,2000:int=5')"
+  },
+  "tag_handler | curated:tag_core_handle_redefined | round_trip_all.to_dict": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "9b41b8297cb92a43",
+    "outcome": "('seq', (('str', '5'),))",
+    "expected_digest": "9e373aabc36873a5",
+    "expected": "('seq', (('str', 'tag:example.com,2000:int=5'),))"
+  },
+  "tag_handler | curated:tag_core_handle_redefined | walk()": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "a29a183b082552cb",
+    "outcome": "('str', '5')",
+    "expected_digest": "f51cb70df613a23b",
+    "expected": "('str', 'tag:example.com,2000:int=5')"
+  },
+  "tag_handler | curated:tagged_empty | round_trip.node.value": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "d321b3b64013a983",
+    "outcome": "('seq', (('str', ''), ('str', ''), None, None))",
+    "expected_digest": "a934432b911d0603",
+    "expected": "('seq', (('str', ''), ('str', '!other='), None, None))"
+  },
+  "tag_handler | curated:tagged_empty | round_trip.to_dict": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "d321b3b64013a983",
+    "outcome": "('seq', (('str', ''), ('str', ''), None, None))",
+    "expected_digest": "a934432b911d0603",
+    "expected": "('seq', (('str', ''), ('str', '!other='), None, None))"
+  },
+  "tag_handler | curated:tagged_empty | round_trip_all.to_dict": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "35ee42e19ee01824",
+    "outcome": "('seq', (('seq', (('str', ''), ('str', ''), None, None)),))",
+    "expected_digest": "38189f99974f004b",
+    "expected": "('seq', (('seq', (('str', ''), ('str', '!other='), None, None)),))"
+  },
+  "tag_handler | curated:tagged_empty | view.items()": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "d321b3b64013a983",
+    "outcome": "('seq', (('str', ''), ('str', ''), None, None))",
+    "expected_digest": "a934432b911d0603",
+    "expected": "('seq', (('str', ''), ('str', '!other='), None, None))"
+  },
+  "tag_handler | curated:tagged_empty | view.unwrap()": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "d321b3b64013a983",
+    "outcome": "('seq', (('str', ''), ('str', ''), None, None))",
+    "expected_digest": "a934432b911d0603",
+    "expected": "('seq', (('str', ''), ('str', '!other='), None, None))"
+  },
+  "tag_handler | curated:tagged_empty | view[key]": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "d321b3b64013a983",
+    "outcome": "('seq', (('str', ''), ('str', ''), None, None))",
+    "expected_digest": "a934432b911d0603",
+    "expected": "('seq', (('str', ''), ('str', '!other='), None, None))"
+  },
+  "tag_handler | curated:tagged_empty | walk()": {
+    "disagreements": [
+      "D14"
+    ],
+    "digest": "6c8e7049ba0e644c",
+    "outcome": "('positioned', ((0, ('str', '')), (1, ('str', '')), (2, None), (3, None)))",
+    "expected_digest": "c13687e7ecfa643f",
+    "expected": "('positioned', ((0, ('str', '')), (1, ('str', '!other=')), (2, None), (3, None)))"
   },
   "tag_handler | curated:tagged_inside_complex_key | round_trip.node.value": {
     "disagreements": [

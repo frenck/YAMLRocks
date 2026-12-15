@@ -84,17 +84,53 @@ pub struct YamlNode {
     /// path step needs that to stay on the key node it was made from (see
     /// [`origin`](Self::origin)). A clone keeps it. The emitter never reads it.
     pub serial: u64,
-    /// For a value an edit put in the place of another: the source text of the
-    /// value it replaced, which it is written over. Any other change to this
-    /// node drops it, as the text around it no longer says what the node does.
-    /// See [`ReplacedText`].
-    pub replaced: Option<Box<ReplacedText>>,
+    /// What of the source text this node still holds after an edit, so it
+    /// can be written into a copy of that source. Any change to this node
+    /// that it cannot describe drops it, as the text around it then no longer
+    /// says what the node does. See [`SourcePlace`].
+    pub source_place: Option<Box<SourcePlace>>,
 }
 
-/// The source text of a value that an edit replaced.
+/// The place in the source of a node that an edit changed.
+#[derive(Debug, Clone)]
+pub enum SourcePlace {
+    /// A value an edit put in the place of another, written over the text of
+    /// that one.
+    Replacing(ReplacedText),
+    /// A collection that lost some of its entries, written as its own text
+    /// without theirs.
+    WithoutEntries {
+        /// Its text as it was loaded, entries included.
+        text: ReplacedText,
+        /// The entries that went, in source order.
+        removed: Vec<RemovedEntry>,
+    },
+}
+
+impl SourcePlace {
+    /// The source text the node is written over.
+    pub fn text(&self) -> &ReplacedText {
+        match self {
+            Self::Replacing(text) | Self::WithoutEntries { text, .. } => text,
+        }
+    }
+}
+
+/// An entry deleted from a collection, kept to find its lines in the source.
+#[derive(Debug, Clone)]
+pub struct RemovedEntry {
+    /// Its position among all entries the collection was loaded with.
+    pub position: usize,
+    /// Its key, in a mapping.
+    pub key: Option<YamlNode>,
+    /// Its value, or the item of a sequence.
+    pub node: YamlNode,
+}
+
+/// The source text of a node, as an edit found it.
 #[derive(Debug, Clone)]
 pub struct ReplacedText {
-    /// The old value, without its anchor and tag.
+    /// The node, without its anchor and tag.
     pub range: Range<usize>,
     /// Whether it was a block mapping or sequence with entries.
     pub is_block_collection: bool,
@@ -140,7 +176,7 @@ impl YamlNode {
             synthetic: false,
             explicit_key: false,
             serial: 0,
-            replaced: None,
+            source_place: None,
         }
     }
 
@@ -199,7 +235,51 @@ impl YamlNode {
     /// Mark this node as modified (for diff-based emission).
     pub fn mark_modified(&mut self) {
         self.comments.modified = true;
-        self.replaced = None;
+        self.source_place = None;
+    }
+
+    /// Mark this collection modified by the deletion of `removed`, whose
+    /// positions count the entries it had right before. `unedited` is its text
+    /// from then, when it was still as loaded (see [`unedited_text`]).
+    ///
+    /// [`unedited_text`]: Self::unedited_text
+    pub fn mark_entries_removed(
+        &mut self,
+        unedited: Option<ReplacedText>,
+        mut removed: Vec<RemovedEntry>,
+    ) {
+        self.comments.modified = true;
+        let earlier = match self.source_place.as_deref_mut() {
+            // A value an edit put here is written whole, whatever it lost.
+            Some(SourcePlace::Replacing(_)) => return,
+            Some(SourcePlace::WithoutEntries { removed, .. }) => removed,
+            None => {
+                let Some(text) = unedited else {
+                    return;
+                };
+                self.source_place = Some(Box::new(SourcePlace::WithoutEntries {
+                    text,
+                    removed: Vec::new(),
+                }));
+                let Some(SourcePlace::WithoutEntries { removed, .. }) =
+                    self.source_place.as_deref_mut()
+                else {
+                    unreachable!("just set");
+                };
+                removed
+            }
+        };
+
+        // Count the entries that went earlier back in.
+        for entry in &mut removed {
+            for gone in earlier.iter() {
+                if gone.position <= entry.position {
+                    entry.position += 1;
+                }
+            }
+        }
+        earlier.append(&mut removed);
+        earlier.sort_by_key(|entry| entry.position);
     }
 
     /// The source text a value taking the place of this one is written over.
@@ -207,22 +287,33 @@ impl YamlNode {
     /// by an edit, is the content of an include directive, or is a flow pair
     /// whose key has an anchor or a tag (`[!t k: v]`), which the pair's own
     /// text starts behind.
-    pub fn replaced_text(&mut self) -> Option<Box<ReplacedText>> {
+    pub fn replaced_text(&mut self) -> Option<ReplacedText> {
         if self.source.is_some() {
             return None;
         }
         if self.comments.modified {
-            return self.replaced.take();
+            return match *self.source_place.take()? {
+                SourcePlace::Replacing(text) | SourcePlace::WithoutEntries { text, .. } => {
+                    Some(text)
+                }
+            };
         }
-        if self.starts_behind_key_properties() {
+        self.unedited_text()
+    }
+
+    /// The source text of this node as it was loaded. `None` when there is
+    /// none to point at, as for [`replaced_text`](Self::replaced_text), or
+    /// when an edit changed it.
+    pub fn unedited_text(&self) -> Option<ReplacedText> {
+        if self.source.is_some() || self.comments.modified || self.starts_behind_key_properties() {
             return None;
         }
 
-        Some(Box::new(ReplacedText {
+        Some(ReplacedText {
             range: self.span.offset..self.end_offset,
             is_block_collection: self.is_filled_block_collection(),
             keeps_line_breaks: self.ends_in_kept_line_breaks(),
-        }))
+        })
     }
 
     /// Whether this is a pair in a flow sequence that starts where its key
@@ -256,8 +347,8 @@ impl YamlNode {
         let mut last = self;
         loop {
             // The text there is still that of the value an edit replaced.
-            if let Some(replaced) = &last.replaced {
-                return replaced.keeps_line_breaks;
+            if let Some(place) = &last.source_place {
+                return place.text().keeps_line_breaks;
             }
             // Its last entry may be gone, and the one left says nothing.
             if last.comments.modified {

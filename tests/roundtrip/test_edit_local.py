@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 import edits
+import reemit
 import yamlrocks
 
 REWRITTEN = pytest.mark.xfail(
@@ -75,37 +76,136 @@ def test_setting_a_comment_keeps_the_layout(source: bytes) -> None:
 
 
 @pytest.mark.parametrize(
-    ("source", "key", "expected"),
+    ("source", "path", "expected"),
     [
         pytest.param(
             b"a: 1\n\n# about b\nb: 2\n\n# about c\nc: 3\n",
-            "b",
+            ["b"],
             b"a: 1\n\n# about c\nc: 3\n",
             id="its-blank-lines-and-comments-go-along",
         ),
         pytest.param(
             b"a: [1,2]\nb: 2\nc:\n    x: 1\n",
-            "b",
+            ["b"],
             b"a: [1,2]\nc:\n    x: 1\n",
             id="the-layout-around-it-stays",
-            marks=REWRITTEN,
         ),
         pytest.param(
             b"a: 1\r\nb: 2\r\nc: 3\r\n",
-            "b",
+            ["b"],
             b"a: 1\r\nc: 3\r\n",
             id="crlf",
-            marks=REWRITTEN,
+        ),
+        pytest.param(
+            b"# top\n\na: 1\n\n\nb:  2\n",
+            ["a"],
+            b"# top\n\nb:  2\n",
+            id="first-the-blank-lines-below-go",
+        ),
+        pytest.param(
+            b"a:  1\nb: # note\n  - 1\n  - 2\nc: {x: 1}\n",
+            ["b"],
+            b"a:  1\nc: {x: 1}\n",
+            id="with-a-collection",
+        ),
+        pytest.param(
+            b"x:\n    a: 1\n    b: [1,2]\n    c: 3\ny:  1\n",
+            ["x", "b"],
+            b"x:\n    a: 1\n    c: 3\ny:  1\n",
+            id="nested",
+        ),
+        pytest.param(
+            b"- a\n-  b\n# about c\n- c\n",
+            [1],
+            b"- a\n# about c\n- c\n",
+            id="from-a-list",
+        ),
+        pytest.param(
+            b"a: |\n  x\n\nb: 2\nc:  3\n",
+            ["b"],
+            b"a: |\n  x\nc:  3\n",
+            id="below-a-block-scalar",
+        ),
+        pytest.param(
+            b"a: 1\nb: 2\nc:  3\nd: 4\n",
+            ["c"],
+            b"a: 1\nb: 2\nd: 4\n",
+            id="the-last-but-one",
         ),
     ],
 )
 def test_deleting_an_entry_keeps_the_layout(
-    source: bytes, key: str, expected: bytes
+    source: bytes, path: list[Any], expected: bytes
 ) -> None:
     """A deleted entry takes its own lines along, and no others change."""
     doc = edits.load(source)
-    del doc[key]
+    del edits.container_at(doc, tuple(path[:-1]))[path[-1]]
     assert doc.to_yaml() == expected
+
+
+def test_deleting_entries_next_to_each_other() -> None:
+    """Each takes its own lines along, from wherever the other left off."""
+    doc = edits.load(b"a: 1\n\nb: 2\n\nc:  3\nd: 4\n")
+    del doc["b"]
+    del doc["a"]
+    del doc["d"]
+    assert doc.to_yaml() == b"\nc:  3\n"
+
+
+def test_deleting_from_one_document_of_a_stream() -> None:
+    """The others are copied as they are, around it."""
+    doc = edits.load(b"a :  1\n---\nb: 2\nc :  3\nd: 4\n")
+    del doc[1]["c"]
+    assert doc.to_yaml() == b"a :  1\n---\nb: 2\nd: 4\n"
+
+
+def test_deleting_and_replacing() -> None:
+    """Both edits are written into the source."""
+    doc = edits.load(b"a :  1\nb: 2\nc :  3\nd:\n  x: 1\n  y: 2\n")
+    del doc["b"]
+    doc["c"] = 5
+    del doc["d"]["x"]
+    assert doc.to_yaml() == b"a :  1\nc :  5\nd:\n  y: 2\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "key", "expected"),
+    [
+        pytest.param(
+            b"a: |+\n  x\n\nb: 2\nc: 3\n",
+            "b",
+            {"a": "x\n\n", "c": 3},
+            id="after-a-kept-text",
+        ),
+        pytest.param(
+            b"a: |\n  x\n\n     \nb: 2\nc: 3\n",
+            "b",
+            {"a": "x\n\n   \n", "c": 3},
+            id="after-a-line-of-blanks",
+        ),
+        pytest.param(
+            b"? a\nb: 2\n: 3\n",
+            "b",
+            {"a": None, None: 3},
+            id="between-a-key-and-its-value",
+        ),
+        pytest.param(
+            b"a: x\n  y # about b\nb: 2\n",
+            "a",
+            {"b": 2},
+            id="a-comment-that-is-not-its-own",
+        ),
+    ],
+)
+def test_deleting_where_the_lines_around_would_change(
+    source: bytes, key: str, expected: dict[Any, Any]
+) -> None:
+    """The document is written from its tree then, so what is left reads the same."""
+    doc = edits.load(source)
+    del doc[key]
+    output = doc.to_yaml()
+    assert output == reemit.emit_from_tree(doc)
+    assert yamlrocks.loads(output) == expected
 
 
 @pytest.mark.parametrize(
@@ -412,12 +512,12 @@ def test_the_line_break_behind_the_old_value_stays() -> None:
     assert doc.to_yaml() == b"a: 1\nb:\n  k: 3\r\n"
 
 
-def test_blank_lines_stay_when_a_kept_text_was_deleted() -> None:
-    """What is left of the old value does not say whose they are."""
+def test_a_kept_text_takes_its_blank_lines_along() -> None:
+    """Also when it was deleted from the old value first."""
     doc = edits.load(b"b:\n  i:\n    k: |+\n      x\n\nc:  1\n")
     del doc["b"]["i"]["k"]
     doc["b"] = 5
-    assert doc.to_yaml() == b"b: 5\n\nc:  1\n"
+    assert doc.to_yaml() == b"b: 5\nc:  1\n"
 
 
 @pytest.mark.parametrize(
@@ -508,7 +608,6 @@ def test_editing_a_new_value() -> None:
         pytest.param(lambda doc: setattr(doc.node["a"], "comment", "n"), id="comment"),
         pytest.param(lambda doc: setattr(doc.node["a"], "anchor", "n"), id="anchor"),
         pytest.param(lambda doc: doc.__setitem__("n", 1), id="added-key"),
-        pytest.param(lambda doc: doc.__delitem__("c"), id="deleted-key"),
     ],
 )
 @pytest.mark.parametrize("replace_first", [True, False])

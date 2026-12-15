@@ -24,7 +24,7 @@ use super::anchors::{
 };
 use super::ast::{
     Comments, DocumentLayout, EmptyDocument, EmptyDocuments, HeadComment, IncludeSource, Included,
-    IncludedDirectory, NodeStyle, YamlNode, YamlNodeKind,
+    IncludedDirectory, NodeStyle, RemovedEntry, SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::emit;
 use super::emit::{
@@ -4300,7 +4300,7 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
     }
     keep_document_header(target, &mut new_val);
     new_val.mark_modified();
-    new_val.replaced = replaced;
+    new_val.source_place = replaced.map(|text| Box::new(SourcePlace::Replacing(text)));
     *target = new_val;
 }
 
@@ -4537,23 +4537,28 @@ fn del_child(
         Removal::Pairs(positions) => positions.first() == Some(&0),
         Removal::Item(index) => *index == 0,
     };
+    let unedited = node.unedited_text();
 
-    let removed = match (&mut node.kind, removal) {
+    let (removed, gone) = match (&mut node.kind, removal) {
         (YamlNodeKind::Mapping(pairs), Removal::Pairs(positions)) => {
             if positions.is_empty() {
                 return Err(pyo3::exceptions::PyKeyError::new_err((key
                     .clone()
                     .unbind(),)));
             }
-            remove_pairs(pairs, &positions);
-            positions
+            let entries = remove_pairs(pairs, &positions);
+            (positions, entries)
         }
         (YamlNodeKind::Sequence(items), Removal::Item(index)) => {
             if index >= items.len() {
                 return Err(index_out_of_range());
             }
-            items.remove(index);
-            vec![index]
+            let entry = RemovedEntry {
+                position: index,
+                key: None,
+                node: items.remove(index),
+            };
+            (vec![index], vec![entry])
         }
         _ => return Err(stale()),
     };
@@ -4579,11 +4584,10 @@ fn del_child(
         }
     }
 
-    // Mark the container modified so the document re-emits from the AST instead of
-    // replaying its original source bytes verbatim (those still contain the removed
-    // entry, see `to_yaml`/`nodes_modified`). Re-emission walks the pairs/items and
-    // emits each surviving node's own comments, so the rest stays comment-preserving.
-    node.mark_modified();
+    // Mark the container modified, so its source text is no longer copied as
+    // it is: that still holds the removed entries. It keeps them, to find
+    // their lines in that text (see `splice`).
+    node.mark_entries_removed(unedited, gone);
 
     if let Some(snapshot) = snapshot {
         // What the aliases referred to, read on the snapshot without the
@@ -4630,14 +4634,23 @@ fn removed_entries<'a>(container: &'a YamlNode, positions: &[usize]) -> Vec<&'a 
 /// Remove the pairs at `positions`, in ascending order, in one pass however
 /// many duplicates go. The removed pairs carry their own comments away; the
 /// surrounding pairs keep theirs.
-fn remove_pairs(pairs: &mut Vec<(YamlNode, YamlNode)>, positions: &[usize]) {
+fn remove_pairs(pairs: &mut Vec<(YamlNode, YamlNode)>, positions: &[usize]) -> Vec<RemovedEntry> {
     let mut doomed = positions.iter().peekable();
-    let mut position = 0;
-    pairs.retain(|_| {
-        let removed = doomed.next_if_eq(&&position).is_some();
-        position += 1;
-        !removed
-    });
+    let mut kept = Vec::with_capacity(pairs.len());
+    let mut removed = Vec::with_capacity(positions.len());
+    for (position, (key, node)) in std::mem::take(pairs).into_iter().enumerate() {
+        if doomed.next_if_eq(&&position).is_some() {
+            removed.push(RemovedEntry {
+                position,
+                key: Some(key),
+                node,
+            });
+        } else {
+            kept.push((key, node));
+        }
+    }
+    *pairs = kept;
+    removed
 }
 
 /// Whether the explicit key `key_node` reads as the string `<<` (an alias key

@@ -319,9 +319,10 @@ each thread its own.
 
 ## Deleting keys
 
-`del` removes a mapping key or a sequence item. The deleted entry takes its own
-comments with it, while everything around it — the document header, sibling keys,
-and their inline comments — stays untouched:
+`del` removes a mapping key or a sequence item. Its lines go, together with the
+comments and blank lines right above it. The rest of the file keeps its exact
+text: the document header, the other keys, and their comments. Comments above
+the first entry stay, as they open the mapping or the list:
 
 ```python
 import yamlrocks
@@ -880,12 +881,13 @@ Round-trip mode keeps the parts of a document that carry human intent:
   comments included, so an edit never changes how many documents the stream
   holds. Indexing, `len()`, and `to_dict()` skip them and see only the
   documents with content.
-- Everything around a value you replaced: the new value is written into a copy
-  of the source, so the rest of the file keeps its exact text and its line
-  endings. In a few places the new value cannot be written over the old one,
-  like a list as the value of an explicit `? key`, or a new `|` block scalar:
-  those rebuild the document they are in. So does any other change, like adding
-  or deleting a key or setting a comment, and any change in a file read through
+- Everything around a value you replaced or an entry you deleted: the new value
+  is written into a copy of the source, and the lines of a deleted entry are left
+  out of it, so the rest of the file keeps its exact text and its line endings.
+  In a few places that does not fit, like a list as the value of an explicit
+  `? key`, a new `|` block scalar, or an item deleted from a flow collection
+  (`[1, 2]`): those rebuild the document they are in. So does any other change,
+  like adding a key or setting a comment, and any change in a file read through
   an `!include`. Rebuilding keeps all of the above, but normalizes the
   finer layout, like the spacing inside `[1,2]`.
 - The documents of a stream you did not edit keep their source text: only the

@@ -53,7 +53,7 @@ def test_reindented_block_scalar_is_rewritten():
     """A block scalar whose source no longer sits past its moved key is rewritten."""
     doc = yamlrocks.loads("a:\n b: |\n  x\n", option=RT)
     doc["z"] = 1
-    out = doc.to_yaml()
+    out = reemit.emit_from_tree(doc)
     assert out == b"a:\n  b: |\n    x\nz: 1\n"
     assert yamlrocks.loads(out) == {"a": {"b": "x\n"}, "z": 1}
 
@@ -62,7 +62,7 @@ def test_reindented_indentation_indicator_is_recounted():
     """A moved block scalar with ``|1`` gets the indicator its new parent needs."""
     doc = yamlrocks.loads("a:\n b: |1\n   x\n", option=RT)
     doc["z"] = 1
-    out = doc.to_yaml()
+    out = reemit.emit_from_tree(doc)
     assert out == b"a:\n  b: |2\n     x\nz: 1\n"
     assert yamlrocks.loads(out) == {"a": {"b": " x\n"}, "z": 1}
 
@@ -72,7 +72,7 @@ def test_unmodified_block_scalar_replays_where_it_still_fits():
     src = "a:\n b: >\n   folded\n   text\n"
     doc = yamlrocks.loads(src, option=RT)
     doc["z"] = 1
-    assert doc.to_yaml() == b"a:\n  b: >\n   folded\n   text\nz: 1\n"
+    assert reemit.emit_from_tree(doc) == b"a:\n  b: >\n   folded\n   text\nz: 1\n"
 
 
 @pytest.mark.parametrize("case", ["K527", "93WF", "TS54", "F6MC"])
@@ -260,8 +260,9 @@ def test_reemitted_block_scalars_read_back(style: str):
             unrelated_edit(doc)
             edited = yamlrocks.loads(src)
             unrelated_edit(edited)
-            out = reemit.emit_both_ways(doc)
-            assert yamlrocks.loads(out) == edited, (value, src, out)
+            # An added key is written into the source, and the rest stays.
+            for out in (doc.to_yaml(), reemit.emit_from_tree(doc)):
+                assert yamlrocks.loads(out) == edited, (value, src, out)
 
             if path is None:
                 continue

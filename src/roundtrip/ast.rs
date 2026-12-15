@@ -105,13 +105,17 @@ pub enum SourcePlace {
         /// The entries that went, in source order.
         removed: RemovedEntries,
     },
+    /// The key of an entry an edit added to a mapping, which has no text in
+    /// the source to write it over: it is written below the entry before it.
+    Added,
 }
 
 impl SourcePlace {
-    /// The source text the node is written over.
-    pub fn text(&self) -> &ReplacedText {
+    /// The source text the node is written over. `None` for an added key.
+    pub fn text(&self) -> Option<&ReplacedText> {
         match self {
-            Self::Replacing(text) | Self::WithoutEntries { text, .. } => text,
+            Self::Replacing(text) | Self::WithoutEntries { text, .. } => Some(text),
+            Self::Added => None,
         }
     }
 }
@@ -309,7 +313,7 @@ impl YamlNode {
 
         let earlier = match self.source_place.as_deref_mut() {
             // A value an edit put here is written whole, whatever it lost.
-            Some(SourcePlace::Replacing(_)) => return,
+            Some(SourcePlace::Replacing(_) | SourcePlace::Added) => return,
             Some(SourcePlace::WithoutEntries { removed, .. }) => removed,
             None => {
                 let Some(text) = unedited else {
@@ -354,6 +358,7 @@ impl YamlNode {
                 SourcePlace::Replacing(text) | SourcePlace::WithoutEntries { text, .. } => {
                     Some(text)
                 }
+                SourcePlace::Added => None,
             };
         }
         self.unedited_text()
@@ -406,7 +411,7 @@ impl YamlNode {
         loop {
             // The text there is still that of the value an edit replaced.
             if let Some(place) = &last.source_place {
-                return place.text().keeps_line_breaks;
+                return place.text().is_some_and(|text| text.keeps_line_breaks);
             }
             // Its last entry may be gone, and the one left says nothing.
             if last.comments.modified {

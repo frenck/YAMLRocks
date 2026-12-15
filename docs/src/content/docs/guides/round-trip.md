@@ -317,6 +317,42 @@ time. Guard a document that threads share and write to with a lock, or give
 each thread its own.
 :::
 
+## Adding keys
+
+Assigning a key the mapping does not have yet adds it, below its last entry and
+in the column of its other keys. In a block mapping, only the new lines are new:
+the rest of the file keeps its exact text. A few places rebuild the document
+instead, like a key added to a flow mapping (`{a: 1}`), or below an explicit
+`? key` or a `|+` text; see
+[what is preserved](#what-is-preserved-and-one-thing-that-normalizes). A new
+mapping or list is laid out the way the file
+lays out its own, as far as the first ones in it show: as far indented, and
+with the dashes of a list in the column of its key or a step in:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"server:\n    host: localhost   # keep me\n    ports:\n        - 80\n",
+    option=yamlrocks.OPT_ROUND_TRIP,
+)
+
+doc["server"]["tls"] = {"cert": "/etc/cert.pem", "protocols": ["TLSv1.3"]}
+
+print(doc.to_yaml().decode())
+# server:
+#     host: localhost   # keep me
+#     ports:
+#         - 80
+#     tls:
+#         cert: /etc/cert.pem
+#         protocols:
+#             - TLSv1.3
+```
+
+A file with no nested mapping or list to go by gets two spaces, and dashes in
+the column of their key.
+
 ## Deleting keys
 
 `del` removes a mapping key or a sequence item. Its lines go, together with the
@@ -881,15 +917,15 @@ Round-trip mode keeps the parts of a document that carry human intent:
   comments included, so an edit never changes how many documents the stream
   holds. Indexing, `len()`, and `to_dict()` skip them and see only the
   documents with content.
-- Everything around a value you replaced or an entry you deleted: the new value
-  is written into a copy of the source, and the lines of a deleted entry are left
-  out of it, so the rest of the file keeps its exact text and its line endings.
-  In a few places that does not fit, like a list as the value of an explicit
-  `? key`, a new `|` block scalar, or an item deleted from a flow collection
-  (`[1, 2]`): those rebuild the document they are in. So does any other change,
-  like adding a key or setting a comment, and any change in a file read through
-  an `!include`. Rebuilding keeps all of the above, but normalizes the
-  finer layout, like the spacing inside `[1,2]`.
+- Everything around a value you replaced, a key you added, or an entry you
+  deleted: the new value or key is written into a copy of the source, and the
+  lines of a deleted entry are left out of it, so the rest of the file keeps its
+  exact text and its line endings. In a few places that does not fit, like a
+  list as the value of an explicit `? key`, a new `|` block scalar, or a key
+  added to or an item deleted from a flow collection (`[1, 2]`): those rebuild
+  the document they are in. So does any other change, like setting a comment,
+  and any change in a file read through an `!include`. Rebuilding keeps all of
+  the above, but normalizes the finer layout, like the spacing inside `[1,2]`.
 - The documents of a stream you did not edit keep their source text: only the
   ones you changed are rebuilt. Deleting a document rebuilds the whole stream.
   So does a change that rebuilds a document in a stream with `\r\n` or `\r`

@@ -331,6 +331,143 @@ def test_deleting_where_the_lines_around_would_change(
     assert yamlrocks.loads(output) == expected
 
 
+@pytest.mark.parametrize("source", [*LAYOUTS, *UNUSUAL_LAYOUTS])
+def test_adding_a_key_to_any_layout(source: bytes) -> None:
+    """The new key is one new line, and every other line stays as it was."""
+    doc = edits.load(source)
+    doc["new"] = 5
+    output = doc.to_yaml()
+
+    line_break = b"\r\n" if b"\r\n" in source else b"\n"
+    if not source.endswith(line_break):
+        assert output == source + line_break + b"new: 5"
+        return
+    added = b"new: 5" + line_break
+    assert (line_break + output).count(line_break + added) == 1
+    assert output.replace(added, b"", 1) == source
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"a:\n    x: 1\nb:\n    - 1\n",
+            b"n:\n    k:\n        - 1\n        - z: 2\n",
+            id="four-spaces-and-indented-lists",
+        ),
+        pytest.param(
+            b"a:\n  x: 1\nb:\n- 1\n",
+            b"n:\n  k:\n  - 1\n  - z: 2\n",
+            id="dashes-in-the-column-of-their-key",
+        ),
+        pytest.param(
+            b"a:\n   x: 1\nb:\n - 1\n",
+            b"n:\n   k:\n    - 1\n    - z: 2\n",
+            id="odd-steps",
+        ),
+        pytest.param(
+            b"a: 1\nb: [1]\n",
+            b"n:\n  k:\n  - 1\n  - z: 2\n",
+            id="nothing-to-go-by",
+        ),
+        pytest.param(
+            b"a:\n    nested:\n        - 1\nb:\n- 2\n",
+            b"n:\n    k:\n        - 1\n        - z: 2\n",
+            id="the-first-in-source-order",
+        ),
+        pytest.param(
+            b"&a k:\n    x: 1\nb:\n    - 1\n",
+            b"n:\n    k:\n        - 1\n        - z: 2\n",
+            id="past-an-anchored-key",
+        ),
+        pytest.param(
+            b"a: !t\n    - 1\nb:\n    c:\n            - 2\n",
+            b"n:\n    k:\n        - 1\n        - z: 2\n",
+            id="the-first-ones-count",
+        ),
+    ],
+)
+def test_a_new_collection_is_laid_out_like_the_file(
+    source: bytes, expected: bytes
+) -> None:
+    """Its indentation and the column of its dashes follow the first ones in the file."""
+    doc = edits.load(source)
+    doc["n"] = {"k": [1, {"z": 2}]}
+    assert doc.to_yaml() == source + expected
+    # Rebuilt from the tree, it is laid out the same way.
+    assert reemit.emit_from_tree(doc).endswith(expected)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"s: &s |+\n  x\n\nz: 0", id="no-final-line-break"),
+        pytest.param(b"s: &s |+\n  x\n\nz: 0\n\n# tail\n", id="blank-line-below"),
+        pytest.param(b"s: &s |+\n  x\n\nz: 0\n\n", id="blank-line-at-the-end"),
+    ],
+)
+def test_adding_a_kept_text(source: bytes) -> None:
+    """A new text that keeps its line breaks gets none more, and loses none."""
+    doc = edits.load(source)
+    doc["new"] = 0
+    doc.node["new"].make_alias("s")
+    doc.node["new"].detach()
+    assert yamlrocks.loads(doc.to_yaml()) == {"s": "x\n\n", "z": 0, "new": "x\n\n"}
+
+
+@pytest.mark.parametrize("item", [b"k: ", b"- "])
+@pytest.mark.parametrize("second", [False, True])
+def test_adding_a_kept_text_with_crlf(item: bytes, second: bool) -> None:
+    """A `\\r\\n` text copied from the source keeps its own line breaks, no more."""
+    doc = edits.load(b"s: &s\r\n  " + item + b"|+\r\n    x\r\n\r\nz: 0\r\n")
+    doc["n"] = 0
+    doc.node["n"].make_alias("s")
+    doc.node["n"].detach()
+    if second:
+        doc["m"] = 1
+    output = doc.to_yaml()
+    assert reemit.data_of(output) == reemit.data_of(reemit.emit_from_tree(doc))
+    assert b"\r\r" not in output
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"s: &s |\n  x\nz: 0\n    # note\n", id="comment-below"),
+        pytest.param(b"s: &s\n  k: |\n    x\nz: 0\n      # note\n", id="nested"),
+    ],
+)
+def test_adding_a_block_text_above_a_comment(source: bytes) -> None:
+    """An indented comment below the new text stays a comment."""
+    doc = edits.load(source)
+    doc["n"] = 0
+    doc.node["n"].make_alias("s")
+    doc.node["n"].detach()
+    output = doc.to_yaml()
+    assert yamlrocks.loads(output)["n"] == yamlrocks.loads(source)["s"]
+
+
+def test_adding_below_a_kept_text_without_its_line_break() -> None:
+    """A copy of a `|+` text that ended its file gets no line break added."""
+    doc = edits.load(b"a: 1\ns: &s\n  k: |+\n    x")
+    doc["n"] = 0
+    doc.node["n"].make_alias("s")
+    doc.node["n"].detach()
+    del doc["s"]
+    doc["m"] = 1
+    assert yamlrocks.loads(doc.to_yaml()) == {"a": 1, "n": {"k": "x"}, "m": 1}
+
+
+def test_adding_next_to_other_edits() -> None:
+    """Each edit is written into the source, around the others."""
+    doc = edits.load(b"a :  1\nb: 2\nc :  3\nd: 4\n")
+    doc["a"] = 5
+    del doc["d"]
+    doc["n"] = 1
+    doc["m"] = [1, 2]
+    assert doc.to_yaml() == b"a :  5\nb: 2\nc :  3\nn: 1\nm:\n- 1\n- 2\n"
+
+
 @pytest.mark.parametrize(
     ("source", "path", "expected"),
     [
@@ -345,14 +482,12 @@ def test_deleting_where_the_lines_around_would_change(
             ["a"],
             b"a:\n    x: 1\n    new: 5\nb: [1,2]\n",
             id="in-the-column-of-its-neighbours",
-            marks=REWRITTEN,
         ),
         pytest.param(
             b"a: 1\r\n",
             [],
             b"a: 1\r\nnew: 5\r\n",
             id="crlf",
-            marks=REWRITTEN,
         ),
     ],
 )
@@ -730,7 +865,6 @@ def test_editing_a_new_value() -> None:
     [
         pytest.param(lambda doc: setattr(doc.node["a"], "comment", "n"), id="comment"),
         pytest.param(lambda doc: setattr(doc.node["a"], "anchor", "n"), id="anchor"),
-        pytest.param(lambda doc: doc.__setitem__("n", 1), id="added-key"),
     ],
 )
 @pytest.mark.parametrize("replace_first", [True, False])

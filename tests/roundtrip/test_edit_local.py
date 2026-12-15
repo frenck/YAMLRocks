@@ -10,12 +10,15 @@ runs on every file: each has to notice a change outside the edited entry.
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 import edits
+import reemit
 import yamlrocks
 
 REWRITTEN = pytest.mark.xfail(
@@ -75,37 +78,257 @@ def test_setting_a_comment_keeps_the_layout(source: bytes) -> None:
 
 
 @pytest.mark.parametrize(
-    ("source", "key", "expected"),
+    ("source", "path", "expected"),
     [
         pytest.param(
             b"a: 1\n\n# about b\nb: 2\n\n# about c\nc: 3\n",
-            "b",
+            ["b"],
             b"a: 1\n\n# about c\nc: 3\n",
             id="its-blank-lines-and-comments-go-along",
         ),
         pytest.param(
             b"a: [1,2]\nb: 2\nc:\n    x: 1\n",
-            "b",
+            ["b"],
             b"a: [1,2]\nc:\n    x: 1\n",
             id="the-layout-around-it-stays",
-            marks=REWRITTEN,
         ),
         pytest.param(
             b"a: 1\r\nb: 2\r\nc: 3\r\n",
-            "b",
+            ["b"],
             b"a: 1\r\nc: 3\r\n",
             id="crlf",
-            marks=REWRITTEN,
+        ),
+        pytest.param(
+            b"# top\n\na: 1\n\n\nb:  2\n",
+            ["a"],
+            b"# top\n\nb:  2\n",
+            id="first-the-blank-lines-below-go",
+        ),
+        pytest.param(
+            b"a:  1\nb: # note\n  - 1\n  - 2\nc: {x: 1}\n",
+            ["b"],
+            b"a:  1\nc: {x: 1}\n",
+            id="with-a-collection",
+        ),
+        pytest.param(
+            b"x:\n    a: 1\n    b: [1,2]\n    c: 3\ny:  1\n",
+            ["x", "b"],
+            b"x:\n    a: 1\n    c: 3\ny:  1\n",
+            id="nested",
+        ),
+        pytest.param(
+            b"- a\n-  b\n# about c\n- c\n",
+            [1],
+            b"- a\n# about c\n- c\n",
+            id="from-a-list",
+        ),
+        pytest.param(
+            b"a: |\n  x\n\nb: 2\nc:  3\n",
+            ["b"],
+            b"a: |\n  x\nc:  3\n",
+            id="below-a-block-scalar",
+        ),
+        pytest.param(
+            b"a: 1\nb: 2\nc:  3\nd: 4\n",
+            ["c"],
+            b"a: 1\nb: 2\nd: 4\n",
+            id="the-last-but-one",
         ),
     ],
 )
 def test_deleting_an_entry_keeps_the_layout(
-    source: bytes, key: str, expected: bytes
+    source: bytes, path: list[Any], expected: bytes
 ) -> None:
     """A deleted entry takes its own lines along, and no others change."""
     doc = edits.load(source)
-    del doc[key]
+    del edits.container_at(doc, tuple(path[:-1]))[path[-1]]
     assert doc.to_yaml() == expected
+
+
+def test_deleting_entries_next_to_each_other() -> None:
+    """Each takes its own lines along, from wherever the other left off."""
+    doc = edits.load(b"a: 1\n\nb: 2\n\nc:  3\nd: 4\n")
+    del doc["b"]
+    del doc["a"]
+    del doc["d"]
+    assert doc.to_yaml() == b"\nc:  3\n"
+
+
+def test_deleting_from_one_document_of_a_stream() -> None:
+    """The others are copied as they are, around it."""
+    doc = edits.load(b"a :  1\n---\nb: 2\nc :  3\nd: 4\n")
+    del doc[1]["c"]
+    assert doc.to_yaml() == b"a :  1\n---\nb: 2\nd: 4\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"a: |\n  x\nb: 2\nc: 3\n    ",
+            {"a": "x\n"},
+            id="block-text-above-blanks-the-file-ends-in",
+        ),
+        pytest.param(
+            b"a: |\n  x\nb: 2\nc: 3\n    \nd: 4\n",
+            {"a": "x\n", "d": 4},
+            id="block-text-above-a-line-of-blanks",
+        ),
+    ],
+)
+def test_deleting_entries_below_a_block_text(
+    source: bytes, expected: dict[str, Any]
+) -> None:
+    """The text keeps its value, whichever of the entries below it goes first."""
+    for first, second in (("b", "c"), ("c", "b")):
+        doc = edits.load(source)
+        del doc[first]
+        del doc[second]
+        output = doc.to_yaml()
+        assert yamlrocks.loads(output) == expected, output
+
+
+def test_deleting_a_replaced_value_keeps_the_comments_of_others() -> None:
+    """A comment in the text it replaced can belong to the entry below."""
+    doc = edits.load(b"a: [x\n    y # keep\n  ]\nb: 2\n")
+    doc["a"] = 1
+    del doc["a"]
+    assert doc.to_yaml() == reemit.emit_from_tree(doc) == b"# keep\nb: 2\n"
+
+
+def test_deleting_and_replacing() -> None:
+    """Both edits are written into the source."""
+    doc = edits.load(b"a :  1\nb: 2\nc :  3\nd:\n  x: 1\n  y: 2\n")
+    del doc["b"]
+    doc["c"] = 5
+    del doc["d"]["x"]
+    assert doc.to_yaml() == b"a :  1\nc :  5\nd:\n  y: 2\n"
+
+
+# Each level deletes the entry that holds the level below, after that one lost
+# an entry of its own, so every collection keeps the one below in its deleted
+# entries, 990 deep. The alias makes every delete copy the document first.
+_DELETED_INSIDE_OUT = """
+import threading, yamlrocks
+depth = 990
+lines = ["a: &a 1", "b: *a", "r:"]
+for level in range(1, depth + 1):
+    lines += ["  " * level + "x: 1", "  " * level + "k:"]
+lines += ["  " * (depth + 1) + "x: 1", "  " * (depth + 1) + "y: 2"]
+source = "\\n".join(lines) + "\\n"
+# An exception in a thread does not fail the process, so the worker reports
+# that it got to the end, and only then is the run OK.
+finished = []
+def work():
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    views = [doc["r"]]
+    for _ in range(depth):
+        views.append(views[-1]["k"])
+    del views[-1]["y"]
+    for view in reversed(views[:-1]):
+        del view["k"]
+    assert doc.to_yaml() == b"a: &a 1\\nb: *a\\nr:\\n  x: 1\\n"
+    finished.append(True)
+threading.stack_size(256 * 1024)
+thread = threading.Thread(target=work)
+thread.start()
+thread.join()
+print("OK" if finished else "FAILED")
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
+def test_deleting_inside_out_on_a_small_stack() -> None:
+    """Deleted entries that hold deleted entries copy and free on a 256 KB stack."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _DELETED_INSIDE_OUT], capture_output=True, timeout=60
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK"
+
+
+# A value of about a megabyte, added and deleted again and again. Kept as a
+# deleted entry each time, it would take hundreds of megabytes.
+_ADDED_AND_DELETED = """
+import resource, yamlrocks
+doc = yamlrocks.loads(b"a :  1\\nb: 2\\n", option=yamlrocks.OPT_ROUND_TRIP)
+def peak():
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+doc["tmp"] = list(range(20000))
+del doc["tmp"]
+before = peak()
+for _ in range(200):
+    doc["tmp"] = list(range(20000))
+    del doc["tmp"]
+print(peak() - before)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX resource usage")
+def test_an_added_entry_is_not_kept_once_deleted() -> None:
+    """It has no lines in the source to take out, so nothing holds on to it."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _ADDED_AND_DELETED], capture_output=True, timeout=60
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    # ru_maxrss counts kilobytes on Linux and bytes on macOS.
+    grown = int(proc.stdout) // (1024 if sys.platform == "darwin" else 1)
+    assert grown < 50_000, f"grew {grown} KB"
+
+
+def test_deleting_an_added_entry() -> None:
+    """The document is written from its tree, as after adding it."""
+    doc = edits.load(b"a :  1\nb: 2\nc: 3\n")
+    del doc["c"]
+    doc["t"] = 1
+    del doc["t"]
+    assert doc.to_yaml() == reemit.emit_from_tree(doc) == b"a:  1\nb: 2\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "key", "expected"),
+    [
+        pytest.param(
+            b"a: |+\n  x\n\nb: 2\nc: 3\n",
+            "b",
+            {"a": "x\n\n", "c": 3},
+            id="after-a-kept-text",
+        ),
+        pytest.param(
+            b"a: |\n  x\n\n     \nb: 2\nc: 3\n",
+            "b",
+            {"a": "x\n\n   \n", "c": 3},
+            id="after-a-line-of-blanks",
+        ),
+        pytest.param(
+            b'a: |\n  x\nb: "2"\n    ',
+            "b",
+            {"a": "x\n"},
+            id="after-blanks-the-file-ends-in",
+        ),
+        pytest.param(
+            b"? a\nb: 2\n: 3\n",
+            "b",
+            {"a": None, None: 3},
+            id="between-a-key-and-its-value",
+        ),
+        pytest.param(
+            b"a: x\n  y # about b\nb: 2\n",
+            "a",
+            {"b": 2},
+            id="a-comment-that-is-not-its-own",
+        ),
+    ],
+)
+def test_deleting_where_the_lines_around_would_change(
+    source: bytes, key: str, expected: dict[Any, Any]
+) -> None:
+    """The document is written from its tree then, so what is left reads the same."""
+    doc = edits.load(source)
+    del doc[key]
+    output = doc.to_yaml()
+    assert output == reemit.emit_from_tree(doc)
+    assert yamlrocks.loads(output) == expected
 
 
 @pytest.mark.parametrize(
@@ -412,12 +635,12 @@ def test_the_line_break_behind_the_old_value_stays() -> None:
     assert doc.to_yaml() == b"a: 1\nb:\n  k: 3\r\n"
 
 
-def test_blank_lines_stay_when_a_kept_text_was_deleted() -> None:
-    """What is left of the old value does not say whose they are."""
+def test_a_kept_text_takes_its_blank_lines_along() -> None:
+    """Also when it was deleted from the old value first."""
     doc = edits.load(b"b:\n  i:\n    k: |+\n      x\n\nc:  1\n")
     del doc["b"]["i"]["k"]
     doc["b"] = 5
-    assert doc.to_yaml() == b"b: 5\n\nc:  1\n"
+    assert doc.to_yaml() == b"b: 5\nc:  1\n"
 
 
 @pytest.mark.parametrize(
@@ -508,7 +731,6 @@ def test_editing_a_new_value() -> None:
         pytest.param(lambda doc: setattr(doc.node["a"], "comment", "n"), id="comment"),
         pytest.param(lambda doc: setattr(doc.node["a"], "anchor", "n"), id="anchor"),
         pytest.param(lambda doc: doc.__setitem__("n", 1), id="added-key"),
-        pytest.param(lambda doc: doc.__delitem__("c"), id="deleted-key"),
     ],
 )
 @pytest.mark.parametrize("replace_first", [True, False])

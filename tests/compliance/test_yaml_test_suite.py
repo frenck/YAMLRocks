@@ -371,6 +371,42 @@ def test_valid_case_survives_a_replaced_value(case_id):
         )
 
 
+@pytest.mark.parametrize("case_id", VALID_IDS)
+def test_valid_case_survives_a_deleted_entry(case_id):
+    """Deleting any one entry reads back as it does when the whole tree is rendered.
+
+    The lines of the entry are left out of a copy of the source, so each odd
+    layout in the suite is a place where what is left could read as something
+    else.
+    """
+    inp = case_bytes(case_id)
+
+    def load() -> list[yamlrocks.YAMLRocksDocument]:
+        """The stream as one document, and each of its documents on its own."""
+        option = yamlrocks.OPT_ROUND_TRIP
+        return [
+            yamlrocks.loads(inp, option=option),
+            *yamlrocks.loads_all(inp, option=option),
+        ]
+
+    places = [
+        (at, path) for at, doc in enumerate(load()) for path, _ in doc.walk() if path
+    ]
+    for at, path in places:
+        doc = load()[at]
+        try:
+            del edits.container_at(doc, path[:-1])[path[-1]]
+        except (ValueError, KeyError, TypeError):
+            # An anchor an alias still refers to, a key read through a merge
+            # key, or a key that does not survive the trip into Python.
+            continue
+
+        output, from_tree = doc.to_yaml(), reemit.emit_from_tree(doc)
+        assert reemit.data_of(output) == reemit.data_of(from_tree), (
+            f"{case_id}: deleting {path} wrote {output!r}"
+        )
+
+
 def test_reemit_lists_name_valid_cases():
     """The re-emit baseline and expected failures name valid cases, sorted."""
     entries = REEMIT_BASELINE.read_text(encoding="utf-8").splitlines()

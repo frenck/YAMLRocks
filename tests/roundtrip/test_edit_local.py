@@ -430,6 +430,23 @@ def test_adding_a_kept_text_with_crlf(item: bytes, second: bool) -> None:
     assert b"\r\r" not in output
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"s: &s |\n  x\nz: 0\n    # note\n", id="comment-below"),
+        pytest.param(b"s: &s\n  k: |\n    x\nz: 0\n      # note\n", id="nested"),
+    ],
+)
+def test_adding_a_block_text_above_a_comment(source: bytes) -> None:
+    """An indented comment below the new text stays a comment."""
+    doc = edits.load(source)
+    doc["n"] = 0
+    doc.node["n"].make_alias("s")
+    doc.node["n"].detach()
+    output = doc.to_yaml()
+    assert yamlrocks.loads(output)["n"] == yamlrocks.loads(source)["s"]
+
+
 def test_adding_below_a_kept_text_without_its_line_break() -> None:
     """A copy of a `|+` text that ended its file gets no line break added."""
     doc = edits.load(b"a: 1\ns: &s\n  k: |+\n    x")

@@ -323,6 +323,17 @@ impl Splicer<'_> {
             at
         };
 
+        // An indented comment line below a new block scalar would read as
+        // more of its text.
+        let next_line = source[at..]
+            .split(['\n', '\r'])
+            .find(|line| !line.trim().is_empty());
+        if may_end_in_block_scalar(entry.node)
+            && next_line.is_some_and(|line| line.trim_start().starts_with('#'))
+        {
+            return None;
+        }
+
         self.copy_up_to(at)?;
 
         // A file can end without a line break: the new entry then comes on a

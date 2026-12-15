@@ -371,6 +371,11 @@ def test_adding_a_key_to_any_layout(source: bytes) -> None:
             id="nothing-to-go-by",
         ),
         pytest.param(
+            b"a:\n    nested:\n        - 1\nb:\n- 2\n",
+            b"n:\n    k:\n        - 1\n        - z: 2\n",
+            id="the-first-in-source-order",
+        ),
+        pytest.param(
             b"a: !t\n    - 1\nb:\n    c:\n            - 2\n",
             b"n:\n    k:\n        - 1\n        - z: 2\n",
             id="the-first-ones-count",
@@ -386,6 +391,15 @@ def test_a_new_collection_is_laid_out_like_the_file(
     assert doc.to_yaml() == source + expected
     # Rebuilt from the tree, it is laid out the same way.
     assert reemit.emit_from_tree(doc).endswith(expected)
+
+
+def test_adding_a_kept_text_at_the_end_of_a_file() -> None:
+    """A file without a final line break would cost the new text its last one."""
+    doc = edits.load(b"s: &s |+\n  x\n\nz: 0")
+    doc["new"] = 0
+    doc.node["new"].make_alias("s")
+    doc.node["new"].detach()
+    assert yamlrocks.loads(doc.to_yaml()) == {"s": "x\n\n", "z": 0, "new": "x\n\n"}
 
 
 def test_adding_next_to_other_edits() -> None:

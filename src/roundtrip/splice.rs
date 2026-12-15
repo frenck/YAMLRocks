@@ -315,6 +315,11 @@ impl Splicer<'_> {
         // A file can end without a line break: the new entry then comes on a
         // line of its own, which ends the file the same way.
         let ends_without_break = at == source.len() && !source.ends_with(['\n', '\r']);
+        // Without its last line break, a block scalar that reads the line
+        // breaks behind it as its own would lose one.
+        if ends_without_break && reads_on_behind_it(entry.node) {
+            return None;
+        }
         if ends_without_break && !self.output.ends_with(b"\n") && !self.output.ends_with(b"\r") {
             self.output.extend_from_slice(self.line_break.as_bytes());
         }

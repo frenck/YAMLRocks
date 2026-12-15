@@ -26,9 +26,12 @@ impl Layout {
     pub fn of(roots: &[YamlNode]) -> Self {
         let mut layout = Self::default();
 
-        // Walked with a stack of its own, as the depth is the input's.
-        let mut pending: Vec<&YamlNode> = roots.iter().rev().collect();
-        while let Some(node) = pending.pop() {
+        // Walked with a stack of its own, as the depth is the input's. Each
+        // node comes with the key it is the value of, and is learned from as
+        // it is reached, so the first example in source order counts.
+        let mut pending: Vec<(Option<&YamlNode>, &YamlNode)> =
+            roots.iter().rev().map(|root| (None, root)).collect();
+        while let Some((key, node)) = pending.pop() {
             if layout.step.is_some() && layout.sequence_offset.is_some() {
                 break;
             }
@@ -36,28 +39,27 @@ impl Layout {
             if node.serial != 0 || node.source.is_some() || node.style != NodeStyle::Block {
                 continue;
             }
+            if let Some(key) = key {
+                layout.learn_from(key, node);
+            }
 
             match &node.kind {
                 YamlNodeKind::Mapping(pairs) => {
-                    for (key, value) in pairs {
-                        layout.learn_from(key, value);
-                    }
-                    pending.extend(pairs.iter().rev().map(|(_, value)| value));
+                    pending.extend(pairs.iter().rev().map(|(key, value)| (Some(key), value)));
                 }
-                YamlNodeKind::Sequence(items) => pending.extend(items.iter().rev()),
+                YamlNodeKind::Sequence(items) => {
+                    pending.extend(items.iter().rev().map(|item| (None, item)));
+                }
                 _ => {}
             }
         }
         layout
     }
 
-    /// Take what the entry `key: value` shows, if it is the first of its kind.
+    /// Take what the entry `key: value`, a loaded block collection, shows, if
+    /// it is the first of its kind.
     fn learn_from(&mut self, key: &YamlNode, value: &YamlNode) {
-        let is_loaded_block = value.serial == 0
-            && value.source.is_none()
-            && value.style == NodeStyle::Block
-            && !key.explicit_key;
-        if !is_loaded_block {
+        if key.explicit_key {
             return;
         }
 

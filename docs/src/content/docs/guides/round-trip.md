@@ -320,8 +320,12 @@ each thread its own.
 ## Adding keys
 
 Assigning a key the mapping does not have yet adds it, below its last entry and
-in the column of its other keys. Only the new lines are new: the rest of the
-file keeps its exact text. A new mapping or list is laid out the way the file
+in the column of its other keys. In a block mapping, only the new lines are new:
+the rest of the file keeps its exact text. A few places rebuild the document
+instead, like a key added to a flow mapping (`{a: 1}`), or below an explicit
+`? key` or a `|+` text; see
+[what is preserved](#what-is-preserved-and-one-thing-that-normalizes). A new
+mapping or list is laid out the way the file
 lays out its own, as far as the first ones in it show: as far indented, and
 with the dashes of a list in the column of its key or a step in:
 

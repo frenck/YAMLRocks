@@ -47,6 +47,7 @@ pub fn replace_in_source(
         output: Vec::with_capacity(source.len()),
         copied: 0,
         skipped_last: false,
+        blank_lines_found: None,
     };
     for root in nodes {
         // A replaced root has no entry around it to be written in.
@@ -114,6 +115,22 @@ struct Splicer<'a> {
     copied: usize,
     /// Whether the last thing done was leaving out the lines of an entry.
     skipped_last: bool,
+    /// The blank lines found last below an offset, so the new entries written
+    /// there one after the other do not each read them again (see
+    /// [`Splicer::blank_lines_below`]).
+    blank_lines_found: Option<BlankLines>,
+}
+
+/// The blank lines below an offset of the source.
+#[derive(Clone, Copy)]
+struct BlankLines {
+    /// The offset they are below.
+    at: usize,
+    /// Where they end: at the end of the source, for blanks it ends in
+    /// without a line break.
+    end: usize,
+    /// Whether one of them has spaces or tabs on it.
+    has_blanks: bool,
 }
 
 impl Splicer<'_> {
@@ -294,18 +311,12 @@ impl Splicer<'_> {
         // A line of only blanks below a block scalar can be text of its own,
         // that of the entry above or of the new one. The new lines go below
         // those, so the lines of the scalar above stay together.
-        let mut below_end = at + blank_lines_at(source, at);
-        if source[below_end..].trim_matches([' ', '\t']).is_empty() {
-            below_end = source.len();
-        }
-        let has_blanks = source[at..below_end]
-            .split(['\n', '\r'])
-            .any(|line| !line.is_empty() && line.trim().is_empty());
+        let below = self.blank_lines_below(at);
         let ends_in_block_scalar = kept_before
             .is_some_and(|kept| may_end_in_block_scalar(kept.node))
             || may_end_in_block_scalar(entry.node);
-        let at = if has_blanks && ends_in_block_scalar {
-            below_end
+        let at = if below.has_blanks && ends_in_block_scalar {
+            below.end
         } else {
             at
         };
@@ -876,6 +887,30 @@ impl Splicer<'_> {
             self.output.pop();
         }
         (!matches!(self.output.last(), None | Some(b'\n' | b'\r'))).then_some(())
+    }
+
+    /// The blank lines below `at`. Read once for the new entries written
+    /// there one after the other.
+    fn blank_lines_below(&mut self, at: usize) -> BlankLines {
+        if let Some(found) = self.blank_lines_found.filter(|found| found.at == at) {
+            return found;
+        }
+
+        let source = self.source;
+        let mut end = at + blank_lines_at(source, at);
+        if source[end..].trim_matches([' ', '\t']).is_empty() {
+            end = source.len();
+        }
+        let has_blanks = source[at..end]
+            .split(['\n', '\r'])
+            .any(|line| !line.is_empty() && line.trim().is_empty());
+        let found = BlankLines {
+            at,
+            end,
+            has_blanks,
+        };
+        self.blank_lines_found = Some(found);
+        found
     }
 
     /// How the documents lay out their block collections, which a new one

@@ -324,14 +324,15 @@ impl Splicer<'_> {
         };
 
         // An indented comment line below a new block scalar would read as
-        // more of its text.
-        let next_line = source[at..]
-            .split(['\n', '\r'])
-            .find(|line| !line.trim().is_empty());
-        if may_end_in_block_scalar(entry.node)
-            && next_line.is_some_and(|line| line.trim_start().starts_with('#'))
-        {
-            return None;
+        // more of its text. The lines up to `below.end` are blank, so the
+        // search starts there.
+        if may_end_in_block_scalar(entry.node) {
+            let next_line = source[below.end..]
+                .split(['\n', '\r'])
+                .find(|line| !line.trim().is_empty());
+            if next_line.is_some_and(|line| line.trim_start().starts_with('#')) {
+                return None;
+            }
         }
 
         self.copy_up_to(at)?;

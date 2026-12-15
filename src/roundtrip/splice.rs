@@ -311,11 +311,13 @@ impl Splicer<'_> {
         // A line of only blanks below a block scalar can be text of its own,
         // that of the entry above or of the new one. The new lines go below
         // those, so the lines of the scalar above stay together.
+        // A new text that reads the line breaks behind it as its own would
+        // take any blank line below it along: it goes below them all then.
         let below = self.blank_lines_below(at);
         let ends_in_block_scalar = kept_before
             .is_some_and(|kept| may_end_in_block_scalar(kept.node))
             || may_end_in_block_scalar(entry.node);
-        let at = if below.has_blanks && ends_in_block_scalar {
+        let at = if below.has_blanks && ends_in_block_scalar || reads_on_behind_it(entry.node) {
             below.end
         } else {
             at
@@ -335,6 +337,11 @@ impl Splicer<'_> {
             self.output.extend_from_slice(self.line_break.as_bytes());
         }
         let text = emit::emit_pair(key, entry.node, self.null_style, self.layout(), column);
+        // A `|+` text copied from the end of its file can come without its
+        // last line break, which the line break written here would add to it.
+        if !text.ends_with(b"\n") {
+            return None;
+        }
         let last_line_break = if ends_without_break {
             ""
         } else {

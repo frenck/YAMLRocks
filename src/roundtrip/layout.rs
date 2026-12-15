@@ -8,6 +8,13 @@
 
 use super::ast::{NodeStyle, YamlNode, YamlNodeKind};
 
+/// A key, and the column of the block mapping it is in.
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+    key: &'a YamlNode,
+    column: usize,
+}
+
 /// The columns a document's block collections sit at, relative to their key.
 /// `None` where the document has no example; the emitter's own default holds
 /// there.
@@ -27,11 +34,11 @@ impl Layout {
         let mut layout = Self::default();
 
         // Walked with a stack of its own, as the depth is the input's. Each
-        // node comes with the key it is the value of, and is learned from as
+        // node comes with the mapping it is a value in, and is learned from as
         // it is reached, so the first example in source order counts.
-        let mut pending: Vec<(Option<&YamlNode>, &YamlNode)> =
+        let mut pending: Vec<(Option<Entry<'_>>, &YamlNode)> =
             roots.iter().rev().map(|root| (None, root)).collect();
-        while let Some((key, node)) = pending.pop() {
+        while let Some((entry, node)) = pending.pop() {
             if layout.step.is_some() && layout.sequence_offset.is_some() {
                 break;
             }
@@ -39,13 +46,19 @@ impl Layout {
             if node.serial != 0 || node.source.is_some() || node.style != NodeStyle::Block {
                 continue;
             }
-            if let Some(key) = key {
-                layout.learn_from(key, node);
+            if let Some(entry) = entry {
+                layout.learn_from(entry, node);
             }
 
             match &node.kind {
                 YamlNodeKind::Mapping(pairs) => {
-                    pending.extend(pairs.iter().rev().map(|(key, value)| (Some(key), value)));
+                    let column = node.span.column as usize;
+                    pending.extend(
+                        pairs
+                            .iter()
+                            .rev()
+                            .map(|(key, value)| (Some(Entry { key, column }), value)),
+                    );
                 }
                 YamlNodeKind::Sequence(items) => {
                     pending.extend(items.iter().rev().map(|item| (None, item)));
@@ -56,22 +69,24 @@ impl Layout {
         layout
     }
 
-    /// Take what the entry `key: value`, a loaded block collection, shows, if
-    /// it is the first of its kind.
-    fn learn_from(&mut self, key: &YamlNode, value: &YamlNode) {
-        if key.explicit_key {
+    /// Take what `value`, a loaded block collection in `entry`, shows, if it
+    /// is the first of its kind.
+    fn learn_from(&mut self, entry: Entry<'_>, value: &YamlNode) {
+        if entry.key.explicit_key {
             return;
         }
 
-        let past_key = (value.span.column as usize).checked_sub(key.span.column as usize);
+        // Measured from the mapping rather than the key, which starts past
+        // its anchor or tag.
+        let indented = (value.span.column as usize).checked_sub(entry.column);
         match &value.kind {
             YamlNodeKind::Mapping(pairs) if !pairs.is_empty() && self.step.is_none() => {
-                self.step = past_key.filter(|&step| step > 0);
+                self.step = indented.filter(|&step| step > 0);
             }
             YamlNodeKind::Sequence(items)
                 if !items.is_empty() && self.sequence_offset.is_none() =>
             {
-                self.sequence_offset = past_key;
+                self.sequence_offset = indented;
             }
             _ => {}
         }

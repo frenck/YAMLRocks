@@ -751,6 +751,7 @@ pub fn dumps(
             indentless: opts & OPT_INDENTLESS_SEQUENCES != 0,
             single_quotes: opts & OPT_SINGLE_QUOTES != 0,
             width: width.unwrap_or(0),
+            ..Default::default()
         };
         let bytes = py.detach(|| {
             let bytes = crate::roundtrip::emit::emit_roundtrip_dump(&node, null_style, dump);

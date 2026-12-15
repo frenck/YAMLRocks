@@ -11,6 +11,7 @@
 //! gives `None`. The caller then rebuilds the document from its tree, which is
 //! always possible but also normalizes the layout around the edit.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -18,6 +19,7 @@ use super::ast::{
     Comments, NodeStyle, RemovedEntry, ReplacedText, SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::emit::{self, local_modified, place_modified};
+use super::layout::Layout;
 use crate::encode::NullStyle;
 use crate::scanner::ScalarStyle;
 
@@ -36,6 +38,8 @@ pub fn replace_in_source(
     null_style: NullStyle,
 ) -> Option<Vec<u8>> {
     let mut splicer = Splicer {
+        roots: nodes,
+        layout: OnceCell::new(),
         source,
         source_start,
         null_style,
@@ -94,6 +98,11 @@ enum Place<'a> {
 }
 
 struct Splicer<'a> {
+    /// The documents written.
+    roots: &'a [YamlNode],
+    /// How they lay out their block collections, read once a new one is
+    /// written (see [`Layout`]).
+    layout: OnceCell<Layout>,
     source: &'a str,
     /// Where `source` starts in the text the nodes count their offsets from.
     source_start: usize,
@@ -125,6 +134,8 @@ impl Splicer<'_> {
                 SourcePlace::WithoutEntries { removed, .. } => {
                     crate::stack::guard(|| self.visit_without(node, removed, in_flow))
                 }
+                // Only a key is added, and the entry it is in writes it.
+                SourcePlace::Added => None,
             };
         }
 
@@ -134,11 +145,24 @@ impl Splicer<'_> {
         // level over attacker-controlled depth. See [`crate::stack`].
         match &node.kind {
             YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
+                let mut before = None;
                 for (key, value) in pairs {
-                    if local_modified(key) {
+                    let entry = Entry {
+                        key: Some(key),
+                        node: value,
+                        removed: false,
+                    };
+                    if is_added(key) {
+                        if in_flow || node.style != NodeStyle::Block {
+                            return None;
+                        }
+                        self.write_added(before?, before, entry, column)?;
+                    } else if local_modified(key) {
                         return None;
+                    } else {
+                        self.visit(value, Place::Value { key, column }, in_flow)?;
                     }
-                    self.visit(value, Place::Value { key, column }, in_flow)?;
+                    before = Some(entry);
                 }
                 Some(())
             }),
@@ -214,6 +238,9 @@ impl Splicer<'_> {
                 let lines = self.lines_of_removed(before, kept_before, entry, column)?;
                 self.holds_only_comments_of(lines.clone(), entry)?;
                 self.skip(lines)?;
+            } else if entry.key.is_some_and(is_added) {
+                self.write_added(before?, kept_before, entry, column)?;
+                kept_before = Some(entry);
             } else {
                 let place = match entry.key {
                     Some(key) if local_modified(key) => return None,
@@ -225,6 +252,79 @@ impl Splicer<'_> {
             }
             before = Some(entry);
         }
+        Some(())
+    }
+
+    /// Write the entry `entry` an edit added, below the lines of the entry
+    /// `before` it, in the column of the mapping's keys. `kept_before` is the
+    /// last entry before it that stays, which the new lines follow.
+    fn write_added(
+        &mut self,
+        before: Entry<'_>,
+        kept_before: Option<Entry<'_>>,
+        entry: Entry<'_>,
+        column: usize,
+    ) -> Option<()> {
+        let source = self.source;
+        let key = entry.key?;
+
+        // Right below another new entry, where that one ended the copy.
+        let at = if before.key.is_some_and(is_added) {
+            self.copied
+        } else {
+            if before
+                .key
+                .is_some_and(|key| key.explicit_key || is_left_out(key))
+            {
+                return None;
+            }
+            let at = self.entry_end(before)?;
+            if self.copied > at {
+                return None;
+            }
+            at
+        };
+
+        // The blank lines below a text that keeps its line breaks are its own.
+        if let Some(kept) = kept_before.filter(|kept| !kept.key.is_some_and(is_added)) {
+            if self.text_of(kept.node)?.keeps_line_breaks {
+                return None;
+            }
+        }
+        // A line of only blanks below a block scalar can be text of its own,
+        // that of the entry above or of the new one. The new lines go below
+        // those, so the lines of the scalar above stay together.
+        let mut below_end = at + blank_lines_at(source, at);
+        if source[below_end..].trim_matches([' ', '\t']).is_empty() {
+            below_end = source.len();
+        }
+        let has_blanks = source[at..below_end]
+            .split(['\n', '\r'])
+            .any(|line| !line.is_empty() && line.trim().is_empty());
+        let ends_in_block_scalar = kept_before
+            .is_some_and(|kept| may_end_in_block_scalar(kept.node))
+            || may_end_in_block_scalar(entry.node);
+        let at = if has_blanks && ends_in_block_scalar {
+            below_end
+        } else {
+            at
+        };
+
+        self.copy_up_to(at)?;
+
+        // A file can end without a line break: the new entry then comes on a
+        // line of its own, which ends the file the same way.
+        let ends_without_break = at == source.len() && !source.ends_with(['\n', '\r']);
+        if ends_without_break && !self.output.ends_with(b"\n") && !self.output.ends_with(b"\r") {
+            self.output.extend_from_slice(self.line_break.as_bytes());
+        }
+        let text = emit::emit_pair(key, entry.node, self.null_style, self.layout(), column);
+        let last_line_break = if ends_without_break {
+            ""
+        } else {
+            self.line_break
+        };
+        self.push_lines(&text, last_line_break);
         Some(())
     }
 
@@ -348,7 +448,8 @@ impl Splicer<'_> {
                     }
                 }
             }
-            None => {}
+            // An added entry is never kept once deleted: it has no lines.
+            Some(SourcePlace::Added) | None => {}
         }
 
         match &node.kind {
@@ -431,7 +532,7 @@ impl Splicer<'_> {
     /// that leaves its text unknown.
     fn text_of(&self, node: &YamlNode) -> Option<ReplacedText> {
         match node.source_place.as_deref() {
-            Some(place) => Some(place.text().clone()),
+            Some(place) => place.text().cloned(),
             None => node.unedited_text(),
         }
     }
@@ -687,7 +788,7 @@ impl Splicer<'_> {
             && starts_line(source, old.range.start);
         if keeps_lines_between {
             entry.comments.head.clear();
-            let text = emit::emit_mapping_value(&entry, self.null_style, column);
+            let text = emit::emit_mapping_value(&entry, self.null_style, self.layout(), column);
             let key_line_end = text.iter().position(|&byte| byte == b'\n')?;
             let first_entry = old.range.start - blanks_before(source, old.range.start);
             return self.write_over_lines(&text[key_line_end + 1..], first_entry, old.range.end);
@@ -705,8 +806,8 @@ impl Splicer<'_> {
         keep_comment_of(commented_line, &mut entry.comments)?;
 
         let text = match place {
-            Place::Item { .. } => emit::emit_item(&entry, self.null_style, column),
-            _ => emit::emit_mapping_value(&entry, self.null_style, column),
+            Place::Item { .. } => emit::emit_item(&entry, self.null_style, self.layout(), column),
+            _ => emit::emit_mapping_value(&entry, self.null_style, self.layout(), column),
         };
 
         self.write_over_lines(&text, start, old.range.end)
@@ -770,6 +871,12 @@ impl Splicer<'_> {
             self.output.pop();
         }
         (!matches!(self.output.last(), None | Some(b'\n' | b'\r'))).then_some(())
+    }
+
+    /// How the documents lay out their block collections, which a new one
+    /// follows.
+    fn layout(&self) -> Layout {
+        *self.layout.get_or_init(|| Layout::of(self.roots))
     }
 
     /// Where the node offset `offset` is in the source.
@@ -1028,6 +1135,12 @@ fn may_end_in_block_scalar(node: &YamlNode) -> bool {
             _ => return false,
         };
     }
+}
+
+/// Whether `key` is that of an entry an edit added: built from a Python
+/// value, it has no text in the source.
+fn is_added(key: &YamlNode) -> bool {
+    matches!(key.source_place.as_deref(), Some(SourcePlace::Added))
 }
 
 /// Whether `key` is left out of its entry, which starts at the `:`.

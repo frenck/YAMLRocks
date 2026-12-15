@@ -3922,7 +3922,7 @@ fn set_child(
                     )
                 }
                 MappingSlot::Add(new_key) => {
-                    pairs.push((marked_modified(*new_key), marked_modified(new_val)));
+                    pairs.push((added_key(*new_key), marked_modified(new_val)));
                     note_entry_added(container);
                     place_added_entry_in_file(container);
                     Ok(())
@@ -4038,6 +4038,14 @@ fn written_in_root(roots: &[YamlNode], path: &[PathSeg]) -> bool {
     split_document(roots, path).is_some_and(|document| {
         file_at(&document.document[0], document.inner).is_none_or(|file_id| file_id == 0)
     })
+}
+
+/// `key`, marked as the key of an entry an edit added (see
+/// [`SourcePlace::Added`]).
+fn added_key(key: YamlNode) -> YamlNode {
+    let mut key = marked_modified(key);
+    key.source_place = Some(Box::new(SourcePlace::Added));
+    key
 }
 
 /// `node`, marked as modified so the document re-emits it.

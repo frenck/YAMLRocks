@@ -5,6 +5,7 @@ pub mod data_rules;
 pub mod document;
 pub mod emit;
 pub(crate) mod key;
+pub mod layout;
 pub(crate) mod read;
 pub mod splice;
 pub mod tree;

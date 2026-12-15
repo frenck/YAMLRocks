@@ -15,6 +15,7 @@ use super::ast::{
     YamlNode, YamlNodeKind,
 };
 use super::composer::ComposedStream;
+use super::layout::Layout;
 use crate::encode::NullStyle;
 use crate::scanner::{ScalarStyle, Span};
 
@@ -28,7 +29,8 @@ const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 /// Emit a single document AST to YAML bytes, rendering synthetic (edited-in)
 /// nulls in `null_style`.
 pub fn emit_roundtrip_with(node: &YamlNode, null_style: NullStyle) -> Vec<u8> {
-    run_emitter(null_style, DumpConfig::default(), |emitter| {
+    let dump = DumpConfig::laid_out_like(std::slice::from_ref(node));
+    run_emitter(null_style, dump, |emitter| {
         if node.leading_bom {
             emitter.buf.extend_from_slice(BOM);
         }
@@ -74,7 +76,7 @@ fn run_emitter(
 ///
 /// [`EmptyDocuments`]: super::ast::EmptyDocuments
 pub fn emit_roundtrip_all_with(nodes: &[YamlNode], null_style: NullStyle) -> Vec<u8> {
-    run_emitter(null_style, DumpConfig::default(), |emitter| {
+    run_emitter(null_style, DumpConfig::laid_out_like(nodes), |emitter| {
         write_stream(emitter, nodes, Rebuild::All);
     })
 }
@@ -86,7 +88,7 @@ pub fn emit_roundtrip_all_with(nodes: &[YamlNode], null_style: NullStyle) -> Vec
 /// `nodes` must still be the stream the texts were split from: the same
 /// documents, in the same order.
 pub fn emit_changed_documents_with(nodes: &[YamlNode], null_style: NullStyle) -> Vec<u8> {
-    run_emitter(null_style, DumpConfig::default(), |emitter| {
+    run_emitter(null_style, DumpConfig::laid_out_like(nodes), |emitter| {
         write_stream(emitter, nodes, Rebuild::Changed);
     })
 }
@@ -119,17 +121,41 @@ pub fn emit_inline_value(
 }
 
 /// Everything behind the `:` of a mapping entry with the value `node`, through
-/// the end of its last line, in a block mapping at the column `indent`.
-pub fn emit_mapping_value(node: &YamlNode, null_style: NullStyle, indent: usize) -> Vec<u8> {
-    run_emitter(null_style, DumpConfig::default(), |emitter| {
+/// the end of its last line, in a block mapping at the column `indent`. New
+/// collections in it are laid out as `layout` says.
+pub fn emit_mapping_value(
+    node: &YamlNode,
+    null_style: NullStyle,
+    layout: Layout,
+    indent: usize,
+) -> Vec<u8> {
+    run_emitter(null_style, DumpConfig::with_layout(layout), |emitter| {
         emitter.emit_value_after_colon(node, indent);
     })
 }
 
+/// The block mapping entry `key: value`, with the comments above it, through
+/// the end of its last line, in a mapping at the column `indent`. New
+/// collections in it are laid out as `layout` says.
+pub fn emit_pair(
+    key: &YamlNode,
+    value: &YamlNode,
+    null_style: NullStyle,
+    layout: Layout,
+    indent: usize,
+) -> Vec<u8> {
+    run_emitter(null_style, DumpConfig::with_layout(layout), |emitter| {
+        emitter.emit_head(&key.comments, indent);
+        emitter.write_indent(indent);
+        emitter.emit_block_pair(key, value, indent, false);
+    })
+}
+
 /// The block sequence item `node` with its dash, through the end of its last
-/// line, in a sequence at the column `indent`.
-pub fn emit_item(node: &YamlNode, null_style: NullStyle, indent: usize) -> Vec<u8> {
-    run_emitter(null_style, DumpConfig::default(), |emitter| {
+/// line, in a sequence at the column `indent`. New collections in it are laid
+/// out as `layout` says.
+pub fn emit_item(node: &YamlNode, null_style: NullStyle, layout: Layout, indent: usize) -> Vec<u8> {
+    run_emitter(null_style, DumpConfig::with_layout(layout), |emitter| {
         emitter.emit_sequence_item_body(node, indent);
     })
 }
@@ -302,6 +328,29 @@ pub struct DumpConfig {
     pub single_quotes: bool,
     /// Soft output width; zero leaves lines unwrapped.
     pub width: usize,
+    /// How the document lays out its block collections, which the ones an
+    /// edit adds follow. Default (no example) on the dump path.
+    pub layout: Layout,
+}
+
+impl DumpConfig {
+    /// The configuration for writing the documents `roots` back, with new
+    /// collections laid out like theirs.
+    pub fn laid_out_like(roots: &[YamlNode]) -> Self {
+        Self {
+            layout: Layout::of(roots),
+            ..Self::default()
+        }
+    }
+
+    /// The configuration for writing part of a document whose collections
+    /// are laid out as `layout` says.
+    fn with_layout(layout: Layout) -> Self {
+        Self {
+            layout,
+            ..Self::default()
+        }
+    }
 }
 
 /// Emit a single synthetic document tree with dump-shaping options applied. Used
@@ -419,6 +468,16 @@ impl RoundTripEmitter {
     /// dump config's indent when set (four for `OPT_INDENT_4`), else the default
     /// [`STEP`] of two. Block-sequence item content is always `+2` past the dash
     /// (the fast encoder's fixed offset) and does not go through here.
+    /// The layout `node` follows: the document's, for a collection an edit
+    /// added, which has no columns of its own. One that was loaded keeps its
+    /// own.
+    fn laid_out(&self, node: &YamlNode) -> Layout {
+        if node.serial == 0 {
+            return Layout::default();
+        }
+        self.dump.layout
+    }
+
     fn step(&self) -> usize {
         if self.dump.indent > 0 {
             self.dump.indent
@@ -806,6 +865,11 @@ impl RoundTripEmitter {
         }
         match &val.kind {
             YamlNodeKind::Mapping(m) if val.style == NodeStyle::Block && !m.is_empty() => {
+                // A mapping an edit added is indented as the document's own are.
+                let child = match self.laid_out(val).step {
+                    Some(step) => indent + step,
+                    None => child,
+                };
                 self.emit_anchor_tag_compact(val);
                 self.emit_inline_comment(&val.comments);
                 self.buf.push(b'\n');
@@ -838,6 +902,13 @@ impl RoundTripEmitter {
                         indent
                     } else {
                         child
+                    }
+                } else if let Some(offset) = self.laid_out(val).sequence_offset {
+                    // One an edit added sits as the document's own lists do.
+                    if offset == 0 && val.tag.is_some() {
+                        child
+                    } else {
+                        indent + offset
                     }
                 } else if (val.span.column as usize) <= indent {
                     indent

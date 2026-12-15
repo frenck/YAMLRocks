@@ -261,8 +261,13 @@ impl Splicer<'_> {
         }
 
         // A line of only blanks below a block scalar can be text of its own,
-        // when it is indented further than the scalar's text.
-        let blank_lines_below = &source[end..end + blank_lines_at(source, end)];
+        // when it is indented further than the scalar's text. So can the
+        // blanks a file ends in, with no line break after them.
+        let mut below_end = end + blank_lines_at(source, end);
+        if source[below_end..].trim_matches([' ', '\t']).is_empty() {
+            below_end = source.len();
+        }
+        let blank_lines_below = &source[end..below_end];
         let has_blanks = |text: &str| {
             text.split(['\n', '\r'])
                 .any(|line| !line.is_empty() && line.trim().is_empty())

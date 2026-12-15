@@ -266,6 +266,12 @@ def test_deleting_an_added_entry() -> None:
             id="after-a-line-of-blanks",
         ),
         pytest.param(
+            b'a: |\n  x\nb: "2"\n    ',
+            "b",
+            {"a": "x\n"},
+            id="after-blanks-the-file-ends-in",
+        ),
+        pytest.param(
             b"? a\nb: 2\n: 3\n",
             "b",
             {"a": None, None: 3},

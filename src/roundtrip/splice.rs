@@ -192,6 +192,7 @@ impl Splicer<'_> {
         let mut kept_entries = kept.into_iter();
         let mut removed_entries = removed.iter().peekable();
         let mut before: Option<Entry<'_>> = None;
+        let mut kept_before: Option<Entry<'_>> = None;
         for position in 0..removed.len() + kept_entries.len() {
             let entry = match removed_entries.next_if(|entry| entry.position == position) {
                 Some(gone) => Entry {
@@ -210,7 +211,7 @@ impl Splicer<'_> {
             };
 
             if entry.removed {
-                let lines = self.lines_of_removed(before, entry, column)?;
+                let lines = self.lines_of_removed(before, kept_before, entry, column)?;
                 self.holds_only_comments_of(lines.clone(), entry)?;
                 self.skip(lines)?;
             } else {
@@ -220,13 +221,15 @@ impl Splicer<'_> {
                     None => Place::Item { column },
                 };
                 self.visit(entry.node, place, false)?;
+                kept_before = Some(entry);
             }
             before = Some(entry);
         }
         Some(())
     }
 
-    /// The lines of the deleted entry `entry`, given the entry `before` it.
+    /// The lines of the deleted entry `entry`, given the entry `before` it
+    /// and the last one before it that stays, `kept_before`.
     ///
     /// They are its own lines, and the comments and blank lines above it that
     /// are its own. Those above the first entry stay, as they open the
@@ -235,6 +238,7 @@ impl Splicer<'_> {
     fn lines_of_removed(
         &self,
         before: Option<Entry<'_>>,
+        kept_before: Option<Entry<'_>>,
         entry: Entry<'_>,
         column: usize,
     ) -> Option<Range<usize>> {
@@ -246,9 +250,15 @@ impl Splicer<'_> {
         let Some(before) = before else {
             return Some(line_start..end + blank_lines_at(source, end));
         };
+        // The entry that stays above is what the lines below it now follow,
+        // however many entries in between go.
+        let kept_node = kept_before.map(|kept| kept.node);
+
         // What follows would read on into a text that keeps its line breaks.
-        if self.text_of(before.node)?.keeps_line_breaks {
-            return None;
+        if let Some(node) = kept_node {
+            if self.text_of(node)?.keeps_line_breaks {
+                return None;
+            }
         }
         let gap_start = self.entry_end(before)?;
         let gap = source.get(gap_start..line_start)?;
@@ -272,7 +282,7 @@ impl Splicer<'_> {
             text.split(['\n', '\r'])
                 .any(|line| !line.is_empty() && line.trim().is_empty())
         };
-        if may_end_in_block_scalar(before.node)
+        if kept_node.is_some_and(may_end_in_block_scalar)
             && (has_blanks(gap) || has_blanks(blank_lines_below))
         {
             return None;
@@ -321,9 +331,14 @@ impl Splicer<'_> {
 
         match node.source_place.as_deref() {
             // What it holds now was never in the source; what was there went.
+            // A `#` in that text can be a comment the tree gave to another
+            // node, which no longer says where its own text ended.
             Some(SourcePlace::Replacing(text)) => {
-                own.in_scalars
-                    .push(self.in_source(text.range.start)?..self.in_source(text.range.end)?);
+                let replaced = self.in_source(text.range.start)?..self.in_source(text.range.end)?;
+                if self.source.get(replaced.clone())?.contains('#') {
+                    return None;
+                }
+                own.in_scalars.push(replaced);
                 return Some(());
             }
             Some(SourcePlace::WithoutEntries { removed, .. }) => {

@@ -161,6 +161,41 @@ def test_deleting_from_one_document_of_a_stream() -> None:
     assert doc.to_yaml() == b"a :  1\n---\nb: 2\nd: 4\n"
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"a: |\n  x\nb: 2\nc: 3\n    ",
+            {"a": "x\n"},
+            id="block-text-above-blanks-the-file-ends-in",
+        ),
+        pytest.param(
+            b"a: |\n  x\nb: 2\nc: 3\n    \nd: 4\n",
+            {"a": "x\n", "d": 4},
+            id="block-text-above-a-line-of-blanks",
+        ),
+    ],
+)
+def test_deleting_entries_below_a_block_text(
+    source: bytes, expected: dict[str, Any]
+) -> None:
+    """The text keeps its value, whichever of the entries below it goes first."""
+    for first, second in (("b", "c"), ("c", "b")):
+        doc = edits.load(source)
+        del doc[first]
+        del doc[second]
+        output = doc.to_yaml()
+        assert yamlrocks.loads(output) == expected, output
+
+
+def test_deleting_a_replaced_value_keeps_the_comments_of_others() -> None:
+    """A comment in the text it replaced can belong to the entry below."""
+    doc = edits.load(b"a: [x\n    y # keep\n  ]\nb: 2\n")
+    doc["a"] = 1
+    del doc["a"]
+    assert doc.to_yaml() == reemit.emit_from_tree(doc) == b"# keep\nb: 2\n"
+
+
 def test_deleting_and_replacing() -> None:
     """Both edits are written into the source."""
     doc = edits.load(b"a :  1\nb: 2\nc :  3\nd:\n  x: 1\n  y: 2\n")

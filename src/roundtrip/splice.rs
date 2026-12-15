@@ -153,6 +153,7 @@ impl Splicer<'_> {
                 }
                 // Only a key is added, and the entry it is in writes it.
                 SourcePlace::Added => None,
+                SourcePlace::Commented(text) => self.write_comment(node, text, in_flow),
             };
         }
 
@@ -326,13 +327,10 @@ impl Splicer<'_> {
         // An indented comment line below a new block scalar would read as
         // more of its text. The lines up to `below.end` are blank, so the
         // search starts there.
-        if may_end_in_block_scalar(entry.node) {
-            let next_line = source[below.end..]
-                .split(['\n', '\r'])
-                .find(|line| !line.trim().is_empty());
-            if next_line.is_some_and(|line| line.trim_start().starts_with('#')) {
-                return None;
-            }
+        if may_end_in_block_scalar(entry.node)
+            && comment_indented_past(&source[below.end..], column)
+        {
+            return None;
         }
 
         self.copy_up_to(at)?;
@@ -422,6 +420,13 @@ impl Splicer<'_> {
         {
             return None;
         }
+        // So can a comment line that then comes right below it, indented
+        // further than the entries.
+        if kept_node.is_some_and(may_end_in_block_scalar)
+            && comment_indented_past(&source[end..], column)
+        {
+            return None;
+        }
         Some(gap_start..end)
     }
 
@@ -484,7 +489,9 @@ impl Splicer<'_> {
                 }
             }
             // An added entry is never kept once deleted: it has no lines.
-            Some(SourcePlace::Added) | None => {}
+            // The comment set on a value can be another than the one in the
+            // source, and the lines left out then do not hold it.
+            Some(SourcePlace::Added | SourcePlace::Commented(_)) | None => {}
         }
 
         match &node.kind {
@@ -570,6 +577,62 @@ impl Splicer<'_> {
             Some(place) => place.text().cloned(),
             None => node.unedited_text(),
         }
+    }
+
+    /// Write the comment behind `node`, whose `text` is as it was loaded, in
+    /// the place of the one there.
+    fn write_comment(&mut self, node: &YamlNode, text: &ReplacedText, in_flow: bool) -> Option<()> {
+        // In a flow collection, what follows on its line can be more of it.
+        // A comment on the line of its key (`key: # note`) is left to the
+        // emitter as well.
+        if in_flow || node.comments.inline_before_value || text.range.is_empty() {
+            return None;
+        }
+
+        let source = self.source;
+        let start = self.in_source(text.range.start)?;
+        let end = self.in_source(text.range.end)?;
+        // A block scalar has its comment behind its header (`| # note`).
+        let comment_at = match node.kind {
+            YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) => {
+                let header = source.get(start..end)?;
+                let indicators = header
+                    .bytes()
+                    .skip(1)
+                    .take_while(|byte| matches!(byte, b'0'..=b'9' | b'+' | b'-'))
+                    .count();
+                start + 1 + indicators
+            }
+            _ => {
+                let text = source.get(start..end)?;
+                let value = &text[..length_without_last_line_break(text, false)];
+                // A comment behind a scalar over more lines is no comment of
+                // its own once read back.
+                if value.contains(['\n', '\r']) {
+                    return None;
+                }
+                start + value.len()
+            }
+        };
+
+        // Only a comment can follow it on its line, which goes with the
+        // blanks in front of it.
+        let rest = first_line(&source[comment_at..]);
+        let follows = rest.trim_start_matches([' ', '\t']);
+        if !follows.is_empty() && !follows.starts_with('#') {
+            return None;
+        }
+
+        self.copy_up_to(comment_at)?;
+        if let Some(comment) = &node.comments.inline {
+            self.output.extend_from_slice(b" #");
+            if !comment.is_empty() {
+                self.output.push(b' ');
+                self.output.extend_from_slice(comment.as_bytes());
+            }
+        }
+        self.copied = comment_at + rest.len();
+        Some(())
     }
 
     /// Leave out `lines` of the source. Those of two entries next to each
@@ -1130,6 +1193,21 @@ fn find_dash(source: &str, value_start: usize, column: usize) -> Option<usize> {
 fn starts_line(source: &str, offset: usize) -> bool {
     let before = source[..offset].trim_end_matches([' ', '\t']);
     before.is_empty() || before.ends_with(['\n', '\r'])
+}
+
+/// Whether the first line of `text` with more than blanks on it is a
+/// comment that block scalar text of an entry in `column` could take in: one
+/// indented further than that, or by a tab, which is no indentation.
+fn comment_indented_past(text: &str, column: usize) -> bool {
+    let Some(line) = text
+        .split(['\n', '\r'])
+        .find(|line| !line.trim().is_empty())
+    else {
+        return false;
+    };
+    let comment = line.trim_start_matches([' ', '\t']);
+    let indentation = &line[..line.len() - comment.len()];
+    comment.starts_with('#') && (indentation.contains('\t') || indentation.len() > column)
 }
 
 /// `text` up to its first line break.

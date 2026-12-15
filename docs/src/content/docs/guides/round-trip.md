@@ -917,14 +917,16 @@ Round-trip mode keeps the parts of a document that carry human intent:
   comments included, so an edit never changes how many documents the stream
   holds. Indexing, `len()`, and `to_dict()` skip them and see only the
   documents with content.
-- Everything around a value you replaced, a key you added, or an entry you
-  deleted: the new value or key is written into a copy of the source, and the
-  lines of a deleted entry are left out of it, so the rest of the file keeps its
-  exact text and its line endings. In a few places that does not fit, like a
-  list as the value of an explicit `? key`, a new `|` block scalar, or a key
-  added to or an item deleted from a flow collection (`[1, 2]`): those rebuild
-  the document they are in. So does any other change, like setting a comment,
-  and any change in a file read through an `!include`. Rebuilding keeps all of
+- Everything around a value you replaced, a key you added, an entry you
+  deleted, or a `comment` you set on a scalar: the new value, key or comment is
+  written into a copy of the source, and the lines of a deleted entry are left
+  out of it, so the rest of the file keeps its exact text and its line endings.
+  In a few places that does not fit, like a list as the value of an explicit
+  `? key`, a new `|` block scalar, a key added to or an item deleted from a flow
+  collection (`[1, 2]`), or a comment behind a value in one or behind a value
+  over more lines: those rebuild the document they are in. So does any other
+  change, like setting `comment_before` or an anchor, and any change in a file
+  read through an `!include`. Rebuilding keeps all of
   the above, but normalizes the finer layout, like the spacing inside `[1,2]`.
 - The documents of a stream you did not edit keep their source text: only the
   ones you changed are rebuilt. Deleting a document rebuilds the whole stream.

@@ -131,21 +131,28 @@ def test_an_edit_keeps_a_layout_the_tree_cannot_rebuild_in_other_documents(edite
 def test_an_edit_writes_one_line_ending_for_a_carriage_return_stream(newline, edited):
     """An edit to a stream in `\\r\\n` or `\\r` writes no mix of line endings.
 
-    A replaced value leaves the rest of the source alone. After any other edit
-    the stream is in `\\n` throughout.
+    A replaced value or a new comment leaves the rest of the source alone.
+    After any other edit, like a new anchor, the stream is in `\\n` throughout.
     """
     source = f"a: 1{newline}---{newline}a: 1{newline}".encode()
+
+    for edit, written in (
+        (lambda node: setattr(node, "value", 2), "a: 2"),
+        (lambda node: setattr(node, "comment", "note"), "a: 1 # note"),
+    ):
+        doc = load(source)
+        edit(doc[edited].node["a"])
+        expected = ["a: 1", "a: 1"]
+        expected[edited] = written
+        assert (
+            doc.to_yaml()
+            == (f"{newline}---{newline}".join(expected) + newline).encode()
+        )
+
+    doc = load(source)
+    doc[edited].node["a"].anchor = "n"
     expected = ["a: 1", "a: 1"]
-
-    doc = load(source)
-    doc[edited]["a"] = 2
-    expected[edited] = "a: 2"
-    written = f"{newline}---{newline}".join(expected) + newline
-    assert doc.to_yaml() == written.encode()
-
-    doc = load(source)
-    doc[edited].node["a"].comment = "note"
-    expected[edited] = "a: 1 # note"
+    expected[edited] = "a: &n 1"
     assert doc.to_yaml() == "\n---\n".join(expected).encode() + b"\n"
 
 

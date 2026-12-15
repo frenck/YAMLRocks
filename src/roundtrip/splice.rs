@@ -11,6 +11,7 @@
 //! gives `None`. The caller then rebuilds the document from its tree, which is
 //! always possible but also normalizes the layout around the edit.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use super::ast::{
@@ -281,14 +282,18 @@ impl Splicer<'_> {
         for node in entry.key.into_iter().chain([entry.node]) {
             self.collect_own_comments(node, &mut own)?;
         }
-        own.texts.sort_unstable();
+        let mut left: HashMap<&str, usize> = HashMap::new();
+        for text in own.texts {
+            *left.entry(text).or_default() += 1;
+        }
+        let in_scalars = merged(own.in_scalars);
 
         let text = &self.source[lines.clone()];
         let mut line_start = lines.start;
         for line in text.split_inclusive(['\n', '\r']) {
-            if let Some(comment) = comment_in(line, line_start, &own.in_scalars) {
-                let at = own.texts.binary_search(&comment.trim()).ok()?;
-                own.texts.remove(at);
+            if let Some(comment) = comment_in(line, line_start, &in_scalars) {
+                let count = left.get_mut(comment.trim()).filter(|count| **count > 0)?;
+                *count -= 1;
             }
             line_start += line.len();
         }
@@ -317,7 +322,7 @@ impl Splicer<'_> {
                 return Some(());
             }
             Some(SourcePlace::WithoutEntries { removed, .. }) => {
-                for entry in removed {
+                for entry in removed.iter() {
                     for gone in entry.key.iter().chain([&entry.node]) {
                         crate::stack::guard(|| self.collect_own_comments(gone, own))?;
                     }
@@ -949,23 +954,39 @@ fn blanks_at(source: &str, offset: usize) -> usize {
         .count()
 }
 
+/// `ranges` in order, with the ones that overlap joined, so a lookup can
+/// search them instead of going through all of them.
+fn merged(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut joined: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match joined.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => joined.push(range),
+        }
+    }
+    joined
+}
+
 /// The comment on `line`, which starts at `line_start` in the source: from
 /// the first `#` with a blank or nothing in front of it, outside the scalar
-/// text in `in_scalars`.
+/// text in `in_scalars`, which is [`merged`].
 fn comment_in<'l>(
     line: &'l str,
     line_start: usize,
     in_scalars: &[Range<usize>],
 ) -> Option<&'l str> {
+    let in_scalar = |offset: usize| {
+        let after = in_scalars.partition_point(|text| text.start <= offset);
+        after > 0 && in_scalars[after - 1].contains(&offset)
+    };
+
     let line = line.trim_end_matches(['\n', '\r']);
     line.match_indices('#')
         .map(|(at, _)| at)
         .find(|&at| {
             let opens = at == 0 || line[..at].ends_with([' ', '\t']);
-            opens
-                && !in_scalars
-                    .iter()
-                    .any(|text| text.contains(&(line_start + at)))
+            opens && !in_scalar(line_start + at)
         })
         .map(|at| &line[at + 1..])
 }

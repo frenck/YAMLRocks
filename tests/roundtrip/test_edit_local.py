@@ -10,6 +10,8 @@ runs on every file: each has to notice a change outside the edited entry.
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -166,6 +168,86 @@ def test_deleting_and_replacing() -> None:
     doc["c"] = 5
     del doc["d"]["x"]
     assert doc.to_yaml() == b"a :  1\nc :  5\nd:\n  y: 2\n"
+
+
+# Each level deletes the entry that holds the level below, after that one lost
+# an entry of its own, so every collection keeps the one below in its deleted
+# entries, 990 deep. The alias makes every delete copy the document first.
+_DELETED_INSIDE_OUT = """
+import threading, yamlrocks
+depth = 990
+lines = ["a: &a 1", "b: *a", "r:"]
+for level in range(1, depth + 1):
+    lines += ["  " * level + "x: 1", "  " * level + "k:"]
+lines += ["  " * (depth + 1) + "x: 1", "  " * (depth + 1) + "y: 2"]
+source = "\\n".join(lines) + "\\n"
+# An exception in a thread does not fail the process, so the worker reports
+# that it got to the end, and only then is the run OK.
+finished = []
+def work():
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    views = [doc["r"]]
+    for _ in range(depth):
+        views.append(views[-1]["k"])
+    del views[-1]["y"]
+    for view in reversed(views[:-1]):
+        del view["k"]
+    assert doc.to_yaml() == b"a: &a 1\\nb: *a\\nr:\\n  x: 1\\n"
+    finished.append(True)
+threading.stack_size(256 * 1024)
+thread = threading.Thread(target=work)
+thread.start()
+thread.join()
+print("OK" if finished else "FAILED")
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
+def test_deleting_inside_out_on_a_small_stack() -> None:
+    """Deleted entries that hold deleted entries copy and free on a 256 KB stack."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _DELETED_INSIDE_OUT], capture_output=True, timeout=60
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    assert proc.stdout.strip() == b"OK"
+
+
+# A value of about a megabyte, added and deleted again and again. Kept as a
+# deleted entry each time, it would take hundreds of megabytes.
+_ADDED_AND_DELETED = """
+import resource, yamlrocks
+doc = yamlrocks.loads(b"a :  1\\nb: 2\\n", option=yamlrocks.OPT_ROUND_TRIP)
+def peak():
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+doc["tmp"] = list(range(20000))
+del doc["tmp"]
+before = peak()
+for _ in range(200):
+    doc["tmp"] = list(range(20000))
+    del doc["tmp"]
+print(peak() - before)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX resource usage")
+def test_an_added_entry_is_not_kept_once_deleted() -> None:
+    """It has no lines in the source to take out, so nothing holds on to it."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _ADDED_AND_DELETED], capture_output=True, timeout=60
+    )
+    assert proc.returncode == 0, proc.stderr.decode()[-400:]
+    # ru_maxrss counts kilobytes on Linux and bytes on macOS.
+    grown = int(proc.stdout) // (1024 if sys.platform == "darwin" else 1)
+    assert grown < 50_000, f"grew {grown} KB"
+
+
+def test_deleting_an_added_entry() -> None:
+    """The document is written from its tree, as after adding it."""
+    doc = edits.load(b"a :  1\nb: 2\nc: 3\n")
+    del doc["c"]
+    doc["t"] = 1
+    del doc["t"]
+    assert doc.to_yaml() == reemit.emit_from_tree(doc) == b"a:  1\nb: 2\n"
 
 
 @pytest.mark.parametrize(

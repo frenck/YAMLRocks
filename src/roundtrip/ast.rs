@@ -103,7 +103,7 @@ pub enum SourcePlace {
         /// Its text as it was loaded, entries included.
         text: ReplacedText,
         /// The entries that went, in source order.
-        removed: Vec<RemovedEntry>,
+        removed: RemovedEntries,
     },
 }
 
@@ -125,6 +125,53 @@ pub struct RemovedEntry {
     pub key: Option<YamlNode>,
     /// Its value, or the item of a sequence.
     pub node: YamlNode,
+}
+
+impl RemovedEntry {
+    /// Whether it was loaded with the collection, so it has lines in the
+    /// source to take out. An entry an edit added has none.
+    fn was_loaded(&self) -> bool {
+        match &self.key {
+            Some(key) => !key.comments.modified,
+            None => !self.node.comments.modified || self.node.source_place.is_some(),
+        }
+    }
+}
+
+/// The entries a collection lost, in source order.
+///
+/// A removed entry can hold a collection that lost entries of its own, as
+/// deep as the edits went, with none of them in a collection's entries.
+/// Cloning and dropping them therefore grows the stack the way a collection
+/// does (see the `Drop` impl of [`YamlNodeKind`]).
+#[derive(Debug, Default)]
+pub struct RemovedEntries(Vec<RemovedEntry>);
+
+impl std::ops::Deref for RemovedEntries {
+    type Target = Vec<RemovedEntry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for RemovedEntries {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Clone for RemovedEntries {
+    fn clone(&self) -> Self {
+        crate::stack::guard(|| Self(self.0.clone()))
+    }
+}
+
+impl Drop for RemovedEntries {
+    fn drop(&mut self) {
+        let entries = std::mem::take(&mut self.0);
+        crate::stack::guard(move || drop(entries));
+    }
 }
 
 /// The source text of a node, as an edit found it.
@@ -249,6 +296,17 @@ impl YamlNode {
         mut removed: Vec<RemovedEntry>,
     ) {
         self.comments.modified = true;
+
+        // An entry an edit added has no lines to take out, so the source can
+        // no longer be copied around it. Keeping the deleted entries would
+        // only hold on to them.
+        if !removed.iter().all(RemovedEntry::was_loaded) {
+            if let Some(SourcePlace::WithoutEntries { .. }) = self.source_place.as_deref() {
+                self.source_place = None;
+            }
+            return;
+        }
+
         let earlier = match self.source_place.as_deref_mut() {
             // A value an edit put here is written whole, whatever it lost.
             Some(SourcePlace::Replacing(_)) => return,
@@ -259,7 +317,7 @@ impl YamlNode {
                 };
                 self.source_place = Some(Box::new(SourcePlace::WithoutEntries {
                     text,
-                    removed: Vec::new(),
+                    removed: RemovedEntries::default(),
                 }));
                 let Some(SourcePlace::WithoutEntries { removed, .. }) =
                     self.source_place.as_deref_mut()

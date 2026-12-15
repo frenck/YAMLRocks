@@ -851,7 +851,12 @@ impl Splicer<'_> {
     /// source, and `last_line_break` at its end: the one the old text had
     /// there, which is none at the end of some files.
     fn push_lines(&mut self, text: &[u8], last_line_break: &str) {
-        let text = text.strip_suffix(b"\n").unwrap_or(text);
+        // The last line of a scalar copied from a `\r\n` source ends in its
+        // own `\r\n`, which goes as a whole.
+        let text = text
+            .strip_suffix(b"\r\n")
+            .or_else(|| text.strip_suffix(b"\n"))
+            .unwrap_or(text);
         for line in text.split_inclusive(|&byte| byte == b'\n') {
             match line.strip_suffix(b"\n") {
                 // A scalar copied from a `\r\n` source has its own.

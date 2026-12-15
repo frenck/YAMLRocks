@@ -415,6 +415,21 @@ def test_adding_a_kept_text(source: bytes) -> None:
     assert yamlrocks.loads(doc.to_yaml()) == {"s": "x\n\n", "z": 0, "new": "x\n\n"}
 
 
+@pytest.mark.parametrize("item", [b"k: ", b"- "])
+@pytest.mark.parametrize("second", [False, True])
+def test_adding_a_kept_text_with_crlf(item: bytes, second: bool) -> None:
+    """A `\\r\\n` text copied from the source keeps its own line breaks, no more."""
+    doc = edits.load(b"s: &s\r\n  " + item + b"|+\r\n    x\r\n\r\nz: 0\r\n")
+    doc["n"] = 0
+    doc.node["n"].make_alias("s")
+    doc.node["n"].detach()
+    if second:
+        doc["m"] = 1
+    output = doc.to_yaml()
+    assert reemit.data_of(output) == reemit.data_of(reemit.emit_from_tree(doc))
+    assert b"\r\r" not in output
+
+
 def test_adding_below_a_kept_text_without_its_line_break() -> None:
     """A copy of a `|+` text that ended its file gets no line break added."""
     doc = edits.load(b"a: 1\ns: &s\n  k: |+\n    x")

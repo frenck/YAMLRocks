@@ -345,6 +345,13 @@ def test_comment_lines_at_the_end(
             id="above-comment-lines-below-properties",
         ),
         pytest.param(
+            b"- 0\n-\n  &a # old\n  k: 1\n",
+            [1],
+            "comment",
+            "new",
+            id="above-a-comment-behind-properties",
+        ),
+        pytest.param(
             b"k: # intro\n  value # old\n",
             ["k"],
             "comment",

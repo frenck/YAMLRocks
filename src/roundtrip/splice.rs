@@ -1635,9 +1635,9 @@ fn comment_lines_below(source: &str, offset: usize) -> Vec<(Range<usize>, &str)>
     lines
 }
 
-/// Whether comment lines follow the introducer (a dash or the colon of a
-/// key) that ends at `introducer_end`, with nothing but the node's anchor
-/// and tag between, on its line or on lines of their own.
+/// Whether comments follow the introducer (a dash or the colon of a key)
+/// that ends at `introducer_end` on later lines, alone or behind the node's
+/// anchor and tag, with nothing but those between.
 fn has_comment_lines_below_introducer(source: &str, introducer_end: usize) -> bool {
     let only_properties = |line: &str| {
         let line = &line[..comment_start_in(line).unwrap_or(line.len())];
@@ -1653,11 +1653,13 @@ fn has_comment_lines_below_introducer(source: &str, introducer_end: usize) -> bo
     start += line_break_at(source, start).len();
     while start < source.len() {
         let line = first_line(&source[start..]);
-        if line.trim_start_matches([' ', '\t']).starts_with('#') {
-            return true;
-        }
         if !only_properties(line) {
             return false;
+        }
+        // A comment behind an anchor or tag on a line of its own is one too.
+        if line.trim_start_matches([' ', '\t']).starts_with('#') || comment_start_in(line).is_some()
+        {
+            return true;
         }
         start += line.len() + line_break_at(source, start + line.len()).len();
     }

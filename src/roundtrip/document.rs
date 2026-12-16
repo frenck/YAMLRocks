@@ -1668,12 +1668,13 @@ impl YAMLRocksNode {
             return Ok(());
         }
 
+        let loaded = node.comments.clone();
         let comments = place_comments_mut(node);
         comments.inline = text;
         // A freshly set comment uses default spacing (one space), not whatever
         // alignment padding the previous comment on this node happened to have.
         comments.inline_spaces = 0;
-        if mark_comment_modified(node) && in_root {
+        if mark_comment_modified(node, loaded) && in_root {
             doc.directive_edited = true;
         }
         Ok(())
@@ -1749,14 +1750,19 @@ impl YAMLRocksNode {
             written.chain(kept).collect()
         };
 
+        let loaded = node.comments.clone();
         if !own {
             node.comments.head = head;
-            node.mark_modified();
+            if node.source.is_some() {
+                node.mark_modified();
+            } else {
+                mark_comment_modified(node, loaded);
+            }
             return Ok(());
         }
 
         place_comments_mut(node).head = head;
-        if mark_place_modified(node) && in_root {
+        if mark_comment_modified(node, loaded) && in_root {
             doc.directive_edited = true;
         }
         Ok(())
@@ -1817,8 +1823,9 @@ impl YAMLRocksNode {
             return Ok(());
         }
 
+        let loaded = node.comments.clone();
         place_comments_mut(node).foot = foot;
-        if mark_place_modified(node) && in_root {
+        if mark_comment_modified(node, loaded) && in_root {
             doc.directive_edited = true;
         }
         Ok(())
@@ -4031,24 +4038,24 @@ fn mark_place_modified(node: &mut YamlNode) -> bool {
     }
 }
 
-/// Mark the comment behind `node` changed, as [`mark_place_modified`] does.
-/// A scalar, null or alias still as it was loaded keeps its text, so only
-/// the comment is written anew (see [`SourcePlace::Commented`]).
-fn mark_comment_modified(node: &mut YamlNode) -> bool {
-    let text = match node.source_place.as_deref() {
-        Some(SourcePlace::Commented(text)) => Some(text.clone()),
+/// Mark the comments of `node` changed, as [`mark_place_modified`] does.
+/// `loaded` are its comments from before the edit. A node still as it was
+/// loaded keeps its text, so only its comments are written anew (see
+/// [`SourcePlace::Commented`]). Returns whether it was a directive's place.
+fn mark_comment_modified(node: &mut YamlNode, loaded: Comments) -> bool {
+    let place = match node.source_place.take().map(|place| *place) {
+        // Edited before: what the source holds is still what it was loaded with.
+        Some(place @ SourcePlace::Commented { .. }) => Some(place),
         Some(_) => None,
-        None => match node.kind {
-            YamlNodeKind::Scalar(..) | YamlNodeKind::Null | YamlNodeKind::Alias(_) => {
-                node.unedited_text()
-            }
-            YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) => None,
-        },
+        None => node.unedited_text().map(|text| SourcePlace::Commented {
+            text,
+            loaded: Box::new(loaded),
+        }),
     };
 
     let in_directive = mark_place_modified(node);
-    if let Some(text) = text {
-        node.source_place = Some(Box::new(SourcePlace::Commented(text)));
+    if node.source.is_none() {
+        node.source_place = place.map(Box::new);
     }
     in_directive
 }

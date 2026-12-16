@@ -918,16 +918,18 @@ Round-trip mode keeps the parts of a document that carry human intent:
   holds. Indexing, `len()`, and `to_dict()` skip them and see only the
   documents with content.
 - Everything around a value you replaced, a key you added, an entry you
-  deleted, or a `comment` you set on a scalar: the new value, key or comment is
-  written into a copy of the source, and the lines of a deleted entry are left
-  out of it, so the rest of the file keeps its exact text and its line endings.
-  In a few places that does not fit, like a list as the value of an explicit
-  `? key`, a new `|` block scalar, a key added to or an item deleted from a flow
-  collection (`[1, 2]`), or a comment behind a value in one or behind a value
-  over more lines: those rebuild the document they are in. So does any other
-  change, like setting `comment_before` or an anchor, and any change in a file
-  read through an `!include`. Rebuilding keeps all of
-  the above, but normalizes the finer layout, like the spacing inside `[1,2]`.
+  deleted, or a comment you set: the new value, key or comment is written into
+  a copy of the source, and the lines of a deleted entry are left out of it, so
+  the rest of the file keeps its exact text and its line endings. A new
+  `comment_before` takes the place of the comment lines right above, and keeps
+  the blank lines around them. In a few places that does not fit, like a list
+  as the value of an explicit `? key`, a new `|` block scalar, a key added to
+  or an item deleted from a flow collection (`[1, 2]`), a comment behind a
+  value in one or behind a value over more lines, or comment lines next to
+  text a block scalar could read as its own: those rebuild the document they
+  are in. So does any other change, like setting an anchor, and any change in
+  a file read through an `!include`. Rebuilding keeps all of the above, but
+  normalizes the finer layout, like the spacing inside `[1,2]`.
 - The documents of a stream you did not edit keep their source text: only the
   ones you changed are rebuilt. Deleting a document rebuilds the whole stream.
   So does a change that rebuilds a document in a stream with `\r\n` or `\r`

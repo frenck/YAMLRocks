@@ -329,6 +329,43 @@ def add_key(source: bytes, places: Places) -> bool | None:
     return edit_entry(source, add, only_key_added, candidates)
 
 
+def only_comment_above_set(source: bytes, output: bytes, entry: Entry) -> bool:
+    """Whether only the comment lines right above `entry` changed, into one.
+
+    Blank lines between those comment lines may go with them.
+    """
+    before, after = lines_of(source), lines_of(output)
+    line = line_of(source, entry)
+    indent = entry.indent
+    # The first key of an item with its dash on a line of its own shares its
+    # comment lines with that item: they go above the dash.
+    dash = re.match(rb"([ ]*)-[ \t]*\r?\n", before[line - 1]) if line else None
+    if dash:
+        line -= 1
+        indent = dash[1]
+    ending = LINE_BREAK.search(before[line])[0] or b"\n"
+    written = indent + f"# {NEW_COMMENT}".encode() + ending
+
+    # It takes the place of no line, or of the comment lines above the entry
+    # and blank lines between them, and only blank lines can stay between.
+    for first in range(line, -1, -1):
+        if first < line and not TRIVIA_LINE.match(before[first]):
+            break
+        for last in range(first, line + 1):
+            if after == [*before[:first], written, *before[last:]]:
+                return True
+    return False
+
+
+def set_comment_above(source: bytes, places: Places) -> bool | None:
+    """Set the comment lines above one entry; see :func:`only_comment_above_set`."""
+
+    def comment(doc: Document, entry: Entry) -> None:
+        node_at(doc, entry.scalar.path).comment_before = NEW_COMMENT
+
+    return edit_entry(source, comment, only_comment_above_set, places.entries)
+
+
 def set_comment(source: bytes, places: Places) -> bool | None:
     """Set the comment behind one value; see :func:`only_comment_set`."""
 
@@ -372,6 +409,7 @@ def edit_entry(
 EDITS: dict[str, Callable[[bytes, Places], bool | None]] = {
     "add": add_key,
     "comment": set_comment,
+    "comment_above": set_comment_above,
     "delete": delete_entry,
     "replace": replace_value,
 }

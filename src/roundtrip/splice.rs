@@ -16,7 +16,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::ast::{
-    Comments, NodeStyle, RemovedEntry, ReplacedText, SourcePlace, YamlNode, YamlNodeKind,
+    Comments, HeadComment, NodeStyle, RemovedEntry, ReplacedText, SourcePlace, YamlNode,
+    YamlNodeKind,
 };
 use super::emit::{self, local_modified, place_modified};
 use super::layout::Layout;
@@ -54,7 +55,7 @@ pub fn replace_in_source(
         // lost entries, or got a new comment, is still where it was.
         let keeps_its_place = matches!(
             root.source_place.as_deref(),
-            Some(SourcePlace::WithoutEntries { .. } | SourcePlace::Commented(_))
+            Some(SourcePlace::WithoutEntries { .. } | SourcePlace::Commented { .. })
         );
         if root.source.is_none() && root.comments.modified && !keeps_its_place {
             return None;
@@ -154,10 +155,17 @@ impl Splicer<'_> {
                 }
                 // Only a key is added, and the entry it is in writes it.
                 SourcePlace::Added => None,
-                SourcePlace::Commented(text) => self.write_comment(node, text, in_flow),
+                SourcePlace::Commented { text, loaded } => {
+                    crate::stack::guard(|| self.write_comments(node, text, loaded, place, in_flow))
+                }
             };
         }
+        self.visit_entries(node, in_flow)
+    }
 
+    /// Write the changes in the entries of `node`, a collection that is
+    /// written as its source around them.
+    fn visit_entries(&mut self, node: &YamlNode, in_flow: bool) -> Option<()> {
         let in_flow = in_flow || node.style == NodeStyle::Flow;
         let column = node.span.column as usize;
         // Grow the native stack on demand: this recurses once per nesting
@@ -177,7 +185,9 @@ impl Splicer<'_> {
                         }
                         self.write_added(before?, before, entry, column)?;
                     } else if local_modified(key) {
-                        return None;
+                        // Only the comments above a key can be written anew.
+                        self.write_key_comments(key, in_flow)?;
+                        self.visit(value, Place::Value { key, column }, in_flow)?;
                     } else {
                         self.visit(value, Place::Value { key, column }, in_flow)?;
                     }
@@ -463,7 +473,11 @@ impl Splicer<'_> {
         node: &'n YamlNode,
         own: &mut OwnComments<'n>,
     ) -> Option<()> {
-        let comments = &node.comments;
+        // The source holds the comments it was loaded with.
+        let comments = match node.source_place.as_deref() {
+            Some(SourcePlace::Commented { loaded, .. }) => loaded,
+            _ => &node.comments,
+        };
         own.texts
             .extend(comments.head.iter().map(|comment| comment.text.trim()));
         own.texts.extend(comments.inline.as_deref().map(str::trim));
@@ -490,9 +504,7 @@ impl Splicer<'_> {
                 }
             }
             // An added entry is never kept once deleted: it has no lines.
-            // The comment set on a value can be another than the one in the
-            // source, and the lines left out then do not hold it.
-            Some(SourcePlace::Added | SourcePlace::Commented(_)) | None => {}
+            Some(SourcePlace::Added | SourcePlace::Commented { .. }) | None => {}
         }
 
         match &node.kind {
@@ -523,18 +535,10 @@ impl Splicer<'_> {
         let source = self.source;
         let start = match entry.key {
             Some(key) => {
-                if key.explicit_key || key.comments.modified {
+                if key.comments.modified {
                     return None;
                 }
-                let start = self.in_source(key.span.offset)?;
-                // The key's own anchor or tag can stand in front of it.
-                let line_start = start - first_line_before(source, start).len();
-                let before = source[line_start..start].trim();
-                let has_properties = key.anchor.is_some() || key.tag.is_some();
-                if !(before.is_empty() || has_properties && before.starts_with(['&', '!'])) {
-                    return None;
-                }
-                line_start + blanks_at(source, line_start)
+                self.key_start(key)?
             }
             None => {
                 let text = self.text_of(entry.node)?;
@@ -546,6 +550,27 @@ impl Splicer<'_> {
                 find_dash(source, value_start, column)?
             }
         };
+        starts_line(source, start).then_some(start)
+    }
+
+    /// Where the line of `key` starts to hold more than blanks: at the key,
+    /// or at an anchor or tag in front of it.
+    fn key_start(&self, key: &YamlNode) -> Option<usize> {
+        if key.explicit_key {
+            return None;
+        }
+
+        let source = self.source;
+        let start = self.in_source(key.span.offset)?;
+        // The key's own anchor or tag can stand in front of it.
+        let line_start = start - first_line_before(source, start).len();
+        let before = source[line_start..start].trim();
+        let has_properties = key.anchor.is_some() || key.tag.is_some();
+        if !(before.is_empty() || has_properties && before.starts_with(['&', '!'])) {
+            return None;
+        }
+
+        let start = line_start + blanks_at(source, line_start);
         starts_line(source, start).then_some(start)
     }
 
@@ -580,13 +605,270 @@ impl Splicer<'_> {
         }
     }
 
+    /// Write the comments of `node`, whose `text` is as it was loaded, in the
+    /// place of the `loaded` ones the source still holds. Those that did not
+    /// change stay as they are written.
+    fn write_comments(
+        &mut self,
+        node: &YamlNode,
+        text: &ReplacedText,
+        loaded: &Comments,
+        place: Place<'_>,
+        in_flow: bool,
+    ) -> Option<()> {
+        // In a flow collection, what follows on a line can be more of it.
+        // An empty value has no line of its own to write them around.
+        if in_flow || text.range.is_empty() {
+            return None;
+        }
+
+        let comments = &node.comments;
+        let head_changed = !same_head(&comments.head, &loaded.head);
+        let inline_changed = comments.inline != loaded.inline;
+        let foot_changed = comments.foot != loaded.foot;
+        // A block collection, and a value below a comment on the line of
+        // its key (`key: # note`), have that comment on the line above them.
+        let on_line_above = node.is_filled_block_collection() || loaded.inline_before_value;
+
+        if inline_changed && on_line_above {
+            self.write_comment_above(node, place)?;
+        }
+        if head_changed {
+            let line_start = self.head_line(node, place)?;
+            self.write_comment_lines_above(line_start, &loaded.head, &comments.head)?;
+        }
+        self.visit_entries(node, in_flow)?;
+        if inline_changed && !on_line_above {
+            self.write_comment_behind(node, text)?;
+        }
+        if foot_changed {
+            self.write_foot(node, loaded, place)?;
+        }
+        Some(())
+    }
+
+    /// Write the comments above `key`, the only ones of a key that are
+    /// written anew. Any other change to it rebuilds the document.
+    fn write_key_comments(&mut self, key: &YamlNode, in_flow: bool) -> Option<()> {
+        let Some(SourcePlace::Commented { loaded, .. }) = key.source_place.as_deref() else {
+            return None;
+        };
+        let comments = &key.comments;
+        if in_flow || comments.inline != loaded.inline || comments.foot != loaded.foot {
+            return None;
+        }
+
+        let start = self.key_start(key)?;
+        let line_start = start - blanks_before(self.source, start);
+        self.write_comment_lines_above(line_start, &loaded.head, &comments.head)
+    }
+
+    /// Where the line starts that the comments above `node` are written
+    /// above: that of its dash in a sequence, or of its first entry.
+    fn head_line(&self, node: &YamlNode, place: Place<'_>) -> Option<usize> {
+        let start = match place {
+            Place::Item { column } => self.entry_start(
+                Entry {
+                    key: None,
+                    node,
+                    removed: false,
+                },
+                column,
+            )?,
+            // The value of a key has its comments above that key, but for a
+            // collection, whose first entry has them.
+            Place::Value { .. } | Place::Root if node.is_filled_block_collection() => {
+                let column = node.span.column as usize;
+                let first = match &node.kind {
+                    YamlNodeKind::Mapping(pairs) => {
+                        let (key, value) = pairs.first()?;
+                        Entry {
+                            key: Some(key),
+                            node: value,
+                            removed: false,
+                        }
+                    }
+                    YamlNodeKind::Sequence(items) => Entry {
+                        key: None,
+                        node: items.first()?,
+                        removed: false,
+                    },
+                    _ => return None,
+                };
+                self.entry_start(first, column)?
+            }
+            Place::Root => {
+                let start = self.in_source(self.text_of(node)?.range.start)?;
+                if !starts_line(self.source, start) {
+                    return None;
+                }
+                start
+            }
+            Place::Value { .. } => return None,
+        };
+        Some(start - blanks_before(self.source, start))
+    }
+
+    /// Write `new`, comment lines in place of `old`, the ones right above
+    /// `line_start`, which are in the source as loaded. Blank lines around
+    /// them stay.
+    fn write_comment_lines_above(
+        &mut self,
+        line_start: usize,
+        old: &[HeadComment],
+        new: &[HeadComment],
+    ) -> Option<()> {
+        if old
+            .iter()
+            .chain(new)
+            .any(|comment| comment.below_introducer)
+        {
+            return None;
+        }
+
+        let lines = comment_lines_above(self.source, line_start);
+        let old_texts = old.iter().map(|comment| &*comment.text);
+        let lines_texts = lines.iter().map(|(_, text)| *text);
+        if !old_texts.map(str::trim).eq(lines_texts) {
+            return None;
+        }
+
+        let indentation = self.indentation_at(line_start)?;
+        let texts: Vec<&str> = new.iter().map(|comment| &*comment.text).collect();
+        let written = match (lines.first(), lines.last()) {
+            (Some((first, _)), Some((last, _))) => first.start..last.end,
+            _ => line_start..line_start,
+        };
+        self.copy_up_to(written.start)?;
+        self.push_comment_lines(&texts, indentation, self.line_break);
+        self.copied = written.end;
+        Some(())
+    }
+
+    /// Write the comment that ends the collection or document `node` in the
+    /// place of the `loaded` one, below its last line.
+    fn write_foot(&mut self, node: &YamlNode, loaded: &Comments, place: Place<'_>) -> Option<()> {
+        let text = self.text_of(node)?;
+        // Its last line breaks would read on into the comment.
+        if text.keeps_line_breaks {
+            return None;
+        }
+
+        let source = self.source;
+        let end = self.entry_end(Entry {
+            key: None,
+            node,
+            removed: false,
+        })?;
+        let lines = comment_lines_below(source, end);
+        let lines_texts = lines.iter().map(|(_, text)| *text);
+        if !loaded.foot.iter().map(|text| text.trim()).eq(lines_texts) {
+            return None;
+        }
+        let below_end = lines.last().map_or(end, |(last, _)| last.end);
+        let mut below_end = below_end + blank_lines_at(source, below_end);
+        // So are the blanks a file ends in, with no line break after them.
+        if source[below_end..].trim_matches([' ', '\t']).is_empty() {
+            below_end = source.len();
+        }
+        // What follows the comment at the end of a document, like a `...`
+        // and comments behind it, reads as more of it.
+        if place_is_root(place) && !source[below_end..].trim().is_empty() {
+            return None;
+        }
+        // A line of only blanks below a block scalar can be text of its own,
+        // and a comment in its column can be, at the root.
+        if may_end_in_block_scalar(node) {
+            let has_blanks = source[end..below_end.max(end)]
+                .split(['\n', '\r'])
+                .any(|line| !line.is_empty() && line.trim().is_empty());
+            let is_block_scalar = matches!(
+                node.kind,
+                YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded)
+            );
+            if has_blanks || is_block_scalar && place_is_root(place) {
+                return None;
+            }
+        }
+
+        let indentation = match place {
+            Place::Root => 0,
+            Place::Value { .. } | Place::Item { .. } => node.span.column as usize,
+        };
+        let texts: Vec<&str> = node.comments.foot.iter().map(String::as_str).collect();
+        let written = match (lines.first(), lines.last()) {
+            (Some((first, _)), Some((last, _))) => first.start..last.end,
+            _ => end..end,
+        };
+        self.copy_up_to(written.start)?;
+
+        // A file can end without a line break: the comment then comes on a
+        // line of its own, which ends the file the same way.
+        let ends_without_break = written.start == source.len() && !source.ends_with(['\n', '\r']);
+        if ends_without_break {
+            if !texts.is_empty() {
+                self.output.extend_from_slice(self.line_break.as_bytes());
+                self.push_comment_lines(&texts, indentation, "");
+            }
+        } else {
+            self.push_comment_lines(&texts, indentation, self.line_break);
+        }
+        self.copied = written.end;
+        Some(())
+    }
+
+    /// Write the comment on the line above `node`: behind its key, or its
+    /// dash, and their anchor or tag.
+    fn write_comment_above(&mut self, node: &YamlNode, place: Place<'_>) -> Option<()> {
+        let source = self.source;
+        let introducer_end = match place {
+            Place::Value { key, .. } => {
+                if key.explicit_key {
+                    return None;
+                }
+                let key_end = self.in_source(key.end_offset)?;
+                let colon = key_end + blanks_at(source, key_end);
+                if !source[colon..].starts_with(':') {
+                    return None;
+                }
+                colon + 1
+            }
+            Place::Item { column } => {
+                let dash = self.entry_start(
+                    Entry {
+                        key: None,
+                        node,
+                        removed: false,
+                    },
+                    column,
+                )?;
+                dash + 1
+            }
+            Place::Root => return None,
+        };
+
+        // Only the anchor and tag of the node can sit between the two.
+        let rest = first_line(&source[introducer_end..]);
+        let comment_start = comment_start_in(rest).unwrap_or(rest.len());
+        let properties = &rest[..comment_start];
+        if !properties
+            .split_whitespace()
+            .all(|token| token.starts_with(['&', '!']))
+        {
+            return None;
+        }
+
+        let comment_at = introducer_end + properties.trim_end_matches([' ', '\t']).len();
+        self.copy_up_to(comment_at)?;
+        self.push_comment_behind(node.comments.inline.as_deref());
+        self.copied = introducer_end + rest.len();
+        Some(())
+    }
+
     /// Write the comment behind `node`, whose `text` is as it was loaded, in
     /// the place of the one there.
-    fn write_comment(&mut self, node: &YamlNode, text: &ReplacedText, in_flow: bool) -> Option<()> {
-        // In a flow collection, what follows on its line can be more of it.
-        // A comment on the line of its key (`key: # note`) is left to the
-        // emitter as well.
-        if in_flow || node.comments.inline_before_value || text.range.is_empty() {
+    fn write_comment_behind(&mut self, node: &YamlNode, text: &ReplacedText) -> Option<()> {
+        if text.range.is_empty() {
             return None;
         }
 
@@ -604,10 +886,16 @@ impl Splicer<'_> {
                     .count();
                 start + 1 + indicators
             }
+            // Its comment sits on the line of its key.
+            YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
+                if node.is_filled_block_collection() =>
+            {
+                return None;
+            }
             _ => {
                 let text = source.get(start..end)?;
                 let value = &text[..length_without_last_line_break(text, false)];
-                // A comment behind a scalar over more lines is no comment of
+                // A comment behind a value over more lines is no comment of
                 // its own once read back.
                 if value.contains(['\n', '\r']) {
                     return None;
@@ -625,15 +913,49 @@ impl Splicer<'_> {
         }
 
         self.copy_up_to(comment_at)?;
-        if let Some(comment) = &node.comments.inline {
-            self.output.extend_from_slice(b" #");
-            if !comment.is_empty() {
-                self.output.push(b' ');
-                self.output.extend_from_slice(comment.as_bytes());
-            }
-        }
+        self.push_comment_behind(node.comments.inline.as_deref());
         self.copied = comment_at + rest.len();
         Some(())
+    }
+
+    /// Write ` # comment` as the emitter does, or nothing for no comment.
+    fn push_comment_behind(&mut self, comment: Option<&str>) {
+        let Some(comment) = comment else {
+            return;
+        };
+        self.output.extend_from_slice(b" #");
+        if !comment.is_empty() {
+            self.output.push(b' ');
+            self.output.extend_from_slice(comment.as_bytes());
+        }
+    }
+
+    /// Write each of `texts` as a comment line indented by `indentation`
+    /// spaces, each but the last ending in a line break, the last in
+    /// `last_break`.
+    fn push_comment_lines(&mut self, texts: &[&str], indentation: usize, last_break: &str) {
+        for (position, text) in texts.iter().enumerate() {
+            self.output.extend(std::iter::repeat_n(b' ', indentation));
+            self.output.push(b'#');
+            if !text.is_empty() {
+                self.output.push(b' ');
+                self.output.extend_from_slice(text.as_bytes());
+            }
+            let line_break = if position + 1 == texts.len() {
+                last_break
+            } else {
+                self.line_break
+            };
+            self.output.extend_from_slice(line_break.as_bytes());
+        }
+    }
+
+    /// The spaces `line_start` starts its line with. `None` for a tab among
+    /// them, which is no indentation.
+    fn indentation_at(&self, line_start: usize) -> Option<usize> {
+        let blanks = blanks_at(self.source, line_start);
+        let indentation = &self.source[line_start..line_start + blanks];
+        (!indentation.contains('\t')).then_some(blanks)
     }
 
     /// Leave out `lines` of the source. Those of two entries next to each
@@ -1209,6 +1531,79 @@ fn comment_indented_past(text: &str, column: usize) -> bool {
     let comment = line.trim_start_matches([' ', '\t']);
     let indentation = &line[..line.len() - comment.len()];
     comment.starts_with('#') && (indentation.contains('\t') || indentation.len() > column)
+}
+
+/// Whether `place` is that of a document.
+fn place_is_root(place: Place<'_>) -> bool {
+    matches!(place, Place::Root)
+}
+
+/// Whether `a` and `b` hold the same comment lines, on the same side of an
+/// introducer.
+fn same_head(a: &[HeadComment], b: &[HeadComment]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.text == b.text && a.below_introducer == b.below_introducer)
+}
+
+/// The lines right above `line_start` that hold only a comment, each with
+/// its text, in source order. Blank lines between them are passed over.
+fn comment_lines_above(source: &str, line_start: usize) -> Vec<(Range<usize>, &str)> {
+    let mut lines = Vec::new();
+    let mut end = line_start;
+    while end > 0 {
+        let before = &source[..end];
+        let without_break = before
+            .strip_suffix("\r\n")
+            .or_else(|| before.strip_suffix(['\n', '\r']))
+            .unwrap_or(before);
+        let start = without_break.rfind(['\n', '\r']).map_or(0, |at| at + 1);
+        match comment_text(&without_break[start..]) {
+            Some(Some(text)) => lines.push((start..end, text)),
+            Some(None) => {}
+            None => break,
+        }
+        end = start;
+    }
+    lines.reverse();
+    lines
+}
+
+/// The lines from `offset` on that hold only a comment, up to the first
+/// one that holds more, each with its text. Blank lines between them are
+/// passed over.
+fn comment_lines_below(source: &str, offset: usize) -> Vec<(Range<usize>, &str)> {
+    let mut lines = Vec::new();
+    let mut start = offset;
+    while start < source.len() {
+        let line = first_line(&source[start..]);
+        let end = start + line.len() + line_break_at(source, start + line.len()).len();
+        match comment_text(line) {
+            Some(Some(text)) => lines.push((start..end, text)),
+            Some(None) => {}
+            None => break,
+        }
+        start = end;
+    }
+    lines
+}
+
+/// What `line` holds: `Some(Some(text))` for only a comment, `Some(None)`
+/// for nothing but blanks, `None` for more.
+fn comment_text(line: &str) -> Option<Option<&str>> {
+    let line = line.trim_matches([' ', '\t']);
+    if line.is_empty() {
+        return Some(None);
+    }
+    line.strip_prefix('#').map(|text| Some(text.trim()))
+}
+
+/// Where a comment starts in `rest`, the part of a line behind an
+/// introducer: at a `#` with a blank in front of it.
+fn comment_start_in(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    (1..bytes.len()).find(|&at| bytes[at] == b'#' && matches!(bytes[at - 1], b' ' | b'\t'))
 }
 
 /// `text` up to its first line break.

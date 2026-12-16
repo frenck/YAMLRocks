@@ -363,12 +363,34 @@ def only_comment_above_set(
     after_others = others[-1] + 1 if others else top
     firsts = range(after_others, (own_lines[0] if own_lines else line) + 1)
     lasts = range(own_lines[-1] + 1 if own_lines else after_others, line + 1)
-    return any(
-        after == [*before[:first], written, *before[last:]]
-        for first in firsts
-        for last in lasts
-        if first <= last
-    )
+
+    # `after` must be `before[:first]`, the written line, then
+    # `before[last:]`. The lines both share at the start and at the end
+    # settle that for every `first` at once, so a long run of blank lines
+    # costs one pass instead of one comparison per pair.
+    shared_start = 0
+    for old_line, new_line in zip(before, after, strict=False):
+        if old_line != new_line:
+            break
+        shared_start += 1
+    shared_end = 0
+    for old_line, new_line in zip(reversed(before), reversed(after), strict=False):
+        if old_line != new_line:
+            break
+        shared_end += 1
+
+    for first in firsts:
+        kept_below = len(after) - first - 1
+        last = len(before) - kept_below
+        if (
+            last in lasts
+            and first <= last
+            and first <= shared_start
+            and kept_below <= shared_end
+            and after[first] == written
+        ):
+            return True
+    return False
 
 
 def set_comment_above(source: bytes, places: Places) -> bool | None:

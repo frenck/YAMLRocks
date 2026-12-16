@@ -630,12 +630,18 @@ impl Splicer<'_> {
         // its key (`key: # note`), have that comment on the line above them.
         let on_line_above = node.is_filled_block_collection() || loaded.inline_before_value;
 
-        if inline_changed && on_line_above {
-            self.write_comment_above(node, place)?;
+        // An item's comment lines are above its dash, a collection's are
+        // below the line of its key: write them in the order of the source.
+        let head_first = matches!(place, Place::Item { .. });
+        if inline_changed && on_line_above && !head_first {
+            self.write_comment_above(node, loaded, place)?;
         }
         if head_changed {
             let line_start = self.head_line(node, place)?;
             self.write_comment_lines_above(line_start, &loaded.head, &comments.head)?;
+        }
+        if inline_changed && on_line_above && head_first {
+            self.write_comment_above(node, loaded, place)?;
         }
         self.visit_entries(node, in_flow)?;
         if inline_changed && !on_line_above {
@@ -667,14 +673,22 @@ impl Splicer<'_> {
     /// above: that of its dash in a sequence, or of its first entry.
     fn head_line(&self, node: &YamlNode, place: Place<'_>) -> Option<usize> {
         let start = match place {
-            Place::Item { column } => self.entry_start(
-                Entry {
-                    key: None,
-                    node,
-                    removed: false,
-                },
-                column,
-            )?,
+            Place::Item { column } => {
+                let dash = self.entry_start(
+                    Entry {
+                        key: None,
+                        node,
+                        removed: false,
+                    },
+                    column,
+                )?;
+                // Those below its dash are its own as well, and only the
+                // ones above are written anew.
+                if has_comment_lines_below_introducer(self.source, dash + 1) {
+                    return None;
+                }
+                dash
+            }
             // The value of a key has its comments above that key, but for a
             // collection, whose first entry has them.
             Place::Value { .. } | Place::Root if node.is_filled_block_collection() => {
@@ -809,14 +823,19 @@ impl Splicer<'_> {
 
         // A file can end without a line break: the comment then comes on a
         // line of its own, which ends the file the same way.
-        let ends_without_break = written.start == source.len() && !source.ends_with(['\n', '\r']);
-        if ends_without_break {
+        let ends_without_break = written.end == source.len() && !source.ends_with(['\n', '\r']);
+        if !ends_without_break {
+            self.push_comment_lines(&texts, indentation, self.line_break);
+        } else if lines.is_empty() {
             if !texts.is_empty() {
                 self.output.extend_from_slice(self.line_break.as_bytes());
                 self.push_comment_lines(&texts, indentation, "");
             }
+        } else if texts.is_empty() {
+            // The line break above the comment would end the file then.
+            return None;
         } else {
-            self.push_comment_lines(&texts, indentation, self.line_break);
+            self.push_comment_lines(&texts, indentation, "");
         }
         self.copied = written.end;
         Some(())
@@ -824,7 +843,12 @@ impl Splicer<'_> {
 
     /// Write the comment on the line above `node`: behind its key, or its
     /// dash, and their anchor or tag.
-    fn write_comment_above(&mut self, node: &YamlNode, place: Place<'_>) -> Option<()> {
+    fn write_comment_above(
+        &mut self,
+        node: &YamlNode,
+        loaded: &Comments,
+        place: Place<'_>,
+    ) -> Option<()> {
         let source = self.source;
         let introducer_end = match place {
             Place::Value { key, .. } => {
@@ -863,14 +887,19 @@ impl Splicer<'_> {
             return None;
         }
 
+        // A comment on the value's own line takes the place of this one
+        // when read, so this one has to be the comment it was loaded with.
+        let on_line = comment_text(&rest[comment_start..]).flatten();
+        if on_line != loaded.inline.as_deref().map(str::trim) {
+            return None;
+        }
+
         // Comment lines right below read as the node's own above it, or as
         // below its introducer when that has a comment: setting or clearing
         // the one on the line would hand them over.
         let line_end = introducer_end + rest.len();
-        let below = line_end + line_break_at(source, line_end).len();
-        let had_comment = comment_start < rest.len();
-        if had_comment != node.comments.inline.is_some()
-            && !comment_lines_below(source, below).is_empty()
+        if on_line.is_some() != node.comments.inline.is_some()
+            && has_comment_lines_below_introducer(source, introducer_end)
         {
             return None;
         }
@@ -1606,6 +1635,35 @@ fn comment_lines_below(source: &str, offset: usize) -> Vec<(Range<usize>, &str)>
     lines
 }
 
+/// Whether comment lines follow the introducer (a dash or the colon of a
+/// key) that ends at `introducer_end`, with nothing but the node's anchor
+/// and tag between, on its line or on lines of their own.
+fn has_comment_lines_below_introducer(source: &str, introducer_end: usize) -> bool {
+    let only_properties = |line: &str| {
+        let line = &line[..comment_start_in(line).unwrap_or(line.len())];
+        line.split_whitespace()
+            .all(|token| token.starts_with(['&', '!']))
+    };
+    let rest = first_line(&source[introducer_end..]);
+    if !only_properties(rest) {
+        return false;
+    }
+
+    let mut start = introducer_end + rest.len();
+    start += line_break_at(source, start).len();
+    while start < source.len() {
+        let line = first_line(&source[start..]);
+        if line.trim_start_matches([' ', '\t']).starts_with('#') {
+            return true;
+        }
+        if !only_properties(line) {
+            return false;
+        }
+        start += line.len() + line_break_at(source, start + line.len()).len();
+    }
+    false
+}
+
 /// What `line` holds: `Some(Some(text))` for only a comment, `Some(None)`
 /// for nothing but blanks, `None` for more.
 fn comment_text(line: &str) -> Option<Option<&str>> {
@@ -1678,7 +1736,12 @@ fn comment_in<'l>(
 fn may_end_in_block_scalar(node: &YamlNode) -> bool {
     let mut last = node;
     loop {
-        if last.source_place.is_some() {
+        // A node with other comments is still the one it was loaded as.
+        let commented = matches!(
+            last.source_place.as_deref(),
+            Some(SourcePlace::Commented { .. })
+        );
+        if last.source_place.is_some() && !commented {
             return true;
         }
         last = match &last.kind {

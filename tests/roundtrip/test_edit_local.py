@@ -253,6 +253,20 @@ def test_comment_lines_above_an_entry(
         ),
         pytest.param(b"a :  1\n# old\n", [], None, b"a :  1\n", id="removed"),
         pytest.param(
+            b"a :  1\n# old",
+            [],
+            "new",
+            b"a :  1\n# new",
+            id="replaced-without-a-final-line-break",
+        ),
+        pytest.param(
+            b"a : [1,2]\n \n",
+            [],
+            "end",
+            b"a : [1,2]\n# end\n \n",
+            id="above-a-line-of-blanks-without-a-block-scalar",
+        ),
+        pytest.param(
             b"s:\n  x :  1\nz: 3\n",
             ["s"],
             "end",
@@ -322,6 +336,27 @@ def test_comment_lines_at_the_end(
             "comment",
             None,
             id="off-comment-lines-of-an-item",
+        ),
+        pytest.param(
+            b"- 0\n-\n  &a\n  # old\n  k: 1\n",
+            [1],
+            "comment",
+            "new",
+            id="above-comment-lines-below-properties",
+        ),
+        pytest.param(
+            b"k: # intro\n  value # old\n",
+            ["k"],
+            "comment",
+            "new",
+            id="above-a-value-with-a-comment-of-its-own",
+        ),
+        pytest.param(
+            b"# old\n-\n  # old\n  a: 1\n",
+            [0],
+            "comment_before",
+            "new",
+            id="above-a-dash-with-comment-lines-below",
         ),
     ],
 )
@@ -1375,3 +1410,21 @@ def test_only_comment_above_set(source: bytes, output: bytes, is_local: bool) ->
     output = output.replace(b"+", b"# " + edits.NEW_COMMENT.encode())
     entry = entry_at(source, "b")
     assert edits.only_comment_above_set(source, output, entry) is is_local
+
+
+def test_comment_lines_above_an_item_and_on_its_dash() -> None:
+    """Both are written in the order of the source: above the dash, then on it."""
+    doc = edits.load(b"-\n  x :  1\n")
+    item = doc.node[0]
+    item.comment_before = "above"
+    item.comment = "on"
+    assert doc.to_yaml() == b"# above\n- # on\n  x :  1\n"
+
+
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"])
+def test_only_comment_above_set_above_a_dash(ending: bytes) -> None:
+    """The comment of an item's first key goes above its dash, whatever the line break."""
+    source = b"-" + ending + b"  b: 1" + ending
+    written = b"# " + edits.NEW_COMMENT.encode() + ending
+    (entry,) = edits.find_places(source).entries
+    assert edits.only_comment_above_set(source, written + source, entry)

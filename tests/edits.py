@@ -330,7 +330,7 @@ def add_key(source: bytes, places: Places) -> bool | None:
 
 
 def only_comment_above_set(source: bytes, output: bytes, entry: Entry) -> bool:
-    """Whether all the comment lines right above `entry` changed, into one.
+    """Whether the comment lines `entry` was loaded with changed, into one.
 
     Blank lines between those comment lines may go with them.
     """
@@ -339,22 +339,29 @@ def only_comment_above_set(source: bytes, output: bytes, entry: Entry) -> bool:
     indent = entry.indent
     # The first key of an item with its dash on a line of its own shares its
     # comment lines with that item: they go above the dash.
-    dash = re.match(rb"([ ]*)-[ \t]*\r?\n", before[line - 1]) if line else None
+    dash = re.match(rb"([ ]*)-[ \t]*(?:\r\n|\n|\r)", before[line - 1]) if line else None
     if dash:
         line -= 1
         indent = dash[1]
     ending = LINE_BREAK.search(before[line])[0] or b"\n"
     written = indent + f"# {NEW_COMMENT}".encode() + ending
 
-    # It takes the place of every comment line in the run of comment and
-    # blank lines right above the entry, or of none when that run has none.
-    # Only blank lines stay around it.
+    # It takes the place of the comment lines the entry was loaded with,
+    # the last ones of the run of comment and blank lines right above it,
+    # or goes below the run's comment lines when it had none. Comment lines
+    # of another node above them stay, and only blank lines go with them.
     top = line
     while top > 0 and TRIVIA_LINE.match(before[top - 1]):
         top -= 1
     comments = [at for at in range(top, line) if before[at].strip()]
-    firsts = range(top, (comments[0] if comments else line) + 1)
-    lasts = range(comments[-1] + 1 if comments else top, line + 1)
+    loaded = node_at(load(source), entry.scalar.path).comment_before
+    own = len(loaded.split("\n")) if loaded is not None else 0
+    if own > len(comments):
+        return False
+    others, own_lines = comments[: len(comments) - own], comments[len(comments) - own :]
+    after_others = others[-1] + 1 if others else top
+    firsts = range(after_others, (own_lines[0] if own_lines else line) + 1)
+    lasts = range(own_lines[-1] + 1 if own_lines else after_others, line + 1)
     return any(
         after == [*before[:first], written, *before[last:]]
         for first in firsts

@@ -18,10 +18,15 @@ RT = yamlrocks.OPT_ROUND_TRIP
 
 
 def commented_root(src: str) -> bytes:
-    """Load ``src`` for round-trip, comment its root, and re-emit it."""
+    """Load ``src`` for round-trip, comment its root, and re-emit it from its tree.
+
+    The comment alone is written into the source, which keeps the indentation
+    and reads back the same.
+    """
     doc = yamlrocks.loads(src, option=RT)
     doc.locate([]).comment = "note"
-    return doc.to_yaml()
+    assert yamlrocks.loads(doc.to_yaml()) == yamlrocks.loads(src)
+    return reemit.emit_from_tree(doc)
 
 
 @pytest.mark.parametrize(

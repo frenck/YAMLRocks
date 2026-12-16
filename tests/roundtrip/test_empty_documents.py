@@ -203,10 +203,12 @@ def test_bare_scalar_or_flow_root_after_a_closed_empty_document(source, expected
     doc = yamlrocks.loads(source, option=RT)
     doc.node.comment = "note"
 
-    output = doc.to_yaml()
+    output = reemit.emit_from_tree(doc)
 
     assert output == expected
     assert yamlrocks.loads_all(output) == yamlrocks.loads_all(source)
+    # Written into the source, only the comment is new.
+    assert yamlrocks.loads_all(doc.to_yaml()) == yamlrocks.loads_all(source)
 
 
 def test_bare_block_scalar_root_after_a_closed_empty_document():

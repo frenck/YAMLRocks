@@ -108,13 +108,19 @@ pub enum SourcePlace {
     /// The key of an entry an edit added to a mapping, which has no text in
     /// the source to write it over: it is written below the entry before it.
     Added,
+    /// A scalar, null or alias still as it was loaded, with another comment
+    /// behind it, or none: only that comment is written anew.
+    Commented(ReplacedText),
 }
 
 impl SourcePlace {
-    /// The source text the node is written over. `None` for an added key.
+    /// The source text the node is written over, or for a new comment keeps.
+    /// `None` for an added key.
     pub fn text(&self) -> Option<&ReplacedText> {
         match self {
-            Self::Replacing(text) | Self::WithoutEntries { text, .. } => Some(text),
+            Self::Replacing(text) | Self::WithoutEntries { text, .. } | Self::Commented(text) => {
+                Some(text)
+            }
             Self::Added => None,
         }
     }
@@ -314,6 +320,11 @@ impl YamlNode {
         let earlier = match self.source_place.as_deref_mut() {
             // A value an edit put here is written whole, whatever it lost.
             Some(SourcePlace::Replacing(_) | SourcePlace::Added) => return,
+            // Only a scalar, a null or an alias has its comment set alone.
+            Some(SourcePlace::Commented(_)) => {
+                self.source_place = None;
+                return;
+            }
             Some(SourcePlace::WithoutEntries { removed, .. }) => removed,
             None => {
                 let Some(text) = unedited else {
@@ -358,7 +369,9 @@ impl YamlNode {
                 SourcePlace::Replacing(text) | SourcePlace::WithoutEntries { text, .. } => {
                     Some(text)
                 }
-                SourcePlace::Added => None,
+                // The comment the new value takes over is no longer the one
+                // in the source, which a value written there would keep.
+                SourcePlace::Added | SourcePlace::Commented(_) => None,
             };
         }
         self.unedited_text()

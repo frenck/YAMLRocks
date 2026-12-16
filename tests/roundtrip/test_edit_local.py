@@ -21,10 +21,6 @@ import edits
 import reemit
 import yamlrocks
 
-REWRITTEN = pytest.mark.xfail(
-    strict=True, reason="an edit still rewrites the layout of the whole document"
-)
-
 #: Layouts with an entry `b: 2` to edit, which the edit must leave as they are.
 LAYOUTS = [
     pytest.param(b"a: 1\n\n\nb: 2\nc: 3\n", id="blank-lines-between-entries"),
@@ -32,8 +28,8 @@ LAYOUTS = [
     pytest.param(b"a:     1\nb: 2\n", id="aligned-value"),
 ]
 
-#: The same, in a layout the tree does not hold. A replaced value leaves it
-#: alone already; any other edit still rewrites it.
+#: The same, in a layout the tree does not hold, which the edit leaves alone
+#: as well.
 UNUSUAL_LAYOUTS = [
     pytest.param(b"a: [1,2]\nb: 2\n", id="tight-flow"),
     pytest.param(b"a: { x: 1 }\nb: 2\n", id="padded-flow"),
@@ -60,21 +56,94 @@ def test_replacing_a_value_keeps_the_layout(source: bytes) -> None:
     assert doc.to_yaml() == source.replace(b"b: 2", b"b: 5")
 
 
-@pytest.mark.parametrize(
-    "source",
-    [
-        *LAYOUTS,
-        *(
-            pytest.param(*layout.values, id=layout.id, marks=REWRITTEN)
-            for layout in UNUSUAL_LAYOUTS
-        ),
-    ],
-)
+@pytest.mark.parametrize("source", [*LAYOUTS, *UNUSUAL_LAYOUTS])
 def test_setting_a_comment_keeps_the_layout(source: bytes) -> None:
     """A new comment is the only text that changes."""
     doc = edits.load(source)
     doc.node["b"].comment = "new"
     assert doc.to_yaml() == source.replace(b"b: 2", b"b: 2 # new")
+
+
+@pytest.mark.parametrize(
+    ("source", "comment", "expected"),
+    [
+        pytest.param(
+            b"a: 1\nb: 2    # old\nc: 3\n",
+            "new",
+            b"a: 1\nb: 2 # new\nc: 3\n",
+            id="replaced",
+        ),
+        pytest.param(
+            b"a: 1\nb: 2    # old\nc: 3\n", None, b"a: 1\nb: 2\nc: 3\n", id="removed"
+        ),
+        pytest.param(
+            b"b: 2  \nc: 3\n", "new", b"b: 2 # new\nc: 3\n", id="over-trailing-blanks"
+        ),
+        pytest.param(b"b: 2\nc: 3\n", "", b"b: 2 #\nc: 3\n", id="empty"),
+        pytest.param(b"b: 'x' # old\n", "new", b"b: 'x' # new\n", id="quoted"),
+        pytest.param(
+            b"a: &a 0\nb: *a # old\n", "new", b"a: &a 0\nb: *a # new\n", id="alias"
+        ),
+        pytest.param(b"b: ~\n", "new", b"b: ~ # new\n", id="null"),
+        pytest.param(
+            b"b: | # old\n  x\n", "new", b"b: | # new\n  x\n", id="block-text"
+        ),
+        pytest.param(
+            b"b: >2- # old\n   x\n", "new", b"b: >2- # new\n   x\n", id="indicators"
+        ),
+        pytest.param(
+            b"- 1\n- b # old\n- 3\n", "new", b"- 1\n- b # new\n- 3\n", id="item"
+        ),
+        pytest.param(b"b: 2\r\nc: 3\r\n", "new", b"b: 2 # new\r\nc: 3\r\n", id="crlf"),
+        pytest.param(
+            b"a: 1\nb: 2 # old", "new", b"a: 1\nb: 2 # new", id="no-final-line-break"
+        ),
+    ],
+)
+def test_a_comment_is_written_behind_its_value(
+    source: bytes, comment: str | None, expected: bytes
+) -> None:
+    """Only the comment behind the value changes, with the blanks in front of it."""
+    doc = edits.load(source)
+    node = doc.node[1] if source.startswith(b"-") else doc.node["b"]
+    node.comment = comment
+    assert doc.to_yaml() == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(b"1\r\n", b"1 # new\r\n", id="crlf"),
+        pytest.param(
+            b"--- 1 # old\n...\n", b"--- 1 # new\n...\n", id="on-the-start-line"
+        ),
+    ],
+)
+def test_a_comment_behind_a_root_value(source: bytes, expected: bytes) -> None:
+    """A value that is the whole document gets its comment as any other."""
+    doc = edits.load(source)
+    doc.node.comment = "new"
+    assert doc.to_yaml() == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"a: x\n  y\nb: 2\n", id="a-text-over-lines"),
+        pytest.param(b"a: [x, y]\nb: 2\n", id="in-a-flow-collection"),
+        pytest.param(b"a: # old\n  x\nb: 2\n", id="on-the-line-of-its-key"),
+    ],
+)
+def test_a_comment_the_source_has_no_place_for(source: bytes) -> None:
+    """The document is written from its tree then, and the comment reads back."""
+    doc = edits.load(source)
+    node = doc.node["a"]
+    if source.startswith(b"a: ["):
+        node = node[1]
+    node.comment = "new"
+    output = doc.to_yaml()
+    assert output == reemit.emit_from_tree(doc)
+    assert yamlrocks.loads(output) == yamlrocks.loads(source)
 
 
 @pytest.mark.parametrize(
@@ -318,6 +387,12 @@ def test_deleting_an_added_entry() -> None:
             {"b": 2},
             id="a-comment-that-is-not-its-own",
         ),
+        pytest.param(
+            b"a: |\n \t\nb: 1\n\n      # c\n",
+            "b",
+            {"a": "\t\n"},
+            id="an-indented-comment-below-a-text",
+        ),
     ],
 )
 def test_deleting_where_the_lines_around_would_change(
@@ -329,6 +404,13 @@ def test_deleting_where_the_lines_around_would_change(
     output = doc.to_yaml()
     assert output == reemit.emit_from_tree(doc)
     assert yamlrocks.loads(output) == expected
+
+
+def test_deleting_below_a_text_keeps_a_comment_in_the_column_of_the_keys() -> None:
+    """A comment no further indented than the keys ends the text above it."""
+    doc = edits.load(b"a: |\n  x\nb: 1\n\n# about c\nc: 2\n")
+    del doc["b"]
+    assert doc.to_yaml() == b"a: |\n  x\n\n# about c\nc: 2\n"
 
 
 @pytest.mark.parametrize("source", [*LAYOUTS, *UNUSUAL_LAYOUTS])

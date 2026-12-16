@@ -269,11 +269,12 @@ def test_reemitted_block_scalars_read_back(style: str):
 
             # The anchor is `a`, the name the aliased template already uses, so
             # its alias still resolves.
+            # A comment is written into the source, and the rest stays.
             for attribute, setting in (("comment", "t"), ("anchor", "a")):
                 doc = yamlrocks.loads(src, option=RT)
                 setattr(doc.locate(path), attribute, setting)
-                out = reemit.emit_both_ways(doc)
-                assert yamlrocks.loads(out) == expected, (value, src, out)
+                for out in (doc.to_yaml(), reemit.emit_from_tree(doc)):
+                    assert yamlrocks.loads(out) == expected, (value, src, out)
 
 
 @pytest.mark.parametrize(

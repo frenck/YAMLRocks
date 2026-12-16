@@ -1673,7 +1673,7 @@ impl YAMLRocksNode {
         // A freshly set comment uses default spacing (one space), not whatever
         // alignment padding the previous comment on this node happened to have.
         comments.inline_spaces = 0;
-        if mark_place_modified(node) && in_root {
+        if mark_comment_modified(node) && in_root {
             doc.directive_edited = true;
         }
         Ok(())
@@ -4029,6 +4029,28 @@ fn mark_place_modified(node: &mut YamlNode) -> bool {
             false
         }
     }
+}
+
+/// Mark the comment behind `node` changed, as [`mark_place_modified`] does.
+/// A scalar, null or alias still as it was loaded keeps its text, so only
+/// the comment is written anew (see [`SourcePlace::Commented`]).
+fn mark_comment_modified(node: &mut YamlNode) -> bool {
+    let text = match node.source_place.as_deref() {
+        Some(SourcePlace::Commented(text)) => Some(text.clone()),
+        Some(_) => None,
+        None => match node.kind {
+            YamlNodeKind::Scalar(..) | YamlNodeKind::Null | YamlNodeKind::Alias(_) => {
+                node.unedited_text()
+            }
+            YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) => None,
+        },
+    };
+
+    let in_directive = mark_place_modified(node);
+    if let Some(text) = text {
+        node.source_place = Some(Box::new(SourcePlace::Commented(text)));
+    }
+    in_directive
 }
 
 /// Whether the node at `path` sits in the root file: a document root, or an

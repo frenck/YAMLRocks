@@ -330,7 +330,7 @@ def add_key(source: bytes, places: Places) -> bool | None:
 
 
 def only_comment_above_set(source: bytes, output: bytes, entry: Entry) -> bool:
-    """Whether only the comment lines right above `entry` changed, into one.
+    """Whether all the comment lines right above `entry` changed, into one.
 
     Blank lines between those comment lines may go with them.
     """
@@ -346,15 +346,21 @@ def only_comment_above_set(source: bytes, output: bytes, entry: Entry) -> bool:
     ending = LINE_BREAK.search(before[line])[0] or b"\n"
     written = indent + f"# {NEW_COMMENT}".encode() + ending
 
-    # It takes the place of no line, or of the comment lines above the entry
-    # and blank lines between them, and only blank lines can stay between.
-    for first in range(line, -1, -1):
-        if first < line and not TRIVIA_LINE.match(before[first]):
-            break
-        for last in range(first, line + 1):
-            if after == [*before[:first], written, *before[last:]]:
-                return True
-    return False
+    # It takes the place of every comment line in the run of comment and
+    # blank lines right above the entry, or of none when that run has none.
+    # Only blank lines stay around it.
+    top = line
+    while top > 0 and TRIVIA_LINE.match(before[top - 1]):
+        top -= 1
+    comments = [at for at in range(top, line) if before[at].strip()]
+    firsts = range(top, (comments[0] if comments else line) + 1)
+    lasts = range(comments[-1] + 1 if comments else top, line + 1)
+    return any(
+        after == [*before[:first], written, *before[last:]]
+        for first in firsts
+        for last in lasts
+        if first <= last
+    )
 
 
 def set_comment_above(source: bytes, places: Places) -> bool | None:

@@ -274,38 +274,66 @@ def test_comment_lines_at_the_end(
 
 
 @pytest.mark.parametrize(
-    ("source", "path", "attribute"),
+    ("source", "path", "attribute", "text"),
     [
         pytest.param(
             b"a: |\n  # x\nb: 1\n",
             ["b"],
             "comment_before",
+            "new",
             id="below-a-text-like-a-comment",
         ),
         pytest.param(
-            b"--- |\nx\n", [], "comment_after", id="below-a-text-in-column-zero"
-        ),
-        pytest.param(b"a: |+\n  x\n\n", [], "comment_after", id="below-a-kept-text"),
-        pytest.param(
-            b"a: |\n  x\n  \n", [], "comment_after", id="below-a-line-of-blanks"
+            b"--- |\nx\n", [], "comment_after", "new", id="below-a-text-in-column-zero"
         ),
         pytest.param(
-            b"a: 1\n...\n# c\n", [], "comment_after", id="above-a-document-end"
+            b"a: |+\n  x\n\n", [], "comment_after", "new", id="below-a-kept-text"
         ),
         pytest.param(
-            b"a: [1,\n  2]\n", ["a"], "comment", id="behind-a-collection-over-lines"
+            b"a: |\n  x\n  \n", [], "comment_after", "new", id="below-a-line-of-blanks"
+        ),
+        pytest.param(
+            b"a: 1\n...\n# c\n", [], "comment_after", "new", id="above-a-document-end"
+        ),
+        pytest.param(
+            b"a: [1,\n  2]\n",
+            ["a"],
+            "comment",
+            "new",
+            id="behind-a-collection-over-lines",
+        ),
+        pytest.param(
+            b"a: |+\n  x\n# old\n\nb: 2\n",
+            ["b"],
+            "comment_before",
+            None,
+            id="blank-lines-below-to-a-kept-text",
+        ),
+        pytest.param(
+            b"-\n  # old\n  a: 1\n",
+            [0],
+            "comment",
+            "new",
+            id="above-comment-lines-of-an-item",
+        ),
+        pytest.param(
+            b"- # x\n  # old\n  a: 1\n",
+            [0],
+            "comment",
+            None,
+            id="off-comment-lines-of-an-item",
         ),
     ],
 )
 def test_comment_lines_the_source_has_no_place_for(
-    source: bytes, path: list[Any], attribute: str
+    source: bytes, path: list[Any], attribute: str, text: str | None
 ) -> None:
     """The document is written from its tree then, so what it holds reads the same."""
     doc = edits.load(source)
     node = doc.node
     for step in path:
         node = node[step]
-    setattr(node, attribute, "new")
+    setattr(node, attribute, text)
     output = doc.to_yaml()
     assert output == reemit.emit_from_tree(doc)
     assert yamlrocks.loads(output) == yamlrocks.loads(source)
@@ -1314,3 +1342,36 @@ def test_only_comment_set(source: bytes, output: bytes, is_local: bool) -> None:
     output = output.replace(b"+", b"# " + edits.NEW_COMMENT.encode())
     entry = entry_at(source, "a")
     assert edits.only_comment_set(source, output, entry) is is_local
+
+
+@pytest.mark.parametrize(
+    ("source", "output", "is_local"),
+    [
+        pytest.param(b"a: 1\nb: 2\n", b"a: 1\n+\nb: 2\n", True, id="new"),
+        pytest.param(b"a: 1\n# x\nb: 2\n", b"a: 1\n+\nb: 2\n", True, id="replaced"),
+        pytest.param(
+            b"a: 1\n# x\n\n# y\nb: 2\n",
+            b"a: 1\n+\nb: 2\n",
+            True,
+            id="replaced-over-a-blank",
+        ),
+        pytest.param(
+            b"a: 1\n\n# x\nb: 2\n", b"a: 1\n\n+\nb: 2\n", True, id="blank-line-kept"
+        ),
+        pytest.param(
+            b"a: 1\n# x\nb: 2\n", b"a: 1\n# x\n+\nb: 2\n", False, id="old-line-kept"
+        ),
+        pytest.param(
+            b"a: 1\n# x\n# y\nb: 2\n",
+            b"a: 1\n# x\n+\nb: 2\n",
+            False,
+            id="one-of-two-lines",
+        ),
+        pytest.param(b"a: 1\nb: 2\n", b"a: 1\nb: 2\n", False, id="nothing-set"),
+    ],
+)
+def test_only_comment_above_set(source: bytes, output: bytes, is_local: bool) -> None:
+    """A comment, `+` here, takes the place of every comment line right above the entry."""
+    output = output.replace(b"+", b"# " + edits.NEW_COMMENT.encode())
+    entry = entry_at(source, "b")
+    assert edits.only_comment_above_set(source, output, entry) is is_local

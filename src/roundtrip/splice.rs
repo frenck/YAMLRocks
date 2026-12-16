@@ -739,6 +739,11 @@ impl Splicer<'_> {
             (Some((first, _)), Some((last, _))) => first.start..last.end,
             _ => line_start..line_start,
         };
+        // Without the comments, the blank lines below them would follow what
+        // is above, and a block scalar there would read them as its own.
+        if new.is_empty() && written.end < line_start {
+            return None;
+        }
         self.copy_up_to(written.start)?;
         self.push_comment_lines(&texts, indentation, self.line_break);
         self.copied = written.end;
@@ -858,10 +863,22 @@ impl Splicer<'_> {
             return None;
         }
 
+        // Comment lines right below read as the node's own above it, or as
+        // below its introducer when that has a comment: setting or clearing
+        // the one on the line would hand them over.
+        let line_end = introducer_end + rest.len();
+        let below = line_end + line_break_at(source, line_end).len();
+        let had_comment = comment_start < rest.len();
+        if had_comment != node.comments.inline.is_some()
+            && !comment_lines_below(source, below).is_empty()
+        {
+            return None;
+        }
+
         let comment_at = introducer_end + properties.trim_end_matches([' ', '\t']).len();
         self.copy_up_to(comment_at)?;
         self.push_comment_behind(node.comments.inline.as_deref());
-        self.copied = introducer_end + rest.len();
+        self.copied = line_end;
         Some(())
     }
 

@@ -111,6 +111,22 @@ def test_a_comment_is_written_behind_its_value(
 
 
 @pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(b"1\r\n", b"1 # new\r\n", id="crlf"),
+        pytest.param(
+            b"--- 1 # old\n...\n", b"--- 1 # new\n...\n", id="on-the-start-line"
+        ),
+    ],
+)
+def test_a_comment_behind_a_root_value(source: bytes, expected: bytes) -> None:
+    """A value that is the whole document gets its comment as any other."""
+    doc = edits.load(source)
+    doc.node.comment = "new"
+    assert doc.to_yaml() == expected
+
+
+@pytest.mark.parametrize(
     "source",
     [
         pytest.param(b"a: x\n  y\nb: 2\n", id="a-text-over-lines"),

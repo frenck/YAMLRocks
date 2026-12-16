@@ -50,10 +50,11 @@ pub fn replace_in_source(
         blank_lines_found: None,
     };
     for root in nodes {
-        // A replaced root has no entry around it to be written in.
+        // A replaced root has no entry around it to be written in. One that
+        // lost entries, or got a new comment, is still where it was.
         let keeps_its_place = matches!(
             root.source_place.as_deref(),
-            Some(SourcePlace::WithoutEntries { .. })
+            Some(SourcePlace::WithoutEntries { .. } | SourcePlace::Commented(_))
         );
         if root.source.is_none() && root.comments.modified && !keeps_its_place {
             return None;

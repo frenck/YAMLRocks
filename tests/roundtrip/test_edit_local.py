@@ -359,6 +359,20 @@ def test_comment_lines_at_the_end(
             id="above-a-value-with-a-comment-of-its-own",
         ),
         pytest.param(
+            b"k: # old\n  value # old\n",
+            ["k"],
+            "comment",
+            "new",
+            id="above-a-value-with-a-comment-of-the-same-text",
+        ),
+        pytest.param(
+            b"- # old\n  value # old\n",
+            [0],
+            "comment",
+            "new",
+            id="on-a-dash-above-a-comment-of-the-same-text",
+        ),
+        pytest.param(
             b"# old\n-\n  # old\n  a: 1\n",
             [0],
             "comment_before",
@@ -1416,7 +1430,8 @@ def test_only_comment_above_set(source: bytes, output: bytes, is_local: bool) ->
     """A comment, `+` here, takes the place of every comment line right above the entry."""
     output = output.replace(b"+", b"# " + edits.NEW_COMMENT.encode())
     entry = entry_at(source, "b")
-    assert edits.only_comment_above_set(source, output, entry) is is_local
+    loaded = edits.load(source).node["b"].comment_before
+    assert edits.only_comment_above_set(source, output, entry, loaded) is is_local
 
 
 def test_comment_lines_above_an_item_and_on_its_dash() -> None:
@@ -1434,4 +1449,4 @@ def test_only_comment_above_set_above_a_dash(ending: bytes) -> None:
     source = b"-" + ending + b"  b: 1" + ending
     written = b"# " + edits.NEW_COMMENT.encode() + ending
     (entry,) = edits.find_places(source).entries
-    assert edits.only_comment_above_set(source, written + source, entry)
+    assert edits.only_comment_above_set(source, written + source, entry, None)

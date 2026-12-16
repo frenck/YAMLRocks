@@ -329,8 +329,10 @@ def add_key(source: bytes, places: Places) -> bool | None:
     return edit_entry(source, add, only_key_added, candidates)
 
 
-def only_comment_above_set(source: bytes, output: bytes, entry: Entry) -> bool:
-    """Whether the comment lines `entry` was loaded with changed, into one.
+def only_comment_above_set(
+    source: bytes, output: bytes, entry: Entry, loaded: str | None
+) -> bool:
+    """Whether the comment lines `entry` was loaded with, `loaded`, changed into one.
 
     Blank lines between those comment lines may go with them.
     """
@@ -354,7 +356,6 @@ def only_comment_above_set(source: bytes, output: bytes, entry: Entry) -> bool:
     while top > 0 and TRIVIA_LINE.match(before[top - 1]):
         top -= 1
     comments = [at for at in range(top, line) if before[at].strip()]
-    loaded = node_at(load(source), entry.scalar.path).comment_before
     own = len(loaded.split("\n")) if loaded is not None else 0
     if own > len(comments):
         return False
@@ -373,10 +374,19 @@ def only_comment_above_set(source: bytes, output: bytes, entry: Entry) -> bool:
 def set_comment_above(source: bytes, places: Places) -> bool | None:
     """Set the comment lines above one entry; see :func:`only_comment_above_set`."""
 
-    def comment(doc: Document, entry: Entry) -> None:
-        node_at(doc, entry.scalar.path).comment_before = NEW_COMMENT
+    # Kept from the edit, as loading the source again for it would hold two
+    # documents at once, too much for the largest files.
+    loaded: list[str | None] = []
 
-    return edit_entry(source, comment, only_comment_above_set, places.entries)
+    def comment(doc: Document, entry: Entry) -> None:
+        node = node_at(doc, entry.scalar.path)
+        loaded.append(node.comment_before)
+        node.comment_before = NEW_COMMENT
+
+    def is_local(source: bytes, output: bytes, entry: Entry) -> bool:
+        return only_comment_above_set(source, output, entry, loaded[-1])
+
+    return edit_entry(source, comment, is_local, places.entries)
 
 
 def set_comment(source: bytes, places: Places) -> bool | None:

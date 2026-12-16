@@ -634,14 +634,14 @@ impl Splicer<'_> {
         // below the line of its key: write them in the order of the source.
         let head_first = matches!(place, Place::Item { .. });
         if inline_changed && on_line_above && !head_first {
-            self.write_comment_above(node, loaded, place)?;
+            self.write_comment_above(node, text, loaded, place)?;
         }
         if head_changed {
             let line_start = self.head_line(node, place)?;
             self.write_comment_lines_above(line_start, &loaded.head, &comments.head)?;
         }
         if inline_changed && on_line_above && head_first {
-            self.write_comment_above(node, loaded, place)?;
+            self.write_comment_above(node, text, loaded, place)?;
         }
         self.visit_entries(node, in_flow)?;
         if inline_changed && !on_line_above {
@@ -846,6 +846,7 @@ impl Splicer<'_> {
     fn write_comment_above(
         &mut self,
         node: &YamlNode,
+        text: &ReplacedText,
         loaded: &Comments,
         place: Place<'_>,
     ) -> Option<()> {
@@ -888,10 +889,21 @@ impl Splicer<'_> {
         }
 
         // A comment on the value's own line takes the place of this one
-        // when read, so this one has to be the comment it was loaded with.
+        // when read, so this one has to be the comment it was loaded with,
+        // and the value's line must have none, even one with the same text.
         let on_line = comment_text(&rest[comment_start..]).flatten();
         if on_line != loaded.inline.as_deref().map(str::trim) {
             return None;
+        }
+        if !node.is_filled_block_collection() {
+            let comment_at = self.comment_place(node, text)?;
+            let behind_value = first_line(&source[comment_at..]);
+            if behind_value
+                .trim_start_matches([' ', '\t'])
+                .starts_with('#')
+            {
+                return None;
+            }
         }
 
         // Comment lines right below read as the node's own above it, or as
@@ -914,6 +926,27 @@ impl Splicer<'_> {
     /// Write the comment behind `node`, whose `text` is as it was loaded, in
     /// the place of the one there.
     fn write_comment_behind(&mut self, node: &YamlNode, text: &ReplacedText) -> Option<()> {
+        let source = self.source;
+        let comment_at = self.comment_place(node, text)?;
+
+        // Only a comment can follow it on its line, which goes with the
+        // blanks in front of it.
+        let rest = first_line(&source[comment_at..]);
+        let follows = rest.trim_start_matches([' ', '\t']);
+        if !follows.is_empty() && !follows.starts_with('#') {
+            return None;
+        }
+
+        self.copy_up_to(comment_at)?;
+        self.push_comment_behind(node.comments.inline.as_deref());
+        self.copied = comment_at + rest.len();
+        Some(())
+    }
+
+    /// Where the comment behind `node`, whose `text` is as it was loaded,
+    /// goes on its line: right behind the value, or behind the header of a
+    /// block scalar. `None` for a value with no such place of its own.
+    fn comment_place(&self, node: &YamlNode, text: &ReplacedText) -> Option<usize> {
         if text.range.is_empty() {
             return None;
         }
@@ -949,19 +982,7 @@ impl Splicer<'_> {
                 start + value.len()
             }
         };
-
-        // Only a comment can follow it on its line, which goes with the
-        // blanks in front of it.
-        let rest = first_line(&source[comment_at..]);
-        let follows = rest.trim_start_matches([' ', '\t']);
-        if !follows.is_empty() && !follows.starts_with('#') {
-            return None;
-        }
-
-        self.copy_up_to(comment_at)?;
-        self.push_comment_behind(node.comments.inline.as_deref());
-        self.copied = comment_at + rest.len();
-        Some(())
+        Some(comment_at)
     }
 
     /// Write ` # comment` as the emitter does, or nothing for no comment.

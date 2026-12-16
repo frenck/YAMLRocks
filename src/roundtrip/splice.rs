@@ -1674,12 +1674,16 @@ fn has_comment_lines_below_introducer(source: &str, introducer_end: usize) -> bo
     start += line_break_at(source, start).len();
     while start < source.len() {
         let line = first_line(&source[start..]);
+        // A comment line, in any column, ends the search before the check
+        // for properties, which would not see a `#` at the start of a line.
+        if line.trim_start_matches([' ', '\t']).starts_with('#') {
+            return true;
+        }
         if !only_properties(line) {
             return false;
         }
         // A comment behind an anchor or tag on a line of its own is one too.
-        if line.trim_start_matches([' ', '\t']).starts_with('#') || comment_start_in(line).is_some()
-        {
+        if comment_start_in(line).is_some() {
             return true;
         }
         start += line.len() + line_break_at(source, start + line.len()).len();

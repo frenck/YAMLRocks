@@ -992,9 +992,10 @@ impl Splicer<'_> {
                 return None;
             }
             let starts_with_key = match &node.kind {
-                YamlNodeKind::Mapping(pairs) => pairs
-                    .first()
-                    .is_some_and(|(key, _)| key.span.offset <= content),
+                YamlNodeKind::Mapping(pairs) => pairs.first().is_some_and(|(key, _)| {
+                    self.in_source(key.span.offset)
+                        .is_none_or(|key_start| key_start <= content)
+                }),
                 _ => false,
             };
             if starts_with_key {

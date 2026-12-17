@@ -50,8 +50,11 @@ LINE_BREAK = re.compile(rb"(?:\r\n?|\n)?\Z")
 #: The header of a keep-chomped block scalar.
 KEEPS_LINE_BREAKS = re.compile(rb"[|>]\d?\+")
 
-# The anchor and tag in front of a value, behind its key or dash.
-VALUE_PROPERTIES = re.compile(rb"(?<![^ \t])" + PROPERTIES + rb"\Z")
+# The anchor and tag in front of a value, behind its key or dash: not part
+# of the key, as in `a &x: 1`.
+VALUE_PROPERTIES = re.compile(
+    rb"(?:\A[ \t]*|[:\-][ \t]+)(?P<properties>" + PROPERTIES + rb")\Z"
+)
 ANCHOR = re.compile(rb"(?<![^ \t])(?P<name>&\S+)[ \t]+")
 
 #: A line that holds no data: blank, or only a comment.
@@ -298,7 +301,9 @@ def anchor_of_value(line: bytes) -> re.Match[bytes] | None:
     that key's. The `name` group is the anchor alone.
     """
     properties = VALUE_PROPERTIES.search(line)
-    return ANCHOR.search(line, properties.start()) if properties else None
+    if properties is None:
+        return None
+    return ANCHOR.search(line, properties.start("properties"))
 
 
 def line_of(source: bytes, entry: Entry) -> int:

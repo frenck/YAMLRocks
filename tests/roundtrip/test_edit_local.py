@@ -581,6 +581,17 @@ def test_an_anchor_the_source_has_no_place_for(
     assert yamlrocks.loads(output) == yamlrocks.loads(source)
 
 
+def test_an_anchor_on_a_pair_in_a_later_document() -> None:
+    """A pair with a collection key rebuilds in a later document of a stream too."""
+    doc = yamlrocks.loads_all(
+        b"a: 1\n---\nb: [[k]: v]\n", option=yamlrocks.OPT_ROUND_TRIP
+    )[1]
+    doc.node["b"][0].anchor = "new"
+    output = doc.to_yaml()
+    assert output == reemit.emit_from_tree(doc)
+    assert edits.load(output).node["b"][0].anchor == "new"
+
+
 def test_an_anchor_and_comments_on_one_node() -> None:
     """Each goes in its place, in the order of the source."""
     doc = edits.load(b"a: 1\n# old\nb: !t # c\n  x: 1\n")

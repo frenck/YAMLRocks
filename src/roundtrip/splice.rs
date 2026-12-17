@@ -710,15 +710,19 @@ impl Splicer<'_> {
         let text = emit::emit_key_text(key, self.null_style, in_flow);
 
         // An empty key has no text to write over, and a key on more than
-        // one line would have to be laid out anew.
-        if start == end || text.is_empty() || text.contains(&b'\n') {
+        // one line, old or new, would have to be laid out anew. A block
+        // scalar's text holds the line break that ends it.
+        let old_text = &self.source[start..end];
+        let multiline = old_text.contains(['\n', '\r']) || text.contains(&b'\n');
+        if start == end || text.is_empty() || multiline {
             return None;
         }
 
-        // A quoted key can touch a `:` with text behind it (`{"a":1}`). Any
-        // other key would run on into it, and is rebuilt with a space. A
-        // plain scalar never starts with a quote.
-        let after_colon = self.source[end..].strip_prefix(':');
+        // A quoted key can touch a `:` with text behind it (`{"a":1}`,
+        // `{"a" :1}`). Any other key would run on into it, and is rebuilt
+        // with a space. A plain scalar never starts with a quote.
+        let after_key = self.source[end..].trim_start_matches([' ', '\t']);
+        let after_colon = after_key.strip_prefix(':');
         let touches_colon = after_colon
             .is_some_and(|rest| !rest.is_empty() && !rest.starts_with([' ', '\t', '\n', '\r']));
         if touches_colon && !matches!(text.first(), Some(b'"' | b'\'')) {

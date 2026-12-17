@@ -1002,12 +1002,14 @@ impl Splicer<'_> {
                 return None;
             }
 
-            // A value on a line below its introducer may sit in the column
-            // of its key or dash (`b:\n|\n x`), where a property is not
-            // allowed.
+            // A block value on a line below its introducer may sit in the
+            // column of its key or dash (`b:\n|\n x`), where a property is
+            // not allowed. In a flow collection, columns do not count.
             let column = first_line_before(source, content).len();
             match place {
-                Place::Value { column: key, .. } | Place::Item { column: key } if column <= key => {
+                Place::Value { column: key, .. } | Place::Item { column: key }
+                    if !in_flow && column <= key =>
+                {
                     return None;
                 }
                 _ => {}

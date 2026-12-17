@@ -523,6 +523,13 @@ def test_setting_an_anchor_keeps_the_layout(source: bytes) -> None:
             b"b: {a: &new []}\n",
             id="right-behind-a-colon",
         ),
+        pytest.param(
+            b"b: [\n 1,  2\n ]\nc:  3\n",
+            ("b", 0),
+            "new",
+            b"b: [\n &new 1,  2\n ]\nc:  3\n",
+            id="flow-item-on-a-line-below",
+        ),
         pytest.param(b"2\n", (), "new", b"&new 2\n", id="root"),
         pytest.param(
             b"b: 2\r\nc: 3\r\n", ("b",), "new", b"b: &new 2\r\nc: 3\r\n", id="crlf"

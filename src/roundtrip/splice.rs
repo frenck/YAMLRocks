@@ -22,7 +22,7 @@ use super::ast::{
 use super::emit::{self, local_modified, place_modified};
 use super::layout::Layout;
 use crate::encode::NullStyle;
-use crate::scanner::ScalarStyle;
+use crate::scanner::{ScalarStyle, MAX_IMPLICIT_KEY_CHARS};
 
 /// Not a character of the first line: columns are counted without it.
 const BYTE_ORDER_MARK: char = '\u{feff}';
@@ -713,6 +713,19 @@ impl Splicer<'_> {
         // one line would have to be laid out anew.
         if start == end || text.is_empty() || text.contains(&b'\n') {
             return None;
+        }
+
+        // A longer key, like one the upgrade quotes, can grow past what an
+        // implicit key may be. Counted from the start of its line, which
+        // takes in its properties, up to its `:`, the bound errs long, and
+        // the rebuild writes such a key as an explicit `? key`.
+        if !key.explicit_key {
+            let before = first_line_before(self.source, start).chars().count();
+            let after = blanks_at(self.source, end);
+            let length = before + String::from_utf8_lossy(&text).chars().count() + after;
+            if length > MAX_IMPLICIT_KEY_CHARS {
+                return None;
+            }
         }
 
         self.copy_up_to(start)?;

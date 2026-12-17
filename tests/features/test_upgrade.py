@@ -863,17 +863,28 @@ def test_an_edit_after_the_upgrade_stays_in_place():
 
 def test_upgrade_save_writes_only_what_it_rewrites_in_an_included_file(tmp_path):
     """An included file gets only its rewritten scalars and its directive."""
-    (tmp_path / "root.yaml").write_text("a:  !include f.yaml\nb:   on\n")
-    (tmp_path / "f.yaml").write_text("%YAML 1.1\n---\nx:   yes   # c\nz: [1,  2]\n")
+    (tmp_path / "root.yaml").write_bytes(b"a:  !include f.yaml\nb:   on\n")
+    (tmp_path / "f.yaml").write_bytes(b"%YAML 1.1\n---\nx:   yes   # c\nz: [1,  2]\n")
     doc = yamlrocks.load(
         tmp_path / "root.yaml", option=UPGRADE_RT | yamlrocks.OPT_INCLUDES
     )
 
     doc.save()
 
-    assert (tmp_path / "root.yaml").read_text() == (
-        "%YAML 1.2\n---\na:  !include f.yaml\nb:   true\n"
+    assert (tmp_path / "root.yaml").read_bytes() == (
+        b"%YAML 1.2\n---\na:  !include f.yaml\nb:   true\n"
     )
-    assert (tmp_path / "f.yaml").read_text() == (
-        "%YAML 1.2\n---\nx:   true   # c\nz: [1,  2]\n"
+    assert (tmp_path / "f.yaml").read_bytes() == (
+        b"%YAML 1.2\n---\nx:   true   # c\nz: [1,  2]\n"
     )
+
+
+@pytest.mark.parametrize("length", [1020, 1021, 1022])
+def test_upgrade_keeps_a_quoted_key_within_the_implicit_key_limit(length):
+    """A key the upgrade quotes past the implicit key limit still reloads."""
+    key = "0o" + "7" * length
+    source = f"{key}: 1\nb:  2\n"
+
+    out = yamlrocks.upgrade(source)
+
+    assert yamlrocks.loads(out) == {key: 1, "b": 2}

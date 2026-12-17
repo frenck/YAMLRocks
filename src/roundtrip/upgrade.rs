@@ -714,8 +714,12 @@ fn upgrade_node(node: &mut YamlNode, schema: Schema, options: Schema) {
 /// Upgrade `node`'s own value under `schema`, see [`upgrade_node`].
 fn upgrade_value(node: &mut YamlNode, schema: Schema, options: Schema) {
     // The text a rewritten scalar was loaded from, which it is written over,
-    // so the rest of the source stays as it is.
-    let loaded_text = node.unedited_text();
+    // so the rest of the source stays as it is. Only a scalar is rewritten,
+    // and finding the end of a collection walks down its last entries.
+    let loaded_text = match node.kind {
+        YamlNodeKind::Scalar(..) => node.unedited_text(),
+        _ => None,
+    };
 
     match &mut node.kind {
         YamlNodeKind::Scalar(text, style) => {

@@ -50,11 +50,10 @@ LINE_BREAK = re.compile(rb"(?:\r\n?|\n)?\Z")
 #: The header of a keep-chomped block scalar.
 KEEPS_LINE_BREAKS = re.compile(rb"[|>]\d?\+")
 
-# The anchor and tag in front of a value, behind its key or dash: not part
-# of the key, as in `a &x: 1`.
-VALUE_PROPERTIES = re.compile(
-    rb"(?:\A[ \t]*|[:\-][ \t]+)(?P<properties>" + PROPERTIES + rb")\Z"
-)
+# Where the properties of a value can start: at the start of its line, or
+# behind a colon or dash and blanks. A key can hold those too (`"a: &x": 1`).
+VALUE_INTRODUCER = re.compile(rb"\A[ \t]*|(?::|(?<![^ \t])-)[ \t]+")
+ONLY_PROPERTIES = re.compile(PROPERTIES + rb"\Z")
 ANCHOR = re.compile(rb"(?<![^ \t])(?P<name>&\S+)[ \t]+")
 
 #: A line that holds no data: blank, or only a comment.
@@ -300,10 +299,12 @@ def anchor_of_value(line: bytes) -> re.Match[bytes] | None:
     Only in the properties right in front of the value: one before the key is
     that key's. The `name` group is the anchor alone.
     """
-    properties = VALUE_PROPERTIES.search(line)
-    if properties is None:
-        return None
-    return ANCHOR.search(line, properties.start("properties"))
+    # The last place only properties follow: a key comes before it.
+    starts = [introducer.end() for introducer in VALUE_INTRODUCER.finditer(line)]
+    for start in reversed(starts):
+        if ONLY_PROPERTIES.match(line, start):
+            return ANCHOR.search(line, start)
+    return None
 
 
 def line_of(source: bytes, entry: Entry) -> int:

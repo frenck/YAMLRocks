@@ -5941,7 +5941,7 @@ mod tests {
         );
         assert_eq!(
             stamp(b"# head\r\n%YAML 1.2\r\n---\r\na: 1\r\n"),
-            b"%YAML 1.2\n# head\r\n---\r\na: 1\r\n"
+            b"%YAML 1.2\r\n# head\r\n---\r\na: 1\r\n"
         );
     }
 
@@ -5950,7 +5950,7 @@ mod tests {
         // A lone `\r` ends the comment line; the `---` after it is the marker.
         assert_eq!(
             stamp(b"# head\r---\ra: 1\r"),
-            b"%YAML 1.2\n# head\r---\ra: 1\r"
+            b"%YAML 1.2\r# head\r---\ra: 1\r"
         );
     }
 

@@ -203,8 +203,11 @@ file each value came from. When you write, YAMLRocks puts each change back into 
 own source file, and writes only the files that actually changed.
 
 Each included file keeps its original source, so a file you did not touch is
-written back **byte-for-byte**; only a file you actually edited is re-rendered.
-Editing one automation never reflows the rest of `automations.yaml`.
+written back **byte-for-byte**. A file you did edit gets your change written
+into its own text, as the root file does: editing one automation leaves the
+spacing, comments and line endings of the rest of `automations.yaml` as they
+were. A file read by a directory include (`!include_dir_*`) is still rendered
+again as a whole when you edit it.
 
 ```python
 import os

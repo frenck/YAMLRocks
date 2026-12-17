@@ -392,7 +392,17 @@ impl YamlNode {
     /// none to point at, as for [`replaced_text`](Self::replaced_text), or
     /// when an edit changed it.
     pub fn unedited_text(&self) -> Option<ReplacedText> {
-        if self.source.is_some() || self.comments.modified || self.starts_behind_key_properties() {
+        if self.source.is_some() {
+            return None;
+        }
+        self.loaded_text()
+    }
+
+    /// The text of this node as it was loaded, in the file it was read from,
+    /// also for the root of an included file. The file that includes it has
+    /// only the directive, so only that file's own writer may use it.
+    pub fn loaded_text(&self) -> Option<ReplacedText> {
+        if self.comments.modified || self.starts_behind_key_properties() {
             return None;
         }
 

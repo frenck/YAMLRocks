@@ -931,7 +931,9 @@ Round-trip mode keeps the parts of a document that carry human intent:
   lines, comment lines next to text a block scalar could read as its own, or an
   anchor on a mapping that starts on its dash line (`- k: v`): those rebuild
   the document they are in. So does any other change, and any change in a file
-  read through an `!include`. Rebuilding keeps all of the above, but normalizes
+  an `!include_dir_*` directory include reads. A file a plain `!include` reads
+  takes your edit into its own text the same way. Rebuilding keeps all of the
+  above, but normalizes
   the finer layout, like the spacing inside `[1,2]`.
 - The documents of a stream you did not edit keep their source text: only the
   ones you changed are rebuilt. Deleting a document rebuilds the whole stream.

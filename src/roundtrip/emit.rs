@@ -16,6 +16,7 @@ use super::ast::{
 };
 use super::composer::ComposedStream;
 use super::layout::Layout;
+use super::splice::replace_in_source;
 use crate::encode::NullStyle;
 use crate::scanner::{ScalarStyle, Span};
 
@@ -1812,8 +1813,10 @@ impl IncludedFile<'_> {
         }
     }
 
-    /// The file rendered from the tree.
-    fn emit(&self) -> Vec<u8> {
+    /// The file written back: its own text with the edits written in place,
+    /// where `source`, the text it was read from, can hold them, and rendered
+    /// from the tree otherwise.
+    fn emit(&self, source: Option<&str>) -> Vec<u8> {
         match self {
             Self::Directive { stream, inner } => {
                 let mut root = directive_root(inner, root_anchor(*stream));
@@ -1830,10 +1833,19 @@ impl IncludedFile<'_> {
                 // The node is the file's first document as read, so while it
                 // is left alone it can be written as the file's text. Merged
                 // entries are not that document, only what it held.
-                if matches!(content, FileContent::Node(_)) {
+                let whole_document = matches!(content, FileContent::Node(_));
+                if whole_document {
                     root.document_text = stream.and_then(|stream| stream.document_text.clone());
                 }
-                emit_file(file_roots(root, *stream), *stream)
+                let roots = file_roots(root, *stream);
+
+                // Its nodes count their offsets from the start of the file,
+                // so the edits go into its text as they do in the root file.
+                // A file rewritten as a whole has no text left to keep.
+                let in_source = source
+                    .filter(|_| whole_document && !rewritten(*stream))
+                    .and_then(|source| replace_in_source(&roots, source, 0, NullStyle::Null));
+                in_source.unwrap_or_else(|| emit_file(roots, *stream))
             }
             Self::Member(file) => file.emit(),
         }
@@ -2229,7 +2241,7 @@ pub fn collect_include_changes(
             let cached = file_sources.get(file_id as usize).and_then(Option::as_ref);
             let bytes = match cached {
                 Some(src) if !file.modified() => src.clone().into_bytes(),
-                _ => file.emit(),
+                _ => file.emit(cached.map(String::as_str)),
             };
             out.push((file_id, bytes));
         })?;
@@ -2242,12 +2254,16 @@ pub fn collect_include_changes(
 /// Used by `YAMLRocksDocument.save` to write back just the changed files.
 pub fn collect_changed_include_changes(
     nodes: &[YamlNode],
+    file_sources: &[Option<String>],
 ) -> Result<Vec<(u32, Vec<u8>)>, UnstorableEdit> {
     let mut out = Vec::new();
     for node in nodes {
         walk_boundaries(node, &mut |file, file_id| {
             if file.modified() {
-                out.push((file_id, file.emit()));
+                let source = file_sources
+                    .get(file_id as usize)
+                    .and_then(Option::as_deref);
+                out.push((file_id, file.emit(source)));
             }
         })?;
     }

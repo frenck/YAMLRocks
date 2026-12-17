@@ -462,8 +462,12 @@ impl YAMLRocksDocument {
 
         // 1. Included files whose own content changed.
         //    Conflicting edits to one file are refused before any write.
-        let changed = crate::include::compute_changed_include_changes(&self.nodes, &self.file_map)
-            .map_err(|error| crate::ffi::errors::include_error(py, &error))?;
+        let changed = crate::include::compute_changed_include_changes(
+            &self.nodes,
+            &self.file_map,
+            &self.file_sources,
+        )
+        .map_err(|error| crate::ffi::errors::include_error(py, &error))?;
         for (target, bytes) in changed {
             write_file(&target, &bytes)?;
             written.push(target.to_string_lossy().into_owned());
@@ -4585,7 +4589,9 @@ fn del_child(
         Removal::Pairs(positions) => positions.first() == Some(&0),
         Removal::Item(index) => *index == 0,
     };
-    let unedited = node.unedited_text();
+    // The root of an included file keeps its place in that file, which is
+    // written on its own.
+    let unedited = node.loaded_text();
 
     let (removed, gone) = match (&mut node.kind, removal) {
         (YamlNodeKind::Mapping(pairs), Removal::Pairs(positions)) => {

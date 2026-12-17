@@ -40,6 +40,7 @@ see ``README.md`` in this directory.
 from __future__ import annotations
 
 import pathlib
+from typing import Any
 
 import pytest
 
@@ -959,3 +960,64 @@ else:
                 name=rel,
                 baseline=REEMIT_BASELINE,
             )
+
+    def _included_scalars(
+        doc: yamlrocks.YAMLRocksDocument, root_file: str
+    ) -> dict[str, tuple[tuple[Any, ...], int, int]]:
+        """The first scalar of each file an `!include` reads, with its range there.
+
+        One on a line of its own in that file, held by a node of the same file.
+        Files a directory include reads are left out: those are still written
+        from the tree.
+        """
+        found: dict[str, tuple[tuple[Any, ...], int, int]] = {}
+        for path, _ in doc.walk():
+            if not path:
+                continue
+            node = doc.node
+            in_directory = False
+            for key in path:
+                node = node[key]
+                in_directory |= (node.source_tag or "").startswith("!include_dir")
+            parent = edits.node_at(doc, path[:-1])
+            if (
+                in_directory
+                or node.is_alias
+                or node.is_include
+                or node.style in ("block", "flow")
+                or node.file in (None, root_file)
+                or node.file in found
+                or parent.file != node.file
+            ):
+                continue
+
+            text = pathlib.Path(node.file).read_bytes()
+            start, end = node.offset, node.end_offset
+            value = text[start:end]
+            if end > start and value[:1] not in (b"|", b">") and b"\n" not in value:
+                found[node.file] = (path, start, end)
+        return found
+
+    @pytest.mark.parametrize("repo", _ha_config_params())
+    def test_ha_include_graph_edits_stay_local(repo: pathlib.Path) -> None:
+        """A value replaced in an included file of a HA config changes only its own bytes there."""
+        cfg = repo / "configuration.yaml"
+        options = yamlrocks.OPT_INCLUDES | yamlrocks.OPT_ROUND_TRIP
+        doc = yamlrocks.load(str(cfg), option=options)
+        assert isinstance(doc, yamlrocks.YAMLRocksDocument)
+
+        for file, (path, start, end) in _included_scalars(doc, str(cfg)).items():
+            edited = yamlrocks.load(str(cfg), option=options)
+            assert isinstance(edited, yamlrocks.YAMLRocksDocument)
+            try:
+                edits.node_at(edited, path).value = edits.NEW_VALUE
+            except ValueError:
+                continue
+
+            text = pathlib.Path(file).read_bytes()
+            expected = text[:start] + str(edits.NEW_VALUE).encode() + text[end:]
+            written = {
+                str(name): data
+                for name, data in yamlrocks.dump_includes_map(edited).items()
+            }
+            assert written[file] == expected, f"{_rel(pathlib.Path(file))} {path}"

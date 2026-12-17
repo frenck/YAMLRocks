@@ -882,6 +882,155 @@ def test_upgrade_behind_an_include_chain_rewrites_the_leaf(tmp_path):
     assert _read_files(tmp_path, files) == {**files, "leaf.yaml": "x: true\n"}
 
 
+# -- An edit in an included file changes nothing else in it --------------------
+#
+# The edits go into the file's own text, as they do in the root file: the rest
+# of it keeps its spacing, comments and line endings.
+
+SPACED_ROOT = "a:   !include leaf.yaml\nb:  [1,  2]\n"
+
+
+def _set(path, value):
+    def edit(doc):
+        _at(doc, path[:-1])[path[-1]] = value
+
+    return edit
+
+
+def _delete(path):
+    def edit(doc):
+        del _at(doc, path[:-1])[path[-1]]
+
+    return edit
+
+
+def _on_node(path, attribute, value):
+    def edit(doc):
+        node = doc.node
+        for step in path:
+            node = node[step]
+        setattr(node, attribute, value)
+
+    return edit
+
+
+IN_PLACE = {
+    "replaced": (
+        {"leaf.yaml": "x:   1\ny: [3,  4]\nz: 5\n"},
+        _set(("a", "z"), 6),
+        {"leaf.yaml": "x:   1\ny: [3,  4]\nz: 6\n"},
+    ),
+    "deleted": (
+        {"leaf.yaml": "x:   1\ny: [3,  4]\nz: 5\n"},
+        _delete(("a", "x")),
+        {"leaf.yaml": "y: [3,  4]\nz: 5\n"},
+    ),
+    "added": (
+        {"leaf.yaml": "x:   1\ny: [3,  4]\n"},
+        _set(("a", "n"), 7),
+        {"leaf.yaml": "x:   1\ny: [3,  4]\nn: 7\n"},
+    ),
+    "comment": (
+        {"leaf.yaml": "x:   1\ny: [3,  4]\n"},
+        _on_node(("a", "x"), "comment", "note"),
+        {"leaf.yaml": "x:   1 # note\ny: [3,  4]\n"},
+    ),
+    "anchor": (
+        {"leaf.yaml": "x:   1\ny: [3,  4]\n"},
+        _on_node(("a", "x"), "anchor", "one"),
+        {"leaf.yaml": "x:   &one 1\ny: [3,  4]\n"},
+    ),
+    "item": (
+        {"leaf.yaml": "- 1\n-   [3,  4]\n"},
+        _set(("a", 0), 9),
+        {"leaf.yaml": "- 9\n-   [3,  4]\n"},
+    ),
+    "comments and blank lines": (
+        {"leaf.yaml": "# top\nx:   1  # c\n\n# above y\ny: [3,  4]\n# end\n"},
+        _set(("a", "x"), 2),
+        {"leaf.yaml": "# top\nx:   2  # c\n\n# above y\ny: [3,  4]\n# end\n"},
+    ),
+    "crlf": (
+        {"leaf.yaml": "x:   1\r\ny: [3,  4]\r\n"},
+        _set(("a", "x"), 2),
+        {"leaf.yaml": "x:   2\r\ny: [3,  4]\r\n"},
+    ),
+    "byte order mark": (
+        {"leaf.yaml": "\ufeffx:   1\ny: [3,  4]\n"},
+        _set(("a", "x"), 2),
+        {"leaf.yaml": "\ufeffx:   2\ny: [3,  4]\n"},
+    ),
+    "headers and a later document": (
+        {"leaf.yaml": "%YAML 1.2\n---\nx:   1\n---\ny: [3,  4]\n"},
+        _set(("a", "x"), 2),
+        {"leaf.yaml": "%YAML 1.2\n---\nx:   2\n---\ny: [3,  4]\n"},
+    ),
+    "anchor on the file's root": (
+        {"leaf.yaml": "&base\nx:   1\ny: [3,  4]\n"},
+        _set(("a", "x"), 2),
+        {"leaf.yaml": "&base\nx:   2\ny: [3,  4]\n"},
+    ),
+    "directive in the file": (
+        {
+            "leaf.yaml": "x:   1\nn: {p: !include deep.yaml,  q: 1}\n",
+            "deep.yaml": "k:  1\n",
+        },
+        _set(("a", "x"), 2),
+        {"leaf.yaml": "x:   2\nn: {p: !include deep.yaml,  q: 1}\n"},
+    ),
+    "file behind a directive in the file": (
+        {
+            "leaf.yaml": "x:   1\nn: !include deep.yaml\n",
+            "deep.yaml": "q:  1\nr: [1,  2]\n",
+        },
+        _set(("a", "n", "q"), 2),
+        {"deep.yaml": "q:  2\nr: [1,  2]\n"},
+    ),
+}
+
+
+@pytest.mark.parametrize("edit", IN_PLACE)
+def test_an_edit_in_an_included_file_keeps_the_rest_of_it(tmp_path, edit):
+    """An edit in an included file is written into its text; the rest stays as typed."""
+    leaves, change, changed = IN_PLACE[edit]
+    files = {"root.yaml": SPACED_ROOT, **leaves}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    change(doc)
+    expected_data = doc.to_dict()
+
+    assert {os.path.basename(path) for path in doc.save()} == set(changed)
+    assert _read_files(tmp_path, files) == {**files, **changed}
+
+    reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    assert reloaded.to_dict() == expected_data
+
+
+def test_an_edit_in_the_root_and_an_included_file_keeps_both_as_typed(tmp_path):
+    """Edits in the root file and in an included file each go into their own text."""
+    files = {"root.yaml": SPACED_ROOT, "leaf.yaml": "x:   1\ny: [3,  4]\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["x"] = 2
+    doc["b"][0] = 5
+
+    doc.save()
+    assert _read_files(tmp_path, files) == {
+        "root.yaml": "a:   !include leaf.yaml\nb:  [5,  2]\n",
+        "leaf.yaml": "x:   2\ny: [3,  4]\n",
+    }
+
+
+def test_dump_includes_map_writes_an_edit_into_the_included_text(tmp_path):
+    """dump_includes_map gives the edited file as its text with the edit written in."""
+    files = {"root.yaml": SPACED_ROOT, "leaf.yaml": "x:   1\ny: [3,  4]\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["x"] = 2
+
+    assert _includes_map(doc) == {"leaf.yaml": "x:   2\ny: [3,  4]\n"}
+
+
 # -- Directory includes: each file a directory read is written back as itself --
 #
 # A directory include builds one mapping or sequence out of many files. An edit

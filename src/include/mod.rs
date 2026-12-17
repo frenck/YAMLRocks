@@ -1165,13 +1165,14 @@ pub fn compute_include_changes(
 pub fn compute_changed_include_changes(
     nodes: &[YamlNode],
     file_map: &[PathBuf],
+    file_sources: &[Option<String>],
 ) -> Result<Vec<(PathBuf, Vec<u8>)>, IncludeError> {
     let mut changes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     // Where each path sits in `changes`, so a document with many changed
     // files looks an occurrence up without scanning them all.
     let mut position: HashMap<&Path, usize> = HashMap::new();
 
-    let collected = crate::roundtrip::emit::collect_changed_include_changes(nodes)
+    let collected = crate::roundtrip::emit::collect_changed_include_changes(nodes, file_sources)
         .map_err(|edit| unstorable_edit(&edit))?;
     for (file_id, bytes) in collected {
         let Some(path) = file_map.get(file_id as usize) else {

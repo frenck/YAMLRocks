@@ -95,6 +95,19 @@ pub fn emit_changed_documents_with(nodes: &[YamlNode], null_style: NullStyle) ->
     })
 }
 
+/// Like [`emit_changed_documents_with`], writing the replaced values of a
+/// document that changed into its source text where that holds them (see
+/// [`replace_in_source`]), and rebuilding it only where it does not.
+///
+/// What it writes depends on how the source was laid out. Two copies of one
+/// tree, read from files laid out apart, are told equal by
+/// [`emit_changed_documents_with`], which does not.
+pub fn emit_changed_documents_in_place(nodes: &[YamlNode], null_style: NullStyle) -> Vec<u8> {
+    run_emitter(null_style, DumpConfig::laid_out_like(nodes), |emitter| {
+        write_stream(emitter, nodes, Rebuild::ChangedInPlace);
+    })
+}
+
 /// The text of `node` without its anchor and tag, as written within a line:
 /// empty for a value that is written as nothing (`key:`).
 ///
@@ -216,6 +229,9 @@ enum Rebuild {
     All,
     /// Only the ones that changed. The rest are written as their source text.
     Changed,
+    /// Like [`Rebuild::Changed`], but a document that changed is written as
+    /// its source text with the replaced values in it, where that holds them.
+    ChangedInPlace,
 }
 
 /// Write `nodes` as a stream of documents, with the empty documents they carry.
@@ -227,12 +243,17 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
     let mut stream_end = StreamEnd::Nothing;
     for node in nodes {
         let text = match rebuild {
-            Rebuild::Changed => node.document_text.as_deref().and_then(|text| {
-                if !place_modified(node) {
-                    return Some(Cow::Borrowed(text));
-                }
-                with_replacements(node, text, emitter.null_style).map(Cow::Owned)
-            }),
+            Rebuild::Changed | Rebuild::ChangedInPlace => {
+                node.document_text.as_deref().and_then(|text| {
+                    if !place_modified(node) {
+                        return Some(Cow::Borrowed(text));
+                    }
+                    if rebuild == Rebuild::Changed {
+                        return None;
+                    }
+                    with_replacements(node, text, emitter.null_style).map(Cow::Owned)
+                })
+            }
             Rebuild::All => None,
         };
         let text = text.as_deref();
@@ -1875,7 +1896,11 @@ impl IncludedFile<'_> {
             Self::Directive { stream, inner } => {
                 let mut root = directive_root(inner, root_anchor(*stream));
                 root.document_text = stream.and_then(|stream| stream.document_text.clone());
-                WrittenFile::from_tree(emit_file(file_roots(root, *stream), *stream))
+                WrittenFile::from_tree(emit_file(
+                    file_roots(root, *stream),
+                    *stream,
+                    Rebuild::Changed,
+                ))
             }
             Self::Content { content, stream } => {
                 // The node carries the anchor of the directive that includes
@@ -1899,11 +1924,17 @@ impl IncludedFile<'_> {
                 let in_source = source
                     .filter(|_| whole_document && !rewritten(*stream))
                     .and_then(|source| replace_in_source(&roots, source, 0, NullStyle::Null));
-                let from_tree = emit_file(roots, *stream);
-                WrittenFile {
-                    bytes: in_source.unwrap_or_else(|| from_tree.clone()),
-                    from_tree,
-                }
+
+                // A file rewritten as a whole, as the upgrade does to stamp
+                // it, still keeps the text of each document where it can.
+                // The two places that read one file compare the rendering
+                // that does not, which only the tree decides.
+                let from_tree = emit_file(roots.clone(), *stream, Rebuild::Changed);
+                let bytes = match in_source {
+                    Some(bytes) => bytes,
+                    None => emit_file(roots, *stream, Rebuild::ChangedInPlace),
+                };
+                WrittenFile { bytes, from_tree }
             }
             Self::Member(file) => WrittenFile::from_tree(file.emit()),
         }
@@ -1949,10 +1980,16 @@ fn rewritten(stream: Option<&IncludedStream>) -> bool {
 
 /// The text of a file written from `roots`, after the text of a file that
 /// held no root, if it was one (see [`IncludedStream::rootless_text`]).
-fn emit_file(roots: Vec<YamlNode>, stream: Option<&IncludedStream>) -> Vec<u8> {
+fn emit_file(roots: Vec<YamlNode>, stream: Option<&IncludedStream>, rebuild: Rebuild) -> Vec<u8> {
     let rootless_text = stream.and_then(|stream| stream.rootless_text.as_deref());
     after_rootless_text(rootless_text, roots, |roots| {
-        emit_changed_documents_with(&roots, NullStyle::Null)
+        run_emitter(
+            NullStyle::Null,
+            DumpConfig::laid_out_like(&roots),
+            |emitter| {
+                write_stream(emitter, &roots, rebuild);
+            },
+        )
     })
 }
 

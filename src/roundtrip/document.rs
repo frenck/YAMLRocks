@@ -28,7 +28,8 @@ use super::ast::{
 };
 use super::emit;
 use super::emit::{
-    emit_changed_documents_with, emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with,
+    emit_changed_documents_in_place, emit_rootless_stream, emit_roundtrip_all_with,
+    emit_roundtrip_with,
 };
 use super::key::{is_collection, reads_as_str, KeyId, KeyStep, StepKey};
 use super::read::{
@@ -979,7 +980,7 @@ impl YAMLRocksDocument {
             }
             Some(source) if !self.nodes.is_empty() => self
                 .source_with_replacements(source)
-                .unwrap_or_else(|| emit_changed_documents_with(&self.nodes, self.null_style)),
+                .unwrap_or_else(|| emit_changed_documents_in_place(&self.nodes, self.null_style)),
             _ => self.emit_nodes(),
         };
         self.stamped(bytes)

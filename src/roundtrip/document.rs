@@ -988,9 +988,8 @@ impl YAMLRocksDocument {
     /// `source` with the replaced values written in their place, or `None`
     /// when more than that changed. See [`splice`](super::splice).
     fn source_with_replacements(&self, source: &str) -> Option<Vec<u8>> {
-        // Neither the edit of a directive nor an upgrade, which changes tags,
-        // shows in the text of the values alone.
-        if self.directive_edited || self.upgraded {
+        // The edit of a directive does not show in the text of the values.
+        if self.directive_edited {
             return None;
         }
         replace_in_source(&self.nodes, source, self.source_start, self.null_style)
@@ -1196,13 +1195,31 @@ fn stamp_yaml_1_2(buf: &mut Vec<u8>) {
         && body
             .get(3)
             .is_none_or(|&b| matches!(b, b'\n' | b'\r' | b' ' | b'\t'));
-    let mut stamp: Vec<u8> = b"%YAML 1.2\n".to_vec();
+    // The stamp ends its lines as the text does, which keeps a `\r\n` file
+    // in `\r\n` throughout.
+    let line_break = first_line_break(buf);
+    let mut stamp: Vec<u8> = b"%YAML 1.2".to_vec();
+    stamp.extend_from_slice(line_break);
     if !has_marker {
         // No directives precede us here (a directive always carries its own
         // `---`), so the marker can sit right after the version line.
-        stamp.extend_from_slice(b"---\n");
+        stamp.extend_from_slice(b"---");
+        stamp.extend_from_slice(line_break);
     }
     buf.splice(stamp_at..stamp_at, stamp);
+}
+
+/// The first line break in `text`: `\n`, `\r\n`, or a lone `\r`. `\n` when
+/// it has none.
+fn first_line_break(text: &[u8]) -> &'static [u8] {
+    let Some(at) = text.iter().position(|&b| b == b'\n' || b == b'\r') else {
+        return b"\n";
+    };
+    match &text[at..] {
+        [b'\r', b'\n', ..] => b"\r\n",
+        [b'\r', ..] => b"\r",
+        _ => b"\n",
+    }
 }
 
 /// Whether `line` is a `...` document end marker, alone or before a comment.
@@ -5861,6 +5878,14 @@ mod tests {
     #[test]
     fn prepends_version_to_a_bare_document() {
         assert_eq!(stamp(b"a: 1\n"), b"%YAML 1.2\n---\na: 1\n");
+    }
+
+    #[test]
+    fn stamps_in_the_line_break_of_the_text() {
+        assert_eq!(stamp(b"a: 1\r\n"), b"%YAML 1.2\r\n---\r\na: 1\r\n");
+        assert_eq!(stamp(b"a: 1\rb: 2\r"), b"%YAML 1.2\r---\ra: 1\rb: 2\r");
+        assert_eq!(stamp(b"---\r\na: 1"), b"%YAML 1.2\r\n---\r\na: 1");
+        assert_eq!(stamp(b"a: 1"), b"%YAML 1.2\n---\na: 1");
     }
 
     #[test]

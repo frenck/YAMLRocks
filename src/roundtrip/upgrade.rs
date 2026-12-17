@@ -17,7 +17,7 @@ use crate::version::declared_version;
 
 use super::ast::{
     DocumentLayout, DocumentText, EmptyDocument, IncludeSource, Included, IncludedDirectory,
-    IncludedStream, NodeTag, YamlNode, YamlNodeKind,
+    IncludedStream, NodeTag, SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::emit::local_modified;
 use super::value::assigned_string_style;
@@ -713,6 +713,10 @@ fn upgrade_node(node: &mut YamlNode, schema: Schema, options: Schema) {
 
 /// Upgrade `node`'s own value under `schema`, see [`upgrade_node`].
 fn upgrade_value(node: &mut YamlNode, schema: Schema, options: Schema) {
+    // The text a rewritten scalar was loaded from, which it is written over,
+    // so the rest of the source stays as it is.
+    let loaded_text = node.unedited_text();
+
     match &mut node.kind {
         YamlNodeKind::Scalar(text, style) => {
             // An untagged quoted or block scalar is a string in both schemas.
@@ -728,6 +732,9 @@ fn upgrade_value(node: &mut YamlNode, schema: Schema, options: Schema) {
                 return;
             }
 
+            // A new tag is not in the text the value is written over, which
+            // keeps the old one, so the document is rebuilt for it.
+            let mut loaded_text = loaded_text;
             match canonical_1_2(&v11) {
                 Some(canonical) => *text = canonical,
                 // A string under 1.1 that 1.2 reads as something else, like
@@ -742,9 +749,13 @@ fn upgrade_value(node: &mut YamlNode, schema: Schema, options: Schema) {
                 // `0o` not being a 1.1 octal. Under 1.2 it is the integer 15,
                 // and no spelling under `!!int` reads as that string there.
                 // `!!str` does, under both, whatever the scalar's style.
-                None => node.tag = node.tag.as_ref().map(string_tag),
+                None => {
+                    node.tag = node.tag.as_ref().map(string_tag);
+                    loaded_text = None;
+                }
             }
             node.comments.modified = true;
+            node.source_place = loaded_text.map(|text| Box::new(SourcePlace::Replacing(text)));
         }
         // Grow the native stack on demand: a collection recurses once per
         // nesting level over attacker-controlled depth. A scalar is a leaf and

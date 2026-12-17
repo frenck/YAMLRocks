@@ -6,6 +6,7 @@
 //! lines above a node, inline comments trail a value on the same line, and foot
 //! comments follow a node after a blank line.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -121,6 +122,16 @@ pub fn emit_inline_value(
     emitter.finish().split_off(1)
 }
 
+/// The text of `key` without its anchor and tag, as written in front of the
+/// `:` of its entry. `in_flow` says the entry is inside a flow collection.
+pub fn emit_key_text(key: &YamlNode, null_style: NullStyle, in_flow: bool) -> Vec<u8> {
+    let mut emitter = RoundTripEmitter::new(null_style, DumpConfig::default());
+    emitter.flow_depth = usize::from(in_flow);
+    emitter.key_before_colon = Some(key as *const YamlNode);
+    emitter.emit_key(key, 0);
+    emitter.finish()
+}
+
 /// Everything behind the `:` of a mapping entry with the value `node`, through
 /// the end of its last line, in a block mapping at the column `indent`. New
 /// collections in it are laid out as `layout` says.
@@ -216,12 +227,15 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
     let mut stream_end = StreamEnd::Nothing;
     for node in nodes {
         let text = match rebuild {
-            Rebuild::Changed => node
-                .document_text
-                .as_deref()
-                .filter(|_| !place_modified(node)),
+            Rebuild::Changed => node.document_text.as_deref().and_then(|text| {
+                if !place_modified(node) {
+                    return Some(Cow::Borrowed(text));
+                }
+                with_replacements(node, text, emitter.null_style).map(Cow::Owned)
+            }),
             Rebuild::All => None,
         };
+        let text = text.as_deref();
 
         // The lines that lead up to the document come before its empty
         // documents, where the source has them.
@@ -270,6 +284,37 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
             stream_end = emitter.emit_empty_document(document, stream_end);
         }
     }
+}
+
+/// The text of `node`, a document that changed, with its replaced values
+/// written in it (see [`replace_in_source`]). `None` when more than that
+/// changed, and the document is rebuilt from the tree.
+///
+/// The text is split where the document's content starts. Before that are
+/// its directives, which the upgrade can have stamped `%YAML 1.2`, and its
+/// `---`, written as they are. From there on the text is still the source.
+fn with_replacements(
+    node: &YamlNode,
+    text: &DocumentText,
+    null_style: NullStyle,
+) -> Option<DocumentText> {
+    let content_length = text.own_end.checked_sub(node.span.offset)?;
+    let content_start = text.own.len().checked_sub(content_length)?;
+    let (head, content) = text.own.split_at_checked(content_start)?;
+    let content = replace_in_source(
+        std::slice::from_ref(node),
+        content,
+        node.span.offset,
+        null_style,
+    )?;
+
+    let mut own = head.to_owned();
+    own.push_str(std::str::from_utf8(&content).ok()?);
+    Some(DocumentText {
+        lead: text.lead.clone(),
+        own,
+        ..*text
+    })
 }
 
 /// Write a document that did not change as its source text, and return how

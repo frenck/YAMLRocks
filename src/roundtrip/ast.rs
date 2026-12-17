@@ -563,6 +563,11 @@ pub struct DocumentText {
     /// comments above it, and the last one everything after it up to the
     /// empty documents that follow it, or the end of the stream.
     pub own: String,
+    /// Where [`own`](Self::own) ends in the stream it was read from. The
+    /// upgrade can rewrite the directives at its start, never what follows
+    /// them, so the content of the document is the same distance from here
+    /// in both.
+    pub own_end: usize,
     /// Whether [`own`](Self::own) ends with a `...` of its own, which only
     /// the last document of a stream keeps there.
     pub own_ends_document: bool,

@@ -193,8 +193,7 @@ impl Splicer<'_> {
                         }
                         self.write_added(before?, before, entry, column)?;
                     } else if local_modified(key) {
-                        // Only the comments above a key can be written anew.
-                        self.write_key_comments(key, in_flow)?;
+                        self.write_modified_key(key, in_flow)?;
                         self.visit(value, Place::Value { key, column }, in_flow)?;
                     } else {
                         self.visit(value, Place::Value { key, column }, in_flow)?;
@@ -280,8 +279,12 @@ impl Splicer<'_> {
                 kept_before = Some(entry);
             } else {
                 let place = match entry.key {
-                    Some(key) if local_modified(key) => return None,
-                    Some(key) => Place::Value { key, column },
+                    Some(key) => {
+                        if local_modified(key) {
+                            self.write_modified_key(key, false)?;
+                        }
+                        Place::Value { key, column }
+                    }
                     None => Place::Item { column },
                 };
                 self.visit(entry.node, place, false)?;
@@ -680,8 +683,46 @@ impl Splicer<'_> {
         self.write_anchor_due()
     }
 
+    /// Write the changes to `key`, which stays the key of its entry: a new
+    /// text, which only the upgrade gives a key, or new comments above it.
+    fn write_modified_key(&mut self, key: &YamlNode, in_flow: bool) -> Option<()> {
+        match key.source_place.as_deref() {
+            Some(SourcePlace::Replacing(replaced)) => {
+                self.write_replaced_key(key, replaced, in_flow)
+            }
+            _ => self.write_key_comments(key, in_flow),
+        }
+    }
+
+    /// Write `key`, a scalar in the place of the one it was loaded as, over
+    /// that one's text. Its anchor, tag, comments and `:` stay as they are.
+    fn write_replaced_key(
+        &mut self,
+        key: &YamlNode,
+        replaced: &ReplacedText,
+        in_flow: bool,
+    ) -> Option<()> {
+        if !matches!(key.kind, YamlNodeKind::Scalar(..)) {
+            return None;
+        }
+        let start = self.in_source(replaced.range.start)?;
+        let end = self.in_source(replaced.range.end)?;
+        let text = emit::emit_key_text(key, self.null_style, in_flow);
+
+        // An empty key has no text to write over, and a key on more than
+        // one line would have to be laid out anew.
+        if start == end || text.is_empty() || text.contains(&b'\n') {
+            return None;
+        }
+
+        self.copy_up_to(start)?;
+        self.output.extend_from_slice(&text);
+        self.copied = end;
+        Some(())
+    }
+
     /// Write the comments above `key`, the only ones of a key that are
-    /// written anew. Any other change to it rebuilds the document.
+    /// written anew. Any other change to its comments rebuilds the document.
     fn write_key_comments(&mut self, key: &YamlNode, in_flow: bool) -> Option<()> {
         let Some(SourcePlace::Retouched {
             comments: loaded,

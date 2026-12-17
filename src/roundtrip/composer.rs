@@ -234,6 +234,7 @@ fn attach_document_texts(
             lead: input[bound.start..extent.lead_end].to_owned(),
             lead_ends_document: index > 0 && extents[index - 1].explicit_end,
             own: input[extent.own_start..bound.end].to_owned(),
+            own_end: bound.end,
             own_ends_document: index == last && extent.explicit_end,
         }));
     }

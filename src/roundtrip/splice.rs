@@ -22,7 +22,7 @@ use super::ast::{
 use super::emit::{self, local_modified, place_modified};
 use super::layout::Layout;
 use crate::encode::NullStyle;
-use crate::scanner::ScalarStyle;
+use crate::scanner::{ScalarStyle, MAX_IMPLICIT_KEY_CHARS};
 
 /// Not a character of the first line: columns are counted without it.
 const BYTE_ORDER_MARK: char = '\u{feff}';
@@ -193,8 +193,7 @@ impl Splicer<'_> {
                         }
                         self.write_added(before?, before, entry, column)?;
                     } else if local_modified(key) {
-                        // Only the comments above a key can be written anew.
-                        self.write_key_comments(key, in_flow)?;
+                        self.write_modified_key(key, in_flow)?;
                         self.visit(value, Place::Value { key, column }, in_flow)?;
                     } else {
                         self.visit(value, Place::Value { key, column }, in_flow)?;
@@ -280,8 +279,12 @@ impl Splicer<'_> {
                 kept_before = Some(entry);
             } else {
                 let place = match entry.key {
-                    Some(key) if local_modified(key) => return None,
-                    Some(key) => Place::Value { key, column },
+                    Some(key) => {
+                        if local_modified(key) {
+                            self.write_modified_key(key, false)?;
+                        }
+                        Place::Value { key, column }
+                    }
                     None => Place::Item { column },
                 };
                 self.visit(entry.node, place, false)?;
@@ -680,8 +683,107 @@ impl Splicer<'_> {
         self.write_anchor_due()
     }
 
+    /// Write the changes to `key`, which stays the key of its entry: a new
+    /// text, which only the upgrade gives a key, or new comments above it.
+    fn write_modified_key(&mut self, key: &YamlNode, in_flow: bool) -> Option<()> {
+        match key.source_place.as_deref() {
+            Some(SourcePlace::Replacing(replaced)) => {
+                self.write_replaced_key(key, replaced, in_flow)
+            }
+            _ => self.write_key_comments(key, in_flow),
+        }
+    }
+
+    /// Write `key`, a scalar in the place of the one it was loaded as, over
+    /// that one's text. Its anchor, tag, comments and `:` stay as they are.
+    fn write_replaced_key(
+        &mut self,
+        key: &YamlNode,
+        replaced: &ReplacedText,
+        in_flow: bool,
+    ) -> Option<()> {
+        if !matches!(key.kind, YamlNodeKind::Scalar(..)) {
+            return None;
+        }
+        let start = self.in_source(replaced.range.start)?;
+        let end = self.in_source(replaced.range.end)?;
+        let text = emit::emit_key_text(key, self.null_style, in_flow);
+
+        // An empty key has no text to write over, and a key on more than
+        // one line, old or new, would have to be laid out anew. A block
+        // scalar's text holds the line break that ends it.
+        let old_text = &self.source[start..end];
+        let multiline = old_text.contains(['\n', '\r']) || text.contains(&b'\n');
+        if start == end || text.is_empty() || multiline {
+            return None;
+        }
+
+        // A quoted key can touch a `:` with text behind it (`{"a":1}`,
+        // `{"a" :1}`). Any other key would run on into it, and is rebuilt
+        // with a space. A plain scalar never starts with a quote.
+        let after_key = self.source[end..].trim_start_matches([' ', '\t']);
+        let after_colon = after_key.strip_prefix(':');
+        let touches_colon = after_colon
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with([' ', '\t', '\n', '\r']));
+        if touches_colon && !matches!(text.first(), Some(b'"' | b'\'')) {
+            return None;
+        }
+
+        // A longer key, like one the upgrade quotes, can grow past what an
+        // implicit key may be. The rebuild writes such a key as an explicit
+        // `? key`.
+        if !key.explicit_key {
+            let new_length = String::from_utf8_lossy(&text).chars().count();
+            if self.implicit_key_length(key, start..end, new_length)? > MAX_IMPLICIT_KEY_CHARS {
+                return None;
+            }
+        }
+
+        self.copy_up_to(start)?;
+        self.output.extend_from_slice(&text);
+        self.copied = end;
+        Some(())
+    }
+
+    /// How long the implicit key `key`, its text at `range` in the source, is
+    /// with a text `new_length` characters long, as the scanner counts it:
+    /// from its first property through the blanks before its `:`, line
+    /// breaks included, as a flow key can spread over lines. `None` when its
+    /// properties are not found right in front of it.
+    fn implicit_key_length(
+        &self,
+        key: &YamlNode,
+        range: Range<usize>,
+        new_length: usize,
+    ) -> Option<usize> {
+        let source = self.source;
+        let mut properties = Vec::with_capacity(2);
+        if let Some(anchor) = &key.anchor {
+            properties.push(format!("&{anchor}"));
+        }
+        if let Some(tag) = &key.tag {
+            properties.push(tag.written().to_owned());
+        }
+
+        // The properties stand in front of the key in either order.
+        let mut key_start = range.start;
+        while !properties.is_empty() {
+            let before = source[..key_start].trim_end_matches([' ', '\t', '\n', '\r']);
+            let found = properties
+                .iter()
+                .position(|property| before.ends_with(property.as_str()))?;
+            key_start = before.len() - properties.swap_remove(found).len();
+        }
+
+        let after = &source[range.end..];
+        let blanks = after.len() - after.trim_start_matches([' ', '\t', '\n', '\r']).len();
+        let around =
+            source[key_start..range.start].chars().count() + after[..blanks].chars().count();
+        Some(around + new_length)
+    }
+
     /// Write the comments above `key`, the only ones of a key that are
-    /// written anew. Any other change to it rebuilds the document.
+    /// written anew. Any other change to its comments rebuilds the document.
     fn write_key_comments(&mut self, key: &YamlNode, in_flow: bool) -> Option<()> {
         let Some(SourcePlace::Retouched {
             comments: loaded,

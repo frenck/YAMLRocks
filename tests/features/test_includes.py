@@ -1058,6 +1058,27 @@ def test_an_edit_that_changes_nothing_in_a_file_included_twice_writes_it_as_is(
 
 
 @pytest.mark.parametrize(
+    "text",
+    ["x:   1\ny: [3,  4]\n", "x:   1\ny: [3,  4]\n---\nz:  2\n"],
+    ids=["one-document", "two-documents"],
+)
+def test_a_file_included_twice_takes_one_edit_made_two_ways(tmp_path, text):
+    """One edit through both includes agrees, also with a comment set and cleared in one."""
+    files = {
+        "root.yaml": "a: !include one.yaml\nb: !include one.yaml\n",
+        "one.yaml": text,
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["x"] = 2
+    doc["b"]["x"] = 2
+    doc.node["a"]["x"].comment = "note"
+    doc.node["a"]["x"].comment = None
+
+    assert _includes_map(doc) == {"one.yaml": text.replace("x:   1", "x:   2")}
+
+
+@pytest.mark.parametrize(
     "root",
     [
         "a: !include d/one.yaml\nb: !include d/one.yaml\nc: !include_dir_named d\n",

@@ -454,7 +454,7 @@ mode: on
 """
 
 yamlrocks.upgrade(source)
-# b'%YAML 1.2\n---\nenabled: true\nmode: true\n'
+# b'%YAML 1.2\n---\n\nenabled: true\nmode: true\n'
 ```
 
 See [YAML 1.1 vs 1.2](/guides/yaml-11-vs-12/) for the full list of changes.

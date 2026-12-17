@@ -6,6 +6,7 @@
 //! lines above a node, inline comments trail a value on the same line, and foot
 //! comments follow a node after a blank line.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -94,6 +95,19 @@ pub fn emit_changed_documents_with(nodes: &[YamlNode], null_style: NullStyle) ->
     })
 }
 
+/// Like [`emit_changed_documents_with`], writing the replaced values of a
+/// document that changed into its source text where that holds them (see
+/// [`replace_in_source`]), and rebuilding it only where it does not.
+///
+/// What it writes depends on how the source was laid out. Two copies of one
+/// tree, read from files laid out apart, are told equal by
+/// [`emit_changed_documents_with`], which does not.
+pub fn emit_changed_documents_in_place(nodes: &[YamlNode], null_style: NullStyle) -> Vec<u8> {
+    run_emitter(null_style, DumpConfig::laid_out_like(nodes), |emitter| {
+        write_stream(emitter, nodes, Rebuild::ChangedInPlace);
+    })
+}
+
 /// The text of `node` without its anchor and tag, as written within a line:
 /// empty for a value that is written as nothing (`key:`).
 ///
@@ -119,6 +133,16 @@ pub fn emit_inline_value(
     emitter.buf.push(b' ');
     emitter.emit_inline_content(node, 0);
     emitter.finish().split_off(1)
+}
+
+/// The text of `key` without its anchor and tag, as written in front of the
+/// `:` of its entry. `in_flow` says the entry is inside a flow collection.
+pub fn emit_key_text(key: &YamlNode, null_style: NullStyle, in_flow: bool) -> Vec<u8> {
+    let mut emitter = RoundTripEmitter::new(null_style, DumpConfig::default());
+    emitter.flow_depth = usize::from(in_flow);
+    emitter.key_before_colon = Some(key as *const YamlNode);
+    emitter.emit_key(key, 0);
+    emitter.finish()
 }
 
 /// Everything behind the `:` of a mapping entry with the value `node`, through
@@ -205,6 +229,9 @@ enum Rebuild {
     All,
     /// Only the ones that changed. The rest are written as their source text.
     Changed,
+    /// Like [`Rebuild::Changed`], but a document that changed is written as
+    /// its source text with the replaced values in it, where that holds them.
+    ChangedInPlace,
 }
 
 /// Write `nodes` as a stream of documents, with the empty documents they carry.
@@ -216,12 +243,20 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
     let mut stream_end = StreamEnd::Nothing;
     for node in nodes {
         let text = match rebuild {
-            Rebuild::Changed => node
-                .document_text
-                .as_deref()
-                .filter(|_| !place_modified(node)),
+            Rebuild::Changed | Rebuild::ChangedInPlace => {
+                node.document_text.as_deref().and_then(|text| {
+                    if !place_modified(node) {
+                        return Some(Cow::Borrowed(text));
+                    }
+                    if rebuild == Rebuild::Changed {
+                        return None;
+                    }
+                    with_replacements(node, text, emitter.null_style).map(Cow::Owned)
+                })
+            }
             Rebuild::All => None,
         };
+        let text = text.as_deref();
 
         // The lines that lead up to the document come before its empty
         // documents, where the source has them.
@@ -270,6 +305,46 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
             stream_end = emitter.emit_empty_document(document, stream_end);
         }
     }
+}
+
+/// The text of `node`, a document that changed, with its replaced values
+/// written in it (see [`replace_in_source`]). `None` when more than that
+/// changed, and the document is rebuilt from the tree.
+///
+/// The text is split at the start of the line the document's content starts
+/// on. Before that are its directives, which the upgrade can have stamped
+/// `%YAML 1.2`, and its `---`, written as they are. From there on the text is
+/// still the source. Content on the line of its `---` is rebuilt: the
+/// splicer would see an entry there without the line it starts.
+fn with_replacements(
+    node: &YamlNode,
+    text: &DocumentText,
+    null_style: NullStyle,
+) -> Option<DocumentText> {
+    let content_length = text.own_end.checked_sub(node.span.offset)?;
+    let content_start = text.own.len().checked_sub(content_length)?;
+    let before_content = text.own.get(..content_start)?;
+    let indentation = before_content.len() - before_content.trim_end_matches([' ', '\t']).len();
+    let line_start = content_start - indentation;
+    if line_start > 0 && !text.own[..line_start].ends_with(['\n', '\r']) {
+        return None;
+    }
+
+    let (head, content) = text.own.split_at(line_start);
+    let content = replace_in_source(
+        std::slice::from_ref(node),
+        content,
+        node.span.offset - indentation,
+        null_style,
+    )?;
+
+    let mut own = head.to_owned();
+    own.push_str(std::str::from_utf8(&content).ok()?);
+    Some(DocumentText {
+        lead: text.lead.clone(),
+        own,
+        ..*text
+    })
 }
 
 /// Write a document that did not change as its source text, and return how
@@ -1821,7 +1896,11 @@ impl IncludedFile<'_> {
             Self::Directive { stream, inner } => {
                 let mut root = directive_root(inner, root_anchor(*stream));
                 root.document_text = stream.and_then(|stream| stream.document_text.clone());
-                WrittenFile::from_tree(emit_file(file_roots(root, *stream), *stream))
+                WrittenFile::from_tree(emit_file(
+                    file_roots(root, *stream),
+                    *stream,
+                    Rebuild::Changed,
+                ))
             }
             Self::Content { content, stream } => {
                 // The node carries the anchor of the directive that includes
@@ -1845,11 +1924,17 @@ impl IncludedFile<'_> {
                 let in_source = source
                     .filter(|_| whole_document && !rewritten(*stream))
                     .and_then(|source| replace_in_source(&roots, source, 0, NullStyle::Null));
-                let from_tree = emit_file(roots, *stream);
-                WrittenFile {
-                    bytes: in_source.unwrap_or_else(|| from_tree.clone()),
-                    from_tree,
-                }
+
+                // A file rewritten as a whole, as the upgrade does to stamp
+                // it, still keeps the text of each document where it can.
+                // The two places that read one file compare the rendering
+                // that does not, which only the tree decides.
+                let from_tree = emit_file(roots.clone(), *stream, Rebuild::Changed);
+                let bytes = match in_source {
+                    Some(bytes) => bytes,
+                    None => emit_file(roots, *stream, Rebuild::ChangedInPlace),
+                };
+                WrittenFile { bytes, from_tree }
             }
             Self::Member(file) => WrittenFile::from_tree(file.emit()),
         }
@@ -1895,10 +1980,16 @@ fn rewritten(stream: Option<&IncludedStream>) -> bool {
 
 /// The text of a file written from `roots`, after the text of a file that
 /// held no root, if it was one (see [`IncludedStream::rootless_text`]).
-fn emit_file(roots: Vec<YamlNode>, stream: Option<&IncludedStream>) -> Vec<u8> {
+fn emit_file(roots: Vec<YamlNode>, stream: Option<&IncludedStream>, rebuild: Rebuild) -> Vec<u8> {
     let rootless_text = stream.and_then(|stream| stream.rootless_text.as_deref());
     after_rootless_text(rootless_text, roots, |roots| {
-        emit_changed_documents_with(&roots, NullStyle::Null)
+        run_emitter(
+            NullStyle::Null,
+            DumpConfig::laid_out_like(&roots),
+            |emitter| {
+                write_stream(emitter, &roots, rebuild);
+            },
+        )
     })
 }
 

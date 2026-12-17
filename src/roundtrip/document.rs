@@ -28,7 +28,8 @@ use super::ast::{
 };
 use super::emit;
 use super::emit::{
-    emit_changed_documents_with, emit_rootless_stream, emit_roundtrip_all_with, emit_roundtrip_with,
+    emit_changed_documents_in_place, emit_rootless_stream, emit_roundtrip_all_with,
+    emit_roundtrip_with,
 };
 use super::key::{is_collection, reads_as_str, KeyId, KeyStep, StepKey};
 use super::read::{
@@ -979,7 +980,7 @@ impl YAMLRocksDocument {
             }
             Some(source) if !self.nodes.is_empty() => self
                 .source_with_replacements(source)
-                .unwrap_or_else(|| emit_changed_documents_with(&self.nodes, self.null_style)),
+                .unwrap_or_else(|| emit_changed_documents_in_place(&self.nodes, self.null_style)),
             _ => self.emit_nodes(),
         };
         self.stamped(bytes)
@@ -988,9 +989,8 @@ impl YAMLRocksDocument {
     /// `source` with the replaced values written in their place, or `None`
     /// when more than that changed. See [`splice`](super::splice).
     fn source_with_replacements(&self, source: &str) -> Option<Vec<u8>> {
-        // Neither the edit of a directive nor an upgrade, which changes tags,
-        // shows in the text of the values alone.
-        if self.directive_edited || self.upgraded {
+        // The edit of a directive does not show in the text of the values.
+        if self.directive_edited {
             return None;
         }
         replace_in_source(&self.nodes, source, self.source_start, self.null_style)
@@ -1161,6 +1161,11 @@ fn keep_empty_documents(nodes: &mut [YamlNode], idx: usize, removed: EmptyDocume
 fn stamp_yaml_1_2(buf: &mut Vec<u8>) {
     const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
     let at = if buf.starts_with(&BOM) { BOM.len() } else { 0 };
+    // The stamp ends its lines as the text does, which keeps a `\r\n` file
+    // in `\r\n` throughout. Read before the `%YAML` line it replaces goes,
+    // which can hold the only line break.
+    let line_break = first_line_break(buf);
+
     // Walk the leading lines up to the first document's marker or content. A
     // `%YAML` line is dropped (the canonical 1.2 declaration below replaces it;
     // this also keeps re-stamping idempotent); any other directive (a `%TAG`
@@ -1196,13 +1201,28 @@ fn stamp_yaml_1_2(buf: &mut Vec<u8>) {
         && body
             .get(3)
             .is_none_or(|&b| matches!(b, b'\n' | b'\r' | b' ' | b'\t'));
-    let mut stamp: Vec<u8> = b"%YAML 1.2\n".to_vec();
+    let mut stamp: Vec<u8> = b"%YAML 1.2".to_vec();
+    stamp.extend_from_slice(line_break);
     if !has_marker {
         // No directives precede us here (a directive always carries its own
         // `---`), so the marker can sit right after the version line.
-        stamp.extend_from_slice(b"---\n");
+        stamp.extend_from_slice(b"---");
+        stamp.extend_from_slice(line_break);
     }
     buf.splice(stamp_at..stamp_at, stamp);
+}
+
+/// The first line break in `text`: `\n`, `\r\n`, or a lone `\r`. `\n` when
+/// it has none.
+fn first_line_break(text: &[u8]) -> &'static [u8] {
+    let Some(at) = text.iter().position(|&b| b == b'\n' || b == b'\r') else {
+        return b"\n";
+    };
+    match &text[at..] {
+        [b'\r', b'\n', ..] => b"\r\n",
+        [b'\r', ..] => b"\r",
+        _ => b"\n",
+    }
 }
 
 /// Whether `line` is a `...` document end marker, alone or before a comment.
@@ -5864,6 +5884,16 @@ mod tests {
     }
 
     #[test]
+    fn stamps_in_the_line_break_of_the_text() {
+        assert_eq!(stamp(b"a: 1\r\n"), b"%YAML 1.2\r\n---\r\na: 1\r\n");
+        assert_eq!(stamp(b"a: 1\rb: 2\r"), b"%YAML 1.2\r---\ra: 1\rb: 2\r");
+        assert_eq!(stamp(b"---\r\na: 1"), b"%YAML 1.2\r\n---\r\na: 1");
+        assert_eq!(stamp(b"a: 1"), b"%YAML 1.2\n---\na: 1");
+        assert_eq!(stamp(b"%YAML 1.1\r\n--- 1"), b"%YAML 1.2\r\n--- 1");
+        assert_eq!(stamp(b"%YAML 1.1\r--- 1"), b"%YAML 1.2\r--- 1");
+    }
+
+    #[test]
     fn reuses_an_existing_document_marker() {
         assert_eq!(stamp(b"---\na: 1\n"), b"%YAML 1.2\n---\na: 1\n");
     }
@@ -5916,7 +5946,7 @@ mod tests {
         );
         assert_eq!(
             stamp(b"# head\r\n%YAML 1.2\r\n---\r\na: 1\r\n"),
-            b"%YAML 1.2\n# head\r\n---\r\na: 1\r\n"
+            b"%YAML 1.2\r\n# head\r\n---\r\na: 1\r\n"
         );
     }
 
@@ -5925,7 +5955,7 @@ mod tests {
         // A lone `\r` ends the comment line; the `---` after it is the marker.
         assert_eq!(
             stamp(b"# head\r---\ra: 1\r"),
-            b"%YAML 1.2\n# head\r---\ra: 1\r"
+            b"%YAML 1.2\r# head\r---\ra: 1\r"
         );
     }
 

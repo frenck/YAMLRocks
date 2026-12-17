@@ -186,7 +186,7 @@ mode: on
 """
 
 yamlrocks.upgrade(source)
-# b'%YAML 1.2\n---\nenabled: true\nmode: true\n'
+# b'%YAML 1.2\n---\n\nenabled: true\nmode: true\n'
 
 yamlrocks.upgrade(b"perm: 0777\n")
 # b'%YAML 1.2\n---\nperm: 511\n'
@@ -223,12 +223,17 @@ document is idempotent: the directive is never doubled. A directive covers only
 the document it opens, so in a multi-document stream every document gets its
 own `%YAML 1.2`, with a `...` closing the document before it.
 
-By default `upgrade` preserves comments, anchors, and layout, changing only the
-scalars that actually differ between the schemas (plus the directive). A
-document of a stream that needed no rewrite keeps its source text, apart from
-its stamp. A stream with `\r\n` or `\r` line endings, or with a comment that
-cannot be placed in a single document, is rebuilt whole. Pass `preserve_comments=False` to reformat every document from
-scratch instead.
+By default `upgrade` writes only what it rewrites: each scalar that differs
+between the schemas goes in the place of the old one, the directive goes on
+top, and the rest of the file keeps its exact text. That includes comments,
+anchors, the padding in `[1,  2]`, the indentation under a rewritten `on:` key,
+and `\r\n` line endings. A few rewrites rebuild the document they are in: a
+scalar whose tag the upgrade changes, like the `!!int 0o17` above, and a key
+that quoting makes longer than the 1024 characters an implicit `key:` may have,
+which is written as an explicit `? key` instead. A stream of more than one
+document is rebuilt whole when it has `\r\n` or `\r` line endings, or a comment
+that cannot be placed in a single document. Pass `preserve_comments=False` to
+reformat every document from scratch instead.
 
 :::tip[Migrating a codebase]
 `upgrade` is ideal for a one-time migration: run it over your old YAML files,

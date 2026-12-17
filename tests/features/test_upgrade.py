@@ -784,3 +784,150 @@ def test_upgrade_save_stamps_an_included_file_behind_stray_end_markers(
     written = (tmp_path / "f.yaml").read_text()
     assert "%YAML 1.1" not in written
     assert yamlrocks.loads_all(written) == [{"x": 1}]
+
+
+# -- The upgrade writes only what it rewrites -----------------------------------
+#
+# A rewritten scalar goes in the place of the one it was loaded as, and the
+# stamp goes on top. Everything else keeps its text: spacing, comments, flow
+# padding, and the indentation of a block under a rewritten key.
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            "a:   yes   # pad\nb: [1,  2]\n# c\nc: 0o17\n",
+            '%YAML 1.2\n---\na:   true   # pad\nb: [1,  2]\n# c\nc: "0o17"\n',
+            id="values",
+        ),
+        pytest.param(
+            "%YAML 1.1\n---\na:   on\nb: {x:  1}\n",
+            "%YAML 1.2\n---\na:   true\nb: {x:  1}\n",
+            id="declared",
+        ),
+        pytest.param(
+            "on:\n    push:\n    pull_request:  # pr\nname:  ci\n",
+            "%YAML 1.2\n---\ntrue:\n    push:\n    pull_request:  # pr\nname:  ci\n",
+            id="key",
+        ),
+        pytest.param(
+            "{on: 1,  off:  0777}\n",
+            "%YAML 1.2\n---\n{true: 1,  false:  511}\n",
+            id="flow",
+        ),
+        pytest.param(
+            "- &a yes\n-   *a\n- !!bool  off\n",
+            "%YAML 1.2\n---\n- &a true\n-   *a\n- !!bool  false\n",
+            id="properties",
+        ),
+        pytest.param(
+            "a: yes\n---\nb:  [1,  2]   # k\nc:   no\n...\n",
+            "%YAML 1.2\n---\na: true\n...\n%YAML 1.2\n---\nb:  [1,  2]   # k\nc:   false\n...\n",
+            id="stream",
+        ),
+        pytest.param(
+            "a:   yes\r\nb: [1,  2]\r\n",
+            "%YAML 1.2\r\n---\r\na:   true\r\nb: [1,  2]\r\n",
+            id="crlf",
+        ),
+    ],
+)
+def test_upgrade_writes_only_what_it_rewrites(source, expected):
+    """The upgrade rewrites only the 1.1 scalars and the stamp; the rest keeps its text."""
+    loaded = yamlrocks.loads(source, option=UPGRADE_RT)
+
+    assert yamlrocks.upgrade(source) == expected.encode()
+    assert loaded.to_yaml() == expected.encode()
+    assert yamlrocks.loads_all(expected) == yamlrocks.loads_all(
+        source, option=yamlrocks.OPT_YAML_1_1
+    )
+
+
+def test_upgrade_rebuilds_a_scalar_whose_tag_it_rewrites():
+    """A core-tagged scalar that becomes `!!str` is rebuilt, its old tag not kept."""
+    out = yamlrocks.upgrade("a: !!int 0o17   # t\nb: 1\n")
+
+    assert yamlrocks.loads(out) == {"a": "0o17", "b": 1}
+    assert b"!!int" not in out
+
+
+def test_an_edit_after_the_upgrade_stays_in_place():
+    """An edit to an upgraded document is written into the upgraded text."""
+    doc = yamlrocks.loads("on:   yes\nb: [1,  2]  # k\nc: 1\n", option=UPGRADE_RT)
+
+    doc["c"] = 2
+
+    assert doc.to_yaml() == b"%YAML 1.2\n---\ntrue:   true\nb: [1,  2]  # k\nc: 2\n"
+
+
+def test_upgrade_save_writes_only_what_it_rewrites_in_an_included_file(tmp_path):
+    """An included file gets only its rewritten scalars and its directive."""
+    (tmp_path / "root.yaml").write_bytes(b"a:  !include f.yaml\nb:   on\n")
+    (tmp_path / "f.yaml").write_bytes(b"%YAML 1.1\n---\nx:   yes   # c\nz: [1,  2]\n")
+    doc = yamlrocks.load(
+        tmp_path / "root.yaml", option=UPGRADE_RT | yamlrocks.OPT_INCLUDES
+    )
+
+    doc.save()
+
+    assert (tmp_path / "root.yaml").read_bytes() == (
+        b"%YAML 1.2\n---\na:  !include f.yaml\nb:   true\n"
+    )
+    assert (tmp_path / "f.yaml").read_bytes() == (
+        b"%YAML 1.2\n---\nx:   true   # c\nz: [1,  2]\n"
+    )
+
+
+# Each layout with how many characters of the key's span are not the key
+# itself: its properties, the line break and indentation after them, and
+# the blanks before its `:`.
+KEY_LAYOUTS = {
+    "block": ("{key}: 1\nb:  2\n", 0),
+    "anchor-above": ("{{&a\n  {key}: 1, b:  2}}\n", 5),
+    "blanks-before-colon": ("{{!!str\n  {key}   : 1, b:  2}}\n", 11),
+}
+
+
+@pytest.mark.parametrize("short", [0, 1, 2, 3])
+@pytest.mark.parametrize("layout", KEY_LAYOUTS)
+def test_upgrade_keeps_a_quoted_key_within_the_implicit_key_limit(layout, short):
+    """A key the upgrade quotes past the implicit key limit still reloads."""
+    text, around = KEY_LAYOUTS[layout]
+    # `short` characters below the longest key the layout can hold: quoting
+    # adds two, so the first two still fit and the other two do not.
+    key = "0o" + "7" * (1024 - around - 2 - short)
+    source = text.format(key=key)
+    expected = yamlrocks.loads(source, option=yamlrocks.OPT_YAML_1_1)
+
+    out = yamlrocks.upgrade(source)
+
+    assert yamlrocks.loads(out) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "index", "expected"),
+    [
+        pytest.param(
+            "x: yes\n---\n  a: 1\n  b:  2\n  c: 3\n",
+            1,
+            "x: true\n...\n%YAML 1.2\n---\n  b:  2\n  c: 3\n",
+            id="later",
+        ),
+        pytest.param(
+            "  a: 1\n  b: yes\n  c:  2\n---\nz: 3\n",
+            0,
+            "  b: true\n  c:  2\n...\n%YAML 1.2\n---\nz: 3\n",
+            id="first",
+        ),
+    ],
+)
+def test_upgrade_keeps_an_indented_root_loadable_after_a_delete(
+    source, index, expected
+):
+    """A document whose root is indented keeps its indentation through a delete."""
+    doc = yamlrocks.loads(source, option=UPGRADE_RT)
+
+    del doc[index]["a"]
+
+    assert doc.to_yaml() == STAMP + expected.encode()

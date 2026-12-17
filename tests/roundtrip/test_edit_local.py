@@ -1755,3 +1755,26 @@ def test_only_anchor_of_a_value_behind_a_key_that_holds_one() -> None:
     new = f"&{edits.NEW_ANCHOR}".encode()
     assert edits.only_anchor_set(source, b'"a: &x ": ' + new + b" 1\nb: 2\n", entry)
     assert edits.only_anchor_cleared(source, b'"a: &x ": 1\nb: 2\n', entry)
+
+
+@pytest.mark.parametrize(
+    ("source", "value", "output"),
+    [
+        pytest.param(b'{&k "a": 1}', "b", b"{&k b: 1}", id="spaced"),
+        pytest.param(b'{&k "a":1}', '"b"', b'{&k "\\"b\\"":1}', id="quoted"),
+        pytest.param(b'{&k "a":1}', "b", b"{&k b: 1}\n", id="touching"),
+        pytest.param(b"{&k 'a':1}", "x'", b"{&k x': 1}\n", id="ends-in-a-quote"),
+        pytest.param(b'{&k "a" :1}', "b", b"{&k b: 1}\n", id="blank-before-colon"),
+        pytest.param(b"? &k |\n  a\n: 1\n", "b", b"&k b: 1\n", id="block-scalar"),
+    ],
+)
+def test_a_new_key_text_keeps_apart_from_its_colon(
+    source: bytes, value: str, output: bytes
+) -> None:
+    """A key given a new text is written in place, or rebuilt when it would run into its `:`."""
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+
+    doc.anchors["k"][0].value = value
+
+    assert doc.to_yaml() == output
+    assert list(yamlrocks.loads(output)) == [value]

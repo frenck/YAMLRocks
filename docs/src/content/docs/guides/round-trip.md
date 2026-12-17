@@ -988,8 +988,13 @@ doc.to_yaml()
 ```
 
 The re-emitted document is stamped with a `%YAML 1.2` directive so it declares
-itself upgraded and is read back as 1.2, not re-coerced. This is the gentle way
-to ease a configuration off the old schema without a reformat.
+itself upgraded and is read back as 1.2, not re-coerced. Only the rewritten
+scalars and the stamp are new: they are written into the source like an edit,
+so the rest of the file keeps its exact text, and so do the edits you make
+after. A rewrite that changes a tag, or quotes a key past the length a key may
+have, rebuilds its document instead (see
+[the upgrade guide](/guides/yaml-11-vs-12/#the-upgrade-path)). This is the
+gentle way to ease a configuration off the old schema without a reformat.
 
 With `OPT_INCLUDES`, the content an `!include` brings into the tree follows the
 document that includes it: it is read, and so upgraded, under the schema that

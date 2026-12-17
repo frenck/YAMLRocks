@@ -227,8 +227,10 @@ By default `upgrade` writes only what it rewrites: each scalar that differs
 between the schemas goes in the place of the old one, the directive goes on
 top, and the rest of the file keeps its exact text. That includes comments,
 anchors, the padding in `[1,  2]`, the indentation under a rewritten `on:` key,
-and `\r\n` line endings. A scalar whose tag the upgrade changes, like the
-`!!int 0o17` above, rebuilds the document it is in. A stream of more than one
+and `\r\n` line endings. A few rewrites rebuild the document they are in: a
+scalar whose tag the upgrade changes, like the `!!int 0o17` above, and a key
+that quoting makes longer than the 1024 characters an implicit `key:` may have,
+which is written as an explicit `? key` instead. A stream of more than one
 document is rebuilt whole when it has `\r\n` or `\r` line endings, or a comment
 that cannot be placed in a single document. Pass `preserve_comments=False` to
 reformat every document from scratch instead.

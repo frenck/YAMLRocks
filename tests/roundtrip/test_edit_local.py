@@ -1700,6 +1700,15 @@ def test_only_comment_above_set_above_a_dash(ending: bytes) -> None:
     [
         pytest.param(b"a: 1\nb: 2\n", b"a: + 1\nb: 2\n", True, id="new"),
         pytest.param(b"a: &x 1\nb: 2\n", b"a: + 1\nb: 2\n", True, id="renamed"),
+        pytest.param(
+            b"a: &x   1\nb: 2\n", b"a: +   1\nb: 2\n", True, id="renamed-blanks-kept"
+        ),
+        pytest.param(
+            b"a: &x: 1\nb: 2\n", b"a: + 1\nb: 2\n", True, id="renamed-with-a-colon"
+        ),
+        pytest.param(
+            b"a: &x !t: 1\nb: 2\n", b"a: + !t: 1\nb: 2\n", True, id="tag-with-a-colon"
+        ),
         pytest.param(b"a: !t 1\nb: 2\n", b"a: !t + 1\nb: 2\n", True, id="behind-a-tag"),
         pytest.param(b"&k a: 1\nb: 2\n", b"&k a: + 1\nb: 2\n", True, id="anchored-key"),
         pytest.param(b"&k a: 1\nb: 2\n", b"+ a: 1\nb: 2\n", False, id="on-the-key"),
@@ -1729,6 +1738,7 @@ def test_only_anchor_set(source: bytes, output: bytes, is_local: bool) -> None:
         ),
         pytest.param(b"&k a: &x 1\nb: 2\n", b"a: &x 1\nb: 2\n", False, id="the-key's"),
         pytest.param(b"a: &x 1\nb: 2\n", b"a:  1\nb: 2\n", False, id="blank-kept"),
+        pytest.param(b"a: &x: 1\nb: 2\n", b"a: 1\nb: 2\n", True, id="with-a-colon"),
         pytest.param(b"a: 1\nb: 2\n", b"a: 1\nb: 2\n", False, id="none-there"),
     ],
 )
@@ -1736,3 +1746,12 @@ def test_only_anchor_cleared(source: bytes, output: bytes, is_local: bool) -> No
     """Only the value's own anchor may go, with the blanks behind it."""
     entry = entry_at(source, "a")
     assert edits.only_anchor_cleared(source, output, entry) is is_local
+
+
+def test_only_anchor_of_a_value_behind_a_key_that_holds_one() -> None:
+    """A quoted key can hold the text of the value's anchor: the value's is the last."""
+    source = b'"a: &x ": &x 1\nb: 2\n'
+    entry = entry_at(source, "a: &x ")
+    new = f"&{edits.NEW_ANCHOR}".encode()
+    assert edits.only_anchor_set(source, b'"a: &x ": ' + new + b" 1\nb: 2\n", entry)
+    assert edits.only_anchor_cleared(source, b'"a: &x ": 1\nb: 2\n', entry)

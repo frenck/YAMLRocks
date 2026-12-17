@@ -50,11 +50,6 @@ LINE_BREAK = re.compile(rb"(?:\r\n?|\n)?\Z")
 #: The header of a keep-chomped block scalar.
 KEEPS_LINE_BREAKS = re.compile(rb"[|>]\d?\+")
 
-# Where the properties of a value can start: at the start of its line, or
-# behind a colon or dash and blanks. A key can hold those too (`"a: &x": 1`).
-VALUE_INTRODUCER = re.compile(rb"\A[ \t]*|(?::|(?<![^ \t])-)[ \t]+")
-ONLY_PROPERTIES = re.compile(PROPERTIES + rb"\Z")
-ANCHOR = re.compile(rb"(?<![^ \t])(?P<name>&\S+)[ \t]+")
 
 #: A line that holds no data: blank, or only a comment.
 TRIVIA_LINE = re.compile(rb"[ \t]*(?:#[^\r\n]*)?(?:\r\n?|\n)?\Z")
@@ -81,6 +76,7 @@ class Entry:
     indent: bytes
     in_mapping: bool
     siblings: int
+    anchor: str | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -195,6 +191,7 @@ def entries(source: bytes, doc: Document) -> Iterator[Entry]:
             indent=opening["indent"],
             in_mapping=mapping_entry is not None,
             siblings=len(container_at(doc, parent)),
+            anchor=node_at(doc, scalar.path).anchor,
         )
 
 
@@ -275,10 +272,12 @@ def only_anchor_set(source: bytes, output: bytes, entry: Entry) -> bool:
     """
     line = source[entry.line_start : entry.scalar.start]
     new = f"&{NEW_ANCHOR}".encode()
-    anchor = anchor_of_value(line)
-    if anchor is None:
+    if entry.anchor is None:
         written = line + new + b" "
     else:
+        anchor = anchor_of_value(line, entry.anchor)
+        if anchor is None:
+            return False
         written = line[: anchor.start("name")] + new + line[anchor.end("name") :]
     return output == source[: entry.line_start] + written + source[entry.scalar.start :]
 
@@ -286,25 +285,25 @@ def only_anchor_set(source: bytes, output: bytes, entry: Entry) -> bool:
 def only_anchor_cleared(source: bytes, output: bytes, entry: Entry) -> bool:
     """Whether only the anchor in front of the value of `entry` went, with its blanks."""
     line = source[entry.line_start : entry.scalar.start]
-    anchor = anchor_of_value(line)
-    if anchor is None:
+    anchor = entry.anchor and anchor_of_value(line, entry.anchor)
+    if not anchor:
         return False
     written = line[: anchor.start()] + line[anchor.end() :]
     return output == source[: entry.line_start] + written + source[entry.scalar.start :]
 
 
-def anchor_of_value(line: bytes) -> re.Match[bytes] | None:
-    """The anchor of the value `line` leads up to, with the blanks behind it.
+def anchor_of_value(line: bytes, name: str) -> re.Match[bytes] | None:
+    """The anchor `name` of the value `line` leads up to, with the blanks behind it.
 
-    Only in the properties right in front of the value: one before the key is
-    that key's. The `name` group is the anchor alone.
+    The last one on the line: the properties of the value stand right in front
+    of it, and a key before them can hold the same text (`"&x ": &x 1`). The
+    `name` group is the anchor alone.
     """
-    # The last place only properties follow: a key comes before it.
-    starts = [introducer.end() for introducer in VALUE_INTRODUCER.finditer(line)]
-    for start in reversed(starts):
-        if ONLY_PROPERTIES.match(line, start):
-            return ANCHOR.search(line, start)
-    return None
+    anchor = re.compile(
+        rb"(?<![^ \t])(?P<name>&" + re.escape(name.encode()) + rb")[ \t]+"
+    )
+    found = list(anchor.finditer(line))
+    return found[-1] if found else None
 
 
 def line_of(source: bytes, entry: Entry) -> int:
@@ -482,15 +481,9 @@ def clear_anchor(source: bytes, places: Places) -> bool | None:
     def clear(doc: Document, entry: Entry) -> None:
         node_at(doc, entry.scalar.path).anchor = None
 
-    # Read once which have one: loading a big file for every entry without
-    # an anchor costs more time and memory than the whole check.
-    doc = load(source)
-    anchored = [
-        entry
-        for entry in places.entries
-        if node_at(doc, entry.scalar.path).anchor is not None
-    ]
-    del doc
+    # Only those with one: loading a big file for every entry without an
+    # anchor costs more time and memory than the whole check.
+    anchored = [entry for entry in places.entries if entry.anchor is not None]
     return edit_entry(source, clear, only_anchor_cleared, anchored)
 
 

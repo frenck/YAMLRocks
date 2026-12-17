@@ -524,6 +524,27 @@ def test_setting_an_anchor_keeps_the_layout(source: bytes) -> None:
             id="right-behind-a-colon",
         ),
         pytest.param(
+            b"b: [a:[]]\n",
+            ("b", 0, "a"),
+            "new",
+            b"b: [a: &new []]\n",
+            id="right-behind-the-colon-of-a-pair",
+        ),
+        pytest.param(
+            b'b: {"a":[]}\n',
+            ("b", "a"),
+            "new",
+            b'b: {"a": &new []}\n',
+            id="right-behind-the-colon-of-a-quoted-key",
+        ),
+        pytest.param(
+            b"b: {a:  []}\n",
+            ("b", "a"),
+            "new",
+            b"b: {a:  &new []}\n",
+            id="behind-a-colon-and-blanks",
+        ),
+        pytest.param(
             b"b: [\n 1,  2\n ]\nc:  3\n",
             ("b", 0),
             "new",

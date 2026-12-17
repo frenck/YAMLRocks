@@ -131,14 +131,16 @@ def test_an_edit_keeps_a_layout_the_tree_cannot_rebuild_in_other_documents(edite
 def test_an_edit_writes_one_line_ending_for_a_carriage_return_stream(newline, edited):
     """An edit to a stream in `\\r\\n` or `\\r` writes no mix of line endings.
 
-    A replaced value or a new comment leaves the rest of the source alone.
-    After any other edit, like a new anchor, the stream is in `\\n` throughout.
+    A replaced value, a new comment or a new anchor leaves the rest of the
+    source alone. After any other edit, like emptying a mapping, the stream is
+    in `\\n` throughout.
     """
     source = f"a: 1{newline}---{newline}a: 1{newline}".encode()
 
     for edit, written in (
         (lambda node: setattr(node, "value", 2), "a: 2"),
         (lambda node: setattr(node, "comment", "note"), "a: 1 # note"),
+        (lambda node: setattr(node, "anchor", "n"), "a: &n 1"),
     ):
         doc = load(source)
         edit(doc[edited].node["a"])
@@ -150,9 +152,9 @@ def test_an_edit_writes_one_line_ending_for_a_carriage_return_stream(newline, ed
         )
 
     doc = load(source)
-    doc[edited].node["a"].anchor = "n"
+    del doc[edited]["a"]
     expected = ["a: 1", "a: 1"]
-    expected[edited] = "a: &n 1"
+    expected[edited] = "{}"
     assert doc.to_yaml() == "\n---\n".join(expected).encode() + b"\n"
 
 

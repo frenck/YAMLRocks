@@ -1952,7 +1952,8 @@ impl YAMLRocksNode {
         // with the directive, so the change is the including file's.
         let in_root = file_at(document_root, steps).is_none_or(|file_id| file_id == 0);
         let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
-        if mark_place_modified(node) && in_root {
+        let comments = node.comments.clone();
+        if mark_retouched(node, comments, old_anchor) && in_root {
             doc.directive_edited = true;
         }
         Ok(())
@@ -4041,15 +4042,25 @@ fn mark_place_modified(node: &mut YamlNode) -> bool {
 /// Mark the comments of `node` changed, as [`mark_place_modified`] does.
 /// `loaded` are its comments from before the edit. A node still as it was
 /// loaded keeps its text, so only its comments are written anew (see
-/// [`SourcePlace::Commented`]). Returns whether it was a directive's place.
+/// [`SourcePlace::Retouched`]). Returns whether it was a directive's place.
 fn mark_comment_modified(node: &mut YamlNode, loaded: Comments) -> bool {
+    let anchor = node.anchor.clone();
+    mark_retouched(node, loaded, anchor)
+}
+
+/// Mark the comments or anchor of `node` changed, as [`mark_place_modified`]
+/// does. `comments` and `anchor` are its own from before the edit. A node
+/// still as it was loaded keeps its text, so only those are written anew (see
+/// [`SourcePlace::Retouched`]). Returns whether it was a directive's place.
+fn mark_retouched(node: &mut YamlNode, comments: Comments, anchor: Option<String>) -> bool {
     let place = match node.source_place.take().map(|place| *place) {
         // Edited before: what the source holds is still what it was loaded with.
-        Some(place @ SourcePlace::Commented { .. }) => Some(place),
+        Some(place @ SourcePlace::Retouched { .. }) => Some(place),
         Some(_) => None,
-        None => node.unedited_text().map(|text| SourcePlace::Commented {
+        None => node.unedited_text().map(|text| SourcePlace::Retouched {
             text,
-            loaded: Box::new(loaded),
+            comments: Box::new(comments),
+            anchor,
         }),
     };
 

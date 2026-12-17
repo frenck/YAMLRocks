@@ -25,6 +25,7 @@ import yamlrocks
 NEW_VALUE = 424242
 NEW_KEY = "added_by_edit"
 NEW_COMMENT = "written by edit"
+NEW_ANCHOR = "set_by_edit"
 
 #: How many scalars or entries an edit may try before the document counts as
 #: having no place for it.
@@ -48,6 +49,7 @@ LINE_BREAK = re.compile(rb"(?:\r\n?|\n)?\Z")
 
 #: The header of a keep-chomped block scalar.
 KEEPS_LINE_BREAKS = re.compile(rb"[|>]\d?\+")
+
 
 #: A line that holds no data: blank, or only a comment.
 TRIVIA_LINE = re.compile(rb"[ \t]*(?:#[^\r\n]*)?(?:\r\n?|\n)?\Z")
@@ -74,6 +76,7 @@ class Entry:
     indent: bytes
     in_mapping: bool
     siblings: int
+    anchor: str | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -188,6 +191,7 @@ def entries(source: bytes, doc: Document) -> Iterator[Entry]:
             indent=opening["indent"],
             in_mapping=mapping_entry is not None,
             siblings=len(container_at(doc, parent)),
+            anchor=node_at(doc, scalar.path).anchor,
         )
 
 
@@ -258,6 +262,48 @@ def only_comment_set(source: bytes, output: bytes, entry: Entry) -> bool:
         and re.fullmatch(written, output[len(above) : len(output) - len(below)])
         is not None
     )
+
+
+def only_anchor_set(source: bytes, output: bytes, entry: Entry) -> bool:
+    """Whether only the anchor in front of the value of `entry` changed.
+
+    The new one takes the place of the old one, or goes right in front of the
+    value, behind its tag.
+    """
+    line = source[entry.line_start : entry.scalar.start]
+    new = f"&{NEW_ANCHOR}".encode()
+    if entry.anchor is None:
+        written = line + new + b" "
+    else:
+        anchor = anchor_of_value(line, entry.anchor)
+        if anchor is None:
+            return False
+        written = line[: anchor.start("name")] + new + line[anchor.end("name") :]
+    return output == source[: entry.line_start] + written + source[entry.scalar.start :]
+
+
+def only_anchor_cleared(source: bytes, output: bytes, entry: Entry) -> bool:
+    """Whether only the anchor in front of the value of `entry` went, with its blanks."""
+    line = source[entry.line_start : entry.scalar.start]
+    anchor = entry.anchor and anchor_of_value(line, entry.anchor)
+    if not anchor:
+        return False
+    written = line[: anchor.start()] + line[anchor.end() :]
+    return output == source[: entry.line_start] + written + source[entry.scalar.start :]
+
+
+def anchor_of_value(line: bytes, name: str) -> re.Match[bytes] | None:
+    """The anchor `name` of the value `line` leads up to, with the blanks behind it.
+
+    The last one on the line: the properties of the value stand right in front
+    of it, and a key before them can hold the same text (`"&x ": &x 1`). The
+    `name` group is the anchor alone.
+    """
+    anchor = re.compile(
+        rb"(?<![^ \t])(?P<name>&" + re.escape(name.encode()) + rb")[ \t]+"
+    )
+    found = list(anchor.finditer(line))
+    return found[-1] if found else None
 
 
 def line_of(source: bytes, entry: Entry) -> int:
@@ -420,6 +466,27 @@ def set_comment(source: bytes, places: Places) -> bool | None:
     return edit_entry(source, comment, only_comment_set, places.entries)
 
 
+def set_anchor(source: bytes, places: Places) -> bool | None:
+    """Set the anchor of one value; see :func:`only_anchor_set`."""
+
+    def anchor(doc: Document, entry: Entry) -> None:
+        node_at(doc, entry.scalar.path).anchor = NEW_ANCHOR
+
+    return edit_entry(source, anchor, only_anchor_set, places.entries)
+
+
+def clear_anchor(source: bytes, places: Places) -> bool | None:
+    """Take the anchor of one value away; see :func:`only_anchor_cleared`."""
+
+    def clear(doc: Document, entry: Entry) -> None:
+        node_at(doc, entry.scalar.path).anchor = None
+
+    # Only those with one: loading a big file for every entry without an
+    # anchor costs more time and memory than the whole check.
+    anchored = [entry for entry in places.entries if entry.anchor is not None]
+    return edit_entry(source, clear, only_anchor_cleared, anchored)
+
+
 def edit_entry(
     source: bytes,
     edit: Callable[[Document, Entry], None],
@@ -453,6 +520,8 @@ def edit_entry(
 #: left the rest of the document alone, or `None` without a place to make it.
 EDITS: dict[str, Callable[[bytes, Places], bool | None]] = {
     "add": add_key,
+    "anchor": set_anchor,
+    "anchor_clear": clear_anchor,
     "comment": set_comment,
     "comment_above": set_comment_above,
     "delete": delete_entry,

@@ -108,24 +108,28 @@ pub enum SourcePlace {
     /// The key of an entry an edit added to a mapping, which has no text in
     /// the source to write it over: it is written below the entry before it.
     Added,
-    /// A node still as it was loaded, with other comments: only those are
-    /// written anew, in the place of the ones it was loaded with.
-    Commented {
+    /// A node still as it was loaded, with other comments or another anchor:
+    /// only those are written anew, in the place of the ones it was loaded
+    /// with.
+    Retouched {
         /// Its text as it was loaded.
         text: ReplacedText,
         /// The comments it was loaded with, which the source still holds.
-        loaded: Box<Comments>,
+        comments: Box<Comments>,
+        /// The anchor it was loaded with, which the source still holds.
+        anchor: Option<String>,
     },
 }
 
 impl SourcePlace {
-    /// The source text the node is written over, or for a new comment keeps.
+    /// The source text the node is written over, or for a new comment or
+    /// anchor keeps.
     /// `None` for an added key.
     pub fn text(&self) -> Option<&ReplacedText> {
         match self {
             Self::Replacing(text)
             | Self::WithoutEntries { text, .. }
-            | Self::Commented { text, .. } => Some(text),
+            | Self::Retouched { text, .. } => Some(text),
             Self::Added => None,
         }
     }
@@ -316,7 +320,7 @@ impl YamlNode {
         // no longer be copied around it. Keeping the deleted entries would
         // only hold on to them.
         if !removed.iter().all(RemovedEntry::was_loaded) {
-            if let Some(SourcePlace::WithoutEntries { .. } | SourcePlace::Commented { .. }) =
+            if let Some(SourcePlace::WithoutEntries { .. } | SourcePlace::Retouched { .. }) =
                 self.source_place.as_deref()
             {
                 self.source_place = None;
@@ -328,7 +332,7 @@ impl YamlNode {
             // A value an edit put here is written whole, whatever it lost.
             Some(SourcePlace::Replacing(_) | SourcePlace::Added) => return,
             // The comments it was loaded with go along with those entries.
-            Some(SourcePlace::Commented { .. }) => {
+            Some(SourcePlace::Retouched { .. }) => {
                 self.source_place = None;
                 return;
             }
@@ -378,7 +382,7 @@ impl YamlNode {
                 }
                 // The comment the new value takes over is no longer the one
                 // in the source, which a value written there would keep.
-                SourcePlace::Added | SourcePlace::Commented { .. } => None,
+                SourcePlace::Added | SourcePlace::Retouched { .. } => None,
             };
         }
         self.unedited_text()

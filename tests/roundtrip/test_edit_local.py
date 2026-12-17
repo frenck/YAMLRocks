@@ -430,6 +430,242 @@ def test_a_comment_the_source_has_no_place_for(source: bytes) -> None:
     assert yamlrocks.loads(output) == yamlrocks.loads(source)
 
 
+@pytest.mark.parametrize("source", [*LAYOUTS, *UNUSUAL_LAYOUTS])
+def test_setting_an_anchor_keeps_the_layout(source: bytes) -> None:
+    """A new anchor is the only text that changes."""
+    doc = edits.load(source)
+    doc.node["b"].anchor = "new"
+    assert doc.to_yaml() == source.replace(b"b: 2", b"b: &new 2")
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "anchor", "expected"),
+    [
+        pytest.param(b"a: 1\nb: 2\n", ("b",), "new", b"a: 1\nb: &new 2\n", id="set"),
+        pytest.param(
+            b"b: &old 2\nc: 3\n", ("b",), "new", b"b: &new 2\nc: 3\n", id="renamed"
+        ),
+        pytest.param(b"b: &old 2\nc: 3\n", ("b",), None, b"b: 2\nc: 3\n", id="removed"),
+        pytest.param(
+            b"b:   &old   2\n", ("b",), None, b"b:   2\n", id="removed-with-its-blanks"
+        ),
+        pytest.param(b"b: !t 2\n", ("b",), "new", b"b: !t &new 2\n", id="behind-a-tag"),
+        pytest.param(
+            b"b: &old !t 2\n", ("b",), None, b"b: !t 2\n", id="removed-before-a-tag"
+        ),
+        pytest.param(
+            b"b: !t &old 2 # c\n",
+            ("b",),
+            None,
+            b"b: !t 2 # c\n",
+            id="removed-behind-a-tag",
+        ),
+        pytest.param(
+            b"b:\n  x: 1\nc: 3\n",
+            ("b",),
+            "new",
+            b"b: &new\n  x: 1\nc: 3\n",
+            id="block-mapping",
+        ),
+        pytest.param(
+            b"b:\n- x\n", ("b",), "new", b"b: &new\n- x\n", id="block-sequence"
+        ),
+        pytest.param(
+            b"b: !t # c\n  x: 1\n",
+            ("b",),
+            "new",
+            b"b: !t &new # c\n  x: 1\n",
+            id="block-mapping-behind-a-tag-and-before-a-comment",
+        ),
+        pytest.param(
+            b"b: &old # c\n  x: 1\n",
+            ("b",),
+            None,
+            b"b: # c\n  x: 1\n",
+            id="removed-before-a-comment",
+        ),
+        pytest.param(
+            b"b: &old\n  x: 1\n",
+            ("b",),
+            None,
+            b"b:\n  x: 1\n",
+            id="removed-at-line-end",
+        ),
+        pytest.param(
+            b"b: &old\n  # c\n  2\n",
+            ("b",),
+            "new",
+            b"b: &new\n  # c\n  2\n",
+            id="renamed-above-a-comment-line",
+        ),
+        pytest.param(b"- 1\n- 2\n", (1,), "new", b"- 1\n- &new 2\n", id="item"),
+        pytest.param(
+            b"- &old\n  x: 1\n", (0,), "new", b"- &new\n  x: 1\n", id="item-mapping"
+        ),
+        pytest.param(b"b: [1, 2]\n", ("b", 1), "new", b"b: [1, &new 2]\n", id="flow"),
+        pytest.param(
+            b"b: |\n  x\n", ("b",), "new", b"b: &new |\n  x\n", id="block-text"
+        ),
+        pytest.param(b"b: x\n  y\n", ("b",), "new", b"b: &new x\n  y\n", id="lines"),
+        pytest.param(
+            b"b: &old\nc: 3\n", ("b",), "new", b"b: &new\nc: 3\n", id="empty-value"
+        ),
+        pytest.param(
+            b"b: &old\nc: 3\n", ("b",), None, b"b:\nc: 3\n", id="removed-from-empty"
+        ),
+        pytest.param(
+            b"b:\n  |\n   x\n", ("b",), "new", b"b:\n  &new |\n   x\n", id="value-below"
+        ),
+        pytest.param(
+            b"b: {a:[]}\n",
+            ("b", "a"),
+            "new",
+            b"b: {a: &new []}\n",
+            id="right-behind-a-colon",
+        ),
+        pytest.param(
+            b"b: [a:[]]\n",
+            ("b", 0, "a"),
+            "new",
+            b"b: [a: &new []]\n",
+            id="right-behind-the-colon-of-a-pair",
+        ),
+        pytest.param(
+            b'b: {"a":[]}\n',
+            ("b", "a"),
+            "new",
+            b'b: {"a": &new []}\n',
+            id="right-behind-the-colon-of-a-quoted-key",
+        ),
+        pytest.param(
+            b"b: {a:  []}\n",
+            ("b", "a"),
+            "new",
+            b"b: {a:  &new []}\n",
+            id="behind-a-colon-and-blanks",
+        ),
+        pytest.param(
+            b"b: [\n 1,  2\n ]\nc:  3\n",
+            ("b", 0),
+            "new",
+            b"b: [\n &new 1,  2\n ]\nc:  3\n",
+            id="flow-item-on-a-line-below",
+        ),
+        pytest.param(b"2\n", (), "new", b"&new 2\n", id="root"),
+        pytest.param(
+            b"b: 2\r\nc: 3\r\n", ("b",), "new", b"b: &new 2\r\nc: 3\r\n", id="crlf"
+        ),
+        pytest.param(
+            b"a: 1\nb: 2", ("b",), "new", b"a: 1\nb: &new 2", id="no-final-break"
+        ),
+    ],
+)
+def test_an_anchor_in_the_source(
+    source: bytes, path: tuple[Any, ...], anchor: str | None, expected: bytes
+) -> None:
+    """Only the anchor changes: over the old one, or in front of the value."""
+    doc = edits.load(source)
+    edits.node_at(doc, path).anchor = anchor
+    assert doc.to_yaml() == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "anchor"),
+    [
+        pytest.param(b"- k: v\n", (0,), "new", id="mapping-on-the-dash-line"),
+        pytest.param(b"- - x\n", (0,), "new", id="sequence-on-the-dash-line"),
+        pytest.param(b"&old\nx: 1\n", (), None, id="root-collection"),
+        pytest.param(b"b:\nc: 3\n", ("b",), "new", id="empty-value"),
+        pytest.param(b"b: [&old 1]\n", ("b", 0), None, id="in-a-flow-collection"),
+        pytest.param(b"b:\n  &old\n  x: 1\n", ("b",), None, id="alone-on-its-line"),
+        pytest.param(b"? b\n: &old 1\n", ("b",), "new", id="explicit-key"),
+        pytest.param(b"&old b: 1\n", ("b",), "new", id="anchored-key-of-a-mapping"),
+        pytest.param(b"b: [k: v]\n", ("b", 0), "new", id="pair-in-a-flow-sequence"),
+        pytest.param(b"b: [[k]: v]\n", ("b", 0), "new", id="pair-with-a-sequence-key"),
+        pytest.param(
+            b"b: [{k: 1}: v]\n", ("b", 0), "new", id="pair-with-a-mapping-key"
+        ),
+        pytest.param(
+            b"b:\n|\n x\nc: 1\n", ("b",), "new", id="value-in-the-column-of-its-key"
+        ),
+        pytest.param(
+            b"- b:\n  |\n   x\n",
+            (0, "b"),
+            "new",
+            id="value-in-the-column-of-its-key-in-an-item",
+        ),
+    ],
+)
+def test_an_anchor_the_source_has_no_place_for(
+    source: bytes, path: tuple[Any, ...], anchor: str | None
+) -> None:
+    """The document is written from its tree then, with the new anchor."""
+    doc = edits.load(source)
+    edits.node_at(doc, path).anchor = anchor
+    output = doc.to_yaml()
+    assert output == reemit.emit_from_tree(doc)
+    reloaded = edits.load(output)
+    assert edits.node_at(reloaded, path).anchor == anchor
+    assert yamlrocks.loads(output) == yamlrocks.loads(source)
+
+
+def test_an_anchor_on_a_pair_in_a_later_document() -> None:
+    """A pair with a collection key rebuilds in a later document of a stream too."""
+    doc = yamlrocks.loads_all(
+        b"a: 1\n---\nb: [[k]: v]\n", option=yamlrocks.OPT_ROUND_TRIP
+    )[1]
+    doc.node["b"][0].anchor = "new"
+    output = doc.to_yaml()
+    assert output == reemit.emit_from_tree(doc)
+    assert edits.load(output).node["b"][0].anchor == "new"
+
+
+def test_an_anchor_and_comments_on_one_node() -> None:
+    """Each goes in its place, in the order of the source."""
+    doc = edits.load(b"a: 1\n# old\nb: !t # c\n  x: 1\n")
+    node = doc.node["b"]
+    node.anchor = "new"
+    node.comment = "on"
+    node.comment_after = "end"
+    assert doc.to_yaml() == b"a: 1\n# old\nb: !t &new # on\n  x: 1\n  # end\n"
+
+
+def test_an_anchor_and_comment_lines_on_an_item() -> None:
+    """The comment lines go above the dash, the anchor behind it."""
+    doc = edits.load(b"- 1\n- &old\n  x: 1\n")
+    item = doc.node[1]
+    item.comment_before = "above"
+    item.anchor = "new"
+    assert doc.to_yaml() == b"- 1\n# above\n- &new\n  x: 1\n"
+
+
+def test_anchors_on_a_collection_and_in_it() -> None:
+    """The outer anchor is written first, as it comes first."""
+    doc = edits.load(b"b:\n  x: 1\n  y: 2\n")
+    doc.node["b"]["y"].anchor = "inner"
+    doc.node["b"].anchor = "outer"
+    assert doc.to_yaml() == b"b: &outer\n  x: 1\n  y: &inner 2\n"
+
+
+def test_an_anchor_set_and_taken_away_again() -> None:
+    """The source is written as it was."""
+    source = b"a: 1\nb: &old 2\n"
+    doc = edits.load(source)
+    doc.node["b"].anchor = "new"
+    doc.node["b"].anchor = None
+    doc.node["b"].anchor = "old"
+    assert doc.to_yaml() == source
+
+
+def test_an_anchored_value_replaced_afterwards() -> None:
+    """The new value is written from the tree, with the anchor it took over."""
+    doc = edits.load(b"a: 1\nb: 2\n")
+    doc.node["b"].anchor = "new"
+    doc["b"] = 5
+    output = doc.to_yaml()
+    assert yamlrocks.loads(output) == {"a": 1, "b": 5}
+
+
 @pytest.mark.parametrize(
     ("source", "path", "expected"),
     [
@@ -1457,3 +1693,65 @@ def test_only_comment_above_set_above_a_dash(ending: bytes) -> None:
     written = b"# " + edits.NEW_COMMENT.encode() + ending
     (entry,) = edits.find_places(source).entries
     assert edits.only_comment_above_set(source, written + source, entry, None)
+
+
+@pytest.mark.parametrize(
+    ("source", "output", "is_local"),
+    [
+        pytest.param(b"a: 1\nb: 2\n", b"a: + 1\nb: 2\n", True, id="new"),
+        pytest.param(b"a: &x 1\nb: 2\n", b"a: + 1\nb: 2\n", True, id="renamed"),
+        pytest.param(
+            b"a: &x   1\nb: 2\n", b"a: +   1\nb: 2\n", True, id="renamed-blanks-kept"
+        ),
+        pytest.param(
+            b"a: &x: 1\nb: 2\n", b"a: + 1\nb: 2\n", True, id="renamed-with-a-colon"
+        ),
+        pytest.param(
+            b"a: &x !t: 1\nb: 2\n", b"a: + !t: 1\nb: 2\n", True, id="tag-with-a-colon"
+        ),
+        pytest.param(b"a: !t 1\nb: 2\n", b"a: !t + 1\nb: 2\n", True, id="behind-a-tag"),
+        pytest.param(b"&k a: 1\nb: 2\n", b"&k a: + 1\nb: 2\n", True, id="anchored-key"),
+        pytest.param(b"&k a: 1\nb: 2\n", b"+ a: 1\nb: 2\n", False, id="on-the-key"),
+        pytest.param(
+            b"a: !t 1\nb: 2\n", b"a: + !t 1\nb: 2\n", False, id="before-a-tag"
+        ),
+        pytest.param(b"a: 1\nb: 2\n", b"a: + 1\nb:  2\n", False, id="another-line"),
+        pytest.param(b"a: 1\nb: 2\n", b"a: 1\nb: 2\n", False, id="nothing-set"),
+    ],
+)
+def test_only_anchor_set(source: bytes, output: bytes, is_local: bool) -> None:
+    """An anchor, `+` here, takes the place of the value's own, or goes in front of it."""
+    output = output.replace(b"+", f"&{edits.NEW_ANCHOR}".encode())
+    entry = entry_at(source, "a")
+    assert edits.only_anchor_set(source, output, entry) is is_local
+
+
+@pytest.mark.parametrize(
+    ("source", "output", "is_local"),
+    [
+        pytest.param(b"a: &x 1\nb: 2\n", b"a: 1\nb: 2\n", True, id="removed"),
+        pytest.param(
+            b"a: !t &x 1\nb: 2\n", b"a: !t 1\nb: 2\n", True, id="behind-a-tag"
+        ),
+        pytest.param(
+            b"&k a: &x 1\nb: 2\n", b"&k a: 1\nb: 2\n", True, id="anchored-key"
+        ),
+        pytest.param(b"&k a: &x 1\nb: 2\n", b"a: &x 1\nb: 2\n", False, id="the-key's"),
+        pytest.param(b"a: &x 1\nb: 2\n", b"a:  1\nb: 2\n", False, id="blank-kept"),
+        pytest.param(b"a: &x: 1\nb: 2\n", b"a: 1\nb: 2\n", True, id="with-a-colon"),
+        pytest.param(b"a: 1\nb: 2\n", b"a: 1\nb: 2\n", False, id="none-there"),
+    ],
+)
+def test_only_anchor_cleared(source: bytes, output: bytes, is_local: bool) -> None:
+    """Only the value's own anchor may go, with the blanks behind it."""
+    entry = entry_at(source, "a")
+    assert edits.only_anchor_cleared(source, output, entry) is is_local
+
+
+def test_only_anchor_of_a_value_behind_a_key_that_holds_one() -> None:
+    """A quoted key can hold the text of the value's anchor: the value's is the last."""
+    source = b'"a: &x ": &x 1\nb: 2\n'
+    entry = entry_at(source, "a: &x ")
+    new = f"&{edits.NEW_ANCHOR}".encode()
+    assert edits.only_anchor_set(source, b'"a: &x ": ' + new + b" 1\nb: 2\n", entry)
+    assert edits.only_anchor_cleared(source, b'"a: &x ": 1\nb: 2\n', entry)

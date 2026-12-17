@@ -108,9 +108,14 @@ pub enum SourcePlace {
     /// The key of an entry an edit added to a mapping, which has no text in
     /// the source to write it over: it is written below the entry before it.
     Added,
-    /// A scalar, null or alias still as it was loaded, with another comment
-    /// behind it, or none: only that comment is written anew.
-    Commented(ReplacedText),
+    /// A node still as it was loaded, with other comments: only those are
+    /// written anew, in the place of the ones it was loaded with.
+    Commented {
+        /// Its text as it was loaded.
+        text: ReplacedText,
+        /// The comments it was loaded with, which the source still holds.
+        loaded: Box<Comments>,
+    },
 }
 
 impl SourcePlace {
@@ -118,9 +123,9 @@ impl SourcePlace {
     /// `None` for an added key.
     pub fn text(&self) -> Option<&ReplacedText> {
         match self {
-            Self::Replacing(text) | Self::WithoutEntries { text, .. } | Self::Commented(text) => {
-                Some(text)
-            }
+            Self::Replacing(text)
+            | Self::WithoutEntries { text, .. }
+            | Self::Commented { text, .. } => Some(text),
             Self::Added => None,
         }
     }
@@ -311,7 +316,9 @@ impl YamlNode {
         // no longer be copied around it. Keeping the deleted entries would
         // only hold on to them.
         if !removed.iter().all(RemovedEntry::was_loaded) {
-            if let Some(SourcePlace::WithoutEntries { .. }) = self.source_place.as_deref() {
+            if let Some(SourcePlace::WithoutEntries { .. } | SourcePlace::Commented { .. }) =
+                self.source_place.as_deref()
+            {
                 self.source_place = None;
             }
             return;
@@ -320,8 +327,8 @@ impl YamlNode {
         let earlier = match self.source_place.as_deref_mut() {
             // A value an edit put here is written whole, whatever it lost.
             Some(SourcePlace::Replacing(_) | SourcePlace::Added) => return,
-            // Only a scalar, a null or an alias has its comment set alone.
-            Some(SourcePlace::Commented(_)) => {
+            // The comments it was loaded with go along with those entries.
+            Some(SourcePlace::Commented { .. }) => {
                 self.source_place = None;
                 return;
             }
@@ -371,7 +378,7 @@ impl YamlNode {
                 }
                 // The comment the new value takes over is no longer the one
                 // in the source, which a value written there would keep.
-                SourcePlace::Added | SourcePlace::Commented(_) => None,
+                SourcePlace::Added | SourcePlace::Commented { .. } => None,
             };
         }
         self.unedited_text()

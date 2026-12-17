@@ -329,6 +329,88 @@ def add_key(source: bytes, places: Places) -> bool | None:
     return edit_entry(source, add, only_key_added, candidates)
 
 
+def only_comment_above_set(
+    source: bytes, output: bytes, entry: Entry, loaded: str | None
+) -> bool:
+    """Whether the comment lines `entry` was loaded with, `loaded`, changed into one.
+
+    Blank lines between those comment lines may go with them.
+    """
+    before, after = lines_of(source), lines_of(output)
+    line = line_of(source, entry)
+    indent = entry.indent
+    # The first key of an item with its dash on a line of its own shares its
+    # comment lines with that item: they go above the dash.
+    dash = re.match(rb"([ ]*)-[ \t]*(?:\r\n|\n|\r)", before[line - 1]) if line else None
+    if dash:
+        line -= 1
+        indent = dash[1]
+    ending = LINE_BREAK.search(before[line])[0] or b"\n"
+    written = indent + f"# {NEW_COMMENT}".encode() + ending
+
+    # It takes the place of the comment lines the entry was loaded with,
+    # the last ones of the run of comment and blank lines right above it,
+    # or goes below the run's comment lines when it had none. Comment lines
+    # of another node above them stay, and only blank lines go with them.
+    top = line
+    while top > 0 and TRIVIA_LINE.match(before[top - 1]):
+        top -= 1
+    comments = [at for at in range(top, line) if before[at].strip()]
+    own = len(loaded.split("\n")) if loaded is not None else 0
+    if own > len(comments):
+        return False
+    others, own_lines = comments[: len(comments) - own], comments[len(comments) - own :]
+    after_others = others[-1] + 1 if others else top
+    firsts = range(after_others, (own_lines[0] if own_lines else line) + 1)
+    lasts = range(own_lines[-1] + 1 if own_lines else after_others, line + 1)
+
+    # `after` must be `before[:first]`, the written line, then
+    # `before[last:]`. The lines both share at the start and at the end
+    # settle that for every `first` at once, so a long run of blank lines
+    # costs one pass instead of one comparison per pair.
+    shared_start = 0
+    for old_line, new_line in zip(before, after, strict=False):
+        if old_line != new_line:
+            break
+        shared_start += 1
+    shared_end = 0
+    for old_line, new_line in zip(reversed(before), reversed(after), strict=False):
+        if old_line != new_line:
+            break
+        shared_end += 1
+
+    for first in firsts:
+        kept_below = len(after) - first - 1
+        last = len(before) - kept_below
+        if (
+            last in lasts
+            and first <= last
+            and first <= shared_start
+            and kept_below <= shared_end
+            and after[first] == written
+        ):
+            return True
+    return False
+
+
+def set_comment_above(source: bytes, places: Places) -> bool | None:
+    """Set the comment lines above one entry; see :func:`only_comment_above_set`."""
+
+    # Kept from the edit, as loading the source again for it would hold two
+    # documents at once, too much for the largest files.
+    loaded: list[str | None] = []
+
+    def comment(doc: Document, entry: Entry) -> None:
+        node = node_at(doc, entry.scalar.path)
+        loaded.append(node.comment_before)
+        node.comment_before = NEW_COMMENT
+
+    def is_local(source: bytes, output: bytes, entry: Entry) -> bool:
+        return only_comment_above_set(source, output, entry, loaded[-1])
+
+    return edit_entry(source, comment, is_local, places.entries)
+
+
 def set_comment(source: bytes, places: Places) -> bool | None:
     """Set the comment behind one value; see :func:`only_comment_set`."""
 
@@ -372,6 +454,7 @@ def edit_entry(
 EDITS: dict[str, Callable[[bytes, Places], bool | None]] = {
     "add": add_key,
     "comment": set_comment,
+    "comment_above": set_comment_above,
     "delete": delete_entry,
     "replace": replace_value,
 }

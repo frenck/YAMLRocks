@@ -127,11 +127,295 @@ def test_a_comment_behind_a_root_value(source: bytes, expected: bytes) -> None:
 
 
 @pytest.mark.parametrize(
+    ("source", "path", "comment", "expected"),
+    [
+        pytest.param(
+            b"a :  1\ns:  # old\n  x: 1\n",
+            ["s"],
+            "new",
+            b"a :  1\ns: # new\n  x: 1\n",
+            id="replaced",
+        ),
+        pytest.param(
+            b"a :  1\ns:\n  x: 1\n",
+            ["s"],
+            "new",
+            b"a :  1\ns: # new\n  x: 1\n",
+            id="new",
+        ),
+        pytest.param(
+            b"a :  1\ns: # old\n  x: 1\n",
+            ["s"],
+            None,
+            b"a :  1\ns:\n  x: 1\n",
+            id="removed",
+        ),
+        pytest.param(
+            b"a :  1\ns: &a !t # old\n  x: 1\n",
+            ["s"],
+            "new",
+            b"a :  1\ns: &a !t # new\n  x: 1\n",
+            id="behind-its-properties",
+        ),
+        pytest.param(
+            b"- # old\n  x :  1\n- 3\n",
+            [0],
+            "new",
+            b"- # new\n  x :  1\n- 3\n",
+            id="behind-a-dash",
+        ),
+        pytest.param(
+            b"a :  1\nk: # old\n  value\n",
+            ["k"],
+            "new",
+            b"a :  1\nk: # new\n  value\n",
+            id="above-its-value",
+        ),
+    ],
+)
+def test_a_comment_on_the_line_above_a_value(
+    source: bytes, path: list[Any], comment: str | None, expected: bytes
+) -> None:
+    """A block collection, or a value below its key, has its comment behind that key."""
+    doc = edits.load(source)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    node.comment = comment
+    assert doc.to_yaml() == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "comment", "expected"),
+    [
+        pytest.param(
+            b"a :  1\n\n# about b\n\nb: 2\n",
+            ["b"],
+            "x\ny",
+            b"a :  1\n\n# x\n# y\n\nb: 2\n",
+            id="replaced",
+        ),
+        pytest.param(
+            b"a :  1\n# one\n\n# two\nb: 2\n",
+            ["b"],
+            None,
+            b"a :  1\nb: 2\n",
+            id="removed",
+        ),
+        pytest.param(
+            b"a :  1\nb: 2\n", ["b"], "new", b"a :  1\n# new\nb: 2\n", id="new"
+        ),
+        pytest.param(
+            b"# top\n\na: 1\nb :  2\n",
+            ["a"],
+            "new",
+            b"# new\n\na: 1\nb :  2\n",
+            id="first-key",
+        ),
+        pytest.param(
+            b"s:\n  # old\n  x: 1\nb :  2\n",
+            ["s", "x"],
+            "new",
+            b"s:\n  # new\n  x: 1\nb :  2\n",
+            id="nested",
+        ),
+        pytest.param(
+            b"- a :  1\n# old\n- b\n", [1], "new", b"- a :  1\n# new\n- b\n", id="item"
+        ),
+        pytest.param(
+            b"a :  1\r\nb: 2\r\n",
+            ["b"],
+            "new",
+            b"a :  1\r\n# new\r\nb: 2\r\n",
+            id="crlf",
+        ),
+    ],
+)
+def test_comment_lines_above_an_entry(
+    source: bytes, path: list[Any], comment: str | None, expected: bytes
+) -> None:
+    """Only the comment lines right above the entry change; blank lines stay."""
+    doc = edits.load(source)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    node.comment_before = comment
+    assert doc.to_yaml() == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "comment", "expected"),
+    [
+        pytest.param(b"a :  1\n", [], "end", b"a :  1\n# end\n", id="new"),
+        pytest.param(b"a :  1", [], "end", b"a :  1\n# end", id="no-final-line-break"),
+        pytest.param(
+            b"a :  1\n\n# old\n", [], "new", b"a :  1\n\n# new\n", id="replaced"
+        ),
+        pytest.param(b"a :  1\n# old\n", [], None, b"a :  1\n", id="removed"),
+        pytest.param(
+            b"a :  1\n# old",
+            [],
+            "new",
+            b"a :  1\n# new",
+            id="replaced-without-a-final-line-break",
+        ),
+        pytest.param(
+            b"a : [1,2]\n \n",
+            [],
+            "end",
+            b"a : [1,2]\n# end\n \n",
+            id="above-a-line-of-blanks-without-a-block-scalar",
+        ),
+        pytest.param(
+            b"s:\n  x :  1\nz: 3\n",
+            ["s"],
+            "end",
+            b"s:\n  x :  1\n  # end\nz: 3\n",
+            id="nested",
+        ),
+    ],
+)
+def test_comment_lines_at_the_end(
+    source: bytes, path: list[Any], comment: str | None, expected: bytes
+) -> None:
+    """The comment that ends a collection or the document goes below its last line."""
+    doc = edits.load(source)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    node.comment_after = comment
+    assert doc.to_yaml() == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "attribute", "text"),
+    [
+        pytest.param(
+            b"a: |\n  # x\nb: 1\n",
+            ["b"],
+            "comment_before",
+            "new",
+            id="below-a-text-like-a-comment",
+        ),
+        pytest.param(
+            b"--- |\nx\n", [], "comment_after", "new", id="below-a-text-in-column-zero"
+        ),
+        pytest.param(
+            b"a: |+\n  x\n\n", [], "comment_after", "new", id="below-a-kept-text"
+        ),
+        pytest.param(
+            b"a: |\n  x\n  \n", [], "comment_after", "new", id="below-a-line-of-blanks"
+        ),
+        pytest.param(
+            b"a: 1\n...\n# c\n", [], "comment_after", "new", id="above-a-document-end"
+        ),
+        pytest.param(
+            b"a: [1,\n  2]\n",
+            ["a"],
+            "comment",
+            "new",
+            id="behind-a-collection-over-lines",
+        ),
+        pytest.param(
+            b"a: |+\n  x\n# old\n\nb: 2\n",
+            ["b"],
+            "comment_before",
+            None,
+            id="blank-lines-below-to-a-kept-text",
+        ),
+        pytest.param(
+            b"-\n  # old\n  a: 1\n",
+            [0],
+            "comment",
+            "new",
+            id="above-comment-lines-of-an-item",
+        ),
+        pytest.param(
+            b"- # x\n  # old\n  a: 1\n",
+            [0],
+            "comment",
+            None,
+            id="off-comment-lines-of-an-item",
+        ),
+        pytest.param(
+            b"- 0\n-\n  &a\n  # old\n  k: 1\n",
+            [1],
+            "comment",
+            "new",
+            id="above-comment-lines-below-properties",
+        ),
+        pytest.param(
+            b"- 0\n-\n  &a # old\n  k: 1\n",
+            [1],
+            "comment",
+            "new",
+            id="above-a-comment-behind-properties",
+        ),
+        pytest.param(
+            b"- 0\n-\n# old\n  k: 1\n",
+            [1],
+            "comment",
+            "new",
+            id="above-comment-lines-in-column-zero",
+        ),
+        pytest.param(
+            b"k: # intro\n  value # old\n",
+            ["k"],
+            "comment",
+            "new",
+            id="above-a-value-with-a-comment-of-its-own",
+        ),
+        pytest.param(
+            b"k: # old\n  value # old\n",
+            ["k"],
+            "comment",
+            "new",
+            id="above-a-value-with-a-comment-of-the-same-text",
+        ),
+        pytest.param(
+            b"- # old\n  value # old\n",
+            [0],
+            "comment",
+            "new",
+            id="on-a-dash-above-a-comment-of-the-same-text",
+        ),
+        pytest.param(
+            b"# old\n-\n  # old\n  a: 1\n",
+            [0],
+            "comment_before",
+            "new",
+            id="above-a-dash-with-comment-lines-below",
+        ),
+    ],
+)
+def test_comment_lines_the_source_has_no_place_for(
+    source: bytes, path: list[Any], attribute: str, text: str | None
+) -> None:
+    """The document is written from its tree then, so what it holds reads the same."""
+    doc = edits.load(source)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    setattr(node, attribute, text)
+    output = doc.to_yaml()
+    assert output == reemit.emit_from_tree(doc)
+    assert yamlrocks.loads(output) == yamlrocks.loads(source)
+
+
+def test_an_edited_entry_deleted_from_a_commented_collection() -> None:
+    """An entry an edit touched before its delete is gone from the output too."""
+    doc = edits.load(b"- 1\n- 2\n- 3\n")
+    doc.node.comment_after = "end"
+    doc.node[1].anchor = "two"
+    del edits.container_at(doc, ())[1]
+    assert yamlrocks.loads(doc.to_yaml()) == [1, 3]
+
+
+@pytest.mark.parametrize(
     "source",
     [
         pytest.param(b"a: x\n  y\nb: 2\n", id="a-text-over-lines"),
         pytest.param(b"a: [x, y]\nb: 2\n", id="in-a-flow-collection"),
-        pytest.param(b"a: # old\n  x\nb: 2\n", id="on-the-line-of-its-key"),
     ],
 )
 def test_a_comment_the_source_has_no_place_for(source: bytes) -> None:
@@ -1121,3 +1405,55 @@ def test_only_comment_set(source: bytes, output: bytes, is_local: bool) -> None:
     output = output.replace(b"+", b"# " + edits.NEW_COMMENT.encode())
     entry = entry_at(source, "a")
     assert edits.only_comment_set(source, output, entry) is is_local
+
+
+@pytest.mark.parametrize(
+    ("source", "output", "is_local"),
+    [
+        pytest.param(b"a: 1\nb: 2\n", b"a: 1\n+\nb: 2\n", True, id="new"),
+        pytest.param(b"a: 1\n# x\nb: 2\n", b"a: 1\n+\nb: 2\n", True, id="replaced"),
+        pytest.param(
+            b"a: 1\n# x\n\n# y\nb: 2\n",
+            b"a: 1\n+\nb: 2\n",
+            True,
+            id="replaced-over-a-blank",
+        ),
+        pytest.param(
+            b"a: 1\n\n# x\nb: 2\n", b"a: 1\n\n+\nb: 2\n", True, id="blank-line-kept"
+        ),
+        pytest.param(
+            b"a: 1\n# x\nb: 2\n", b"a: 1\n# x\n+\nb: 2\n", False, id="old-line-kept"
+        ),
+        pytest.param(
+            b"a: 1\n# x\n# y\nb: 2\n",
+            b"a: 1\n# x\n+\nb: 2\n",
+            False,
+            id="one-of-two-lines",
+        ),
+        pytest.param(b"a: 1\nb: 2\n", b"a: 1\nb: 2\n", False, id="nothing-set"),
+    ],
+)
+def test_only_comment_above_set(source: bytes, output: bytes, is_local: bool) -> None:
+    """A comment, `+` here, takes the place of every comment line right above the entry."""
+    output = output.replace(b"+", b"# " + edits.NEW_COMMENT.encode())
+    entry = entry_at(source, "b")
+    loaded = edits.load(source).node["b"].comment_before
+    assert edits.only_comment_above_set(source, output, entry, loaded) is is_local
+
+
+def test_comment_lines_above_an_item_and_on_its_dash() -> None:
+    """Both are written in the order of the source: above the dash, then on it."""
+    doc = edits.load(b"-\n  x :  1\n")
+    item = doc.node[0]
+    item.comment_before = "above"
+    item.comment = "on"
+    assert doc.to_yaml() == b"# above\n- # on\n  x :  1\n"
+
+
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"])
+def test_only_comment_above_set_above_a_dash(ending: bytes) -> None:
+    """The comment of an item's first key goes above its dash, whatever the line break."""
+    source = b"-" + ending + b"  b: 1" + ending
+    written = b"# " + edits.NEW_COMMENT.encode() + ending
+    (entry,) = edits.find_places(source).entries
+    assert edits.only_comment_above_set(source, written + source, entry, None)

@@ -730,14 +730,11 @@ impl Splicer<'_> {
         }
 
         // A longer key, like one the upgrade quotes, can grow past what an
-        // implicit key may be. Counted from the start of its line, which
-        // takes in its properties, up to its `:`, the bound errs long, and
-        // the rebuild writes such a key as an explicit `? key`.
+        // implicit key may be. The rebuild writes such a key as an explicit
+        // `? key`.
         if !key.explicit_key {
-            let before = first_line_before(self.source, start).chars().count();
-            let after = blanks_at(self.source, end);
-            let length = before + String::from_utf8_lossy(&text).chars().count() + after;
-            if length > MAX_IMPLICIT_KEY_CHARS {
+            let new_length = String::from_utf8_lossy(&text).chars().count();
+            if self.implicit_key_length(key, start..end, new_length)? > MAX_IMPLICIT_KEY_CHARS {
                 return None;
             }
         }
@@ -746,6 +743,43 @@ impl Splicer<'_> {
         self.output.extend_from_slice(&text);
         self.copied = end;
         Some(())
+    }
+
+    /// How long the implicit key `key`, its text at `range` in the source, is
+    /// with a text `new_length` characters long, as the scanner counts it:
+    /// from its first property through the blanks before its `:`, line
+    /// breaks included, as a flow key can spread over lines. `None` when its
+    /// properties are not found right in front of it.
+    fn implicit_key_length(
+        &self,
+        key: &YamlNode,
+        range: Range<usize>,
+        new_length: usize,
+    ) -> Option<usize> {
+        let source = self.source;
+        let mut properties = Vec::with_capacity(2);
+        if let Some(anchor) = &key.anchor {
+            properties.push(format!("&{anchor}"));
+        }
+        if let Some(tag) = &key.tag {
+            properties.push(tag.written().to_owned());
+        }
+
+        // The properties stand in front of the key in either order.
+        let mut key_start = range.start;
+        while !properties.is_empty() {
+            let before = source[..key_start].trim_end_matches([' ', '\t', '\n', '\r']);
+            let found = properties
+                .iter()
+                .position(|property| before.ends_with(property.as_str()))?;
+            key_start = before.len() - properties.swap_remove(found).len();
+        }
+
+        let after = &source[range.end..];
+        let blanks = after.len() - after.trim_start_matches([' ', '\t', '\n', '\r']).len();
+        let around =
+            source[key_start..range.start].chars().count() + after[..blanks].chars().count();
+        Some(around + new_length)
     }
 
     /// Write the comments above `key`, the only ones of a key that are

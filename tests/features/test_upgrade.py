@@ -879,15 +879,30 @@ def test_upgrade_save_writes_only_what_it_rewrites_in_an_included_file(tmp_path)
     )
 
 
-@pytest.mark.parametrize("length", [1020, 1021, 1022])
-def test_upgrade_keeps_a_quoted_key_within_the_implicit_key_limit(length):
+# Each layout with how many characters of the key's span are not the key
+# itself: its properties, the line break and indentation after them, and
+# the blanks before its `:`.
+KEY_LAYOUTS = {
+    "block": ("{key}: 1\nb:  2\n", 0),
+    "anchor-above": ("{{&a\n  {key}: 1, b:  2}}\n", 5),
+    "blanks-before-colon": ("{{!!str\n  {key}   : 1, b:  2}}\n", 11),
+}
+
+
+@pytest.mark.parametrize("short", [0, 1, 2, 3])
+@pytest.mark.parametrize("layout", KEY_LAYOUTS)
+def test_upgrade_keeps_a_quoted_key_within_the_implicit_key_limit(layout, short):
     """A key the upgrade quotes past the implicit key limit still reloads."""
-    key = "0o" + "7" * length
-    source = f"{key}: 1\nb:  2\n"
+    text, around = KEY_LAYOUTS[layout]
+    # `short` characters below the longest key the layout can hold: quoting
+    # adds two, so the first two still fit and the other two do not.
+    key = "0o" + "7" * (1024 - around - 2 - short)
+    source = text.format(key=key)
+    expected = yamlrocks.loads(source, option=yamlrocks.OPT_YAML_1_1)
 
     out = yamlrocks.upgrade(source)
 
-    assert yamlrocks.loads(out) == {key: 1, "b": 2}
+    assert yamlrocks.loads(out) == expected
 
 
 @pytest.mark.parametrize(

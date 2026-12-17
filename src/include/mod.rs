@@ -1164,12 +1164,17 @@ pub fn compute_include_changes(
 /// both edited differently), there is no single correct content to write:
 /// refuse rather than silently dropping one edit. They are compared as they
 /// render from the tree, as one may keep the file's text and the other not.
-/// Then the one that keeps it is written.
+/// Then the one that keeps it is written. Two that write the same bytes
+/// agree whatever they render as: an untouched occurrence renders as the
+/// file's text, an edit that changed nothing kept in it as the tree.
 fn take_occurrence(
     existing: &mut WrittenFile,
     occurrence: WrittenFile,
     path: &Path,
 ) -> Result<(), IncludeError> {
+    if existing.bytes == occurrence.bytes {
+        return Ok(());
+    }
     if existing.from_tree != occurrence.from_tree {
         return Err(conflicting_edits(path));
     }

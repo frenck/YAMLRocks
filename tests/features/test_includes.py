@@ -1040,6 +1040,23 @@ def test_one_edit_through_an_include_and_a_directory_writes_the_kept_text(tmp_pa
     }
 
 
+def test_an_edit_that_changes_nothing_in_a_file_included_twice_writes_it_as_is(
+    tmp_path,
+):
+    """A value set to what it was through one of two includes of a file is no conflict."""
+    files = {
+        "root.yaml": "a: !include one.yaml\nb: !include one.yaml\n",
+        "one.yaml": "x:   1\ny: [3,  4]\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["x"] = 1
+
+    assert _includes_map(doc) == {"one.yaml": files["one.yaml"]}
+    doc.save()
+    assert _read_files(tmp_path, files) == files
+
+
 def test_two_edits_through_an_include_and_a_directory_are_refused(tmp_path):
     """Different edits to one file through an include and a directory still conflict."""
     files = {

@@ -9,7 +9,7 @@ use crate::roundtrip::ast::{
     YamlNodeKind,
 };
 use crate::roundtrip::composer::compose_with_file_id;
-use crate::roundtrip::emit::UnstorableEdit;
+use crate::roundtrip::emit::{UnstorableEdit, WrittenFile};
 use crate::scanner::{ScalarStyle, Span};
 
 // `!env_var` and `!secret` are two distinct, independently gated tag features;
@@ -1139,20 +1139,44 @@ pub fn compute_include_changes(
     let collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
         .map_err(|edit| unstorable_edit(&edit))?;
 
-    let mut changes: HashMap<PathBuf, Vec<u8>> = HashMap::new();
-    for (file_id, bytes) in collected {
+    let mut changes: HashMap<PathBuf, WrittenFile> = HashMap::new();
+    for (file_id, written) in collected {
         if let Some(path) = file_map.get(file_id as usize) {
-            // The same physical file can be included more than once. If two of its
-            // occurrences re-emit to different bytes (one was edited, the other
-            // not, or both edited differently), there is no single correct content
-            // to write: refuse rather than silently dropping one edit.
-            if changes.get(path).is_some_and(|existing| *existing != bytes) {
-                return Err(conflicting_edits(path));
+            match changes.get_mut(path) {
+                Some(existing) => take_occurrence(existing, written, path)?,
+                None => {
+                    changes.insert(path.clone(), written);
+                }
             }
-            changes.insert(path.clone(), bytes);
         }
     }
-    Ok(changes)
+    Ok(changes
+        .into_iter()
+        .map(|(path, written)| (path, written.bytes))
+        .collect())
+}
+
+/// Take another occurrence of the file at `path` into `existing`, the one
+/// found first.
+///
+/// The same physical file can be included more than once. If two of its
+/// occurrences hold different content (one was edited, the other not, or
+/// both edited differently), there is no single correct content to write:
+/// refuse rather than silently dropping one edit. They are compared as they
+/// render from the tree, as one may keep the file's text and the other not.
+/// Then the one that keeps it is written.
+fn take_occurrence(
+    existing: &mut WrittenFile,
+    occurrence: WrittenFile,
+    path: &Path,
+) -> Result<(), IncludeError> {
+    if existing.from_tree != occurrence.from_tree {
+        return Err(conflicting_edits(path));
+    }
+    if !existing.keeps_its_text() {
+        *existing = occurrence;
+    }
+    Ok(())
 }
 
 /// The included files whose own content changed, each with its new contents,
@@ -1167,28 +1191,30 @@ pub fn compute_changed_include_changes(
     file_map: &[PathBuf],
     file_sources: &[Option<String>],
 ) -> Result<Vec<(PathBuf, Vec<u8>)>, IncludeError> {
-    let mut changes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut changes: Vec<(PathBuf, WrittenFile)> = Vec::new();
     // Where each path sits in `changes`, so a document with many changed
     // files looks an occurrence up without scanning them all.
     let mut position: HashMap<&Path, usize> = HashMap::new();
 
     let collected = crate::roundtrip::emit::collect_changed_include_changes(nodes, file_sources)
         .map_err(|edit| unstorable_edit(&edit))?;
-    for (file_id, bytes) in collected {
+    for (file_id, written) in collected {
         let Some(path) = file_map.get(file_id as usize) else {
             continue;
         };
 
         match position.get(path.as_path()) {
-            Some(&index) if changes[index].1 != bytes => return Err(conflicting_edits(path)),
-            Some(_) => {}
+            Some(&index) => take_occurrence(&mut changes[index].1, written, path)?,
             None => {
                 position.insert(path, changes.len());
-                changes.push((path.clone(), bytes));
+                changes.push((path.clone(), written));
             }
         }
     }
-    Ok(changes)
+    Ok(changes
+        .into_iter()
+        .map(|(path, written)| (path, written.bytes))
+        .collect())
 }
 
 /// The error for a file whose occurrences would be written back differently.
@@ -1448,10 +1474,10 @@ mod tests {
         let written: Vec<(String, String)> = collect_include_changes(&nodes, &[])
             .unwrap()
             .into_iter()
-            .map(|(file_id, bytes)| {
+            .map(|(file_id, written)| {
                 let path = &file_map[file_id as usize];
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                (name, String::from_utf8(bytes).unwrap())
+                (name, String::from_utf8(written.bytes).unwrap())
             })
             .collect();
         fs::remove_dir_all(&dir).ok();

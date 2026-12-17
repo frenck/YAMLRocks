@@ -1021,6 +1021,41 @@ def test_an_edit_in_the_root_and_an_included_file_keeps_both_as_typed(tmp_path):
     }
 
 
+def test_one_edit_through_an_include_and_a_directory_writes_the_kept_text(tmp_path):
+    """A file read as an include and as a directory member takes one edit made through both."""
+    files = {
+        "root.yaml": "a: !include d/one.yaml\nb: !include_dir_named d\n",
+        "d/one.yaml": "x:   1\ny: [3,  4]\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["x"] = 2
+    doc["b"]["one"]["x"] = 2
+
+    assert _includes_map(doc) == {"one.yaml": "x:   2\ny: [3,  4]\n"}
+    doc.save()
+    assert _read_files(tmp_path, files) == {
+        **files,
+        "d/one.yaml": "x:   2\ny: [3,  4]\n",
+    }
+
+
+def test_two_edits_through_an_include_and_a_directory_are_refused(tmp_path):
+    """Different edits to one file through an include and a directory still conflict."""
+    files = {
+        "root.yaml": "a: !include d/one.yaml\nb: !include_dir_named d\n",
+        "d/one.yaml": "x:   1\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"]["x"] = 2
+    doc["b"]["one"]["x"] = 3
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match="conflicting edits"):
+        doc.save()
+    assert _read_files(tmp_path, files) == files
+
+
 def test_dump_includes_map_writes_an_edit_into_the_included_text(tmp_path):
     """dump_includes_map gives the edited file as its text with the edit written in."""
     files = {"root.yaml": SPACED_ROOT, "leaf.yaml": "x:   1\ny: [3,  4]\n"}

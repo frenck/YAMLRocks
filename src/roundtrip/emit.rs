@@ -1816,12 +1816,12 @@ impl IncludedFile<'_> {
     /// The file written back: its own text with the edits written in place,
     /// where `source`, the text it was read from, can hold them, and rendered
     /// from the tree otherwise.
-    fn emit(&self, source: Option<&str>) -> Vec<u8> {
+    fn emit(&self, source: Option<&str>) -> WrittenFile {
         match self {
             Self::Directive { stream, inner } => {
                 let mut root = directive_root(inner, root_anchor(*stream));
                 root.document_text = stream.and_then(|stream| stream.document_text.clone());
-                emit_file(file_roots(root, *stream), *stream)
+                WrittenFile::from_tree(emit_file(file_roots(root, *stream), *stream))
             }
             Self::Content { content, stream } => {
                 // The node carries the anchor of the directive that includes
@@ -1845,10 +1845,39 @@ impl IncludedFile<'_> {
                 let in_source = source
                     .filter(|_| whole_document && !rewritten(*stream))
                     .and_then(|source| replace_in_source(&roots, source, 0, NullStyle::Null));
-                in_source.unwrap_or_else(|| emit_file(roots, *stream))
+                let from_tree = emit_file(roots, *stream);
+                WrittenFile {
+                    bytes: in_source.unwrap_or_else(|| from_tree.clone()),
+                    from_tree,
+                }
             }
-            Self::Member(file) => file.emit(),
+            Self::Member(file) => WrittenFile::from_tree(file.emit()),
         }
+    }
+}
+
+/// A file to write back, as one place in the tree that reads it gives it.
+pub struct WrittenFile {
+    /// What to write: the file's own text with the edits in it, where that
+    /// holds them.
+    pub bytes: Vec<u8>,
+    /// The file rendered from the tree. Two places that read one file hold
+    /// the same content when these agree, however each writes it.
+    pub from_tree: Vec<u8>,
+}
+
+impl WrittenFile {
+    /// A file written as it renders from the tree.
+    fn from_tree(bytes: Vec<u8>) -> Self {
+        Self {
+            from_tree: bytes.clone(),
+            bytes,
+        }
+    }
+
+    /// Whether its text was kept, with the edits written into it.
+    pub fn keeps_its_text(&self) -> bool {
+        self.bytes != self.from_tree
     }
 }
 
@@ -2234,16 +2263,16 @@ pub struct UnstorableEdit {
 pub fn collect_include_changes(
     nodes: &[YamlNode],
     file_sources: &[Option<String>],
-) -> Result<Vec<(u32, Vec<u8>)>, UnstorableEdit> {
+) -> Result<Vec<(u32, WrittenFile)>, UnstorableEdit> {
     let mut out = Vec::new();
     for node in nodes {
         walk_boundaries(node, &mut |file, file_id| {
             let cached = file_sources.get(file_id as usize).and_then(Option::as_ref);
-            let bytes = match cached {
-                Some(src) if !file.modified() => src.clone().into_bytes(),
+            let written = match cached {
+                Some(src) if !file.modified() => WrittenFile::from_tree(src.clone().into_bytes()),
                 _ => file.emit(cached.map(String::as_str)),
             };
-            out.push((file_id, bytes));
+            out.push((file_id, written));
         })?;
     }
     Ok(out)
@@ -2255,7 +2284,7 @@ pub fn collect_include_changes(
 pub fn collect_changed_include_changes(
     nodes: &[YamlNode],
     file_sources: &[Option<String>],
-) -> Result<Vec<(u32, Vec<u8>)>, UnstorableEdit> {
+) -> Result<Vec<(u32, WrittenFile)>, UnstorableEdit> {
     let mut out = Vec::new();
     for node in nodes {
         walk_boundaries(node, &mut |file, file_id| {

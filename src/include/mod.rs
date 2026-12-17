@@ -1139,49 +1139,96 @@ pub fn compute_include_changes(
     let collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
         .map_err(|edit| unstorable_edit(&edit))?;
 
-    let mut changes: HashMap<PathBuf, WrittenFile> = HashMap::new();
+    let mut occurrences: HashMap<PathBuf, Vec<WrittenFile>> = HashMap::new();
     for (file_id, written) in collected {
         if let Some(path) = file_map.get(file_id as usize) {
-            match changes.get_mut(path) {
-                Some(existing) => take_occurrence(existing, written, path)?,
-                None => {
-                    changes.insert(path.clone(), written);
-                }
-            }
+            occurrences.entry(path.clone()).or_default().push(written);
         }
     }
-    Ok(changes
+    occurrences
         .into_iter()
-        .map(|(path, written)| (path, written.bytes))
-        .collect())
+        .map(|(path, written)| {
+            let bytes = one_version(written, &path)?;
+            Ok((path, bytes))
+        })
+        .collect()
 }
 
-/// Take another occurrence of the file at `path` into `existing`, the one
-/// found first.
+/// The one version to write of the file at `path`, from all its occurrences.
 ///
 /// The same physical file can be included more than once. If two of its
 /// occurrences hold different content (one was edited, the other not, or
 /// both edited differently), there is no single correct content to write:
-/// refuse rather than silently dropping one edit. They are compared as they
-/// render from the tree, as one may keep the file's text and the other not.
-/// Then the one that keeps it is written. Two that write the same bytes
-/// agree whatever they render as: an untouched occurrence renders as the
-/// file's text, an edit that changed nothing kept in it as the tree.
-fn take_occurrence(
-    existing: &mut WrittenFile,
-    occurrence: WrittenFile,
-    path: &Path,
-) -> Result<(), IncludeError> {
-    if existing.bytes == occurrence.bytes {
-        return Ok(());
+/// refuse rather than silently dropping one edit.
+///
+/// Two occurrences hold the same content when they write the same bytes, or
+/// render the same from the tree: one may keep the file's text where the
+/// other is rendered anew, and an untouched one renders as the file's text.
+/// All of them must be linked that way, in whatever order they were found.
+/// The one written is one that keeps the file's text, when there is one.
+fn one_version(occurrences: Vec<WrittenFile>, path: &Path) -> Result<Vec<u8>, IncludeError> {
+    // Link each occurrence to the first one found with the same bytes, and
+    // to the first with the same rendering. A file can be included hundreds
+    // of times, so no occurrence is compared with every other one.
+    let mut links = Links::new(occurrences.len());
+    let mut by_bytes: HashMap<&[u8], usize> = HashMap::new();
+    let mut by_rendering: HashMap<&[u8], usize> = HashMap::new();
+    for (index, occurrence) in occurrences.iter().enumerate() {
+        let first = *by_bytes.entry(&occurrence.bytes).or_insert(index);
+        links.join(first, index);
+        let first = *by_rendering.entry(&occurrence.from_tree).or_insert(index);
+        links.join(first, index);
     }
-    if existing.from_tree != occurrence.from_tree {
+    if !links.all_joined() {
         return Err(conflicting_edits(path));
     }
-    if !existing.keeps_its_text() {
-        *existing = occurrence;
+
+    let keeping = occurrences.iter().position(WrittenFile::keeps_its_text);
+    let chosen = keeping.unwrap_or(0);
+    Ok(occurrences
+        .into_iter()
+        .nth(chosen)
+        .map(|written| written.bytes)
+        .unwrap_or_default())
+}
+
+/// Which occurrences of a file are linked, as groups that grow by joining.
+struct Links {
+    /// For each occurrence, one it is linked to, up to the one that stands
+    /// for its group, which points at itself.
+    toward: Vec<usize>,
+}
+
+impl Links {
+    fn new(count: usize) -> Self {
+        Self {
+            toward: (0..count).collect(),
+        }
     }
-    Ok(())
+
+    /// The occurrence that stands for the group `index` is in.
+    fn group_of(&mut self, mut index: usize) -> usize {
+        while self.toward[index] != index {
+            // Point past the next one on the way, so the next walk is shorter.
+            self.toward[index] = self.toward[self.toward[index]];
+            index = self.toward[index];
+        }
+        index
+    }
+
+    fn join(&mut self, one: usize, other: usize) {
+        let one = self.group_of(one);
+        let other = self.group_of(other);
+        self.toward[other] = one;
+    }
+
+    /// Whether every occurrence is in one group.
+    fn all_joined(&mut self) -> bool {
+        let Some(first) = (!self.toward.is_empty()).then(|| self.group_of(0)) else {
+            return true;
+        };
+        (1..self.toward.len()).all(|index| self.group_of(index) == first)
+    }
 }
 
 /// The included files whose own content changed, each with its new contents,
@@ -1196,7 +1243,7 @@ pub fn compute_changed_include_changes(
     file_map: &[PathBuf],
     file_sources: &[Option<String>],
 ) -> Result<Vec<(PathBuf, Vec<u8>)>, IncludeError> {
-    let mut changes: Vec<(PathBuf, WrittenFile)> = Vec::new();
+    let mut changes: Vec<(PathBuf, Vec<WrittenFile>)> = Vec::new();
     // Where each path sits in `changes`, so a document with many changed
     // files looks an occurrence up without scanning them all.
     let mut position: HashMap<&Path, usize> = HashMap::new();
@@ -1209,17 +1256,20 @@ pub fn compute_changed_include_changes(
         };
 
         match position.get(path.as_path()) {
-            Some(&index) => take_occurrence(&mut changes[index].1, written, path)?,
+            Some(&index) => changes[index].1.push(written),
             None => {
                 position.insert(path, changes.len());
-                changes.push((path.clone(), written));
+                changes.push((path.clone(), vec![written]));
             }
         }
     }
-    Ok(changes
+    changes
         .into_iter()
-        .map(|(path, written)| (path, written.bytes))
-        .collect())
+        .map(|(path, written)| {
+            let bytes = one_version(written, &path)?;
+            Ok((path, bytes))
+        })
+        .collect()
 }
 
 /// The error for a file whose occurrences would be written back differently.
@@ -1416,8 +1466,46 @@ impl std::error::Error for IncludeError {}
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::lexical_normalize;
+    use super::{lexical_normalize, one_version};
+    use crate::roundtrip::emit::WrittenFile;
     use std::path::Path;
+
+    fn written(bytes: &str, from_tree: &str) -> WrittenFile {
+        WrittenFile {
+            bytes: bytes.into(),
+            from_tree: from_tree.into(),
+        }
+    }
+
+    /// Occurrences of one file that are linked through the same bytes or the
+    /// same rendering agree, in whatever order they come: an untouched one,
+    /// one with an edit that changed nothing kept in the file's text, and one
+    /// rendered anew with the same edit.
+    #[test]
+    fn occurrences_agree_in_any_order() {
+        let untouched = || written("x:   1\n", "x:   1\n");
+        let kept = || written("x:   1\n", "x: 1\n");
+        let rendered = || written("x: 1\n", "x: 1\n");
+        let orders = [
+            vec![untouched(), kept(), rendered()],
+            vec![untouched(), rendered(), kept()],
+            vec![rendered(), untouched(), kept()],
+            vec![rendered(), kept(), untouched()],
+        ];
+        for order in orders {
+            let bytes = one_version(order, Path::new("one.yaml")).unwrap();
+            assert_eq!(bytes, b"x:   1\n");
+        }
+    }
+
+    /// Occurrences with different content are refused, in whatever order.
+    #[test]
+    fn different_occurrences_conflict_in_any_order() {
+        let one = || written("x: 1\n", "x: 1\n");
+        let two = || written("x: 2\n", "x: 2\n");
+        assert!(one_version(vec![one(), two()], Path::new("one.yaml")).is_err());
+        assert!(one_version(vec![two(), one(), one()], Path::new("one.yaml")).is_err());
+    }
 
     fn norm(path: &str) -> String {
         lexical_normalize(Path::new(path))

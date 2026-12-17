@@ -1057,6 +1057,25 @@ def test_an_edit_that_changes_nothing_in_a_file_included_twice_writes_it_as_is(
     assert _read_files(tmp_path, files) == files
 
 
+@pytest.mark.parametrize(
+    "root",
+    [
+        "a: !include d/one.yaml\nb: !include d/one.yaml\nc: !include_dir_named d\n",
+        "c: !include_dir_named d\na: !include d/one.yaml\nb: !include d/one.yaml\n",
+    ],
+    ids=["includes-first", "directory-first"],
+)
+def test_a_file_read_three_ways_takes_one_edit_in_any_order(tmp_path, root):
+    """An untouched include, an edited include and an edited directory member agree in any order."""
+    files = {"root.yaml": root, "d/one.yaml": "x:   1\ny: [3,  4]\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["b"]["x"] = 1
+    doc["c"]["one"]["x"] = 1
+
+    assert _includes_map(doc) == {"one.yaml": files["d/one.yaml"]}
+
+
 def test_two_edits_through_an_include_and_a_directory_are_refused(tmp_path):
     """Different edits to one file through an include and a directory still conflict."""
     files = {

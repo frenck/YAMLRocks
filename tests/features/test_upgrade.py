@@ -570,7 +570,7 @@ def test_upgrade_keeps_the_documents_of_an_included_file_it_does_not_rewrite(
 @pytest.mark.parametrize("newline", ["\r\n", "\r"], ids=["crlf", "cr"])
 @pytest.mark.parametrize("edited", [0, 1])
 def test_upgrade_writes_one_line_ending_for_a_carriage_return_stream(newline, edited):
-    """A stream in `\\r\\n` or `\\r` upgrades to `\\n` throughout, not a mix of both."""
+    """A stream in `\\r\\n` or `\\r` upgrades in its own line endings throughout."""
     documents = ["a: 1", "b: 2"]
     documents[edited] = "a: yes"
     source = f"{newline}---{newline}".join(documents) + newline
@@ -578,7 +578,9 @@ def test_upgrade_writes_one_line_ending_for_a_carriage_return_stream(newline, ed
     out = yamlrocks.upgrade(source)
 
     expected = [document.replace("yes", "true") for document in documents]
-    assert out == STAMP + "\n...\n%YAML 1.2\n---\n".join(expected).encode() + b"\n"
+    between = f"{newline}...{newline}%YAML 1.2{newline}---{newline}"
+    stamp = f"%YAML 1.2{newline}---{newline}"
+    assert out == (stamp + between.join(expected) + newline).encode()
 
 
 @pytest.mark.parametrize("newline", ["\r\n", "\r"], ids=["crlf", "cr"])
@@ -586,7 +588,7 @@ def test_upgrade_writes_one_line_ending_for_a_carriage_return_stream(newline, ed
 def test_upgrade_writes_one_line_ending_for_a_carriage_return_included_file(
     tmp_path, shape, newline
 ):
-    """An included file in `\\r\\n` or `\\r` is written back in `\\n` throughout."""
+    """An included file in `\\r\\n` or `\\r` is written back in its own line endings."""
     root, file = LATER_DOCUMENT_ROOTS[shape]
     (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / "root.yaml").write_bytes(root.encode())
@@ -597,7 +599,9 @@ def test_upgrade_writes_one_line_ending_for_a_carriage_return_included_file(
     doc = yamlrocks.load(tmp_path / "root.yaml", option=option)
 
     assert {os.path.basename(path) for path in doc.save()} == {"f.yaml"}
-    assert (tmp_path / file).read_bytes() == b"x: 1\n---\ntrue: true\n"
+    assert (tmp_path / file).read_bytes() == (
+        f"x: 1{newline}---{newline}true: true{newline}".encode()
+    )
 
 
 def test_upgrade_rewrites_a_lenient_later_document_behind_a_directive(tmp_path):

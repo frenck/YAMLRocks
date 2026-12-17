@@ -500,11 +500,6 @@ argo-workflows/argo-cd/resource_customizations/medusa.k8ssandra.io/MedusaTask/te
 argo-workflows/argo-cd/resource_customizations/medusa.k8ssandra.io/MedusaTask/testdata/task_no_finished_no_failed.yaml
 argo-workflows/argo-cd/resource_customizations/microgateway.airlock.com/_/testdata/degraded_multiple_ancestors.yaml
 argo-workflows/argo-cd/resource_customizations/microgateway.airlock.com/_/testdata/progressing.yaml
-argo-workflows/argo-cd/resource_customizations/minio.min.io/Tenant/testdata/incorrect_tenant_credentials.yaml
-argo-workflows/argo-cd/resource_customizations/minio.min.io/Tenant/testdata/pool_decommissioning_not_allowed.yaml
-argo-workflows/argo-cd/resource_customizations/monitoring.coreos.com/Prometheus/testdata/degraded.yaml
-argo-workflows/argo-cd/resource_customizations/monitoring.coreos.com/Prometheus/testdata/healthy.yaml
-argo-workflows/argo-cd/resource_customizations/monitoring.coreos.com/Prometheus/testdata/progressing.yaml
 argo-workflows/argo-cd/resource_customizations/numaflow.numaproj.io/InterStepBufferService/actions/action_test.yaml
 argo-workflows/argo-cd/resource_customizations/numaflow.numaproj.io/InterStepBufferService/actions/testdata/isbservice-force-promote.yaml
 argo-workflows/argo-cd/resource_customizations/numaflow.numaproj.io/InterStepBufferService/actions/testdata/isbservice.yaml
@@ -1485,7 +1480,6 @@ cloudformation/aws-templates/Solutions/CloudFrontCustomOriginLambda@Edge/CloudFr
 cloudformation/aws-templates/Solutions/CodeBuildAndCodePipeline/cloudformation-codebuild-template.yaml
 cloudformation/aws-templates/Solutions/CodeBuildAndCodePipeline/cloudformation-codepipeline-template.yaml
 cloudformation/aws-templates/Solutions/CodeBuildAndCodePipeline/codebuild-app-build.yml
-cloudformation/aws-templates/Solutions/CodeBuildAndCodePipeline/codebuild-app-deploy.yml
 cloudformation/aws-templates/Solutions/GitLab/GitLabServer-pkg.yaml
 cloudformation/aws-templates/Solutions/Gitea/Gitea-pkg.yaml
 cloudformation/aws-templates/Solutions/OperatingSystems/RHEL9_cfn-hup.yaml
@@ -1540,7 +1534,6 @@ cloudformation/awslabs/Solutions/CloudFrontCustomOriginLambda@Edge/CloudFront.ya
 cloudformation/awslabs/Solutions/CodeBuildAndCodePipeline/cloudformation-codebuild-template.yaml
 cloudformation/awslabs/Solutions/CodeBuildAndCodePipeline/cloudformation-codepipeline-template.yaml
 cloudformation/awslabs/Solutions/CodeBuildAndCodePipeline/codebuild-app-build.yml
-cloudformation/awslabs/Solutions/CodeBuildAndCodePipeline/codebuild-app-deploy.yml
 cloudformation/awslabs/Solutions/GitLab/GitLabServer-pkg.yaml
 cloudformation/awslabs/Solutions/Gitea/Gitea-pkg.yaml
 cloudformation/awslabs/Solutions/OperatingSystems/RHEL9_cfn-hup.yaml
@@ -1645,7 +1638,6 @@ cloudfoundry/cf-deployment/operations/example-vars-files/vars-use-s3-blobstore.y
 cloudfoundry/cf-deployment/operations/experimental/add-ipv6-security-group.yml
 cloudfoundry/cf-deployment/operations/experimental/disable-cf-credhub.yml
 cloudfoundry/cf-deployment/operations/experimental/enable-direct-io-grootfs.yml
-cloudfoundry/cf-deployment/operations/experimental/enable-ipv6-egress.yml
 cloudfoundry/cf-deployment/operations/experimental/enable-shadow-user-creation-by-org-managers.yml
 cloudfoundry/cf-deployment/operations/experimental/example-vars-files/vars-override-otel-collector-exporters.yml
 cloudfoundry/cf-deployment/operations/experimental/use-native-garden-runc-runner.yml
@@ -1867,7 +1859,6 @@ crossplane/crossplane/test/e2e/manifests/pkg/externally-managed-service-account/
 crossplane/crossplane/test/e2e/manifests/pkg/image-config/authentication/configuration-with-private-dependency/configuration.yaml
 crossplane/crossplane/test/e2e/manifests/pkg/image-config/authentication/configuration-with-private-dependency/image-config.yaml
 crossplane/crossplane/test/e2e/manifests/pkg/image-config/authentication/configuration-with-private-dependency/pull-secret.yaml
-crossplane/crossplane/test/e2e/manifests/pkg/image-config/runtime-config/function-new-runtime.yaml
 crossplane/crossplane/test/e2e/manifests/pkg/image-config/signature-verification/with-key/image-config.yaml
 crossplane/crossplane/test/e2e/manifests/pkg/provider-handoff/mr.yaml
 crossplane/crossplane/test/e2e/manifests/pkg/provider/mr-initial.yaml
@@ -1942,7 +1933,6 @@ dbt/dbt-core/crates/dbt-jinja/.github/workflows/typos.yml
 dbt/dbt-core/crates/dbt-jinja/minijinja-cli/examples/alias.yaml
 dbt/dbt-core/crates/dbt-jinja/minijinja-cli/examples/hello.yaml
 dbt/dbt-core/crates/dbt-loader/src/dbt_macro_assets/dbt-duckdb/dbt_project.yml
-dbt/dbt-core/crates/dbt-loader/src/dbt_macro_assets/dbt-fabricspark/dbt_project.yml
 dbt/dbt-core/crates/dbt-loader/src/dbt_macro_assets/dbt-fabricspark/profile_template.yml
 dbt/dbt-core/crates/dbt-loader/src/dbt_macro_assets/dbt-lakecompute/dbt_project.yml
 dbt/dbt-core/crates/dbt-sa-cli/tests/data/hello_world/profiles.yml
@@ -3396,7 +3386,6 @@ home-assistant/bieniu/esphome/shelly_1l_ad365e.yaml
 home-assistant/bieniu/esphome/wemos_d1_mini_1c91ea.yaml
 home-assistant/bieniu/esphome/wemos_lolin32_8cbf7c.yaml
 home-assistant/bieniu/sensors.yaml
-home-assistant/bieniu/themes/blue_mix.yaml
 home-assistant/dshokouhi/automations.yaml
 home-assistant/dshokouhi/binary_sensors.yaml
 home-assistant/dshokouhi/configuration.yaml
@@ -4571,7 +4560,6 @@ opentelemetry/collector-contrib/exporter/awss3exporter/testdata/retry.yaml
 opentelemetry/collector-contrib/exporter/awsxrayexporter/metadata.yaml
 opentelemetry/collector-contrib/exporter/awsxrayexporter/testdata/config.yaml
 opentelemetry/collector-contrib/exporter/azureblobexporter/metadata.yaml
-opentelemetry/collector-contrib/exporter/azureblobexporter/testdata/config.yaml
 opentelemetry/collector-contrib/exporter/azuredataexplorerexporter/testdata/config.yaml
 opentelemetry/collector-contrib/exporter/bmchelixexporter/metadata.yaml
 opentelemetry/collector-contrib/exporter/cassandraexporter/example/otel-collector-config.yml

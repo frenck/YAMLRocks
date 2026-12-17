@@ -245,7 +245,9 @@ COMMENTED_EMPTY_ENTRIES = [
         b"a:  # note\nb: 1\n", ["b"], b"a:  # note\nb: 2\n", id="mapping-value"
     ),
     pytest.param(b"a: # note\nb: 1\n", ["b"], b"a: # note\nb: 2\n", id="one-space"),
-    pytest.param(b"a:  # note\r\nb: 1\r\n", ["b"], b"a:  # note\nb: 2\n", id="crlf"),
+    pytest.param(
+        b"a:  # note\r\nb: 1\r\n", ["b"], b"a:  # note\r\nb: 2\r\n", id="crlf"
+    ),
     pytest.param(
         b"x: 0\na:  # note\nb: 1\n",
         ["b"],

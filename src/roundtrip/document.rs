@@ -29,7 +29,7 @@ use super::ast::{
 use super::emit;
 use super::emit::{
     emit_changed_documents_in_place, emit_rootless_stream, emit_roundtrip_all_with,
-    emit_roundtrip_with,
+    emit_roundtrip_with, line_break_of, with_line_break,
 };
 use super::key::{is_collection, reads_as_str, KeyId, KeyStep, StepKey};
 use super::read::{
@@ -130,6 +130,11 @@ pub struct YAMLRocksDocument {
     /// Where [`source`](Self::source) starts in the text the nodes count their
     /// offsets from: a document of `loads_all` holds its part of the stream.
     source_start: usize,
+    /// The line break the source ends its lines with, which the document is
+    /// written in, also where it is rebuilt. Kept apart from the source,
+    /// which deleting a document drops. `None` for a source that mixes them,
+    /// and for a document without a source, whose lines end in `\n`.
+    line_break: Option<&'static str>,
     /// Source files indexed by `file_id`; empty when includes are not used.
     pub file_map: Vec<PathBuf>,
     /// Original source text of each included file, indexed by `file_id`
@@ -834,6 +839,7 @@ impl YAMLRocksDocument {
             nodes,
             source: None,
             source_start: 0,
+            line_break: None,
             file_map: Vec::new(),
             file_sources: Vec::new(),
             origin_path: None,
@@ -861,6 +867,7 @@ impl YAMLRocksDocument {
             nodes,
             source: None,
             source_start: 0,
+            line_break: None,
             file_map,
             file_sources,
             origin_path: None,
@@ -880,6 +887,7 @@ impl YAMLRocksDocument {
     /// Keep the text the document was read from, which starts at `start` in
     /// the text its nodes count their offsets from.
     pub fn with_source(mut self, source: String, start: usize) -> Self {
+        self.line_break = line_break_of(&source);
         self.source = Some(source);
         self.source_start = start;
         self
@@ -978,10 +986,12 @@ impl YAMLRocksDocument {
             Some(source) if !self.directive_edited && !nodes_modified(&self.nodes) => {
                 source.as_bytes().to_vec()
             }
-            Some(source) if !self.nodes.is_empty() => self
-                .source_with_replacements(source)
-                .unwrap_or_else(|| emit_changed_documents_in_place(&self.nodes, self.null_style)),
-            _ => self.emit_nodes(),
+            Some(source) if !self.nodes.is_empty() => {
+                self.in_own_line_break(self.source_with_replacements(source).unwrap_or_else(|| {
+                    emit_changed_documents_in_place(&self.nodes, self.null_style)
+                }))
+            }
+            _ => self.in_own_line_break(self.emit_nodes()),
         };
         self.stamped(bytes)
     }
@@ -1003,7 +1013,15 @@ impl YAMLRocksDocument {
     /// that `to_yaml` would answer from the cache, so a fidelity regression in
     /// the composer or the emitter cannot hide behind it.
     pub fn root_bytes_from_tree(&self) -> Vec<u8> {
-        self.stamped(self.emit_nodes())
+        self.stamped(self.in_own_line_break(self.emit_nodes()))
+    }
+
+    /// `bytes` in the line break of the source, see [`Self::line_break`].
+    fn in_own_line_break(&self, bytes: Vec<u8>) -> Vec<u8> {
+        match self.line_break {
+            Some(line_break) => with_line_break(bytes, line_break),
+            None => bytes,
+        }
     }
 
     /// `bytes`, stamped with a `%YAML 1.2` directive when the document was

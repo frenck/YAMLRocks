@@ -937,10 +937,13 @@ Round-trip mode keeps the parts of a document that carry human intent:
   the finer layout, like the spacing inside `[1,2]`.
 - The documents of a stream you did not edit keep their source text: only the
   ones you changed are rebuilt. Deleting a document rebuilds the whole stream.
-  So does a change that rebuilds a document in a stream with `\r\n` or `\r`
-  line endings, or in one with a comment yamlrocks cannot place in a single
-  document. A rebuilt stream writes `\n`, except in text it keeps as written,
-  like a block scalar or an empty document.
+  So does a change that rebuilds a document in a stream that mixes line
+  endings, or in one with a comment yamlrocks cannot place in a single
+  document.
+- Line endings: a rebuilt document writes the one its source uses throughout,
+  `\n`, `\r\n` or a lone `\r`. A stream that mixes them is written in `\n`,
+  except in text it keeps as written, like a block scalar or an empty
+  document.
 - Blank lines and indentation
 - Anchors (`&name`), aliases (`*name`), and merge keys (`<<`)
 - Custom tags and `!include` directives (see [includes](/guides/includes/))

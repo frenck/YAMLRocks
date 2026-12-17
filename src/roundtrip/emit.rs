@@ -135,6 +135,67 @@ pub fn emit_inline_value(
     emitter.finish().split_off(1)
 }
 
+/// The one line break `text` ends its lines with: `\n`, `\r\n`, or a lone
+/// `\r`. `\n` for a text without any, and `None` for one that mixes them.
+pub fn line_break_of(text: &str) -> Option<&'static str> {
+    let bytes = text.as_bytes();
+    let mut found: Option<&'static str> = None;
+    let mut at = 0;
+    while let Some(offset) = bytes[at..].iter().position(|&b| b == b'\n' || b == b'\r') {
+        let position = at + offset;
+        let line_break = match &bytes[position..] {
+            [b'\r', b'\n', ..] => "\r\n",
+            [b'\r', ..] => "\r",
+            _ => "\n",
+        };
+        if found.is_some_and(|found| found != line_break) {
+            return None;
+        }
+
+        found = Some(line_break);
+        at = position + line_break.len();
+    }
+    Some(found.unwrap_or("\n"))
+}
+
+/// `bytes`, written for a source that ends its lines with `line_break`
+/// throughout, with the `\n` the emitter ends its own lines with written as
+/// that too. The text copied from the source has it already.
+///
+/// A source that ends its lines in `\r\n` holds no other `\r`, so a `\n`
+/// behind one is the end of a line it gave. One that ends them in `\r`
+/// holds no `\n` at all, so every `\n` is the emitter's.
+pub fn with_line_break(bytes: Vec<u8>, line_break: &str) -> Vec<u8> {
+    match line_break {
+        "\r\n" => {
+            let mut written = Vec::with_capacity(bytes.len() + bytes.len() / 16);
+            let mut previous = 0;
+            for &byte in &bytes {
+                if byte == b'\n' && previous != b'\r' {
+                    written.push(b'\r');
+                }
+                written.push(byte);
+                previous = byte;
+            }
+            written
+        }
+        "\r" => bytes
+            .into_iter()
+            .map(|byte| if byte == b'\n' { b'\r' } else { byte })
+            .collect(),
+        _ => bytes,
+    }
+}
+
+/// `bytes`, written for `source`, in the line break the source ends its
+/// lines with, where it has one throughout. See [`with_line_break`].
+pub fn in_line_break_of(bytes: Vec<u8>, source: Option<&str>) -> Vec<u8> {
+    match source.and_then(line_break_of) {
+        Some(line_break) => with_line_break(bytes, line_break),
+        None => bytes,
+    }
+}
+
 /// The text of `key` without its anchor and tag, as written in front of the
 /// `:` of its entry. `in_flow` says the entry is inside a flow collection.
 pub fn emit_key_text(key: &YamlNode, null_style: NullStyle, in_flow: bool) -> Vec<u8> {
@@ -1091,9 +1152,12 @@ impl RoundTripEmitter {
     }
 
     /// Ensure the buffer ends with exactly one newline (block scalars emit
-    /// their own trailing newlines; plain scalars do not).
+    /// their own trailing newlines; plain scalars do not). A block scalar
+    /// replayed from a source that ends its lines in a lone `\r` ends in one:
+    /// a `\n` after it would be a line break of its own, an extra line under
+    /// keep chomping.
     fn end_line(&mut self) {
-        if self.buf.last() != Some(&b'\n') {
+        if !matches!(self.buf.last(), Some(b'\n' | b'\r')) {
             self.buf.push(b'\n');
         }
     }
@@ -1892,6 +1956,18 @@ impl IncludedFile<'_> {
     /// where `source`, the text it was read from, can hold them, and rendered
     /// from the tree otherwise.
     fn emit(&self, source: Option<&str>) -> WrittenFile {
+        // A file is written back in the line break it ends its lines with,
+        // also where it is rebuilt.
+        let WrittenFile { bytes, from_tree } = self.emit_in_line_feeds(source);
+        WrittenFile {
+            bytes: in_line_break_of(bytes, source),
+            from_tree: in_line_break_of(from_tree, source),
+        }
+    }
+
+    /// The file written, with `\n` for the lines the emitter writes. See
+    /// [`emit`](Self::emit).
+    fn emit_in_line_feeds(&self, source: Option<&str>) -> WrittenFile {
         match self {
             Self::Directive { stream, inner } => {
                 let mut root = directive_root(inner, root_anchor(*stream));
@@ -2804,9 +2880,34 @@ pub(crate) fn written_comments(node: &YamlNode) -> &Comments {
 
 #[cfg(test)]
 mod tests {
-    use super::{emit_roundtrip_with, NullStyle};
+    use super::{emit_roundtrip_with, line_break_of, with_line_break, NullStyle};
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
     use crate::scanner::{ScalarStyle, Span};
+
+    #[test]
+    fn line_break_of_finds_the_one_a_text_ends_its_lines_with() {
+        assert_eq!(line_break_of("a: 1\nb: 2\n"), Some("\n"));
+        assert_eq!(line_break_of("a: 1\r\nb: 2\r\n"), Some("\r\n"));
+        assert_eq!(line_break_of("a: 1\rb: 2"), Some("\r"));
+        assert_eq!(line_break_of("a: 1"), Some("\n"));
+        assert_eq!(line_break_of(""), Some("\n"));
+        assert_eq!(line_break_of("a: 1\r\nb: 2\n"), None);
+        assert_eq!(line_break_of("a: 1\rb: 2\r\n"), None);
+        assert_eq!(line_break_of("a: 1\n\r"), None);
+    }
+
+    #[test]
+    fn with_line_break_writes_only_the_emitters_line_feeds() {
+        assert_eq!(
+            with_line_break(b"a\nb\r\nc\n".to_vec(), "\r\n"),
+            b"a\r\nb\r\nc\r\n"
+        );
+        assert_eq!(with_line_break(b"a\nb\rc\n".to_vec(), "\r"), b"a\rb\rc\r");
+        // Two line feeds of the emitter stay two lines, also behind a `\r`.
+        assert_eq!(with_line_break(b"|+\r\n\n".to_vec(), "\r"), b"|+\r\r\r");
+        assert_eq!(with_line_break(b"a\nb\n".to_vec(), "\n"), b"a\nb\n");
+        assert_eq!(with_line_break(b"\n\n".to_vec(), "\r\n"), b"\r\n\r\n");
+    }
 
     fn scalar(text: &str) -> YamlNode {
         YamlNode::new(

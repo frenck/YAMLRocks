@@ -981,8 +981,9 @@ impl Splicer<'_> {
             if text.range.is_empty() {
                 return None;
             }
-            // A pair in a flow sequence (`[k: v]`) has no brace to put it in
-            // front of: there it would be its key's.
+            // A pair in a flow sequence (`[k: v]`, `[[k]: v]`) has no brace
+            // to put it in front of: it starts with its key, whose anchor it
+            // would be.
             let collection = matches!(
                 node.kind,
                 YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
@@ -990,7 +991,36 @@ impl Splicer<'_> {
             if collection && !source[content..].starts_with(['{', '[']) {
                 return None;
             }
-            return Some((content..content, format!("{} ", new?)));
+            let starts_with_key = match &node.kind {
+                YamlNodeKind::Mapping(pairs) => pairs
+                    .first()
+                    .is_some_and(|(key, _)| key.span.offset <= content),
+                _ => false,
+            };
+            if starts_with_key {
+                return None;
+            }
+
+            // A value on a line below its introducer may sit in the column
+            // of its key or dash (`b:\n|\n x`), where a property is not
+            // allowed.
+            let column = first_line_before(source, content).len();
+            match place {
+                Place::Value { column: key, .. } | Place::Item { column: key } if column <= key => {
+                    return None;
+                }
+                _ => {}
+            }
+
+            // A value right behind the colon of a flow key (`{a:[]}`) needs a
+            // blank in front of the anchor: `a:&new` would read as one plain
+            // key.
+            let separator = if source[..content].ends_with(':') {
+                " "
+            } else {
+                ""
+            };
+            return Some((content..content, format!("{separator}{} ", new?)));
         }
         // In a flow collection, the anchor can follow a `[`, `{` or `,`.
         if in_flow {

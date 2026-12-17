@@ -513,6 +513,16 @@ def test_setting_an_anchor_keeps_the_layout(source: bytes) -> None:
         pytest.param(
             b"b: &old\nc: 3\n", ("b",), None, b"b:\nc: 3\n", id="removed-from-empty"
         ),
+        pytest.param(
+            b"b:\n  |\n   x\n", ("b",), "new", b"b:\n  &new |\n   x\n", id="value-below"
+        ),
+        pytest.param(
+            b"b: {a:[]}\n",
+            ("b", "a"),
+            "new",
+            b"b: {a: &new []}\n",
+            id="right-behind-a-colon",
+        ),
         pytest.param(b"2\n", (), "new", b"&new 2\n", id="root"),
         pytest.param(
             b"b: 2\r\nc: 3\r\n", ("b",), "new", b"b: &new 2\r\nc: 3\r\n", id="crlf"
@@ -543,6 +553,19 @@ def test_an_anchor_in_the_source(
         pytest.param(b"? b\n: &old 1\n", ("b",), "new", id="explicit-key"),
         pytest.param(b"&old b: 1\n", ("b",), "new", id="anchored-key-of-a-mapping"),
         pytest.param(b"b: [k: v]\n", ("b", 0), "new", id="pair-in-a-flow-sequence"),
+        pytest.param(b"b: [[k]: v]\n", ("b", 0), "new", id="pair-with-a-sequence-key"),
+        pytest.param(
+            b"b: [{k: 1}: v]\n", ("b", 0), "new", id="pair-with-a-mapping-key"
+        ),
+        pytest.param(
+            b"b:\n|\n x\nc: 1\n", ("b",), "new", id="value-in-the-column-of-its-key"
+        ),
+        pytest.param(
+            b"- b:\n  |\n   x\n",
+            (0, "b"),
+            "new",
+            id="value-in-the-column-of-its-key-in-an-item",
+        ),
     ],
 )
 def test_an_anchor_the_source_has_no_place_for(

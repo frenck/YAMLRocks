@@ -715,6 +715,16 @@ impl Splicer<'_> {
             return None;
         }
 
+        // A quoted key can touch a `:` with text behind it (`{"a":1}`). Any
+        // other key would run on into it, and is rebuilt with a space. A
+        // plain scalar never starts with a quote.
+        let after_colon = self.source[end..].strip_prefix(':');
+        let touches_colon = after_colon
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with([' ', '\t', '\n', '\r']));
+        if touches_colon && !matches!(text.first(), Some(b'"' | b'\'')) {
+            return None;
+        }
+
         // A longer key, like one the upgrade quotes, can grow past what an
         // implicit key may be. Counted from the start of its line, which
         // takes in its properties, up to its `:`, the bound errs long, and

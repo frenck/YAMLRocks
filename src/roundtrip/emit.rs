@@ -290,9 +290,11 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
 /// written in it (see [`replace_in_source`]). `None` when more than that
 /// changed, and the document is rebuilt from the tree.
 ///
-/// The text is split where the document's content starts. Before that are
-/// its directives, which the upgrade can have stamped `%YAML 1.2`, and its
-/// `---`, written as they are. From there on the text is still the source.
+/// The text is split at the start of the line the document's content starts
+/// on. Before that are its directives, which the upgrade can have stamped
+/// `%YAML 1.2`, and its `---`, written as they are. From there on the text is
+/// still the source. Content on the line of its `---` is rebuilt: the
+/// splicer would see an entry there without the line it starts.
 fn with_replacements(
     node: &YamlNode,
     text: &DocumentText,
@@ -300,11 +302,18 @@ fn with_replacements(
 ) -> Option<DocumentText> {
     let content_length = text.own_end.checked_sub(node.span.offset)?;
     let content_start = text.own.len().checked_sub(content_length)?;
-    let (head, content) = text.own.split_at_checked(content_start)?;
+    let before_content = text.own.get(..content_start)?;
+    let indentation = before_content.len() - before_content.trim_end_matches([' ', '\t']).len();
+    let line_start = content_start - indentation;
+    if line_start > 0 && !text.own[..line_start].ends_with(['\n', '\r']) {
+        return None;
+    }
+
+    let (head, content) = text.own.split_at(line_start);
     let content = replace_in_source(
         std::slice::from_ref(node),
         content,
-        node.span.offset,
+        node.span.offset - indentation,
         null_style,
     )?;
 

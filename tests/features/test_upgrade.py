@@ -888,3 +888,14 @@ def test_upgrade_keeps_a_quoted_key_within_the_implicit_key_limit(length):
     out = yamlrocks.upgrade(source)
 
     assert yamlrocks.loads(out) == {key: 1, "b": 2}
+
+
+def test_upgrade_keeps_an_indented_later_root_loadable_after_a_delete():
+    """A later document whose root is indented keeps its indentation through a delete."""
+    doc = yamlrocks.loads("x: yes\n---\n  a: 1\n  b:  2\n  c: 3\n", option=UPGRADE_RT)
+
+    del doc[1]["a"]
+
+    assert doc.to_yaml() == (
+        b"%YAML 1.2\n---\nx: true\n...\n%YAML 1.2\n---\n  b:  2\n  c: 3\n"
+    )

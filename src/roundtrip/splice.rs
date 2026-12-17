@@ -481,6 +481,15 @@ impl Splicer<'_> {
         node: &'n YamlNode,
         own: &mut OwnComments<'n>,
     ) -> Option<()> {
+        // A directive's content is in the file it reads. Here there is only
+        // the directive, with the comments around it.
+        if let Some(directive) = node.source.as_deref() {
+            if let Some(comments) = directive.comments.as_deref() {
+                push_comment_texts(own, comments);
+            }
+            return Some(());
+        }
+
         // The source holds the comments it was loaded with.
         let comments = match node.source_place.as_deref() {
             Some(SourcePlace::Retouched {
@@ -488,11 +497,7 @@ impl Splicer<'_> {
             }) => loaded,
             _ => &node.comments,
         };
-        own.texts
-            .extend(comments.head.iter().map(|comment| comment.text.trim()));
-        own.texts.extend(comments.inline.as_deref().map(str::trim));
-        own.texts
-            .extend(comments.foot.iter().map(|comment| comment.trim()));
+        push_comment_texts(own, comments);
 
         match node.source_place.as_deref() {
             // What it holds now was never in the source; what was there went.
@@ -607,8 +612,12 @@ impl Splicer<'_> {
     }
 
     /// The source text of `node`. `None` when an edit changed it in a way
-    /// that leaves its text unknown.
+    /// that leaves its text unknown, and for the content of a directive: the
+    /// place it keeps is in the file the directive reads, not in this one.
     fn text_of(&self, node: &YamlNode) -> Option<ReplacedText> {
+        if node.source.is_some() {
+            return None;
+        }
         match node.source_place.as_deref() {
             Some(place) => place.text().cloned(),
             None => node.unedited_text(),
@@ -1961,6 +1970,15 @@ fn comment_in<'l>(
             opens && !in_scalar(line_start + at)
         })
         .map(|at| &line[at + 1..])
+}
+
+/// Add the texts of `comments` to the comments an entry owns.
+fn push_comment_texts<'n>(own: &mut OwnComments<'n>, comments: &'n Comments) {
+    own.texts
+        .extend(comments.head.iter().map(|comment| comment.text.trim()));
+    own.texts.extend(comments.inline.as_deref().map(str::trim));
+    own.texts
+        .extend(comments.foot.iter().map(|comment| comment.trim()));
 }
 
 /// Whether the source text of `node` can end in a block scalar. Unknown for

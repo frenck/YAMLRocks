@@ -1056,6 +1056,43 @@ def test_two_edits_through_an_include_and_a_directory_are_refused(tmp_path):
     assert _read_files(tmp_path, files) == files
 
 
+@pytest.mark.parametrize(
+    ("root", "leaf", "edit", "written"),
+    [
+        pytest.param(
+            "a: !include leaf.yaml\nb: 2\nc: 3\n",
+            "x: 1\ny: abcdefghijklmnopqr\n",
+            lambda doc: (doc["a"].__delitem__("x"), doc.__delitem__("a")),
+            "b: 2\nc: 3\n",
+            id="after-an-edit-in-it",
+        ),
+        pytest.param(
+            "a:   !include leaf.yaml\nb:  2\n",
+            "x: 1\n",
+            lambda doc: doc.__delitem__("a"),
+            "b:  2\n",
+            id="alone",
+        ),
+        pytest.param(
+            "a: !include leaf.yaml # note\nb:  2\n",
+            'x: "q # not"\n',
+            lambda doc: doc.__delitem__("a"),
+            "b:  2\n",
+            id="with-a-comment",
+        ),
+    ],
+)
+def test_deleting_an_include_takes_only_its_own_lines(
+    tmp_path, root, leaf, edit, written
+):
+    """Deleting an include leaves out its own lines in the file that holds it, and no others."""
+    _write_files(tmp_path, {"root.yaml": root, "leaf.yaml": leaf})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    edit(doc)
+
+    assert doc.to_yaml().decode() == written
+
+
 def test_dump_includes_map_writes_an_edit_into_the_included_text(tmp_path):
     """dump_includes_map gives the edited file as its text with the edit written in."""
     files = {"root.yaml": SPACED_ROOT, "leaf.yaml": "x:   1\ny: [3,  4]\n"}

@@ -1161,6 +1161,11 @@ fn keep_empty_documents(nodes: &mut [YamlNode], idx: usize, removed: EmptyDocume
 fn stamp_yaml_1_2(buf: &mut Vec<u8>) {
     const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
     let at = if buf.starts_with(&BOM) { BOM.len() } else { 0 };
+    // The stamp ends its lines as the text does, which keeps a `\r\n` file
+    // in `\r\n` throughout. Read before the `%YAML` line it replaces goes,
+    // which can hold the only line break.
+    let line_break = first_line_break(buf);
+
     // Walk the leading lines up to the first document's marker or content. A
     // `%YAML` line is dropped (the canonical 1.2 declaration below replaces it;
     // this also keeps re-stamping idempotent); any other directive (a `%TAG`
@@ -1196,9 +1201,6 @@ fn stamp_yaml_1_2(buf: &mut Vec<u8>) {
         && body
             .get(3)
             .is_none_or(|&b| matches!(b, b'\n' | b'\r' | b' ' | b'\t'));
-    // The stamp ends its lines as the text does, which keeps a `\r\n` file
-    // in `\r\n` throughout.
-    let line_break = first_line_break(buf);
     let mut stamp: Vec<u8> = b"%YAML 1.2".to_vec();
     stamp.extend_from_slice(line_break);
     if !has_marker {
@@ -5887,6 +5889,8 @@ mod tests {
         assert_eq!(stamp(b"a: 1\rb: 2\r"), b"%YAML 1.2\r---\ra: 1\rb: 2\r");
         assert_eq!(stamp(b"---\r\na: 1"), b"%YAML 1.2\r\n---\r\na: 1");
         assert_eq!(stamp(b"a: 1"), b"%YAML 1.2\n---\na: 1");
+        assert_eq!(stamp(b"%YAML 1.1\r\n--- 1"), b"%YAML 1.2\r\n--- 1");
+        assert_eq!(stamp(b"%YAML 1.1\r--- 1"), b"%YAML 1.2\r--- 1");
     }
 
     #[test]

@@ -57,7 +57,13 @@ impl IncludeResolver {
                 .and_then(|file| file.secret(&name, &secrets_path));
             if let Some(value) = found {
                 let mut resolved = value?;
+                // The value stands where its directive is, and that position is
+                // what tells it apart from another item of its sequence: two
+                // directives to one aliased secret share its expanded copy,
+                // serial included.
                 resolved.span = node.span;
+                resolved.serial = 0;
+                renew_item_identities(&mut resolved);
                 resolved.source = Some(Box::new(IncludeSource {
                     tag: directive_tag(node, "!secret"),
                     target: name.into_boxed_str(),
@@ -376,6 +382,23 @@ impl TargetWalk<'_, '_> {
         }
         self.stored = self.path.len();
         self.path.last().and_then(|(_, step)| *step)
+    }
+}
+
+/// Give each item of `value`, a secret that reads as a sequence, an identity
+/// of its own.
+///
+/// Every use of a secret is a copy of the same nodes, at the same positions in
+/// the secrets file. A directory include that merges lists puts the items of
+/// two such copies side by side, where only a serial tells them apart (see
+/// [`YamlNode::item_id`]). A secret's content is never written back, so the
+/// emitter does not see these serials.
+fn renew_item_identities(value: &mut YamlNode) {
+    if let YamlNodeKind::Sequence(items) = &mut value.kind {
+        *items = std::mem::take(items)
+            .into_iter()
+            .map(YamlNode::with_fresh_serial)
+            .collect();
     }
 }
 

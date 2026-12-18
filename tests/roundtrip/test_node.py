@@ -1486,6 +1486,139 @@ def test_a_cursor_through_an_alias_key_goes_stale_when_its_definition_changes():
     assert doc.to_yaml() == b"k: &k b\n*k : {x: 1}\n"
 
 
+def test_a_cursor_on_an_item_follows_it_past_an_earlier_delete():
+    """A cursor on a sequence item reads, and writes, that item once an earlier one is deleted."""
+    doc = load(b"s:\n  - a\n  - b  # bee\n  - c\n")
+    cursor = doc.node["s"][1]
+    del doc["s"][0]
+
+    assert cursor.value == "b"
+    assert cursor.comment == "bee"
+    cursor.comment = "moved"
+    assert doc.to_yaml() == b"s:\n  - b # moved\n  - c\n"
+
+
+@pytest.mark.parametrize("later", [False, True])
+def test_a_cursor_on_a_deleted_item_goes_stale(later):
+    """A cursor on a deleted item is stale, even with another item now at its index."""
+    doc = load(b"s:\n  - a\n  - b\n  - c\n")
+    cursor = doc.node["s"][1]
+    if later:
+        # The last item is gone too, so nothing at all sits at index 1.
+        del doc["s"][2]
+    del doc["s"][1]
+
+    with pytest.raises(KeyError, match="stale node"):
+        _ = cursor.value
+    with pytest.raises(KeyError, match="stale node"):
+        cursor.comment = "x"
+    with pytest.raises(KeyError, match="stale node"):
+        cursor.value = "x"
+    assert doc.to_yaml() == (b"s:\n  - a\n" if later else b"s:\n  - a\n  - c\n")
+
+
+def test_a_cursor_on_an_item_stays_on_its_replacement():
+    """Assigning a sequence item, by index or through the cursor, keeps the cursor on it."""
+    doc = load(b"s:\n  - a\n  - b\n  - c\n")
+    cursor = doc.node["s"][1]
+    doc["s"][1] = "x"
+    assert cursor.value == "x"
+    cursor.value = "y"
+    assert cursor.value == "y"
+
+    # The replacement keeps the identity across a later delete as well.
+    del doc["s"][0]
+    assert cursor.value == "y"
+    cursor.comment = "kept"
+    assert doc.to_yaml() == b"s:\n  - y # kept\n  - c\n"
+
+
+def test_a_cursor_below_an_item_follows_it_past_an_earlier_delete():
+    """A cursor inside a mapping item reaches the same mapping once an earlier item is deleted."""
+    doc = load(b"s:\n  - k: 1\n  - k: 2\n  - k: 3\n")
+    cursor = doc.node["s"][1]["k"]
+    doomed = doc.node["s"][0]["k"]
+    del doc["s"][0]
+
+    assert cursor.value == 2
+    cursor.value = 20
+    assert doc.to_dict() == {"s": [{"k": 20}, {"k": 3}]}
+    with pytest.raises(KeyError, match="stale node"):
+        _ = doomed.value
+
+
+def test_cursors_on_items_an_edit_created_are_told_apart():
+    """Items an edit wrote, equal ones included, each keep their own cursor."""
+    doc = load(b"s: []\n")
+    doc["s"] = [None, None, "x", "x"]
+    cursors = [doc.node["s"][index] for index in range(4)]
+    del doc["s"][0]
+    del doc["s"][1]
+
+    with pytest.raises(KeyError, match="stale node"):
+        _ = cursors[0].value
+    with pytest.raises(KeyError, match="stale node"):
+        _ = cursors[2].value
+    assert cursors[1].value is None
+    cursors[3].value = "last"
+    assert doc.to_dict() == {"s": [None, "last"]}
+
+
+def test_a_cursor_on_an_empty_item_follows_it_past_an_earlier_delete():
+    """Empty items (`-` alone) are told apart by where each is written."""
+    doc = load(b"s:\n  -\n  -\n  - x\n")
+    cursor = doc.node["s"][1]
+    del doc["s"][0]
+
+    cursor.value = "filled"
+    assert doc.to_dict() == {"s": ["filled", "x"]}
+
+
+def test_a_cursor_on_an_item_follows_it_in_a_flow_sequence():
+    """A cursor on a flow sequence item follows it past an earlier delete."""
+    doc = load(b"s: [a, b, c]\n")
+    cursor = doc.node["s"][2]
+    del doc["s"][0]
+
+    assert cursor.value == "c"
+    cursor.value = "z"
+    assert doc.to_yaml() == b"s: [b, z]\n"
+
+
+def test_a_cursor_through_an_alias_follows_its_item():
+    """A cursor on an item reached through an alias follows the item in the definition."""
+    doc = load(b"a: &a [x, y, z]\nb: *a\n")
+    cursor = doc.node["b"][1]
+    del doc["a"][0]
+
+    assert cursor.value == "y"
+    cursor.value = "why"
+    assert doc.to_yaml() == b"a: &a [why, z]\nb: *a\n"
+
+
+def test_a_cursor_on_a_detached_alias_item_stays_on_the_copy():
+    """Detaching an alias that is a sequence item keeps cursors on that item."""
+    doc = load(b"a: &a {v: 1}\ns:\n  - first\n  - *a\n")
+    cursor = doc.node["s"][1]
+    copy = cursor.detach()
+    del doc["s"][0]
+
+    assert cursor.value == copy.value == {"v": 1}
+    copy["v"].value = 2
+    assert doc.to_dict() == {"a": {"v": 1}, "s": [{"v": 2}]}
+
+
+def test_a_cursor_on_an_item_follows_it_in_a_later_document():
+    """In a stream, a cursor on an item of a later document follows it past a delete."""
+    doc = load(b"- a\n- b\n---\n- p\n- q\n- r\n")
+    cursor = doc[1].node[1]
+    del doc[1][0]
+
+    assert cursor.value == "q"
+    cursor.value = "Q"
+    assert doc.to_yaml() == b"- a\n- b\n---\n- Q\n- r\n"
+
+
 def test_a_cursor_reads_a_merged_literal_merge_string_and_refuses_to_write_it():
     """A cursor and `locate()` reach the merged `"<<"` literal, read only, like any merged key."""
     doc = load(b"base: &b {'<<': literal, x: 1}\nm: {<<: *b}\n")

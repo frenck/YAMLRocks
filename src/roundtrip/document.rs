@@ -19,12 +19,12 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyT
 use super::anchors::{
     alias_bindings, alias_bindings_and_use_of, alias_paths_of, alias_resolves, alias_target_path,
     build_anchor_map, collect_anchor_paths, collect_edited_nodes, detached_clone, entry_file,
-    find_anchor_path, first_rebound_alias, node_path, path_precedes, AnchorIndex, AnchorMap,
-    Binding, EntrySteps, ReboundAlias,
+    find_anchor_path, first_rebound_alias, node_path, path_precedes, path_within, AnchorIndex,
+    AnchorMap, Binding, EntrySteps, ReboundAlias,
 };
 use super::ast::{
     Comments, DocumentLayout, EmptyDocument, EmptyDocuments, HeadComment, IncludeSource, Included,
-    IncludedDirectory, NodeStyle, RemovedEntry, SourcePlace, YamlNode, YamlNodeKind,
+    IncludedDirectory, ItemId, NodeStyle, RemovedEntry, SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::emit;
 use super::emit::{
@@ -62,8 +62,8 @@ use crate::version::declared_version;
 pub(crate) enum PathSeg {
     /// The value of the mapping entry this step finds.
     Key(KeyStep),
-    /// The element at this index of a sequence.
-    Index(usize),
+    /// The item of a sequence this step finds.
+    Index(ItemStep),
     /// The key node of the mapping entry this step finds. Only the
     /// anchor/alias traversal produces this (an anchor may sit on a key,
     /// `&a foo: bar`); indexed access from Python never does, so a key node is
@@ -78,6 +78,66 @@ pub(crate) enum PathSeg {
     /// document changes the count, so a handle taken before that resolves to
     /// nothing, instead of to whichever document moved into its position.
     Document { index: usize, documents: usize },
+}
+
+/// How a path step finds one item of a sequence: the position it was taken
+/// at, and the [`ItemId`] of the item there.
+///
+/// A position alone would quietly move on to whichever item lands there
+/// once an earlier one is deleted. The identity keeps the step on its own
+/// item: it is checked at the position first, which is one comparison while
+/// nothing moved, and only on a mismatch looked for among the other items.
+/// An item replaced through an edit hands its identity to its replacement
+/// (see [`YamlNode::take_over_item_id`]), so a step stays on its position
+/// then, as a step to a mapping value stays on its key. A deleted item is
+/// gone from every position, and a step to it is stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ItemStep {
+    /// Where the item was when the step was taken.
+    pub(crate) index: usize,
+    /// Which item it was, or `None` for a step made without one (only tests
+    /// do), which lands on whatever item is at `index`.
+    pub(crate) item: Option<ItemId>,
+}
+
+impl ItemStep {
+    /// The step to `item`, the item at `index` of its sequence.
+    pub(crate) fn of(index: usize, item: &YamlNode) -> Self {
+        Self {
+            index,
+            item: Some(item.item_id()),
+        }
+    }
+
+    /// A step to whatever item is at `index`.
+    #[cfg(test)]
+    pub(crate) fn bare(index: usize) -> Self {
+        Self { index, item: None }
+    }
+
+    /// Where the item this step was made from is in `items` now, or `None`
+    /// once it was deleted.
+    pub(crate) fn position(&self, items: &[YamlNode]) -> Option<usize> {
+        let Some(id) = self.item else {
+            return (self.index < items.len()).then_some(self.index);
+        };
+
+        // Every path is followed again on each access, so the item at the
+        // position the step was taken at is checked first. Only once another
+        // item sits there are the rest searched.
+        if items
+            .get(self.index)
+            .is_some_and(|item| item.item_id() == id)
+        {
+            return Some(self.index);
+        }
+        items.iter().position(|item| item.item_id() == id)
+    }
+
+    /// This step, taken again at `index`, where the item now is.
+    fn moved_to(self, index: usize) -> Self {
+        Self { index, ..self }
+    }
 }
 
 /// `key` as an index into a sequence: `Some` index, negative ones counting
@@ -1126,7 +1186,9 @@ impl YAMLRocksDocument {
                 (YamlNodeKind::Mapping(pairs), PathSeg::KeyNode(key)) => {
                     key.position(pairs).map(|at| &pairs[at].0)
                 }
-                (YamlNodeKind::Sequence(items), PathSeg::Index(at)) => items.get(*at),
+                (YamlNodeKind::Sequence(items), PathSeg::Index(step)) => {
+                    step.position(items).map(|at| &items[at])
+                }
                 _ => None,
             };
             let Some(child) = child else {
@@ -1608,6 +1670,9 @@ impl YAMLRocksNode {
         if let Some(file_id) = file_at(document_root, steps) {
             place_in_file(&mut new_val, file_id);
         }
+        if let Some(id) = item_id_at(document_root, steps) {
+            new_val.take_over_item_id(id);
+        }
         replace_in_document(document_root, &doc.file_map, new_val, stale_node, |root| {
             descend_mut(root, steps)
         })
@@ -2042,7 +2107,7 @@ impl YAMLRocksNode {
         // anchored ancestor passes this check. Whether the alias would refer to
         // it, a cycle, is left to the scoped check below: the first definition
         // in the document need not be the one in the alias's file.
-        if !split.inner.starts_with(&anchor_path)
+        if !path_within(split.document, split.inner, &anchor_path)
             && !path_precedes(split.document, &anchor_path, split.inner)
         {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -2273,7 +2338,12 @@ impl YAMLRocksNode {
             }
         }
 
-        let slot = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
+        let (document_root, steps) =
+            split_document_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
+        if let Some(id) = item_id_at(document_root, steps) {
+            clone.take_over_item_id(id);
+        }
+        let slot = descend_mut(document_root, steps).ok_or_else(stale_node)?;
         *slot = clone;
         Py::new(py, YAMLRocksNode::at(self.root.clone_ref(py), path))
     }
@@ -2891,7 +2961,9 @@ pub(crate) fn child_ref<'a>(node: &'a YamlNode, seg: &PathSeg) -> Option<&'a Yam
         (YamlNodeKind::Mapping(pairs), PathSeg::KeyNode(step)) => {
             step.position(pairs).map(|position| &pairs[position].0)
         }
-        (YamlNodeKind::Sequence(items), PathSeg::Index(i)) => items.get(*i),
+        (YamlNodeKind::Sequence(items), PathSeg::Index(step)) => {
+            step.position(items).map(|position| &items[position])
+        }
         _ => None,
     }
 }
@@ -2907,7 +2979,10 @@ fn child_ref_mut<'a>(node: &'a mut YamlNode, seg: &PathSeg) -> Option<&'a mut Ya
             let position = step.position(pairs)?;
             Some(&mut pairs[position].0)
         }
-        (YamlNodeKind::Sequence(items), PathSeg::Index(i)) => items.get_mut(*i),
+        (YamlNodeKind::Sequence(items), PathSeg::Index(step)) => {
+            let position = step.position(items)?;
+            Some(&mut items[position])
+        }
         _ => None,
     }
 }
@@ -3993,6 +4068,10 @@ fn set_child(
                 split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
             let container = descend_mut(document_root, steps).ok_or_else(stale)?;
             place_in_file(&mut new_val, entry_file(container, index));
+            if let YamlNodeKind::Sequence(items) = &container.kind {
+                let replaced = items.get(index).ok_or_else(stale)?;
+                new_val.take_over_item_id(replaced.item_id());
+            }
             replace_in_document(document_root, &doc.file_map, new_val, stale, |root| {
                 match &mut descend_mut(root, steps)?.kind {
                     YamlNodeKind::Sequence(items) => items.get_mut(index),
@@ -4314,10 +4393,20 @@ fn entry_at<'a>(document_root: &'a YamlNode, steps: &[PathSeg]) -> Option<(&'a Y
         (YamlNodeKind::Mapping(pairs), PathSeg::Key(step) | PathSeg::KeyNode(step)) => {
             step.position(pairs)?
         }
-        (YamlNodeKind::Sequence(_), PathSeg::Index(index)) => *index,
+        (YamlNodeKind::Sequence(items), PathSeg::Index(step)) => step.position(items)?,
         _ => return None,
     };
     Some((parent, position))
+}
+
+/// The identity of the sequence item at `steps` below `document_root`, which
+/// a node written in its place takes over, so a cursor on the item stays on
+/// it. `None` when the steps end anywhere but at a sequence item.
+fn item_id_at(document_root: &YamlNode, steps: &[PathSeg]) -> Option<ItemId> {
+    match steps.last()? {
+        PathSeg::Index(_) => descend(document_root, steps).map(YamlNode::item_id),
+        _ => None,
+    }
 }
 
 /// Whether the entry at `position` of `container` is the whole of a
@@ -5167,6 +5256,16 @@ impl<'d> Contents<'d> {
                 }
                 None => (self.merged_value(py, pairs, key)?, true),
             },
+            // An item an earlier delete moved is stepped to where it is now,
+            // so a cursor made from here finds it at once.
+            (YamlNodeKind::Sequence(items), PathSeg::Index(item)) => {
+                return Ok(item.position(items).map(|position| Child {
+                    node: &items[position],
+                    step: PathSeg::Index(item.moved_to(position)),
+                    merged: false,
+                    kept: None,
+                }));
+            }
             _ => (child_ref(node, step), false),
         };
 
@@ -5271,7 +5370,7 @@ impl<'d> Contents<'d> {
         match (&node.kind, matched) {
             (YamlNodeKind::Sequence(items), Match::Own(index)) => Some(Child {
                 node: items.get(*index)?,
-                step: PathSeg::Index(*index),
+                step: PathSeg::Index(ItemStep::of(*index, items.get(*index)?)),
                 merged: false,
                 kept: None,
             }),
@@ -5577,7 +5676,10 @@ fn container_items(
         YamlNodeKind::Sequence(items) => items
             .iter()
             .enumerate()
-            .map(|(index, item)| Ok((None, wrap(Some(PathSeg::Index(index)), item)?)))
+            .map(|(index, item)| {
+                let step = PathSeg::Index(ItemStep::of(index, item));
+                Ok((None, wrap(Some(step), item)?))
+            })
             .collect(),
         _ => Err(not_a_container()),
     }
@@ -5845,7 +5947,7 @@ fn collect_leaves_inner<'py>(
 mod tests {
     use super::{
         document_index, document_prefix, keep_empty_documents, resolve_head, resolve_head_mut,
-        resolve_path, resolve_path_mut, stamp_yaml_1_2, HeadScope, KnownKey, PathSeg,
+        resolve_path, resolve_path_mut, stamp_yaml_1_2, HeadScope, ItemStep, KnownKey, PathSeg,
         YAMLRocksDocument,
     };
     use crate::encode::NullStyle;
@@ -6046,7 +6148,10 @@ mod tests {
     fn a_single_document_path_starts_inside_the_document() {
         assert_eq!(document_index(1, &[]), Some((0, 0)));
         assert_eq!(document_index(1, &[key("a")]), Some((0, 0)));
-        assert_eq!(document_index(1, &[PathSeg::Index(3)]), Some((0, 0)));
+        assert_eq!(
+            document_index(1, &[PathSeg::Index(ItemStep::bare(3))]),
+            Some((0, 0))
+        );
     }
 
     #[test]
@@ -6063,7 +6168,10 @@ mod tests {
     #[test]
     fn a_stream_path_without_a_document_step_addresses_nothing() {
         assert_eq!(document_index(2, &[]), None);
-        assert_eq!(document_index(2, &[PathSeg::Index(1)]), None);
+        assert_eq!(
+            document_index(2, &[PathSeg::Index(ItemStep::bare(1))]),
+            None
+        );
         assert_eq!(document_index(0, &[]), None);
     }
 
@@ -6092,7 +6200,7 @@ mod tests {
         let roots = compose("a: 1\n---\nb: [x, y]\n").unwrap();
         let second = document_prefix(roots.len(), 1);
         let mut path = second.clone();
-        path.extend([key("b"), PathSeg::Index(1)]);
+        path.extend([key("b"), PathSeg::Index(ItemStep::bare(1))]);
         assert_eq!(scalar_at(&roots, &path).as_deref(), Some("y"));
         let mut first = document_prefix(roots.len(), 0);
         first.push(key("a"));
@@ -6107,11 +6215,45 @@ mod tests {
         ));
     }
 
+    /// The items of the sequence at the root of `roots`.
+    fn items_of(roots: &mut [YamlNode]) -> &mut Vec<YamlNode> {
+        match &mut roots[0].kind {
+            YamlNodeKind::Sequence(items) => items,
+            _ => panic!("expected a sequence"),
+        }
+    }
+
+    #[test]
+    fn an_item_step_follows_its_item_and_goes_stale_once_it_is_deleted() {
+        let mut roots = compose("- a\n- b\n- c\n").unwrap();
+        let items = items_of(&mut roots);
+        let step = ItemStep::of(1, &items[1]);
+        assert_eq!(step.position(items), Some(1));
+
+        items.remove(0);
+        assert_eq!(step.position(items), Some(0));
+        let path = [PathSeg::Index(step)];
+        assert_eq!(scalar_at(&roots, &path).as_deref(), Some("b"));
+
+        // `c` now sits at the index the step was taken at; it is not `b`.
+        items_of(&mut roots).remove(0);
+        assert_eq!(step.position(items_of(&mut roots)), None);
+        assert!(resolve_path(&roots, &path).is_none());
+    }
+
+    #[test]
+    fn a_bare_item_step_lands_on_its_index() {
+        let roots = compose("- a\n- b\n").unwrap();
+        let path = [PathSeg::Index(ItemStep::bare(1))];
+        assert_eq!(scalar_at(&roots, &path).as_deref(), Some("b"));
+        assert!(resolve_path(&roots, &[PathSeg::Index(ItemStep::bare(2))]).is_none());
+    }
+
     #[test]
     fn a_stream_path_goes_stale_once_a_document_is_deleted() {
         let mut roots = compose("- a\n- b\n---\n- p\n- q\n").unwrap();
         let mut path = document_prefix(roots.len(), 1);
-        path.push(PathSeg::Index(1));
+        path.push(PathSeg::Index(ItemStep::bare(1)));
         assert_eq!(scalar_at(&roots, &path).as_deref(), Some("q"));
         roots.remove(0);
         // Without the count, `[1]` would now read `b` inside the survivor.

@@ -3111,6 +3111,74 @@ def test_a_secret_that_is_an_alias_reads_its_value(tmp_path, root, data):
         assert loaded == data
 
 
+def test_a_cursor_tells_the_copies_of_an_aliased_secret_item_apart(tmp_path):
+    """Two items of a secret that are one definition and its alias are each their own item."""
+    files = {
+        "root.yaml": "s: !secret items\n",
+        "secrets.yaml": "items: [&x a, *x, *x]\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(
+        tmp_path / "root.yaml",
+        option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_SECRETS,
+        include_dir=tmp_path,
+    )
+    first, second, third = (doc.node["s"][index] for index in range(3))
+
+    del doc["s"][0]
+
+    with pytest.raises(KeyError, match="stale node"):
+        _ = first.value
+    doc["s"][0] = "b"
+    assert (second.value, third.value) == ("b", "a")
+
+
+def test_a_cursor_tells_two_directives_to_one_aliased_secret_apart(tmp_path):
+    """Two items that name the same aliased secret are each their own item."""
+    files = {
+        "root.yaml": "s: [!secret two, !secret two, !secret one]\n",
+        "secrets.yaml": "one: &pw a\ntwo: *pw\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(
+        tmp_path / "root.yaml",
+        option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_SECRETS,
+        include_dir=tmp_path,
+    )
+    first, second, third = (doc.node["s"][index] for index in range(3))
+
+    del doc["s"][0]
+
+    with pytest.raises(KeyError, match="stale node"):
+        _ = first.value
+    assert (second.value, third.value) == ("a", "a")
+    assert doc.to_yaml() == b"s: [!secret two, !secret one]\n"
+
+
+@pytest.mark.parametrize("secret", ["[a]", "&q [a]\nother: *q"], ids=["plain", "alias"])
+def test_a_cursor_tells_the_items_of_one_secret_merged_twice_apart(tmp_path, secret):
+    """Two directory members that read one secret list each give items of their own."""
+    files = {
+        "root.yaml": "l: !include_dir_merge_list d\n",
+        "d/a.yaml": "!secret items\n",
+        "d/b.yaml": "!secret items\n",
+        "secrets.yaml": f"items: {secret}\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(
+        tmp_path / "root.yaml",
+        option=RT_INC | yamlrocks.OPT_SECRETS,
+        include_dir=tmp_path,
+    )
+    first, second = doc.node["l"][0], doc.node["l"][1]
+
+    del doc["l"][1]
+
+    assert first.value == "a"
+    with pytest.raises(KeyError, match="stale node"):
+        _ = second.value
+
+
 @pytest.mark.parametrize(
     ("root", "edited", "data"),
     [

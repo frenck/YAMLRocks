@@ -32,8 +32,14 @@ and tag.
   surprise users. A _separate_ cursor keeps `doc[...]` cheap and adds metadata
   only where asked.
 - **A path-addressed handle composes with the existing model.** `YAMLRocksNode` reuses
-  `resolve_path`/`child_ref` and the anchor map, so it never holds a stale
-  reference and resolves aliases the same way views do.
+  `resolve_path`/`child_ref` and the anchor map, so it never holds a
+  reference into the tree and resolves aliases the same way views do. Each
+  step names the node it was made from, not only where it was: a mapping
+  value by its key node, a sequence item by its identity. So a handle
+  follows its item when an earlier one is deleted, and stays on it when it
+  is assigned. When the node it names is gone (its key deleted or rewritten,
+  its item deleted), the handle is stale and raises `KeyError`, instead of
+  quietly reading whatever took that place.
 - **Comment placement matches YAML.** `comment` is the value's inline comment;
   `comment_before` is the standalone comment above the node. For a mapping pair
   the "before" comment belongs to the key, except the first key of a mapping,

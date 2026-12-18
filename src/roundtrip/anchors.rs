@@ -21,7 +21,7 @@ use crate::roundtrip::ast::{
 use crate::roundtrip::key::KeyStep;
 use crate::scanner::Span;
 
-use super::document::{child_ref, resolve_path, PathSeg};
+use super::document::{child_ref, resolve_path, ItemStep, PathSeg};
 
 /// The path of the definition the alias at `path` refers to: the nearest
 /// `&name` before it in document order. `None` when `path` is not an alias,
@@ -105,7 +105,7 @@ impl<'a> NodePathWalk<'a> {
                 }
                 YamlNodeKind::Sequence(items) => {
                     for (index, item) in items.iter().enumerate() {
-                        prefix.push(PathSeg::Index(index));
+                        prefix.push(PathSeg::Index(ItemStep::of(index, item)));
                         self.visit(item, prefix);
                         prefix.pop();
                     }
@@ -165,7 +165,7 @@ pub(crate) fn path_precedes(roots: &[YamlNode], a: &[PathSeg], b: &[PathSeg]) ->
             (None, Some(_)) => return true,  // `a` is an ancestor of `b`
             (Some(_), None) => return false, // `b` is an ancestor of `a`
             (Some(sa), Some(sb)) => {
-                if sa == sb {
+                if same_step(node, sa, sb) {
                     node = node.and_then(|n| child_ref(n, sa));
                     i += 1;
                     continue;
@@ -173,6 +173,36 @@ pub(crate) fn path_precedes(roots: &[YamlNode], a: &[PathSeg], b: &[PathSeg]) ->
                 return seg_order(node, sa) < seg_order(node, sb);
             }
         }
+    }
+}
+
+/// Whether `path` leads to the node `prefix` leads to, or into it: the
+/// steps of `prefix` are the first steps of `path`, as each step finds its
+/// child in `roots` now.
+pub(crate) fn path_within(roots: &[YamlNode], path: &[PathSeg], prefix: &[PathSeg]) -> bool {
+    if prefix.len() > path.len() {
+        return false;
+    }
+
+    let mut node = roots.first();
+    for (a, b) in path.iter().zip(prefix) {
+        if !same_step(node, a, b) {
+            return false;
+        }
+        node = node.and_then(|n| child_ref(n, a));
+    }
+    true
+}
+
+/// Whether `a` and `b` step from `node` to the same child. Two steps to one
+/// sequence item can differ in the position they were taken at, when an
+/// earlier item was deleted in between (see [`ItemStep`]).
+fn same_step(node: Option<&YamlNode>, a: &PathSeg, b: &PathSeg) -> bool {
+    match (node.map(|n| &n.kind), a, b) {
+        (Some(YamlNodeKind::Sequence(items)), PathSeg::Index(a), PathSeg::Index(b)) => {
+            a.position(items).is_some() && a.position(items) == b.position(items)
+        }
+        _ => a == b,
     }
 }
 
@@ -187,7 +217,9 @@ pub(crate) fn seg_order(node: Option<&YamlNode>, seg: &PathSeg) -> usize {
         (Some(YamlNodeKind::Mapping(pairs)), PathSeg::Key(step) | PathSeg::KeyNode(step)) => {
             step.position(pairs).unwrap_or(usize::MAX)
         }
-        (_, PathSeg::Index(i)) => *i,
+        (Some(YamlNodeKind::Sequence(items)), PathSeg::Index(step)) => {
+            step.position(items).unwrap_or(usize::MAX)
+        }
         _ => usize::MAX,
     }
 }
@@ -350,7 +382,7 @@ pub(crate) fn for_each_child(
         }
         YamlNodeKind::Sequence(items) => {
             for (i, item) in items.iter().enumerate() {
-                prefix.push(PathSeg::Index(i));
+                prefix.push(PathSeg::Index(ItemStep::of(i, item)));
                 visit(item, prefix);
                 prefix.pop();
             }
@@ -1364,7 +1396,12 @@ fn expand_aliases_inner<'r>(
     *nodes_left = nodes_left.checked_sub(1)?;
     match &node.kind {
         YamlNodeKind::Alias(_) => match target(node) {
-            Some(definition) => expand_aliases(definition, target, nodes_left),
+            // Each copy of a definition is a node of its own. They all sit at
+            // the definition's position, so a serial tells two of them in one
+            // sequence apart (see [`YamlNode::item_id`]).
+            Some(definition) => {
+                expand_aliases(definition, target, nodes_left).map(YamlNode::with_fresh_serial)
+            }
             None => Some(YamlNode::new(YamlNodeKind::Null, node.span)),
         },
         YamlNodeKind::Mapping(pairs) => {
@@ -1399,7 +1436,7 @@ mod tests {
     use super::{
         alias_bindings, alias_paths_of, alias_target_path, build_anchor_map, collect_anchor_paths,
         detached_clone, expand_aliases, find_anchor_path, first_rebound_alias, path_precedes,
-        resolve_path, AnchorIndex, Binding, EntrySteps, PathSeg, MAX_ALIAS_NODES,
+        resolve_path, AnchorIndex, Binding, EntrySteps, ItemStep, PathSeg, MAX_ALIAS_NODES,
     };
     use crate::key_text::Reading;
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
@@ -1533,7 +1570,7 @@ mod tests {
         // `b` is not defined until its content is complete, so its `*x` is `a`.
         let r = roots("a: &x 1\nb: &x [*x]\nc: *x\n");
         let index = AnchorIndex::build(&r);
-        let inner = at(&r, &[key("b"), PathSeg::Index(0)]);
+        let inner = at(&r, &[key("b"), PathSeg::Index(ItemStep::bare(0))]);
         assert_eq!(scalar_text(index.target(inner).unwrap()), "1");
         let outer = index.target(at(&r, &[key("c")])).unwrap();
         assert!(matches!(outer.kind, YamlNodeKind::Sequence(_)));
@@ -1847,7 +1884,7 @@ mod tests {
         assert!(expand_aliases(top, &target, &mut { MAX_ALIAS_NODES }).is_none());
 
         // One that fits is copied whole.
-        let small = at(&r, &[key("a1"), PathSeg::Index(0)]);
+        let small = at(&r, &[key("a1"), PathSeg::Index(ItemStep::bare(0))]);
         let copy = detached_clone(small, &refs).expect("fits");
         let YamlNodeKind::Sequence(items) = &copy.kind else {
             panic!("expected a sequence");

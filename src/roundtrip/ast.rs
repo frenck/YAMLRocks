@@ -82,7 +82,12 @@ pub struct YamlNode {
     /// `?` key); `0` for every other node. Those nodes all sit at
     /// `Span::default()`, so their span cannot tell two of them apart, and a
     /// path step needs that to stay on the key node it was made from (see
-    /// [`origin`](Self::origin)). A clone keeps it. The emitter never reads it.
+    /// [`origin`](Self::origin)). A clone keeps it. Being nonzero is what
+    /// tells the emitter a collection was added by an edit.
+    ///
+    /// A node that replaces a sequence item takes over that item's
+    /// [`item_id`](Self::item_id) as its serial, so a path step to the item
+    /// stays on it.
     pub serial: u64,
     /// What of the source text this node still holds after an edit, so it
     /// can be written into a copy of that source. Any change to this node
@@ -214,6 +219,19 @@ pub struct NodeOrigin {
     serial: u64,
 }
 
+/// Which item of its sequence a node is, as a path step tells it apart from
+/// the other items there (see [`YamlNode::item_id`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemId(u64);
+
+/// The bit that marks an [`ItemId`] made from a source position. Serials count
+/// up from one and never get near it.
+const LOADED_ITEM: u64 = 1 << 63;
+
+/// How many low bits of a loaded [`ItemId`] hold the node's byte offset. The
+/// bits above them, up to [`LOADED_ITEM`], hold its file.
+const ITEM_OFFSET_BITS: u32 = 40;
+
 /// The last serial handed out. Process-wide rather than per document: the
 /// nodes an edit creates are made before they reach a document, and a number
 /// unique across all documents is unique within each.
@@ -260,6 +278,39 @@ impl YamlNode {
             span: self.span,
             serial: self.serial,
         }
+    }
+
+    /// Which item of its sequence this node is: its serial when it has one,
+    /// else where it starts in the source.
+    ///
+    /// Two loaded items of one sequence never start at the same byte of the
+    /// same file, and serials are unique, so this tells every item of a
+    /// sequence apart. The position is packed in above every serial, keeping
+    /// the two kinds apart too. It only wraps around in a file past a
+    /// terabyte, or past millions of included files.
+    ///
+    /// A loaded node keeps a serial of zero, which the emitter relies on (see
+    /// [`serial`](Self::serial)), so its identity is derived here rather than
+    /// stored at compose time, which keeps loading free of any extra work.
+    pub fn item_id(&self) -> ItemId {
+        if self.serial != 0 {
+            return ItemId(self.serial);
+        }
+
+        let file_mask = (1u64 << (63 - ITEM_OFFSET_BITS)) - 1;
+        let offset_mask = (1u64 << ITEM_OFFSET_BITS) - 1;
+        let file = (u64::from(self.span.file_id) & file_mask) << ITEM_OFFSET_BITS;
+        let offset = self.span.offset as u64 & offset_mask;
+        ItemId(LOADED_ITEM | file | offset)
+    }
+
+    /// Make this node, an edit's replacement for a sequence item, the item
+    /// `id` names, so a path step to the item it replaces lands on it.
+    ///
+    /// The identity goes into the serial, which an edit's node has nonzero
+    /// already and keeps nonzero, so the emitter still treats it as new.
+    pub fn take_over_item_id(&mut self, id: ItemId) {
+        self.serial = id.0;
     }
 
     pub fn with_anchor(mut self, anchor: Option<String>) -> Self {
@@ -1423,6 +1474,40 @@ mod tests {
         let mut node = YamlNode::new(YamlNodeKind::Null, span());
         node.mark_modified();
         assert!(node.comments.modified);
+    }
+
+    /// Loaded items are told apart by file and offset, an edit's by serial,
+    /// and the two kinds never meet.
+    #[test]
+    fn item_ids_tell_items_apart() {
+        let at = |file_id, offset| {
+            YamlNode::new(YamlNodeKind::Null, Span::new(file_id, 1, 1, offset)).item_id()
+        };
+        assert_eq!(at(0, 4), at(0, 4));
+        assert_ne!(at(0, 4), at(0, 5));
+        assert_ne!(at(0, 4), at(1, 4));
+
+        let created = YamlNode::new(YamlNodeKind::Null, Span::default()).with_fresh_serial();
+        let other = YamlNode::new(YamlNodeKind::Null, Span::default()).with_fresh_serial();
+        assert_ne!(created.item_id(), other.item_id());
+        assert_ne!(created.item_id(), at(0, 0));
+    }
+
+    /// A replacement answers to the identity of the item it replaced, loaded
+    /// or not, and stays a node the emitter treats as new.
+    #[test]
+    fn a_replacement_takes_over_the_item_id() {
+        let loaded = YamlNode::new(YamlNodeKind::Null, Span::new(0, 3, 5, 20));
+        let mut replacement =
+            YamlNode::new(YamlNodeKind::Null, Span::default()).with_fresh_serial();
+        replacement.take_over_item_id(loaded.item_id());
+        assert_eq!(replacement.item_id(), loaded.item_id());
+        assert_ne!(replacement.serial, 0);
+        assert_eq!(replacement.span, Span::default());
+
+        let mut again = YamlNode::new(YamlNodeKind::Null, Span::default()).with_fresh_serial();
+        again.take_over_item_id(replacement.item_id());
+        assert_eq!(again.item_id(), loaded.item_id());
     }
 
     /// A document holds one node per value, so the node's size is the memory

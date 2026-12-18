@@ -1026,6 +1026,50 @@ def test_a_view_below_a_detached_alias_goes_stale():
     assert doc.to_dict() == {"a": {"x": {"y": 1}}, "b": {"x": {"y": 5}}}
 
 
+def test_a_view_of_an_item_follows_it_past_an_earlier_delete():
+    """A view of a sequence item reads and writes that item once an earlier one is deleted."""
+    doc = yamlrocks.loads(b"s:\n  - k: 1\n  - k: 2\n  - k: 3\n", option=RT)
+    view = doc["s"][1]
+    del doc["s"][0]
+
+    assert view["k"] == 2
+    view["k"] = 20
+    assert doc.to_yaml() == b"s:\n  - k: 20\n  - k: 3\n"
+
+
+def test_a_view_of_a_deleted_item_goes_stale():
+    """A view of a deleted item is stale, even with another item now at its index."""
+    doc = yamlrocks.loads(b"s:\n  - k: 1\n  - k: 2\n  - k: 3\n", option=RT)
+    view = doc["s"][1]
+    del doc["s"][1]
+
+    with pytest.raises(KeyError, match="stale view"):
+        view["k"]
+    with pytest.raises(KeyError, match="stale view"):
+        view["k"] = 5
+    assert doc.to_dict() == {"s": [{"k": 1}, {"k": 3}]}
+
+
+def test_a_view_of_an_item_stays_on_its_replacement():
+    """Assigning a sequence item keeps a view of it on the new value."""
+    doc = yamlrocks.loads(b"s:\n  - k: 1\n  - k: 2\n", option=RT)
+    view = doc["s"][1]
+    doc["s"][1] = {"k": "new"}
+    del doc["s"][0]
+
+    assert view["k"] == "new"
+
+
+def test_a_view_through_an_alias_follows_its_item():
+    """A view of an item reached through an alias follows the item in the definition."""
+    doc = yamlrocks.loads(b"a: &a [{n: 1}, {n: 2}]\nb: *a\n", option=RT)
+    view = doc["b"][1]
+    del doc["a"][0]
+
+    assert view["n"] == 2
+    assert view.node["n"].value == 2
+
+
 def test_a_view_at_a_detached_alias_reads_the_copy():
     """A view of the alias itself follows its path again, to the copy."""
     doc = yamlrocks.loads("a: &a {x: 1}\nb: *a\n", option=RT)

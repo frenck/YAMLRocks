@@ -631,7 +631,10 @@ raises the same way, while assigning a merged key itself adds an override to
 the mapping. A view follows its path again on every read, so one taken below an
 alias never reads the definition once the alias is detached: it reads the copy
 where its path still leads there, and raises `KeyError` (`stale view`) where it
-does not.
+does not. A view of a sequence item follows that item when an earlier one is
+deleted, keeps reading it once the item is assigned, and goes stale once the
+item itself is deleted. A `YAMLRocksNode` cursor does the same, raising
+`KeyError` (`stale node`).
 
 ```python
 import yamlrocks

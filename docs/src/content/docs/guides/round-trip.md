@@ -401,6 +401,27 @@ raises `IndexError`:
 del doc["server"]["missing"]
 ```
 
+A view or node cursor on a sequence item stays on that item. Deleting an
+earlier item moves it up, and the handle follows it there; assigning the item
+keeps the handle on the new value. Once the item itself is deleted, the handle
+raises `KeyError` (`stale view`, or `stale node` for a cursor), even when
+another item now sits at its old index:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"hosts:\n  - alpha\n  - beta  # primary\n  - gamma\n",
+    option=yamlrocks.OPT_ROUND_TRIP,
+)
+beta = doc.node["hosts"][1]
+
+del doc["hosts"][0]
+
+print(beta.value, beta.comment)
+# beta primary
+```
+
 ## Walking the tree
 
 `walk()` flattens the whole document into a list of `(path, value)` pairs, where

@@ -407,6 +407,63 @@ def test_valid_case_survives_a_deleted_entry(case_id):
         )
 
 
+#: Where an item goes, given the length of the list, and what it is: plain
+#: text, quoted text, and a collection.
+INSERTS = [
+    (lambda length: length, 5),
+    (lambda length: 0, "x: y"),
+    (lambda length: length // 2, {"k": [None, [1]]}),
+]
+
+
+@pytest.mark.parametrize("case_id", VALID_IDS)
+def test_valid_case_survives_an_added_item(case_id):
+    """An item added to any list reads back where it went, as the tree renders it.
+
+    The item is written into a copy of the source, so each odd layout in the
+    suite is a place where it could end up in another list, or change the
+    items around it.
+    """
+    inp = case_bytes(case_id)
+
+    def load() -> list[yamlrocks.YAMLRocksDocument]:
+        """The stream as one document, and each of its documents on its own."""
+        option = yamlrocks.OPT_ROUND_TRIP
+        return [
+            yamlrocks.loads(inp, option=option),
+            *yamlrocks.loads_all(inp, option=option),
+        ]
+
+    # Every list holds a value `walk()` gives, or is an empty one it gives.
+    lists = dict.fromkeys(
+        (at, path[:end])
+        for at, doc in enumerate(load())
+        for path, _ in doc.walk()
+        for end in range(len(path) + 1)
+        if isinstance(edits.node_at(doc, path[:end]).value, list)
+    )
+    for (at, path), (position, value) in itertools.product(lists, INSERTS):
+        doc = load()[at]
+        before = yamlrocks.loads_all(doc.to_yaml())[0]
+        expected = before
+        for step in path:
+            expected = expected[step]
+        index = position(len(expected))
+        expected.insert(index, value)
+        try:
+            edits.container_at(doc, path).insert(index, value)
+        except ValueError:
+            # A list reached through an alias.
+            continue
+
+        output, from_tree = doc.to_yaml(), reemit.emit_from_tree(doc)
+        message = f"{case_id}: {value!r} inserted at {path} {index} wrote {output!r}"
+        assert reemit.data_of(output) == reemit.data_of(from_tree), message
+        assert yamlrocks.loads_all(output)[0] == before, message
+        if b"\r" not in inp:
+            assert b"\r" not in output, message
+
+
 @pytest.mark.parametrize("newline", [b"\r\n", b"\r"], ids=["crlf", "cr"])
 @pytest.mark.parametrize("case_id", VALID_IDS)
 def test_valid_case_keeps_its_line_endings_through_each_edit(case_id, newline):

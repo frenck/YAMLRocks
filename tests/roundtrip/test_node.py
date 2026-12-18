@@ -1619,6 +1619,63 @@ def test_a_cursor_on_an_item_follows_it_in_a_later_document():
     assert doc.to_yaml() == b"- a\n- b\n---\n- Q\n- r\n"
 
 
+def test_handles_on_items_follow_them_past_an_insert_in_front():
+    """Cursors and views on items still read their own item after `insert(0, x)`."""
+    doc = load(b"s:\n  - a\n  - b  # bee\n  - k: 1\n")
+    cursors = [doc.node["s"][index] for index in range(3)]
+    view = doc["s"][2]
+    doc["s"].insert(0, "new")
+    doc["s"].insert(2, "mid")
+
+    assert [cursor.value for cursor in cursors] == ["a", "b", {"k": 1}]
+    assert cursors[1].comment == "bee"
+    assert view["k"] == 1
+    cursors[0].value = "A"
+    view["k"] = 2
+    assert doc.to_yaml() == b"s:\n  - new\n  - A\n  - mid\n  - b  # bee\n  - k: 2\n"
+
+
+def test_a_handle_on_a_new_item_follows_it():
+    """A cursor on an appended item reads it, wherever later edits move it."""
+    doc = load(b"s:\n  - a\n")
+    doc["s"].append({"k": 1})
+    cursor = doc.node["s"][1]
+    view = doc["s"][1]
+    doc["s"].insert(0, "first")
+    del doc["s"][1]
+
+    assert cursor.value == {"k": 1}
+    view["k"] = 2
+    cursor["k"].comment = "new"
+    assert doc.to_yaml() == b"s:\n  - first\n  - k: 2 # new\n"
+
+
+@pytest.mark.parametrize("index", [0, 1, -1])
+def test_a_handle_on_a_popped_item_goes_stale(index):
+    """`pop` takes the item from under every handle on it; the others stay."""
+    doc = load(b"s:\n  - a\n  - b\n")
+    cursors = [doc.node["s"][0], doc.node["s"][1]]
+    popped = cursors[index].value
+    assert doc["s"].pop(index) == popped
+
+    with pytest.raises(KeyError, match="stale node"):
+        _ = cursors[index].value
+    other = cursors[1 if index == 0 else 0]
+    assert other.value == ("b" if index == 0 else "a")
+
+
+def test_a_handle_on_a_popped_new_item_goes_stale():
+    """An item an edit added goes stale once popped, as a loaded one does."""
+    doc = load(b"s:\n  - a\n")
+    doc["s"].append("b")
+    cursor = doc.node["s"][1]
+    assert doc["s"].pop() == "b"
+
+    with pytest.raises(KeyError, match="stale node"):
+        _ = cursor.value
+    assert doc.to_yaml() == b"s:\n  - a\n"
+
+
 def test_a_cursor_reads_a_merged_literal_merge_string_and_refuses_to_write_it():
     """A cursor and `locate()` reach the merged `"<<"` literal, read only, like any merged key."""
     doc = load(b"base: &b {'<<': literal, x: 1}\nm: {<<: *b}\n")

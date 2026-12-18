@@ -1411,6 +1411,7 @@ impl DirectoryTarget {
             path: self.path,
             members,
             change: None,
+            added_items: 0,
         };
 
         let mut node = YamlNode::new(content, directive.span);

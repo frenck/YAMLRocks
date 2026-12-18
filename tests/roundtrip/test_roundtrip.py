@@ -1701,3 +1701,262 @@ def test_an_index_out_of_range_raises_index_error(index: int):
     with pytest.raises(IndexError):
         del doc["l"][index]
     assert doc["l"].get(index) is None
+
+
+# -- Growing and shrinking a sequence ---------------------------------------------
+
+
+def test_append_insert_and_extend_work_like_a_list():
+    """`append`, `insert` and `extend` change a sequence as they change a list."""
+    doc = yamlrocks.loads("l:\n  - a\n  - b\n", option=RT)
+    expected = ["a", "b"]
+    for target in (doc["l"], expected):
+        target.append({"k": [1]})
+        target.insert(1, "c")
+        target.extend(iter(["d", 2]))
+        target.insert(-1, "e")
+
+    assert doc.to_dict() == {"l": expected}
+    assert yamlrocks.loads(doc.to_yaml()) == {"l": expected}
+
+
+@pytest.mark.parametrize("index", [-(10**30), -10, -3, -1, 0, 2, 3, 10, 10**30])
+def test_insert_clamps_its_index_like_a_list(index: int):
+    """An index past either end inserts at that end, as `list.insert` does."""
+    doc = yamlrocks.loads("l:\n  - a\n  - b\n", option=RT)
+    expected = ["a", "b"]
+    doc["l"].insert(index, "n")
+    # A list raises OverflowError past what fits in a C index; this clamps.
+    expected.insert(max(-10, min(index, 10)), "n")
+    assert doc.to_dict() == {"l": expected}
+    assert yamlrocks.loads(doc.to_yaml()) == {"l": expected}
+
+
+@pytest.mark.parametrize("index", [None, 0, 1, -1, -3, True])
+def test_pop_removes_and_returns_the_item(index: int | None):
+    """`pop()` takes the last item, `pop(i)` the one at `i`, and returns it as data."""
+    doc = yamlrocks.loads("l:\n  - a\n  - {k: [1, 2]}\n  - 3\n", option=RT)
+    expected: list = ["a", {"k": [1, 2]}, 3]
+    if index is None:
+        assert doc["l"].pop() == expected.pop()
+    else:
+        assert doc["l"].pop(index) == expected.pop(index)
+    assert doc.to_dict() == {"l": expected}
+    assert yamlrocks.loads(doc.to_yaml()) == {"l": expected}
+
+
+def test_pop_returns_plain_data():
+    """A popped collection is a plain `dict` or `list`, the value an alias points at."""
+    doc = yamlrocks.loads("b: &x {k: [1]}\nl:\n  - *x\n  - [1, 2]\n", option=RT)
+    assert type(doc["l"].pop()) is list
+    popped = doc["l"].pop()
+    assert popped == {"k": [1]}
+    assert type(popped) is dict
+    assert doc.to_dict() == {"b": {"k": [1]}, "l": []}
+
+
+def test_pop_from_an_empty_sequence_raises_index_error():
+    """`pop()` on an empty sequence raises the `IndexError` a list raises."""
+    doc = yamlrocks.loads("l: []\n", option=RT)
+    with pytest.raises(IndexError, match="pop from empty list"):
+        doc["l"].pop()
+
+
+@pytest.mark.parametrize("index", [3, -4, 10**30, -(10**30)])
+def test_pop_out_of_range_raises_index_error(index: int):
+    """`pop(i)` past either end raises `IndexError` and changes nothing."""
+    doc = yamlrocks.loads("l: [a, b, c]\n", option=RT)
+    with pytest.raises(IndexError, match="pop index out of range"):
+        doc["l"].pop(index)
+    assert doc.to_yaml() == b"l: [a, b, c]\n"
+
+
+@pytest.mark.parametrize("on_document", [False, True], ids=["view", "document"])
+def test_pop_with_none_raises_type_error(on_document: bool):
+    """`pop(None)` raises `TypeError`, as for a list, and leaves the items alone."""
+    doc = yamlrocks.loads("- a\n- b\n" if on_document else "l: [a, b]\n", option=RT)
+    target = doc if on_document else doc["l"]
+    with pytest.raises(TypeError, match="'NoneType' object cannot be interpreted"):
+        target.pop(None)
+    with pytest.raises(TypeError, match="at most 1 argument"):
+        target.pop(0, 1)
+    assert list(target) == ["a", "b"]
+
+
+def test_setting_one_past_the_end_still_raises_index_error():
+    """`s[len(s)] = x` stays an `IndexError`; `append` is the way to grow."""
+    doc = yamlrocks.loads("l: [a]\n", option=RT)
+    with pytest.raises(IndexError):
+        doc["l"][1] = "b"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda seq: seq.pop("1"),
+        lambda seq: seq.pop(1.0),
+        lambda seq: seq.insert("1", "x"),
+        lambda seq: seq.insert(1.5, "x"),
+    ],
+    ids=["pop-str", "pop-float", "insert-str", "insert-float"],
+)
+def test_an_index_that_is_no_integer_raises_type_error(call):
+    """An index must be an integer, as for a list."""
+    doc = yamlrocks.loads("l: [a, b]\n", option=RT)
+    with pytest.raises(TypeError, match="cannot be interpreted as an integer"):
+        call(doc["l"])
+    assert doc.to_dict() == {"l": ["a", "b"]}
+
+
+def test_an_index_with_dunder_index_is_accepted():
+    """Anything with `__index__` serves as an index, as for a list."""
+
+    class Two:
+        def __index__(self) -> int:
+            return 2
+
+    doc = yamlrocks.loads("l: [a, b, c]\n", option=RT)
+    assert doc["l"].pop(Two()) == "c"
+    doc["l"].insert(Two(), "z")
+    assert doc.to_dict() == {"l": ["a", "b", "z"]}
+
+
+def test_extend_converts_every_value_before_adding_any():
+    """`extend` with a value it cannot convert raises and adds nothing."""
+    doc = yamlrocks.loads("l:\n  - a\n", option=RT)
+    with pytest.raises(TypeError, match="cannot convert"):
+        doc["l"].extend(["b", object()])
+    with pytest.raises(TypeError, match="not iterable"):
+        doc["l"].extend(5)
+    assert doc.to_yaml() == b"l:\n  - a\n"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda view: view.append(1),
+        lambda view: view.insert(0, 1),
+        lambda view: view.extend([1]),
+        lambda view: view.pop(),
+    ],
+    ids=["append", "insert", "extend", "pop"],
+)
+def test_list_methods_on_a_mapping_raise_type_error(call):
+    """The list methods are for sequences; on a mapping they raise `TypeError`."""
+    doc = yamlrocks.loads("m: {x: 1}\n", option=RT)
+    with pytest.raises(TypeError, match=r"\(\) needs a sequence, not a mapping"):
+        call(doc["m"])
+    with pytest.raises(TypeError, match=r"\(\) needs a sequence, not a mapping"):
+        call(doc)
+    assert doc.to_yaml() == b"m: {x: 1}\n"
+
+
+def test_list_methods_on_a_stream_raise_type_error():
+    """A document of several documents is no sequence: index one first."""
+    doc = yamlrocks.loads("a: 1\n---\n- b\n", option=RT)
+    with pytest.raises(TypeError, match="only available on a single sequence"):
+        doc.append(1)
+    with pytest.raises(TypeError, match="only available on a single sequence"):
+        doc.pop()
+    doc[1].append("c")
+    assert doc.to_yaml() == b"a: 1\n---\n- b\n- c\n"
+
+
+def test_list_methods_on_a_document_that_is_a_sequence():
+    """A document whose root is a sequence grows and shrinks like a view of one."""
+    doc = yamlrocks.loads("- a\n", option=RT)
+    doc.append("b")
+    doc.insert(0, "z")
+    doc.extend(["c"])
+    assert doc.pop(0) == "z"
+    assert doc.to_dict() == ["a", "b", "c"]
+    assert doc.to_yaml() == b"- a\n- b\n- c\n"
+
+
+def test_a_value_is_converted_as_for_an_assignment():
+    """A new item is converted, or refused, as `view[i] = x` converts it."""
+    values = [None, True, 1.5, "yes", "", [1], {"k": [1, {"n": None}]}, (1, 2)]
+    for value in values:
+        assigned = yamlrocks.loads("l: [0]\n", option=RT)
+        appended = yamlrocks.loads("l: []\n", option=RT)
+        try:
+            assigned["l"][0] = value
+        except TypeError:
+            with pytest.raises(TypeError):
+                appended["l"].append(value)
+            continue
+        appended["l"].append(value)
+        assert appended.to_dict() == assigned.to_dict()
+
+
+def test_appending_through_an_alias_is_refused():
+    """A list reached through an alias is edited at its anchor, not here."""
+    doc = yamlrocks.loads("b: &x [1]\nc: *x\n", option=RT)
+    with pytest.raises(ValueError, match="cannot write through the alias"):
+        doc["c"].append(2)
+    doc["b"].append(2)
+    assert doc.to_dict() == {"b": [1, 2], "c": [1, 2]}
+
+
+def test_popping_an_anchor_an_alias_still_uses_is_refused():
+    """`pop` refuses an item whose anchor an alias elsewhere still needs."""
+    doc = yamlrocks.loads("l:\n  - &y v\nr: *y\n", option=RT)
+    with pytest.raises(ValueError, match="would remove anchor '&y'"):
+        doc["l"].pop()
+    assert doc.to_dict() == {"l": ["v"], "r": "v"}
+
+
+# -- How deep a new value may nest ------------------------------------------------
+
+
+def _nested(depth: int) -> object:
+    """A scalar inside `depth` lists."""
+    value: object = 0
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "deepest"),
+    [
+        pytest.param(b"- a\n", lambda doc, value: doc.append(value), 998, id="append"),
+        pytest.param(
+            b"- a\n", lambda doc, value: doc.insert(0, value), 998, id="insert"
+        ),
+        pytest.param(
+            b"a:\n  b:\n    - x\n",
+            lambda doc, value: doc["a"]["b"].extend([value]),
+            996,
+            id="extend-nested",
+        ),
+        pytest.param(
+            b"a: 1\n",
+            lambda doc, value: doc.__setitem__("a", value),
+            998,
+            id="assigned",
+        ),
+        pytest.param(
+            b"a: 1\n",
+            lambda doc, value: doc.__setitem__("n", value),
+            998,
+            id="new-key",
+        ),
+        pytest.param(
+            b"a:\n  b:\n    - x\n",
+            lambda doc, value: doc["a"]["b"].__setitem__(0, value),
+            996,
+            id="assigned-item",
+        ),
+    ],
+)
+def test_a_new_value_nests_no_deeper_than_reads_back(source, edit, deepest):
+    """The deepest value that fits reloads; one level more raises and changes nothing."""
+    doc = yamlrocks.loads(source, option=RT)
+    edit(doc, _nested(deepest))
+    yamlrocks.loads(doc.to_yaml())
+
+    doc = yamlrocks.loads(source, option=RT)
+    with pytest.raises(ValueError, match=r"maximum nesting depth \(1000\)"):
+        edit(doc, _nested(deepest + 1))
+    assert doc.to_yaml() == source

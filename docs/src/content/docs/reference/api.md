@@ -515,6 +515,10 @@ to serialize.
 | `__delitem__(key)`        | Delete a mapping key or sequence item; raises `KeyError`/`IndexError` if absent.                        |
 | `__contains__(key)`       | Membership test.                                                                                        |
 | `get(key, default=None)`  | Read with a fallback.                                                                                   |
+| `append(value)`           | Add an item to the end of a sequence document.                                                          |
+| `insert(index, value)`    | Add an item before `index`, as `list.insert` does: an index past either end inserts at that end.        |
+| `extend(values)`          | Append every value of an iterable; nothing is added when one of them cannot be converted.               |
+| `pop(index=-1)`           | Remove an item (the last by default) and return it as plain data; raises `IndexError` like `list.pop`.  |
 | `keys()`                  | List of top-level keys.                                                                                 |
 | `values()`                | List of top-level values, as `[]` reads them.                                                           |
 | `items()`                 | List of top-level `(key, value)` pairs.                                                                 |
@@ -635,6 +639,20 @@ does not. A view of a sequence item follows that item when an earlier one is
 deleted, keeps reading it once the item is assigned, and goes stale once the
 item itself is deleted. A `YAMLRocksNode` cursor does the same, raising
 `KeyError` (`stale node`).
+
+A sequence view, and a document whose root is a sequence, grows and shrinks
+like a `list`: `append(value)`, `insert(index, value)`, `extend(values)`, and
+`pop(index=-1)`. A new value is converted the way `view[i] = value` converts
+it, and `pop` returns the removed item as plain data, the way `unwrap()` would.
+Assigning one past the end (`view[len(view)] = value`) stays an `IndexError`.
+A value that would nest deeper than the maximum nesting depth (1000) where it
+is written raises `ValueError`, on assignment as well, and changes nothing: the
+document could not be read back otherwise.
+On a mapping, or on a stream of several documents, these methods raise
+`TypeError`. A handle on an item follows it when items are added in front of
+it, and goes stale once `pop` removes it. See
+[Adding and removing list items](/guides/round-trip/#adding-and-removing-list-items)
+for how the new items are written.
 
 ```python
 import yamlrocks

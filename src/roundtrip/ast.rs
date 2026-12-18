@@ -110,8 +110,10 @@ pub enum SourcePlace {
         /// The entries that went, in source order.
         removed: RemovedEntries,
     },
-    /// The key of an entry an edit added to a mapping, which has no text in
-    /// the source to write it over: it is written below the entry before it.
+    /// The key of an entry an edit added to a mapping, or an item an edit
+    /// added to a sequence, which has no text in the source to write it
+    /// over: it is written below the entry before it, or for a new first
+    /// item, above the item after it.
     Added,
     /// A node still as it was loaded, with other comments or another anchor:
     /// only those are written anew, in the place of the ones it was loaded
@@ -129,7 +131,7 @@ pub enum SourcePlace {
 impl SourcePlace {
     /// The source text the node is written over, or for a new comment or
     /// anchor keeps.
-    /// `None` for an added key.
+    /// `None` for an added key or item.
     pub fn text(&self) -> Option<&ReplacedText> {
         match self {
             Self::Replacing(text)
@@ -143,7 +145,9 @@ impl SourcePlace {
 /// An entry deleted from a collection, kept to find its lines in the source.
 #[derive(Debug, Clone)]
 pub struct RemovedEntry {
-    /// Its position among all entries the collection was loaded with.
+    /// Its position among the entries the collection holds and the ones it
+    /// lost, in the order they are written: an item an edit inserted counts
+    /// too.
     pub position: usize,
     /// Its key, in a mapping.
     pub key: Option<YamlNode>,
@@ -157,8 +161,16 @@ impl RemovedEntry {
     fn was_loaded(&self) -> bool {
         match &self.key {
             Some(key) => !key.comments.modified,
-            None => !self.node.comments.modified || self.node.source_place.is_some(),
+            None => {
+                !self.is_added_item()
+                    && (!self.node.comments.modified || self.node.source_place.is_some())
+            }
         }
+    }
+
+    /// Whether it is an item an edit added to a sequence.
+    fn is_added_item(&self) -> bool {
+        self.key.is_none() && self.node.is_added()
     }
 }
 
@@ -196,6 +208,18 @@ impl Drop for RemovedEntries {
         let entries = std::mem::take(&mut self.0);
         crate::stack::guard(move || drop(entries));
     }
+}
+
+/// Where the entry at `index` of a collection, counting the entries it holds,
+/// is among those and the entries it lost, `removed`, in source order.
+fn position_among_removed(index: usize, removed: &[RemovedEntry]) -> usize {
+    let mut position = index;
+    for gone in removed {
+        if gone.position <= position {
+            position += 1;
+        }
+    }
+    position
 }
 
 /// The source text of a node, as an edit found it.
@@ -350,9 +374,21 @@ impl YamlNode {
     }
 
     /// Mark this node as modified (for diff-based emission).
+    ///
+    /// Whatever source text it had no longer holds. A node an edit added
+    /// keeps that mark: it has no text either way, and the mark is what lets
+    /// its collection write it into the source, or forget it again.
     pub fn mark_modified(&mut self) {
         self.comments.modified = true;
-        self.source_place = None;
+        if !self.is_added() {
+            self.source_place = None;
+        }
+    }
+
+    /// Whether an edit added this node to its collection: the key of a new
+    /// entry, or a new item (see [`SourcePlace::Added`]).
+    pub fn is_added(&self) -> bool {
+        matches!(self.source_place.as_deref(), Some(SourcePlace::Added))
     }
 
     /// Mark this collection modified by the deletion of `removed`, whose
@@ -365,6 +401,18 @@ impl YamlNode {
         unedited: Option<ReplacedText>,
         mut removed: Vec<RemovedEntry>,
     ) {
+        // An item an edit added was never in the source: without it, the
+        // collection is what it was before it came.
+        if !removed.is_empty() && removed.iter().all(RemovedEntry::is_added_item) {
+            // The last first, so the positions of the others still hold.
+            let mut positions: Vec<usize> = removed.iter().map(|entry| entry.position).collect();
+            positions.sort_unstable_by(|a, b| b.cmp(a));
+            for position in positions {
+                self.forget_entry(position);
+            }
+            return;
+        }
+
         self.comments.modified = true;
 
         // An entry an edit added has no lines to take out, so the source can
@@ -415,6 +463,39 @@ impl YamlNode {
         }
         earlier.append(&mut removed);
         earlier.sort_by_key(|entry| entry.position);
+    }
+
+    /// Count an item an edit inserted at `index` among the entries this
+    /// collection lost, as written in front of the item that was at `index`
+    /// and behind those lost before that one.
+    pub fn note_item_inserted(&mut self, index: usize) {
+        let Some(SourcePlace::WithoutEntries { removed, .. }) = self.source_place.as_deref_mut()
+        else {
+            return;
+        };
+
+        let position = position_among_removed(index, removed);
+        for gone in removed.iter_mut() {
+            if gone.position >= position {
+                gone.position += 1;
+            }
+        }
+    }
+
+    /// Stop counting the entry at `index` among the entries this collection
+    /// lost: an item an edit added, which goes without a trace.
+    fn forget_entry(&mut self, index: usize) {
+        let Some(SourcePlace::WithoutEntries { removed, .. }) = self.source_place.as_deref_mut()
+        else {
+            return;
+        };
+
+        let position = position_among_removed(index, removed);
+        for gone in removed.iter_mut() {
+            if gone.position > position {
+                gone.position -= 1;
+            }
+        }
     }
 
     /// The source text a value taking the place of this one is written over.
@@ -1204,8 +1285,12 @@ pub struct IncludedDirectory {
     /// The files that were read, in the order their entries appear.
     pub members: Vec<DirectoryMember>,
     /// The first edit that cannot be written back to one of the files, when
-    /// there was one.
+    /// there was one. See [`change`](Self::change) for what holds now.
     pub change: Option<DirectoryChange>,
+    /// How many items an edit added to the content, a sequence, are still
+    /// in it. None of the files holds them, but each can be taken out again,
+    /// so they are counted rather than recorded in [`change`](Self::change).
+    pub added_items: usize,
 }
 
 impl IncludedDirectory {
@@ -1214,10 +1299,67 @@ impl IncludedDirectory {
         self.members.iter().map(DirectoryMember::entry_count).sum()
     }
 
+    /// The edit that keeps the content from being written back to the
+    /// files, if there is one: the first recorded, or an added item that is
+    /// still there.
+    pub fn change(&self) -> Option<DirectoryChange> {
+        self.change
+            .or((self.added_items > 0).then_some(DirectoryChange::Added))
+    }
+
+    /// Whether the entries of `content`, the directory's content, still line
+    /// up with the files, leaving out the items an edit added: they are in
+    /// none of the files, and can be taken out again. A removed entry is
+    /// taken off its document, so the rest still line up; a key an edit
+    /// added, or new content, leaves nothing to go by.
+    pub fn lines_up_with(&self, content: &YamlNode) -> bool {
+        if !matches!(self.change, None | Some(DirectoryChange::Removed)) {
+            return false;
+        }
+        let in_files = match &content.kind {
+            YamlNodeKind::Mapping(pairs) => pairs.len(),
+            YamlNodeKind::Sequence(items) => items.iter().filter(|item| !item.is_added()).count(),
+            _ => return false,
+        };
+        in_files == self.entry_count()
+    }
+
+    /// Where the entry at `position` of `content`, the directory's content,
+    /// is among the entries the files hold. `None` for an item an edit added,
+    /// or when the entries no longer line up with the files (see
+    /// [`lines_up_with`](Self::lines_up_with)).
+    pub fn file_position(&self, content: &YamlNode, position: usize) -> Option<usize> {
+        if !self.lines_up_with(content) {
+            return None;
+        }
+        match &content.kind {
+            YamlNodeKind::Sequence(items) => {
+                if items.get(position)?.is_added() {
+                    return None;
+                }
+                let added_before = items[..position].iter().filter(|item| item.is_added());
+                Some(position - added_before.count())
+            }
+            _ => Some(position),
+        }
+    }
+
     /// Note that an entry was added to the directory's content. No file holds
     /// it, so the content can no longer be written back.
     pub fn note_added(&mut self) {
         self.change.get_or_insert(DirectoryChange::Added);
+    }
+
+    /// Note that `count` items were added to the directory's content, a
+    /// sequence. Until they are taken out again, no file holds them.
+    pub fn note_items_added(&mut self, count: usize) {
+        self.added_items += count;
+    }
+
+    /// Note that an item an edit added was taken out of the content again.
+    /// The files never held it, so their entries stay as they are.
+    pub fn note_added_item_removed(&mut self) {
+        self.added_items = self.added_items.saturating_sub(1);
     }
 
     /// Note that the entries at `positions`, in ascending order, were removed
@@ -1362,7 +1504,10 @@ pub enum DirectoryChange {
 
 #[cfg(test)]
 mod tests {
-    use super::{Comments, HeadComment, NodeStyle, YamlNode, YamlNodeKind};
+    use super::{
+        Comments, HeadComment, NodeStyle, RemovedEntry, ReplacedText, SourcePlace, YamlNode,
+        YamlNodeKind,
+    };
     use crate::scanner::{ScalarStyle, Span};
 
     fn span() -> Span {
@@ -1514,6 +1659,60 @@ mod tests {
     /// cost of the round-trip tree. What only some nodes need lives behind a
     /// box, like the include directive a resolved node came from, or the
     /// files a directory include read.
+    fn scalar(text: &str, offset: usize) -> YamlNode {
+        YamlNode::new(
+            YamlNodeKind::Scalar(text.to_owned(), ScalarStyle::Plain),
+            Span { offset, ..span() },
+        )
+    }
+
+    fn removed_positions(node: &YamlNode) -> Vec<usize> {
+        match node.source_place.as_deref() {
+            Some(SourcePlace::WithoutEntries { removed, .. }) => {
+                removed.iter().map(|entry| entry.position).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_inserted_item_is_counted_among_the_removed_ones() {
+        let mut sequence = YamlNode::new(
+            YamlNodeKind::Sequence(vec![scalar("a", 4), scalar("c", 12)]),
+            span(),
+        );
+        let text = ReplacedText {
+            range: 0..16,
+            is_block_collection: true,
+            keeps_line_breaks: false,
+        };
+        let gone = RemovedEntry {
+            position: 1,
+            key: None,
+            node: scalar("b", 8),
+        };
+        sequence.mark_entries_removed(Some(text), vec![gone]);
+        assert_eq!(removed_positions(&sequence), [1]);
+
+        // At index 1, in front of `c`: behind `b`, which went before `c`.
+        sequence.note_item_inserted(1);
+        assert_eq!(removed_positions(&sequence), [1]);
+        // At index 0, in front of `a`: `b` is a place further on.
+        sequence.note_item_inserted(0);
+        assert_eq!(removed_positions(&sequence), [2]);
+
+        // Gone again, the first new item takes no place anymore.
+        let mut added = scalar("n", 0);
+        added.source_place = Some(Box::new(SourcePlace::Added));
+        let new_item = RemovedEntry {
+            position: 0,
+            key: None,
+            node: added,
+        };
+        sequence.mark_entries_removed(None, vec![new_item]);
+        assert_eq!(removed_positions(&sequence), [1]);
+    }
+
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn a_node_stays_its_size() {

@@ -2288,3 +2288,16 @@ def test_a_merge_key_text_that_equals_nothing_names_the_merge_key():
     doc["m"][_NeverEqualText("<<")] = 9
     assert doc.to_dict() == {"base": {"x": 1}, "m": {"<<": 9, "a": 1}}
     assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_merge_key_text_that_equals_nothing_overrides_a_merged_literal():
+    """Where a merge brings in a literal `<<`, a never-equal `<<` overrides it too."""
+    source = "base: &b {'<<': literal, x: 1}\nm:\n  <<: *b\n  a: 1\n"
+    for edit in (
+        lambda m: m.insert(_NeverEqualText("<<"), 9, after="a"),
+        lambda m: m.__setitem__(_NeverEqualText("<<"), 9),
+    ):
+        doc = yamlrocks.loads(source, option=RT)
+        edit(doc["m"])
+        assert doc["m"].to_dict() == {"<<": 9, "x": 1, "a": 1}
+        assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()

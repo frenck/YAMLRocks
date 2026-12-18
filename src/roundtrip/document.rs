@@ -4204,23 +4204,25 @@ fn settle_slot(
 /// The position of the last pair of `pairs` whose key reads as `key`, a key
 /// node an edit made, does in the document. The text `<<` reads as the merge
 /// key of the mapping, as it does when a key is looked up.
-fn last_pair_reading_as(
+fn last_pair_reading_as<'a>(
     key: &YamlNode,
-    pairs: &[(YamlNode, YamlNode)],
+    pairs: &'a [(YamlNode, YamlNode)],
     reading: Reading,
-    anchors: &AnchorMap<'_>,
+    anchors: &AnchorMap<'a>,
 ) -> Option<usize> {
     let identity = KeyId::of(key, reading)?;
-    let names_merge_key = matches!(&key.kind, YamlNodeKind::Scalar(text, _) if text == "<<");
+    // The text `<<` goes the way a lookup of it goes: to a literal `<<` first,
+    // also one a merge brings in, which has no pair here to replace.
+    if matches!(&key.kind, YamlNodeKind::Scalar(text, _) if text == "<<") {
+        return MergeString::of(pairs, reading, anchors).own_position(pairs);
+    }
+
     pairs.iter().rposition(|(key_node, _)| {
         let key_node = match key_node.kind {
             YamlNodeKind::Alias(_) => anchors.definition(key_node),
             _ => Some(key_node),
         };
-        key_node.is_some_and(|key_node| {
-            let is_merge_key = names_merge_key && is_ast_merge_key(key_node, anchors);
-            is_merge_key || identity.matches(key_node, reading)
-        })
+        key_node.is_some_and(|key_node| identity.matches(key_node, reading))
     })
 }
 

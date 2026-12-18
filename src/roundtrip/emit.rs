@@ -2427,8 +2427,10 @@ pub struct UnstorableEdit {
 /// A file whose own content is unmodified re-emits **verbatim** from its
 /// cached original source (`file_sources`, indexed by `file_id`), so an
 /// untouched included file is reproduced byte-for-byte, exactly as the root
-/// document does. A file whose content changed is written as its own text with
-/// the edits in it, and rebuilt from the AST only where they do not fit. This
+/// document does. A file a plain `!include` reads whose content changed is
+/// written as its own text with the edits in it, and rebuilt from the AST only
+/// where they do not fit. A file of an `!include_dir_*` directory rebuilds the
+/// documents that changed and keeps the others as their source text. This
 /// keeps writing back a split configuration from reflowing what the edit never
 /// touched.
 ///

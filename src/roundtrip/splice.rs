@@ -182,13 +182,21 @@ impl<'a> FlowLayout<'a> {
 /// and nothing but a comment after that, and the bracket on a line of its own.
 /// `None` for any other layout.
 fn an_item_to_a_line(source: &str, items: &[FlowItem], close: usize) -> Option<usize> {
-    let indentation = first_line_before(source, items.first()?.start);
-    if !starts_line(source, close) || indentation.bytes().any(|byte| byte != b' ') {
+    // Whether an item starts its line is asked first: that looks no further
+    // back than its indentation, where the line in front of an item of a
+    // list written on one line can be as long as the list.
+    let first = items.first()?;
+    if !starts_line(source, close) || !starts_line(source, first.start) {
+        return None;
+    }
+    let indentation = first_line_before(source, first.start);
+    if indentation.bytes().any(|byte| byte != b' ') {
         return None;
     }
 
     for item in items {
-        if first_line_before(source, item.start) != indentation {
+        if !starts_line(source, item.start) || first_line_before(source, item.start) != indentation
+        {
             return None;
         }
         let tail = match item.comma {
@@ -602,7 +610,10 @@ impl Splicer<'_> {
                 // In front of the item after it, which keeps the separator
                 // in front of it.
                 Some(next) => {
-                    let opens_line = first_line_before(source, next.start).is_empty();
+                    let opens_line = source[..next.start]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|before| matches!(before, '\n' | '\r'));
                     let text = self.flow_item_text(entry, opens_line)?;
                     self.copy_up_to(next.start)?;
                     self.output.extend_from_slice(&text);

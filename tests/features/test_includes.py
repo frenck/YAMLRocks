@@ -3155,6 +3155,30 @@ def test_a_cursor_tells_two_directives_to_one_aliased_secret_apart(tmp_path):
     assert doc.to_yaml() == b"s: [!secret two, !secret one]\n"
 
 
+@pytest.mark.parametrize("secret", ["[a]", "&q [a]\nother: *q"], ids=["plain", "alias"])
+def test_a_cursor_tells_the_items_of_one_secret_merged_twice_apart(tmp_path, secret):
+    """Two directory members that read one secret list each give items of their own."""
+    files = {
+        "root.yaml": "l: !include_dir_merge_list d\n",
+        "d/a.yaml": "!secret items\n",
+        "d/b.yaml": "!secret items\n",
+        "secrets.yaml": f"items: {secret}\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(
+        tmp_path / "root.yaml",
+        option=RT_INC | yamlrocks.OPT_SECRETS,
+        include_dir=tmp_path,
+    )
+    first, second = doc.node["l"][0], doc.node["l"][1]
+
+    del doc["l"][1]
+
+    assert first.value == "a"
+    with pytest.raises(KeyError, match="stale node"):
+        _ = second.value
+
+
 @pytest.mark.parametrize(
     ("root", "edited", "data"),
     [

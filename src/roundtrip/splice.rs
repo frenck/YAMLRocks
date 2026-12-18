@@ -1017,8 +1017,11 @@ impl Splicer<'_> {
             return None;
         }
         self.copy_up_to(at)?;
+        // A byte order mark is no line of its own: the first line starts
+        // right behind it.
+        let opens_output = self.output.is_empty() || self.output == "\u{feff}".as_bytes();
         if ends_without_break
-            && !self.output.is_empty()
+            && !opens_output
             && !self.output.ends_with(b"\n")
             && !self.output.ends_with(b"\r")
         {

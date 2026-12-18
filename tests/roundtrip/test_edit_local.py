@@ -3260,3 +3260,29 @@ def test_an_entry_deleted_below_an_added_kept_text(
     doc = edits.load(b"base: &kept |+\n  kept\n\n" + source)
     edit(doc)
     assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "expected"),
+    [
+        pytest.param(
+            b"\xef\xbb\xbfa: 1",
+            lambda doc: (doc.insert("n", 9, before="a"), doc.__delitem__("a")),
+            b"\xef\xbb\xbfn: 9",
+            id="key",
+        ),
+        pytest.param(
+            b"\xef\xbb\xbf- a",
+            lambda doc: (doc.insert(0, "x"), doc.pop(1)),
+            b"\xef\xbb\xbf- x",
+            id="item",
+        ),
+    ],
+)
+def test_a_new_only_entry_behind_a_byte_order_mark(
+    source: bytes, edit: Callable[[Any], Any], expected: bytes
+) -> None:
+    """A new entry that replaces the only one starts right behind the BOM."""
+    doc = edits.load(source)
+    edit(doc)
+    assert doc.to_yaml() == expected

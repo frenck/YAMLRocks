@@ -2653,3 +2653,30 @@ def test_a_flow_item_added_behind_a_document_marker() -> None:
     doc = edits.load(b"[null ,  &m\n---]\n")
     doc.append(1.5)
     assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("source", "edit"),
+    [
+        pytest.param(b"[ ? ]\n", lambda doc: doc.append("a"), id="explicit-key"),
+        pytest.param(b"[null, a\n ?]\n", lambda doc: doc.append(1), id="last-line"),
+        pytest.param(b"s: ['x', ?]\n", lambda doc: doc["s"].pop(0), id="cut-before"),
+        pytest.param(b"[a, k:]\n", lambda doc: doc.append(1), id="colon"),
+        pytest.param(b"[b, a\n -]\n", lambda doc: doc.append(1), id="dash"),
+    ],
+)
+def test_a_flow_list_with_an_indicator_at_the_edge_of_an_item(
+    source: bytes, edit: Callable[[Any], None]
+) -> None:
+    """An item that reads by what stands next to it still reloads after an edit."""
+    doc = edits.load(source)
+    edit(doc)
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_flow_list_of_pairs_is_edited_in_place() -> None:
+    """A `key: value` item is no reason to rebuild: the source stays around the edit."""
+    doc = edits.load(b"k :  1\ns: [a: 1, {b: 2}]\n")
+    doc["s"].append(9)
+    doc["s"].pop(1)
+    assert doc.to_yaml() == b"k :  1\ns: [a: 1, 9]\n"

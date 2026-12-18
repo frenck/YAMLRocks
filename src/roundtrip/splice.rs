@@ -436,17 +436,19 @@ impl Splicer<'_> {
         let items = self.flow_items(&loaded, inner.clone())?;
         let layout = FlowLayout::of(source, &items, inner.end);
 
-        // A plain `---` or `...` reads as a document marker once it opens a
-        // line in column 0 with a blank or nothing behind it. A cut next to
-        // an item that stays can move one there or take the comma behind it,
-        // and a new item can put a separator that starts with a blank there.
-        let reads_as_marker =
-            |item: &FlowItem| has_marker_line(&source.as_bytes()[item.start..item.end]);
-        let stays_as_marker = loaded
+        // An item that stays can read differently once what stands around it
+        // changes: a `---` that a cut moves to column 0, or a `?` that gets
+        // a blank behind it where the bracket was. A list with such an item
+        // is not written here.
+        let reads_by_its_surroundings = |item: &FlowItem| {
+            let text = &source.as_bytes()[item.start..item.end];
+            has_marker_line(text) || has_indicator_at_an_edge(text)
+        };
+        let stays_fragile = loaded
             .iter()
             .zip(&items)
-            .any(|(entry, item)| !entry.removed && reads_as_marker(item));
-        if stays_as_marker {
+            .any(|(entry, item)| !entry.removed && reads_by_its_surroundings(item));
+        if stays_fragile {
             return None;
         }
 
@@ -2702,6 +2704,29 @@ fn entries_in_source_order<'n>(
         entries.push(entry);
     }
     Some(entries)
+}
+
+/// Whether a line of `text`, the text of a flow sequence item, opens or ends
+/// with a word that is an indicator when a blank, a comma or a bracket comes
+/// next to it: a lone `?`, `-` or `:`, or a last word ending in `:`. An item
+/// without any text counts as well, as only its commas say it is there.
+fn has_indicator_at_an_edge(text: &[u8]) -> bool {
+    let is_indicator = |word: &[u8]| matches!(word, b"?" | b"-" | b":");
+    let mut lines = text
+        .split(|byte| matches!(byte, b'\n' | b'\r'))
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty())
+        .peekable();
+    if lines.peek().is_none() {
+        return true;
+    }
+
+    lines.any(|line| {
+        let mut words = line.split(|byte| matches!(byte, b' ' | b'\t'));
+        let first = words.next().unwrap_or_default();
+        let last = words.next_back().unwrap_or(first);
+        is_indicator(first) || is_indicator(last) || last.ends_with(b":")
+    })
 }
 
 /// Whether a line of `text`, the text of a flow sequence item, opens with

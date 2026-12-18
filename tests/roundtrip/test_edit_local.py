@@ -2621,3 +2621,34 @@ def test_a_flow_item_removed_next_to_a_document_marker(
     doc = edits.load(source)
     doc.pop(index)
     assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_flow_item_removed_below_the_anchor_of_a_document_marker() -> None:
+    """A `---` on the line below its anchor is not left without its comma."""
+    doc = edits.load(b"[\n&x\n---, a\n]\n")
+    doc.pop(1)
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_new_flow_item_that_opens_with_a_document_marker() -> None:
+    """A new item reading `--- word` is quoted where a cut moved it to column 0."""
+    doc = edits.load(b"[\n  &x --- word,\na, b\n]\n")
+    doc.pop(1)
+    doc.insert(1, 0)
+    doc.node[1].make_alias("x")
+    doc.node[1].detach()
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_flow_item_removed_next_to_text_that_only_starts_like_a_marker() -> None:
+    """`---x` is no document marker, so a removal next to it stays in place."""
+    doc = edits.load(b"k :  1\ns: [---x, a, ...y]\n")
+    doc["s"].pop(1)
+    assert doc.to_yaml() == b"k :  1\ns: [---x, ...y]\n"
+
+
+def test_a_flow_item_added_behind_a_document_marker() -> None:
+    """A separator that starts with a blank does not turn `---` into a marker."""
+    doc = edits.load(b"[null ,  &m\n---]\n")
+    doc.append(1.5)
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()

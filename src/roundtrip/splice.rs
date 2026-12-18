@@ -436,18 +436,17 @@ impl Splicer<'_> {
         let items = self.flow_items(&loaded, inner.clone())?;
         let layout = FlowLayout::of(source, &items, inner.end);
 
-        // A plain `---` or `...` reads as a document marker once it stands
-        // alone on a line in column 0. A cut next to one that stays can move
-        // it there, or take the comma that kept it from it.
-        let reads_as_marker = |item: &FlowItem| {
-            let text = &source[item.start..item.end];
-            text.starts_with("---") || text.starts_with("...")
-        };
+        // A plain `---` or `...` reads as a document marker once it opens a
+        // line in column 0 with a blank or nothing behind it. A cut next to
+        // an item that stays can move one there or take the comma behind it,
+        // and a new item can put a separator that starts with a blank there.
+        let reads_as_marker =
+            |item: &FlowItem| has_marker_line(&source.as_bytes()[item.start..item.end]);
         let stays_as_marker = loaded
             .iter()
             .zip(&items)
             .any(|(entry, item)| !entry.removed && reads_as_marker(item));
-        if stays_as_marker && loaded.iter().any(|entry| entry.removed) {
+        if stays_as_marker {
             return None;
         }
 
@@ -681,7 +680,16 @@ impl Splicer<'_> {
             return None;
         }
 
-        let text = emit::emit_flow_item(entry.node, self.null_style, opens_line);
+        // What opens with a document marker is written as if it opens a
+        // line, which quotes it: where the item lands can differ from where
+        // the source had its neighbours, once others were cut.
+        let mut text = emit::emit_flow_item(entry.node, self.null_style, opens_line);
+        if !opens_line && has_marker_line(&text) {
+            text = emit::emit_flow_item(entry.node, self.null_style, true);
+        }
+        if has_marker_line(&text) {
+            return None;
+        }
         (!text.is_empty() && !text.contains(&b'\n') && !text.contains(&b'\r')).then_some(text)
     }
 
@@ -2696,7 +2704,18 @@ fn entries_in_source_order<'n>(
     Some(entries)
 }
 
-/// Where the blanks, line breaks and comments at `offset` end, inside a flow
+/// Whether a line of `text`, the text of a flow sequence item, opens with
+/// `---` or `...` as a word of its own: a document marker, were that line to
+/// start in column 0 with nothing behind the word.
+fn has_marker_line(text: &[u8]) -> bool {
+    text.split(|byte| matches!(byte, b'\n' | b'\r'))
+        .any(|line| {
+            let line = line.trim_ascii_start();
+            let opens_with_marker = line.starts_with(b"---") || line.starts_with(b"...");
+            opens_with_marker && matches!(line.get(3), None | Some(b' ' | b'\t'))
+        })
+}
+
 /// collection, where they can stand between its entries and its commas.
 fn skip_flow_blanks(source: &str, mut offset: usize) -> usize {
     let bytes = source.as_bytes();

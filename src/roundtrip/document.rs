@@ -437,6 +437,50 @@ impl YAMLRocksDocument {
         contains_child(slf.py(), slf, &[], key, stale_view)
     }
 
+    /// Add `value` behind the last item of a sequence document, as
+    /// `list.append` does.
+    fn append(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        read_document(slf)?.single_sequence("append")?;
+        let values = std::slice::from_ref(value);
+        insert_items(slf.py(), slf, &[], "append", None, values, stale_view)
+    }
+
+    /// Add `value` to a sequence document in front of the item at `index`,
+    /// as `list.insert` does.
+    fn insert(
+        slf: &Bound<'_, Self>,
+        index: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        read_document(slf)?.single_sequence("insert")?;
+        let values = std::slice::from_ref(value);
+        insert_items(
+            slf.py(),
+            slf,
+            &[],
+            "insert",
+            Some(index),
+            values,
+            stale_view,
+        )
+    }
+
+    /// Add every value of `values` behind the last item of a sequence
+    /// document, as `list.extend` does.
+    fn extend(slf: &Bound<'_, Self>, values: &Bound<'_, PyAny>) -> PyResult<()> {
+        read_document(slf)?.single_sequence("extend")?;
+        let values = values.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+        insert_items(slf.py(), slf, &[], "extend", None, &values, stale_view)
+    }
+
+    /// Remove the item at `index` (the last by default) from a sequence
+    /// document and return it as plain data, as `list.pop` does.
+    #[pyo3(signature = (index=None))]
+    fn pop(slf: &Bound<'_, Self>, index: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        read_document(slf)?.single_sequence("pop")?;
+        pop_item(slf.py(), slf, &[], index, stale_view)
+    }
+
     /// The value at `key`, or `default` (`None` unless given) when there is no
     /// such entry. Mirrors `dict.get`.
     #[pyo3(signature = (key, default=None))]
@@ -1035,6 +1079,17 @@ impl YAMLRocksDocument {
         )))
     }
 
+    /// Refuse a list method (`method`) on a stream of documents: its items
+    /// are documents, which these do not add or take.
+    fn single_sequence(&self, method: &str) -> PyResult<()> {
+        if self.nodes.len() == 1 {
+            return Ok(());
+        }
+        Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "{method}() is only available on a single sequence document"
+        )))
+    }
+
     /// The serialized bytes of the root document (verbatim when unmodified),
     /// stamped with a `%YAML 1.2` directive when the document was upgraded.
     ///
@@ -1442,6 +1497,66 @@ impl YAMLRocksDocumentView {
 
     fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
         contains_child(py, self.root.bind(py), &self.path, key, stale_view)
+    }
+
+    /// Add `value` behind the last item of a sequence, as `list.append`
+    /// does. It is written into the source, below the last item.
+    fn append(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let values = std::slice::from_ref(value);
+        insert_items(
+            py,
+            self.root.bind(py),
+            &self.path,
+            "append",
+            None,
+            values,
+            stale_view,
+        )
+    }
+
+    /// Add `value` to a sequence in front of the item at `index`, as
+    /// `list.insert` does: a negative index counts from the end, and one
+    /// past either end adds it there.
+    fn insert(
+        &self,
+        py: Python<'_>,
+        index: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let values = std::slice::from_ref(value);
+        let root = self.root.bind(py);
+        insert_items(
+            py,
+            root,
+            &self.path,
+            "insert",
+            Some(index),
+            values,
+            stale_view,
+        )
+    }
+
+    /// Add every value of `values` behind the last item of a sequence, as
+    /// `list.extend` does. All of them are converted first, so one that
+    /// cannot be leaves the sequence as it was.
+    fn extend(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<()> {
+        let values = values.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+        insert_items(
+            py,
+            self.root.bind(py),
+            &self.path,
+            "extend",
+            None,
+            &values,
+            stale_view,
+        )
+    }
+
+    /// Remove the item at `index` (the last by default) from a sequence and
+    /// return it as plain data, as `list.pop` does.
+    #[pyo3(signature = (index=None))]
+    fn pop(&self, py: Python<'_>, index: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        pop_item(py, self.root.bind(py), &self.path, index, stale_view)
     }
 
     /// The value at `key`, or `default` (`None` unless given) when there is no
@@ -4083,6 +4198,170 @@ fn set_child(
     }
 }
 
+/// Insert `values` into the sequence at `path` of `root`, the first in front
+/// of the item `index` addresses (`None` for behind the last), the rest
+/// behind it in order. `method` names the call in an error.
+///
+/// As for [`set_child`], the index and the values are converted with no
+/// borrow held, each value the way an assigned one is, and all of them before
+/// any goes in: one that cannot be converted leaves the sequence as it was.
+/// The write then happens under one write borrow that checks the document's
+/// revision first.
+///
+/// A new item has no text in the source: it is marked as added, and written
+/// below the item before it, or above the first one (see `splice`).
+fn insert_items(
+    py: Python<'_>,
+    root: &Bound<'_, YAMLRocksDocument>,
+    path: &[PathSeg],
+    method: &str,
+    index: Option<&Bound<'_, PyAny>>,
+    values: &[Bound<'_, PyAny>],
+    stale: fn() -> PyErr,
+) -> PyResult<()> {
+    let (revision, target, len) = {
+        let doc = read_document(root)?;
+        let contents = Contents::of(py, &doc, path, stale)?;
+        if let Some(shared) = &contents.shared {
+            return Err(shared.refusal());
+        }
+        let YamlNodeKind::Sequence(items) = &contents.node.kind else {
+            return Err(not_a_sequence(method, contents.node));
+        };
+        (doc.revision, doc.scalar_target_at(path), items.len())
+    };
+
+    let at = match index {
+        Some(index) => insert_position(index, len)?,
+        None => len,
+    };
+    let nodes = values
+        .iter()
+        .map(|value| python_to_node(py, value, target))
+        .collect::<PyResult<Vec<_>>>()?;
+    // Nothing to add, as for `extend([])`, changes nothing.
+    if nodes.is_empty() {
+        return Ok(());
+    }
+
+    let mut guard = write_unchanged(root, revision)?;
+    let doc = &mut *guard;
+    let (document_root, steps) = split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
+    let container = descend_mut(document_root, steps).ok_or_else(stale)?;
+    // A new item is written in the file its sequence is.
+    let file_id = container.span.file_id;
+    for (offset, mut node) in nodes.into_iter().enumerate() {
+        let position = at + offset;
+        place_in_file(&mut node, file_id);
+        container.note_item_inserted(position);
+        let YamlNodeKind::Sequence(items) = &mut container.kind else {
+            return Err(stale());
+        };
+
+        // A new first item takes over the blank lines that opened the
+        // sequence, as the item that moves up does when the first is deleted.
+        if position == 0 {
+            if let Some(first) = items.first_mut() {
+                let blank_lines = std::mem::take(&mut place_comments_mut(first).blank_before);
+                node.comments.blank_before = blank_lines;
+            }
+        }
+        items.insert(position, added_item(node));
+    }
+    note_entry_added(container);
+    Ok(())
+}
+
+/// Take the item `index` addresses (`None` for the last) out of the sequence
+/// at `path` of `root`, and return it as plain data, as `unwrap()` reads it.
+/// The item is deleted as `del` deletes it, refused the same way.
+fn pop_item(
+    py: Python<'_>,
+    root: &Bound<'_, YAMLRocksDocument>,
+    path: &[PathSeg],
+    index: Option<&Bound<'_, PyAny>>,
+    stale: fn() -> PyErr,
+) -> PyResult<Py<PyAny>> {
+    // Its own `__index__` runs with no borrow held.
+    let requested = match index {
+        // One too large for an `i64` is past either end of any sequence.
+        Some(index) => integer_index(index)?.extract::<i64>().unwrap_or(i64::MAX),
+        None => -1,
+    };
+
+    let (revision, position, value) = {
+        let doc = read_document(root)?;
+        let contents = Contents::of(py, &doc, path, stale)?;
+        if let Some(shared) = &contents.shared {
+            return Err(shared.refusal());
+        }
+        let YamlNodeKind::Sequence(items) = &contents.node.kind else {
+            return Err(not_a_sequence("pop", contents.node));
+        };
+        if items.is_empty() {
+            return Err(pyo3::exceptions::PyIndexError::new_err(
+                "pop from empty list",
+            ));
+        }
+        let position = position_of(requested, items.len())
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err("pop index out of range"))?;
+        let value = node_to_python_with(
+            py,
+            &items[position],
+            contents.reading.schema,
+            doc.resolve_timestamps,
+            &contents.anchors,
+        )?;
+        (doc.revision, position, value)
+    };
+
+    let mut doc = write_unchanged(root, revision)?;
+    remove_entries(&mut doc, path, Removal::Item(position), stale)?;
+    Ok(value)
+}
+
+/// Where `list.insert` puts an item at `index` in a sequence of `len` items:
+/// a negative index counts from the end, and one past either end stops there.
+fn insert_position(index: &Bound<'_, PyAny>, len: usize) -> PyResult<usize> {
+    let index = integer_index(index)?;
+    let len_index = i64::try_from(len).unwrap_or(i64::MAX);
+    // An index too large for an `i64` is past either end of any sequence.
+    let index = match index.extract::<i64>() {
+        Ok(index) => index,
+        Err(_) if index.lt(0)? => i64::MIN,
+        Err(_) => i64::MAX,
+    };
+    let position = if index < 0 {
+        index.saturating_add(len_index).max(0)
+    } else {
+        index.min(len_index)
+    };
+    Ok(usize::try_from(position).unwrap_or(len))
+}
+
+/// `index` as a Python `int`, through its `__index__`, or the `TypeError` a
+/// `list` raises for anything else.
+fn integer_index<'py>(index: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyInt>> {
+    index_of(index)?.ok_or_else(|| {
+        let name = index
+            .get_type()
+            .name()
+            .map_or_else(|_| "object".to_owned(), |name| name.to_string());
+        pyo3::exceptions::PyTypeError::new_err(format!(
+            "'{name}' object cannot be interpreted as an integer"
+        ))
+    })
+}
+
+/// The error for a list method (`method`) called on `node`, which is no
+/// sequence.
+fn not_a_sequence(method: &str, node: &YamlNode) -> PyErr {
+    pyo3::exceptions::PyTypeError::new_err(format!(
+        "{method}() needs a sequence, not a {}",
+        node_kind_name(node)
+    ))
+}
+
 /// Whether a merge key of `pairs` brings in the key `known`.
 fn merges_in<'a>(
     known: &KnownKey<'_>,
@@ -4181,6 +4460,9 @@ fn mark_retouched(node: &mut YamlNode, comments: Comments, anchor: Option<String
     let place = match node.source_place.take().map(|place| *place) {
         // Edited before: what the source holds is still what it was loaded with.
         Some(place @ SourcePlace::Retouched { .. }) => Some(place),
+        // A new entry is written whole, with whatever comments and anchor
+        // it has by then.
+        Some(place @ SourcePlace::Added) => Some(place),
         Some(_) => None,
         None => node.unedited_text().map(|text| SourcePlace::Retouched {
             text,
@@ -4211,6 +4493,14 @@ fn added_key(key: YamlNode) -> YamlNode {
     let mut key = marked_modified(key);
     key.source_place = Some(Box::new(SourcePlace::Added));
     key
+}
+
+/// `node`, marked as an item an edit added to a sequence (see
+/// [`SourcePlace::Added`]).
+fn added_item(node: YamlNode) -> YamlNode {
+    let mut node = marked_modified(node);
+    node.source_place = Some(Box::new(SourcePlace::Added));
+    node
 }
 
 /// `node`, marked as modified so the document re-emits it.
@@ -4453,6 +4743,9 @@ fn is_member_document(container: &YamlNode, position: usize) -> bool {
 /// and tag. An edit then does not silently drop nearby spacing, comments or
 /// markup. [`Comments::adopt_position_from`] says which trivia moves over.
 fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
+    // An item an edit added has no text to write over, and its replacement
+    // is as new as it was.
+    let added = target.is_added();
     let replaced = target.replaced_text();
 
     // A value an include directive resolved to carries the comments of the
@@ -4483,7 +4776,11 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
     }
     keep_document_header(target, &mut new_val);
     new_val.mark_modified();
-    new_val.source_place = replaced.map(|text| Box::new(SourcePlace::Replacing(text)));
+    new_val.source_place = if added {
+        Some(Box::new(SourcePlace::Added))
+    } else {
+        replaced.map(|text| Box::new(SourcePlace::Replacing(text)))
+    };
     *target = new_val;
 }
 
@@ -4704,7 +5001,24 @@ fn del_child(
         }
         PlannedRemoval::Settled(removal) => removal,
     };
+    if matches!(&removal, Removal::Pairs(positions) if positions.is_empty()) {
+        return Err(pyo3::exceptions::PyKeyError::new_err((key
+            .clone()
+            .unbind(),)));
+    }
 
+    remove_entries(&mut doc, path, removal, stale)
+}
+
+/// Take the entries `removal` names out of the container at `path` of `doc`,
+/// which is borrowed for writing. Refused, and undone, when an alias would
+/// lose its anchor or read another one.
+fn remove_entries(
+    doc: &mut YAMLRocksDocument,
+    path: &[PathSeg],
+    removal: Removal,
+    stale: fn() -> PyErr,
+) -> PyResult<()> {
     let (document_root, inner) = split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
     // Guard against orphaning an alias, or handing it to an earlier anchor of
     // its name: if the document has aliases, snapshot the tree, delete, then
@@ -4726,11 +5040,6 @@ fn del_child(
 
     let (removed, gone) = match (&mut node.kind, removal) {
         (YamlNodeKind::Mapping(pairs), Removal::Pairs(positions)) => {
-            if positions.is_empty() {
-                return Err(pyo3::exceptions::PyKeyError::new_err((key
-                    .clone()
-                    .unbind(),)));
-            }
             let entries = remove_pairs(pairs, &positions);
             (positions, entries)
         }

@@ -159,7 +159,7 @@ impl Splicer<'_> {
                 SourcePlace::WithoutEntries { removed, .. } => {
                     crate::stack::guard(|| self.visit_without(node, removed, in_flow))
                 }
-                // Only a key is added, and the entry it is in writes it.
+                // A new key or item is written by the collection it is in.
                 SourcePlace::Added => None,
                 SourcePlace::Retouched {
                     text,
@@ -189,7 +189,7 @@ impl Splicer<'_> {
                         node: value,
                         removed: false,
                     };
-                    if is_added(key) {
+                    if key.is_added() {
                         if in_flow || node.style != NodeStyle::Block {
                             return None;
                         }
@@ -205,8 +205,36 @@ impl Splicer<'_> {
                 Some(())
             }),
             YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
-                for item in items {
-                    self.visit(item, Place::Item { column }, in_flow)?;
+                let mut before = None;
+                for (position, item) in items.iter().enumerate() {
+                    let entry = Entry {
+                        key: None,
+                        node: item,
+                        removed: false,
+                    };
+                    if item.is_added() {
+                        if in_flow || node.style != NodeStyle::Block {
+                            return None;
+                        }
+                        match before {
+                            Some(before) => {
+                                self.write_added(before, Some(before), entry, column)?
+                            }
+                            None => {
+                                let first =
+                                    items[position + 1..].iter().find(|item| !item.is_added())?;
+                                let first = Entry {
+                                    key: None,
+                                    node: first,
+                                    removed: false,
+                                };
+                                self.write_added_first(first, entry, column)?;
+                            }
+                        }
+                    } else {
+                        self.visit(item, Place::Item { column }, in_flow)?;
+                    }
+                    before = Some(entry);
                 }
                 Some(())
             }),
@@ -253,8 +281,7 @@ impl Splicer<'_> {
         // The entries in the order the source has them.
         let mut kept_entries = kept.into_iter();
         let mut removed_entries = removed.iter().peekable();
-        let mut before: Option<Entry<'_>> = None;
-        let mut kept_before: Option<Entry<'_>> = None;
+        let mut entries = Vec::with_capacity(removed.len() + kept_entries.len());
         for position in 0..removed.len() + kept_entries.len() {
             let entry = match removed_entries.next_if(|entry| entry.position == position) {
                 Some(gone) => Entry {
@@ -271,13 +298,41 @@ impl Splicer<'_> {
                     }
                 }
             };
+            entries.push(entry);
+        }
+        removed_before_added(&mut entries);
 
+        let mut before: Option<Entry<'_>> = None;
+        let mut kept_before: Option<Entry<'_>> = None;
+        for (position, &entry) in entries.iter().enumerate() {
             if entry.removed {
-                let lines = self.lines_of_removed(before, kept_before, entry, column)?;
+                let mut lines = self.lines_of_removed(before, kept_before, entry, column)?;
+                // The blank lines below a first entry go with it, as the next
+                // one opens the collection then. A new item that takes its
+                // place opens it instead, and the blank lines stay below that.
+                let next = entries[position + 1..].iter().find(|entry| !entry.removed);
+                if before.is_none() && next.is_some_and(|next| is_added_entry(*next)) {
+                    lines.end = self.entry_end(entry)?;
+                }
                 self.holds_only_comments_of(lines.clone(), entry)?;
                 self.skip(lines)?;
-            } else if entry.key.is_some_and(is_added) {
-                self.write_added(before?, kept_before, entry, column)?;
+            } else if is_added_entry(entry) {
+                if kept_before.is_some() {
+                    self.write_added(before?, kept_before, entry, column)?;
+                } else {
+                    // A new first item goes above the first item that stays.
+                    let first = entries[position + 1..]
+                        .iter()
+                        .find(|entry| !entry.removed && !is_added_entry(**entry))?;
+                    if before.is_some() {
+                        // The old first item is gone, and the copy stops where
+                        // its lines were: the new one takes its place there,
+                        // so the comments above the next item stay with it.
+                        self.write_added_in_place(entry, column)?;
+                    } else {
+                        self.write_added_first(*first, entry, column)?;
+                    }
+                }
                 kept_before = Some(entry);
             } else {
                 let place = match entry.key {
@@ -298,8 +353,9 @@ impl Splicer<'_> {
     }
 
     /// Write the entry `entry` an edit added, below the lines of the entry
-    /// `before` it, in the column of the mapping's keys. `kept_before` is the
-    /// last entry before it that stays, which the new lines follow.
+    /// `before` it, in the column of the mapping's keys or the sequence's
+    /// dashes. `kept_before` is the last entry before it that stays, which
+    /// the new lines follow.
     fn write_added(
         &mut self,
         before: Entry<'_>,
@@ -308,10 +364,9 @@ impl Splicer<'_> {
         column: usize,
     ) -> Option<()> {
         let source = self.source;
-        let key = entry.key?;
 
         // Right below another new entry, where that one ended the copy.
-        let at = if before.key.is_some_and(is_added) {
+        let at = if is_added_entry(before) {
             self.copied
         } else {
             if before
@@ -328,7 +383,7 @@ impl Splicer<'_> {
         };
 
         // The blank lines below a text that keeps its line breaks are its own.
-        if let Some(kept) = kept_before.filter(|kept| !kept.key.is_some_and(is_added)) {
+        if let Some(kept) = kept_before.filter(|kept| !is_added_entry(*kept)) {
             if self.text_of(kept.node)?.keeps_line_breaks {
                 return None;
             }
@@ -370,7 +425,7 @@ impl Splicer<'_> {
         if ends_without_break && !self.output.ends_with(b"\n") && !self.output.ends_with(b"\r") {
             self.output.extend_from_slice(self.line_break.as_bytes());
         }
-        let text = emit::emit_pair(key, entry.node, self.null_style, self.layout(), column);
+        let text = self.added_text(entry, column);
         // A `|+` text copied from the end of its file can come without its
         // last line break, which the line break written here would add to it.
         // One copied from a `\r` source ends in its own `\r`.
@@ -384,6 +439,60 @@ impl Splicer<'_> {
         };
         self.push_lines(&text, last_line_break);
         Some(())
+    }
+
+    /// Write the item `entry` an edit added to a sequence in front of all of
+    /// its items, on lines of its own right above the dash of `first`, the
+    /// first item that stays. The comments and blank lines above that dash
+    /// open the sequence, and stay above the new item.
+    fn write_added_first(
+        &mut self,
+        first: Entry<'_>,
+        entry: Entry<'_>,
+        column: usize,
+    ) -> Option<()> {
+        if entry.key.is_some() {
+            return None;
+        }
+
+        let start = self.entry_start(first, column)?;
+        let line_start = start - blanks_before(self.source, start);
+        let text = self.added_text(entry, column);
+        // A `|+` text copied from the end of its file can come without its
+        // last line break; the dash line below would read on into it.
+        if !text.ends_with(b"\n") && !text.ends_with(b"\r") {
+            return None;
+        }
+
+        self.copy_up_to(line_start)?;
+        self.push_lines(&text, self.line_break);
+        Some(())
+    }
+
+    /// Write the item `entry` an edit added to a sequence where the copy of
+    /// the source stopped, the place of the first items an edit deleted.
+    fn write_added_in_place(&mut self, entry: Entry<'_>, column: usize) -> Option<()> {
+        if entry.key.is_some() {
+            return None;
+        }
+
+        let text = self.added_text(entry, column);
+        // The lines of the item that follows come right below it.
+        if !text.ends_with(b"\n") && !text.ends_with(b"\r") {
+            return None;
+        }
+        self.push_lines(&text, self.line_break);
+        Some(())
+    }
+
+    /// The text of `entry`, an entry an edit added, as the emitter lays it
+    /// out at `column`: a pair, or an item with its dash, with the comments
+    /// above it.
+    fn added_text(&self, entry: Entry<'_>, column: usize) -> Vec<u8> {
+        match entry.key {
+            Some(key) => emit::emit_pair(key, entry.node, self.null_style, self.layout(), column),
+            None => emit::emit_added_item(entry.node, self.null_style, self.layout(), column),
+        }
     }
 
     /// The lines of the deleted entry `entry`, given the entry `before` it
@@ -493,6 +602,11 @@ impl Splicer<'_> {
             if let Some(comments) = directive.comments.as_deref() {
                 push_comment_texts(own, comments);
             }
+            return Some(());
+        }
+
+        // A new entry has no text in the source, comments and all.
+        if node.is_added() {
             return Some(());
         }
 
@@ -2093,10 +2207,11 @@ fn push_comment_texts<'n>(own: &mut OwnComments<'n>, comments: &'n Comments) {
 fn may_end_in_block_scalar(node: &YamlNode) -> bool {
     let mut last = node;
     loop {
-        // A node with other comments is still the one it was loaded as.
+        // A node with other comments is still the one it was loaded as, and
+        // a new item holds only what was put in it.
         let commented = matches!(
             last.source_place.as_deref(),
-            Some(SourcePlace::Retouched { .. })
+            Some(SourcePlace::Retouched { .. } | SourcePlace::Added)
         );
         if last.source_place.is_some() && !commented {
             return true;
@@ -2112,10 +2227,24 @@ fn may_end_in_block_scalar(node: &YamlNode) -> bool {
     }
 }
 
-/// Whether `key` is that of an entry an edit added: built from a Python
-/// value, it has no text in the source.
-fn is_added(key: &YamlNode) -> bool {
-    matches!(key.source_place.as_deref(), Some(SourcePlace::Added))
+/// Whether `entry` is one an edit added: built from a Python value, it has
+/// no text in the source. The mark is on the key of a pair, and on an item.
+fn is_added_entry(entry: Entry<'_>) -> bool {
+    entry.key.unwrap_or(entry.node).is_added()
+}
+
+/// Put the deleted entries in front of the added ones between two entries
+/// that stay, keeping the order within each.
+///
+/// An item can be inserted where items were deleted, before or after they
+/// went. Its lines are new and theirs are left out, so either order writes
+/// the same text, but only this one has the item follow the lines it is
+/// written below: those of the entry that stays above it.
+fn removed_before_added(entries: &mut [Entry<'_>]) {
+    let stays = |entry: &Entry<'_>| !entry.removed && !is_added_entry(*entry);
+    for between in entries.split_mut(stays) {
+        between.sort_by_key(|entry| !entry.removed);
+    }
 }
 
 /// Whether `key` is left out of its entry, which starts at the `:`.

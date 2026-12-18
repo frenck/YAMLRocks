@@ -353,6 +353,52 @@ print(doc.to_yaml().decode())
 A file with no nested mapping or list to go by gets two spaces, and dashes in
 the column of their key.
 
+## Adding and removing list items
+
+A list in the document grows and shrinks like a Python `list`: `append`,
+`insert`, `extend`, and `pop` work on a sequence view, and on a document whose
+root is a sequence. Each new item is a new line in the column of the other
+dashes, right below the item before it. A new first item goes right above the
+old first one, below the comments and blank lines over it. The rest of the file
+keeps its exact text:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"hosts:\n  - alpha   # primary\n\n  # backups\n  - beta\nport: 80\n",
+    option=yamlrocks.OPT_ROUND_TRIP,
+)
+
+doc["hosts"].append("gamma")
+doc["hosts"].insert(0, "omega")
+
+print(doc.to_yaml().decode())
+# hosts:
+#   - omega
+#   - alpha   # primary
+#
+#   # backups
+#   - beta
+#   - gamma
+# port: 80
+```
+
+`pop` removes an item, the last one by default, and returns it as plain data.
+Its lines go the way a deleted item's go:
+
+```python
+print(doc["hosts"].pop())
+# gamma
+```
+
+These methods only exist for lists: on a mapping they raise `TypeError`, as
+does `insert` with an index that is no integer. `pop` on an empty list, or
+with an index past its end, raises `IndexError`. Assigning one past the end
+(`doc["hosts"][4] = "x"`) stays an `IndexError` too; `append` is how a list
+grows. A handle on an item follows it when an item is inserted in front of it,
+and goes stale once `pop` takes the item.
+
 ## Deleting keys
 
 `del` removes a mapping key or a sequence item. Its lines go, together with the
@@ -938,8 +984,8 @@ Round-trip mode keeps the parts of a document that carry human intent:
   comments included, so an edit never changes how many documents the stream
   holds. Indexing, `len()`, and `to_dict()` skip them and see only the
   documents with content.
-- Everything around a value you replaced, a key you added, an entry you
-  deleted, or a comment or anchor you set: the new value, key, comment or
+- Everything around a value you replaced, a key or list item you added, an
+  entry you deleted, or a comment or anchor you set: the new value, key, comment or
   anchor is written into a copy of the source, and the lines of a deleted entry
   are left out of it, so the rest of the file keeps its exact text and its line
   endings. A new `comment_before` takes the place of the comment lines right
@@ -948,7 +994,8 @@ Round-trip mode keeps the parts of a document that carry human intent:
   a few places that
   does not fit, like a list as the value of an explicit `? key`, a new `|`
   block scalar, a key added to or an item deleted from a flow collection
-  (`[1, 2]`), a comment behind a value in one or behind a value over more
+  (`[1, 2]`), an item added to a flow list or an empty one, an item added
+  right below a `|+` text, a comment behind a value in one or behind a value over more
   lines, comment lines next to text a block scalar could read as its own, or an
   anchor on a mapping that starts on its dash line (`- k: v`): those rebuild
   the document they are in. So does any other change, and any change in a file

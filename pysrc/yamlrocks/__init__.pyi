@@ -2,7 +2,7 @@
 
 import os
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, SupportsIndex
 
 # The exception hierarchy is defined (and typed) in yamlrocks.exceptions; re-export
 # it here so `yamlrocks.YAMLRocks*Error` resolves through the package.
@@ -134,6 +134,29 @@ class YAMLRocksDocumentView:
     def __delitem__(self, key: str | int | tuple[Any, ...]) -> None: ...
     def __contains__(self, key: str | tuple[Any, ...]) -> bool: ...
     def get(self, key: str | int | tuple[Any, ...], default: Any = None) -> Any: ...
+    def append(self, value: Any) -> None:
+        """Add ``value`` as the last item of the sequence.
+
+        The value is converted as ``view[i] = value`` converts it. Raises
+        ``TypeError`` on a mapping.
+        """
+
+    def insert(self, index: SupportsIndex, value: Any) -> None:
+        """Add ``value`` before the item at ``index``, as ``list.insert`` does.
+
+        An index past either end inserts at that end.
+        """
+
+    def extend(self, values: Iterable[Any]) -> None:
+        """Append every value of ``values``; when one cannot be converted, none is added."""
+
+    def pop(self, index: SupportsIndex = -1) -> Any:
+        """Remove the item at ``index`` (the last by default) and return it as data.
+
+        Raises ``IndexError`` when the sequence is empty or ``index`` is out of
+        range, as ``list.pop`` does. A handle on the item goes stale.
+        """
+
     def keys(self) -> list[Any]: ...
     def values(self) -> list[Any]: ...
     def items(self) -> list[tuple[Any, Any]]: ...
@@ -241,6 +264,30 @@ class YAMLRocksDocument:
     def __delitem__(self, key: str | int | tuple[Any, ...]) -> None: ...
     def __contains__(self, key: str | tuple[Any, ...]) -> bool: ...
     def get(self, key: str | int | tuple[Any, ...], default: Any = None) -> Any: ...
+    def append(self, value: Any) -> None:
+        """Add ``value`` as the last item of the sequence.
+
+        Only for a document of one sequence: a mapping, or a stream of several
+        documents, raises ``TypeError``. The value is converted as
+        ``doc[i] = value`` converts it.
+        """
+
+    def insert(self, index: SupportsIndex, value: Any) -> None:
+        """Add ``value`` before the item at ``index``, as ``list.insert`` does.
+
+        An index past either end inserts at that end.
+        """
+
+    def extend(self, values: Iterable[Any]) -> None:
+        """Append every value of ``values``; when one cannot be converted, none is added."""
+
+    def pop(self, index: SupportsIndex = -1) -> Any:
+        """Remove the item at ``index`` (the last by default) and return it as data.
+
+        Raises ``IndexError`` when the sequence is empty or ``index`` is out of
+        range, as ``list.pop`` does. A handle on the item goes stale.
+        """
+
     def keys(self) -> list[Any]: ...
     def values(self) -> list[Any]: ...
     def items(self) -> list[tuple[Any, Any]]: ...

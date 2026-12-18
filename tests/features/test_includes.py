@@ -945,6 +945,21 @@ IN_PLACE = {
         _set(("a", 0), 9),
         {"leaf.yaml": "- 9\n-   [3,  4]\n"},
     ),
+    "item appended": (
+        {"leaf.yaml": "# top\n- 1   # one\n-   [3,  4]\n"},
+        lambda doc: doc["a"].append({"k": 5}),
+        {"leaf.yaml": "# top\n- 1   # one\n-   [3,  4]\n- k: 5\n"},
+    ),
+    "item inserted first": (
+        {"leaf.yaml": "# top\n- 1   # one\n-   [3,  4]\n"},
+        lambda doc: doc["a"].insert(0, 0),
+        {"leaf.yaml": "# top\n- 0\n- 1   # one\n-   [3,  4]\n"},
+    ),
+    "item popped": (
+        {"leaf.yaml": "- 1   # one\n-   [3,  4]\n- 5\n"},
+        lambda doc: doc["a"].pop(1),
+        {"leaf.yaml": "- 1   # one\n- 5\n"},
+    ),
     "comments and blank lines": (
         {"leaf.yaml": "# top\nx:   1  # c\n\n# above y\ny: [3,  4]\n# end\n"},
         _set(("a", "x"), 2),
@@ -1467,6 +1482,46 @@ def test_a_directory_edit_no_file_can_store_is_refused(
     # The root still emits the directive it holds.
     assert reemit.emit_both_ways(doc).decode() == files["root.yaml"]
     assert yamlrocks.dumps(doc).decode() == files["root.yaml"]
+
+
+@pytest.mark.parametrize("tag", ["!include_dir_list", "!include_dir_merge_list"])
+def test_an_item_added_to_a_directory_list_is_refused(tmp_path, tag):
+    """An item added to a list of files has no file to go in: write-back raises."""
+    files = {"root.yaml": f"a: {tag} d\n", "d/one.yaml": "- 1\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"].append(2)
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match=re.escape(f"({tag})")):
+        doc.save()
+    assert _read_files(tmp_path, files) == files
+
+
+@pytest.mark.parametrize("tag", ["!include_dir_list", "!include_dir_merge_list"])
+def test_extending_a_directory_list_with_nothing_changes_nothing(tmp_path, tag):
+    """`extend([])` adds no item, so a directory list still writes back."""
+    files = {"root.yaml": f"a: {tag} d\n", "d/one.yaml": "- 1\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"].extend([])
+
+    assert doc.save() == []
+    assert _read_files(tmp_path, files) == files
+
+
+def test_an_item_added_to_a_list_in_a_directory_member_lands_in_it(tmp_path):
+    """A list inside one file of a directory include grows in that file."""
+    files = {"root.yaml": "a: !include_dir_list d\n", "d/one.yaml": "-   1\n- 2\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"][0].insert(0, 0)
+    doc["a"][0].append(3)
+
+    assert _saved(doc) == ["one.yaml"]
+    assert _read_files(tmp_path, files) == {
+        **files,
+        "d/one.yaml": "- 0\n-   1\n- 2\n- 3\n",
+    }
 
 
 @pytest.mark.parametrize(

@@ -252,6 +252,22 @@ pub fn emit_item(node: &YamlNode, null_style: NullStyle, layout: Layout, indent:
     })
 }
 
+/// The block sequence item `node` an edit added, with the comments above its
+/// dash, through the end of its last line, in a sequence whose dashes are at
+/// the column `indent`. New collections in it are laid out as `layout` says.
+pub fn emit_added_item(
+    node: &YamlNode,
+    null_style: NullStyle,
+    layout: Layout,
+    indent: usize,
+) -> Vec<u8> {
+    run_emitter(null_style, DumpConfig::with_layout(layout), |emitter| {
+        emitter.emit_head_above_dash(node, indent);
+        emitter.write_indent(indent);
+        emitter.emit_sequence_item_body(node, indent);
+    })
+}
+
 /// Emit a whole composed stream, rendering synthetic nulls in `null_style`.
 /// Its roots are written as [`emit_roundtrip_all_with`] writes them. A stream
 /// without a root still holds its empty documents, which are replayed instead,

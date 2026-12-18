@@ -195,12 +195,13 @@ pub mod fuzz {
 
     /// Round-trip differential: re-emitting a round-trip document must never
     /// change its data. The [`roundtrip`] target only proves the emitter does
-    /// not crash; this one checks what an edited document's `to_yaml` writes.
-    /// For any input both the composer and the fast decoder accept, it forces
-    /// the whole stream through the emitter (never the cached source), reloads
-    /// the output with the fast decoder, and asserts it holds as many documents
-    /// as the input, each with the same data. That is the path every untouched
-    /// node takes once anything in its document changes.
+    /// not crash; this one checks what the emitter writes when it rebuilds a
+    /// document. For any input both the composer and the fast decoder accept,
+    /// it forces the whole stream through the emitter (never the cached
+    /// source), reloads the output with the fast decoder, and asserts it holds
+    /// as many documents as the input, each with the same data. That is the
+    /// path every untouched node of a document takes when an edit to it does
+    /// not fit in its source.
     ///
     /// Two more stages mark scalars modified without changing them, as
     /// setting a comment to the one it already has would, and check again. A

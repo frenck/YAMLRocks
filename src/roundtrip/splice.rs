@@ -1,15 +1,17 @@
-//! Writing an edited document as its source, with only the replaced values
-//! written anew and the deleted entries left out.
+//! Writing an edited document as its source, with only what the edits touched
+//! written anew.
 //!
-//! A value an edit replaced remembers the piece of source it took over, and a
-//! collection that lost entries remembers those (see [`SourcePlace`]). When
-//! such changes are all there is, the source around them is copied as it was
-//! typed: each new value goes in the place of the old one, and the lines of
-//! a deleted entry are skipped, so nothing else in the file moves.
+//! A value an edit replaced remembers the piece of source it took over, a
+//! collection that lost or gained entries remembers that, and so does a node
+//! whose comment, anchor or key changed (see [`SourcePlace`]). The source
+//! around them is copied as it was typed: a new value goes in the place of the
+//! old one, the lines of a deleted entry are skipped, an added entry gets lines
+//! of its own, so nothing else in the file moves.
 //!
-//! Any other change, and any place where a new value does not fit as it is,
-//! gives `None`. The caller then rebuilds the document from its tree, which is
-//! always possible but also normalizes the layout around the edit.
+//! A change it cannot write this way, or a place where the new text does not
+//! fit as it is, gives `None`. The caller then rebuilds that document from its
+//! tree, which is always possible but also normalizes the layout around the
+//! edit.
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -27,8 +29,8 @@ use crate::scanner::{ScalarStyle, MAX_IMPLICIT_KEY_CHARS};
 /// Not a character of the first line: columns are counted without it.
 const BYTE_ORDER_MARK: char = '\u{feff}';
 
-/// `source`, the text `nodes` were read from, with the values that were
-/// replaced written in their place. `None` when that cannot hold every change.
+/// `source`, the text `nodes` were read from, with the edits written into it.
+/// `None` when that cannot hold every change.
 ///
 /// `source` starts at `source_start` in the text the nodes count their offsets
 /// from, which for one document of a stream is the whole stream.

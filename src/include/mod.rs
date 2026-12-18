@@ -1127,8 +1127,9 @@ fn scalar_text(node: &YamlNode) -> Option<String> {
 /// Compute the write-back changes for a resolved include tree.
 ///
 /// Returns a map of source-file path → new file contents. Each included file
-/// is re-emitted from its resolved subtree, with any nested includes restored
-/// to their `!include` directive form. The root file is intentionally omitted:
+/// is written from its resolved subtree, as its own text with the edits in it
+/// where that holds them, with any nested includes restored to their
+/// `!include` directive form. The root file is intentionally omitted:
 /// callers retain the original root document, and only modified includes need
 /// to be written.
 pub fn compute_include_changes(

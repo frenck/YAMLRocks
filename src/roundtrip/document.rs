@@ -414,9 +414,11 @@ impl YAMLRocksDocument {
     /// Serialize the document back to YAML bytes, preserving structure.
     ///
     /// If the document has not been modified since loading, the original source
-    /// is returned **byte-for-byte**. Once any value is changed, the document is
-    /// re-emitted from the AST (preserving comments, styles, and include
-    /// directives). When loaded with includes, directives are restored.
+    /// is returned **byte-for-byte**. After an edit, the edit is written into
+    /// the source and the rest stays as it was typed; where it does not fit,
+    /// the document it is in is re-emitted from the AST (preserving comments,
+    /// styles, and include directives). When loaded with includes, directives
+    /// are restored.
     pub fn to_yaml(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         Ok(PyBytes::new(py, &self.root_bytes()).into_any().unbind())
     }
@@ -916,8 +918,9 @@ impl YAMLRocksDocument {
     /// `%YAML 1.2` directive on every document of the stream.
     ///
     /// The first document gets its stamp on the way out (see [`Self::stamped`]).
-    /// A later one carries it in the tree, and then the stream re-emits from
-    /// the tree rather than the cached source, which has no such directive.
+    /// A later one carries it in the tree, and then the stream is written
+    /// document by document rather than as the cached source, which has no
+    /// such directive.
     /// Call it after [`Self::with_rootless_stream`], so a stream of only empty
     /// documents is stamped too.
     pub fn with_upgraded(mut self, upgraded: bool) -> Self {
@@ -975,10 +978,10 @@ impl YAMLRocksDocument {
     /// The serialized bytes of the root document (verbatim when unmodified),
     /// stamped with a `%YAML 1.2` directive when the document was upgraded.
     ///
-    /// When values were replaced and nothing else changed, the rest of the
-    /// source is kept around them. After any other change, the documents of the
-    /// stream that changed are rebuilt from the tree; the others are written as
-    /// their source text.
+    /// After an edit, the source is kept around it. Where an edit cannot be
+    /// written into the source, each document of the stream is written as its
+    /// own source text, with its edits in it where that holds them and rebuilt
+    /// from the tree where it does not.
     /// Deleting a document drops the cached source, and with it that: the
     /// texts were split from the stream as it was loaded.
     fn root_bytes(&self) -> Vec<u8> {
@@ -996,8 +999,8 @@ impl YAMLRocksDocument {
         self.stamped(bytes)
     }
 
-    /// `source` with the replaced values written in their place, or `None`
-    /// when more than that changed. See [`splice`](super::splice).
+    /// `source` with the edits written into it, or `None` when that cannot
+    /// hold every change. See [`splice`](super::splice).
     fn source_with_replacements(&self, source: &str) -> Option<Vec<u8>> {
         // The edit of a directive does not show in the text of the values.
         if self.directive_edited {
@@ -1140,7 +1143,8 @@ impl YAMLRocksDocument {
             .unwrap_or(document_schema)
     }
 
-    /// Re-emit the document from the AST (used when modified or sourceless).
+    /// Re-emit the document from the AST: a document without a source, and the
+    /// tests through [`Self::root_bytes_from_tree`].
     /// Always as a stream, even for one root: the empty documents around it
     /// are part of the stream, not of the root.
     fn emit_nodes(&self) -> Vec<u8> {

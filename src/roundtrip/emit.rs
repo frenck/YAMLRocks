@@ -95,8 +95,8 @@ pub fn emit_changed_documents_with(nodes: &[YamlNode], null_style: NullStyle) ->
     })
 }
 
-/// Like [`emit_changed_documents_with`], writing the replaced values of a
-/// document that changed into its source text where that holds them (see
+/// Like [`emit_changed_documents_with`], writing the edits of a document that
+/// changed into its source text where that holds them (see
 /// [`replace_in_source`]), and rebuilding it only where it does not.
 ///
 /// What it writes depends on how the source was laid out. Two copies of one
@@ -297,7 +297,7 @@ enum Rebuild {
     /// Only the ones that changed. The rest are written as their source text.
     Changed,
     /// Like [`Rebuild::Changed`], but a document that changed is written as
-    /// its source text with the replaced values in it, where that holds them.
+    /// its source text with its edits in it, where that holds them.
     ChangedInPlace,
 }
 
@@ -374,9 +374,9 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
     }
 }
 
-/// The text of `node`, a document that changed, with its replaced values
-/// written in it (see [`replace_in_source`]). `None` when more than that
-/// changed, and the document is rebuilt from the tree.
+/// The text of `node`, a document that changed, with its edits written in it
+/// (see [`replace_in_source`]). `None` when that cannot hold every change, and
+/// the document is rebuilt from the tree.
 ///
 /// The text is split at the start of the line the document's content starts
 /// on. Before that are its directives, which the upgrade can have stamped
@@ -2427,9 +2427,10 @@ pub struct UnstorableEdit {
 /// A file whose own content is unmodified re-emits **verbatim** from its
 /// cached original source (`file_sources`, indexed by `file_id`), so an
 /// untouched included file is reproduced byte-for-byte, exactly as the root
-/// document does. Only a file whose content actually changed is re-rendered
-/// from the AST. This keeps writing back a split configuration from reflowing
-/// files the edit never touched.
+/// document does. A file whose content changed is written as its own text with
+/// the edits in it, and rebuilt from the AST only where they do not fit. This
+/// keeps writing back a split configuration from reflowing what the edit never
+/// touched.
 ///
 /// Fails on an edit to a directory include's content that none of its files
 /// can store.

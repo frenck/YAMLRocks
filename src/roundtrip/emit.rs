@@ -135,6 +135,21 @@ pub fn emit_inline_value(
     emitter.finish().split_off(1)
 }
 
+/// The item `node` of a flow sequence, with its anchor and tag, as written
+/// between the commas of its sequence. `opens_line` says it starts a line in
+/// column 0, where a plain scalar can need quotes.
+pub fn emit_flow_item(node: &YamlNode, null_style: NullStyle, opens_line: bool) -> Vec<u8> {
+    let mut emitter = RoundTripEmitter::new(null_style, DumpConfig::default());
+    emitter.flow_depth = 1;
+    if opens_line {
+        emitter.emit_flow_node(node, 0);
+        return emitter.finish();
+    }
+    emitter.buf.push(b' ');
+    emitter.emit_flow_node(node, 0);
+    emitter.finish().split_off(1)
+}
+
 /// The one line break `text` ends its lines with: `\n`, `\r\n`, or a lone
 /// `\r`. `\n` for a text without any, and `None` for one that mixes them.
 pub fn line_break_of(text: &str) -> Option<&'static str> {

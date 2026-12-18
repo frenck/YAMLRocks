@@ -1839,9 +1839,10 @@ def test_a_new_text_over_lines_reads_back_as_itself(gap: bytes) -> None:
     ("source", "edit"),
     [
         pytest.param(
-            b"s: [a,  b]\nk :  1\n", lambda seq: seq.append("c"), id="flow-list"
+            b"s: [a, # about a\n  b]\nk :  1\n",
+            lambda seq: seq.pop(),
+            id="flow-list-item-next-to-a-comment-of-another",
         ),
-        pytest.param(b"s: []\nk :  1\n", lambda seq: seq.append("c"), id="empty-list"),
         pytest.param(
             b"s:\n  - |+\n    x\n\n  - b\nk :  1\n",
             lambda seq: seq.insert(1, "c"),
@@ -1869,6 +1870,446 @@ def test_an_item_the_source_has_no_place_for(
     assert output == reemit.emit_from_tree(doc)
     assert b"k :  1" not in output
     assert yamlrocks.loads(output) == doc.to_dict()
+
+
+# -- Items added to and removed from a flow sequence ---------------------------
+#
+# Every source ends in `k :  1` again, which a rebuild writes as `k:  1`.
+
+#: A flow list laid out an item to a line, with comments around its items.
+FLOW_LINES = b"s: [\n    a,   # one\n\n    # about b\n    b\n  ]   # behind\nk :  1\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "edit", "expected"),
+    [
+        pytest.param(
+            b"s: [a, b]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.append("c"),
+            b"s: [a, b, c]\nk :  1\n",
+            id="appended",
+        ),
+        pytest.param(
+            b"s: [a,b]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.append("c"),
+            b"s: [a,b,c]\nk :  1\n",
+            id="appended-to-a-tight-list",
+        ),
+        pytest.param(
+            b"s: [ a , b ]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.append("c"),
+            b"s: [ a , b , c ]\nk :  1\n",
+            id="appended-to-a-padded-list",
+        ),
+        pytest.param(
+            b"s: [a,b,  c]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.append("d"),
+            b"s: [a,b,  c, d]\nk :  1\n",
+            id="appended-to-a-list-of-mixed-separators",
+        ),
+        pytest.param(
+            b"s: [a, b]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.insert(0, "c"),
+            b"s: [c, a, b]\nk :  1\n",
+            id="inserted-first",
+        ),
+        pytest.param(
+            b"s: [ a, b ]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.insert(1, "c"),
+            b"s: [ a, c, b ]\nk :  1\n",
+            id="inserted-in-the-middle",
+        ),
+        pytest.param(
+            b"s: [a, b,]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.append("c"),
+            b"s: [a, b, c,]\nk :  1\n",
+            id="appended-before-a-trailing-comma",
+        ),
+        pytest.param(
+            b"s: []\nk :  1\n",
+            ("s",),
+            lambda seq: seq.extend(["a", "b"]),
+            b"s: [a, b]\nk :  1\n",
+            id="extended-an-empty-list",
+        ),
+        pytest.param(
+            b"s: [  # note\n  ]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.append("a"),
+            b"s: [a  # note\n  ]\nk :  1\n",
+            id="appended-to-an-empty-list-holding-a-comment",
+        ),
+        pytest.param(
+            b"s: [a, b, c]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.pop(1),
+            b"s: [a, c]\nk :  1\n",
+            id="popped-from-the-middle",
+        ),
+        pytest.param(
+            b"s: [a, b, c]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.pop(0),
+            b"s: [b, c]\nk :  1\n",
+            id="first-popped",
+        ),
+        pytest.param(
+            b"s: [a, b, c]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.pop(),
+            b"s: [a, b]\nk :  1\n",
+            id="last-popped",
+        ),
+        pytest.param(
+            b"s: [ a ]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.pop(),
+            b"s: []\nk :  1\n",
+            id="only-item-popped",
+        ),
+        pytest.param(
+            b"s: [a, b,]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.pop(),
+            b"s: [a,]\nk :  1\n",
+            id="popped-before-a-trailing-comma",
+        ),
+        pytest.param(
+            b"s: [a,  b]   # c\nk :  1\n",
+            ("s",),
+            lambda seq: seq.pop(0),
+            b"s: [b]   # c\nk :  1\n",
+            id="comment-behind-the-list-stays",
+        ),
+        pytest.param(
+            b"s: [a, b]   # c\nk :  1\n",
+            ("s",),
+            lambda seq: (seq.pop(), seq.pop(), seq.append("x")),
+            b"s: [x]   # c\nk :  1\n",
+            id="emptied-and-appended-to",
+        ),
+        pytest.param(
+            FLOW_LINES,
+            ("s",),
+            lambda seq: seq.append("c"),
+            b"s: [\n    a,   # one\n\n    # about b\n    b,\n    c\n  ]   # behind\nk :  1\n",
+            id="appended-on-a-line-of-its-own",
+        ),
+        pytest.param(
+            FLOW_LINES,
+            ("s",),
+            lambda seq: seq.insert(0, "c"),
+            b"s: [\n    c,\n    a,   # one\n\n    # about b\n    b\n  ]   # behind\nk :  1\n",
+            id="inserted-first-on-a-line-of-its-own",
+        ),
+        pytest.param(
+            FLOW_LINES,
+            ("s",),
+            lambda seq: seq.insert(1, "c"),
+            b"s: [\n    a,   # one\n    c,\n\n    # about b\n    b\n  ]   # behind\nk :  1\n",
+            id="inserted-above-the-comment-of-the-next",
+        ),
+        pytest.param(
+            FLOW_LINES,
+            ("s",),
+            lambda seq: seq.pop(),
+            b"s: [\n    a   # one\n  ]   # behind\nk :  1\n",
+            id="last-popped-with-its-lines-and-the-comma-before",
+        ),
+        pytest.param(
+            FLOW_LINES,
+            ("s",),
+            lambda seq: seq.pop(0),
+            b"s: [\n\n    # about b\n    b\n  ]   # behind\nk :  1\n",
+            id="first-popped-with-its-line",
+        ),
+        pytest.param(
+            b"s: [\n    a,\n    b,\n  ]\nk :  1\n",
+            ("s",),
+            lambda seq: (seq.pop(), seq.append("c")),
+            b"s: [\n    a,\n    c,\n  ]\nk :  1\n",
+            id="lines-with-a-trailing-comma",
+        ),
+        pytest.param(
+            b"s: [\n    a\n    # end\n  ]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.pop(),
+            b"s: [\n    # end\n  ]\nk :  1\n",
+            id="emptied-keeping-a-comment-of-its-own",
+        ),
+        pytest.param(
+            b"t: |\n  x\n\ns: [\n    a\n  ]\nk :  1\n",
+            ("s",),
+            lambda seq: (seq.insert(0, "b"), seq.append("c")),
+            b"t: |\n  x\n\ns: [\n    b,\n    a,\n    c\n  ]\nk :  1\n",
+            id="lines-below-a-block-text",
+        ),
+        pytest.param(
+            b"s: [a, b,\n    c]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.append("d"),
+            b"s: [a, b,\n    c, d]\nk :  1\n",
+            id="appended-to-a-wrapped-list",
+        ),
+        pytest.param(
+            b"s: [[a, b], [c]]\nk :  1\n",
+            ("s",),
+            lambda seq: (seq[0].append("x"), seq[1].pop(), seq.append(["y"])),
+            b"s: [[a, b, x], [], [y]]\nk :  1\n",
+            id="nested-lists",
+        ),
+        pytest.param(
+            b"s: {x: [a, b]}\nk :  1\n",
+            ("s", "x"),
+            lambda seq: seq.insert(1, "c"),
+            b"s: {x: [a, c, b]}\nk :  1\n",
+            id="in-a-flow-mapping",
+        ),
+        pytest.param(
+            b"s:\n  - [a, b]\n  - c\nk :  1\n",
+            ("s", 0),
+            lambda seq: seq.append({"d": 1}),
+            b"s:\n  - [a, b, {d: 1}]\n  - c\nk :  1\n",
+            id="an-item-of-a-block-list",
+        ),
+        pytest.param(
+            b"s: &list [&x a, *x]\nk :  1\n",
+            ("s",),
+            lambda seq: (seq.insert(0, "c"), seq.append("d")),
+            b"s: &list [c, &x a, *x, d]\nk :  1\n",
+            id="anchors-and-aliases",
+        ),
+        pytest.param(
+            b"s: [!t a, !!str 1]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.pop(0),
+            b"s: [!!str 1]\nk :  1\n",
+            id="tagged-item-popped",
+        ),
+        pytest.param(
+            b"s: ['a, b', \"c ] # d\", e]\nk :  1\n",
+            ("s",),
+            lambda seq: (seq.pop(0), seq.append("f, ]#")),
+            b's: ["c ] # d", e, "f, ]#"]\nk :  1\n',
+            id="quoted-items",
+        ),
+        pytest.param(
+            b"s: [a: 1, {b: 2}]\nk :  1\n",
+            ("s",),
+            lambda seq: (seq.pop(0), seq.append({"c": [3]})),
+            b"s: [{b: 2}, {c: [3]}]\nk :  1\n",
+            id="pairs-and-mappings",
+        ),
+        pytest.param(
+            b"s: [a]\nk :  1\n",
+            ("s",),
+            lambda seq: seq.append("two\nlines"),
+            b's: [a, "two\\nlines"]\nk :  1\n',
+            id="text-over-lines-written-in-quotes",
+        ),
+    ],
+)
+def test_a_flow_list_item_is_written_between_the_commas(
+    source: bytes,
+    path: tuple[Any, ...],
+    edit: Callable[[Any], Any],
+    expected: bytes,
+) -> None:
+    """A new item goes between the commas of a flow list; the rest stays."""
+    doc = edits.load(source)
+    edit(_sequence_at(doc, path))
+    output = doc.to_yaml()
+    assert output == expected
+    assert yamlrocks.loads(output) == doc.to_dict()
+    assert reemit.data_of(output) == reemit.data_of(reemit.emit_from_tree(doc))
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(b"[a, b]\n", b"[c, a, b, d]\n", id="on-one-line"),
+        pytest.param(b"[\na,\nb\n]\n", b'[\n"---",\na,\nb,\nd\n]\n', id="on-lines"),
+    ],
+)
+def test_a_document_that_is_a_flow_list(source: bytes, expected: bytes) -> None:
+    """Items go into a document that is a flow list, quoted where column 0 needs it."""
+    doc = edits.load(source)
+    doc.insert(0, "c" if source.startswith(b"[a") else "---")
+    doc.append("d")
+    assert doc.to_yaml() == expected
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "a, b",
+        "]",
+        "#x",
+        "x # y",
+        "- x",
+        "a: b",
+        "",
+        None,
+        True,
+        1.5,
+        "two\nlines\n",
+        [],
+        {},
+        {"k": [1, {"j": None}]},
+    ],
+)
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"s: [a,b]\nk :  1\n",
+        b"s: [\n    a\n  ]\nk :  1\n",
+        b"s: []\nk :  1\n",
+    ],
+    ids=["one-line", "lines", "empty"],
+)
+def test_a_new_flow_list_item_reads_back_as_itself(source: bytes, value: Any) -> None:
+    """Whatever the value, its text between the commas reads back as that value."""
+    for index in (0, -1):
+        doc = edits.load(source)
+        doc["s"].insert(index, value)
+        output = doc.to_yaml()
+        assert b"k :  1" in output
+        assert yamlrocks.loads(output) == doc.to_dict()
+
+
+def _inserted_and_deleted(seq: Any, index: int) -> None:
+    """Insert an item at `index` of `seq`, and delete it again."""
+    seq.insert(index, "c")
+    del seq[index]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"s: [a,  b]   # c\nk :  1\n",
+        b"s: [ a ]\nk :  1\n",
+        b"s: []\nk :  1\n",
+        b"s: [a, b,]\nk :  1\n",
+        FLOW_LINES,
+        b"s: [\n    a,\n    b,\n  ]\nk :  1\n",
+        b"s: [a, # about a\n  b]\nk :  1\n",
+    ],
+)
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda seq: (seq.append("c"), seq.pop()),
+        lambda seq: (seq.insert(0, "c"), seq.pop(0)),
+        lambda seq: _inserted_and_deleted(seq, len(seq) // 2),
+        lambda seq: (seq.extend(["c", "d"]), seq.pop(), seq.pop()),
+    ],
+    ids=["appended", "inserted-first", "inserted-in-the-middle", "extended"],
+)
+def test_a_flow_list_item_added_and_taken_out_again(
+    source: bytes, edit: Callable[[Any], Any]
+) -> None:
+    """Adding an item to a flow list and popping it again gives back the source."""
+    doc = edits.load(source)
+    edit(doc["s"])
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    "line_break", [b"\n", b"\r\n", b"\r"], ids=["lf", "crlf", "cr"]
+)
+@pytest.mark.parametrize(
+    ("source", "edit", "expected"),
+    [
+        pytest.param(
+            b"s: [a, b]  # c\nk :  1\n",
+            lambda seq: (seq.pop(0), seq.append("d")),
+            b"s: [b, d]  # c\nk :  1\n",
+            id="one-line",
+        ),
+        pytest.param(
+            b"s: [\n    a,  # one\n    b\n  ]\nk :  1\n",
+            lambda seq: (seq.insert(1, "c"), seq.append("d")),
+            b"s: [\n    a,  # one\n    c,\n    b,\n    d\n  ]\nk :  1\n",
+            id="lines",
+        ),
+        pytest.param(
+            b"s: [\n    a,  # one\n    b\n  ]\nk :  1\n",
+            lambda seq: seq.pop(),
+            b"s: [\n    a  # one\n  ]\nk :  1\n",
+            id="lines-popped",
+        ),
+    ],
+)
+def test_a_flow_list_edit_is_written_in_the_line_ending_of_the_file(
+    line_break: bytes,
+    source: bytes,
+    edit: Callable[[Any], Any],
+    expected: bytes,
+) -> None:
+    """New lines in a flow list end like the lines of the file."""
+    doc = edits.load(source.replace(b"\n", line_break))
+    edit(doc["s"])
+    assert doc.to_yaml() == expected.replace(b"\n", line_break)
+
+
+@pytest.mark.parametrize(
+    ("anchored", "detached"),
+    [
+        pytest.param(b"{v: 1}", b"{v: 1}", id="mapping"),
+        pytest.param(b"|\n  v\n", b'"v\\n"', id="block-text"),
+    ],
+)
+def test_a_new_flow_list_item_made_an_alias(anchored: bytes, detached: bytes) -> None:
+    """A new item turned into an alias, or its copy, is written between the commas."""
+    source = b"base: &x " + anchored + b"\ns: [a, b]\nk :  1\n"
+    doc = edits.load(source)
+    doc["s"].append(0)
+    doc.node["s"][2].make_alias("x")
+    assert doc.to_yaml() == source.replace(b"b]", b"b, *x]")
+    doc.node["s"][2].detach()
+    assert doc.to_yaml() == source.replace(b"b]", b"b, " + detached + b"]")
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+    # Popped again, the source is back as it was.
+    doc["s"].pop()
+    assert doc.to_yaml() == source
+
+
+def test_a_new_flow_list_item_given_a_comment() -> None:
+    """A comment needs a line of its own: the document is written from its tree."""
+    doc = edits.load(b"s: [a,  b]\nk :  1\n")
+    doc["s"].append("c")
+    doc.node["s"][2].comment = "new"
+    output = doc.to_yaml()
+    assert output == reemit.emit_from_tree(doc)
+    assert b"# new" in output
+    assert yamlrocks.loads(output) == doc.to_dict()
+
+
+def test_a_refused_delete_from_a_flow_list_changes_nothing() -> None:
+    """An anchor an alias still uses stays, and so does the text of the document."""
+    source = b"s: [&x a,  b]\nt: *x\nk :  1\n"
+    doc = edits.load(source)
+    with pytest.raises(ValueError, match="alias"):
+        doc["s"].pop(0)
+    assert doc.to_yaml() == source
+
+
+def test_many_items_popped_from_a_flow_list() -> None:
+    """A long run of removals is written in one pass, and nothing else changes."""
+    source = b"s: [" + b", ".join(b"%d" % i for i in range(20_000)) + b"]\nk :  1\n"
+    doc = edits.load(source)
+    for _ in range(19_999):
+        doc["s"].pop(0)
+    assert doc.to_yaml() == b"s: [19999]\nk :  1\n"
 
 
 # -- The checks themselves -----------------------------------------------------
@@ -2163,3 +2604,79 @@ def test_a_new_key_text_keeps_apart_from_its_colon(
 
     assert doc.to_yaml() == output
     assert list(yamlrocks.loads(output)) == [value]
+
+
+@pytest.mark.parametrize(
+    ("source", "index"),
+    [
+        pytest.param(b"[\na, ---\n]\n", 0, id="moved-to-column-0"),
+        pytest.param(b"[\n---, a\n]\n", 1, id="comma-taken"),
+        pytest.param(b"[a,\n..., b\n]\n", 2, id="document-end"),
+    ],
+)
+def test_a_flow_item_removed_next_to_a_document_marker(
+    source: bytes, index: int
+) -> None:
+    """A plain `---` or `...` that stays is not left to read as a document marker."""
+    doc = edits.load(source)
+    doc.pop(index)
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_flow_item_removed_below_the_anchor_of_a_document_marker() -> None:
+    """A `---` on the line below its anchor is not left without its comma."""
+    doc = edits.load(b"[\n&x\n---, a\n]\n")
+    doc.pop(1)
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_new_flow_item_that_opens_with_a_document_marker() -> None:
+    """A new item reading `--- word` is quoted where a cut moved it to column 0."""
+    doc = edits.load(b"[\n  &x --- word,\na, b\n]\n")
+    doc.pop(1)
+    doc.insert(1, 0)
+    doc.node[1].make_alias("x")
+    doc.node[1].detach()
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_flow_item_removed_next_to_text_that_only_starts_like_a_marker() -> None:
+    """`---x` is no document marker, so a removal next to it stays in place."""
+    doc = edits.load(b"k :  1\ns: [---x, a, ...y]\n")
+    doc["s"].pop(1)
+    assert doc.to_yaml() == b"k :  1\ns: [---x, ...y]\n"
+    assert yamlrocks.loads(doc.to_yaml()) == {"k": 1, "s": ["---x", "...y"]}
+
+
+def test_a_flow_item_added_behind_a_document_marker() -> None:
+    """A separator that starts with a blank does not turn `---` into a marker."""
+    doc = edits.load(b"[null ,  &m\n---]\n")
+    doc.append(1.5)
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("source", "edit"),
+    [
+        pytest.param(b"[ ? ]\n", lambda doc: doc.append("a"), id="explicit-key"),
+        pytest.param(b"[null, a\n ?]\n", lambda doc: doc.append(1), id="last-line"),
+        pytest.param(b"s: ['x', ?]\n", lambda doc: doc["s"].pop(0), id="cut-before"),
+        pytest.param(b"[a, k:]\n", lambda doc: doc.append(1), id="colon"),
+        pytest.param(b"[b, a\n -]\n", lambda doc: doc.append(1), id="dash"),
+    ],
+)
+def test_a_flow_list_with_an_indicator_at_the_edge_of_an_item(
+    source: bytes, edit: Callable[[Any], None]
+) -> None:
+    """An item that reads by what stands next to it still reloads after an edit."""
+    doc = edits.load(source)
+    edit(doc)
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_flow_list_of_pairs_is_edited_in_place() -> None:
+    """A `key: value` item is no reason to rebuild: the source stays around the edit."""
+    doc = edits.load(b"k :  1\ns: [a: 1, {b: 2}]\n")
+    doc["s"].append(9)
+    doc["s"].pop(1)
+    assert doc.to_yaml() == b"k :  1\ns: [a: 1, 9]\n"

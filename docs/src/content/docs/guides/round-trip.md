@@ -392,6 +392,35 @@ print(doc["hosts"].pop())
 # gamma
 ```
 
+A flow list (`[a, b]`) takes a new item between its commas, with the separator
+its items have between them: `[a,b]` becomes `[a,b,c]`, and `[ a, b ]` keeps the
+spaces inside its brackets. Where its items differ in that, a new one gets `, `.
+A flow list laid out an item to a line gets a new item on a line of its own, in
+the column of the others, with the comma after it that the list's items have. A
+removed item takes the separator next to it along, or its own lines, and taking
+out the last one leaves `[]`. The comments behind and inside the list stay:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"ports: [80,443]   # public\nhosts: [\n    alpha,   # primary\n    beta\n  ]\n",
+    option=yamlrocks.OPT_ROUND_TRIP,
+)
+
+doc["ports"].append(8080)
+doc["ports"].pop(0)
+doc["hosts"].append("gamma")
+
+print(doc.to_yaml().decode())
+# ports: [443,8080]   # public
+# hosts: [
+#     alpha,   # primary
+#     beta,
+#     gamma
+#   ]
+```
+
 These methods only exist for lists: on a mapping they raise `TypeError`, as
 does `insert` with an index that is no integer. `pop` on an empty list, or
 with an index past its end, raises `IndexError`. Assigning one past the end
@@ -993,9 +1022,11 @@ Round-trip mode keeps the parts of a document that carry human intent:
   the value, or on the line of the key or dash of a block mapping or list. In
   a few places that
   does not fit, like a list as the value of an explicit `? key`, a new `|`
-  block scalar, a key added to or an item deleted from a flow collection
-  (`[1, 2]`), an item added to a flow list or an empty one, an item added
-  right below a `|+` text, a comment behind a value in one or behind a value over more
+  block scalar, a key added to or deleted from a flow mapping (`{a: 1}`), an
+  item removed from a flow list that would take a comment of another item
+  along, a new flow list item with a comment of its own, an item added to a
+  block list that lost all of its items, an item added right below a `|+`
+  text, a comment behind a value in one or behind a value over more
   lines, comment lines next to text a block scalar could read as its own, or an
   anchor on a mapping that starts on its dash line (`- k: v`): those rebuild
   the document they are in. So does any other change, and any change in a file

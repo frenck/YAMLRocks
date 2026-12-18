@@ -650,7 +650,8 @@ is written raises `ValueError`, on assignment as well, and changes nothing: the
 document could not be read back otherwise.
 On a mapping, or on a stream of several documents, these methods raise
 `TypeError`. A handle on an item follows it when items are added in front of
-it, and goes stale once `pop` removes it. See
+it, and goes stale once `pop` removes it. A new item goes into the source of
+the list, a block list or a flow list alike; see
 [Adding and removing list items](/guides/round-trip/#adding-and-removing-list-items)
 for how the new items are written.
 

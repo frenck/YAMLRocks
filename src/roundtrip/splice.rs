@@ -129,6 +129,81 @@ struct Splicer<'a> {
     anchor_due: Option<(Range<usize>, String)>,
 }
 
+/// Where an item of a flow sequence, one it was loaded with, is in the
+/// source.
+struct FlowItem {
+    /// Its first character: that of its anchor or tag, when it has one.
+    start: usize,
+    /// Past its last character.
+    end: usize,
+    /// The comma behind it, which the last item can do without.
+    comma: Option<usize>,
+}
+
+/// How a flow sequence lays out its items, which new ones follow.
+struct FlowLayout<'a> {
+    /// What stands between two items on one line, from the end of one to the
+    /// start of the next, like `, ` or `,`.
+    separator: &'a str,
+    /// Whether its last item has a comma behind it as well.
+    trailing_comma: bool,
+    /// For a list with an item to a line, the column of those items.
+    indentation: Option<usize>,
+}
+
+impl<'a> FlowLayout<'a> {
+    /// How the flow sequence with `items`, in `source`, whose closing
+    /// bracket is at `close`, lays them out.
+    ///
+    /// The separator is the one every two items on one line have between
+    /// them. Without such items, or when they differ, it is `, `, as the
+    /// emitter writes it.
+    fn of(source: &'a str, items: &[FlowItem], close: usize) -> Self {
+        let mut on_one_line = items
+            .windows(2)
+            .map(|pair| &source[pair[0].end..pair[1].start])
+            .filter(|gap| !gap.contains(['\n', '\r']));
+        let separator = match on_one_line.next() {
+            Some(first) if on_one_line.all(|gap| gap == first) => first,
+            _ => ", ",
+        };
+
+        Self {
+            separator,
+            trailing_comma: items.last().is_some_and(|last| last.comma.is_some()),
+            indentation: an_item_to_a_line(source, items, close),
+        }
+    }
+}
+
+/// The column of the items of a flow sequence laid out an item to a line, in
+/// `source`, its closing bracket at `close`: each item first on its line, in
+/// the same column and indented with spaces, its comma on its line behind it
+/// and nothing but a comment after that, and the bracket on a line of its own.
+/// `None` for any other layout.
+fn an_item_to_a_line(source: &str, items: &[FlowItem], close: usize) -> Option<usize> {
+    let indentation = first_line_before(source, items.first()?.start);
+    if !starts_line(source, close) || indentation.bytes().any(|byte| byte != b' ') {
+        return None;
+    }
+
+    for item in items {
+        if first_line_before(source, item.start) != indentation {
+            return None;
+        }
+        let tail = match item.comma {
+            Some(comma) if source[item.end..comma].contains(['\n', '\r']) => return None,
+            Some(comma) => comma + 1,
+            None => item.end,
+        };
+        let rest = first_line(&source[tail..]).trim_start_matches([' ', '\t']);
+        if !rest.is_empty() && !rest.starts_with('#') {
+            return None;
+        }
+    }
+    Some(indentation.len())
+}
+
 /// The blank lines below an offset of the source.
 #[derive(Clone, Copy)]
 struct BlankLines {
@@ -176,6 +251,13 @@ impl Splicer<'_> {
     /// Write the changes in the entries of `node`, a collection that is
     /// written as its source around them.
     fn visit_entries(&mut self, node: &YamlNode, in_flow: bool) -> Option<()> {
+        // A new item of a flow sequence goes between its commas.
+        if let YamlNodeKind::Sequence(items) = &node.kind {
+            if node.style == NodeStyle::Flow && items.iter().any(YamlNode::is_added) {
+                return crate::stack::guard(|| self.write_flow_sequence(node, &[]));
+            }
+        }
+
         let in_flow = in_flow || node.style == NodeStyle::Flow;
         let column = node.span.column as usize;
         // Grow the native stack on demand: this recurses once per nesting
@@ -250,55 +332,27 @@ impl Splicer<'_> {
         removed: &[RemovedEntry],
         in_flow: bool,
     ) -> Option<()> {
+        if matches!(node.kind, YamlNodeKind::Sequence(_)) && node.style == NodeStyle::Flow {
+            return self.write_flow_sequence(node, removed);
+        }
         if in_flow || node.style != NodeStyle::Block {
             return None;
         }
 
         let column = node.span.column as usize;
-        let kept: Vec<(Option<&YamlNode>, &YamlNode)> = match &node.kind {
-            YamlNodeKind::Mapping(pairs) => pairs
-                .iter()
-                .map(|(key, value)| (Some(key), value))
-                .collect(),
-            YamlNodeKind::Sequence(items) => items.iter().map(|item| (None, item)).collect(),
-            _ => return None,
-        };
+        let mut entries = entries_in_source_order(node, removed)?;
         // Emptied, it is written as `{}` or `[]`.
-        if kept.is_empty() {
+        if entries.iter().all(|entry| entry.removed) {
             return None;
         }
         // A `:` with nothing in front of it gives a `?` before it its value,
         // once the entries between the two are gone.
-        let removed_keys = removed.iter().filter_map(|entry| entry.key.as_ref());
-        let kept_keys = kept.iter().filter_map(|(key, _)| *key);
-        if kept_keys
-            .chain(removed_keys)
+        if entries
+            .iter()
+            .filter_map(|entry| entry.key)
             .any(|key| key.explicit_key || is_left_out(key))
         {
             return None;
-        }
-
-        // The entries in the order the source has them.
-        let mut kept_entries = kept.into_iter();
-        let mut removed_entries = removed.iter().peekable();
-        let mut entries = Vec::with_capacity(removed.len() + kept_entries.len());
-        for position in 0..removed.len() + kept_entries.len() {
-            let entry = match removed_entries.next_if(|entry| entry.position == position) {
-                Some(gone) => Entry {
-                    key: gone.key.as_ref(),
-                    node: &gone.node,
-                    removed: true,
-                },
-                None => {
-                    let (key, node) = kept_entries.next()?;
-                    Entry {
-                        key,
-                        node,
-                        removed: false,
-                    }
-                }
-            };
-            entries.push(entry);
         }
         removed_before_added(&mut entries);
 
@@ -351,6 +405,314 @@ impl Splicer<'_> {
             before = Some(entry);
         }
         Some(())
+    }
+
+    /// Write the flow sequence `node` as its source, without the items in
+    /// `removed`, and with the items an edit added between its commas.
+    ///
+    /// A list laid out an item to a line gets a new item on a line of its
+    /// own, in the column of the others, and loses the lines of a deleted
+    /// one. Any other list gets a new item within the line, next to the item
+    /// before or after it, with the separator its items have between them;
+    /// a deleted item goes with the separator next to it. A list that keeps
+    /// none of its own items is written anew between its brackets.
+    fn write_flow_sequence(&mut self, node: &YamlNode, removed: &[RemovedEntry]) -> Option<()> {
+        let source = self.source;
+        let text = self.text_of(node)?;
+        let open = self.in_source(text.range.start)?;
+        let end = self.in_source(text.range.end)?;
+        if !source.get(open..end)?.starts_with('[') || !source[..end].ends_with(']') {
+            return None;
+        }
+        let inner = open + 1..end - 1;
+
+        let mut entries = entries_in_source_order(node, removed)?;
+        removed_before_added(&mut entries);
+        let loaded: Vec<Entry<'_>> = entries
+            .iter()
+            .copied()
+            .filter(|entry| !is_added_entry(*entry))
+            .collect();
+        let items = self.flow_items(&loaded, inner.clone())?;
+        let layout = FlowLayout::of(source, &items, inner.end);
+
+        // Which loaded item each entry is, and from the back: the first item
+        // after an entry that stays, and whether anything stays after it.
+        let mut loaded_index = Vec::with_capacity(entries.len());
+        let mut count = 0;
+        for entry in &entries {
+            if is_added_entry(*entry) {
+                loaded_index.push(None);
+            } else {
+                loaded_index.push(Some(count));
+                count += 1;
+            }
+        }
+        let mut kept_after = vec![None; entries.len()];
+        let mut stays_after = vec![false; entries.len()];
+        let (mut next_kept, mut stays) = (None, false);
+        for position in (0..entries.len()).rev() {
+            kept_after[position] = next_kept;
+            stays_after[position] = stays;
+            if !entries[position].removed {
+                stays = true;
+                next_kept = loaded_index[position].or(next_kept);
+            }
+        }
+
+        // A list left without items, or without any of its own to write the
+        // new ones next to, is written anew between its brackets. One laid
+        // out an item to a line keeps its lines for the new items instead.
+        let keeps_an_item = entries
+            .iter()
+            .any(|entry| !entry.removed && !is_added_entry(*entry));
+        if !stays || !keeps_an_item && layout.indentation.is_none() {
+            let gone: Vec<Entry<'_>> = entries
+                .iter()
+                .copied()
+                .filter(|entry| entry.removed)
+                .collect();
+            let only_their_comments = self
+                .holds_only_comments_of_all(inner.clone(), &gone)
+                .is_some();
+            if only_their_comments || items.is_empty() {
+                return self.write_flow_sequence_anew(
+                    &entries,
+                    &items,
+                    inner,
+                    &layout,
+                    only_their_comments,
+                );
+            }
+            // Other comments stay: a list with an item to a line loses the
+            // lines of its items, and keeps them.
+            layout.indentation?;
+        }
+
+        let column = node.span.column as usize;
+        let mut kept_before: Option<usize> = None;
+        for (position, &entry) in entries.iter().enumerate() {
+            let Some(index) = loaded_index[position] else {
+                let next = kept_after[position].map(|next| &items[next]);
+                let before = kept_before.map(|kept| &items[kept]);
+                self.write_flow_item(entry, before, next, stays_after[position], &layout)?;
+                continue;
+            };
+
+            let item = &items[index];
+            if entry.removed {
+                let cut = match layout.indentation {
+                    // Its lines, and the blank and comment lines above it.
+                    // Those above the first item stay: they open the list.
+                    Some(_) => {
+                        let start = match index.checked_sub(1) {
+                            Some(before) => self.flow_line_end(&items[before]),
+                            None => line_start_of(source, item.start),
+                        };
+                        start..self.flow_line_end(item)
+                    }
+                    // With the separator behind it, up to the next item, when
+                    // an item that stays comes after it. The last ones go with
+                    // the separator in front of them instead.
+                    None => match kept_after[position] {
+                        Some(_) => item.start..items.get(index + 1)?.start,
+                        None => items[index.checked_sub(1)?].end..item.end,
+                    },
+                };
+                // A comment runs to the end of its line, so only a cut over
+                // lines can take one along.
+                if source[cut.clone()].contains(['\n', '\r']) {
+                    self.holds_only_comments_of(cut.clone(), entry)?;
+                }
+                self.skip(cut)?;
+                continue;
+            }
+
+            self.visit(entry.node, Place::Item { column }, true)?;
+            // An item to a line: every item but the last has its comma, and
+            // the last one as the list had it.
+            if layout.indentation.is_some() {
+                let last = !stays_after[position];
+                match item.comma {
+                    None if !last => {
+                        self.copy_up_to(item.end)?;
+                        self.output.push(b',');
+                    }
+                    Some(comma) if last && !layout.trailing_comma => {
+                        self.copy_up_to(comma)?;
+                        self.copied = comma + 1;
+                    }
+                    _ => {}
+                }
+            }
+            kept_before = Some(index);
+        }
+        Some(())
+    }
+
+    /// Write `entry`, an item an edit added to a flow sequence laid out as
+    /// `layout`, given the item that stays `before` it and the first one
+    /// that stays after it, `next`, among those loaded with the list.
+    /// `followed` says that anything at all stays after it.
+    fn write_flow_item(
+        &mut self,
+        entry: Entry<'_>,
+        before: Option<&FlowItem>,
+        next: Option<&FlowItem>,
+        followed: bool,
+        layout: &FlowLayout<'_>,
+    ) -> Option<()> {
+        let source = self.source;
+        match layout.indentation {
+            Some(indentation) => {
+                // Below the line of the item before it, and below the ones a
+                // delete left out there; a new first item right above the
+                // line of the old first.
+                let at = match (before, next) {
+                    (Some(before), _) => self.copied.max(self.flow_line_end(before)),
+                    (None, Some(next)) => line_start_of(source, next.start),
+                    (None, None) => self.copied,
+                };
+                let text = self.flow_item_text(entry, indentation == 0)?;
+                self.copy_up_to(at)?;
+                self.output.resize(self.output.len() + indentation, b' ');
+                self.output.extend_from_slice(&text);
+                if followed || layout.trailing_comma {
+                    self.output.push(b',');
+                }
+                self.output.extend_from_slice(self.line_break.as_bytes());
+            }
+            None => match next {
+                // In front of the item after it, which keeps the separator
+                // in front of it.
+                Some(next) => {
+                    let opens_line = first_line_before(source, next.start).is_empty();
+                    let text = self.flow_item_text(entry, opens_line)?;
+                    self.copy_up_to(next.start)?;
+                    self.output.extend_from_slice(&text);
+                    self.output.extend_from_slice(layout.separator.as_bytes());
+                }
+                // Behind the item before it, and behind the items a delete
+                // left out there.
+                None => {
+                    let text = self.flow_item_text(entry, false)?;
+                    self.copy_up_to(self.copied.max(before?.end))?;
+                    self.output.extend_from_slice(layout.separator.as_bytes());
+                    self.output.extend_from_slice(&text);
+                }
+            },
+        }
+        Some(())
+    }
+
+    /// Write the flow sequence that none of `items`, the ones it was loaded
+    /// with, stay in anew between its brackets, at `inner`: the items an
+    /// edit added in `entries` within one line, or nothing at all.
+    ///
+    /// Unless `replaces_inner`, the brackets hold comments that stay, of a
+    /// list that had no items: the new ones go right behind its `[` then.
+    fn write_flow_sequence_anew(
+        &mut self,
+        entries: &[Entry<'_>],
+        items: &[FlowItem],
+        inner: Range<usize>,
+        layout: &FlowLayout<'_>,
+        replaces_inner: bool,
+    ) -> Option<()> {
+        let source = self.source;
+        let mut text = Vec::new();
+        for entry in entries.iter().filter(|entry| !entry.removed) {
+            if !text.is_empty() {
+                text.extend_from_slice(layout.separator.as_bytes());
+            }
+            text.extend_from_slice(&self.flow_item_text(*entry, false)?);
+        }
+
+        // The spaces inside the brackets stay around the new items, as long
+        // as the list had them on one line (`[ a ]`).
+        if !text.is_empty() {
+            if layout.trailing_comma {
+                text.push(b',');
+            }
+            let padding = |text: &str| text.bytes().all(|byte| byte == b' ');
+            if let (Some(first), Some(last)) = (items.first(), items.last()) {
+                let lead = &source[inner.start..first.start];
+                let trail = &source[last.comma.map_or(last.end, |comma| comma + 1)..inner.end];
+                if padding(lead) && padding(trail) {
+                    text.splice(0..0, lead.bytes());
+                    text.extend_from_slice(trail.as_bytes());
+                }
+            }
+        }
+
+        self.copy_up_to(inner.start)?;
+        self.output.extend_from_slice(&text);
+        if replaces_inner {
+            self.copied = inner.end;
+        }
+        Some(())
+    }
+
+    /// The text of `entry`, an item an edit added to a flow sequence, as
+    /// written between its commas. `None` for one that would not fit within
+    /// a line, or has comments of its own, which need lines of their own.
+    fn flow_item_text(&self, entry: Entry<'_>, opens_line: bool) -> Option<Vec<u8>> {
+        let comments = &entry.node.comments;
+        if entry.key.is_some()
+            || !comments.head.is_empty()
+            || comments.inline.is_some()
+            || !comments.foot.is_empty()
+        {
+            return None;
+        }
+
+        let text = emit::emit_flow_item(entry.node, self.null_style, opens_line);
+        (!text.is_empty() && !text.contains(&b'\n') && !text.contains(&b'\r')).then_some(text)
+    }
+
+    /// Where the items `loaded` of a flow sequence, those it was loaded with,
+    /// are in the source, between its brackets at `inner`. `None` when
+    /// anything but blanks, comments and a comma stands between two of them.
+    fn flow_items(&self, loaded: &[Entry<'_>], inner: Range<usize>) -> Option<Vec<FlowItem>> {
+        let source = self.source;
+        let mut items = Vec::with_capacity(loaded.len());
+        let mut at = inner.start;
+        for (index, entry) in loaded.iter().enumerate() {
+            let start = skip_flow_blanks(source, at);
+            let text = self.text_of(entry.node)?;
+            let content = self.in_source(text.range.start)?;
+            let end = self.in_source(text.range.end)?;
+            // Only its anchor and tag can stand in front of its text.
+            let properties = source.get(start..content)?;
+            if end < content
+                || !properties
+                    .split_whitespace()
+                    .all(|token| token.starts_with(['&', '!']))
+            {
+                return None;
+            }
+
+            let behind = skip_flow_blanks(source, end);
+            let comma = match source.as_bytes().get(behind) {
+                Some(b',') => Some(behind),
+                Some(b']') if behind == inner.end && index + 1 == loaded.len() => None,
+                _ => return None,
+            };
+            at = comma.map_or(behind, |comma| comma + 1);
+            items.push(FlowItem { start, end, comma });
+        }
+
+        // Nothing but blanks and comments is left for the brackets to hold.
+        (skip_flow_blanks(source, at) == inner.end).then_some(items)
+    }
+
+    /// Where the lines of `item`, an item of a flow sequence on lines of its
+    /// own, end: past the line break of the line its comma, or its last
+    /// character, is on.
+    fn flow_line_end(&self, item: &FlowItem) -> usize {
+        let tail = item.comma.map_or(item.end, |comma| comma + 1);
+        let line_end = tail + first_line(&self.source[tail..]).len();
+        line_end + line_break_at(self.source, line_end).len()
     }
 
     /// Write the entry `entry` an edit added, below the lines of the entry
@@ -584,9 +946,17 @@ impl Splicer<'_> {
     /// Whether every comment in `lines` is one of `entry`'s own, which go
     /// along with it. Any other would be lost with those lines.
     fn holds_only_comments_of(&self, lines: Range<usize>, entry: Entry<'_>) -> Option<()> {
+        self.holds_only_comments_of_all(lines, &[entry])
+    }
+
+    /// Whether every comment in `lines` is the own of one of `entries`, which
+    /// all go, their comments along with them.
+    fn holds_only_comments_of_all(&self, lines: Range<usize>, entries: &[Entry<'_>]) -> Option<()> {
         let mut own = OwnComments::default();
-        for node in entry.key.into_iter().chain([entry.node]) {
-            self.collect_own_comments(node, &mut own)?;
+        for entry in entries {
+            for node in entry.key.into_iter().chain([entry.node]) {
+                self.collect_own_comments(node, &mut own)?;
+            }
         }
         let mut left: HashMap<&str, usize> = HashMap::new();
         for text in own.texts {
@@ -2269,6 +2639,65 @@ fn removed_before_added(entries: &mut [Entry<'_>]) {
     for between in entries.split_mut(stays) {
         between.sort_by_key(|entry| !entry.removed);
     }
+}
+
+/// The entries of `node`, a collection, in the order the source has them:
+/// those it holds, the ones an edit added among them, and the ones it lost,
+/// `removed`, in between. `None` when those do not add up.
+fn entries_in_source_order<'n>(
+    node: &'n YamlNode,
+    removed: &'n [RemovedEntry],
+) -> Option<Vec<Entry<'n>>> {
+    let kept: Vec<(Option<&YamlNode>, &YamlNode)> = match &node.kind {
+        YamlNodeKind::Mapping(pairs) => pairs
+            .iter()
+            .map(|(key, value)| (Some(key), value))
+            .collect(),
+        YamlNodeKind::Sequence(items) => items.iter().map(|item| (None, item)).collect(),
+        _ => return None,
+    };
+
+    let mut kept_entries = kept.into_iter();
+    let mut removed_entries = removed.iter().peekable();
+    let mut entries = Vec::with_capacity(removed.len() + kept_entries.len());
+    for position in 0..removed.len() + kept_entries.len() {
+        let entry = match removed_entries.next_if(|entry| entry.position == position) {
+            Some(gone) => Entry {
+                key: gone.key.as_ref(),
+                node: &gone.node,
+                removed: true,
+            },
+            None => {
+                let (key, node) = kept_entries.next()?;
+                Entry {
+                    key,
+                    node,
+                    removed: false,
+                }
+            }
+        };
+        entries.push(entry);
+    }
+    Some(entries)
+}
+
+/// Where the blanks, line breaks and comments at `offset` end, inside a flow
+/// collection, where they can stand between its entries and its commas.
+fn skip_flow_blanks(source: &str, mut offset: usize) -> usize {
+    let bytes = source.as_bytes();
+    while let Some(&byte) = bytes.get(offset) {
+        match byte {
+            b' ' | b'\t' | b'\n' | b'\r' => offset += 1,
+            b'#' => offset += first_line(&source[offset..]).len(),
+            _ => break,
+        }
+    }
+    offset
+}
+
+/// Where the line `offset` is on starts.
+fn line_start_of(source: &str, offset: usize) -> usize {
+    offset - first_line_before(source, offset).len()
 }
 
 /// Whether `key` is left out of its entry, which starts at the `:`.

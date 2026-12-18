@@ -960,6 +960,16 @@ IN_PLACE = {
         lambda doc: doc["a"].pop(1),
         {"leaf.yaml": "- 1   # one\n- 5\n"},
     ),
+    "flow item appended": (
+        {"leaf.yaml": "[1,  2]   # c\n"},
+        lambda doc: (doc["a"].append(3), doc["a"].insert(0, 0)),
+        {"leaf.yaml": "[0,  1,  2,  3]   # c\n"},
+    ),
+    "flow item popped": (
+        {"leaf.yaml": "x: [\n    1,  # one\n    2\n  ]\ny: 5\n"},
+        lambda doc: doc["a"]["x"].pop(),
+        {"leaf.yaml": "x: [\n    1  # one\n  ]\ny: 5\n"},
+    ),
     "comments and blank lines": (
         {"leaf.yaml": "# top\nx:   1  # c\n\n# above y\ny: [3,  4]\n# end\n"},
         _set(("a", "x"), 2),

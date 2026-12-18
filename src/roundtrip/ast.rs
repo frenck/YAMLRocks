@@ -113,7 +113,8 @@ pub enum SourcePlace {
     /// The key of an entry an edit added to a mapping, or an item an edit
     /// added to a sequence, which has no text in the source to write it
     /// over: it is written below the entry before it, or for a new first
-    /// item, above the item after it.
+    /// item, above the item after it. In a flow sequence it goes between
+    /// the commas.
     Added,
     /// A node still as it was loaded, with other comments or another anchor:
     /// only those are written anew, in the place of the ones it was loaded

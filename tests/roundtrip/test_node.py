@@ -1635,6 +1635,21 @@ def test_handles_on_items_follow_them_past_an_insert_in_front():
     assert doc.to_yaml() == b"s:\n  - new\n  - A\n  - mid\n  - b  # bee\n  - k: 2\n"
 
 
+def test_handles_on_flow_list_items_follow_them_past_an_insert_in_front():
+    """In a flow list, too, handles on items read their own item after inserts."""
+    doc = load(b"s: [a, b, {k: 1}]   # c\n")
+    cursors = [doc.node["s"][index] for index in range(3)]
+    view = doc["s"][2]
+    doc["s"].insert(0, "new")
+    doc["s"].insert(2, "mid")
+
+    assert [cursor.value for cursor in cursors] == ["a", "b", {"k": 1}]
+    cursors[0].value = "A"
+    view["k"] = 2
+    del doc["s"][3]
+    assert doc.to_yaml() == b"s: [new, A, mid, {k: 2}]   # c\n"
+
+
 def test_a_handle_on_a_new_item_follows_it():
     """A cursor on an appended item reads it, wherever later edits move it."""
     doc = load(b"s:\n  - a\n")

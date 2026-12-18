@@ -356,9 +356,10 @@ def test_a_resolved_root_is_written_back_with_its_directives(src, monkeypatch):
 def test_a_directory_include_root_is_written_back_with_its_directives(include_dir):
     """A root replaced by a directory include keeps the document's ``%TAG`` line."""
     (include_dir / "parts").mkdir()
-    (include_dir / "parts" / "a.yaml").write_text("k: 1\n")
+    # Bytes, not text: Windows would write `\r\n`, which the file keeps.
+    (include_dir / "parts" / "a.yaml").write_bytes(b"k: 1\n")
     path = include_dir / "root.yaml"
-    path.write_text("%TAG !e! !\n--- !e!include_dir_named parts\n")
+    path.write_bytes(b"%TAG !e! !\n--- !e!include_dir_named parts\n")
     option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES
     doc = yamlrocks.load(path, option=option)
 

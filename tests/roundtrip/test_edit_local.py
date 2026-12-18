@@ -1033,6 +1033,20 @@ def test_adding_a_kept_text_with_crlf(item: bytes, second: bool) -> None:
 
 
 @pytest.mark.parametrize(
+    "line_break", [b"\n", b"\r\n", b"\r"], ids=["lf", "crlf", "cr"]
+)
+def test_adding_a_kept_text_is_written_into_the_source(line_break: bytes) -> None:
+    """A copied `|+` text is added in any line ending, without rebuilding the rest."""
+    source = b"s: &s\n  k: |+\n    x\n\nz: [1,2]\n".replace(b"\n", line_break)
+    doc = edits.load(source)
+    doc["n"] = 0
+    doc.node["n"].make_alias("s")
+    doc.node["n"].detach()
+    added = b"n:\n  k: |+\n    x\n\n".replace(b"\n", line_break)
+    assert doc.to_yaml() == source + added
+
+
+@pytest.mark.parametrize(
     "source",
     [
         pytest.param(b"s: &s |\n  x\nz: 0\n    # note\n", id="comment-below"),

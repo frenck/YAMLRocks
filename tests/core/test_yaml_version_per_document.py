@@ -248,18 +248,19 @@ def test_upgrade_reads_an_included_files_documents_by_their_own_directive(tmp_pa
             b"%YAML 1.2\n---\na: 1\n...\n%TAG !e! tag:x:\n# note\n%YAML 1.2\n---\n",
         ),
         # A lone `\r` and `\r\n` end a line as `\n` does, so the existing
-        # `%YAML 1.1` is found and rewritten, not shadowed by a second one.
+        # `%YAML 1.1` is found and rewritten, not shadowed by a second one,
+        # and the stream keeps its line endings.
         (
             b"a: 1\r...\r%TAG !e! tag:x:\r%YAML 1.1\r---\r",
-            b"%YAML 1.2\n---\na: 1\n...\n%TAG !e! tag:x:\r%YAML 1.2\r---\r",
+            b"%YAML 1.2\r---\ra: 1\r...\r%TAG !e! tag:x:\r%YAML 1.2\r---\r",
         ),
         (
             b"a: 1\r...\r%TAG !e! tag:x:\r# note\r%YAML 1.1\r---\r",
-            b"%YAML 1.2\n---\na: 1\n...\n%TAG !e! tag:x:\r# note\r%YAML 1.2\r---\r",
+            b"%YAML 1.2\r---\ra: 1\r...\r%TAG !e! tag:x:\r# note\r%YAML 1.2\r---\r",
         ),
         (
             b"a: 1\r\n...\r\n%TAG !e! tag:x:\r\n# note\r\n%YAML 1.1\r\n---\r\n",
-            b"%YAML 1.2\n---\na: 1\n...\n%TAG !e! tag:x:\r\n# note\r\n%YAML 1.2\r\n---\r\n",
+            b"%YAML 1.2\r\n---\r\na: 1\r\n...\r\n%TAG !e! tag:x:\r\n# note\r\n%YAML 1.2\r\n---\r\n",
         ),
     ],
 )

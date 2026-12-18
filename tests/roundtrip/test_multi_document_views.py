@@ -129,11 +129,11 @@ def test_an_edit_keeps_a_layout_the_tree_cannot_rebuild_in_other_documents(edite
 @pytest.mark.parametrize("newline", ["\r\n", "\r"], ids=["crlf", "cr"])
 @pytest.mark.parametrize("edited", [0, 1])
 def test_an_edit_writes_one_line_ending_for_a_carriage_return_stream(newline, edited):
-    """An edit to a stream in `\\r\\n` or `\\r` writes no mix of line endings.
+    """An edit to a stream in `\\r\\n` or `\\r` keeps its line endings.
 
     A replaced value, a new comment or a new anchor leaves the rest of the
-    source alone. After any other edit, like emptying a mapping, the stream is
-    in `\\n` throughout.
+    source alone. An edit that rebuilds a document, like emptying a mapping,
+    writes it in the line endings of the stream too.
     """
     source = f"a: 1{newline}---{newline}a: 1{newline}".encode()
 
@@ -155,7 +155,7 @@ def test_an_edit_writes_one_line_ending_for_a_carriage_return_stream(newline, ed
     del doc[edited]["a"]
     expected = ["a: 1", "a: 1"]
     expected[edited] = "{}"
-    assert doc.to_yaml() == "\n---\n".join(expected).encode() + b"\n"
+    assert doc.to_yaml() == (f"{newline}---{newline}".join(expected) + newline).encode()
 
 
 def test_each_edit_kind_reaches_only_its_document():

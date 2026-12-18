@@ -407,6 +407,28 @@ def test_valid_case_survives_a_deleted_entry(case_id):
         )
 
 
+@pytest.mark.parametrize("newline", [b"\r\n", b"\r"], ids=["crlf", "cr"])
+@pytest.mark.parametrize("case_id", VALID_IDS)
+def test_valid_case_keeps_its_line_endings_through_each_edit(case_id, newline):
+    """Every kind of edit to a case in `\\r\\n` or `\\r` writes no other line ending.
+
+    An edit that rebuilds a document writes it in the line endings of the
+    source as well, next to the text it keeps.
+    """
+    inp = case_bytes(case_id)
+    if b"\r" in inp:
+        pytest.skip("the case has carriage returns of its own")
+    source = inp.replace(b"\n", newline)
+    try:
+        edits.load(source)
+    except yamlrocks.YAMLRocksDecodeError:
+        pytest.skip("the case does not read with these line endings")
+
+    places = edits.find_places(source)
+    for edit in edits.EDITS.values():
+        edit(source, places)
+
+
 def test_reemit_lists_name_valid_cases():
     """The re-emit baseline and expected failures name valid cases, sorted."""
     entries = REEMIT_BASELINE.read_text(encoding="utf-8").splitlines()

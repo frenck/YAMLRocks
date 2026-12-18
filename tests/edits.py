@@ -47,6 +47,9 @@ REST_OF_LINE = re.compile(rb"[ \t]*(?:[ \t]#[^\r\n]*)?(?:\r\n?|\n|\Z)")
 #: The line break a text ends with, if any.
 LINE_BREAK = re.compile(rb"(?:\r\n?|\n)?\Z")
 
+#: A line break: YAML ends a line with `\r\n`, a lone `\r`, or `\n`.
+ANY_LINE_BREAK = re.compile(rb"\r\n|\r|\n")
+
 #: The header of a keep-chomped block scalar.
 KEEPS_LINE_BREAKS = re.compile(rb"[|>]\d?\+")
 
@@ -306,6 +309,17 @@ def anchor_of_value(line: bytes, name: str) -> re.Match[bytes] | None:
     return found[-1] if found else None
 
 
+def first_line_break(text: bytes) -> bytes:
+    """The line break `text` ends its first line with, `\\n` without one."""
+    found = ANY_LINE_BREAK.search(text)
+    return found[0] if found else b"\n"
+
+
+def line_breaks_in(text: bytes) -> set[bytes]:
+    """The kinds of line break `text` ends its lines with."""
+    return set(ANY_LINE_BREAK.findall(text))
+
+
 def line_of(source: bytes, entry: Entry) -> int:
     """The index of the line `entry` is on."""
     return len(lines_of(source[: entry.line_start]))
@@ -391,7 +405,7 @@ def only_comment_above_set(
     if dash:
         line -= 1
         indent = dash[1]
-    ending = LINE_BREAK.search(before[line])[0] or b"\n"
+    ending = LINE_BREAK.search(before[line])[0] or first_line_break(source)
     written = indent + f"# {NEW_COMMENT}".encode() + ending
 
     # It takes the place of the comment lines the entry was loaded with,
@@ -511,6 +525,14 @@ def edit_entry(
         if output != from_tree:
             assert reemit.data_of(output) == reemit.data_of(from_tree), (
                 f"the edit at {entry.scalar.path} changed other data too"
+            )
+
+        # A source that ends its lines one way is written back that way,
+        # also where the edit rebuilds it.
+        line_breaks = line_breaks_in(source)
+        if len(line_breaks) == 1:
+            assert line_breaks_in(output) <= line_breaks, (
+                f"the edit at {entry.scalar.path} mixed line endings"
             )
         return is_local(source, output, entry)
     return None

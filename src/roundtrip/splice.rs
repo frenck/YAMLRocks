@@ -371,7 +371,8 @@ impl Splicer<'_> {
         let text = emit::emit_pair(key, entry.node, self.null_style, self.layout(), column);
         // A `|+` text copied from the end of its file can come without its
         // last line break, which the line break written here would add to it.
-        if !text.ends_with(b"\n") {
+        // One copied from a `\r` source ends in its own `\r`.
+        if !text.ends_with(b"\n") && !text.ends_with(b"\r") {
             return None;
         }
         let last_line_break = if ends_without_break {
@@ -1603,10 +1604,12 @@ impl Splicer<'_> {
     /// there, which is none at the end of some files.
     fn push_lines(&mut self, text: &[u8], last_line_break: &str) {
         // The last line of a scalar copied from a `\r\n` source ends in its
-        // own `\r\n`, which goes as a whole.
+        // own `\r\n`, which goes as a whole. One copied from a `\r` source
+        // ends in its own `\r`, behind which the emitter writes no `\n`.
         let text = text
             .strip_suffix(b"\r\n")
             .or_else(|| text.strip_suffix(b"\n"))
+            .or_else(|| text.strip_suffix(b"\r"))
             .unwrap_or(text);
         for line in text.split_inclusive(|&byte| byte == b'\n') {
             match line.strip_suffix(b"\n") {

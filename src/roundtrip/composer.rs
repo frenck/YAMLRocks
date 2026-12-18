@@ -16,6 +16,7 @@ use super::ast::{
     YamlNodeKind,
 };
 use super::data_rules::{DataReading, DataRules};
+use super::emit::line_break_of;
 use super::key::KeyIdentity;
 use super::value::is_written_merge_key;
 use crate::key_text::{Aliases, Reading, WrittenTargets};
@@ -191,10 +192,12 @@ fn attach_document_texts(
     }
 
     // The emitter writes `\n`, for the documents it rebuilds and for the
-    // `...` and directives between them. A text with `\r\n` or a lone `\r`
-    // next to those would leave the stream with mixed line endings, so such
-    // a stream is rebuilt as a whole, all of it in `\n`.
-    if state.input.contains('\r') {
+    // `...` and directives between them, which the writer turns into the
+    // line break the stream ends its lines with (see `with_line_break`).
+    // A stream that mixes them has none to turn them into: kept texts next
+    // to rebuilt documents would mix them more, so it is rebuilt as a whole,
+    // all of it in `\n`.
+    if line_break_of(state.input).is_none() {
         return;
     }
 
@@ -3855,14 +3858,24 @@ emits "\u{feff}x:\n  é: 1\n  [a]: b\n""#,
     }
 
     #[test]
-    fn a_stream_with_a_carriage_return_leaves_no_document_texts() {
-        // The emitter writes `\n`, so a text kept in `\r\n` or `\r` next to a
-        // rebuilt document would mix line endings. The stream is rebuilt whole.
-        for input in [
-            "a: 1\r\n---\r\nb: 2\r\n",
-            "a: 1\r---\rb: 2\r",
-            "a: 1\n---\nb: 2\r\n",
-        ] {
+    fn a_stream_in_one_line_break_keeps_its_document_texts() {
+        // The writer turns the `\n` the emitter writes into the stream's own
+        // line break, so its texts can be kept next to rebuilt documents.
+        for input in ["a: 1\r\n---\r\nb: 2\r\n", "a: 1\r---\rb: 2\r"] {
+            let nodes = compose(input).unwrap();
+            assert!(
+                nodes.iter().all(|node| node.document_text.is_some()),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_that_mixes_line_breaks_leaves_no_document_texts() {
+        // Its rebuilt documents have no one line break to be written in, and
+        // kept texts next to them would mix line endings more. The stream is
+        // rebuilt whole.
+        for input in ["a: 1\n---\nb: 2\r\n", "a: 1\r\n---\rb: 2\r\n"] {
             let nodes = compose(input).unwrap();
             assert!(
                 nodes.iter().all(|node| node.document_text.is_none()),

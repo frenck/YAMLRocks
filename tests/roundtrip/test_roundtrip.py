@@ -2301,3 +2301,152 @@ def test_a_merge_key_text_that_equals_nothing_overrides_a_merged_literal():
         edit(doc["m"])
         assert doc["m"].to_dict() == {"<<": 9, "x": 1, "a": 1}
         assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+# -- Value objects assigned into a document ----------------------------------------
+
+_S = yamlrocks.YAMLRocksScalar
+_T = yamlrocks.YAMLRocksTag
+_Q = yamlrocks.YAMLRocksSequence
+_M = yamlrocks.YAMLRocksMapping
+
+
+@pytest.mark.parametrize(
+    ("value", "tag", "style", "data"),
+    [
+        pytest.param(lambda: _S("x", style="double"), None, "double", "x", id="styled"),
+        pytest.param(
+            lambda: _S("5", tag="!!str"), None, "single", "5", id="redundant-tag"
+        ),
+        pytest.param(lambda: _S("x", tag="!c"), "!c", "single", "x", id="custom-tag"),
+        pytest.param(lambda: _T("!c", 5), "!c", "plain", "5", id="tag-object"),
+        pytest.param(lambda: _S("5", style="plain"), None, "plain", 5, id="plain-text"),
+    ],
+)
+def test_a_value_object_is_read_back_as_written(value, tag, style, data):
+    """An assigned value object keeps its tag and style, and reads as its text."""
+    doc = yamlrocks.loads(b"a: 1\n", option=yamlrocks.OPT_ROUND_TRIP)
+    doc["a"] = value()
+
+    assert (doc.node["a"].tag, doc.node["a"].style) == (tag, style)
+    assert doc["a"] == data
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(lambda doc: doc["a"].append(_T("!t", [1])), id="append"),
+        pytest.param(
+            lambda doc: doc["a"].insert(0, _S("x", style="literal")), id="insert"
+        ),
+        pytest.param(
+            lambda doc: doc["a"].extend(
+                [_S("y", style="double"), _M([("p", 1)], flow=True)]
+            ),
+            id="extend",
+        ),
+        pytest.param(
+            lambda doc: doc.insert("n", _Q([1], tag="!s"), before="a"),
+            id="keyed-insert",
+        ),
+    ],
+)
+def test_a_value_object_goes_in_through_every_edit(edit):
+    """append, insert, extend and keyed insert take value objects like assignment does."""
+    doc = yamlrocks.loads(b"a:\n- 1\n", option=yamlrocks.OPT_ROUND_TRIP)
+    edit(doc)
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("value", "error", "message"),
+    [
+        pytest.param(
+            lambda: _M([("x", 1), (_S("x"), 2)]), ValueError, "same key", id="duplicate"
+        ),
+        pytest.param(
+            lambda: {_S("x"): 1, "x": 2},
+            ValueError,
+            "same key",
+            id="duplicate-in-a-dict",
+        ),
+        pytest.param(
+            lambda: _M([(_S("x", style="literal"), 1)]),
+            ValueError,
+            "mapping key",
+            id="literal-key",
+        ),
+        pytest.param(
+            lambda: _M([(_Q([1]), 1)]), ValueError, "mapping key", id="collection-key"
+        ),
+        pytest.param(
+            lambda: _S("x", comment="c"), ValueError, "comments", id="comment"
+        ),
+        pytest.param(
+            lambda: _T("!t", _T("!u", 1)),
+            TypeError,
+            "already carries a tag",
+            id="nested-tag",
+        ),
+        pytest.param(
+            lambda: _T("!!merge", 1), ValueError, "merge key tag", id="merge-tag"
+        ),
+        pytest.param(
+            lambda: _S("abc", tag="!!int"),
+            ValueError,
+            "does not read as !!int",
+            id="non-conforming",
+        ),
+    ],
+)
+def test_a_refused_value_object_leaves_the_document_as_it_was(value, error, message):
+    """A value object the document cannot hold as it is raises and changes nothing."""
+    source = b"a: 1\nb: 2\n"
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    with pytest.raises(error, match=message):
+        doc["a"] = value()
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        pytest.param(
+            lambda: _S("x", style="literal"),
+            "inside a flow collection",
+            id="block-scalar",
+        ),
+        pytest.param(
+            lambda: _S("a,b", style="plain"), "flow indicator", id="plain-comma"
+        ),
+        pytest.param(
+            lambda: _Q([1], flow=False), "block collection", id="block-collection"
+        ),
+    ],
+)
+def test_a_value_object_that_cannot_be_written_in_flow_is_refused(value, message):
+    """Inside a flow collection, a value object has to be writable in flow."""
+    source = b"a: [1, 2]\n"
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    with pytest.raises(ValueError, match=message):
+        doc["a"][0] = value()
+    assert doc.to_yaml() == source
+
+
+def test_a_value_object_with_a_tag_of_the_load_options_is_refused():
+    """A `!secret` value object is refused where the options resolve secrets."""
+    doc = yamlrocks.loads(
+        b"a: 1\n", option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_SECRETS
+    )
+    with pytest.raises(ValueError, match="resolved by the load options"):
+        doc["a"] = _T("!secret", "x")
+
+
+def test_a_core_tag_under_a_redefined_secondary_handle():
+    """`!!str` of a value object means the core tag, also where `%TAG !!` says otherwise."""
+    source = b"%TAG !! tag:other,2000:\n---\na: 1\n"
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    doc["a"] = _S("5", tag="!!str")
+    assert doc["a"] == "5"
+    assert yamlrocks.loads(doc.to_yaml()) == {"a": "5"}

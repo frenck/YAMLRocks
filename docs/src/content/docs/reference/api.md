@@ -698,9 +698,9 @@ the tree. See the [round-trip guide](/guides/round-trip/#the-node-cursor-comment
 | `line` / `column`  | 1-based source position.                                                                                                    |
 | `range()`          | `(start_line, start_col, end_line, end_col)`, all 1-based, for underlining the span.                                        |
 | `file`             | Source file path, or `None` without includes.                                                                               |
-| `style`            | `plain`, `single`, `double`, `literal`, `folded`, `block`, `flow`, `alias`, or `null`.                                      |
+| `style`            | `plain`, `single`, `double`, `literal`, `folded`, `block`, `flow`, `alias`, or `null`. Assignable on a scalar, see below.   |
 | `anchor`           | Anchor name (`&name`), or `None`; assignable. Unique; `None` clears. Refused on an alias, or while an alias uses it.        |
-| `tag`              | Explicit tag (`!!str`, `!custom`), or `None`.                                                                               |
+| `tag`              | Explicit tag (`!!str`, `!custom`), or `None`. Assignable, `None` removes it; see below.                                     |
 | `is_alias`         | `True` if this node is an alias (`*name`).                                                                                  |
 | `target`           | For an alias, the defining `YAMLRocksNode`; otherwise `None`.                                                               |
 | `aliases`          | For a definition, the alias `YAMLRocksNode`s referencing it (else `[]`).                                                    |
@@ -733,6 +733,21 @@ port.comment = "now uses TLS"
 doc.to_yaml()
 # b'server:\n  port: 8443 # now uses TLS\n'
 ```
+
+Setting `tag` writes the tag into the source in front of the value (and in front
+of its anchor: `!t &a`), and the data follows it: `"!!str"` on `5` reads as
+`"5"`. It raises `ValueError` for a tag the value does not read as (`"!!int"` on
+`abc`), for `!!merge`, for a named handle (`!e!x`) the file has no `%TAG` line
+for, for a tag the load options resolve (`!include`, `!secret`, `!env_var` with
+their option on), on an alias, on a mapping key, and on a directive.
+
+Setting `style` to `plain`, `single`, `double`, `literal`, or `folded` rewrites
+the scalar in that style; `auto` lets the emitter pick one. It raises
+`ValueError` when the text would not read back as the same value in that style
+(`plain` on the string `"5"`, `single` on a text with a line break, a block
+style inside a flow collection), and `TypeError` on a collection or an alias.
+A refused tag or style leaves the document as it was, and setting the old one
+back writes the source again.
 
 ### `YAMLRocksTreeNode`
 

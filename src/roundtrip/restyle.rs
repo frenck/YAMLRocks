@@ -1,0 +1,348 @@
+//! The rules for giving a node of a round-trip document another tag or
+//! another scalar style.
+//!
+//! A tag is part of the data: `!!str 5` is the string `"5"`, and `5` the
+//! integer. So a new tag is taken when the node's text, written under it,
+//! reads back as what the tag says, and the data the document holds follows
+//! it, as a load of that text would. A style is only presentation: a new one
+//! is taken when the node's text, written in it, reads back as the very same
+//! value. Both are refused, with the reason, before anything changes.
+
+use crate::include::ResolveTags;
+use crate::parser::{named_tag_handle, tag_directive_handle, TagHandles};
+use crate::resolver::timestamp::Timestamp;
+use crate::resolver::{ResolvedValue, ScalarKind, Schema};
+use crate::roundtrip::ast::{is_include_tag, NodeTag, YamlNode, YamlNodeKind};
+use crate::scanner::ScalarStyle;
+
+/// The prefix of the tags of the YAML core schema, which `!!` stands for.
+const CORE_PREFIX: &str = "tag:yaml.org,2002:";
+
+/// The tag handles a file's `%TAG` directives, among `directives`, define.
+pub(crate) fn tag_handles(directives: &[String]) -> TagHandles {
+    directives
+        .iter()
+        .filter_map(|directive| tag_directive_handle(directive))
+        .collect()
+}
+
+/// `tag` with a core tag spelled as its URI (`tag:yaml.org,2002:str`), which
+/// YAML cannot write as a tag, spelled as one: its `!!str` shorthand, or
+/// `!<tag:yaml.org,2002:str>` where the document, through `handles`, gives
+/// `!!` a meaning of its own. Any other tag as it is.
+pub(crate) fn core_uri_tag(tag: String, handles: &TagHandles) -> String {
+    match tag.strip_prefix(CORE_PREFIX) {
+        Some(suffix) if !handles.contains_key("!!") => format!("!!{suffix}"),
+        Some(_) => format!("!<{tag}>"),
+        None => tag,
+    }
+}
+
+/// `tag` as the tag of a node in a document whose `%TAG` directives define
+/// `handles`, resolved against them. A core tag spelled as its URI
+/// (`tag:yaml.org,2002:str`), which YAML cannot write as a tag, becomes its
+/// `!!str` shorthand, or `!<tag:yaml.org,2002:str>` where the document gives
+/// `!!` a meaning of its own.
+///
+/// `Err` holds why `tag` cannot be written as one tag that reads back as
+/// itself: the rules `dumps` writes a tag by, except that a named handle
+/// (`!e!x`) is fine where the document defines it.
+pub(crate) fn node_tag(tag: String, handles: &TagHandles) -> Result<NodeTag, String> {
+    let tag = core_uri_tag(tag, handles);
+
+    match named_tag_handle(&tag) {
+        Some(handle) if handles.contains_key(handle) => {
+            // The rest is a suffix, which the scanner reads as it reads the
+            // one of a primary tag.
+            let suffix = &tag[handle.len()..];
+            if suffix.contains('!') {
+                return Err(format!(
+                    "invalid tag {tag:?}: a '!' in the suffix of a tag is written as '%21'"
+                ));
+            }
+            let primary = format!("!{suffix}");
+            crate::encode::emittable_tag(&primary).map_err(|message| {
+                message.replacen(&format!("{primary:?}"), &format!("{tag:?}"), 1)
+            })?;
+        }
+        Some(handle) => {
+            return Err(format!(
+                "invalid tag {tag:?}: the document has no %TAG directive for the handle \
+                 '{handle}'"
+            ));
+        }
+        None => crate::encode::emittable_tag(&tag)?,
+    }
+    Ok(NodeTag::resolving(tag, handles))
+}
+
+/// Whether the tag `resolved` stands for what an option resolves, rather
+/// than for a type: an include, a secret, or an environment variable, read
+/// by `OPT_INCLUDES`, `OPT_SECRETS` or `OPT_ENV_VAR`.
+fn is_resolved_by(resolved: &str, resolve_tags: ResolveTags) -> bool {
+    (resolve_tags.includes && is_include_tag(Some(resolved)))
+        || (resolve_tags.secrets && resolved == "!secret")
+        || (resolve_tags.env_var && resolved == "!env_var")
+}
+
+/// Whether `resolved` is the merge key tag, which makes a key the `<<` that
+/// merges a mapping in.
+fn is_merge_tag(resolved: &str) -> bool {
+    matches!(resolved, "!!merge" | "tag:yaml.org,2002:merge")
+}
+
+/// The kind of node a tag of the core schema is for. `None` for any other
+/// tag, which can go on a node of every kind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagKind {
+    Scalar,
+    Mapping,
+    Sequence,
+}
+
+/// The kind of node the core tag `resolved` names, if it is one of those.
+fn tag_kind(resolved: &str) -> Option<TagKind> {
+    let name = resolved
+        .strip_prefix(CORE_PREFIX)
+        .or_else(|| resolved.strip_prefix("!!"))?;
+    match name {
+        "null" | "bool" | "int" | "float" | "str" | "binary" | "timestamp" => Some(TagKind::Scalar),
+        "map" | "set" => Some(TagKind::Mapping),
+        "seq" | "omap" | "pairs" => Some(TagKind::Sequence),
+        _ => None,
+    }
+}
+
+/// Why `node` cannot take the tag `tag`, or lose its tag for `None`, in a
+/// document that reads under each of `schemas` and resolves the tags of
+/// `resolve_tags`. `None` when it can.
+///
+/// The text of the node stays as it is, so the tag has to fit it: a core
+/// type tag on a node of its kind, and on a scalar whose text reads as that
+/// type (`!!int` on `abc` would only be the string `abc`). The merge key tag
+/// and a tag an option resolves change what the node is, so they are neither
+/// set nor taken away.
+pub(crate) fn tag_refusal(
+    node: &YamlNode,
+    tag: Option<&NodeTag>,
+    schemas: &[Schema],
+    resolve_tags: ResolveTags,
+) -> Option<String> {
+    let old = node.resolved_tag();
+    let new = tag.map(NodeTag::resolved);
+    for resolved in [old, new].into_iter().flatten() {
+        if is_merge_tag(resolved) {
+            return Some(
+                "the merge key tag (!!merge) makes a key the '<<' that merges a mapping in; \
+                 it is neither set nor removed on a node"
+                    .to_owned(),
+            );
+        }
+        if is_resolved_by(resolved, resolve_tags) {
+            return Some(format!(
+                "'{resolved}' is resolved by the load options, so it decides what the node \
+                 is; edit the directive's value instead"
+            ));
+        }
+    }
+
+    let (Some(tag), Some(resolved)) = (tag, new) else {
+        return None;
+    };
+    let kind = match &node.kind {
+        YamlNodeKind::Scalar(..) | YamlNodeKind::Null => TagKind::Scalar,
+        YamlNodeKind::Mapping(_) => TagKind::Mapping,
+        YamlNodeKind::Sequence(_) => TagKind::Sequence,
+        YamlNodeKind::Alias(_) => return Some("an alias cannot carry a tag".to_owned()),
+    };
+    if let Some(wanted) = tag_kind(resolved) {
+        if wanted != kind {
+            let what = match kind {
+                TagKind::Scalar => "a scalar",
+                TagKind::Mapping => "a mapping",
+                TagKind::Sequence => "a sequence",
+            };
+            return Some(format!("{} is not a tag for {what}", tag.written()));
+        }
+    }
+
+    let text = match &node.kind {
+        YamlNodeKind::Scalar(text, style) => Some((text.as_str(), *style)),
+        YamlNodeKind::Null => Some(("", ScalarStyle::Plain)),
+        _ => None,
+    };
+    if let Some((text, style)) = text {
+        for schema in schemas {
+            if !reads_as_its_tag(schema.classify(text, style, Some(resolved)), resolved) {
+                return Some(format!(
+                    "the text {text:?} does not read as {}: it would only be the string \
+                     {text:?}",
+                    tag.written()
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Whether `kind`, what a scalar reads as under the tag `resolved`, is the
+/// type a core type tag names. Every other tag reads any text.
+fn reads_as_its_tag(kind: ScalarKind, resolved: &str) -> bool {
+    let name = resolved
+        .strip_prefix(CORE_PREFIX)
+        .or_else(|| resolved.strip_prefix("!!"));
+    match name {
+        Some("null") => matches!(kind, ScalarKind::Null),
+        Some("bool") => matches!(kind, ScalarKind::Bool(_)),
+        Some("int") => matches!(kind, ScalarKind::Int(_) | ScalarKind::BigInt),
+        Some("float") => matches!(kind, ScalarKind::Float(_)),
+        _ => true,
+    }
+}
+
+/// How a document reads its scalars, and where the node is that a style is
+/// asked for.
+#[derive(Clone, Copy)]
+pub(crate) struct StyleContext<'s> {
+    /// The schemas the document reads the node under: its own, and the one
+    /// of the file it is written in.
+    pub schemas: &'s [Schema],
+    /// Whether a plain timestamp reads as a `date` or `datetime`.
+    pub resolve_timestamps: bool,
+    /// Whether the node is inside a flow collection.
+    pub in_flow: bool,
+}
+
+/// Why the scalar `node` (or empty value) cannot be written in `style`, or
+/// `None` when it can.
+///
+/// The decision rule: the emitter writes the node's text in exactly that
+/// style, where it is, and the written text reads back as the very value the
+/// node reads as now. A style the emitter would leave for another one, like
+/// single quotes for a text with a line break, is refused, as is one that
+/// reads as something else, like `5` written plain where it is the string
+/// `"5"`.
+pub(crate) fn style_refusal(
+    node: &YamlNode,
+    style: ScalarStyle,
+    context: StyleContext<'_>,
+) -> Option<String> {
+    let (text, written) = match &node.kind {
+        YamlNodeKind::Scalar(text, written) => (text.as_str(), Some(*written)),
+        YamlNodeKind::Null => ("", None),
+        _ => return Some("only a scalar has a scalar style".to_owned()),
+    };
+
+    if let Some(reason) = unwritable_in(text, style, context.in_flow) {
+        return Some(reason.to_owned());
+    }
+
+    let tag = node.resolved_tag();
+    for &schema in context.schemas {
+        let now = match written {
+            Some(written) => Reading::of(text, written, tag, schema, context.resolve_timestamps),
+            None => Reading::of_empty(tag, schema),
+        };
+        let then = Reading::of(text, style, tag, schema, context.resolve_timestamps);
+        if !now.same_as(&then) {
+            return Some(format!("{text:?} would read as another value"));
+        }
+    }
+    None
+}
+
+/// Why the emitter would not write `text` in `style`, inside a flow
+/// collection when `in_flow`, so that the scanner reads it back as that text
+/// in that style. `None` when it would.
+pub(crate) fn unwritable_in(text: &str, style: ScalarStyle, in_flow: bool) -> Option<&'static str> {
+    if let Some(reason) = crate::ffi::style_lossiness(text, style) {
+        return Some(reason);
+    }
+
+    match style {
+        // The emitter quotes a plain text the scanner would read some other
+        // way: next to a flow indicator, or opening a line as a directive or
+        // a document marker would.
+        ScalarStyle::Plain if in_flow && super::emit::plain_unsafe_in_flow(text) => {
+            Some("it holds a flow indicator, which ends a plain scalar in a flow collection")
+        }
+        ScalarStyle::Plain if !super::emit::plain_reads_back(text, false, true) => {
+            Some("it would read as an indicator, a directive or a document marker")
+        }
+        ScalarStyle::Literal | ScalarStyle::Folded if in_flow => {
+            Some("a block scalar cannot be written inside a flow collection")
+        }
+        ScalarStyle::Literal | ScalarStyle::Folded
+            if !crate::emit_util::block_scalar_capable(text) =>
+        {
+            Some("it holds a carriage return or a control character")
+        }
+        _ => None,
+    }
+}
+
+/// The style a text takes for the style `auto`: plain where it reads back as
+/// the same value, else in quotes, single ones where the document prefers
+/// them (`double_quotes` off) and they can hold it. `None` when no style
+/// holds it.
+pub(crate) fn auto_style(
+    node: &YamlNode,
+    double_quotes: bool,
+    context: StyleContext<'_>,
+) -> Option<ScalarStyle> {
+    let mut candidates = vec![ScalarStyle::Plain];
+    if !double_quotes {
+        candidates.push(ScalarStyle::SingleQuoted);
+    }
+    candidates.push(ScalarStyle::DoubleQuoted);
+    candidates
+        .into_iter()
+        .find(|&style| style_refusal(node, style, context).is_none())
+}
+
+/// What a scalar reads as: a timestamp, where the document reads plain ones,
+/// or a resolved value.
+enum Reading {
+    Timestamp(Timestamp),
+    Value(ResolvedValue),
+}
+
+impl Reading {
+    /// What `text`, written in `style` under `tag`, reads as.
+    fn of(
+        text: &str,
+        style: ScalarStyle,
+        tag: Option<&str>,
+        schema: Schema,
+        resolve_timestamps: bool,
+    ) -> Self {
+        if let Some(timestamp) =
+            crate::roundtrip::read::plain_timestamp(text, style, tag, resolve_timestamps)
+        {
+            return Self::Timestamp(timestamp);
+        }
+        Self::Value(schema.resolve(text, style, tag))
+    }
+
+    /// What an empty value under `tag` reads as: the empty string, for a
+    /// tag that types it, and nothing without one.
+    fn of_empty(tag: Option<&str>, schema: Schema) -> Self {
+        match tag {
+            Some(tag) => Self::Value(schema.resolve("", ScalarStyle::Plain, Some(tag))),
+            None => Self::Value(ResolvedValue::Null),
+        }
+    }
+
+    /// Whether the two read as the same value. A float is compared by its
+    /// bits, so the same text reads as the same `nan`.
+    fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Timestamp(a), Self::Timestamp(b)) => a == b,
+            (Self::Value(ResolvedValue::Float(a)), Self::Value(ResolvedValue::Float(b))) => {
+                a.to_bits() == b.to_bits()
+            }
+            (Self::Value(a), Self::Value(b)) => a == b,
+            _ => false,
+        }
+    }
+}

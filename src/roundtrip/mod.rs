@@ -7,6 +7,7 @@ pub mod emit;
 pub(crate) mod key;
 pub mod layout;
 pub(crate) mod read;
+pub(crate) mod restyle;
 pub mod splice;
 pub mod tree;
 pub mod upgrade;

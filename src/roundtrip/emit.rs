@@ -2701,7 +2701,7 @@ fn is_empty_scalar(node: &YamlNode) -> bool {
 /// The flow indicators `,` `[` `]` `{` `}` end an entry or the collection, and a
 /// `: ` (colon then space) or a trailing `:` starts a mapping value, so a plain
 /// scalar containing any of them must be quoted when emitted in flow context.
-fn plain_unsafe_in_flow(value: &str) -> bool {
+pub(crate) fn plain_unsafe_in_flow(value: &str) -> bool {
     value
         .bytes()
         .any(|b| matches!(b, b',' | b'[' | b']' | b'{' | b'}'))
@@ -2726,7 +2726,7 @@ fn plain_unsafe_in_flow(value: &str) -> bool {
 /// The scanner never reads such a plain scalar on its own; one reaches the
 /// emitter when the source put it next to a character that kept it plain, or
 /// indented it where the emitter writes it at column 0.
-fn plain_reads_back(value: &str, before_colon: bool, line_start: bool) -> bool {
+pub(crate) fn plain_reads_back(value: &str, before_colon: bool, line_start: bool) -> bool {
     let holds_indicator = value.contains(": ")
         || value.contains(" #")
         || value.contains("\t#")

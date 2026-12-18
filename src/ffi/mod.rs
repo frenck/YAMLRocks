@@ -26,6 +26,7 @@ use convert::{
     value_to_python_with, EncodeCtx, TagPolicy,
 };
 pub(crate) use convert::{int_literal, py_int_from_literal};
+pub(crate) use represent::{descriptor_tag, parse_style, scalar_node, style_lossiness};
 pub use represent::{YAMLRocksMapping, YAMLRocksScalar, YAMLRocksSequence};
 pub use types::{YAMLRocksAnnotatedDict, YAMLRocksAnnotatedList, YAMLRocksTag};
 
@@ -1408,7 +1409,8 @@ fn loads_roundtrip(
         // A later document of the stream reads under its own `%YAML`
         // directive, as the checks above read it, not under the first one's.
         .with_options_schema(options_schema)
-        .with_resolve_timestamps(resolve_timestamps);
+        .with_resolve_timestamps(resolve_timestamps)
+        .with_resolve_tags(tags);
     Ok(Py::new(py, doc)?.into_any())
 }
 

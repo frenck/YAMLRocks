@@ -1776,3 +1776,181 @@ def test_value_left_out_without_a_colon_sits_just_past_its_key():
     node = load(b"? a\nb: 2\n").node["a"]
 
     assert node.range() == (1, 4, 1, 4)
+
+
+# -- Setting a tag or a style ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("source", "tag", "data"),
+    [
+        pytest.param(b"a: 5\n", "!!str", "5", id="int-to-str"),
+        pytest.param(b"a: '5'\n", "!!int", 5, id="str-to-int"),
+        pytest.param(b"a: !!str 5\n", None, 5, id="removed"),
+        pytest.param(b"a: 5\n", "!t", "5", id="custom"),
+    ],
+)
+def test_the_data_follows_a_new_tag(source, tag, data):
+    """The value reads as the tag says, in the document and after a reload."""
+    doc = load(source)
+    doc.node["a"].tag = tag
+
+    assert doc.node["a"].tag == tag
+    assert doc["a"] == data
+    assert yamlrocks.loads(doc.to_yaml()) == {"a": data}
+
+
+@pytest.mark.parametrize(
+    ("source", "tag", "message"),
+    [
+        pytest.param(
+            b"a: abc\n", "!!int", "does not read as !!int", id="non-conforming"
+        ),
+        pytest.param(b"a: abc\n", "!!merge", "merge key tag", id="merge"),
+        pytest.param(b"a: [1]\n", "!!str", "cannot change the tag", id="kind-mismatch"),
+        pytest.param(b"a: abc\n", "bad tag", "must start with '!'", id="invalid"),
+        pytest.param(b"a: abc\n", "!e!x", "no %TAG directive", id="undefined-handle"),
+        pytest.param(b"a: &x 1\nb: *x\n", "!t", "alias", id="alias"),
+    ],
+)
+def test_a_refused_tag_leaves_the_document_as_it_was(source, tag, message):
+    """A tag the node cannot take raises ValueError and changes nothing."""
+    doc = load(source)
+    path = "b" if b"*x" in source else "a"
+
+    with pytest.raises(ValueError, match=message):
+        doc.node[path].tag = tag
+    assert doc.to_yaml() == source
+
+
+def test_removing_the_tag_of_an_alias_is_a_no_op():
+    """An alias has no tag of its own, so there is none to remove."""
+    source = b"a: &x !t 1\nb: *x\n"
+    doc = load(source)
+    doc.node["b"].tag = None
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    ("option", "tag"),
+    [
+        pytest.param(yamlrocks.OPT_SECRETS, "!secret", id="secret"),
+        pytest.param(yamlrocks.OPT_ENV_VAR, "!env_var", id="env-var"),
+        pytest.param(yamlrocks.OPT_INCLUDES, "!include", id="include"),
+    ],
+)
+def test_a_tag_the_load_options_resolve_is_refused(option, tag):
+    """A tag the options resolve decides what the node is, so it is not set on one."""
+    source = b"a: x\n"
+    doc = yamlrocks.loads(source, option=RT | option)
+    with pytest.raises(ValueError, match="resolved by the load options"):
+        doc.node["a"].tag = tag
+    assert doc.to_yaml() == source
+
+
+def test_a_tag_the_load_options_leave_alone_is_a_custom_tag():
+    """Without the option, `!secret` is a tag like any other."""
+    doc = load(b"a: x\n")
+    doc.node["a"].tag = "!secret"
+    assert doc.to_yaml() == b"a: !secret x\n"
+
+
+@pytest.mark.parametrize("name", ["tag", "style"])
+def test_a_mapping_key_takes_no_tag_or_style(name):
+    """A key is matched by what it reads as, so its tag and style stay."""
+    source = b"&k a: 1\nb: *k\n"
+    doc = load(source)
+    key = doc.node["b"].target
+    with pytest.raises(ValueError, match="mapping key"):
+        setattr(key, name, "!t" if name == "tag" else "double")
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "kind"),
+    [
+        pytest.param(b"a: [1]\n", ("a",), "sequence", id="sequence"),
+        pytest.param(b"a: {b: 1}\n", ("a",), "mapping", id="mapping"),
+        pytest.param(b"a: &x 1\nb: *x\n", ("b",), "alias", id="alias"),
+    ],
+)
+def test_a_style_is_set_on_scalars_only(source, path, kind):
+    """A collection or an alias raises TypeError for a style."""
+    doc = load(source)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    with pytest.raises(TypeError, match=f"not on an? {kind}"):
+        node.style = "double"
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "style", "message"),
+    [
+        pytest.param(
+            b"a: '5'\n",
+            ("a",),
+            "plain",
+            "would read as another value",
+            id="plain-number",
+        ),
+        pytest.param(
+            b'a: "x\\ny"\n', ("a",), "single", "line break", id="single-line-break"
+        ),
+        pytest.param(
+            b'a: "x\\ny"\n', ("a",), "plain", "line break", id="plain-line-break"
+        ),
+        pytest.param(b"a: ' x'\n", ("a",), "plain", "trimmed", id="plain-blanks"),
+        pytest.param(
+            b"a: [x]\n", ("a", 0), "literal", "inside a flow", id="block-in-flow"
+        ),
+        pytest.param(
+            b"a: ['a,b']\n",
+            ("a", 0),
+            "plain",
+            "flow indicator",
+            id="plain-comma-in-flow",
+        ),
+        pytest.param(
+            b"a:\n", ("a",), "double", "would read as another value", id="null"
+        ),
+        pytest.param(b"a: x\n", ("a",), "fancy", "invalid scalar style", id="unknown"),
+    ],
+)
+def test_a_refused_style_leaves_the_document_as_it_was(source, path, style, message):
+    """A style that would not read back as the same value raises ValueError."""
+    doc = load(source)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    with pytest.raises(ValueError, match=message):
+        node.style = style
+    assert doc.to_yaml() == source
+
+
+def test_setting_the_same_tag_or_style_changes_nothing():
+    """A tag or style set to what it is already is a no-op."""
+    source = b"a:   !t   'x'   # c\n"
+    doc = load(source)
+    doc.node["a"].tag = "!t"
+    doc.node["a"].style = "single"
+    assert doc.to_yaml() == source
+
+
+def test_auto_style_on_an_empty_value_changes_nothing():
+    """An empty value has no text, so `auto` leaves it empty."""
+    doc = load(b"a:\n")
+    doc.node["a"].style = "auto"
+    assert doc.to_yaml() == b"a:\n"
+    assert doc["a"] is None
+
+
+def test_a_tag_and_style_keep_the_anchor_and_its_aliases():
+    """An anchored node keeps its anchor through a new tag and style."""
+    doc = load(b"a: &x 5\nb: *x\n")
+    doc.node["a"].tag = "!!str"
+    doc.node["a"].style = "double"
+
+    assert doc.to_yaml() == b'a: !!str &x "5"\nb: *x\n'
+    assert doc.to_dict() == {"a": "5", "b": "5"}

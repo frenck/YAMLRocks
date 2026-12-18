@@ -24,8 +24,8 @@ use super::anchors::{
 };
 use super::ast::{
     Comments, DirectoryForm, DocumentLayout, EmptyDocument, EmptyDocuments, HeadComment,
-    IncludeSource, Included, IncludedDirectory, ItemId, NodeStyle, RemovedEntry, SourcePlace,
-    YamlNode, YamlNodeKind,
+    IncludeSource, Included, IncludedDirectory, ItemId, NodeStyle, NodeTag, RemovedEntry,
+    SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::emit;
 use super::emit::{
@@ -37,20 +37,23 @@ use super::read::{
     key_is_collection, node_to_python_cached, node_to_python_key, node_to_python_with, Entry,
     NodeReader, ObjectCache, Plain,
 };
+use super::restyle;
 use super::splice::replace_in_source;
 use super::value::{
-    alias_bomb_error, assigned_scalar, is_ast_merge_key, mapping_has_merge_key, python_to_node,
-    ScalarTarget,
+    alias_bomb_error, assigned_scalar, is_ast_merge_key, mapping_has_merge_key, python_to_key_node,
+    python_to_node, ScalarTarget,
 };
 use crate::encode::NullStyle;
-use crate::include::ROOT_FILE_ID;
+use crate::include::{ResolveTags, ROOT_FILE_ID};
 use crate::key_text::Reading;
 use crate::merge_plan::{
     ranked_entries, Kept, MergeSource, RankedEntries, RankedEntry, WalkSource, WalkTree,
 };
+use crate::parser::TagHandles;
 use crate::resolver::bigint::{self, Identity};
 use crate::resolver::{ResolvedValue, Schema};
 use crate::scalar_key::{KeyEquality, ScalarKey};
+use crate::scanner::ScalarStyle;
 use crate::version::declared_version;
 
 /// A single step along a path into the AST: a mapping value (by key), a sequence
@@ -231,6 +234,10 @@ pub struct YAMLRocksDocument {
     /// timestamp scalar to a `date`/`datetime` (`OPT_TIMESTAMPS`, or
     /// `OPT_PYYAML_COMPAT` which implies it). Off by default.
     pub resolve_timestamps: bool,
+    /// The tags the load options resolve (`OPT_INCLUDES`, `OPT_SECRETS`,
+    /// `OPT_ENV_VAR`). Such a tag decides what a node is, so a tag edit
+    /// neither sets nor removes one.
+    resolve_tags: ResolveTags,
     /// Advances with every write borrow of the tree (see [`write_document`]).
     /// An operation that must run Python code between finding its target and
     /// writing it records this first and checks it again under the write
@@ -396,9 +403,9 @@ impl YAMLRocksDocument {
         // removed or changed meanwhile, so the index still means the same one.
         let idx = sequence_position(key, documents)?;
         // The value is written the way the document it replaces reads.
-        let target =
-            read_unchanged(slf, revision)?.scalar_target_at(&document_prefix(documents, idx));
-        let mut new_root = python_to_node(py, value, target)?;
+        let target = read_unchanged(slf, revision)?
+            .scalar_target_in_place_of(&document_prefix(documents, idx));
+        let mut new_root = python_to_node(py, value, &target)?;
 
         let mut this = write_unchanged(slf, revision)?;
         let node = this.nodes.get_mut(idx).ok_or_else(index_out_of_range)?;
@@ -970,6 +977,7 @@ impl YAMLRocksDocument {
             upgraded: false,
             schema: Schema::Yaml12,
             resolve_timestamps: false,
+            resolve_tags: ResolveTags::default(),
             revision: 0,
             directive_edited: false,
             options_schema: None,
@@ -998,6 +1006,7 @@ impl YAMLRocksDocument {
             upgraded: false,
             schema: Schema::Yaml12,
             resolve_timestamps: false,
+            resolve_tags: ResolveTags::default(),
             revision: 0,
             directive_edited: false,
             options_schema: None,
@@ -1081,6 +1090,12 @@ impl YAMLRocksDocument {
     /// (`OPT_TIMESTAMPS` or `OPT_PYYAML_COMPAT`).
     pub fn with_resolve_timestamps(mut self, resolve_timestamps: bool) -> Self {
         self.resolve_timestamps = resolve_timestamps;
+        self
+    }
+
+    /// Set the tags the load options resolve, so a tag edit leaves them alone.
+    pub fn with_resolve_tags(mut self, resolve_tags: ResolveTags) -> Self {
+        self.resolve_tags = resolve_tags;
         self
     }
 
@@ -1216,13 +1231,30 @@ impl YAMLRocksDocument {
         }
     }
 
-    /// How a scalar freshly assigned at `path` must be written, so that it
-    /// reads back as what was assigned. See [`Self::write_schema_at`].
+    /// How a value freshly assigned into the collection at `path` must be
+    /// written, so that it reads back as what was assigned. See
+    /// [`Self::write_schema_at`].
     fn scalar_target_at(&self, path: &[PathSeg]) -> ScalarTarget {
+        self.scalar_target(path, true)
+    }
+
+    /// How a value freshly assigned in place of the node at `path` must be
+    /// written, see [`Self::scalar_target_at`].
+    fn scalar_target_in_place_of(&self, path: &[PathSeg]) -> ScalarTarget {
+        self.scalar_target(path, false)
+    }
+
+    /// How a value assigned at `path` is written, into the node there
+    /// (`inside`) or in its place.
+    fn scalar_target(&self, path: &[PathSeg], inside: bool) -> ScalarTarget {
+        let (tag_handles, in_flow) = written_context(&self.nodes, path, inside);
         ScalarTarget {
             double_quotes: self.double_quotes,
             schema: self.write_schema_at(path),
             resolve_timestamps: self.resolve_timestamps,
+            tag_handles,
+            resolve_tags: self.resolve_tags,
+            in_flow,
         }
     }
 
@@ -1802,6 +1834,8 @@ impl YAMLRocksNode {
     }
 
     /// Replace this node's value, preserving its comments, anchor, and tag.
+    /// A value object that carries a tag of its own (`YAMLRocksTag`,
+    /// `YAMLRocksScalar(tag=...)`) brings that tag instead.
     #[setter]
     fn set_value(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         self.writable()?;
@@ -1810,26 +1844,15 @@ impl YAMLRocksNode {
         let (revision, target) = {
             let doc = read_document(root)?;
             resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-            (doc.revision, doc.scalar_target_at(&self.path))
+            (doc.revision, doc.scalar_target_in_place_of(&self.path))
         };
         // Converting the value runs its own Python code, which may read this
         // document (or copy it, when the value is a view of it), so it happens
         // with no borrow held.
-        let mut new_val = python_to_node(py, value, target)?;
+        let new_val = python_to_node(py, value, &target)?;
 
         let mut guard = write_unchanged(root, revision)?;
-        let doc = &mut *guard;
-        let (document_root, steps) =
-            split_document_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
-        if let Some(file_id) = file_at(document_root, steps) {
-            place_in_file(&mut new_val, file_id);
-        }
-        if let Some(id) = item_id_at(document_root, steps) {
-            new_val.take_over_item_id(id);
-        }
-        replace_in_document(document_root, &doc.file_map, new_val, stale_node, |root| {
-            descend_mut(root, steps)
-        })
+        replace_node_at(&mut guard, &self.path, new_val)
     }
 
     /// The node's 1-based source line.
@@ -2218,7 +2241,8 @@ impl YAMLRocksNode {
         let in_root = file_at(document_root, steps).is_none_or(|file_id| file_id == 0);
         let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
         let comments = node.comments.clone();
-        if mark_retouched(node, comments, old_anchor) && in_root {
+        let tag = node.tag.clone();
+        if mark_retouched(node, comments, old_anchor, tag, true) && in_root {
             doc.directive_edited = true;
         }
         Ok(())
@@ -2333,6 +2357,158 @@ impl YAMLRocksNode {
         let doc = read_document(self.root.bind(py))?;
         let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
         Ok(node.written_tag().map(str::to_owned))
+    }
+
+    /// Set this node's tag (`"!custom"`, `"!!str"`), or remove it with
+    /// `None`. The tag is written into the source in front of the value,
+    /// which stays as it is, and so does an anchor next to it.
+    ///
+    /// A tag is part of the data, and the node's value follows it: `!!str`
+    /// on `5` makes it the string `"5"`, and taking it off again the integer.
+    /// So the text has to read as what the tag says: `!!int` on `abc` is
+    /// refused, as is a core tag for another kind of node (`!!map` on a
+    /// scalar). Refused too, with a `ValueError`: a tag on an alias, a tag
+    /// the load options resolve (`!include*` with `OPT_INCLUDES`, `!secret`
+    /// with `OPT_SECRETS`, `!env_var` with `OPT_ENV_VAR`), set or taken
+    /// away, the merge key tag `!!merge`, a node written as such a directive,
+    /// a mapping key, and a tag that would not read back as itself. A named
+    /// handle (`!e!x`) needs a `%TAG` directive for it in the document.
+    #[setter]
+    fn set_tag(&self, py: Python<'_>, tag: Option<String>) -> PyResult<()> {
+        self.writable()?;
+        refuse_in_key(&self.path, "tag")?;
+
+        let mut guard = write_document(self.root.bind(py))?;
+        let doc = &mut *guard;
+        let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
+
+        // YAML gives an alias no properties: `!t *x` does not load. Taking
+        // away the tag an alias never has is harmless, so only setting fails.
+        if let YamlNodeKind::Alias(name) = &node.kind {
+            if tag.is_none() {
+                return Ok(());
+            }
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "cannot set a tag on an alias ('*{name}'): an alias stands for the node it \
+                 refers to. Set the tag on that node (the alias's `target`), or detach() the \
+                 alias first."
+            )));
+        }
+        if let Some(source) = &node.source {
+            return Err(directive_property_refusal(source, "tag"));
+        }
+
+        let (handles, _) = written_context(&doc.nodes, &self.path, false);
+        let tag = tag
+            .map(|tag| restyle::node_tag(tag, &handles))
+            .transpose()
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        if node.written_tag() == tag.as_ref().map(NodeTag::written) {
+            return Ok(());
+        }
+        let schemas = [doc.schema_at(&self.path), doc.write_schema_at(&self.path)];
+        if let Some(reason) = restyle::tag_refusal(node, tag.as_ref(), &schemas, doc.resolve_tags) {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "cannot change the tag of this node: {reason}"
+            )));
+        }
+
+        let in_root = written_in_root(&doc.nodes, &self.path);
+        let node = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
+        let old_tag = std::mem::replace(&mut node.tag, tag);
+        let comments = node.comments.clone();
+        let anchor = node.anchor.clone();
+        if mark_retouched(node, comments, anchor, old_tag, true) && in_root {
+            doc.directive_edited = true;
+        }
+        Ok(())
+    }
+
+    /// Write this scalar in another style: `"plain"`, `"single"`,
+    /// `"double"`, `"literal"`, `"folded"`, or `"auto"` (plain where that
+    /// reads back as the same value, else quoted). Its value stays the same,
+    /// so a style that would read as another value (`"5"` written plain),
+    /// that cannot hold the text (a line break in single quotes), or that the
+    /// emitter would trade for another one where the node is (a block scalar
+    /// inside a flow collection) is refused with a `ValueError`. So is an
+    /// unknown style name. A collection, or an alias, has no scalar style:
+    /// setting one is a `TypeError`.
+    #[setter]
+    fn set_style(&self, py: Python<'_>, style: String) -> PyResult<()> {
+        self.writable()?;
+        let wanted = crate::ffi::parse_style(Some(&style))?;
+
+        let mut guard = write_document(self.root.bind(py))?;
+        let doc = &mut *guard;
+        let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
+        let current = match &node.kind {
+            YamlNodeKind::Scalar(_, current) => Some(*current),
+            YamlNodeKind::Null => None,
+            _ => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "style can only be set on a scalar, not on {}",
+                    match node.kind {
+                        YamlNodeKind::Alias(_) => "an alias",
+                        YamlNodeKind::Sequence(_) => "a sequence",
+                        _ => "a mapping",
+                    }
+                )));
+            }
+        };
+        refuse_in_key(&self.path, "style")?;
+        if let Some(source) = &node.source {
+            return Err(directive_property_refusal(source, "style"));
+        }
+
+        let (_, in_flow) = written_context(&doc.nodes, &self.path, false);
+        let schemas = [doc.schema_at(&self.path), doc.write_schema_at(&self.path)];
+        let context = restyle::StyleContext {
+            schemas: &schemas,
+            resolve_timestamps: doc.resolve_timestamps,
+            in_flow,
+        };
+        let style = match wanted {
+            Some(style) => style,
+            // An empty value has no text to write in a style of its own.
+            None if current.is_none() => return Ok(()),
+            None => restyle::auto_style(node, doc.double_quotes, context).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "no style can write this scalar so that it reads back as the same value",
+                )
+            })?,
+        };
+        if current == Some(style) {
+            return Ok(());
+        }
+        if let Some(reason) = restyle::style_refusal(node, style, context) {
+            let described = match style {
+                ScalarStyle::SingleQuoted => "single-quoted",
+                ScalarStyle::DoubleQuoted => "double-quoted",
+                other => other.name(),
+            };
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "cannot write this node as a {described} scalar: {reason}"
+            )));
+        }
+
+        // The new style is a new text, written over the old one. The node
+        // stays itself otherwise: its comments, anchor and tag, and where it
+        // was read from, so setting its old style again restores it.
+        let node = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
+        let added = node.is_added();
+        let replaced = node.replaced_text();
+        match &mut node.kind {
+            YamlNodeKind::Scalar(_, written) => *written = style,
+            _ => node.kind = YamlNodeKind::Scalar(String::new(), style),
+        }
+        node.mark_modified();
+        node.source_place = if added {
+            Some(Box::new(SourcePlace::Added))
+        } else {
+            replaced.map(|text| Box::new(SourcePlace::Replacing(text)))
+        };
+        node.restore_if_unedited();
+        Ok(())
     }
 
     /// The config/custom tag that produced this node (`!secret`, `!env_var`,
@@ -3003,6 +3179,47 @@ fn resolve_path_mut<'a>(roots: &'a mut [YamlNode], path: &[PathSeg]) -> Option<&
 /// Follow `steps` down from `node`.
 fn descend<'a>(node: &'a YamlNode, steps: &[PathSeg]) -> Option<&'a YamlNode> {
     steps.iter().try_fold(node, child_ref)
+}
+
+/// The `%TAG` handles of the file a value written at `path` of `roots` lands
+/// in, and whether it lands inside a flow collection there: into the node at
+/// `path` (`inside`), as an entry of it, or in place of that node.
+///
+/// The content of an include directive is written in the file it was read
+/// from, under that file's directives and outside any flow collection around
+/// the directive. A directory include reads several files, so its content
+/// has no one file's handles: none are known for it.
+fn written_context(roots: &[YamlNode], path: &[PathSeg], inside: bool) -> (TagHandles, bool) {
+    let Some(split) = split_document(roots, path) else {
+        return (TagHandles::default(), false);
+    };
+    let root = &split.document[0];
+    let mut holders = vec![root];
+    for step in split.inner {
+        let Some(child) = holders.last().and_then(|node| child_ref(node, step)) else {
+            break;
+        };
+        holders.push(child);
+    }
+    if !inside {
+        holders.pop();
+    }
+
+    let mut directives: &[String] = &root.directives;
+    let mut in_flow = false;
+    for holder in holders {
+        if let Some(source) = &holder.source {
+            directives = source
+                .content_source()
+                .file_stream()
+                .map_or(&[], |stream| &stream.directives);
+            in_flow = false;
+        }
+        if holder.style == NodeStyle::Flow && is_collection(holder) {
+            in_flow = true;
+        }
+    }
+    (restyle::tag_handles(directives), in_flow)
 }
 
 /// Whether the node at `steps` below `document_root`, or one of the nodes
@@ -3960,7 +4177,7 @@ fn inspect<'k>(
 fn new_key_node(
     py: Python<'_>,
     key: &Bound<'_, PyAny>,
-    target: ScalarTarget,
+    target: &ScalarTarget,
 ) -> PyResult<YamlNode> {
     // A list or dict is refused before its contents are converted, so a
     // self-containing one raises the same `TypeError` and not the
@@ -3969,7 +4186,7 @@ fn new_key_node(
         return Err(unhashable_key(key));
     }
 
-    let node = python_to_node(py, key, target)?;
+    let node = python_to_key_node(py, key, target)?;
     if is_collection(&node) {
         return Err(unhashable_key(key));
     }
@@ -4120,7 +4337,7 @@ fn plan_slot<'k>(
     path: &[PathSeg],
     key: &Bound<'_, PyAny>,
     lookup: KeyLookup<'k>,
-    target: ScalarTarget,
+    target: &ScalarTarget,
     revision: u64,
     stale: fn() -> PyErr,
 ) -> PyResult<PlannedSlot<'k>> {
@@ -4132,7 +4349,7 @@ fn plan_slot<'k>(
                 KnownKey::Text(text) => {
                     assigned_scalar(ResolvedValue::String((*text).to_owned()), target)
                 }
-                KnownKey::Id(_) => python_to_node(py, key, target)?,
+                KnownKey::Id(_) => python_to_key_node(py, key, target)?,
             };
             PlannedSlot::Known(known, Box::new(new_key))
         }
@@ -4253,8 +4470,8 @@ fn set_child(
 
     match container {
         Container::Mapping(lookup) => {
-            let mut new_val = python_to_node(py, value, target)?;
-            let slot = plan_slot(py, root, path, key, lookup, target, revision, stale)?;
+            let mut new_val = python_to_node(py, value, &target)?;
+            let slot = plan_slot(py, root, path, key, lookup, &target, revision, stale)?;
 
             let mut guard = write_unchanged(root, revision)?;
             let doc = &mut *guard;
@@ -4293,7 +4510,7 @@ fn set_child(
         }
         Container::Sequence { len } => {
             let index = sequence_position(key, len)?;
-            let mut new_val = python_to_node(py, value, target)?;
+            let mut new_val = python_to_node(py, value, &target)?;
 
             let mut guard = write_unchanged(root, revision)?;
             let doc = &mut *guard;
@@ -4356,7 +4573,7 @@ fn insert_items(
     };
     let nodes = values
         .iter()
-        .map(|value| python_to_node(py, value, target))
+        .map(|value| python_to_node(py, value, &target))
         .collect::<PyResult<Vec<_>>>()?;
     // Nothing to add, as for `extend([])`, changes nothing.
     if nodes.is_empty() {
@@ -4495,8 +4712,8 @@ fn insert_pair(
         stale,
         PairsFor::Insert,
     )?;
-    let slot = plan_slot(py, root, path, key, key_lookup, target, revision, stale)?;
-    let new_val = python_to_node(py, value, target)?;
+    let slot = plan_slot(py, root, path, key, key_lookup, &target, revision, stale)?;
+    let new_val = python_to_node(py, value, &target)?;
 
     let mut guard = write_unchanged(root, revision)?;
     let doc = &mut *guard;
@@ -4774,25 +4991,39 @@ fn mark_place_modified(node: &mut YamlNode) -> bool {
 /// [`SourcePlace::Retouched`]). Returns whether it was a directive's place.
 fn mark_comment_modified(node: &mut YamlNode, loaded: Comments) -> bool {
     let anchor = node.anchor.clone();
-    mark_retouched(node, loaded, anchor)
+    let tag = node.tag.clone();
+    mark_retouched(node, loaded, anchor, tag, false)
 }
 
-/// Mark the comments or anchor of `node` changed, as [`mark_place_modified`]
-/// does. `comments` and `anchor` are its own from before the edit. A node
-/// still as it was loaded keeps its text, so only those are written anew (see
-/// [`SourcePlace::Retouched`]). Returns whether it was a directive's place.
-fn mark_retouched(node: &mut YamlNode, comments: Comments, anchor: Option<String>) -> bool {
+/// Mark the comments, anchor or tag of `node` changed, as
+/// [`mark_place_modified`] does. `comments`, `anchor` and `tag` are its own
+/// from before the edit. A node still as it was loaded keeps its text, so
+/// only those are written anew (see [`SourcePlace::Retouched`]). So does a
+/// value an edit put in the place of another when only its anchor or tag
+/// changed (`properties_only`): its text knows the ones the source holds.
+/// Returns whether it was a directive's place.
+fn mark_retouched(
+    node: &mut YamlNode,
+    comments: Comments,
+    anchor: Option<String>,
+    tag: Option<NodeTag>,
+    properties_only: bool,
+) -> bool {
     let place = match node.source_place.take().map(|place| *place) {
         // Edited before: what the source holds is still what it was loaded with.
         Some(place @ SourcePlace::Retouched { .. }) => Some(place),
         // A new entry is written whole, with whatever comments and anchor
         // it has by then.
         Some(place @ SourcePlace::Added) => Some(place),
+        Some(place @ SourcePlace::Replacing(_)) if properties_only => Some(place),
         Some(_) => None,
-        None => node.unedited_text().map(|text| SourcePlace::Retouched {
-            text,
-            comments: Box::new(comments),
-            anchor,
+        None => node.unedited_text().map(|mut text| {
+            text.anchor = anchor;
+            text.tag = tag;
+            SourcePlace::Retouched {
+                text,
+                comments: Box::new(comments),
+            }
         }),
     };
 
@@ -4800,7 +5031,50 @@ fn mark_retouched(node: &mut YamlNode, comments: Comments, anchor: Option<String
     if node.source.is_none() {
         node.source_place = place.map(Box::new);
     }
+    node.restore_if_unedited();
     in_directive
+}
+
+/// Fail when `path` leads to a mapping key, or into one: a key with another
+/// `what` (tag, style) can read as another key, or as a key the mapping has
+/// already.
+fn refuse_in_key(path: &[PathSeg], what: &str) -> PyResult<()> {
+    if path.iter().any(|step| matches!(step, PathSeg::KeyNode(_))) {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "cannot change the {what} of a mapping key, or of a node inside one"
+        )));
+    }
+    Ok(())
+}
+
+/// The error for changing the `what` (tag, style) of a node written as the
+/// directive `source`: what the source holds there is the directive.
+fn directive_property_refusal(source: &IncludeSource, what: &str) -> PyErr {
+    pyo3::exceptions::PyValueError::new_err(format!(
+        "this node is written as a '{}' directive, which decides its {what}; replace or \
+         remove the directive first",
+        source.tag.resolved()
+    ))
+}
+
+/// Put `new_val` in place of the node at `path` of `doc`: in the file and
+/// the item slot of the node it replaces, keeping that node's comments,
+/// anchor, and tag unless it brings its own (see [`replace_keeping_metadata`]).
+fn replace_node_at(
+    doc: &mut YAMLRocksDocument,
+    path: &[PathSeg],
+    mut new_val: YamlNode,
+) -> PyResult<()> {
+    let (document_root, steps) = split_document_mut(&mut doc.nodes, path).ok_or_else(stale_node)?;
+    if let Some(file_id) = file_at(document_root, steps) {
+        place_in_file(&mut new_val, file_id);
+    }
+    if let Some(id) = item_id_at(document_root, steps) {
+        new_val.take_over_item_id(id);
+    }
+    replace_in_document(document_root, &doc.file_map, new_val, stale_node, |root| {
+        descend_mut(root, steps)
+    })
 }
 
 /// Whether the node at `path` sits in the root file: a document root, or an
@@ -5115,7 +5389,8 @@ fn is_member_document(container: &YamlNode, position: usize) -> bool {
 /// Replace `target` with `new_val`, keeping the metadata attached to the
 /// position rather than to the value: its blank lines and comments, anchor,
 /// and tag. An edit then does not silently drop nearby spacing, comments or
-/// markup. [`Comments::adopt_position_from`] says which trivia moves over.
+/// markup. [`Comments::adopt_position_from`] says which trivia moves over. A
+/// value that carries a tag of its own, a value object's, keeps that one.
 fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
     // An item an edit added has no text to write over, and its replacement
     // is as new as it was.
@@ -5136,7 +5411,7 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
     // the file it was read from, and does not carry over to a value written
     // here.
     new_val.anchor = target.anchor.take();
-    if target.source.is_none() {
+    if target.source.is_none() && new_val.tag.is_none() {
         new_val.tag = target.tag.take();
     }
     // A null under the tag it keeps has one spelling that reads back as

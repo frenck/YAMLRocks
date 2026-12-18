@@ -44,7 +44,7 @@ pub const ROOT_FILE_ID: u32 = 0;
 /// file, `!env_var` reads the process environment), so each is opt-in on its
 /// own. A tag whose flag is off is left intact and handled downstream as an
 /// ordinary custom tag.
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ResolveTags {
     pub includes: bool,
     pub secrets: bool,

@@ -4204,3 +4204,59 @@ def test_an_unedited_flow_directive_reemits_byte_for_byte(tmp_path):
     assert _read_files(tmp_path, files) == files
     reloaded = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
     assert reloaded.to_dict() == {"a": {"x": {"k": 1}, "y": 1}, "b": [{"k": 1}, 2]}
+
+
+# -- Tags and styles set inside included content --------------------------------
+
+
+def test_a_tag_set_in_an_included_file_uses_that_files_handles(tmp_path):
+    """A tag set on a node of an included file is checked against its own %TAG lines."""
+    files = {
+        "root.yaml": "a:   !include leaf.yaml\n",
+        "leaf.yaml": "%TAG !e! tag:example.com,2000:\n---\nx:   1\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc.node["a"]["x"].tag = "!e!x"
+
+    assert doc.save()
+    assert _read_files(tmp_path, files) == {
+        **files,
+        "leaf.yaml": "%TAG !e! tag:example.com,2000:\n---\nx:   !e!x 1\n",
+    }
+
+
+def test_a_tag_of_the_root_file_is_unknown_in_an_included_one(tmp_path):
+    """A handle the root file declares does not reach into an included file."""
+    files = {
+        "root.yaml": "%TAG !e! tag:example.com,2000:\n---\na: !include leaf.yaml\n",
+        "leaf.yaml": "x: 1\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    with pytest.raises(ValueError, match="no %TAG directive"):
+        doc.node["a"]["x"].tag = "!e!x"
+
+
+def test_a_style_set_in_an_included_file_goes_into_its_text(tmp_path):
+    """A new style of a scalar in an included file is written into that file only."""
+    files = {"root.yaml": SPACED_ROOT, "leaf.yaml": "x:   abc\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc.node["a"]["x"].style = "double"
+
+    assert {os.path.basename(path) for path in doc.save()} == {"leaf.yaml"}
+    assert _read_files(tmp_path, files) == {**files, "leaf.yaml": 'x:   "abc"\n'}
+
+
+@pytest.mark.parametrize(("name", "value"), [("tag", "!t"), ("tag", None)])
+def test_the_tag_of_a_directive_is_the_directive(tmp_path, name, value):
+    """An `!include` node has the tag of its directive, which is not set on its own."""
+    files = {"root.yaml": SPACED_ROOT, "leaf.yaml": "x: 1\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    with pytest.raises(ValueError, match="directive"):
+        setattr(doc.node["a"], name, value)
+    assert doc.save() == []

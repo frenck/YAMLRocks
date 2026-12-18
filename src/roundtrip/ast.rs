@@ -147,7 +147,7 @@ impl SourcePlace {
 #[derive(Debug, Clone)]
 pub struct RemovedEntry {
     /// Its position among the entries the collection holds and the ones it
-    /// lost, in the order they are written: an item an edit inserted counts
+    /// lost, in the order they are written: an entry an edit inserted counts
     /// too.
     pub position: usize,
     /// Its key, in a mapping.
@@ -163,15 +163,16 @@ impl RemovedEntry {
         match &self.key {
             Some(key) => !key.comments.modified,
             None => {
-                !self.is_added_item()
+                !self.is_added()
                     && (!self.node.comments.modified || self.node.source_place.is_some())
             }
         }
     }
 
-    /// Whether it is an item an edit added to a sequence.
-    fn is_added_item(&self) -> bool {
-        self.key.is_none() && self.node.is_added()
+    /// Whether it is an entry an edit added: a new item of a sequence, or a
+    /// pair of a mapping with a new key.
+    fn is_added(&self) -> bool {
+        self.key.as_ref().unwrap_or(&self.node).is_added()
     }
 }
 
@@ -402,9 +403,9 @@ impl YamlNode {
         unedited: Option<ReplacedText>,
         mut removed: Vec<RemovedEntry>,
     ) {
-        // An item an edit added was never in the source: without it, the
+        // An entry an edit added was never in the source: without it, the
         // collection is what it was before it came.
-        if !removed.is_empty() && removed.iter().all(RemovedEntry::is_added_item) {
+        if !removed.is_empty() && removed.iter().all(RemovedEntry::is_added) {
             // The last first, so the positions of the others still hold.
             let mut positions: Vec<usize> = removed.iter().map(|entry| entry.position).collect();
             positions.sort_unstable_by(|a, b| b.cmp(a));
@@ -466,10 +467,10 @@ impl YamlNode {
         earlier.sort_by_key(|entry| entry.position);
     }
 
-    /// Count an item an edit inserted at `index` among the entries this
-    /// collection lost, as written in front of the item that was at `index`
+    /// Count an entry an edit inserted at `index` among the entries this
+    /// collection lost, as written in front of the entry that was at `index`
     /// and behind those lost before that one.
-    pub fn note_item_inserted(&mut self, index: usize) {
+    pub fn note_entry_inserted(&mut self, index: usize) {
         let Some(SourcePlace::WithoutEntries { removed, .. }) = self.source_place.as_deref_mut()
         else {
             return;
@@ -484,7 +485,7 @@ impl YamlNode {
     }
 
     /// Stop counting the entry at `index` among the entries this collection
-    /// lost: an item an edit added, which goes without a trace.
+    /// lost: an entry an edit added, which goes without a trace.
     fn forget_entry(&mut self, index: usize) {
         let Some(SourcePlace::WithoutEntries { removed, .. }) = self.source_place.as_deref_mut()
         else {
@@ -1288,10 +1289,21 @@ pub struct IncludedDirectory {
     /// The first edit that cannot be written back to one of the files, when
     /// there was one. See [`change`](Self::change) for what holds now.
     pub change: Option<DirectoryChange>,
-    /// How many items an edit added to the content, a sequence, are still
-    /// in it. None of the files holds them, but each can be taken out again,
-    /// so they are counted rather than recorded in [`change`](Self::change).
-    pub added_items: usize,
+    /// How many entries an edit added to the content are still in it: items
+    /// of a sequence, or pairs with a new key. None of the files holds them,
+    /// but each can be taken out again, so they are counted rather than
+    /// recorded in [`change`](Self::change).
+    pub added_entries: usize,
+}
+
+/// Whether the entry at `index` of `collection` is one an edit added: an item
+/// of a sequence, or a pair with a new key.
+fn entry_is_added(collection: &YamlNode, index: usize) -> bool {
+    match &collection.kind {
+        YamlNodeKind::Mapping(pairs) => pairs[index].0.is_added(),
+        YamlNodeKind::Sequence(items) => items[index].is_added(),
+        _ => false,
+    }
 }
 
 impl IncludedDirectory {
@@ -1301,24 +1313,24 @@ impl IncludedDirectory {
     }
 
     /// The edit that keeps the content from being written back to the
-    /// files, if there is one: the first recorded, or an added item that is
+    /// files, if there is one: the first recorded, or an added entry that is
     /// still there.
     pub fn change(&self) -> Option<DirectoryChange> {
         self.change
-            .or((self.added_items > 0).then_some(DirectoryChange::Added))
+            .or((self.added_entries > 0).then_some(DirectoryChange::Added))
     }
 
     /// Whether the entries of `content`, the directory's content, still line
-    /// up with the files, leaving out the items an edit added: they are in
+    /// up with the files, leaving out the entries an edit added: they are in
     /// none of the files, and can be taken out again. A removed entry is
-    /// taken off its document, so the rest still line up; a key an edit
-    /// added, or new content, leaves nothing to go by.
+    /// taken off its document, so the rest still line up; new content leaves
+    /// nothing to go by.
     pub fn lines_up_with(&self, content: &YamlNode) -> bool {
         if !matches!(self.change, None | Some(DirectoryChange::Removed)) {
             return false;
         }
         let in_files = match &content.kind {
-            YamlNodeKind::Mapping(pairs) => pairs.len(),
+            YamlNodeKind::Mapping(pairs) => pairs.iter().filter(|(key, _)| !key.is_added()).count(),
             YamlNodeKind::Sequence(items) => items.iter().filter(|item| !item.is_added()).count(),
             _ => return false,
         };
@@ -1326,41 +1338,36 @@ impl IncludedDirectory {
     }
 
     /// Where the entry at `position` of `content`, the directory's content,
-    /// is among the entries the files hold. `None` for an item an edit added,
-    /// or when the entries no longer line up with the files (see
+    /// is among the entries the files hold. `None` for an entry an edit
+    /// added, or when the entries no longer line up with the files (see
     /// [`lines_up_with`](Self::lines_up_with)).
     pub fn file_position(&self, content: &YamlNode, position: usize) -> Option<usize> {
         if !self.lines_up_with(content) {
             return None;
         }
-        match &content.kind {
-            YamlNodeKind::Sequence(items) => {
-                if items.get(position)?.is_added() {
-                    return None;
-                }
-                let added_before = items[..position].iter().filter(|item| item.is_added());
-                Some(position - added_before.count())
-            }
-            _ => Some(position),
+        let entries = match &content.kind {
+            YamlNodeKind::Mapping(pairs) => pairs.len(),
+            YamlNodeKind::Sequence(items) => items.len(),
+            _ => return Some(position),
+        };
+        if position >= entries || entry_is_added(content, position) {
+            return None;
         }
+
+        let added_before = (0..position).filter(|&index| entry_is_added(content, index));
+        Some(position - added_before.count())
     }
 
-    /// Note that an entry was added to the directory's content. No file holds
-    /// it, so the content can no longer be written back.
-    pub fn note_added(&mut self) {
-        self.change.get_or_insert(DirectoryChange::Added);
+    /// Note that `count` entries were added to the directory's content. Until
+    /// they are taken out again, no file holds them.
+    pub fn note_entries_added(&mut self, count: usize) {
+        self.added_entries += count;
     }
 
-    /// Note that `count` items were added to the directory's content, a
-    /// sequence. Until they are taken out again, no file holds them.
-    pub fn note_items_added(&mut self, count: usize) {
-        self.added_items += count;
-    }
-
-    /// Note that an item an edit added was taken out of the content again.
+    /// Note that an entry an edit added was taken out of the content again.
     /// The files never held it, so their entries stay as they are.
-    pub fn note_added_item_removed(&mut self) {
-        self.added_items = self.added_items.saturating_sub(1);
+    pub fn note_added_entry_removed(&mut self) {
+        self.added_entries = self.added_entries.saturating_sub(1);
     }
 
     /// Note that the entries at `positions`, in ascending order, were removed
@@ -1696,10 +1703,10 @@ mod tests {
         assert_eq!(removed_positions(&sequence), [1]);
 
         // At index 1, in front of `c`: behind `b`, which went before `c`.
-        sequence.note_item_inserted(1);
+        sequence.note_entry_inserted(1);
         assert_eq!(removed_positions(&sequence), [1]);
         // At index 0, in front of `a`: `b` is a place further on.
-        sequence.note_item_inserted(0);
+        sequence.note_entry_inserted(0);
         assert_eq!(removed_positions(&sequence), [2]);
 
         // Gone again, the first new item takes no place anymore.

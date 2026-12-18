@@ -517,6 +517,7 @@ to serialize.
 | `get(key, default=None)`  | Read with a fallback.                                                                                   |
 | `append(value)`           | Add an item to the end of a sequence document.                                                          |
 | `insert(index, value)`    | Add an item before `index`, as `list.insert` does: an index past either end inserts at that end.        |
+| `insert(k, v, before=n)`  | On a mapping document, add the key `k` right above the entry `n`; `after=n` puts it below.              |
 | `extend(values)`          | Append every value of an iterable; nothing is added when one of them cannot be converted.               |
 | `pop(index=-1)`           | Remove an item (the last by default) and return it as plain data; raises `IndexError` like `list.pop`.  |
 | `keys()`                  | List of top-level keys.                                                                                 |
@@ -654,6 +655,20 @@ it, and goes stale once `pop` removes it. A new item goes into the source of
 the list, a block list or a flow list alike; see
 [Adding and removing list items](/guides/round-trip/#adding-and-removing-list-items)
 for how the new items are written.
+
+A mapping view, and a document whose root is a mapping, take
+`insert(key, value, before=k)` or `insert(key, value, after=k)`: the new key
+goes right above or right below the entry of `k`, where assigning would put it
+last. The key and the value are converted as `view[key] = value` converts them,
+and `key` and `value` are positional only. It raises `TypeError` without a
+neighbour, with both, on a sequence, or on a stream of several documents;
+`KeyError` when the mapping has no entry `k` of its own (a key only a merge key
+brings in has none, while `before="<<"` names the merge key); and `ValueError`
+when the mapping has `key` already, or is reached through an alias. A key only
+a merge key brings in can be inserted, which adds an override, as assigning it
+does. Handles on the other entries keep reading their own entry; see
+[Inserting a key next to another](/guides/round-trip/#inserting-a-key-next-to-another)
+for how the new key is written.
 
 ```python
 import yamlrocks

@@ -1844,9 +1844,11 @@ def test_extend_converts_every_value_before_adding_any():
 def test_list_methods_on_a_mapping_raise_type_error(call):
     """The list methods are for sequences; on a mapping they raise `TypeError`."""
     doc = yamlrocks.loads("m: {x: 1}\n", option=RT)
-    with pytest.raises(TypeError, match=r"\(\) needs a sequence, not a mapping"):
+    # An insert without a neighbouring key asks for one instead.
+    message = r"\(\) needs a sequence, not a mapping|needs before= or after="
+    with pytest.raises(TypeError, match=message):
         call(doc["m"])
-    with pytest.raises(TypeError, match=r"\(\) needs a sequence, not a mapping"):
+    with pytest.raises(TypeError, match=message):
         call(doc)
     assert doc.to_yaml() == b"m: {x: 1}\n"
 
@@ -1906,6 +1908,313 @@ def test_popping_an_anchor_an_alias_still_uses_is_refused():
     assert doc.to_dict() == {"l": ["v"], "r": "v"}
 
 
+# -- Inserting a key next to another ---------------------------------------------
+
+MAPPING = "m:\n  a: 1\n  b: 2\n  c: 3\n"
+
+
+@pytest.mark.parametrize(
+    ("neighbour", "order"),
+    [
+        pytest.param({"before": "a"}, ["n", "a", "b", "c"], id="before-the-first"),
+        pytest.param({"before": "b"}, ["a", "n", "b", "c"], id="before-the-middle"),
+        pytest.param({"after": "b"}, ["a", "b", "n", "c"], id="after-the-middle"),
+        pytest.param({"after": "c"}, ["a", "b", "c", "n"], id="after-the-last"),
+    ],
+)
+def test_insert_puts_the_key_next_to_its_neighbour(neighbour, order):
+    """`insert(key, value, before=k)` or `after=k` places the key next to `k`."""
+    doc = yamlrocks.loads(MAPPING, option=RT)
+    doc["m"].insert("n", {"x": [1]}, **neighbour)
+
+    assert list(doc["m"]) == order
+    assert list(doc.to_dict()["m"]) == order
+    assert doc.to_dict()["m"]["n"] == {"x": [1]}
+    reloaded = yamlrocks.loads(doc.to_yaml())
+    assert list(reloaded["m"]) == order
+    assert reloaded == doc.to_dict()
+
+
+def test_insert_on_a_document_that_is_a_mapping():
+    """A document whose root is a mapping takes a keyed insert like a view of one."""
+    doc = yamlrocks.loads("a: 1\nb: 2\n", option=RT)
+    doc.insert("n", 0, after="a")
+    doc.insert("z", 9, before="a")
+    assert list(doc.to_dict()) == ["z", "a", "n", "b"]
+    assert doc.to_yaml() == b"z: 9\na: 1\nn: 0\nb: 2\n"
+
+
+@pytest.mark.parametrize(
+    ("call", "error", "message"),
+    [
+        pytest.param(
+            lambda m: m.insert("n", 1),
+            TypeError,
+            "needs before= or after=",
+            id="no-neighbour",
+        ),
+        pytest.param(
+            lambda m: m.insert("n", 1, before="a", after="b"),
+            TypeError,
+            "before= or after=, not both",
+            id="both-neighbours",
+        ),
+        pytest.param(
+            lambda m: m.insert("n", 1, beside="a"),
+            TypeError,
+            "unexpected keyword argument 'beside'",
+            id="unknown-keyword",
+        ),
+        pytest.param(
+            lambda m: m.insert(key="n", value=1, after="a"),
+            TypeError,
+            "missing 2 required positional arguments",
+            id="key-by-keyword",
+        ),
+        pytest.param(
+            lambda m: m.insert("n", 1, after="nope"),
+            KeyError,
+            "nope",
+            id="missing-neighbour",
+        ),
+        pytest.param(
+            lambda m: m.insert("n", 1, after=None),
+            KeyError,
+            "None",
+            id="none-names-the-null-key",
+        ),
+        pytest.param(
+            lambda m: m.insert("b", 1, after="a"),
+            ValueError,
+            "has it already",
+            id="key-present",
+        ),
+        pytest.param(
+            lambda m: m.insert("n", object(), after="a"),
+            TypeError,
+            "cannot convert",
+            id="value-not-convertible",
+        ),
+        pytest.param(
+            lambda m: m.insert(("t", 1), 1, after="a"),
+            TypeError,
+            "a collection key can't be added this way",
+            id="collection-key",
+        ),
+    ],
+)
+def test_a_refused_insert_raises_and_changes_nothing(call, error, message):
+    """A keyed insert the mapping cannot take raises and leaves the document alone."""
+    doc = yamlrocks.loads(MAPPING, option=RT)
+    with pytest.raises(error, match=message):
+        call(doc["m"])
+    assert doc.to_yaml() == MAPPING.encode()
+    assert list(doc["m"]) == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "kind"),
+    [
+        pytest.param("l: [a, b]\n", ("l",), "a sequence", id="sequence"),
+        pytest.param("- a\n- b\n", (), "a sequence", id="document-of-a-sequence"),
+    ],
+)
+def test_a_keyed_insert_into_no_mapping_raises_type_error(source, path, kind):
+    """`before=` and `after=` are for mappings; anything else raises `TypeError`."""
+    doc = yamlrocks.loads(source, option=RT)
+    target = doc
+    for step in path:
+        target = target[step]
+    with pytest.raises(TypeError, match=f"needs a mapping, not {kind}"):
+        target.insert("n", 1, after="a")
+    assert doc.to_yaml() == source.encode()
+
+
+def test_a_keyed_insert_into_a_stream_raises_type_error():
+    """A document of several documents takes no insert: index one first."""
+    doc = yamlrocks.loads("a: 1\n---\nb: 2\n", option=RT)
+    with pytest.raises(TypeError, match="only available on a single mapping"):
+        doc.insert("n", 1, after="a")
+    doc[1].insert("n", 1, after="b")
+    assert doc.to_yaml() == b"a: 1\n---\nb: 2\nn: 1\n"
+
+
+def test_a_key_found_only_through_a_merge_is_no_neighbour():
+    """A key a mapping has only through `<<` has no entry to insert next to."""
+    doc = yamlrocks.loads("base: &b {x: 1}\nm:\n  <<: *b\n  a: 1\n", option=RT)
+    with pytest.raises(KeyError, match="only through a merge key"):
+        doc["m"].insert("n", 1, after="x")
+    assert doc.to_dict() == {"base": {"x": 1}, "m": {"x": 1, "a": 1}}
+
+
+def test_a_key_found_only_through_a_merge_can_be_inserted():
+    """A merged key inserted is a local override, as an assignment makes it."""
+    source = "base: &b {x: 1, y: 2}\nm:\n  <<: *b\n  a: 1\n"
+    inserted = yamlrocks.loads(source, option=RT)
+    assigned = yamlrocks.loads(source, option=RT)
+    inserted["m"].insert("x", 9, after="a")
+    assigned["m"]["x"] = 9
+
+    assert inserted.to_dict() == assigned.to_dict()
+    assert inserted.to_dict()["m"] == {"x": 9, "y": 2, "a": 1}
+    assert yamlrocks.loads(inserted.to_yaml()) == inserted.to_dict()
+    assert inserted.to_yaml() == source.encode() + b"  x: 9\n"
+
+
+def test_the_merge_key_is_a_neighbour():
+    """`before="<<"` puts a key above the merge key, as `view["<<"]` addresses it."""
+    doc = yamlrocks.loads("base: &b {x: 1}\nm:\n  <<: *b\n  a: 1\n", option=RT)
+    doc["m"].insert("n", 0, before="<<")
+    assert doc.to_yaml() == b"base: &b {x: 1}\nm:\n  n: 0\n  <<: *b\n  a: 1\n"
+    assert doc.to_dict()["m"] == {"n": 0, "x": 1, "a": 1}
+
+    # The merge key is there already, so it is no key to insert.
+    with pytest.raises(ValueError, match="has it already"):
+        doc["m"].insert("<<", {"y": 2}, after="a")
+
+
+INHERITED_MERGE_LITERAL = "base: &b {'<<': 1}\nm: {<<: *b, a: 1}\n"
+
+
+@pytest.mark.parametrize(
+    ("where", "expected"),
+    [
+        ("before", "m: {n: 9, <<: *b, a: 1}\n"),
+        ("after", "m: {<<: *b, n: 9, a: 1}\n"),
+    ],
+)
+def test_the_merge_key_is_a_neighbour_when_it_merges_a_literal_merge_key(
+    where, expected
+):
+    """A `'<<'` merged in does not hide the local merge key as the place to insert."""
+    doc = yamlrocks.loads(INHERITED_MERGE_LITERAL, option=RT)
+    doc["m"].insert("n", 9, **{where: "<<"})
+    assert doc.to_yaml() == ("base: &b {'<<': 1}\n" + expected).encode()
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_merged_literal_merge_key_still_cannot_be_deleted():
+    """Deleting `"<<"` still means the merged literal, which has no entry here."""
+    doc = yamlrocks.loads(INHERITED_MERGE_LITERAL, option=RT)
+    with pytest.raises(ValueError, match="only through a merge key"):
+        del doc["m"]["<<"]
+    assert doc.to_yaml() == INHERITED_MERGE_LITERAL.encode()
+
+
+def test_a_merged_literal_merge_key_without_a_local_one_is_no_neighbour():
+    """With no `<<` entry of its own, the mapping has nothing to insert next to."""
+    doc = yamlrocks.loads("base: &b {'<<': 1}\nm: {a: 1}\n", option=RT)
+    with pytest.raises(KeyError):
+        doc["m"].insert("n", 9, before="<<")
+
+
+class _NeverEqualText(str):
+    """A text that equals nothing, itself included."""
+
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        return False
+
+
+class _NeverEqualNumber(int):
+    """A number that equals nothing, itself included."""
+
+    __hash__ = int.__hash__
+
+    def __eq__(self, other):
+        return False
+
+
+@pytest.mark.parametrize(
+    ("source", "key"),
+    [
+        pytest.param("a: 1\n", _NeverEqualText("a"), id="text-subclass"),
+        pytest.param("1: 1\n", _NeverEqualNumber(1), id="number-subclass"),
+        pytest.param("1: 1\n", 1.0, id="float-of-an-integer"),
+        pytest.param("1: 1\n", True, id="bool-of-an-integer"),
+        pytest.param("1.0: 1\n", 1, id="integer-of-a-float"),
+        pytest.param("'a': 1\n", "a", id="quoted"),
+        pytest.param("~: 1\n", None, id="null"),
+    ],
+)
+def test_a_key_is_present_as_it_is_written_not_as_python_compares_it(source, key):
+    """The written key decides: an insert refuses it, an assignment replaces it."""
+    doc = yamlrocks.loads(source, option=RT)
+    with pytest.raises(ValueError, match="has it already"):
+        doc.insert(key, 2, before=next(iter(doc)))
+    assert doc.to_yaml() == source.encode()
+
+    doc[key] = 2
+    assert doc.to_yaml().count(b"\n") == 1
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(("source", "key"), [("1: x\n", "1"), ("'1': x\n", 1)])
+def test_a_text_key_and_a_number_key_are_different_keys(source, key):
+    """`"1"` and `1` stay two keys for an insert, as for an assignment."""
+    inserted = yamlrocks.loads(source, option=RT)
+    assigned = yamlrocks.loads(source, option=RT)
+    inserted.insert(key, 2, before=next(iter(inserted)))
+    assigned[key] = 2
+    assert inserted.to_yaml().count(b"\n") == assigned.to_yaml().count(b"\n") == 2
+    assert sorted(map(repr, inserted.to_dict())) == sorted(
+        map(repr, assigned.to_dict())
+    )
+
+
+def test_a_merged_key_of_a_never_equal_text_can_be_inserted():
+    """A key the mapping has only through `<<` is still a new local override."""
+    doc = yamlrocks.loads("base: &b {x: 1}\nm:\n  <<: *b\n  a: 1\n", option=RT)
+    doc["m"].insert(_NeverEqualText("x"), 9, after="a")
+    assert doc.to_yaml() == b"base: &b {x: 1}\nm:\n  <<: *b\n  a: 1\n  x: 9\n"
+
+
+def test_a_duplicated_neighbour_is_its_first_entry():
+    """With a key twice, the new key goes next to its first entry, as `list()` has it."""
+    doc = yamlrocks.loads("a: 1\nb: 2\na: 3\n", option=RT)
+    doc.insert("n", 0, after="a")
+    assert doc.to_yaml() == b"a: 1\nn: 0\nb: 2\na: 3\n"
+
+
+@pytest.mark.parametrize("key", [None, 1, True, 1.5, "", "<<", "- x", "k: v", "# c"])
+def test_any_key_can_be_inserted(key):
+    """A key of any type an assignment takes is inserted, and reads back as itself."""
+    doc = yamlrocks.loads("a: 0\nz: 0\n", option=RT)
+    doc.insert(key, "v", before="z")
+    data = doc.to_dict()
+    assert list(data) == ["a", key, "z"]
+    assert (
+        yamlrocks.loads(doc.to_yaml(), option=yamlrocks.OPT_ROUND_TRIP).to_dict()
+        == data
+    )
+
+
+def test_inserting_through_an_alias_is_refused():
+    """A mapping reached through an alias is edited at its anchor, not here."""
+    doc = yamlrocks.loads("b: &x {a: 1}\nc: *x\n", option=RT)
+    with pytest.raises(ValueError, match="cannot write through the alias"):
+        doc["c"].insert("n", 2, after="a")
+    doc["b"].insert("n", 2, after="a")
+    assert doc.to_dict() == {"b": {"a": 1, "n": 2}, "c": {"a": 1, "n": 2}}
+
+
+def test_a_keyed_insert_converts_as_an_assignment():
+    """A new value is converted, or refused, as `view[k] = x` converts it."""
+    values = [None, True, 1.5, "yes", "", [1], {"k": [1, {"n": None}]}, (1, 2)]
+    for value in values:
+        assigned = yamlrocks.loads("a: 0\n", option=RT)
+        inserted = yamlrocks.loads("a: 0\n", option=RT)
+        try:
+            assigned["n"] = value
+        except TypeError:
+            with pytest.raises(TypeError):
+                inserted.insert("n", value, after="a")
+            continue
+        inserted.insert("n", value, after="a")
+        assert inserted.to_dict() == assigned.to_dict()
+
+
 # -- How deep a new value may nest ------------------------------------------------
 
 
@@ -1948,6 +2257,12 @@ def _nested(depth: int) -> object:
             996,
             id="assigned-item",
         ),
+        pytest.param(
+            b"a: 1\n",
+            lambda doc, value: doc.insert("n", value, after="a"),
+            998,
+            id="inserted-key",
+        ),
     ],
 )
 def test_a_new_value_nests_no_deeper_than_reads_back(source, edit, deepest):
@@ -1960,3 +2275,29 @@ def test_a_new_value_nests_no_deeper_than_reads_back(source, edit, deepest):
     with pytest.raises(ValueError, match=r"maximum nesting depth \(1000\)"):
         edit(doc, _nested(deepest + 1))
     assert doc.to_yaml() == source
+
+
+def test_a_merge_key_text_that_equals_nothing_names_the_merge_key():
+    """A `<<` text that is never equal still reads as the mapping's merge key."""
+    source = "base: &b {x: 1}\nm:\n  <<: *b\n  a: 1\n"
+    doc = yamlrocks.loads(source, option=RT)
+    with pytest.raises(ValueError, match="has it already"):
+        doc["m"].insert(_NeverEqualText("<<"), 9, after="a")
+    assert doc.to_yaml() == source.encode()
+
+    doc["m"][_NeverEqualText("<<")] = 9
+    assert doc.to_dict() == {"base": {"x": 1}, "m": {"<<": 9, "a": 1}}
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_merge_key_text_that_equals_nothing_overrides_a_merged_literal():
+    """Where a merge brings in a literal `<<`, a never-equal `<<` overrides it too."""
+    source = "base: &b {'<<': literal, x: 1}\nm:\n  <<: *b\n  a: 1\n"
+    for edit in (
+        lambda m: m.insert(_NeverEqualText("<<"), 9, after="a"),
+        lambda m: m.__setitem__(_NeverEqualText("<<"), 9),
+    ):
+        doc = yamlrocks.loads(source, option=RT)
+        edit(doc["m"])
+        assert doc["m"].to_dict() == {"<<": 9, "x": 1, "a": 1}
+        assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()

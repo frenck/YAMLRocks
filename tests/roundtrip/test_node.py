@@ -1691,6 +1691,40 @@ def test_a_handle_on_a_popped_new_item_goes_stale():
     assert doc.to_yaml() == b"s:\n  - a\n"
 
 
+def test_handles_on_keys_follow_them_past_an_insert_in_front():
+    """Cursors and views on values still read their own key after keyed inserts."""
+    doc = load(b"m:\n  a: 1\n  b: 2  # bee\n  c:\n    k: 1\n")
+    cursors = [doc.node["m"][key] for key in ("a", "b", "c")]
+    view = doc["m"]["c"]
+    doc["m"].insert("new", 0, before="a")
+    doc["m"].insert("mid", 0, after="a")
+
+    assert [cursor.value for cursor in cursors] == [1, 2, {"k": 1}]
+    assert cursors[1].comment == "bee"
+    assert view["k"] == 1
+    cursors[0].value = 10
+    view["k"] = 2
+    assert doc.to_yaml() == (
+        b"m:\n  new: 0\n  a: 10\n  mid: 0\n  b: 2  # bee\n  c:\n    k: 2\n"
+    )
+
+
+def test_a_handle_on_a_new_key_follows_it_and_goes_stale_once_deleted():
+    """A cursor on an inserted key reads it past later inserts, and not after a delete."""
+    doc = load(b"m:\n  a: 1\n")
+    doc["m"].insert("n", {"k": 1}, after="a")
+    cursor = doc.node["m"]["n"]
+    doc["m"].insert("first", 0, before="a")
+
+    assert cursor.value == {"k": 1}
+    cursor["k"].comment = "new"
+    assert doc.to_yaml() == b"m:\n  first: 0\n  a: 1\n  n:\n    k: 1 # new\n"
+
+    del doc["m"]["n"]
+    with pytest.raises(KeyError, match="stale node"):
+        _ = cursor.value
+
+
 def test_a_cursor_reads_a_merged_literal_merge_string_and_refuses_to_write_it():
     """A cursor and `locate()` reach the merged `"<<"` literal, read only, like any merged key."""
     doc = load(b"base: &b {'<<': literal, x: 1}\nm: {<<: *b}\n")

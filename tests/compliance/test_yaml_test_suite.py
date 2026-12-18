@@ -464,6 +464,105 @@ def test_valid_case_survives_an_added_item(case_id):
             assert b"\r" not in output, message
 
 
+#: Which key a new key goes next to, given the keys of the mapping, and the
+#: new key and its value: plain text, text that needs quotes, a collection.
+KEYED_INSERTS = [
+    (lambda keys: {"before": keys[0]}, "new key", 5),
+    (lambda keys: {"after": keys[len(keys) // 2]}, "x: y", "- z"),
+    (lambda keys: {"after": keys[-1]}, "new key", {"k": [None, [1]]}),
+]
+
+
+#: Cases whose mapping, written from its tree with a key added, does not read
+#: back. Not the insert: `view[key] = value` writes the same. The parser refuses
+#: an empty flow entry followed by a comma, `{? : , b: 1}` or `{: , b: 1}`,
+#: which is valid YAML; the emitter puts the new key behind it.
+INSERTED_KEY_UNREADABLE = {
+    "DFF7": "a flow `?` entry with an empty key and value, followed by a comma",
+    "NKF9": "a flow `:` entry with an empty key and value, followed by a comma",
+}
+
+
+def _inserted_key_params() -> list:
+    """Every valid case, with the ones a known parser bug breaks marked."""
+    params = []
+    for case_id in VALID_IDS:
+        marks = []
+        if reason := INSERTED_KEY_UNREADABLE.get(case_id):
+            marks.append(
+                pytest.mark.xfail(
+                    strict=True, raises=yamlrocks.YAMLRocksParseError, reason=reason
+                )
+            )
+        params.append(pytest.param(case_id, marks=marks, id=case_id))
+    return params
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n", b"\r"], ids=["lf", "crlf", "cr"])
+@pytest.mark.parametrize("case_id", _inserted_key_params())
+def test_valid_case_survives_an_inserted_key(case_id, newline):
+    """A key inserted into any mapping reads back as itself, as the tree renders it.
+
+    The key is written into a copy of the source, so each odd layout in the
+    suite is a place where it could end up in another mapping, or change the
+    entries around it. In `\\r\\n` or `\\r` it is written in those as well.
+    """
+    inp = case_bytes(case_id)
+    if newline != b"\n":
+        if b"\r" in inp:
+            pytest.skip("the case has carriage returns of its own")
+        inp = inp.replace(b"\n", newline)
+        try:
+            edits.load(inp)
+        except yamlrocks.YAMLRocksDecodeError:
+            pytest.skip("the case does not read with these line endings")
+
+    def load() -> list[yamlrocks.YAMLRocksDocument]:
+        """The stream as one document, and each of its documents on its own."""
+        option = yamlrocks.OPT_ROUND_TRIP
+        return [
+            yamlrocks.loads(inp, option=option),
+            *yamlrocks.loads_all(inp, option=option),
+        ]
+
+    # Every mapping holds a value `walk()` gives, or is an empty one it gives.
+    mappings = dict.fromkeys(
+        (at, path[:end])
+        for at, doc in enumerate(load())
+        for path, _ in doc.walk()
+        for end in range(len(path) + 1)
+        if isinstance(edits.node_at(doc, path[:end]).value, dict)
+    )
+    for (at, path), (neighbour, key, value) in itertools.product(
+        mappings, KEYED_INSERTS
+    ):
+        doc = load()[at]
+        mapping = edits.container_at(doc, path)
+        keys = list(mapping)
+        if not keys or key in keys:
+            continue
+        try:
+            mapping.insert(key, value, **neighbour(keys))
+        except (ValueError, KeyError, TypeError):
+            # A mapping reached through an alias, a key it has only through a
+            # merge key, or a key that does not survive the trip into Python.
+            continue
+
+        output, from_tree = doc.to_yaml(), reemit.emit_from_tree(doc)
+        message = (
+            f"{case_id}: {key!r} inserted at {path} {neighbour(keys)} wrote {output!r}"
+        )
+        assert reemit.data_of(output) == reemit.data_of(from_tree), message
+        written = yamlrocks.loads_all(output)[0]
+        expected = edits.container_at(doc, ()).to_dict()
+        assert written == expected, message
+        for step in path:
+            written, expected = written[step], expected[step]
+        assert list(written) == list(expected), message
+        if len(edits.line_breaks_in(inp)) == 1:
+            assert edits.line_breaks_in(output) <= edits.line_breaks_in(inp), message
+
+
 @pytest.mark.parametrize("newline", [b"\r\n", b"\r"], ids=["crlf", "cr"])
 @pytest.mark.parametrize("case_id", VALID_IDS)
 def test_valid_case_keeps_its_line_endings_through_each_edit(case_id, newline):

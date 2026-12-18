@@ -826,10 +826,10 @@ impl EntryScopes {
     /// `written_in`, are written in.
     ///
     /// Content an edit left no longer lining up with a directory's files
-    /// (a key added, or the whole replaced) cannot be written back to them
-    /// anyway. Its entries then read as written where the directive is, which
-    /// is all the content's own span says. So does an item an edit added to
-    /// the content: the items the files hold keep their own scopes around it.
+    /// (the whole replaced) cannot be written back to them anyway. Its
+    /// entries then read as written where the directive is, which is all the
+    /// content's own span says. So does an entry an edit added to the
+    /// content: the entries the files hold keep their own scopes around it.
     fn of(node: &YamlNode, entries: usize, written_in: AnchorScope) -> Self {
         let around_scope = AnchorScope::of_file(node.span.file_id, written_in);
         let around = Self::One(around_scope);
@@ -847,20 +847,20 @@ impl EntryScopes {
         if in_files.len() != directory.entry_count() {
             return around;
         }
-        let scopes: Vec<AnchorScope> = match &node.kind {
-            YamlNodeKind::Sequence(items) => {
-                let mut in_files = in_files.into_iter();
-                let scopes = items.iter().map(|item| {
-                    if item.is_added() {
-                        Some(around_scope)
-                    } else {
-                        in_files.next()
-                    }
-                });
-                scopes.collect::<Option<_>>().unwrap_or_default()
-            }
-            _ => in_files,
+        let added: Vec<bool> = match &node.kind {
+            YamlNodeKind::Mapping(pairs) => pairs.iter().map(|(key, _)| key.is_added()).collect(),
+            YamlNodeKind::Sequence(items) => items.iter().map(YamlNode::is_added).collect(),
+            _ => return around,
         };
+        let mut in_files = in_files.into_iter();
+        let scopes = added.into_iter().map(|added| {
+            if added {
+                Some(around_scope)
+            } else {
+                in_files.next()
+            }
+        });
+        let scopes: Vec<AnchorScope> = scopes.collect::<Option<_>>().unwrap_or_default();
         if scopes.len() != entries {
             return around;
         }

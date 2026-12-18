@@ -447,23 +447,34 @@ impl YAMLRocksDocument {
     }
 
     /// Add `value` to a sequence document in front of the item at `index`,
-    /// as `list.insert` does.
+    /// as `list.insert` does. On a mapping document, add the pair
+    /// `index: value` next to the key `before=` or `after=` names (see
+    /// [`YAMLRocksDocumentView::insert`]).
+    #[pyo3(
+        signature = (index, value, /, **neighbour),
+        text_signature = "($self, index_or_key, value, /, *, before=..., after=...)"
+    )]
     fn insert(
         slf: &Bound<'_, Self>,
         index: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
+        neighbour: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
-        read_document(slf)?.single_sequence("insert")?;
-        let values = std::slice::from_ref(value);
-        insert_items(
-            slf.py(),
-            slf,
-            &[],
-            "insert",
-            Some(index),
-            values,
-            stale_view,
-        )
+        let Some(neighbour) = Neighbour::of(neighbour)? else {
+            read_document(slf)?.single_sequence("insert")?;
+            let values = std::slice::from_ref(value);
+            return insert_items(
+                slf.py(),
+                slf,
+                &[],
+                "insert",
+                Some(index),
+                values,
+                stale_view,
+            );
+        };
+        read_document(slf)?.single_document("insert")?;
+        insert_pair(slf.py(), slf, &[], index, value, &neighbour, stale_view)
     }
 
     /// Add every value of `values` behind the last item of a sequence
@@ -1522,23 +1533,36 @@ impl YAMLRocksDocumentView {
     /// Add `value` to a sequence in front of the item at `index`, as
     /// `list.insert` does: a negative index counts from the end, and one
     /// past either end adds it there.
+    ///
+    /// On a mapping, add the pair `index: value` next to the key the
+    /// keyword `before=` or `after=` names, a key of the mapping's own. It
+    /// is written into the source on lines of its own: below the pair it
+    /// follows, or for a new first pair, right above the old first key.
+    #[pyo3(
+        signature = (index, value, /, **neighbour),
+        text_signature = "($self, index_or_key, value, /, *, before=..., after=...)"
+    )]
     fn insert(
         &self,
         py: Python<'_>,
         index: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
+        neighbour: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<()> {
-        let values = std::slice::from_ref(value);
         let root = self.root.bind(py);
-        insert_items(
-            py,
-            root,
-            &self.path,
-            "insert",
-            Some(index),
-            values,
-            stale_view,
-        )
+        let Some(neighbour) = Neighbour::of(neighbour)? else {
+            let values = std::slice::from_ref(value);
+            return insert_items(
+                py,
+                root,
+                &self.path,
+                "insert",
+                Some(index),
+                values,
+                stale_view,
+            );
+        };
+        insert_pair(py, root, &self.path, index, value, &neighbour, stale_view)
     }
 
     /// Add every value of `values` behind the last item of a sequence, as
@@ -3194,6 +3218,8 @@ struct ObjectKeys {
     merge_string: MergeStringAt,
     /// The pairs a delete by a key equal to `"<<"` removes.
     merge_string_removes: Vec<usize>,
+    /// The pairs an insert next to a key equal to `"<<"` goes by.
+    merge_string_neighbours: Vec<usize>,
 }
 
 impl ObjectKeys {
@@ -3359,6 +3385,7 @@ impl<'k> KeyLookup<'k> {
             explicit,
             merge_string: merge_string.at(pairs),
             merge_string_removes: merge_string.removes(pairs, reading, anchors),
+            merge_string_neighbours: merge_string.neighbours(pairs, reading, anchors),
         }))
     }
 }
@@ -4077,6 +4104,128 @@ fn holds_nested_anchor(node: &YamlNode) -> bool {
     })
 }
 
+/// Where a write of `key` into the mapping at `path` of `root` lands, as far
+/// as the first look, `lookup`, and Python `==` tell. Runs the key's own
+/// `__eq__` and converts it, so the caller holds no borrow. `target` is how
+/// the mapping's scalars are written, and `revision` the document's revision
+/// at the first look.
+///
+/// A key the mapping has only through a merge key (`<<`) gets a pair of its
+/// own, as any other missing key. A `tuple` gets none (see
+/// [`new_collection_key_refusal`]).
+#[allow(clippy::too_many_arguments)]
+fn plan_slot<'k>(
+    py: Python<'_>,
+    root: &Bound<'_, YAMLRocksDocument>,
+    path: &[PathSeg],
+    key: &Bound<'_, PyAny>,
+    lookup: KeyLookup<'k>,
+    target: ScalarTarget,
+    revision: u64,
+    stale: fn() -> PyErr,
+) -> PyResult<PlannedSlot<'k>> {
+    let slot = match lookup {
+        KeyLookup::Known(known) => {
+            let new_key = match &known {
+                // A string that needs quoting under the schema is quoted, so
+                // the key reads back as the string it is.
+                KnownKey::Text(text) => {
+                    assigned_scalar(ResolvedValue::String((*text).to_owned()), target)
+                }
+                KnownKey::Id(_) => python_to_node(py, key, target)?,
+            };
+            PlannedSlot::Known(known, Box::new(new_key))
+        }
+        // A key a merge brings in gets an override, as for any key.
+        KeyLookup::Object(keys) => match last_equal(py, &keys.explicit, key)? {
+            Some(position) => PlannedSlot::Settled(MappingSlot::Replace(position)),
+            // `"<<"` where it leads to a pair of the mapping's own; a `"<<"` a
+            // merge brings in gets an override, as any key.
+            None if keys.is_merge_string(key)? => PlannedSlot::Settled(match keys.merge_string {
+                MergeStringAt::Own(position) => MappingSlot::Replace(position),
+                _ => MappingSlot::Add(Box::new(new_key_node(py, key, target)?)),
+            }),
+            None if key.is_instance_of::<PyTuple>() => {
+                let merged = merged_object_keys(py, root, path, key, revision, stale)?;
+                let is_merged = first_equal(py, &merged, key)?.is_some();
+                // The comparisons can have changed what the refusal is about.
+                read_unchanged(root, revision)?;
+                return Err(new_collection_key_refusal(key, is_merged));
+            }
+            // No key of the mapping's own matched: add one, building the key
+            // node from the Python key so a non-string key (`doc[True] = ...`)
+            // emits correctly.
+            None => {
+                PlannedSlot::Settled(MappingSlot::Add(Box::new(new_key_node(py, key, target)?)))
+            }
+        },
+    };
+    Ok(slot)
+}
+
+/// Settle where the write `slot` plans lands in the mapping at `path` of
+/// `doc`, which is borrowed for writing.
+///
+/// A key matched in Rust is matched here, under the write borrow, with the
+/// anchors an alias key reads through. That runs no Python code of the
+/// caller's: the key is an exact built-in type.
+fn settle_slot(
+    doc: &YAMLRocksDocument,
+    path: &[PathSeg],
+    slot: PlannedSlot<'_>,
+    reading: Reading,
+    stale: fn() -> PyErr,
+) -> PyResult<MappingSlot> {
+    let (known, new_key) = match slot {
+        PlannedSlot::Known(known, new_key) => (Some(known), new_key),
+        PlannedSlot::Settled(MappingSlot::Add(new_key)) => (None, new_key),
+        PlannedSlot::Settled(slot) => return Ok(slot),
+    };
+
+    let split = split_document(&doc.nodes, path).ok_or_else(stale)?;
+    let YamlNodeKind::Mapping(pairs) = &split.node().ok_or_else(stale)?.kind else {
+        return Err(stale());
+    };
+    let anchors = build_anchor_map(split.document);
+    let position = match known {
+        Some(known) => known.last_in(pairs, reading, &anchors),
+        // Python `==` found no pair for the key, but its own `__eq__` can
+        // say so of a key that converts to one the mapping has: a `str`
+        // subclass that is never equal. Written, it would be that key twice,
+        // so the key is matched as it reads in the document too.
+        None => last_pair_reading_as(&new_key, pairs, reading, &anchors),
+    };
+    Ok(match position {
+        Some(position) => MappingSlot::Replace(position),
+        None => MappingSlot::Add(new_key),
+    })
+}
+
+/// The position of the last pair of `pairs` whose key reads as `key`, a key
+/// node an edit made, does in the document. The text `<<` reads as the merge
+/// key of the mapping, as it does when a key is looked up.
+fn last_pair_reading_as<'a>(
+    key: &YamlNode,
+    pairs: &'a [(YamlNode, YamlNode)],
+    reading: Reading,
+    anchors: &AnchorMap<'a>,
+) -> Option<usize> {
+    let identity = KeyId::of(key, reading)?;
+    // The text `<<` goes the way a lookup of it goes: to a literal `<<` first,
+    // also one a merge brings in, which has no pair here to replace.
+    if matches!(&key.kind, YamlNodeKind::Scalar(text, _) if text == "<<") {
+        return MergeString::of(pairs, reading, anchors).own_position(pairs);
+    }
+
+    pairs.iter().rposition(|(key_node, _)| {
+        let key_node = match key_node.kind {
+            YamlNodeKind::Alias(_) => anchors.definition(key_node),
+            _ => Some(key_node),
+        };
+        key_node.is_some_and(|key_node| identity.matches(key_node, reading))
+    })
+}
+
 /// Write `container[key] = value` for the container at `path` of `root`.
 ///
 /// The key and value are converted, each exactly once, with no borrow held.
@@ -4105,66 +4254,11 @@ fn set_child(
     match container {
         Container::Mapping(lookup) => {
             let mut new_val = python_to_node(py, value, target)?;
-            let slot = match lookup {
-                KeyLookup::Known(known) => {
-                    let new_key = match &known {
-                        // A string that needs quoting under the schema is
-                        // quoted, so the key reads back as the string it is.
-                        KnownKey::Text(text) => {
-                            assigned_scalar(ResolvedValue::String((*text).to_owned()), target)
-                        }
-                        KnownKey::Id(_) => python_to_node(py, key, target)?,
-                    };
-                    PlannedSlot::Known(known, Box::new(new_key))
-                }
-                // A key a merge brings in gets an override, as for any key.
-                KeyLookup::Object(keys) => match last_equal(py, &keys.explicit, key)? {
-                    Some(position) => PlannedSlot::Settled(MappingSlot::Replace(position)),
-                    // `"<<"` where it leads to a pair of the mapping's own; a
-                    // `"<<"` a merge brings in gets an override, as any key.
-                    None if keys.is_merge_string(key)? => {
-                        PlannedSlot::Settled(match keys.merge_string {
-                            MergeStringAt::Own(position) => MappingSlot::Replace(position),
-                            _ => MappingSlot::Add(Box::new(new_key_node(py, key, target)?)),
-                        })
-                    }
-                    None if key.is_instance_of::<PyTuple>() => {
-                        let merged = merged_object_keys(py, root, path, key, revision, stale)?;
-                        let is_merged = first_equal(py, &merged, key)?.is_some();
-                        // The comparisons can have changed what the refusal
-                        // is about.
-                        read_unchanged(root, revision)?;
-                        return Err(new_collection_key_refusal(key, is_merged));
-                    }
-                    // No key of the mapping's own matched: add one, building
-                    // the key node from the Python key so a non-string key
-                    // (`doc[True] = ...`) emits correctly.
-                    None => PlannedSlot::Settled(MappingSlot::Add(Box::new(new_key_node(
-                        py, key, target,
-                    )?))),
-                },
-            };
+            let slot = plan_slot(py, root, path, key, lookup, target, revision, stale)?;
 
             let mut guard = write_unchanged(root, revision)?;
             let doc = &mut *guard;
-
-            // A key matched in Rust is matched here, under the write borrow,
-            // with the anchors an alias key reads through. That runs no
-            // Python code of the caller's: the key is an exact built-in type.
-            let slot = match slot {
-                PlannedSlot::Known(known, new_key) => {
-                    let split = split_document(&doc.nodes, path).ok_or_else(stale)?;
-                    let YamlNodeKind::Mapping(pairs) = &split.node().ok_or_else(stale)?.kind else {
-                        return Err(stale());
-                    };
-                    let anchors = build_anchor_map(split.document);
-                    match known.last_in(pairs, reading, &anchors) {
-                        Some(position) => MappingSlot::Replace(position),
-                        None => MappingSlot::Add(new_key),
-                    }
-                }
-                PlannedSlot::Settled(slot) => slot,
-            };
+            let slot = settle_slot(doc, path, slot, reading, stale)?;
 
             let (document_root, steps) =
                 split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
@@ -4191,7 +4285,7 @@ fn set_child(
                 }
                 MappingSlot::Add(new_key) => {
                     pairs.push((added_key(*new_key), marked_modified(new_val)));
-                    note_entry_added(container);
+                    note_entries_added(container, 1);
                     place_added_entry_in_file(container);
                     Ok(())
                 }
@@ -4282,7 +4376,7 @@ fn insert_items(
     for (offset, mut node) in nodes.into_iter().enumerate() {
         let position = at + offset;
         place_in_file(&mut node, file_id);
-        container.note_item_inserted(position);
+        container.note_entry_inserted(position);
         let YamlNodeKind::Sequence(items) = &mut container.kind else {
             return Err(stale());
         };
@@ -4297,14 +4391,194 @@ fn insert_items(
         }
         items.insert(position, added_item(node));
     }
-    if let Some(directory) = container
-        .source
-        .as_deref_mut()
-        .and_then(IncludeSource::content_directory_mut)
-    {
-        directory.note_items_added(count);
-    }
+    note_entries_added(container, count);
     Ok(())
+}
+
+/// The key a new key goes next to, as `insert` names it with `before=` or
+/// `after=`.
+enum Neighbour<'py> {
+    Before(Bound<'py, PyAny>),
+    After(Bound<'py, PyAny>),
+}
+
+impl<'py> Neighbour<'py> {
+    /// The neighbour the keyword arguments of `insert` name: `None` when
+    /// they name none, for `list.insert` on a sequence. Taking them as they
+    /// came tells leaving one out apart from passing `None`, the key `~`
+    /// reads as.
+    fn of(keywords: Option<&Bound<'py, PyDict>>) -> PyResult<Option<Self>> {
+        let Some(keywords) = keywords else {
+            return Ok(None);
+        };
+
+        let mut neighbour = None;
+        for (name, key) in keywords.iter() {
+            let found = match name.extract::<&str>() {
+                Ok("before") => Self::Before(key),
+                Ok("after") => Self::After(key),
+                _ => {
+                    return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                        "insert() got an unexpected keyword argument {}",
+                        name.repr()?
+                    )));
+                }
+            };
+            if neighbour.replace(found).is_some() {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "insert() takes before= or after=, not both",
+                ));
+            }
+        }
+        Ok(neighbour)
+    }
+
+    /// The key it names.
+    fn key(&self) -> &Bound<'py, PyAny> {
+        match self {
+            Self::Before(key) | Self::After(key) => key,
+        }
+    }
+}
+
+/// Insert the pair `key: value` into the mapping at `path` of `root`, next
+/// to the pair of the mapping's own that `neighbour` names: in front of it
+/// for `before=`, behind it for `after=`. A key the mapping has more than
+/// once is named by its first pair, the place it has in `to_dict()`.
+///
+/// The key and value are converted the way `view[key] = value` converts
+/// them, with no borrow held, and the write happens under one write borrow
+/// that checks the document's revision first, as for [`set_child`]. A key
+/// the mapping has a pair for already is refused with `ValueError`: that is
+/// an assignment. One it has only through a merge key (`<<`) gets a pair of
+/// its own, which overrides the merged value, as assigning it does. The
+/// neighbour must be a pair of the mapping's own: `KeyError` when it is
+/// missing, or only merged in.
+///
+/// The new pair has no text in the source: its key is marked as added, and
+/// it is written below the pair before it, or above the first one (see
+/// `splice`).
+fn insert_pair(
+    py: Python<'_>,
+    root: &Bound<'_, YAMLRocksDocument>,
+    path: &[PathSeg],
+    key: &Bound<'_, PyAny>,
+    value: &Bound<'_, PyAny>,
+    neighbour: &Neighbour<'_>,
+    stale: fn() -> PyErr,
+) -> PyResult<()> {
+    let neighbour_key = neighbour.key();
+    let Inspection {
+        revision,
+        target,
+        reading,
+        container,
+    } = inspect(py, root, path, neighbour_key, stale)?;
+    let neighbour_lookup = match container {
+        Container::Mapping(lookup) => lookup,
+        Container::Sequence { .. } => return Err(keyed_insert_refusal("insert", "a sequence")),
+        Container::Leaf => return Err(keyed_insert_refusal("insert", "a scalar")),
+    };
+    // The same mapping, read again for the new key. Should anything change
+    // it in the meantime, the write below finds it past `revision`.
+    let Container::Mapping(key_lookup) = inspect(py, root, path, key, stale)?.container else {
+        return Err(stale());
+    };
+
+    let neighbour_pairs = plan_own_pairs(
+        py,
+        root,
+        path,
+        neighbour_key,
+        neighbour_lookup,
+        revision,
+        stale,
+        PairsFor::Insert,
+    )?;
+    let slot = plan_slot(py, root, path, key, key_lookup, target, revision, stale)?;
+    let new_val = python_to_node(py, value, target)?;
+
+    let mut guard = write_unchanged(root, revision)?;
+    let doc = &mut *guard;
+    let positions = settle_own_pairs(
+        doc,
+        path,
+        neighbour_pairs,
+        reading,
+        neighbour_key,
+        stale,
+        PairsFor::Insert,
+    )?;
+    let Some(&neighbour_position) = positions.first() else {
+        return Err(pyo3::exceptions::PyKeyError::new_err((neighbour_key
+            .clone()
+            .unbind(),)));
+    };
+    let new_key = match settle_slot(doc, path, slot, reading, stale)? {
+        MappingSlot::Add(new_key) => *new_key,
+        MappingSlot::Replace(_) => return Err(key_present_refusal(key)),
+    };
+    let position = match neighbour {
+        Neighbour::Before(_) => neighbour_position,
+        Neighbour::After(_) => neighbour_position + 1,
+    };
+
+    let (document_root, steps) = split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
+    refuse_too_deep(document_root, steps, usize::MAX, &new_val).ok_or_else(stale)??;
+    let container = descend_mut(document_root, steps).ok_or_else(stale)?;
+    // A new pair is written in the file its mapping is.
+    let file_id = container.span.file_id;
+    let mut new_key = added_key(new_key);
+    let mut new_val = marked_modified(new_val);
+    place_in_file(&mut new_key, file_id);
+    place_in_file(&mut new_val, file_id);
+
+    container.note_entry_inserted(position);
+    let YamlNodeKind::Mapping(pairs) = &mut container.kind else {
+        return Err(stale());
+    };
+    // A new first pair takes over the blank lines that opened the mapping,
+    // as the pair that moves up does when the first is deleted.
+    if position == 0 {
+        if let Some((first, _)) = pairs.first_mut() {
+            new_key.comments.blank_before = std::mem::take(&mut first.comments.blank_before);
+        }
+    }
+    pairs.insert(position, (new_key, new_val));
+    note_entries_added(container, 1);
+    Ok(())
+}
+
+/// The error for `insert` naming `neighbour`, a key the mapping has only
+/// through a merge key (`<<`): there is no pair of its own to go next to.
+fn merged_neighbour_refusal(neighbour: &Bound<'_, PyAny>) -> PyErr {
+    let neighbour = neighbour
+        .repr()
+        .map_or_else(|_| "this key".to_owned(), |repr| repr.to_string());
+    pyo3::exceptions::PyKeyError::new_err(format!(
+        "cannot insert next to {neighbour}: this mapping has it only through a merge \
+         key (<<), so there is no entry here to put the new key next to. Name a key \
+         the mapping has itself"
+    ))
+}
+
+/// The error for `insert` of `key`, a key the mapping has a pair for already.
+fn key_present_refusal(key: &Bound<'_, PyAny>) -> PyErr {
+    let key = key
+        .repr()
+        .map_or_else(|_| "this key".to_owned(), |repr| repr.to_string());
+    pyo3::exceptions::PyValueError::new_err(format!(
+        "cannot insert {key}: this mapping has it already. Assign to it to change \
+         its value"
+    ))
+}
+
+/// The error for `method` with `before=` or `after=` called on `what`, which
+/// is no mapping.
+fn keyed_insert_refusal(method: &str, what: &str) -> PyErr {
+    pyo3::exceptions::PyTypeError::new_err(format!(
+        "{method}() with before= or after= needs a mapping, not {what}"
+    ))
 }
 
 /// The index `pop` was called with, `None` when it was left out. Taking the
@@ -4402,12 +4676,15 @@ fn integer_index<'py>(index: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyInt>> 
 }
 
 /// The error for a list method (`method`) called on `node`, which is no
-/// sequence.
+/// sequence. A mapping takes `insert` with the key to go next to.
 fn not_a_sequence(method: &str, node: &YamlNode) -> PyErr {
-    pyo3::exceptions::PyTypeError::new_err(format!(
-        "{method}() needs a sequence, not a {}",
-        node_kind_name(node)
-    ))
+    let kind = node_kind_name(node);
+    if method == "insert" && kind == "mapping" {
+        return pyo3::exceptions::PyTypeError::new_err(
+            "insert() on a mapping needs before= or after=, the key the new one goes next to",
+        );
+    }
+    pyo3::exceptions::PyTypeError::new_err(format!("{method}() needs a sequence, not a {kind}"))
 }
 
 /// Whether a merge key of `pairs` brings in the key `known`.
@@ -4895,15 +5172,15 @@ fn keep_document_header(target: &mut YamlNode, replacement: &mut YamlNode) {
     replacement.explicit_start = target.explicit_start;
 }
 
-/// Note on the directory include that read `container`, if one did, that an
-/// entry was added to its content.
-fn note_entry_added(container: &mut YamlNode) {
+/// Note on the directory include that read `container`, if one did, that
+/// `count` entries were added to its content.
+fn note_entries_added(container: &mut YamlNode, count: usize) {
     if let Some(directory) = container
         .source
         .as_deref_mut()
         .and_then(IncludeSource::content_directory_mut)
     {
-        directory.note_added();
+        directory.note_entries_added(count);
     }
 }
 
@@ -5013,10 +5290,123 @@ fn rebound_alias_error(action: &str, rebound: &ReboundAlias, files: &[PathBuf]) 
 
 /// What a delete removes, as far as the first look tells.
 enum PlannedRemoval<'k> {
+    /// The pairs of a mapping with a key.
+    Pairs(PlannedPairs<'k>),
+    /// The sequence item at this index.
+    Item(usize),
+}
+
+/// The pairs of a mapping's own that hold a key, as far as the first look
+/// tells.
+enum PlannedPairs<'k> {
     /// Every pair with this key, still to be matched under the write borrow.
     Known(KnownKey<'k>),
-    /// A removal settled before the write borrow.
-    Settled(Removal),
+    /// The pairs at these positions, settled before the write borrow.
+    Settled(Vec<usize>),
+}
+
+/// What the pairs of a mapping's own that hold a key are looked up for. The
+/// two differ in `"<<"` only: see [`MergeString::neighbours`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairsFor {
+    /// A delete, which removes them.
+    Delete,
+    /// An insert, which goes next to the first of them.
+    Insert,
+}
+
+impl PairsFor {
+    /// The error for a key the mapping has only through a merge key (`<<`):
+    /// it has no pair of its own.
+    fn merged_refusal(self, key: &Bound<'_, PyAny>) -> PyErr {
+        match self {
+            Self::Delete => merged_key_refusal(key),
+            Self::Insert => merged_neighbour_refusal(key),
+        }
+    }
+}
+
+/// The pairs of the mapping at `path` of `root` that hold `key`, as far as
+/// the first look, `lookup`, and Python `==` tell: those a delete removes, or
+/// an insert goes next to, as `purpose` says.
+/// Runs the key's own `__eq__`, so the caller holds no borrow. `revision` is
+/// the document's revision at the first look.
+///
+/// A key the mapping has only through a merge key (`<<`) has no pair of its
+/// own, which is refused.
+#[allow(clippy::too_many_arguments)]
+fn plan_own_pairs<'k>(
+    py: Python<'_>,
+    root: &Bound<'_, YAMLRocksDocument>,
+    path: &[PathSeg],
+    key: &Bound<'_, PyAny>,
+    lookup: KeyLookup<'k>,
+    revision: u64,
+    stale: fn() -> PyErr,
+    purpose: PairsFor,
+) -> PyResult<PlannedPairs<'k>> {
+    let keys = match lookup {
+        KeyLookup::Known(known) => return Ok(PlannedPairs::Known(known)),
+        KeyLookup::Object(keys) => keys,
+    };
+
+    let mut positions = all_equal(py, &keys.explicit, key)?;
+    // `"<<"` only after the mapping's own keys missed (see `look_up`).
+    if positions.is_empty() && keys.is_merge_string(key)? {
+        positions = match purpose {
+            PairsFor::Delete => keys.merge_string_removes,
+            PairsFor::Insert => keys.merge_string_neighbours,
+        };
+        if positions.is_empty() && keys.merge_string == MergeStringAt::Merged {
+            read_unchanged(root, revision)?;
+            return Err(purpose.merged_refusal(key));
+        }
+    } else if positions.is_empty() {
+        let merged = merged_object_keys(py, root, path, key, revision, stale)?;
+        if first_equal(py, &merged, key)?.is_some() {
+            // The comparisons can have changed what the refusal is about.
+            read_unchanged(root, revision)?;
+            return Err(purpose.merged_refusal(key));
+        }
+    }
+    Ok(PlannedPairs::Settled(positions))
+}
+
+/// Settle which pairs of the mapping at `path` of `doc`, which is borrowed
+/// for writing, `pairs` plans: in order, none when the mapping has no such
+/// key. A key matched in Rust is matched here, with the anchors an alias key
+/// reads through. The key is an exact built-in type, so neither matching it
+/// nor naming it in an error runs Python code. A key only a merge key (`<<`)
+/// brings in is refused, as in [`plan_own_pairs`].
+fn settle_own_pairs(
+    doc: &YAMLRocksDocument,
+    path: &[PathSeg],
+    pairs: PlannedPairs<'_>,
+    reading: Reading,
+    key: &Bound<'_, PyAny>,
+    stale: fn() -> PyErr,
+    purpose: PairsFor,
+) -> PyResult<Vec<usize>> {
+    let known = match pairs {
+        PlannedPairs::Known(known) => known,
+        PlannedPairs::Settled(positions) => return Ok(positions),
+    };
+
+    let split = split_document(&doc.nodes, path).ok_or_else(stale)?;
+    let YamlNodeKind::Mapping(pairs) = &split.node().ok_or_else(stale)?.kind else {
+        return Err(stale());
+    };
+    let anchors = build_anchor_map(split.document);
+    let positions = match (&known, purpose) {
+        (KnownKey::Text("<<"), PairsFor::Insert) => {
+            MergeString::of(pairs, reading, &anchors).neighbours(pairs, reading, &anchors)
+        }
+        _ => known.all_in(pairs, reading, &anchors),
+    };
+    if positions.is_empty() && merges_in(&known, pairs, reading, &anchors) {
+        return Err(purpose.merged_refusal(key));
+    }
+    Ok(positions)
 }
 
 /// What a delete removes.
@@ -5051,52 +5441,32 @@ fn del_child(
     // occurrence goes (otherwise a shadowed one would re-surface as the new
     // effective value).
     let planned = match container {
-        Container::Mapping(KeyLookup::Known(known)) => PlannedRemoval::Known(known),
-        Container::Mapping(KeyLookup::Object(keys)) => {
-            let mut positions = all_equal(py, &keys.explicit, key)?;
-            // `"<<"` only after the mapping's own keys missed (see `look_up`).
-            if positions.is_empty() && keys.is_merge_string(key)? {
-                if keys.merge_string == MergeStringAt::Merged {
-                    read_unchanged(root, revision)?;
-                    return Err(merged_key_refusal(key));
-                }
-                positions = keys.merge_string_removes;
-            } else if positions.is_empty() {
-                let merged = merged_object_keys(py, root, path, key, revision, stale)?;
-                if first_equal(py, &merged, key)?.is_some() {
-                    // The comparisons can have changed what the refusal is
-                    // about.
-                    read_unchanged(root, revision)?;
-                    return Err(merged_key_refusal(key));
-                }
-            }
-            PlannedRemoval::Settled(Removal::Pairs(positions))
-        }
-        Container::Sequence { len } => {
-            PlannedRemoval::Settled(Removal::Item(sequence_position(key, len)?))
-        }
+        Container::Mapping(lookup) => PlannedRemoval::Pairs(plan_own_pairs(
+            py,
+            root,
+            path,
+            key,
+            lookup,
+            revision,
+            stale,
+            PairsFor::Delete,
+        )?),
+        Container::Sequence { len } => PlannedRemoval::Item(sequence_position(key, len)?),
         Container::Leaf => return Err(not_a_container()),
     };
 
     let mut doc = write_unchanged(root, revision)?;
-
-    // A key matched in Rust is matched here, under the write borrow, with the
-    // anchors an alias key reads through. The key is an exact built-in type,
-    // so neither matching it nor naming it in an error runs Python code.
     let removal = match planned {
-        PlannedRemoval::Known(known) => {
-            let split = split_document(&doc.nodes, path).ok_or_else(stale)?;
-            let YamlNodeKind::Mapping(pairs) = &split.node().ok_or_else(stale)?.kind else {
-                return Err(stale());
-            };
-            let anchors = build_anchor_map(split.document);
-            let positions = known.all_in(pairs, reading, &anchors);
-            if positions.is_empty() && merges_in(&known, pairs, reading, &anchors) {
-                return Err(merged_key_refusal(key));
-            }
-            Removal::Pairs(positions)
-        }
-        PlannedRemoval::Settled(removal) => removal,
+        PlannedRemoval::Pairs(pairs) => Removal::Pairs(settle_own_pairs(
+            &doc,
+            path,
+            pairs,
+            reading,
+            key,
+            stale,
+            PairsFor::Delete,
+        )?),
+        PlannedRemoval::Item(index) => Removal::Item(index),
     };
     if matches!(&removal, Removal::Pairs(positions) if positions.is_empty()) {
         return Err(pyo3::exceptions::PyKeyError::new_err((key
@@ -5136,27 +5506,24 @@ fn remove_entries(
     let unedited = node.loaded_text();
 
     // Where the removed entries are among those the files of a directory
-    // include hold, which leaves out the items an edit added (`None` for
-    // one of those).
-    let (removed, gone, in_files) = match (&mut node.kind, removal) {
+    // include hold, which leaves out the entries an edit added, and how many
+    // of those go.
+    let in_files = directory_positions(node, &removal);
+    let (removed, gone) = match (&mut node.kind, removal) {
         (YamlNodeKind::Mapping(pairs), Removal::Pairs(positions)) => {
             let entries = remove_pairs(pairs, &positions);
-            (positions.clone(), entries, Some(positions))
+            (positions, entries)
         }
         (YamlNodeKind::Sequence(items), Removal::Item(index)) => {
             if index >= items.len() {
                 return Err(index_out_of_range());
             }
-            let in_files = (!items[index].is_added()).then(|| {
-                let added_before = items[..index].iter().filter(|item| item.is_added());
-                vec![index - added_before.count()]
-            });
             let entry = RemovedEntry {
                 position: index,
                 key: None,
                 node: items.remove(index),
             };
-            (vec![index], vec![entry], in_files)
+            (vec![index], vec![entry])
         }
         _ => return Err(stale()),
     };
@@ -5168,9 +5535,12 @@ fn remove_entries(
         .as_deref_mut()
         .and_then(IncludeSource::content_directory_mut)
     {
-        match &in_files {
-            Some(positions) => directory.note_removed(positions),
-            None => directory.note_added_item_removed(),
+        let (positions, added) = in_files;
+        if !positions.is_empty() {
+            directory.note_removed(&positions);
+        }
+        for _ in 0..added {
+            directory.note_added_entry_removed();
         }
     }
 
@@ -5213,6 +5583,50 @@ fn remove_entries(
         }
     }
     Ok(())
+}
+
+/// Where the entries `removal` names of `container`, the content of a
+/// directory include, are among the entries its files hold, in order, and how
+/// many of them an edit added, which none of the files holds. Nothing for
+/// any other container.
+fn directory_positions(container: &YamlNode, removal: &Removal) -> (Vec<usize>, usize) {
+    let is_directory = container
+        .source
+        .as_deref()
+        .is_some_and(|source| source.content_source().directory().is_some());
+    if !is_directory {
+        return (Vec::new(), 0);
+    }
+
+    let added: Vec<bool> = match &container.kind {
+        YamlNodeKind::Mapping(pairs) => pairs.iter().map(|(key, _)| key.is_added()).collect(),
+        YamlNodeKind::Sequence(items) => items.iter().map(YamlNode::is_added).collect(),
+        _ => return (Vec::new(), 0),
+    };
+    let positions = match removal {
+        Removal::Pairs(positions) => positions.as_slice(),
+        Removal::Item(index) => std::slice::from_ref(index),
+    };
+
+    // The positions come in ascending order, so one walk over the entries
+    // counts the added ones in front of each.
+    let mut in_files = Vec::with_capacity(positions.len());
+    let mut added_count = 0;
+    let mut added_before = 0;
+    let mut wanted = positions.iter().copied().peekable();
+    for (position, &is_added) in added.iter().enumerate() {
+        if wanted.next_if_eq(&position).is_some() {
+            if is_added {
+                added_count += 1;
+            } else {
+                in_files.push(position - added_before);
+            }
+        }
+        if is_added {
+            added_before += 1;
+        }
+    }
+    (in_files, added_count)
 }
 
 /// The nodes of the entries at `positions` of the collection `container`: the
@@ -5512,6 +5926,29 @@ impl<'a> MergeString<'a> {
                         && is_merge_string(key_node, reading, anchors)
                 }
             })
+            .map(|(position, _)| position)
+            .collect()
+    }
+
+    /// Every pair of `pairs` an insert next to `"<<"` goes by: those a
+    /// delete removes, or where the lookup reaches a literal `"<<"` a merge
+    /// brings in, the mapping's own merge directives. That literal has no
+    /// pair here, but the directive that brings it in is the `<<` written in
+    /// this mapping.
+    fn neighbours(
+        &self,
+        pairs: &[(YamlNode, YamlNode)],
+        reading: Reading,
+        anchors: &AnchorMap<'_>,
+    ) -> Vec<usize> {
+        if !self.is_merged() {
+            return self.removes(pairs, reading, anchors);
+        }
+
+        pairs
+            .iter()
+            .enumerate()
+            .filter(|(_, (key_node, _))| is_ast_merge_key(key_node, anchors))
             .map(|(position, _)| position)
             .collect()
     }

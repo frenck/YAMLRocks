@@ -2275,3 +2275,16 @@ def test_a_new_value_nests_no_deeper_than_reads_back(source, edit, deepest):
     with pytest.raises(ValueError, match=r"maximum nesting depth \(1000\)"):
         edit(doc, _nested(deepest + 1))
     assert doc.to_yaml() == source
+
+
+def test_a_merge_key_text_that_equals_nothing_names_the_merge_key():
+    """A `<<` text that is never equal still reads as the mapping's merge key."""
+    source = "base: &b {x: 1}\nm:\n  <<: *b\n  a: 1\n"
+    doc = yamlrocks.loads(source, option=RT)
+    with pytest.raises(ValueError, match="has it already"):
+        doc["m"].insert(_NeverEqualText("<<"), 9, after="a")
+    assert doc.to_yaml() == source.encode()
+
+    doc["m"][_NeverEqualText("<<")] = 9
+    assert doc.to_dict() == {"base": {"x": 1}, "m": {"<<": 9, "a": 1}}
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()

@@ -4202,7 +4202,8 @@ fn settle_slot(
 }
 
 /// The position of the last pair of `pairs` whose key reads as `key`, a key
-/// node an edit made, does in the document: a merge directive never does.
+/// node an edit made, does in the document. The text `<<` reads as the merge
+/// key of the mapping, as it does when a key is looked up.
 fn last_pair_reading_as(
     key: &YamlNode,
     pairs: &[(YamlNode, YamlNode)],
@@ -4210,13 +4211,15 @@ fn last_pair_reading_as(
     anchors: &AnchorMap<'_>,
 ) -> Option<usize> {
     let identity = KeyId::of(key, reading)?;
+    let names_merge_key = matches!(&key.kind, YamlNodeKind::Scalar(text, _) if text == "<<");
     pairs.iter().rposition(|(key_node, _)| {
         let key_node = match key_node.kind {
             YamlNodeKind::Alias(_) => anchors.definition(key_node),
             _ => Some(key_node),
         };
         key_node.is_some_and(|key_node| {
-            !is_ast_merge_key(key_node, anchors) && identity.matches(key_node, reading)
+            let is_merge_key = names_merge_key && is_ast_merge_key(key_node, anchors);
+            is_merge_key || identity.matches(key_node, reading)
         })
     })
 }

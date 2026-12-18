@@ -57,7 +57,12 @@ impl IncludeResolver {
                 .and_then(|file| file.secret(&name, &secrets_path));
             if let Some(value) = found {
                 let mut resolved = value?;
+                // The value stands where its directive is, and that position is
+                // what tells it apart from another item of its sequence: two
+                // directives to one aliased secret share its expanded copy,
+                // serial included.
                 resolved.span = node.span;
+                resolved.serial = 0;
                 resolved.source = Some(Box::new(IncludeSource {
                     tag: directive_tag(node, "!secret"),
                     target: name.into_boxed_str(),

@@ -3133,6 +3133,28 @@ def test_a_cursor_tells_the_copies_of_an_aliased_secret_item_apart(tmp_path):
     assert (second.value, third.value) == ("b", "a")
 
 
+def test_a_cursor_tells_two_directives_to_one_aliased_secret_apart(tmp_path):
+    """Two items that name the same aliased secret are each their own item."""
+    files = {
+        "root.yaml": "s: [!secret two, !secret two, !secret one]\n",
+        "secrets.yaml": "one: &pw a\ntwo: *pw\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(
+        tmp_path / "root.yaml",
+        option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_SECRETS,
+        include_dir=tmp_path,
+    )
+    first, second, third = (doc.node["s"][index] for index in range(3))
+
+    del doc["s"][0]
+
+    with pytest.raises(KeyError, match="stale node"):
+        _ = first.value
+    assert (second.value, third.value) == ("a", "a")
+    assert doc.to_yaml() == b"s: [!secret two, !secret one]\n"
+
+
 @pytest.mark.parametrize(
     ("root", "edited", "data"),
     [

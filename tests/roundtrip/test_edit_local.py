@@ -2645,6 +2645,7 @@ def test_a_flow_item_removed_next_to_text_that_only_starts_like_a_marker() -> No
     doc = edits.load(b"k :  1\ns: [---x, a, ...y]\n")
     doc["s"].pop(1)
     assert doc.to_yaml() == b"k :  1\ns: [---x, ...y]\n"
+    assert yamlrocks.loads(doc.to_yaml()) == {"k": 1, "s": ["---x", "...y"]}
 
 
 def test_a_flow_item_added_behind_a_document_marker() -> None:

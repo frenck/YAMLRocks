@@ -388,7 +388,9 @@ Name exactly one neighbour: none, or both, raise `TypeError`, as does
 `KeyError`, and so does a key it only has through a merge key (`<<`): it has no
 entry of its own to put the new key next to. `before="<<"` names the merge key
 itself. A key the mapping has already raises `ValueError`; assign to it to
-change its value. A key it only has through a merge key can be inserted: like
+change its value. What counts is the key as YAML writes it, not how Python
+compares it: `1.0` and `True` are the key `1` already there, the text `"1"` is
+a new one. A key it only has through a merge key can be inserted: like
 an assignment, that adds an override. A handle on an entry follows it when a
 key is inserted in front of it.
 

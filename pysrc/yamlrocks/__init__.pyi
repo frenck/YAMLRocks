@@ -2,7 +2,8 @@
 
 import os
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import Any, Literal, Protocol, SupportsIndex, overload
+from datetime import date
+from typing import Any, Literal, Protocol, SupportsFloat, SupportsIndex, overload
 
 # The exception hierarchy is defined (and typed) in yamlrocks.exceptions; re-export
 # it here so `yamlrocks.YAMLRocks*Error` resolves through the package.
@@ -112,6 +113,14 @@ OPT_NAIVE_UTC: int
 OPT_UTC_Z: int
 OPT_TIMESTAMPS: int
 
+#: A key ``insert`` can add, converted as an assignment converts it: anything
+#: with ``__index__`` is an integer, anything with ``__float__`` a float. A
+#: collection key is never new: a ``tuple`` cannot be inserted.
+type _NewKey = str | SupportsIndex | SupportsFloat | None
+#: A key as a mapping reads it, to name one of its entries by: a ``tuple`` for
+#: a collection key, a ``date`` for a timestamp under ``OPT_TIMESTAMPS``.
+type _Key = str | int | float | tuple[Any, ...] | date | None
+
 class YAMLRocksDocumentView:
     """A live proxy onto a nested mapping/sequence of a ``YAMLRocksDocument``.
 
@@ -151,11 +160,11 @@ class YAMLRocksDocumentView:
     @overload
     def insert(
         self,
-        key: str | int | tuple[Any, ...],
+        key: _NewKey,
         value: Any,
         /,
         *,
-        before: str | int | tuple[Any, ...],
+        before: _Key,
     ) -> None:
         """Add ``key`` to the mapping, right above the entry of ``before``.
 
@@ -167,11 +176,11 @@ class YAMLRocksDocumentView:
     @overload
     def insert(
         self,
-        key: str | int | tuple[Any, ...],
+        key: _NewKey,
         value: Any,
         /,
         *,
-        after: str | int | tuple[Any, ...],
+        after: _Key,
     ) -> None:
         """Add ``key`` to the mapping, right below the entry of ``after``.
 
@@ -315,11 +324,11 @@ class YAMLRocksDocument:
     @overload
     def insert(
         self,
-        key: str | int | tuple[Any, ...],
+        key: _NewKey,
         value: Any,
         /,
         *,
-        before: str | int | tuple[Any, ...],
+        before: _Key,
     ) -> None:
         """Add ``key`` to the mapping, right above the entry of ``before``.
 
@@ -331,11 +340,11 @@ class YAMLRocksDocument:
     @overload
     def insert(
         self,
-        key: str | int | tuple[Any, ...],
+        key: _NewKey,
         value: Any,
         /,
         *,
-        after: str | int | tuple[Any, ...],
+        after: _Key,
     ) -> None:
         """Add ``key`` to the mapping, right below the entry of ``after``.
 

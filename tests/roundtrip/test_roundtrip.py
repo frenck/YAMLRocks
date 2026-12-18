@@ -2073,6 +2073,103 @@ def test_the_merge_key_is_a_neighbour():
         doc["m"].insert("<<", {"y": 2}, after="a")
 
 
+INHERITED_MERGE_LITERAL = "base: &b {'<<': 1}\nm: {<<: *b, a: 1}\n"
+
+
+@pytest.mark.parametrize(
+    ("where", "expected"),
+    [
+        ("before", "m: {n: 9, <<: *b, a: 1}\n"),
+        ("after", "m: {<<: *b, n: 9, a: 1}\n"),
+    ],
+)
+def test_the_merge_key_is_a_neighbour_when_it_merges_a_literal_merge_key(
+    where, expected
+):
+    """A `'<<'` merged in does not hide the local merge key as the place to insert."""
+    doc = yamlrocks.loads(INHERITED_MERGE_LITERAL, option=RT)
+    doc["m"].insert("n", 9, **{where: "<<"})
+    assert doc.to_yaml() == ("base: &b {'<<': 1}\n" + expected).encode()
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_merged_literal_merge_key_still_cannot_be_deleted():
+    """Deleting `"<<"` still means the merged literal, which has no entry here."""
+    doc = yamlrocks.loads(INHERITED_MERGE_LITERAL, option=RT)
+    with pytest.raises(ValueError, match="only through a merge key"):
+        del doc["m"]["<<"]
+    assert doc.to_yaml() == INHERITED_MERGE_LITERAL.encode()
+
+
+def test_a_merged_literal_merge_key_without_a_local_one_is_no_neighbour():
+    """With no `<<` entry of its own, the mapping has nothing to insert next to."""
+    doc = yamlrocks.loads("base: &b {'<<': 1}\nm: {a: 1}\n", option=RT)
+    with pytest.raises(KeyError):
+        doc["m"].insert("n", 9, before="<<")
+
+
+class _NeverEqualText(str):
+    """A text that equals nothing, itself included."""
+
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        return False
+
+
+class _NeverEqualNumber(int):
+    """A number that equals nothing, itself included."""
+
+    __hash__ = int.__hash__
+
+    def __eq__(self, other):
+        return False
+
+
+@pytest.mark.parametrize(
+    ("source", "key"),
+    [
+        pytest.param("a: 1\n", _NeverEqualText("a"), id="text-subclass"),
+        pytest.param("1: 1\n", _NeverEqualNumber(1), id="number-subclass"),
+        pytest.param("1: 1\n", 1.0, id="float-of-an-integer"),
+        pytest.param("1: 1\n", True, id="bool-of-an-integer"),
+        pytest.param("1.0: 1\n", 1, id="integer-of-a-float"),
+        pytest.param("'a': 1\n", "a", id="quoted"),
+        pytest.param("~: 1\n", None, id="null"),
+    ],
+)
+def test_a_key_is_present_as_it_is_written_not_as_python_compares_it(source, key):
+    """The written key decides: an insert refuses it, an assignment replaces it."""
+    doc = yamlrocks.loads(source, option=RT)
+    with pytest.raises(ValueError, match="has it already"):
+        doc.insert(key, 2, before=next(iter(doc)))
+    assert doc.to_yaml() == source.encode()
+
+    doc[key] = 2
+    assert doc.to_yaml().count(b"\n") == 1
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(("source", "key"), [("1: x\n", "1"), ("'1': x\n", 1)])
+def test_a_text_key_and_a_number_key_are_different_keys(source, key):
+    """`"1"` and `1` stay two keys for an insert, as for an assignment."""
+    inserted = yamlrocks.loads(source, option=RT)
+    assigned = yamlrocks.loads(source, option=RT)
+    inserted.insert(key, 2, before=next(iter(inserted)))
+    assigned[key] = 2
+    assert inserted.to_yaml().count(b"\n") == assigned.to_yaml().count(b"\n") == 2
+    assert sorted(map(repr, inserted.to_dict())) == sorted(
+        map(repr, assigned.to_dict())
+    )
+
+
+def test_a_merged_key_of_a_never_equal_text_can_be_inserted():
+    """A key the mapping has only through `<<` is still a new local override."""
+    doc = yamlrocks.loads("base: &b {x: 1}\nm:\n  <<: *b\n  a: 1\n", option=RT)
+    doc["m"].insert(_NeverEqualText("x"), 9, after="a")
+    assert doc.to_yaml() == b"base: &b {x: 1}\nm:\n  <<: *b\n  a: 1\n  x: 9\n"
+
+
 def test_a_duplicated_neighbour_is_its_first_entry():
     """With a key twice, the new key goes next to its first entry, as `list()` has it."""
     doc = yamlrocks.loads("a: 1\nb: 2\na: 3\n", option=RT)

@@ -3218,6 +3218,8 @@ struct ObjectKeys {
     merge_string: MergeStringAt,
     /// The pairs a delete by a key equal to `"<<"` removes.
     merge_string_removes: Vec<usize>,
+    /// The pairs an insert next to a key equal to `"<<"` goes by.
+    merge_string_neighbours: Vec<usize>,
 }
 
 impl ObjectKeys {
@@ -3383,6 +3385,7 @@ impl<'k> KeyLookup<'k> {
             explicit,
             merge_string: merge_string.at(pairs),
             merge_string_removes: merge_string.removes(pairs, reading, anchors),
+            merge_string_neighbours: merge_string.neighbours(pairs, reading, anchors),
         }))
     }
 }
@@ -4174,7 +4177,8 @@ fn settle_slot(
     stale: fn() -> PyErr,
 ) -> PyResult<MappingSlot> {
     let (known, new_key) = match slot {
-        PlannedSlot::Known(known, new_key) => (known, new_key),
+        PlannedSlot::Known(known, new_key) => (Some(known), new_key),
+        PlannedSlot::Settled(MappingSlot::Add(new_key)) => (None, new_key),
         PlannedSlot::Settled(slot) => return Ok(slot),
     };
 
@@ -4183,9 +4187,37 @@ fn settle_slot(
         return Err(stale());
     };
     let anchors = build_anchor_map(split.document);
-    Ok(match known.last_in(pairs, reading, &anchors) {
+    let position = match known {
+        Some(known) => known.last_in(pairs, reading, &anchors),
+        // Python `==` found no pair for the key, but its own `__eq__` can
+        // say so of a key that converts to one the mapping has: a `str`
+        // subclass that is never equal. Written, it would be that key twice,
+        // so the key is matched as it reads in the document too.
+        None => last_pair_reading_as(&new_key, pairs, reading, &anchors),
+    };
+    Ok(match position {
         Some(position) => MappingSlot::Replace(position),
         None => MappingSlot::Add(new_key),
+    })
+}
+
+/// The position of the last pair of `pairs` whose key reads as `key`, a key
+/// node an edit made, does in the document: a merge directive never does.
+fn last_pair_reading_as(
+    key: &YamlNode,
+    pairs: &[(YamlNode, YamlNode)],
+    reading: Reading,
+    anchors: &AnchorMap<'_>,
+) -> Option<usize> {
+    let identity = KeyId::of(key, reading)?;
+    pairs.iter().rposition(|(key_node, _)| {
+        let key_node = match key_node.kind {
+            YamlNodeKind::Alias(_) => anchors.definition(key_node),
+            _ => Some(key_node),
+        };
+        key_node.is_some_and(|key_node| {
+            !is_ast_merge_key(key_node, anchors) && identity.matches(key_node, reading)
+        })
     })
 }
 
@@ -4456,7 +4488,7 @@ fn insert_pair(
         neighbour_lookup,
         revision,
         stale,
-        merged_neighbour_refusal,
+        PairsFor::Insert,
     )?;
     let slot = plan_slot(py, root, path, key, key_lookup, target, revision, stale)?;
     let new_val = python_to_node(py, value, target)?;
@@ -4470,7 +4502,7 @@ fn insert_pair(
         reading,
         neighbour_key,
         stale,
-        merged_neighbour_refusal,
+        PairsFor::Insert,
     )?;
     let Some(&neighbour_position) = positions.first() else {
         return Err(pyo3::exceptions::PyKeyError::new_err((neighbour_key
@@ -5268,13 +5300,35 @@ enum PlannedPairs<'k> {
     Settled(Vec<usize>),
 }
 
+/// What the pairs of a mapping's own that hold a key are looked up for. The
+/// two differ in `"<<"` only: see [`MergeString::neighbours`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairsFor {
+    /// A delete, which removes them.
+    Delete,
+    /// An insert, which goes next to the first of them.
+    Insert,
+}
+
+impl PairsFor {
+    /// The error for a key the mapping has only through a merge key (`<<`):
+    /// it has no pair of its own.
+    fn merged_refusal(self, key: &Bound<'_, PyAny>) -> PyErr {
+        match self {
+            Self::Delete => merged_key_refusal(key),
+            Self::Insert => merged_neighbour_refusal(key),
+        }
+    }
+}
+
 /// The pairs of the mapping at `path` of `root` that hold `key`, as far as
-/// the first look, `lookup`, and Python `==` tell: those a delete removes.
+/// the first look, `lookup`, and Python `==` tell: those a delete removes, or
+/// an insert goes next to, as `purpose` says.
 /// Runs the key's own `__eq__`, so the caller holds no borrow. `revision` is
 /// the document's revision at the first look.
 ///
 /// A key the mapping has only through a merge key (`<<`) has no pair of its
-/// own: `refuse_merged` makes the error that says so.
+/// own, which is refused.
 #[allow(clippy::too_many_arguments)]
 fn plan_own_pairs<'k>(
     py: Python<'_>,
@@ -5284,7 +5338,7 @@ fn plan_own_pairs<'k>(
     lookup: KeyLookup<'k>,
     revision: u64,
     stale: fn() -> PyErr,
-    refuse_merged: fn(&Bound<'_, PyAny>) -> PyErr,
+    purpose: PairsFor,
 ) -> PyResult<PlannedPairs<'k>> {
     let keys = match lookup {
         KeyLookup::Known(known) => return Ok(PlannedPairs::Known(known)),
@@ -5294,17 +5348,20 @@ fn plan_own_pairs<'k>(
     let mut positions = all_equal(py, &keys.explicit, key)?;
     // `"<<"` only after the mapping's own keys missed (see `look_up`).
     if positions.is_empty() && keys.is_merge_string(key)? {
-        if keys.merge_string == MergeStringAt::Merged {
+        positions = match purpose {
+            PairsFor::Delete => keys.merge_string_removes,
+            PairsFor::Insert => keys.merge_string_neighbours,
+        };
+        if positions.is_empty() && keys.merge_string == MergeStringAt::Merged {
             read_unchanged(root, revision)?;
-            return Err(refuse_merged(key));
+            return Err(purpose.merged_refusal(key));
         }
-        positions = keys.merge_string_removes;
     } else if positions.is_empty() {
         let merged = merged_object_keys(py, root, path, key, revision, stale)?;
         if first_equal(py, &merged, key)?.is_some() {
             // The comparisons can have changed what the refusal is about.
             read_unchanged(root, revision)?;
-            return Err(refuse_merged(key));
+            return Err(purpose.merged_refusal(key));
         }
     }
     Ok(PlannedPairs::Settled(positions))
@@ -5315,7 +5372,7 @@ fn plan_own_pairs<'k>(
 /// key. A key matched in Rust is matched here, with the anchors an alias key
 /// reads through. The key is an exact built-in type, so neither matching it
 /// nor naming it in an error runs Python code. A key only a merge key (`<<`)
-/// brings in is refused with `refuse_merged`, as in [`plan_own_pairs`].
+/// brings in is refused, as in [`plan_own_pairs`].
 fn settle_own_pairs(
     doc: &YAMLRocksDocument,
     path: &[PathSeg],
@@ -5323,7 +5380,7 @@ fn settle_own_pairs(
     reading: Reading,
     key: &Bound<'_, PyAny>,
     stale: fn() -> PyErr,
-    refuse_merged: fn(&Bound<'_, PyAny>) -> PyErr,
+    purpose: PairsFor,
 ) -> PyResult<Vec<usize>> {
     let known = match pairs {
         PlannedPairs::Known(known) => known,
@@ -5335,9 +5392,14 @@ fn settle_own_pairs(
         return Err(stale());
     };
     let anchors = build_anchor_map(split.document);
-    let positions = known.all_in(pairs, reading, &anchors);
+    let positions = match (&known, purpose) {
+        (KnownKey::Text("<<"), PairsFor::Insert) => {
+            MergeString::of(pairs, reading, &anchors).neighbours(pairs, reading, &anchors)
+        }
+        _ => known.all_in(pairs, reading, &anchors),
+    };
     if positions.is_empty() && merges_in(&known, pairs, reading, &anchors) {
-        return Err(refuse_merged(key));
+        return Err(purpose.merged_refusal(key));
     }
     Ok(positions)
 }
@@ -5382,7 +5444,7 @@ fn del_child(
             lookup,
             revision,
             stale,
-            merged_key_refusal,
+            PairsFor::Delete,
         )?),
         Container::Sequence { len } => PlannedRemoval::Item(sequence_position(key, len)?),
         Container::Leaf => return Err(not_a_container()),
@@ -5397,7 +5459,7 @@ fn del_child(
             reading,
             key,
             stale,
-            merged_key_refusal,
+            PairsFor::Delete,
         )?),
         PlannedRemoval::Item(index) => Removal::Item(index),
     };
@@ -5541,17 +5603,22 @@ fn directory_positions(container: &YamlNode, removal: &Removal) -> (Vec<usize>, 
         Removal::Item(index) => std::slice::from_ref(index),
     };
 
+    // The positions come in ascending order, so one walk over the entries
+    // counts the added ones in front of each.
     let mut in_files = Vec::with_capacity(positions.len());
     let mut added_count = 0;
-    for &position in positions {
-        let Some(&is_added) = added.get(position) else {
-            continue;
-        };
+    let mut added_before = 0;
+    let mut wanted = positions.iter().copied().peekable();
+    for (position, &is_added) in added.iter().enumerate() {
+        if wanted.next_if_eq(&position).is_some() {
+            if is_added {
+                added_count += 1;
+            } else {
+                in_files.push(position - added_before);
+            }
+        }
         if is_added {
-            added_count += 1;
-        } else {
-            let added_before = added[..position].iter().filter(|&&added| added).count();
-            in_files.push(position - added_before);
+            added_before += 1;
         }
     }
     (in_files, added_count)
@@ -5854,6 +5921,29 @@ impl<'a> MergeString<'a> {
                         && is_merge_string(key_node, reading, anchors)
                 }
             })
+            .map(|(position, _)| position)
+            .collect()
+    }
+
+    /// Every pair of `pairs` an insert next to `"<<"` goes by: those a
+    /// delete removes, or where the lookup reaches a literal `"<<"` a merge
+    /// brings in, the mapping's own merge directives. That literal has no
+    /// pair here, but the directive that brings it in is the `<<` written in
+    /// this mapping.
+    fn neighbours(
+        &self,
+        pairs: &[(YamlNode, YamlNode)],
+        reading: Reading,
+        anchors: &AnchorMap<'_>,
+    ) -> Vec<usize> {
+        if !self.is_merged() {
+            return self.removes(pairs, reading, anchors);
+        }
+
+        pairs
+            .iter()
+            .enumerate()
+            .filter(|(_, (key_node, _))| is_ast_merge_key(key_node, anchors))
             .map(|(position, _)| position)
             .collect()
     }

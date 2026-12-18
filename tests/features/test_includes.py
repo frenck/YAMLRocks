@@ -1822,6 +1822,27 @@ def test_a_key_inserted_into_a_mapping_in_a_directory_member_lands_in_it(
     assert _read_files(tmp_path, files) == {**files, "d/one.yaml": written}
 
 
+def test_a_repeated_key_deleted_behind_an_inserted_one_leaves_every_file(tmp_path):
+    """A key in front shifts no entry: every copy of a deleted key goes from its file."""
+    files = {
+        "root.yaml": "a: !include_dir_merge_named d\n",
+        "d/one.yaml": "k: 1\nx: 1\nk: 2\n",
+        "d/two.yaml": "y: 2\nk: 3\nz: 3\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"].insert("n", 9, before="x")
+    del doc["a"]["k"]
+    del doc["a"]["n"]
+
+    assert _saved(doc) == ["one.yaml", "two.yaml"]
+    assert _read_files(tmp_path, files) == {
+        **files,
+        "d/one.yaml": "x: 1\n",
+        "d/two.yaml": "y: 2\nz: 3\n",
+    }
+
+
 @pytest.mark.parametrize("neighbour", [{"before": "a"}, {"after": "a"}])
 def test_a_key_inserted_next_to_an_include_stays_in_the_root(tmp_path, neighbour):
     """A key next to an `!include` goes in the file that holds the mapping, not the included one."""

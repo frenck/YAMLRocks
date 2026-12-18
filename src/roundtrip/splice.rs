@@ -911,12 +911,14 @@ impl Splicer<'_> {
         let key = first.key?;
         let mut text = Vec::new();
         for &entry in added {
-            text.extend(self.added_text(entry, column));
-        }
-        // A `|+` text copied from the end of its file can come without its
-        // last line break; the key line below would read on into it.
-        if !text.ends_with(b"\n") && !text.ends_with(b"\r") {
-            return None;
+            let pair = self.added_text(entry, column);
+            // A block scalar copied from the end of its file can come without
+            // its last line break; the next line would read on into it. Each
+            // pair is checked, as the next one would hide it in the whole.
+            if !pair.ends_with(b"\n") && !pair.ends_with(b"\r") {
+                return None;
+            }
+            text.extend(pair);
         }
 
         if let Some(start) = self.entry_start(first, column) {
@@ -957,15 +959,21 @@ impl Splicer<'_> {
         let line = &source[line_start..key_offset];
         // Columns are counted without a byte order mark.
         let line = line.strip_prefix(BYTE_ORDER_MARK).unwrap_or(line);
-        let behind_dash = line.trim_end_matches(|char| char != '-');
-        let properties = &line[behind_dash.len()..];
+
+        // The dashes come first, each with a blank behind it, as in `- - a`.
+        // What follows them is the key, or its own anchor or tag, which can
+        // hold a `-` of its own (`&x-y`).
+        let mut opens = line.trim_start_matches(' ');
+        let mut dashes = 0;
+        while let Some(rest) = opens.strip_prefix('-') {
+            if !rest.starts_with(' ') {
+                break;
+            }
+            opens = rest.trim_start_matches(' ');
+            dashes += 1;
+        }
         let has_properties = key.anchor.is_some() || key.tag.is_some();
-        let opens = properties.trim_start_matches(' ');
-        if !behind_dash.ends_with('-')
-            || behind_dash.bytes().any(|byte| byte != b' ' && byte != b'-')
-            || !properties.starts_with(' ')
-            || !(opens.is_empty() || has_properties && opens.starts_with(['&', '!']))
-        {
+        if dashes == 0 || !(opens.is_empty() || has_properties && opens.starts_with(['&', '!'])) {
             return None;
         }
 
@@ -980,6 +988,7 @@ impl Splicer<'_> {
         // an entry, and is guarded the same way: a new block scalar would
         // read blank lines or an indented comment below it as more of its
         // text. The new lines go below the blank lines, or are not written.
+        let source = self.source;
         let below = self.blank_lines_below(self.copied);
         let ends_in_block_scalar = may_end_in_block_scalar(entry.node);
         let at = if below.has_blanks && ends_in_block_scalar || reads_on_behind_it(entry.node) {
@@ -987,7 +996,18 @@ impl Splicer<'_> {
         } else {
             self.copied
         };
-        if ends_in_block_scalar && comment_indented_past(&self.source[below.end..], column) {
+        if ends_in_block_scalar && comment_indented_past(&source[below.end..], column) {
+            return None;
+        }
+
+        // A file can end without a line break, in the place of the deleted
+        // entries: the new entry then ends the file the same way.
+        let ends_without_break = at == source.len() && !source.ends_with(['\n', '\r']);
+        // Blanks behind the last line break of such a file are no line to
+        // write below: copied in front of the new entry, they would indent
+        // it. Without its last line break, a block scalar that reads the line
+        // breaks behind it as its own would lose one.
+        if ends_without_break && (at > self.copied || reads_on_behind_it(entry.node)) {
             return None;
         }
 
@@ -997,7 +1017,19 @@ impl Splicer<'_> {
             return None;
         }
         self.copy_up_to(at)?;
-        self.push_lines(&text, self.line_break);
+        if ends_without_break
+            && !self.output.is_empty()
+            && !self.output.ends_with(b"\n")
+            && !self.output.ends_with(b"\r")
+        {
+            self.output.extend_from_slice(self.line_break.as_bytes());
+        }
+        let last_line_break = if ends_without_break {
+            ""
+        } else {
+            self.line_break
+        };
+        self.push_lines(&text, last_line_break);
         Some(())
     }
 
@@ -1038,8 +1070,10 @@ impl Splicer<'_> {
         let kept_node = kept_before.map(|kept| kept.node);
 
         // What follows would read on into a text that keeps its line breaks.
+        // The source only says so for its own text: a block scalar an edit
+        // added at the end of the entry, at any depth, has none there.
         if let Some(node) = kept_node {
-            if self.text_of(node)?.keeps_line_breaks {
+            if self.text_of(node)?.keeps_line_breaks || ends_in_added_block_scalar(node) {
                 return None;
             }
         }
@@ -1226,8 +1260,12 @@ impl Splicer<'_> {
 
         let source = self.source;
         let start = self.in_source(key.span.offset)?;
-        // The key's own anchor or tag can stand in front of it.
-        let line_start = start - first_line_before(source, start).len();
+        // The key's own anchor or tag can stand in front of it. A byte order
+        // mark opening the text is no part of the line, and stays first.
+        let mut line_start = start - first_line_before(source, start).len();
+        if source[line_start..start].starts_with(BYTE_ORDER_MARK) {
+            line_start += BYTE_ORDER_MARK.len_utf8();
+        }
         let before = source[line_start..start].trim();
         let has_properties = key.anchor.is_some() || key.tag.is_some();
         if !(before.is_empty() || has_properties && before.starts_with(['&', '!'])) {
@@ -2501,6 +2539,30 @@ fn reads_on_behind_it(node: &YamlNode) -> bool {
     }
 }
 
+/// Whether `node` ends in an entry an edit added, at any depth, whose text
+/// ends in a block scalar. A copy of a `|+` text is written as its source
+/// was, and its last line breaks would take in the blank lines below it.
+fn ends_in_added_block_scalar(node: &YamlNode) -> bool {
+    let mut last = node;
+    loop {
+        let (marked, next) = match &last.kind {
+            YamlNodeKind::Mapping(pairs) => match pairs.last() {
+                Some((key, value)) => (key.is_added(), value),
+                None => return false,
+            },
+            YamlNodeKind::Sequence(items) => match items.last() {
+                Some(item) => (item.is_added(), item),
+                None => return false,
+            },
+            _ => return false,
+        };
+        if marked {
+            return reads_on_behind_it(next);
+        }
+        last = next;
+    }
+}
+
 /// The dash of the block sequence item whose value starts at `value_start`,
 /// given the column of the sequence's dashes. The two can be lines apart.
 fn find_dash(source: &str, value_start: usize, column: usize) -> Option<usize> {
@@ -2524,9 +2586,12 @@ fn find_dash(source: &str, value_start: usize, column: usize) -> Option<usize> {
     }
 }
 
-/// Whether only blanks stand in front of `offset` on its line.
+/// Whether only blanks stand in front of `offset` on its line. A byte order
+/// mark at the start of the text is no part of its first line.
 fn starts_line(source: &str, offset: usize) -> bool {
-    let before = source[..offset].trim_end_matches([' ', '\t']);
+    let before = &source[..offset];
+    let before = before.strip_prefix(BYTE_ORDER_MARK).unwrap_or(before);
+    let before = before.trim_end_matches([' ', '\t']);
     before.is_empty() || before.ends_with(['\n', '\r'])
 }
 
@@ -2931,5 +2996,50 @@ fn first_line_break(source: &str) -> &'static str {
     match source.find(['\n', '\r']) {
         Some(offset) => line_break_at(source, offset),
         None => "\n",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replace_in_source;
+    use crate::encode::NullStyle;
+    use crate::roundtrip::ast::{SourcePlace, YamlNode, YamlNodeKind};
+    use crate::roundtrip::composer::compose;
+    use crate::scanner::ScalarStyle;
+
+    /// A plain scalar `text` an edit made, with no place in the source.
+    fn new_scalar(text: &str, like: &YamlNode) -> YamlNode {
+        let kind = YamlNodeKind::Scalar(text.to_owned(), ScalarStyle::Plain);
+        let mut node = YamlNode::new(kind, like.span);
+        node.mark_modified();
+        node
+    }
+
+    /// The pair `key: value`, marked as one an edit added.
+    fn added_pair(key: YamlNode, value: YamlNode) -> (YamlNode, YamlNode) {
+        let mut key = key;
+        key.source_place = Some(Box::new(SourcePlace::Added));
+        (key, value)
+    }
+
+    #[test]
+    fn new_first_pairs_refuse_a_text_without_its_last_line_break() {
+        // The value of `b` is a block scalar at the end of the file, without
+        // a line break after it: replayed as is, it ends where the file does.
+        let source = "a: 1\nb: |-\n  kept";
+        let mut roots = compose(source).unwrap();
+        let YamlNodeKind::Mapping(pairs) = &mut roots[0].kind else {
+            panic!("not a mapping");
+        };
+        let unterminated = pairs[1].1.clone();
+        let first = new_scalar("n", &pairs[0].0);
+        let second = new_scalar("o", &pairs[0].0);
+        let one = new_scalar("1", &pairs[0].1);
+        pairs.insert(0, added_pair(first, unterminated));
+        pairs.insert(1, added_pair(second, one));
+
+        // Written in front of `a`, the second new pair would read as more of
+        // the text of the first one. The document is rebuilt instead.
+        assert_eq!(replace_in_source(&roots, source, 0, NullStyle::Null), None);
     }
 }

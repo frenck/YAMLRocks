@@ -159,32 +159,38 @@ pub fn line_break_of(text: &str) -> Option<&'static str> {
 }
 
 /// `bytes`, written for a source that ends its lines with `line_break`
-/// throughout, with the `\n` the emitter ends its own lines with written as
-/// that too. The text copied from the source has it already.
+/// throughout, with every line break in it written as that.
 ///
-/// A source that ends its lines in `\r\n` holds no other `\r`, so a `\n`
-/// behind one is the end of a line it gave. One that ends them in `\r`
-/// holds no `\n` at all, so every `\n` is the emitter's.
+/// The text copied from the source has it already. The rest is the `\n` the
+/// emitter ends its own lines with, and text copied from another source,
+/// like a scalar detached from an included file, which can end its lines in
+/// any of them. A line break inside a scalar reads as `\n` whichever it is,
+/// so its value stays.
+///
+/// A `\r\n` is one line break. That holds for a `\r` copied from a source
+/// that ends its lines in `\r` too, as the emitter writes no `\n` right
+/// behind one (see `RoundTripEmitter::end_line`).
 pub fn with_line_break(bytes: Vec<u8>, line_break: &str) -> Vec<u8> {
-    match line_break {
-        "\r\n" => {
-            let mut written = Vec::with_capacity(bytes.len() + bytes.len() / 16);
-            let mut previous = 0;
-            for &byte in &bytes {
-                if byte == b'\n' && previous != b'\r' {
-                    written.push(b'\r');
-                }
-                written.push(byte);
-                previous = byte;
-            }
-            written
-        }
-        "\r" => bytes
-            .into_iter()
-            .map(|byte| if byte == b'\n' { b'\r' } else { byte })
-            .collect(),
-        _ => bytes,
+    if line_break == "\n" && !bytes.contains(&b'\r') {
+        return bytes;
     }
+
+    let mut written = Vec::with_capacity(bytes.len() + bytes.len() / 16);
+    let mut rest = bytes.as_slice();
+    while let Some((&byte, after)) = rest.split_first() {
+        rest = after;
+        match byte {
+            b'\r' => {
+                if let Some(after_crlf) = rest.strip_prefix(b"\n") {
+                    rest = after_crlf;
+                }
+                written.extend_from_slice(line_break.as_bytes());
+            }
+            b'\n' => written.extend_from_slice(line_break.as_bytes()),
+            _ => written.push(byte),
+        }
+    }
+    written
 }
 
 /// `bytes`, written for `source`, in the line break the source ends its
@@ -2897,15 +2903,27 @@ mod tests {
     }
 
     #[test]
-    fn with_line_break_writes_only_the_emitters_line_feeds() {
+    fn with_line_break_writes_every_line_break_in_it() {
         assert_eq!(
             with_line_break(b"a\nb\r\nc\n".to_vec(), "\r\n"),
             b"a\r\nb\r\nc\r\n"
         );
         assert_eq!(with_line_break(b"a\nb\rc\n".to_vec(), "\r"), b"a\rb\rc\r");
-        // Two line feeds of the emitter stay two lines, also behind a `\r`.
-        assert_eq!(with_line_break(b"|+\r\n\n".to_vec(), "\r"), b"|+\r\r\r");
         assert_eq!(with_line_break(b"a\nb\n".to_vec(), "\n"), b"a\nb\n");
+        // Text copied from another source is written in it too, one line
+        // break for each of its own.
+        assert_eq!(
+            with_line_break(b"|+\r\n x\r\n\n".to_vec(), "\r"),
+            b"|+\r x\r\r"
+        );
+        assert_eq!(
+            with_line_break(b"|+\r x\r\r\n".to_vec(), "\r\n"),
+            b"|+\r\n x\r\n\r\n"
+        );
+        assert_eq!(
+            with_line_break(b"|+\r\n x\r\r".to_vec(), "\n"),
+            b"|+\n x\n\n"
+        );
         assert_eq!(with_line_break(b"\n\n".to_vec(), "\r\n"), b"\r\n\r\n");
     }
 

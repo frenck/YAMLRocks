@@ -3453,6 +3453,30 @@ def test_a_detached_copy_of_an_included_value_is_written_where_the_alias_is(tmp_
     )
 
 
+@pytest.mark.parametrize(
+    "child_newline", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"]
+)
+@pytest.mark.parametrize("root_newline", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+def test_a_detached_copy_is_written_in_the_line_endings_of_the_alias_file(
+    tmp_path, root_newline, child_newline
+):
+    """A detached copy from a file in other line endings takes the alias's file's, and keeps its value."""
+    # A keep-chomped block scalar is replayed from its source text, which
+    # holds the included file's line endings.
+    (tmp_path / "child.yaml").write_bytes(
+        f"k: |+{child_newline}    x{child_newline}".encode()
+    )
+    root = f"a: &a !include child.yaml{root_newline}b: *a{root_newline}"
+    (tmp_path / "root.yaml").write_bytes(root.encode())
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    doc.node["b"].detach()
+
+    expected = f"a: &a !include child.yaml{root_newline}b:{root_newline}  k: |+{root_newline}    x{root_newline}"
+    assert doc.to_yaml() == expected.encode()
+    assert yamlrocks.loads(doc.to_yaml())["b"] == {"k": "x\n"}
+
+
 def test_a_detached_copy_nests_as_deep_as_its_own_file_allows(tmp_path):
     """A copy detached in an included file is held to that file's nesting limit, not to the includer's."""
     # In `child.yaml`, `b` sits in the root mapping: 998 lists around a

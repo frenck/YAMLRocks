@@ -1771,6 +1771,18 @@ def test_pop_out_of_range_raises_index_error(index: int):
     assert doc.to_yaml() == b"l: [a, b, c]\n"
 
 
+@pytest.mark.parametrize("on_document", [False, True], ids=["view", "document"])
+def test_pop_with_none_raises_type_error(on_document: bool):
+    """`pop(None)` raises `TypeError`, as for a list, and leaves the items alone."""
+    doc = yamlrocks.loads("- a\n- b\n" if on_document else "l: [a, b]\n", option=RT)
+    target = doc if on_document else doc["l"]
+    with pytest.raises(TypeError, match="'NoneType' object cannot be interpreted"):
+        target.pop(None)
+    with pytest.raises(TypeError, match="at most 1 argument"):
+        target.pop(0, 1)
+    assert list(target) == ["a", "b"]
+
+
 def test_setting_one_past_the_end_still_raises_index_error():
     """`s[len(s)] = x` stays an `IndexError`; `append` is the way to grow."""
     doc = yamlrocks.loads("l: [a]\n", option=RT)
@@ -1892,3 +1904,59 @@ def test_popping_an_anchor_an_alias_still_uses_is_refused():
     with pytest.raises(ValueError, match="would remove anchor '&y'"):
         doc["l"].pop()
     assert doc.to_dict() == {"l": ["v"], "r": "v"}
+
+
+# -- How deep a new value may nest ------------------------------------------------
+
+
+def _nested(depth: int) -> object:
+    """A scalar inside `depth` lists."""
+    value: object = 0
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "deepest"),
+    [
+        pytest.param(b"- a\n", lambda doc, value: doc.append(value), 998, id="append"),
+        pytest.param(
+            b"- a\n", lambda doc, value: doc.insert(0, value), 998, id="insert"
+        ),
+        pytest.param(
+            b"a:\n  b:\n    - x\n",
+            lambda doc, value: doc["a"]["b"].extend([value]),
+            996,
+            id="extend-nested",
+        ),
+        pytest.param(
+            b"a: 1\n",
+            lambda doc, value: doc.__setitem__("a", value),
+            998,
+            id="assigned",
+        ),
+        pytest.param(
+            b"a: 1\n",
+            lambda doc, value: doc.__setitem__("n", value),
+            998,
+            id="new-key",
+        ),
+        pytest.param(
+            b"a:\n  b:\n    - x\n",
+            lambda doc, value: doc["a"]["b"].__setitem__(0, value),
+            996,
+            id="assigned-item",
+        ),
+    ],
+)
+def test_a_new_value_nests_no_deeper_than_reads_back(source, edit, deepest):
+    """The deepest value that fits reloads; one level more raises and changes nothing."""
+    doc = yamlrocks.loads(source, option=RT)
+    edit(doc, _nested(deepest))
+    yamlrocks.loads(doc.to_yaml())
+
+    doc = yamlrocks.loads(source, option=RT)
+    with pytest.raises(ValueError, match=r"maximum nesting depth \(1000\)"):
+        edit(doc, _nested(deepest + 1))
+    assert doc.to_yaml() == source

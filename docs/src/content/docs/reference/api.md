@@ -645,6 +645,9 @@ like a `list`: `append(value)`, `insert(index, value)`, `extend(values)`, and
 `pop(index=-1)`. A new value is converted the way `view[i] = value` converts
 it, and `pop` returns the removed item as plain data, the way `unwrap()` would.
 Assigning one past the end (`view[len(view)] = value`) stays an `IndexError`.
+A value that would nest deeper than the maximum nesting depth (1000) where it
+is written raises `ValueError`, on assignment as well, and changes nothing: the
+document could not be read back otherwise.
 On a mapping, or on a stream of several documents, these methods raise
 `TypeError`. A handle on an item follows it when items are added in front of
 it, and goes stale once `pop` removes it. See

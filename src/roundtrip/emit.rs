@@ -2574,7 +2574,7 @@ fn visit_directory<'a>(
         path: directory.path.clone(),
         change,
     };
-    if let Some(change) = directory.change {
+    if let Some(change) = directory.change() {
         return Err(unstorable(change));
     }
     let Some(mut rest) = entries.filter(|entries| lines_up(*entries, directory)) else {

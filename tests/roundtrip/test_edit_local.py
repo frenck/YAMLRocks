@@ -1765,6 +1765,30 @@ def test_a_new_item_given_a_comment_or_anchor(
     assert doc.to_yaml() == ITEMS.replace(b"k :", expected + b"k :")
 
 
+ALIASED = b"base: &x {v: 1}\ns:\n  - a   # one\n  - b\nk :  1\n"
+
+
+@pytest.mark.parametrize(
+    ("detach", "expected"),
+    [
+        pytest.param(False, b"  - *x\n", id="alias"),
+        pytest.param(True, b"  - {v: 1}\n", id="detached-copy"),
+    ],
+)
+def test_a_new_item_made_an_alias(detach: bool, expected: bytes) -> None:
+    """A new item turned into an alias, or its copy, is written into the source."""
+    doc = edits.load(ALIASED)
+    doc["s"].append(0)
+    doc.node["s"][2].make_alias("x")
+    if detach:
+        doc.node["s"][2].detach()
+    assert doc.to_yaml() == ALIASED.replace(b"k :", expected + b"k :")
+
+    # Popped again, the source is back as it was.
+    doc["s"].pop()
+    assert doc.to_yaml() == ALIASED
+
+
 @pytest.mark.parametrize(
     ("source", "edit"),
     [

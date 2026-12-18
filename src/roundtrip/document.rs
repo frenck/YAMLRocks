@@ -475,10 +475,14 @@ impl YAMLRocksDocument {
 
     /// Remove the item at `index` (the last by default) from a sequence
     /// document and return it as plain data, as `list.pop` does.
-    #[pyo3(signature = (index=None))]
-    fn pop(slf: &Bound<'_, Self>, index: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+    ///
+    /// The index is positional, as for a list, so an explicit `None` is no
+    /// way to leave it out: it raises `TypeError`.
+    #[pyo3(signature = (*args), text_signature = "($self, index=-1, /)")]
+    fn pop(slf: &Bound<'_, Self>, args: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
+        let index = pop_index(args)?;
         read_document(slf)?.single_sequence("pop")?;
-        pop_item(slf.py(), slf, &[], index, stale_view)
+        pop_item(slf.py(), slf, &[], index.as_ref(), stale_view)
     }
 
     /// The value at `key`, or `default` (`None` unless given) when there is no
@@ -1554,9 +1558,19 @@ impl YAMLRocksDocumentView {
 
     /// Remove the item at `index` (the last by default) from a sequence and
     /// return it as plain data, as `list.pop` does.
-    #[pyo3(signature = (index=None))]
-    fn pop(&self, py: Python<'_>, index: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
-        pop_item(py, self.root.bind(py), &self.path, index, stale_view)
+    ///
+    /// The index is positional, as for a list, so an explicit `None` is no
+    /// way to leave it out: it raises `TypeError`.
+    #[pyo3(signature = (*args), text_signature = "($self, index=-1, /)")]
+    fn pop(&self, py: Python<'_>, args: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
+        let index = pop_index(args)?;
+        pop_item(
+            py,
+            self.root.bind(py),
+            &self.path,
+            index.as_ref(),
+            stale_view,
+        )
     }
 
     /// The value at `key`, or `default` (`None` unless given) when there is no
@@ -2459,6 +2473,10 @@ impl YAMLRocksNode {
             clone.take_over_item_id(id);
         }
         let slot = descend_mut(document_root, steps).ok_or_else(stale_node)?;
+        // The copy of an alias an edit added is as new as the alias was.
+        if slot.is_added() {
+            clone.source_place = Some(Box::new(SourcePlace::Added));
+        }
         *slot = clone;
         Py::new(py, YAMLRocksNode::at(self.root.clone_ref(py), path))
     }
@@ -4149,6 +4167,11 @@ fn set_child(
 
             let (document_root, steps) =
                 split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
+            let position = match &slot {
+                MappingSlot::Replace(position) => *position,
+                MappingSlot::Add(_) => usize::MAX,
+            };
+            refuse_too_deep(document_root, steps, position, &new_val).ok_or_else(stale)??;
             let container = descend_mut(document_root, steps).ok_or_else(stale)?;
             let YamlNodeKind::Mapping(pairs) = &mut container.kind else {
                 return Err(stale());
@@ -4181,6 +4204,7 @@ fn set_child(
             let doc = &mut *guard;
             let (document_root, steps) =
                 split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
+            refuse_too_deep(document_root, steps, index, &new_val).ok_or_else(stale)??;
             let container = descend_mut(document_root, steps).ok_or_else(stale)?;
             place_in_file(&mut new_val, entry_file(container, index));
             if let YamlNodeKind::Sequence(items) = &container.kind {
@@ -4247,9 +4271,13 @@ fn insert_items(
     let mut guard = write_unchanged(root, revision)?;
     let doc = &mut *guard;
     let (document_root, steps) = split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
+    for node in &nodes {
+        refuse_too_deep(document_root, steps, usize::MAX, node).ok_or_else(stale)??;
+    }
     let container = descend_mut(document_root, steps).ok_or_else(stale)?;
     // A new item is written in the file its sequence is.
     let file_id = container.span.file_id;
+    let count = nodes.len();
     for (offset, mut node) in nodes.into_iter().enumerate() {
         let position = at + offset;
         place_in_file(&mut node, file_id);
@@ -4268,8 +4296,27 @@ fn insert_items(
         }
         items.insert(position, added_item(node));
     }
-    note_entry_added(container);
+    if let Some(directory) = container
+        .source
+        .as_deref_mut()
+        .and_then(IncludeSource::content_directory_mut)
+    {
+        directory.note_items_added(count);
+    }
     Ok(())
+}
+
+/// The index `pop` was called with, `None` when it was left out. Taking the
+/// arguments as they came tells leaving it out apart from passing `None`,
+/// which a list refuses like any other index that is no integer.
+fn pop_index<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    match args.len() {
+        0 => Ok(None),
+        1 => args.get_item(0).map(Some),
+        count => Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "pop expected at most 1 argument, got {count}"
+        ))),
+    }
 }
 
 /// Take the item `index` addresses (`None` for the last) out of the sequence
@@ -4509,6 +4556,46 @@ fn marked_modified(mut node: YamlNode) -> YamlNode {
     node
 }
 
+/// Refuse `value`, about to become the entry at `position` (past the end for
+/// a new one) of the collection `steps` below `document_root`, when it would
+/// nest deeper than the parser reads back from the file it is written in.
+/// `None` when `steps` leads nowhere.
+///
+/// The parser refuses a node that starts at [`MAX_DEPTH`] collections deep,
+/// so the collections around the entry and the levels of the value, its
+/// scalars counted as one, may add up to that and no more.
+///
+/// [`MAX_DEPTH`]: crate::parser::MAX_DEPTH
+fn refuse_too_deep(
+    document_root: &YamlNode,
+    steps: &[PathSeg],
+    position: usize,
+    value: &YamlNode,
+) -> Option<PyResult<()>> {
+    let container = steps.iter().try_fold(document_root, child_ref)?;
+    let file_id = entry_file(container, position);
+    let entry = match &container.kind {
+        YamlNodeKind::Mapping(pairs) => pairs.get(position).map(|(_, value)| value),
+        YamlNodeKind::Sequence(items) => items.get(position),
+        _ => None,
+    };
+    // The collection holds the entry in its own file, or the root collection
+    // of the file a merging directory include took the entry from does.
+    let held = file_id == container.span.file_id
+        || entry.is_some_and(|entry| merged_member_of(container, entry) == Some(file_id));
+    let enclosing = holders_in_file(document_root, steps, file_id) + usize::from(held);
+
+    let depth = enclosing + nesting_depth(value);
+    if depth <= crate::parser::MAX_DEPTH {
+        return Some(Ok(()));
+    }
+    Some(Err(pyo3::exceptions::PyValueError::new_err(format!(
+        "value is too deeply nested to write here: {depth} levels deep with what \
+         holds it, past the maximum nesting depth ({}) the document is read back with",
+        crate::parser::MAX_DEPTH
+    ))))
+}
+
 /// How many of the collections holding the node `steps` below
 /// `document_root` are written in the file `file_id`: how deep that file
 /// nests a value put there, before the value's own levels. The collections
@@ -4570,7 +4657,7 @@ fn merged_root_file(directory: &IncludedDirectory, position: usize) -> Option<u3
     // or replaced the content: then no file holds them (see
     // `IncludedDirectory`).
     let lines_up = matches!(
-        directory.change,
+        directory.change(),
         None | Some(crate::roundtrip::ast::DirectoryChange::Removed)
     );
     if !lines_up {
@@ -4719,7 +4806,7 @@ fn is_member_document(container: &YamlNode, position: usize) -> bool {
         YamlNodeKind::Sequence(items) => items.len(),
         _ => return false,
     };
-    if directory.change.is_some() || entries != directory.entry_count() {
+    if directory.change().is_some() || entries != directory.entry_count() {
         return false;
     }
 
@@ -5038,21 +5125,28 @@ fn remove_entries(
     // written on its own.
     let unedited = node.loaded_text();
 
-    let (removed, gone) = match (&mut node.kind, removal) {
+    // Where the removed entries are among those the files of a directory
+    // include hold, which leaves out the items an edit added (`None` for
+    // one of those).
+    let (removed, gone, in_files) = match (&mut node.kind, removal) {
         (YamlNodeKind::Mapping(pairs), Removal::Pairs(positions)) => {
             let entries = remove_pairs(pairs, &positions);
-            (positions, entries)
+            (positions.clone(), entries, Some(positions))
         }
         (YamlNodeKind::Sequence(items), Removal::Item(index)) => {
             if index >= items.len() {
                 return Err(index_out_of_range());
             }
+            let in_files = (!items[index].is_added()).then(|| {
+                let added_before = items[..index].iter().filter(|item| item.is_added());
+                vec![index - added_before.count()]
+            });
             let entry = RemovedEntry {
                 position: index,
                 key: None,
                 node: items.remove(index),
             };
-            (vec![index], vec![entry])
+            (vec![index], vec![entry], in_files)
         }
         _ => return Err(stale()),
     };
@@ -5064,7 +5158,10 @@ fn remove_entries(
         .as_deref_mut()
         .and_then(IncludeSource::content_directory_mut)
     {
-        directory.note_removed(&removed);
+        match &in_files {
+            Some(positions) => directory.note_removed(positions),
+            None => directory.note_added_item_removed(),
+        }
     }
 
     // The entry that moves up to first place takes over the spacing the old

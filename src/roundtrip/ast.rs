@@ -374,9 +374,15 @@ impl YamlNode {
     }
 
     /// Mark this node as modified (for diff-based emission).
+    ///
+    /// Whatever source text it had no longer holds. A node an edit added
+    /// keeps that mark: it has no text either way, and the mark is what lets
+    /// its collection write it into the source, or forget it again.
     pub fn mark_modified(&mut self) {
         self.comments.modified = true;
-        self.source_place = None;
+        if !self.is_added() {
+            self.source_place = None;
+        }
     }
 
     /// Whether an edit added this node to its collection: the key of a new
@@ -1279,8 +1285,12 @@ pub struct IncludedDirectory {
     /// The files that were read, in the order their entries appear.
     pub members: Vec<DirectoryMember>,
     /// The first edit that cannot be written back to one of the files, when
-    /// there was one.
+    /// there was one. See [`change`](Self::change) for what holds now.
     pub change: Option<DirectoryChange>,
+    /// How many items an edit added to the content, a sequence, are still
+    /// in it. None of the files holds them, but each can be taken out again,
+    /// so they are counted rather than recorded in [`change`](Self::change).
+    pub added_items: usize,
 }
 
 impl IncludedDirectory {
@@ -1289,10 +1299,30 @@ impl IncludedDirectory {
         self.members.iter().map(DirectoryMember::entry_count).sum()
     }
 
+    /// The edit that keeps the content from being written back to the
+    /// files, if there is one: the first recorded, or an added item that is
+    /// still there.
+    pub fn change(&self) -> Option<DirectoryChange> {
+        self.change
+            .or((self.added_items > 0).then_some(DirectoryChange::Added))
+    }
+
     /// Note that an entry was added to the directory's content. No file holds
     /// it, so the content can no longer be written back.
     pub fn note_added(&mut self) {
         self.change.get_or_insert(DirectoryChange::Added);
+    }
+
+    /// Note that `count` items were added to the directory's content, a
+    /// sequence. Until they are taken out again, no file holds them.
+    pub fn note_items_added(&mut self, count: usize) {
+        self.added_items += count;
+    }
+
+    /// Note that an item an edit added was taken out of the content again.
+    /// The files never held it, so their entries stay as they are.
+    pub fn note_added_item_removed(&mut self) {
+        self.added_items = self.added_items.saturating_sub(1);
     }
 
     /// Note that the entries at `positions`, in ascending order, were removed

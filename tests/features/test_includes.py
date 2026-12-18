@@ -1497,6 +1497,80 @@ def test_an_item_added_to_a_directory_list_is_refused(tmp_path, tag):
     assert _read_files(tmp_path, files) == files
 
 
+UNDONE_ADDITIONS = {
+    "appended-and-popped": lambda items: (items.append(9), items.pop()),
+    "inserted-first-and-popped": lambda items: (items.insert(0, 9), items.pop(0)),
+    "inserted-in-the-middle-and-popped": lambda items: (
+        items.insert(2, 9),
+        items.pop(2),
+    ),
+    "appended-twice-and-popped-twice": lambda items: (
+        items.append(8),
+        items.append(9),
+        items.pop(),
+        items.pop(),
+    ),
+    "appended-replaced-and-deleted": lambda items: (
+        items.append(9),
+        items.__setitem__(-1, 7),
+        items.__delitem__(-1),
+    ),
+}
+
+
+@pytest.mark.parametrize("tag", ["!include_dir_list", "!include_dir_merge_list"])
+@pytest.mark.parametrize("edit", UNDONE_ADDITIONS)
+def test_an_item_added_to_a_directory_list_and_taken_out_again(tmp_path, tag, edit):
+    """Once the items added to a directory list are gone, it writes back untouched."""
+    files = {
+        "root.yaml": f"a: {tag} d\n",
+        "d/one.yaml": "- 1\n- 2\n",
+        "d/two.yaml": "- 3\n",
+    }
+    _write_files(tmp_path, files)
+    untouched = _includes_map(yamlrocks.load(tmp_path / "root.yaml", option=RT_INC))
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    UNDONE_ADDITIONS[edit](doc["a"])
+
+    assert _includes_map(doc) == untouched
+    assert doc.save() == []
+    assert _read_files(tmp_path, files) == files
+
+
+@pytest.mark.parametrize("deleted", [1, 2])
+def test_a_deletion_next_to_an_undone_addition_is_written_alone(tmp_path, deleted):
+    """A real deletion between an item added and taken out again lands as it would alone."""
+    files = {
+        "root.yaml": "a: !include_dir_merge_list d\n",
+        "d/one.yaml": "- 1\n- 2\n",
+        "d/two.yaml": "- 3\n",
+    }
+    _write_files(tmp_path, files)
+    alone = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    del alone["a"][deleted]
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"].insert(0, 9)
+    del doc["a"][deleted + 1]
+    assert doc["a"].pop(0) == 9
+
+    assert doc.to_dict() == alone.to_dict()
+    assert _includes_map(doc) == _includes_map(alone)
+
+
+def test_a_directory_list_with_a_deletion_left_stays_refused(tmp_path):
+    """An `!include_dir_list` that lost a real document still refuses, undone addition or not."""
+    files = {"root.yaml": "a: !include_dir_list d\n", "d/one.yaml": "- 1\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"].insert(0, 9)
+    del doc["a"][1]
+    doc["a"].pop(0)
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match="added or removed"):
+        doc.save()
+    assert _read_files(tmp_path, files) == files
+
+
 @pytest.mark.parametrize("tag", ["!include_dir_list", "!include_dir_merge_list"])
 def test_extending_a_directory_list_with_nothing_changes_nothing(tmp_path, tag):
     """`extend([])` adds no item, so a directory list still writes back."""

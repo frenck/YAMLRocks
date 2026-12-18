@@ -310,8 +310,9 @@ impl Splicer<'_> {
                 // The blank lines below a first entry go with it, as the next
                 // one opens the collection then. A new item that takes its
                 // place opens it instead, and the blank lines stay below that.
-                let next = entries[position + 1..].iter().find(|entry| !entry.removed);
-                if before.is_none() && next.is_some_and(|next| is_added_entry(*next)) {
+                // Only the first entry looks ahead: for every removed one, the
+                // search would cost time quadratic in a run of them.
+                if before.is_none() && is_followed_by_added(&entries[position + 1..]) {
                     lines.end = self.entry_end(entry)?;
                 }
                 self.holds_only_comments_of(lines.clone(), entry)?;
@@ -2225,6 +2226,13 @@ fn may_end_in_block_scalar(node: &YamlNode) -> bool {
             _ => return false,
         };
     }
+}
+
+/// Whether the first entry of `rest` that stays is one an edit added.
+fn is_followed_by_added(rest: &[Entry<'_>]) -> bool {
+    rest.iter()
+        .find(|entry| !entry.removed)
+        .is_some_and(|entry| is_added_entry(*entry))
 }
 
 /// Whether `entry` is one an edit added: built from a Python value, it has

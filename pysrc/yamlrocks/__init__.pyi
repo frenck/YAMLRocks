@@ -150,7 +150,7 @@ class YAMLRocksDocumentView:
     def extend(self, values: Iterable[Any]) -> None:
         """Append every value of ``values``; when one cannot be converted, none is added."""
 
-    def pop(self, index: SupportsIndex = -1) -> Any:
+    def pop(self, index: SupportsIndex = -1, /) -> Any:
         """Remove the item at ``index`` (the last by default) and return it as data.
 
         Raises ``IndexError`` when the sequence is empty or ``index`` is out of
@@ -281,7 +281,7 @@ class YAMLRocksDocument:
     def extend(self, values: Iterable[Any]) -> None:
         """Append every value of ``values``; when one cannot be converted, none is added."""
 
-    def pop(self, index: SupportsIndex = -1) -> Any:
+    def pop(self, index: SupportsIndex = -1, /) -> Any:
         """Remove the item at ``index`` (the last by default) and return it as data.
 
         Raises ``IndexError`` when the sequence is empty or ``index`` is out of

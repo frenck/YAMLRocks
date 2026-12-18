@@ -838,7 +838,7 @@ impl EntryScopes {
             .filter(|directory| {
                 // A removed entry is taken off its document, so the rest still
                 // line up; an added one or new content has no file to go by.
-                let lines_up = matches!(directory.change, None | Some(DirectoryChange::Removed));
+                let lines_up = matches!(directory.change(), None | Some(DirectoryChange::Removed));
                 lines_up && directory.entry_count() == entries
             });
         let Some(directory) = directory else {

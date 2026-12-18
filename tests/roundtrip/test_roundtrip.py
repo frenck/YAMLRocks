@@ -1844,9 +1844,11 @@ def test_extend_converts_every_value_before_adding_any():
 def test_list_methods_on_a_mapping_raise_type_error(call):
     """The list methods are for sequences; on a mapping they raise `TypeError`."""
     doc = yamlrocks.loads("m: {x: 1}\n", option=RT)
-    with pytest.raises(TypeError, match=r"\(\) needs a sequence, not a mapping"):
+    # An insert without a neighbouring key asks for one instead.
+    message = r"\(\) needs a sequence, not a mapping|needs before= or after="
+    with pytest.raises(TypeError, match=message):
         call(doc["m"])
-    with pytest.raises(TypeError, match=r"\(\) needs a sequence, not a mapping"):
+    with pytest.raises(TypeError, match=message):
         call(doc)
     assert doc.to_yaml() == b"m: {x: 1}\n"
 
@@ -1906,6 +1908,216 @@ def test_popping_an_anchor_an_alias_still_uses_is_refused():
     assert doc.to_dict() == {"l": ["v"], "r": "v"}
 
 
+# -- Inserting a key next to another ---------------------------------------------
+
+MAPPING = "m:\n  a: 1\n  b: 2\n  c: 3\n"
+
+
+@pytest.mark.parametrize(
+    ("neighbour", "order"),
+    [
+        pytest.param({"before": "a"}, ["n", "a", "b", "c"], id="before-the-first"),
+        pytest.param({"before": "b"}, ["a", "n", "b", "c"], id="before-the-middle"),
+        pytest.param({"after": "b"}, ["a", "b", "n", "c"], id="after-the-middle"),
+        pytest.param({"after": "c"}, ["a", "b", "c", "n"], id="after-the-last"),
+    ],
+)
+def test_insert_puts_the_key_next_to_its_neighbour(neighbour, order):
+    """`insert(key, value, before=k)` or `after=k` places the key next to `k`."""
+    doc = yamlrocks.loads(MAPPING, option=RT)
+    doc["m"].insert("n", {"x": [1]}, **neighbour)
+
+    assert list(doc["m"]) == order
+    assert list(doc.to_dict()["m"]) == order
+    assert doc.to_dict()["m"]["n"] == {"x": [1]}
+    reloaded = yamlrocks.loads(doc.to_yaml())
+    assert list(reloaded["m"]) == order
+    assert reloaded == doc.to_dict()
+
+
+def test_insert_on_a_document_that_is_a_mapping():
+    """A document whose root is a mapping takes a keyed insert like a view of one."""
+    doc = yamlrocks.loads("a: 1\nb: 2\n", option=RT)
+    doc.insert("n", 0, after="a")
+    doc.insert("z", 9, before="a")
+    assert list(doc.to_dict()) == ["z", "a", "n", "b"]
+    assert doc.to_yaml() == b"z: 9\na: 1\nn: 0\nb: 2\n"
+
+
+@pytest.mark.parametrize(
+    ("call", "error", "message"),
+    [
+        pytest.param(
+            lambda m: m.insert("n", 1),
+            TypeError,
+            "needs before= or after=",
+            id="no-neighbour",
+        ),
+        pytest.param(
+            lambda m: m.insert("n", 1, before="a", after="b"),
+            TypeError,
+            "before= or after=, not both",
+            id="both-neighbours",
+        ),
+        pytest.param(
+            lambda m: m.insert("n", 1, beside="a"),
+            TypeError,
+            "unexpected keyword argument 'beside'",
+            id="unknown-keyword",
+        ),
+        pytest.param(
+            lambda m: m.insert(key="n", value=1, after="a"),
+            TypeError,
+            "missing 2 required positional arguments",
+            id="key-by-keyword",
+        ),
+        pytest.param(
+            lambda m: m.insert("n", 1, after="nope"),
+            KeyError,
+            "nope",
+            id="missing-neighbour",
+        ),
+        pytest.param(
+            lambda m: m.insert("n", 1, after=None),
+            KeyError,
+            "None",
+            id="none-names-the-null-key",
+        ),
+        pytest.param(
+            lambda m: m.insert("b", 1, after="a"),
+            ValueError,
+            "has it already",
+            id="key-present",
+        ),
+        pytest.param(
+            lambda m: m.insert("n", object(), after="a"),
+            TypeError,
+            "cannot convert",
+            id="value-not-convertible",
+        ),
+        pytest.param(
+            lambda m: m.insert(("t", 1), 1, after="a"),
+            TypeError,
+            "a collection key can't be added this way",
+            id="collection-key",
+        ),
+    ],
+)
+def test_a_refused_insert_raises_and_changes_nothing(call, error, message):
+    """A keyed insert the mapping cannot take raises and leaves the document alone."""
+    doc = yamlrocks.loads(MAPPING, option=RT)
+    with pytest.raises(error, match=message):
+        call(doc["m"])
+    assert doc.to_yaml() == MAPPING.encode()
+    assert list(doc["m"]) == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "kind"),
+    [
+        pytest.param("l: [a, b]\n", ("l",), "a sequence", id="sequence"),
+        pytest.param("- a\n- b\n", (), "a sequence", id="document-of-a-sequence"),
+    ],
+)
+def test_a_keyed_insert_into_no_mapping_raises_type_error(source, path, kind):
+    """`before=` and `after=` are for mappings; anything else raises `TypeError`."""
+    doc = yamlrocks.loads(source, option=RT)
+    target = doc
+    for step in path:
+        target = target[step]
+    with pytest.raises(TypeError, match=f"needs a mapping, not {kind}"):
+        target.insert("n", 1, after="a")
+    assert doc.to_yaml() == source.encode()
+
+
+def test_a_keyed_insert_into_a_stream_raises_type_error():
+    """A document of several documents takes no insert: index one first."""
+    doc = yamlrocks.loads("a: 1\n---\nb: 2\n", option=RT)
+    with pytest.raises(TypeError, match="only available on a single mapping"):
+        doc.insert("n", 1, after="a")
+    doc[1].insert("n", 1, after="b")
+    assert doc.to_yaml() == b"a: 1\n---\nb: 2\nn: 1\n"
+
+
+def test_a_key_found_only_through_a_merge_is_no_neighbour():
+    """A key a mapping has only through `<<` has no entry to insert next to."""
+    doc = yamlrocks.loads("base: &b {x: 1}\nm:\n  <<: *b\n  a: 1\n", option=RT)
+    with pytest.raises(KeyError, match="only through a merge key"):
+        doc["m"].insert("n", 1, after="x")
+    assert doc.to_dict() == {"base": {"x": 1}, "m": {"x": 1, "a": 1}}
+
+
+def test_a_key_found_only_through_a_merge_can_be_inserted():
+    """A merged key inserted is a local override, as an assignment makes it."""
+    source = "base: &b {x: 1, y: 2}\nm:\n  <<: *b\n  a: 1\n"
+    inserted = yamlrocks.loads(source, option=RT)
+    assigned = yamlrocks.loads(source, option=RT)
+    inserted["m"].insert("x", 9, after="a")
+    assigned["m"]["x"] = 9
+
+    assert inserted.to_dict() == assigned.to_dict()
+    assert inserted.to_dict()["m"] == {"x": 9, "y": 2, "a": 1}
+    assert yamlrocks.loads(inserted.to_yaml()) == inserted.to_dict()
+    assert inserted.to_yaml() == source.encode() + b"  x: 9\n"
+
+
+def test_the_merge_key_is_a_neighbour():
+    """`before="<<"` puts a key above the merge key, as `view["<<"]` addresses it."""
+    doc = yamlrocks.loads("base: &b {x: 1}\nm:\n  <<: *b\n  a: 1\n", option=RT)
+    doc["m"].insert("n", 0, before="<<")
+    assert doc.to_yaml() == b"base: &b {x: 1}\nm:\n  n: 0\n  <<: *b\n  a: 1\n"
+    assert doc.to_dict()["m"] == {"n": 0, "x": 1, "a": 1}
+
+    # The merge key is there already, so it is no key to insert.
+    with pytest.raises(ValueError, match="has it already"):
+        doc["m"].insert("<<", {"y": 2}, after="a")
+
+
+def test_a_duplicated_neighbour_is_its_first_entry():
+    """With a key twice, the new key goes next to its first entry, as `list()` has it."""
+    doc = yamlrocks.loads("a: 1\nb: 2\na: 3\n", option=RT)
+    doc.insert("n", 0, after="a")
+    assert doc.to_yaml() == b"a: 1\nn: 0\nb: 2\na: 3\n"
+
+
+@pytest.mark.parametrize("key", [None, 1, True, 1.5, "", "<<", "- x", "k: v", "# c"])
+def test_any_key_can_be_inserted(key):
+    """A key of any type an assignment takes is inserted, and reads back as itself."""
+    doc = yamlrocks.loads("a: 0\nz: 0\n", option=RT)
+    doc.insert(key, "v", before="z")
+    data = doc.to_dict()
+    assert list(data) == ["a", key, "z"]
+    assert (
+        yamlrocks.loads(doc.to_yaml(), option=yamlrocks.OPT_ROUND_TRIP).to_dict()
+        == data
+    )
+
+
+def test_inserting_through_an_alias_is_refused():
+    """A mapping reached through an alias is edited at its anchor, not here."""
+    doc = yamlrocks.loads("b: &x {a: 1}\nc: *x\n", option=RT)
+    with pytest.raises(ValueError, match="cannot write through the alias"):
+        doc["c"].insert("n", 2, after="a")
+    doc["b"].insert("n", 2, after="a")
+    assert doc.to_dict() == {"b": {"a": 1, "n": 2}, "c": {"a": 1, "n": 2}}
+
+
+def test_a_keyed_insert_converts_as_an_assignment():
+    """A new value is converted, or refused, as `view[k] = x` converts it."""
+    values = [None, True, 1.5, "yes", "", [1], {"k": [1, {"n": None}]}, (1, 2)]
+    for value in values:
+        assigned = yamlrocks.loads("a: 0\n", option=RT)
+        inserted = yamlrocks.loads("a: 0\n", option=RT)
+        try:
+            assigned["n"] = value
+        except TypeError:
+            with pytest.raises(TypeError):
+                inserted.insert("n", value, after="a")
+            continue
+        inserted.insert("n", value, after="a")
+        assert inserted.to_dict() == assigned.to_dict()
+
+
 # -- How deep a new value may nest ------------------------------------------------
 
 
@@ -1947,6 +2159,12 @@ def _nested(depth: int) -> object:
             lambda doc, value: doc["a"]["b"].__setitem__(0, value),
             996,
             id="assigned-item",
+        ),
+        pytest.param(
+            b"a: 1\n",
+            lambda doc, value: doc.insert("n", value, after="a"),
+            998,
+            id="inserted-key",
         ),
     ],
 )

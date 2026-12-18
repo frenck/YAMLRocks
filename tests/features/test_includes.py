@@ -960,6 +960,16 @@ IN_PLACE = {
         lambda doc: doc["a"].pop(1),
         {"leaf.yaml": "- 1   # one\n- 5\n"},
     ),
+    "key inserted first": (
+        {"leaf.yaml": "# top\nx:   1   # one\ny: [3,  4]\n"},
+        lambda doc: doc["a"].insert("n", 0, before="x"),
+        {"leaf.yaml": "# top\nn: 0\nx:   1   # one\ny: [3,  4]\n"},
+    ),
+    "key inserted last": (
+        {"leaf.yaml": "x:   1\ny: [3,  4]\n"},
+        lambda doc: doc["a"].insert("n", {"k": 5}, after="y"),
+        {"leaf.yaml": "x:   1\ny: [3,  4]\nn:\n  k: 5\n"},
+    ),
     "flow item appended": (
         {"leaf.yaml": "[1,  2]   # c\n"},
         lambda doc: (doc["a"].append(3), doc["a"].insert(0, 0)),
@@ -1350,7 +1360,8 @@ def test_an_undone_edit_leaves_a_rootless_file_as_it_was(tmp_path, text, include
     assert _includes_map(doc) == {"e.yaml": files[name]}
     yamlrocks.dump_includes(doc)
     assert _read_files(tmp_path, files) == files
-    assert _saved(doc) == ["e.yaml"]
+    # The key added and deleted again leaves nothing to save.
+    assert _saved(doc) == []
     assert _read_files(tmp_path, files) == files
     assert yamlrocks.loads((tmp_path / name).read_bytes()) is None
 
@@ -1703,6 +1714,127 @@ def test_an_item_added_to_a_list_in_a_directory_member_lands_in_it(tmp_path):
         **files,
         "d/one.yaml": "- 0\n-   1\n- 2\n- 3\n",
     }
+
+
+@pytest.mark.parametrize("tag", ["!include_dir_named", "!include_dir_merge_named"])
+def test_a_key_inserted_into_a_directory_mapping_is_refused(tmp_path, tag):
+    """A key inserted into a mapping of files has no file to go in: write-back raises."""
+    files = {"root.yaml": f"a: {tag} d\n", "d/one.yaml": "x: 1\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"].insert("n", 9, before=next(iter(doc["a"])))
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match="none of its files"):
+        doc.save()
+    assert _read_files(tmp_path, files) == files
+
+
+UNDONE_KEYS = {
+    "inserted-first-and-deleted": lambda keys: (
+        keys.insert("n", 9, before=next(iter(keys))),
+        keys.__delitem__("n"),
+    ),
+    "inserted-last-and-deleted": lambda keys: (
+        keys.insert("n", 9, after=list(keys)[-1]),
+        keys.__delitem__("n"),
+    ),
+    "assigned-and-deleted": lambda keys: (
+        keys.__setitem__("n", 9),
+        keys.__delitem__("n"),
+    ),
+    "inserted-replaced-and-deleted": lambda keys: (
+        keys.insert("n", 9, before=next(iter(keys))),
+        keys.__setitem__("n", 7),
+        keys.__delitem__("n"),
+    ),
+}
+
+
+@pytest.mark.parametrize("tag", ["!include_dir_named", "!include_dir_merge_named"])
+@pytest.mark.parametrize("edit", UNDONE_KEYS)
+def test_a_key_added_to_a_directory_mapping_and_taken_out_again(tmp_path, tag, edit):
+    """Once the keys added to a directory mapping are gone, it writes back untouched."""
+    files = {
+        "root.yaml": f"a: {tag} d\n",
+        "d/one.yaml": "x: 1\n",
+        "d/two.yaml": "y: 2\n",
+    }
+    _write_files(tmp_path, files)
+    untouched = _includes_map(yamlrocks.load(tmp_path / "root.yaml", option=RT_INC))
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    UNDONE_KEYS[edit](doc["a"])
+
+    assert _includes_map(doc) == untouched
+    assert doc.save() == []
+    assert _read_files(tmp_path, files) == files
+
+
+@pytest.mark.parametrize(
+    ("tag", "edited"),
+    [("!include_dir_named", "7\n"), ("!include_dir_merge_named", "y: 7\n")],
+    ids=["named", "merge_named"],
+)
+def test_a_key_edited_behind_an_inserted_one_stays_in_its_file(tmp_path, tag, edited):
+    """A key in front shifts no file: an edit behind it lands in its own member."""
+    files = {
+        "root.yaml": f"a: {tag} d\n",
+        "d/one.yaml": "x: 1\n",
+        "d/two.yaml": "y: 2\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["a"].insert("n", 9, before=next(iter(doc["a"])))
+    doc["a"][list(doc["a"])[2]] = 7
+    del doc["a"]["n"]
+
+    assert _saved(doc) == ["two.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "d/two.yaml": edited}
+
+
+@pytest.mark.parametrize(
+    ("tag", "member", "edit", "written"),
+    [
+        (
+            "!include_dir_named",
+            "x: 1\ny: 2\n",
+            lambda doc: doc["a"]["one"].insert("n", 9, before="x"),
+            "n: 9\nx: 1\ny: 2\n",
+        ),
+        (
+            "!include_dir_merge_named",
+            "x:\n  p: 1\n",
+            lambda doc: doc["a"]["x"].insert("n", 9, before="p"),
+            "x:\n  n: 9\n  p: 1\n",
+        ),
+    ],
+    ids=["named", "merge_named"],
+)
+def test_a_key_inserted_into_a_mapping_in_a_directory_member_lands_in_it(
+    tmp_path, tag, member, edit, written
+):
+    """A mapping inside one file of a directory include grows in that file."""
+    files = {"root.yaml": f"a: {tag} d\n", "d/one.yaml": member}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    edit(doc)
+
+    assert _saved(doc) == ["one.yaml"]
+    assert _read_files(tmp_path, files) == {**files, "d/one.yaml": written}
+
+
+@pytest.mark.parametrize("neighbour", [{"before": "a"}, {"after": "a"}])
+def test_a_key_inserted_next_to_an_include_stays_in_the_root(tmp_path, neighbour):
+    """A key next to an `!include` goes in the file that holds the mapping, not the included one."""
+    files = {"root.yaml": "a: !include leaf.yaml\nz: 1\n", "leaf.yaml": "x: 1\n"}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc.insert("n", 9, **neighbour)
+
+    assert _saved(doc) == ["root.yaml"]
+    expected = "n: 9\na: !include leaf.yaml\nz: 1\n"
+    if "after" in neighbour:
+        expected = "a: !include leaf.yaml\nn: 9\nz: 1\n"
+    assert _read_files(tmp_path, files) == {**files, "root.yaml": expected}
 
 
 @pytest.mark.parametrize(

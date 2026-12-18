@@ -2,7 +2,7 @@
 
 import os
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from typing import Any, Literal, Protocol, SupportsIndex
+from typing import Any, Literal, Protocol, SupportsIndex, overload
 
 # The exception hierarchy is defined (and typed) in yamlrocks.exceptions; re-export
 # it here so `yamlrocks.YAMLRocks*Error` resolves through the package.
@@ -141,10 +141,43 @@ class YAMLRocksDocumentView:
         ``TypeError`` on a mapping.
         """
 
-    def insert(self, index: SupportsIndex, value: Any) -> None:
+    @overload
+    def insert(self, index: SupportsIndex, value: Any, /) -> None:
         """Add ``value`` before the item at ``index``, as ``list.insert`` does.
 
         An index past either end inserts at that end.
+        """
+
+    @overload
+    def insert(
+        self,
+        key: str | int | tuple[Any, ...],
+        value: Any,
+        /,
+        *,
+        before: str | int | tuple[Any, ...],
+    ) -> None:
+        """Add ``key`` to the mapping, right above the entry of ``before``.
+
+        Raises ``KeyError`` when the mapping has no entry ``before`` of its own
+        (a key only a merge key brings in has none), ``ValueError`` when it has
+        ``key`` already, and ``TypeError`` on a sequence.
+        """
+
+    @overload
+    def insert(
+        self,
+        key: str | int | tuple[Any, ...],
+        value: Any,
+        /,
+        *,
+        after: str | int | tuple[Any, ...],
+    ) -> None:
+        """Add ``key`` to the mapping, right below the entry of ``after``.
+
+        Raises ``KeyError`` when the mapping has no entry ``after`` of its own
+        (a key only a merge key brings in has none), ``ValueError`` when it has
+        ``key`` already, and ``TypeError`` on a sequence.
         """
 
     def extend(self, values: Iterable[Any]) -> None:
@@ -272,10 +305,43 @@ class YAMLRocksDocument:
         ``doc[i] = value`` converts it.
         """
 
-    def insert(self, index: SupportsIndex, value: Any) -> None:
+    @overload
+    def insert(self, index: SupportsIndex, value: Any, /) -> None:
         """Add ``value`` before the item at ``index``, as ``list.insert`` does.
 
         An index past either end inserts at that end.
+        """
+
+    @overload
+    def insert(
+        self,
+        key: str | int | tuple[Any, ...],
+        value: Any,
+        /,
+        *,
+        before: str | int | tuple[Any, ...],
+    ) -> None:
+        """Add ``key`` to the mapping, right above the entry of ``before``.
+
+        Raises ``KeyError`` when the mapping has no entry ``before`` of its own
+        (a key only a merge key brings in has none), ``ValueError`` when it has
+        ``key`` already, and ``TypeError`` on a sequence.
+        """
+
+    @overload
+    def insert(
+        self,
+        key: str | int | tuple[Any, ...],
+        value: Any,
+        /,
+        *,
+        after: str | int | tuple[Any, ...],
+    ) -> None:
+        """Add ``key`` to the mapping, right below the entry of ``after``.
+
+        Raises ``KeyError`` when the mapping has no entry ``after`` of its own
+        (a key only a merge key brings in has none), ``ValueError`` when it has
+        ``key`` already, and ``TypeError`` on a sequence.
         """
 
     def extend(self, values: Iterable[Any]) -> None:

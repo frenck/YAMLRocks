@@ -272,13 +272,21 @@ impl Splicer<'_> {
         // level over attacker-controlled depth. See [`crate::stack`].
         match &node.kind {
             YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
-                let mut before = None;
-                for (key, value) in pairs {
-                    let entry = Entry {
-                        key: Some(key),
-                        node: value,
-                        removed: false,
-                    };
+                // New pairs in front of the first one go above it together.
+                let leading = pairs.iter().take_while(|(key, _)| key.is_added()).count();
+                if leading > 0 {
+                    if in_flow || node.style != NodeStyle::Block {
+                        return None;
+                    }
+                    let first = pair_entry(pairs.get(leading)?);
+                    let added: Vec<Entry<'_>> = pairs[..leading].iter().map(pair_entry).collect();
+                    self.write_added_first_pairs(first, &added, column)?;
+                }
+
+                let mut before = pairs[..leading].last().map(pair_entry);
+                for pair in &pairs[leading..] {
+                    let (key, value) = pair;
+                    let entry = pair_entry(pair);
                     if key.is_added() {
                         if in_flow || node.style != NodeStyle::Block {
                             return None;
@@ -366,7 +374,14 @@ impl Splicer<'_> {
 
         let mut before: Option<Entry<'_>> = None;
         let mut kept_before: Option<Entry<'_>> = None;
+        // New pairs in front of the first pair are written together.
+        let mut written_up_to = 0;
         for (position, &entry) in entries.iter().enumerate() {
+            if position < written_up_to {
+                before = Some(entry);
+                kept_before = Some(entry);
+                continue;
+            }
             if entry.removed {
                 let mut lines = self.lines_of_removed(before, kept_before, entry, column)?;
                 // The blank lines below a first entry go with it, as the next
@@ -382,18 +397,29 @@ impl Splicer<'_> {
             } else if is_added_entry(entry) {
                 if kept_before.is_some() {
                     self.write_added(before?, kept_before, entry, column)?;
+                } else if before.is_some() {
+                    // The old first entry is gone, and the copy stops where its
+                    // lines were: the new one takes its place there, so the
+                    // comments above the next entry stay with it.
+                    self.write_added_in_place(entry, column)?;
                 } else {
-                    // A new first item goes above the first item that stays.
+                    // A new first entry goes above the first entry that stays.
+                    // Nothing went in front of it, so every entry up to that
+                    // one is a new one.
                     let first = entries[position + 1..]
                         .iter()
-                        .find(|entry| !entry.removed && !is_added_entry(**entry))?;
-                    if before.is_some() {
-                        // The old first item is gone, and the copy stops where
-                        // its lines were: the new one takes its place there,
-                        // so the comments above the next item stay with it.
-                        self.write_added_in_place(entry, column)?;
+                        .position(|entry| !entry.removed && !is_added_entry(*entry))?
+                        + position
+                        + 1;
+                    if entry.key.is_some() {
+                        self.write_added_first_pairs(
+                            entries[first],
+                            &entries[position..first],
+                            column,
+                        )?;
+                        written_up_to = first;
                     } else {
-                        self.write_added_first(*first, entry, column)?;
+                        self.write_added_first(entries[first], entry, column)?;
                     }
                 }
                 kept_before = Some(entry);
@@ -868,13 +894,88 @@ impl Splicer<'_> {
         Some(())
     }
 
-    /// Write the item `entry` an edit added to a sequence where the copy of
-    /// the source stopped, the place of the first items an edit deleted.
-    fn write_added_in_place(&mut self, entry: Entry<'_>, column: usize) -> Option<()> {
-        if entry.key.is_some() {
+    /// Write the pairs `added` an edit added to a mapping in front of all of
+    /// its pairs, right above the key of `first`, the first pair that stays.
+    ///
+    /// The comments and blank lines above that key open the mapping, and
+    /// stay above the new pairs. A key that shares its line with the dash of
+    /// a sequence item (`- a: 1`) gives that place to the first new pair,
+    /// and goes on a line of its own below the new ones, in the column the
+    /// keys are in.
+    fn write_added_first_pairs(
+        &mut self,
+        first: Entry<'_>,
+        added: &[Entry<'_>],
+        column: usize,
+    ) -> Option<()> {
+        let key = first.key?;
+        let mut text = Vec::new();
+        for &entry in added {
+            text.extend(self.added_text(entry, column));
+        }
+        // A `|+` text copied from the end of its file can come without its
+        // last line break; the key line below would read on into it.
+        if !text.ends_with(b"\n") && !text.ends_with(b"\r") {
             return None;
         }
 
+        if let Some(start) = self.entry_start(first, column) {
+            let line_start = start - blanks_before(self.source, start);
+            self.copy_up_to(line_start)?;
+            self.push_lines(&text, self.line_break);
+            return Some(());
+        }
+
+        // The first line of the new text, its indentation left out, goes
+        // where the old key starts, behind the dash.
+        let start = self.key_start_behind_dash(key, column)?;
+        let indentation = " ".repeat(column);
+        let text = text.strip_prefix(indentation.as_bytes())?;
+        if text.starts_with(b"#") {
+            // A comment above the new key has no place on the dash line.
+            return None;
+        }
+        self.copy_up_to(start)?;
+        self.push_lines(text, self.line_break);
+        self.output.extend_from_slice(indentation.as_bytes());
+        Some(())
+    }
+
+    /// Where `key`, the first key of a mapping whose keys are in `column`,
+    /// starts on the line of the dash of the sequence item the mapping is:
+    /// at its anchor or tag, when it has one, as in `- &k a: 1`. Only dashes
+    /// and spaces may come before it on that line, so that a line of
+    /// `column` spaces in front of the key reads the same.
+    fn key_start_behind_dash(&self, key: &YamlNode, column: usize) -> Option<usize> {
+        if key.explicit_key || key.comments.modified {
+            return None;
+        }
+
+        let source = self.source;
+        let key_offset = self.in_source(key.span.offset)?;
+        let line_start = line_start_of(source, key_offset);
+        let line = &source[line_start..key_offset];
+        // Columns are counted without a byte order mark.
+        let line = line.strip_prefix(BYTE_ORDER_MARK).unwrap_or(line);
+        let behind_dash = line.trim_end_matches(|char| char != '-');
+        let properties = &line[behind_dash.len()..];
+        let has_properties = key.anchor.is_some() || key.tag.is_some();
+        let opens = properties.trim_start_matches(' ');
+        if !behind_dash.ends_with('-')
+            || behind_dash.bytes().any(|byte| byte != b' ' && byte != b'-')
+            || !properties.starts_with(' ')
+            || !(opens.is_empty() || has_properties && opens.starts_with(['&', '!']))
+        {
+            return None;
+        }
+
+        let start_column = line.len() - opens.len();
+        (start_column == column).then_some(key_offset - opens.len())
+    }
+
+    /// Write the entry `entry` an edit added where the copy of the source
+    /// stopped, the place of the first entries an edit deleted.
+    fn write_added_in_place(&mut self, entry: Entry<'_>, column: usize) -> Option<()> {
         // What follows the deleted items is what `write_added` finds below
         // an entry, and is guarded the same way: a new block scalar would
         // read blank lines or an indented comment below it as more of its
@@ -1068,6 +1169,11 @@ impl Splicer<'_> {
         match &node.kind {
             YamlNodeKind::Mapping(pairs) => {
                 for (key, value) in pairs {
+                    // A new pair has no text in the source, its value
+                    // included: the mark is on its key.
+                    if key.is_added() {
+                        continue;
+                    }
                     crate::stack::guard(|| self.collect_own_comments(key, own))?;
                     crate::stack::guard(|| self.collect_own_comments(value, own))?;
                 }
@@ -2650,6 +2756,15 @@ fn may_end_in_block_scalar(node: &YamlNode) -> bool {
     }
 }
 
+/// The pair `(key, value)` of a mapping as an entry that stays.
+fn pair_entry((key, value): &(YamlNode, YamlNode)) -> Entry<'_> {
+    Entry {
+        key: Some(key),
+        node: value,
+        removed: false,
+    }
+}
+
 /// Whether the first entry of `rest` that stays is one an edit added.
 fn is_followed_by_added(rest: &[Entry<'_>]) -> bool {
     rest.iter()
@@ -2770,9 +2885,10 @@ fn line_start_of(source: &str, offset: usize) -> usize {
     offset - first_line_before(source, offset).len()
 }
 
-/// Whether `key` is left out of its entry, which starts at the `:`.
+/// Whether `key` is left out of its entry, which starts at the `:`. A null
+/// key an edit added has no place in the source at all: it is written out.
 fn is_left_out(key: &YamlNode) -> bool {
-    matches!(key.kind, YamlNodeKind::Null) && key.span.offset == key.end_offset
+    matches!(key.kind, YamlNodeKind::Null) && key.span.offset == key.end_offset && !key.is_added()
 }
 
 /// The part of the line `offset` is on in front of it.

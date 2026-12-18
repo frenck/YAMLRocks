@@ -353,6 +353,50 @@ print(doc.to_yaml().decode())
 A file with no nested mapping or list to go by gets two spaces, and dashes in
 the column of their key.
 
+## Inserting a key next to another
+
+Assigning puts a new key below the last one. `insert(key, value, before=k)` or
+`after=k` puts it next to the key `k` instead, as a new line in the column of
+the other keys. A key inserted before the first one goes right above it, below
+the comments and blank lines over it. Before any other key, it goes right below
+the entry above, so the comments over `k` stay with `k`. It works on a mapping
+view, and on a document whose root is a mapping:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"# service\nname: my-app   # the service\n\n# where it listens\nport: 8080\n",
+    option=yamlrocks.OPT_ROUND_TRIP,
+)
+
+doc.insert("version", "2.0.0", after="name")
+doc.insert("kind", "web", before="name")
+
+print(doc.to_yaml().decode())
+# # service
+# kind: web
+# name: my-app   # the service
+# version: 2.0.0
+#
+# # where it listens
+# port: 8080
+```
+
+Name exactly one neighbour: none, or both, raise `TypeError`, as does
+`before=` or `after=` on a list. A neighbour the mapping does not have raises
+`KeyError`, and so does a key it only has through a merge key (`<<`): it has no
+entry of its own to put the new key next to. `before="<<"` names the merge key
+itself. A key the mapping has already raises `ValueError`; assign to it to
+change its value. A key it only has through a merge key can be inserted: like
+an assignment, that adds an override. A handle on an entry follows it when a
+key is inserted in front of it.
+
+In a mapping that starts on the line of a list dash (`- name: x`), a new first
+key takes the dash line, and the old first key moves to a line of its own. A
+flow mapping (`{a: 1}`) gets the key in its place too, but its document is
+rebuilt, as for a key assigned to one.
+
 ## Adding and removing list items
 
 A list in the document grows and shrinks like a Python `list`: `append`,
@@ -421,8 +465,9 @@ print(doc.to_yaml().decode())
 #   ]
 ```
 
-These methods only exist for lists: on a mapping they raise `TypeError`, as
-does `insert` with an index that is no integer. `pop` on an empty list, or
+These methods are for lists: on a mapping they raise `TypeError`, unless it is
+`insert` with `before=` or `after=`. So does `insert` with an index that is no
+integer. `pop` on an empty list, or
 with an index past its end, raises `IndexError`. Assigning one past the end
 (`doc["hosts"][4] = "x"`) stays an `IndexError` too; `append` is how a list
 grows. A handle on an item follows it when an item is inserted in front of it,
@@ -1024,9 +1069,8 @@ Round-trip mode keeps the parts of a document that carry human intent:
   does not fit, like a list as the value of an explicit `? key`, a new `|`
   block scalar, a key added to or deleted from a flow mapping (`{a: 1}`), an
   item removed from a flow list that would take a comment of another item
-  along, a new flow list item with a comment of its own, an item added to a
-  block list that lost all of its items, an item added right below a `|+`
-  text, a comment behind a value in one or behind a value over more
+  along, a new flow list item with a comment of its own, an item or key added
+  right below a `|+` text, a comment behind a value in one or behind a value over more
   lines, comment lines next to text a block scalar could read as its own, or an
   anchor on a mapping that starts on its dash line (`- k: v`): those rebuild
   the document they are in. So does any other change, and any change in a file

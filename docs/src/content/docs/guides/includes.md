@@ -328,7 +328,9 @@ added to or removed from an `!include_dir_list` would move documents between
 files. A key or entry added to a merged directory could go into any of its files.
 YAMLRocks does not guess: `save()`, `dump_includes()` and `dump_includes_map()`
 raise `YAMLRocksIncludeError`, naming the directory, before anything is written.
-The root document still emits the directive, so `to_yaml()` keeps working.
+The root document still emits the directive, so `to_yaml()` keeps working. A key
+or entry you add and then remove again leaves nothing behind: the directory
+writes back as if you never touched it.
 
 Replacing the whole value of a directory include is a different edit, and it works
 the way replacing any `!include` does: the new value is written inline, in place

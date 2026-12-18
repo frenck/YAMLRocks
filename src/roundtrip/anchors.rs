@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::key_text::Reading;
 use crate::roundtrip::ast::{
-    DirectoryChange, DocumentLayout, IncludeSource, IncludedDirectory, YamlNode, YamlNodeKind,
+    DocumentLayout, IncludeSource, IncludedDirectory, YamlNode, YamlNodeKind,
 };
 use crate::roundtrip::key::KeyStep;
 use crate::scanner::Span;
@@ -826,27 +826,41 @@ impl EntryScopes {
     /// `written_in`, are written in.
     ///
     /// Content an edit left no longer lining up with a directory's files
-    /// (an entry added, or the whole replaced) cannot be written back to them
+    /// (a key added, or the whole replaced) cannot be written back to them
     /// anyway. Its entries then read as written where the directive is, which
-    /// is all the content's own span says.
+    /// is all the content's own span says. So does an item an edit added to
+    /// the content: the items the files hold keep their own scopes around it.
     fn of(node: &YamlNode, entries: usize, written_in: AnchorScope) -> Self {
-        let around = Self::One(AnchorScope::of_file(node.span.file_id, written_in));
+        let around_scope = AnchorScope::of_file(node.span.file_id, written_in);
+        let around = Self::One(around_scope);
         let directory = node
             .source
             .as_ref()
             .and_then(|source| source.content_source().directory())
-            .filter(|directory| {
-                // A removed entry is taken off its document, so the rest still
-                // line up; an added one or new content has no file to go by.
-                let lines_up = matches!(directory.change(), None | Some(DirectoryChange::Removed));
-                lines_up && directory.entry_count() == entries
-            });
+            .filter(|directory| directory.lines_up_with(node));
         let Some(directory) = directory else {
             return around;
         };
 
-        let mut scopes = Vec::with_capacity(entries);
-        directory_entry_scopes(directory, &mut scopes);
+        let mut in_files = Vec::with_capacity(entries);
+        directory_entry_scopes(directory, &mut in_files);
+        if in_files.len() != directory.entry_count() {
+            return around;
+        }
+        let scopes: Vec<AnchorScope> = match &node.kind {
+            YamlNodeKind::Sequence(items) => {
+                let mut in_files = in_files.into_iter();
+                let scopes = items.iter().map(|item| {
+                    if item.is_added() {
+                        Some(around_scope)
+                    } else {
+                        in_files.next()
+                    }
+                });
+                scopes.collect::<Option<_>>().unwrap_or_default()
+            }
+            _ => in_files,
+        };
         if scopes.len() != entries {
             return around;
         }

@@ -23,8 +23,9 @@ use super::anchors::{
     AnchorMap, Binding, EntrySteps, ReboundAlias,
 };
 use super::ast::{
-    Comments, DocumentLayout, EmptyDocument, EmptyDocuments, HeadComment, IncludeSource, Included,
-    IncludedDirectory, ItemId, NodeStyle, RemovedEntry, SourcePlace, YamlNode, YamlNodeKind,
+    Comments, DirectoryForm, DocumentLayout, EmptyDocument, EmptyDocuments, HeadComment,
+    IncludeSource, Included, IncludedDirectory, ItemId, NodeStyle, RemovedEntry, SourcePlace,
+    YamlNode, YamlNodeKind,
 };
 use super::emit;
 use super::emit::{
@@ -4581,9 +4582,20 @@ fn refuse_too_deep(
     };
     // The collection holds the entry in its own file, or the root collection
     // of the file a merging directory include took the entry from does.
+    // A sequence that replaces a whole document of `!include_dir_merge_list`
+    // is written as the one item of a sequence, so it still reads back as
+    // one entry: that sequence holds it as well.
+    let wrapped = matches!(value.kind, YamlNodeKind::Sequence(_))
+        && container
+            .source
+            .as_ref()
+            .and_then(|source| source.content_source().directory())
+            .is_some_and(|directory| directory.form == DirectoryForm::MergeList)
+        && is_member_document(container, position);
     let held = file_id == container.span.file_id
         || entry.is_some_and(|entry| merged_member_of(container, entry) == Some(file_id));
-    let enclosing = holders_in_file(document_root, steps, file_id) + usize::from(held);
+    let enclosing =
+        holders_in_file(document_root, steps, file_id) + usize::from(held) + usize::from(wrapped);
 
     let depth = enclosing + nesting_depth(value);
     if depth <= crate::parser::MAX_DEPTH {
@@ -4640,9 +4652,10 @@ fn merged_member_of(container: &YamlNode, child: &YamlNode) -> Option<u32> {
         _ => return None,
     };
 
-    if directory.entry_count() != entries {
+    if position >= entries {
         return None;
     }
+    let position = directory.file_position(container, position)?;
     merged_root_file(directory, position)
 }
 
@@ -4652,12 +4665,15 @@ fn merged_member_of(container: &YamlNode, child: &YamlNode) -> Option<u32> {
 /// directive: then the root collection, as `save()` writes it back, is in
 /// the file at the end of the directive's chain, or deeper still when that
 /// is a merging directory include in turn.
+///
+/// `position` counts the entries the files hold: the caller leaves out the
+/// items an edit added (see [`IncludedDirectory::file_position`]).
 fn merged_root_file(directory: &IncludedDirectory, position: usize) -> Option<u32> {
-    // Entries line up with the files by position, unless an edit added one
-    // or replaced the content: then no file holds them (see
+    // Entries line up with the files by position, unless an edit added a
+    // key or replaced the content: then no file holds them (see
     // `IncludedDirectory`).
     let lines_up = matches!(
-        directory.change(),
+        directory.change,
         None | Some(crate::roundtrip::ast::DirectoryChange::Removed)
     );
     if !lines_up {
@@ -4799,18 +4815,12 @@ fn is_member_document(container: &YamlNode, position: usize) -> bool {
         return false;
     };
 
-    // Content an edit left no longer lining up with the files has no
-    // document to go by.
-    let entries = match &container.kind {
-        YamlNodeKind::Mapping(pairs) => pairs.len(),
-        YamlNodeKind::Sequence(items) => items.len(),
-        _ => return false,
-    };
-    if directory.change().is_some() || entries != directory.entry_count() {
+    // An item an edit added is in no file, and content an edit left no
+    // longer lining up with the files has no document to go by.
+    let Some(mut rest) = directory.file_position(container, position) else {
         return false;
-    }
+    };
 
-    let mut rest = position;
     for document in directory
         .members
         .iter()

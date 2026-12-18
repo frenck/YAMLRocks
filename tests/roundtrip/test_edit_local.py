@@ -1789,6 +1789,52 @@ def test_a_new_item_made_an_alias(detach: bool, expected: bytes) -> None:
     assert doc.to_yaml() == ALIASED
 
 
+@pytest.mark.parametrize("header", ["|", "|+", "|-", ">", ">+", ">-"])
+@pytest.mark.parametrize(
+    "gap",
+    [b"\n", b"  \n", b"      # c\n", b"\n      # c\n", b""],
+    ids=["blank", "spaces", "indented-comment", "blank-and-comment", "none"],
+)
+@pytest.mark.parametrize(
+    ("edit", "at"),
+    [
+        pytest.param(lambda seq: seq.insert(1, 0), 1, id="below-an-item"),
+        pytest.param(lambda seq: seq.insert(0, 0), 0, id="first"),
+        pytest.param(
+            lambda seq: (seq.pop(0), seq.insert(0, 0)), 0, id="in-a-deleted-place"
+        ),
+        pytest.param(lambda seq: seq.append(0), 2, id="last"),
+    ],
+)
+def test_a_new_block_text_keeps_the_lines_below_it_out(
+    header: str, gap: bytes, edit: Callable[[Any], Any], at: int
+) -> None:
+    """A new item ending in a block text reads back as itself, whatever lines follow."""
+    source = b"base: &x " + header.encode() + b"\n  v\n\ns:\n  - a\n" + gap + b"  - b\n"
+    for detach in (False, True):
+        doc = edits.load(source)
+        edit(doc["s"])
+        doc.node["s"][at].make_alias("x")
+        if detach:
+            doc.node["s"][at].detach()
+        assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize("gap", [b"\n", b"      # c\n"], ids=["blank", "comment"])
+def test_a_new_text_over_lines_reads_back_as_itself(gap: bytes) -> None:
+    """A new string over several lines, in any place, reads back as the string it is."""
+    source = b"s:\n  - a\n" + gap + b"  - b\n"
+    for edit in (
+        lambda seq: seq.insert(1, "x\ny\n\n"),
+        lambda seq: seq.insert(0, "x\ny\n\n"),
+        lambda seq: (seq.pop(0), seq.insert(0, "x\ny\n\n")),
+        lambda seq: seq.append("x\ny\n\n"),
+    ):
+        doc = edits.load(source)
+        edit(doc["s"])
+        assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
 @pytest.mark.parametrize(
     ("source", "edit"),
     [

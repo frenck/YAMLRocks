@@ -1307,6 +1307,43 @@ impl IncludedDirectory {
             .or((self.added_items > 0).then_some(DirectoryChange::Added))
     }
 
+    /// Whether the entries of `content`, the directory's content, still line
+    /// up with the files, leaving out the items an edit added: they are in
+    /// none of the files, and can be taken out again. A removed entry is
+    /// taken off its document, so the rest still line up; a key an edit
+    /// added, or new content, leaves nothing to go by.
+    pub fn lines_up_with(&self, content: &YamlNode) -> bool {
+        if !matches!(self.change, None | Some(DirectoryChange::Removed)) {
+            return false;
+        }
+        let in_files = match &content.kind {
+            YamlNodeKind::Mapping(pairs) => pairs.len(),
+            YamlNodeKind::Sequence(items) => items.iter().filter(|item| !item.is_added()).count(),
+            _ => return false,
+        };
+        in_files == self.entry_count()
+    }
+
+    /// Where the entry at `position` of `content`, the directory's content,
+    /// is among the entries the files hold. `None` for an item an edit added,
+    /// or when the entries no longer line up with the files (see
+    /// [`lines_up_with`](Self::lines_up_with)).
+    pub fn file_position(&self, content: &YamlNode, position: usize) -> Option<usize> {
+        if !self.lines_up_with(content) {
+            return None;
+        }
+        match &content.kind {
+            YamlNodeKind::Sequence(items) => {
+                if items.get(position)?.is_added() {
+                    return None;
+                }
+                let added_before = items[..position].iter().filter(|item| item.is_added());
+                Some(position - added_before.count())
+            }
+            _ => Some(position),
+        }
+    }
+
     /// Note that an entry was added to the directory's content. No file holds
     /// it, so the content can no longer be written back.
     pub fn note_added(&mut self) {

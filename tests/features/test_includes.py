@@ -1557,6 +1557,103 @@ def test_a_deletion_next_to_an_undone_addition_is_written_alone(tmp_path, delete
     assert _includes_map(doc) == _includes_map(alone)
 
 
+@pytest.mark.parametrize(
+    ("tag", "members"),
+    [
+        ("!include_dir_merge_list", {"d/one.yaml": "- &x 1\n- *x\n"}),
+        ("!include_dir_list", {"d/one.yaml": "1\n", "d/two.yaml": "2\n"}),
+    ],
+    ids=["merge_list", "list"],
+)
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda items: (items.append(9), items.__setitem__(0, 5), items.pop()),
+        lambda items: (items.insert(0, 9), items.__setitem__(1, 5), items.pop(0)),
+    ],
+    ids=["added-behind", "added-in-front"],
+)
+def test_an_item_replaced_next_to_an_added_one(tmp_path, tag, members, edit):
+    """An item replaced while an added one is there stays in its file, aliases and all."""
+    files = {"root.yaml": f"l: {tag} d\n", **members}
+    _write_files(tmp_path, files)
+    alone = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    alone["l"][0] = 5
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    edit(doc["l"])
+
+    assert doc["l"].unwrap() == alone["l"].unwrap()
+    assert _includes_map(doc) == _includes_map(alone)
+
+
+@pytest.mark.parametrize("tag", ["!include_dir_list", "!include_dir_merge_list"])
+def test_an_item_replaced_next_to_an_added_one_stays_in_its_file(tmp_path, tag):
+    """A value assigned while an added item is there is written in the member file."""
+    files = {
+        "root.yaml": f"l: {tag} d\n",
+        "d/one.yaml": "- 1\n" if tag.endswith("merge_list") else "1\n",
+        "d/two.yaml": "- 2\n" if tag.endswith("merge_list") else "2\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["l"].append(9)
+    doc["l"][0] = 5
+    doc["l"].pop()
+
+    assert doc.node["l"][0].file == str(tmp_path / "d" / "one.yaml")
+
+
+def _nested(depth):
+    value = 0
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    ("tag", "member", "make", "deepest"),
+    [
+        ("!include_dir_merge_list", "5\n", _nested, 998),
+        ("!include_dir_merge_list", "- 5\n", _nested, 998),
+        ("!include_dir_merge_list", "5\n", lambda depth: {"k": _nested(depth)}, 998),
+        ("!include_dir_list", "5\n", _nested, 999),
+    ],
+    ids=["merge-list-document", "merge-list-item", "merge-list-mapping", "list"],
+)
+def test_a_value_in_a_directory_member_nests_no_deeper_than_reads_back(
+    tmp_path, tag, member, make, deepest
+):
+    """The deepest value a member file can hold is saved and reloads; one more is refused."""
+    files = {"root.yaml": f"l: {tag} d\n", "d/one.yaml": member}
+    _write_files(tmp_path, files)
+
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    with pytest.raises(ValueError, match="too deeply nested"):
+        doc["l"][0] = make(deepest + 1)
+    assert doc.save() == []
+
+    doc["l"][0] = make(deepest)
+    doc.save()
+    yamlrocks.loads((tmp_path / "d" / "one.yaml").read_bytes())
+
+
+def test_saving_with_an_added_item_present_stays_refused(tmp_path):
+    """A replaced item next to an added one is not written back while that one is there."""
+    files = {
+        "root.yaml": "l: !include_dir_merge_list d\n",
+        "d/one.yaml": "- &x 1\n- *x\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["l"].append(9)
+    doc["l"][0] = 5
+    assert doc["l"].unwrap() == [5, 5, 9]
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match="none of its files"):
+        doc.save()
+    assert _read_files(tmp_path, files) == files
+
+
 def test_a_directory_list_with_a_deletion_left_stays_refused(tmp_path):
     """An `!include_dir_list` that lost a real document still refuses, undone addition or not."""
     files = {"root.yaml": "a: !include_dir_list d\n", "d/one.yaml": "- 1\n"}

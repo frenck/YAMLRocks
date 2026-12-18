@@ -477,11 +477,27 @@ impl Splicer<'_> {
             return None;
         }
 
+        // What follows the deleted items is what `write_added` finds below
+        // an entry, and is guarded the same way: a new block scalar would
+        // read blank lines or an indented comment below it as more of its
+        // text. The new lines go below the blank lines, or are not written.
+        let below = self.blank_lines_below(self.copied);
+        let ends_in_block_scalar = may_end_in_block_scalar(entry.node);
+        let at = if below.has_blanks && ends_in_block_scalar || reads_on_behind_it(entry.node) {
+            below.end
+        } else {
+            self.copied
+        };
+        if ends_in_block_scalar && comment_indented_past(&self.source[below.end..], column) {
+            return None;
+        }
+
         let text = self.added_text(entry, column);
         // The lines of the item that follows come right below it.
         if !text.ends_with(b"\n") && !text.ends_with(b"\r") {
             return None;
         }
+        self.copy_up_to(at)?;
         self.push_lines(&text, self.line_break);
         Some(())
     }

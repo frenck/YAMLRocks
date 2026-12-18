@@ -5,9 +5,9 @@
 //! (see [`YAMLRocksDocument::root_bytes`]), so it never runs the emitter: it
 //! proves only that the source was stored. These tests close that gap. They
 //! drive the curated corpus and the YAML test suite through
-//! `compose_stream_with` + `emit_stream_with` directly, the exact path a
-//! *modified* document re-emits through (plus the empty documents of a stream
-//! with no root, which such a document never re-emits), and assert the emitter
+//! `compose_stream_with` + `emit_stream_with` directly, the path an edited
+//! document re-emits through where its edits do not fit in its source (plus
+//! the empty documents of a stream with no root), and assert the emitter
 //! rebuilds each input byte-for-byte.
 //!
 //! The genuinely unreproducible tail (exotic constructs the round-trip emitter

@@ -38,9 +38,9 @@ pub fn compose_with(input: &str, options: ParseOptions) -> Result<Vec<YamlNode>,
 /// Every empty document normally rides on a neighbouring root (see
 /// [`EmptyDocuments`]). A stream of nothing but empty documents (`---\n---\n`,
 /// `%YAML 1.2\n---\n`, `--- # note\n`) has no root, so they are kept here
-/// instead, and [`emit_stream_with`] writes them back.
+/// instead, and [`emit_rootless_stream`] writes them back.
 ///
-/// [`emit_stream_with`]: super::emit::emit_stream_with
+/// [`emit_rootless_stream`]: super::emit::emit_rootless_stream
 #[derive(Debug, Clone, Default)]
 pub struct ComposedStream {
     /// The root of each document with content, in source order.

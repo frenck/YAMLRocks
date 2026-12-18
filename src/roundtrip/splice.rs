@@ -436,6 +436,21 @@ impl Splicer<'_> {
         let items = self.flow_items(&loaded, inner.clone())?;
         let layout = FlowLayout::of(source, &items, inner.end);
 
+        // A plain `---` or `...` reads as a document marker once it stands
+        // alone on a line in column 0. A cut next to one that stays can move
+        // it there, or take the comma that kept it from it.
+        let reads_as_marker = |item: &FlowItem| {
+            let text = &source[item.start..item.end];
+            text.starts_with("---") || text.starts_with("...")
+        };
+        let stays_as_marker = loaded
+            .iter()
+            .zip(&items)
+            .any(|(entry, item)| !entry.removed && reads_as_marker(item));
+        if stays_as_marker && loaded.iter().any(|entry| entry.removed) {
+            return None;
+        }
+
         // Which loaded item each entry is, and from the back: the first item
         // after an entry that stays, and whether anything stays after it.
         let mut loaded_index = Vec::with_capacity(entries.len());

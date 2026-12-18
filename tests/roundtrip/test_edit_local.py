@@ -2604,3 +2604,20 @@ def test_a_new_key_text_keeps_apart_from_its_colon(
 
     assert doc.to_yaml() == output
     assert list(yamlrocks.loads(output)) == [value]
+
+
+@pytest.mark.parametrize(
+    ("source", "index"),
+    [
+        pytest.param(b"[\na, ---\n]\n", 0, id="moved-to-column-0"),
+        pytest.param(b"[\n---, a\n]\n", 1, id="comma-taken"),
+        pytest.param(b"[a,\n..., b\n]\n", 2, id="document-end"),
+    ],
+)
+def test_a_flow_item_removed_next_to_a_document_marker(
+    source: bytes, index: int
+) -> None:
+    """A plain `---` or `...` that stays is not left to read as a document marker."""
+    doc = edits.load(source)
+    doc.pop(index)
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()

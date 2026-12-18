@@ -371,7 +371,8 @@ impl Splicer<'_> {
         let text = emit::emit_pair(key, entry.node, self.null_style, self.layout(), column);
         // A `|+` text copied from the end of its file can come without its
         // last line break, which the line break written here would add to it.
-        if !text.ends_with(b"\n") {
+        // One copied from a `\r` source ends in its own `\r`.
+        if !text.ends_with(b"\n") && !text.ends_with(b"\r") {
             return None;
         }
         let last_line_break = if ends_without_break {

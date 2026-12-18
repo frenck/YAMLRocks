@@ -1396,7 +1396,12 @@ fn expand_aliases_inner<'r>(
     *nodes_left = nodes_left.checked_sub(1)?;
     match &node.kind {
         YamlNodeKind::Alias(_) => match target(node) {
-            Some(definition) => expand_aliases(definition, target, nodes_left),
+            // Each copy of a definition is a node of its own. They all sit at
+            // the definition's position, so a serial tells two of them in one
+            // sequence apart (see [`YamlNode::item_id`]).
+            Some(definition) => {
+                expand_aliases(definition, target, nodes_left).map(YamlNode::with_fresh_serial)
+            }
             None => Some(YamlNode::new(YamlNodeKind::Null, node.span)),
         },
         YamlNodeKind::Mapping(pairs) => {

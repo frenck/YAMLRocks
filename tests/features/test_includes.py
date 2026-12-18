@@ -3111,6 +3111,28 @@ def test_a_secret_that_is_an_alias_reads_its_value(tmp_path, root, data):
         assert loaded == data
 
 
+def test_a_cursor_tells_the_copies_of_an_aliased_secret_item_apart(tmp_path):
+    """Two items of a secret that are one definition and its alias are each their own item."""
+    files = {
+        "root.yaml": "s: !secret items\n",
+        "secrets.yaml": "items: [&x a, *x, *x]\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(
+        tmp_path / "root.yaml",
+        option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_SECRETS,
+        include_dir=tmp_path,
+    )
+    first, second, third = (doc.node["s"][index] for index in range(3))
+
+    del doc["s"][0]
+
+    with pytest.raises(KeyError, match="stale node"):
+        _ = first.value
+    doc["s"][0] = "b"
+    assert (second.value, third.value) == ("b", "a")
+
+
 @pytest.mark.parametrize(
     ("root", "edited", "data"),
     [

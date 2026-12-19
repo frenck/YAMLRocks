@@ -1301,54 +1301,14 @@ fn _yamlrocks(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Private test hooks that skip the cached source of an unmodified
     // round-trip document, so the test suite exercises the emitter.
     m.add_function(wrap_pyfunction!(ffi::dumps_from_tree, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::check_option, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::dump_includes_map_from_tree, m)?)?;
 
-    // Registered in the same grouped order as their definitions in `ffi`.
-    // Reading: schema and YAML version.
-    m.add("OPT_YAML_1_1", ffi::OPT_YAML_1_1)?;
-    m.add("OPT_PYYAML_COMPAT", ffi::OPT_PYYAML_COMPAT)?;
-    m.add("OPT_UPGRADE_1_1", ffi::OPT_UPGRADE_1_1)?;
-    m.add("OPT_YAML_1_1_WARN", ffi::OPT_YAML_1_1_WARN)?;
-    // Reading: result shape.
-    m.add("OPT_ROUND_TRIP", ffi::OPT_ROUND_TRIP)?;
-    m.add("OPT_ANNOTATED", ffi::OPT_ANNOTATED)?;
-    m.add("OPT_ANNOTATE_NUMBERS", ffi::OPT_ANNOTATE_NUMBERS)?;
-    // Reading: includes.
-    m.add("OPT_INCLUDES", ffi::OPT_INCLUDES)?;
-    m.add("OPT_INCLUDE_DIR_RECURSIVE", ffi::OPT_INCLUDE_DIR_RECURSIVE)?;
-    // Reading: config tags (secrets and environment variables).
-    m.add("OPT_SECRETS", ffi::OPT_SECRETS)?;
-    m.add("OPT_ENV_VAR", ffi::OPT_ENV_VAR)?;
-    m.add("OPT_SECRET_NOT_FOUND_WARN", ffi::OPT_SECRET_NOT_FOUND_WARN)?;
-    m.add(
-        "OPT_ENV_VAR_NOT_FOUND_WARN",
-        ffi::OPT_ENV_VAR_NOT_FOUND_WARN,
-    )?;
-    // Reading: tags and keys.
-    m.add("OPT_PASSTHROUGH_TAG", ffi::OPT_PASSTHROUGH_TAG)?;
-    m.add("OPT_DUPLICATE_KEYS_ERROR", ffi::OPT_DUPLICATE_KEYS_ERROR)?;
-    m.add("OPT_DUPLICATE_KEYS_WARN", ffi::OPT_DUPLICATE_KEYS_WARN)?;
-    m.add("OPT_REJECT_COMPLEX_KEYS", ffi::OPT_REJECT_COMPLEX_KEYS)?;
-    // Writing: layout.
-    m.add("OPT_INDENT_2", ffi::OPT_INDENT_2)?;
-    m.add("OPT_INDENT_4", ffi::OPT_INDENT_4)?;
-    m.add("OPT_INDENTLESS_SEQUENCES", ffi::OPT_INDENTLESS_SEQUENCES)?;
-    m.add("OPT_FLOW_STYLE", ffi::OPT_FLOW_STYLE)?;
-    m.add("OPT_SORT_KEYS", ffi::OPT_SORT_KEYS)?;
-    m.add("OPT_EXPLICIT_START", ffi::OPT_EXPLICIT_START)?;
-    m.add("OPT_EXPLICIT_END", ffi::OPT_EXPLICIT_END)?;
-    // Writing: scalar style.
-    m.add("OPT_SINGLE_QUOTES", ffi::OPT_SINGLE_QUOTES)?;
-    m.add("OPT_NULL_AS_KEYWORD", ffi::OPT_NULL_AS_KEYWORD)?;
-    m.add("OPT_NULL_AS_TILDE", ffi::OPT_NULL_AS_TILDE)?;
-    // Writing: type serialization.
-    m.add("OPT_SERIALIZE_NUMPY", ffi::OPT_SERIALIZE_NUMPY)?;
-    m.add("OPT_PASSTHROUGH_DATETIME", ffi::OPT_PASSTHROUGH_DATETIME)?;
-    m.add("OPT_PASSTHROUGH_DATACLASS", ffi::OPT_PASSTHROUGH_DATACLASS)?;
-    m.add("OPT_OMIT_MICROSECONDS", ffi::OPT_OMIT_MICROSECONDS)?;
-    m.add("OPT_NAIVE_UTC", ffi::OPT_NAIVE_UTC)?;
-    m.add("OPT_UTC_Z", ffi::OPT_UTC_Z)?;
-    m.add("OPT_TIMESTAMPS", ffi::OPT_TIMESTAMPS)?;
+    // Every `OPT_*` constant, from the one list the known-bits mask is built
+    // from as well.
+    for (name, bit) in ffi::OPTION_FLAGS {
+        m.add(name, bit)?;
+    }
 
     // The exception hierarchy is defined in pure Python (yamlrocks.exceptions) and
     // raised from Rust via pyo3::import_exception!; it is not registered here.

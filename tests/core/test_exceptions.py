@@ -20,8 +20,9 @@ def test_everything_derives_from_the_base():
 
 
 def test_category_builtin_compatibility():
-    """Decode errors are ValueErrors; encode errors are TypeErrors."""
+    """Decode and option errors are ValueErrors; encode errors are TypeErrors."""
     assert issubclass(ex.YAMLRocksDecodeError, ValueError)
+    assert issubclass(ex.YAMLRocksOptionError, ValueError)
     assert issubclass(ex.YAMLRocksEncodeError, TypeError)
 
 

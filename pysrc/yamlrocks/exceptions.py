@@ -2,15 +2,17 @@
 
 Every error YAMLRocks raises derives from :class:`YAMLRocksError`, which carries a
 human-readable ``message`` plus the source location (``file``, ``line``,
-``column``) whenever it is known. The two category errors also subclass a builtin,
-so existing ``except ValueError`` (reading) and ``except TypeError`` (writing)
-handlers keep working:
+``column``) whenever it is known. The category errors also subclass a builtin,
+so existing ``except ValueError`` (reading, options) and ``except TypeError``
+(writing) handlers keep working:
 
 * :class:`YAMLRocksDecodeError` (also a :class:`ValueError`) for anything that goes
   wrong while reading YAML, with a fine-grained subtree for parsing, schema
   validation, includes, secrets, and environment variables;
 * :class:`YAMLRocksEncodeError` (also a :class:`TypeError`) for anything that goes
-  wrong while writing it.
+  wrong while writing it;
+* :class:`YAMLRocksOptionError` (also a :class:`ValueError`) for an ``option``
+  value that is not a combination of ``OPT_*`` flags.
 
 The classes are defined here, in Python, rather than in the Rust extension: the
 hierarchy needs multiple inheritance (a common base *and* the builtin) and a few
@@ -32,6 +34,7 @@ __all__ = [
     "YAMLRocksIncludeDepthError",
     "YAMLRocksIncludeError",
     "YAMLRocksIncludeNotFoundError",
+    "YAMLRocksOptionError",
     "YAMLRocksParseError",
     "YAMLRocksSchemaError",
     "YAMLRocksSecretError",
@@ -182,3 +185,15 @@ class YAMLRocksEncodeError(YAMLRocksError, TypeError):
 
 class YAMLRocksUnserializableError(YAMLRocksEncodeError):
     """A value has no YAML representation and no ``default`` could convert it."""
+
+
+# -- Options -----------------------------------------------------------------
+
+
+class YAMLRocksOptionError(YAMLRocksError, ValueError):
+    """Raised when an ``option`` value is not a combination of ``OPT_*`` flags.
+
+    That is a value with a bit no flag uses, or one that is negative or does
+    not fit in 64 bits. Also a :class:`ValueError`, so ``except ValueError``
+    keeps catching it.
+    """

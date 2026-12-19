@@ -293,7 +293,8 @@ not `str`; decode with `.decode()` if you need text.
 `dumps` also accepts a [`YAMLRocksDocument`](#yamlrocksdocument) to re-emit a round-tripped
 document. A document re-emits from its own preserved layout, so the emit-shaping
 arguments (`option`, `width`, `serializers`, `default`, `represent`) are ignored
-for it.
+for it. An invalid `option` value still raises
+[`YAMLRocksOptionError`](/reference/exceptions/#option-errors), as on every call.
 
 ```python
 import yamlrocks
@@ -975,6 +976,7 @@ A registered tag is resolved before a `tag_handler` catch-all. See the
 | ---------------------- | ------------ | -------------------------------------------------------- |
 | `YAMLRocksDecodeError` | `ValueError` | Parsing or validation fails.                             |
 | `YAMLRocksEncodeError` | `TypeError`  | A value is not serializable and no `default` handled it. |
+| `YAMLRocksOptionError` | `ValueError` | An `option` value is no combination of `OPT_*` flags.    |
 
 `YAMLRocksDecodeError` carries the source location both in its message string (for
 example `... at line 3, column 1`) and as structured `line`, `column`, and `file`

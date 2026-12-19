@@ -27,7 +27,7 @@ use convert::{
     value_to_python_with, EncodeCtx, TagPolicy,
 };
 pub(crate) use convert::{int_literal, py_int_from_literal};
-use options::{DumpOptions, DuplicateKeys, LoadOptions};
+use options::{DumpOptions, DuplicateKeys, LoadOptions, OptionBits};
 pub(crate) use represent::{descriptor_tag, parse_style, scalar_node, style_lossiness};
 pub use represent::{YAMLRocksMapping, YAMLRocksScalar, YAMLRocksSequence};
 pub use types::{YAMLRocksAnnotatedDict, YAMLRocksAnnotatedList, YAMLRocksTag};
@@ -114,7 +114,8 @@ fn report_missing_refs(
 }
 
 // Option flags for `loads`/`dumps`, grouped by concern. The values form a
-// contiguous bit set, so a new flag simply appends at the next free bit. The
+// contiguous bit set, so a new flag appends at the next free bit and joins
+// `OPTION_FLAGS` below, which exports it and makes `option` accept it. The
 // mask is `u64` because there are more than 32 flags.
 
 // -- Reading: schema and YAML version --
@@ -251,6 +252,59 @@ pub const OPT_UTC_Z: u64 = 1 << 32;
 /// resolve: a quoted `"2024-01-15"` stays a string.
 pub const OPT_TIMESTAMPS: u64 = 1 << 33;
 
+/// Every option flag by its Python name, in definition order. The module
+/// registers the `OPT_*` constants from this list, and [`KNOWN_OPTION_BITS`]
+/// is built from it, so a flag cannot be exported without being accepted in
+/// `option`, or the reverse.
+pub const OPTION_FLAGS: [(&str, u64); 34] = [
+    ("OPT_YAML_1_1", OPT_YAML_1_1),
+    ("OPT_PYYAML_COMPAT", OPT_PYYAML_COMPAT),
+    ("OPT_UPGRADE_1_1", OPT_UPGRADE_1_1),
+    ("OPT_YAML_1_1_WARN", OPT_YAML_1_1_WARN),
+    ("OPT_ROUND_TRIP", OPT_ROUND_TRIP),
+    ("OPT_ANNOTATED", OPT_ANNOTATED),
+    ("OPT_ANNOTATE_NUMBERS", OPT_ANNOTATE_NUMBERS),
+    ("OPT_INCLUDES", OPT_INCLUDES),
+    ("OPT_INCLUDE_DIR_RECURSIVE", OPT_INCLUDE_DIR_RECURSIVE),
+    ("OPT_SECRETS", OPT_SECRETS),
+    ("OPT_ENV_VAR", OPT_ENV_VAR),
+    ("OPT_SECRET_NOT_FOUND_WARN", OPT_SECRET_NOT_FOUND_WARN),
+    ("OPT_ENV_VAR_NOT_FOUND_WARN", OPT_ENV_VAR_NOT_FOUND_WARN),
+    ("OPT_PASSTHROUGH_TAG", OPT_PASSTHROUGH_TAG),
+    ("OPT_DUPLICATE_KEYS_ERROR", OPT_DUPLICATE_KEYS_ERROR),
+    ("OPT_DUPLICATE_KEYS_WARN", OPT_DUPLICATE_KEYS_WARN),
+    ("OPT_REJECT_COMPLEX_KEYS", OPT_REJECT_COMPLEX_KEYS),
+    ("OPT_INDENT_2", OPT_INDENT_2),
+    ("OPT_INDENT_4", OPT_INDENT_4),
+    ("OPT_INDENTLESS_SEQUENCES", OPT_INDENTLESS_SEQUENCES),
+    ("OPT_FLOW_STYLE", OPT_FLOW_STYLE),
+    ("OPT_SORT_KEYS", OPT_SORT_KEYS),
+    ("OPT_EXPLICIT_START", OPT_EXPLICIT_START),
+    ("OPT_EXPLICIT_END", OPT_EXPLICIT_END),
+    ("OPT_SINGLE_QUOTES", OPT_SINGLE_QUOTES),
+    ("OPT_NULL_AS_KEYWORD", OPT_NULL_AS_KEYWORD),
+    ("OPT_NULL_AS_TILDE", OPT_NULL_AS_TILDE),
+    ("OPT_SERIALIZE_NUMPY", OPT_SERIALIZE_NUMPY),
+    ("OPT_PASSTHROUGH_DATETIME", OPT_PASSTHROUGH_DATETIME),
+    ("OPT_PASSTHROUGH_DATACLASS", OPT_PASSTHROUGH_DATACLASS),
+    ("OPT_OMIT_MICROSECONDS", OPT_OMIT_MICROSECONDS),
+    ("OPT_NAIVE_UTC", OPT_NAIVE_UTC),
+    ("OPT_UTC_Z", OPT_UTC_Z),
+    ("OPT_TIMESTAMPS", OPT_TIMESTAMPS),
+];
+
+/// The bits some option flag uses. An `option` value with any other bit set
+/// is rejected.
+pub const KNOWN_OPTION_BITS: u64 = {
+    let mut mask = 0;
+    let mut index = 0;
+    while index < OPTION_FLAGS.len() {
+        mask |= OPTION_FLAGS[index].1;
+        index += 1;
+    }
+    mask
+};
+
 // -- Core functions --
 
 #[pyfunction]
@@ -259,7 +313,7 @@ pub const OPT_TIMESTAMPS: u64 = 1 << 33;
 pub fn loads(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
-    option: Option<u64>,
+    option: Option<OptionBits>,
     include_dir: Option<PathBuf>,
     schema: Option<Py<PyAny>>,
     schema_resolver: Option<Py<PyAny>>,
@@ -383,7 +437,7 @@ pub fn loads(
 pub fn loads_all(
     py: Python<'_>,
     data: &Bound<'_, PyAny>,
-    option: Option<u64>,
+    option: Option<OptionBits>,
     tag_handler: Option<Py<PyAny>>,
     tags: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
@@ -573,7 +627,7 @@ pub fn dumps(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
     default: Option<Py<PyAny>>,
-    option: Option<u64>,
+    option: Option<OptionBits>,
     serializers: Option<Py<PyDict>>,
     width: Option<usize>,
     represent: Option<Py<PyAny>>,
@@ -581,6 +635,8 @@ pub fn dumps(
     // A round-trip document re-emits from its own preserved layout, so the
     // emit-shaping arguments (option, width, serializers, default, represent)
     // do not apply here and are intentionally ignored; round-trip styles win.
+    // An invalid `option` value has already been rejected, as everywhere: the
+    // argument is checked as it is extracted.
     if let Ok(doc) = obj.cast::<YAMLRocksDocument>() {
         return read_document(doc)?.to_yaml(py);
     }
@@ -645,7 +701,7 @@ pub fn to_json(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
     default: Option<Py<PyAny>>,
-    option: Option<u64>,
+    option: Option<OptionBits>,
 ) -> PyResult<Py<PyAny>> {
     let options = DumpOptions::from_option(option);
 
@@ -714,6 +770,17 @@ pub fn dump_includes(
 pub fn dump_includes_map(py: Python<'_>, doc: &YAMLRocksDocument) -> PyResult<Py<PyAny>> {
     let changes = get_include_changes(py, doc, &doc.file_sources)?;
     include_changes_to_dict(py, changes)
+}
+
+/// Check an `option` argument and return it as a plain int (`None` stays
+/// `None`). For a Python wrapper that must reject an invalid value before it
+/// reaches a function that reads it (`load` before it reads its source,
+/// `dump` saving a document in place). The wrapper passes the returned int
+/// on, so an int-like is asked for its value once.
+#[pyfunction]
+#[pyo3(name = "_check_option", signature = (option, /))]
+pub fn check_option(option: Option<OptionBits>) -> Option<u64> {
+    option.map(OptionBits::bits)
 }
 
 /// Private test hook: `dumps(doc)` for a round-trip document, but rendered

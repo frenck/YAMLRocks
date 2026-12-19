@@ -23,6 +23,7 @@ import_exception!(yamlrocks.exceptions, YAMLRocksSecretNotFoundError);
 import_exception!(yamlrocks.exceptions, YAMLRocksEnvVarError);
 import_exception!(yamlrocks.exceptions, YAMLRocksEncodeError);
 import_exception!(yamlrocks.exceptions, YAMLRocksUnserializableError);
+import_exception!(yamlrocks.exceptions, YAMLRocksOptionError);
 
 /// Emit a non-fatal diagnostic through Python's standard `logging`, on the
 /// `yamlrocks` logger at WARNING level. Unlike a raised exception this never
@@ -184,4 +185,9 @@ pub fn encode_error(message: String) -> PyErr {
 /// A read-side failure with no specific category or source location.
 pub fn decode_message(message: impl Into<String>) -> PyErr {
     YAMLRocksDecodeError::new_err(message.into())
+}
+
+/// An `option` value that is no combination of `OPT_*` flags.
+pub fn option_error(message: String) -> PyErr {
+    YAMLRocksOptionError::new_err(message)
 }

@@ -5,14 +5,16 @@ description: The YAMLRocks error hierarchy, the metadata each error carries, and
 
 Every error YAMLRocks raises derives from a single base, `YAMLRocksError`, which
 carries a human-readable `message` plus the source location (`file`, `line`,
-`column`) whenever it is known. Below the base sit two categories, each of which
-also subclasses a familiar builtin so existing handlers keep working:
+`column`) whenever it is known. Below the base sit three categories, each of
+which also subclasses a familiar builtin so existing handlers keep working:
 
 - **`YAMLRocksDecodeError`** (also a `ValueError`) for anything that goes wrong
   while _reading_ YAML, with a fine-grained subtree for parsing, schema
   validation, includes, secrets, and environment variables.
 - **`YAMLRocksEncodeError`** (also a `TypeError`) for anything that goes wrong
   while _writing_ it.
+- **`YAMLRocksOptionError`** (also a `ValueError`) for an `option` value that
+  is no combination of `OPT_*` flags.
 
 ```text
 YAMLRocksError                          .message, .file, .line, .column
@@ -29,8 +31,9 @@ YAMLRocksError                          .message, .file, .line, .column
 │   ├── YAMLRocksSecretError
 │   │   └── YAMLRocksSecretNotFoundError
 │   └── YAMLRocksEnvVarError
-└── YAMLRocksEncodeError                (also TypeError)
-    └── YAMLRocksUnserializableError
+├── YAMLRocksEncodeError                (also TypeError)
+│   └── YAMLRocksUnserializableError
+└── YAMLRocksOptionError                (also ValueError)
 ```
 
 Catch at whatever level fits: a specific class (`YAMLRocksIncludeNotFoundError`),
@@ -130,6 +133,30 @@ yamlrocks.dumps({"value": object()}, default=str)
 Reach for `default` whenever you dump custom classes, `Decimal`, `pathlib.Path`,
 and the like. See [dumping](/guides/dumping/) for the full type table.
 :::
+
+## Option errors
+
+`YAMLRocksOptionError` (a `ValueError`) is raised by every function that takes
+`option` when the value is no combination of `OPT_*` flags: it sets a bit no
+flag uses (a typo, or a flag from a newer version), or it is negative or does
+not fit in 64 bits. The message names the bits no flag uses, in hex. It is
+raised before anything else is read, so the input is never looked at:
+
+<!-- verify: raises YAMLRocksOptionError -->
+
+```python
+import yamlrocks
+
+try:
+    yamlrocks.loads("key: value", option=1 << 40)
+except yamlrocks.YAMLRocksOptionError as exc:
+    print(exc)
+    # option 0x10000000000 sets bits no OPT_* flag uses: 0x10000000000
+    raise
+```
+
+A `bool` is not an option, though `True` is the integer 1: `option=True`
+raises `TypeError` rather than quietly meaning `OPT_YAML_1_1`.
 
 ## Compatibility
 

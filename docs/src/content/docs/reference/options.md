@@ -24,6 +24,16 @@ null-style dump flags (`OPT_NULL_AS_KEYWORD`, `OPT_NULL_AS_TILDE`) cannot be set
 at once. Build the mask for the call you are making rather than assuming every
 flag is harmless everywhere.
 
+An `option` value has to be a combination of `OPT_*` flags. One with a bit no
+flag uses (a typo, or a flag from a newer version), or one that is negative or
+does not fit in 64 bits, raises
+[`YAMLRocksOptionError`](/reference/exceptions/#option-errors), a `ValueError`
+whose message names the unknown bits in hex. A `bool` raises `TypeError`:
+`True` is the integer 1, and would otherwise quietly mean `OPT_YAML_1_1`. An
+`IntFlag` or `IntEnum` member is fine, it is an int. The check runs before the
+input is read, on every function that takes `option`, including `dumps` of a
+round-trip document.
+
 ## Parsing
 
 These flags change how `loads`, `loads_all`, `load`, and `load_all` interpret a

@@ -228,9 +228,9 @@ def test_duplicate_keys_no_warn_by_default(caplog):
     assert not caplog.records
 
 
-def test_duplicate_keys_error_takes_precedence_over_warn():
-    """The fatal flag wins when both error and warn are set."""
-    with pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError):
+def test_duplicate_keys_error_and_warn_cannot_be_combined():
+    """Setting both the fatal and the warning flag raises before anything is read."""
+    with pytest.raises(yamlrocks.YAMLRocksOptionError, match="cannot be combined"):
         yamlrocks.loads(
             b"a: 1\na: 2",
             option=yamlrocks.OPT_DUPLICATE_KEYS_ERROR

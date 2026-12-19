@@ -1,18 +1,19 @@
-"""What every option flag does today, alone and in pairs, per function.
+"""What every option flag does, alone and in pairs, per function.
 
 The ``option`` argument of ``loads``, ``loads_all``, ``dumps`` and ``to_json``
 is a bitmask of ``OPT_*`` flags. A value that is no such bitmask (a bit no
-flag uses, a negative or too large int, a bool) raises. Beyond that, little is
-validated today: a write flag is ignored on ``loads``, a read flag on
-``dumps``, and a conflicting pair quietly picks a winner. This file pins that
-behaviour, so a refactor of the option parsing cannot change it by accident
-and a deliberate change (making misuse raise) shows up as an edit of the spec
-below, not as a surprise.
+flag uses, a negative or too large int, a bool) raises. So does a bitmask that
+asks for something the call cannot do: a flag the function does not take, two
+flags that contradict each other, a modifier without the flag it modifies, and
+a flag that does nothing in the mode the load selects. The pairs that are
+allowed but still combine in a way of their own, such as FLOW_STYLE with
+INDENT_4, are pinned below.
 
-``FLAGS`` is the spec: which functions read each flag. Everything else is
-derived from it plus two short lists, ``RAISING_COMBINATIONS`` and
-``INAPPLICABLE_FLAG_ERROR``. The markers further down say what each flag does
-when it acts; the shared plumbing lives in ``tests/option_matrix.py``.
+``FLAGS`` is the spec: which functions take each flag. The rules on top of it
+are four short tables, ``CONFLICTS``, ``MODIFIERS``, ``NOT_FOR_ROUND_TRIP``
+and ``WRITE_STYLE_ON_LOAD``, and everything else is derived from those. The
+markers further down say what each flag does when it acts; the shared plumbing
+lives in ``tests/option_matrix.py``.
 """
 
 from __future__ import annotations
@@ -48,8 +49,8 @@ FUNCTIONS = (LOADS, LOADS_ALL, DUMPS, TO_JSON)
 
 READ = frozenset({LOADS, LOADS_ALL})
 WRITE = frozenset({DUMPS, TO_JSON})
-# `loads_all` takes no `include_dir` and rejects the include, secret and env var
-# flags outright, so they and their modifiers only ever do something in `loads`.
+# `loads_all` takes no `include_dir`, so the include, secret and env var flags
+# and their modifiers belong to `loads` alone.
 LOADS_ONLY = frozenset({LOADS})
 DUMPS_ONLY = frozenset({DUMPS})
 # The schema flags pick the schema to read with, and on `dumps` the schema to
@@ -58,7 +59,7 @@ DUMPS_ONLY = frozenset({DUMPS})
 READ_AND_DUMPS = READ | DUMPS_ONLY
 
 # The spec. Every flag the library exports, in bit order, with the functions
-# that read it. A function not listed ignores the flag today.
+# that take it. A function not listed raises on the flag.
 FLAGS: dict[str, frozenset[str]] = {
     "YAML_1_1": READ_AND_DUMPS,
     "PYYAML_COMPAT": READ_AND_DUMPS,
@@ -98,30 +99,65 @@ FLAGS: dict[str, frozenset[str]] = {
 
 # Flags that apply to a function but only name what it does anyway. `dumps`
 # indents by 2 already, and the ruamel migration guide documents OPT_INDENT_2 as
-# the way to say so. It is valid there, so misuse checks must not reject it, but
-# it changes nothing.
+# the way to say so. It is valid there, so the rules must not reject it, but it
+# changes nothing.
 NAMES_THE_DEFAULT = frozenset({(DUMPS, "INDENT_2")})
 
-# What a function does today with a flag that does not apply to it: nothing, the
-# call succeeds as if the flag were not set. Making misuse raise is a change of
-# this one line, to the exception the misuse should raise.
-INAPPLICABLE_FLAG_ERROR: type[Exception] | None = None
+# What a function raises on a flag that does not apply to it. Every other rule
+# below raises the same.
+INAPPLICABLE_FLAG_ERROR = yamlrocks.YAMLRocksOptionError
 
-# The flag combinations that raise today on a function, whatever else is set.
-RAISING_COMBINATIONS: list[tuple[str, frozenset[str], type[Exception]]] = [
-    (LOADS_ALL, frozenset({"INCLUDES"}), ValueError),
-    (LOADS_ALL, frozenset({"SECRETS"}), ValueError),
-    (LOADS_ALL, frozenset({"ENV_VAR"}), ValueError),
-    (DUMPS, frozenset({"NULL_AS_KEYWORD", "NULL_AS_TILDE"}), ValueError),
-    # A load stores the null style only for a round-trip document, so the
-    # conflict only surfaces there.
-    (LOADS, frozenset({"NULL_AS_KEYWORD", "NULL_AS_TILDE", "ROUND_TRIP"}), ValueError),
-    (
-        LOADS_ALL,
-        frozenset({"NULL_AS_KEYWORD", "NULL_AS_TILDE", "ROUND_TRIP"}),
-        ValueError,
+# Pairs that contradict each other, with the exact message. They raise
+# wherever both flags apply.
+CONFLICTS: dict[frozenset[str], str] = {
+    frozenset({"YAML_1_1", "PYYAML_COMPAT"}): (
+        "OPT_YAML_1_1 and OPT_PYYAML_COMPAT cannot be combined: OPT_PYYAML_COMPAT "
+        "already is a variant of YAML 1.1, so drop OPT_YAML_1_1"
     ),
-]
+    frozenset({"ROUND_TRIP", "ANNOTATED"}): (
+        "OPT_ROUND_TRIP and OPT_ANNOTATED cannot be combined: a load returns a "
+        "round-trip document or annotated values, not both"
+    ),
+    frozenset({"DUPLICATE_KEYS_ERROR", "DUPLICATE_KEYS_WARN"}): (
+        "OPT_DUPLICATE_KEYS_ERROR and OPT_DUPLICATE_KEYS_WARN cannot be combined: "
+        "a repeated key either raises or logs a warning"
+    ),
+    frozenset({"INDENT_2", "INDENT_4"}): (
+        "OPT_INDENT_2 and OPT_INDENT_4 cannot be combined: pick one indent"
+    ),
+    frozenset({"NULL_AS_KEYWORD", "NULL_AS_TILDE"}): (
+        "OPT_NULL_AS_KEYWORD and OPT_NULL_AS_TILDE are mutually exclusive"
+    ),
+}
+
+# Modifiers, with the flag each one modifies. A modifier without it raises.
+MODIFIERS: dict[str, str] = {
+    "ANNOTATE_NUMBERS": "ANNOTATED",
+    "INCLUDE_DIR_RECURSIVE": "INCLUDES",
+    "SECRET_NOT_FOUND_WARN": "SECRETS",
+    "ENV_VAR_NOT_FOUND_WARN": "ENV_VAR",
+}
+
+# Load flags about Python values, which a round-trip document has none of: it
+# keeps tags and keys as written. Next to ROUND_TRIP they raise.
+NOT_FOR_ROUND_TRIP = frozenset({"PASSTHROUGH_TAG", "REJECT_COMPLEX_KEYS"})
+# Write styles a load only stores on a round-trip document, for later edits.
+# On a load without ROUND_TRIP they raise.
+WRITE_STYLE_ON_LOAD = frozenset({"SINGLE_QUOTES", "NULL_AS_KEYWORD", "NULL_AS_TILDE"})
+
+# The rules in the order they are checked. A call that breaks several raises
+# for the first.
+RULES = ("inapplicable", "conflict", "orphan", "mode")
+# What the message of each rule starts with or contains, to tell them apart.
+RULE_PATTERNS = {
+    "inapplicable": r"^{function}\(\) does not take OPT_",
+    "conflict": r"^OPT_\w+ and OPT_\w+ (cannot be combined|are mutually exclusive)",
+    "orphan": r"^OPT_\w+ needs OPT_",
+    "mode": (
+        r"^OPT_\w+.* (does|do) not apply with OPT_ROUND_TRIP"
+        r"|^OPT_\w+.* only (applies|apply) to a load with OPT_ROUND_TRIP"
+    ),
+}
 
 # The flags that pick which load path runs, rather than what the data is.
 PATH_FLAGS = frozenset({"ROUND_TRIP", "ANNOTATED"})
@@ -130,11 +166,6 @@ LOAD_PATHS = {
     "annotated": frozenset({"ANNOTATED"}),
     "round_trip": frozenset({"ROUND_TRIP"}),
 }
-# Flags a load reads that never change the loaded data: they style a later
-# write of a round-trip document.
-WRITE_STYLE_ON_LOAD = frozenset({"SINGLE_QUOTES", "NULL_AS_KEYWORD", "NULL_AS_TILDE"})
-# Flags the round-trip path ignores: it models the source, not Python values.
-IGNORED_BY_ROUND_TRIP = frozenset({"PASSTHROUGH_TAG", "REJECT_COMPLEX_KEYS"})
 
 ENV_NAME = "YAMLROCKS_OPTION_MATRIX"
 MISSING_ENV_NAME = "YAMLROCKS_OPTION_MATRIX_UNSET"
@@ -230,17 +261,90 @@ def inert(function, name):
     return function not in FLAGS[name] or (function, name) in NAMES_THE_DEFAULT
 
 
-def expected_error(function, option):
-    """The exception `function` raises today under `option`, or None."""
-    names = names_in(option)
-    for raising_function, combination, error in RAISING_COMBINATIONS:
-        if raising_function == function and combination <= names:
-            return error
+def listed(items, word):
+    """`items` as a message lists them: `a`, `a or b`, `a, b or c`."""
+    *head, last = items
+    return f"{', '.join(head)} {word} {last}" if head else last
 
-    if INAPPLICABLE_FLAG_ERROR and any(function not in FLAGS[n] for n in names):
-        return INAPPLICABLE_FLAG_ERROR
+
+def broken_rule(function, names):
+    """The first rule the flags in `names` break on `function`, or None."""
+    if any(function not in FLAGS[name] for name in names):
+        return "inapplicable"
+
+    if any(pair <= names for pair in CONFLICTS):
+        return "conflict"
+
+    if any(
+        modifier in names and needed not in names
+        for modifier, needed in MODIFIERS.items()
+    ):
+        return "orphan"
+
+    if function in READ:
+        round_trip = "ROUND_TRIP" in names
+        if round_trip and names & NOT_FOR_ROUND_TRIP:
+            return "mode"
+        if not round_trip and names & WRITE_STYLE_ON_LOAD:
+            return "mode"
 
     return None
+
+
+def expected_error(function, option):
+    """The exception `function` raises under `option`, or None."""
+    return INAPPLICABLE_FLAG_ERROR if broken_rule(function, names_in(option)) else None
+
+
+def rule_pattern(function, option):
+    """The pattern of the message for the first rule `option` breaks on `function`."""
+    rule = broken_rule(function, names_in(option))
+    return RULE_PATTERNS[rule].format(function=function)
+
+
+# The exact message of a mode rule, for one flag.
+NOT_FOR_ROUND_TRIP_MESSAGE = (
+    "OPT_{name} does not apply with OPT_ROUND_TRIP: a round-trip document keeps "
+    "tags and keys as written"
+)
+WRITE_STYLE_ON_LOAD_MESSAGE = (
+    "OPT_{name} only applies to a load with OPT_ROUND_TRIP, where it sets how "
+    "edits are written"
+)
+
+
+def raising_combinations():
+    """The smallest combination breaking each rule but the first, per function, with its exact message."""
+    for function in FUNCTIONS:
+        for pair, message in CONFLICTS.items():
+            if all(function in FLAGS[name] for name in pair):
+                yield function, pair, message
+
+        for modifier, needed in MODIFIERS.items():
+            if function in FLAGS[modifier]:
+                yield (
+                    function,
+                    frozenset({modifier}),
+                    f"OPT_{modifier} needs OPT_{needed}",
+                )
+
+        if function not in READ:
+            continue
+
+        for name in sorted(NOT_FOR_ROUND_TRIP):
+            message = NOT_FOR_ROUND_TRIP_MESSAGE.format(name=name)
+            yield function, frozenset({name, "ROUND_TRIP"}), message
+
+        for name in sorted(WRITE_STYLE_ON_LOAD):
+            message = WRITE_STYLE_ON_LOAD_MESSAGE.format(name=name)
+            yield function, frozenset({name}), message
+
+
+# The flag combinations that raise past the per-function table, with the
+# exact message each gives.
+RAISING_COMBINATIONS: list[tuple[str, frozenset[str], str]] = list(
+    raising_combinations()
+)
 
 
 @pytest.fixture(scope="module")
@@ -363,14 +467,16 @@ def load_data(function, option, config_dir, **inputs):
 def assert_same_data_on_every_path(function, option, config_dir):
     """The plain, annotated and round-trip loads agree on the data under `option`."""
     names = names_in(option)
-    data_names = (names & {n for n in FLAGS if function in FLAGS[n]}) - (
-        PATH_FLAGS | WRITE_STYLE_ON_LOAD
-    )
+    # ANNOTATE_NUMBERS rides along with the annotated path it modifies.
+    path_names = PATH_FLAGS | {"ANNOTATE_NUMBERS"}
+    data_names = names - path_names - WRITE_STYLE_ON_LOAD
     data_option = combine(data_names)
-    round_trip_option = combine(data_names - IGNORED_BY_ROUND_TRIP)
+    round_trip_option = combine(data_names - NOT_FOR_ROUND_TRIP)
 
     plain_data = load_data(function, data_option, config_dir)
-    annotated_option = data_option | bit("ANNOTATED")
+    annotated_option = data_option | combine(
+        {"ANNOTATED"} | names & {"ANNOTATE_NUMBERS"}
+    )
     assert load_data(function, annotated_option, config_dir) == plain_data
 
     round_trip_data = load_data(
@@ -422,17 +528,20 @@ INAPPLICABLE = [
     ids=[f"{function}:{name}" for function, name in INAPPLICABLE],
 )
 def test_inapplicable_flag(function, name, config_dir):
-    """A flag that does not apply to a function does what the spec says (ignored today)."""
-    option = bit(name)
-    error = expected_error(function, option)
-    if error:
-        with pytest.raises(error):
-            call(function, option, config_dir)
-        return
+    """A flag that does not apply to a function raises, naming the functions it applies to."""
+    takers = [f"{taker}()" for taker in FUNCTIONS if taker in FLAGS[name]]
+    message = (
+        f"{function}() does not take OPT_{name}: it only applies to "
+        f"{listed(takers, 'and')}"
+    )
+    # The flags `loads_all` lacks only because it resolves no includes say so.
+    if function == LOADS_ALL and FLAGS[name] == LOADS_ONLY:
+        message += "; use loads() for include resolution"
 
-    observed = observe(function, option, config_dir)
-    assert_returned(observed)
-    assert observed == observe(function, 0, config_dir)
+    with pytest.raises(
+        INAPPLICABLE_FLAG_ERROR, match=f"^{re.escape(message)}{MESSAGE_END}"
+    ):
+        call(function, bit(name), config_dir)
 
 
 # For an applicable flag, the input and the other flags that let it show an
@@ -686,11 +795,6 @@ DATETIME_INTERACTIONS = {
 WRITER_INTERACTIONS: dict[tuple[str, frozenset[str]], Interaction] = {
     **{(DUMPS, pair): result for pair, result in DATETIME_INTERACTIONS.items()},
     **{(TO_JSON, pair): result for pair, result in DATETIME_INTERACTIONS.items()},
-    # Each "wins" below holds for any value, not just the shared one.
-    (TO_JSON, frozenset({"INDENT_2", "INDENT_4"})): wins("INDENT_4"),
-    # Set together, the schema is PyYAML's variant of 1.1: a bare `y` stays
-    # unquoted.
-    (DUMPS, frozenset({"YAML_1_1", "PYYAML_COMPAT"})): wins("PYYAML_COMPAT"),
     (DUMPS, frozenset({"SINGLE_QUOTES", "YAML_1_1"})): both(
         "SINGLE_QUOTES", "YAML_1_1", rb"letter: 'y'"
     ),
@@ -698,9 +802,9 @@ WRITER_INTERACTIONS: dict[tuple[str, frozenset[str]], Interaction] = {
         "SINGLE_QUOTES", "PYYAML_COMPAT", rb"stamp: '2024-01-15'"
     ),
     # Flow style has no block layout to indent, and always writes a null as
-    # `null`. These hold for any `width=` too, except the indent: it sets the
-    # continuation indent of a wrapped flow collection, which
-    # test_indent_sets_the_wrapped_flow_continuation pins.
+    # `null`. Each "wins" holds for any value, and for any `width=` too, except
+    # the indent: it sets the continuation indent of a wrapped flow
+    # collection, which test_indent_sets_the_wrapped_flow_continuation pins.
     (DUMPS, frozenset({"FLOW_STYLE", "INDENT_4"})): wins("FLOW_STYLE"),
     (DUMPS, frozenset({"FLOW_STYLE", "INDENTLESS_SEQUENCES"})): wins("FLOW_STYLE"),
     (DUMPS, frozenset({"FLOW_STYLE", "NULL_AS_KEYWORD"})): wins(
@@ -717,6 +821,7 @@ def test_writer_interactions_name_acting_pairs():
     for function, pair in WRITER_INTERACTIONS:
         assert len(pair) == 2, pair
         assert all(not inert(function, name) for name in pair), (function, pair)
+        assert broken_rule(function, pair) is None, (function, pair)
 
 
 def assert_writer_pair(function, first, second, config_dir):
@@ -1092,8 +1197,10 @@ def test_loads_all_error_flag_reaches_the_second_document(name, path, config_dir
     """An error flag raises on a stream whose first document is clean and second is not."""
     option = combine({name} | LOAD_PATHS[path])
     loaded = load(LOADS_ALL, option, config_dir, DOCUMENT, document_for({name}))
-    if path == "round_trip" and name in IGNORED_BY_ROUND_TRIP:
-        assert loaded.error is None, loaded.error
+    # A round-trip load refuses REJECT_COMPLEX_KEYS before reading anything.
+    error = expected_error(LOADS_ALL, option)
+    if error:
+        assert isinstance(loaded.error, error), loaded.error
         return
 
     assert shows(name, loaded), loaded.error
@@ -1101,19 +1208,9 @@ def test_loads_all_error_flag_reaches_the_second_document(name, path, config_dir
 
 # Read pairs that interact: the flags whose marker shows, when that is not both.
 LOAD_INTERACTIONS: dict[frozenset[str], frozenset[str]] = {
-    # Set together, the schema is PyYAML's variant of 1.1: a bare `y` stays a
-    # string. Upgrading reads with the schema the other flags pick.
-    frozenset({"YAML_1_1", "PYYAML_COMPAT"}): frozenset({"PYYAML_COMPAT"}),
+    # Upgrading reads with the schema the other flags pick: under PyYAML's
+    # variant of 1.1 a bare `y` stays a string.
     frozenset({"UPGRADE_1_1", "PYYAML_COMPAT"}): frozenset({"PYYAML_COMPAT"}),
-    # Round trip wins over annotated, and models the source rather than Python
-    # values, so a tag stays plain and a complex key is no error.
-    frozenset({"ROUND_TRIP", "ANNOTATED"}): frozenset({"ROUND_TRIP"}),
-    frozenset({"ROUND_TRIP", "PASSTHROUGH_TAG"}): frozenset({"ROUND_TRIP"}),
-    frozenset({"ROUND_TRIP", "REJECT_COMPLEX_KEYS"}): frozenset({"ROUND_TRIP"}),
-    # The duplicate key error wins and logs nothing.
-    frozenset({"DUPLICATE_KEYS_ERROR", "DUPLICATE_KEYS_WARN"}): frozenset(
-        {"DUPLICATE_KEYS_ERROR"}
-    ),
 }
 # Read pairs where both markers show but cannot tell the flags apart, so
 # dropping one of them goes unseen by markers. On a plain load upgrading reads
@@ -1131,6 +1228,7 @@ def test_load_interactions_name_acting_pairs():
     for pair in LOAD_INTERACTIONS.keys() | OVERLAPPING_LOAD_PAIRS:
         assert len(pair) == 2, pair
         assert all(acts(LOADS, name, pair) for name in pair), pair
+        assert broken_rule(LOADS, pair) is None, pair
 
 
 @pytest.mark.parametrize("function", [LOADS, LOADS_ALL])
@@ -1204,17 +1302,17 @@ def test_flag_pair(function, first, second, config_dir):
     option = bit(first) | bit(second)
     error = expected_error(function, option)
     if error:
-        with pytest.raises(error):
+        with pytest.raises(error, match=rule_pattern(function, option)):
             call(function, option, config_dir)
         return
 
     assert_returned(observe(function, option, config_dir))
     names = frozenset({first, second})
 
-    # A flag that does nothing here (it does not apply, or it modifies a flag
-    # that is not set) leaves the call exactly as the other flag alone has it,
-    # also on the input that makes the other flag act: same data, same log,
-    # same error.
+    # A flag that does nothing here and still passes the rules (it names the
+    # default, or warns about a schema that is not picked) leaves the call
+    # exactly as the other flag alone has it, also on the input that makes the
+    # other flag act: same data, same log, same error.
     for name, other in ((first, second), (second, first)):
         if not acts(function, name, names):
             inputs = trigger(function, other)
@@ -1234,22 +1332,26 @@ def test_flag_pair(function, first, second, config_dir):
 
 
 @pytest.mark.parametrize(
-    ("function", "combination", "error"),
+    ("function", "combination", "message"),
     RAISING_COMBINATIONS,
     ids=[
         f"{function}:{'|'.join(sorted(c))}" for function, c, _ in RAISING_COMBINATIONS
     ],
 )
-def test_raising_combination(function, combination, error, config_dir):
-    """Each combination that raises today raises its error."""
-    with pytest.raises(error):
+def test_raising_combination(function, combination, message, config_dir):
+    """Each combination that breaks a rule raises with its exact message."""
+    with pytest.raises(
+        yamlrocks.YAMLRocksOptionError, match=f"^{re.escape(message)}{MESSAGE_END}"
+    ):
         call(function, combine(combination), config_dir)
 
 
-def test_null_style_conflict_is_fine_on_to_json(config_dir):
-    """`to_json` has no null style, so the two null flags together do not raise."""
-    option = combine({"NULL_AS_KEYWORD", "NULL_AS_TILDE"})
-    assert observe(TO_JSON, option, config_dir) == observe(TO_JSON, 0, config_dir)
+def test_raising_combinations_cover_every_rule_but_the_first():
+    """The listed combinations break exactly the rule their message is for."""
+    rules = {
+        broken_rule(function, names) for function, names, _ in RAISING_COMBINATIONS
+    }
+    assert rules == set(RULES) - {"inapplicable"}
 
 
 # -- Load interactions ------------------------------------------------------
@@ -1352,87 +1454,111 @@ def test_schema_interaction_on_every_path(
     assert messages == load(combine(names))[1]
 
 
-# -- Today's silent winners -------------------------------------------------
-
-
-@pytest.mark.parametrize("function", [DUMPS, TO_JSON])
-def test_indent_4_wins_over_indent_2(function, config_dir):
-    """With both indent flags set, the output is indented by 4."""
-    both = call(function, combine({"INDENT_2", "INDENT_4"}), config_dir)
-    assert both == call(function, bit("INDENT_4"), config_dir)
-    assert both != call(function, bit("INDENT_2"), config_dir)
-    assert b"\n    " in both
-
-
-def test_round_trip_wins_over_annotated(config_dir):
-    """With both path flags set, `loads` returns a round-trip document."""
-    option = combine({"ROUND_TRIP", "ANNOTATED"})
-    assert isinstance(call(LOADS, option, config_dir), yamlrocks.YAMLRocksDocument)
-    documents = call(LOADS_ALL, option, config_dir)
-    assert all(isinstance(d, yamlrocks.YAMLRocksDocument) for d in documents)
-
-
-@pytest.mark.parametrize("function", [LOADS, LOADS_ALL, DUMPS])
-def test_pyyaml_compat_wins_over_yaml_1_1(function, config_dir):
-    """With both schema flags set, the PyYAML variant wins: a bare `y` is a string."""
-    letter = {"document": "letter: y\n", "value": {"letter": "y"}}
-    both = observe(
-        function, combine({"YAML_1_1", "PYYAML_COMPAT"}), config_dir, **letter
-    )
-    assert both == observe(function, bit("PYYAML_COMPAT"), config_dir, **letter)
-    assert both != observe(function, bit("YAML_1_1"), config_dir, **letter)
-
-
-@pytest.mark.parametrize("function", [LOADS, LOADS_ALL])
-def test_duplicate_keys_error_wins_over_warn(function, config_dir):
-    """With both duplicate key flags set, a duplicate key raises and logs nothing."""
-    option = combine({"DUPLICATE_KEYS_ERROR", "DUPLICATE_KEYS_WARN"})
-    with logged() as messages, pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError):
-        call(function, option, config_dir, document=DUPLICATE_KEYS)
-    assert not messages
-
-
-# A modifier, the flag it modifies, and an input it would change with that flag.
-ORPHANS = [
-    ("ANNOTATE_NUMBERS", "ANNOTATED", NUMBERS),
-    ("INCLUDE_DIR_RECURSIVE", "INCLUDES", DOCUMENT),
-    ("SECRET_NOT_FOUND_WARN", "SECRETS", MISSING_SECRET),
-    ("ENV_VAR_NOT_FOUND_WARN", "ENV_VAR", MISSING_ENV),
-]
+# -- The rules, one at a time -----------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("modifier", "_needs", "document"),
-    ORPHANS,
-    ids=[f"{modifier}_without_{needs}" for modifier, needs, _ in ORPHANS],
+    ("first", "second", "expected"),
+    [
+        # Every inapplicable flag is named, each with where it does apply.
+        (
+            LOADS,
+            {"SORT_KEYS", "FLOW_STYLE"},
+            "loads() does not take OPT_FLOW_STYLE or OPT_SORT_KEYS: OPT_FLOW_STYLE "
+            "only applies to dumps(); OPT_SORT_KEYS only applies to dumps() and "
+            "to_json()",
+        ),
+        (
+            LOADS_ALL,
+            {"INCLUDES", "SECRETS"},
+            "loads_all() does not take OPT_INCLUDES or OPT_SECRETS: OPT_INCLUDES "
+            "only applies to loads(); OPT_SECRETS only applies to loads(); use "
+            "loads() for include resolution",
+        ),
+        # Every conflicting pair is named.
+        (
+            LOADS,
+            {"ROUND_TRIP", "ANNOTATED", "DUPLICATE_KEYS_ERROR", "DUPLICATE_KEYS_WARN"},
+            CONFLICTS[frozenset({"ROUND_TRIP", "ANNOTATED"})]
+            + "; "
+            + CONFLICTS[frozenset({"DUPLICATE_KEYS_ERROR", "DUPLICATE_KEYS_WARN"})],
+        ),
+        # Every orphan is named.
+        (
+            LOADS,
+            {"SECRET_NOT_FOUND_WARN", "ENV_VAR_NOT_FOUND_WARN"},
+            "OPT_SECRET_NOT_FOUND_WARN needs OPT_SECRETS; "
+            "OPT_ENV_VAR_NOT_FOUND_WARN needs OPT_ENV_VAR",
+        ),
+        # Every flag a mode leaves with nothing to do is named.
+        (
+            LOADS,
+            {"ROUND_TRIP", "PASSTHROUGH_TAG", "REJECT_COMPLEX_KEYS"},
+            "OPT_PASSTHROUGH_TAG and OPT_REJECT_COMPLEX_KEYS do not apply with "
+            "OPT_ROUND_TRIP: a round-trip document keeps tags and keys as written",
+        ),
+        (
+            LOADS_ALL,
+            {"SINGLE_QUOTES", "NULL_AS_TILDE"},
+            "OPT_SINGLE_QUOTES and OPT_NULL_AS_TILDE only apply to a load with "
+            "OPT_ROUND_TRIP, where they set how edits are written",
+        ),
+    ],
+    ids=[
+        "inapplicable",
+        "inapplicable-includes",
+        "conflicts",
+        "orphans",
+        "round-trip",
+        "write-styles",
+    ],
 )
-def test_orphan_modifier_changes_nothing(modifier, _needs, document, config_dir):
-    """A modifier without the flag it modifies leaves the load as it was."""
-    for function in (LOADS, LOADS_ALL):
-        observed = observe(function, bit(modifier), config_dir, document=document)
-        assert_returned(observed)
-        assert observed == observe(function, 0, config_dir, document=document)
+def test_message_names_every_offender(first, second, expected, config_dir):
+    """A message names every flag that breaks the rule, not only the first."""
+    with pytest.raises(
+        yamlrocks.YAMLRocksOptionError, match=f"^{re.escape(expected)}{MESSAGE_END}"
+    ):
+        call(first, combine(second), config_dir)
 
 
-@pytest.mark.parametrize("name", sorted(IGNORED_BY_ROUND_TRIP))
-@pytest.mark.parametrize("function", [LOADS, LOADS_ALL])
-def test_round_trip_ignores_python_value_flags(function, name, config_dir):
-    """Under ROUND_TRIP, PASSTHROUGH_TAG and REJECT_COMPLEX_KEYS change nothing."""
-    document = f"{COMPLEX_KEY}tagged: !custom thing\n"
-    round_trip = bit("ROUND_TRIP")
-    observed = observe(function, round_trip | bit(name), config_dir, document=document)
-    assert_returned(observed)
-    assert observed == observe(function, round_trip, config_dir, document=document)
+@pytest.mark.parametrize(
+    ("function", "names", "rule"),
+    [
+        # Inapplicable before a conflict: neither indent flag is for loads.
+        (LOADS, {"INDENT_2", "INDENT_4"}, "inapplicable"),
+        # A conflict before an orphan.
+        (LOADS, {"ROUND_TRIP", "ANNOTATED", "INCLUDE_DIR_RECURSIVE"}, "conflict"),
+        # An orphan before a mode rule.
+        (LOADS, {"ROUND_TRIP", "ANNOTATE_NUMBERS", "PASSTHROUGH_TAG"}, "orphan"),
+        # A conflict before a mode rule, though only round trip makes one.
+        (LOADS, {"NULL_AS_KEYWORD", "NULL_AS_TILDE"}, "conflict"),
+    ],
+    ids=[
+        "inapplicable-first",
+        "conflict-before-orphan",
+        "orphan-before-mode",
+        "conflict-before-mode",
+    ],
+)
+def test_rules_are_checked_in_order(function, names, rule, config_dir):
+    """A call breaking several rules raises for the first one, in a fixed order."""
+    option = combine(names)
+    assert broken_rule(function, names) == rule
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksOptionError, match=rule_pattern(function, option)
+    ):
+        call(function, option, config_dir)
 
 
-@pytest.mark.parametrize("name", sorted(WRITE_STYLE_ON_LOAD))
-@pytest.mark.parametrize("function", [LOADS, LOADS_ALL])
-def test_write_style_changes_nothing_without_round_trip(function, name, config_dir):
-    """Without ROUND_TRIP, SINGLE_QUOTES and the null flags change nothing on a load."""
-    for path in (0, bit("ANNOTATED")):
-        observed = observe(function, path | bit(name), config_dir)
-        assert_returned(observed)
-        assert observed == observe(function, path, config_dir)
+@pytest.mark.parametrize("function", FUNCTIONS)
+def test_unknown_bits_are_checked_before_the_rules(function, config_dir):
+    """An unknown bit raises its own error, whatever rule the known flags break."""
+    option = 1 << 63 | combine({"INDENT_2", "INDENT_4", "ROUND_TRIP"})
+    with pytest.raises(
+        yamlrocks.YAMLRocksOptionError, match=unknown_bits_message(option)
+    ):
+        call(function, option, config_dir)
 
 
 @pytest.mark.parametrize(
@@ -1442,17 +1568,105 @@ def test_write_style_changes_nothing_without_round_trip(function, name, config_d
     ids=[*FLAGS, "NULL_AS_KEYWORD|NULL_AS_TILDE"],
 )
 @pytest.mark.parametrize("edited", [False, True], ids=["unmodified", "edited"])
-def test_dumps_of_round_trip_document_ignores_every_flag(edited, names, config_dir):
-    """`dumps` writes a round-trip document from its own layout, whatever the option."""
+def test_dumps_of_round_trip_document_rejects_every_flag(edited, names, config_dir):
+    """`dumps` writes a round-trip document from its own layout, so any flag raises."""
     document = yamlrocks.loads(DOCUMENT, option=yamlrocks.OPT_ROUND_TRIP)
     # An unmodified document is written from its cached source; an edited one
-    # goes through the emitter, where an option could reach the output.
+    # goes through the emitter. Neither takes a flag.
     if edited:
         document["edited"] = EDIT
         document["quoted"] = "c: d"
-
     expected = yamlrocks.dumps(document)
-    assert yamlrocks.dumps(document, option=combine(names)) == expected
+
+    option = combine(names)
+    # The rules of `dumps` itself come first; a flag that passes them still
+    # has nothing to do on a document.
+    if broken_rule(DUMPS, names):
+        pattern = rule_pattern(DUMPS, option)
+    else:
+        flags = listed([f"OPT_{name}" for name in FLAGS if name in names], "or")
+        pattern = re.escape(
+            f"dumps() does not take {flags} for a YAMLRocksDocument: it writes "
+            "the document's own layout"
+        )
+        pattern = f"^{pattern}{MESSAGE_END}"
+
+    with pytest.raises(yamlrocks.YAMLRocksOptionError, match=pattern):
+        yamlrocks.dumps(document, option=option)
+
+    assert yamlrocks.dumps(document, option=0) == expected
+    assert yamlrocks.dumps(document, option=None) == expected
+
+
+# Each emit argument `dumps` takes besides `option`, with a value for it.
+EMIT_ARGUMENTS = {
+    "width": 20,
+    "serializers": {Point: lambda point: [point.x, point.y]},
+    "default": fallback,
+    "represent": lambda value: None,
+}
+
+
+def document_message(function, names):
+    """The exact message for emit arguments given next to a round-trip document."""
+    return (
+        f"^{re.escape(function)} does not take {listed(names, 'or')} for a "
+        "YAMLRocksDocument: "
+        f"it writes the document's own layout{MESSAGE_END}"
+    )
+
+
+@pytest.mark.parametrize(
+    "names",
+    [[name] for name in EMIT_ARGUMENTS] + [list(EMIT_ARGUMENTS)],
+    ids=[*EMIT_ARGUMENTS, "all"],
+)
+def test_dumps_of_round_trip_document_rejects_emit_arguments(names):
+    """Any emit argument next to a round-trip document is a TypeError naming each one."""
+    document = yamlrocks.loads(DOCUMENT, option=yamlrocks.OPT_ROUND_TRIP)
+    arguments = {name: EMIT_ARGUMENTS[name] for name in names}
+
+    with pytest.raises(TypeError, match=document_message("dumps()", names)):
+        yamlrocks.dumps(document, **arguments)
+
+
+def test_dumps_of_round_trip_document_reports_a_flag_before_an_argument():
+    """With a flag and an emit argument both given, the flag's option error wins."""
+    document = yamlrocks.loads(DOCUMENT, option=yamlrocks.OPT_ROUND_TRIP)
+    with pytest.raises(yamlrocks.YAMLRocksOptionError):
+        yamlrocks.dumps(document, option=yamlrocks.OPT_SORT_KEYS, width=20)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [{"option": yamlrocks.OPT_SORT_KEYS}, {"width": 20}],
+    ids=["flag", "argument"],
+)
+def test_dump_of_round_trip_document_to_a_target_goes_through_dumps(arguments):
+    """`dump(doc, target)` raises as `dumps(doc)` does, and writes nothing."""
+    document = yamlrocks.loads(DOCUMENT, option=yamlrocks.OPT_ROUND_TRIP)
+    target = io.BytesIO()
+    with pytest.raises(
+        (yamlrocks.YAMLRocksOptionError, TypeError), match=r"^dumps\(\)"
+    ):
+        yamlrocks.dump(document, target, **arguments)
+    assert target.getvalue() == b""
+
+
+def test_dump_without_a_target_checks_the_option_first():
+    """`dump(obj)` of anything but a document checks the option before it asks for a target."""
+    with pytest.raises(
+        yamlrocks.YAMLRocksOptionError, match=r"^dumps\(\) does not take"
+    ):
+        yamlrocks.dump({"a": 1}, option=yamlrocks.OPT_ROUND_TRIP)
+    with pytest.raises(TypeError, match="requires a target"):
+        yamlrocks.dump({"a": 1})
+
+
+def test_check_option_names_a_function_it_knows():
+    """The wrappers' option check refuses a function name it does not know."""
+    with pytest.raises(ValueError, match="unknown function"):
+        yamlrocks._check_option(0, "dump")
 
 
 # -- Values that are not a set of known flags -------------------------------
@@ -1599,13 +1813,24 @@ def test_dumps_of_round_trip_document_checks_the_option(option):
 BAD_INPUT = {LOADS: object(), LOADS_ALL: object(), DUMPS: object(), TO_JSON: object()}
 
 
+# Per function, a flag it does not take.
+MISUSED_FLAG = {
+    LOADS: "SORT_KEYS",
+    LOADS_ALL: "INCLUDES",
+    DUMPS: "ROUND_TRIP",
+    TO_JSON: "FLOW_STYLE",
+}
+
+
+@pytest.mark.parametrize("misuse", ["unknown-bit", "rule"])
 @pytest.mark.parametrize("function", FUNCTIONS)
-def test_option_is_checked_before_the_input(function, config_dir):
-    """An invalid option raises before an input that would raise itself is looked at."""
+def test_option_is_checked_before_the_input(function, misuse, config_dir):
+    """An invalid option, or one breaking a rule, raises before an input that would raise itself is looked at."""
     bad = BAD_INPUT[function]
     entry = getattr(yamlrocks, function)
+    option = 1 << 63 if misuse == "unknown-bit" else bit(MISUSED_FLAG[function])
     with pytest.raises(yamlrocks.YAMLRocksOptionError):
-        entry(bad, option=1 << 63)
+        entry(bad, option=option)
 
 
 WRAPPERS = {
@@ -1639,6 +1864,38 @@ def test_wrappers_pass_the_option_check_through(wrapper, tmp_path):
         wrapper(path, 1 << 63)
     with pytest.raises(TypeError):
         wrapper(path, True)
+    # A flag no load takes next to one no dump takes breaks a rule on each.
+    with pytest.raises(yamlrocks.YAMLRocksOptionError, match="does not take"):
+        wrapper(path, yamlrocks.OPT_SORT_KEYS | yamlrocks.OPT_ROUND_TRIP)
+
+
+# Each file loader, with the core function whose message it repeats.
+LOADER_CORE = {"load": LOADS, "load_all": LOADS_ALL}
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        {"SORT_KEYS"},
+        {"ROUND_TRIP", "ANNOTATED"},
+        {"ANNOTATE_NUMBERS"},
+        {"SINGLE_QUOTES"},
+    ],
+    ids=["inapplicable", "conflict", "orphan", "mode"],
+)
+@pytest.mark.parametrize("loader", LOADER_CORE, ids=LOADER_CORE.keys())
+def test_file_loaders_raise_the_core_message(loader, names, tmp_path):
+    """`load` and `load_all` break a rule with the message `loads` and `loads_all` give."""
+    path = tmp_path / "data.yaml"
+    path.write_text("a: 1\n")
+    option = combine(names)
+
+    with pytest.raises(yamlrocks.YAMLRocksOptionError) as core:
+        getattr(yamlrocks, LOADER_CORE[loader])("a: 1\n", option=option)
+    with pytest.raises(yamlrocks.YAMLRocksOptionError) as wrapped:
+        getattr(yamlrocks, loader)(path, option=option)
+
+    assert str(wrapped.value) == str(core.value)
 
 
 SAVE_IN_PLACE = {
@@ -1670,8 +1927,52 @@ def test_saving_a_document_in_place_checks_the_option(save, option, error, tmp_p
         save(document, option)
     assert path.read_text() == "a: 1\n"
 
-    save(document, yamlrocks.OPT_SORT_KEYS)
+    save(document, None)
     assert path.read_text() == "a: 2\n"
+
+
+SAVE_IN_PLACE_WITH = {
+    "dump": lambda document, **arguments: yamlrocks.dump(document, **arguments),
+    "async_dump": lambda document, **arguments: asyncio.run(
+        yamlrocks.async_dump(document, **arguments)
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [{"option": yamlrocks.OPT_SORT_KEYS}, {"option": yamlrocks.OPT_ROUND_TRIP}]
+    + [{name: value} for name, value in EMIT_ARGUMENTS.items()]
+    + [dict(EMIT_ARGUMENTS)],
+    ids=["flag", "load-flag", *EMIT_ARGUMENTS, "all-arguments"],
+)
+@pytest.mark.parametrize(
+    "save", SAVE_IN_PLACE_WITH.values(), ids=SAVE_IN_PLACE_WITH.keys()
+)
+def test_saving_a_document_in_place_rejects_flags_and_arguments(
+    save, arguments, tmp_path
+):
+    """`dump(doc)` without a target raises on any flag or emit argument, and writes nothing."""
+    path = tmp_path / "data.yaml"
+    path.write_text("a: 1\n")
+    document = yamlrocks.load(path, option=yamlrocks.OPT_ROUND_TRIP)
+    document["a"] = 2
+
+    option = arguments.get("option")
+    names = [name for name in EMIT_ARGUMENTS if name in arguments]
+    if option:
+        flags = listed([f"OPT_{name}" for name in FLAGS if option & bit(name)], "or")
+        expected = yamlrocks.YAMLRocksOptionError
+        message = (
+            f"^dump\\(\\) does not take {flags} for a YAMLRocksDocument: it writes "
+            f"the document's own layout{MESSAGE_END}"
+        )
+    else:
+        expected, message = TypeError, document_message("dump()", names)
+
+    with pytest.raises(expected, match=message):
+        save(document, **arguments)
+    assert path.read_text() == "a: 1\n"
 
 
 class HostileInt(int):

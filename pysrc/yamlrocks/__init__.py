@@ -52,6 +52,7 @@ from yamlrocks._yamlrocks import (
     YAMLRocksSequence,
     YAMLRocksTag,
     YAMLRocksTreeNode,
+    _check_document_save,
     _check_option,
     dump_includes,
     dump_includes_map,
@@ -462,9 +463,10 @@ def load(
     and ``include_dir`` is not given, includes resolve relative to the file's
     own directory: the natural behavior for a split configuration.
     """
-    # An invalid `option` raises before the source is opened or read. The
-    # checked int is what goes on, so an int-like is asked its value once.
-    option = _check_option(option)
+    # An invalid `option` raises before the source is opened or read, with the
+    # same message `loads` would give. The checked int is what goes on, so an
+    # int-like is asked its value once.
+    option = _check_option(option, "loads")
 
     data, directory = _read_source(source)
     if include_dir is None and (option or 0) & OPT_INCLUDES and directory is not None:
@@ -501,9 +503,10 @@ def load_all(
     tags: dict[str, Callable[[Any], Any]] | None = None,
 ) -> list[Any]:
     """Parse every document into a list; OPT_ROUND_TRIP returns document objects."""
-    # An invalid `option` raises before the source is opened or read. The
-    # checked int is what goes on, so an int-like is asked its value once.
-    option = _check_option(option)
+    # An invalid `option` raises before the source is opened or read, with the
+    # same message `loads_all` would give. The checked int is what goes on, so
+    # an int-like is asked its value once.
+    option = _check_option(option, "loads_all")
 
     data, _ = _read_source(source)
     origin = None if hasattr(source, "read") else os.fspath(source)
@@ -578,13 +581,23 @@ def dump(
     """
     if target is None:
         # Saving a document in place never reaches `dumps`, which is what
-        # checks `option`. An invalid value raises here as well, before any
-        # file is written.
-        _check_option(option)
-
+        # checks the arguments. They raise here as well, before any file is
+        # written: the save writes the document's own layout, so no flag or
+        # emit argument applies to it.
         if isinstance(obj, YAMLRocksDocument):
+            given = {
+                "width": width,
+                "serializers": serializers,
+                "default": default,
+                "represent": represent,
+            }
+            _check_document_save(
+                option, [name for name, value in given.items() if value is not None]
+            )
             obj.save()
             return
+
+        _check_option(option, "dumps")
         raise TypeError(
             "dump() requires a target unless given a YAMLRocksDocument from load()"
         )

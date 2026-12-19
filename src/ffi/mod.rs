@@ -27,7 +27,7 @@ use convert::{
     value_to_python_with, EncodeCtx, TagPolicy,
 };
 pub(crate) use convert::{int_literal, py_int_from_literal};
-use options::{DumpOptions, DuplicateKeys, LoadOptions, OptionBits};
+use options::{DumpOptions, DuplicateKeys, Entry, LoadOptions, OptionBits};
 pub(crate) use represent::{descriptor_tag, parse_style, scalar_node, style_lossiness};
 pub use represent::{YAMLRocksMapping, YAMLRocksScalar, YAMLRocksSequence};
 pub use types::{YAMLRocksAnnotatedDict, YAMLRocksAnnotatedList, YAMLRocksTag};
@@ -187,7 +187,7 @@ pub const OPT_PASSTHROUGH_TAG: u64 = 1 << 13;
 pub const OPT_DUPLICATE_KEYS_ERROR: u64 = 1 << 14;
 /// Log a non-fatal diagnostic (on the `yamlrocks` logger) for every duplicate
 /// mapping key, while still keeping the last value. The non-fatal counterpart to
-/// `OPT_DUPLICATE_KEYS_ERROR`; ignored when that fatal flag is also set.
+/// `OPT_DUPLICATE_KEYS_ERROR`, and setting both raises.
 pub const OPT_DUPLICATE_KEYS_WARN: u64 = 1 << 15;
 /// Reject a collection (mapping or sequence) used as a mapping key, raising
 /// `YAMLRocksComplexKeyError` instead of converting it to a hashable Python value
@@ -335,9 +335,11 @@ pub fn loads(
     // applied below when provided). It is either a schema `dict` or the string
     // `"auto"`, in which case the in-file `# yaml-language-server: $schema=...`
     // directive is detected and resolved via `schema_resolver`.
+    // The flag rules run before the input is read, so a rejected option never
+    // costs a parse (or a file read).
+    let options = LoadOptions::from_option(option, Entry::Loads)?;
     let input = extract_input(data)?;
     let schema = resolve_schema_arg(py, &input, schema.as_ref(), schema_resolver.as_ref())?;
-    let options = LoadOptions::from_option(option);
     let registry = bind_registry(py, tags.as_ref())?;
     // How to handle an undefined `!secret`/`!env_var` (default: raise).
     let source = LoadSource {
@@ -441,15 +443,8 @@ pub fn loads_all(
     tag_handler: Option<Py<PyAny>>,
     tags: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    let options = LoadOptions::from_option(option, Entry::LoadsAll)?;
     let input = extract_input(data)?;
-    let options = LoadOptions::from_option(option);
-    // Includes and external config resolution still require `loads()`.
-    if options.resolve_tags.any() {
-        return Err(PyValueError::new_err(
-            "loads_all() does not support OPT_INCLUDES, OPT_SECRETS, or OPT_ENV_VAR; \
-             use loads() for include resolution",
-        ));
-    }
     // A `%YAML` directive overrides the schema the options select (see
     // `loads`), but only for the one document it opens, so every reader below
     // picks the schema document by document. A document without a directive
@@ -482,7 +477,7 @@ pub fn loads_all(
             }
             let doc = YAMLRocksDocument::new(nodes)
                 .with_source(source, source_start)
-                .with_null_style(options.null_style()?)
+                .with_null_style(options.null_style)
                 .with_double_quotes(options.double_quotes)
                 .with_upgraded(options.upgrade)
                 .with_schema(if options.upgrade {
@@ -632,12 +627,23 @@ pub fn dumps(
     width: Option<usize>,
     represent: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    // A round-trip document re-emits from its own preserved layout, so the
-    // emit-shaping arguments (option, width, serializers, default, represent)
-    // do not apply here and are intentionally ignored; round-trip styles win.
-    // An invalid `option` value has already been rejected, as everywhere: the
-    // argument is checked as it is extracted.
+    let options = DumpOptions::from_option(option, Entry::Dumps)?;
+
+    // A round-trip document re-emits from its own preserved layout, so none of
+    // the emit-shaping arguments apply to it. Passing one is a mistake worth
+    // hearing about, not something to drop on the floor.
     if let Ok(doc) = obj.cast::<YAMLRocksDocument>() {
+        let given: Vec<&str> = [
+            ("width", width.is_some()),
+            ("serializers", serializers.is_some()),
+            ("default", default.is_some()),
+            ("represent", represent.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, given)| given.then_some(name))
+        .collect();
+        options::check_document_dump("dumps()", option, &given)?;
+
         return read_document(doc)?.to_yaml(py);
     }
 
@@ -656,7 +662,6 @@ pub fn dumps(
     // below, built once so a new encode option cannot be wired into one and
     // silently missed in the other (which would break the deferred byte-for-byte
     // parity between the two).
-    let options = DumpOptions::from_option(option);
     let ctx = options.encode_ctx(default.as_ref(), serializers.as_ref());
 
     // A `represent` callback shapes how the host's own objects emit, including
@@ -665,7 +670,7 @@ pub fn dumps(
     // speaks per-node style/tag/flow; the fast `Value` emitter does not. See
     // ADR-021.
     if let Some(represent) = represent {
-        let null_style = options.null_style()?;
+        let null_style = options.null_style;
         let mut node = represent::represent_to_node(py, obj, represent.bind(py), ctx, &options)?;
         // The `---` start marker rides on the root node; the `...` end marker is
         // appended by the emitter.
@@ -681,7 +686,7 @@ pub fn dumps(
     }
 
     // Best-effort line wrapping; 0 (the default) leaves lines unwrapped.
-    let emit_options = options.emit_options(options.null_style()?, width.unwrap_or(0));
+    let emit_options = options.emit_options(width.unwrap_or(0));
     let value = python_to_value(py, obj, ctx)?;
     // Emission is pure Rust over an owned value tree, so release the GIL for it;
     // this is what makes `async_dumps` non-blocking on the event loop.
@@ -703,7 +708,7 @@ pub fn to_json(
     default: Option<Py<PyAny>>,
     option: Option<OptionBits>,
 ) -> PyResult<Py<PyAny>> {
-    let options = DumpOptions::from_option(option);
+    let options = DumpOptions::from_option(option, Entry::ToJson)?;
 
     // An empty round-trip document (no nodes) projects to `null`, matching the
     // fast path where empty input loads as `None`.
@@ -774,13 +779,34 @@ pub fn dump_includes_map(py: Python<'_>, doc: &YAMLRocksDocument) -> PyResult<Py
 
 /// Check an `option` argument and return it as a plain int (`None` stays
 /// `None`). For a Python wrapper that must reject an invalid value before it
-/// reaches a function that reads it (`load` before it reads its source,
-/// `dump` saving a document in place). The wrapper passes the returned int
-/// on, so an int-like is asked for its value once.
+/// reaches a function that reads it (`load` before it reads its source). The
+/// wrapper passes the returned int on, so an int-like is asked for its value
+/// once.
+///
+/// `function` names the function the option is for (`"loads"`, `"loads_all"`,
+/// `"dumps"` or `"to_json"`), so the flag rules it will apply run here too,
+/// with the same messages.
 #[pyfunction]
-#[pyo3(name = "_check_option", signature = (option, /))]
-pub fn check_option(option: Option<OptionBits>) -> Option<u64> {
-    option.map(OptionBits::bits)
+#[pyo3(name = "_check_option", signature = (option, function=None, /))]
+pub fn check_option(option: Option<OptionBits>, function: Option<&str>) -> PyResult<Option<u64>> {
+    if let Some(function) = function {
+        options::check_rules(
+            option.map_or(0, OptionBits::bits),
+            Entry::from_name(function)?,
+        )?;
+    }
+
+    Ok(option.map(OptionBits::bits))
+}
+
+/// Check what `dump(doc)` was given before it saves a round-trip document in
+/// place. That writes the document's own layout, so an option flag or any
+/// emit argument (named in `arguments`) raises, as it does for `dumps(doc)`.
+#[pyfunction]
+#[pyo3(name = "_check_document_save", signature = (option, arguments, /))]
+pub fn check_document_save(option: Option<OptionBits>, arguments: Vec<String>) -> PyResult<()> {
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    options::check_document_dump("dump()", option, &arguments)
 }
 
 /// Private test hook: `dumps(doc)` for a round-trip document, but rendered
@@ -1194,8 +1220,7 @@ fn loads_roundtrip(
     source: LoadSource<'_>,
     schema: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    // Both null flags set is an error before anything is read.
-    let null_style = options.null_style()?;
+    let null_style = options.null_style;
     let options_schema = options.schema;
     let upgrade = options.upgrade;
     let tags = options.resolve_tags;

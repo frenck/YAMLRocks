@@ -152,8 +152,11 @@ yamlrocks.dumps(
 ```
 
 :::note[Combining options]
-Flags compose freely with `|`, and any flag that does not apply to a given call
-is simply ignored:
+Flags compose with `|`. A flag `dumps` does not take, such as `OPT_ROUND_TRIP`,
+raises `YAMLRocksOptionError` instead of being ignored, and so does a pair that
+contradicts itself, such as `OPT_INDENT_2 | OPT_INDENT_4`. The
+[options reference](/reference/options/#where-each-flag-applies) lists where
+each flag applies and which combinations raise.
 
 ```python
 import yamlrocks

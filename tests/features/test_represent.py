@@ -1164,12 +1164,12 @@ def test_named_tag_handle_descriptor_is_rejected():
         yamlrocks.dumps(yamlrocks.YAMLRocksTag("!h!x", "x"), represent=lambda _: None)
 
 
-def test_document_dump_ignores_represent():
-    """Dumping a round-trip document re-emits its preserved layout; `represent` (like the other emit-shaping arguments) is ignored."""
+def test_document_dump_rejects_represent():
+    """Dumping a round-trip document re-emits its preserved layout, so `represent` (like the other emit-shaping arguments) raises and is never called."""
     doc = yamlrocks.loads(b"a: 1\n", option=yamlrocks.OPT_ROUND_TRIP)
     calls: list = []
-    out = yamlrocks.dumps(doc, represent=lambda v: calls.append(v))
-    assert out == b"a: 1\n"
+    with pytest.raises(TypeError, match="does not take represent"):
+        yamlrocks.dumps(doc, represent=lambda v: calls.append(v))
     assert calls == []
 
 

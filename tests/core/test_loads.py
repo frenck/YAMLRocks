@@ -191,6 +191,11 @@ def test_empty_indentless_sequence_entry_before_a_sibling_key():
     assert yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP).to_yaml() == src
 
 
+def round_trip_option(option: int) -> int:
+    """``option`` for a round-trip load, without the annotated flag it cannot take."""
+    return yamlrocks.OPT_ROUND_TRIP | (option & ~yamlrocks.OPT_ANNOTATED)
+
+
 @pytest.mark.parametrize(
     ("src", "expected"),
     [
@@ -251,7 +256,9 @@ def test_empty_indentless_sequence_entry_before_an_empty_key(
     """A bare `-` right before an empty key `: v` stays a null item of its own."""
     assert yamlrocks.loads(src, option=option) == expected
 
-    doc = yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP | option)
+    # A round-trip load returns a document, never annotated values, so the
+    # two cannot be combined: the annotated case reads it as the fast one does.
+    doc = yamlrocks.loads(src, option=round_trip_option(option))
     assert doc.to_dict() == expected
     assert doc.to_yaml() == src.encode()
 
@@ -273,7 +280,9 @@ def test_indentless_sequence_as_explicit_key(option: int) -> None:
 
     assert yamlrocks.loads(src, option=option) == expected
 
-    doc = yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP | option)
+    # A round-trip load returns a document, never annotated values, so the
+    # two cannot be combined: the annotated case reads it as the fast one does.
+    doc = yamlrocks.loads(src, option=round_trip_option(option))
     assert doc.to_dict() == expected
     assert doc.to_yaml() == src.encode()
     # `to_yaml()` answers an unmodified document from its source, so render

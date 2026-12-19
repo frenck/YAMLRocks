@@ -618,13 +618,14 @@ def test_verbatim_core_tag_reads_like_its_shorthand(name, content, option):
     expected = yamlrocks.loads(shorthand, option=option)
 
     assert yamlrocks.loads(verbatim, option=option) == expected
-    doc = yamlrocks.loads(verbatim, option=yamlrocks.OPT_ROUND_TRIP | option)
-    assert (
-        doc.to_dict()
-        == yamlrocks.loads(
-            shorthand, option=yamlrocks.OPT_ROUND_TRIP | option
-        ).to_dict()
+
+    # A round-trip load takes neither passthrough nor annotated values, so
+    # those cases read it as the default one does.
+    round_trip = yamlrocks.OPT_ROUND_TRIP | (
+        option & ~(yamlrocks.OPT_PASSTHROUGH_TAG | yamlrocks.OPT_ANNOTATED)
     )
+    doc = yamlrocks.loads(verbatim, option=round_trip)
+    assert doc.to_dict() == yamlrocks.loads(shorthand, option=round_trip).to_dict()
 
 
 def test_verbatim_int_resolves_and_skips_the_tag_handler():

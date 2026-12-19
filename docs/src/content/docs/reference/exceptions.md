@@ -14,7 +14,7 @@ which also subclasses a familiar builtin so existing handlers keep working:
 - **`YAMLRocksEncodeError`** (also a `TypeError`) for anything that goes wrong
   while _writing_ it.
 - **`YAMLRocksOptionError`** (also a `ValueError`) for an `option` value that
-  is no combination of `OPT_*` flags.
+  is no combination of `OPT_*` flags, or one the call cannot honor.
 
 ```text
 YAMLRocksError                          .message, .file, .line, .column
@@ -137,10 +137,12 @@ and the like. See [dumping](/guides/dumping/) for the full type table.
 ## Option errors
 
 `YAMLRocksOptionError` (a `ValueError`) is raised by every function that takes
-`option` when the value is no combination of `OPT_*` flags: it sets a bit no
-flag uses (a typo, or a flag from a newer version), or it is negative or does
-not fit in 64 bits. The message names the bits no flag uses, in hex. It is
-raised before anything else is read, so the input is never looked at:
+`option`, before anything else is read, so the input is never looked at. It
+covers two kinds of mistake.
+
+The value is no combination of `OPT_*` flags: it sets a bit no flag uses (a
+typo, or a flag from a newer version), or it is negative or does not fit in 64
+bits. The message names the bits no flag uses, in hex:
 
 <!-- verify: raises YAMLRocksOptionError -->
 
@@ -152,6 +154,25 @@ try:
 except yamlrocks.YAMLRocksOptionError as exc:
     print(exc)
     # option 0x10000000000 sets bits no OPT_* flag uses: 0x10000000000
+    raise
+```
+
+The flags are real, but the call cannot honor them: a flag the function does
+not take, two flags that contradict each other, a modifier without the flag it
+modifies, or a load flag the chosen result has no use for. The
+[options reference](/reference/options/#combining-flags) lists every rule. The
+message names each flag that broke the rule:
+
+<!-- verify: raises YAMLRocksOptionError -->
+
+```python
+import yamlrocks
+
+try:
+    yamlrocks.loads("key: value", option=yamlrocks.OPT_ANNOTATE_NUMBERS)
+except yamlrocks.YAMLRocksOptionError as exc:
+    print(exc)
+    # OPT_ANNOTATE_NUMBERS needs OPT_ANNOTATED
     raise
 ```
 

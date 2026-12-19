@@ -462,6 +462,9 @@ def load(
     and ``include_dir`` is not given, includes resolve relative to the file's
     own directory: the natural behavior for a split configuration.
     """
+    # An invalid `option` raises before the source is opened or read.
+    _check_option(option)
+
     data, directory = _read_source(source)
     if include_dir is None and (option or 0) & OPT_INCLUDES and directory is not None:
         include_dir = directory
@@ -497,6 +500,9 @@ def load_all(
     tags: dict[str, Callable[[Any], Any]] | None = None,
 ) -> list[Any]:
     """Parse every document into a list; OPT_ROUND_TRIP returns document objects."""
+    # An invalid `option` raises before the source is opened or read.
+    _check_option(option)
+
     data, _ = _read_source(source)
     origin = None if hasattr(source, "read") else os.fspath(source)
     with _origin(origin):

@@ -22,6 +22,7 @@ import dataclasses
 import datetime as dt
 import enum
 import functools
+import io
 import itertools
 import operator
 import re
@@ -1670,6 +1671,39 @@ def test_saving_a_document_in_place_checks_the_option(save, option, error, tmp_p
 
     save(document, yamlrocks.OPT_SORT_KEYS)
     assert path.read_text() == "a: 2\n"
+
+
+FILE_LOADERS = {
+    "load": lambda source, option: yamlrocks.load(source, option=option),
+    "load_all": lambda source, option: yamlrocks.load_all(source, option=option),
+    "async_load": lambda source, option: asyncio.run(
+        yamlrocks.async_load(source, option=option)
+    ),
+    "async_load_all": lambda source, option: asyncio.run(
+        yamlrocks.async_load_all(source, option=option)
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("option", "error"),
+    [
+        (1 << 63, yamlrocks.YAMLRocksOptionError),
+        (True, TypeError),
+        ("1", TypeError),
+    ],
+    ids=["unknown-bit", "bool", "str"],
+)
+@pytest.mark.parametrize("loader", FILE_LOADERS.values(), ids=FILE_LOADERS.keys())
+def test_file_loaders_check_the_option_before_reading(loader, option, error, tmp_path):
+    """A file loader rejects an invalid option without reading its stream or opening its path."""
+    stream = io.BytesIO(b"a: 1\n")
+    with pytest.raises(error):
+        loader(stream, option)
+    assert stream.tell() == 0
+
+    with pytest.raises(error):
+        loader(tmp_path / "missing.yaml", option)
 
 
 class IndexOnce:

@@ -89,7 +89,7 @@ _BOOLISH = [
 @pytest.mark.parametrize("scalar", _BOOLISH)
 def test_pyyaml_compat_value_matches_pyyaml(scalar):
     """A value resolves identically under OPT_PYYAML_COMPAT and PyYAML."""
-    option = yamlrocks.OPT_YAML_1_1 | yamlrocks.OPT_PYYAML_COMPAT
+    option = yamlrocks.OPT_PYYAML_COMPAT
     rust = yamlrocks.loads(f"k: {scalar}".encode(), option=option)["k"]
     pyyaml = yaml.safe_load(f"k: {scalar}")["k"]
     assert rust == pyyaml
@@ -99,7 +99,7 @@ def test_pyyaml_compat_value_matches_pyyaml(scalar):
 def test_pyyaml_compat_keys_match_pyyaml():
     """Mapping keys resolve like PyYAML: y/n stay strings, yes/on/off coerce."""
     src = "x: 1\ny: 2\nn: 3\nyes: 4\non: 5\noff: 6\n"
-    option = yamlrocks.OPT_YAML_1_1 | yamlrocks.OPT_PYYAML_COMPAT
+    option = yamlrocks.OPT_PYYAML_COMPAT
     rust_keys = list(yamlrocks.loads(src.encode(), option=option).keys())
     pyyaml_keys = list(yaml.safe_load(src).keys())
     assert rust_keys == pyyaml_keys  # ['x', 'y', 'n', True, False]

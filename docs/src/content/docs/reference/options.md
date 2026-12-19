@@ -15,14 +15,71 @@ yamlrocks.dumps(
 # b'a: 2\nb: 1\n'
 ```
 
-Most flags that do not apply to a given call are ignored, so a single `option`
-constant can often be reused across `loads` and `dumps`. A few combinations are
-rejected with a `ValueError` rather than silently ignored, though: `loads_all`
-does not accept `OPT_INCLUDES`, `OPT_SECRETS`, or `OPT_ENV_VAR` (those need the
-single-document `load`/`loads`), and the two
-null-style dump flags (`OPT_NULL_AS_KEYWORD`, `OPT_NULL_AS_TILDE`) cannot be set
-at once. Build the mask for the call you are making rather than assuming every
-flag is harmless everywhere.
+## Where each flag applies
+
+A flag belongs to the functions it does something on. Pass it anywhere else and
+the call raises [`YAMLRocksOptionError`](/reference/exceptions/#option-errors),
+naming the functions the flag does apply to. Build the mask for the call you are
+making: a mask that mixes load flags and dump flags raises on both.
+
+| Flags                                                                                                                                                                                                                        | `loads` | `loads_all` | `dumps` | `to_json` |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-----: | :---------: | :-----: | :-------: |
+| `OPT_YAML_1_1`, `OPT_PYYAML_COMPAT`, `OPT_SINGLE_QUOTES`, `OPT_NULL_AS_KEYWORD`, `OPT_NULL_AS_TILDE`                                                                                                                         |   yes   |     yes     |   yes   |           |
+| `OPT_UPGRADE_1_1`, `OPT_YAML_1_1_WARN`, `OPT_ROUND_TRIP`, `OPT_ANNOTATED`, `OPT_ANNOTATE_NUMBERS`, `OPT_PASSTHROUGH_TAG`, `OPT_DUPLICATE_KEYS_ERROR`, `OPT_DUPLICATE_KEYS_WARN`, `OPT_REJECT_COMPLEX_KEYS`, `OPT_TIMESTAMPS` |   yes   |     yes     |         |           |
+| `OPT_INCLUDES`, `OPT_INCLUDE_DIR_RECURSIVE`, `OPT_SECRETS`, `OPT_ENV_VAR`, `OPT_SECRET_NOT_FOUND_WARN`, `OPT_ENV_VAR_NOT_FOUND_WARN`                                                                                         |   yes   |             |         |           |
+| `OPT_INDENT_2`, `OPT_INDENT_4`, `OPT_SORT_KEYS`, `OPT_SERIALIZE_NUMPY`, `OPT_PASSTHROUGH_DATETIME`, `OPT_PASSTHROUGH_DATACLASS`, `OPT_OMIT_MICROSECONDS`, `OPT_NAIVE_UTC`, `OPT_UTC_Z`                                       |         |             |   yes   |    yes    |
+| `OPT_INDENTLESS_SEQUENCES`, `OPT_FLOW_STYLE`, `OPT_EXPLICIT_START`, `OPT_EXPLICIT_END`                                                                                                                                       |         |             |   yes   |           |
+
+The file functions follow their counterparts: `load` takes what `loads` takes,
+`load_all` what `loads_all` takes, and `dump` what `dumps` takes. The include,
+secret and env var flags are `loads` only, because `loads_all` resolves no
+includes.
+
+<!-- verify: raises YAMLRocksOptionError -->
+
+```python
+import yamlrocks
+
+yamlrocks.loads(b"b: 1\na: 2\n", option=yamlrocks.OPT_SORT_KEYS)
+# yamlrocks.YAMLRocksOptionError: loads() does not take OPT_SORT_KEYS: it only applies to dumps() and to_json()
+```
+
+## Combining flags
+
+Among the flags a function takes, four rules decide which combinations make
+sense. A combination that breaks one raises `YAMLRocksOptionError`, and the
+message names every flag that broke it:
+
+- **Pick one of a pair.** `OPT_INDENT_2` and `OPT_INDENT_4`, `OPT_ROUND_TRIP` and
+  `OPT_ANNOTATED`, `OPT_DUPLICATE_KEYS_ERROR` and `OPT_DUPLICATE_KEYS_WARN`,
+  `OPT_NULL_AS_KEYWORD` and `OPT_NULL_AS_TILDE`, `OPT_YAML_1_1` and
+  `OPT_PYYAML_COMPAT` (PyYAML's schema already is a variant of YAML 1.1). Each
+  pair contradicts itself, so neither flag wins: the call raises.
+- **A modifier needs its flag.** `OPT_ANNOTATE_NUMBERS` needs `OPT_ANNOTATED`,
+  `OPT_INCLUDE_DIR_RECURSIVE` needs `OPT_INCLUDES`, `OPT_SECRET_NOT_FOUND_WARN`
+  needs `OPT_SECRETS`, and `OPT_ENV_VAR_NOT_FOUND_WARN` needs `OPT_ENV_VAR`.
+- **Write styles on a load need round trip.** On a load, `OPT_SINGLE_QUOTES`,
+  `OPT_NULL_AS_KEYWORD` and `OPT_NULL_AS_TILDE` set how a round-trip document
+  writes what you edit, so a load takes them only with `OPT_ROUND_TRIP`.
+- **Python value flags do not go with round trip.** `OPT_PASSTHROUGH_TAG` and
+  `OPT_REJECT_COMPLEX_KEYS` shape the Python values a load builds. A round-trip
+  document keeps tags and keys as written, so next to `OPT_ROUND_TRIP` they
+  raise.
+
+`OPT_INDENT_2` names the default indent of `dumps`, and is accepted for exactly
+that. A round-trip document passed to `dumps` takes no flag at all: it writes
+its own layout (see [`dumps`](/reference/api/#dumps)).
+
+<!-- verify: raises YAMLRocksOptionError -->
+
+```python
+import yamlrocks
+
+yamlrocks.loads(b"a: 1\n", option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_ANNOTATED)
+# yamlrocks.YAMLRocksOptionError: OPT_ROUND_TRIP and OPT_ANNOTATED cannot be combined: a load returns a round-trip document or annotated values, not both
+```
+
+## Values that are not flags
 
 An `option` value has to be a combination of `OPT_*` flags. One with a bit no
 flag uses (a typo, or a flag from a newer version), or one that is negative or
@@ -30,14 +87,17 @@ does not fit in 64 bits, raises
 [`YAMLRocksOptionError`](/reference/exceptions/#option-errors), a `ValueError`
 whose message names the unknown bits in hex. A `bool` raises `TypeError`:
 `True` is the integer 1, and would otherwise quietly mean `OPT_YAML_1_1`. An
-`IntFlag` or `IntEnum` member is fine, it is an int. The check runs before the
-input is read, on every function that takes `option`, including `dumps` of a
-round-trip document.
+`IntFlag` or `IntEnum` member is fine, it is an int.
+
+Every check on this page runs before the input is read, on every function that
+takes `option`: first the value itself, then where each flag applies, then the
+combining rules, in that order.
 
 ## Parsing
 
 These flags change how `loads`, `loads_all`, `load`, and `load_all` interpret a
-document.
+document. The include, secret and env var flags are for `loads` and `load`
+only.
 
 | Flag                         | Effect                                                                                                                                                                                                                                                                                                                                                                               |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -51,14 +111,14 @@ document.
 | `OPT_INCLUDES`               | Resolve the `!include` family of tags. Needs `include_dir`, or use `load()` so includes resolve next to the file.                                                                                                                                                                                                                                                                    |
 | `OPT_INCLUDE_DIR_RECURSIVE`  | Make the `!include_dir_*` tags descend into subdirectories (`os.walk`-style); off by default (top level only).                                                                                                                                                                                                                                                                       |
 | `OPT_SECRETS`                | Resolve `!secret name` against a `secrets.yaml`, searching up to the config root. Needs `include_dir`, or use `load()`.                                                                                                                                                                                                                                                              |
-| `OPT_SECRET_NOT_FOUND_WARN`  | Downgrade an undefined `!secret` from a hard error to a logged WARNING that resolves to `None`, so one pass reports every miss. Off by default (loading stays fail-fast); needs `OPT_SECRETS`. For a structured per-miss callback, see [`on_missing_secret`](/reference/api/#loads).                                                                                                 |
+| `OPT_SECRET_NOT_FOUND_WARN`  | Downgrade an undefined `!secret` from a hard error to a logged WARNING that resolves to `None`, so one pass reports every miss. Off by default (loading stays fail-fast). For a structured per-miss callback, see [`on_missing_secret`](/reference/api/#loads).                                                                                                                      |
 | `OPT_ENV_VAR`                | Resolve `!env_var NAME [default]` against the process environment.                                                                                                                                                                                                                                                                                                                   |
-| `OPT_ENV_VAR_NOT_FOUND_WARN` | Downgrade a bare undefined `!env_var` (no default) from a hard error to a logged WARNING that resolves to `None`, so one pass reports every miss. Off by default; needs `OPT_ENV_VAR`. For a structured per-miss callback, see [`on_missing_env_var`](/reference/api/#loads).                                                                                                        |
+| `OPT_ENV_VAR_NOT_FOUND_WARN` | Downgrade a bare undefined `!env_var` (no default) from a hard error to a logged WARNING that resolves to `None`, so one pass reports every miss. Off by default. For a structured per-miss callback, see [`on_missing_env_var`](/reference/api/#loads).                                                                                                                             |
 | `OPT_UPGRADE_1_1`            | Read as YAML 1.1 but always emit canonical 1.2, a bridge for [easing into 1.2](/guides/yaml-11-vs-12/#easing-into-yaml-12).                                                                                                                                                                                                                                                          |
 | `OPT_YAML_1_1_WARN`          | Log (on the `yamlrocks` logger) each scalar that resolves to a different type under 1.1 than 1.2, a migration aid. Covers each document read as 1.1: by `OPT_YAML_1_1` or `OPT_UPGRADE_1_1`, or by its own `%YAML 1.1`.                                                                                                                                                              |
 | `OPT_PASSTHROUGH_TAG`        | Surface custom-tagged values as [`YAMLRocksTag`](/reference/api/#yamlrockstag) objects instead of dropping the tag.                                                                                                                                                                                                                                                                  |
 | `OPT_DUPLICATE_KEYS_ERROR`   | Raise `YAMLRocksDecodeError` on a repeated mapping key (default: last wins). The merge key `<<` is exempt.                                                                                                                                                                                                                                                                           |
-| `OPT_DUPLICATE_KEYS_WARN`    | Log a repeated mapping key on the `yamlrocks` logger (`WARNING`) but keep the last value. Ignored when `OPT_DUPLICATE_KEYS_ERROR` is also set.                                                                                                                                                                                                                                       |
+| `OPT_DUPLICATE_KEYS_WARN`    | Log a repeated mapping key on the `yamlrocks` logger (`WARNING`) but keep the last value.                                                                                                                                                                                                                                                                                            |
 
 By default `yes` is a plain string in YAML 1.2; `OPT_YAML_1_1` switches to the
 older schema where it is a boolean:
@@ -189,7 +249,9 @@ yamlrocks.loads(
 ## Emitting
 
 These flags change how `dumps` and `dump` format output. Indentation defaults to
-two spaces.
+two spaces. `to_json` takes the indent flags and `OPT_SORT_KEYS` as well, and a
+round-trip load takes `OPT_SINGLE_QUOTES` and the null flags to style later
+edits.
 
 | Flag                       | Effect                                                         |
 | -------------------------- | -------------------------------------------------------------- |
@@ -221,9 +283,8 @@ yamlrocks.dumps(
 When `dumps` serializes `None`, it leaves the value **blank** by default
 (`key:`), matching the dominant real-world configuration style.
 `OPT_NULL_AS_KEYWORD` switches to the explicit `null` keyword and
-`OPT_NULL_AS_TILDE` to `~`; the two flags are mutually exclusive (setting both
-raises `ValueError`). All three forms parse back to `None`, so the choice is
-purely cosmetic.
+`OPT_NULL_AS_TILDE` to `~`; set one of them, not both. All three forms parse
+back to `None`, so the choice is purely cosmetic.
 
 The blank form is used only where it reads back unambiguously as null: a block
 mapping value (`key:`) or a block sequence entry (`-`). At the top level, inside a
@@ -263,7 +324,7 @@ doc.to_yaml()
 
 ## Type serialization
 
-These flags control how `dumps` renders standard-library values.
+These flags control how `dumps` and `to_json` render standard-library values.
 
 | Flag                        | Effect                                                                                             |
 | --------------------------- | -------------------------------------------------------------------------------------------------- |

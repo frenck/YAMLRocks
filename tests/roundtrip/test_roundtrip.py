@@ -187,9 +187,7 @@ def test_anchor_stays_on_the_key_line_beside_its_comment():
 
 def test_tag_stays_on_the_key_line_beside_its_comment():
     """The same for a tag written between the `:` and the comment."""
-    doc = yamlrocks.loads(
-        b"key: !t # note\n  value\nz: 1\n", option=RT | yamlrocks.OPT_PASSTHROUGH_TAG
-    )
+    doc = yamlrocks.loads(b"key: !t # note\n  value\nz: 1\n", option=RT)
     doc.node["z"].value = 2
     assert reemit.emit_both_ways(doc) == b"key: !t # note\n  value\nz: 2\n"
 

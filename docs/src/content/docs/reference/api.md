@@ -291,10 +291,13 @@ not `str`; decode with `.decode()` if you need text.
   representer. See [full control with `represent`](/guides/dumping/#full-control-with-represent).
 
 `dumps` also accepts a [`YAMLRocksDocument`](#yamlrocksdocument) to re-emit a round-tripped
-document. A document re-emits from its own preserved layout, so the emit-shaping
-arguments (`option`, `width`, `serializers`, `default`, `represent`) are ignored
-for it. An invalid `option` value still raises
-[`YAMLRocksOptionError`](/reference/exceptions/#option-errors), as on every call.
+document. A document re-emits from its own preserved layout, so none of the
+emit-shaping arguments apply to it, and passing one raises: a flag in `option`
+raises [`YAMLRocksOptionError`](/reference/exceptions/#option-errors), and
+`width`, `serializers`, `default` or `represent` raises `TypeError`, as an
+argument a function does not take does. `option=0` and `option=None` are fine.
+The style a round-trip document writes edits in comes from the flags it was
+loaded with (see [`OPT_ROUND_TRIP`](/reference/options/#combining-flags)).
 
 ```python
 import yamlrocks
@@ -330,7 +333,9 @@ The file-oriented counterpart to [`dumps`](#dumps). Writes the serialized YAML t
 
 Calling `dump(doc)` with no `target` on a round-trip [`YAMLRocksDocument`](#yamlrocksdocument) that
 was loaded from disk writes only the changed files back to their original
-locations.
+locations. Like `dumps(doc)`, it takes no flag and no emit argument, and raises
+on one before it writes anything. `dump(doc, target)` goes through `dumps`, with
+the same rules.
 
 <!-- verify: skip -->
 

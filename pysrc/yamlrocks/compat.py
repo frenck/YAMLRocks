@@ -95,12 +95,11 @@ def _dump_options(default_flow_style: bool, sort_keys: bool, indent: int | None)
     if sort_keys:
         option |= yamlrocks.OPT_SORT_KEYS
     # YAMLRocks offers two block-indent widths, 2 and 4. PyYAML accepts any
-    # width; we map an explicit 4 to four spaces and everything else (including
-    # the ``None`` default) to two, matching PyYAML's own default of 2.
+    # width; we map an explicit 4 to four spaces and leave everything else
+    # (including the ``None`` default) on the default of two, which is PyYAML's
+    # own default as well.
     if indent == 4:
         option |= yamlrocks.OPT_INDENT_4
-    else:
-        option |= yamlrocks.OPT_INDENT_2
     return option
 
 

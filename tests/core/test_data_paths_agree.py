@@ -79,7 +79,10 @@ OPTION_SETS: dict[str, OptionSet] = {
     "duplicate_keys_warn": OptionSet(yamlrocks.OPT_DUPLICATE_KEYS_WARN),
     "passthrough_tag": OptionSet(yamlrocks.OPT_PASSTHROUGH_TAG),
     "reject_complex_keys": OptionSet(yamlrocks.OPT_REJECT_COMPLEX_KEYS),
-    "annotate_numbers": OptionSet(yamlrocks.OPT_ANNOTATE_NUMBERS),
+    # OPT_ANNOTATE_NUMBERS only modifies an annotated load, so it comes with it.
+    "annotate_numbers": OptionSet(
+        yamlrocks.OPT_ANNOTATED | yamlrocks.OPT_ANNOTATE_NUMBERS
+    ),
     "yaml_1_1_timestamps": OptionSet(yamlrocks.OPT_YAML_1_1 | yamlrocks.OPT_TIMESTAMPS),
 }
 
@@ -455,10 +458,25 @@ class Path:
     ``expected`` returns the outcome the path must match, or ``None`` when the
     path has no reading of this input (a view on a scalar root, say), in which
     case it is not compared at all.
+
+    ``function`` and ``adds`` say which load the path makes and the flags it
+    adds to the option set. A path whose load the option rules reject (a
+    round-trip load under OPT_REJECT_COMPLEX_KEYS, say) has no reading of that
+    option set and is not compared either.
     """
 
     produce: Callable[[LoadCall, References], Any]
     expected: Callable[[References], Outcome | None]
+    function: str = "loads"
+    adds: int = 0
+
+    def takes(self, option_set: OptionSet) -> bool:
+        """Whether the option rules accept this path's load under ``option_set``."""
+        try:
+            yamlrocks._check_option(option_set.option | self.adds, self.function)
+        except yamlrocks.YAMLRocksOptionError:
+            return False
+        return True
 
 
 def _same_as_loads(refs: References) -> Outcome:
@@ -570,41 +588,62 @@ def _loads_all_first_expected(refs: References) -> Outcome | None:
 
 PATHS: dict[str, Path] = {
     # Document one, the way ``loads`` reads it.
-    "loads_all[0]": Path(_loads_all_first, _loads_all_first_expected),
+    "loads_all[0]": Path(
+        _loads_all_first, _loads_all_first_expected, function="loads_all"
+    ),
     "annotated": Path(
-        lambda call, _: call.loads(yamlrocks.OPT_ANNOTATED), _same_as_loads
+        lambda call, _: call.loads(yamlrocks.OPT_ANNOTATED),
+        _same_as_loads,
+        adds=yamlrocks.OPT_ANNOTATED,
     ),
     "includes": Path(
         lambda call, _: call.loads(
             yamlrocks.OPT_INCLUDES, include_dir=call.include_dir
         ),
         _same_as_loads,
+        adds=yamlrocks.OPT_INCLUDES,
     ),
     "secrets": Path(
         lambda call, _: call.loads(yamlrocks.OPT_SECRETS, include_dir=call.include_dir),
         _same_as_loads,
+        adds=yamlrocks.OPT_SECRETS,
     ),
-    "env_var": Path(lambda call, _: call.loads(yamlrocks.OPT_ENV_VAR), _same_as_loads),
+    "env_var": Path(
+        lambda call, _: call.loads(yamlrocks.OPT_ENV_VAR),
+        _same_as_loads,
+        adds=yamlrocks.OPT_ENV_VAR,
+    ),
     # The whole stream, the way ``loads_all`` reads it.
     "annotated_all": Path(
-        lambda call, _: call.loads_all(yamlrocks.OPT_ANNOTATED), _same_as_loads_all
+        lambda call, _: call.loads_all(yamlrocks.OPT_ANNOTATED),
+        _same_as_loads_all,
+        function="loads_all",
+        adds=yamlrocks.OPT_ANNOTATED,
     ),
     "round_trip_all.to_dict": Path(
         lambda call, _: [doc.to_dict() for doc in call.loads_all(RT)],
         _same_as_loads_all,
+        function="loads_all",
+        adds=RT,
     ),
-    "round_trip[i]": Path(_documents_by_index, _several_documents),
+    "round_trip[i]": Path(_documents_by_index, _several_documents, adds=RT),
     # The round-trip document itself.
     "round_trip.to_dict": Path(
-        lambda call, _: call.loads(RT).to_dict(), _to_dict_shape
+        lambda call, _: call.loads(RT).to_dict(), _to_dict_shape, adds=RT
     ),
     "round_trip.node.value": Path(
-        lambda call, _: call.loads(RT).node.value, _same_as_document_one
+        lambda call, _: call.loads(RT).node.value, _same_as_document_one, adds=RT
     ),
-    "view[key]": Path(_rebuild_root(rebuild_by_lookup), _same_as_lone_collection),
-    "view.items()": Path(_rebuild_root(rebuild_by_items), _same_as_lone_collection),
-    "view.unwrap()": Path(_rebuild_root(rebuild_by_unwrap), _same_as_lone_collection),
-    "walk()": Path(_walk, _walk_shape),
+    "view[key]": Path(
+        _rebuild_root(rebuild_by_lookup), _same_as_lone_collection, adds=RT
+    ),
+    "view.items()": Path(
+        _rebuild_root(rebuild_by_items), _same_as_lone_collection, adds=RT
+    ),
+    "view.unwrap()": Path(
+        _rebuild_root(rebuild_by_unwrap), _same_as_lone_collection, adds=RT
+    ),
+    "walk()": Path(_walk, _walk_shape, adds=RT),
 }
 
 
@@ -630,6 +669,9 @@ def compare_paths(call: LoadCall) -> dict[str, Mismatch]:
 
     mismatches = {}
     for name, path in PATHS.items():
+        if not path.takes(call.option_set):
+            continue
+
         expected = path.expected(refs)
         if expected is None:
             continue
@@ -747,20 +789,18 @@ SUITE_CASES = _valid_suite_cases()
 # found by this net. D11 and D12 are not data differences, so they have no test.
 # D1, D2, D3, D5, D6, D7 and D9 are fixed, and their tests below guard the
 # fixes. D8 is how a schema is meant to read names and dates, and has a test too.
+# D16, and D14 for OPT_PASSTHROUGH_TAG, are gone because a round-trip load now
+# rejects those flags up front; their tests below guard that.
 DISAGREEMENTS: dict[str, str] = {
     "D4": "loads copies an alias, the other paths share one object",
     "D10": "by design: keys compare by source before handlers, so a fold is no repeat",
     "D13": "a secret that secrets.yaml defines through a merge key is not found",
-    "D14": (
-        "the round-trip document ignores custom tag resolution: "
-        "tags=, tag_handler= and OPT_PASSTHROUGH_TAG"
-    ),
+    "D14": "the round-trip document ignores custom tag resolution: tags= and tag_handler=",
     "D15": "a round-trip load drops the empty documents of a stream",
-    "D16": "the round-trip document ignores OPT_REJECT_COMPLEX_KEYS",
 }
 
 ALL_OPTIONS = tuple(OPTION_SETS)
-TAG_RESOLUTION_OPTIONS = ("tags_registry", "tag_handler", "passthrough_tag")
+TAG_RESOLUTION_OPTIONS = ("tags_registry", "tag_handler")
 ROUND_TRIP_DOCUMENT_PATHS = (
     "round_trip.to_dict",
     "round_trip_all.to_dict",
@@ -825,33 +865,6 @@ _SUITE_CUSTOM_TAGS = (
     "suite:Z67P",
     "suite:Z9M4",
 )
-# Valid suite cases with a complex (collection) key.
-_SUITE_COMPLEX_KEYS = (
-    "suite:2JQS",
-    "suite:4FJ6",
-    "suite:6BFJ",
-    "suite:6PBE",
-    "suite:9MMW",
-    "suite:KK5P",
-    "suite:LX3P",
-    "suite:M2N8/00",
-    "suite:M2N8/01",
-    "suite:M5DY",
-    "suite:Q9WF",
-    "suite:RZP5",
-    "suite:SBG9",
-    "suite:V9D5",
-    "suite:X38W",
-    "suite:XW4D",
-)
-_CURATED_COMPLEX_KEYS = (
-    "curated:complex_key_alias",
-    "curated:complex_key_mapping",
-    "curated:complex_key_nested",
-    "curated:complex_key_sequence",
-    "curated:merge_tag_on_a_collection_is_a_key",
-    "curated:tagged_inside_complex_key",
-)
 _CURATED_CUSTOM_TAGS = (
     "curated:merge_tagged_source",
     "curated:tag_core_handle_redefined",
@@ -883,12 +896,6 @@ KNOWN_DISAGREEMENTS: list[Known] = [
             *_SUITE_EMPTY_DOCUMENT_STREAMS,
             *_SUITE_ONLY_EMPTY_DOCUMENTS,
         ),
-    ),
-    Known(
-        "D16",
-        ROUND_TRIP_PATHS,
-        _CURATED_COMPLEX_KEYS + _SUITE_COMPLEX_KEYS,
-        ("reject_complex_keys",),
     ),
 ]
 
@@ -1340,7 +1347,6 @@ def test_d9_duplicate_check_flags_big_float_and_int_keys(extra: int) -> None:
     [
         pytest.param(0, {"tags": {"!up": _upper_if_text}}, id="tags"),
         pytest.param(0, {"tag_handler": _prefix_if_text}, id="tag_handler"),
-        pytest.param(yamlrocks.OPT_PASSTHROUGH_TAG, {}, id="passthrough_tag"),
     ],
 )
 def test_d14_round_trip_resolves_custom_tags(
@@ -1396,12 +1402,12 @@ def test_d13_secret_defined_through_merge_key(tmp_path: pathlib.Path) -> None:
     assert got == {"a": "x"}
 
 
-@pytest.mark.xfail(
-    strict=True, raises=pytest.fail.Exception, reason=f"D16: {DISAGREEMENTS['D16']}"
+@pytest.mark.parametrize(
+    "flag",
+    [yamlrocks.OPT_REJECT_COMPLEX_KEYS, yamlrocks.OPT_PASSTHROUGH_TAG],
+    ids=["reject_complex_keys", "passthrough_tag"],
 )
-def test_d16_round_trip_rejects_complex_keys() -> None:
-    """OPT_REJECT_COMPLEX_KEYS rejects a complex key on round-trip loads too."""
-    option = yamlrocks.OPT_REJECT_COMPLEX_KEYS | RT
-
-    with pytest.raises(yamlrocks.YAMLRocksComplexKeyError):
-        yamlrocks.loads("? [a]\n: 1\n", option=option)
+def test_d14_d16_round_trip_refuses_flags_it_cannot_honor(flag: int) -> None:
+    """A round-trip load raises on the flags it used to ignore (D16, D14 for passthrough)."""
+    with pytest.raises(yamlrocks.YAMLRocksOptionError, match="OPT_ROUND_TRIP"):
+        yamlrocks.loads("? [a]\n: !up foo\n", option=flag | RT)

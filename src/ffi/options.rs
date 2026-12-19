@@ -3,10 +3,12 @@
 //!
 //! Each entry point takes its `option` as an [`OptionBits`], which checks the
 //! value as it is read, and turns that into a [`LoadOptions`] or a
-//! [`DumpOptions`] to hand down. So what a valid `option` is, the meaning of
-//! every bit, and which flag wins when two share one choice, live here and
-//! nowhere else. Both structs are plain `Copy` data: building one costs a
-//! handful of bit tests, no heap.
+//! [`DumpOptions`] to hand down. Building one checks the flag rules for the
+//! function it serves (see [`check_rules`]). So what a valid `option` is,
+//! which flags a function takes and which combinations it refuses, and the
+//! meaning of every bit live here and nowhere else. Both structs are plain
+//! `Copy` data: building one costs a handful of mask tests, no heap unless it
+//! raises.
 
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -124,6 +126,339 @@ fn bits(option: Option<OptionBits>) -> u64 {
     option.map_or(0, OptionBits::bits)
 }
 
+// -- The flag rules ----------------------------------------------------------
+
+/// The function an `option` is passed to, which decides the flags it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Entry {
+    Loads,
+    LoadsAll,
+    Dumps,
+    ToJson,
+}
+
+impl Entry {
+    /// Every entry point, in the order an error lists them.
+    const ALL: [Entry; 4] = [Entry::Loads, Entry::LoadsAll, Entry::Dumps, Entry::ToJson];
+
+    /// The function's Python name.
+    fn name(self) -> &'static str {
+        match self {
+            Entry::Loads => "loads",
+            Entry::LoadsAll => "loads_all",
+            Entry::Dumps => "dumps",
+            Entry::ToJson => "to_json",
+        }
+    }
+
+    /// The flags the function takes.
+    const fn accepts(self) -> u64 {
+        match self {
+            Entry::Loads => READ_AND_DUMPS | READ | LOADS_ONLY,
+            Entry::LoadsAll => READ_AND_DUMPS | READ,
+            // `OPT_INDENT_2` names the default indent on `dumps()`, which is
+            // harmless; on `to_json()` it turns on pretty printing.
+            Entry::Dumps => READ_AND_DUMPS | WRITE | DUMPS_ONLY,
+            Entry::ToJson => WRITE,
+        }
+    }
+
+    /// The function a Python wrapper names, by its Python name.
+    pub fn from_name(name: &str) -> PyResult<Self> {
+        Entry::ALL
+            .into_iter()
+            .find(|entry| entry.name() == name)
+            .ok_or_else(|| PyValueError::new_err(format!("unknown function {name:?}")))
+    }
+}
+
+// Which functions take which flags, by group. The groups are the spec the
+// option matrix test pins.
+
+/// The schema and the write style: every load, and `dumps()`. On a load the
+/// write style is what a round-trip document writes its edits with.
+const READ_AND_DUMPS: u64 =
+    OPT_YAML_1_1 | OPT_PYYAML_COMPAT | OPT_SINGLE_QUOTES | OPT_NULL_AS_KEYWORD | OPT_NULL_AS_TILDE;
+/// How a document is read and what a load returns: every load.
+const READ: u64 = OPT_UPGRADE_1_1
+    | OPT_YAML_1_1_WARN
+    | OPT_ROUND_TRIP
+    | OPT_ANNOTATED
+    | OPT_ANNOTATE_NUMBERS
+    | OPT_PASSTHROUGH_TAG
+    | OPT_DUPLICATE_KEYS_ERROR
+    | OPT_DUPLICATE_KEYS_WARN
+    | OPT_REJECT_COMPLEX_KEYS
+    | OPT_TIMESTAMPS;
+/// Includes, secrets and environment variables: only `loads()`, which reads
+/// one document and knows where it came from.
+const LOADS_ONLY: u64 = OPT_INCLUDES
+    | OPT_INCLUDE_DIR_RECURSIVE
+    | OPT_SECRETS
+    | OPT_ENV_VAR
+    | OPT_SECRET_NOT_FOUND_WARN
+    | OPT_ENV_VAR_NOT_FOUND_WARN;
+/// How Python values are written: `dumps()` and `to_json()`.
+const WRITE: u64 = OPT_INDENT_2
+    | OPT_INDENT_4
+    | OPT_SORT_KEYS
+    | OPT_SERIALIZE_NUMPY
+    | OPT_PASSTHROUGH_DATETIME
+    | OPT_PASSTHROUGH_DATACLASS
+    | OPT_OMIT_MICROSECONDS
+    | OPT_NAIVE_UTC
+    | OPT_UTC_Z;
+/// YAML layout JSON has no use for: only `dumps()`.
+const DUMPS_ONLY: u64 =
+    OPT_INDENTLESS_SEQUENCES | OPT_FLOW_STYLE | OPT_EXPLICIT_START | OPT_EXPLICIT_END;
+
+/// Pairs that ask for two answers to one question, with why. An empty reason
+/// keeps the message the null pair has always had.
+const CONFLICTS: [(u64, u64, &str); 5] = [
+    (
+        OPT_YAML_1_1,
+        OPT_PYYAML_COMPAT,
+        "OPT_PYYAML_COMPAT already is a variant of YAML 1.1, so drop OPT_YAML_1_1",
+    ),
+    (
+        OPT_ROUND_TRIP,
+        OPT_ANNOTATED,
+        "a load returns a round-trip document or annotated values, not both",
+    ),
+    (
+        OPT_DUPLICATE_KEYS_ERROR,
+        OPT_DUPLICATE_KEYS_WARN,
+        "a repeated key either raises or logs a warning",
+    ),
+    (OPT_INDENT_2, OPT_INDENT_4, "pick one indent"),
+    (OPT_NULL_AS_KEYWORD, OPT_NULL_AS_TILDE, ""),
+];
+
+/// Flags that change what another flag does, each with that flag.
+const MODIFIERS: [(u64, u64); 4] = [
+    (OPT_ANNOTATE_NUMBERS, OPT_ANNOTATED),
+    (OPT_INCLUDE_DIR_RECURSIVE, OPT_INCLUDES),
+    (OPT_SECRET_NOT_FOUND_WARN, OPT_SECRETS),
+    (OPT_ENV_VAR_NOT_FOUND_WARN, OPT_ENV_VAR),
+];
+
+/// Load flags a round-trip document has no use for: it keeps tags and keys
+/// as written.
+const NOT_FOR_ROUND_TRIP: u64 = OPT_PASSTHROUGH_TAG | OPT_REJECT_COMPLEX_KEYS;
+/// Load flags only a round-trip document has a use for: how its edits are
+/// written.
+const ROUND_TRIP_ONLY: u64 = OPT_SINGLE_QUOTES | OPT_NULL_AS_KEYWORD | OPT_NULL_AS_TILDE;
+
+/// The `OPT_*` names of the flags set in `mask`, in definition order.
+fn flag_names(mask: u64) -> Vec<&'static str> {
+    OPTION_FLAGS
+        .iter()
+        .filter(|(_, bit)| mask & bit != 0)
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+/// The `OPT_*` name of the single flag `bit`.
+fn flag_name(bit: u64) -> &'static str {
+    flag_names(bit)[0]
+}
+
+/// `items` as prose: `a`, `a and b`, `a, b and c`, with `word` for "and".
+fn join(items: &[&str], word: &str) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [head @ .., last] => format!("{} {word} {last}", head.join(", ")),
+    }
+}
+
+/// Check `bits` against the flag rules for `entry`, in this order: flags the
+/// function does not take, then pairs that conflict, then modifiers without
+/// the flag they modify, then load flags the chosen result has no use for.
+/// The first rule that fails raises, naming every flag it caught.
+///
+/// Every call with an `option` comes through here, so a passing check is a
+/// few inlined mask tests. The messages are built out of line, and only once
+/// a rule has failed.
+#[inline]
+pub(crate) fn check_rules(bits: u64, entry: Entry) -> PyResult<()> {
+    if bits == 0 {
+        return Ok(());
+    }
+
+    let inapplicable = bits & !entry.accepts();
+    if inapplicable != 0 {
+        return Err(inapplicable_error(inapplicable, entry));
+    }
+
+    if CONFLICTS.iter().any(|conflict| conflicting(bits, conflict)) {
+        return Err(conflicts_error(bits));
+    }
+
+    if MODIFIERS.iter().any(|modifier| orphaned(bits, modifier)) {
+        return Err(orphans_error(bits));
+    }
+
+    if matches!(entry, Entry::Loads | Entry::LoadsAll) {
+        let round_trip = bits & OPT_ROUND_TRIP != 0;
+        let inert = bits
+            & if round_trip {
+                NOT_FOR_ROUND_TRIP
+            } else {
+                ROUND_TRIP_ONLY
+            };
+        if inert != 0 {
+            return Err(load_mode_error(inert, round_trip));
+        }
+    }
+
+    Ok(())
+}
+
+/// Whether `bits` sets both flags of a conflicting pair.
+fn conflicting(bits: u64, &(first, second, _): &(u64, u64, &str)) -> bool {
+    bits & first != 0 && bits & second != 0
+}
+
+/// Whether `bits` sets a modifier without the flag it modifies.
+fn orphaned(bits: u64, &(modifier, parent): &(u64, u64)) -> bool {
+    bits & modifier != 0 && bits & parent == 0
+}
+
+/// The error for every conflicting pair `bits` sets.
+#[cold]
+fn conflicts_error(bits: u64) -> PyErr {
+    let messages: Vec<String> = CONFLICTS
+        .iter()
+        .filter(|conflict| conflicting(bits, conflict))
+        .map(|&(first, second, why)| conflict_message(first, second, why))
+        .collect();
+    errors::option_error(messages.join("; "))
+}
+
+/// The error for every modifier `bits` sets without the flag it modifies.
+#[cold]
+fn orphans_error(bits: u64) -> PyErr {
+    let messages: Vec<String> = MODIFIERS
+        .iter()
+        .filter(|modifier| orphaned(bits, modifier))
+        .map(|&(modifier, parent)| format!("{} needs {}", flag_name(modifier), flag_name(parent)))
+        .collect();
+    errors::option_error(messages.join("; "))
+}
+
+/// The error for load flags the chosen result has no use for: `inert`, next
+/// to `OPT_ROUND_TRIP` or without it.
+#[cold]
+fn load_mode_error(inert: u64, round_trip: bool) -> PyErr {
+    let names = flag_names(inert);
+    let one = names.len() == 1;
+    let flags = join(&names, "and");
+
+    if round_trip {
+        let verb = if one { "does" } else { "do" };
+        return errors::option_error(format!(
+            "{flags} {verb} not apply with OPT_ROUND_TRIP: a round-trip document keeps tags and \
+             keys as written"
+        ));
+    }
+
+    let (verb, pronoun) = if one {
+        ("applies", "it sets")
+    } else {
+        ("apply", "they set")
+    };
+    errors::option_error(format!(
+        "{flags} only {verb} to a load with OPT_ROUND_TRIP, where {pronoun} how edits are written"
+    ))
+}
+
+/// The error for flags `entry` does not take, saying where each one applies.
+#[cold]
+fn inapplicable_error(inapplicable: u64, entry: Entry) -> PyErr {
+    // The functions that take `bit`, as prose.
+    let applies_to = |bit: u64| {
+        let entries: Vec<String> = Entry::ALL
+            .into_iter()
+            .filter(|other| other.accepts() & bit != 0)
+            .map(|other| format!("{}()", other.name()))
+            .collect();
+        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+        join(&entries, "and")
+    };
+
+    let bits: Vec<u64> = OPTION_FLAGS
+        .iter()
+        .map(|(_, bit)| *bit)
+        .filter(|bit| inapplicable & bit != 0)
+        .collect();
+    let mut message = match bits.as_slice() {
+        [one] => format!(
+            "{}() does not take {}: it only applies to {}",
+            entry.name(),
+            flag_name(*one),
+            applies_to(*one)
+        ),
+        _ => {
+            let reasons: Vec<String> = bits
+                .iter()
+                .map(|bit| format!("{} only applies to {}", flag_name(*bit), applies_to(*bit)))
+                .collect();
+            format!(
+                "{}() does not take {}: {}",
+                entry.name(),
+                join(&flag_names(inapplicable), "or"),
+                reasons.join("; ")
+            )
+        }
+    };
+
+    if entry == Entry::LoadsAll && inapplicable & LOADS_ONLY != 0 {
+        message.push_str("; use loads() for include resolution");
+    }
+
+    errors::option_error(message)
+}
+
+/// The message for the conflicting pair `first` and `second`.
+fn conflict_message(first: u64, second: u64, why: &str) -> String {
+    let (first, second) = (flag_name(first), flag_name(second));
+    if why.is_empty() {
+        format!("{first} and {second} are mutually exclusive")
+    } else {
+        format!("{first} and {second} cannot be combined: {why}")
+    }
+}
+
+/// Check what `function` (`dumps()`, or `dump()` saving in place) was given
+/// next to a round-trip document, which writes its own layout. A flag is a
+/// `YAMLRocksOptionError`. Any of the other emit arguments, named in
+/// `arguments`, is a `TypeError`, as an argument a function does not take is.
+pub(crate) fn check_document_dump(
+    function: &str,
+    option: Option<OptionBits>,
+    arguments: &[&str],
+) -> PyResult<()> {
+    let flags = bits(option);
+    if flags != 0 {
+        return Err(errors::option_error(format!(
+            "{function} does not take {} for a YAMLRocksDocument: it writes the document's own \
+             layout",
+            join(&flag_names(flags), "or")
+        )));
+    }
+
+    if !arguments.is_empty() {
+        return Err(PyTypeError::new_err(format!(
+            "{function} does not take {} for a YAMLRocksDocument: it writes the document's own \
+             layout",
+            join(arguments, "or")
+        )));
+    }
+
+    Ok(())
+}
+
 /// What a load does with a key that repeats in one mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DuplicateKeys {
@@ -131,35 +466,20 @@ pub(crate) enum DuplicateKeys {
     Allow,
     /// Keep the last value and log a warning (`OPT_DUPLICATE_KEYS_WARN`).
     Warn,
-    /// Raise (`OPT_DUPLICATE_KEYS_ERROR`, which wins over the warning).
+    /// Raise (`OPT_DUPLICATE_KEYS_ERROR`).
     Error,
 }
 
-/// Both null style flags were set. Kept as data, not raised on the spot, so
-/// each entry point reports it at the same point in its checks as it always
-/// has (and `to_json`, which has no null style, never does).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct NullStyleConflict;
-
 /// The null style the two null flags select: `null`, `~`, or the empty
-/// default (`key:`). Setting both is a conflict.
-fn null_style(opts: u64) -> Result<NullStyle, NullStyleConflict> {
-    match (
-        opts & OPT_NULL_AS_KEYWORD != 0,
-        opts & OPT_NULL_AS_TILDE != 0,
-    ) {
-        (true, true) => Err(NullStyleConflict),
-        (true, false) => Ok(NullStyle::Null),
-        (false, true) => Ok(NullStyle::Tilde),
-        (false, false) => Ok(NullStyle::Empty),
+/// default (`key:`). The rules refuse both at once.
+fn null_style(opts: u64) -> NullStyle {
+    if opts & OPT_NULL_AS_KEYWORD != 0 {
+        NullStyle::Null
+    } else if opts & OPT_NULL_AS_TILDE != 0 {
+        NullStyle::Tilde
+    } else {
+        NullStyle::Empty
     }
-}
-
-/// The null style, or the `ValueError` for setting both null flags.
-fn null_style_or_error(style: Result<NullStyle, NullStyleConflict>) -> PyResult<NullStyle> {
-    style.map_err(|NullStyleConflict| {
-        PyValueError::new_err("OPT_NULL_AS_KEYWORD and OPT_NULL_AS_TILDE are mutually exclusive")
-    })
 }
 
 /// The option flags of `loads` and `loads_all`.
@@ -180,8 +500,7 @@ pub(crate) struct LoadOptions {
     pub resolve_timestamps: bool,
     /// Log every scalar 1.1 and 1.2 read differently (`OPT_YAML_1_1_WARN`).
     pub yaml_11_warn: bool,
-    /// Return a `YAMLRocksDocument` (`OPT_ROUND_TRIP`, which wins over
-    /// annotated).
+    /// Return a `YAMLRocksDocument` (`OPT_ROUND_TRIP`).
     pub round_trip: bool,
     /// Return annotated containers and strings (`OPT_ANNOTATED`).
     pub annotated: bool,
@@ -206,16 +525,20 @@ pub(crate) struct LoadOptions {
     /// (`OPT_REJECT_COMPLEX_KEYS`).
     pub reject_complex_keys: bool,
     /// The null style a round-trip document writes an edited-in null with.
-    pub null_style: Result<NullStyle, NullStyleConflict>,
+    pub null_style: NullStyle,
     /// Whether a round-trip document quotes an edited-in scalar with double
     /// quotes (single with `OPT_SINGLE_QUOTES`).
     pub double_quotes: bool,
 }
 
 impl LoadOptions {
-    /// Read the `option` argument of a load, already checked.
-    pub fn from_option(option: Option<OptionBits>) -> Self {
+    /// Read the `option` argument of `entry`, a load, raising when the flags
+    /// break a rule.
+    #[inline]
+    pub fn from_option(option: Option<OptionBits>, entry: Entry) -> PyResult<Self> {
         let opts = bits(option);
+        check_rules(opts, entry)?;
+
         let pyyaml_compat = opts & OPT_PYYAML_COMPAT != 0;
         let upgrade = opts & OPT_UPGRADE_1_1 != 0;
 
@@ -232,7 +555,7 @@ impl LoadOptions {
             DuplicateKeys::Allow
         };
 
-        Self {
+        Ok(Self {
             schema: Schema::new(yaml_11, pyyaml_compat),
             pyyaml_compat,
             upgrade,
@@ -255,13 +578,7 @@ impl LoadOptions {
             reject_complex_keys: opts & OPT_REJECT_COMPLEX_KEYS != 0,
             null_style: null_style(opts),
             double_quotes: opts & OPT_SINGLE_QUOTES == 0,
-        }
-    }
-
-    /// The null style for a round-trip document, or the `ValueError` for
-    /// setting both null flags.
-    pub fn null_style(&self) -> PyResult<NullStyle> {
-        null_style_or_error(self.null_style)
+        })
     }
 
     /// How a scalar reads under the flags, in a document without a `%YAML`
@@ -287,12 +604,12 @@ impl LoadOptions {
 pub(crate) struct DumpOptions {
     /// The YAML version the output targets, which governs quoting:
     /// `OPT_YAML_1_1` for strict 1.1, `OPT_PYYAML_COMPAT` for PyYAML's
-    /// variant (which wins when both are set), 1.2 otherwise.
+    /// variant, 1.2 otherwise.
     pub schema: Schema,
     /// The YAML indent step: 4 with `OPT_INDENT_4`, else 2.
     pub indent: usize,
-    /// The JSON indent: 4 with `OPT_INDENT_4` (which wins), 2 with
-    /// `OPT_INDENT_2`, else 0 for compact output.
+    /// The JSON indent: 4 with `OPT_INDENT_4`, 2 with `OPT_INDENT_2`, else 0
+    /// for compact output.
     pub json_indent: usize,
     /// Write a block sequence under a key at the key's column
     /// (`OPT_INDENTLESS_SEQUENCES`).
@@ -308,7 +625,7 @@ pub(crate) struct DumpOptions {
     /// Quote with double quotes, or single with `OPT_SINGLE_QUOTES`.
     pub double_quotes: bool,
     /// The null style the two null flags select.
-    pub null_style: Result<NullStyle, NullStyleConflict>,
+    pub null_style: NullStyle,
     /// Serialize numpy arrays and scalars natively (`OPT_SERIALIZE_NUMPY`).
     pub serialize_numpy: bool,
     /// Hand dates, times and datetimes to `default`
@@ -325,12 +642,15 @@ pub(crate) struct DumpOptions {
 }
 
 impl DumpOptions {
-    /// Read the `option` argument of a dump, already checked.
-    pub fn from_option(option: Option<OptionBits>) -> Self {
+    /// Read the `option` argument of `entry`, a dump, raising when the flags
+    /// break a rule.
+    #[inline]
+    pub fn from_option(option: Option<OptionBits>, entry: Entry) -> PyResult<Self> {
         let opts = bits(option);
+        check_rules(opts, entry)?;
         let indent_4 = opts & OPT_INDENT_4 != 0;
 
-        Self {
+        Ok(Self {
             schema: Schema::new(opts & OPT_YAML_1_1 != 0, opts & OPT_PYYAML_COMPAT != 0),
             indent: if indent_4 { 4 } else { 2 },
             json_indent: if indent_4 {
@@ -353,12 +673,7 @@ impl DumpOptions {
             omit_microseconds: opts & OPT_OMIT_MICROSECONDS != 0,
             naive_utc: opts & OPT_NAIVE_UTC != 0,
             utc_z: opts & OPT_UTC_Z != 0,
-        }
-    }
-
-    /// The null style, or the `ValueError` for setting both null flags.
-    pub fn null_style(&self) -> PyResult<NullStyle> {
-        null_style_or_error(self.null_style)
+        })
     }
 
     /// The context that turns Python objects into a value tree, with the
@@ -382,14 +697,14 @@ impl DumpOptions {
     }
 
     /// The options of the fast emitter. `width` 0 leaves lines unwrapped.
-    pub fn emit_options(&self, null_style: NullStyle, width: usize) -> EmitOptions {
+    pub fn emit_options(&self, width: usize) -> EmitOptions {
         EmitOptions {
             indent: self.indent,
             sort_keys: self.sort_keys,
             flow_style: self.flow_style,
             explicit_start: self.explicit_start,
             explicit_end: self.explicit_end,
-            null_style,
+            null_style: self.null_style,
             double_quotes: self.double_quotes,
             indentless_sequences: self.indentless_sequences,
             width,
@@ -444,5 +759,47 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), OPTION_FLAGS.len());
+    }
+
+    #[test]
+    fn every_flag_is_in_exactly_one_group() {
+        let groups = [READ_AND_DUMPS, READ, LOADS_ONLY, WRITE, DUMPS_ONLY];
+        let mut seen = 0u64;
+        for group in groups {
+            assert_eq!(
+                seen & group,
+                0,
+                "{:?} is in two groups",
+                flag_names(seen & group)
+            );
+            seen |= group;
+        }
+        assert_eq!(seen, KNOWN_OPTION_BITS);
+    }
+
+    #[test]
+    fn every_rule_names_flags_some_function_takes_together() {
+        let taken_together = |mask: u64| {
+            Entry::ALL
+                .into_iter()
+                .any(|entry| entry.accepts() & mask == mask)
+        };
+
+        for (first, second, _) in CONFLICTS {
+            assert!(taken_together(first | second), "{}", flag_name(first));
+        }
+        for (modifier, parent) in MODIFIERS {
+            assert!(taken_together(modifier | parent), "{}", flag_name(modifier));
+        }
+        assert!(taken_together(NOT_FOR_ROUND_TRIP | OPT_ROUND_TRIP));
+        assert!(taken_together(ROUND_TRIP_ONLY | OPT_ROUND_TRIP));
+    }
+
+    #[test]
+    fn join_reads_as_prose() {
+        assert_eq!(join(&[], "and"), "");
+        assert_eq!(join(&["a"], "and"), "a");
+        assert_eq!(join(&["a", "b"], "or"), "a or b");
+        assert_eq!(join(&["a", "b", "c"], "and"), "a, b and c");
     }
 }

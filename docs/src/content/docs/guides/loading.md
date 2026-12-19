@@ -143,7 +143,9 @@ except yamlrocks.YAMLRocksParseError as err:
 `loads_all` and `load_all` accept `option`, `tag_handler`, and `tags`, the same
 as their single-document twins. They do **not** take `schema=` or `include_dir`:
 schema validation and `!include` resolution are single-document operations, so
-apply them per document instead. Iterate the result and call `loads` with a
+apply them per document instead. For the same reason `OPT_INCLUDES`,
+`OPT_SECRETS`, `OPT_ENV_VAR` and their modifiers raise
+[`YAMLRocksOptionError`](/reference/options/#where-each-flag-applies) there. Iterate the result and call `loads` with a
 `schema` on each, or split the stream and resolve includes one document at a
 time.
 
@@ -453,8 +455,9 @@ inside an [`!include`](/guides/includes/)d file. The flag rejects **any** comple
 key (both sequence and mapping keys), applies on the plain, annotated, and
 tag-resolving paths, and leaves scalar keys untouched. It looks through a tag: a
 tagged collection key is rejected too, whatever a `tag_handler` would turn it
-into. `OPT_ROUND_TRIP` is unaffected, since a `YAMLRocksDocument` models source
-bytes rather than Python containers.
+into. It does not go with `OPT_ROUND_TRIP`, and raises next to it: a
+`YAMLRocksDocument` models source bytes rather than Python containers, so it
+keeps a complex key as written.
 
 :::tip[The unquoted-template trap]
 The most common way to hit this by accident is an unquoted template that occupies

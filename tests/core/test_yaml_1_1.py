@@ -215,7 +215,7 @@ def test_quoted_yes_stays_string():
 
 # -- OPT_PYYAML_COMPAT: PyYAML's off-spec boolean set --------------------------
 
-PYYAML = yamlrocks.OPT_YAML_1_1 | yamlrocks.OPT_PYYAML_COMPAT
+PYYAML = yamlrocks.OPT_PYYAML_COMPAT
 
 
 def loadpy(text: str):

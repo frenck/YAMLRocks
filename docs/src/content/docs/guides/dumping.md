@@ -152,8 +152,11 @@ yamlrocks.dumps(
 ```
 
 :::note[Combining options]
-Flags compose freely with `|`, and any flag that does not apply to a given call
-is simply ignored:
+Flags compose with `|`. A flag `dumps` does not take, such as `OPT_ROUND_TRIP`,
+raises `YAMLRocksOptionError` instead of being ignored, and so does a pair that
+contradicts itself, such as `OPT_INDENT_2 | OPT_INDENT_4`. The
+[options reference](/reference/options/#where-each-flag-applies) lists where
+each flag applies and which combinations raise.
 
 ```python
 import yamlrocks
@@ -236,8 +239,8 @@ This is the knob to reach for when a project requires lines at or under a length
 (for example to satisfy [yamllint](https://yamllint.readthedocs.io/)'s
 `line-length` rule, whose default also exempts a single unbreakable word).
 
-`width` applies only to the fast `dumps` path. Round-trip mode preserves the
-original layout byte-for-byte, so it is unaffected.
+`width` applies only when `dumps` writes Python values. A round-trip document
+writes its own layout, so `dumps(doc, width=...)` raises `TypeError`.
 
 ## Quoting
 

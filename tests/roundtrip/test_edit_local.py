@@ -13,6 +13,7 @@ from __future__ import annotations
 import subprocess
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -4594,4 +4595,34 @@ def test_dumps_writes_a_text_over_more_lines_as_before() -> None:
     """`dumps()` on plain data is untouched by the round-trip choice."""
     assert yamlrocks.dumps({"a": TEXT, "s": [TEXT], "f": " x\ny\n"}) == (
         b'a: |\n  x\n  y\ns:\n  - |\n    x\n    y\nf: " x\\ny\\n"\n'
+    )
+
+
+def test_an_empty_block_as_a_document_ends_before_the_comment_after_it() -> None:
+    """An empty `|` root has no indentation, so `...` keeps the next comment out."""
+    doc = edits.load(b"a: 1\n       # deep\n---\nother: doc\n---\nlast: 1\n")
+    doc[0] = yamlrocks.YAMLRocksScalar("", style="literal")
+    doc[2] = "changed"
+    output = doc.to_yaml()
+
+    assert output == b"|-\n\n...\n       # deep\n---\nother: doc\n---\nchanged\n"
+    assert yamlrocks.loads_all(output) == ["", {"other": "doc"}, "changed"]
+
+
+@pytest.mark.parametrize("included", [b"|\n  text\n", b"|+\n  text\n\n"])
+def test_an_include_ending_a_document_leaves_the_lines_after_it(
+    tmp_path: Path, included: bytes
+) -> None:
+    """A document ending in `!include` ends in no block scalar, whatever the file holds."""
+    (tmp_path / "inc.yaml").write_bytes(included)
+    main = tmp_path / "main.yaml"
+    main.write_bytes(
+        b"a: 1\nb: !include inc.yaml\n   # deep\n---\nother: doc\n---\nlast: 1\n"
+    )
+    doc = yamlrocks.load(main, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES)
+    doc[0]["a"] = 2
+    doc[2] = "changed"
+
+    assert doc.to_yaml() == (
+        b"a: 2\nb: !include inc.yaml\n   # deep\n---\nother: doc\n---\nchanged\n"
     )

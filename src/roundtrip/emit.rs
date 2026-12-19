@@ -368,10 +368,12 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
             // A document before that changed, spliced or rebuilt, can end in
             // a new block scalar, which would read the indented lines of the
             // lead as its own: they move out to column 0. One that keeps its
-            // line breaks would still take the blank lines in.
+            // line breaks would still take the blank lines in, and an empty
+            // one has no text to set its indentation by, so as a document of
+            // its own it reads on in column 0 too.
             let ends_in = changed_before.and_then(last_block_scalar);
-            let keeps =
-                emitter.follows_keep_chomped_scalar() || ends_in.is_some_and(keeps_line_breaks);
+            let keeps = emitter.follows_keep_chomped_scalar()
+                || ends_in.is_some_and(|scalar| keeps_line_breaks(scalar) || is_empty(scalar));
             if keeps && !text.lead.is_empty() {
                 emitter.buf.extend_from_slice(b"...\n");
                 stream_end = StreamEnd::ClosedDocument;
@@ -421,10 +423,14 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
 }
 
 /// The block scalar `node` ends in, its last entry at any depth, or `None`
-/// when it ends in anything else.
+/// when it ends in anything else. An included value ends in its directive,
+/// whatever the file it reads holds.
 fn last_block_scalar(node: &YamlNode) -> Option<&YamlNode> {
     let mut last = node;
     loop {
+        if last.source.is_some() {
+            return None;
+        }
         last = match &last.kind {
             YamlNodeKind::Mapping(pairs) if !pairs.is_empty() => &pairs[pairs.len() - 1].1,
             YamlNodeKind::Sequence(items) if !items.is_empty() => &items[items.len() - 1],
@@ -448,6 +454,11 @@ fn keeps_line_breaks(node: &YamlNode) -> bool {
     }
 
     matches!(&node.kind, YamlNodeKind::Scalar(text, _) if keeps_line_breaks_at_end(text))
+}
+
+/// Whether the scalar `node` holds no text at all.
+fn is_empty(node: &YamlNode) -> bool {
+    matches!(&node.kind, YamlNodeKind::Scalar(text, _) if text.is_empty())
 }
 
 /// `lead` with its lines up to the first one in column 0 moved out there:

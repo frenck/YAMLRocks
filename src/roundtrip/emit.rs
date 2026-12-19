@@ -17,7 +17,7 @@ use super::ast::{
 };
 use super::composer::ComposedStream;
 use super::layout::Layout;
-use super::splice::replace_in_source;
+use super::splice::{keeps_line_breaks_at_end, replace_in_source};
 use crate::encode::NullStyle;
 use crate::scanner::{ScalarStyle, Span};
 
@@ -339,6 +339,7 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
     }
 
     let mut stream_end = StreamEnd::Nothing;
+    let mut changed_before: Option<&YamlNode> = None;
     for node in nodes {
         let text = match rebuild {
             Rebuild::Changed | Rebuild::ChangedInPlace => {
@@ -364,20 +365,24 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
             // after it, and indented comment lines between them, into its
             // value. The source had other content between the two, so a `...`
             // closes that document before the lead is written as it was.
-            // Any block scalar takes in the indented lines right after it,
-            // comment lines too, up to the first line in column 0.
-            let indented_lead = text
-                .lead
-                .split(['\n', '\r'])
-                .take_while(|line| line.is_empty() || line.starts_with([' ', '\t']))
-                .any(|line| !line.is_empty());
-            let reads_lead = emitter.follows_keep_chomped_scalar() && !text.lead.is_empty()
-                || emitter.follows_block_scalar() && indented_lead;
-            if reads_lead {
+            // A document before that changed, spliced or rebuilt, can end in
+            // a new block scalar, which would read the indented lines of the
+            // lead as its own: they move out to column 0. One that keeps its
+            // line breaks would still take the blank lines in.
+            let ends_in = changed_before.and_then(last_block_scalar);
+            let keeps =
+                emitter.follows_keep_chomped_scalar() || ends_in.is_some_and(keeps_line_breaks);
+            if keeps && !text.lead.is_empty() {
                 emitter.buf.extend_from_slice(b"...\n");
                 stream_end = StreamEnd::ClosedDocument;
             }
-            emitter.buf.extend_from_slice(text.lead.as_bytes());
+            if ends_in.is_some() && !keeps {
+                emitter
+                    .buf
+                    .extend_from_slice(outdented_lead(&text.lead).as_bytes());
+            } else {
+                emitter.buf.extend_from_slice(text.lead.as_bytes());
+            }
             if text.lead_ends_document {
                 stream_end = StreamEnd::ClosedDocument;
             }
@@ -411,7 +416,57 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
         for document in empty_documents.map_or(&[][..], |empty| &empty.after) {
             stream_end = emitter.emit_empty_document(document, stream_end);
         }
+        changed_before = (text.is_none() || place_modified(node)).then_some(node);
     }
+}
+
+/// The block scalar `node` ends in, its last entry at any depth, or `None`
+/// when it ends in anything else.
+fn last_block_scalar(node: &YamlNode) -> Option<&YamlNode> {
+    let mut last = node;
+    loop {
+        last = match &last.kind {
+            YamlNodeKind::Mapping(pairs) if !pairs.is_empty() => &pairs[pairs.len() - 1].1,
+            YamlNodeKind::Sequence(items) if !items.is_empty() => &items[items.len() - 1],
+            YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) => {
+                return Some(last);
+            }
+            _ => return None,
+        };
+    }
+}
+
+/// Whether the block scalar `node` is written keeping the line breaks at its
+/// end (`|+`). One written as it was keeps the header of its source, even
+/// with a single line break at the end; a new one keeps them when there is
+/// more than one, or nothing but line breaks.
+fn keeps_line_breaks(node: &YamlNode) -> bool {
+    if let Some(raw) = node.comments.raw.as_deref() {
+        if !node.comments.modified && block_header_keeps(raw) {
+            return true;
+        }
+    }
+
+    matches!(&node.kind, YamlNodeKind::Scalar(text, _) if keeps_line_breaks_at_end(text))
+}
+
+/// `lead` with its lines up to the first one in column 0 moved out there:
+/// a comment line starts the line, and a line of only blanks is empty.
+fn outdented_lead(lead: &str) -> Cow<'_, str> {
+    let indented = lead
+        .split_inclusive(['\n', '\r'])
+        .take_while(|line| line.starts_with([' ', '\t', '\n', '\r']))
+        .map(str::len)
+        .sum::<usize>();
+    if indented == 0 {
+        return Cow::Borrowed(lead);
+    }
+    let mut outdented = String::with_capacity(lead.len());
+    for line in lead[..indented].split_inclusive(['\n', '\r']) {
+        outdented.push_str(line.trim_start_matches([' ', '\t']));
+    }
+    outdented.push_str(&lead[indented..]);
+    Cow::Owned(outdented)
 }
 
 /// The text of `node`, a document that changed, with its edits written in it
@@ -602,10 +657,6 @@ struct RoundTripEmitter {
     /// the buffer, so no blank line is written right after it (see
     /// [`emit_blank_before`](Self::emit_blank_before)).
     keep_chomped_end: Option<usize>,
-    /// Where the last block scalar written ended in the buffer, so a line
-    /// written as it was right after it is known to follow one (see
-    /// [`follows_block_scalar`](Self::follows_block_scalar)).
-    block_scalar_end: Option<usize>,
     /// The lowest column a continuation line of a multi-line plain or quoted
     /// scalar may start at in the block position being written: one past the
     /// column of the mapping key or sequence dash that holds it, zero at the
@@ -632,7 +683,6 @@ impl RoundTripEmitter {
             earlier_keep_followed: false,
             replay_unterminated_keep: true,
             keep_chomped_end: None,
-            block_scalar_end: None,
             continuation_floor: 0,
         }
     }
@@ -1252,11 +1302,6 @@ impl RoundTripEmitter {
         })
     }
 
-    /// Whether nothing was written since a block scalar ended.
-    fn follows_block_scalar(&self) -> bool {
-        self.block_scalar_end == Some(self.buf.len())
-    }
-
     /// Whether the next byte written starts a line at column 0. A byte order
     /// mark at the head of the stream is not content, so the line after it
     /// still starts there. Looks at the last byte only, as this runs for every
@@ -1463,9 +1508,6 @@ impl RoundTripEmitter {
                         // character, and the line break after it is the
                         // emitter's to write.
                         let block = matches!(style, ScalarStyle::Literal | ScalarStyle::Folded);
-                        if block {
-                            self.block_scalar_end = Some(self.buf.len());
-                        }
                         if block && block_header_keeps(raw) {
                             self.keep_chomped_end = Some(self.buf.len());
                         }
@@ -1729,7 +1771,6 @@ impl RoundTripEmitter {
         let keeps = self.buf[header_start..].contains(&b'+');
         self.emit_inline_comment(&node.comments);
         crate::emit_util::push_block_scalar_body(&mut self.buf, value, marker, body_indent);
-        self.block_scalar_end = Some(self.buf.len());
 
         if keeps {
             self.keep_chomped_end = Some(self.buf.len());

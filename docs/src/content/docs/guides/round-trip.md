@@ -820,8 +820,11 @@ node.
 `tag` and `style` are writable too. A new tag goes into the source in front of
 the value, and the data follows it: `!!str` on `2.0` makes it the string
 `"2.0"`. A new style rewrites only the scalar's text. Set `tag` to `None` to
-remove it, and `style` to `"auto"` for the style the value would get if you
-assigned it as a `str` (see [a text over more lines](#a-text-over-more-lines)):
+remove it, and `style` to `"auto"` for the style the value gets as a new
+value, whatever style is there now (see
+[a text over more lines](#a-text-over-more-lines)). Assigning a string over a
+block scalar keeps its style, `auto` does not: on `a: >\n  x\n` it gives `|`,
+and on `a: |-\n  x` it gives plain `x`:
 
 ```python
 import yamlrocks

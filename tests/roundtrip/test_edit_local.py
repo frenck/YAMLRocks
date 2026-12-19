@@ -4139,26 +4139,35 @@ def test_a_comment_line_below_a_new_entry_moves_out_to_its_column() -> None:
         pytest.param(b"--- 'x\n\n  y'\n", (), id="document"),
         pytest.param(b"a: 'x\n\n  y'\n", ("a",), id="quoted-text"),
         pytest.param(b"a: >\n  x\n\n  y\n", ("a",), id="folded-text"),
+        pytest.param(b"a: >\n  x\n", ("a",), id="folded-on-one-line"),
+        pytest.param(b"a: |-\n  x\n", ("a",), id="literal-on-one-line"),
         pytest.param(b"a: [x]\n", ("a", 0), id="in-flow"),
         pytest.param(b"a: ' x\n\n  y'\n", ("a",), id="leading-blank"),
     ],
 )
-def test_auto_style_is_the_style_of_a_fresh_assignment(
+def test_auto_style_is_the_style_of_a_new_value(
     source: bytes, path: tuple[Any, ...]
 ) -> None:
-    """`node.style = "auto"` picks what assigning the text as a `str` picks."""
+    """`node.style = "auto"` picks the style the text gets as a new value, whatever is there."""
     styled = edits.load(source)
     node = edits.node_at(styled, path)
     text = node.value
     node.style = "auto"
+    assert yamlrocks.loads(styled.to_yaml()) == styled.to_dict()
 
-    assigned = edits.load(source)
-    if path:
-        _sequence_at(assigned, path[:-1])[path[-1]] = text
+    # The same text added next to it: a new key, a new item, or a new document
+    # root.
+    fresh = edits.load(source)
+    if not path:
+        fresh.node.value = text
+        added = fresh.node
+    elif isinstance(path[-1], int):
+        _sequence_at(fresh, path[:-1]).append(text)
+        added = edits.node_at(fresh, (*path[:-1], 1))
     else:
-        assigned.node.value = text
-    assert node.style == edits.node_at(assigned, path).style
-    assert styled.to_yaml() == assigned.to_yaml()
+        _sequence_at(fresh, path[:-1])["n"] = text
+        added = edits.node_at(fresh, (*path[:-1], "n"))
+    assert node.style == added.style
 
 
 def test_a_literal_block_assigned_into_an_include_lands_in_its_file(tmp_path) -> None:
@@ -4503,16 +4512,80 @@ def test_a_literal_block_under_a_block_scalar_key_is_written_in_place(
         ),
     ],
 )
-def test_a_rebuilt_document_ending_in_a_block_closes_before_an_indented_comment(
+def test_a_rebuilt_document_ending_in_a_block_outdents_the_comment_after_it(
     value: Any,
 ) -> None:
-    """An indented comment line kept between two documents stays out of the block."""
+    """An indented comment line kept between two documents moves out of the block."""
     doc = edits.load(b"k:\n  : 1\n       # deep\n---\nother: doc\n")
     doc[0]["k"]["nk"] = value
     output = doc.to_yaml()
-    assert (
-        output
-        == b"k:\n  : 1\n  nk: |\n    x\n    y\n...\n       # deep\n---\nother: doc\n"
+    assert output == b"k:\n  : 1\n  nk: |\n    x\n    y\n# deep\n---\nother: doc\n"
+    assert yamlrocks.loads_all(output) == doc.to_dict()
+
+
+#: The stream the cases below edit: a comment line between its first two
+#: documents, and a flow mapping in its last that takes a key the splice cannot
+#: write in place.
+STREAM = b"k: 1\n       # deep\n---\nother: doc\n---\nm: {a: 1}\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "value", "expected"),
+    [
+        pytest.param(STREAM, TEXT, b"k: |\n  x\n  y\n# deep\n", id="text"),
+        pytest.param(
+            STREAM.replace(b"\n", b"\r\n"),
+            TEXT,
+            b"k: |\r\n  x\r\n  y\r\n# deep\r\n",
+            id="crlf",
+        ),
+        pytest.param(
+            STREAM.replace(b"       # deep", b"\n  # deep"),
+            TEXT,
+            b"k: |\n  x\n  y\n\n# deep\n",
+            id="blank-line-before",
+        ),
+        pytest.param(STREAM, "x\ny", b"k: |-\n  x\n  y\n# deep\n", id="strip"),
+        pytest.param(
+            STREAM,
+            yamlrocks.YAMLRocksScalar(TEXT, style="literal"),
+            b"k: |\n  x\n  y\n# deep\n",
+            id="literal-scalar",
+        ),
+        pytest.param(
+            STREAM.replace(b"       # deep", b"\n  # deep"),
+            "x\n\n",
+            b"k: |+\n  x\n\n...\n\n  # deep\n",
+            id="keep",
+        ),
+    ],
+)
+def test_a_spliced_document_ending_in_a_block_outdents_the_comment_after_it(
+    source: bytes, value: Any, expected: bytes
+) -> None:
+    """Next to a rebuilt document, the comment line after a new block moves out of it."""
+    doc = edits.load(source)
+    doc[0]["k"] = value
+    doc[2]["m"]["b"] = 2
+    output = doc.to_yaml()
+    line_break = b"\r\n" if b"\r\n" in source else b"\n"
+    assert output.startswith(expected)
+    assert output.endswith(b"m: {a: 1, b: 2}" + line_break)
+    assert yamlrocks.loads_all(output) == doc.to_dict()
+
+
+def test_a_keep_block_written_as_it_was_ends_its_document_before_the_lines_after_it() -> (
+    None
+):
+    """A `|+` kept from the source takes no line between documents in, even one of a tab."""
+    doc = edits.load(
+        b"s: v\nlast: |+\n  x\n\t\n        # deep\n---\nother: doc\n---\nm: {a: 1}\n"
+    )
+    doc[0]["s"] = TEXT
+    doc[2]["m"]["b"] = 2
+    output = doc.to_yaml()
+    assert output.startswith(
+        b"s: |\n  x\n  y\nlast: |+\n  x\n...\n\t\n        # deep\n---\n"
     )
     assert yamlrocks.loads_all(output) == doc.to_dict()
 

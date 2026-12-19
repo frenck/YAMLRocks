@@ -3218,7 +3218,7 @@ fn comment_indented_past(text: &str, column: usize) -> bool {
 
 /// Whether a block scalar holding `text` keeps the line breaks at its end
 /// (`|+`): more than one, or nothing but line breaks.
-fn keeps_line_breaks_at_end(text: &str) -> bool {
+pub(super) fn keeps_line_breaks_at_end(text: &str) -> bool {
     let body = text.trim_end_matches('\n');
     text.len() - body.len() >= 2 || body.is_empty() && !text.is_empty()
 }

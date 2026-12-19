@@ -422,18 +422,20 @@ pub(crate) fn keep_block_style(
     }
 }
 
-/// The style a text takes for the style `auto`, the one a fresh assignment
-/// of it gets: a literal block for a text over more lines that `dumps` writes
-/// so, where a block scalar can stand; else plain where it reads back as the
-/// same value, else in quotes, single ones where the document prefers them
-/// (`double_quotes` off) and they can hold it. `None` when no style holds it.
+/// The style a text takes for the style `auto`: the one it gets as a new
+/// value, whatever style it has now (an assignment over a block scalar keeps
+/// that, see [`keep_block_style`]). A literal block for a text over more
+/// lines that `dumps` writes so, where a block scalar can stand; else plain
+/// where it reads back as the same value, else in quotes, single ones where
+/// the document prefers them (`double_quotes` off) and they can hold it.
+/// `None` when no style holds it.
 pub(crate) fn auto_style(
     node: &YamlNode,
     double_quotes: bool,
     context: StyleContext<'_>,
 ) -> Option<ScalarStyle> {
     // A text over more lines is written `|` where `dumps` writes it so, as a
-    // fresh assignment of it is.
+    // new value of it is.
     let literal = match &node.kind {
         YamlNodeKind::Scalar(text, _) => crate::emit_util::use_literal_block(text),
         _ => false,

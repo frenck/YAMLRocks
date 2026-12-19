@@ -2524,10 +2524,10 @@ impl YAMLRocksNode {
     }
 
     /// Write this scalar in another style: `"plain"`, `"single"`,
-    /// `"double"`, `"literal"`, `"folded"`, or `"auto"` (what assigning the
-    /// value as a `str` gives: `"literal"` for a text over more lines where a
-    /// block scalar can stand, else plain where that reads back as the same
-    /// value, else quoted). `"null"` writes an empty
+    /// `"double"`, `"literal"`, `"folded"`, or `"auto"` (the style the value
+    /// gets as a new value, whatever style is there now: `"literal"` for a
+    /// text over more lines where a block scalar can stand, else plain where
+    /// that reads back as the same value, else quoted). `"null"` writes an empty
     /// text as no text at all, the way `key: !!str` is written: only where
     /// that reads as the same value, so not for an untagged `''`, which would
     /// read as `None`. Its value stays the same, so a style that would read

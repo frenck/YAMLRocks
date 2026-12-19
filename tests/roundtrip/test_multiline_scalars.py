@@ -181,13 +181,13 @@ def test_multiline_key_is_rebuilt_on_one_line(src: str, out: str) -> None:
     assert yamlrocks.loads(emitted) == expected(src)
 
 
-def test_edited_plain_value_with_a_line_break_is_double_quoted() -> None:
-    """A plain scalar edited to hold a line break re-emits double-quoted."""
+def test_edited_plain_value_with_a_line_break_is_a_literal_block() -> None:
+    """A plain scalar edited to hold a line break re-emits as a literal block."""
     doc = yamlrocks.loads("a: 1\nb: text\n\n  more\n", option=RT)
     doc.node["b"].value = "new\nvalue"
     emitted = reemit.emit_both_ways(doc)
 
-    assert emitted == b'a: 1\nb: "new\\nvalue"\n'
+    assert emitted == b"a: 1\nb: |-\n  new\n  value\n"
     assert yamlrocks.loads(emitted) == {"a": 1, "b": "new\nvalue"}
 
 

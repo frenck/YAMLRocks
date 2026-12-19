@@ -811,10 +811,16 @@ impl Splicer<'_> {
                 return None;
             }
             let at = self.entry_end(before)?;
+            // A new block scalar above can have taken the blank and comment
+            // lines below it along: the new entry follows those.
             if self.copied > at {
-                return None;
+                if !only_blank_and_comment_lines(&source[at..self.copied]) {
+                    return None;
+                }
+                self.copied
+            } else {
+                at
             }
-            at
         };
 
         // The blank lines below a text that keeps its line breaks are its own.
@@ -840,11 +846,16 @@ impl Splicer<'_> {
 
         // An indented comment line below a new block scalar would read as
         // more of its text. The lines up to `below.end` are blank, so the
-        // search starts there.
+        // search starts there. Comment lines right below the new entry move
+        // out to its column; any other such line refuses the edit.
+        let mut comments = below.end..below.end;
         if may_end_in_block_scalar(entry.node)
             && comment_indented_past(&source[below.end..], column)
         {
-            return None;
+            comments = self.deeper_comment_lines(below.end, column);
+            if comments.is_empty() || at != below.end {
+                return None;
+            }
         }
 
         self.copy_up_to(at)?;
@@ -853,10 +864,9 @@ impl Splicer<'_> {
         // line of its own, which ends the file the same way.
         let ends_without_break = at == source.len() && !source.ends_with(['\n', '\r']);
         // Without its last line break, a block scalar that reads the line
-        // breaks behind it as its own would lose one.
-        if ends_without_break && reads_on_behind_it(entry.node) {
-            return None;
-        }
+        // breaks behind it as its own would lose one: the file ends in a line
+        // break then.
+        let keeps_last_line_break = ends_without_break && reads_on_behind_it(entry.node);
         if ends_without_break && !self.output.ends_with(b"\n") && !self.output.ends_with(b"\r") {
             self.output.extend_from_slice(self.line_break.as_bytes());
         }
@@ -867,13 +877,13 @@ impl Splicer<'_> {
         if !text.ends_with(b"\n") && !text.ends_with(b"\r") {
             return None;
         }
-        let last_line_break = if ends_without_break {
+        let last_line_break = if ends_without_break && !keeps_last_line_break {
             ""
         } else {
             self.line_break
         };
         self.push_lines(&text, last_line_break);
-        Some(())
+        self.write_comment_lines_at(comments, column)
     }
 
     /// Write the item `entry` an edit added to a sequence in front of all of
@@ -2291,18 +2301,21 @@ impl Splicer<'_> {
         // Its body is laid out for where it sits, by the emitter, from the
         // key's `:` or the dash on.
         if let YamlNodeKind::Scalar(text, ScalarStyle::Literal | ScalarStyle::Folded) = &node.kind {
-            if in_flow || !self.ends_block_scalar_alike(text, &old, place) {
+            if in_flow {
                 return None;
             }
-            return self.write_lines(node, replaced, &old, place);
+            let below = self.lines_below_block_scalar(text, &old, place)?;
+            self.write_lines(node, replaced, &old, place)?;
+            return self.write_lines_below(below, place);
         }
-        if !in_flow && reads_on_behind_it(node) {
-            return None;
-        }
-
         // A block scalar can start below its key in a column no other value
         // can (`key:\n|\n  text`).
         let new_is_block = !in_flow && node.is_filled_block_collection();
+        // A block collection is written over whole lines, which the check of
+        // its last block scalar below covers.
+        if !in_flow && !new_is_block && reads_on_behind_it(node) {
+            return None;
+        }
         let needs_own_lines = match old.form {
             OldForm::Empty | OldForm::Inline => false,
             OldForm::BlockScalar => starts_line(self.source, old.range.start),
@@ -2321,15 +2334,21 @@ impl Splicer<'_> {
             }
         }
         if new_is_block || needs_own_lines {
-            // A block scalar at its end reads on through the blank lines below.
-            if let Some(text) = last_block_scalar_text(node) {
-                if !self.ends_block_scalar_alike(text, &old, place) {
-                    return None;
-                }
-            }
+            // A block scalar at its end reads on through the lines below.
+            let after = self.line_after(&old);
+            let below = match last_block_scalar_text(node) {
+                Some(text) => self.lines_below_block_scalar(text, &old, place)?,
+                None => LinesBelow {
+                    blanks: after..after,
+                    blanks_go: false,
+                    comments: after..after,
+                    adds_last_line_break: false,
+                },
+            };
 
             // Written from its key's `:` or its dash on, anchor and tag too.
-            self.write_lines(node, replaced, &old, place)
+            self.write_lines(node, replaced, &old, place)?;
+            self.write_lines_below(below, place)
         } else {
             // Its anchor and tag stay in front of it, unless they changed.
             self.schedule_property_edits(node, replaced, place, in_flow)?;
@@ -2338,33 +2357,169 @@ impl Splicer<'_> {
         }
     }
 
-    /// Whether a block scalar holding `text`, written over the lines of
-    /// `old`, ends where they do, and reads as `text`. Its last line break is
-    /// one of its own only where the line of `old` ends in one, as the last
+    /// Where the line after the last line of `old` starts, or the end of the
+    /// source when that is its last line, with no line break.
+    fn line_after(&self, old: &OldValue) -> usize {
+        let line_end = old.range.end + first_line(&self.source[old.range.end..]).len();
+        line_end + line_break_at(self.source, line_end).len()
+    }
+
+    /// The column of the entry at `place`: its key's, its dash's, or 0.
+    fn entry_column(place: Place<'_>) -> usize {
+        match place {
+            Place::Root => 0,
+            Place::Value { column, .. } | Place::Item { column } => column,
+        }
+    }
+
+    /// The comment lines starting at `start`, each further in than
+    /// `column`, the column of their entry, or indented by a tab. Below a
+    /// block scalar written there, they would read as lines of its text.
+    fn deeper_comment_lines(&self, start: usize, column: usize) -> Range<usize> {
+        let source = self.source;
+
+        let mut end = start;
+        while end < source.len() {
+            let line = first_line(&source[end..]);
+            let content = line.trim_start_matches([' ', '\t']);
+            let indentation = &line[..line.len() - content.len()];
+            if !content.starts_with('#')
+                || indentation.len() <= column && !indentation.contains('\t')
+            {
+                break;
+            }
+            end += line.len() + line_break_at(source, end + line.len()).len();
+        }
+        start..end
+    }
+
+    /// Write the comment `lines` of the source at `column`, each with its
+    /// line break.
+    fn write_comment_lines_at(&mut self, lines: Range<usize>, column: usize) -> Option<()> {
+        if lines.is_empty() {
+            return Some(());
+        }
+        self.copy_up_to(lines.start)?;
+
+        let mut at = lines.start;
+        while at < lines.end {
+            let line = first_line(&self.source[at..]);
+            let line_break = line_break_at(self.source, at + line.len());
+            self.output.extend(std::iter::repeat_n(b' ', column));
+            self.output
+                .extend_from_slice(line.trim_start_matches([' ', '\t']).as_bytes());
+            self.output.extend_from_slice(line_break.as_bytes());
+            at += line.len() + line_break.len();
+        }
+        self.copied = lines.end;
+        Some(())
+    }
+
+    /// How the lines right below `old` make way for a block scalar holding
+    /// `text` written over it, or `None` where they can't: the scalar would
+    /// read them as lines of its own. A comment line further in than the
+    /// entry moves out to its column. Blank lines go along with an old block
+    /// scalar, whose lines they were, and below a new text that keeps the
+    /// line breaks at its end, which would take them in: its own empty lines
+    /// stand in for them. Otherwise they stay, with the blanks on them taken
+    /// off.
+    fn lines_below_block_scalar(
+        &self,
+        text: &str,
+        old: &OldValue,
+        place: Place<'_>,
+    ) -> Option<LinesBelow> {
+        let after = self.line_after(old);
+        let column = Self::entry_column(place);
+
+        let comments = self.deeper_comment_lines(after, column);
+        if self.ends_block_scalar_alike_from(text, comments.end, place) {
+            // The last value of a file that ends without a line break: a
+            // text ending in one gives the file its last line break.
+            let source = self.source;
+            let adds_last_line_break = comments.is_empty()
+                && after == source.len()
+                && !source.ends_with(['\n', '\r'])
+                && text.ends_with('\n');
+            return Some(LinesBelow {
+                blanks: after..after,
+                blanks_go: false,
+                comments,
+                adds_last_line_break,
+            });
+        }
+
+        let blanks = after..after + blank_lines_at(self.source, after);
+        if blanks.is_empty() {
+            return None;
+        }
+        let blanks_go = old.form == OldForm::BlockScalar || keeps_line_breaks_at_end(text);
+
+        let comments = self.deeper_comment_lines(blanks.end, column);
+        if !self.ends_block_scalar_alike_from(text, comments.end, place) {
+            return None;
+        }
+        Some(LinesBelow {
+            blanks,
+            blanks_go,
+            comments,
+            adds_last_line_break: false,
+        })
+    }
+
+    /// Write the lines `below` a block scalar the way
+    /// [`Self::lines_below_block_scalar`] laid out, right after its last line.
+    fn write_lines_below(&mut self, below: LinesBelow, place: Place<'_>) -> Option<()> {
+        if below.adds_last_line_break {
+            self.output.extend_from_slice(self.line_break.as_bytes());
+            return Some(());
+        }
+        if !below.blanks.is_empty() {
+            if self.copied != below.blanks.start {
+                return None;
+            }
+            if !below.blanks_go {
+                let mut at = below.blanks.start;
+                while at < below.blanks.end {
+                    let blanks = blanks_at(self.source, at);
+                    let line_break = line_break_at(self.source, at + blanks);
+                    self.output.extend_from_slice(line_break.as_bytes());
+                    at += blanks + line_break.len();
+                }
+            }
+            self.copied = below.blanks.end;
+        }
+        self.write_comment_lines_at(below.comments, Self::entry_column(place))
+    }
+
+    /// Whether a block scalar holding `text`, written over the lines of an
+    /// old value, ends where they do, and reads as `text`, with `next_line`
+    /// the first line past it that stays. Its last line break is one of its
+    /// own only where the old value's last line ends in one, as the last
     /// line of a text may not. It reads on through the blank lines below it:
     /// keeping its line breaks (`|+`), it takes them in, and a line of blanks
     /// deeper than its body is a line of it in any case. So is the next line
     /// with text on it, a comment too, where it is further in than the key or
     /// the dash at `place`: where the body starts is the emitter's to pick.
-    fn ends_block_scalar_alike(&self, text: &str, old: &OldValue, place: Place<'_>) -> bool {
+    fn ends_block_scalar_alike_from(
+        &self,
+        text: &str,
+        mut next_line: usize,
+        place: Place<'_>,
+    ) -> bool {
         let source = self.source;
-        let line_end = old.range.end + first_line(&source[old.range.end..]).len();
-        let mut next_line = line_end + line_break_at(source, line_end).len();
-        if next_line == line_end {
-            return !text.ends_with('\n');
+        // At the end of a file without a line break, the scalar's last line
+        // break goes in as the file's (`adds_last_line_break`).
+        if next_line == source.len() && !source.ends_with(['\n', '\r']) {
+            return true;
         }
 
-        let body = text.trim_end_matches('\n');
-        let keeps = text.len() - body.len() >= 2 || body.is_empty() && !text.is_empty();
+        let keeps = keeps_line_breaks_at_end(text);
         while next_line < source.len() {
             let line = first_line(&source[next_line..]);
             if !line.trim().is_empty() {
-                let column = match place {
-                    Place::Root => 0,
-                    Place::Value { column, .. } | Place::Item { column } => column,
-                };
                 let indentation = line.len() - line.trim_start_matches([' ', '\t']).len();
-                return indentation <= column;
+                return indentation <= Self::entry_column(place);
             }
             if keeps || !line.is_empty() {
                 return false;
@@ -2529,11 +2684,16 @@ impl Splicer<'_> {
         let (start, column) = match place {
             Place::Root => return None,
             Place::Value { key, column } => {
-                if key.explicit_key || key.source.is_some() {
+                if key.source.is_some() {
                     return None;
                 }
                 let key_end = self.in_source(key.end_offset)?;
-                let colon = key_end + blanks_at(source, key_end);
+                let colon = if key.explicit_key {
+                    // Behind `? key`, the `:` starts a line of its own.
+                    explicit_value_indicator(source, key_end, old.range.start)?
+                } else {
+                    key_end + blanks_at(source, key_end)
+                };
                 if !source[colon..].starts_with(':') {
                     return None;
                 }
@@ -2541,15 +2701,6 @@ impl Splicer<'_> {
             }
             Place::Item { column } => {
                 let dash = find_dash(source, old.range.start, column)?;
-                // A comment between the two that is not on the dash's line is
-                // written above the dash, which is out of reach here.
-                let comments = &node.comments;
-                if !comments.inline_before_value
-                    && !comments.head.is_empty()
-                    && source[dash..old.range.start].contains('#')
-                {
-                    return None;
-                }
                 (dash, column)
             }
         };
@@ -2580,13 +2731,11 @@ impl Splicer<'_> {
             return self.write_over_lines(&text[key_line_end + 1..], first_entry, old.range.end);
         }
 
-        // Comment lines between the key and the value are the source's alone:
-        // they stay, and so do the anchor and tag in front of the value. The
-        // value goes below them, where the old one starts.
+        // Comment lines between the key or the dash and the value are the
+        // source's alone: they stay, and so do the anchor and tag in front of
+        // the value. The value goes below them, where the old one starts.
         let between = &source[start..old.range.start];
-        if matches!(place, Place::Value { .. })
-            && between[first_line(between).len()..].contains('#')
-        {
+        if between[first_line(between).len()..].contains('#') {
             self.schedule_property_edits(node, replaced, place, false)?;
             entry.anchor = None;
             entry.tag = None;
@@ -2595,9 +2744,71 @@ impl Splicer<'_> {
                 entry.comments.inline = None;
                 entry.comments.inline_before_value = false;
             }
-            let text = emit::emit_mapping_value(&entry, self.null_style, self.layout(), column);
-            let header = text.iter().position(|&byte| byte != b' ')?;
-            return self.write_over_lines(&text[header..], old.range.start, old.range.end);
+            // The comment behind the old value goes with the new one.
+            let commented_line = match old.form {
+                OldForm::BlockCollection => "",
+                OldForm::BlockScalar => first_line(&source[old.range.clone()]),
+                OldForm::Empty | OldForm::Inline => rest_of_line,
+            };
+            keep_comment_of(commented_line, &mut entry.comments)?;
+
+            // The text of a block scalar or a collection lines up with the
+            // line the value starts on: the emitter puts it a step in from the
+            // column it is given, or the dashes of a list as far in as lists
+            // under a key go.
+            let line_start = source[..old.range.start]
+                .rfind(['\n', '\r'])
+                .map_or(0, |at| at + 1);
+            let line_column = blanks_at(source, line_start);
+            let layout = self.layout();
+            let step = if matches!(node.kind, YamlNodeKind::Sequence(..)) {
+                layout.sequence_offset.unwrap_or(0)
+            } else {
+                layout.step.unwrap_or(2)
+            };
+            let value_column = line_column.saturating_sub(step).max(column);
+            let mut text = emit::emit_mapping_value(&entry, self.null_style, layout, value_column);
+            let mut header = text.iter().position(|&byte| byte != b' ')?;
+
+            // An indentation indicator counts from the column of the key or
+            // the dash, which the text has to keep to then.
+            if value_column != column && has_indentation_indicator(&text[header..]) {
+                text = emit::emit_mapping_value(&entry, self.null_style, layout, column);
+                header = text.iter().position(|&byte| byte != b' ')?;
+            }
+            let text = &text[header..];
+
+            // A collection starts on a line of its own, so no blanks may stay
+            // behind on the line the old value started: not even the line
+            // itself, when nothing else is on it.
+            if let Some(lines) = text.strip_prefix(b"\n") {
+                if line_start + line_column == old.range.start {
+                    return self.write_over_lines(lines, line_start, old.range.end);
+                }
+                let properties_end = old.range.start - blanks_before(source, old.range.start);
+                return self.write_over_lines(text, properties_end, old.range.end);
+            }
+
+            // Right behind an anchor or a tag of an empty value, a blank keeps
+            // the two apart (`!e |`, not `!e|`).
+            if old.range.start != line_start + line_column
+                && !source[..old.range.start].ends_with([' ', '\t'])
+            {
+                let spaced = [b" ".as_slice(), text].concat();
+                return self.write_over_lines(&spaced, old.range.start, old.range.end);
+            }
+            return self.write_over_lines(text, old.range.start, old.range.end);
+        }
+
+        // A comment between the dash and the item that is not on the dash's
+        // line is written above the dash, which is out of reach here.
+        let comments = &node.comments;
+        if matches!(place, Place::Item { .. })
+            && !comments.inline_before_value
+            && !comments.head.is_empty()
+            && between.contains('#')
+        {
+            return None;
         }
 
         // A comment behind the `:` or the dash can also be one the tree gave
@@ -3003,6 +3214,75 @@ fn comment_indented_past(text: &str, column: usize) -> bool {
     let comment = line.trim_start_matches([' ', '\t']);
     let indentation = &line[..line.len() - comment.len()];
     comment.starts_with('#') && (indentation.contains('\t') || indentation.len() > column)
+}
+
+/// Whether a block scalar holding `text` keeps the line breaks at its end
+/// (`|+`): more than one, or nothing but line breaks.
+pub(super) fn keeps_line_breaks_at_end(text: &str) -> bool {
+    let body = text.trim_end_matches('\n');
+    text.len() - body.len() >= 2 || body.is_empty() && !text.is_empty()
+}
+
+/// The lines right below a block scalar written over an old value, which
+/// make way for it.
+struct LinesBelow {
+    /// The blank lines right below it.
+    blanks: Range<usize>,
+    /// Whether the blank lines go, rather than stay with the blanks on them
+    /// taken off.
+    blanks_go: bool,
+    /// The comment lines below those, which move out to the entry's column.
+    comments: Range<usize>,
+    /// Whether the scalar is the last thing in a file without a final line
+    /// break, and its text ends in one, which the file then ends with.
+    adds_last_line_break: bool,
+}
+
+/// Where the `:` in front of the value of an explicit key is, between the
+/// end of the key, `key_end`, and the value at `value_start`: the first thing
+/// on a line of those.
+fn explicit_value_indicator(source: &str, key_end: usize, value_start: usize) -> Option<usize> {
+    // A block scalar key ends where the line of the `:` starts.
+    if key_end == 0 || source[..key_end].ends_with(['\n', '\r']) {
+        let indicator = key_end + blanks_at(source, key_end);
+        if source[indicator..].starts_with(':') {
+            return Some(indicator);
+        }
+    }
+
+    let mut at = key_end;
+    while at < value_start {
+        let line_end = at + first_line(&source[at..]).len();
+        let next_line = line_end + line_break_at(source, line_end).len();
+        if next_line == line_end || next_line > value_start {
+            return None;
+        }
+        let indicator = next_line + blanks_at(source, next_line);
+        if source[indicator..].starts_with(':') {
+            return Some(indicator);
+        }
+        at = next_line;
+    }
+    None
+}
+
+/// Whether `text` starts with the header of a block scalar that gives the
+/// indentation of its body (`|2`, `>1-`).
+fn has_indentation_indicator(text: &[u8]) -> bool {
+    let header_end = text
+        .iter()
+        .position(|&byte| matches!(byte, b' ' | b'\n' | b'\r'))
+        .unwrap_or(text.len());
+    let header = &text[..header_end];
+    matches!(header.first(), Some(b'|' | b'>')) && header.iter().any(u8::is_ascii_digit)
+}
+
+/// Whether every line of `text` is blank or a comment.
+fn only_blank_and_comment_lines(text: &str) -> bool {
+    text.split(['\n', '\r']).all(|line| {
+        let content = line.trim_start_matches([' ', '\t']);
+        content.is_empty() || content.starts_with('#')
+    })
 }
 
 /// Whether `place` is that of a document.

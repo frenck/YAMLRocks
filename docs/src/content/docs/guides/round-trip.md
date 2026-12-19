@@ -317,6 +317,61 @@ time. Guard a document that threads share and write to with a lock, or give
 each thread its own.
 :::
 
+### A text over more lines
+
+A string with a line break in it goes in as a literal block (`|`) wherever one
+can stand, the same block [`dumps()`](/guides/dumping/) writes for it, with the
+chomping indicator its line breaks need. It works the same for item
+assignment, new keys, `append`, `insert`, `extend`, and the strings inside a
+`dict` or `list` you assign:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"motd: Welcome  # shown at login\nport: 8080\n",
+    option=yamlrocks.OPT_ROUND_TRIP,
+)
+doc["motd"] = "Welcome\nback\n"
+
+print(doc.to_yaml().decode())
+# motd: |  # shown at login
+#   Welcome
+#   back
+# port: 8080
+```
+
+A string over a block scalar keeps that style where it can. Over `|` it stays
+`|`, even when it fits on one line. Over `>` it stays `>` as long as it has no
+line break inside, and becomes `|` when it does, since `>` would fold those
+lines into one:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"notes: |\n  one\n  two\nsummary: >\n  a long\n  line\n",
+    option=yamlrocks.OPT_ROUND_TRIP,
+)
+doc["notes"] = "just one"
+doc["summary"] = "first\nsecond\n"
+
+print(doc.to_yaml().decode())
+# notes: |-
+#   just one
+# summary: |
+#   first
+#   second
+```
+
+Where a block cannot stand, the string is double-quoted, as before: inside a
+flow collection (`[a, b]`), as a key, and for a text a block cannot hold as it
+is, like one that starts with a blank or holds a `\r` or a control character.
+An empty string is `""`. The node's `style` tells which one was written. To
+pick the style yourself, assign a
+[`YAMLRocksScalar`](/reference/api/#yamlrocksscalar) with one; a number or any
+other value over a block scalar is written as it always is.
+
 ## Adding keys
 
 Assigning a key the mapping does not have yet adds it, below its last entry and
@@ -765,7 +820,11 @@ node.
 `tag` and `style` are writable too. A new tag goes into the source in front of
 the value, and the data follows it: `!!str` on `2.0` makes it the string
 `"2.0"`. A new style rewrites only the scalar's text. Set `tag` to `None` to
-remove it, and `style` to `"auto"` to let the emitter pick:
+remove it, and `style` to `"auto"` for the style the value gets as a new
+value, whatever style is there now (see
+[a text over more lines](#a-text-over-more-lines)). Assigning a string over a
+block scalar keeps its style, `auto` does not: on `a: >\n  x\n` it gives `|`,
+and on `a: |-\n  x` it gives plain `x`:
 
 ```python
 import yamlrocks
@@ -1121,12 +1180,11 @@ Round-trip mode keeps the parts of a document that carry human intent:
   above, and keeps the blank lines around them. A new anchor goes in front of
   the value, or on the line of the key or dash of a block mapping or list. In
   a few places that
-  does not fit, like a list as the value of an explicit `? key`, a new `|`
-  block scalar, a key added to or deleted from a flow mapping (`{a: 1}`), an
+  does not fit, like a key added to or deleted from a flow mapping (`{a: 1}`), an
   item removed from a flow list that would take a comment of another item
   along, a new flow list item with a comment of its own, an item or key added
   right below a `|+` text, a comment behind a value in one or behind a value over more
-  lines, comment lines next to text a block scalar could read as its own, or an
+  lines, or an
   anchor on a mapping that starts on its dash line (`- k: v`): those rebuild
   the document they are in. So does any other change, and any change in a file
   an `!include_dir_*` directory include reads. A file a plain `!include` reads

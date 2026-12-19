@@ -109,6 +109,29 @@ def test_an_edit_set_back_after_a_save_is_saved_too(config, edit, undo):
     assert {path.name: path.read_text() for path in tmp_path.iterdir()} == before
 
 
+def test_a_set_back_include_is_saved_next_to_a_twice_included_one(tmp_path):
+    """A set-back file is written again while one occurrence of another is edited."""
+    (tmp_path / "once.yaml").write_text("k: 1\n")
+    (tmp_path / "twice.yaml").write_text("q: 1\n")
+    root = tmp_path / "configuration.yaml"
+    root.write_text(
+        "a: !include once.yaml\nb1: !include twice.yaml\nb2: !include twice.yaml\n"
+    )
+    doc = yamlrocks.load(root, option=RT_INC)
+
+    doc["a"]["k"] = 2
+    assert doc.save() == [str(tmp_path / "once.yaml")]
+
+    doc["a"]["k"] = 1
+    doc["b1"]["q"] = 2
+    assert sorted(doc.save()) == [
+        str(tmp_path / "once.yaml"),
+        str(tmp_path / "twice.yaml"),
+    ]
+    assert (tmp_path / "once.yaml").read_text() == "k: 1\n"
+    assert (tmp_path / "twice.yaml").read_text() == "q: 2\n"
+
+
 def test_save_as_to_explicit_path(tmp_path):
     """save(path) writes to the given path byte-for-byte when unmodified."""
     src = tmp_path / "in.yaml"

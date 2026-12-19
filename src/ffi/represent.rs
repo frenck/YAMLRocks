@@ -33,6 +33,7 @@ use crate::ffi::convert::{
     bad_serializer_result, is_enum, nested_tag_error, numpy_child, python_to_value, validate_tag,
     EncodeCtx,
 };
+use crate::ffi::options::DumpOptions;
 use crate::ffi::YAMLRocksTag;
 use crate::resolver::{ScalarKind, Schema};
 use crate::roundtrip::ast::{HeadComment, NodeStyle, NodeTag, YamlNode, YamlNodeKind};
@@ -420,25 +421,21 @@ pub(crate) fn parse_style(style: Option<&str>) -> PyResult<Option<ScalarStyle>> 
 /// Lower a Python object into a synthetic [`YamlNode`] tree using `represent`,
 /// ready for the round-trip emitter. Detects shared objects and emits them once
 /// with an anchor, aliasing the repeats.
-#[allow(clippy::too_many_arguments)]
-pub fn represent_to_node(
+pub(crate) fn represent_to_node(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
     represent: &Bound<'_, PyAny>,
     encode: EncodeCtx<'_>,
-    sort_keys: bool,
-    flow_all: bool,
-    double_quotes: bool,
-    schema: Schema,
+    options: &DumpOptions,
 ) -> PyResult<YamlNode> {
     let mut ctx = Lower {
         py,
         represent,
         encode,
-        sort_keys,
-        flow_all,
-        double_quotes,
-        schema,
+        sort_keys: options.sort_keys,
+        flow_all: options.flow_style,
+        double_quotes: options.double_quotes,
+        schema: options.schema,
         seen: HashSet::new(),
         aliased: HashSet::new(),
         delegated: false,

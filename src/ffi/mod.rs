@@ -1,5 +1,6 @@
 pub(crate) mod convert;
 pub(crate) mod errors;
+mod options;
 mod represent;
 mod types;
 
@@ -12,8 +13,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString};
 
 use crate::decode;
-use crate::encode::{self, EmitOptions, NullStyle};
-use crate::include::{IncludeResolver, ResolveTags};
+use crate::encode;
+use crate::include::IncludeResolver;
 use crate::key_text::Reading;
 use crate::parser::ParseOptions;
 use crate::resolver::Schema;
@@ -26,28 +27,10 @@ use convert::{
     value_to_python_with, EncodeCtx, TagPolicy,
 };
 pub(crate) use convert::{int_literal, py_int_from_literal};
+use options::{DumpOptions, DuplicateKeys, LoadOptions};
 pub(crate) use represent::{descriptor_tag, parse_style, scalar_node, style_lossiness};
 pub use represent::{YAMLRocksMapping, YAMLRocksScalar, YAMLRocksSequence};
 pub use types::{YAMLRocksAnnotatedDict, YAMLRocksAnnotatedList, YAMLRocksTag};
-
-#[derive(Clone, Copy)]
-struct AstConvertOptions<'a, 'py> {
-    /// The schema the load's options select, for a document without a
-    /// `%YAML` directive of its own. The checks that cover every document
-    /// of the stream start from it, and so does the conversion of the first
-    /// document, which reads under its own directive when it has one.
-    options_schema: Schema,
-    /// Read a plain timestamp as a `date`/`datetime` (`OPT_TIMESTAMPS`, or
-    /// implied by `OPT_PYYAML_COMPAT`).
-    resolve_timestamps: bool,
-    tag_policy: TagPolicy<'a, 'py>,
-    /// Annotate numeric scalars (int/float) too, not just strings
-    /// (`OPT_ANNOTATE_NUMBERS`).
-    annotate_numbers: bool,
-    /// Reject a collection used as a mapping key instead of converting it
-    /// (`OPT_REJECT_COMPLEX_KEYS`).
-    reject_complex_keys: bool,
-}
 
 /// How to handle an undefined config-tag reference (`!secret` or `!env_var`): by
 /// default neither field is active and the resolver raises. `warn` (from the
@@ -72,6 +55,17 @@ impl MissingRefPolicy<'_> {
 struct MissingPolicies<'py> {
     secret: MissingRefPolicy<'py>,
     env_var: MissingRefPolicy<'py>,
+}
+
+/// What a `loads` reads besides its text and its flags: the directory includes
+/// resolve against, the file the text came from, and how an undefined
+/// `!secret` or `!env_var` is reported.
+struct LoadSource<'py> {
+    include_dir: Option<PathBuf>,
+    /// The on-disk path of the text, when known. Root nodes report it as their
+    /// source file in annotated and round-trip modes.
+    root_path: Option<PathBuf>,
+    missing: MissingPolicies<'py>,
 }
 
 /// Report each gathered miss: invoke the callback (if any) and log a WARNING (if
@@ -289,113 +283,47 @@ pub fn loads(
     // directive is detected and resolved via `schema_resolver`.
     let input = extract_input(data)?;
     let schema = resolve_schema_arg(py, &input, schema.as_ref(), schema_resolver.as_ref())?;
-    let opts = option.unwrap_or(0);
-
-    let upgrade = opts & OPT_UPGRADE_1_1 != 0;
-    // PyYAML-compat is a 1.1 variant (it changes only the bool set), so it
-    // implies the 1.1 schema. Upgrading also reads with the 1.1 schema first.
-    let pyyaml_compat = opts & OPT_PYYAML_COMPAT != 0;
-    let options_yaml_11 = opts & OPT_YAML_1_1 != 0 || upgrade || pyyaml_compat;
-    // The schema the options select, for a document without a `%YAML`
-    // directive of its own. A document's own directive is authoritative and
-    // overrides the flags, so a file stamped `%YAML 1.2` (by `upgrade`, for
-    // one) is read as 1.2 even under `OPT_UPGRADE_1_1`/`OPT_YAML_1_1`. Every
-    // reader below takes that directive from the parse, each document's for
-    // that document alone (see `YamlNode::document_schema`), never from a scan
-    // of the text, so a check and the value it checks cannot disagree.
-    let options_schema = Schema::new(options_yaml_11, pyyaml_compat);
-    let round_trip = opts & OPT_ROUND_TRIP != 0;
-    let annotated = opts & OPT_ANNOTATED != 0;
-    let resolve = resolve_tags(opts);
+    let options = LoadOptions::from_option(option);
     let registry = bind_registry(py, tags.as_ref())?;
-    // Duplicate-key rejection applies on every load path, not just the fast one.
-    let dup_error = opts & OPT_DUPLICATE_KEYS_ERROR != 0;
-    // Non-fatal duplicate-key logging (ignored when the fatal flag wins).
-    let dup_warn = !dup_error && opts & OPT_DUPLICATE_KEYS_WARN != 0;
-    // Log 1.1-only syntax as a migration aid. Only a document read as 1.1 has
-    // any, so each reader checks document by document.
-    let yaml_11_warn = opts & OPT_YAML_1_1_WARN != 0;
-    // Whether `!include_dir_*` walks subdirectories (off by default).
-    let dir_recursive = opts & OPT_INCLUDE_DIR_RECURSIVE != 0;
-    // Reject a collection used as a mapping key instead of converting it.
-    let reject_complex_keys = opts & OPT_REJECT_COMPLEX_KEYS != 0;
-    // PyYAML compat implies timestamp resolution; `OPT_TIMESTAMPS` opts in under
-    // any schema. Strict YAML 1.1 alone does not resolve timestamps.
-    let resolve_timestamps = pyyaml_compat || opts & OPT_TIMESTAMPS != 0;
     // How to handle an undefined `!secret`/`!env_var` (default: raise).
-    let missing = MissingPolicies {
-        secret: MissingRefPolicy {
-            warn: opts & OPT_SECRET_NOT_FOUND_WARN != 0,
-            callback: on_missing_secret.as_ref().map(|c| c.bind(py).clone()),
-        },
-        env_var: MissingRefPolicy {
-            warn: opts & OPT_ENV_VAR_NOT_FOUND_WARN != 0,
-            callback: on_missing_env_var.as_ref().map(|c| c.bind(py).clone()),
+    let source = LoadSource {
+        include_dir,
+        root_path,
+        missing: MissingPolicies {
+            secret: MissingRefPolicy {
+                warn: options.secret_not_found_warn,
+                callback: on_missing_secret.as_ref().map(|c| c.bind(py).clone()),
+            },
+            env_var: MissingRefPolicy {
+                warn: options.env_var_not_found_warn,
+                callback: on_missing_env_var.as_ref().map(|c| c.bind(py).clone()),
+            },
         },
     };
 
-    if round_trip {
+    if options.round_trip {
         let schema = schema.as_ref().map(|s| s.bind(py));
-        return loads_roundtrip(
-            py,
-            &input,
-            resolve,
-            include_dir,
-            root_path,
-            upgrade,
-            schema,
-            options_schema,
-            resolve_timestamps,
-            dup_error,
-            dup_warn,
-            yaml_11_warn,
-            dir_recursive,
-            &missing,
-            null_style_from_opts(opts)?,
-            opts & OPT_SINGLE_QUOTES == 0,
-        );
+        return loads_roundtrip(py, &input, &options, source, schema);
     }
 
     // Annotated mode and any application-tag resolution need source spans, so
     // they route through the rich AST rather than the fast-path Value tree.
-    if annotated || resolve.any() {
+    if options.annotated || options.resolve_tags.any() {
         let schema = schema.as_ref().map(|s| s.bind(py));
         let handler = tag_handler.as_ref().map(|h| h.bind(py));
         let tag_policy = TagPolicy {
             registry: registry.as_ref(),
             handler,
-            passthrough: opts & OPT_PASSTHROUGH_TAG != 0,
+            passthrough: options.passthrough_tags,
         };
-        let convert = AstConvertOptions {
-            options_schema,
-            resolve_timestamps,
-            tag_policy,
-            annotate_numbers: opts & OPT_ANNOTATE_NUMBERS != 0,
-            reject_complex_keys,
-        };
-        return loads_via_ast(
-            py,
-            &input,
-            annotated,
-            resolve,
-            include_dir,
-            root_path,
-            schema,
-            convert,
-            dup_error,
-            dup_warn,
-            yaml_11_warn,
-            dir_recursive,
-            pyyaml_compat,
-            &missing,
-        );
+        return loads_via_ast(py, &input, &options, tag_policy, source, schema);
     }
 
     let handler = tag_handler.as_ref().map(|h| h.bind(py));
     let tag_policy = TagPolicy {
         registry: registry.as_ref(),
         handler,
-        passthrough: opts & OPT_PASSTHROUGH_TAG != 0,
+        passthrough: options.passthrough_tags,
     };
     let registry_lookup = tag_policy.registry_lookup();
     let handled_tags = tag_policy.handled_tags(registry_lookup.as_ref());
@@ -403,23 +331,19 @@ pub fn loads(
     // The scan/parse/resolve work touches no Python objects, so release the GIL
     // around it. This is what lets `async_loads` run off the event loop thread
     // without blocking it (and gives true parallelism on free-threaded builds).
-    let warn = decode::WarnOptions {
-        duplicate_keys: dup_warn,
-        yaml_1_1: yaml_11_warn,
-    };
     let (documents, warnings) = py
         .detach(|| {
             decode::decode_collecting(
                 &input,
-                options_schema,
-                dup_error,
-                reject_complex_keys,
-                resolve_timestamps,
+                options.schema,
+                options.duplicate_keys == DuplicateKeys::Error,
+                options.reject_complex_keys,
+                options.resolve_timestamps,
                 // `loads` returns one document. PyYAML's `safe_load` raises on a
                 // stream with more, so compat mode does too rather than silently
                 // dropping the rest.
-                pyyaml_compat,
-                warn,
+                options.pyyaml_compat,
+                options.warn_options(),
                 handled_tags,
             )
         })
@@ -433,16 +357,8 @@ pub fn loads(
     }
 
     if let Some(schema) = schema.as_ref() {
-        let validated = validate_schema(
-            py,
-            &input,
-            schema.bind(py),
-            Reading {
-                schema: options_schema,
-                resolve_timestamps,
-            },
-            handled_tags,
-        );
+        let validated =
+            validate_schema(py, &input, schema.bind(py), options.reading(), handled_tags);
         if let Err(error) = validated {
             // Free the decoded tree without recursing, as the success path
             // below does.
@@ -472,45 +388,29 @@ pub fn loads_all(
     tags: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     let input = extract_input(data)?;
-    let opts = option.unwrap_or(0);
+    let options = LoadOptions::from_option(option);
     // Includes and external config resolution still require `loads()`.
-    const UNSUPPORTED: u64 = OPT_INCLUDES | OPT_SECRETS | OPT_ENV_VAR;
-    if opts & UNSUPPORTED != 0 {
+    if options.resolve_tags.any() {
         return Err(PyValueError::new_err(
             "loads_all() does not support OPT_INCLUDES, OPT_SECRETS, or OPT_ENV_VAR; \
              use loads() for include resolution",
         ));
     }
-    let pyyaml_compat = opts & OPT_PYYAML_COMPAT != 0;
-    // The schema the options select. A `%YAML` directive overrides it (see
+    // A `%YAML` directive overrides the schema the options select (see
     // `loads`), but only for the one document it opens, so every reader below
     // picks the schema document by document. A document without a directive
-    // reads under this one, whatever the documents before it declared.
-    let options_schema = Schema::new(
-        opts & (OPT_YAML_1_1 | OPT_UPGRADE_1_1) != 0 || pyyaml_compat,
-        pyyaml_compat,
-    );
-    let annotated = opts & OPT_ANNOTATED != 0;
-    let annotate_numbers = opts & OPT_ANNOTATE_NUMBERS != 0;
-    let dup_error = opts & OPT_DUPLICATE_KEYS_ERROR != 0;
-    let dup_warn = !dup_error && opts & OPT_DUPLICATE_KEYS_WARN != 0;
-    // Only a document read as 1.1 has 1.1-only syntax to log; the readers
-    // check document by document.
-    let yaml_11_warn = opts & OPT_YAML_1_1_WARN != 0;
-    let reject_complex_keys = opts & OPT_REJECT_COMPLEX_KEYS != 0;
-    // PyYAML compat implies timestamp resolution; `OPT_TIMESTAMPS` opts in under
-    // any schema. Strict YAML 1.1 alone does not resolve timestamps.
-    let resolve_timestamps = pyyaml_compat || opts & OPT_TIMESTAMPS != 0;
+    // reads under the options' one, whatever the documents before it declared.
+    let options_schema = options.schema;
 
     let registry = bind_registry(py, tags.as_ref())?;
     let handler = tag_handler.as_ref().map(|h| h.bind(py));
     let tag_policy = TagPolicy {
         registry: registry.as_ref(),
         handler,
-        passthrough: opts & OPT_PASSTHROUGH_TAG != 0,
+        passthrough: options.passthrough_tags,
     };
 
-    if opts & OPT_ROUND_TRIP != 0 {
+    if options.round_trip {
         let parse_options = ParseOptions::for_schema(options_schema);
         let documents = composer::compose_all_with_source(&input, parse_options)
             .map_err(|e| errors::parse_error(py, &e, None))?;
@@ -518,18 +418,8 @@ pub fn loads_all(
         for (node, source, source_start) in documents {
             let document_schema = node.document_schema(options_schema);
             let mut nodes = vec![node];
-            let upgrade = opts & OPT_UPGRADE_1_1 != 0;
-            prepare_roundtrip_nodes(
-                py,
-                &mut nodes,
-                options_schema,
-                resolve_timestamps,
-                upgrade,
-                dup_error,
-                dup_warn,
-                yaml_11_warn,
-            )?;
-            if upgrade && parse_options.lenient_flow_indent {
+            prepare_roundtrip_nodes(py, &mut nodes, &options)?;
+            if options.upgrade && parse_options.lenient_flow_indent {
                 crate::roundtrip::upgrade::mark_lenient_only_files_modified(
                     &mut nodes,
                     &source,
@@ -538,15 +428,15 @@ pub fn loads_all(
             }
             let doc = YAMLRocksDocument::new(nodes)
                 .with_source(source, source_start)
-                .with_null_style(null_style_from_opts(opts)?)
-                .with_double_quotes(opts & OPT_SINGLE_QUOTES == 0)
-                .with_upgraded(upgrade)
-                .with_schema(if upgrade {
+                .with_null_style(options.null_style()?)
+                .with_double_quotes(options.double_quotes)
+                .with_upgraded(options.upgrade)
+                .with_schema(if options.upgrade {
                     Schema::Yaml12
                 } else {
                     document_schema
                 })
-                .with_resolve_timestamps(resolve_timestamps);
+                .with_resolve_timestamps(options.resolve_timestamps);
             list.append(Py::new(py, doc)?)?;
         }
         return Ok(list.into_any().unbind());
@@ -555,32 +445,39 @@ pub fn loads_all(
     // Annotated mode needs source spans, so each document routes through the
     // rich AST rather than the fast-path `Value` tree. Empty `---` documents are
     // kept (as null) so the document count matches the fast path and PyYAML.
-    if annotated {
+    if options.annotated {
         // Reject exactly what the default path rejects, with its message, by
         // holding every document to the decoder's data rules; see
         // `loads_via_ast`.
         let rules = DataRules {
-            reject_complex_keys,
+            reject_complex_keys: options.reject_complex_keys,
         };
         let nodes =
             composer::compose_all_data(&input, ParseOptions::for_schema(options_schema), rules)
                 .map_err(|e| errors::decode_error(py, &e, None))?;
         let registry_lookup = tag_policy.registry_lookup();
         let handled = tag_policy.handled_tags(registry_lookup.as_ref());
-        if dup_error {
-            composer::check_duplicate_keys(&nodes, options_schema, resolve_timestamps, handled)
-                .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
-        } else if dup_warn {
-            for warning in composer::collect_duplicate_keys(
+        match options.duplicate_keys {
+            DuplicateKeys::Error => composer::check_duplicate_keys(
                 &nodes,
                 options_schema,
-                resolve_timestamps,
+                options.resolve_timestamps,
                 handled,
-            ) {
-                errors::log_warning(py, &warning);
+            )
+            .map_err(|e| errors::duplicate_key_error(py, &e, None))?,
+            DuplicateKeys::Warn => {
+                for warning in composer::collect_duplicate_keys(
+                    &nodes,
+                    options_schema,
+                    options.resolve_timestamps,
+                    handled,
+                ) {
+                    errors::log_warning(py, &warning);
+                }
             }
+            DuplicateKeys::Allow => {}
         }
-        if yaml_11_warn {
+        if options.yaml_11_warn {
             for warning in composer::collect_yaml_11_divergences(&nodes, options_schema) {
                 errors::log_warning(py, &warning);
             }
@@ -596,20 +493,16 @@ pub fn loads_all(
                 &[],
                 Reading {
                     schema: node.document_schema(options_schema),
-                    resolve_timestamps,
+                    resolve_timestamps: options.resolve_timestamps,
                 },
                 tag_policy,
                 &anchors,
-                annotate_numbers,
+                options.annotate_numbers,
             )?)?;
         }
         return Ok(list.into_any().unbind());
     }
 
-    let warn = decode::WarnOptions {
-        duplicate_keys: dup_warn,
-        yaml_1_1: yaml_11_warn,
-    };
     let registry_lookup = tag_policy.registry_lookup();
     let handled_tags = tag_policy.handled_tags(registry_lookup.as_ref());
     // GIL-free scan/parse/resolve (see `loads`); materialization below re-takes it.
@@ -618,11 +511,11 @@ pub fn loads_all(
             decode::decode_collecting(
                 &input,
                 options_schema,
-                dup_error,
-                reject_complex_keys,
-                resolve_timestamps,
+                options.duplicate_keys == DuplicateKeys::Error,
+                options.reject_complex_keys,
+                options.resolve_timestamps,
                 false,
-                warn,
+                options.warn_options(),
                 handled_tags,
             )
         })
@@ -685,8 +578,6 @@ pub fn dumps(
     width: Option<usize>,
     represent: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    let opts = option.unwrap_or(0);
-
     // A round-trip document re-emits from its own preserved layout, so the
     // emit-shaping arguments (option, width, serializers, default, represent)
     // do not apply here and are intentionally ignored; round-trip styles win.
@@ -709,17 +600,8 @@ pub fn dumps(
     // below, built once so a new encode option cannot be wired into one and
     // silently missed in the other (which would break the deferred byte-for-byte
     // parity between the two).
-    let ctx = EncodeCtx {
-        default: default.as_ref(),
-        serialize_numpy: opts & OPT_SERIALIZE_NUMPY != 0,
-        omit_microseconds: opts & OPT_OMIT_MICROSECONDS != 0,
-        naive_utc: opts & OPT_NAIVE_UTC != 0,
-        utc_z: opts & OPT_UTC_Z != 0,
-        passthrough_datetime: opts & OPT_PASSTHROUGH_DATETIME != 0,
-        passthrough_dataclass: opts & OPT_PASSTHROUGH_DATACLASS != 0,
-        tags: serializers.as_ref(),
-        depth: 0,
-    };
+    let options = DumpOptions::from_option(option);
+    let ctx = options.encode_ctx(default.as_ref(), serializers.as_ref());
 
     // A `represent` callback shapes how the host's own objects emit, including
     // builtins, with per-value style and tags. Lower the object into a synthetic
@@ -727,33 +609,12 @@ pub fn dumps(
     // speaks per-node style/tag/flow; the fast `Value` emitter does not. See
     // ADR-021.
     if let Some(represent) = represent {
-        let double_quotes = opts & OPT_SINGLE_QUOTES == 0;
-        let schema = Schema::new(opts & OPT_YAML_1_1 != 0, opts & OPT_PYYAML_COMPAT != 0);
-        let null_style = null_style_from_opts(opts)?;
-        let mut node = represent::represent_to_node(
-            py,
-            obj,
-            represent.bind(py),
-            ctx,
-            opts & OPT_SORT_KEYS != 0,
-            opts & OPT_FLOW_STYLE != 0,
-            double_quotes,
-            schema,
-        )?;
+        let null_style = options.null_style()?;
+        let mut node = represent::represent_to_node(py, obj, represent.bind(py), ctx, &options)?;
         // The `---` start marker rides on the root node; the `...` end marker is
         // appended by the emitter.
-        node.explicit_start = opts & OPT_EXPLICIT_START != 0;
-        let dump = crate::roundtrip::emit::DumpConfig {
-            // Synthetic sequences have no source column; indent them a step under
-            // their key (the PyYAML dump style) rather than flush.
-            indent_sequences: true,
-            explicit_end: opts & OPT_EXPLICIT_END != 0,
-            indent: if opts & OPT_INDENT_4 != 0 { 4 } else { 2 },
-            indentless: opts & OPT_INDENTLESS_SEQUENCES != 0,
-            single_quotes: opts & OPT_SINGLE_QUOTES != 0,
-            width: width.unwrap_or(0),
-            ..Default::default()
-        };
+        node.explicit_start = options.explicit_start;
+        let dump = options.dump_config(width.unwrap_or(0));
         let bytes = py.detach(|| {
             let bytes = crate::roundtrip::emit::emit_roundtrip_dump(&node, null_style, dump);
             // Free the synthetic AST while the GIL is still detached.
@@ -763,11 +624,8 @@ pub fn dumps(
         return Ok(PyBytes::new(py, &bytes).into_any().unbind());
     }
 
-    let mut emit_options = build_emit_options(opts);
-    // The null style comes from the option flags (OPT_NULL_AS_KEYWORD / _TILDE).
-    emit_options.null_style = null_style_from_opts(opts)?;
     // Best-effort line wrapping; 0 (the default) leaves lines unwrapped.
-    emit_options.width = width.unwrap_or(0);
+    let emit_options = options.emit_options(options.null_style()?, width.unwrap_or(0));
     let value = python_to_value(py, obj, ctx)?;
     // Emission is pure Rust over an owned value tree, so release the GIL for it;
     // this is what makes `async_dumps` non-blocking on the event loop.
@@ -789,7 +647,7 @@ pub fn to_json(
     default: Option<Py<PyAny>>,
     option: Option<u64>,
 ) -> PyResult<Py<PyAny>> {
-    let opts = option.unwrap_or(0);
+    let options = DumpOptions::from_option(option);
 
     // An empty round-trip document (no nodes) projects to `null`, matching the
     // fast path where empty input loads as `None`.
@@ -812,32 +670,13 @@ pub fn to_json(
         obj
     };
 
-    let ctx = EncodeCtx {
-        default: default.as_ref(),
-        serialize_numpy: opts & OPT_SERIALIZE_NUMPY != 0,
-        omit_microseconds: opts & OPT_OMIT_MICROSECONDS != 0,
-        naive_utc: opts & OPT_NAIVE_UTC != 0,
-        utc_z: opts & OPT_UTC_Z != 0,
-        passthrough_datetime: opts & OPT_PASSTHROUGH_DATETIME != 0,
-        passthrough_dataclass: opts & OPT_PASSTHROUGH_DATACLASS != 0,
-        // Custom tags carry no JSON meaning; `Value::Tagged` emits its inner
-        // value and the tag is dropped, so no registry is consulted here.
-        tags: None,
-        depth: 0,
-    };
+    // Custom tags carry no JSON meaning; `Value::Tagged` emits its inner
+    // value and the tag is dropped, so no registry is consulted here.
+    let ctx = options.encode_ctx(default.as_ref(), None);
     let value = python_to_value(py, target, ctx)?;
 
     // JSON is compact by default; OPT_INDENT_2/4 pretty-print, OPT_SORT_KEYS sorts.
-    let json_options = encode::json::JsonOptions {
-        indent: if opts & OPT_INDENT_4 != 0 {
-            4
-        } else if opts & OPT_INDENT_2 != 0 {
-            2
-        } else {
-            0
-        },
-        sort_keys: opts & OPT_SORT_KEYS != 0,
-    };
+    let json_options = options.json_options();
     let bytes = py.detach(|| {
         let bytes = encode::json::encode_json(&value, &json_options);
         // Drop the value tree iteratively (still GIL-free) so a deeply nested
@@ -1206,15 +1045,6 @@ fn validate_schema_node(
     Ok(())
 }
 
-/// Map the option bits to the set of application tags to resolve.
-fn resolve_tags(opts: u64) -> ResolveTags {
-    ResolveTags {
-        includes: opts & OPT_INCLUDES != 0,
-        secrets: opts & OPT_SECRETS != 0,
-        env_var: opts & OPT_ENV_VAR != 0,
-    }
-}
-
 /// Bind the optional `tags` argument as a `{tag: callable}` dict.
 ///
 /// `YAMLRocksTags` is a `dict` subclass, so both a plain mapping and a `YAMLRocksTags` registry
@@ -1246,22 +1076,17 @@ fn bind_registry<'py>(
 /// [`upgrade_to_yaml_1_2`](crate::roundtrip::upgrade::upgrade_to_yaml_1_2)),
 /// so it can neither make two keys one nor split a duplicate apart.
 ///
-/// `options_schema` is the schema the load's options select. Each root of
+/// `options.schema` is the schema the load's options select. Each root of
 /// `nodes` with a `%YAML` directive of its own is checked and upgraded under
 /// the schema that directive picks instead, so a document already declared
 /// `%YAML 1.2` is never read as 1.1.
-#[allow(clippy::too_many_arguments)]
 fn prepare_roundtrip_nodes(
     py: Python<'_>,
     nodes: &mut [YamlNode],
-    options_schema: Schema,
-    resolve_timestamps: bool,
-    upgrade: bool,
-    dup_error: bool,
-    dup_warn: bool,
-    yaml_11_warn: bool,
+    options: &LoadOptions,
 ) -> PyResult<()> {
-    if yaml_11_warn {
+    let options_schema = options.schema;
+    if options.yaml_11_warn {
         for warning in composer::collect_yaml_11_divergences(nodes, options_schema) {
             errors::log_warning(py, &warning);
         }
@@ -1270,61 +1095,59 @@ fn prepare_roundtrip_nodes(
     // A round-trip document runs no tag handler, so every custom tag is
     // transparent to a key's identity, as `to_dict()` drops it.
     let handled = decode::HandledTags::None;
-    if dup_error {
-        composer::check_duplicate_keys(nodes, options_schema, resolve_timestamps, handled)
-            .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
-    } else if dup_warn {
-        for warning in
-            composer::collect_duplicate_keys(nodes, options_schema, resolve_timestamps, handled)
-        {
-            errors::log_warning(py, &warning);
+    let resolve_timestamps = options.resolve_timestamps;
+    match options.duplicate_keys {
+        DuplicateKeys::Error => {
+            composer::check_duplicate_keys(nodes, options_schema, resolve_timestamps, handled)
+                .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
         }
+        DuplicateKeys::Warn => {
+            for warning in
+                composer::collect_duplicate_keys(nodes, options_schema, resolve_timestamps, handled)
+            {
+                errors::log_warning(py, &warning);
+            }
+        }
+        DuplicateKeys::Allow => {}
     }
 
-    if upgrade {
+    if options.upgrade {
         crate::roundtrip::upgrade::upgrade_to_yaml_1_2(nodes, options_schema);
     }
     Ok(())
 }
 
-/// Load `input` as a round-trip document. `options_schema` is the schema the
+/// Load `input` as a round-trip document. `options.schema` is the schema the
 /// load's options select, which each document without a `%YAML` directive of
 /// its own reads under.
-#[allow(clippy::too_many_arguments)]
 fn loads_roundtrip(
     py: Python<'_>,
     input: &str,
-    tags: ResolveTags,
-    include_dir: Option<PathBuf>,
-    root_path: Option<PathBuf>,
-    upgrade: bool,
+    options: &LoadOptions,
+    source: LoadSource<'_>,
     schema: Option<&Bound<'_, PyAny>>,
-    options_schema: Schema,
-    resolve_timestamps: bool,
-    dup_error: bool,
-    dup_warn: bool,
-    yaml_11_warn: bool,
-    dir_recursive: bool,
-    missing: &MissingPolicies<'_>,
-    null_style: NullStyle,
-    double_quotes: bool,
 ) -> PyResult<Py<PyAny>> {
+    // Both null flags set is an error before anything is read.
+    let null_style = options.null_style()?;
+    let options_schema = options.schema;
+    let upgrade = options.upgrade;
+    let tags = options.resolve_tags;
     let parse_options = ParseOptions::for_schema(options_schema);
     let (mut nodes, file_map, file_sources) = if tags.any() {
-        let base_dir = include_dir.unwrap_or_else(|| PathBuf::from("."));
+        let base_dir = source.include_dir.unwrap_or_else(|| PathBuf::from("."));
         let mut resolver = IncludeResolver::new(base_dir, tags)
-            .with_dir_recursive(dir_recursive)
+            .with_dir_recursive(options.include_dir_recursive)
             .with_parse_options(parse_options)
-            .with_collect_missing_secrets(missing.secret.collect())
-            .with_collect_missing_env_vars(missing.env_var.collect());
+            .with_collect_missing_secrets(source.missing.secret.collect())
+            .with_collect_missing_env_vars(source.missing.env_var.collect());
         let nodes = resolver
-            .load_str(input, root_path)
+            .load_str(input, source.root_path)
             .map_err(|e| errors::include_error(py, &e))?;
         // Surface any non-fatal diagnostics gathered during resolution.
         for warning in resolver.take_warnings() {
             errors::log_warning(py, &warning);
         }
-        report_missing_refs(py, &mut resolver, missing)?;
+        report_missing_refs(py, &mut resolver, &source.missing)?;
         let (file_map, file_sources) = resolver.into_parts();
         (nodes, file_map, file_sources)
     } else {
@@ -1359,16 +1182,7 @@ fn loads_roundtrip(
     // comment-only input: the fast and annotated paths drop to `None` because
     // there is no value, but round-trip must keep the source and comments so it
     // can re-emit them byte-for-byte.
-    prepare_roundtrip_nodes(
-        py,
-        &mut nodes,
-        options_schema,
-        resolve_timestamps,
-        upgrade,
-        dup_error,
-        dup_warn,
-        yaml_11_warn,
-    )?;
+    prepare_roundtrip_nodes(py, &mut nodes, options)?;
     // Upgrading promises output the strict reader loads; under compat, rewrite
     // any file (root or include) whose layout only the lenient reader accepts.
     if upgrade && parse_options.lenient_flow_indent {
@@ -1380,14 +1194,17 @@ fn loads_roundtrip(
     }
     // A round-trip document runs no tag handler (see
     // [`prepare_roundtrip_nodes`]).
-    let options = Reading {
-        schema: options_schema,
-        resolve_timestamps,
-    };
     let handled = decode::HandledTags::None;
     // The document's root is its first one with content, so that is the one
     // validated, also behind an empty document.
-    validate_schema_root(py, nodes.first(), schema, options, handled, &file_map)?;
+    validate_schema_root(
+        py,
+        nodes.first(),
+        schema,
+        options.reading(),
+        handled,
+        &file_map,
+    )?;
     // The schema governs how an edited-in scalar is quoted, so it must match what
     // the document re-emits as. An upgraded document is rewritten to canonical
     // YAML 1.2 (and stamped `%YAML 1.2`), so its edits quote by 1.2 rules even
@@ -1403,36 +1220,30 @@ fn loads_roundtrip(
         .with_source(input.to_owned(), 0)
         .with_rootless_stream(rootless.empty_documents, rootless.leading_bom)
         .with_null_style(null_style)
-        .with_double_quotes(double_quotes)
+        .with_double_quotes(options.double_quotes)
         .with_upgraded(upgrade)
         .with_schema(emit_schema)
         // A later document of the stream reads under its own `%YAML`
         // directive, as the checks above read it, not under the first one's.
         .with_options_schema(options_schema)
-        .with_resolve_timestamps(resolve_timestamps)
+        .with_resolve_timestamps(options.resolve_timestamps)
         .with_resolve_tags(tags);
     Ok(Py::new(py, doc)?.into_any())
 }
 
 /// Load via the rich AST, used for annotated mode and application-tag
 /// resolution. Both need source spans that the fast-path `Value` tree omits.
-#[allow(clippy::too_many_arguments)]
 fn loads_via_ast(
     py: Python<'_>,
     input: &str,
-    annotated: bool,
-    tags: ResolveTags,
-    include_dir: Option<PathBuf>,
-    root_path: Option<PathBuf>,
+    options: &LoadOptions,
+    tag_policy: TagPolicy<'_, '_>,
+    source: LoadSource<'_>,
     schema: Option<&Bound<'_, PyAny>>,
-    convert: AstConvertOptions<'_, '_>,
-    dup_error: bool,
-    dup_warn: bool,
-    yaml_11_warn: bool,
-    dir_recursive: bool,
-    single_document: bool,
-    missing: &MissingPolicies<'_>,
 ) -> PyResult<Py<PyAny>> {
+    let options_schema = options.schema;
+    let annotated = options.annotated;
+    let reject_complex_keys = options.reject_complex_keys;
     // Annotated mode must reject exactly what the default (fast) path rejects,
     // with the same error at the same position, and so must a tag-resolving
     // load that rejects complex keys. The composer shares the grammar and the
@@ -1440,8 +1251,8 @@ fn loads_via_ast(
     // document to the decoder's data rules (the alias expansion budget, and
     // complex keys when rejected), reporting the decoder's own errors. Round-trip
     // and plain tag-resolution loads keep aliases and complex keys as written.
-    let data_rules = (annotated || convert.reject_complex_keys).then_some(DataRules {
-        reject_complex_keys: convert.reject_complex_keys,
+    let data_rules = (annotated || reject_complex_keys).then_some(DataRules {
+        reject_complex_keys,
     });
 
     // The single-document rule (see `loads`) needs the decoder: the composer
@@ -1456,13 +1267,14 @@ fn loads_via_ast(
     // This is the decoder behind `loads`: the composer reads the same
     // parser, so the check and the composer agree on the grammar and on where
     // a document ends. Neither reads past a construct the other rejects.
-    if single_document && decode::has_document_marker(input) {
+    // PyYAML compat is what makes `loads` hold a stream to one document.
+    if options.pyyaml_compat && decode::has_document_marker(input) {
         let checked = py.detach(|| {
             decode::decode_collecting(
                 input,
-                convert.options_schema,
+                options_schema,
                 false,
-                convert.reject_complex_keys,
+                reject_complex_keys,
                 false,
                 true,
                 decode::WarnOptions::default(),
@@ -1476,14 +1288,16 @@ fn loads_via_ast(
         }
     }
 
-    let parse_options = ParseOptions::for_schema(convert.options_schema);
+    let parse_options = ParseOptions::for_schema(options_schema);
+    let tags = options.resolve_tags;
+    let root_path = source.root_path;
     let (nodes, file_map, file_sources) = if tags.any() {
-        let base_dir = include_dir.unwrap_or_else(|| PathBuf::from("."));
+        let base_dir = source.include_dir.unwrap_or_else(|| PathBuf::from("."));
         let mut resolver = IncludeResolver::new(base_dir, tags)
-            .with_dir_recursive(dir_recursive)
+            .with_dir_recursive(options.include_dir_recursive)
             .with_parse_options(parse_options)
-            .with_collect_missing_secrets(missing.secret.collect())
-            .with_collect_missing_env_vars(missing.env_var.collect());
+            .with_collect_missing_secrets(source.missing.secret.collect())
+            .with_collect_missing_env_vars(source.missing.env_var.collect());
         let resolved = match data_rules {
             // Under the data rules the root is composed here, so its error is
             // the decoder's, reported like `loads` reports it (no `.file`).
@@ -1499,7 +1313,7 @@ fn loads_via_ast(
         for warning in resolver.take_warnings() {
             errors::log_warning(py, &warning);
         }
-        report_missing_refs(py, &mut resolver, missing)?;
+        report_missing_refs(py, &mut resolver, &source.missing)?;
         let (file_map, file_sources) = resolver.into_parts();
         (nodes, file_map, file_sources)
     } else {
@@ -1531,9 +1345,9 @@ fn loads_via_ast(
             if let Some(content) = source {
                 let (documents, _) = decode::decode_collecting(
                     content,
-                    convert.options_schema,
+                    options_schema,
                     false,
-                    convert.reject_complex_keys,
+                    reject_complex_keys,
                     false,
                     false,
                     decode::WarnOptions::default(),
@@ -1551,38 +1365,34 @@ fn loads_via_ast(
 
     // These checks cover every document of the stream, as the fast path's do,
     // each under its own schema.
-    let registry_lookup = convert.tag_policy.registry_lookup();
-    let handled = convert.tag_policy.handled_tags(registry_lookup.as_ref());
-    if dup_error {
-        composer::check_duplicate_keys(
-            &nodes,
-            convert.options_schema,
-            convert.resolve_timestamps,
-            handled,
-        )
-        .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
-    } else if dup_warn {
-        for warning in composer::collect_duplicate_keys(
-            &nodes,
-            convert.options_schema,
-            convert.resolve_timestamps,
-            handled,
-        ) {
-            errors::log_warning(py, &warning);
+    let registry_lookup = tag_policy.registry_lookup();
+    let handled = tag_policy.handled_tags(registry_lookup.as_ref());
+    let resolve_timestamps = options.resolve_timestamps;
+    match options.duplicate_keys {
+        DuplicateKeys::Error => {
+            composer::check_duplicate_keys(&nodes, options_schema, resolve_timestamps, handled)
+                .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
         }
+        DuplicateKeys::Warn => {
+            for warning in composer::collect_duplicate_keys(
+                &nodes,
+                options_schema,
+                resolve_timestamps,
+                handled,
+            ) {
+                errors::log_warning(py, &warning);
+            }
+        }
+        DuplicateKeys::Allow => {}
     }
-    if yaml_11_warn {
-        for warning in composer::collect_yaml_11_divergences(&nodes, convert.options_schema) {
+    if options.yaml_11_warn {
+        for warning in composer::collect_yaml_11_divergences(&nodes, options_schema) {
             errors::log_warning(py, &warning);
         }
     }
 
-    let options = Reading {
-        schema: convert.options_schema,
-        resolve_timestamps: convert.resolve_timestamps,
-    };
     let root = first_document(&nodes);
-    validate_schema_root(py, root, schema, options, handled, &file_map)?;
+    validate_schema_root(py, root, schema, options.reading(), handled, &file_map)?;
 
     // The first document is the one returned. An empty one reads as `None`.
     let Some(root) = root else {
@@ -1596,8 +1406,8 @@ fn loads_via_ast(
 
     // It is read under its own directive, as the checks above read it.
     let reading = Reading {
-        schema: root.document_schema(convert.options_schema),
-        resolve_timestamps: convert.resolve_timestamps,
+        schema: root.document_schema(options_schema),
+        resolve_timestamps,
     };
     let anchors = crate::roundtrip::anchors::build_anchor_map(&nodes);
     if annotated {
@@ -1606,12 +1416,12 @@ fn loads_via_ast(
             root,
             &paths,
             reading,
-            convert.tag_policy,
+            tag_policy,
             &anchors,
-            convert.annotate_numbers,
+            options.annotate_numbers,
         )
     } else {
-        node_to_python_with_tags(py, root, reading, convert.tag_policy, &anchors)
+        node_to_python_with_tags(py, root, reading, tag_policy, &anchors)
     }
 }
 
@@ -1631,46 +1441,4 @@ fn get_include_changes(
     }
     crate::include::compute_include_changes(&doc.nodes, &doc.file_map, file_sources)
         .map_err(|e| errors::include_error(py, &e))
-}
-
-fn build_emit_options(opts: u64) -> EmitOptions {
-    let indent = if opts & OPT_INDENT_4 != 0 { 4 } else { 2 };
-
-    EmitOptions {
-        indent,
-        sort_keys: opts & OPT_SORT_KEYS != 0,
-        flow_style: opts & OPT_FLOW_STYLE != 0,
-        explicit_start: opts & OPT_EXPLICIT_START != 0,
-        explicit_end: opts & OPT_EXPLICIT_END != 0,
-        // The null style is resolved separately (it can fail) and assigned by the
-        // caller; default it here so this stays infallible.
-        null_style: NullStyle::Empty,
-        double_quotes: opts & OPT_SINGLE_QUOTES == 0,
-        indentless_sequences: opts & OPT_INDENTLESS_SEQUENCES != 0,
-        // Resolved separately from the `width=` argument by the caller.
-        width: 0,
-        // The target YAML version governs quoting. `OPT_YAML_1_1` selects strict
-        // 1.1 (which quotes bare `y`/`n` and sexagesimal so they survive a 1.1
-        // reader); `OPT_PYYAML_COMPAT` selects the off-spec 1.1 variant; neither
-        // gives the 1.2 default. Same mapping as the load side.
-        schema: Schema::new(opts & OPT_YAML_1_1 != 0, opts & OPT_PYYAML_COMPAT != 0),
-    }
-}
-
-/// Resolve the null style from the option flags. The default is an empty node
-/// (`key:`), matching the dominant real-world configuration style; the two flags
-/// opt into the alternatives and are mutually exclusive (setting both is a
-/// `ValueError`). Shared by `dumps` and the round-trip emitter's edited-in nulls.
-pub fn null_style_from_opts(opts: u64) -> PyResult<NullStyle> {
-    match (
-        opts & OPT_NULL_AS_KEYWORD != 0,
-        opts & OPT_NULL_AS_TILDE != 0,
-    ) {
-        (true, true) => Err(PyValueError::new_err(
-            "OPT_NULL_AS_KEYWORD and OPT_NULL_AS_TILDE are mutually exclusive",
-        )),
-        (true, false) => Ok(NullStyle::Null),
-        (false, true) => Ok(NullStyle::Tilde),
-        (false, false) => Ok(NullStyle::Empty),
-    }
 }

@@ -239,8 +239,8 @@ This is the knob to reach for when a project requires lines at or under a length
 (for example to satisfy [yamllint](https://yamllint.readthedocs.io/)'s
 `line-length` rule, whose default also exempts a single unbreakable word).
 
-`width` applies only to the fast `dumps` path. Round-trip mode preserves the
-original layout byte-for-byte, so it is unaffected.
+`width` applies only when `dumps` writes Python values. A round-trip document
+writes its own layout, so `dumps(doc, width=...)` raises `TypeError`.
 
 ## Quoting
 

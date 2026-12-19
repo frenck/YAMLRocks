@@ -1779,3 +1779,12 @@ def test_file_loaders_read_an_int_like_option_once(loader):
     option = IndexOnce(yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
     result = loader(io.BytesIO(b"a: 1\n"), option)
     assert result in ({"a": 1}, [{"a": 1}])
+
+
+@pytest.mark.parametrize("function", FUNCTIONS)
+def test_negative_option_too_long_for_decimal_is_reported_in_hex(function, config_dir):
+    """A negative option past Python's decimal digit limit still raises the option error."""
+    value = -(1 << 20000)
+    with pytest.raises(yamlrocks.YAMLRocksOptionError) as raised:
+        call(function, value, config_dir)
+    assert "must not be negative, got -0x1000" in str(raised.value)

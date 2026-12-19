@@ -95,16 +95,23 @@ fn out_of_range(value: &Bound<'_, PyInt>) -> PyResult<PyErr> {
         .call_method1("__index__", (value,))?
         .cast_into::<PyInt>()?;
 
+    let hex = py.import("builtins")?.getattr("hex")?;
+
     if value.lt(0)? {
+        // Python refuses to write a very long int in decimal; hex has no
+        // such limit.
+        let shown = match value.str() {
+            Ok(decimal) => decimal.into_any(),
+            Err(_) => hex.call1((&value,))?,
+        };
         return Ok(errors::option_error(format!(
-            "option must not be negative, got {value}"
+            "option must not be negative, got {shown}"
         )));
     }
 
     // Clearing the known bits leaves exactly the ones no flag uses, also
     // past bit 63, where a `u64` mask cannot reach.
     let unknown = value.bitand(!i128::from(KNOWN_OPTION_BITS))?;
-    let hex = py.import("builtins")?.getattr("hex")?;
     Ok(errors::option_error(format!(
         "option {} sets bits no OPT_* flag uses: {}",
         hex.call1((&value,))?,

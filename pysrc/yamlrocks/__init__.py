@@ -52,6 +52,7 @@ from yamlrocks._yamlrocks import (
     YAMLRocksSequence,
     YAMLRocksTag,
     YAMLRocksTreeNode,
+    _check_option,
     dump_includes,
     dump_includes_map,
     dumps,
@@ -568,6 +569,11 @@ def dump(
     :meth:`YAMLRocksDocument.save`).
     """
     if target is None:
+        # Saving a document in place never reaches `dumps`, which is what
+        # checks `option`. An invalid value raises here as well, before any
+        # file is written.
+        _check_option(option)
+
         if isinstance(obj, YAMLRocksDocument):
             obj.save()
             return

@@ -1639,6 +1639,65 @@ def test_wrappers_pass_the_option_check_through(wrapper, tmp_path):
         wrapper(path, True)
 
 
+SAVE_IN_PLACE = {
+    "dump": lambda document, option: yamlrocks.dump(document, option=option),
+    "async_dump": lambda document, option: asyncio.run(
+        yamlrocks.async_dump(document, option=option)
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("option", "error"),
+    [
+        (1 << 63, yamlrocks.YAMLRocksOptionError),
+        (-1, yamlrocks.YAMLRocksOptionError),
+        (True, TypeError),
+    ],
+    ids=["unknown-bit", "negative", "bool"],
+)
+@pytest.mark.parametrize("save", SAVE_IN_PLACE.values(), ids=SAVE_IN_PLACE.keys())
+def test_saving_a_document_in_place_checks_the_option(save, option, error, tmp_path):
+    """`dump(doc)` without a target rejects an invalid option and writes nothing."""
+    path = tmp_path / "data.yaml"
+    path.write_text("a: 1\n")
+    document = yamlrocks.load(path, option=yamlrocks.OPT_ROUND_TRIP)
+    document["a"] = 2
+
+    with pytest.raises(error):
+        save(document, option)
+    assert path.read_text() == "a: 1\n"
+
+    save(document, yamlrocks.OPT_SORT_KEYS)
+    assert path.read_text() == "a: 2\n"
+
+
+class IndexOnce:
+    """An int-like whose `__index__` answers once, then fails."""
+
+    def __init__(self, value):
+        self.value = value
+        self.asked = False
+
+    def __index__(self):
+        if self.asked:
+            raise RuntimeError("asked twice")
+        self.asked = True
+        return self.value
+
+
+@pytest.mark.parametrize(
+    "value", [1 << 64, -1, 1 << 40], ids=["too-large", "negative", "unknown-bit"]
+)
+@pytest.mark.parametrize("function", FUNCTIONS)
+def test_option_is_read_through_index_once(function, value, config_dir):
+    """An int-like option is asked for its value once, and the error reports that value."""
+    with pytest.raises(yamlrocks.YAMLRocksOptionError) as raised:
+        call(function, IndexOnce(value), config_dir)
+    reported = str(value) if value < 0 else hex(value)
+    assert reported in str(raised.value)
+
+
 @pytest.mark.parametrize("option", [1.0, "1"], ids=["float", "str"])
 @pytest.mark.parametrize("function", FUNCTIONS)
 def test_option_of_another_type_is_a_type_error(function, option, config_dir):

@@ -46,10 +46,21 @@ impl FromPyObject<'_, '_> for OptionBits {
             )));
         }
 
-        let bits = match obj.extract::<u64>() {
+        // Read a non-int through `__index__` exactly once, so the value that
+        // is checked is also the one an error reports.
+        let value = match obj.cast::<PyInt>() {
+            Ok(value) => value.to_owned(),
+            Err(_) => obj
+                .py()
+                .import("operator")?
+                .call_method1("index", (obj,))?
+                .cast_into::<PyInt>()?,
+        };
+
+        let bits = match value.extract::<u64>() {
             Ok(bits) => bits,
             Err(error) if error.is_instance_of::<PyOverflowError>(obj.py()) => {
-                return Err(out_of_range(&obj)?);
+                return Err(out_of_range(&value)?);
             }
             Err(error) => return Err(error),
         };
@@ -66,12 +77,9 @@ impl FromPyObject<'_, '_> for OptionBits {
 }
 
 /// The error for an int `option` that is negative or does not fit in 64
-/// bits. Only reached when the conversion already failed, so the extra work
-/// of reading the value as a Python int costs nothing on a valid call.
-fn out_of_range(obj: &Bound<'_, PyAny>) -> PyResult<PyErr> {
-    let py = obj.py();
-    let value = py.import("operator")?.call_method1("index", (obj,))?;
-    let value = value.cast_into::<PyInt>()?;
+/// bits.
+fn out_of_range(value: &Bound<'_, PyInt>) -> PyResult<PyErr> {
+    let py = value.py();
 
     if value.lt(0)? {
         return Ok(errors::option_error(format!(
@@ -85,7 +93,7 @@ fn out_of_range(obj: &Bound<'_, PyAny>) -> PyResult<PyErr> {
     let hex = py.import("builtins")?.getattr("hex")?;
     Ok(errors::option_error(format!(
         "option {} sets bits no OPT_* flag uses: {}",
-        hex.call1((&value,))?,
+        hex.call1((value,))?,
         hex.call1((&unknown,))?
     )))
 }

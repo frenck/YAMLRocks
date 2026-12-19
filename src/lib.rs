@@ -1301,6 +1301,7 @@ fn _yamlrocks(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Private test hooks that skip the cached source of an unmodified
     // round-trip document, so the test suite exercises the emitter.
     m.add_function(wrap_pyfunction!(ffi::dumps_from_tree, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::check_option, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::dump_includes_map_from_tree, m)?)?;
 
     // Every `OPT_*` constant, from the one list the known-bits mask is built

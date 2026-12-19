@@ -772,6 +772,16 @@ pub fn dump_includes_map(py: Python<'_>, doc: &YAMLRocksDocument) -> PyResult<Py
     include_changes_to_dict(py, changes)
 }
 
+/// Check an `option` argument and do nothing else. For a Python wrapper
+/// that takes `option` but has a path that never reaches a function that
+/// reads it (`dump` saving a document in place), so an invalid value raises
+/// there too.
+#[pyfunction]
+#[pyo3(name = "_check_option", signature = (option, /))]
+pub fn check_option(option: Option<OptionBits>) {
+    let _ = option;
+}
+
 /// Private test hook: `dumps(doc)` for a round-trip document, but rendered
 /// from the tree even when the document is unmodified.
 ///

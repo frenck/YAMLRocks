@@ -9,8 +9,8 @@
 //! to the root [`YAMLRocksDocument`] plus the path to a nested node. Every read or write
 //! re-navigates from the root, so views never hold stale references.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use pyo3::prelude::*;
@@ -208,6 +208,10 @@ pub struct YAMLRocksDocument {
     /// The path this document was loaded from, enabling `save()` with no
     /// argument to write back to the same file.
     pub origin_path: Option<String>,
+    /// The files a `save()` wrote. Each is written by every later save too:
+    /// an edit set back reads as unedited again, while the file holds what
+    /// the earlier save wrote.
+    saved_files: HashSet<PathBuf>,
     /// How a synthetic (edited-in) null is rendered on re-emission. Captured from
     /// the load-time option flags; loaded nulls are unaffected.
     pub null_style: NullStyle,
@@ -567,13 +571,13 @@ impl YAMLRocksDocument {
     ///   untouched includes are left exactly as they were.
     /// * The root file is rewritten only if root-level content changed, or when
     ///   an explicit `path` is given (a save-as).
+    /// * A file an earlier save wrote is written by every later save too, so
+    ///   an edit set back after a save reaches the file as well.
     ///
     /// With no `path`, the document must have been loaded from disk (so it knows
     /// its origin). Returns the list of paths that were written.
     #[pyo3(signature = (path=None))]
-    fn save(&self, py: Python<'_>, path: Option<String>) -> PyResult<Py<PyAny>> {
-        use std::path::PathBuf;
-
+    fn save(&mut self, py: Python<'_>, path: Option<String>) -> PyResult<Py<PyAny>> {
         let mut written: Vec<String> = Vec::new();
 
         // The root file is written when an explicit path is given, or when
@@ -582,8 +586,14 @@ impl YAMLRocksDocument {
         // too, and no node's modified flag records it. Its destination is
         // settled first, so a save that cannot write the root writes nothing.
         let explicit = path.is_some();
-        let root_changed =
-            explicit || self.directive_edited || self.nodes.iter().any(emit::place_modified);
+        let saved_root = self
+            .origin_path
+            .as_ref()
+            .is_some_and(|origin| self.saved_files.contains(Path::new(origin)));
+        let root_changed = explicit
+            || saved_root
+            || self.directive_edited
+            || self.nodes.iter().any(emit::place_modified);
         let root_target = if root_changed {
             let target = path.or_else(|| self.origin_path.clone()).ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err(
@@ -603,15 +613,40 @@ impl YAMLRocksDocument {
             &self.file_sources,
         )
         .map_err(|error| crate::ffi::errors::include_error(py, &error))?;
-        for (target, bytes) in changed {
+        let mut targets: Vec<(PathBuf, Vec<u8>)> = changed;
+
+        //    And the ones an earlier save wrote, which hold what it wrote,
+        //    also where they read as unedited now.
+        let rewritten: Vec<&PathBuf> = self
+            .saved_files
+            .iter()
+            .filter(|file| {
+                self.file_map.contains(file) && !targets.iter().any(|(target, _)| target == *file)
+            })
+            .collect();
+        if !rewritten.is_empty() {
+            let all = crate::include::compute_include_changes(
+                &self.nodes,
+                &self.file_map,
+                &self.file_sources,
+            )
+            .map_err(|error| crate::ffi::errors::include_error(py, &error))?;
+            targets.extend(
+                all.into_iter()
+                    .filter(|(target, _)| rewritten.contains(&target)),
+            );
+        }
+        for (target, bytes) in targets {
             write_file(&target, &bytes)?;
             written.push(target.to_string_lossy().into_owned());
+            self.saved_files.insert(target);
         }
 
         // 2. The root file.
         if let Some(target) = root_target {
             write_file(&target, &self.root_bytes())?;
             written.push(target.to_string_lossy().into_owned());
+            self.saved_files.insert(target);
         }
 
         Ok(PyList::new(py, written)?.into_any().unbind())
@@ -972,6 +1007,7 @@ impl YAMLRocksDocument {
             file_map: Vec::new(),
             file_sources: Vec::new(),
             origin_path: None,
+            saved_files: HashSet::new(),
             null_style: NullStyle::Empty,
             double_quotes: true,
             upgraded: false,
@@ -1001,6 +1037,7 @@ impl YAMLRocksDocument {
             file_map,
             file_sources,
             origin_path: None,
+            saved_files: HashSet::new(),
             null_style: NullStyle::Empty,
             double_quotes: true,
             upgraded: false,
@@ -1265,16 +1302,36 @@ impl YAMLRocksDocument {
         inside: bool,
         entry: Option<usize>,
     ) -> ScalarTarget {
-        let (tag_handles, in_flow) = written_context(&self.nodes, path, inside, entry);
+        let context = written_context(&self.nodes, path, inside, entry);
         ScalarTarget {
             double_quotes: self.double_quotes,
             schema: self.write_schema_at(path),
-            key_schemas: self.key_schemas_at(path),
+            reading_schemas: self.reading_schemas(path, &context),
             resolve_timestamps: self.resolve_timestamps,
-            tag_handles,
+            tag_handles: context.tag_handles(),
             resolve_tags: self.resolve_tags,
-            in_flow,
+            in_flow: context.in_flow,
         }
+    }
+
+    /// The schemas a value written where `context` says is read under: the
+    /// document's, and that of the file it is written in, read on its own
+    /// under its own `%YAML` directive, or the load's options without one.
+    /// An edit is checked under both, so the file still reads as the
+    /// document says on its own: a 1.1 document reads `yes` as a bool, the
+    /// 1.2 file it includes reads it as a string.
+    ///
+    /// How a fresh string is quoted is another matter, see
+    /// [`Self::write_schema_at`].
+    fn reading_schemas(&self, path: &[PathSeg], context: &WrittenContext<'_>) -> [Schema; 2] {
+        let document_schema = self.schema_at(path);
+        if !context.included {
+            return [document_schema; 2];
+        }
+
+        let options_schema = self.options_schema.unwrap_or(self.schema);
+        let file_schema = options_schema.for_document(declared_version(context.directives));
+        [document_schema, file_schema]
     }
 
     /// The schema a value written at `path` is quoted for.
@@ -1291,28 +1348,9 @@ impl YAMLRocksDocument {
         if document_schema.is_yaml_11() {
             return document_schema;
         }
-        self.included_schema_at(path, true)
-            .unwrap_or(document_schema)
-    }
-
-    /// The schemas the keys of a mapping written at `path` are read under:
-    /// the document's, and the other YAML version's when a file along the
-    /// path reads under that one on its own (see [`Self::write_schema_at`]).
-    /// Two keys must stay two under both: `yes` and `"yes"` are a bool and a
-    /// string to a 1.1 document, and the same string to the 1.2 file they
-    /// land in.
-    fn key_schemas_at(&self, path: &[PathSeg]) -> [Schema; 2] {
-        let document_schema = self.schema_at(path);
-        let other = self
-            .included_schema_at(path, !document_schema.is_yaml_11())
-            .unwrap_or(document_schema);
-        [document_schema, other]
-    }
-
-    /// The schema a file along `path` reads under on its own, if one reads
-    /// under YAML 1.1 (`yaml_11`) or under 1.2 (see [`included_schema`]).
-    fn included_schema_at(&self, path: &[PathSeg], yaml_11: bool) -> Option<Schema> {
-        let split = split_document(&self.nodes, path)?;
+        let Some(split) = split_document(&self.nodes, path) else {
+            return document_schema;
+        };
         let options_schema = self.options_schema.unwrap_or(self.schema);
 
         // The node the path ends at counts too: a value is written into it,
@@ -1342,7 +1380,8 @@ impl YAMLRocksDocument {
         path_nodes
             .into_iter()
             .filter_map(|node| node.source.as_ref())
-            .find_map(|source| included_schema(source, options_schema, yaml_11))
+            .find_map(|source| included_yaml_11_schema(source, options_schema))
+            .unwrap_or(document_schema)
     }
 
     /// Re-emit the document from the AST: a document without a source, and the
@@ -2409,7 +2448,10 @@ impl YAMLRocksNode {
     /// with `OPT_SECRETS`, `!env_var` with `OPT_ENV_VAR`), set or taken
     /// away, the merge key tag `!!merge`, a node written as such a directive,
     /// a mapping key, and a tag that would not read back as itself. A named
-    /// handle (`!e!x`) needs a `%TAG` directive for it in the document.
+    /// handle (`!e!x`) needs a `%TAG` directive for it in the document. In a
+    /// file that reads under another YAML version than the document, the tag
+    /// has to fit as both read it, and a tag only comes off a text both read
+    /// alike untagged, or that the file wrote without one.
     #[setter]
     fn set_tag(&self, py: Python<'_>, tag: Option<String>) -> PyResult<()> {
         self.writable()?;
@@ -2435,15 +2477,15 @@ impl YAMLRocksNode {
             return Err(directive_property_refusal(source, "tag"));
         }
 
-        let (handles, _) = written_context(&doc.nodes, &self.path, false, None);
+        let context = written_context(&doc.nodes, &self.path, false, None);
         let tag = tag
-            .map(|tag| restyle::node_tag(tag, &handles))
+            .map(|tag| restyle::node_tag(tag, &context.tag_handles()))
             .transpose()
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         if node.written_tag() == tag.as_ref().map(NodeTag::written) {
             return Ok(());
         }
-        let schemas = [doc.schema_at(&self.path), doc.write_schema_at(&self.path)];
+        let schemas = doc.reading_schemas(&self.path, &context);
         if let Some(reason) = restyle::tag_refusal(node, tag.as_ref(), &schemas, doc.resolve_tags) {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "cannot change the tag of this node: {reason}"
@@ -2463,17 +2505,32 @@ impl YAMLRocksNode {
 
     /// Write this scalar in another style: `"plain"`, `"single"`,
     /// `"double"`, `"literal"`, `"folded"`, or `"auto"` (plain where that
-    /// reads back as the same value, else quoted). Its value stays the same,
-    /// so a style that would read as another value (`"5"` written plain),
-    /// that cannot hold the text (a line break in single quotes), or that the
-    /// emitter would trade for another one where the node is (a block scalar
-    /// inside a flow collection) is refused with a `ValueError`. So is an
-    /// unknown style name. A collection, or an alias, has no scalar style:
-    /// setting one is a `TypeError`.
+    /// reads back as the same value, else quoted). `"null"` writes an empty
+    /// text as no text at all, the way `key: !!str` is written: only where
+    /// that reads as the same value, so not for an untagged `''`, which would
+    /// read as `None`. Its value stays the same, so a style that would read
+    /// as another value (`"5"` written plain), that cannot hold the text (a
+    /// line break in single quotes), or that the emitter would trade for
+    /// another one where the node is (a block scalar inside a flow
+    /// collection) is refused with a `ValueError`. So is an unknown style
+    /// name. A collection, or an alias, has no scalar style: setting one is
+    /// a `TypeError`.
     #[setter]
     fn set_style(&self, py: Python<'_>, style: String) -> PyResult<()> {
         self.writable()?;
-        let wanted = crate::ffi::parse_style(Some(&style))?;
+        // `"null"` is the style an empty value reads as, which only a node
+        // can go back to: a value object always has a text.
+        let empty = style == "null";
+        let wanted = if empty {
+            None
+        } else {
+            crate::ffi::parse_style(Some(&style)).map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "invalid scalar style {style:?}: expected one of 'auto', 'plain', 'single', \
+                     'double', 'literal', 'folded', 'null'"
+                ))
+            })?
+        };
 
         let mut guard = write_document(self.root.bind(py))?;
         let doc = &mut *guard;
@@ -2497,13 +2554,26 @@ impl YAMLRocksNode {
             return Err(directive_property_refusal(source, "style"));
         }
 
-        let (_, in_flow) = written_context(&doc.nodes, &self.path, false, None);
-        let schemas = [doc.schema_at(&self.path), doc.write_schema_at(&self.path)];
+        let written = written_context(&doc.nodes, &self.path, false, None);
+        let schemas = doc.reading_schemas(&self.path, &written);
         let context = restyle::StyleContext {
             schemas: &schemas,
             resolve_timestamps: doc.resolve_timestamps,
-            in_flow,
+            in_flow: written.in_flow,
         };
+        if empty {
+            if current.is_none() {
+                return Ok(());
+            }
+            if let Some(reason) = restyle::empty_refusal(node, context) {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "cannot write this node as an empty value: {reason}"
+                )));
+            }
+            let node = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
+            rewrite_scalar(node, YamlNodeKind::Null);
+            return Ok(());
+        }
         let style = match wanted {
             Some(style) => style,
             // An empty value has no text to write in a style of its own.
@@ -2528,23 +2598,12 @@ impl YAMLRocksNode {
             )));
         }
 
-        // The new style is a new text, written over the old one. The node
-        // stays itself otherwise: its comments, anchor and tag, and where it
-        // was read from, so setting its old style again restores it.
         let node = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
-        let added = node.is_added();
-        let replaced = node.replaced_text();
-        match &mut node.kind {
-            YamlNodeKind::Scalar(_, written) => *written = style,
-            _ => node.kind = YamlNodeKind::Scalar(String::new(), style),
-        }
-        node.mark_modified();
-        node.source_place = if added {
-            Some(Box::new(SourcePlace::Added))
-        } else {
-            replaced.map(|text| Box::new(SourcePlace::Replacing(text)))
+        let text = match &node.kind {
+            YamlNodeKind::Scalar(text, _) => text.clone(),
+            _ => String::new(),
         };
-        node.restore_if_unedited();
+        rewrite_scalar(node, YamlNodeKind::Scalar(text, style));
         Ok(())
     }
 
@@ -3079,19 +3138,14 @@ impl<'a> DocumentPath<'a, '_> {
     }
 }
 
-/// A YAML 1.1 schema (`yaml_11`), or the 1.2 one, that one of the files an
-/// include directive read reads under on its own, if any does: under its own
-/// `%YAML` directive, or under `options_schema` without one. A file the
-/// content may come from counts, every one along a chain of includes and
-/// every document of a directory.
-fn included_schema(
-    source: &IncludeSource,
-    options_schema: Schema,
-    yaml_11: bool,
-) -> Option<Schema> {
+/// A 1.1 schema one of the files an include directive read reads under on
+/// its own, if any does: under its own `%YAML` directive, or under
+/// `options_schema` without one. A file the content may come from counts,
+/// every one along a chain of includes and every document of a directory.
+fn included_yaml_11_schema(source: &IncludeSource, options_schema: Schema) -> Option<Schema> {
     let own = |directives: &[String]| {
         Some(options_schema.for_document(declared_version(directives)))
-            .filter(|schema| schema.is_yaml_11() == yaml_11)
+            .filter(|schema| schema.is_yaml_11())
     };
 
     match source.included.as_deref() {
@@ -3099,7 +3153,7 @@ fn included_schema(
             stream
                 .root_directive
                 .as_ref()
-                .and_then(|inner| included_schema(inner, options_schema, yaml_11))
+                .and_then(|inner| included_yaml_11_schema(inner, options_schema))
         }),
         Some(Included::Directory(directory)) => directory
             .members
@@ -3110,7 +3164,7 @@ fn included_schema(
                     DocumentLayout::Merged { shell, .. } => shell
                         .source
                         .as_ref()
-                        .and_then(|inner| included_schema(inner, options_schema, yaml_11)),
+                        .and_then(|inner| included_yaml_11_schema(inner, options_schema)),
                     _ => None,
                 })
             }),
@@ -3223,23 +3277,23 @@ fn descend<'a>(node: &'a YamlNode, steps: &[PathSeg]) -> Option<&'a YamlNode> {
     steps.iter().try_fold(node, child_ref)
 }
 
-/// The `%TAG` handles of the file a value written at `path` of `roots` lands
-/// in, and whether it lands inside a flow collection there: into the node at
-/// `path` (`inside`), as an entry of it, or in place of that node.
+/// The file a value written at `path` of `roots` lands in, and whether it
+/// lands inside a flow collection there: into the node at `path` (`inside`),
+/// as an entry of it, or in place of that node.
 ///
 /// The content of an include directive is written in the file it was read
 /// from, under that file's directives and outside any flow collection around
 /// the directive. A directory include reads several files, each with
 /// directives of its own: an entry of its content goes by those of the
 /// document that holds it, and one an edit added by none.
-fn written_context(
-    roots: &[YamlNode],
+fn written_context<'a>(
+    roots: &'a [YamlNode],
     path: &[PathSeg],
     inside: bool,
     entry: Option<usize>,
-) -> (TagHandles, bool) {
+) -> WrittenContext<'a> {
     let Some(split) = split_document(roots, path) else {
-        return (TagHandles::default(), false);
+        return WrittenContext::default();
     };
     let root = &split.document[0];
     let mut holders = vec![root];
@@ -3254,10 +3308,12 @@ fn written_context(
     }
 
     let mut directives: &[String] = &root.directives;
+    let mut included = false;
     let mut in_flow = false;
     for (depth, holder) in holders.into_iter().enumerate() {
         if let Some(source) = &holder.source {
             let content = source.content_source();
+            included = true;
             in_flow = false;
             // Each file a directory include read has directives of its own:
             // those of the file the entry the next step lands in is written
@@ -3286,7 +3342,31 @@ fn written_context(
             in_flow = true;
         }
     }
-    (restyle::tag_handles(directives), in_flow)
+    WrittenContext {
+        directives,
+        included,
+        in_flow,
+    }
+}
+
+/// Where a value is written: the file, and whether inside a flow collection
+/// there (see [`written_context`]).
+#[derive(Default)]
+struct WrittenContext<'a> {
+    /// The directives of the file the value is written in.
+    directives: &'a [String],
+    /// Whether that file is one an include directive read, which reads on
+    /// its own under its own directives.
+    included: bool,
+    /// Whether the value is written inside a flow collection.
+    in_flow: bool,
+}
+
+impl WrittenContext<'_> {
+    /// The `%TAG` handles a tag written there resolves under.
+    fn tag_handles(&self) -> TagHandles {
+        restyle::tag_handles(self.directives)
+    }
 }
 
 /// The directives an entry of a directory include is written under, the one
@@ -4549,7 +4629,7 @@ fn settle_slot(
 /// Fail when the new key of `slot` is not a key of the mapping at `path` of
 /// `doc` as the document reads it, but is one as the file it is written in
 /// reads on its own, under the other YAML version (see
-/// [`YAMLRocksDocument::key_schemas_at`]). Written, that file would have the
+/// [`YAMLRocksDocument::reading_schemas`]). Written, that file would have the
 /// key twice, and lose one of the two values.
 fn refuse_key_the_file_has(
     doc: &YAMLRocksDocument,
@@ -4558,7 +4638,8 @@ fn refuse_key_the_file_has(
     reading: Reading,
     stale: fn() -> PyErr,
 ) -> PyResult<()> {
-    let [_, file_schema] = doc.key_schemas_at(path);
+    let context = written_context(&doc.nodes, path, true, None);
+    let [_, file_schema] = doc.reading_schemas(path, &context);
     if file_schema == reading.schema {
         return Ok(());
     }
@@ -5202,11 +5283,19 @@ fn mark_retouched(
 ) -> bool {
     let place = match node.source_place.take().map(|place| *place) {
         // Edited before: what the source holds is still what it was loaded with.
-        Some(place @ SourcePlace::Retouched { .. }) => Some(place),
+        Some(place @ (SourcePlace::Retouched { .. } | SourcePlace::Rewritten { .. })) => {
+            Some(place)
+        }
         // A new entry is written whole, with whatever comments and anchor
         // it has by then.
         Some(place @ SourcePlace::Added) => Some(place),
         Some(place @ SourcePlace::Replacing(_)) if properties_only => Some(place),
+        // A loaded scalar in a new style, with other comments now too: kept
+        // with the comments it was loaded with, which these still are.
+        Some(SourcePlace::Replacing(text)) if node.serial == 0 => Some(SourcePlace::Rewritten {
+            text,
+            comments: Box::new(comments),
+        }),
         Some(_) => None,
         None => node.unedited_text().map(|mut text| {
             text.anchor = anchor;
@@ -5224,6 +5313,26 @@ fn mark_retouched(
     }
     node.restore_if_unedited();
     in_directive
+}
+
+/// Write the scalar or empty value `node` as `kind`, the same value in
+/// another style: a new text, written over the old one. The node stays
+/// itself otherwise: its comments, anchor and tag, and what the source holds
+/// of it, so setting its old style again restores it, also after its
+/// comments changed (see [`SourcePlace::Rewritten`]).
+fn rewrite_scalar(node: &mut YamlNode, kind: YamlNodeKind) {
+    let place = match node.source_place.as_deref() {
+        Some(SourcePlace::Added) => Some(SourcePlace::Added),
+        Some(SourcePlace::Retouched { .. } | SourcePlace::Rewritten { .. }) => {
+            node.source_place.take().map(|place| *place)
+        }
+        _ => node.replaced_text().map(SourcePlace::Replacing),
+    };
+
+    node.kind = kind;
+    node.mark_modified();
+    node.source_place = place.map(Box::new);
+    node.restore_if_unedited();
 }
 
 /// Fail when `path` leads to a mapping key, or into one: a key with another

@@ -71,6 +71,44 @@ def test_save_nothing_when_unmodified(config):
     assert doc.save() == []
 
 
+@pytest.mark.parametrize(
+    ("edit", "undo"),
+    [
+        pytest.param(
+            lambda doc: setattr(doc.node["automation"][0]["trigger"], "tag", "!t"),
+            lambda doc: setattr(doc.node["automation"][0]["trigger"], "tag", None),
+            id="tag-in-an-include",
+        ),
+        pytest.param(
+            lambda doc: setattr(doc.node["name"], "style", "double"),
+            lambda doc: setattr(doc.node["name"], "style", "plain"),
+            id="style-in-the-root",
+        ),
+        pytest.param(
+            lambda doc: setattr(doc.node["name"], "comment", "note"),
+            lambda doc: setattr(doc.node["name"], "comment", None),
+            id="comment-in-the-root",
+        ),
+        pytest.param(
+            lambda doc: doc["automation"][0].__setitem__("mode", "single"),
+            lambda doc: doc["automation"][0].__delitem__("mode"),
+            id="added-entry",
+        ),
+    ],
+)
+def test_an_edit_set_back_after_a_save_is_saved_too(config, edit, undo):
+    """A file an earlier save wrote is written again once its edit is set back."""
+    tmp_path, root = config
+    before = {path.name: path.read_text() for path in tmp_path.iterdir()}
+    doc = yamlrocks.load(root, option=RT_INC)
+
+    edit(doc)
+    assert doc.save()
+    undo(doc)
+    assert doc.save()
+    assert {path.name: path.read_text() for path in tmp_path.iterdir()} == before
+
+
 def test_save_as_to_explicit_path(tmp_path):
     """save(path) writes to the given path byte-for-byte when unmodified."""
     src = tmp_path / "in.yaml"

@@ -742,12 +742,21 @@ for, for a tag the load options resolve (`!include`, `!secret`, `!env_var` with
 their option on), on an alias, on a mapping key, and on a directive.
 
 Setting `style` to `plain`, `single`, `double`, `literal`, or `folded` rewrites
-the scalar in that style; `auto` lets the emitter pick one. It raises
+the scalar in that style; `auto` lets the emitter pick one. `null` writes an
+empty text as no text at all, the way `key: !!str` is written, which is how an
+empty value reads; an empty value is in that style already. It raises
 `ValueError` when the text would not read back as the same value in that style
 (`plain` on the string `"5"`, `single` on a text with a line break, a block
-style inside a flow collection), and `TypeError` on a collection or an alias.
-A refused tag or style leaves the document as it was, and setting the old one
-back writes the source again.
+style inside a flow collection, `null` on an untagged `''`, which would read as
+`None`), and `TypeError` on a collection or an alias. A refused tag or style
+leaves the document as it was, and setting the old one back writes the source
+again.
+
+Both are checked as the document reads the node, and as the file it is written
+in reads it on its own: a 1.1 document can include a file with `%YAML 1.2`,
+which reads `yes` as a string where the document reads a bool. So `!!bool` on
+its `yes` is refused there, and so is taking the tag off `!!str yes`, unless
+the file wrote it without one.
 
 ### `YAMLRocksTreeNode`
 

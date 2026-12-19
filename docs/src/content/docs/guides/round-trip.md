@@ -788,10 +788,14 @@ print(doc.to_yaml().decode())
 A change that would not read back as the same value is refused with
 `ValueError`, and the document stays as it was: `!!bool` on `8080`, `plain` on
 the string `"5"` (it would read as a number), `single` on a text with a line
-break, or a block style inside a flow collection. A style only applies to a
-scalar, so setting one on a mapping, a sequence, or an alias raises
-`TypeError`. Setting the old tag or style back writes the source exactly as it
-was.
+break, or a block style inside a flow collection. In an included file that
+reads under another YAML version on its own, the change has to read back the
+same both ways. A style only applies to a scalar, so setting one on a mapping,
+a sequence, or an alias raises `TypeError`. Setting the old tag or style back
+writes the source exactly as it was, also after a comment changed in between.
+
+An empty value reads its style as `"null"`. Setting `"null"` on a tagged empty
+text writes it as no text again: `key: !!str ""` goes back to `key: !!str`.
 
 To put a new value in with its own tag or style, assign a
 [`YAMLRocksScalar`](/reference/api/#yamlrocksscalar),

@@ -2381,6 +2381,30 @@ def test_a_value_object_goes_in_through_every_edit(edit):
             lambda: _M([(_Q([1]), 1)]), ValueError, "mapping key", id="collection-key"
         ),
         pytest.param(
+            lambda: _M([([1], "first"), ([1], "second")]),
+            ValueError,
+            "mapping key",
+            id="list-keys",
+        ),
+        pytest.param(
+            lambda: _M([({"k": 1}, 1)]), ValueError, "mapping key", id="dict-key"
+        ),
+        pytest.param(
+            lambda: _M([(_T("!t", [1]), 1)]),
+            ValueError,
+            "mapping key",
+            id="tagged-list-key",
+        ),
+        pytest.param(
+            lambda: {"v": _M([([1], 1)])},
+            ValueError,
+            "mapping key",
+            id="nested-list-key",
+        ),
+        pytest.param(
+            lambda: _M([((1,), 1)]), TypeError, "cannot convert", id="tuple-key"
+        ),
+        pytest.param(
             lambda: _S("x", comment="c"), ValueError, "comments", id="comment"
         ),
         pytest.param(

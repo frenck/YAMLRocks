@@ -89,10 +89,10 @@ pub(crate) struct ScalarTarget {
     pub double_quotes: bool,
     /// The schema the document reads its scalars under.
     pub schema: Schema,
-    /// The schemas the keys of a mapping written here are read under: the
-    /// document's, and that of the file it lands in, read on its own. Two
-    /// keys must stay two under each.
-    pub key_schemas: [Schema; 2],
+    /// The schemas the value is read under: the document's, and that of the
+    /// file it is written in, read on its own. A tag must fit the value, and
+    /// two keys of a mapping must stay two, under each.
+    pub reading_schemas: [Schema; 2],
     /// Whether the document reads a plain timestamp as a `date`/`datetime`.
     pub resolve_timestamps: bool,
     /// The `%TAG` handles of the file the value is written in, which the tag
@@ -219,6 +219,9 @@ fn python_to_node_depth_inner(
         return Ok(assigned_scalar(ResolvedValue::String(s), target));
     }
     if let Ok(list) = obj.cast::<PyList>() {
+        if place.in_key {
+            return Err(collection_key_error());
+        }
         // Snapshot the elements before converting any: conversion runs arbitrary
         // Python code (a value's `__float__`, `__str__`, ...), and if that mutates
         // the list, iterating it live could misbehave. Mirrors the fast path.
@@ -231,6 +234,9 @@ fn python_to_node_depth_inner(
         return Ok(YamlNode::new(YamlNodeKind::Sequence(items), span).with_fresh_serial());
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
+        if place.in_key {
+            return Err(collection_key_error());
+        }
         // Snapshot the entries before converting any: conversion runs arbitrary
         // Python code (a key/value's `__float__`, `__index__`, `__str__`, ...),
         // and if that mutates the dict, iterating it live panics ("dictionary
@@ -284,8 +290,8 @@ fn mapping_pairs(
 /// read the way `target` describes, or in the file it is written in, read on
 /// its own: the second would hide the first.
 fn refuse_duplicate_keys(pairs: &[(YamlNode, YamlNode)], target: &ScalarTarget) -> PyResult<()> {
-    let [document_schema, _] = target.key_schemas;
-    for schema in target.key_schemas {
+    let [document_schema, _] = target.reading_schemas;
+    for schema in target.reading_schemas {
         let reading = Reading {
             schema,
             resolve_timestamps: target.resolve_timestamps,
@@ -493,14 +499,22 @@ fn refuse_unwritable_style(text: &str, style: ScalarStyle, place: Place) -> PyRe
     }
 }
 
+/// The error for a collection as a key of a mapping a value object brings:
+/// a list or a dict as much as a `YAMLRocksSequence` or `YAMLRocksMapping`,
+/// also under a `YAMLRocksTag`. No check tells two such keys apart, and two
+/// pairs keyed `[1]` would be written, of which `to_dict()` keeps one.
+fn collection_key_error() -> PyErr {
+    pyo3::exceptions::PyValueError::new_err(
+        "a collection cannot be a mapping key of a round-trip document",
+    )
+}
+
 /// Whether the entries of a collection value object at `place`, laid out as
 /// `flow` asks, are inside a flow collection. A collection is never a key,
 /// and never a block one inside a flow collection.
 fn collection_in_flow(flow: Option<bool>, place: Place) -> PyResult<bool> {
     if place.in_key {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "a collection cannot be a mapping key of a round-trip document",
-        ));
+        return Err(collection_key_error());
     }
     if place.in_flow && flow == Some(false) {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -536,9 +550,12 @@ fn settle_tag(node: &mut YamlNode, target: &ScalarTarget) -> PyResult<()> {
         return Ok(());
     };
     let tag = NodeTag::resolving(tag.written().to_owned(), &target.tag_handles);
-    if let Some(reason) =
-        restyle::tag_refusal(node, Some(&tag), &[target.schema], target.resolve_tags)
-    {
+    if let Some(reason) = restyle::tag_refusal(
+        node,
+        Some(&tag),
+        &target.reading_schemas,
+        target.resolve_tags,
+    ) {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
             "cannot write tag {} on this value: {reason}",
             tag.written()

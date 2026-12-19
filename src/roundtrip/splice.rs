@@ -259,6 +259,8 @@ impl Splicer<'_> {
                 SourcePlace::Retouched { text, comments } => crate::stack::guard(|| {
                     self.write_retouched(node, text, comments, place, in_flow)
                 }),
+                // Neither its text nor its comments are those of the source.
+                SourcePlace::Rewritten { .. } => None,
             };
         }
         self.visit_entries(node, in_flow)
@@ -1181,9 +1183,14 @@ impl Splicer<'_> {
 
         // The source holds the comments it was loaded with.
         let comments = match node.source_place.as_deref() {
-            Some(SourcePlace::Retouched {
-                comments: loaded, ..
-            }) => loaded,
+            Some(
+                SourcePlace::Retouched {
+                    comments: loaded, ..
+                }
+                | SourcePlace::Rewritten {
+                    comments: loaded, ..
+                },
+            ) => loaded,
             _ => &node.comments,
         };
         push_comment_texts(own, comments);
@@ -1192,7 +1199,7 @@ impl Splicer<'_> {
             // What it holds now was never in the source; what was there went.
             // A `#` in that text can be a comment the tree gave to another
             // node, which no longer says where its own text ended.
-            Some(SourcePlace::Replacing(text)) => {
+            Some(SourcePlace::Replacing(text) | SourcePlace::Rewritten { text, .. }) => {
                 let replaced = self.in_source(text.range.start)?..self.in_source(text.range.end)?;
                 if self.source.get(replaced.clone())?.contains('#') {
                     return None;

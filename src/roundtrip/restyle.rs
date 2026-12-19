@@ -12,7 +12,7 @@ use crate::include::ResolveTags;
 use crate::parser::{named_tag_handle, tag_directive_handle, TagHandles};
 use crate::resolver::timestamp::Timestamp;
 use crate::resolver::{ResolvedValue, ScalarKind, Schema};
-use crate::roundtrip::ast::{is_include_tag, NodeTag, YamlNode, YamlNodeKind};
+use crate::roundtrip::ast::{is_include_tag, NodeTag, SourcePlace, YamlNode, YamlNodeKind};
 use crate::roundtrip::value::is_written_merge_key;
 use crate::scanner::ScalarStyle;
 
@@ -185,7 +185,7 @@ pub(crate) fn tag_refusal(
     }
 
     let (Some(tag), Some(resolved)) = (tag, new) else {
-        return None;
+        return untagged_refusal(node, schemas);
     };
     let kind = match &node.kind {
         YamlNodeKind::Scalar(..) | YamlNodeKind::Null => TagKind::Scalar,
@@ -221,6 +221,44 @@ pub(crate) fn tag_refusal(
         }
     }
     None
+}
+
+/// Why the scalar `node` cannot lose its tag, or `None` when it can.
+///
+/// Without a tag a plain text reads as what its schema makes of it, and a
+/// file written under another YAML version than the document reads it on its
+/// own: `yes` is `True` under YAML 1.1 and the string `"yes"` under 1.2. Such
+/// a text keeps its tag, unless the file wrote it without one: taking a tag
+/// set since away again only goes back to what was loaded.
+fn untagged_refusal(node: &YamlNode, schemas: &[Schema]) -> Option<String> {
+    let YamlNodeKind::Scalar(text, style) = &node.kind else {
+        return None;
+    };
+
+    let loaded_untagged = node.comments.modified
+        && node
+            .source_place
+            .as_deref()
+            .and_then(SourcePlace::text)
+            .is_some_and(|loaded| loaded.tag.is_none() && loaded.style == Some(*style));
+    if loaded_untagged {
+        return None;
+    }
+
+    let [first, rest @ ..] = schemas else {
+        return None;
+    };
+    let reading = Reading::of(text, *style, None, *first, false);
+    if rest
+        .iter()
+        .all(|&schema| reading.same_as(&Reading::of(text, *style, None, schema, false)))
+    {
+        return None;
+    }
+    Some(format!(
+        "without a tag, the text {text:?} reads as another value in the file it is written in \
+         than in the document, which reads under another YAML version"
+    ))
 }
 
 /// Whether `kind`, what a scalar reads as under the tag `resolved`, is the
@@ -289,6 +327,29 @@ pub(crate) fn style_refusal(
         let then = Reading::of(text, style, tag, schema, context.resolve_timestamps);
         if !now.same_as(&then) {
             return Some(format!("{text:?} would read as another value"));
+        }
+    }
+    None
+}
+
+/// Why the scalar `node` cannot be written as an empty value, with no text
+/// at all, or `None` when it can: its text is empty, and an empty value
+/// reads as the same value, as `!!str` does and `''` does not.
+pub(crate) fn empty_refusal(node: &YamlNode, context: StyleContext<'_>) -> Option<String> {
+    let YamlNodeKind::Scalar(text, written) = &node.kind else {
+        return None;
+    };
+    if !text.is_empty() {
+        return Some(format!(
+            "only an empty text can be left out, and this one is {text:?}"
+        ));
+    }
+
+    let tag = node.resolved_tag();
+    for &schema in context.schemas {
+        let now = Reading::of(text, *written, tag, schema, context.resolve_timestamps);
+        if !now.same_as(&Reading::of_empty(tag, schema)) {
+            return Some("an empty value would read as another value".to_owned());
         }
     }
     None

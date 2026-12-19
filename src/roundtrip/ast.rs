@@ -125,6 +125,16 @@ pub enum SourcePlace {
         /// The comments it was loaded with, which the source still holds.
         comments: Box<Comments>,
     },
+    /// A loaded scalar with a new text, a new style, and other comments too.
+    /// The source holds neither, so it is written anew, as a node without a
+    /// place is. What it was loaded as is kept, so that setting both back
+    /// restores the source (see [`YamlNode::restore_if_unedited`]).
+    Rewritten {
+        /// Its text as it was loaded.
+        text: ReplacedText,
+        /// The comments it was loaded with.
+        comments: Box<Comments>,
+    },
 }
 
 impl SourcePlace {
@@ -135,7 +145,8 @@ impl SourcePlace {
         match self {
             Self::Replacing(text)
             | Self::WithoutEntries { text, .. }
-            | Self::Retouched { text, .. } => Some(text),
+            | Self::Retouched { text, .. }
+            | Self::Rewritten { text, .. } => Some(text),
             Self::Added => None,
         }
     }
@@ -427,8 +438,11 @@ impl YamlNode {
         // no longer be copied around it. Keeping the deleted entries would
         // only hold on to them.
         if !removed.iter().all(RemovedEntry::was_loaded) {
-            if let Some(SourcePlace::WithoutEntries { .. } | SourcePlace::Retouched { .. }) =
-                self.source_place.as_deref()
+            if let Some(
+                SourcePlace::WithoutEntries { .. }
+                | SourcePlace::Retouched { .. }
+                | SourcePlace::Rewritten { .. },
+            ) = self.source_place.as_deref()
             {
                 self.source_place = None;
             }
@@ -439,7 +453,7 @@ impl YamlNode {
             // A value an edit put here is written whole, whatever it lost.
             Some(SourcePlace::Replacing(_) | SourcePlace::Added) => return,
             // The comments it was loaded with go along with those entries.
-            Some(SourcePlace::Retouched { .. }) => {
+            Some(SourcePlace::Retouched { .. } | SourcePlace::Rewritten { .. }) => {
                 self.source_place = None;
                 return;
             }
@@ -511,36 +525,64 @@ impl YamlNode {
     /// and with the comments it was loaded with. A tag or a style set and set
     /// back then leaves the document as it was read, byte for byte, even when
     /// the edit in between had it rebuilt.
+    ///
+    /// Until then, it says what the source still holds of the node: only
+    /// its text differs ([`SourcePlace::Replacing`]), only its comments or
+    /// properties ([`SourcePlace::Retouched`]), or both
+    /// ([`SourcePlace::Rewritten`]).
     pub fn restore_if_unedited(&mut self) {
         // A node that took the place of another is new, whatever it holds.
         if self.serial != 0 || self.source.is_some() {
             return;
         }
-        let Some(place) = self.source_place.as_deref() else {
+        let Some(place) = self.source_place.take() else {
             return;
         };
-        let (text, comments_as_loaded) = match place {
-            SourcePlace::Retouched { text, comments } => {
-                (text, self.comments.written_alike(comments))
-            }
-            // Only a new style puts the text of a loaded scalar back in its
-            // place, and only with the comments it was loaded with.
-            SourcePlace::Replacing(text) => {
-                let style = match &self.kind {
-                    YamlNodeKind::Scalar(_, style) => Some(*style),
-                    _ => None,
-                };
-                (text, style.is_some() && text.style == style)
-            }
-            _ => return,
+        self.source_place = self.settled_place(*place).map(Box::new);
+    }
+
+    /// What `place`, the record of this loaded node, becomes now an edit
+    /// changed its text, comments or properties. `None` once it is as loaded.
+    fn settled_place(&mut self, place: SourcePlace) -> Option<SourcePlace> {
+        // A `Replacing` place of a loaded node is only ever made with the
+        // comments it was loaded with: another comment makes it `Rewritten`.
+        let (text, loaded_comments) = match place {
+            SourcePlace::Retouched { text, comments }
+            | SourcePlace::Rewritten { text, comments } => (text, Some(comments)),
+            SourcePlace::Replacing(text) => (text, None),
+            other => return Some(other),
         };
-        let as_loaded = comments_as_loaded
-            && text.anchor == self.anchor
+
+        // The upgrade leaves out the style of a text it changed, which then
+        // never reads as loaded again.
+        let written_style = match &self.kind {
+            YamlNodeKind::Scalar(_, style) => Some(*style),
+            _ => None,
+        };
+        let same_text = text.style == written_style;
+        let comments_alike = loaded_comments
+            .as_ref()
+            .is_none_or(|loaded| self.comments.written_alike(loaded));
+        let properties_alike = text.anchor == self.anchor
             && text.tag.as_ref().map(NodeTag::written) == self.tag.as_ref().map(NodeTag::written);
-        if as_loaded {
+        if same_text && comments_alike && properties_alike {
             self.comments.modified = false;
-            self.source_place = None;
+            return None;
         }
+
+        Some(match (same_text, loaded_comments) {
+            (true, Some(comments)) => SourcePlace::Retouched { text, comments },
+            // Its text is back, under another anchor or tag: only those are
+            // written anew, and the text stays as the source has it.
+            (true, None) => SourcePlace::Retouched {
+                text,
+                comments: Box::new(self.comments.clone()),
+            },
+            (false, Some(comments)) if !comments_alike => SourcePlace::Rewritten { text, comments },
+            // Its comments are those of the source: its text, with its
+            // anchor and tag, is written over the one it was loaded with.
+            _ => SourcePlace::Replacing(text),
+        })
     }
 
     /// The source text a value taking the place of this one is written over.
@@ -566,7 +608,9 @@ impl YamlNode {
                 }
                 // The comment the new value takes over is no longer the one
                 // in the source, which a value written there would keep.
-                SourcePlace::Added | SourcePlace::Retouched { .. } => None,
+                SourcePlace::Added
+                | SourcePlace::Retouched { .. }
+                | SourcePlace::Rewritten { .. } => None,
             };
         }
         self.unedited_text()

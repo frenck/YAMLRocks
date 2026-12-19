@@ -4647,3 +4647,147 @@ def test_a_key_that_is_new_under_both_schemas_is_still_added(tmp_path):
         _read_files(tmp_path, files)["m.yaml"] == '%YAML 1.1\n---\nyes: 1\n"yes": 2\n'
     )
     assert yamlrocks.load(tmp_path / "m.yaml") == {True: 1, "yes": 2}
+
+
+def _leaf_setup(tmp_path, root_version, leaf):
+    """Write a root of `root_version` that includes `leaf.yaml`, and load it."""
+    files = {
+        "root.yaml": f"%YAML {root_version}\n---\nm: !include leaf.yaml\n",
+        "leaf.yaml": leaf,
+    }
+    _write_files(tmp_path, files)
+    return files, yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+
+@pytest.mark.parametrize(
+    ("root_version", "leaf", "key", "name", "value"),
+    [
+        pytest.param(
+            "1.1", '%YAML 1.2\n---\nx: "0o17"\n', "x", "style", "plain", id="octal"
+        ),
+        pytest.param(
+            "1.1", '%YAML 1.2\n---\nx: "1e3"\n', "x", "style", "plain", id="exponent"
+        ),
+        pytest.param(
+            "1.1", "%YAML 1.2\n---\nk: yes\n", "k", "tag", "!!bool", id="bool-tag"
+        ),
+        pytest.param(
+            "1.2", "%YAML 1.1\n---\nk: yes\n", "k", "style", "double", id="1.1-leaf"
+        ),
+    ],
+)
+def test_a_tag_or_style_is_checked_as_the_included_file_reads_alone(
+    tmp_path, root_version, leaf, key, name, value
+):
+    """A tag or style the included file would read as another value on its own is refused."""
+    _, doc = _leaf_setup(tmp_path, root_version, leaf)
+
+    with pytest.raises(
+        ValueError, match=r"does not read as|would read as another value"
+    ):
+        setattr(doc.node["m"][key], name, value)
+    assert doc.save() == []
+
+
+@pytest.mark.parametrize(
+    ("root_version", "leaf"),
+    [
+        pytest.param("1.2", "%YAML 1.1\n---\nk: !!str yes\n", id="1.1-leaf"),
+        pytest.param("1.1", "%YAML 1.2\n---\nk: !t 0o17\n", id="1.2-leaf"),
+    ],
+)
+def test_a_tag_whose_text_reads_apart_untagged_stays(tmp_path, root_version, leaf):
+    """A tag is not taken off a text the document and the file alone would read apart."""
+    _, doc = _leaf_setup(tmp_path, root_version, leaf)
+
+    with pytest.raises(ValueError, match="reads as another value in the file"):
+        doc.node["m"]["k"].tag = None
+    assert doc.save() == []
+
+
+def test_a_tag_set_on_an_untagged_text_can_be_taken_off_again(tmp_path):
+    """Taking a tag set since off again goes back to the text the file wrote."""
+    files, doc = _leaf_setup(tmp_path, "1.2", "%YAML 1.1\n---\nk: yes\n")
+    node = doc.node["m"]["k"]
+    node.tag = "!t"
+    node.tag = None
+
+    assert doc.save() == []
+    assert _read_files(tmp_path, files)["leaf.yaml"] == "%YAML 1.1\n---\nk: yes\n"
+
+
+def test_a_bool_tag_on_a_bool_both_readers_agree_on_is_taken(tmp_path):
+    """`!!bool` on `true` reads as the same bool to the document and the file alone."""
+    files, doc = _leaf_setup(tmp_path, "1.1", "%YAML 1.2\n---\nk: true\n")
+    doc.node["m"]["k"].tag = "!!bool"
+
+    assert doc.save()
+    assert (
+        _read_files(tmp_path, files)["leaf.yaml"] == "%YAML 1.2\n---\nk: !!bool true\n"
+    )
+    assert yamlrocks.load(tmp_path / "leaf.yaml") == {"k": True}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(
+            yamlrocks.YAMLRocksScalar("yes", tag="!!bool", style="plain"), id="scalar"
+        ),
+        pytest.param(
+            yamlrocks.YAMLRocksTag(
+                "!!bool", yamlrocks.YAMLRocksScalar("yes", style="plain")
+            ),
+            id="tag",
+        ),
+    ],
+)
+def test_a_value_object_tag_is_checked_as_the_included_file_reads_alone(
+    tmp_path, value
+):
+    """A value object's `!!bool yes` reads as a string to a 1.2 document: refused."""
+    _, doc = _leaf_setup(tmp_path, "1.2", "%YAML 1.1\n---\nk: 1\n")
+
+    with pytest.raises(ValueError, match="does not read as !!bool"):
+        doc["m"]["k"] = value
+    assert doc.save() == []
+
+
+def test_a_value_object_bool_tag_both_readers_agree_on_is_taken(tmp_path):
+    """A value object's `!!bool true` goes into a file of the other YAML version."""
+    _, doc = _leaf_setup(tmp_path, "1.2", "%YAML 1.1\n---\nk: 1\n")
+    doc["m"]["k"] = yamlrocks.YAMLRocksScalar("true", tag="!!bool", style="plain")
+
+    assert doc.save()
+    assert yamlrocks.load(tmp_path / "leaf.yaml") == {"k": True}
+
+
+def test_keys_are_checked_in_the_member_they_land_in(tmp_path):
+    """A 1.2 member elsewhere in the directory does not refuse keys a 1.1 member tells apart."""
+    files = {
+        "root.yaml": "%YAML 1.1\n---\nall: !include_dir_merge_named d\n",
+        "d/a.yaml": "%YAML 1.1\n---\nx: 1\n",
+        "d/b.yaml": "%YAML 1.2\n---\nz: 2\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["all"]["x"] = YES_TWICE
+    expected = doc.to_dict()
+
+    assert doc.save()
+    assert yamlrocks.load(tmp_path / "d/a.yaml") == {"x": {True: 1, "yes": 2}}
+    assert yamlrocks.load(tmp_path / "root.yaml", option=RT_INC).to_dict() == expected
+
+    with pytest.raises(ValueError, match="read as the same key"):
+        doc["all"]["z"] = YES_TWICE
+
+
+def test_a_directive_replaced_by_value_goes_by_the_file_it_is_written_in(tmp_path):
+    """Replacing an `!include` through `.value` checks keys under the including file."""
+    files, doc = _leaf_setup(tmp_path, "1.1", "%YAML 1.2\n---\na: 1\n")
+    doc.node["m"].value = YES_TWICE
+
+    assert doc.save()
+    assert _read_files(tmp_path, files)["root.yaml"] == (
+        '%YAML 1.1\n---\nm:\n  yes: 1\n  "yes": 2\n'
+    )

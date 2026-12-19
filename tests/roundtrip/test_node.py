@@ -1916,6 +1916,10 @@ def test_a_style_is_set_on_scalars_only(source, path, kind):
             b"a:\n", ("a",), "double", "would read as another value", id="null"
         ),
         pytest.param(b"a: x\n", ("a",), "fancy", "invalid scalar style", id="unknown"),
+        pytest.param(b"a: x\n", ("a",), "null", "only an empty text", id="null-text"),
+        pytest.param(
+            b"a: ''\n", ("a",), "null", "would read as another value", id="null-string"
+        ),
     ],
 )
 def test_a_refused_style_leaves_the_document_as_it_was(source, path, style, message):
@@ -1944,6 +1948,93 @@ def test_auto_style_on_an_empty_value_changes_nothing():
     doc.node["a"].style = "auto"
     assert doc.to_yaml() == b"a:\n"
     assert doc["a"] is None
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "styles", "written"),
+    [
+        pytest.param(
+            b"a: !!str\nb: 1\n", ("a",), ["double"], b'a: !!str ""\nb: 1\n', id="block"
+        ),
+        pytest.param(
+            b"a: [!!str , b]\n", ("a", 0), ["single"], b"a: [!!str '', b]\n", id="flow"
+        ),
+        pytest.param(
+            b"a: &x !t  # c\nb: *x\n",
+            ("a",),
+            ["single", "double"],
+            b'a: &x !t ""  # c\nb: *x\n',
+            id="anchored-commented",
+        ),
+    ],
+)
+def test_an_empty_value_takes_its_null_style_back(source, path, styles, written):
+    """Setting `null` back on a tagged empty value writes the source again."""
+    doc = load(source)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    value = doc.to_dict()
+    for style in styles:
+        node.style = style
+    assert doc.to_yaml() == written
+    assert yamlrocks.loads(written, option=RT).to_dict() == value
+
+    node.style = "null"
+    assert node.style == "null"
+    assert doc.to_yaml() == source
+
+
+def test_a_quoted_empty_text_under_a_tag_is_written_as_no_text():
+    """A tagged `''` loaded as such can be written as the tag alone, and back."""
+    source = b"a: !!str ''\n"
+    doc = load(source)
+    doc.node["a"].style = "null"
+    assert doc.to_yaml() == b"a: !!str\n"
+    assert doc["a"] == ""
+
+    doc.node["a"].style = "single"
+    assert doc.to_yaml() == source
+
+
+def test_null_style_on_an_empty_value_changes_nothing():
+    """An empty value is in the `null` style already."""
+    doc = load(b"a:\n")
+    doc.node["a"].style = "null"
+    assert doc.to_yaml() == b"a:\n"
+
+
+@pytest.mark.parametrize("first", ["style", "comment"])
+@pytest.mark.parametrize("back_first", ["style", "comment"])
+@pytest.mark.parametrize(
+    ("source", "path"),
+    [
+        pytest.param(b"top: 1\nx: abc  # c\nafter: 2\n", ("x",), id="value"),
+        pytest.param(b"x:\n  - abc  # c\n  - d\n", ("x", 0), id="item"),
+    ],
+)
+def test_a_style_and_a_comment_set_back_write_the_source_again(
+    source, path, first, back_first
+):
+    """A new style and a new comment, both set back in any order, restore the source."""
+    doc = load(source)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    edits = {"style": ("double", "plain"), "comment": ("note", "c")}
+    second = "comment" if first == "style" else "style"
+    back_second = "comment" if back_first == "style" else "style"
+
+    for what in (first, second):
+        setattr(node, what, edits[what][0])
+    edited = doc.to_yaml()
+    assert yamlrocks.loads(edited, option=RT).to_dict() == doc.to_dict()
+    assert b'"abc"' in edited
+    assert b"# note" in edited
+
+    for what in (back_first, back_second):
+        setattr(node, what, edits[what][1])
+    assert doc.to_yaml() == source
 
 
 def test_a_tag_and_style_keep_the_anchor_and_its_aliases():

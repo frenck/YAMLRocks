@@ -1673,6 +1673,30 @@ def test_saving_a_document_in_place_checks_the_option(save, option, error, tmp_p
     assert path.read_text() == "a: 2\n"
 
 
+class HostileInt(int):
+    """An int subclass that fails on everything an error message could ask it."""
+
+    def _refuse(self, *args):
+        raise RuntimeError("asked the subclass")
+
+    __lt__ = __and__ = __rand__ = __repr__ = __str__ = __format__ = _refuse
+
+
+@pytest.mark.parametrize(
+    ("value", "reported"),
+    [(-1, "-1"), (1 << 64, hex(1 << 64))],
+    ids=["negative", "too-large"],
+)
+@pytest.mark.parametrize("function", FUNCTIONS)
+def test_out_of_range_int_subclass_reports_its_plain_value(
+    function, value, reported, config_dir
+):
+    """An out-of-range int subclass raises the option error from its plain value, not its overrides."""
+    with pytest.raises(yamlrocks.YAMLRocksOptionError) as raised:
+        call(function, HostileInt(value), config_dir)
+    assert reported in str(raised.value)
+
+
 FILE_LOADERS = {
     "load": lambda source, option: yamlrocks.load(source, option=option),
     "load_all": lambda source, option: yamlrocks.load_all(source, option=option),

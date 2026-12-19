@@ -81,6 +81,13 @@ impl FromPyObject<'_, '_> for OptionBits {
 fn out_of_range(value: &Bound<'_, PyInt>) -> PyResult<PyErr> {
     let py = value.py();
 
+    // A subclass can override the comparison, the operators and the text
+    // used below. `int.__index__` gives its plain value.
+    let value = py
+        .get_type::<PyInt>()
+        .call_method1("__index__", (value,))?
+        .cast_into::<PyInt>()?;
+
     if value.lt(0)? {
         return Ok(errors::option_error(format!(
             "option must not be negative, got {value}"
@@ -93,7 +100,7 @@ fn out_of_range(value: &Bound<'_, PyInt>) -> PyResult<PyErr> {
     let hex = py.import("builtins")?.getattr("hex")?;
     Ok(errors::option_error(format!(
         "option {} sets bits no OPT_* flag uses: {}",
-        hex.call1((value,))?,
+        hex.call1((&value,))?,
         hex.call1((&unknown,))?
     )))
 }

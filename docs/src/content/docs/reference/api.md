@@ -581,6 +581,17 @@ merged in is untouched. Deleting such a key raises `ValueError`, as there is no
 entry of its own to delete. A [`YAMLRocksNode`](#yamlrocksnode) reached
 through a merge reads, but refuses every change with `ValueError`.
 
+A `str` with a line break goes in as a literal block (`|`) wherever one can
+stand, the way [`dumps`](#dumps) writes it, through every way of writing a
+value: `__setitem__`, `append`, `insert`, `extend`, a new key, and the strings
+inside an assigned `dict` or `list`. Over a block scalar a `str` keeps the
+style: `|` stays `|`, and `>` stays `>` unless the text has a line break
+inside, which makes it `|`. Inside a flow collection, as a key, and for a text a block
+cannot hold as it is (a leading blank, a `\r`, a control character), it is
+double-quoted; an empty string is `""`. A
+[`YAMLRocksScalar`](#yamlrocksscalar) with a style of its own keeps that style.
+See [a text over more lines](/guides/round-trip/#a-text-over-more-lines).
+
 When the stream holds several documents with content, the object behaves as a
 list of them: `len()` counts the documents, iterating yields them, `doc[n]` reads
 the nth one (empty documents are not counted, and `doc[-1]` is the last),
@@ -742,7 +753,9 @@ for, for a tag the load options resolve (`!include`, `!secret`, `!env_var` with
 their option on), on an alias, on a mapping key, and on a directive.
 
 Setting `style` to `plain`, `single`, `double`, `literal`, or `folded` rewrites
-the scalar in that style; `auto` lets the emitter pick one. `null` writes an
+the scalar in that style; `auto` picks the one assigning the value as a `str`
+would: a literal block for a text over more lines where one can stand, else
+plain where that reads back as the same value, else quoted. `null` writes an
 empty text as no text at all, the way `key: !!str` is written, which is how an
 empty value reads; an empty value is in that style already. It raises
 `ValueError` when the text would not read back as the same value in that style

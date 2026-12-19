@@ -216,7 +216,7 @@ fn python_to_node_depth_inner(
         return Ok(assigned_scalar(ResolvedValue::Float(f), target));
     }
     if let Ok(s) = obj.extract::<String>() {
-        return Ok(assigned_scalar(ResolvedValue::String(s), target));
+        return Ok(assigned_string(s, target, place));
     }
     if let Ok(list) = obj.cast::<PyList>() {
         if place.in_key {
@@ -387,7 +387,7 @@ fn value_object_node(
         let inline = place.in_flow || place.in_key;
         let mut node = match (scalar.style, &scalar.tag) {
             // Untagged and unstyled, it is the string it holds.
-            (None, None) => assigned_scalar(ResolvedValue::String(scalar.value.clone()), target),
+            (None, None) => assigned_string(scalar.value.clone(), target, place),
             (style, tag) => {
                 if let Some(style) = style {
                     refuse_unwritable_style(&scalar.value, style, place)?;
@@ -639,6 +639,47 @@ pub(crate) fn assigned_scalar(value: ResolvedValue, target: &ScalarTarget) -> Ya
         crate::scanner::Span::default(),
     )
     .with_fresh_serial()
+}
+
+/// How a value that picks its own style reads where it is written, which the
+/// block style of the scalar it replaces is kept by (see
+/// [`restyle::keep_block_style`]).
+#[derive(Clone, Copy)]
+pub(crate) struct OwnStyle {
+    /// The schemas it is read under, as [`ScalarTarget::reading_schemas`].
+    pub schemas: [Schema; 2],
+    /// Whether the document reads a plain timestamp as a `date`/`datetime`.
+    pub resolve_timestamps: bool,
+}
+
+/// [`OwnStyle`] for `obj` written the way `target` describes, when it picks
+/// its own style: a `str`, or a `YAMLRocksScalar` with neither a style nor a
+/// tag, which is the string it holds. `None` for any other value, whose style
+/// is its own or not a scalar's.
+pub(crate) fn own_style(obj: &Bound<'_, PyAny>, target: &ScalarTarget) -> Option<OwnStyle> {
+    let picks_its_own = obj.is_instance_of::<pyo3::types::PyString>()
+        || obj
+            .cast::<YAMLRocksScalar>()
+            .is_ok_and(|scalar| scalar.get().style.is_none() && scalar.get().tag.is_none());
+    picks_its_own.then_some(OwnStyle {
+        schemas: target.reading_schemas,
+        resolve_timestamps: target.resolve_timestamps,
+    })
+}
+
+/// A freshly assigned string at `place`: a literal block scalar (`|`) for a
+/// text over more lines, where `dumps` writes one, and where a block scalar
+/// can stand, so not inside a flow collection nor as a key. Any other string
+/// is written as [`assigned_scalar`] writes it.
+fn assigned_string(text: String, target: &ScalarTarget, place: Place) -> YamlNode {
+    let literal = !place.in_flow && !place.in_key && crate::emit_util::use_literal_block(&text);
+    let mut node = assigned_scalar(ResolvedValue::String(text), target);
+    if literal {
+        if let YamlNodeKind::Scalar(_, style) = &mut node.kind {
+            *style = ScalarStyle::Literal;
+        }
+    }
+    node
 }
 
 /// Choose the scalar style for a freshly assigned string. Unquoted when it can be

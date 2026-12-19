@@ -40,8 +40,8 @@ use super::read::{
 use super::restyle;
 use super::splice::replace_in_source;
 use super::value::{
-    alias_bomb_error, assigned_scalar, is_ast_merge_key, mapping_has_merge_key, python_to_key_node,
-    python_to_node, ScalarTarget,
+    alias_bomb_error, assigned_scalar, is_ast_merge_key, mapping_has_merge_key, own_style,
+    python_to_key_node, python_to_node, OwnStyle, ScalarTarget,
 };
 use crate::encode::NullStyle;
 use crate::include::{ResolveTags, ROOT_FILE_ID};
@@ -410,9 +410,18 @@ impl YAMLRocksDocument {
         let target = read_unchanged(slf, revision)?
             .scalar_target_in_place_of(&document_prefix(documents, idx));
         let mut new_root = python_to_node(py, value, &target)?;
+        let own = own_style(value, &target);
 
         let mut this = write_unchanged(slf, revision)?;
         let node = this.nodes.get_mut(idx).ok_or_else(index_out_of_range)?;
+        if let (Some(own), YamlNodeKind::Scalar(_, old_style)) = (own, &node.kind) {
+            let context = restyle::StyleContext {
+                schemas: &own.schemas,
+                resolve_timestamps: own.resolve_timestamps,
+                in_flow: false,
+            };
+            restyle::keep_block_style(*old_style, &mut new_root, context);
+        }
         keep_document_header(node, &mut new_root);
         *node = new_root;
         node.mark_modified();
@@ -1927,10 +1936,19 @@ impl YAMLRocksNode {
         // Converting the value runs its own Python code, which may read this
         // document (or copy it, when the value is a view of it), so it happens
         // with no borrow held.
-        let new_val = python_to_node(py, value, &target)?;
+        // A key stays on one line, so a string written there is no block
+        // scalar, and keeps none.
+        let is_key = matches!(self.path.last(), Some(PathSeg::KeyNode(_)));
+        let own = own_style(value, &target);
+        let new_val = if is_key && own.is_some() {
+            python_to_key_node(py, value, &target)?
+        } else {
+            python_to_node(py, value, &target)?
+        };
+        let own = own.filter(|_| !is_key);
 
         let mut guard = write_unchanged(root, revision)?;
-        replace_node_at(&mut guard, &self.path, new_val)
+        replace_node_at(&mut guard, &self.path, new_val, own)
     }
 
     /// The node's 1-based source line.
@@ -2506,8 +2524,10 @@ impl YAMLRocksNode {
     }
 
     /// Write this scalar in another style: `"plain"`, `"single"`,
-    /// `"double"`, `"literal"`, `"folded"`, or `"auto"` (plain where that
-    /// reads back as the same value, else quoted). `"null"` writes an empty
+    /// `"double"`, `"literal"`, `"folded"`, or `"auto"` (what assigning the
+    /// value as a `str` gives: `"literal"` for a text over more lines where a
+    /// block scalar can stand, else plain where that reads back as the same
+    /// value, else quoted). `"null"` writes an empty
     /// text as no text at all, the way `key: !!str` is written: only where
     /// that reads as the same value, so not for an untagged `''`, which would
     /// read as `None`. Its value stays the same, so a style that would read
@@ -4430,12 +4450,14 @@ fn replace_entry(
     steps: &[PathSeg],
     position: usize,
     new_val: YamlNode,
+    own: Option<OwnStyle>,
     stale: fn() -> PyErr,
 ) -> PyResult<()> {
     replace_in_document(
         document_root,
         files,
         new_val,
+        own,
         stale,
         |root| match &mut descend_mut(root, steps)?.kind {
             YamlNodeKind::Mapping(pairs) => pairs.get_mut(position).map(|(_, value)| value),
@@ -4461,12 +4483,13 @@ fn replace_in_document(
     document_root: &mut YamlNode,
     files: &[PathBuf],
     new_val: YamlNode,
+    own: Option<OwnStyle>,
     stale: fn() -> PyErr,
     locate: impl for<'a> Fn(&'a mut YamlNode) -> Option<&'a mut YamlNode>,
 ) -> PyResult<()> {
     let target = locate(document_root).ok_or_else(stale)?;
     if !holds_nested_anchor(target) {
-        replace_keeping_metadata(target, new_val);
+        replace_keeping_metadata(target, new_val, own);
         return Ok(());
     }
 
@@ -4478,7 +4501,7 @@ fn replace_in_document(
     let before = alias_bindings(document_root, &replaced);
     let target = locate(document_root).ok_or_else(stale)?;
     let old = target.clone();
-    replace_keeping_metadata(target, new_val);
+    replace_keeping_metadata(target, new_val, own);
 
     let target = locate(document_root).ok_or_else(stale)?;
     let replacing = edited_below(target);
@@ -4728,18 +4751,19 @@ fn set_child(
         Container::Mapping(lookup) => {
             // An entry of a directory's content is written in the file it
             // came from, under that file's directives: the slot comes first.
-            let (mut new_val, slot) = if of_directory {
+            let (mut new_val, own, slot) = if of_directory {
                 let slot = plan_slot(py, root, path, key, lookup, &target, revision, stale)?;
                 let target = {
                     let doc = read_document(root)?;
                     let position = slot_position(&doc, path, &slot, reading, stale)?;
                     doc.scalar_target_for_entry(path, position)
                 };
-                (python_to_node(py, value, &target)?, slot)
+                let new_val = python_to_node(py, value, &target)?;
+                (new_val, own_style(value, &target), slot)
             } else {
                 let new_val = python_to_node(py, value, &target)?;
                 let slot = plan_slot(py, root, path, key, lookup, &target, revision, stale)?;
-                (new_val, slot)
+                (new_val, own_style(value, &target), slot)
             };
 
             let mut guard = write_unchanged(root, revision)?;
@@ -4766,6 +4790,7 @@ fn set_child(
                         steps,
                         position,
                         new_val,
+                        own,
                         stale,
                     )
                 }
@@ -4784,6 +4809,7 @@ fn set_child(
                 false => target,
             };
             let mut new_val = python_to_node(py, value, &target)?;
+            let own = own_style(value, &target);
 
             let mut guard = write_unchanged(root, revision)?;
             let doc = &mut *guard;
@@ -4796,7 +4822,7 @@ fn set_child(
                 let replaced = items.get(index).ok_or_else(stale)?;
                 new_val.take_over_item_id(replaced.item_id());
             }
-            replace_in_document(document_root, &doc.file_map, new_val, stale, |root| {
+            replace_in_document(document_root, &doc.file_map, new_val, own, stale, |root| {
                 match &mut descend_mut(root, steps)?.kind {
                     YamlNodeKind::Sequence(items) => items.get_mut(index),
                     _ => None,
@@ -5366,6 +5392,7 @@ fn replace_node_at(
     doc: &mut YAMLRocksDocument,
     path: &[PathSeg],
     mut new_val: YamlNode,
+    own: Option<OwnStyle>,
 ) -> PyResult<()> {
     let (document_root, steps) = split_document_mut(&mut doc.nodes, path).ok_or_else(stale_node)?;
     if let Some(file_id) = file_at(document_root, steps) {
@@ -5374,9 +5401,14 @@ fn replace_node_at(
     if let Some(id) = item_id_at(document_root, steps) {
         new_val.take_over_item_id(id);
     }
-    replace_in_document(document_root, &doc.file_map, new_val, stale_node, |root| {
-        descend_mut(root, steps)
-    })
+    replace_in_document(
+        document_root,
+        &doc.file_map,
+        new_val,
+        own,
+        stale_node,
+        |root| descend_mut(root, steps),
+    )
 }
 
 /// Whether the node at `path` sits in the root file: a document root, or an
@@ -5677,7 +5709,7 @@ fn is_member_document(container: &YamlNode, position: usize) -> bool {
 /// and tag. An edit then does not silently drop nearby spacing, comments or
 /// markup. [`Comments::adopt_position_from`] says which trivia moves over. A
 /// value that carries a tag of its own, a value object's, keeps that one.
-fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
+fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: Option<OwnStyle>) {
     // An item an edit added has no text to write over, and its replacement
     // is as new as it was.
     let added = target.is_added();
@@ -5708,6 +5740,18 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode) {
     // after a comment, inside a flow collection, in any null style.
     if new_val.tag.is_some() && matches!(new_val.kind, YamlNodeKind::Null) {
         new_val.synthetic = false;
+    }
+    // A string in the place of a block scalar keeps its block style, under
+    // the tag it took over. A block scalar is never inside a flow collection.
+    if let (Some(own), YamlNodeKind::Scalar(_, old_style)) = (own, &target.kind) {
+        if target.source.is_none() {
+            let context = restyle::StyleContext {
+                schemas: &own.schemas,
+                resolve_timestamps: own.resolve_timestamps,
+                in_flow: false,
+            };
+            restyle::keep_block_style(*old_style, &mut new_val, context);
+        }
     }
     keep_document_header(target, &mut new_val);
     new_val.mark_modified();

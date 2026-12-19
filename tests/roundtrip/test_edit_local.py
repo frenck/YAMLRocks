@@ -3783,3 +3783,742 @@ def test_a_tagged_value_in_place_of_an_empty_one_with_blanks_behind_it(
     if expected is not None:
         assert doc.to_yaml() == expected + KEPT
     assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+# A string over more lines, assigned into a round-trip document, is written as
+# a literal block where one can stand, the same choice `dumps()` makes. The
+# rest of the document stays as it was.
+
+#: The text most of the cases below assign.
+TEXT = "x\ny\n"
+
+
+def _assign(path: tuple[Any, ...], value: Any) -> Callable[[Any], None]:
+    """An edit that assigns `value` at `path`."""
+
+    def edit(doc: Any) -> None:
+        _sequence_at(doc, path[:-1])[path[-1]] = value
+
+    return edit
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "expected"),
+    [
+        pytest.param(
+            b"a: 1\n", _assign(("a",), TEXT), b"a: |\n  x\n  y\n", id="replaced"
+        ),
+        pytest.param(
+            b"a: 1\n", _assign(("a",), "x\ny"), b"a: |-\n  x\n  y\n", id="strip"
+        ),
+        pytest.param(b"a: 1\n", _assign(("a",), "x\n\n"), b"a: |+\n  x\n\n", id="keep"),
+        pytest.param(
+            b"m:\n  a: 1\n",
+            _assign(("m", "a"), TEXT),
+            b"m:\n  a: |\n    x\n    y\n",
+            id="view",
+        ),
+        pytest.param(
+            b"a: 1\n",
+            _set_on_node(("a",), "value", TEXT),
+            b"a: |\n  x\n  y\n",
+            id="node-value",
+        ),
+        pytest.param(
+            b"s:\n- 1\n- 2\n",
+            _assign(("s", 0), TEXT),
+            b"s:\n- |\n  x\n  y\n- 2\n",
+            id="item",
+        ),
+        pytest.param(
+            b"s:\n- 1\n",
+            lambda doc: doc["s"].insert(0, TEXT),
+            b"s:\n- |\n  x\n  y\n- 1\n",
+            id="inserted",
+        ),
+        pytest.param(
+            b"m:\n  a: 1\n",
+            lambda doc: doc["m"].insert("n", TEXT, before="a"),
+            b"m:\n  n: |\n    x\n    y\n  a: 1\n",
+            id="inserted-key",
+        ),
+        pytest.param(
+            b"a: 1\n",
+            _assign(("a",), {"k": TEXT, "l": [TEXT]}),
+            b"a:\n  k: |\n    x\n    y\n  l:\n  - |\n    x\n    y\n",
+            id="nested",
+        ),
+        pytest.param(
+            b"a: 1\n",
+            _assign(("a",), yamlrocks.YAMLRocksScalar(TEXT)),
+            b"a: |\n  x\n  y\n",
+            id="scalar-without-style",
+        ),
+        pytest.param(
+            b"a: &x 1\nb: *x\n",
+            _assign(("a",), TEXT),
+            b"a: &x |\n  x\n  y\nb: *x\n",
+            id="anchored",
+        ),
+        pytest.param(
+            b"a: !t 1\n", _assign(("a",), TEXT), b"a: !t |\n  x\n  y\n", id="tagged"
+        ),
+        pytest.param(
+            b"a: 1  # c\n",
+            _assign(("a",), TEXT),
+            b"a: |  # c\n  x\n  y\n",
+            id="comment-behind",
+        ),
+        pytest.param(
+            b"? a\n: 1\n",
+            _assign(("a",), TEXT),
+            b"? a\n: |\n  x\n  y\n",
+            id="explicit-key",
+        ),
+        pytest.param(
+            b"m:\n    a: 1\n",
+            _assign(("m", "a"), TEXT),
+            b"m:\n    a: |\n      x\n      y\n",
+            id="four-space-indent",
+        ),
+    ],
+)
+def test_a_text_over_more_lines_is_assigned_as_a_literal_block(
+    source: bytes, edit: Callable[[Any], None], expected: bytes
+) -> None:
+    """A multi-line string goes in as a `|` block, and nothing else changes."""
+    doc = edits.load(source + KEPT)
+    edit(doc)
+    assert doc.to_yaml() == expected + KEPT
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        pytest.param(
+            lambda doc: doc["s"].append(TEXT), b"s:\n- 1\n- |\n  x\n  y\n", id="append"
+        ),
+        pytest.param(
+            lambda doc: doc["s"].extend([TEXT]),
+            b"s:\n- 1\n- |\n  x\n  y\n",
+            id="extend",
+        ),
+        pytest.param(_assign(("n",), TEXT), b"s:\n- 1\nn: |\n  x\n  y\n", id="new-key"),
+    ],
+)
+def test_a_text_over_more_lines_is_added_as_a_literal_block(
+    edit: Callable[[Any], None], expected: bytes
+) -> None:
+    """An added multi-line string goes in as a `|` block below the entries there."""
+    doc = edits.load(b"s:\n- 1\n")
+    edit(doc)
+    assert doc.to_yaml() == expected
+    assert doc.node["s"][-1].style == "literal" or doc.node["n"].style == "literal"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param("\n\n", b"|+\n\n\n", id="only-line-breaks"),
+        pytest.param("\nx\n", b"|\n\n  x\n", id="starts-with-a-line-break"),
+        pytest.param(
+            "# c\n---\n...\n%x\n",
+            b"|\n  # c\n  ---\n  ...\n  %x\n",
+            id="lines-like-markers",
+        ),
+        pytest.param("x\ty\n\tz\n", b"|\n  x\ty\n  \tz\n", id="tabs"),
+        pytest.param("x  \ny\n", b"|\n  x  \n  y\n", id="trailing-blanks"),
+        pytest.param(
+            "w " * 50 + "\ny\n", b"|\n  " + b"w " * 50 + b"\n  y\n", id="long-line"
+        ),
+    ],
+)
+def test_a_literal_block_holds_any_printable_text(text: str, expected: bytes) -> None:
+    """Marker-like lines, tabs, trailing blanks and long lines stay in the block."""
+    doc = edits.load(b"a: 1\n" + KEPT)
+    doc["a"] = text
+    assert doc.to_yaml() == b"a: " + expected + KEPT
+    assert yamlrocks.loads(doc.to_yaml())["a"] == text
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "expected"),
+    [
+        pytest.param(
+            b"s: [1, 2]\n",
+            _assign(("s", 0), TEXT),
+            b's: ["x\\ny\\n", 2]\n',
+            id="flow-sequence",
+        ),
+        pytest.param(
+            b"m: {a: 1}\n",
+            _assign(("m", "a"), TEXT),
+            b'm: {a: "x\\ny\\n"}\n',
+            id="flow-mapping",
+        ),
+        pytest.param(
+            b"s: [1]\n",
+            lambda doc: doc["s"].append(TEXT),
+            b's: [1, "x\\ny\\n"]\n',
+            id="flow-append",
+        ),
+        pytest.param(
+            b"a: 1\n", _assign((TEXT,), 1), b'a: 1\nk :  1\n"x\\ny\\n": 1\n', id="key"
+        ),
+        pytest.param(
+            b"a: 1\n",
+            _assign(("a",), " x\ny\n"),
+            b'a: " x\\ny\\n"\n',
+            id="leading-blank",
+        ),
+        pytest.param(
+            b"a: 1\n",
+            _assign(("a",), "x\ry\n"),
+            b'a: "x\\ry\\n"\n',
+            id="carriage-return",
+        ),
+        pytest.param(
+            b"a: 1\n",
+            _assign(("a",), "x\x07\ny\n"),
+            b'a: "x\\x07\\ny\\n"\n',
+            id="unprintable",
+        ),
+        pytest.param(
+            b"a: 1\n",
+            _assign(("a",), yamlrocks.YAMLRocksScalar(TEXT, style="double")),
+            b'a: "x\\ny\\n"\n',
+            id="explicit-style",
+        ),
+    ],
+)
+def test_a_text_that_cannot_be_a_literal_block_is_quoted(
+    source: bytes, edit: Callable[[Any], None], expected: bytes
+) -> None:
+    """In flow, as a key, with a leading blank, a `\\r` or an own style, it is quoted."""
+    doc = edits.load(source + KEPT)
+    edit(doc)
+    output = doc.to_yaml()
+    assert output == (expected if KEPT in expected else expected + KEPT)
+    assert yamlrocks.loads(output) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("source", "value", "expected"),
+    [
+        pytest.param(
+            b"a: |-\n  one\n", "two", b"a: |-\n  two\n", id="literal-one-line"
+        ),
+        pytest.param(
+            b"a: |\n  one\n", "  two\n", b"a: |2\n    two\n", id="literal-indented"
+        ),
+        pytest.param(
+            b"a: >\n  one\n  two\n",
+            "three four\n",
+            b"a: >\n  three four\n",
+            id="folded-one-line",
+        ),
+        pytest.param(
+            b"a: >\n  one\n", TEXT, b"a: |\n  x\n  y\n", id="folded-over-more-lines"
+        ),
+        pytest.param(b"a: |\n  one\n", 5, b"a: 5\n", id="not-a-string"),
+        pytest.param(b"a: |\n  one\n", "", b'a: ""\n', id="empty"),
+        pytest.param(
+            b"a: |\n  one\n",
+            yamlrocks.YAMLRocksScalar(TEXT, style="double"),
+            b'a: "x\\ny\\n"\n',
+            id="explicit-style",
+        ),
+        pytest.param(
+            b"a: |\n\nb: 1\n", "x\n\n", b"a: |+\n  x\n\nb: 1\n", id="over-blank-lines"
+        ),
+    ],
+)
+def test_a_string_over_a_block_scalar_keeps_its_style(
+    source: bytes, value: Any, expected: bytes
+) -> None:
+    """A string over `|` stays `|`, over `>` too unless it breaks inside a line."""
+    doc = edits.load(source + KEPT)
+    doc["a"] = value
+    assert doc.to_yaml() == expected + KEPT
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "expected"),
+    [
+        pytest.param(
+            b"s:\n- 1\n- 2\n", ("s", 1), b"s:\n- 1\n- |\n  x\n  y\n", id="last-item"
+        ),
+        pytest.param(
+            b"a: 1\nb: 2\n", ("b",), b"a: 1\nb: |\n  x\n  y\n", id="last-entry"
+        ),
+        pytest.param(
+            b"a: 1\n    # deep\nb: 2\n",
+            ("a",),
+            b"a: |\n  x\n  y\n# deep\nb: 2\n",
+            id="above-a-deeper-comment",
+        ),
+        pytest.param(
+            b"a: 1\n\t# tab\nb: 2\n",
+            ("a",),
+            b"a: |\n  x\n  y\n# tab\nb: 2\n",
+            id="above-a-comment-indented-by-a-tab",
+        ),
+        pytest.param(
+            b"a:\n  # note\n  1\nb: 2\n",
+            ("a",),
+            b"a:\n  # note\n  |\n  x\n  y\nb: 2\n",
+            id="below-a-comment-line",
+        ),
+        pytest.param(
+            b"s:\n-\n   # note\n   1\nb: 2\n",
+            ("s", 0),
+            b"s:\n-\n   # note\n   |\n   x\n   y\nb: 2\n",
+            id="item-below-a-comment-line",
+        ),
+        pytest.param(b"a: 1\n", ("a",), b"a: |\n  x\n  y\n", id="end-of-file"),
+        pytest.param(
+            b"a: 1", ("a",), b"a: |\n  x\n  y\n", id="end-of-file-without-line-break"
+        ),
+        pytest.param(
+            b"a: 1\r\nb: 2\r\n", ("a",), b"a: |\r\n  x\r\n  y\r\nb: 2\r\n", id="crlf"
+        ),
+    ],
+)
+def test_an_assigned_literal_block_reads_back_as_written(
+    source: bytes, path: tuple[Any, ...], expected: bytes
+) -> None:
+    """The node says `literal`, and the written file loads back to the same tree."""
+    doc = edits.load(source)
+    _sequence_at(doc, path[:-1])[path[-1]] = TEXT
+    output = doc.to_yaml()
+    assert output == expected
+
+    node = edits.node_at(doc, path)
+    again = edits.node_at(edits.load(output), path)
+    assert (node.style, node.value) == ("literal", TEXT)
+    assert (again.style, again.value) == ("literal", TEXT)
+
+
+def test_a_literal_block_without_a_final_line_break_keeps_its_end() -> None:
+    """At the end of a file without a line break, a `|-` block ends the same way."""
+    doc = edits.load(b"a: 1")
+    doc["a"] = "x\ny"
+    assert doc.to_yaml() == b"a: |-\n  x\n  y"
+
+
+@pytest.mark.parametrize(
+    ("source", "value", "expected"),
+    [
+        pytest.param(b"--- a\n--- b\n", TEXT, b"---\n|\n  x\n  y\n--- b\n", id="text"),
+        pytest.param(
+            b"--- |\n  a\n--- b\n", "one", b"---\n|-\n  one\n--- b\n", id="over-a-block"
+        ),
+    ],
+)
+def test_a_document_of_a_stream_takes_a_literal_block(
+    source: bytes, value: str, expected: bytes
+) -> None:
+    """A text set as one of the documents is a `|` block, the others stay."""
+    doc = edits.load(source)
+    doc[0] = value
+    assert doc.to_yaml() == expected
+
+
+def test_a_comment_line_below_a_new_entry_moves_out_to_its_column() -> None:
+    """A deeper comment below an added literal block moves out, so it stays a comment."""
+    doc = edits.load(b"a:\n  k: 1\n     # deep\n" + KEPT)
+    doc["a"]["n"] = TEXT
+    assert doc.to_yaml() == b"a:\n  k: 1\n  n: |\n    x\n    y\n  # deep\n" + KEPT
+
+
+@pytest.mark.parametrize(
+    ("source", "path"),
+    [
+        pytest.param(b"--- 'x\n\n  y'\n", (), id="document"),
+        pytest.param(b"a: 'x\n\n  y'\n", ("a",), id="quoted-text"),
+        pytest.param(b"a: >\n  x\n\n  y\n", ("a",), id="folded-text"),
+        pytest.param(b"a: [x]\n", ("a", 0), id="in-flow"),
+        pytest.param(b"a: ' x\n\n  y'\n", ("a",), id="leading-blank"),
+    ],
+)
+def test_auto_style_is_the_style_of_a_fresh_assignment(
+    source: bytes, path: tuple[Any, ...]
+) -> None:
+    """`node.style = "auto"` picks what assigning the text as a `str` picks."""
+    styled = edits.load(source)
+    node = edits.node_at(styled, path)
+    text = node.value
+    node.style = "auto"
+
+    assigned = edits.load(source)
+    if path:
+        _sequence_at(assigned, path[:-1])[path[-1]] = text
+    else:
+        assigned.node.value = text
+    assert node.style == edits.node_at(assigned, path).style
+    assert styled.to_yaml() == assigned.to_yaml()
+
+
+def test_a_literal_block_assigned_into_an_include_lands_in_its_file(tmp_path) -> None:
+    """The block is written into the included file, the root file stays as it was."""
+    (tmp_path / "part.yaml").write_text("# part\nq: 1\nr: 2\n")
+    root = tmp_path / "main.yaml"
+    root.write_text("# main\npart: !include part.yaml\nname: x\n")
+    doc = yamlrocks.load(root, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES)
+
+    doc["part"]["q"] = TEXT
+    assert doc.save() == [str(tmp_path / "part.yaml")]
+    assert (tmp_path / "part.yaml").read_text() == "# part\nq: |\n  x\n  y\nr: 2\n"
+    assert root.read_text() == "# main\npart: !include part.yaml\nname: x\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "value", "expected"),
+    [
+        pytest.param(
+            b"a:\n  # note\n  x\n",
+            ("a",),
+            {"q": 1},
+            b"a:\n  # note\n  q: 1\n",
+            id="mapping",
+        ),
+        pytest.param(
+            b"a:\n  # note\n  x\n", ("a",), [1], b"a:\n  # note\n  - 1\n", id="list"
+        ),
+        pytest.param(
+            b"a:\n  # note\n  &n x\n",
+            ("a",),
+            {"q": 1},
+            b"a:\n  # note\n  &n\n  q: 1\n",
+            id="anchored",
+        ),
+        pytest.param(
+            b"s:\n-\n   # note\n   x\n",
+            ("s", 0),
+            {"q": 1},
+            b"s:\n-\n   # note\n   q: 1\n",
+            id="item",
+        ),
+        pytest.param(
+            b"s:\n-\n   # note\n   x\n",
+            ("s", 0),
+            [1],
+            b"s:\n-\n   # note\n   - 1\n",
+            id="list-in-an-item",
+        ),
+    ],
+)
+def test_a_collection_below_a_comment_line_lines_up_with_it(
+    source: bytes, path: tuple[Any, ...], value: Any, expected: bytes
+) -> None:
+    """A collection under a comment line between key or dash and value starts below it."""
+    doc = edits.load(source + KEPT)
+    _sequence_at(doc, path[:-1])[path[-1]] = value
+    assert doc.to_yaml() == expected + KEPT
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("source", "value", "expected"),
+    [
+        pytest.param(b"a: x\n   \n", TEXT, b"a: |\n  x\n  y\n\n", id="blank-line"),
+        pytest.param(
+            b"a: x\n\n   # deep\n",
+            TEXT,
+            b"a: |\n  x\n  y\n\n# deep\n",
+            id="blank-line-and-comment",
+        ),
+        pytest.param(b"a: x\n\n", "x\n\n", b"a: |+\n  x\n\n", id="kept-line-breaks"),
+        pytest.param(b"a: |\n   \n", TEXT, b"a: |\n  x\n  y\n", id="empty-block"),
+    ],
+)
+def test_the_blank_lines_below_a_literal_block_make_way_for_it(
+    source: bytes, value: str, expected: bytes
+) -> None:
+    """Blank lines below a new block lose their blanks, or go if it would take them in."""
+    doc = edits.load(source + KEPT)
+    doc["a"] = value
+    assert doc.to_yaml() == expected + KEPT
+    assert yamlrocks.loads(doc.to_yaml())["a"] == value
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "expected"),
+    [
+        pytest.param(
+            b's:\n  -\n     # one\n     "  x\\ny"\n',
+            ("s", 0),
+            b"s:\n  -\n     # one\n     |2-\n      x\n    y\n",
+            id="item",
+        ),
+        pytest.param(
+            b'a:\n    # note\n    "  x\\ny"\n',
+            ("a",),
+            b"a:\n    # note\n    |2-\n    x\n  y\n",
+            id="entry",
+        ),
+    ],
+)
+def test_an_indentation_indicator_below_a_comment_line_counts_from_the_entry(
+    source: bytes, path: tuple[Any, ...], expected: bytes
+) -> None:
+    """A `|2` body below a comment line is indented from the key or dash, as it reads."""
+    doc = edits.load(source + KEPT)
+    edits.node_at(doc, path).style = "literal"
+    assert doc.to_yaml() == expected + KEPT
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_an_item_added_below_a_moved_comment_line_follows_it() -> None:
+    """An item added behind a new block, whose deeper comment moved out, goes below it."""
+    doc = edits.load(b"s:\n  - 1\n      # deep\n" + KEPT)
+    doc["s"].append("p")
+    doc["s"][0] = TEXT
+    assert doc.to_yaml() == b"s:\n  - |\n    x\n    y\n  # deep\n  - p\n" + KEPT
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param("x\n\n", b"a: 1\nn: |+\n  x\n\n", id="keep"),
+        pytest.param(TEXT, b"a: 1\nn: |\n  x\n  y\n", id="clip"),
+        pytest.param("x\ny", b"a: 1\nn: |-\n  x\n  y", id="strip"),
+    ],
+)
+def test_a_literal_block_added_at_the_end_of_a_file_without_a_line_break(
+    text: str, expected: bytes
+) -> None:
+    """A block added where the file ends without a line break keeps every line break of its own."""
+    doc = edits.load(b"a: 1")
+    doc["n"] = text
+    assert doc.to_yaml() == expected
+    assert yamlrocks.loads(doc.to_yaml())["n"] == text
+
+
+def test_a_literal_block_assigned_into_a_directory_member_lands_in_its_file(
+    tmp_path,
+) -> None:
+    """Each member takes its own block, the root and the secrets file stay as they were."""
+    (tmp_path / "parts").mkdir()
+    (tmp_path / "parts" / "one.yaml").write_text("q: text  # c\nr: 1\n")
+    (tmp_path / "parts" / "two.yaml").write_text("r: 1\n")
+    (tmp_path / "secrets.yaml").write_text("token: abc\n")
+    root = tmp_path / "main.yaml"
+    root.write_text("parts: !include_dir_named parts\napi: !secret token\n")
+    doc = yamlrocks.load(root, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES)
+
+    doc["parts"]["one"]["q"] = TEXT
+    doc["parts"]["two"]["n"] = TEXT
+    assert sorted(doc.save()) == [
+        str(tmp_path / "parts" / "one.yaml"),
+        str(tmp_path / "parts" / "two.yaml"),
+    ]
+    assert (
+        tmp_path / "parts" / "one.yaml"
+    ).read_text() == "q: |  # c\n  x\n  y\nr: 1\n"
+    assert (tmp_path / "parts" / "two.yaml").read_text() == "r: 1\nn: |\n  x\n  y\n"
+    assert root.read_text() == "parts: !include_dir_named parts\napi: !secret token\n"
+    assert (tmp_path / "secrets.yaml").read_text() == "token: abc\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "expected"),
+    [
+        pytest.param(
+            b"a:\n  # between\n  !e\n",
+            ("a",),
+            b"a:\n  # between\n  !e |\n  x\n  y\n",
+            id="tag",
+        ),
+        pytest.param(
+            b"a:\r\n  # between\r\n  !e\r\n",
+            ("a",),
+            b"a:\r\n  # between\r\n  !e |\r\n  x\r\n  y\r\n",
+            id="tag-crlf",
+        ),
+        pytest.param(
+            b"a:\n  # between\n  !e   # tail\n",
+            ("a",),
+            b"a:\n  # between\n  !e |   # tail\n  x\n  y\n",
+            id="tag-and-comment",
+        ),
+        pytest.param(
+            b"a:\n  # between\n  &a\n",
+            ("a",),
+            b"a:\n  # between\n  &a |\n  x\n  y\n",
+            id="anchor",
+        ),
+        pytest.param(
+            b"s:\n-\n  # between\n  !e\n",
+            ("s", 0),
+            b"s:\n-\n  # between\n  !e |\n  x\n  y\n",
+            id="item",
+        ),
+        pytest.param(
+            b"s:\r\n-\r\n  # between\r\n  !e\r\n",
+            ("s", 0),
+            b"s:\r\n-\r\n  # between\r\n  !e |\r\n  x\r\n  y\r\n",
+            id="item-crlf",
+        ),
+    ],
+)
+def test_a_block_header_below_a_comment_line_stays_apart_from_the_tag(
+    source: bytes, path: tuple[Any, ...], expected: bytes
+) -> None:
+    """A `|` written behind the tag or anchor of an empty value has a blank in front."""
+    kept = KEPT.replace(b"\n", b"\r\n") if b"\r\n" in source else KEPT
+    doc = edits.load(source + kept)
+    _sequence_at(doc, path[:-1])[path[-1]] = TEXT
+    assert doc.to_yaml() == expected + kept
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"a:\n  # between\n  {k: v}   # tail\n",
+            b"a:\n  # between\n  |   # tail\n  x\n  y\n",
+            id="flow-mapping",
+        ),
+        pytest.param(
+            b"a:\n  # between\n  !t [1]   # tail\n",
+            b"a:\n  # between\n  !t |   # tail\n  x\n  y\n",
+            id="tagged-flow-sequence",
+        ),
+        pytest.param(
+            b"a:\n  # between\n  one   # tail\n",
+            b"a:\n  # between\n  |   # tail\n  x\n  y\n",
+            id="scalar",
+        ),
+    ],
+)
+def test_a_value_below_a_comment_line_keeps_the_comment_behind_it(
+    source: bytes, expected: bytes
+) -> None:
+    """The comment behind a value below comment lines stays behind its replacement."""
+    doc = edits.load(source + KEPT)
+    doc["a"] = TEXT
+    assert doc.to_yaml() == expected + KEPT
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "text", "expected"),
+    [
+        pytest.param(
+            b"a :   1\nkey: 1",
+            ("key",),
+            TEXT,
+            b"a :   1\nkey: |\n  x\n  y\n",
+            id="value",
+        ),
+        pytest.param(
+            b"a :   1\nkey: [1]   # t",
+            ("key",),
+            TEXT,
+            b"a :   1\nkey: |   # t\n  x\n  y\n",
+            id="with-a-comment",
+        ),
+        pytest.param(
+            b"a :   1\r\nkey: [1]   # t",
+            ("key",),
+            TEXT,
+            b"a :   1\r\nkey: |   # t\r\n  x\r\n  y\r\n",
+            id="crlf",
+        ),
+        pytest.param(
+            b"s:\n- a :   1\n- 1   # t",
+            ("s", 1),
+            TEXT,
+            b"s:\n- a :   1\n- |   # t\n  x\n  y\n",
+            id="item",
+        ),
+        pytest.param(
+            b"a :   1\n? key\n: 1   # t",
+            ("key",),
+            TEXT,
+            b"a :   1\n? key\n: |   # t\n  x\n  y\n",
+            id="explicit-key",
+        ),
+        pytest.param(
+            b"a :   1\nkey: |\n  old",
+            ("key",),
+            "one\n",
+            b"a :   1\nkey: |\n  one\n",
+            id="over-a-block",
+        ),
+        pytest.param(
+            b"a :   1\nkey: 1",
+            ("key",),
+            "x\n\n",
+            b"a :   1\nkey: |+\n  x\n\n",
+            id="keep",
+        ),
+    ],
+)
+def test_a_literal_block_replacing_the_last_value_of_a_file_without_a_line_break(
+    source: bytes, path: tuple[Any, ...], text: str, expected: bytes
+) -> None:
+    """The last value of a file ending without a line break is replaced in place."""
+    doc = edits.load(source)
+    _sequence_at(doc, path[:-1])[path[-1]] = text
+    assert doc.to_yaml() == expected
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"a :   1\n? |\n  bk\n: [1]   # t\nz: 1\n",
+            b"a :   1\n? |\n  bk\n: |   # t\n  x\n  y\nz: 1\n",
+            id="comment",
+        ),
+        pytest.param(
+            b"a :   1\r\n? |\r\n  bk\r\n: [1]\r\nz: 1\r\n",
+            b"a :   1\r\n? |\r\n  bk\r\n: |\r\n  x\r\n  y\r\nz: 1\r\n",
+            id="crlf",
+        ),
+    ],
+)
+def test_a_literal_block_under_a_block_scalar_key_is_written_in_place(
+    source: bytes, expected: bytes
+) -> None:
+    """The value of a `? |` key takes the block on the line of its `:`."""
+    doc = edits.load(source)
+    doc["bk\n"] = TEXT
+    assert doc.to_yaml() == expected
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(TEXT, id="text"),
+        pytest.param(
+            yamlrocks.YAMLRocksScalar(TEXT, style="literal"), id="literal-scalar"
+        ),
+    ],
+)
+def test_a_rebuilt_document_ending_in_a_block_closes_before_an_indented_comment(
+    value: Any,
+) -> None:
+    """An indented comment line kept between two documents stays out of the block."""
+    doc = edits.load(b"k:\n  : 1\n       # deep\n---\nother: doc\n")
+    doc[0]["k"]["nk"] = value
+    output = doc.to_yaml()
+    assert (
+        output
+        == b"k:\n  : 1\n  nk: |\n    x\n    y\n...\n       # deep\n---\nother: doc\n"
+    )
+    assert yamlrocks.loads_all(output) == doc.to_dict()
+
+
+def test_dumps_writes_a_text_over_more_lines_as_before() -> None:
+    """`dumps()` on plain data is untouched by the round-trip choice."""
+    assert yamlrocks.dumps({"a": TEXT, "s": [TEXT], "f": " x\ny\n"}) == (
+        b'a: |\n  x\n  y\ns:\n  - |\n    x\n    y\nf: " x\\ny\\n"\n'
+    )

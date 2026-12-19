@@ -389,16 +389,60 @@ pub(crate) fn unwritable_in(text: &str, style: ScalarStyle, in_flow: bool) -> Op
     }
 }
 
-/// The style a text takes for the style `auto`: plain where it reads back as
-/// the same value, else in quotes, single ones where the document prefers
-/// them (`double_quotes` off) and they can hold it. `None` when no style
-/// holds it.
+/// Give `node`, a string assigned in the place of a block scalar written in
+/// `old_style`, that block style where it can be written so: a literal one
+/// stays literal, also for a text on one line. A folded one stays folded for
+/// a text with no line break but at its end; a text over more lines becomes
+/// literal, as folded would need a blank line between every two of them.
+/// Where neither holds the text, it keeps the style it was given, and so
+/// does an empty text, which a block scalar would write as a header over an
+/// empty line.
+pub(crate) fn keep_block_style(
+    old_style: ScalarStyle,
+    node: &mut YamlNode,
+    context: StyleContext<'_>,
+) {
+    let YamlNodeKind::Scalar(text, _) = &node.kind else {
+        return;
+    };
+    if text.is_empty() {
+        return;
+    }
+    let wanted = match old_style {
+        ScalarStyle::Literal => ScalarStyle::Literal,
+        ScalarStyle::Folded if text.trim_end_matches('\n').contains('\n') => ScalarStyle::Literal,
+        ScalarStyle::Folded => ScalarStyle::Folded,
+        _ => return,
+    };
+    if style_refusal(node, wanted, context).is_some() {
+        return;
+    }
+    if let YamlNodeKind::Scalar(_, style) = &mut node.kind {
+        *style = wanted;
+    }
+}
+
+/// The style a text takes for the style `auto`, the one a fresh assignment
+/// of it gets: a literal block for a text over more lines that `dumps` writes
+/// so, where a block scalar can stand; else plain where it reads back as the
+/// same value, else in quotes, single ones where the document prefers them
+/// (`double_quotes` off) and they can hold it. `None` when no style holds it.
 pub(crate) fn auto_style(
     node: &YamlNode,
     double_quotes: bool,
     context: StyleContext<'_>,
 ) -> Option<ScalarStyle> {
-    let mut candidates = vec![ScalarStyle::Plain];
+    // A text over more lines is written `|` where `dumps` writes it so, as a
+    // fresh assignment of it is.
+    let literal = match &node.kind {
+        YamlNodeKind::Scalar(text, _) => crate::emit_util::use_literal_block(text),
+        _ => false,
+    };
+    let mut candidates = Vec::with_capacity(4);
+    if literal {
+        candidates.push(ScalarStyle::Literal);
+    }
+    candidates.push(ScalarStyle::Plain);
     if !double_quotes {
         candidates.push(ScalarStyle::SingleQuoted);
     }

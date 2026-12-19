@@ -2074,7 +2074,7 @@ def test_a_style_and_a_comment_set_back_write_the_source_again(
         pytest.param(
             b"s:\n-\n  # note\n  x\n- y\n",
             ("s", 0),
-            b"s:\n# note\n- {header}\n  x\n- y\n",
+            b"s:\n-\n  # note\n  {header}\n  x\n- y\n",
             id="item",
         ),
     ],

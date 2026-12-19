@@ -43,6 +43,7 @@ def test_all_option_flags_exist():
         "OPT_PASSTHROUGH_DATACLASS",
         "OPT_SECRETS",
         "OPT_ENV_VAR",
+        "OPT_TIMESTAMPS",
     ]:
         assert isinstance(getattr(yamlrocks, name), int)
 
@@ -164,16 +165,7 @@ def test_duplicate_keys_numeric_non_equal_are_allowed():
 def test_option_flags_are_distinct_bits():
     """Each option flag is a single distinct bit."""
     flags = [
-        yamlrocks.OPT_YAML_1_1,
-        yamlrocks.OPT_ROUND_TRIP,
-        yamlrocks.OPT_ANNOTATED,
-        yamlrocks.OPT_INCLUDES,
-        yamlrocks.OPT_INDENT_2,
-        yamlrocks.OPT_INDENT_4,
-        yamlrocks.OPT_SORT_KEYS,
-        yamlrocks.OPT_FLOW_STYLE,
-        yamlrocks.OPT_PYYAML_COMPAT,
-        yamlrocks.OPT_ANNOTATE_NUMBERS,
+        getattr(yamlrocks, name) for name in dir(yamlrocks) if name.startswith("OPT_")
     ]
     # Each flag is a single distinct bit.
     for flag in flags:

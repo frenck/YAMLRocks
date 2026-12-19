@@ -4322,3 +4322,118 @@ def test_a_block_style_in_a_merged_member_whose_root_is_in_flow(tmp_path):
 
     assert {os.path.basename(path) for path in doc.save()} == {"two.yaml"}
     assert _read_files(tmp_path, files)["d/two.yaml"] == "j: |-\n  x\n"
+
+
+REDEFINED_MEMBER = "%TAG !! tag:other,2000:\n---\n"
+
+
+@pytest.mark.parametrize(
+    ("root", "member", "edit"),
+    [
+        pytest.param(
+            "all: !include_dir_merge_named d\n",
+            "k: 1\nz: 2\n",
+            lambda doc, value: doc["all"].__setitem__("k", value),
+            id="merged-entry",
+        ),
+        pytest.param(
+            "items: !include_dir_named d\n",
+            "k: 1\n",
+            lambda doc, value: doc["items"].__setitem__("one", value),
+            id="whole-member",
+        ),
+        pytest.param(
+            "items: !include_dir_list d\n",
+            "k: 1\n",
+            lambda doc, value: doc["items"].__setitem__(0, value),
+            id="list-member",
+        ),
+        pytest.param(
+            "items: !include_dir_merge_list d\n",
+            "- 1\n- 2\n",
+            lambda doc, value: doc["items"].__setitem__(1, value),
+            id="merged-item",
+        ),
+        pytest.param(
+            "items: !include_dir_named d\n",
+            "l: [1]\n",
+            lambda doc, value: doc["items"]["one"]["l"].append(value),
+            id="appended-in-a-member",
+        ),
+    ],
+)
+def test_a_value_assigned_into_a_directory_goes_by_its_files_handles(
+    tmp_path, root, member, edit
+):
+    """A value object assigned to an entry of a directory is written under that file's %TAG."""
+    files = {"root.yaml": root, "d/one.yaml": REDEFINED_MEMBER + member}
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    edit(doc, yamlrocks.YAMLRocksScalar("5", tag="!!int", style="plain"))
+    expected = doc.to_dict()
+
+    assert doc.save()
+    assert "!<tag:yaml.org,2002:int> 5" in _read_files(tmp_path, files)["d/one.yaml"]
+    assert yamlrocks.load(tmp_path / "root.yaml", option=RT_INC).to_dict() == expected
+
+
+def test_a_block_scalar_assigned_to_a_key_of_a_merged_flow_member(tmp_path):
+    """A key of a `_merge_named` file written as a flow mapping takes no block scalar."""
+    files = {
+        "root.yaml": "all: !include_dir_merge_named d\n",
+        "d/one.yaml": "{k: abc}\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    with pytest.raises(ValueError, match="inside a flow collection"):
+        doc["all"]["k"] = yamlrocks.YAMLRocksScalar("x", style="literal")
+    assert doc.save() == []
+
+
+@pytest.mark.parametrize(
+    ("leaf", "edit", "written"),
+    [
+        pytest.param(
+            "k: 5\n",
+            lambda doc: setattr(doc.node["all"]["k"], "tag", "!!int"),
+            "k: !!int 5\n",
+            id="core-tag",
+        ),
+        pytest.param(
+            "%TAG !e! tag:e,2000:\n---\nk: 5\n",
+            lambda doc: setattr(doc.node["all"]["k"], "tag", "!e!x"),
+            "%TAG !e! tag:e,2000:\n---\nk: !e!x 5\n",
+            id="leaf-handle",
+        ),
+    ],
+)
+def test_a_tag_in_a_merged_member_that_includes_its_root(tmp_path, leaf, edit, written):
+    """A `_merge_named` file whose root is an `!include` has its entries tagged by the leaf's %TAG."""
+    files = {
+        "root.yaml": "all: !include_dir_merge_named d\n",
+        "d/one.yaml": REDEFINED_MEMBER + "!include ../leaf.yaml\n",
+        "leaf.yaml": leaf,
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    edit(doc)
+    expected = doc.to_dict()
+
+    assert doc.save()
+    assert _read_files(tmp_path, files)["leaf.yaml"] == written
+    assert yamlrocks.load(tmp_path / "root.yaml", option=RT_INC).to_dict() == expected
+
+
+def test_a_block_style_in_a_merged_member_that_includes_a_flow_root(tmp_path):
+    """The entries of a `_merge_named` file whose root includes a flow mapping take no block style."""
+    files = {
+        "root.yaml": "all: !include_dir_merge_named d\n",
+        "d/one.yaml": "!include ../leaf.yaml\n",
+        "leaf.yaml": "{k: abc}\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    with pytest.raises(ValueError, match="inside a flow collection"):
+        doc.node["all"]["k"].style = "literal"

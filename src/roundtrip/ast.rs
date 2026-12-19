@@ -1434,13 +1434,19 @@ impl IncludedDirectory {
         content: &YamlNode,
         position: usize,
     ) -> Option<&MemberDocument> {
-        let mut rest = self.file_position(content, position)?;
+        self.document_holding(self.file_position(content, position)?)
+            .map(|(document, _)| document)
+    }
+
+    /// The document of a file that holds the entry at `position` among the
+    /// entries the files hold, and where the entry is among its own.
+    pub fn document_holding(&self, mut position: usize) -> Option<(&MemberDocument, usize)> {
         for document in self.members.iter().flat_map(|member| &member.documents) {
             let count = document.layout.entry_count();
-            if rest < count {
-                return Some(document);
+            if position < count {
+                return Some((document, position));
             }
-            rest -= count;
+            position -= count;
         }
         None
     }

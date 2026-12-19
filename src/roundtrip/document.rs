@@ -24,8 +24,8 @@ use super::anchors::{
 };
 use super::ast::{
     Comments, DirectoryForm, DocumentLayout, EmptyDocument, EmptyDocuments, HeadComment,
-    IncludeSource, Included, IncludedDirectory, ItemId, NodeStyle, NodeTag, RemovedEntry,
-    SourcePlace, YamlNode, YamlNodeKind,
+    IncludeSource, Included, IncludedDirectory, ItemId, MemberDocument, NodeStyle, NodeTag,
+    RemovedEntry, SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::emit;
 use super::emit::{
@@ -1247,7 +1247,25 @@ impl YAMLRocksDocument {
     /// How a value assigned at `path` is written, into the node there
     /// (`inside`) or in its place.
     fn scalar_target(&self, path: &[PathSeg], inside: bool) -> ScalarTarget {
-        let (tag_handles, in_flow) = written_context(&self.nodes, path, inside);
+        self.scalar_target_with(path, inside, None)
+    }
+
+    /// How a value assigned as the entry at `entry` of the collection at
+    /// `path` is written. Only the content of a directory include tells its
+    /// entries apart: each is written in the file it came from.
+    fn scalar_target_for_entry(&self, path: &[PathSeg], entry: Option<usize>) -> ScalarTarget {
+        self.scalar_target_with(path, true, entry)
+    }
+
+    /// How a value assigned at `path` is written, see [`Self::scalar_target`]
+    /// and [`Self::scalar_target_for_entry`].
+    fn scalar_target_with(
+        &self,
+        path: &[PathSeg],
+        inside: bool,
+        entry: Option<usize>,
+    ) -> ScalarTarget {
+        let (tag_handles, in_flow) = written_context(&self.nodes, path, inside, entry);
         ScalarTarget {
             double_quotes: self.double_quotes,
             schema: self.write_schema_at(path),
@@ -2398,7 +2416,7 @@ impl YAMLRocksNode {
             return Err(directive_property_refusal(source, "tag"));
         }
 
-        let (handles, _) = written_context(&doc.nodes, &self.path, false);
+        let (handles, _) = written_context(&doc.nodes, &self.path, false, None);
         let tag = tag
             .map(|tag| restyle::node_tag(tag, &handles))
             .transpose()
@@ -2460,7 +2478,7 @@ impl YAMLRocksNode {
             return Err(directive_property_refusal(source, "style"));
         }
 
-        let (_, in_flow) = written_context(&doc.nodes, &self.path, false);
+        let (_, in_flow) = written_context(&doc.nodes, &self.path, false, None);
         let schemas = [doc.schema_at(&self.path), doc.write_schema_at(&self.path)];
         let context = restyle::StyleContext {
             schemas: &schemas,
@@ -3190,7 +3208,12 @@ fn descend<'a>(node: &'a YamlNode, steps: &[PathSeg]) -> Option<&'a YamlNode> {
 /// the directive. A directory include reads several files, each with
 /// directives of its own: an entry of its content goes by those of the
 /// document that holds it, and one an edit added by none.
-fn written_context(roots: &[YamlNode], path: &[PathSeg], inside: bool) -> (TagHandles, bool) {
+fn written_context(
+    roots: &[YamlNode],
+    path: &[PathSeg],
+    inside: bool,
+    entry: Option<usize>,
+) -> (TagHandles, bool) {
     let Some(split) = split_document(roots, path) else {
         return (TagHandles::default(), false);
     };
@@ -3213,32 +3236,61 @@ fn written_context(roots: &[YamlNode], path: &[PathSeg], inside: bool) -> (TagHa
             let content = source.content_source();
             in_flow = false;
             // Each file a directory include read has directives of its own:
-            // those of the document the next step lands in. A `_merge` one
-            // spreads the entries of its root, which can be a flow collection
-            // they are written in.
-            let stream = match content.directory() {
+            // those of the file the entry the next step lands in is written
+            // in (see [`member_context`]).
+            directives = match content.directory() {
                 Some(directory) => {
-                    let document = split
-                        .inner
-                        .get(depth)
-                        .and_then(|step| step_position(holder, step))
-                        .and_then(|position| directory.member_document_at(holder, position));
-                    if let Some(DocumentLayout::Merged { shell, .. }) =
-                        document.map(|document| &document.layout)
-                    {
-                        in_flow = shell.style == NodeStyle::Flow && is_collection(shell);
-                    }
-                    document.map(|document| &document.stream)
+                    let position = match split.inner.get(depth) {
+                        Some(step) => step_position(holder, step),
+                        None => entry,
+                    };
+                    let context = position.and_then(|position| {
+                        let position = directory.file_position(holder, position)?;
+                        let (document, within) = directory.document_holding(position)?;
+                        Some(member_context(document, within))
+                    });
+                    let (member_directives, member_in_flow) = context.unwrap_or((&[], false));
+                    in_flow = member_in_flow;
+                    member_directives
                 }
-                None => content.file_stream(),
+                None => content
+                    .file_stream()
+                    .map_or(&[], |stream| &stream.directives),
             };
-            directives = stream.map_or(&[], |stream| &stream.directives);
         }
         if holder.style == NodeStyle::Flow && is_collection(holder) {
             in_flow = true;
         }
     }
     (restyle::tag_handles(directives), in_flow)
+}
+
+/// The directives an entry of a directory include is written under, the one
+/// at `within` among those of the file's `document`, and whether it is
+/// written inside a flow collection. A `_merge` document spreads the entries
+/// of its root, which can be a flow collection, or a directive: the entries
+/// are then written in the file at the end of its chain, under that file's
+/// directives, or in a file of the directory that directive reads.
+fn member_context(mut document: &MemberDocument, mut within: usize) -> (&[String], bool) {
+    loop {
+        let DocumentLayout::Merged { shell, .. } = &document.layout else {
+            return (&document.stream.directives, false);
+        };
+        let in_flow = shell.style == NodeStyle::Flow && is_collection(shell);
+        let Some(source) = &shell.source else {
+            return (&document.stream.directives, in_flow);
+        };
+
+        let content = source.content_source();
+        let Some(directory) = content.directory() else {
+            let stream = content.file_stream();
+            return (stream.map_or(&[], |stream| &stream.directives), in_flow);
+        };
+        let Some((nested, position)) = directory.document_holding(within) else {
+            return (&[], in_flow);
+        };
+        (document, within) = (nested, position);
+    }
 }
 
 /// Whether the node at `steps` below `document_root`, or one of the nodes
@@ -4134,6 +4186,9 @@ fn wrap_node(
 struct Inspection<'k> {
     revision: u64,
     target: ScalarTarget,
+    /// Whether the container is the content of a directory include, whose
+    /// entries are each written in a file of their own.
+    of_directory: bool,
     reading: Reading,
     container: Container<'k>,
 }
@@ -4180,9 +4235,15 @@ fn inspect<'k>(
         YamlNodeKind::Sequence(items) => Container::Sequence { len: items.len() },
         _ => Container::Leaf,
     };
+    let of_directory = contents
+        .node
+        .source
+        .as_ref()
+        .is_some_and(|source| source.content_source().directory().is_some());
     Ok(Inspection {
         revision: doc.revision,
         target: doc.scalar_target_at(path),
+        of_directory,
         reading: contents.reading,
         container,
     })
@@ -4399,6 +4460,31 @@ fn plan_slot<'k>(
     Ok(slot)
 }
 
+/// The position of the pair `slot` replaces in the mapping at `path` of
+/// `root`, as it stands now: `None` for a new pair. [`settle_slot`] settles
+/// it again under the write borrow, which checks nothing changed since.
+fn planned_position(
+    root: &Bound<'_, YAMLRocksDocument>,
+    path: &[PathSeg],
+    slot: &PlannedSlot<'_>,
+    reading: Reading,
+    stale: fn() -> PyErr,
+) -> PyResult<Option<usize>> {
+    let known = match slot {
+        PlannedSlot::Settled(MappingSlot::Replace(position)) => return Ok(Some(*position)),
+        PlannedSlot::Settled(MappingSlot::Add(_)) => return Ok(None),
+        PlannedSlot::Known(known, _) => known,
+    };
+
+    let doc = read_document(root)?;
+    let split = split_document(&doc.nodes, path).ok_or_else(stale)?;
+    let YamlNodeKind::Mapping(pairs) = &split.node().ok_or_else(stale)?.kind else {
+        return Err(stale());
+    };
+    let anchors = build_anchor_map(split.document);
+    Ok(known.last_in(pairs, reading, &anchors))
+}
+
 /// Settle where the write `slot` plans lands in the mapping at `path` of
 /// `doc`, which is borrowed for writing.
 ///
@@ -4483,14 +4569,25 @@ fn set_child(
     let Inspection {
         revision,
         target,
+        of_directory,
         reading,
         container,
     } = inspect(py, root, path, key, stale)?;
 
     match container {
         Container::Mapping(lookup) => {
-            let mut new_val = python_to_node(py, value, &target)?;
-            let slot = plan_slot(py, root, path, key, lookup, &target, revision, stale)?;
+            // An entry of a directory's content is written in the file it
+            // came from, under that file's directives: the slot comes first.
+            let (mut new_val, slot) = if of_directory {
+                let slot = plan_slot(py, root, path, key, lookup, &target, revision, stale)?;
+                let position = planned_position(root, path, &slot, reading, stale)?;
+                let target = read_document(root)?.scalar_target_for_entry(path, position);
+                (python_to_node(py, value, &target)?, slot)
+            } else {
+                let new_val = python_to_node(py, value, &target)?;
+                let slot = plan_slot(py, root, path, key, lookup, &target, revision, stale)?;
+                (new_val, slot)
+            };
 
             let mut guard = write_unchanged(root, revision)?;
             let doc = &mut *guard;
@@ -4529,6 +4626,10 @@ fn set_child(
         }
         Container::Sequence { len } => {
             let index = sequence_position(key, len)?;
+            let target = match of_directory {
+                true => read_document(root)?.scalar_target_for_entry(path, Some(index)),
+                false => target,
+            };
             let mut new_val = python_to_node(py, value, &target)?;
 
             let mut guard = write_unchanged(root, revision)?;
@@ -4709,6 +4810,7 @@ fn insert_pair(
         target,
         reading,
         container,
+        ..
     } = inspect(py, root, path, neighbour_key, stale)?;
     let neighbour_lookup = match container {
         Container::Mapping(lookup) => lookup,

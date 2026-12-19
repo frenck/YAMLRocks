@@ -13,6 +13,7 @@ use crate::parser::{named_tag_handle, tag_directive_handle, TagHandles};
 use crate::resolver::timestamp::Timestamp;
 use crate::resolver::{ResolvedValue, ScalarKind, Schema};
 use crate::roundtrip::ast::{is_include_tag, NodeTag, YamlNode, YamlNodeKind};
+use crate::roundtrip::value::is_written_merge_key;
 use crate::scanner::ScalarStyle;
 
 /// The prefix of the tags of the YAML core schema, which `!!` stands for.
@@ -64,16 +65,17 @@ pub(crate) fn node_tag(tag: String, handles: &TagHandles) -> Result<NodeTag, Str
     match named_tag_handle(&tag) {
         Some(handle) if handles.contains_key(handle) => {
             // The rest is a suffix, which the scanner reads as it reads the
-            // one of a primary tag.
+            // one of the secondary handle. Not as a primary one: `!<` would
+            // make the check one of a verbatim tag, where `,` passes.
             let suffix = &tag[handle.len()..];
             if suffix.contains('!') {
                 return Err(format!(
                     "invalid tag {tag:?}: a '!' in the suffix of a tag is written as '%21'"
                 ));
             }
-            let primary = format!("!{suffix}");
-            crate::encode::emittable_tag(&primary).map_err(|message| {
-                message.replacen(&format!("{primary:?}"), &format!("{tag:?}"), 1)
+            let secondary = format!("!!{suffix}");
+            crate::encode::emittable_tag(&secondary).map_err(|message| {
+                message.replacen(&format!("{secondary:?}"), &format!("{tag:?}"), 1)
             })?;
         }
         Some(handle) => {
@@ -124,6 +126,27 @@ fn tag_kind(resolved: &str) -> Option<TagKind> {
     }
 }
 
+/// Why a node whose being a merge key would change is not changed.
+const MERGE_KEY_REFUSAL: &str = "an anchored '<<' that an alias can use as a mapping key would \
+     change whether it merges a mapping in";
+
+/// Whether `change` would make the anchored scalar or empty `node` a merge
+/// key, or stop it being one: a plain `<<` is one, a quoted one or one under
+/// another tag is not. Its own value stays `<<` either way, but an alias of it
+/// used as a key (`*k : {a: 1}`) merges or not, so data elsewhere would
+/// change. Without an anchor, nothing but the node itself can be a key, and
+/// a key's tag and style are not changed.
+fn changes_merge_key(node: &YamlNode, change: impl FnOnce(&mut YamlNode)) -> bool {
+    if node.anchor.is_none() || !matches!(node.kind, YamlNodeKind::Scalar(..) | YamlNodeKind::Null)
+    {
+        return false;
+    }
+
+    let mut changed = node.clone();
+    change(&mut changed);
+    is_written_merge_key(node) != is_written_merge_key(&changed)
+}
+
 /// Why `node` cannot take the tag `tag`, or lose its tag for `None`, in a
 /// document that reads under each of `schemas` and resolves the tags of
 /// `resolve_tags`. `None` when it can.
@@ -139,6 +162,10 @@ pub(crate) fn tag_refusal(
     schemas: &[Schema],
     resolve_tags: ResolveTags,
 ) -> Option<String> {
+    if changes_merge_key(node, |node| node.tag = tag.cloned()) {
+        return Some(MERGE_KEY_REFUSAL.to_owned());
+    }
+
     let old = node.resolved_tag();
     let new = tag.map(NodeTag::resolved);
     for resolved in [old, new].into_iter().flatten() {
@@ -246,6 +273,11 @@ pub(crate) fn style_refusal(
 
     if let Some(reason) = unwritable_in(text, style, context.in_flow) {
         return Some(reason.to_owned());
+    }
+    if changes_merge_key(node, |node| {
+        node.kind = YamlNodeKind::Scalar(text.to_owned(), style)
+    }) {
+        return Some(MERGE_KEY_REFUSAL.to_owned());
     }
 
     let tag = node.resolved_tag();

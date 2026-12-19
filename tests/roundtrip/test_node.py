@@ -1954,3 +1954,55 @@ def test_a_tag_and_style_keep_the_anchor_and_its_aliases():
 
     assert doc.to_yaml() == b'a: !!str &x "5"\nb: *x\n'
     assert doc.to_dict() == {"a": "5", "b": "5"}
+
+
+@pytest.mark.parametrize("tag", ["!e!<x,y>", "!e!x,y", "!e!x]", "!e!x}", "!e!x y"])
+def test_a_named_handle_suffix_that_ends_the_tag_early_is_refused(tag):
+    """A suffix the scanner would cut short is refused, also behind `<`."""
+    source = b"%TAG !e! tag:e,2000:\n---\na: 1\nb: [a, 1]\n"
+    doc = load(source)
+    for node in (doc.node["a"], doc.node["b"][0]):
+        with pytest.raises(ValueError, match="invalid tag"):
+            node.tag = tag
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize("tag", ["!e!<x>", "!e![x", "!e!{x", "!e!>x", "!e!x%21"])
+def test_a_named_handle_suffix_the_scanner_reads_whole_is_taken(tag):
+    """A suffix the scanner reads as one tag is taken, in block and in flow."""
+    doc = load(b"%TAG !e! tag:e,2000:\n---\na: 1\nb: [a, 1]\n")
+    doc.node["a"].tag = tag
+    doc.node["b"][0].tag = tag
+
+    assert (doc.node["a"].tag, doc.node["b"][0].tag) == (tag, tag)
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("source", "name", "value"),
+    [
+        pytest.param(b"k: &k <<\nm:\n  *k : {a: 1}\n", "style", "single", id="quoted"),
+        pytest.param(
+            b"k: &k <<\nm:\n  *k : {a: 1}\n", "style", "double", id="double-quoted"
+        ),
+        pytest.param(
+            b"k: &k '<<'\nm:\n  *k : {a: 1}\n", "style", "plain", id="unquoted"
+        ),
+        pytest.param(b"k: &k <<\nm:\n  *k : {a: 1}\n", "tag", "!t", id="tagged"),
+        pytest.param(b"k: &k !t <<\nm:\n  *k : {a: 1}\n", "tag", None, id="untagged"),
+    ],
+)
+def test_an_anchored_merge_key_text_keeps_merging_as_it_did(source, name, value):
+    """A change that would make an anchored `<<` merge, or stop merging, under an alias is refused."""
+    doc = load(source)
+    with pytest.raises(ValueError, match="merges a mapping in"):
+        setattr(doc.node["k"], name, value)
+    assert doc.to_yaml() == source
+
+
+def test_a_merge_key_text_without_an_anchor_takes_another_style():
+    """A `<<` value nothing refers to is only a string, and takes quotes."""
+    doc = load(b"k: <<\n")
+    doc.node["k"].style = "single"
+    assert doc.to_yaml() == b"k: '<<'\n"
+    assert doc.to_dict() == {"k": "<<"}

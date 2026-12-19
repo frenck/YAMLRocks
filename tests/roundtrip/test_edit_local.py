@@ -1476,28 +1476,31 @@ def test_editing_a_new_value() -> None:
     assert doc.to_yaml() == b"a :  1\nb:\n  x: 2\nc :  1\n"
 
 
-@pytest.mark.parametrize(
-    "edit",
-    [
-        pytest.param(lambda doc: setattr(doc.node["a"], "comment", "n"), id="comment"),
-        pytest.param(lambda doc: setattr(doc.node["a"], "anchor", "n"), id="anchor"),
-    ],
-)
 @pytest.mark.parametrize("replace_first", [True, False])
-def test_another_edit_next_to_a_replaced_value(
-    edit: Callable[[Any], None], replace_first: bool
-) -> None:
+def test_a_comment_next_to_a_replaced_value(replace_first: bool) -> None:
     """The whole document is written from its tree then, with both edits."""
     doc = edits.load(b"a :  1\nb: 2\nc: 3\n")
     if replace_first:
         doc["a"] = 5
-    edit(doc)
+    doc.node["a"].comment = "n"
     doc["a"] = 5
     doc["b"] = 6
 
     expected = edits.load(b"a:  5\nb: 6\nc: 3\n")
-    edit(expected)
+    expected.node["a"].comment = "n"
     assert doc.to_yaml() == expected.to_yaml()
+
+
+@pytest.mark.parametrize("replace_first", [True, False])
+def test_an_anchor_next_to_a_replaced_value(replace_first: bool) -> None:
+    """The replaced value knows the anchor the source holds, so the anchor is written in."""
+    doc = edits.load(b"a :  1\nb: 2\nc: 3\n")
+    if replace_first:
+        doc["a"] = 5
+    doc.node["a"].anchor = "n"
+    doc["a"] = 5
+    doc["b"] = 6
+    assert doc.to_yaml() == b"a :  &n 5\nb: 6\nc: 3\n"
 
 
 # -- Items added to a block sequence --------------------------------------------
@@ -3286,3 +3289,497 @@ def test_a_new_only_entry_behind_a_byte_order_mark(
     doc = edits.load(source)
     edit(doc)
     assert doc.to_yaml() == expected
+
+
+# -- Tags and styles set on a node ------------------------------------------------
+#
+# Every source ends in `k :  1`, which a rebuild from the tree writes as `k:  1`:
+# the line still being there shows the edit went into the source.
+
+KEPT = b"k :  1\n"
+
+
+def _set_on_node(path: tuple[Any, ...], name: str, value: Any) -> Callable[[Any], None]:
+    """An edit that sets `name` of the node at `path` to `value`."""
+
+    def edit(doc: Any) -> None:
+        setattr(edits.node_at(doc, path), name, value)
+
+    return edit
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "tag", "expected"),
+    [
+        pytest.param(b"a: 5\n", ("a",), "!!str", b"a: !!str 5\n", id="core-tag"),
+        pytest.param(b"a: !!str 5\n", ("a",), None, b"a: 5\n", id="removed"),
+        pytest.param(b"a: !t 5\n", ("a",), "!u", b"a: !u 5\n", id="replaced"),
+        pytest.param(
+            b"a: &x 5\n", ("a",), "!t", b"a: !t &x 5\n", id="before-an-anchor"
+        ),
+        pytest.param(
+            b"a: !t &x 5\n", ("a",), None, b"a: &x 5\n", id="removed-before-an-anchor"
+        ),
+        pytest.param(
+            b"a: &x !t 5\n", ("a",), None, b"a: &x 5\n", id="removed-behind-an-anchor"
+        ),
+        pytest.param(
+            b"a: &x !t 5\n",
+            ("a",),
+            "!u",
+            b"a: &x !u 5\n",
+            id="replaced-behind-an-anchor",
+        ),
+        pytest.param(
+            b"a: 5  # note\n", ("a",), "!t", b"a: !t 5  # note\n", id="before-a-comment"
+        ),
+        pytest.param(
+            b"a: !t\n", ("a",), None, b"a:\n", id="removed-from-an-empty-value"
+        ),
+        pytest.param(b"a:\n", ("a",), "!t", b"a: !t\n", id="on-an-empty-value"),
+        pytest.param(b"a: \n", ("a",), "!t", b"a: !t\n", id="into-trailing-blanks"),
+        pytest.param(
+            b"a:  # note\n",
+            ("a",),
+            "!t",
+            b"a: !t  # note\n",
+            id="empty-value-before-a-comment",
+        ),
+        pytest.param(
+            b"a:\n  b: 1\n", ("a",), "!t", b"a: !t\n  b: 1\n", id="on-a-block-mapping"
+        ),
+        pytest.param(
+            b"a:\n- 1\n", ("a",), "!t", b"a: !t\n- 1\n", id="on-a-block-sequence"
+        ),
+        pytest.param(
+            b"a: !t\n  b: 1\n",
+            ("a",),
+            None,
+            b"a:\n  b: 1\n",
+            id="removed-from-a-block-mapping",
+        ),
+        pytest.param(
+            b"a:\n  !t\n  b: 1\n",
+            ("a",),
+            None,
+            b"a:\n  b: 1\n",
+            id="removed-alone-on-its-line",
+        ),
+        pytest.param(b"a: [1, 2]\n", ("a", 1), "!t", b"a: [1, !t 2]\n", id="flow-item"),
+        pytest.param(
+            b"a: [!t 1, 2]\n",
+            ("a", 0),
+            None,
+            b"a: [1, 2]\n",
+            id="removed-from-a-flow-item",
+        ),
+        pytest.param(
+            b"a: {b: 1}\n", ("a", "b"), "!t", b"a: {b: !t 1}\n", id="flow-value"
+        ),
+        pytest.param(
+            b"a: [1]\n", ("a",), "!t", b"a: !t [1]\n", id="on-a-flow-sequence"
+        ),
+        pytest.param(
+            b"a: |\n  x\n", ("a",), "!t", b"a: !t |\n  x\n", id="on-a-block-scalar"
+        ),
+        pytest.param(
+            b"a: !t |\n  x\n",
+            ("a",),
+            None,
+            b"a: |\n  x\n",
+            id="removed-from-a-block-scalar",
+        ),
+        pytest.param(
+            b"s:\n- 1\n- 2\n", ("s", 0), "!t", b"s:\n- !t 1\n- 2\n", id="block-item"
+        ),
+        pytest.param(b"a: 1\n", (), "!t", b"!t\na: 1\n", id="on-the-root"),
+        pytest.param(b"!t\na: 1\n", (), None, b"a: 1\n", id="removed-from-the-root"),
+        pytest.param(b"a: 1\n", ("a",), "!<tag:x>", b"a: !<tag:x> 1\n", id="verbatim"),
+        pytest.param(b"a: 1\n", ("a",), "!", b"a: ! 1\n", id="non-specific"),
+        pytest.param(
+            b"%TAG !e! tag:example.com,2000:\n---\na: 1\n",
+            ("a",),
+            "!e!x",
+            b"%TAG !e! tag:example.com,2000:\n---\na: !e!x 1\n",
+            id="named-handle",
+        ),
+    ],
+)
+def test_a_tag_set_on_a_node(
+    source: bytes, path: tuple[Any, ...], tag: str | None, expected: bytes
+) -> None:
+    """Setting a tag writes only the tag, next to the value's anchor and comment."""
+    doc = edits.load(source + KEPT)
+    _set_on_node(path, "tag", tag)(doc)
+    assert doc.to_yaml() == expected + KEPT
+    assert edits.node_at(doc, path).tag == tag
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(b"a: 5\r\nk :  1\r\n", b"a: !!str 5\r\nk :  1\r\n", id="crlf"),
+        pytest.param(b"a: 5\rk :  1\r", b"a: !!str 5\rk :  1\r", id="cr"),
+        pytest.param(b"a: 5\nk :  1", b"a: !!str 5\nk :  1", id="no-final-line-break"),
+    ],
+)
+def test_a_tag_set_keeps_the_line_breaks(source: bytes, expected: bytes) -> None:
+    """A tag set in a file with other line breaks keeps them."""
+    doc = edits.load(source)
+    doc.node["a"].tag = "!!str"
+    assert doc.to_yaml() == expected
+
+
+def test_a_tag_removed_from_the_root_behind_a_byte_order_mark() -> None:
+    """The root's tag goes with its line, and the BOM stays first."""
+    doc = edits.load(b"\xef\xbb\xbf!t\na: 1\n" + KEPT)
+    doc.node.tag = None
+    assert doc.to_yaml() == b"\xef\xbb\xbfa: 1\n" + KEPT
+
+
+def test_a_tag_set_on_the_root_of_the_first_document_of_a_stream() -> None:
+    """The other documents of the stream stay as they were."""
+    doc = edits.load(b"a: 1\n" + KEPT + b"---\nb: 2\n")
+    doc.node.tag = "!t"
+    assert doc.to_yaml() == b"!t\na: 1\n" + KEPT + b"---\nb: 2\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "style", "expected"),
+    [
+        pytest.param(b"a: x\n", ("a",), "double", b'a: "x"\n', id="double"),
+        pytest.param(b"a: x\n", ("a",), "single", b"a: 'x'\n", id="single"),
+        pytest.param(b"a: x\n", ("a",), "literal", b"a: |-\n  x\n", id="literal"),
+        pytest.param(b"a: x\n", ("a",), "folded", b"a: >-\n  x\n", id="folded"),
+        pytest.param(b"a: 'x'\n", ("a",), "plain", b"a: x\n", id="plain"),
+        pytest.param(b"a: 'x'\n", ("a",), "auto", b"a: x\n", id="auto"),
+        pytest.param(
+            b"a: '5'\n", ("a",), "auto", b'a: "5"\n', id="auto-keeps-a-string"
+        ),
+        pytest.param(
+            b"a: |\n  x\n  y\n",
+            ("a",),
+            "double",
+            b'a: "x\\ny\\n"\n',
+            id="block-to-double",
+        ),
+        pytest.param(
+            b'a: "x\\ny"\n',
+            ("a",),
+            "literal",
+            b"a: |-\n  x\n  y\n",
+            id="double-to-literal",
+        ),
+        pytest.param(
+            b"a: |-\n  x\n", ("a",), "folded", b"a: >-\n  x\n", id="literal-to-folded"
+        ),
+        pytest.param(b"a: [x]\n", ("a", 0), "double", b'a: ["x"]\n', id="flow-item"),
+        pytest.param(
+            b"a: &x x  # c\n",
+            ("a",),
+            "double",
+            b'a: &x "x"  # c\n',
+            id="keeps-anchor-and-comment",
+        ),
+        pytest.param(
+            b"a: !t x\n", ("a",), "single", b"a: !t 'x'\n", id="keeps-the-tag"
+        ),
+    ],
+)
+def test_a_style_set_on_a_scalar(
+    source: bytes, path: tuple[Any, ...], style: str, expected: bytes
+) -> None:
+    """Setting a style rewrites only the scalar's text."""
+    doc = edits.load(source + KEPT)
+    _set_on_node(path, "style", style)(doc)
+    assert doc.to_yaml() == expected + KEPT
+    if style != "auto":
+        assert edits.node_at(doc, path).style == style
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_block_style_set_without_a_final_line_break() -> None:
+    """A text written as a block scalar at the end of the file adds no line break."""
+    doc = edits.load(b"a: x")
+    doc.node["a"].style = "literal"
+    assert doc.to_yaml() == b"a: |-\n  x"
+    assert yamlrocks.loads(doc.to_yaml()) == {"a": "x"}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"a: |\n  x\n   \n\n", id="deeper-blank-line"),
+        pytest.param(b"a: |+\n  x\n\n", id="kept-line-breaks"),
+    ],
+)
+def test_a_block_scalar_set_above_blank_lines_reads_as_it_did(source: bytes) -> None:
+    """Blank lines below a restyled block scalar do not run into its text."""
+    doc = edits.load(source + KEPT)
+    before = doc.to_dict()
+    doc.node["a"].style = "folded"
+    assert yamlrocks.loads(doc.to_yaml()) == before == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "name", "value"),
+    [
+        pytest.param(b"a:   5   # c\n", ("a",), "tag", "!!str", id="tag"),
+        pytest.param(b"a: &x !t 5\n", ("a",), "tag", None, id="tag-removed"),
+        pytest.param(
+            b"a:\n  !t\n  b: 1\n", ("a",), "tag", None, id="tag-alone-on-its-line"
+        ),
+        pytest.param(b"!t\na: 1\n", (), "tag", None, id="root-tag"),
+        pytest.param(b"a: 'x'   # c\n", ("a",), "style", "double", id="style"),
+        pytest.param(
+            b"a: |\n   x\n    y\n", ("a",), "style", "double", id="block-style"
+        ),
+        pytest.param(
+            b"a: >-\n  x\n\n  y\n", ("a",), "style", "literal", id="folded-style"
+        ),
+    ],
+)
+def test_set_back_restores_the_bytes(
+    source: bytes, path: tuple[Any, ...], name: str, value: Any
+) -> None:
+    """Setting a tag or style and then setting it back writes the source again."""
+    doc = edits.load(source + KEPT)
+    node = edits.node_at(doc, path)
+    original = getattr(node, name)
+    setattr(node, name, value)
+    assert doc.to_yaml() != source + KEPT
+    setattr(edits.node_at(doc, path), name, original)
+    assert doc.to_yaml() == source + KEPT
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(
+            lambda: yamlrocks.YAMLRocksScalar("x", style="double"),
+            b'a: "x"\n',
+            id="scalar",
+        ),
+        pytest.param(
+            lambda: yamlrocks.YAMLRocksScalar("x", style="literal"),
+            b"a: |-\n  x\n",
+            id="literal-scalar",
+        ),
+        pytest.param(lambda: yamlrocks.YAMLRocksTag("!c", 5), b"a: !c 5\n", id="tag"),
+        pytest.param(
+            lambda: yamlrocks.YAMLRocksTag("!c", [1, 2]),
+            b"a: !c\n- 1\n- 2\n",
+            id="tagged-list",
+        ),
+        pytest.param(
+            lambda: yamlrocks.YAMLRocksSequence([1, 2], tag="!s", flow=True),
+            b"a: !s [1, 2]\n",
+            id="flow-sequence",
+        ),
+        pytest.param(
+            lambda: yamlrocks.YAMLRocksMapping([("x", 1)], tag="!m", flow=True),
+            b"a: !m {x: 1}\n",
+            id="flow-mapping",
+        ),
+        pytest.param(
+            lambda: yamlrocks.YAMLRocksMapping([("x", 1)], tag="!m"),
+            b"a: !m\n  x: 1\n",
+            id="block-mapping",
+        ),
+    ],
+)
+def test_a_value_object_assigned_into_the_source(
+    value: Callable[[], Any], expected: bytes
+) -> None:
+    """A value object assigned in place of a value is written into the source."""
+    doc = edits.load(b"a: 1\n" + KEPT)
+    doc["a"] = value()
+    assert doc.to_yaml() == expected + KEPT
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        pytest.param(
+            lambda seq: seq.__setitem__(0, yamlrocks.YAMLRocksTag("!t", 3)),
+            b"a: [!t 3, 2]\n",
+            id="tagged-scalar",
+        ),
+        pytest.param(
+            lambda seq: seq.__setitem__(
+                0, yamlrocks.YAMLRocksMapping([("p", 1)], tag="!m")
+            ),
+            b"a: [!m {p: 1}, 2]\n",
+            id="tagged-mapping",
+        ),
+        pytest.param(
+            lambda seq: seq.__setitem__(0, yamlrocks.YAMLRocksTag("!s", [])),
+            b"a: [!s [], 2]\n",
+            id="tagged-empty-list",
+        ),
+        pytest.param(
+            lambda seq: seq.append(yamlrocks.YAMLRocksScalar("x", style="single")),
+            b"a: [1, 2, 'x']\n",
+            id="appended",
+        ),
+    ],
+)
+def test_a_value_object_written_into_a_flow_list(
+    edit: Callable[[Any], Any], expected: bytes
+) -> None:
+    """A value object in a flow list is written in flow, between the commas."""
+    doc = edits.load(b"a: [1, 2]\n" + KEPT)
+    edit(doc["a"])
+    assert doc.to_yaml() == expected + KEPT
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param(b"   \n\n", id="deeper-blank-line"),
+        pytest.param(b"\n\n", id="blank-lines"),
+    ],
+)
+def test_a_new_list_ending_in_a_block_scalar_above_blank_lines(tail: bytes) -> None:
+    """A block scalar a new list ends in does not take in the blank lines below it."""
+    doc = edits.load(b"a: |\n  x\n" + tail + KEPT)
+    doc["a"] = ["", yamlrocks.YAMLRocksScalar("y", style="folded")]
+    assert yamlrocks.loads(doc.to_yaml()) == {"a": ["", "y"], "k": 1}
+    assert doc.to_dict() == {"a": ["", "y"], "k": 1}
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "edit"),
+    [
+        pytest.param(
+            b"a: x\n        # note\nb: 1\n",
+            ("a",),
+            "literal",
+            id="literal-deep-comment",
+        ),
+        pytest.param(b"a: x\n  # note\nb: 1\n", ("a",), "folded", id="folded-comment"),
+        pytest.param(b"- x\n   # note\n- 1\n", (0,), "literal", id="item"),
+        pytest.param(
+            b"a:\n  c: x\n    # note\nb: 1\n", ("a", "c"), "literal", id="nested"
+        ),
+        pytest.param(b"a: x\n   # note", ("a",), "literal", id="last-line"),
+        pytest.param(
+            b"a: x\n  # note\nb: 1\n",
+            ("a",),
+            yamlrocks.YAMLRocksScalar("y", style="literal"),
+            id="value-object",
+        ),
+        pytest.param(
+            b"a: x\n  # note\nb: 1\n",
+            ("a",),
+            ["p", yamlrocks.YAMLRocksScalar("y", style="folded")],
+            id="list-ending-in-one",
+        ),
+    ],
+)
+def test_a_new_block_scalar_leaves_a_deeper_line_below_it_alone(
+    source: bytes, path: tuple[Any, ...], edit: Any
+) -> None:
+    """A line further in than the key below a new block scalar does not become its text."""
+    doc = edits.load(source)
+    if isinstance(edit, str):
+        edits.node_at(doc, path).style = edit
+    else:
+        _sequence_at(doc, path[:-1])[path[-1]] = edit
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_new_block_scalar_above_a_comment_in_the_key_column_is_written_in() -> None:
+    """A comment in the column of the key stays below a new block scalar, in place."""
+    doc = edits.load(b"a: x\n# note\n" + KEPT)
+    doc.node["a"].style = "literal"
+    assert doc.to_yaml() == b"a: |-\n  x\n# note\n" + KEPT
+
+
+@pytest.mark.parametrize(
+    ("source", "name", "data"),
+    [
+        pytest.param(b"!t ---\n", "tag", "---", id="tag-document-start"),
+        pytest.param(b"!t ...\n", "tag", "...", id="tag-document-end"),
+        pytest.param(b"&x ---\n", "anchor", "---", id="anchor-document-start"),
+        pytest.param(b"\xef\xbb\xbf!t ---\n", "tag", "---", id="behind-a-bom"),
+        pytest.param(b"!t &x ---\n", "both", "---", id="both"),
+    ],
+)
+def test_a_property_removed_in_front_of_marker_text(
+    source: bytes, name: str, data: str
+) -> None:
+    """Text that reads as a document marker without a property in front stays a value."""
+    doc = edits.load(source)
+    for attribute in ("tag", "anchor") if name == "both" else (name,):
+        setattr(doc.node, attribute, None)
+    assert doc.to_dict() == data
+    assert yamlrocks.loads(doc.to_yaml()) == data
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(b"!t ---x\n", b"---x\n", id="no-marker"),
+        pytest.param(b"a: !t ---\n", b"a: ---\n", id="behind-a-key"),
+        pytest.param(b"- !t ...\n", b"- ...\n", id="behind-a-dash"),
+    ],
+)
+def test_a_property_removed_where_marker_text_stays_a_value(
+    source: bytes, expected: bytes
+) -> None:
+    """Away from the start of a line, the tag goes and the text stays as it is."""
+    doc = edits.load(source)
+    node = (
+        doc.node
+        if source.startswith(b"!")
+        else doc.node[0 if source.startswith(b"-") else "a"]
+    )
+    node.tag = None
+    assert doc.to_yaml() == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "value", "expected"),
+    [
+        pytest.param(
+            b"a:   \n", ("a",), yamlrocks.YAMLRocksTag("!t", 5), b"a: !t 5\n", id="tag"
+        ),
+        pytest.param(b"a: &x   \nb: *x\n", ("a",), 5, b"a: &x 5\nb: *x\n", id="anchor"),
+        pytest.param(
+            b"a: &x   \nb: *x\n",
+            ("a",),
+            yamlrocks.YAMLRocksTag("!t", 5),
+            b"a: !t &x 5\nb: *x\n",
+            id="anchor-and-tag",
+        ),
+        pytest.param(
+            b"s:\n-   \n- 2\n",
+            ("s", 0),
+            yamlrocks.YAMLRocksTag("!t", 5),
+            None,
+            id="item",
+        ),
+        pytest.param(
+            b"m: {a:   , b: 1}\n",
+            ("m", "a"),
+            yamlrocks.YAMLRocksTag("!t", 5),
+            None,
+            id="flow",
+        ),
+    ],
+)
+def test_a_tagged_value_in_place_of_an_empty_one_with_blanks_behind_it(
+    source: bytes, path: tuple[Any, ...], value: Any, expected: bytes | None
+) -> None:
+    """The tag of a value written over an empty one goes in front of it, not behind."""
+    doc = edits.load(source + KEPT)
+    _sequence_at(doc, path[:-1])[path[-1]] = value
+
+    # In a sequence or a flow mapping the document is rebuilt (`None`), and
+    # has to read back all the same.
+    if expected is not None:
+        assert doc.to_yaml() == expected + KEPT
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()

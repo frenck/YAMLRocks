@@ -759,7 +759,12 @@ fn upgrade_value(node: &mut YamlNode, schema: Schema, options: Schema) {
                 }
             }
             node.comments.modified = true;
-            node.source_place = loaded_text.map(|text| Box::new(SourcePlace::Replacing(text)));
+            // The scalar holds another text than the source now, so it is
+            // never as it was loaded again (see `restore_if_unedited`).
+            node.source_place = loaded_text.map(|mut text| {
+                text.style = None;
+                Box::new(SourcePlace::Replacing(text))
+            });
         }
         // Grow the native stack on demand: a collection recurses once per
         // nesting level over attacker-controlled depth. A scalar is a leaf and

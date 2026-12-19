@@ -1776,3 +1776,411 @@ def test_value_left_out_without_a_colon_sits_just_past_its_key():
     node = load(b"? a\nb: 2\n").node["a"]
 
     assert node.range() == (1, 4, 1, 4)
+
+
+# -- Setting a tag or a style ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("source", "tag", "data"),
+    [
+        pytest.param(b"a: 5\n", "!!str", "5", id="int-to-str"),
+        pytest.param(b"a: '5'\n", "!!int", 5, id="str-to-int"),
+        pytest.param(b"a: !!str 5\n", None, 5, id="removed"),
+        pytest.param(b"a: 5\n", "!t", "5", id="custom"),
+    ],
+)
+def test_the_data_follows_a_new_tag(source, tag, data):
+    """The value reads as the tag says, in the document and after a reload."""
+    doc = load(source)
+    doc.node["a"].tag = tag
+
+    assert doc.node["a"].tag == tag
+    assert doc["a"] == data
+    assert yamlrocks.loads(doc.to_yaml()) == {"a": data}
+
+
+@pytest.mark.parametrize(
+    ("source", "tag", "message"),
+    [
+        pytest.param(
+            b"a: abc\n", "!!int", "does not read as !!int", id="non-conforming"
+        ),
+        pytest.param(b"a: abc\n", "!!merge", "merge key tag", id="merge"),
+        pytest.param(b"a: [1]\n", "!!str", "cannot change the tag", id="kind-mismatch"),
+        pytest.param(b"a: abc\n", "bad tag", "must start with '!'", id="invalid"),
+        pytest.param(b"a: abc\n", "!e!x", "no %TAG directive", id="undefined-handle"),
+        pytest.param(b"a: &x 1\nb: *x\n", "!t", "alias", id="alias"),
+    ],
+)
+def test_a_refused_tag_leaves_the_document_as_it_was(source, tag, message):
+    """A tag the node cannot take raises ValueError and changes nothing."""
+    doc = load(source)
+    path = "b" if b"*x" in source else "a"
+
+    with pytest.raises(ValueError, match=message):
+        doc.node[path].tag = tag
+    assert doc.to_yaml() == source
+
+
+def test_removing_the_tag_of_an_alias_is_a_no_op():
+    """An alias has no tag of its own, so there is none to remove."""
+    source = b"a: &x !t 1\nb: *x\n"
+    doc = load(source)
+    doc.node["b"].tag = None
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    ("option", "tag"),
+    [
+        pytest.param(yamlrocks.OPT_SECRETS, "!secret", id="secret"),
+        pytest.param(yamlrocks.OPT_ENV_VAR, "!env_var", id="env-var"),
+        pytest.param(yamlrocks.OPT_INCLUDES, "!include", id="include"),
+    ],
+)
+def test_a_tag_the_load_options_resolve_is_refused(option, tag):
+    """A tag the options resolve decides what the node is, so it is not set on one."""
+    source = b"a: x\n"
+    doc = yamlrocks.loads(source, option=RT | option)
+    with pytest.raises(ValueError, match="resolved by the load options"):
+        doc.node["a"].tag = tag
+    assert doc.to_yaml() == source
+
+
+def test_a_tag_the_load_options_leave_alone_is_a_custom_tag():
+    """Without the option, `!secret` is a tag like any other."""
+    doc = load(b"a: x\n")
+    doc.node["a"].tag = "!secret"
+    assert doc.to_yaml() == b"a: !secret x\n"
+
+
+@pytest.mark.parametrize("name", ["tag", "style"])
+def test_a_mapping_key_takes_no_tag_or_style(name):
+    """A key is matched by what it reads as, so its tag and style stay."""
+    source = b"&k a: 1\nb: *k\n"
+    doc = load(source)
+    key = doc.node["b"].target
+    with pytest.raises(ValueError, match="mapping key"):
+        setattr(key, name, "!t" if name == "tag" else "double")
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "kind"),
+    [
+        pytest.param(b"a: [1]\n", ("a",), "sequence", id="sequence"),
+        pytest.param(b"a: {b: 1}\n", ("a",), "mapping", id="mapping"),
+        pytest.param(b"a: &x 1\nb: *x\n", ("b",), "alias", id="alias"),
+    ],
+)
+def test_a_style_is_set_on_scalars_only(source, path, kind):
+    """A collection or an alias raises TypeError for a style."""
+    doc = load(source)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    with pytest.raises(TypeError, match=f"not on an? {kind}"):
+        node.style = "double"
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "style", "message"),
+    [
+        pytest.param(
+            b"a: '5'\n",
+            ("a",),
+            "plain",
+            "would read as another value",
+            id="plain-number",
+        ),
+        pytest.param(
+            b'a: "x\\ny"\n', ("a",), "single", "line break", id="single-line-break"
+        ),
+        pytest.param(
+            b'a: "x\\ny"\n', ("a",), "plain", "line break", id="plain-line-break"
+        ),
+        pytest.param(b"a: ' x'\n", ("a",), "plain", "trimmed", id="plain-blanks"),
+        pytest.param(
+            b"a: [x]\n", ("a", 0), "literal", "inside a flow", id="block-in-flow"
+        ),
+        pytest.param(
+            b"a: ['a,b']\n",
+            ("a", 0),
+            "plain",
+            "flow indicator",
+            id="plain-comma-in-flow",
+        ),
+        pytest.param(
+            b"a:\n", ("a",), "double", "would read as another value", id="null"
+        ),
+        pytest.param(b"a: x\n", ("a",), "fancy", "invalid scalar style", id="unknown"),
+        pytest.param(b"a: x\n", ("a",), "null", "only an empty text", id="null-text"),
+        pytest.param(
+            b"a: ''\n", ("a",), "null", "would read as another value", id="null-string"
+        ),
+    ],
+)
+def test_a_refused_style_leaves_the_document_as_it_was(source, path, style, message):
+    """A style that would not read back as the same value raises ValueError."""
+    doc = load(source)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    with pytest.raises(ValueError, match=message):
+        node.style = style
+    assert doc.to_yaml() == source
+
+
+def test_setting_the_same_tag_or_style_changes_nothing():
+    """A tag or style set to what it is already is a no-op."""
+    source = b"a:   !t   'x'   # c\n"
+    doc = load(source)
+    doc.node["a"].tag = "!t"
+    doc.node["a"].style = "single"
+    assert doc.to_yaml() == source
+
+
+def test_auto_style_on_an_empty_value_changes_nothing():
+    """An empty value has no text, so `auto` leaves it empty."""
+    doc = load(b"a:\n")
+    doc.node["a"].style = "auto"
+    assert doc.to_yaml() == b"a:\n"
+    assert doc["a"] is None
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "styles", "written"),
+    [
+        pytest.param(
+            b"a: !!str\nb: 1\n", ("a",), ["double"], b'a: !!str ""\nb: 1\n', id="block"
+        ),
+        pytest.param(
+            b"a: [!!str , b]\n", ("a", 0), ["single"], b"a: [!!str '', b]\n", id="flow"
+        ),
+        pytest.param(
+            b"a: &x !t  # c\nb: *x\n",
+            ("a",),
+            ["single", "double"],
+            b'a: &x !t ""  # c\nb: *x\n',
+            id="anchored-commented",
+        ),
+    ],
+)
+def test_an_empty_value_takes_its_null_style_back(source, path, styles, written):
+    """Setting `null` back on a tagged empty value writes the source again."""
+    doc = load(source)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    value = doc.to_dict()
+    for style in styles:
+        node.style = style
+    assert doc.to_yaml() == written
+    assert yamlrocks.loads(written, option=RT).to_dict() == value
+
+    node.style = "null"
+    assert node.style == "null"
+    assert doc.to_yaml() == source
+
+
+def test_a_quoted_empty_text_under_a_tag_is_written_as_no_text():
+    """A tagged `''` loaded as such can be written as the tag alone, and back."""
+    source = b"a: !!str ''\n"
+    doc = load(source)
+    doc.node["a"].style = "null"
+    assert doc.to_yaml() == b"a: !!str\n"
+    assert doc["a"] == ""
+
+    doc.node["a"].style = "single"
+    assert doc.to_yaml() == source
+
+
+def test_null_style_on_an_empty_value_changes_nothing():
+    """An empty value is in the `null` style already."""
+    doc = load(b"a:\n")
+    doc.node["a"].style = "null"
+    assert doc.to_yaml() == b"a:\n"
+
+
+@pytest.mark.parametrize("first", ["style", "comment"])
+@pytest.mark.parametrize("back_first", ["style", "comment"])
+@pytest.mark.parametrize(
+    ("source", "path"),
+    [
+        pytest.param(b"top: 1\nx: abc  # c\nafter: 2\n", ("x",), id="value"),
+        pytest.param(b"x:\n  - abc  # c\n  - d\n", ("x", 0), id="item"),
+    ],
+)
+def test_a_style_and_a_comment_set_back_write_the_source_again(
+    source, path, first, back_first
+):
+    """A new style and a new comment, both set back in any order, restore the source."""
+    doc = load(source)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    edits = {"style": ("double", "plain"), "comment": ("note", "c")}
+    second = "comment" if first == "style" else "style"
+    back_second = "comment" if back_first == "style" else "style"
+
+    for what in (first, second):
+        setattr(node, what, edits[what][0])
+    edited = doc.to_yaml()
+    assert yamlrocks.loads(edited, option=RT).to_dict() == doc.to_dict()
+    assert b'"abc"' in edited
+    assert b"# note" in edited
+
+    for what in (back_first, back_second):
+        setattr(node, what, edits[what][1])
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize("style", ["literal", "folded"])
+@pytest.mark.parametrize(
+    ("source", "path", "written"),
+    [
+        pytest.param(
+            b"a:\n  # note\n  x\nb: 1\n",
+            ("a",),
+            b"a:\n  # note\n  {header}\n  x\nb: 1\n",
+            id="value",
+        ),
+        pytest.param(
+            b"a:\n  # one\n  # two\n  x\nb: 1\n",
+            ("a",),
+            b"a:\n  # one\n  # two\n  {header}\n  x\nb: 1\n",
+            id="lines",
+        ),
+        pytest.param(
+            b"a:\n\n  # note\n\n  x\nb: 1\n",
+            ("a",),
+            b"a:\n\n  # note\n\n  {header}\n  x\nb: 1\n",
+            id="blank-lines",
+        ),
+        pytest.param(
+            b"a: !t\n  # note\n  x\nb: 1\n",
+            ("a",),
+            b"a: !t\n  # note\n  {header}\n  x\nb: 1\n",
+            id="tag-on-key-line",
+        ),
+        pytest.param(
+            b"a: &n\n  # note\n  x\nb: *n\n",
+            ("a",),
+            b"a: &n\n  # note\n  {header}\n  x\nb: *n\n",
+            id="anchor-on-key-line",
+        ),
+        pytest.param(
+            b"s:\n-\n  # note\n  x\n- y\n",
+            ("s", 0),
+            b"s:\n# note\n- {header}\n  x\n- y\n",
+            id="item",
+        ),
+    ],
+)
+def test_a_block_style_keeps_the_comment_lines_above_the_value(
+    source, path, written, style
+):
+    """Comment lines between a key and its value stay through a block style."""
+    doc = load(source)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    node.style = style
+
+    header = b"|-" if style == "literal" else b">-"
+    assert doc.to_yaml() == written.replace(b"{header}", header)
+    assert yamlrocks.loads(doc.to_yaml(), option=RT).to_dict() == doc.to_dict()
+
+    node.style = "plain"
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("l1\nl2\n", id="str"),
+        pytest.param(
+            yamlrocks.YAMLRocksScalar("l1\nl2\n", style="literal"), id="literal"
+        ),
+    ],
+)
+def test_a_value_assigned_below_comment_lines_keeps_them(value):
+    """A value written below comment lines between it and its key keeps them."""
+    doc = load(b"a:\n  # note\n  x\nb: 1\n")
+    doc["a"] = value
+
+    assert b"  # note\n" in doc.to_yaml()
+    assert yamlrocks.loads(doc.to_yaml(), option=RT).to_dict() == doc.to_dict()
+
+
+def test_a_style_and_comment_edit_keep_the_comment_lines_above_the_value():
+    """A rebuilt value keeps the comment lines between it and its key."""
+    doc = load(b"a:\n  # note\n  x\nb: 1\n")
+    doc.node["a"].style = "double"
+    doc.node["a"].comment = "z"
+
+    assert doc.to_yaml() == b'a:\n  # note\n  "x" # z\nb: 1\n'
+
+
+def test_a_tag_and_style_keep_the_anchor_and_its_aliases():
+    """An anchored node keeps its anchor through a new tag and style."""
+    doc = load(b"a: &x 5\nb: *x\n")
+    doc.node["a"].tag = "!!str"
+    doc.node["a"].style = "double"
+
+    assert doc.to_yaml() == b'a: !!str &x "5"\nb: *x\n'
+    assert doc.to_dict() == {"a": "5", "b": "5"}
+
+
+@pytest.mark.parametrize("tag", ["!e!<x,y>", "!e!x,y", "!e!x]", "!e!x}", "!e!x y"])
+def test_a_named_handle_suffix_that_ends_the_tag_early_is_refused(tag):
+    """A suffix the scanner would cut short is refused, also behind `<`."""
+    source = b"%TAG !e! tag:e,2000:\n---\na: 1\nb: [a, 1]\n"
+    doc = load(source)
+    for node in (doc.node["a"], doc.node["b"][0]):
+        with pytest.raises(ValueError, match="invalid tag"):
+            node.tag = tag
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize("tag", ["!e!<x>", "!e![x", "!e!{x", "!e!>x", "!e!x%21"])
+def test_a_named_handle_suffix_the_scanner_reads_whole_is_taken(tag):
+    """A suffix the scanner reads as one tag is taken, in block and in flow."""
+    doc = load(b"%TAG !e! tag:e,2000:\n---\na: 1\nb: [a, 1]\n")
+    doc.node["a"].tag = tag
+    doc.node["b"][0].tag = tag
+
+    assert (doc.node["a"].tag, doc.node["b"][0].tag) == (tag, tag)
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("source", "name", "value"),
+    [
+        pytest.param(b"k: &k <<\nm:\n  *k : {a: 1}\n", "style", "single", id="quoted"),
+        pytest.param(
+            b"k: &k <<\nm:\n  *k : {a: 1}\n", "style", "double", id="double-quoted"
+        ),
+        pytest.param(
+            b"k: &k '<<'\nm:\n  *k : {a: 1}\n", "style", "plain", id="unquoted"
+        ),
+        pytest.param(b"k: &k <<\nm:\n  *k : {a: 1}\n", "tag", "!t", id="tagged"),
+        pytest.param(b"k: &k !t <<\nm:\n  *k : {a: 1}\n", "tag", None, id="untagged"),
+    ],
+)
+def test_an_anchored_merge_key_text_keeps_merging_as_it_did(source, name, value):
+    """A change that would make an anchored `<<` merge, or stop merging, under an alias is refused."""
+    doc = load(source)
+    with pytest.raises(ValueError, match="merges a mapping in"):
+        setattr(doc.node["k"], name, value)
+    assert doc.to_yaml() == source
+
+
+def test_a_merge_key_text_without_an_anchor_takes_another_style():
+    """A `<<` value nothing refers to is only a string, and takes quotes."""
+    doc = load(b"k: <<\n")
+    doc.node["k"].style = "single"
+    assert doc.to_yaml() == b"k: '<<'\n"
+    assert doc.to_dict() == {"k": "<<"}

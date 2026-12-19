@@ -51,7 +51,7 @@ pub fn replace_in_source(
         copied: 0,
         skipped_last: false,
         blank_lines_found: None,
-        anchor_due: None,
+        properties_due: Vec::new(),
     };
     for root in nodes {
         // A replaced root has no entry around it to be written in. One that
@@ -124,9 +124,21 @@ struct Splicer<'a> {
     /// there one after the other do not each read them again (see
     /// [`Splicer::blank_lines_below`]).
     blank_lines_found: Option<BlankLines>,
-    /// A new anchor to write over a range of the source, once the copy gets
-    /// there (see [`Splicer::copy_up_to`]).
-    anchor_due: Option<(Range<usize>, String)>,
+    /// New anchors and tags to write over ranges of the source, once the
+    /// copy gets there (see [`Splicer::copy_up_to`]). The last one is the
+    /// first in the source.
+    properties_due: Vec<PropertyEdit>,
+}
+
+/// A text to write over a range of the source: an anchor or a tag, new, in
+/// the place of the old one, or nothing in the place of a removed one.
+type PropertyEdit = (Range<usize>, String);
+
+/// Where the anchor and tag a node was loaded with are in the source.
+#[derive(Default)]
+struct PropertyTokens {
+    anchor: Option<Range<usize>>,
+    tag: Option<Range<usize>>,
 }
 
 /// Where an item of a flow sequence, one it was loaded with, is in the
@@ -244,13 +256,11 @@ impl Splicer<'_> {
                 }
                 // A new key or item is written by the collection it is in.
                 SourcePlace::Added => None,
-                SourcePlace::Retouched {
-                    text,
-                    comments,
-                    anchor,
-                } => crate::stack::guard(|| {
-                    self.write_retouched(node, text, comments, anchor.as_deref(), place, in_flow)
+                SourcePlace::Retouched { text, comments } => crate::stack::guard(|| {
+                    self.write_retouched(node, text, comments, place, in_flow)
                 }),
+                // Neither its text nor its comments are those of the source.
+                SourcePlace::Rewritten { .. } => None,
             };
         }
         self.visit_entries(node, in_flow)
@@ -1173,9 +1183,14 @@ impl Splicer<'_> {
 
         // The source holds the comments it was loaded with.
         let comments = match node.source_place.as_deref() {
-            Some(SourcePlace::Retouched {
-                comments: loaded, ..
-            }) => loaded,
+            Some(
+                SourcePlace::Retouched {
+                    comments: loaded, ..
+                }
+                | SourcePlace::Rewritten {
+                    comments: loaded, ..
+                },
+            ) => loaded,
             _ => &node.comments,
         };
         push_comment_texts(own, comments);
@@ -1184,7 +1199,7 @@ impl Splicer<'_> {
             // What it holds now was never in the source; what was there went.
             // A `#` in that text can be a comment the tree gave to another
             // node, which no longer says where its own text ended.
-            Some(SourcePlace::Replacing(text)) => {
+            Some(SourcePlace::Replacing(text) | SourcePlace::Rewritten { text, .. }) => {
                 let replaced = self.in_source(text.range.start)?..self.in_source(text.range.end)?;
                 if self.source.get(replaced.clone())?.contains('#') {
                     return None;
@@ -1314,16 +1329,15 @@ impl Splicer<'_> {
         }
     }
 
-    /// Write the comments and anchor of `node`, whose `text` is as it was
-    /// loaded, in the place of the `loaded` comments and `loaded_anchor` the
-    /// source still holds. Those that did not change stay as they are
-    /// written.
+    /// Write the comments, anchor and tag of `node`, whose `text` is as it
+    /// was loaded, in the place of the `loaded` comments and the anchor and
+    /// tag of `text`, which the source still holds. Those that did not change
+    /// stay as they are written.
     fn write_retouched(
         &mut self,
         node: &YamlNode,
         text: &ReplacedText,
         loaded: &Comments,
-        loaded_anchor: Option<&str>,
         place: Place<'_>,
         in_flow: bool,
     ) -> Option<()> {
@@ -1337,12 +1351,7 @@ impl Splicer<'_> {
         if (head_changed || inline_changed || foot_changed) && (in_flow || text.range.is_empty()) {
             return None;
         }
-        if node.anchor.as_deref() != loaded_anchor {
-            let edit = self.anchor_edit(node, text, loaded_anchor, place, in_flow)?;
-            // One of a collection around it goes first: it is further up.
-            self.write_anchor_due()?;
-            self.anchor_due = Some(edit);
-        }
+        self.schedule_property_edits(node, text, place, in_flow)?;
         // A block collection, and a value below a comment on the line of
         // its key (`key: # note`), have that comment on the line above them.
         let on_line_above = node.is_filled_block_collection() || loaded.inline_before_value;
@@ -1367,7 +1376,7 @@ impl Splicer<'_> {
         if foot_changed {
             self.write_foot(node, loaded, place)?;
         }
-        self.write_anchor_due()
+        self.write_properties_due()
     }
 
     /// Write the changes to `key`, which stays the key of its entry: a new
@@ -1474,8 +1483,7 @@ impl Splicer<'_> {
     fn write_key_comments(&mut self, key: &YamlNode, in_flow: bool) -> Option<()> {
         let Some(SourcePlace::Retouched {
             comments: loaded,
-            anchor,
-            ..
+            text,
         }) = key.source_place.as_deref()
         else {
             return None;
@@ -1484,7 +1492,8 @@ impl Splicer<'_> {
         if in_flow
             || comments.inline != loaded.inline
             || comments.foot != loaded.foot
-            || key.anchor != *anchor
+            || key.anchor != text.anchor
+            || key.tag != text.tag
         {
             return None;
         }
@@ -1755,84 +1764,131 @@ impl Splicer<'_> {
         }
     }
 
-    /// The text to write over a range of the source for the anchor of
-    /// `node` (whose `text` is as it was loaded) to take the place of the
-    /// `loaded` one: its new name over the old, nothing for none, or a new
-    /// one in front of its value, behind its tag as the emitter has it.
-    fn anchor_edit(
+    /// Have the anchor and tag of `node` written in the place of the ones its
+    /// `text` was loaded with, once the copy gets there. `None` when the
+    /// source has no safe place for them.
+    fn schedule_property_edits(
+        &mut self,
+        node: &YamlNode,
+        text: &ReplacedText,
+        place: Place<'_>,
+        in_flow: bool,
+    ) -> Option<()> {
+        let mut edits = self.property_edits(node, text, place, in_flow)?;
+        if edits.is_empty() {
+            return Some(());
+        }
+
+        // Those of a collection around it go first: they are further up.
+        self.write_properties_due()?;
+        edits.reverse();
+        self.properties_due = edits;
+        Some(())
+    }
+
+    /// The edits that write the anchor and tag of `node` (whose `text` is as
+    /// it was loaded) over the ones `text` was loaded with, in source order:
+    /// a new name or tag over the old, nothing for one that went, or a new
+    /// one next to the value. A new tag goes in front of the anchor and a new
+    /// anchor behind the tag, as the emitter writes them (`!t &a`).
+    fn property_edits(
         &self,
         node: &YamlNode,
         text: &ReplacedText,
-        loaded: Option<&str>,
         place: Place<'_>,
         in_flow: bool,
-    ) -> Option<(Range<usize>, String)> {
-        let source = self.source;
-        let content = self.in_source(text.range.start)?;
-        let new = node.anchor.as_deref().map(|name| format!("&{name}"));
-
-        // A value on the line of its introducer gets a new anchor right in
-        // front of it, where no other has to be found.
-        let block_collection = node.is_filled_block_collection();
-        if loaded.is_none() && !block_collection {
-            // An empty value has no place of its own on the line.
-            if text.range.is_empty() {
-                return None;
-            }
-            // A pair in a flow sequence (`[k: v]`, `[[k]: v]`) has no brace
-            // to put it in front of: it starts with its key, whose anchor it
-            // would be.
-            let collection = matches!(
-                node.kind,
-                YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
-            );
-            if collection && !source[content..].starts_with(['{', '[']) {
-                return None;
-            }
-            let starts_with_key = match &node.kind {
-                YamlNodeKind::Mapping(pairs) => pairs.first().is_some_and(|(key, _)| {
-                    self.in_source(key.span.offset)
-                        .is_none_or(|key_start| key_start <= content)
-                }),
-                _ => false,
-            };
-            if starts_with_key {
-                return None;
-            }
-
-            // A block value on a line below its introducer may sit in the
-            // column of its key or dash (`b:\n|\n x`), where a property is
-            // not allowed. In a flow collection, columns do not count.
-            let column = first_line_before(source, content).len();
-            match place {
-                Place::Value { column: key, .. } | Place::Item { column: key }
-                    if !in_flow && column <= key =>
-                {
-                    return None;
-                }
-                _ => {}
-            }
-
-            // A value right behind the colon of a flow key (`{a:[]}`) needs a
-            // blank in front of the anchor: `a:&new` would read as one plain
-            // key.
-            let separator = if source[..content].ends_with(':') {
-                " "
-            } else {
-                ""
-            };
-            return Some((content..content, format!("{separator}{} ", new?)));
+    ) -> Option<Vec<PropertyEdit>> {
+        let anchor_changed = node.anchor != text.anchor;
+        let tag_changed = node.tag.as_deref() != text.tag.as_deref();
+        if !anchor_changed && !tag_changed {
+            return Some(Vec::new());
         }
-        // In a flow collection, the anchor can follow a `[`, `{` or `,`.
-        if in_flow {
+
+        let content = self.in_source(text.range.start)?;
+        let tokens = self.property_tokens(node, text, place, in_flow, content)?;
+
+        // A value written as nothing at all keeps a property to stand for it
+        // in a flow collection (`[!t , a]`) or a document of its own: left
+        // with none, it would be no entry, or no document.
+        let bare = node.anchor.is_none() && node.tag.is_none();
+        if bare && text.range.is_empty() && (in_flow || matches!(place, Place::Root)) {
             return None;
         }
 
-        // Between the introducer and the value there are only its anchor and
-        // tag, and comments.
-        let introducer_end = self.introducer_end(node, place)?;
+        let mut edits = Vec::with_capacity(2);
+        let mut new_properties = Vec::with_capacity(2);
+        if tag_changed {
+            match (&tokens.tag, node.tag.as_deref()) {
+                (Some(token), Some(tag)) => edits.push((token.clone(), tag.to_owned())),
+                (Some(token), None) => edits.push(self.property_removal(token.clone())?),
+                // In front of the anchor the source keeps.
+                (None, Some(tag)) => match &tokens.anchor {
+                    Some(anchor) if node.anchor.is_some() => {
+                        edits.push((anchor.start..anchor.start, format!("{tag} ")));
+                    }
+                    _ => new_properties.push(tag.to_owned()),
+                },
+                (None, None) => {}
+            }
+        }
+        if anchor_changed {
+            let new = node.anchor.as_deref().map(|name| format!("&{name}"));
+            match (&tokens.anchor, new) {
+                (Some(token), Some(new)) => edits.push((token.clone(), new)),
+                (Some(token), None) => edits.push(self.property_removal(token.clone())?),
+                (None, Some(new)) => new_properties.push(new),
+                (None, None) => {}
+            }
+        }
+        if !new_properties.is_empty() {
+            edits.push(self.new_properties_edit(
+                node,
+                text,
+                &tokens,
+                &new_properties.join(" "),
+                place,
+                in_flow,
+            )?);
+        }
+
+        // A new text right at a place goes in front of the one replaced
+        // there, and no two may overlap.
+        edits.sort_by_key(|(range, _)| (range.start, !range.is_empty()));
+        let in_order = edits
+            .windows(2)
+            .all(|pair| pair[0].0.end <= pair[1].0.start);
+        in_order.then_some(edits)
+    }
+
+    /// Where the anchor and tag `text` was loaded with are written, in front
+    /// of its value at `content`. `None` when one of them is not found.
+    fn property_tokens(
+        &self,
+        node: &YamlNode,
+        text: &ReplacedText,
+        place: Place<'_>,
+        in_flow: bool,
+        content: usize,
+    ) -> Option<PropertyTokens> {
+        let anchor = text.anchor.as_deref().map(|name| format!("&{name}"));
+        let tag = text.tag.as_deref();
+        if anchor.is_none() && tag.is_none() {
+            return Some(PropertyTokens::default());
+        }
+
+        // In a block collection, only the anchor and tag, and comments, stand
+        // between the key's `:` or the dash and the value.
+        let introducer_end = match in_flow {
+            true => None,
+            false => self.introducer_end(node, place),
+        };
+        let Some(introducer_end) = introducer_end else {
+            return self.properties_in_front(content, anchor.as_deref(), tag);
+        };
+
+        let source = self.source;
         let between = source.get(introducer_end..content)?;
-        let mut properties = Vec::new();
+        let mut found = PropertyTokens::default();
         for (line_start, line) in lines_with_offsets(between, introducer_end) {
             let comment = match line.trim_start_matches([' ', '\t']) {
                 rest if rest.starts_with('#') => line.len() - rest.len(),
@@ -1844,50 +1900,262 @@ impl Splicer<'_> {
                     if !token.starts_with(['&', '!']) {
                         return None;
                     }
-                    properties.push(at..at + token.len());
+                    if anchor.as_deref() == Some(token) {
+                        found.anchor = Some(at..at + token.len());
+                    } else if tag == Some(token) {
+                        found.tag = Some(at..at + token.len());
+                    }
                 }
                 at += token.len() + 1;
             }
         }
 
-        let Some(loaded) = loaded else {
-            // A block collection starts on a line below: its anchor goes on
-            // the line of its introducer, behind its tag.
-            if !between.contains(['\n', '\r']) {
-                return None;
-            }
-            let at = properties.last().map_or(introducer_end, |token| token.end);
-            return Some((at..at, format!(" {}", new?)));
-        };
-
-        let old = format!("&{loaded}");
-        let token = properties
-            .into_iter()
-            .find(|token| source[token.clone()] == old)?;
-        if let Some(new) = new {
-            return Some((token, new));
-        }
-
-        // The blanks next to it go along: those behind it when more of the
-        // node follows on its line, those in front of it otherwise.
-        let behind = blanks_at(source, token.end);
-        let follows = first_line(&source[token.end + behind..]);
-        if !follows.is_empty() && !follows.starts_with('#') {
-            return Some((token.start..token.end + behind, String::new()));
-        }
-        let line = first_line_before(source, token.start);
-        let in_front = line.len() - line.trim_end_matches([' ', '\t']).len();
-        // Alone on its line, it would leave that line empty.
-        if in_front == line.len() {
-            return None;
-        }
-        Some((token.start - in_front..token.end, String::new()))
+        let complete =
+            found.anchor.is_some() == anchor.is_some() && found.tag.is_some() == tag.is_some();
+        complete.then_some(found)
     }
 
-    /// Write the anchor due, if any, over its range of the source. `None`
-    /// when the copy is past it already.
-    fn write_anchor_due(&mut self) -> Option<()> {
-        let Some((range, text)) = self.anchor_due.take() else {
+    /// Find `anchor` and `tag` (as written, `&a` and `!t`) right in front of
+    /// `content`, with only blanks and line breaks between them, in either
+    /// order: where a value has no `:` or dash in front of it, or is in a
+    /// flow collection.
+    fn properties_in_front(
+        &self,
+        content: usize,
+        anchor: Option<&str>,
+        tag: Option<&str>,
+    ) -> Option<PropertyTokens> {
+        let source = self.source;
+        let mut found = PropertyTokens::default();
+        let mut end = content;
+        loop {
+            let before = source[..end].trim_end_matches([' ', '\t', '\n', '\r']);
+            let (is_anchor, text) = match (anchor, tag) {
+                (Some(anchor), _) if found.anchor.is_none() && before.ends_with(anchor) => {
+                    (true, anchor)
+                }
+                (_, Some(tag)) if found.tag.is_none() && before.ends_with(tag) => (false, tag),
+                _ => break,
+            };
+            let start = before.len() - text.len();
+
+            // A property stands apart from what is in front of it, and on a
+            // line of its own above the value, it is not part of a comment.
+            let apart = source[..start].chars().next_back().is_none_or(|in_front| {
+                matches!(
+                    in_front,
+                    ' ' | '\t' | '\n' | '\r' | '[' | '{' | ',' | ':' | BYTE_ORDER_MARK
+                )
+            });
+            let in_comment = source[before.len()..end].contains(['\n', '\r'])
+                && first_line_before(source, start).contains('#');
+            if !apart || in_comment {
+                return None;
+            }
+
+            let token = Some(start..before.len());
+            if is_anchor {
+                found.anchor = token;
+            } else {
+                found.tag = token;
+            }
+            end = start;
+        }
+
+        let complete =
+            found.anchor.is_some() == anchor.is_some() && found.tag.is_some() == tag.is_some();
+        complete.then_some(found)
+    }
+
+    /// The edit that takes out the anchor or tag at `token`, with the blanks
+    /// next to it: those behind it when more of the node follows on its
+    /// line, those in front of it otherwise. Alone on its line, the line goes
+    /// with it. `None` when it opens a line that holds a comment after it,
+    /// which would be left as a line of its own.
+    ///
+    /// Only the characters right next to it are looked at, so taking out
+    /// many in one long line stays quick.
+    fn property_removal(&self, token: Range<usize>) -> Option<PropertyEdit> {
+        let source = self.source;
+        let behind = blanks_at(source, token.end);
+        let follows = source[token.end + behind..].chars().next();
+        if follows.is_some_and(|next| !matches!(next, '\n' | '\r' | '#')) {
+            // Only properties in front of it, the value can end up first on
+            // its line, where `---`, `...` and `%` read as stream syntax.
+            if only_properties_before(source, token.start)
+                && reads_as_stream_syntax(&source[token.end + behind..])
+            {
+                return None;
+            }
+            return Some((token.start..token.end + behind, String::new()));
+        }
+
+        let in_front = blanks_before(source, token.start);
+        let line_start = token.start - in_front;
+        let before = source[..line_start].chars().next_back();
+        let opens_line =
+            before.is_none_or(|before| matches!(before, '\n' | '\r' | BYTE_ORDER_MARK));
+        if !opens_line {
+            return Some((line_start..token.end, String::new()));
+        }
+        if follows == Some('#') {
+            return None;
+        }
+
+        // Alone on its line: the line goes, with the line break that ends it,
+        // or on the last line of the text, the one in front of it.
+        let line_end = token.end + behind;
+        let line_break = line_break_at(source, line_end).len();
+        if line_break > 0 {
+            return Some((line_start..line_end + line_break, String::new()));
+        }
+        let break_in_front = match before {
+            Some('\n') if source[..line_start].ends_with("\r\n") => 2,
+            Some('\n' | '\r') => 1,
+            _ => return None,
+        };
+        Some((line_start - break_in_front..line_end, String::new()))
+    }
+
+    /// The edit that writes `properties`, an anchor or tag or both that
+    /// `node` was not loaded with, next to its value (whose `text` is as it
+    /// was loaded): right in front of a value on the line of its introducer,
+    /// and for a block collection, which starts on a line below, on the line
+    /// of its introducer behind the properties it keeps.
+    fn new_properties_edit(
+        &self,
+        node: &YamlNode,
+        text: &ReplacedText,
+        tokens: &PropertyTokens,
+        properties: &str,
+        place: Place<'_>,
+        in_flow: bool,
+    ) -> Option<PropertyEdit> {
+        let source = self.source;
+        let content = self.in_source(text.range.start)?;
+        let loaded_end = [&tokens.anchor, &tokens.tag]
+            .into_iter()
+            .flatten()
+            .map(|token| token.end)
+            .max();
+
+        // Inside a flow collection, a new collection is written in flow,
+        // whatever style it holds.
+        let rewritten = matches!(
+            node.source_place.as_deref(),
+            Some(SourcePlace::Replacing(_))
+        );
+        if in_flow || !node.is_filled_block_collection() {
+            // An empty value has no place of its own on the line, but one it
+            // was loaded with a property for ends where that one does.
+            if text.range.is_empty() {
+                if loaded_end == Some(content) {
+                    return Some((content..content, format!(" {properties}")));
+                }
+                // One loaded with none goes right behind its key's `:` or its
+                // dash, where nothing but a comment follows.
+                if in_flow || loaded_end.is_some() {
+                    return None;
+                }
+                let introducer_end = self.introducer_end(node, place)?;
+                let blanks = blanks_at(source, introducer_end);
+                let after = &source[introducer_end + blanks..];
+                if after.starts_with('#') {
+                    return Some((introducer_end..introducer_end, format!(" {properties}")));
+                }
+                if !(after.is_empty() || after.starts_with(['\n', '\r'])) {
+                    return None;
+                }
+                // Into the blanks that end the line, if it has them and the
+                // value stays empty. A new value is written in front of them.
+                let (at, separator) = match blanks {
+                    0 => (introducer_end, " "),
+                    _ if rewritten => (introducer_end, " "),
+                    _ => (introducer_end + blanks, ""),
+                };
+                return Some((at..at, format!("{separator}{properties}")));
+            }
+
+            // A pair in a flow sequence (`[k: v]`, `[[k]: v]`) has no brace
+            // to put it in front of: it starts with its key, whose property
+            // it would be. A new collection is written with its brackets.
+            let collection = matches!(
+                node.kind,
+                YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
+            );
+            if collection && !rewritten && !source[content..].starts_with(['{', '[']) {
+                return None;
+            }
+            let starts_with_key = !rewritten
+                && match &node.kind {
+                    YamlNodeKind::Mapping(pairs) => pairs.first().is_some_and(|(key, _)| {
+                        self.in_source(key.span.offset)
+                            .is_none_or(|key_start| key_start <= content)
+                    }),
+                    _ => false,
+                };
+            if starts_with_key {
+                return None;
+            }
+
+            // A block value on a line below its introducer may sit in the
+            // column of its key or dash (`b:\n|\n x`), where a property is
+            // not allowed. In a flow collection, columns do not count, and
+            // the line in front of a value can be as long as the list.
+            if !in_flow {
+                let column = first_line_before(source, content).len();
+                if let Place::Value { column: key, .. } | Place::Item { column: key } = place {
+                    if column <= key {
+                        return None;
+                    }
+                }
+            }
+
+            // A value right behind the colon of a flow key (`{a:[]}`) needs a
+            // blank in front of the property: `a:&new` would read as one
+            // plain key.
+            let separator = if source[..content].ends_with(':') {
+                " "
+            } else {
+                ""
+            };
+            return Some((content..content, format!("{separator}{properties} ")));
+        }
+
+        // A block collection starts on a line below: its new properties go on
+        // the line of its introducer, behind the ones it keeps. The root of a
+        // document has none, so they go on a line of their own above it.
+        if matches!(place, Place::Root) {
+            if let Some(at) = loaded_end {
+                return Some((at..at, format!(" {properties}")));
+            }
+            let line_start = content - blanks_before(source, content);
+            let opens_line = source[..line_start]
+                .chars()
+                .next_back()
+                .is_none_or(|before| matches!(before, '\n' | '\r' | BYTE_ORDER_MARK));
+            return opens_line.then(|| (line_start..line_start, format!("{properties}\n")));
+        }
+        let introducer_end = self.introducer_end(node, place)?;
+        if !source.get(introducer_end..content)?.contains(['\n', '\r']) {
+            return None;
+        }
+        let at = loaded_end.unwrap_or(introducer_end);
+        Some((at..at, format!(" {properties}")))
+    }
+
+    /// Write the anchors and tags due over their ranges of the source.
+    /// `None` when the copy is past one of them already.
+    fn write_properties_due(&mut self) -> Option<()> {
+        while !self.properties_due.is_empty() {
+            self.write_property_due()?;
+        }
+        Some(())
+    }
+
+    /// Write the first anchor or tag due over its range of the source.
+    fn write_property_due(&mut self) -> Option<()> {
+        let Some((range, text)) = self.properties_due.pop() else {
             return Some(());
         };
         self.copy_up_to(range.start)?;
@@ -2020,13 +2288,13 @@ impl Splicer<'_> {
     ) -> Option<()> {
         let old = self.old_value(node, replaced, place, in_flow)?;
 
-        // Its body would have to be laid out for where it sits.
-        let is_block_scalar = matches!(
-            node.kind,
-            YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded)
-        );
-        if is_block_scalar && !in_flow {
-            return None;
+        // Its body is laid out for where it sits, by the emitter, from the
+        // key's `:` or the dash on.
+        if let YamlNodeKind::Scalar(text, ScalarStyle::Literal | ScalarStyle::Folded) = &node.kind {
+            if in_flow || !self.ends_block_scalar_alike(text, &old, place) {
+                return None;
+            }
+            return self.write_lines(node, replaced, &old, place);
         }
         if !in_flow && reads_on_behind_it(node) {
             return None;
@@ -2047,14 +2315,63 @@ impl Splicer<'_> {
             && emit::emit_inline_value(node, self.null_style, false, false).is_empty();
         if (needs_own_lines || empties_line) && !new_is_block {
             if let Some(column) = self.column_below_comments(&old, place) {
-                return self.write_below_comments(node, &old, column);
+                self.schedule_property_edits(node, replaced, place, in_flow)?;
+                self.write_below_comments(node, &old, column)?;
+                return self.write_properties_due();
             }
         }
         if new_is_block || needs_own_lines {
-            self.write_lines(node, &old, place)
+            // A block scalar at its end reads on through the blank lines below.
+            if let Some(text) = last_block_scalar_text(node) {
+                if !self.ends_block_scalar_alike(text, &old, place) {
+                    return None;
+                }
+            }
+
+            // Written from its key's `:` or its dash on, anchor and tag too.
+            self.write_lines(node, replaced, &old, place)
         } else {
-            self.write_inline(node, &old, place, in_flow)
+            // Its anchor and tag stay in front of it, unless they changed.
+            self.schedule_property_edits(node, replaced, place, in_flow)?;
+            self.write_inline(node, &old, place, in_flow)?;
+            self.write_properties_due()
         }
+    }
+
+    /// Whether a block scalar holding `text`, written over the lines of
+    /// `old`, ends where they do, and reads as `text`. Its last line break is
+    /// one of its own only where the line of `old` ends in one, as the last
+    /// line of a text may not. It reads on through the blank lines below it:
+    /// keeping its line breaks (`|+`), it takes them in, and a line of blanks
+    /// deeper than its body is a line of it in any case. So is the next line
+    /// with text on it, a comment too, where it is further in than the key or
+    /// the dash at `place`: where the body starts is the emitter's to pick.
+    fn ends_block_scalar_alike(&self, text: &str, old: &OldValue, place: Place<'_>) -> bool {
+        let source = self.source;
+        let line_end = old.range.end + first_line(&source[old.range.end..]).len();
+        let mut next_line = line_end + line_break_at(source, line_end).len();
+        if next_line == line_end {
+            return !text.ends_with('\n');
+        }
+
+        let body = text.trim_end_matches('\n');
+        let keeps = text.len() - body.len() >= 2 || body.is_empty() && !text.is_empty();
+        while next_line < source.len() {
+            let line = first_line(&source[next_line..]);
+            if !line.trim().is_empty() {
+                let column = match place {
+                    Place::Root => 0,
+                    Place::Value { column, .. } | Place::Item { column } => column,
+                };
+                let indentation = line.len() - line.trim_start_matches([' ', '\t']).len();
+                return indentation <= column;
+            }
+            if keeps || !line.is_empty() {
+                return false;
+            }
+            next_line += line.len() + line_break_at(source, next_line + line.len()).len();
+        }
+        true
     }
 
     /// Write `node` on the line of the old value, around which nothing
@@ -2201,7 +2518,13 @@ impl Splicer<'_> {
     /// Write `node` as the emitter lays out a whole entry, over the lines of
     /// the old value: from behind its `key:`, or from its dash, through the
     /// end of its last line.
-    fn write_lines(&mut self, node: &YamlNode, old: &OldValue, place: Place<'_>) -> Option<()> {
+    fn write_lines(
+        &mut self,
+        node: &YamlNode,
+        replaced: &ReplacedText,
+        old: &OldValue,
+        place: Place<'_>,
+    ) -> Option<()> {
         let source = self.source;
         let (start, column) = match place {
             Place::Root => return None,
@@ -2248,11 +2571,33 @@ impl Splicer<'_> {
             && node.is_filled_block_collection()
             && starts_line(source, old.range.start);
         if keeps_lines_between {
+            // The line of its key stays too, with the anchor and tag on it.
+            self.schedule_property_edits(node, replaced, place, false)?;
             entry.comments.head.clear();
             let text = emit::emit_mapping_value(&entry, self.null_style, self.layout(), column);
             let key_line_end = text.iter().position(|&byte| byte == b'\n')?;
             let first_entry = old.range.start - blanks_before(source, old.range.start);
             return self.write_over_lines(&text[key_line_end + 1..], first_entry, old.range.end);
+        }
+
+        // Comment lines between the key and the value are the source's alone:
+        // they stay, and so do the anchor and tag in front of the value. The
+        // value goes below them, where the old one starts.
+        let between = &source[start..old.range.start];
+        if matches!(place, Place::Value { .. })
+            && between[first_line(between).len()..].contains('#')
+        {
+            self.schedule_property_edits(node, replaced, place, false)?;
+            entry.anchor = None;
+            entry.tag = None;
+            entry.comments.head.clear();
+            if entry.comments.inline_before_value {
+                entry.comments.inline = None;
+                entry.comments.inline_before_value = false;
+            }
+            let text = emit::emit_mapping_value(&entry, self.null_style, self.layout(), column);
+            let header = text.iter().position(|&byte| byte != b' ')?;
+            return self.write_over_lines(&text[header..], old.range.start, old.range.end);
         }
 
         // A comment behind the `:` or the dash can also be one the tree gave
@@ -2440,15 +2785,16 @@ impl Splicer<'_> {
     /// Copy the source up to `offset`. `None` when that part was written
     /// already, so the changes are not in source order.
     fn copy_up_to(&mut self, offset: usize) -> Option<()> {
-        // An anchor due before `offset`, or right at it for a new one, is
-        // written on the way there.
-        if let Some((range, _)) = &self.anchor_due {
-            if range.start < offset || range.is_empty() && range.start == offset {
-                if offset < range.end {
-                    return None;
-                }
-                self.write_anchor_due()?;
+        // An anchor or tag due before `offset`, or right at it for a new one,
+        // is written on the way there.
+        while let Some((range, _)) = self.properties_due.last() {
+            if range.start > offset || range.start == offset && !range.is_empty() {
+                break;
             }
+            if offset < range.end {
+                return None;
+            }
+            self.write_property_due()?;
         }
 
         let text = self.source.get(self.copied..offset)?;
@@ -2538,6 +2884,52 @@ fn reads_on_behind_it(node: &YamlNode) -> bool {
                 return text.is_empty() || text.ends_with('\n');
             }
             _ => return false,
+        };
+    }
+}
+
+/// Whether nothing but anchors and tags, and blanks, stand in front of
+/// `offset` on its line.
+fn only_properties_before(source: &str, offset: usize) -> bool {
+    let line = first_line_before(source, offset);
+    let line = line.strip_prefix(BYTE_ORDER_MARK).unwrap_or(line);
+    line.split([' ', '\t'])
+        .all(|token| token.is_empty() || token.starts_with(['!', '&']))
+}
+
+/// Whether `text`, first on a line, reads as a document marker (`---`,
+/// `...`) or a directive (`%`) rather than as the start of a value.
+fn reads_as_stream_syntax(text: &str) -> bool {
+    if text.starts_with('%') {
+        return true;
+    }
+    let Some(rest) = text
+        .strip_prefix("---")
+        .or_else(|| text.strip_prefix("..."))
+    else {
+        return false;
+    };
+    rest.chars()
+        .next()
+        .is_none_or(|next| matches!(next, ' ' | '\t' | '\n' | '\r'))
+}
+
+/// The text of the scalar a block collection ends in, at any depth, when the
+/// emitter can write it as a block scalar. A plain text with a line break in
+/// it can come out as one too.
+fn last_block_scalar_text(node: &YamlNode) -> Option<&str> {
+    let mut last = node;
+    loop {
+        last = match &last.kind {
+            YamlNodeKind::Mapping(pairs) => &pairs.last()?.1,
+            YamlNodeKind::Sequence(items) => items.last()?,
+            YamlNodeKind::Scalar(text, ScalarStyle::Literal | ScalarStyle::Folded) => {
+                return Some(text);
+            }
+            YamlNodeKind::Scalar(text, ScalarStyle::Plain) if text.contains('\n') => {
+                return Some(text);
+            }
+            _ => return None,
         };
     }
 }

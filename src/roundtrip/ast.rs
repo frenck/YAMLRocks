@@ -116,16 +116,24 @@ pub enum SourcePlace {
     /// item, above the item after it. In a flow sequence it goes between
     /// the commas.
     Added,
-    /// A node still as it was loaded, with other comments or another anchor:
-    /// only those are written anew, in the place of the ones it was loaded
-    /// with.
+    /// A node still as it was loaded, with other comments, another anchor or
+    /// another tag: only those are written anew, in the place of the ones it
+    /// was loaded with. Its text holds the anchor and tag it was loaded with.
     Retouched {
         /// Its text as it was loaded.
         text: ReplacedText,
         /// The comments it was loaded with, which the source still holds.
         comments: Box<Comments>,
-        /// The anchor it was loaded with, which the source still holds.
-        anchor: Option<String>,
+    },
+    /// A loaded scalar with a new text, a new style, and other comments too.
+    /// The source holds neither, so it is written anew, as a node without a
+    /// place is. What it was loaded as is kept, so that setting both back
+    /// restores the source (see [`YamlNode::restore_if_unedited`]).
+    Rewritten {
+        /// Its text as it was loaded.
+        text: ReplacedText,
+        /// The comments it was loaded with.
+        comments: Box<Comments>,
     },
 }
 
@@ -137,7 +145,8 @@ impl SourcePlace {
         match self {
             Self::Replacing(text)
             | Self::WithoutEntries { text, .. }
-            | Self::Retouched { text, .. } => Some(text),
+            | Self::Retouched { text, .. }
+            | Self::Rewritten { text, .. } => Some(text),
             Self::Added => None,
         }
     }
@@ -229,11 +238,19 @@ fn position_among_removed(index: usize, removed: &[RemovedEntry]) -> usize {
 pub struct ReplacedText {
     /// The node, without its anchor and tag.
     pub range: Range<usize>,
+    /// The anchor written in front of it, which the source still holds when
+    /// the node has another one by now.
+    pub anchor: Option<String>,
+    /// The tag written in front of it, as for [`anchor`](Self::anchor).
+    pub tag: Option<NodeTag>,
     /// Whether it was a block mapping or sequence with entries.
     pub is_block_collection: bool,
     /// Whether it ended in a keep-chomped block scalar (`|+`), so the blank
     /// lines at its end were part of its value.
     pub keeps_line_breaks: bool,
+    /// The style it was written in, when it was a scalar that still holds
+    /// the text it was loaded with.
+    pub style: Option<ScalarStyle>,
 }
 
 /// Where a node came from, as far as telling it apart from the other keys of
@@ -421,8 +438,11 @@ impl YamlNode {
         // no longer be copied around it. Keeping the deleted entries would
         // only hold on to them.
         if !removed.iter().all(RemovedEntry::was_loaded) {
-            if let Some(SourcePlace::WithoutEntries { .. } | SourcePlace::Retouched { .. }) =
-                self.source_place.as_deref()
+            if let Some(
+                SourcePlace::WithoutEntries { .. }
+                | SourcePlace::Retouched { .. }
+                | SourcePlace::Rewritten { .. },
+            ) = self.source_place.as_deref()
             {
                 self.source_place = None;
             }
@@ -433,7 +453,7 @@ impl YamlNode {
             // A value an edit put here is written whole, whatever it lost.
             Some(SourcePlace::Replacing(_) | SourcePlace::Added) => return,
             // The comments it was loaded with go along with those entries.
-            Some(SourcePlace::Retouched { .. }) => {
+            Some(SourcePlace::Retouched { .. } | SourcePlace::Rewritten { .. }) => {
                 self.source_place = None;
                 return;
             }
@@ -500,6 +520,71 @@ impl YamlNode {
         }
     }
 
+    /// Take back the edits of this node once it is as it was loaded again:
+    /// its text in the style it was written in, under the anchor and the tag
+    /// and with the comments it was loaded with. A tag or a style set and set
+    /// back then leaves the document as it was read, byte for byte, even when
+    /// the edit in between had it rebuilt.
+    ///
+    /// Until then, it says what the source still holds of the node: only
+    /// its text differs ([`SourcePlace::Replacing`]), only its comments or
+    /// properties ([`SourcePlace::Retouched`]), or both
+    /// ([`SourcePlace::Rewritten`]).
+    pub fn restore_if_unedited(&mut self) {
+        // A node that took the place of another is new, whatever it holds.
+        if self.serial != 0 || self.source.is_some() {
+            return;
+        }
+        let Some(place) = self.source_place.take() else {
+            return;
+        };
+        self.source_place = self.settled_place(*place).map(Box::new);
+    }
+
+    /// What `place`, the record of this loaded node, becomes now an edit
+    /// changed its text, comments or properties. `None` once it is as loaded.
+    fn settled_place(&mut self, place: SourcePlace) -> Option<SourcePlace> {
+        // A `Replacing` place of a loaded node is only ever made with the
+        // comments it was loaded with: another comment makes it `Rewritten`.
+        let (text, loaded_comments) = match place {
+            SourcePlace::Retouched { text, comments }
+            | SourcePlace::Rewritten { text, comments } => (text, Some(comments)),
+            SourcePlace::Replacing(text) => (text, None),
+            other => return Some(other),
+        };
+
+        // The upgrade leaves out the style of a text it changed, which then
+        // never reads as loaded again.
+        let written_style = match &self.kind {
+            YamlNodeKind::Scalar(_, style) => Some(*style),
+            _ => None,
+        };
+        let same_text = text.style == written_style;
+        let comments_alike = loaded_comments
+            .as_ref()
+            .is_none_or(|loaded| self.comments.written_alike(loaded));
+        let properties_alike = text.anchor == self.anchor
+            && text.tag.as_ref().map(NodeTag::written) == self.tag.as_ref().map(NodeTag::written);
+        if same_text && comments_alike && properties_alike {
+            self.comments.modified = false;
+            return None;
+        }
+
+        Some(match (same_text, loaded_comments) {
+            (true, Some(comments)) => SourcePlace::Retouched { text, comments },
+            // Its text is back, under another anchor or tag: only those are
+            // written anew, and the text stays as the source has it.
+            (true, None) => SourcePlace::Retouched {
+                text,
+                comments: Box::new(self.comments.clone()),
+            },
+            (false, Some(comments)) if !comments_alike => SourcePlace::Rewritten { text, comments },
+            // Its comments are those of the source: its text, with its
+            // anchor and tag, is written over the one it was loaded with.
+            _ => SourcePlace::Replacing(text),
+        })
+    }
+
     /// The source text a value taking the place of this one is written over.
     /// `None` when there is none to point at: this node was changed or created
     /// by an edit, is the content of an include directive, or is a flow pair
@@ -514,9 +599,18 @@ impl YamlNode {
                 SourcePlace::Replacing(text) | SourcePlace::WithoutEntries { text, .. } => {
                     Some(text)
                 }
+                // Only its anchor or tag changed: the text keeps the ones it
+                // was loaded with, which the new value's are written over.
+                SourcePlace::Retouched { text, comments }
+                    if self.comments.written_alike(&comments) =>
+                {
+                    Some(text)
+                }
                 // The comment the new value takes over is no longer the one
                 // in the source, which a value written there would keep.
-                SourcePlace::Added | SourcePlace::Retouched { .. } => None,
+                SourcePlace::Added
+                | SourcePlace::Retouched { .. }
+                | SourcePlace::Rewritten { .. } => None,
             };
         }
         self.unedited_text()
@@ -542,8 +636,14 @@ impl YamlNode {
 
         Some(ReplacedText {
             range: self.span.offset..self.end_offset,
+            anchor: self.anchor.clone(),
+            tag: self.tag.clone(),
             is_block_collection: self.is_filled_block_collection(),
             keeps_line_breaks: self.ends_in_kept_line_breaks(),
+            style: match &self.kind {
+                YamlNodeKind::Scalar(_, style) => Some(*style),
+                _ => None,
+            },
         })
     }
 
@@ -913,6 +1013,18 @@ impl Comments {
         self.inline_before_value = inline_before_value;
         self.value_pad = value_pad;
         self.foot = foot;
+    }
+
+    /// Whether these comments are written as `other` are: the same lines
+    /// above the node, the same comment behind it, and the same below it.
+    pub fn written_alike(&self, other: &Comments) -> bool {
+        let same_head = self.head.len() == other.head.len()
+            && self
+                .head
+                .iter()
+                .zip(&other.head)
+                .all(|(a, b)| a.text == b.text && a.below_introducer == b.below_introducer);
+        same_head && self.inline == other.inline && self.foot == other.foot
     }
 
     /// The head comments written above this node's introducer (a sequence `-`).
@@ -1358,6 +1470,31 @@ impl IncludedDirectory {
         Some(position - added_before.count())
     }
 
+    /// The document of a file that holds the entry at `position` of
+    /// `content`, the directory's content. `None` where
+    /// [`file_position`](Self::file_position) has none.
+    pub fn member_document_at(
+        &self,
+        content: &YamlNode,
+        position: usize,
+    ) -> Option<&MemberDocument> {
+        self.document_holding(self.file_position(content, position)?)
+            .map(|(document, _)| document)
+    }
+
+    /// The document of a file that holds the entry at `position` among the
+    /// entries the files hold, and where the entry is among its own.
+    pub fn document_holding(&self, mut position: usize) -> Option<(&MemberDocument, usize)> {
+        for document in self.members.iter().flat_map(|member| &member.documents) {
+            let count = document.layout.entry_count();
+            if position < count {
+                return Some((document, position));
+            }
+            position -= count;
+        }
+        None
+    }
+
     /// Note that `count` entries were added to the directory's content. Until
     /// they are taken out again, no file holds them.
     pub fn note_entries_added(&mut self, count: usize) {
@@ -1691,8 +1828,11 @@ mod tests {
         );
         let text = ReplacedText {
             range: 0..16,
+            anchor: None,
+            tag: None,
             is_block_collection: true,
             keeps_line_breaks: false,
+            style: None,
         };
         let gone = RemovedEntry {
             position: 1,

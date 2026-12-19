@@ -73,7 +73,7 @@ pub(crate) mod test_event;
 mod tests;
 
 pub(crate) use rules::{nesting_too_deep, MAX_DEPTH};
-pub(crate) use tags::{expand_tag, TagHandles};
+pub(crate) use tags::{expand_tag, named_tag_handle, tag_directive_handle, TagHandles};
 
 use std::borrow::Cow;
 
@@ -81,8 +81,6 @@ use smallvec::SmallVec;
 
 use crate::resolver::Schema;
 use crate::scanner::{Comment, ScalarStyle, ScanError, Scanner, Span, Token, TokenKind};
-
-use tags::tag_directive_handle;
 
 /// How strictly to read the input. The default is spec-strict.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

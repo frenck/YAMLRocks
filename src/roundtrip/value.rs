@@ -4,12 +4,21 @@
 //! value for assignment back into a `YAMLRocksDocument`. The reads
 //! themselves are [`crate::roundtrip::read`].
 
+use std::collections::HashSet;
+
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use crate::ffi::{YAMLRocksMapping, YAMLRocksScalar, YAMLRocksSequence, YAMLRocksTag};
+use crate::include::ResolveTags;
+use crate::key_text::Reading;
+use crate::parser::TagHandles;
 use crate::resolver::{ResolvedValue, Schema};
 use crate::roundtrip::anchors::AnchorMap;
-use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
+use crate::roundtrip::ast::{NodeStyle, NodeTag, YamlNode, YamlNodeKind};
+use crate::roundtrip::key::KeyIdentity;
+use crate::roundtrip::restyle;
+use crate::scalar_key::KeyEquality;
 use crate::scanner::ScalarStyle;
 
 /// Whether a mapping key is a real YAML merge key (`<<`), as written or
@@ -72,16 +81,49 @@ pub(crate) fn alias_bomb_error(py: Python<'_>, span: crate::scanner::Span) -> Py
 const MAX_ASSIGN_DEPTH: u32 = 1000;
 
 /// How a document reads its scalars, and so how a freshly assigned scalar must
-/// be written to read back as the value it was given.
-#[derive(Debug, Clone, Copy)]
+/// be written to read back as the value it was given, and where it is written.
+#[derive(Clone, Default)]
 pub(crate) struct ScalarTarget {
     /// The document's quote preference: when a string must be quoted, double
     /// or single quotes, to match the style the document re-emits in.
     pub double_quotes: bool,
     /// The schema the document reads its scalars under.
     pub schema: Schema,
+    /// The schemas the value is read under: the document's, and that of the
+    /// file it is written in, read on its own. A tag must fit the value, and
+    /// two keys of a mapping must stay two, under each.
+    pub reading_schemas: [Schema; 2],
     /// Whether the document reads a plain timestamp as a `date`/`datetime`.
     pub resolve_timestamps: bool,
+    /// The `%TAG` handles of the file the value is written in, which the tag
+    /// of a value object (`YAMLRocksTag`, `YAMLRocksScalar`) resolves under.
+    pub tag_handles: TagHandles,
+    /// The tags the load options resolve, which a value object cannot carry.
+    pub resolve_tags: ResolveTags,
+    /// Whether the value is written inside a flow collection, where neither
+    /// a block scalar nor a block collection has a place.
+    pub in_flow: bool,
+}
+
+/// Where in the value being converted a node sits.
+#[derive(Clone, Copy)]
+struct Place {
+    depth: u32,
+    /// Inside a flow collection.
+    in_flow: bool,
+    /// The key of a mapping entry, which a value object must keep on one line.
+    in_key: bool,
+}
+
+impl Place {
+    /// The place of a child of the node at this place.
+    fn child(self, in_flow: bool, in_key: bool) -> Self {
+        Self {
+            depth: self.depth + 1,
+            in_flow,
+            in_key,
+        }
+    }
 }
 
 /// Build a fresh AST node from a plain Python value (for assignment) into a
@@ -92,38 +134,60 @@ pub(crate) struct ScalarTarget {
 ///
 /// Every node gets a serial of its own, so a path step can tell it apart from
 /// another assigned key in the same mapping.
+///
+/// A value object (`YAMLRocksScalar`, `YAMLRocksTag`, `YAMLRocksSequence`,
+/// `YAMLRocksMapping`) brings its tag and style along, by the rules `dumps`
+/// writes it by (see [`value_object_node`]).
 pub(crate) fn python_to_node(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
-    target: ScalarTarget,
+    target: &ScalarTarget,
 ) -> PyResult<YamlNode> {
-    python_to_node_depth(py, obj, target, 0)
+    let place = Place {
+        depth: 0,
+        in_flow: target.in_flow,
+        in_key: false,
+    };
+    python_to_node_depth(py, obj, target, place)
 }
 
-#[allow(clippy::only_used_in_recursion)]
+/// [`python_to_node`] for a mapping key, which a value object must keep on
+/// one line.
+pub(crate) fn python_to_key_node(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    target: &ScalarTarget,
+) -> PyResult<YamlNode> {
+    let place = Place {
+        depth: 0,
+        in_flow: target.in_flow,
+        in_key: true,
+    };
+    python_to_node_depth(py, obj, target, place)
+}
+
 fn python_to_node_depth(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
-    target: ScalarTarget,
-    depth: u32,
+    target: &ScalarTarget,
+    place: Place,
 ) -> PyResult<YamlNode> {
     // Grow the native stack on demand so assigning a deeply nested object
     // (bounded by `MAX_ASSIGN_DEPTH`) cannot overflow a small thread stack; the
     // recursion re-enters here per level. See [`crate::stack`].
-    crate::stack::guard(|| python_to_node_depth_inner(py, obj, target, depth))
+    crate::stack::guard(|| python_to_node_depth_inner(py, obj, target, place))
 }
 
-#[allow(clippy::only_used_in_recursion)]
 fn python_to_node_depth_inner(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
-    target: ScalarTarget,
-    depth: u32,
+    target: &ScalarTarget,
+    place: Place,
 ) -> PyResult<YamlNode> {
     use crate::scanner::Span;
     let span = Span::default();
 
-    if depth >= MAX_ASSIGN_DEPTH {
+    if place.depth >= MAX_ASSIGN_DEPTH {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "value is too deeply nested to assign (possible self-reference)",
         ));
@@ -155,30 +219,38 @@ fn python_to_node_depth_inner(
         return Ok(assigned_scalar(ResolvedValue::String(s), target));
     }
     if let Ok(list) = obj.cast::<PyList>() {
+        if place.in_key {
+            return Err(collection_key_error());
+        }
         // Snapshot the elements before converting any: conversion runs arbitrary
         // Python code (a value's `__float__`, `__str__`, ...), and if that mutates
         // the list, iterating it live could misbehave. Mirrors the fast path.
         let snapshot: Vec<Bound<'_, PyAny>> = list.iter().collect();
         let mut items = Vec::with_capacity(snapshot.len());
         for item in &snapshot {
-            items.push(python_to_node_depth(py, item, target, depth + 1)?);
+            let item_place = place.child(place.in_flow, false);
+            items.push(python_to_node_depth(py, item, target, item_place)?);
         }
         return Ok(YamlNode::new(YamlNodeKind::Sequence(items), span).with_fresh_serial());
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
+        if place.in_key {
+            return Err(collection_key_error());
+        }
         // Snapshot the entries before converting any: conversion runs arbitrary
         // Python code (a key/value's `__float__`, `__index__`, `__str__`, ...),
         // and if that mutates the dict, iterating it live panics ("dictionary
         // changed size during iteration"). Mirrors the fast path's `dict_to_pairs`.
         let snapshot: Vec<(Bound<'_, PyAny>, Bound<'_, PyAny>)> = dict.iter().collect();
-        let mut pairs = Vec::with_capacity(snapshot.len());
-        for (k, v) in &snapshot {
-            pairs.push((
-                python_to_node_depth(py, k, target, depth + 1)?,
-                python_to_node_depth(py, v, target, depth + 1)?,
-            ));
-        }
+        // Two keys of a `dict` never read as one, unless a value object
+        // spells one of them: `YAMLRocksScalar("x")` and `"x"` are two keys
+        // to Python, and the same one to YAML.
+        let spelled = snapshot.iter().any(|(key, _)| is_value_object(key));
+        let pairs = mapping_pairs(py, &snapshot, target, place, place.in_flow, spelled)?;
         return Ok(YamlNode::new(YamlNodeKind::Mapping(pairs), span).with_fresh_serial());
+    }
+    if let Some(node) = value_object_node(py, obj, target, place)? {
+        return Ok(node);
     }
     if let Some(error) = round_trip_object_error(obj) {
         return Err(error);
@@ -188,6 +260,313 @@ fn python_to_node_depth_inner(
     Err(pyo3::exceptions::PyTypeError::new_err(format!(
         "cannot convert {repr} to a YAML node"
     )))
+}
+
+/// Convert the entries of a mapping, the keys on one line, and inside a flow
+/// collection when `in_flow`. With `check_keys`, refuse two keys that read as
+/// one, which only a value object can spell.
+fn mapping_pairs(
+    py: Python<'_>,
+    entries: &[(Bound<'_, PyAny>, Bound<'_, PyAny>)],
+    target: &ScalarTarget,
+    place: Place,
+    in_flow: bool,
+    check_keys: bool,
+) -> PyResult<Vec<(YamlNode, YamlNode)>> {
+    let mut pairs = Vec::with_capacity(entries.len());
+    for (key, value) in entries {
+        pairs.push((
+            python_to_node_depth(py, key, target, place.child(in_flow, true))?,
+            python_to_node_depth(py, value, target, place.child(in_flow, false))?,
+        ));
+    }
+    if check_keys {
+        refuse_duplicate_keys(&pairs, target)?;
+    }
+    Ok(pairs)
+}
+
+/// Fail when two of the keys of `pairs` read as the same key in a document
+/// read the way `target` describes, or in the file it is written in, read on
+/// its own: the second would hide the first.
+fn refuse_duplicate_keys(pairs: &[(YamlNode, YamlNode)], target: &ScalarTarget) -> PyResult<()> {
+    let [document_schema, _] = target.reading_schemas;
+    for schema in target.reading_schemas {
+        let reading = Reading {
+            schema,
+            resolve_timestamps: target.resolve_timestamps,
+        };
+        let mut seen = HashSet::with_capacity(pairs.len());
+        for (key, _) in pairs {
+            let Some(identity) = KeyIdentity::read_as(key, reading, KeyEquality::Python) else {
+                continue;
+            };
+            if seen.insert(identity) {
+                continue;
+            }
+            if schema == document_schema {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "two keys of this mapping read as the same key",
+                ));
+            }
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "two keys of this mapping read as the same key in the file it is \
+                 written in, which reads on its own under YAML {}",
+                if schema.is_yaml_11() { "1.1" } else { "1.2" }
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `obj` is one of the value objects that bring a tag or a style
+/// along.
+fn is_value_object(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_instance_of::<YAMLRocksScalar>()
+        || obj.is_instance_of::<YAMLRocksTag>()
+        || obj.is_instance_of::<YAMLRocksSequence>()
+        || obj.is_instance_of::<YAMLRocksMapping>()
+}
+
+/// The node for a value object, or `None` for any other object.
+///
+/// It is built by the rules `dumps` writes the object by, so assigning one
+/// writes what dumping it would: the tag and style of a `YAMLRocksScalar`
+/// (`style="auto"` picks one, as for a plain `str`), the tag of a
+/// `YAMLRocksTag` on its converted value, the tag and layout of a
+/// `YAMLRocksSequence` or `YAMLRocksMapping`. On top of those rules, what
+/// would not read back as the object says where it is written is refused
+/// with a `ValueError`:
+///
+/// - a style the emitter would trade for another one there, like a block
+///   scalar or a block collection inside a flow collection, or a plain
+///   scalar holding a flow indicator there,
+/// - a collection as a mapping key, or a block scalar as one,
+/// - a tag that does not fit the value (`!!int` on `abc`), the merge key
+///   tag, or a tag the load options resolve (`!include` with
+///   `OPT_INCLUDES`),
+/// - two keys of one mapping that read as one,
+/// - a comment, which the node cursor sets where the value lands.
+///
+/// Kept out of line, so its locals stay out of the frames of the recursion
+/// through plain lists and dicts.
+#[inline(never)]
+fn value_object_node(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    target: &ScalarTarget,
+    place: Place,
+) -> PyResult<Option<YamlNode>> {
+    if let Ok(tagged) = obj.cast::<YAMLRocksTag>() {
+        let tagged = tagged.get();
+        crate::ffi::convert::validate_tag(&tagged.tag)?;
+        let mut node = python_to_node_depth(
+            py,
+            tagged.value.bind(py),
+            target,
+            place.child(place.in_flow, place.in_key),
+        )?;
+        if node.tag.is_some() {
+            return Err(crate::ffi::convert::nested_tag_error());
+        }
+        node.tag = Some(NodeTag::from(restyle::value_object_tag(
+            tagged.tag.clone(),
+            &target.tag_handles,
+        )));
+        settle_tag(&mut node, target)?;
+        return Ok(Some(node));
+    }
+
+    if let Ok(scalar) = obj.cast::<YAMLRocksScalar>() {
+        let scalar = scalar.get();
+        refuse_value_object_comments(
+            &scalar.comment,
+            &scalar.comment_before,
+            &scalar.comment_after,
+        )?;
+        let inline = place.in_flow || place.in_key;
+        let mut node = match (scalar.style, &scalar.tag) {
+            // Untagged and unstyled, it is the string it holds.
+            (None, None) => assigned_scalar(ResolvedValue::String(scalar.value.clone()), target),
+            (style, tag) => {
+                if let Some(style) = style {
+                    refuse_unwritable_style(&scalar.value, style, place)?;
+                }
+                let mut node = crate::ffi::scalar_node(
+                    scalar.value.clone(),
+                    style,
+                    tag.clone(),
+                    target.double_quotes,
+                    target.schema,
+                    inline,
+                )?
+                .with_fresh_serial();
+                node.synthetic = false;
+
+                // `dumps` leaves out a core tag the text reads as without it.
+                // Here it stays: it overrides the tag of the value it replaces,
+                // and it reads as itself whatever the document's schema, with
+                // timestamps on too.
+                let tag = match node.tag.take() {
+                    Some(written) => Some(written.written().to_owned()),
+                    None => crate::ffi::descriptor_tag(tag.clone())?,
+                };
+                node.tag = tag
+                    .map(|tag| NodeTag::from(restyle::value_object_tag(tag, &target.tag_handles)));
+                node
+            }
+        };
+        settle_tag(&mut node, target)?;
+        return Ok(Some(node));
+    }
+
+    if let Ok(sequence) = obj.cast::<YAMLRocksSequence>() {
+        let sequence = sequence.get();
+        refuse_value_object_comments(
+            &sequence.comment,
+            &sequence.comment_before,
+            &sequence.comment_after,
+        )?;
+        let in_flow = collection_in_flow(sequence.flow, place)?;
+        let tag = crate::ffi::descriptor_tag(sequence.tag.clone())?;
+        let values: Vec<Bound<'_, PyAny>> = sequence
+            .items
+            .bind(py)
+            .try_iter()?
+            .collect::<PyResult<_>>()?;
+        let mut items = Vec::with_capacity(values.len());
+        for value in &values {
+            items.push(python_to_node_depth(
+                py,
+                value,
+                target,
+                place.child(in_flow, false),
+            )?);
+        }
+        let node = collection_node(YamlNodeKind::Sequence(items), sequence.flow, tag, target)?;
+        return Ok(Some(node));
+    }
+
+    if let Ok(mapping) = obj.cast::<YAMLRocksMapping>() {
+        let mapping = mapping.get();
+        refuse_value_object_comments(
+            &mapping.comment,
+            &mapping.comment_before,
+            &mapping.comment_after,
+        )?;
+        let in_flow = collection_in_flow(mapping.flow, place)?;
+        let tag = crate::ffi::descriptor_tag(mapping.tag.clone())?;
+        let entries = mapping.entries(py)?;
+        let pairs = mapping_pairs(py, &entries, target, place, in_flow, true)?;
+        let node = collection_node(YamlNodeKind::Mapping(pairs), mapping.flow, tag, target)?;
+        return Ok(Some(node));
+    }
+
+    Ok(None)
+}
+
+/// Fail when a value object carries a comment. Where an assigned value lands
+/// decides where a comment around it is written, and the position keeps its
+/// own, so the node cursor sets one once the value is in.
+fn refuse_value_object_comments(
+    comment: &Option<String>,
+    comment_before: &Option<String>,
+    comment_after: &Option<String>,
+) -> PyResult<()> {
+    if comment.is_none() && comment_before.is_none() && comment_after.is_none() {
+        return Ok(());
+    }
+    Err(pyo3::exceptions::PyValueError::new_err(
+        "a value object assigned into a round-trip document cannot carry comments; \
+         assign it without them and set them through the node cursor",
+    ))
+}
+
+/// Fail when `text` cannot be written in `style` at `place`.
+fn refuse_unwritable_style(text: &str, style: ScalarStyle, place: Place) -> PyResult<()> {
+    let block = matches!(style, ScalarStyle::Literal | ScalarStyle::Folded);
+    let reason = if block && place.in_key {
+        Some("a block scalar cannot be a mapping key")
+    } else {
+        restyle::unwritable_in(text, style, place.in_flow)
+    };
+    match reason {
+        Some(reason) => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "a {} scalar cannot hold this value here: {reason}",
+            style.name()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The error for a collection as a key of a mapping a value object brings:
+/// a list or a dict as much as a `YAMLRocksSequence` or `YAMLRocksMapping`,
+/// also under a `YAMLRocksTag`. No check tells two such keys apart, and two
+/// pairs keyed `[1]` would be written, of which `to_dict()` keeps one.
+fn collection_key_error() -> PyErr {
+    pyo3::exceptions::PyValueError::new_err(
+        "a collection cannot be a mapping key of a round-trip document",
+    )
+}
+
+/// Whether the entries of a collection value object at `place`, laid out as
+/// `flow` asks, are inside a flow collection. A collection is never a key,
+/// and never a block one inside a flow collection.
+fn collection_in_flow(flow: Option<bool>, place: Place) -> PyResult<bool> {
+    if place.in_key {
+        return Err(collection_key_error());
+    }
+    if place.in_flow && flow == Some(false) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "a block collection cannot be written inside a flow collection",
+        ));
+    }
+    Ok(place.in_flow || flow == Some(true))
+}
+
+/// A collection node of `kind`, laid out as `flow` asks (the emitter's choice
+/// for `None`), under `tag`.
+fn collection_node(
+    kind: YamlNodeKind,
+    flow: Option<bool>,
+    tag: Option<String>,
+    target: &ScalarTarget,
+) -> PyResult<YamlNode> {
+    let mut node = YamlNode::new(kind, crate::scanner::Span::default()).with_fresh_serial();
+    if flow == Some(true) {
+        node.style = NodeStyle::Flow;
+    }
+    node.tag = tag.map(|tag| NodeTag::from(restyle::value_object_tag(tag, &target.tag_handles)));
+    settle_tag(&mut node, target)?;
+    Ok(node)
+}
+
+/// Resolve the tag of the converted value object `node` under the `%TAG`
+/// handles where it is written, and fail when that tag does not fit it (see
+/// [`restyle::tag_refusal`]). A null under a tag is no longer one the null
+/// style spells, but the tag alone, as a load of `key: !t` gives.
+fn settle_tag(node: &mut YamlNode, target: &ScalarTarget) -> PyResult<()> {
+    let Some(tag) = node.tag.take() else {
+        return Ok(());
+    };
+    let tag = NodeTag::resolving(tag.written().to_owned(), &target.tag_handles);
+    if let Some(reason) = restyle::tag_refusal(
+        node,
+        Some(&tag),
+        &target.reading_schemas,
+        target.resolve_tags,
+    ) {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "cannot write tag {} on this value: {reason}",
+            tag.written()
+        )));
+    }
+
+    node.tag = Some(tag);
+    if matches!(node.kind, YamlNodeKind::Null) {
+        node.synthetic = false;
+    }
+    Ok(())
 }
 
 /// The error for assigning a round-trip object, or `None` for anything else.
@@ -227,7 +606,7 @@ pub(crate) fn assigned_null() -> YamlNode {
 /// same value in a document read the way `target` describes: a number or
 /// boolean in its plain canonical spelling, and a string quoted where the
 /// document would otherwise read it as something else.
-pub(crate) fn assigned_scalar(value: ResolvedValue, target: ScalarTarget) -> YamlNode {
+pub(crate) fn assigned_scalar(value: ResolvedValue, target: &ScalarTarget) -> YamlNode {
     let (text, style) = match value {
         ResolvedValue::Null => return assigned_null(),
         ResolvedValue::Bool(b) => (
@@ -303,8 +682,9 @@ mod tests {
                 double_quotes: true,
                 schema: Schema::Yaml12,
                 resolve_timestamps,
+                ..ScalarTarget::default()
             };
-            match assigned_scalar(ResolvedValue::String("2024-01-02".to_owned()), target).kind {
+            match assigned_scalar(ResolvedValue::String("2024-01-02".to_owned()), &target).kind {
                 YamlNodeKind::Scalar(_, style) => Some(style),
                 _ => None,
             }

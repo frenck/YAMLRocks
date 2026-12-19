@@ -53,16 +53,16 @@ const MAX_REPRESENT_DEPTH: u32 = 1000;
 /// value and then honored.
 #[pyclass(name = "YAMLRocksScalar", module = "yamlrocks", frozen)]
 pub struct YAMLRocksScalar {
-    value: String,
-    tag: Option<String>,
+    pub(crate) value: String,
+    pub(crate) tag: Option<String>,
     /// The chosen style, or `None` for `"auto"` (let the emitter decide).
-    style: Option<ScalarStyle>,
+    pub(crate) style: Option<ScalarStyle>,
     #[pyo3(get)]
-    comment: Option<String>,
+    pub(crate) comment: Option<String>,
     #[pyo3(get)]
-    comment_before: Option<String>,
+    pub(crate) comment_before: Option<String>,
     #[pyo3(get)]
-    comment_after: Option<String>,
+    pub(crate) comment_after: Option<String>,
 }
 
 #[pymethods]
@@ -135,15 +135,15 @@ fn snapshot_iterable(py: Python<'_>, iterable: Py<PyAny>) -> PyResult<Py<PyAny>>
 /// through `represent`), an optional tag, and an optional flow override.
 #[pyclass(name = "YAMLRocksSequence", module = "yamlrocks", frozen)]
 pub struct YAMLRocksSequence {
-    items: Py<PyAny>,
-    tag: Option<String>,
-    flow: Option<bool>,
+    pub(crate) items: Py<PyAny>,
+    pub(crate) tag: Option<String>,
+    pub(crate) flow: Option<bool>,
     #[pyo3(get)]
-    comment: Option<String>,
+    pub(crate) comment: Option<String>,
     #[pyo3(get)]
-    comment_before: Option<String>,
+    pub(crate) comment_before: Option<String>,
     #[pyo3(get)]
-    comment_after: Option<String>,
+    pub(crate) comment_after: Option<String>,
 }
 
 #[pymethods]
@@ -196,15 +196,15 @@ impl YAMLRocksSequence {
 /// re-dispatched through `represent`), an optional tag, and a flow override.
 #[pyclass(name = "YAMLRocksMapping", module = "yamlrocks", frozen)]
 pub struct YAMLRocksMapping {
-    pairs: Py<PyAny>,
-    tag: Option<String>,
-    flow: Option<bool>,
+    pub(crate) pairs: Py<PyAny>,
+    pub(crate) tag: Option<String>,
+    pub(crate) flow: Option<bool>,
     #[pyo3(get)]
-    comment: Option<String>,
+    pub(crate) comment: Option<String>,
     #[pyo3(get)]
-    comment_before: Option<String>,
+    pub(crate) comment_before: Option<String>,
     #[pyo3(get)]
-    comment_after: Option<String>,
+    pub(crate) comment_after: Option<String>,
 }
 
 #[pymethods]
@@ -250,6 +250,34 @@ impl YAMLRocksMapping {
     /// instead of leaking.
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         visit.call(&self.pairs)
+    }
+}
+
+impl YAMLRocksMapping {
+    /// The `(key, value)` pairs, each checked to be a tuple of two.
+    pub(crate) fn entries<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
+        let mut entries = Vec::new();
+        for pair in self.pairs.bind(py).try_iter()? {
+            let pair = pair?;
+            // Each pair must be a 2-tuple, as the type advertises. Accepting
+            // any 2-item sequence would let a longer tuple silently drop
+            // items, or a 2-character string be read as `(key, value)`.
+            let pair = pair.cast_into::<PyTuple>().map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "a YAMLRocksMapping pair must be a (key, value) tuple",
+                )
+            })?;
+            if pair.len() != 2 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "a YAMLRocksMapping pair must be a (key, value) tuple of exactly two items",
+                ));
+            }
+            entries.push((pair.get_item(0)?, pair.get_item(1)?));
+        }
+        Ok(entries)
     }
 }
 
@@ -372,7 +400,7 @@ fn push_children<'a>(node: &'a YamlNode, pending: &mut Vec<&'a YamlNode>) {
 /// Map a style name to a [`ScalarStyle`], or `None` for `"auto"` (and the
 /// unset default). Any other name is a `ValueError`, so a typo fails loudly
 /// rather than silently emitting the wrong style.
-fn parse_style(style: Option<&str>) -> PyResult<Option<ScalarStyle>> {
+pub(crate) fn parse_style(style: Option<&str>) -> PyResult<Option<ScalarStyle>> {
     Ok(match style {
         None | Some("auto") => None,
         Some("plain") => Some(ScalarStyle::Plain),
@@ -781,24 +809,7 @@ impl Lower<'_, '_, '_> {
         }
         if let Ok(map) = described.cast::<YAMLRocksMapping>() {
             let map = map.get();
-            let mut entries: Vec<(Bound<'_, PyAny>, Bound<'_, PyAny>)> = Vec::new();
-            for pair in map.pairs.bind(self.py).try_iter()? {
-                let pair = pair?;
-                // Each pair must be a 2-tuple, as the type advertises. Accepting
-                // any 2-item sequence would let a longer tuple silently drop
-                // items, or a 2-character string be read as `(key, value)`.
-                let pair = pair.cast_into::<PyTuple>().map_err(|_| {
-                    pyo3::exceptions::PyValueError::new_err(
-                        "a YAMLRocksMapping pair must be a (key, value) tuple",
-                    )
-                })?;
-                if pair.len() != 2 {
-                    return Err(pyo3::exceptions::PyValueError::new_err(
-                        "a YAMLRocksMapping pair must be a (key, value) tuple of exactly two items",
-                    ));
-                }
-                entries.push((pair.get_item(0)?, pair.get_item(1)?));
-            }
+            let entries = map.entries(self.py)?;
             let node =
                 self.mapping_node(entries, depth, map.tag.clone(), map.flow, in_flow, in_key)?;
             return with_comments(
@@ -1334,7 +1345,7 @@ fn node_style(flow: bool) -> NodeStyle {
 ///   the document ([`plain_lossiness`]). Content that merely re-reads as another
 ///   *type* (`"true"`, `"1.5"`) stays allowed — that type change is the
 ///   documented use of an explicit plain style.
-fn style_lossiness(value: &str, style: ScalarStyle) -> Option<&'static str> {
+pub(crate) fn style_lossiness(value: &str, style: ScalarStyle) -> Option<&'static str> {
     match style {
         ScalarStyle::DoubleQuoted => None,
         ScalarStyle::Plain => plain_lossiness(value),
@@ -1456,7 +1467,7 @@ fn flow_safe_style(style: ScalarStyle, inline: bool) -> ScalarStyle {
 /// A block scalar style inside a flow collection, or on a mapping key, is
 /// downgraded to a quoted style (`inline`), since block scalars are invalid in
 /// those positions.
-fn scalar_node(
+pub(crate) fn scalar_node(
     value: String,
     style: Option<ScalarStyle>,
     tag: Option<String>,
@@ -1543,7 +1554,7 @@ enum StdKind {
 /// Normalize a descriptor tag and validate it with the emit-side tag rules.
 /// Only descriptor tags are normalized: the shared `YAMLRocksTag`/`serializers`
 /// channel keeps plain-`dumps` validation as written ([`Lower::tagged_node`]).
-fn descriptor_tag(tag: Option<String>) -> PyResult<Option<String>> {
+pub(crate) fn descriptor_tag(tag: Option<String>) -> PyResult<Option<String>> {
     let tag = tag.map(normalize_tag);
     if let Some(tag) = &tag {
         validate_tag(tag)?;

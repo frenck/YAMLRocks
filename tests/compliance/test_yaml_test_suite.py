@@ -563,6 +563,78 @@ def test_valid_case_survives_an_inserted_key(case_id, newline):
             assert edits.line_breaks_in(output) <= edits.line_breaks_in(inp), message
 
 
+#: What each scalar of a case gets: a tag set, a tag taken away, and each
+#: style. An edit a node cannot take is refused, and leaves the case as it was.
+RESTYLES: list[tuple[str, Any]] = [
+    ("tag", "!t"),
+    ("tag", None),
+    ("tag", "!!str"),
+    *(
+        ("style", style)
+        for style in ("plain", "single", "double", "literal", "folded", "auto")
+    ),
+]
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n", b"\r"], ids=["lf", "crlf", "cr"])
+@pytest.mark.parametrize("case_id", VALID_IDS)
+def test_valid_case_survives_a_new_tag_or_style(case_id, newline):
+    """A tag or style set on any scalar reads back as itself, as the tree renders it.
+
+    The edit is written into a copy of the source, so each odd layout in the
+    suite is a place where a tag or a new text could end up next to something
+    that reads it otherwise. In `\r\n` or `\r` it is written in those as well.
+    """
+    inp = case_bytes(case_id)
+    if newline != b"\n":
+        if b"\r" in inp:
+            pytest.skip("the case has carriage returns of its own")
+        inp = inp.replace(b"\n", newline)
+        try:
+            edits.load(inp)
+        except yamlrocks.YAMLRocksDecodeError:
+            pytest.skip("the case does not read with these line endings")
+
+    def load() -> list[yamlrocks.YAMLRocksDocument]:
+        """The stream as one document, and each of its documents on its own."""
+        option = yamlrocks.OPT_ROUND_TRIP
+        return [
+            yamlrocks.loads(inp, option=option),
+            *yamlrocks.loads_all(inp, option=option),
+        ]
+
+    places = [
+        (at, path)
+        for at, doc in enumerate(load())
+        for path, _ in doc.walk()
+        if edits.node_at(doc, path).style not in ("block", "flow", "alias")
+    ]
+    for (at, path), (what, value) in itertools.product(places, RESTYLES):
+        doc = load()[at]
+        before = doc.to_yaml()
+        node = edits.node_at(doc, path)
+        try:
+            setattr(node, what, value)
+        except (ValueError, TypeError):
+            assert doc.to_yaml() == before, f"{case_id}: refused {what} changed {path}"
+            continue
+
+        output, from_tree = doc.to_yaml(), reemit.emit_from_tree(doc)
+        message = f"{case_id}: {what} {value!r} at {path} wrote {output!r}"
+        assert reemit.data_of(output) == reemit.data_of(from_tree), message
+        # A stream reads as its documents with content, and the empty ones
+        # read as nothing.
+        if repr(doc) == "YAMLRocksDocument(documents=1)":
+            assert yamlrocks.loads(output) == doc.to_dict(), message
+        else:
+            written = [data for data in yamlrocks.loads_all(output) if data is not None]
+            assert written == doc.to_dict(), message
+        if value != "auto":
+            assert getattr(edits.node_at(doc, path), what) == value, message
+        if len(edits.line_breaks_in(inp)) == 1:
+            assert edits.line_breaks_in(output) <= edits.line_breaks_in(inp), message
+
+
 @pytest.mark.parametrize("newline", [b"\r\n", b"\r"], ids=["crlf", "cr"])
 @pytest.mark.parametrize("case_id", VALID_IDS)
 def test_valid_case_keeps_its_line_endings_through_each_edit(case_id, newline):

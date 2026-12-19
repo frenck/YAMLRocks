@@ -760,6 +760,59 @@ A `YAMLRocksDocumentView` exposes the same cursor through its own `.node`, so
 `doc["server"].node["port"]` and `doc.node["server"]["port"]` reach the same
 node.
 
+### Changing a tag or a style
+
+`tag` and `style` are writable too. A new tag goes into the source in front of
+the value, and the data follows it: `!!str` on `2.0` makes it the string
+`"2.0"`. A new style rewrites only the scalar's text. Set `tag` to `None` to
+remove it, and `style` to `"auto"` to let the emitter pick:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"version: 2.0\nport: 8080  # the http port\nmotd: Welcome\n",
+    option=yamlrocks.OPT_ROUND_TRIP,
+)
+
+doc.node["version"].tag = "!!str"
+doc.node["motd"].style = "double"
+doc["version"]  # '2.0'
+
+print(doc.to_yaml().decode())
+# version: !!str 2.0
+# port: 8080  # the http port
+# motd: "Welcome"
+```
+
+A change that would not read back as the same value is refused with
+`ValueError`, and the document stays as it was: `!!bool` on `8080`, `plain` on
+the string `"5"` (it would read as a number), `single` on a text with a line
+break, or a block style inside a flow collection. In an included file that
+reads under another YAML version on its own, the change has to read back the
+same both ways. A style only applies to a scalar, so setting one on a mapping,
+a sequence, or an alias raises `TypeError`. Setting the old tag or style back
+writes the source exactly as it was, also after a comment changed in between.
+
+An empty value reads its style as `"null"`. Setting `"null"` on a tagged empty
+text writes it as no text again: `key: !!str ""` goes back to `key: !!str`.
+
+To put a new value in with its own tag or style, assign a
+[`YAMLRocksScalar`](/reference/api/#yamlrocksscalar),
+[`YAMLRocksTag`](/reference/api/#yamlrockstag), or a sequence or mapping
+descriptor. They work with item assignment, `append`, `insert`, and `extend`
+alike, and keep the comment that was there:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(b"port: 8080  # the http port\n", option=yamlrocks.OPT_ROUND_TRIP)
+doc["port"] = yamlrocks.YAMLRocksScalar("8443", style="single")
+
+doc.to_yaml()
+# b"port: '8443'  # the http port\n"
+```
+
 ## Anchors and aliases
 
 Round-trip mode keeps `&anchor` definitions and `*alias` references intact, and

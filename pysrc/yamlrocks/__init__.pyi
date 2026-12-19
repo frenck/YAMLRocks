@@ -227,6 +227,7 @@ class YAMLRocksNode:
     comment_before: str | None
     comment_after: str | None
     anchor: str | None
+    tag: str | None
     @property
     def line(self) -> int: ...
     @property
@@ -240,8 +241,8 @@ class YAMLRocksNode:
     def file(self) -> str | None: ...
     @property
     def style(self) -> str: ...
-    @property
-    def tag(self) -> str | None: ...
+    @style.setter
+    def style(self, value: _NodeStyle) -> None: ...
     @property
     def source_tag(self) -> str | None: ...
     @property
@@ -501,6 +502,8 @@ class YAMLRocksTag:
 
 # Node descriptors returned by a ``dumps(represent=...)`` callback.
 _Style = Literal["auto", "plain", "single", "double", "literal", "folded"]
+# A node can also go back to an empty value, which a value object never is.
+_NodeStyle = Literal["auto", "plain", "single", "double", "literal", "folded", "null"]
 
 class YAMLRocksScalar:
     @property

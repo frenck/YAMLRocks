@@ -4377,6 +4377,126 @@ def test_a_value_assigned_into_a_directory_goes_by_its_files_handles(
     assert yamlrocks.load(tmp_path / "root.yaml", option=RT_INC).to_dict() == expected
 
 
+@pytest.mark.parametrize(
+    ("member", "key", "option"),
+    [
+        pytest.param("k: 1\n", yamlrocks.YAMLRocksScalar("k"), 0, id="value-object"),
+        pytest.param(
+            "k: 1\n", yamlrocks.YAMLRocksScalar("k", style="double"), 0, id="quoted"
+        ),
+        pytest.param(
+            "1: 1\n", yamlrocks.YAMLRocksScalar("1", style="plain"), 0, id="plain-int"
+        ),
+        pytest.param(
+            "~: 1\n",
+            yamlrocks.YAMLRocksScalar("null", style="plain"),
+            0,
+            id="plain-null",
+        ),
+        pytest.param(
+            "true: 1\n",
+            yamlrocks.YAMLRocksScalar("yes", style="plain"),
+            yamlrocks.OPT_YAML_1_1,
+            id="yaml-1.1-bool",
+        ),
+        pytest.param(
+            "'<<': 1\n",
+            yamlrocks.YAMLRocksScalar("<<", style="plain"),
+            0,
+            id="merge-text",
+        ),
+        pytest.param("1: 1\n", 1.0, 0, id="float-over-int"),
+        pytest.param("yes: 1\n", True, yamlrocks.OPT_YAML_1_1, id="bool-over-yes"),
+    ],
+)
+def test_a_key_that_reads_as_a_members_key_takes_that_members_handles(
+    tmp_path, member, key, option
+):
+    """A key matched only as it reads in the file is written under that file's %TAG."""
+    files = {
+        "root.yaml": "all: !include_dir_merge_named d\n",
+        "d/one.yaml": REDEFINED_MEMBER + member + "z: 2\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC | option)
+    doc["all"][key] = yamlrocks.YAMLRocksScalar("5", tag="!!int", style="plain")
+    expected = doc.to_dict()
+
+    assert doc.save()
+    written = _read_files(tmp_path, files)["d/one.yaml"]
+    assert (
+        written
+        == REDEFINED_MEMBER
+        + member.replace("1\n", "!<tag:yaml.org,2002:int> 5\n")
+        + "z: 2\n"
+    )
+    assert (
+        yamlrocks.load(tmp_path / "root.yaml", option=RT_INC | option).to_dict()
+        == expected
+    )
+
+
+class _NeverEqual(str):
+    """A string that is equal to nothing, so a lookup of it never matches."""
+
+    __hash__ = str.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        """Say no to everything, itself included."""
+        return False
+
+
+def test_a_never_equal_key_that_reads_as_a_members_key_takes_its_handles(tmp_path):
+    """A `str` subclass Python never matches still lands on the member's key, under its %TAG."""
+    files = {
+        "root.yaml": "all: !include_dir_merge_named d\n",
+        "d/one.yaml": REDEFINED_MEMBER + "k: 1\nz: 2\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["all"][_NeverEqual("k")] = yamlrocks.YAMLRocksScalar(
+        "5", tag="!!int", style="plain"
+    )
+    expected = doc.to_dict()
+
+    assert doc.save()
+    assert _read_files(tmp_path, files)["d/one.yaml"] == (
+        REDEFINED_MEMBER + "k: !<tag:yaml.org,2002:int> 5\nz: 2\n"
+    )
+    assert yamlrocks.load(tmp_path / "root.yaml", option=RT_INC).to_dict() == expected
+
+
+@pytest.mark.parametrize("redefined", ["d/one.yaml", "d/two.yaml"])
+def test_a_key_two_merged_members_hold_is_written_in_the_last(tmp_path, redefined):
+    """The member whose value a merged directory reads is the one written, under its own %TAG."""
+    files = {
+        "root.yaml": "all: !include_dir_merge_named d\n",
+        "d/one.yaml": "k: 1\n",
+        "d/two.yaml": "k: 2\n",
+    }
+    files[redefined] = REDEFINED_MEMBER + files[redefined]
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["all"][yamlrocks.YAMLRocksScalar("k")] = yamlrocks.YAMLRocksScalar(
+        "5", tag="!!int", style="plain"
+    )
+    expected = doc.to_dict()
+
+    assert doc.save()
+    written = _read_files(tmp_path, files)
+    assert written["d/one.yaml"] == files["d/one.yaml"]
+    assert written["d/two.yaml"].endswith(
+        "k: !<tag:yaml.org,2002:int> 5\n"
+        if redefined == "d/two.yaml"
+        else "k: !!int 5\n"
+    )
+    assert (
+        yamlrocks.load(tmp_path / "root.yaml", option=RT_INC).to_dict()
+        == expected
+        == {"all": {"k": 5}}
+    )
+
+
 def test_a_block_scalar_assigned_to_a_key_of_a_merged_flow_member(tmp_path):
     """A key of a `_merge_named` file written as a flow mapping takes no block scalar."""
     files = {
@@ -4437,3 +4557,93 @@ def test_a_block_style_in_a_merged_member_that_includes_a_flow_root(tmp_path):
 
     with pytest.raises(ValueError, match="inside a flow collection"):
         doc.node["all"]["k"].style = "literal"
+
+
+YES_TWICE = yamlrocks.YAMLRocksMapping(
+    [
+        (yamlrocks.YAMLRocksScalar("yes", style="plain"), 1),
+        (yamlrocks.YAMLRocksScalar("yes", style="double"), 2),
+    ]
+)
+
+
+@pytest.mark.parametrize(
+    ("root", "member", "option"),
+    [
+        pytest.param(
+            "%YAML 1.1\n---\nm: !include m.yaml\n", "a: 1\n", 0, id="1.1-root"
+        ),
+        pytest.param(
+            "m: !include m.yaml\n",
+            "%YAML 1.2\n---\na: 1\n",
+            yamlrocks.OPT_YAML_1_1,
+            id="1.1-options",
+        ),
+        pytest.param(
+            "m: !include m.yaml\n", "%YAML 1.1\n---\na: 1\n", 0, id="1.1-member"
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "value", [YES_TWICE, {"n": YES_TWICE}], ids=["mapping", "nested-mapping"]
+)
+def test_a_mapping_whose_keys_read_as_one_in_either_schema_is_refused(
+    tmp_path, root, member, option, value
+):
+    """Keys that are two under one YAML version and one under the other are refused."""
+    _write_files(tmp_path, {"root.yaml": root, "m.yaml": member})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC | option)
+
+    with pytest.raises(ValueError, match="read as the same key"):
+        doc["m"]["x"] = value
+    assert doc.save() == []
+
+
+@pytest.mark.parametrize(
+    ("edit"),
+    [
+        pytest.param(
+            lambda mapping: mapping.__setitem__(
+                yamlrocks.YAMLRocksScalar("yes", style="double"), 2
+            ),
+            id="assigned",
+        ),
+        pytest.param(lambda mapping: mapping.__setitem__("yes", 2), id="assigned-str"),
+        pytest.param(
+            lambda mapping: mapping.insert(
+                yamlrocks.YAMLRocksScalar("yes", style="double"), 2, before="b"
+            ),
+            id="inserted",
+        ),
+    ],
+)
+def test_a_key_the_included_file_alone_reads_as_one_it_has_is_refused(tmp_path, edit):
+    """A key new to a 1.1 document but present in the 1.2 file it lands in is refused."""
+    files = {
+        "root.yaml": "%YAML 1.1\n---\nm: !include m.yaml\n",
+        "m.yaml": "yes: 1\nb: 2\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    with pytest.raises(ValueError, match=r"reads on its own under YAML 1\.2"):
+        edit(doc["m"])
+    assert doc.to_dict() == {"m": {True: 1, "b": 2}}
+    assert doc.save() == []
+
+
+def test_a_key_that_is_new_under_both_schemas_is_still_added(tmp_path):
+    """A 1.1 file holding a bool `yes` takes a string `"yes"` beside it."""
+    files = {
+        "root.yaml": "%YAML 1.1\n---\nm: !include m.yaml\n",
+        "m.yaml": "%YAML 1.1\n---\nyes: 1\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["m"][yamlrocks.YAMLRocksScalar("yes", style="double")] = 2
+
+    assert doc.save()
+    assert (
+        _read_files(tmp_path, files)["m.yaml"] == '%YAML 1.1\n---\nyes: 1\n"yes": 2\n'
+    )
+    assert yamlrocks.load(tmp_path / "m.yaml") == {True: 1, "yes": 2}

@@ -89,6 +89,10 @@ pub(crate) struct ScalarTarget {
     pub double_quotes: bool,
     /// The schema the document reads its scalars under.
     pub schema: Schema,
+    /// The schemas the keys of a mapping written here are read under: the
+    /// document's, and that of the file it lands in, read on its own. Two
+    /// keys must stay two under each.
+    pub key_schemas: [Schema; 2],
     /// Whether the document reads a plain timestamp as a `date`/`datetime`.
     pub resolve_timestamps: bool,
     /// The `%TAG` handles of the file the value is written in, which the tag
@@ -277,21 +281,33 @@ fn mapping_pairs(
 }
 
 /// Fail when two of the keys of `pairs` read as the same key in a document
-/// read the way `target` describes: the second would hide the first.
+/// read the way `target` describes, or in the file it is written in, read on
+/// its own: the second would hide the first.
 fn refuse_duplicate_keys(pairs: &[(YamlNode, YamlNode)], target: &ScalarTarget) -> PyResult<()> {
-    let reading = Reading {
-        schema: target.schema,
-        resolve_timestamps: target.resolve_timestamps,
-    };
-    let mut seen = HashSet::with_capacity(pairs.len());
-    for (key, _) in pairs {
-        let Some(identity) = KeyIdentity::read_as(key, reading, KeyEquality::Python) else {
-            continue;
+    let [document_schema, _] = target.key_schemas;
+    for schema in target.key_schemas {
+        let reading = Reading {
+            schema,
+            resolve_timestamps: target.resolve_timestamps,
         };
-        if !seen.insert(identity) {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "two keys of this mapping read as the same key",
-            ));
+        let mut seen = HashSet::with_capacity(pairs.len());
+        for (key, _) in pairs {
+            let Some(identity) = KeyIdentity::read_as(key, reading, KeyEquality::Python) else {
+                continue;
+            };
+            if seen.insert(identity) {
+                continue;
+            }
+            if schema == document_schema {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "two keys of this mapping read as the same key",
+                ));
+            }
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "two keys of this mapping read as the same key in the file it is \
+                 written in, which reads on its own under YAML {}",
+                if schema.is_yaml_11() { "1.1" } else { "1.2" }
+            )));
         }
     }
     Ok(())

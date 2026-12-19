@@ -1269,6 +1269,7 @@ impl YAMLRocksDocument {
         ScalarTarget {
             double_quotes: self.double_quotes,
             schema: self.write_schema_at(path),
+            key_schemas: self.key_schemas_at(path),
             resolve_timestamps: self.resolve_timestamps,
             tag_handles,
             resolve_tags: self.resolve_tags,
@@ -1290,9 +1291,28 @@ impl YAMLRocksDocument {
         if document_schema.is_yaml_11() {
             return document_schema;
         }
-        let Some(split) = split_document(&self.nodes, path) else {
-            return document_schema;
-        };
+        self.included_schema_at(path, true)
+            .unwrap_or(document_schema)
+    }
+
+    /// The schemas the keys of a mapping written at `path` are read under:
+    /// the document's, and the other YAML version's when a file along the
+    /// path reads under that one on its own (see [`Self::write_schema_at`]).
+    /// Two keys must stay two under both: `yes` and `"yes"` are a bool and a
+    /// string to a 1.1 document, and the same string to the 1.2 file they
+    /// land in.
+    fn key_schemas_at(&self, path: &[PathSeg]) -> [Schema; 2] {
+        let document_schema = self.schema_at(path);
+        let other = self
+            .included_schema_at(path, !document_schema.is_yaml_11())
+            .unwrap_or(document_schema);
+        [document_schema, other]
+    }
+
+    /// The schema a file along `path` reads under on its own, if one reads
+    /// under YAML 1.1 (`yaml_11`) or under 1.2 (see [`included_schema`]).
+    fn included_schema_at(&self, path: &[PathSeg], yaml_11: bool) -> Option<Schema> {
+        let split = split_document(&self.nodes, path)?;
         let options_schema = self.options_schema.unwrap_or(self.schema);
 
         // The node the path ends at counts too: a value is written into it,
@@ -1322,8 +1342,7 @@ impl YAMLRocksDocument {
         path_nodes
             .into_iter()
             .filter_map(|node| node.source.as_ref())
-            .find_map(|source| included_yaml_11_schema(source, options_schema))
-            .unwrap_or(document_schema)
+            .find_map(|source| included_schema(source, options_schema, yaml_11))
     }
 
     /// Re-emit the document from the AST: a document without a source, and the
@@ -3060,14 +3079,19 @@ impl<'a> DocumentPath<'a, '_> {
     }
 }
 
-/// A 1.1 schema one of the files an include directive read reads under on
-/// its own, if any does: under its own `%YAML` directive, or under
-/// `options_schema` without one. A file the content may come from counts,
-/// every one along a chain of includes and every document of a directory.
-fn included_yaml_11_schema(source: &IncludeSource, options_schema: Schema) -> Option<Schema> {
+/// A YAML 1.1 schema (`yaml_11`), or the 1.2 one, that one of the files an
+/// include directive read reads under on its own, if any does: under its own
+/// `%YAML` directive, or under `options_schema` without one. A file the
+/// content may come from counts, every one along a chain of includes and
+/// every document of a directory.
+fn included_schema(
+    source: &IncludeSource,
+    options_schema: Schema,
+    yaml_11: bool,
+) -> Option<Schema> {
     let own = |directives: &[String]| {
         Some(options_schema.for_document(declared_version(directives)))
-            .filter(|schema| schema.is_yaml_11())
+            .filter(|schema| schema.is_yaml_11() == yaml_11)
     };
 
     match source.included.as_deref() {
@@ -3075,7 +3099,7 @@ fn included_yaml_11_schema(source: &IncludeSource, options_schema: Schema) -> Op
             stream
                 .root_directive
                 .as_ref()
-                .and_then(|inner| included_yaml_11_schema(inner, options_schema))
+                .and_then(|inner| included_schema(inner, options_schema, yaml_11))
         }),
         Some(Included::Directory(directory)) => directory
             .members
@@ -3086,7 +3110,7 @@ fn included_yaml_11_schema(source: &IncludeSource, options_schema: Schema) -> Op
                     DocumentLayout::Merged { shell, .. } => shell
                         .source
                         .as_ref()
-                        .and_then(|inner| included_yaml_11_schema(inner, options_schema)),
+                        .and_then(|inner| included_schema(inner, options_schema, yaml_11)),
                     _ => None,
                 })
             }),
@@ -4460,37 +4484,49 @@ fn plan_slot<'k>(
     Ok(slot)
 }
 
-/// The position of the pair `slot` replaces in the mapping at `path` of
-/// `root`, as it stands now: `None` for a new pair. [`settle_slot`] settles
-/// it again under the write borrow, which checks nothing changed since.
-fn planned_position(
-    root: &Bound<'_, YAMLRocksDocument>,
+/// The position of the pair the write `slot` plans lands on in the mapping at
+/// `path` of `doc`: `None` for a new pair.
+///
+/// This is the one place that decides it. An entry of a directory's content
+/// asks it before the write to know which file's directives the value is
+/// written under, and [`settle_slot`] asks it again under the write borrow,
+/// after checking nothing changed since. So both get the same answer.
+///
+/// A key matched in Rust is matched here, with the anchors an alias key reads
+/// through. That runs no Python code of the caller's: the key is an exact
+/// built-in type.
+fn slot_position(
+    doc: &YAMLRocksDocument,
     path: &[PathSeg],
     slot: &PlannedSlot<'_>,
     reading: Reading,
     stale: fn() -> PyErr,
 ) -> PyResult<Option<usize>> {
-    let known = match slot {
-        PlannedSlot::Settled(MappingSlot::Replace(position)) => return Ok(Some(*position)),
-        PlannedSlot::Settled(MappingSlot::Add(_)) => return Ok(None),
-        PlannedSlot::Known(known, _) => known,
-    };
+    if let PlannedSlot::Settled(MappingSlot::Replace(position)) = slot {
+        return Ok(Some(*position));
+    }
 
-    let doc = read_document(root)?;
     let split = split_document(&doc.nodes, path).ok_or_else(stale)?;
     let YamlNodeKind::Mapping(pairs) = &split.node().ok_or_else(stale)?.kind else {
         return Err(stale());
     };
     let anchors = build_anchor_map(split.document);
-    Ok(known.last_in(pairs, reading, &anchors))
+    Ok(match slot {
+        PlannedSlot::Known(known, _) => known.last_in(pairs, reading, &anchors),
+        // Python `==` found no pair for the key, but its own `__eq__` can
+        // say so of a key that converts to one the mapping has: a `str`
+        // subclass that is never equal, or a value object. Written, it would
+        // be that key twice, so the key is matched as it reads in the
+        // document too.
+        PlannedSlot::Settled(MappingSlot::Add(new_key)) => {
+            last_pair_reading_as(new_key, pairs, reading, &anchors)
+        }
+        PlannedSlot::Settled(MappingSlot::Replace(position)) => Some(*position),
+    })
 }
 
 /// Settle where the write `slot` plans lands in the mapping at `path` of
-/// `doc`, which is borrowed for writing.
-///
-/// A key matched in Rust is matched here, under the write borrow, with the
-/// anchors an alias key reads through. That runs no Python code of the
-/// caller's: the key is an exact built-in type.
+/// `doc`, which is borrowed for writing (see [`slot_position`]).
 fn settle_slot(
     doc: &YAMLRocksDocument,
     path: &[PathSeg],
@@ -4498,10 +4534,37 @@ fn settle_slot(
     reading: Reading,
     stale: fn() -> PyErr,
 ) -> PyResult<MappingSlot> {
-    let (known, new_key) = match slot {
-        PlannedSlot::Known(known, new_key) => (Some(known), new_key),
-        PlannedSlot::Settled(MappingSlot::Add(new_key)) => (None, new_key),
-        PlannedSlot::Settled(slot) => return Ok(slot),
+    let position = slot_position(doc, path, &slot, reading, stale)?;
+    if position.is_none() {
+        refuse_key_the_file_has(doc, path, &slot, reading, stale)?;
+    }
+    Ok(match (position, slot) {
+        (Some(position), _) => MappingSlot::Replace(position),
+        (None, PlannedSlot::Known(_, new_key)) => MappingSlot::Add(new_key),
+        // Only a new pair has no position.
+        (None, PlannedSlot::Settled(slot)) => slot,
+    })
+}
+
+/// Fail when the new key of `slot` is not a key of the mapping at `path` of
+/// `doc` as the document reads it, but is one as the file it is written in
+/// reads on its own, under the other YAML version (see
+/// [`YAMLRocksDocument::key_schemas_at`]). Written, that file would have the
+/// key twice, and lose one of the two values.
+fn refuse_key_the_file_has(
+    doc: &YAMLRocksDocument,
+    path: &[PathSeg],
+    slot: &PlannedSlot<'_>,
+    reading: Reading,
+    stale: fn() -> PyErr,
+) -> PyResult<()> {
+    let [_, file_schema] = doc.key_schemas_at(path);
+    if file_schema == reading.schema {
+        return Ok(());
+    }
+    let new_key = match slot {
+        PlannedSlot::Known(_, new_key) | PlannedSlot::Settled(MappingSlot::Add(new_key)) => new_key,
+        PlannedSlot::Settled(MappingSlot::Replace(_)) => return Ok(()),
     };
 
     let split = split_document(&doc.nodes, path).ok_or_else(stale)?;
@@ -4509,18 +4572,22 @@ fn settle_slot(
         return Err(stale());
     };
     let anchors = build_anchor_map(split.document);
-    let position = match known {
-        Some(known) => known.last_in(pairs, reading, &anchors),
-        // Python `==` found no pair for the key, but its own `__eq__` can
-        // say so of a key that converts to one the mapping has: a `str`
-        // subclass that is never equal. Written, it would be that key twice,
-        // so the key is matched as it reads in the document too.
-        None => last_pair_reading_as(&new_key, pairs, reading, &anchors),
+    let file_reading = Reading {
+        schema: file_schema,
+        ..reading
     };
-    Ok(match position {
-        Some(position) => MappingSlot::Replace(position),
-        None => MappingSlot::Add(new_key),
-    })
+    if last_pair_reading_as(new_key, pairs, file_reading, &anchors).is_none() {
+        return Ok(());
+    }
+    Err(pyo3::exceptions::PyValueError::new_err(format!(
+        "cannot add this key: the file it is written in reads on its own under \
+         YAML {}, where it is the same key as one the mapping has already",
+        if file_schema.is_yaml_11() {
+            "1.1"
+        } else {
+            "1.2"
+        }
+    )))
 }
 
 /// The position of the last pair of `pairs` whose key reads as `key`, a key
@@ -4580,8 +4647,11 @@ fn set_child(
             // came from, under that file's directives: the slot comes first.
             let (mut new_val, slot) = if of_directory {
                 let slot = plan_slot(py, root, path, key, lookup, &target, revision, stale)?;
-                let position = planned_position(root, path, &slot, reading, stale)?;
-                let target = read_document(root)?.scalar_target_for_entry(path, position);
+                let target = {
+                    let doc = read_document(root)?;
+                    let position = slot_position(&doc, path, &slot, reading, stale)?;
+                    doc.scalar_target_for_entry(path, position)
+                };
                 (python_to_node(py, value, &target)?, slot)
             } else {
                 let new_val = python_to_node(py, value, &target)?;

@@ -132,6 +132,104 @@ def test_a_set_back_include_is_saved_next_to_a_twice_included_one(tmp_path):
     assert (tmp_path / "twice.yaml").read_text() == "q: 2\n"
 
 
+def _edit_assign(node, doc):
+    doc["a1"]["n"] = 2
+
+
+def _edit_tag(node, doc):
+    node["n"].tag = "!!int"
+
+
+def _edit_comment(node, doc):
+    node["n"].comment = "note"
+
+
+def _edit_added_key(node, doc):
+    doc["a1"]["m"] = 3
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(_edit_assign, id="assign"),
+        pytest.param(_edit_tag, id="tag"),
+        pytest.param(_edit_comment, id="comment"),
+        pytest.param(_edit_added_key, id="added-key"),
+    ],
+)
+def test_a_style_set_back_is_saved_next_to_one_edited_occurrence(tmp_path, edit):
+    """A style set back after a save is written while one of two occurrences is edited."""
+    (tmp_path / "a.yaml").write_text("k: v\nn: 1\n")
+    (tmp_path / "b.yaml").write_text("q: text\n")
+    root = tmp_path / "main.yaml"
+    root.write_text("a1: !include a.yaml\na2: !include a.yaml\nb: !include b.yaml\n")
+    doc = yamlrocks.load(root, option=RT_INC)
+
+    doc.node["b"]["q"].style = "double"
+    assert doc.save() == [str(tmp_path / "b.yaml")]
+    assert (tmp_path / "b.yaml").read_text() == 'q: "text"\n'
+
+    doc.node["b"]["q"].style = "plain"
+    edit(doc.node["a1"], doc)
+    assert sorted(doc.save()) == [str(tmp_path / "a.yaml"), str(tmp_path / "b.yaml")]
+    assert (tmp_path / "b.yaml").read_text() == "q: text\n"
+    assert yamlrocks.load(tmp_path / "a.yaml") == doc.to_dict()["a1"]
+
+
+def test_a_twice_included_file_set_back_after_a_save_is_saved(tmp_path):
+    """A tag set back in a file included twice reaches that file again."""
+    (tmp_path / "a.yaml").write_text("k: v\n")
+    root = tmp_path / "main.yaml"
+    root.write_text("a1: !include a.yaml\na2: !include a.yaml\n")
+    doc = yamlrocks.load(root, option=RT_INC)
+
+    doc.node["a1"]["k"].tag = "!!str"
+    doc.node["a2"]["k"].tag = "!!str"
+    assert doc.save() == [str(tmp_path / "a.yaml")]
+    assert (tmp_path / "a.yaml").read_text() == "k: !!str v\n"
+
+    doc.node["a1"]["k"].tag = None
+    doc.node["a2"]["k"].tag = None
+    assert doc.save() == [str(tmp_path / "a.yaml")]
+    assert (tmp_path / "a.yaml").read_text() == "k: v\n"
+
+
+def test_a_twice_included_file_set_back_once_is_refused(tmp_path):
+    """Setting back one occurrence of a saved twice-included file is a conflict."""
+    (tmp_path / "a.yaml").write_text("k: v\n")
+    root = tmp_path / "main.yaml"
+    root.write_text("a1: !include a.yaml\na2: !include a.yaml\n")
+    doc = yamlrocks.load(root, option=RT_INC)
+
+    doc.node["a1"]["k"].tag = "!!str"
+    doc.node["a2"]["k"].tag = "!!str"
+    doc.save()
+
+    doc.node["a1"]["k"].tag = None
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match="conflicting edits"):
+        doc.save()
+    assert (tmp_path / "a.yaml").read_text() == "k: !!str v\n"
+
+
+def test_a_directory_member_set_back_after_a_save_is_saved(tmp_path):
+    """A style set back in a directory member after a save reaches its file."""
+    (tmp_path / "parts").mkdir()
+    (tmp_path / "parts" / "one.yaml").write_text("q: text\n")
+    (tmp_path / "parts" / "two.yaml").write_text("r: 1\n")
+    root = tmp_path / "main.yaml"
+    root.write_text("parts: !include_dir_named parts\n")
+    doc = yamlrocks.load(root, option=RT_INC)
+
+    doc.node["parts"]["one"]["q"].style = "single"
+    assert doc.save() == [str(tmp_path / "parts" / "one.yaml")]
+    assert (tmp_path / "parts" / "one.yaml").read_text() == "q: 'text'\n"
+
+    doc.node["parts"]["one"]["q"].style = "plain"
+    assert doc.save() == [str(tmp_path / "parts" / "one.yaml")]
+    assert (tmp_path / "parts" / "one.yaml").read_text() == "q: text\n"
+    assert (tmp_path / "parts" / "two.yaml").read_text() == "r: 1\n"
+
+
 def test_save_as_to_explicit_path(tmp_path):
     """save(path) writes to the given path byte-for-byte when unmodified."""
     src = tmp_path / "in.yaml"

@@ -572,7 +572,8 @@ impl YAMLRocksDocument {
     /// * The root file is rewritten only if root-level content changed, or when
     ///   an explicit `path` is given (a save-as).
     /// * A file an earlier save wrote is written by every later save too, so
-    ///   an edit set back after a save reaches the file as well.
+    ///   an edit set back after a save reaches the file as well. Each of its
+    ///   occurrences then counts, edited or not: two that differ are refused.
     ///
     /// With no `path`, the document must have been loaded from disk (so it knows
     /// its origin). Returns the list of paths that were written.
@@ -613,28 +614,29 @@ impl YAMLRocksDocument {
             &self.file_sources,
         )
         .map_err(|error| crate::ffi::errors::include_error(py, &error))?;
-        let mut targets: Vec<(PathBuf, Vec<u8>)> = changed;
-
-        //    And the ones an earlier save wrote, which hold what it wrote,
-        //    also where they read as unedited now.
-        let rewritten: Vec<&PathBuf> = self
+        //    An earlier save wrote some of them, so what is unedited there
+        //    no longer reads as what the file holds: every occurrence of such
+        //    a file counts, and two that differ are refused as well. That also
+        //    writes an edit set back after the save. Only those files: another
+        //    one, included twice with one occurrence edited, is no conflict.
+        let saved: Vec<&PathBuf> = self
             .saved_files
             .iter()
-            .filter(|file| {
-                self.file_map.contains(file) && !targets.iter().any(|(target, _)| target == *file)
-            })
+            .filter(|file| self.file_map.contains(file))
             .collect();
-        if !rewritten.is_empty() {
-            let all = crate::include::compute_include_changes(
+        let mut targets: Vec<(PathBuf, Vec<u8>)> = changed
+            .into_iter()
+            .filter(|(target, _)| !saved.contains(&target))
+            .collect();
+        if !saved.is_empty() {
+            let contents = crate::include::compute_include_contents(
                 &self.nodes,
                 &self.file_map,
                 &self.file_sources,
+                &saved,
             )
             .map_err(|error| crate::ffi::errors::include_error(py, &error))?;
-            targets.extend(
-                all.into_iter()
-                    .filter(|(target, _)| rewritten.contains(&target)),
-            );
+            targets.extend(contents);
         }
         for (target, bytes) in targets {
             write_file(&target, &bytes)?;

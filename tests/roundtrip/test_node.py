@@ -2037,6 +2037,93 @@ def test_a_style_and_a_comment_set_back_write_the_source_again(
     assert doc.to_yaml() == source
 
 
+@pytest.mark.parametrize("style", ["literal", "folded"])
+@pytest.mark.parametrize(
+    ("source", "path", "written"),
+    [
+        pytest.param(
+            b"a:\n  # note\n  x\nb: 1\n",
+            ("a",),
+            b"a:\n  # note\n  {header}\n  x\nb: 1\n",
+            id="value",
+        ),
+        pytest.param(
+            b"a:\n  # one\n  # two\n  x\nb: 1\n",
+            ("a",),
+            b"a:\n  # one\n  # two\n  {header}\n  x\nb: 1\n",
+            id="lines",
+        ),
+        pytest.param(
+            b"a:\n\n  # note\n\n  x\nb: 1\n",
+            ("a",),
+            b"a:\n\n  # note\n\n  {header}\n  x\nb: 1\n",
+            id="blank-lines",
+        ),
+        pytest.param(
+            b"a: !t\n  # note\n  x\nb: 1\n",
+            ("a",),
+            b"a: !t\n  # note\n  {header}\n  x\nb: 1\n",
+            id="tag-on-key-line",
+        ),
+        pytest.param(
+            b"a: &n\n  # note\n  x\nb: *n\n",
+            ("a",),
+            b"a: &n\n  # note\n  {header}\n  x\nb: *n\n",
+            id="anchor-on-key-line",
+        ),
+        pytest.param(
+            b"s:\n-\n  # note\n  x\n- y\n",
+            ("s", 0),
+            b"s:\n# note\n- {header}\n  x\n- y\n",
+            id="item",
+        ),
+    ],
+)
+def test_a_block_style_keeps_the_comment_lines_above_the_value(
+    source, path, written, style
+):
+    """Comment lines between a key and its value stay through a block style."""
+    doc = load(source)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    node.style = style
+
+    header = b"|-" if style == "literal" else b">-"
+    assert doc.to_yaml() == written.replace(b"{header}", header)
+    assert yamlrocks.loads(doc.to_yaml(), option=RT).to_dict() == doc.to_dict()
+
+    node.style = "plain"
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("l1\nl2\n", id="str"),
+        pytest.param(
+            yamlrocks.YAMLRocksScalar("l1\nl2\n", style="literal"), id="literal"
+        ),
+    ],
+)
+def test_a_value_assigned_below_comment_lines_keeps_them(value):
+    """A value written below comment lines between it and its key keeps them."""
+    doc = load(b"a:\n  # note\n  x\nb: 1\n")
+    doc["a"] = value
+
+    assert b"  # note\n" in doc.to_yaml()
+    assert yamlrocks.loads(doc.to_yaml(), option=RT).to_dict() == doc.to_dict()
+
+
+def test_a_style_and_comment_edit_keep_the_comment_lines_above_the_value():
+    """A rebuilt value keeps the comment lines between it and its key."""
+    doc = load(b"a:\n  # note\n  x\nb: 1\n")
+    doc.node["a"].style = "double"
+    doc.node["a"].comment = "z"
+
+    assert doc.to_yaml() == b'a:\n  # note\n  "x" # z\nb: 1\n'
+
+
 def test_a_tag_and_style_keep_the_anchor_and_its_aliases():
     """An anchored node keeps its anchor through a new tag and style."""
     doc = load(b"a: &x 5\nb: *x\n")

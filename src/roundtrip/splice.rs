@@ -2580,6 +2580,26 @@ impl Splicer<'_> {
             return self.write_over_lines(&text[key_line_end + 1..], first_entry, old.range.end);
         }
 
+        // Comment lines between the key and the value are the source's alone:
+        // they stay, and so do the anchor and tag in front of the value. The
+        // value goes below them, where the old one starts.
+        let between = &source[start..old.range.start];
+        if matches!(place, Place::Value { .. })
+            && between[first_line(between).len()..].contains('#')
+        {
+            self.schedule_property_edits(node, replaced, place, false)?;
+            entry.anchor = None;
+            entry.tag = None;
+            entry.comments.head.clear();
+            if entry.comments.inline_before_value {
+                entry.comments.inline = None;
+                entry.comments.inline_before_value = false;
+            }
+            let text = emit::emit_mapping_value(&entry, self.null_style, self.layout(), column);
+            let header = text.iter().position(|&byte| byte != b' ')?;
+            return self.write_over_lines(&text[header..], old.range.start, old.range.end);
+        }
+
         // A comment behind the `:` or the dash can also be one the tree gave
         // to the key (`[a]: # note`).
         let introducer_line = first_line(&source[start..old.range.start]);

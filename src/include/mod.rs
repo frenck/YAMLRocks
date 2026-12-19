@@ -1137,12 +1137,38 @@ pub fn compute_include_changes(
     file_map: &[PathBuf],
     file_sources: &[Option<String>],
 ) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
+    compute_file_contents(nodes, file_map, file_sources, |_| true)
+}
+
+/// The contents of the included files at `paths` only, as
+/// [`compute_include_changes`] gives them.
+///
+/// The occurrences of every other file are left out before any are compared:
+/// a file included twice, of which one occurrence is edited, is no conflict
+/// for a save that does not write it.
+pub fn compute_include_contents(
+    nodes: &[YamlNode],
+    file_map: &[PathBuf],
+    file_sources: &[Option<String>],
+    paths: &[&PathBuf],
+) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
+    compute_file_contents(nodes, file_map, file_sources, |path| paths.contains(&path))
+}
+
+/// The contents of every included file `wanted` takes, each from all its
+/// occurrences.
+fn compute_file_contents(
+    nodes: &[YamlNode],
+    file_map: &[PathBuf],
+    file_sources: &[Option<String>],
+    wanted: impl Fn(&PathBuf) -> bool,
+) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
     let collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
         .map_err(|edit| unstorable_edit(&edit))?;
 
     let mut occurrences: HashMap<PathBuf, Vec<WrittenFile>> = HashMap::new();
     for (file_id, written) in collected {
-        if let Some(path) = file_map.get(file_id as usize) {
+        if let Some(path) = file_map.get(file_id as usize).filter(|path| wanted(path)) {
             occurrences.entry(path.clone()).or_default().push(written);
         }
     }

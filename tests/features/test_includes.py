@@ -4705,6 +4705,17 @@ def test_a_tag_whose_text_reads_apart_untagged_stays(tmp_path, root_version, lea
     assert doc.save() == []
 
 
+def test_a_tag_on_an_assigned_text_stays_where_readers_differ(tmp_path):
+    """An assigned `!!str yes` keeps its tag: the untagged text it replaced says nothing."""
+    files, doc = _leaf_setup(tmp_path, "1.1", "%YAML 1.2\n---\nx: abc\n")
+    doc["m"]["x"] = yamlrocks.YAMLRocksScalar("yes", tag="!!str", style="plain")
+
+    with pytest.raises(ValueError, match="reads as another value in the file"):
+        doc.node["m"]["x"].tag = None
+    doc.save()
+    assert _read_files(tmp_path, files)["leaf.yaml"] == "%YAML 1.2\n---\nx: !!str yes\n"
+
+
 def test_a_tag_set_on_an_untagged_text_can_be_taken_off_again(tmp_path):
     """Taking a tag set since off again goes back to the text the file wrote."""
     files, doc = _leaf_setup(tmp_path, "1.2", "%YAML 1.1\n---\nk: yes\n")

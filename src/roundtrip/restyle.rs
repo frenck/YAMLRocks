@@ -229,13 +229,17 @@ pub(crate) fn tag_refusal(
 /// file written under another YAML version than the document reads it on its
 /// own: `yes` is `True` under YAML 1.1 and the string `"yes"` under 1.2. Such
 /// a text keeps its tag, unless the file wrote it without one: taking a tag
-/// set since away again only goes back to what was loaded.
+/// set since away again only goes back to what was loaded. That only holds
+/// for the loaded node itself, in the style it was loaded in: a value
+/// assigned in its place (serial set) keeps the record of the text it
+/// replaced, which says nothing about its own.
 fn untagged_refusal(node: &YamlNode, schemas: &[Schema]) -> Option<String> {
     let YamlNodeKind::Scalar(text, style) = &node.kind else {
         return None;
     };
 
-    let loaded_untagged = node.comments.modified
+    let loaded_untagged = node.serial == 0
+        && node.comments.modified
         && node
             .source_place
             .as_deref()

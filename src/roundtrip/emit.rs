@@ -918,7 +918,37 @@ impl RoundTripEmitter {
             return;
         }
 
+        if has_comment_lines_above(val) {
+            self.emit_value_below_comment_lines(val, indent);
+            return;
+        }
         self.emit_value_after_colon(val, indent);
+    }
+
+    /// Emit a value the author wrote below its key, after comment lines
+    /// between the two (`key:`, `# note`, `value`), on a line of its own
+    /// under them. The cursor sits just past the `:`. Its anchor and tag stay
+    /// on the key's line, as for a value below a comment on that line.
+    fn emit_value_below_comment_lines(&mut self, val: &YamlNode, indent: usize) {
+        let child = indent + self.step();
+        let empty = self.is_empty_entry(val);
+        self.emit_anchor_tag_compact(val);
+        // An empty value has nothing below the comments to carry its own.
+        if empty {
+            self.emit_inline_comment(&val.comments);
+        }
+        self.buf.push(b'\n');
+        for comment in val.comments.head_above_introducer() {
+            self.emit_comment_line(comment, child);
+        }
+        if empty {
+            return;
+        }
+        self.write_indent(child);
+        self.continuation_floor = indent + 1;
+        self.emit_inline_content(val, child);
+        self.emit_inline_comment(&val.comments);
+        self.end_line();
     }
 
     /// Whether the key [`emit_inline_key`](Self::emit_inline_key) wrote from
@@ -2665,6 +2695,22 @@ fn directive_modified(node: &YamlNode) -> bool {
         .as_ref()
         .and_then(|source| source.comments.as_deref())
         .is_some_and(|comments| comments.modified)
+}
+
+/// Whether the mapping value `val` was written below its key with comment
+/// lines between the two (`key:`, `# note`, `value`), which it holds as its
+/// head. A block collection writes its head itself, above its first entry,
+/// and a value below a comment on the key's line has its own way there.
+fn has_comment_lines_above(val: &YamlNode) -> bool {
+    let inline = match &val.kind {
+        YamlNodeKind::Scalar(..) | YamlNodeKind::Null => true,
+        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) => val.style == NodeStyle::Flow,
+        YamlNodeKind::Alias(_) => false,
+    };
+    inline
+        && val.source.is_none()
+        && !val.comments.inline_before_value
+        && val.comments.head_above_introducer().next().is_some()
 }
 
 /// Whether `node` is a null written as its properties alone (`key: !t`,

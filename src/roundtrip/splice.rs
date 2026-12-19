@@ -1973,6 +1973,13 @@ impl Splicer<'_> {
         let behind = blanks_at(source, token.end);
         let follows = source[token.end + behind..].chars().next();
         if follows.is_some_and(|next| !matches!(next, '\n' | '\r' | '#')) {
+            // Only properties in front of it, the value can end up first on
+            // its line, where `---`, `...` and `%` read as stream syntax.
+            if only_properties_before(source, token.start)
+                && reads_as_stream_syntax(&source[token.end + behind..])
+            {
+                return None;
+            }
             return Some((token.start..token.end + behind, String::new()));
         }
 
@@ -2027,6 +2034,10 @@ impl Splicer<'_> {
 
         // Inside a flow collection, a new collection is written in flow,
         // whatever style it holds.
+        let rewritten = matches!(
+            node.source_place.as_deref(),
+            Some(SourcePlace::Replacing(_))
+        );
         if in_flow || !node.is_filled_block_collection() {
             // An empty value has no place of its own on the line, but one it
             // was loaded with a property for ends where that one does.
@@ -2048,9 +2059,11 @@ impl Splicer<'_> {
                 if !(after.is_empty() || after.starts_with(['\n', '\r'])) {
                     return None;
                 }
-                // Into the blanks that end the line, if it has them.
+                // Into the blanks that end the line, if it has them and the
+                // value stays empty. A new value is written in front of them.
                 let (at, separator) = match blanks {
                     0 => (introducer_end, " "),
+                    _ if rewritten => (introducer_end, " "),
                     _ => (introducer_end + blanks, ""),
                 };
                 return Some((at..at, format!("{separator}{properties}")));
@@ -2059,10 +2072,6 @@ impl Splicer<'_> {
             // A pair in a flow sequence (`[k: v]`, `[[k]: v]`) has no brace
             // to put it in front of: it starts with its key, whose property
             // it would be. A new collection is written with its brackets.
-            let rewritten = matches!(
-                node.source_place.as_deref(),
-                Some(SourcePlace::Replacing(_))
-            );
             let collection = matches!(
                 node.kind,
                 YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
@@ -2275,7 +2284,7 @@ impl Splicer<'_> {
         // Its body is laid out for where it sits, by the emitter, from the
         // key's `:` or the dash on.
         if let YamlNodeKind::Scalar(text, ScalarStyle::Literal | ScalarStyle::Folded) = &node.kind {
-            if in_flow || !self.ends_block_scalar_alike(text, &old) {
+            if in_flow || !self.ends_block_scalar_alike(text, &old, place) {
                 return None;
             }
             return self.write_lines(node, replaced, &old, place);
@@ -2307,7 +2316,7 @@ impl Splicer<'_> {
         if new_is_block || needs_own_lines {
             // A block scalar at its end reads on through the blank lines below.
             if let Some(text) = last_block_scalar_text(node) {
-                if !self.ends_block_scalar_alike(text, &old) {
+                if !self.ends_block_scalar_alike(text, &old, place) {
                     return None;
                 }
             }
@@ -2327,8 +2336,10 @@ impl Splicer<'_> {
     /// one of its own only where the line of `old` ends in one, as the last
     /// line of a text may not. It reads on through the blank lines below it:
     /// keeping its line breaks (`|+`), it takes them in, and a line of blanks
-    /// deeper than its body is a line of it in any case.
-    fn ends_block_scalar_alike(&self, text: &str, old: &OldValue) -> bool {
+    /// deeper than its body is a line of it in any case. So is the next line
+    /// with text on it, a comment too, where it is further in than the key or
+    /// the dash at `place`: where the body starts is the emitter's to pick.
+    fn ends_block_scalar_alike(&self, text: &str, old: &OldValue, place: Place<'_>) -> bool {
         let source = self.source;
         let line_end = old.range.end + first_line(&source[old.range.end..]).len();
         let mut next_line = line_end + line_break_at(source, line_end).len();
@@ -2341,7 +2352,12 @@ impl Splicer<'_> {
         while next_line < source.len() {
             let line = first_line(&source[next_line..]);
             if !line.trim().is_empty() {
-                break;
+                let column = match place {
+                    Place::Root => 0,
+                    Place::Value { column, .. } | Place::Item { column } => column,
+                };
+                let indentation = line.len() - line.trim_start_matches([' ', '\t']).len();
+                return indentation <= column;
             }
             if keeps || !line.is_empty() {
                 return false;
@@ -2843,6 +2859,32 @@ fn reads_on_behind_it(node: &YamlNode) -> bool {
             _ => return false,
         };
     }
+}
+
+/// Whether nothing but anchors and tags, and blanks, stand in front of
+/// `offset` on its line.
+fn only_properties_before(source: &str, offset: usize) -> bool {
+    let line = first_line_before(source, offset);
+    let line = line.strip_prefix(BYTE_ORDER_MARK).unwrap_or(line);
+    line.split([' ', '\t'])
+        .all(|token| token.is_empty() || token.starts_with(['!', '&']))
+}
+
+/// Whether `text`, first on a line, reads as a document marker (`---`,
+/// `...`) or a directive (`%`) rather than as the start of a value.
+fn reads_as_stream_syntax(text: &str) -> bool {
+    if text.starts_with('%') {
+        return true;
+    }
+    let Some(rest) = text
+        .strip_prefix("---")
+        .or_else(|| text.strip_prefix("..."))
+    else {
+        return false;
+    };
+    rest.chars()
+        .next()
+        .is_none_or(|next| matches!(next, ' ' | '\t' | '\n' | '\r'))
 }
 
 /// The text of the scalar a block collection ends in, at any depth, when the

@@ -4260,3 +4260,65 @@ def test_the_tag_of_a_directive_is_the_directive(tmp_path, name, value):
     with pytest.raises(ValueError, match="directive"):
         setattr(doc.node["a"], name, value)
     assert doc.save() == []
+
+
+MEMBER_WITH_HANDLES = (
+    "%TAG !! tag:other,2000:\n%TAG !e! tag:example.com,2000:\n---\nk: 5\nz: !e!x 1\n"
+)
+
+
+def test_a_tag_set_in_a_directory_member_uses_that_files_handles(tmp_path):
+    """A tag set in a file a directory include read goes by that file's %TAG lines."""
+    files = {
+        "root.yaml": "items: !include_dir_named d\n",
+        "d/one.yaml": MEMBER_WITH_HANDLES,
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc.node["items"]["one"]["k"].tag = "!!int"
+    doc.node["items"]["one"]["z"].tag = "!e!y"
+    expected = doc.to_dict()
+
+    assert expected == {"items": {"one": {"k": "5", "z": "1"}}}
+    assert doc.save()
+    assert _read_files(tmp_path, files)["d/one.yaml"] == MEMBER_WITH_HANDLES.replace(
+        "k: 5", "k: !!int 5"
+    ).replace("!e!x", "!e!y")
+    assert yamlrocks.load(tmp_path / "root.yaml", option=RT_INC).to_dict() == expected
+
+
+def test_a_value_object_in_a_directory_member_writes_its_core_tag_verbatim(tmp_path):
+    """A value object's `!!str` stays the core tag in a member file that redefines `!!`."""
+    files = {
+        "root.yaml": "items: !include_dir_named d\n",
+        "d/one.yaml": MEMBER_WITH_HANDLES,
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+    doc["items"]["one"]["k"] = yamlrocks.YAMLRocksScalar("7", tag="!!str")
+    expected = doc.to_dict()
+
+    assert expected["items"]["one"]["k"] == "7"
+    assert doc.save()
+    assert (
+        "k: !<tag:yaml.org,2002:str> '7'" in _read_files(tmp_path, files)["d/one.yaml"]
+    )
+    assert yamlrocks.load(tmp_path / "root.yaml", option=RT_INC).to_dict() == expected
+
+
+def test_a_block_style_in_a_merged_member_whose_root_is_in_flow(tmp_path):
+    """A key of a `_merge_named` file written as a flow mapping takes no block style."""
+    files = {
+        "root.yaml": "all: !include_dir_merge_named d\n",
+        "d/one.yaml": "{k: abc}\n",
+        "d/two.yaml": "j: x\n",
+    }
+    _write_files(tmp_path, files)
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    with pytest.raises(ValueError, match="inside a flow collection"):
+        doc.node["all"]["k"].style = "literal"
+    doc.node["all"]["j"].style = "literal"
+
+    assert {os.path.basename(path) for path in doc.save()} == {"two.yaml"}
+    assert _read_files(tmp_path, files)["d/two.yaml"] == "j: |-\n  x\n"

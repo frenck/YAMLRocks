@@ -2316,7 +2316,7 @@ _M = yamlrocks.YAMLRocksMapping
     [
         pytest.param(lambda: _S("x", style="double"), None, "double", "x", id="styled"),
         pytest.param(
-            lambda: _S("5", tag="!!str"), None, "single", "5", id="redundant-tag"
+            lambda: _S("5", tag="!!str"), "!!str", "single", "5", id="core-tag"
         ),
         pytest.param(lambda: _S("x", tag="!c"), "!c", "single", "x", id="custom-tag"),
         pytest.param(lambda: _T("!c", 5), "!c", "plain", "5", id="tag-object"),
@@ -2443,10 +2443,91 @@ def test_a_value_object_with_a_tag_of_the_load_options_is_refused():
         doc["a"] = _T("!secret", "x")
 
 
-def test_a_core_tag_under_a_redefined_secondary_handle():
-    """`!!str` of a value object means the core tag, also where `%TAG !!` says otherwise."""
-    source = b"%TAG !! tag:other,2000:\n---\na: 1\n"
-    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
-    doc["a"] = _S("5", tag="!!str")
-    assert doc["a"] == "5"
-    assert yamlrocks.loads(doc.to_yaml()) == {"a": "5"}
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(
+            lambda: _S("5", tag="!!str"),
+            b"a: !<tag:yaml.org,2002:str> '5'\n",
+            id="scalar",
+        ),
+        pytest.param(
+            lambda: _S("5", tag="tag:yaml.org,2002:str"),
+            b"a: !<tag:yaml.org,2002:str> '5'\n",
+            id="scalar-uri",
+        ),
+        pytest.param(
+            lambda: _T("!!str", 5), b"a: !<tag:yaml.org,2002:str> 5\n", id="tag-object"
+        ),
+        pytest.param(
+            lambda: _Q([1], tag="tag:yaml.org,2002:seq"),
+            b"a: !<tag:yaml.org,2002:seq>\n- 1\n",
+            id="sequence-uri",
+        ),
+        pytest.param(
+            lambda: _M([("x", 1)], tag="!!map"),
+            b"a: !<tag:yaml.org,2002:map>\n  x: 1\n",
+            id="mapping",
+        ),
+    ],
+)
+def test_a_core_tag_under_a_redefined_secondary_handle(value, expected):
+    """A value object's core tag stays core where `%TAG !!` says otherwise, written verbatim."""
+    header = b"%TAG !! tag:other,2000:\n---\n"
+    doc = yamlrocks.loads(header + b"a: 1\n", option=yamlrocks.OPT_ROUND_TRIP)
+    doc["a"] = value()
+
+    assert doc.to_yaml() == header + expected
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(lambda: _S("5", tag="!!str"), "5", id="core-tag"),
+        pytest.param(lambda: _S("5", tag="tag:yaml.org,2002:str"), "5", id="core-uri"),
+        pytest.param(lambda: _T("!!str", 5), "5", id="tag-object"),
+        pytest.param(lambda: _S("x", tag="!c"), "x", id="custom-tag"),
+    ],
+)
+def test_a_value_object_tag_overrides_the_tag_it_replaces(value, expected):
+    """The tag a value object names wins over the one of the value it replaces."""
+    doc = yamlrocks.loads(b"a: !!int 1\n", option=yamlrocks.OPT_ROUND_TRIP)
+    doc["a"] = value()
+
+    assert doc["a"] == expected
+    assert b"!!int" not in doc.to_yaml()
+    assert yamlrocks.loads(doc.to_yaml()) == doc.to_dict()
+
+
+def test_a_plain_value_keeps_the_tag_it_replaces():
+    """A plain value takes over the tag of the value it replaces, and reads by it."""
+    doc = yamlrocks.loads(b"a: !!int 1\n", option=yamlrocks.OPT_ROUND_TRIP)
+    doc["a"] = "5"
+
+    assert doc.to_yaml() == b'a: !!int "5"\n'
+    assert doc.to_dict() == yamlrocks.loads(doc.to_yaml()) == {"a": 5}
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(
+            lambda: _S("2024-01-02", tag="!!str"),
+            b"a: !!str 2024-01-02\n",
+            id="core-tag",
+        ),
+        pytest.param(lambda: _S("2024-01-02"), b'a: "2024-01-02"\n', id="untagged"),
+    ],
+)
+def test_a_date_shaped_string_value_object_stays_a_string(value, expected):
+    """With timestamps on, a date-shaped string value object still reads as the string."""
+    option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_TIMESTAMPS
+    doc = yamlrocks.loads(b"a: 1\n", option=option)
+    doc["a"] = value()
+
+    assert doc.to_yaml() == expected
+    assert doc["a"] == "2024-01-02"
+    assert yamlrocks.loads(doc.to_yaml(), option=yamlrocks.OPT_TIMESTAMPS) == {
+        "a": "2024-01-02"
+    }

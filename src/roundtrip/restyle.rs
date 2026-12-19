@@ -38,6 +38,17 @@ pub(crate) fn core_uri_tag(tag: String, handles: &TagHandles) -> String {
     }
 }
 
+/// The tag of a value object as written into a document whose `%TAG`
+/// directives define `handles`. Its `!!str` names the core tag, as it does
+/// for `dumps`, so where the document gives `!!` a meaning of its own it is
+/// written `!<tag:yaml.org,2002:str>`, as the URI is.
+pub(crate) fn value_object_tag(tag: String, handles: &TagHandles) -> String {
+    match tag.strip_prefix("!!") {
+        Some(suffix) if handles.contains_key("!!") => format!("!<{CORE_PREFIX}{suffix}>"),
+        _ => core_uri_tag(tag, handles),
+    }
+}
+
 /// `tag` as the tag of a node in a document whose `%TAG` directives define
 /// `handles`, resolved against them. A core tag spelled as its URI
 /// (`tag:yaml.org,2002:str`), which YAML cannot write as a tag, becomes its

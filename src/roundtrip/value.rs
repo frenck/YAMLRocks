@@ -347,7 +347,10 @@ fn value_object_node(
         if node.tag.is_some() {
             return Err(crate::ffi::convert::nested_tag_error());
         }
-        node.tag = Some(NodeTag::from(tagged.tag.clone()));
+        node.tag = Some(NodeTag::from(restyle::value_object_tag(
+            tagged.tag.clone(),
+            &target.tag_handles,
+        )));
         settle_tag(&mut node, target)?;
         return Ok(Some(node));
     }
@@ -367,19 +370,27 @@ fn value_object_node(
                 if let Some(style) = style {
                     refuse_unwritable_style(&scalar.value, style, place)?;
                 }
-                let tag = tag
-                    .clone()
-                    .map(|tag| restyle::core_uri_tag(tag, &target.tag_handles));
                 let mut node = crate::ffi::scalar_node(
                     scalar.value.clone(),
                     style,
-                    tag,
+                    tag.clone(),
                     target.double_quotes,
                     target.schema,
                     inline,
                 )?
                 .with_fresh_serial();
                 node.synthetic = false;
+
+                // `dumps` leaves out a core tag the text reads as without it.
+                // Here it stays: it overrides the tag of the value it replaces,
+                // and it reads as itself whatever the document's schema, with
+                // timestamps on too.
+                let tag = match node.tag.take() {
+                    Some(written) => Some(written.written().to_owned()),
+                    None => crate::ffi::descriptor_tag(tag.clone())?,
+                };
+                node.tag = tag
+                    .map(|tag| NodeTag::from(restyle::value_object_tag(tag, &target.tag_handles)));
                 node
             }
         };
@@ -495,7 +506,7 @@ fn collection_node(
     if flow == Some(true) {
         node.style = NodeStyle::Flow;
     }
-    node.tag = tag.map(|tag| NodeTag::from(restyle::core_uri_tag(tag, &target.tag_handles)));
+    node.tag = tag.map(|tag| NodeTag::from(restyle::value_object_tag(tag, &target.tag_handles)));
     settle_tag(&mut node, target)?;
     Ok(node)
 }

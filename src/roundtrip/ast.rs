@@ -1426,6 +1426,25 @@ impl IncludedDirectory {
         Some(position - added_before.count())
     }
 
+    /// The document of a file that holds the entry at `position` of
+    /// `content`, the directory's content. `None` where
+    /// [`file_position`](Self::file_position) has none.
+    pub fn member_document_at(
+        &self,
+        content: &YamlNode,
+        position: usize,
+    ) -> Option<&MemberDocument> {
+        let mut rest = self.file_position(content, position)?;
+        for document in self.members.iter().flat_map(|member| &member.documents) {
+            let count = document.layout.entry_count();
+            if rest < count {
+                return Some(document);
+            }
+            rest -= count;
+        }
+        None
+    }
+
     /// Note that `count` entries were added to the directory's content. Until
     /// they are taken out again, no file holds them.
     pub fn note_entries_added(&mut self, count: usize) {

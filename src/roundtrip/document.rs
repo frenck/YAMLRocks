@@ -3187,8 +3187,9 @@ fn descend<'a>(node: &'a YamlNode, steps: &[PathSeg]) -> Option<&'a YamlNode> {
 ///
 /// The content of an include directive is written in the file it was read
 /// from, under that file's directives and outside any flow collection around
-/// the directive. A directory include reads several files, so its content
-/// has no one file's handles: none are known for it.
+/// the directive. A directory include reads several files, each with
+/// directives of its own: an entry of its content goes by those of the
+/// document that holds it, and one an edit added by none.
 fn written_context(roots: &[YamlNode], path: &[PathSeg], inside: bool) -> (TagHandles, bool) {
     let Some(split) = split_document(roots, path) else {
         return (TagHandles::default(), false);
@@ -3207,13 +3208,31 @@ fn written_context(roots: &[YamlNode], path: &[PathSeg], inside: bool) -> (TagHa
 
     let mut directives: &[String] = &root.directives;
     let mut in_flow = false;
-    for holder in holders {
+    for (depth, holder) in holders.into_iter().enumerate() {
         if let Some(source) = &holder.source {
-            directives = source
-                .content_source()
-                .file_stream()
-                .map_or(&[], |stream| &stream.directives);
+            let content = source.content_source();
             in_flow = false;
+            // Each file a directory include read has directives of its own:
+            // those of the document the next step lands in. A `_merge` one
+            // spreads the entries of its root, which can be a flow collection
+            // they are written in.
+            let stream = match content.directory() {
+                Some(directory) => {
+                    let document = split
+                        .inner
+                        .get(depth)
+                        .and_then(|step| step_position(holder, step))
+                        .and_then(|position| directory.member_document_at(holder, position));
+                    if let Some(DocumentLayout::Merged { shell, .. }) =
+                        document.map(|document| &document.layout)
+                    {
+                        in_flow = shell.style == NodeStyle::Flow && is_collection(shell);
+                    }
+                    document.map(|document| &document.stream)
+                }
+                None => content.file_stream(),
+            };
+            directives = stream.map_or(&[], |stream| &stream.directives);
         }
         if holder.style == NodeStyle::Flow && is_collection(holder) {
             in_flow = true;
@@ -5333,14 +5352,18 @@ fn file_at(document_root: &YamlNode, steps: &[PathSeg]) -> Option<u32> {
 fn entry_at<'a>(document_root: &'a YamlNode, steps: &[PathSeg]) -> Option<(&'a YamlNode, usize)> {
     let (last, parent_steps) = steps.split_last()?;
     let parent = parent_steps.iter().try_fold(document_root, child_ref)?;
-    let position = match (&parent.kind, last) {
+    Some((parent, step_position(parent, last)?))
+}
+
+/// The position of the entry `step` leads to in the collection `node`.
+fn step_position(node: &YamlNode, step: &PathSeg) -> Option<usize> {
+    match (&node.kind, step) {
         (YamlNodeKind::Mapping(pairs), PathSeg::Key(step) | PathSeg::KeyNode(step)) => {
-            step.position(pairs)?
+            step.position(pairs)
         }
-        (YamlNodeKind::Sequence(items), PathSeg::Index(step)) => step.position(items)?,
-        _ => return None,
-    };
-    Some((parent, position))
+        (YamlNodeKind::Sequence(items), PathSeg::Index(step)) => step.position(items),
+        _ => None,
+    }
 }
 
 /// The identity of the sequence item at `steps` below `document_root`, which
@@ -5358,32 +5381,12 @@ fn item_id_at(document_root: &YamlNode, steps: &[PathSeg]) -> Option<ItemId> {
 /// item of a `_list`, or a `_merge_list` document that is no sequence. It is
 /// that document's root in the file it was read from.
 fn is_member_document(container: &YamlNode, position: usize) -> bool {
-    let Some(directory) = container
+    container
         .source
         .as_ref()
         .and_then(|source| source.content_source().directory())
-    else {
-        return false;
-    };
-
-    // An item an edit added is in no file, and content an edit left no
-    // longer lining up with the files has no document to go by.
-    let Some(mut rest) = directory.file_position(container, position) else {
-        return false;
-    };
-
-    for document in directory
-        .members
-        .iter()
-        .flat_map(|member| &member.documents)
-    {
-        let count = document.layout.entry_count();
-        if rest < count {
-            return matches!(document.layout, DocumentLayout::Whole);
-        }
-        rest -= count;
-    }
-    false
+        .and_then(|directory| directory.member_document_at(container, position))
+        .is_some_and(|document| matches!(document.layout, DocumentLayout::Whole))
 }
 
 /// Replace `target` with `new_val`, keeping the metadata attached to the

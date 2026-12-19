@@ -26,6 +26,7 @@ import io
 import itertools
 import operator
 import re
+import sys
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -1785,6 +1786,14 @@ def test_file_loaders_read_an_int_like_option_once(loader):
 def test_negative_option_too_long_for_decimal_is_reported_in_hex(function, config_dir):
     """A negative option past Python's decimal digit limit still raises the option error."""
     value = -(1 << 20000)
-    with pytest.raises(yamlrocks.YAMLRocksOptionError) as raised:
-        call(function, value, config_dir)
+
+    # The limit is a setting of the interpreter, so pin it for this test.
+    limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        with pytest.raises(yamlrocks.YAMLRocksOptionError) as raised:
+            call(function, value, config_dir)
+    finally:
+        sys.set_int_max_str_digits(limit)
+
     assert "must not be negative, got -0x1000" in str(raised.value)

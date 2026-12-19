@@ -262,7 +262,14 @@ def call(function, option, config_dir, *, document=DOCUMENT, second=None, value=
         # Two documents, the same one twice unless told otherwise, so a flag
         # has to reach past the first.
         stream = f"---\n{document}---\n{document if second is None else second}"
-        return yamlrocks.loads_all(stream, option=option)
+        documents = yamlrocks.loads_all(stream, option=option)
+
+        # Checked here, so every marker and comparison sees both documents.
+        # `pytest.fail` gets past the callers that record an error as an outcome.
+        if len(documents) != 2:
+            pytest.fail(f"loads_all gave {len(documents)} documents, not 2")
+
+        return documents
 
     encode = yamlrocks.dumps if function == DUMPS else yamlrocks.to_json
     return encode(value, option=option, default=fallback)
@@ -528,9 +535,13 @@ def test_applicable_flag_has_an_effect(function, name, config_dir):
 # leaves to the dedicated tests says so.
 DATETIME = rb"2024-01-15T13:30:45"
 MARKERS: dict[str, Callable[[bytes], bool]] = {
-    # Strict 1.1 quotes what only it reads as a non-string: a bare `y` and a
-    # sexagesimal (and timestamps, as it reads them back as strings otherwise).
-    "YAML_1_1": output_marker(rb"""letter: ["']y["']""", rb"""elapsed: ["']10:20"""),
+    # Strict 1.1 quotes what a 1.1 reader takes for something else: a bare
+    # `y`, a sexagesimal and a timestamp.
+    "YAML_1_1": output_marker(
+        rb"""letter: ["']y["']""",
+        rb"""elapsed: ["']10:20""",
+        rb"""stamp: ["']2024-01-15""",
+    ),
     # PyYAML's variant quotes timestamps and sexagesimals but not a bare `y`.
     "PYYAML_COMPAT": output_marker(
         rb"""stamp: ["']2024-01-15""",
@@ -555,9 +566,11 @@ MARKERS: dict[str, Callable[[bytes], bool]] = {
     # Every null, at the top and nested.
     "NULL_AS_KEYWORD": output_marker(rb"zeta: null", rb"three: null"),
     "NULL_AS_TILDE": output_marker(rb"zeta: ~", rb"three: ~"),
-    # Arrays and scalars both.
+    # Arrays and scalars both, whole: both elements and nothing after them,
+    # as a flow list (flow YAML, JSON) or a block sequence at any indent.
     "SERIALIZE_NUMPY": output_marker(
-        field(b"array", rb"[\[-]\s*1"), field(b"scalar", b"5")
+        rb'array"?:\s*(\[\s*1,\s*2\s*\]|\n( *)- 1\n\2- 2\n(?!\2- ))',
+        rb'scalar"?:\s*5(?=[\s,}])',
     ),
     # Every datetime type goes to `default`.
     "PASSTHROUGH_DATETIME": output_marker(
@@ -678,7 +691,9 @@ WRITER_INTERACTIONS: dict[tuple[str, frozenset[str]], Interaction] = {
         "SINGLE_QUOTES", "PYYAML_COMPAT", rb"stamp: '2024-01-15'"
     ),
     # Flow style has no block layout to indent, and always writes a null as
-    # `null`.
+    # `null`. These hold for any `width=` too, except the indent: it sets the
+    # continuation indent of a wrapped flow collection, which
+    # test_indent_sets_the_wrapped_flow_continuation pins.
     (DUMPS, frozenset({"FLOW_STYLE", "INDENT_4"})): wins("FLOW_STYLE"),
     (DUMPS, frozenset({"FLOW_STYLE", "INDENTLESS_SEQUENCES"})): wins("FLOW_STYLE"),
     (DUMPS, frozenset({"FLOW_STYLE", "NULL_AS_KEYWORD"})): wins(
@@ -716,6 +731,61 @@ def assert_writer_pair(function, first, second, config_dir):
 
     if interaction.also:
         assert re.search(interaction.also, output, re.DOTALL), output
+
+
+# The writer pairs whose winner depends on `width=`: only for unwrapped output.
+WIDTH_DEPENDENT = frozenset({(DUMPS, frozenset({"FLOW_STYLE", "INDENT_4"}))})
+WRAPPED_WINS = [
+    (pair, interaction.same_as)
+    for (function, pair), interaction in WRITER_INTERACTIONS.items()
+    if function == DUMPS
+    and interaction.same_as
+    and (function, pair) not in WIDTH_DEPENDENT
+]
+# Narrow enough that the shared value wraps in flow style and folds in block.
+WRAP_WIDTH = 20
+
+
+@pytest.mark.parametrize(
+    ("pair", "winner"),
+    WRAPPED_WINS,
+    ids=["|".join(sorted(pair)) for pair, _ in WRAPPED_WINS],
+)
+def test_dumps_winner_holds_when_wrapped(pair, winner):
+    """A `dumps` pair where one flag wins gives the winner's output at a narrow width too."""
+    output = yamlrocks.dumps(
+        VALUE, option=combine(pair), default=fallback, width=WRAP_WIDTH
+    )
+    alone = yamlrocks.dumps(
+        VALUE, option=bit(winner), default=fallback, width=WRAP_WIDTH
+    )
+    assert output == alone
+
+
+def test_width_dependent_pairs_name_pinned_interactions():
+    """Each width-dependent pair is a pinned writer interaction."""
+    assert WIDTH_DEPENDENT.issubset(WRITER_INTERACTIONS)
+
+
+# A flow mapping too wide for WRAP_WIDTH, with plain scalars only, so the
+# breaks fall between entries and nothing gets folded.
+WRAPPING = {"numbers": list(range(12)), "nothing": None}
+
+
+@pytest.mark.parametrize(
+    ("indent", "step"), [(None, 2), ("INDENT_2", 2), ("INDENT_4", 4)]
+)
+def test_indent_sets_the_wrapped_flow_continuation(indent, step):
+    """Under flow style, the indent flag sets the indent of wrapped continuation lines."""
+    option = bit("FLOW_STYLE") | (bit(indent) if indent else 0)
+    output = yamlrocks.dumps(WRAPPING, option=option, width=WRAP_WIDTH)
+
+    first, *continued = output.decode().splitlines()
+    assert first.startswith("{numbers: [0, 1,"), output
+    assert continued, output
+    for line in continued:
+        assert line.startswith(" " * step) and line[step] != " ", output
+    assert yamlrocks.loads(output) == WRAPPING
 
 
 # -- Load markers -----------------------------------------------------------
@@ -1054,6 +1124,34 @@ def test_load_interactions_name_acting_pairs():
     for pair in LOAD_INTERACTIONS.keys() | OVERLAPPING_LOAD_PAIRS:
         assert len(pair) == 2, pair
         assert all(acts(LOADS, name, pair) for name in pair), pair
+
+
+@pytest.mark.parametrize("function", [LOADS, LOADS_ALL])
+def test_upgrade_under_pyyaml_compat_writes_its_reading(function, config_dir):
+    """Upgrading a round-trip document read with PyYAML's schema writes what that schema read."""
+    option = combine({"UPGRADE_1_1", "PYYAML_COMPAT", "ROUND_TRIP"})
+    loaded = load(function, option, config_dir, DOCUMENT)
+    assert loaded.error is None, loaded.error
+
+    for document in loaded.documents:
+        assert has_values(letter="y", when=DATE, at=AWARE, **ONE_ONE_VALUES)(document)
+
+        # The bare `y` PyYAML's schema kept a string stays as written.
+        written = document.written
+        assert written.startswith(b"%YAML 1.2\n---\n"), written
+        for line in (
+            b"\nenabled: true\n",
+            b"\nletter: y\n",
+            b"\nmask: 511\n",
+            b"\nelapsed: 90\n",
+            b"\nwhen: 2024-01-15\n",
+            b"\nat: 2024-01-15T13:30:45Z\n",
+        ):
+            assert line in written, (line, written)
+
+        # Pinned as found: the timestamps stay plain, which a 1.2 reader
+        # without timestamps reads back as strings, not the date it was.
+        assert yamlrocks.loads(written)["when"] == "2024-01-15"
 
 
 def assert_load_pair(function, first, second, config_dir):

@@ -40,6 +40,7 @@ from yamlrocks.exceptions import (
 from yamlrocks.exceptions import (
     YAMLRocksIncludeNotFoundError as YAMLRocksIncludeNotFoundError,
 )
+from yamlrocks.exceptions import YAMLRocksOptionError as YAMLRocksOptionError
 from yamlrocks.exceptions import (
     YAMLRocksParseError as YAMLRocksParseError,
 )

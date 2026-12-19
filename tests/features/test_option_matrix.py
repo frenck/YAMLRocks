@@ -1,8 +1,9 @@
 """What every option flag does today, alone and in pairs, per function.
 
 The ``option`` argument of ``loads``, ``loads_all``, ``dumps`` and ``to_json``
-is a bitmask of ``OPT_*`` flags. Today very little of it is validated: an
-unknown bit is ignored, a write flag is ignored on ``loads``, a read flag on
+is a bitmask of ``OPT_*`` flags. A value that is no such bitmask (a bit no
+flag uses, a negative or too large int, a bool) raises. Beyond that, little is
+validated today: a write flag is ignored on ``loads``, a read flag on
 ``dumps``, and a conflicting pair quietly picks a winner. This file pins that
 behaviour, so a refactor of the option parsing cannot change it by accident
 and a deliberate change (making misuse raise) shows up as an edit of the spec
@@ -16,9 +17,13 @@ when it acts; the shared plumbing lives in ``tests/option_matrix.py``.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import datetime as dt
+import enum
+import functools
 import itertools
+import operator
 import re
 from collections.abc import Callable
 from typing import NamedTuple
@@ -1450,7 +1455,14 @@ def test_dumps_of_round_trip_document_ignores_every_flag(edited, names, config_d
 
 # -- Values that are not a set of known flags -------------------------------
 
-UNKNOWN_BITS = list(range(len(FLAGS), 64))
+# Every bit an exported flag uses, and the ones none does, derived from the
+# module itself so a new flag needs no edit here.
+EXPORTED_BITS = functools.reduce(
+    operator.or_,
+    (getattr(yamlrocks, name) for name in dir(yamlrocks) if name.startswith("OPT_")),
+    0,
+)
+UNUSED_BITS = [position for position in range(64) if not EXPORTED_BITS >> position & 1]
 # Per function, a known flag that changes the result, to set next to an
 # unknown bit.
 KNOWN_FLAG = {
@@ -1461,52 +1473,179 @@ KNOWN_FLAG = {
 }
 
 
-@pytest.mark.parametrize("position", UNKNOWN_BITS, ids=lambda n: f"bit_{n}")
+# The end of a message: pytest matches against the notes too, and PyO3 notes
+# which argument it was processing.
+MESSAGE_END = r"(\n|$)"
+
+
+def unknown_bits_message(option):
+    """The exact message for an option with bits no flag uses."""
+    unknown = option & ~EXPORTED_BITS
+    return (
+        f"^option {option:#x} sets bits no OPT_\\* flag uses: {unknown:#x}{MESSAGE_END}"
+    )
+
+
+def test_unused_bits_are_the_ones_no_flag_uses():
+    """The unused bits are exactly the 64-bit positions the spec gives no flag."""
+    assert combine(FLAGS) == EXPORTED_BITS
+    assert UNUSED_BITS
+    assert all(not EXPORTED_BITS & 1 << position for position in UNUSED_BITS)
+
+
+@pytest.mark.parametrize("position", UNUSED_BITS, ids=lambda n: f"bit_{n}")
 @pytest.mark.parametrize("function", FUNCTIONS)
-def test_unknown_bit_is_ignored(function, position, config_dir):
-    """A bit above the known flags is ignored, alone and next to a known flag."""
+def test_unknown_bit_raises(function, position, config_dir):
+    """A bit no flag uses raises, alone and next to a known flag, naming that bit."""
     unknown = 1 << position
-    observed = observe(function, unknown, config_dir)
-    assert_returned(observed)
-    assert observed == observe(function, 0, config_dir)
+    with pytest.raises(
+        yamlrocks.YAMLRocksOptionError, match=unknown_bits_message(unknown)
+    ):
+        call(function, unknown, config_dir)
 
-    known = bit(KNOWN_FLAG[function])
-    with_known = observe(function, unknown | known, config_dir)
-    assert_returned(with_known)
-    assert with_known == observe(function, known, config_dir)
-    assert with_known != observed
-
-
-@pytest.mark.parametrize("function", FUNCTIONS)
-def test_all_unknown_bits_together_are_ignored(function, config_dir):
-    """Every bit above the known flags at once is accepted and ignored."""
-    unknown = (1 << 64) - (1 << len(FLAGS))
-    observed = observe(function, unknown, config_dir)
-    assert_returned(observed)
-    assert observed == observe(function, 0, config_dir)
-
-
-@pytest.mark.parametrize("option", [-1, 1 << 64], ids=["negative", "past_64_bits"])
-@pytest.mark.parametrize("function", FUNCTIONS)
-def test_option_outside_64_bits_overflows(function, option, config_dir):
-    """A negative option, or one past 64 bits, raises OverflowError."""
-    with pytest.raises(OverflowError):
+    option = unknown | bit(KNOWN_FLAG[function])
+    with pytest.raises(
+        yamlrocks.YAMLRocksOptionError, match=unknown_bits_message(option)
+    ):
         call(function, option, config_dir)
 
 
 @pytest.mark.parametrize("function", FUNCTIONS)
-def test_option_true_is_yaml_1_1(function, config_dir):
-    """`option=True` is the integer 1, which is OPT_YAML_1_1."""
-    assert observe(function, True, config_dir) == observe(
-        function, yamlrocks.OPT_YAML_1_1, config_dir
-    )
+def test_all_unknown_bits_together_raise(function, config_dir):
+    """Every unused bit at once raises, naming them all."""
+    unknown = sum(1 << position for position in UNUSED_BITS)
+    with pytest.raises(
+        yamlrocks.YAMLRocksOptionError, match=unknown_bits_message(unknown)
+    ):
+        call(function, unknown, config_dir)
+
+
+OUT_OF_RANGE = {
+    "negative": -1,
+    "negative_flag": -yamlrocks.OPT_YAML_1_1,
+    "two_to_the_64": 1 << 64,
+    "past_64_bits_with_a_flag": 1 << 64 | yamlrocks.OPT_YAML_1_1,
+    "huge": 10**40,
+}
+
+
+@pytest.mark.parametrize("option", OUT_OF_RANGE.values(), ids=OUT_OF_RANGE.keys())
+@pytest.mark.parametrize("function", FUNCTIONS)
+def test_option_outside_64_bits_raises(function, option, config_dir):
+    """A negative option, or one past 64 bits, raises YAMLRocksOptionError."""
+    if option < 0:
+        message = f"^option must not be negative, got {option}{MESSAGE_END}"
+    else:
+        message = unknown_bits_message(option)
+
+    with pytest.raises(yamlrocks.YAMLRocksOptionError, match=message):
+        call(function, option, config_dir)
+
+
+@pytest.mark.parametrize("option", [True, False])
+@pytest.mark.parametrize("function", FUNCTIONS)
+def test_option_bool_is_a_type_error(function, option, config_dir):
+    """A bool option raises TypeError, though `True` is the int 1."""
+    message = f"^option must be an int made of OPT_\\* flags, not the bool {option}{MESSAGE_END}"
+    with pytest.raises(TypeError, match=message):
+        call(function, option, config_dir)
+
+
+FlagEnum = enum.IntFlag("FlagEnum", {name: bit(name) for name in FLAGS})
+FlagIntEnum = enum.IntEnum("FlagIntEnum", {name: bit(name) for name in FLAGS})
+
+
+@pytest.mark.parametrize("kind", [FlagEnum, FlagIntEnum], ids=["IntFlag", "IntEnum"])
+@pytest.mark.parametrize("function", FUNCTIONS)
+def test_option_int_subclass_is_accepted(function, kind, config_dir):
+    """An IntFlag or IntEnum member reads as the int it is."""
+    member = kind[KNOWN_FLAG[function]]
+    observed = observe(function, member, config_dir)
+    assert_returned(observed)
+    assert observed == observe(function, int(member), config_dir)
+
+
+@pytest.mark.skipif(numpy is None, reason="numpy is not installed")
+@pytest.mark.parametrize("function", FUNCTIONS)
+def test_option_numpy_int_is_accepted(function, config_dir):
+    """A numpy integer reads as the int it is, through `__index__`."""
+    option = bit(KNOWN_FLAG[function])
+    observed = observe(function, numpy.uint64(option), config_dir)
+    assert_returned(observed)
+    assert observed == observe(function, option, config_dir)
+
+
+def test_option_error_is_a_value_error_and_a_yamlrocks_error(config_dir):
+    """YAMLRocksOptionError is caught by `except ValueError` and `except YAMLRocksError`."""
+    with pytest.raises(ValueError):
+        yamlrocks.loads("a: 1", option=1 << 63)
+    with pytest.raises(yamlrocks.YAMLRocksError):
+        yamlrocks.loads("a: 1", option=1 << 63)
+
+
+@pytest.mark.parametrize(
+    "option", [1 << 63, -1, True], ids=["unknown", "negative", "bool"]
+)
+def test_dumps_of_round_trip_document_checks_the_option(option):
+    """`dumps` of a round-trip document still rejects an invalid option value."""
+    document = yamlrocks.loads(DOCUMENT, option=yamlrocks.OPT_ROUND_TRIP)
+    error = TypeError if option is True else yamlrocks.YAMLRocksOptionError
+    with pytest.raises(error):
+        yamlrocks.dumps(document, option=option)
+
+
+BAD_INPUT = {LOADS: object(), LOADS_ALL: object(), DUMPS: object(), TO_JSON: object()}
 
 
 @pytest.mark.parametrize("function", FUNCTIONS)
-def test_option_float_is_a_type_error(function, config_dir):
-    """A float option raises TypeError, even an integral one."""
+def test_option_is_checked_before_the_input(function, config_dir):
+    """An invalid option raises before an input that would raise itself is looked at."""
+    bad = BAD_INPUT[function]
+    entry = getattr(yamlrocks, function)
+    with pytest.raises(yamlrocks.YAMLRocksOptionError):
+        entry(bad, option=1 << 63)
+
+
+WRAPPERS = {
+    "load": lambda path, option: yamlrocks.load(path, option=option),
+    "load_all": lambda path, option: yamlrocks.load_all(path, option=option),
+    "dump": lambda path, option: yamlrocks.dump({"a": 1}, path, option=option),
+    "async_loads": lambda path, option: asyncio.run(
+        yamlrocks.async_loads("a: 1", option=option)
+    ),
+    "async_loads_all": lambda path, option: asyncio.run(
+        yamlrocks.async_loads_all("a: 1", option=option)
+    ),
+    "async_load": lambda path, option: asyncio.run(
+        yamlrocks.async_load(path, option=option)
+    ),
+    "async_load_all": lambda path, option: asyncio.run(
+        yamlrocks.async_load_all(path, option=option)
+    ),
+    "async_dump": lambda path, option: asyncio.run(
+        yamlrocks.async_dump({"a": 1}, path, option=option)
+    ),
+}
+
+
+@pytest.mark.parametrize("wrapper", WRAPPERS.values(), ids=WRAPPERS.keys())
+def test_wrappers_pass_the_option_check_through(wrapper, tmp_path):
+    """The file and async wrappers reject an invalid option as the core functions do."""
+    path = tmp_path / "data.yaml"
+    path.write_text("a: 1\n")
+    with pytest.raises(yamlrocks.YAMLRocksOptionError):
+        wrapper(path, 1 << 63)
     with pytest.raises(TypeError):
-        call(function, 1.0, config_dir)
+        wrapper(path, True)
+
+
+@pytest.mark.parametrize("option", [1.0, "1"], ids=["float", "str"])
+@pytest.mark.parametrize("function", FUNCTIONS)
+def test_option_of_another_type_is_a_type_error(function, option, config_dir):
+    """A float (even an integral one) or a str raises the int conversion's TypeError."""
+    message = f"^'{type(option).__name__}' object cannot be interpreted as an integer{MESSAGE_END}"
+    with pytest.raises(TypeError, match=message):
+        call(function, option, config_dir)
 
 
 @pytest.mark.parametrize("function", FUNCTIONS)

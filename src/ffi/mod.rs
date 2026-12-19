@@ -772,14 +772,15 @@ pub fn dump_includes_map(py: Python<'_>, doc: &YAMLRocksDocument) -> PyResult<Py
     include_changes_to_dict(py, changes)
 }
 
-/// Check an `option` argument and do nothing else. For a Python wrapper
-/// that takes `option` but has a path that never reaches a function that
-/// reads it (`dump` saving a document in place), so an invalid value raises
-/// there too.
+/// Check an `option` argument and return it as a plain int (`None` stays
+/// `None`). For a Python wrapper that must reject an invalid value before it
+/// reaches a function that reads it (`load` before it reads its source,
+/// `dump` saving a document in place). The wrapper passes the returned int
+/// on, so an int-like is asked for its value once.
 #[pyfunction]
 #[pyo3(name = "_check_option", signature = (option, /))]
-pub fn check_option(option: Option<OptionBits>) {
-    let _ = option;
+pub fn check_option(option: Option<OptionBits>) -> Option<u64> {
+    option.map(OptionBits::bits)
 }
 
 /// Private test hook: `dumps(doc)` for a round-trip document, but rendered

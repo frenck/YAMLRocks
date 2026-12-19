@@ -34,6 +34,13 @@ use crate::roundtrip::emit::DumpConfig;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OptionBits(u64);
 
+impl OptionBits {
+    /// The checked value.
+    pub fn bits(self) -> u64 {
+        self.0
+    }
+}
+
 impl FromPyObject<'_, '_> for OptionBits {
     type Error = PyErr;
 
@@ -107,7 +114,7 @@ fn out_of_range(value: &Bound<'_, PyInt>) -> PyResult<PyErr> {
 
 /// The raw bits of an `option` argument, 0 when it was not given.
 fn bits(option: Option<OptionBits>) -> u64 {
-    option.map_or(0, |OptionBits(bits)| bits)
+    option.map_or(0, OptionBits::bits)
 }
 
 /// What a load does with a key that repeats in one mapping.

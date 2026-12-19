@@ -1771,3 +1771,11 @@ def test_option_none_is_no_options(function, config_dir):
     observed = observe(function, None, config_dir)
     assert_returned(observed)
     assert observed == observe(function, 0, config_dir)
+
+
+@pytest.mark.parametrize("loader", FILE_LOADERS.values(), ids=FILE_LOADERS.keys())
+def test_file_loaders_read_an_int_like_option_once(loader):
+    """A file loader asks a valid int-like option for its value once, though it checks it early."""
+    option = IndexOnce(yamlrocks.OPT_DUPLICATE_KEYS_ERROR)
+    result = loader(io.BytesIO(b"a: 1\n"), option)
+    assert result in ({"a": 1}, [{"a": 1}])

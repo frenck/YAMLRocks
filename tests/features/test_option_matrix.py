@@ -10,22 +10,23 @@ below, not as a surprise.
 
 ``FLAGS`` is the spec: which functions read each flag. Everything else is
 derived from it plus two short lists, ``RAISING_COMBINATIONS`` and
-``INAPPLICABLE_FLAG_ERROR``.
+``INAPPLICABLE_FLAG_ERROR``. The markers further down say what each flag does
+when it acts; the shared plumbing lives in ``tests/option_matrix.py``.
 """
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import datetime as dt
 import itertools
-import logging
 import re
 from collections.abc import Callable
+from typing import NamedTuple
 
 import pytest
 
 import yamlrocks
+from option_matrix import field, logged, misannotated, output_marker, plain
 
 try:
     import numpy
@@ -117,6 +118,11 @@ RAISING_COMBINATIONS: list[tuple[str, frozenset[str], type[Exception]]] = [
 
 # The flags that pick which load path runs, rather than what the data is.
 PATH_FLAGS = frozenset({"ROUND_TRIP", "ANNOTATED"})
+LOAD_PATHS = {
+    "plain": frozenset(),
+    "annotated": frozenset({"ANNOTATED"}),
+    "round_trip": frozenset({"ROUND_TRIP"}),
+}
 # Flags a load reads that never change the loaded data: they style a later
 # write of a round-trip document.
 WRITE_STYLE_ON_LOAD = frozenset({"SINGLE_QUOTES", "NULL_AS_KEYWORD", "NULL_AS_TILDE"})
@@ -126,14 +132,21 @@ IGNORED_BY_ROUND_TRIP = frozenset({"PASSTHROUGH_TAG", "REJECT_COMPLEX_KEYS"})
 ENV_NAME = "YAMLROCKS_OPTION_MATRIX"
 MISSING_ENV_NAME = "YAMLROCKS_OPTION_MATRIX_UNSET"
 
-# One document that gives most read flags something to do: 1.1 only booleans
-# (`y` is one in strict 1.1 only), a timestamp, a null, nesting, a tag, a string that needs quotes, and the
+# One document that gives most read flags something to do: 1.1 only syntax
+# (`yes`, a bare `y` that only strict 1.1 reads as a boolean, an octal and a
+# sexagesimal), timestamps next to a quoted one, nulls written two ways,
+# nesting with an int and a float, a tag, a string that needs quotes, and the
 # include, secret and env var tags (plain strings unless their flag is on).
 DOCUMENT = f"""\
 enabled: yes
 letter: y
+mask: 0777
+elapsed: 1:30
 when: 2024-01-15
+at: 2024-01-15T13:30:45Z
+quoted_day: "2024-01-15"
 nothing: null
+blank:
 nested:
   list: [1, two, {{three: 3.5}}]
   map: {{inner: value}}
@@ -143,6 +156,7 @@ part: !include part.yaml
 items: !include_dir_list items
 secret: !secret password
 env: !env_var {ENV_NAME}
+with_default: !env_var {MISSING_ENV_NAME} fallback
 """
 
 # What a round-trip document gets assigned before it is written, so the write
@@ -158,22 +172,27 @@ class Point:
     y: int
 
 
-# One value that gives most write flags something to do: None, nesting,
-# unsorted keys, datetimes with microseconds (naive and in UTC), a dataclass,
-# strings a 1.1 reader would not read back as strings, and a numpy array when
-# numpy is installed.
+# One value that gives most write flags something to do: None at two depths,
+# nesting, unsorted keys, every datetime type with microseconds (a naive and a
+# UTC datetime, a date, a time), a dataclass, strings a 1.1 reader would not
+# read back as strings, and a numpy array and scalar when numpy is installed.
 VALUE = {
     "zeta": None,
     "alpha": {"nested": [1, "two", {"three": None}], "flag": "yes", "letter": "y"},
     # A timestamp-shaped string, which only a schema with timestamps quotes.
     "stamp": "2024-01-15",
+    # A sexagesimal string, which any 1.1 schema quotes.
+    "elapsed": "10:20:30",
     "quoted": "a: b",
     "naive": dt.datetime(2024, 1, 15, 13, 30, 45, 123456),
     "aware": dt.datetime(2024, 1, 15, 13, 30, 45, 123456, tzinfo=dt.UTC),
+    "day": dt.date(2024, 1, 15),
+    "clock": dt.time(13, 30, 45, 123456),
     "point": Point(1, 2),
 }
 if numpy is not None:
     VALUE["array"] = numpy.array([1, 2])
+    VALUE["scalar"] = numpy.int64(5)
 
 
 def fallback(obj):
@@ -234,39 +253,19 @@ def config_dir(tmp_path_factory):
         yield directory
 
 
-def call(function, option, config_dir, *, document=DOCUMENT, value=VALUE):
+def call(function, option, config_dir, *, document=DOCUMENT, second=None, value=VALUE):
     """Call `function` under `option` on the shared input, or the one given."""
     if function == LOADS:
         return yamlrocks.loads(document, option=option, include_dir=config_dir)
 
     if function == LOADS_ALL:
-        stream = f"---\n{document}---\nsecond: [a, b]\n"
+        # Two documents, the same one twice unless told otherwise, so a flag
+        # has to reach past the first.
+        stream = f"---\n{document}---\n{document if second is None else second}"
         return yamlrocks.loads_all(stream, option=option)
 
     encode = yamlrocks.dumps if function == DUMPS else yamlrocks.to_json
     return encode(value, option=option, default=fallback)
-
-
-def plain(value):
-    """`value` as plain Python data, with every annotated subclass undone."""
-    if isinstance(value, yamlrocks.YAMLRocksTag):
-        return ("tag", value.tag, plain(value.value))
-
-    if isinstance(value, dict):
-        return {plain(key): plain(item) for key, item in value.items()}
-
-    if isinstance(value, list):
-        return [plain(item) for item in value]
-
-    if isinstance(value, tuple):
-        return tuple(plain(item) for item in value)
-
-    # `bool` cannot be subclassed, so an annotated `int` is never a `bool`.
-    for base in (str, float, int):
-        if isinstance(value, base) and not isinstance(value, bool):
-            return base(value)
-
-    return value
 
 
 def data(result):
@@ -306,32 +305,6 @@ def shape(value):
     return (type(value).__name__, value)
 
 
-class _Collect(logging.Handler):
-    """A logging handler that keeps every message it sees."""
-
-    def __init__(self):
-        super().__init__(logging.DEBUG)
-        self.messages: list[str] = []
-
-    def emit(self, record):
-        self.messages.append(record.getMessage())
-
-
-@contextlib.contextmanager
-def logged():
-    """Collect what the `yamlrocks` logger says inside the block."""
-    logger = logging.getLogger("yamlrocks")
-    handler = _Collect()
-    level = logger.level
-    logger.addHandler(handler)
-    logger.setLevel(logging.DEBUG)
-    try:
-        yield handler.messages
-    finally:
-        logger.removeHandler(handler)
-        logger.setLevel(level)
-
-
 def observe(function, option, config_dir, **inputs):
     """Everything a call shows: its result or error, with types, and its log."""
     with logged() as messages:
@@ -349,31 +322,6 @@ def assert_returned(observation):
     assert outcome == "returned", observation
 
 
-ANNOTATED_TYPES = {
-    dict: yamlrocks.YAMLRocksAnnotatedDict,
-    list: yamlrocks.YAMLRocksAnnotatedList,
-    str: yamlrocks.YAMLRocksAnnotatedStr,
-}
-
-
-def assert_annotated(value, annotated):
-    """Every mapping, sequence and string in `value` is annotated, or none is."""
-    if isinstance(value, yamlrocks.YAMLRocksTag):
-        return
-
-    for base, annotated_type in ANNOTATED_TYPES.items():
-        if isinstance(value, base):
-            assert type(value) is (annotated_type if annotated else base), value
-            break
-
-    if isinstance(value, dict):
-        for item in value.values():
-            assert_annotated(item, annotated)
-    elif isinstance(value, list):
-        for item in value:
-            assert_annotated(item, annotated)
-
-
 def assert_path_shape(function, option, result):
     """The result has the shape of the path `option` selects, not plain data in disguise."""
     names = names_in(option)
@@ -387,7 +335,8 @@ def assert_path_shape(function, option, result):
         if "ROUND_TRIP" in names:
             assert type(document) is yamlrocks.YAMLRocksDocument, document
         else:
-            assert_annotated(document, annotated="ANNOTATED" in names)
+            wrong = misannotated(document, annotated="ANNOTATED" in names)
+            assert wrong is None, (type(wrong), wrong)
 
 
 def load_data(function, option, config_dir, **inputs):
@@ -539,6 +488,7 @@ def test_applicable_flag_has_an_effect(function, name, config_dir):
         observed = observe(function, bit(name), config_dir)
         assert_returned(observed)
         assert observed == observe(function, 0, config_dir)
+        assert marked(function, name, call(function, bit(name), config_dir))
         return
 
     if name == "SERIALIZE_NUMPY" and numpy is None:
@@ -573,35 +523,76 @@ def test_applicable_flag_has_an_effect(function, name, config_dir):
         assert observed != without
 
 
-# For each writer flag, a regex its effect leaves in the output of the shared
-# value, and that the output without it lacks.
-MARKERS: dict[str, bytes] = {
-    "YAML_1_1": rb"""letter: ["']y["']""",
-    "PYYAML_COMPAT": rb"""stamp: ["']2024-01-15""",
-    "INDENT_4": rb"\n    \w",
-    "INDENTLESS_SEQUENCES": rb"\n( *)nested:\n\1- 1",
-    "FLOW_STYLE": rb"\{(zeta|alpha): ",
-    "SORT_KEYS": rb"alpha.*zeta",
-    "EXPLICIT_START": rb"\A---",
-    "EXPLICIT_END": rb"\.\.\.\n\Z",
-    "SINGLE_QUOTES": rb"quoted: 'a: b'",
-    "NULL_AS_KEYWORD": rb"zeta: null",
-    "NULL_AS_TILDE": rb"zeta: ~",
-    "SERIALIZE_NUMPY": rb'array"?:\s*[\[-]\s*1',
-    "PASSTHROUGH_DATETIME": rb"fallback datetime",
-    "PASSTHROUGH_DATACLASS": rb"fallback Point",
-    "OMIT_MICROSECONDS": rb"13:30:45(?!\.)",
-    "NAIVE_UTC": rb"""naive"?:\s*["']?2024-01-15T13:30:45(\.123456)?(\+00:00|Z)""",
-    "UTC_Z": rb"""aware"?:\s*["']?2024-01-15T13:30:45(\.123456)?Z""",
+# For each writer flag, what its effect leaves in the output of the shared
+# value, all of it, and that the output without the flag lacks. What a marker
+# leaves to the dedicated tests says so.
+DATETIME = rb"2024-01-15T13:30:45"
+MARKERS: dict[str, Callable[[bytes], bool]] = {
+    # Strict 1.1 quotes what only it reads as a non-string: a bare `y` and a
+    # sexagesimal (and timestamps, as it reads them back as strings otherwise).
+    "YAML_1_1": output_marker(rb"""letter: ["']y["']""", rb"""elapsed: ["']10:20"""),
+    # PyYAML's variant quotes timestamps and sexagesimals but not a bare `y`.
+    "PYYAML_COMPAT": output_marker(
+        rb"""stamp: ["']2024-01-15""",
+        rb"""elapsed: ["']10:20""",
+        rb"letter: y[\n,}]",
+    ),
+    # The indent step, measured from a top-level key to its first child.
+    "INDENT_2": output_marker(rb"(\A|\n)alpha:\n  \w"),
+    "INDENT_4": output_marker(rb"(\A|\n)alpha:\n    \w"),
+    "INDENTLESS_SEQUENCES": output_marker(rb"\n( *)nested:\n\1- 1"),
+    # One flow mapping on one line, between the optional markers.
+    "FLOW_STYLE": output_marker(rb"\A(---\n)?\{[^\n]*\}\n(\.\.\.\n)?\Z"),
+    # Top level and nested keys both sorted.
+    "SORT_KEYS": output_marker(rb"alpha.*flag.*letter.*nested.*zeta"),
+    "EXPLICIT_START": output_marker(rb"\A---\n"),
+    "EXPLICIT_END": output_marker(rb"\n\.\.\.\n\Z"),
+    # Every quoted scalar single quoted, none double. The fallback to double
+    # quotes for a line break is left to the dumping tests.
+    "SINGLE_QUOTES": output_marker(
+        rb"quoted: 'a: b'", rb"flag: 'yes'", absent=(rb'"',)
+    ),
+    # Every null, at the top and nested.
+    "NULL_AS_KEYWORD": output_marker(rb"zeta: null", rb"three: null"),
+    "NULL_AS_TILDE": output_marker(rb"zeta: ~", rb"three: ~"),
+    # Arrays and scalars both.
+    "SERIALIZE_NUMPY": output_marker(
+        field(b"array", rb"[\[-]\s*1"), field(b"scalar", b"5")
+    ),
+    # Every datetime type goes to `default`.
+    "PASSTHROUGH_DATETIME": output_marker(
+        field(b"naive", b"fallback datetime"),
+        field(b"aware", b"fallback datetime"),
+        field(b"day", b"fallback date(?!time)"),
+        field(b"clock", b"fallback time"),
+    ),
+    "PASSTHROUGH_DATACLASS": output_marker(field(b"point", b"fallback Point")),
+    # From datetimes and times alike.
+    "OMIT_MICROSECONDS": output_marker(
+        field(b"naive", DATETIME + rb"(?![.\d])"),
+        field(b"aware", DATETIME + rb"(?![.\d])"),
+        field(b"clock", rb"13:30:45(?![.\d])"),
+        absent=(rb"\.123456",),
+    ),
+    # A naive datetime only: a time gets no offset.
+    "NAIVE_UTC": output_marker(
+        field(b"naive", DATETIME + rb"(\.123456)?(\+00:00|Z)"),
+        field(b"clock", rb"13:30:45(\.123456)?(?![\d.+Z])"),
+    ),
+    "UTC_Z": output_marker(field(b"aware", DATETIME + rb"(\.123456)?Z")),
 }
-# JSON indents differently, and only `to_json` shows INDENT_2.
-JSON_MARKERS = {**MARKERS, "INDENT_2": rb'\n  "', "INDENT_4": rb'\n    "'}
+# JSON indents its own way: the same step, measured on a quoted key.
+JSON_MARKERS = {
+    **MARKERS,
+    "INDENT_2": output_marker(rb'\n  "alpha": \{\n    "\w'),
+    "INDENT_4": output_marker(rb'\n    "alpha": \{\n        "\w'),
+}
 
 
 def marked(function, name, output):
     """Whether the effect of flag `name` shows in the output of `function`."""
     markers = JSON_MARKERS if function == TO_JSON else MARKERS
-    return re.search(markers[name], output, re.DOTALL) is not None
+    return markers[name](output)
 
 
 WRITER_FLAGS = [
@@ -730,56 +721,120 @@ def assert_writer_pair(function, first, second, config_dir):
 # -- Load markers -----------------------------------------------------------
 
 
+class Document(NamedTuple):
+    """One loaded document as a marker sees it."""
+
+    raw: object
+    values: object
+    # A round-trip document written after an edit, to show stored write styles.
+    written: bytes
+
+
 @dataclasses.dataclass
 class Loaded:
-    """What a load showed: the first document, its data, the log, any error."""
+    """What a load showed: every document, the log, any error."""
 
-    first: object = None
-    values: object = None
+    documents: list[Document] = dataclasses.field(default_factory=list)
     messages: tuple[str, ...] = ()
     error: Exception | None = None
-    # A round-trip document written after an edit, to show stored write styles.
-    written: bytes = b""
 
 
-def load(function, option, config_dir, document):
-    """Load `document` under `option` and keep everything a marker looks at."""
+def load(function, option, config_dir, document, second=None):
+    """Load under `option` and keep everything a marker looks at."""
     with logged() as messages:
         try:
-            result = call(function, option, config_dir, document=document)
+            result = call(
+                function, option, config_dir, document=document, second=second
+            )
         except Exception as error:  # A marker can be the error itself.
             return Loaded(messages=tuple(messages), error=error)
 
-    first = result[0] if function == LOADS_ALL else result
-    if isinstance(first, yamlrocks.YAMLRocksDocument):
-        values = plain(first.to_dict())
-        first["edited"] = EDIT
-        return Loaded(first, values, tuple(messages), written=yamlrocks.dumps(first))
-
-    return Loaded(first, plain(first), tuple(messages))
-
-
-def value_of(loaded, key):
-    """The loaded value under `key`, or None when there is no such mapping entry."""
-    values = loaded.values
-    return values.get(key) if isinstance(values, dict) else None
+    documents = []
+    for raw in result if function == LOADS_ALL else [result]:
+        if isinstance(raw, yamlrocks.YAMLRocksDocument):
+            values = plain(raw.to_dict())
+            raw["edited"] = EDIT
+            documents.append(Document(raw, values, yamlrocks.dumps(raw)))
+        else:
+            documents.append(Document(raw, plain(raw), b""))
+    return Loaded(documents, tuple(messages))
 
 
-def annotated_number(loaded):
-    """Whether the first number of the shared document loaded annotated."""
+def has_values(**expected):
+    """A check that the document loaded these values, types included."""
+
+    def check(document):
+        values = document.values
+        if not isinstance(values, dict):
+            return False
+        return all(
+            key in values and values[key] == value and type(values[key]) is type(value)
+            for key, value in expected.items()
+        )
+
+    return check
+
+
+def writes(*patterns):
+    """A check that the edited round-trip document writes every pattern."""
+    return lambda document: all(re.search(p, document.written) for p in patterns)
+
+
+def all_of(*checks):
+    """A check that passes when every one of `checks` does."""
+    return lambda document: all(check(document) for check in checks)
+
+
+def annotated_throughout(document):
+    """Whether every mapping, sequence, string and key loaded annotated."""
+    raw = document.raw
+    if type(raw) is not yamlrocks.YAMLRocksAnnotatedDict:
+        return False
+    return misannotated(raw, annotated=True) is None
+
+
+def annotated_numbers(document):
+    """Whether the int and the float loaded annotated, and the null stayed None."""
     try:
-        number = loaded.first["nested"]["list"][0]
+        numbers = document.raw["nested"]["list"]
+        integer, real = numbers[0], numbers[2]["three"]
+        nothing = document.raw["nothing"]
     except (KeyError, IndexError, TypeError):
         return False
-    return type(number) is yamlrocks.YAMLRocksAnnotatedInt
+    return (
+        type(integer) is yamlrocks.YAMLRocksAnnotatedInt
+        and type(real) is yamlrocks.YAMLRocksAnnotatedFloat
+        and nothing is None
+    )
+
+
+def upgraded(document):
+    """Whether a round-trip document writes its 1.1 values as canonical 1.2.
+
+    A plain or annotated load has nothing written: there, upgrading reads as
+    strict 1.1 does, which the values check covers.
+    """
+    if not isinstance(document.raw, yamlrocks.YAMLRocksDocument):
+        return True
+    return document.written.startswith(b"%YAML 1.2\n---\n") and all(
+        line in document.written
+        for line in (
+            b"\nenabled: true\n",
+            b"\nletter: true\n",
+            b"\nmask: 511\n",
+            b"\nelapsed: 90\n",
+        )
+    )
 
 
 @dataclasses.dataclass(frozen=True)
 class LoadMarker:
-    """How a read flag shows on a load of the shared document."""
+    """How a read flag shows on every document of a load of the shared document."""
 
-    # What the flag shows, on a load that returned.
-    check: Callable[[Loaded], bool] = lambda loaded: False
+    # What the flag shows on each document of a load that returned.
+    check: Callable[[Document], bool] | None = None
+    # Texts the log has once per document, for a flag that logs.
+    logs: tuple[str, ...] = ()
     # Or, for a flag whose effect is an error, the error it raises.
     error: type[Exception] | None = None
     # A snippet the shared document needs for the flag to have anything to do.
@@ -789,94 +844,126 @@ class LoadMarker:
     needs: tuple[str, ...] = ()
 
 
-def logged_text(text):
-    """A check that some warning contains `text`."""
-    return lambda loaded: any(text in message for message in loaded.messages)
-
-
-def written_text(pattern):
-    """A check that the edited round-trip document writes `pattern`."""
-    return lambda loaded: re.search(pattern, loaded.written) is not None
-
-
+ONE_ONE_VALUES = {"enabled": True, "mask": 511, "elapsed": 90}
+DATE = dt.date(2024, 1, 15)
+AWARE = dt.datetime(2024, 1, 15, 13, 30, 45, tzinfo=dt.UTC)
 SCHEMA_FLAGS = ("YAML_1_1", "PYYAML_COMPAT", "UPGRADE_1_1")
 DUPLICATE_SNIPPET = "dup: 1\ndup: 2\n"
 LOAD_MARKERS: dict[str, LoadMarker] = {
-    # Strict 1.1 makes a bare `y` a boolean; on a plain load upgrading reads
-    # as strict 1.1 too.
-    "YAML_1_1": LoadMarker(lambda loaded: value_of(loaded, "letter") is True),
-    "UPGRADE_1_1": LoadMarker(lambda loaded: value_of(loaded, "letter") is True),
-    # PyYAML's variant makes `yes` a boolean but keeps `y` a string.
+    # Strict 1.1: `yes`, a bare `y`, octal and sexagesimal. Timestamps stay
+    # strings, as the schema interaction cases pin. A document's own `%YAML`
+    # directive winning over the flag is left to the version tests.
+    "YAML_1_1": LoadMarker(has_values(letter=True, **ONE_ONE_VALUES)),
+    # Reads as strict 1.1, and a round-trip document writes canonical 1.2.
+    "UPGRADE_1_1": LoadMarker(
+        all_of(has_values(letter=True, **ONE_ONE_VALUES), upgraded)
+    ),
+    # PyYAML's variant: 1.1, but a bare `y` stays a string, and timestamps
+    # resolve. Rejecting a multi-document stream in `loads` and accepting
+    # unindented flow content are left to the compat tests.
     "PYYAML_COMPAT": LoadMarker(
-        lambda loaded: (
-            value_of(loaded, "enabled") is True and value_of(loaded, "letter") == "y"
+        has_values(letter="y", when=DATE, at=AWARE, **ONE_ONE_VALUES)
+    ),
+    # Every scalar the two schemas type differently, once per document.
+    "YAML_1_1_WARN": LoadMarker(
+        logs=("syntax 'yes'", "syntax '0777'", "syntax '1:30'"), needs=SCHEMA_FLAGS
+    ),
+    # Byte for byte fidelity of the source is left to the compliance suite.
+    "ROUND_TRIP": LoadMarker(
+        lambda document: type(document.raw) is yamlrocks.YAMLRocksDocument
+    ),
+    # Locations themselves are left to the annotated tests.
+    "ANNOTATED": LoadMarker(annotated_throughout),
+    "ANNOTATE_NUMBERS": LoadMarker(annotated_numbers, needs=("ANNOTATED",)),
+    "INCLUDES": LoadMarker(
+        all_of(
+            has_values(part={"from": "part"}),
+            lambda document: (
+                document.values["items"] == ["top"]
+                or document.values["items"] == ["top", "deep"]
+            ),
         )
     ),
-    "YAML_1_1_WARN": LoadMarker(logged_text("YAML 1.1 syntax"), needs=SCHEMA_FLAGS),
-    "ROUND_TRIP": LoadMarker(
-        lambda loaded: isinstance(loaded.first, yamlrocks.YAMLRocksDocument)
-    ),
-    "ANNOTATED": LoadMarker(
-        lambda loaded: type(loaded.first) is yamlrocks.YAMLRocksAnnotatedDict
-    ),
-    "ANNOTATE_NUMBERS": LoadMarker(annotated_number, needs=("ANNOTATED",)),
-    "INCLUDES": LoadMarker(lambda loaded: value_of(loaded, "part") == {"from": "part"}),
     "INCLUDE_DIR_RECURSIVE": LoadMarker(
-        lambda loaded: "deep" in (value_of(loaded, "items") or ()),
+        lambda document: sorted(document.values.get("items") or ()) == ["deep", "top"],
         needs=("INCLUDES",),
     ),
-    "SECRETS": LoadMarker(lambda loaded: value_of(loaded, "secret") == "hunter2"),
+    "SECRETS": LoadMarker(has_values(secret="hunter2")),
+    # A variable that is set, and one that is not but has a default.
     "ENV_VAR": LoadMarker(
-        lambda loaded: value_of(loaded, "env") == "from the environment"
+        has_values(env="from the environment", with_default="fallback")
     ),
+    # The miss is logged once and resolves to None.
     "SECRET_NOT_FOUND_WARN": LoadMarker(
-        logged_text("nope"), snippet="lost: !secret nope\n", needs=("SECRETS",)
+        has_values(lost=None),
+        logs=("'nope'",),
+        snippet="lost: !secret nope\n",
+        needs=("SECRETS",),
     ),
+    # Logged once per miss: the variable with a default is no miss.
     "ENV_VAR_NOT_FOUND_WARN": LoadMarker(
-        logged_text(MISSING_ENV_NAME),
+        has_values(unset=None),
+        logs=(MISSING_ENV_NAME,),
         snippet=f"unset: !env_var {MISSING_ENV_NAME}\n",
         needs=("ENV_VAR",),
     ),
-    "PASSTHROUGH_TAG": LoadMarker(
-        lambda loaded: value_of(loaded, "tagged") == ("tag", "!custom", "thing")
-    ),
+    "PASSTHROUGH_TAG": LoadMarker(has_values(tagged=("tag", "!custom", "thing"))),
+    # The merge key exemption is left to the duplicate key tests.
     "DUPLICATE_KEYS_ERROR": LoadMarker(
         error=yamlrocks.YAMLRocksDuplicateKeyError, snippet=DUPLICATE_SNIPPET
     ),
+    # Logged once, and the last value kept.
     "DUPLICATE_KEYS_WARN": LoadMarker(
-        logged_text("duplicate mapping key"), snippet=DUPLICATE_SNIPPET
+        has_values(dup=2),
+        logs=("duplicate mapping key 'dup'",),
+        snippet=DUPLICATE_SNIPPET,
     ),
     "REJECT_COMPLEX_KEYS": LoadMarker(
         error=yamlrocks.YAMLRocksComplexKeyError, snippet=COMPLEX_KEY
     ),
-    "TIMESTAMPS": LoadMarker(
-        lambda loaded: isinstance(value_of(loaded, "when"), dt.date)
-    ),
-    # A load stores a write style for the edits of a round-trip document.
+    # A date and an aware datetime, while a quoted timestamp stays a string.
+    "TIMESTAMPS": LoadMarker(has_values(when=DATE, at=AWARE, quoted_day="2024-01-15")),
+    # A load stores a write style for what an edit adds, and leaves what the
+    # source already had as it was.
     "SINGLE_QUOTES": LoadMarker(
-        written_text(rb"quoted: 'a: b'"), needs=("ROUND_TRIP",)
+        writes(rb"quoted: 'a: b'", rb'\nquoted: "a: b"\n'), needs=("ROUND_TRIP",)
     ),
     "NULL_AS_KEYWORD": LoadMarker(
-        written_text(rb"edited:\n  nothing: null"), needs=("ROUND_TRIP",)
+        writes(rb"edited:\n  nothing: null", rb"\nblank:\n"), needs=("ROUND_TRIP",)
     ),
     "NULL_AS_TILDE": LoadMarker(
-        written_text(rb"edited:\n  nothing: ~"), needs=("ROUND_TRIP",)
+        writes(rb"edited:\n  nothing: ~", rb"\nnothing: null\n", rb"\nblank:\n"),
+        needs=("ROUND_TRIP",),
     ),
 }
 
 
 def shows(name, loaded):
-    """Whether the marker of read flag `name` shows on `loaded`."""
+    """Whether the marker of read flag `name` shows on every document of `loaded`."""
     marker = LOAD_MARKERS[name]
     if marker.error:
         return isinstance(loaded.error, marker.error)
-    return loaded.error is None and marker.check(loaded)
+
+    if loaded.error is not None or not loaded.documents:
+        return False
+
+    if marker.check and not all(marker.check(d) for d in loaded.documents):
+        return False
+
+    count = len(loaded.documents)
+    return all(
+        sum(text in message for message in loaded.messages) == count
+        for text in marker.logs
+    )
 
 
 def acts(function, name, names):
-    """Whether read flag `name` acts on `function` next to the flags in `names`."""
+    """Whether flag `name` acts on `function` next to the flags in `names`."""
     if inert(function, name):
         return False
+
+    if function in WRITE:
+        return True
 
     needs = LOAD_MARKERS[name].needs
     return not needs or bool(names & set(needs))
@@ -887,12 +974,22 @@ def document_for(names):
     return DOCUMENT + "".join(LOAD_MARKERS[name].snippet for name in sorted(names))
 
 
+def trigger(function, name):
+    """The input on which flag `name` shows on `function`."""
+    if function in READ and not inert(function, name):
+        return {"document": document_for({name})}
+    # The shared value already gives every writer flag something to do.
+    return {}
+
+
 READ_FLAGS = [(function, name) for function, name in APPLICABLE if function in READ]
 
 
 def test_load_markers_cover_every_read_flag():
-    """Every flag a load reads has a marker."""
+    """Every flag a load reads has a marker that checks something."""
     assert {name for _, name in READ_FLAGS} == set(LOAD_MARKERS)
+    for name, marker in LOAD_MARKERS.items():
+        assert marker.check or marker.logs or marker.error, name
 
 
 @pytest.mark.parametrize(
@@ -901,12 +998,28 @@ def test_load_markers_cover_every_read_flag():
     ids=[f"{function}:{name}" for function, name in READ_FLAGS],
 )
 def test_read_flag_marker(function, name, config_dir):
-    """Each read flag shows its marker on a load, and the load without it does not."""
+    """Each read flag shows its marker on every document, and a load without it does not."""
     needs = LOAD_MARKERS[name].needs
     base = frozenset(needs[:1])
     document = document_for({name})
     assert shows(name, load(function, combine(base | {name}), config_dir, document))
     assert not shows(name, load(function, combine(base), config_dir, document))
+
+
+ERROR_FLAGS = [name for name, marker in LOAD_MARKERS.items() if marker.error]
+
+
+@pytest.mark.parametrize("path", list(LOAD_PATHS))
+@pytest.mark.parametrize("name", ERROR_FLAGS)
+def test_loads_all_error_flag_reaches_the_second_document(name, path, config_dir):
+    """An error flag raises on a stream whose first document is clean and second is not."""
+    option = combine({name} | LOAD_PATHS[path])
+    loaded = load(LOADS_ALL, option, config_dir, DOCUMENT, document_for({name}))
+    if path == "round_trip" and name in IGNORED_BY_ROUND_TRIP:
+        assert loaded.error is None, loaded.error
+        return
+
+    assert shows(name, loaded), loaded.error
 
 
 # Read pairs that interact: the flags whose marker shows, when that is not both.
@@ -944,19 +1057,9 @@ def test_load_interactions_name_acting_pairs():
 
 
 def assert_load_pair(function, first, second, config_dir):
-    """A load under a pair of read flags shows what each flag does, or the pinned interaction."""
+    """A load under a pair of acting read flags shows what each does, or the pinned interaction."""
     names = frozenset({first, second})
     option = combine(names)
-
-    # A modifier without the flag it modifies leaves the load as the other flag
-    # alone has it.
-    for name, other in ((first, second), (second, first)):
-        if not inert(function, name) and not acts(function, name, names):
-            expected = observe(function, bit(other), config_dir)
-            assert observe(function, option, config_dir) == expected, name
-
-    if not all(acts(function, name, names) for name in names):
-        return
 
     if names in LOAD_INTERACTIONS:
         loaded = load(function, option, config_dir, document_for(names))
@@ -1000,22 +1103,28 @@ def test_flag_pair(function, first, second, config_dir):
             call(function, option, config_dir)
         return
 
-    observed = observe(function, option, config_dir)
-    assert_returned(observed)
+    assert_returned(observe(function, option, config_dir))
+    names = frozenset({first, second})
 
-    # A flag that changes nothing leaves the call as the other flag alone has it.
+    # A flag that does nothing here (it does not apply, or it modifies a flag
+    # that is not set) leaves the call exactly as the other flag alone has it,
+    # also on the input that makes the other flag act: same data, same log,
+    # same error.
     for name, other in ((first, second), (second, first)):
-        if inert(function, name):
-            assert observed == observe(function, bit(other), config_dir)
+        if not acts(function, name, names):
+            inputs = trigger(function, other)
+            expected = observe(function, bit(other), config_dir, **inputs)
+            assert observe(function, option, config_dir, **inputs) == expected, name
 
     if function in READ:
         assert_same_data_on_every_path(function, option, config_dir)
-        assert_load_pair(function, first, second, config_dir)
 
-    both_act = not (inert(function, first) or inert(function, second))
-    if function in WRITE and both_act:
-        if numpy is None and "SERIALIZE_NUMPY" in (first, second):
-            return
+    if not all(acts(function, name, names) for name in names):
+        return
+
+    if function in READ:
+        assert_load_pair(function, first, second, config_dir)
+    elif numpy is not None or "SERIALIZE_NUMPY" not in names:
         assert_writer_pair(function, first, second, config_dir)
 
 
@@ -1040,11 +1149,6 @@ def test_null_style_conflict_is_fine_on_to_json(config_dir):
 
 # -- Load interactions ------------------------------------------------------
 
-LOAD_PATHS = {
-    "plain": frozenset(),
-    "annotated": frozenset({"ANNOTATED"}),
-    "round_trip": frozenset({"ROUND_TRIP"}),
-}
 # The flags that read a document as YAML 1.1, and none for the 1.2 default.
 SCHEMAS = (None, "YAML_1_1", "PYYAML_COMPAT", "UPGRADE_1_1")
 
@@ -1117,13 +1221,12 @@ def test_schema_interaction_on_every_path(
     option = combine(names | LOAD_PATHS[path])
 
     def load(option):
-        """The first document's data and the warnings logged loading it."""
+        """The data of every document and the warnings logged loading them."""
         with logged() as messages:
             result = call(function, option, config_dir, document=document)
         assert_path_shape(function, option, result)
-        if function == LOADS_ALL:
-            result = result[0]
-        return data(result), tuple(messages)
+        documents = result if function == LOADS_ALL else [result]
+        return [data(d) for d in documents], tuple(messages)
 
     if expected.raises:
         with logged() as messages, pytest.raises(expected.raises):
@@ -1131,10 +1234,13 @@ def test_schema_interaction_on_every_path(
         assert not messages
         return
 
+    # `loads_all` reads the document twice, and both must load alike.
+    count = 2 if function == LOADS_ALL else 1
     loaded, messages = load(option)
-    assert loaded == shape(expected.data)
-    assert len(messages) == len(expected.warnings), messages
-    for message, text in zip(messages, expected.warnings, strict=True):
+    assert loaded == [shape(expected.data)] * count
+    warnings = expected.warnings * count
+    assert len(messages) == len(warnings), messages
+    for message, text in zip(messages, warnings, strict=True):
         assert text in message, messages
 
     # The warnings read the same on every path, positions included.

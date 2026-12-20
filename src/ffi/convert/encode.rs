@@ -1,3 +1,5 @@
+use std::cell::OnceCell;
+
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
@@ -27,32 +29,46 @@ use super::EncodeCtx;
 /// while earlier handles stay where they are (and stay borrowed), and the
 /// snapshots of thousands of small containers share a few large allocations.
 pub(crate) struct ObjectArena<'py> {
-    objects: Arena<Bound<'py, PyAny>>,
-    entries: Arena<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
+    objects: OnceCell<Arena<Bound<'py, PyAny>>>,
+    entries: OnceCell<Arena<(Bound<'py, PyAny>, Bound<'py, PyAny>)>>,
 }
 
 impl<'py> ObjectArena<'py> {
-    /// An empty arena.
+    /// An empty arena. Each store is only allocated on its first use, so
+    /// dumping a lone scalar or a tree without mappings does not pay for one
+    /// it never fills.
     pub(crate) fn new() -> Self {
         Self {
-            objects: Arena::new(),
-            entries: Arena::new(),
+            objects: OnceCell::new(),
+            entries: OnceCell::new(),
         }
     }
 
     /// Keep `obj` alive for the arena's lifetime.
     fn keep(&self, obj: Bound<'py, PyAny>) -> &Bound<'py, PyAny> {
-        self.objects.alloc(obj)
+        self.objects.get_or_init(Arena::new).alloc(obj)
     }
 
     /// Snapshot the elements of a list.
     fn list(&self, list: &Bound<'py, PyList>) -> &[Bound<'py, PyAny>] {
-        self.objects.alloc_extend(list.iter())
+        if list.is_empty() {
+            return &[];
+        }
+
+        self.objects
+            .get_or_init(Arena::new)
+            .alloc_extend(list.iter())
     }
 
     /// Snapshot the entries of a dict.
     fn dict(&self, dict: &Bound<'py, PyDict>) -> &[(Bound<'py, PyAny>, Bound<'py, PyAny>)] {
-        self.entries.alloc_extend(dict.iter())
+        if dict.is_empty() {
+            return &[];
+        }
+
+        self.entries
+            .get_or_init(Arena::new)
+            .alloc_extend(dict.iter())
     }
 }
 

@@ -274,23 +274,23 @@ impl IncludeResolver {
             // replaces the node with the resolved value. The empty documents
             // around the root belong to this stream, not to the value, so they
             // move over to whatever the root resolves to.
-            let empty_documents = node.empty_documents.take();
-            let directives = std::mem::take(&mut node.directives);
+            let empty_documents = node.take_empty_documents();
+            let directives = node.take_directives();
             let explicit_start = node.explicit_start;
-            let document_text = node.document_text.take();
+            let document_text = node.take_document_text();
             let mut root = self.resolve_node(node, &[])?;
-            root.empty_documents = empty_documents;
+            root.set_empty_documents(empty_documents);
 
             // So do the root's `%YAML` and `%TAG` directives and its `---`:
             // without them a `!e!secret` root is written back with a handle
             // nothing defines. An included file's own are on its include
             // source, so they do not collide.
-            root.directives = directives;
+            root.set_directives(directives);
             root.explicit_start = explicit_start;
 
             // And the document's own text, which writes the directive as the
             // source does while the document is left alone.
-            root.document_text = document_text;
+            root.set_document_text(document_text);
             resolved.push(root);
         }
         Ok(resolved)
@@ -334,7 +334,7 @@ impl IncludeResolver {
             // names the value it resolves to, in the file that holds the
             // directive: `*a` there means that value. Whatever anchor the
             // value had where it was read from is not this file's.
-            resolved.anchor = node.anchor.take();
+            resolved.set_anchor(node.take_anchor());
             *node = resolved;
             return Ok(());
         }
@@ -470,10 +470,10 @@ impl IncludeResolver {
             };
 
             // A redefined anchor replaces the earlier definition from here on.
-            if let Some(anchor) = &node.anchor {
+            if let Some(anchor) = node.anchor() {
                 match reached {
                     Some(reached) => anchors.insert(anchor, reached),
-                    None => anchors.remove(anchor.as_str()),
+                    None => anchors.remove(anchor),
                 };
             }
             Ok(reached)
@@ -536,14 +536,14 @@ impl IncludeResolver {
         // to this file, so it moves to this file's stream rather than being
         // overwritten: otherwise write-back puts the content here and never
         // reaches the file it came from.
-        file_stream.root_directive = resolved.source.take().map(|source| *source);
+        file_stream.root_directive = resolved.take_source().map(|source| *source);
 
         // So does the anchor on the file's root. The node takes the one
         // written on this directive instead (see `resolve_node_inner`).
-        file_stream.root_anchor = resolved.anchor.take();
+        file_stream.root_anchor = resolved.take_anchor();
 
         // Remember the directive so it can be rewritten into its parent file.
-        resolved.source = Some(Box::new(IncludeSource {
+        resolved.set_source(Some(Box::new(IncludeSource {
             tag: directive_tag(node, "!include"),
             target: filename.into_boxed_str(),
             target_style: target_style(node),
@@ -551,7 +551,7 @@ impl IncludeResolver {
             // Replayed when the included file itself is written back.
             included: Included::file(file_stream),
             comments: directive_comments(node),
-        }));
+        })));
         Ok(resolved)
     }
 
@@ -1088,7 +1088,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 /// write-back keeps a `!e!include` written that way. Resolution only reaches
 /// a directive through its tag, so `name` is a fallback that never applies.
 fn directive_tag(node: &YamlNode, name: &str) -> NodeTag {
-    node.tag.clone().unwrap_or_else(|| NodeTag::from(name))
+    node.tag().cloned().unwrap_or_else(|| NodeTag::from(name))
 }
 
 /// How the argument of the directive `node` holds is written, for the
@@ -1107,7 +1107,7 @@ fn target_style(node: &YamlNode) -> ScalarStyle {
 /// keeps; `None` when there is none of it.
 fn directive_comments(node: &YamlNode) -> Option<Box<Comments>> {
     let mut comments = Comments::default();
-    comments.adopt_position_from(node.comments.clone());
+    comments.adopt_position_from(node.to_comments());
 
     let has_any = comments.blank_before > 0
         || !comments.head.is_empty()
@@ -1441,14 +1441,14 @@ impl DirectoryTarget {
         };
 
         let mut node = YamlNode::new(content, directive.span);
-        node.source = Some(Box::new(IncludeSource {
+        node.set_source(Some(Box::new(IncludeSource {
             tag: directive_tag(directive, self.form.directive()),
             target: self.dirname.into_boxed_str(),
             target_style: self.target_style,
             target_file_id: None,
             included: Some(Box::new(Included::Directory(directory))),
             comments: directive_comments(directive),
-        }));
+        })));
         node
     }
 }

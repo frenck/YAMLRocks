@@ -260,7 +260,7 @@ fn walk_anchor_inner(
     if found.is_some() {
         return;
     }
-    if node.anchor.as_deref() == Some(name) {
+    if node.anchor() == Some(name) {
         *found = Some(prefix.clone());
         return;
     }
@@ -279,8 +279,8 @@ pub(crate) fn collect_anchor_paths(
     // Grow the native stack on demand: this recurses once per nesting level over
     // attacker-controlled AST depth. See [`crate::stack`].
     crate::stack::guard(|| {
-        if let Some(name) = &node.anchor {
-            out.push((name.clone(), prefix.clone()));
+        if let Some(name) = node.anchor() {
+            out.push((name.to_owned(), prefix.clone()));
         }
         for_each_child(node, steps, prefix, &mut |child, p| {
             collect_anchor_paths(child, steps, p, out)
@@ -296,7 +296,7 @@ pub(crate) fn alias_paths_of(
     anchored: &YamlNode,
     reading: Reading,
 ) -> Vec<Vec<PathSeg>> {
-    if anchored.anchor.is_none() {
+    if anchored.anchor().is_none() {
         return Vec::new();
     }
     let mut aliases = Vec::new();
@@ -445,8 +445,8 @@ fn detached_clone_budgeted_inner(
     };
     let mut out = YamlNode::new(kind, node.span);
     out.style = node.style;
-    out.tag = node.tag.clone();
-    out.comments = node.comments.clone();
+    out.set_tag(node.tag().cloned());
+    out.set_comments(node.to_comments());
     // The copy is moved into the alias's file, so keys an edit created (all
     // at the default span) and keys merged from several included files (each
     // at its own file's offsets) can end up with the same span. A serial of
@@ -564,7 +564,7 @@ fn walk_anchor_events<'a, F>(
         }),
         _ => {}
     }
-    if let Some(name) = &node.anchor {
+    if let Some(name) = node.anchor() {
         let scope = AnchorScope::of_file(anchor_file(node, written_in.file_id), written_in);
         visit(AnchorEvent::Defined(node, name, scope));
     }
@@ -578,7 +578,7 @@ fn walk_anchor_events<'a, F>(
 /// directive read, but its anchor is the directive's (`a: &a !include
 /// x.yaml`), in the file that holds the directive.
 fn anchor_file(node: &YamlNode, written_in: u32) -> u32 {
-    match node.source {
+    match node.source() {
         Some(_) => written_in,
         None => node.span.file_id,
     }
@@ -773,7 +773,7 @@ pub(crate) fn alias_resolves(root: &YamlNode, alias: &YamlNode) -> bool {
 /// removes or replaces `node` (see [`walk_bindings`]).
 pub(crate) fn collect_edited_nodes(node: &YamlNode, nodes: &mut HashSet<*const YamlNode>) {
     crate::stack::guard(|| {
-        if node.anchor.is_some() || matches!(node.kind, YamlNodeKind::Alias(_)) {
+        if node.anchor().is_some() || matches!(node.kind, YamlNodeKind::Alias(_)) {
             nodes.insert(node_address(node));
         }
 
@@ -834,8 +834,7 @@ impl EntryScopes {
         let around_scope = AnchorScope::of_file(node.span.file_id, written_in);
         let around = Self::One(around_scope);
         let directory = node
-            .source
-            .as_ref()
+            .source()
             .and_then(|source| source.content_source().directory())
             .filter(|directory| directory.lines_up_with(node));
         let Some(directory) = directory else {
@@ -886,7 +885,7 @@ fn directory_entry_scopes(directory: &IncludedDirectory, scopes: &mut Vec<Anchor
         for (document, member_document) in (0..).zip(&member.documents) {
             let count = member_document.layout.entry_count();
             let directive = match &member_document.layout {
-                DocumentLayout::Merged { shell, .. } => shell.source.as_deref(),
+                DocumentLayout::Merged { shell, .. } => shell.source(),
                 DocumentLayout::Whole | DocumentLayout::Removed => None,
             };
             let content = directive.map(IncludeSource::content_source);
@@ -914,8 +913,7 @@ fn directory_entry_scopes(directory: &IncludedDirectory, scopes: &mut Vec<Anchor
 /// read more than one document from a file. Its entries then share a file but
 /// not a scope, which a node's span alone cannot tell apart.
 fn reads_documents_sharing_a_file(node: &YamlNode) -> bool {
-    node.source
-        .as_ref()
+    node.source()
         .and_then(|source| source.content_source().directory())
         .is_some_and(directory_reads_documents_sharing_a_file)
 }
@@ -935,8 +933,7 @@ fn directory_reads_documents_sharing_a_file(directory: &IncludedDirectory) -> bo
                 return false;
             };
             shell
-                .source
-                .as_ref()
+                .source()
                 .and_then(|source| source.content_source().directory())
                 .is_some_and(directory_reads_documents_sharing_a_file)
         })
@@ -958,7 +955,7 @@ fn collect_definitions<'a>(node: &'a YamlNode, definitions: &mut Definitions<'a>
     ) {
         collect_definitions_in(node, definitions, depth);
     }
-    if node.anchor.is_some() {
+    if node.anchor().is_some() {
         definitions.nodes.push(node);
     }
 }
@@ -977,7 +974,7 @@ struct Definitions<'a> {
 fn collect_definitions_in<'a>(node: &'a YamlNode, definitions: &mut Definitions<'a>, depth: usize) {
     // Only a collection can be what a directory include read, so a scalar,
     // which is most nodes, never pays for this look.
-    if node.source.is_some() && reads_documents_sharing_a_file(node) {
+    if node.source().is_some() && reads_documents_sharing_a_file(node) {
         definitions.documents_share_a_file = true;
     }
 
@@ -1055,13 +1052,14 @@ impl<'a> AnchorIndex<'a> {
             ..AnchorIndex::default()
         };
         for (id, definition) in index.definitions.iter().enumerate() {
-            let name = definition.anchor.as_deref().unwrap_or_default();
+            let name = definition.anchor().unwrap_or_default();
             let file_id = definition.span.file_id;
             // The anchor on a directive is written in the file holding the
             // directive, not in the one its span is from (see
             // [`anchor_file`]). Only the walk knows which file that is.
             let defined_again = index.unique.insert(name, (id, file_id)).is_some();
-            if defined_again || definition.source.is_some() || definitions.documents_share_a_file {
+            if defined_again || definition.source().is_some() || definitions.documents_share_a_file
+            {
                 index.redefined.insert(name);
             }
         }
@@ -1128,7 +1126,7 @@ impl<'a> AnchorIndex<'a> {
     /// a definition counts for a name defined once (it holds the same value),
     /// but not for a redefined one, where only the original node is known.
     pub(crate) fn definition_of(&self, node: &YamlNode) -> Option<DefinitionId> {
-        let name = node.anchor.as_deref()?;
+        let name = node.anchor()?;
         if let Some(&(id, _)) = self.unique.get(name) {
             return Some(id);
         }
@@ -1246,7 +1244,7 @@ impl<'a> AnchorMap<'a> {
     pub(crate) fn definition_of(&self, node: &YamlNode) -> Option<DefinitionId> {
         // Every node of a conversion is asked, and most carry no anchor: those
         // never need the index.
-        node.anchor.as_ref()?;
+        node.anchor()?;
         self.index().definition_of(node)
     }
 
@@ -1429,7 +1427,7 @@ fn expand_aliases_inner<'r>(
                 })
                 .collect::<Option<_>>()?;
             let mut out = YamlNode::new(YamlNodeKind::Mapping(resolved), node.span);
-            out.tag = node.tag.clone();
+            out.set_tag(node.tag().cloned());
             Some(out)
         }
         YamlNodeKind::Sequence(items) => {
@@ -1438,7 +1436,7 @@ fn expand_aliases_inner<'r>(
                 .map(|item| expand_aliases(item, target, nodes_left))
                 .collect::<Option<_>>()?;
             let mut out = YamlNode::new(YamlNodeKind::Sequence(resolved), node.span);
-            out.tag = node.tag.clone();
+            out.set_tag(node.tag().cloned());
             Some(out)
         }
         _ => Some(node.clone()),
@@ -1513,7 +1511,7 @@ mod tests {
         let YamlNodeKind::Mapping(pairs) = &mut r[0].kind else {
             panic!("expected a mapping");
         };
-        pairs[2].1.anchor = None;
+        pairs[2].1.set_anchor(None);
         let rebound = first_rebound_alias(&r[0], &edited, &before).expect("an alias moves");
 
         assert_eq!(rebound.name, "x");
@@ -1528,7 +1526,7 @@ mod tests {
         let YamlNodeKind::Mapping(pairs) = &mut r[0].kind else {
             panic!("expected a mapping");
         };
-        pairs[0].1.anchor = None;
+        pairs[0].1.set_anchor(None);
 
         // Dangling before and after: not the doing of the edit in between.
         let before = alias_bindings(&r[0], &HashSet::new());
@@ -1744,11 +1742,11 @@ mod tests {
     fn an_anchor_on_a_repeated_key_has_a_path_to_its_own_node() {
         let r = roots("base: &x {v: 1}\nbase: {v: 2}\nref: *x\n");
         let path = find_anchor_path(&r, "x", reading()).expect("anchor found");
-        assert_eq!(at(&r, &path).anchor.as_deref(), Some("x"));
+        assert_eq!(at(&r, &path).anchor(), Some("x"));
         assert_eq!(alias_target_path(&r, &[key("ref")], reading()), Some(path));
 
         // The lookup by the key itself still lands on the last `base`.
-        assert_eq!(at(&r, &[key("base")]).anchor, None);
+        assert_eq!(at(&r, &[key("base")]).anchor(), None);
     }
 
     #[test]
@@ -1808,7 +1806,7 @@ mod tests {
             )]),
             zero,
         );
-        node.anchor = Some("x".to_owned());
+        node.set_anchor(Some("x".to_owned()));
         node
     }
 

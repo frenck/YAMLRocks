@@ -164,7 +164,7 @@ impl DataReading {
     /// an anchored collection was counted when its anchor was defined.
     fn count_child(&self, node: &YamlNode) -> usize {
         let counted = match &node.kind {
-            YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) if node.anchor.is_some() => {
+            YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) if node.anchor().is_some() => {
                 self.collections.get(&node.span.offset).copied()
             }
             _ => None,

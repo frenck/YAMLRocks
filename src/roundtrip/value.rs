@@ -366,13 +366,13 @@ fn value_object_node(
             target,
             place.child(place.in_flow, place.in_key),
         )?;
-        if node.tag.is_some() {
+        if node.tag().is_some() {
             return Err(crate::ffi::convert::nested_tag_error());
         }
-        node.tag = Some(NodeTag::from(restyle::value_object_tag(
+        node.set_tag(Some(NodeTag::from(restyle::value_object_tag(
             tagged.tag.clone(),
             &target.tag_handles,
-        )));
+        ))));
         settle_tag(&mut node, target)?;
         return Ok(Some(node));
     }
@@ -407,12 +407,12 @@ fn value_object_node(
                 // Here it stays: it overrides the tag of the value it replaces,
                 // and it reads as itself whatever the document's schema, with
                 // timestamps on too.
-                let tag = match node.tag.take() {
+                let tag = match node.take_tag() {
                     Some(written) => Some(written.written().to_owned()),
                     None => crate::ffi::descriptor_tag(tag.clone())?,
                 };
-                node.tag = tag
-                    .map(|tag| NodeTag::from(restyle::value_object_tag(tag, &target.tag_handles)));
+                let tag = tag.map(|tag| restyle::value_object_tag(tag, &target.tag_handles));
+                node.set_tag(tag.map(NodeTag::from));
                 node
             }
         };
@@ -536,7 +536,7 @@ fn collection_node(
     if flow == Some(true) {
         node.style = NodeStyle::Flow;
     }
-    node.tag = tag.map(|tag| NodeTag::from(restyle::value_object_tag(tag, &target.tag_handles)));
+    node.set_tag(tag.map(|tag| NodeTag::from(restyle::value_object_tag(tag, &target.tag_handles))));
     settle_tag(&mut node, target)?;
     Ok(node)
 }
@@ -546,7 +546,7 @@ fn collection_node(
 /// [`restyle::tag_refusal`]). A null under a tag is no longer one the null
 /// style spells, but the tag alone, as a load of `key: !t` gives.
 fn settle_tag(node: &mut YamlNode, target: &ScalarTarget) -> PyResult<()> {
-    let Some(tag) = node.tag.take() else {
+    let Some(tag) = node.take_tag() else {
         return Ok(());
     };
     let tag = NodeTag::resolving(tag.written().to_owned(), &target.tag_handles);
@@ -562,7 +562,7 @@ fn settle_tag(node: &mut YamlNode, target: &ScalarTarget) -> PyResult<()> {
         )));
     }
 
-    node.tag = Some(tag);
+    node.set_tag(Some(tag));
     if matches!(node.kind, YamlNodeKind::Null) {
         node.synthetic = false;
     }

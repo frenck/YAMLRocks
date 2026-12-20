@@ -23,9 +23,9 @@ use super::anchors::{
     AnchorMap, Binding, EntrySteps, ReboundAlias,
 };
 use super::ast::{
-    Comments, DirectoryForm, DocumentLayout, EmptyDocument, EmptyDocuments, HeadComment,
-    IncludeSource, Included, IncludedDirectory, ItemId, MemberDocument, NodeStyle, NodeTag,
-    RemovedEntry, SourcePlace, YamlNode, YamlNodeKind,
+    Comments, CommentsView, DirectoryForm, DocumentLayout, EmptyDocument, EmptyDocuments,
+    HeadComment, IncludeSource, Included, IncludedDirectory, ItemId, MemberDocument, NodeStyle,
+    NodeTag, RemovedEntry, SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::emit;
 use super::emit::{
@@ -441,8 +441,8 @@ impl YAMLRocksDocument {
         // Delete a whole document, its index converted with no borrow held.
         let idx = sequence_position(key, documents)?;
         let mut this = write_unchanged(slf, revision)?;
-        let removed = this.nodes.remove(idx);
-        if let Some(empty_documents) = removed.empty_documents {
+        let mut removed = this.nodes.remove(idx);
+        if let Some(empty_documents) = removed.take_empty_documents() {
             keep_empty_documents(&mut this.nodes, idx, *empty_documents);
         }
         // The cached source still contains the removed document; drop it so
@@ -1390,7 +1390,7 @@ impl YAMLRocksDocument {
 
         path_nodes
             .into_iter()
-            .filter_map(|node| node.source.as_ref())
+            .filter_map(|node| node.source())
             .find_map(|source| included_yaml_11_schema(source, options_schema))
             .unwrap_or(document_schema)
     }
@@ -1415,10 +1415,10 @@ impl YAMLRocksDocument {
 /// With no root left at all, there is nothing to carry them.
 fn keep_empty_documents(nodes: &mut [YamlNode], idx: usize, removed: EmptyDocuments) {
     if let Some(next) = nodes.get_mut(idx) {
-        let carried = next.empty_documents.get_or_insert_with(Default::default);
+        let carried = next.empty_documents_or_default();
         carried.before.splice(0..0, removed.before);
     } else if let Some(last) = nodes.last_mut() {
-        let carried = last.empty_documents.get_or_insert_with(Default::default);
+        let carried = last.empty_documents_or_default();
         carried.after.extend(removed.before);
         carried.after.extend(removed.after);
     }
@@ -2032,7 +2032,7 @@ impl YAMLRocksNode {
     fn comment(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let doc = read_document(self.root.bind(py))?;
         let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        Ok(emit::written_comments(node).inline.clone())
+        Ok(emit::written_comments(node).inline.map(str::to_owned))
     }
 
     /// Set or clear the trailing comment. Pass the bare text (no `#`) or `None`.
@@ -2048,16 +2048,18 @@ impl YAMLRocksNode {
         let node = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
         // Setting the comment the node already has is no edit: marking it
         // would re-emit its whole file for nothing.
-        if emit::written_comments(node).inline == text {
+        if emit::written_comments(node).inline == text.as_deref() {
             return Ok(());
         }
 
-        let loaded = node.comments.clone();
-        let comments = place_comments_mut(node);
-        comments.inline = text;
-        // A freshly set comment uses default spacing (one space), not whatever
-        // alignment padding the previous comment on this node happened to have.
-        comments.inline_spaces = 0;
+        let loaded = node.to_comments();
+        change_place_comments(node, |comments| {
+            comments.inline = text;
+            // A freshly set comment uses default spacing (one space), not
+            // whatever alignment padding the previous comment on this node
+            // happened to have.
+            comments.inline_spaces = 0;
+        });
         if mark_comment_modified(node, loaded) && in_root {
             doc.directive_edited = true;
         }
@@ -2078,7 +2080,7 @@ impl YAMLRocksNode {
         let comments = if head_is_own(&self.path) {
             emit::written_comments(node)
         } else {
-            &node.comments
+            node.comments()
         };
         Ok(head_comment_text(comments, scope))
     }
@@ -2096,7 +2098,7 @@ impl YAMLRocksNode {
         let current = if own {
             emit::written_comments(node)
         } else {
-            &node.comments
+            node.comments()
         };
 
         // Setting the lines this cursor reads is no edit, whatever side of a
@@ -2134,10 +2136,10 @@ impl YAMLRocksNode {
             written.chain(kept).collect()
         };
 
-        let loaded = node.comments.clone();
+        let loaded = node.to_comments();
         if !own {
-            node.comments.head = head;
-            if node.source.is_some() {
+            node.set_head_comments(head);
+            if node.source().is_some() {
                 node.mark_modified();
             } else {
                 mark_comment_modified(node, loaded);
@@ -2145,7 +2147,7 @@ impl YAMLRocksNode {
             return Ok(());
         }
 
-        place_comments_mut(node).head = head;
+        change_place_comments(node, |comments| comments.head = head);
         if mark_comment_modified(node, loaded) && in_root {
             doc.directive_edited = true;
         }
@@ -2163,7 +2165,7 @@ impl YAMLRocksNode {
     fn comment_after(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let doc = read_document(self.root.bind(py))?;
         let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        Ok(join_comment_lines(&emit::written_comments(node).foot))
+        Ok(join_comment_lines(emit::written_comments(node).foot))
     }
 
     /// Set or clear the trailing comment after this node. A multi-line string
@@ -2195,7 +2197,7 @@ impl YAMLRocksNode {
             || entry_at(root, inner)
                 .is_some_and(|(container, position)| is_member_document(container, position));
         let node = descend_mut(root, inner).ok_or_else(stale_node)?;
-        let renders = document_root || (node.source.is_none() && renders_foot(node));
+        let renders = document_root || (node.source().is_none() && renders_foot(node));
         if setting && !renders {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "comment_after is only supported on a block mapping, a block \
@@ -2207,8 +2209,8 @@ impl YAMLRocksNode {
             return Ok(());
         }
 
-        let loaded = node.comments.clone();
-        place_comments_mut(node).foot = foot;
+        let loaded = node.to_comments();
+        change_place_comments(node, |comments| comments.foot = foot);
         if mark_comment_modified(node, loaded) && in_root {
             doc.directive_edited = true;
         }
@@ -2230,7 +2232,7 @@ impl YAMLRocksNode {
     fn anchor(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let doc = read_document(self.root.bind(py))?;
         let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        Ok(node.anchor.clone())
+        Ok(node.anchor().map(str::to_owned))
     }
 
     /// Set or clear this node's anchor (`&name`). The name must be unique: it is
@@ -2263,7 +2265,7 @@ impl YAMLRocksNode {
                  on that node (the alias's `target`), or detach() the alias first."
             )));
         }
-        if node.anchor == name {
+        if node.anchor() == name.as_deref() {
             return Ok(());
         }
 
@@ -2312,7 +2314,8 @@ impl YAMLRocksNode {
         let can_move_an_alias = new_name_in_use || before.contains(&Binding::Edited);
 
         let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
-        let old_anchor = std::mem::replace(&mut node.anchor, name.clone());
+        let old_anchor = node.take_anchor();
+        node.set_anchor(name.clone());
         let rebound = can_move_an_alias
             .then(|| first_rebound_alias(document_root, &edited, &before))
             .flatten();
@@ -2328,7 +2331,7 @@ impl YAMLRocksNode {
                 (None, None) => "changing this node's anchor".to_owned(),
             };
             let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
-            node.anchor = old_anchor;
+            node.set_anchor(old_anchor);
             return Err(rebound_alias_error(&action, &rebound, &doc.file_map));
         }
 
@@ -2336,8 +2339,8 @@ impl YAMLRocksNode {
         // with the directive, so the change is the including file's.
         let in_root = file_at(document_root, steps).is_none_or(|file_id| file_id == 0);
         let node = descend_mut(document_root, steps).ok_or_else(stale_node)?;
-        let comments = node.comments.clone();
-        let tag = node.tag.clone();
+        let comments = node.to_comments();
+        let tag = node.tag().cloned();
         if mark_retouched(node, comments, old_anchor, tag, true) && in_root {
             doc.directive_edited = true;
         }
@@ -2361,7 +2364,7 @@ impl YAMLRocksNode {
         // alias there, where it either means another file's anchor or breaks
         // the tag, so the directive has to go before the node can be an alias.
         let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        if let Some(source) = &node.source {
+        if let Some(source) = node.source() {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "this node is written as a '{}' directive; replace or remove the directive \
                  before making it an alias",
@@ -2404,8 +2407,8 @@ impl YAMLRocksNode {
         // YAML gives an alias no properties: `!tag *x` and `&y *x` do not
         // load. The target carries its own, so the node's anchor and tag go.
         let old_kind = std::mem::replace(&mut node.kind, YamlNodeKind::Alias(name.clone()));
-        let old_anchor = node.anchor.take();
-        let old_tag = node.tag.take();
+        let old_anchor = node.take_anchor();
+        let old_tag = node.take_tag();
 
         let alias = slot.get(document_root).ok_or_else(stale_node)?;
         let new_alias = edited_nodes(alias);
@@ -2415,8 +2418,8 @@ impl YAMLRocksNode {
         let node = slot.get_mut(document_root).ok_or_else(stale_node)?;
         if rebound.is_some() || !resolves {
             node.kind = old_kind;
-            node.anchor = old_anchor;
-            node.tag = old_tag;
+            node.set_anchor(old_anchor);
+            node.set_tag(old_tag);
         }
         if let Some(rebound) = rebound {
             return Err(rebound_alias_error(
@@ -2493,7 +2496,7 @@ impl YAMLRocksNode {
                  alias first."
             )));
         }
-        if let Some(source) = &node.source {
+        if let Some(source) = node.source() {
             return Err(directive_property_refusal(source, "tag"));
         }
 
@@ -2514,9 +2517,10 @@ impl YAMLRocksNode {
 
         let in_root = written_in_root(&doc.nodes, &self.path);
         let node = resolve_path_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
-        let old_tag = std::mem::replace(&mut node.tag, tag);
-        let comments = node.comments.clone();
-        let anchor = node.anchor.clone();
+        let old_tag = node.take_tag();
+        node.set_tag(tag);
+        let comments = node.to_comments();
+        let anchor = node.anchor().map(str::to_owned);
         if mark_retouched(node, comments, anchor, old_tag, true) && in_root {
             doc.directive_edited = true;
         }
@@ -2572,7 +2576,7 @@ impl YAMLRocksNode {
             }
         };
         refuse_in_key(&self.path, "style")?;
-        if let Some(source) = &node.source {
+        if let Some(source) = node.source() {
             return Err(directive_property_refusal(source, "style"));
         }
 
@@ -2794,7 +2798,7 @@ impl YAMLRocksNode {
         let slot = descend_mut(document_root, steps).ok_or_else(stale_node)?;
         // The copy of an alias an edit added is as new as the alias was.
         if slot.is_added() {
-            clone.source_place = Some(Box::new(SourcePlace::Added));
+            clone.set_source_place(Some(Box::new(SourcePlace::Added)));
         }
         *slot = clone;
         Py::new(py, YAMLRocksNode::at(self.root.clone_ref(py), path))
@@ -2874,7 +2878,7 @@ pub(crate) fn node_style_name(node: &YamlNode) -> &'static str {
 
 /// The `comment_before` text `comments` hold for the part `scope` addresses,
 /// or `None`. The single definition shared by the cursor and the tree snapshot.
-pub(crate) fn head_comment_text(comments: &Comments, scope: HeadScope) -> Option<String> {
+pub(crate) fn head_comment_text(comments: CommentsView<'_>, scope: HeadScope) -> Option<String> {
     let lines: Vec<String> = match scope {
         HeadScope::All => comments
             .head
@@ -3042,7 +3046,7 @@ fn head_scope_of_parent(parent: &[PathSeg], parent_node: &YamlNode) -> HeadScope
 /// sequence item. Shared by the path-based cursor and the tree snapshot, which
 /// knows the parent while it walks.
 pub(crate) fn head_scope_of_first_key(mapping: &YamlNode, is_sequence_item: bool) -> HeadScope {
-    if is_sequence_item && mapping.comments.inline_before_value {
+    if is_sequence_item && mapping.inline_before_value {
         HeadScope::BelowDash
     } else {
         HeadScope::All
@@ -3184,8 +3188,7 @@ fn included_yaml_11_schema(source: &IncludeSource, options_schema: Schema) -> Op
             .find_map(|document| {
                 own(&document.stream.directives).or_else(|| match &document.layout {
                     DocumentLayout::Merged { shell, .. } => shell
-                        .source
-                        .as_ref()
+                        .source()
                         .and_then(|inner| included_yaml_11_schema(inner, options_schema)),
                     _ => None,
                 })
@@ -3329,11 +3332,11 @@ fn written_context<'a>(
         holders.pop();
     }
 
-    let mut directives: &[String] = &root.directives;
+    let mut directives: &[String] = root.directives();
     let mut included = false;
     let mut in_flow = false;
     for (depth, holder) in holders.into_iter().enumerate() {
-        if let Some(source) = &holder.source {
+        if let Some(source) = holder.source() {
             let content = source.content_source();
             included = true;
             in_flow = false;
@@ -3403,7 +3406,7 @@ fn member_context(mut document: &MemberDocument, mut within: usize) -> (&[String
             return (&document.stream.directives, false);
         };
         let in_flow = shell.style == NodeStyle::Flow && is_collection(shell);
-        let Some(source) = &shell.source else {
+        let Some(source) = shell.source() else {
             return (&document.stream.directives, in_flow);
         };
 
@@ -3432,9 +3435,9 @@ fn anchored_ancestor(document_root: &YamlNode, steps: &[PathSeg], name: &str) ->
         descend(document_root, &steps[..depth]).is_some_and(|ancestor| {
             // The anchor on an include directive is written where the
             // directive is, not in the file its content comes from.
-            ancestor.source.is_none()
+            ancestor.source().is_none()
                 && ancestor.span.file_id == file_id
-                && ancestor.anchor.as_deref() == Some(name)
+                && ancestor.anchor() == Some(name)
         })
     })
 }
@@ -4363,8 +4366,7 @@ fn inspect<'k>(
     };
     let of_directory = contents
         .node
-        .source
-        .as_ref()
+        .source()
         .is_some_and(|source| source.content_source().directory().is_some());
     Ok(Inspection {
         revision: doc.revision,
@@ -4518,14 +4520,14 @@ fn holds_nested_anchor(node: &YamlNode) -> bool {
     // nests. See [`crate::stack`].
     crate::stack::guard(|| match &node.kind {
         YamlNodeKind::Mapping(pairs) => pairs.iter().any(|(key, value)| {
-            key.anchor.is_some()
-                || value.anchor.is_some()
+            key.anchor().is_some()
+                || value.anchor().is_some()
                 || holds_nested_anchor(key)
                 || holds_nested_anchor(value)
         }),
         YamlNodeKind::Sequence(items) => items
             .iter()
-            .any(|item| item.anchor.is_some() || holds_nested_anchor(item)),
+            .any(|item| item.anchor().is_some() || holds_nested_anchor(item)),
         _ => false,
     })
 }
@@ -4901,8 +4903,10 @@ fn insert_items(
         // sequence, as the item that moves up does when the first is deleted.
         if position == 0 {
             if let Some(first) = items.first_mut() {
-                let blank_lines = std::mem::take(&mut place_comments_mut(first).blank_before);
-                node.comments.blank_before = blank_lines;
+                let blank_lines = change_place_comments(first, |comments| {
+                    std::mem::take(&mut comments.blank_before)
+                });
+                node.blank_before = blank_lines;
             }
         }
         items.insert(position, added_item(node));
@@ -5058,7 +5062,7 @@ fn insert_pair(
     // as the pair that moves up does when the first is deleted.
     if position == 0 {
         if let Some((first, _)) = pairs.first_mut() {
-            new_key.comments.blank_before = std::mem::take(&mut first.comments.blank_before);
+            new_key.blank_before = std::mem::take(&mut first.blank_before);
         }
     }
     pairs.insert(position, (new_key, new_val));
@@ -5254,15 +5258,21 @@ fn first_entry(kind: &mut YamlNodeKind) -> Option<&mut YamlNode> {
     }
 }
 
-/// The comments that hold `node`'s place in the file being edited: its blank
-/// lines and the comments around it. For a value an include directive
-/// resolved to, those are the directive's; its own belong to the included
-/// file. The directive's are created empty when it had none.
-fn place_comments_mut(node: &mut YamlNode) -> &mut Comments {
-    match &mut node.source {
-        Some(source) => source.comments.get_or_insert_with(Box::default),
-        None => &mut node.comments,
+/// Change the comments that hold `node`'s place in the file being edited:
+/// its blank lines and the comments around it. For a value an include
+/// directive resolved to, those are the directive's; its own belong to the
+/// included file. The directive's are created empty when it had none.
+fn change_place_comments<T>(node: &mut YamlNode, change: impl FnOnce(&mut Comments) -> T) -> T {
+    if let Some(source) = node.source_mut() {
+        return change(source.comments.get_or_insert_with(Box::default));
     }
+
+    // A node keeps its comments split up, so they are changed as one value
+    // and put back.
+    let mut comments = node.take_comments();
+    let result = change(&mut comments);
+    node.set_comments(comments);
+    result
 }
 
 /// Mark `node`'s place in the file being edited as changed. For a value an
@@ -5273,9 +5283,9 @@ fn place_comments_mut(node: &mut YamlNode) -> &mut Comments {
 /// records it in [`YAMLRocksDocument::directive_edited`] when the directive
 /// is written in the root file (see [`written_in_root`]).
 fn mark_place_modified(node: &mut YamlNode) -> bool {
-    match node.source {
+    match node.source() {
         Some(_) => {
-            place_comments_mut(node).modified = true;
+            change_place_comments(node, |comments| comments.modified = true);
             true
         }
         None => {
@@ -5290,8 +5300,8 @@ fn mark_place_modified(node: &mut YamlNode) -> bool {
 /// loaded keeps its text, so only its comments are written anew (see
 /// [`SourcePlace::Retouched`]). Returns whether it was a directive's place.
 fn mark_comment_modified(node: &mut YamlNode, loaded: Comments) -> bool {
-    let anchor = node.anchor.clone();
-    let tag = node.tag.clone();
+    let anchor = node.anchor().map(str::to_owned);
+    let tag = node.tag().cloned();
     mark_retouched(node, loaded, anchor, tag, false)
 }
 
@@ -5309,7 +5319,7 @@ fn mark_retouched(
     tag: Option<NodeTag>,
     properties_only: bool,
 ) -> bool {
-    let place = match node.source_place.take().map(|place| *place) {
+    let place = match node.take_source_place().map(|place| *place) {
         // Edited before: what the source holds is still what it was loaded with.
         Some(place @ (SourcePlace::Retouched { .. } | SourcePlace::Rewritten { .. })) => {
             Some(place)
@@ -5320,7 +5330,7 @@ fn mark_retouched(
         Some(place @ SourcePlace::Replacing(_)) if properties_only => Some(place),
         // A loaded scalar in a new style, with other comments now too: kept
         // with the comments it was loaded with, which these still are.
-        Some(SourcePlace::Replacing(text)) if node.serial == 0 => Some(SourcePlace::Rewritten {
+        Some(SourcePlace::Replacing(text)) if node.serial() == 0 => Some(SourcePlace::Rewritten {
             text,
             comments: Box::new(comments),
         }),
@@ -5336,8 +5346,8 @@ fn mark_retouched(
     };
 
     let in_directive = mark_place_modified(node);
-    if node.source.is_none() {
-        node.source_place = place.map(Box::new);
+    if node.source().is_none() {
+        node.set_source_place(place.map(Box::new));
     }
     node.restore_if_unedited();
     in_directive
@@ -5349,17 +5359,17 @@ fn mark_retouched(
 /// of it, so setting its old style again restores it, also after its
 /// comments changed (see [`SourcePlace::Rewritten`]).
 fn rewrite_scalar(node: &mut YamlNode, kind: YamlNodeKind) {
-    let place = match node.source_place.as_deref() {
+    let place = match node.source_place() {
         Some(SourcePlace::Added) => Some(SourcePlace::Added),
         Some(SourcePlace::Retouched { .. } | SourcePlace::Rewritten { .. }) => {
-            node.source_place.take().map(|place| *place)
+            node.take_source_place().map(|place| *place)
         }
         _ => node.replaced_text().map(SourcePlace::Replacing),
     };
 
     node.kind = kind;
     node.mark_modified();
-    node.source_place = place.map(Box::new);
+    node.set_source_place(place.map(Box::new));
     node.restore_if_unedited();
 }
 
@@ -5424,7 +5434,7 @@ fn written_in_root(roots: &[YamlNode], path: &[PathSeg]) -> bool {
 /// [`SourcePlace::Added`]).
 fn added_key(key: YamlNode) -> YamlNode {
     let mut key = marked_modified(key);
-    key.source_place = Some(Box::new(SourcePlace::Added));
+    key.set_source_place(Some(Box::new(SourcePlace::Added)));
     key
 }
 
@@ -5432,7 +5442,7 @@ fn added_key(key: YamlNode) -> YamlNode {
 /// [`SourcePlace::Added`]).
 fn added_item(node: YamlNode) -> YamlNode {
     let mut node = marked_modified(node);
-    node.source_place = Some(Box::new(SourcePlace::Added));
+    node.set_source_place(Some(Box::new(SourcePlace::Added)));
     node
 }
 
@@ -5472,8 +5482,7 @@ fn refuse_too_deep(
     // one entry: that sequence holds it as well.
     let wrapped = matches!(value.kind, YamlNodeKind::Sequence(_))
         && container
-            .source
-            .as_ref()
+            .source()
             .and_then(|source| source.content_source().directory())
             .is_some_and(|directory| directory.form == DirectoryForm::MergeList)
         && is_member_document(container, position);
@@ -5522,7 +5531,7 @@ fn holders_in_file(document_root: &YamlNode, steps: &[PathSeg], file_id: u32) ->
 /// entries of that root into it (`!include_dir_merge_named`, or a sequence
 /// document of `!include_dir_merge_list`). See [`merged_root_file`].
 fn merged_member_of(container: &YamlNode, child: &YamlNode) -> Option<u32> {
-    let directory = container.source.as_ref()?.content_source().directory()?;
+    let directory = container.source()?.content_source().directory()?;
     let (position, entries) = match &container.kind {
         YamlNodeKind::Mapping(pairs) => (
             pairs
@@ -5573,7 +5582,7 @@ fn merged_root_file(directory: &IncludedDirectory, position: usize) -> Option<u3
                 let DocumentLayout::Merged { shell, .. } = &document.layout else {
                     return None;
                 };
-                let Some(directive) = &shell.source else {
+                let Some(directive) = shell.source() else {
                     return Some(member.file_id);
                 };
 
@@ -5697,8 +5706,7 @@ fn item_id_at(document_root: &YamlNode, steps: &[PathSeg]) -> Option<ItemId> {
 /// that document's root in the file it was read from.
 fn is_member_document(container: &YamlNode, position: usize) -> bool {
     container
-        .source
-        .as_ref()
+        .source()
         .and_then(|source| source.content_source().directory())
         .and_then(|directory| directory.member_document_at(container, position))
         .is_some_and(|document| matches!(document.layout, DocumentLayout::Whole))
@@ -5718,19 +5726,19 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     // A value an include directive resolved to carries the comments of the
     // file it was read from. The position's own are the directive's: those
     // around `!include x.yaml` here, which the new value takes over.
-    let position_comments = match &target.source {
+    let position_comments = match target.source() {
         Some(source) => source.comments.as_deref().cloned().unwrap_or_default(),
-        None => std::mem::take(&mut target.comments),
+        None => target.take_comments(),
     };
-    new_val.comments.adopt_position_from(position_comments);
+    new_val.adopt_position_from(position_comments);
 
     // Its anchor is the directive's, so it is the position's too: an alias in
     // this file keeps naming the value there. Its tag is the content's, from
     // the file it was read from, and does not carry over to a value written
     // here.
-    new_val.anchor = target.anchor.take();
-    if target.source.is_none() && new_val.tag.is_none() {
-        new_val.tag = target.tag.take();
+    new_val.set_anchor(target.take_anchor());
+    if target.source().is_none() && new_val.tag().is_none() {
+        new_val.set_tag(target.take_tag());
     }
     // A null under the tag it keeps has one spelling that reads back as
     // itself: the tag alone (`key: !t`). With a token after it (`!t null`,
@@ -5738,13 +5746,13 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     // for the document's null style to spell, but exactly what loading
     // `key: !t` gives, and the emitter writes it that way in every position:
     // after a comment, inside a flow collection, in any null style.
-    if new_val.tag.is_some() && matches!(new_val.kind, YamlNodeKind::Null) {
+    if new_val.tag().is_some() && matches!(new_val.kind, YamlNodeKind::Null) {
         new_val.synthetic = false;
     }
     // A string in the place of a block scalar keeps its block style, under
     // the tag it took over. A block scalar is never inside a flow collection.
     if let (Some(own), YamlNodeKind::Scalar(_, old_style)) = (own, &target.kind) {
-        if target.source.is_none() {
+        if target.source().is_none() {
             let context = restyle::StyleContext {
                 schemas: &own.schemas,
                 resolve_timestamps: own.resolve_timestamps,
@@ -5755,11 +5763,11 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     }
     keep_document_header(target, &mut new_val);
     new_val.mark_modified();
-    new_val.source_place = if added {
+    new_val.set_source_place(if added {
         Some(Box::new(SourcePlace::Added))
     } else {
         replaced.map(|text| Box::new(SourcePlace::Replacing(text)))
-    };
+    });
     *target = new_val;
 }
 
@@ -5772,8 +5780,8 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
 /// value read back under another one (`1:20`, written as a 1.2 string, would
 /// come back as the 1.1 integer 80).
 fn keep_document_header(target: &mut YamlNode, replacement: &mut YamlNode) {
-    replacement.empty_documents = target.empty_documents.take();
-    replacement.directives = std::mem::take(&mut target.directives);
+    replacement.set_empty_documents(target.take_empty_documents());
+    replacement.set_directives(target.take_directives());
     replacement.explicit_start = target.explicit_start;
 }
 
@@ -5781,8 +5789,7 @@ fn keep_document_header(target: &mut YamlNode, replacement: &mut YamlNode) {
 /// `count` entries were added to its content.
 fn note_entries_added(container: &mut YamlNode, count: usize) {
     if let Some(directory) = container
-        .source
-        .as_deref_mut()
+        .source_mut()
         .and_then(IncludeSource::content_directory_mut)
     {
         directory.note_entries_added(count);
@@ -5846,7 +5853,7 @@ fn edited_nodes(node: &YamlNode) -> std::collections::HashSet<*const YamlNode> {
 /// anchor on `node` itself, which stays on the position.
 fn edited_below(node: &YamlNode) -> std::collections::HashSet<*const YamlNode> {
     let mut nodes = edited_nodes(node);
-    if node.anchor.is_some() {
+    if node.anchor().is_some() {
         nodes.remove(&std::ptr::from_ref(node));
     }
     nodes
@@ -6100,8 +6107,8 @@ fn remove_entries(
     let snapshot =
         document_has_aliases(std::slice::from_ref(document_root)).then(|| document_root.clone());
     let node = descend_mut(document_root, inner).ok_or_else(stale)?;
-    let leading_blank_lines =
-        first_entry(&mut node.kind).map(|entry| place_comments_mut(entry).blank_before);
+    let leading_blank_lines = first_entry(&mut node.kind)
+        .map(|entry| change_place_comments(entry, |comments| comments.blank_before));
     let removes_first = match &removal {
         Removal::Pairs(positions) => positions.first() == Some(&0),
         Removal::Item(index) => *index == 0,
@@ -6136,8 +6143,7 @@ fn remove_entries(
     // A directory include's content keeps track of which file each entry
     // came from, so an edit is written back to the right one.
     if let Some(directory) = node
-        .source
-        .as_deref_mut()
+        .source_mut()
         .and_then(IncludeSource::content_directory_mut)
     {
         let (positions, added) = in_files;
@@ -6156,7 +6162,7 @@ fn remove_entries(
     if removes_first {
         if let (Some(blank_lines), Some(entry)) = (leading_blank_lines, first_entry(&mut node.kind))
         {
-            place_comments_mut(entry).blank_before = blank_lines;
+            change_place_comments(entry, |comments| comments.blank_before = blank_lines);
         }
     }
 
@@ -6196,8 +6202,7 @@ fn remove_entries(
 /// any other container.
 fn directory_positions(container: &YamlNode, removal: &Removal) -> (Vec<usize>, usize) {
     let is_directory = container
-        .source
-        .as_deref()
+        .source()
         .is_some_and(|source| source.content_source().directory().is_some());
     if !is_directory {
         return (Vec::new(), 0);
@@ -7334,7 +7339,7 @@ fn node_modified(node: &YamlNode) -> bool {
     // `to_yaml` on an unmodified document) and would otherwise overflow a small
     // thread stack on a deeply nested document. See [`crate::stack`].
     crate::stack::guard(|| {
-        if node.comments.modified {
+        if node.modified {
             return true;
         }
         match &node.kind {
@@ -7421,8 +7426,8 @@ mod tests {
     /// Remove root `idx` the way `del doc[idx]` does and re-emit the stream.
     fn delete_root(input: &str, idx: usize) -> String {
         let mut nodes = compose(input).unwrap();
-        let removed = nodes.remove(idx);
-        if let Some(empty_documents) = removed.empty_documents {
+        let mut removed = nodes.remove(idx);
+        if let Some(empty_documents) = removed.take_empty_documents() {
             keep_empty_documents(&mut nodes, idx, *empty_documents);
         }
         String::from_utf8(emit_roundtrip_all_with(&nodes, NullStyle::Null)).unwrap()

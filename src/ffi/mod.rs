@@ -1095,8 +1095,7 @@ fn validate_schema(
 fn first_document(nodes: &[YamlNode]) -> Option<&YamlNode> {
     let root = nodes.first()?;
     let follows_empty = root
-        .empty_documents
-        .as_deref()
+        .empty_documents()
         .is_some_and(|empty| !empty.before.is_empty());
     (!follows_empty).then_some(root)
 }
@@ -1281,8 +1280,8 @@ fn loads_roundtrip(
     // upgrade stamps its directive on the bytes. The text would only double
     // the memory a large file holds.
     if let [root] = nodes.as_mut_slice() {
-        if root.empty_documents.is_none() {
-            root.document_text = None;
+        if root.empty_documents().is_none() {
+            root.set_document_text(None);
         }
     }
 

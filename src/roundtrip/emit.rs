@@ -8,12 +8,11 @@
 
 use std::borrow::Cow;
 use std::path::PathBuf;
-use std::sync::LazyLock;
 
 use super::ast::{
-    Comments, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout, DocumentText,
-    EmptyDocument, IncludeSource, IncludedDirectory, IncludedStream, MemberDocument, NodeStyle,
-    YamlNode, YamlNodeKind,
+    Comments, CommentsView, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout,
+    DocumentText, EmptyDocument, IncludeSource, IncludedDirectory, IncludedStream, MemberDocument,
+    NodeStyle, YamlNode, YamlNodeKind,
 };
 use super::composer::ComposedStream;
 use super::layout::Layout;
@@ -252,7 +251,7 @@ pub fn emit_pair(
     indent: usize,
 ) -> Vec<u8> {
     run_emitter(null_style, DumpConfig::with_layout(layout), |emitter| {
-        emitter.emit_head(&key.comments, indent);
+        emitter.emit_head(key.comments(), indent);
         emitter.write_indent(indent);
         emitter.emit_block_pair(key, value, indent, false);
     })
@@ -342,17 +341,15 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
     let mut changed_before: Option<&YamlNode> = None;
     for node in nodes {
         let text = match rebuild {
-            Rebuild::Changed | Rebuild::ChangedInPlace => {
-                node.document_text.as_deref().and_then(|text| {
-                    if !place_modified(node) {
-                        return Some(Cow::Borrowed(text));
-                    }
-                    if rebuild == Rebuild::Changed {
-                        return None;
-                    }
-                    with_replacements(node, text, emitter.null_style).map(Cow::Owned)
-                })
-            }
+            Rebuild::Changed | Rebuild::ChangedInPlace => node.document_text().and_then(|text| {
+                if !place_modified(node) {
+                    return Some(Cow::Borrowed(text));
+                }
+                if rebuild == Rebuild::Changed {
+                    return None;
+                }
+                with_replacements(node, text, emitter.null_style).map(Cow::Owned)
+            }),
             Rebuild::All => None,
         };
         let text = text.as_deref();
@@ -390,7 +387,7 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
             }
         }
 
-        let empty_documents = node.empty_documents.as_deref();
+        let empty_documents = node.empty_documents();
         for document in empty_documents.map_or(&[][..], |empty| &empty.before) {
             stream_end = emitter.emit_empty_document(document, stream_end);
         }
@@ -400,7 +397,7 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
             // right after a `...` end marker, so a document carrying directives
             // needs the previous one closed first. `emit_document` then emits the
             // directives and the `---`.
-            if !node.directives.is_empty() {
+            if !node.directives().is_empty() {
                 emitter.buf.extend_from_slice(b"...\n");
             } else if !node.explicit_start {
                 // Documents need a `---` separator. A document that carries its
@@ -428,7 +425,7 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
 fn last_block_scalar(node: &YamlNode) -> Option<&YamlNode> {
     let mut last = node;
     loop {
-        if last.source.is_some() {
+        if last.source().is_some() {
             return None;
         }
         last = match &last.kind {
@@ -447,8 +444,8 @@ fn last_block_scalar(node: &YamlNode) -> Option<&YamlNode> {
 /// with a single line break at the end; a new one keeps them when there is
 /// more than one, or nothing but line breaks.
 fn keeps_line_breaks(node: &YamlNode) -> bool {
-    if let Some(raw) = node.comments.raw.as_deref() {
-        if !node.comments.modified && block_header_keeps(raw) {
+    if let Some(raw) = node.comments().raw {
+        if !node.modified && block_header_keeps(raw) {
             return true;
         }
     }
@@ -639,12 +636,13 @@ struct RoundTripEmitter {
     /// a plain scalar (`-: v`), where anywhere else it would open an entry or
     /// a key. Only that key itself, not the content of a flow collection key.
     key_before_colon: Option<*const YamlNode>,
-    /// The comments of the node whose inline comment was written last. A block
-    /// scalar's inline comment can be written in two places: on the `key:` line
-    /// when the scalar starts below it, or on the scalar's own header line. Both
-    /// paths check this so the comment is written once, by whichever comes
-    /// first. Compared by address; nodes do not move while emitting.
-    inline_comment_written: Option<*const Comments>,
+    /// The comments whose inline comment was written last, by their
+    /// [`identity`](CommentsView::identity). A block scalar's inline comment
+    /// can be written in two places: on the `key:` line when the scalar starts
+    /// below it, or on the scalar's own header line. Both paths check this so
+    /// the comment is written once, by whichever comes first. Compared by
+    /// address; nodes do not move while emitting.
+    inline_comment_written: Option<*const ()>,
     /// Where a replayed block scalar ended without a line break of its own. That
     /// only happens at the very end of the input, and the emitter still closes
     /// the line after it. If nothing else follows in the output either, that
@@ -721,7 +719,7 @@ impl RoundTripEmitter {
     /// added, which has no columns of its own. One that was loaded keeps its
     /// own.
     fn laid_out(&self, node: &YamlNode) -> Layout {
-        if node.serial == 0 {
+        if node.serial() == 0 {
             return Layout::default();
         }
         self.dump.layout
@@ -779,7 +777,7 @@ impl RoundTripEmitter {
         }
 
         is_empty_scalar(node)
-            && node.comments.inline.is_none()
+            && node.comments().inline.is_none()
             && self
                 .synthetic_null(node)
                 .is_none_or(|style| style == NullStyle::Empty)
@@ -827,7 +825,7 @@ impl RoundTripEmitter {
         // Directives precede the `---` that opens their document. A `%TAG` handle
         // is in scope only for this document, so replaying it keeps a tagged node
         // (`!e!foo`) resolvable when the edited document reloads.
-        for directive in &node.directives {
+        for directive in node.directives() {
             self.buf.push(b'%');
             self.buf.extend_from_slice(directive.as_bytes());
             self.buf.push(b'\n');
@@ -836,7 +834,7 @@ impl RoundTripEmitter {
             self.buf.extend_from_slice(b"---\n");
         }
         self.emit_head(written_comments(node), 0);
-        if let Some(ref source) = node.source {
+        if let Some(source) = node.source() {
             self.emit_directive(node, source);
             self.emit_inline_comment(written_comments(node));
             self.buf.push(b'\n');
@@ -848,7 +846,7 @@ impl RoundTripEmitter {
         // the tag binds to the collection on reload, matching the fast encoder's
         // `!tag` + `emit_value_after_colon(inner, 0)`. A loaded collection keeps
         // its source column (body at 0 here), and an untagged root sits flush.
-        let tagged_root = node.synthetic && node.tag.is_some();
+        let tagged_root = node.synthetic && node.tag().is_some();
         match &node.kind {
             YamlNodeKind::Mapping(pairs) if node.style == NodeStyle::Block && !pairs.is_empty() => {
                 self.emit_anchor_tag_line(node, 0);
@@ -874,7 +872,7 @@ impl RoundTripEmitter {
             // renders in its null style via the inline arm below.
             YamlNodeKind::Null if is_property_only_null(node) => {
                 self.emit_properties(node);
-                self.emit_inline_comment(&node.comments);
+                self.emit_inline_comment(node.comments());
                 self.buf.push(b'\n');
             }
             _ => {
@@ -884,17 +882,17 @@ impl RoundTripEmitter {
                 // A root block scalar's body sits one step in, matching the fast
                 // encoder's `emit_literal_block(s, step())`.
                 self.emit_inline_content(node, self.step());
-                self.emit_inline_comment(&node.comments);
+                self.emit_inline_comment(node.comments());
                 self.end_line();
 
                 if self.foot_joins_root_block_scalar(node, content_start) {
                     self.buf.extend_from_slice(b"...\n");
-                    self.emit_foot(&node.comments, 0);
+                    self.emit_foot(node.comments(), 0);
                     return StreamEnd::ClosedDocument;
                 }
             }
         }
-        self.emit_foot(&node.comments, 0);
+        self.emit_foot(node.comments(), 0);
         StreamEnd::OpenDocument
     }
 
@@ -908,7 +906,7 @@ impl RoundTripEmitter {
         let YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) = node.kind else {
             return false;
         };
-        let Some(first_foot) = node.comments.foot.first() else {
+        let Some(first_foot) = node.comments().foot.first() else {
             return false;
         };
         let Ok(written) = std::str::from_utf8(&self.buf[content_start..]) else {
@@ -936,7 +934,7 @@ impl RoundTripEmitter {
     /// read back as its trailing empty lines. In the source such lines belong
     /// to the scalar; a node can still record some when its own line is not
     /// where its entry starts (`- !t`, the blank lines, then its content).
-    fn emit_blank_before(&mut self, comments: &Comments) {
+    fn emit_blank_before(&mut self, comments: CommentsView<'_>) {
         if self.follows_keep_chomped_scalar() {
             return;
         }
@@ -948,8 +946,8 @@ impl RoundTripEmitter {
 
     fn emit_block_mapping(&mut self, pairs: &[(YamlNode, YamlNode)], indent: usize) {
         for (i, (key, val)) in pairs.iter().enumerate() {
-            self.emit_blank_before(&key.comments);
-            self.emit_head(&key.comments, indent);
+            self.emit_blank_before(key.comments());
+            self.emit_head(key.comments(), indent);
             self.write_indent(indent);
             self.emit_block_pair(key, val, indent, i == 0);
         }
@@ -963,8 +961,8 @@ impl RoundTripEmitter {
             // the cursor at the key column, so do not re-indent it. Later pairs
             // open their own line.
             if i > 0 {
-                self.emit_blank_before(&key.comments);
-                self.emit_head(&key.comments, indent);
+                self.emit_blank_before(key.comments());
+                self.emit_head(key.comments(), indent);
                 self.write_indent(indent);
             }
             self.emit_block_pair(key, val, indent, i == 0);
@@ -1010,10 +1008,10 @@ impl RoundTripEmitter {
         self.emit_anchor_tag_compact(val);
         // An empty value has nothing below the comments to carry its own.
         if empty {
-            self.emit_inline_comment(&val.comments);
+            self.emit_inline_comment(val.comments());
         }
         self.buf.push(b'\n');
-        for comment in val.comments.head_above_introducer() {
+        for comment in val.comments().head_above_introducer() {
             self.emit_comment_line(comment, child);
         }
         if empty {
@@ -1022,7 +1020,7 @@ impl RoundTripEmitter {
         self.write_indent(child);
         self.continuation_floor = indent + 1;
         self.emit_inline_content(val, child);
-        self.emit_inline_comment(&val.comments);
+        self.emit_inline_comment(val.comments());
         self.end_line();
     }
 
@@ -1118,7 +1116,7 @@ impl RoundTripEmitter {
         // (`? a`, `# note`, `: 1`). They go back above the `:`, where they were.
         // Only a block collection writes its head itself, above its first entry.
         let comments = written_comments(val);
-        if val.source.is_some() || !val.is_filled_block_collection() {
+        if val.source().is_some() || !val.is_filled_block_collection() {
             for comment in comments.head.iter().filter(|c| !c.below_introducer) {
                 self.emit_comment_line(&comment.text, indent);
             }
@@ -1138,7 +1136,7 @@ impl RoundTripEmitter {
 
     fn emit_value_after_colon_inner(&mut self, val: &YamlNode, indent: usize) {
         let child = indent + self.step();
-        if let Some(ref source) = val.source {
+        if let Some(source) = val.source() {
             self.emit_directive_value(val, source, child);
             return;
         }
@@ -1150,17 +1148,17 @@ impl RoundTripEmitter {
                     None => child,
                 };
                 self.emit_anchor_tag_compact(val);
-                self.emit_inline_comment(&val.comments);
+                self.emit_inline_comment(val.comments());
                 self.buf.push(b'\n');
-                self.emit_head(&val.comments, child);
+                self.emit_head(val.comments(), child);
                 self.emit_block_mapping(m, child);
                 // A trailing comment block at the end of the mapping, indented
                 // with its keys.
-                self.emit_foot(&val.comments, child);
+                self.emit_foot(val.comments(), child);
             }
             YamlNodeKind::Sequence(s) if val.style == NodeStyle::Block && !s.is_empty() => {
                 self.emit_anchor_tag_compact(val);
-                self.emit_inline_comment(&val.comments);
+                self.emit_inline_comment(val.comments());
                 self.buf.push(b'\n');
                 // Preserve the source's block-sequence indentation. YAML allows a
                 // sequence under a key to sit at the key's own column (the
@@ -1177,14 +1175,14 @@ impl RoundTripEmitter {
                 // fast path does): the tag sits on the line above, so flush dashes
                 // would not bind to it and the tag would be lost on reload.
                 let seq_indent = if self.dump.indent_sequences {
-                    if self.dump.indentless && val.tag.is_none() {
+                    if self.dump.indentless && val.tag().is_none() {
                         indent
                     } else {
                         child
                     }
                 } else if let Some(offset) = self.laid_out(val).sequence_offset {
                     // One an edit added sits as the document's own lists do.
-                    if offset == 0 && val.tag.is_some() {
+                    if offset == 0 && val.tag().is_some() {
                         child
                     } else {
                         indent + offset
@@ -1194,11 +1192,11 @@ impl RoundTripEmitter {
                 } else {
                     child
                 };
-                self.emit_head(&val.comments, seq_indent);
+                self.emit_head(val.comments(), seq_indent);
                 self.emit_block_sequence(s, seq_indent);
                 // A trailing comment block at the end of the sequence, aligned
                 // with its dashes.
-                self.emit_foot(&val.comments, seq_indent);
+                self.emit_foot(val.comments(), seq_indent);
             }
             // A `key:` with no value (see [`is_empty_entry`](Self::is_empty_entry)).
             // A synthetic null styled `null`/`~` falls through to the inline arm
@@ -1212,14 +1210,14 @@ impl RoundTripEmitter {
             // A value the author wrote below its key, with a comment left on the
             // key line (`key: # note`). Keep both where they were: pushing the
             // comment past the value would move it onto a line it was never on.
-            _ if val.comments.inline_before_value => {
+            _ if val.inline_before_value => {
                 self.continuation_floor = indent + 1;
                 self.emit_value_below_introducer(val, child);
             }
             _ => {
                 // Restore the padding between the `:` and an inline value
                 // (`example:      true`); one space for a synthetic value.
-                for _ in 0..val.comments.value_pad.max(1) {
+                for _ in 0..val.value_pad.max(1) {
                     self.buf.push(b' ');
                 }
                 self.emit_anchor_tag(val);
@@ -1227,7 +1225,7 @@ impl RoundTripEmitter {
                 // A block-scalar value's body sits one step past the key, matching
                 // the fast encoder (`emit_literal_block(s, indent + step())`).
                 self.emit_inline_content(val, indent + self.step());
-                self.emit_inline_comment(&val.comments);
+                self.emit_inline_comment(val.comments());
                 // Block scalars already end with their own newline(s).
                 self.end_line();
             }
@@ -1267,12 +1265,12 @@ impl RoundTripEmitter {
         // either way, but moving it onto the value's line is a reflow this path
         // exists to avoid.
         self.emit_anchor_tag_compact(val);
-        self.emit_inline_comment(&val.comments);
+        self.emit_inline_comment(val.comments());
         self.buf.push(b'\n');
         // Only the comments written below the introducer: a sequence item's own
         // caller has already emitted the ones above its `-`, and a mapping value
         // has none there (they belong to the key, which was walked first).
-        for comment in val.comments.head_below_introducer() {
+        for comment in val.comments().head_below_introducer() {
             self.emit_comment_line(comment, indent);
         }
         self.write_indent(indent);
@@ -1286,9 +1284,9 @@ impl RoundTripEmitter {
     /// started.
     fn emit_empty_entry(&mut self, node: &YamlNode, indent: usize) {
         self.emit_anchor_tag_compact(node);
-        self.emit_inline_comment(&node.comments);
+        self.emit_inline_comment(node.comments());
         self.buf.push(b'\n');
-        for comment in node.comments.head_below_introducer() {
+        for comment in node.comments().head_below_introducer() {
             self.emit_comment_line(comment, indent);
         }
     }
@@ -1353,8 +1351,8 @@ impl RoundTripEmitter {
     /// The counterpart: emit the head comments an item carries *below* its dash,
     /// on the lines between a dash-line comment and the item's own content.
     fn emit_head_below_dash(&mut self, item: &YamlNode, indent: usize) {
-        if item.comments.inline_before_value {
-            for comment in item.comments.head_below_introducer() {
+        if item.inline_before_value {
+            for comment in item.comments().head_below_introducer() {
                 self.emit_comment_line(comment, indent);
             }
         }
@@ -1387,7 +1385,7 @@ impl RoundTripEmitter {
     fn emit_sequence_item_body_inner(&mut self, item: &YamlNode, indent: usize) {
         let child = indent + STEP;
         self.buf.push(b'-');
-        if let Some(ref source) = item.source {
+        if let Some(source) = item.source() {
             self.emit_directive_value(item, source, child);
             return;
         }
@@ -1405,7 +1403,7 @@ impl RoundTripEmitter {
         }
         match &item.kind {
             YamlNodeKind::Mapping(m) if item.style == NodeStyle::Block && !m.is_empty() => {
-                if item.anchor.is_some() || item.tag.is_some() {
+                if item.anchor().is_some() || item.tag().is_some() {
                     // An anchored/tagged block mapping carries its marker on the
                     // dash line, then breaks to the indented keys. Emitting it
                     // inline (`- &a key: value`) would bind the marker to the
@@ -1414,17 +1412,17 @@ impl RoundTripEmitter {
                     // item through `emit_value_after_colon`), not the fixed +2 of
                     // the compact inline form below.
                     self.emit_anchor_tag_compact(item);
-                    self.emit_inline_comment(&item.comments);
+                    self.emit_inline_comment(item.comments());
                     self.buf.push(b'\n');
                     self.emit_head_below_dash(item, indent + self.step());
                     self.emit_block_mapping(m, indent + self.step());
-                } else if item.comments.inline.is_some() || item.comments.inline_before_value {
+                } else if item.comments().inline.is_some() || item.inline_before_value {
                     // A comment closing the dash line (`- # note`) keeps the
                     // first key off it, so the mapping opens on the next line at
                     // the item indent instead of sharing the dash. The placement
                     // flag holds this open after the comment itself is cleared,
                     // so the head comments below the dash keep their home.
-                    self.emit_inline_comment(&item.comments);
+                    self.emit_inline_comment(item.comments());
                     self.buf.push(b'\n');
                     self.emit_head_below_dash(item, child);
                     self.emit_block_mapping(m, child);
@@ -1433,21 +1431,21 @@ impl RoundTripEmitter {
                     self.emit_block_mapping_after_dash(m, child);
                 }
                 // A trailing comment block at the end of this item's mapping.
-                self.emit_foot(&item.comments, child);
+                self.emit_foot(item.comments(), child);
             }
             YamlNodeKind::Sequence(s) if item.style == NodeStyle::Block && !s.is_empty() => {
-                if item.anchor.is_some() || item.tag.is_some() {
+                if item.anchor().is_some() || item.tag().is_some() {
                     // An anchored/tagged nested block sequence carries its marker
                     // on the dash line, then breaks to the indented items (the
                     // compact `- -` form cannot hold a leading `&anchor`/tag). A
                     // nested sequence's items sit two columns past the dash (the
                     // fast path's fixed offset), unlike a mapping item above.
                     self.emit_anchor_tag_compact(item);
-                    self.emit_inline_comment(&item.comments);
+                    self.emit_inline_comment(item.comments());
                     self.buf.push(b'\n');
                     self.emit_head_below_dash(item, child);
                     self.emit_block_sequence(s, child);
-                } else if item.comments.compact {
+                } else if item.compact {
                     // A compact nested sequence (`- - 1`) keeps its first item on
                     // this dash line; otherwise it breaks to the next, indented.
                     self.buf.push(b' ');
@@ -1455,30 +1453,30 @@ impl RoundTripEmitter {
                 } else {
                     // As for a mapping item, a comment closing the dash line
                     // stays there and the nested items open below it.
-                    self.emit_inline_comment(&item.comments);
+                    self.emit_inline_comment(item.comments());
                     self.buf.push(b'\n');
                     self.emit_head_below_dash(item, child);
                     self.emit_block_sequence(s, child);
                 }
                 // A trailing comment block at the end of this item's sequence.
-                self.emit_foot(&item.comments, child);
+                self.emit_foot(item.comments(), child);
             }
             // An item written below its `-`, with a comment left on the dash
             // line; both keep their place (see the mapping-value arm).
-            _ if item.comments.inline_before_value => {
+            _ if item.inline_before_value => {
                 self.continuation_floor = indent + 1;
                 self.emit_value_below_introducer(item, child);
             }
             _ => {
                 // Restore the padding between the `-` and an inline item
                 // (`-    item`); one space for a synthetic item.
-                for _ in 0..item.comments.value_pad.max(1) {
+                for _ in 0..item.value_pad.max(1) {
                     self.buf.push(b' ');
                 }
                 self.emit_anchor_tag(item);
                 self.continuation_floor = indent + 1;
                 self.emit_inline_content(item, child);
-                self.emit_inline_comment(&item.comments);
+                self.emit_inline_comment(item.comments());
                 self.end_line();
             }
         }
@@ -1511,8 +1509,8 @@ impl RoundTripEmitter {
                 // cannot be rebuilt from its value. So does a plain or quoted
                 // scalar the author spread over several lines. Either only as
                 // long as those lines still hold it where it is written.
-                if let Some(raw) = node.comments.raw.as_deref() {
-                    if !node.comments.modified && self.raw_replay_fits(raw, value, *style) {
+                if let Some(raw) = node.comments().raw {
+                    if !node.modified && self.raw_replay_fits(raw, value, *style) {
                         self.buf.extend_from_slice(raw.as_bytes());
                         // Only a block scalar's source ends in its own line
                         // break; a flow scalar's always stops at its last
@@ -1780,7 +1778,7 @@ impl RoundTripEmitter {
             body_indent - parent_indent,
         );
         let keeps = self.buf[header_start..].contains(&b'+');
-        self.emit_inline_comment(&node.comments);
+        self.emit_inline_comment(node.comments());
         crate::emit_util::push_block_scalar_body(&mut self.buf, value, marker, body_indent);
 
         if keeps {
@@ -1838,7 +1836,7 @@ impl RoundTripEmitter {
     /// One an include directive resolved to is written as that directive, as
     /// in a block position: its content lives in the file the directive reads.
     fn emit_flow_node(&mut self, node: &YamlNode, indent: usize) {
-        if let Some(ref source) = node.source {
+        if let Some(source) = node.source() {
             self.emit_directive(node, source);
             return;
         }
@@ -1852,7 +1850,7 @@ impl RoundTripEmitter {
     /// has no such form (`[, 1]` is invalid), so it goes through
     /// `emit_flow_node` and keeps its null token.
     fn emit_flow_value(&mut self, value: &YamlNode, indent: usize) {
-        if value.source.is_none() && is_loaded_empty(value) {
+        if value.source().is_none() && is_loaded_empty(value) {
             return;
         }
 
@@ -1907,7 +1905,7 @@ impl RoundTripEmitter {
         self.flow_depth += 1;
         let child_indent = indent + self.step();
         for (index, (key, value)) in pairs.iter().enumerate() {
-            self.emit_head(&key.comments, child_indent);
+            self.emit_head(key.comments(), child_indent);
             self.emit_head(written_comments(value), child_indent);
             self.write_indent(child_indent);
             self.emit_flow_key(key, child_indent);
@@ -1916,7 +1914,7 @@ impl RoundTripEmitter {
             // follows the `:` directly (`a: # note`); otherwise a space
             // separates the `:` from the value or the `,` (`a: , # note`).
             let last = index + 1 == pairs.len();
-            if !(last && value.source.is_none() && is_loaded_empty(value)) {
+            if !(last && value.source().is_none() && is_loaded_empty(value)) {
                 self.buf.push(b' ');
             }
             self.emit_flow_value(value, child_indent);
@@ -1933,14 +1931,14 @@ impl RoundTripEmitter {
 
     // -- Comments --
 
-    fn emit_head(&mut self, comments: &Comments, indent: usize) {
-        for comment in &comments.head {
+    fn emit_head(&mut self, comments: CommentsView<'_>, indent: usize) {
+        for comment in comments.head {
             self.emit_comment_line(&comment.text, indent);
         }
     }
 
-    fn emit_foot(&mut self, comments: &Comments, indent: usize) {
-        for comment in &comments.foot {
+    fn emit_foot(&mut self, comments: CommentsView<'_>, indent: usize) {
+        for comment in comments.foot {
             self.emit_comment_line(comment, indent);
         }
     }
@@ -1955,12 +1953,12 @@ impl RoundTripEmitter {
         self.buf.push(b'\n');
     }
 
-    fn emit_inline_comment(&mut self, comments: &Comments) {
-        let Some(ref comment) = comments.inline else {
+    fn emit_inline_comment(&mut self, comments: CommentsView<'_>) {
+        let Some(comment) = comments.inline else {
             return;
         };
         // Already written for this node, on its `key:` line or its header line.
-        let this = comments as *const Comments;
+        let this = comments.identity();
         if self.inline_comment_written == Some(this) {
             return;
         }
@@ -1985,11 +1983,11 @@ impl RoundTripEmitter {
     // -- Anchors & tags --
 
     fn emit_anchor_tag(&mut self, node: &YamlNode) {
-        if let Some(ref tag) = node.tag {
+        if let Some(tag) = node.tag() {
             self.buf.extend_from_slice(tag.as_bytes());
             self.buf.push(b' ');
         }
-        if let Some(ref anchor) = node.anchor {
+        if let Some(anchor) = node.anchor() {
             self.buf.push(b'&');
             self.buf.extend_from_slice(anchor.as_bytes());
             self.buf.push(b' ');
@@ -2000,11 +1998,11 @@ impl RoundTripEmitter {
     /// next line, e.g. the `&a` in `base: &a`. Adds a leading space and no
     /// trailing space so a newline can follow cleanly.
     fn emit_anchor_tag_compact(&mut self, node: &YamlNode) {
-        if let Some(ref tag) = node.tag {
+        if let Some(tag) = node.tag() {
             self.buf.push(b' ');
             self.buf.extend_from_slice(tag.as_bytes());
         }
-        if let Some(ref anchor) = node.anchor {
+        if let Some(anchor) = node.anchor() {
             self.buf.push(b' ');
             self.buf.push(b'&');
             self.buf.extend_from_slice(anchor.as_bytes());
@@ -2013,7 +2011,7 @@ impl RoundTripEmitter {
 
     /// Emit an anchor/tag for a block collection on its own preceding line.
     fn emit_anchor_tag_line(&mut self, node: &YamlNode, indent: usize) {
-        if node.anchor.is_none() && node.tag.is_none() {
+        if node.anchor().is_none() && node.tag().is_none() {
             return;
         }
         self.write_indent(indent);
@@ -2023,13 +2021,13 @@ impl RoundTripEmitter {
 
     /// Emit a node's tag and anchor (`!t &a`) with no space before or after.
     fn emit_properties(&mut self, node: &YamlNode) {
-        if let Some(ref tag) = node.tag {
+        if let Some(tag) = node.tag() {
             self.buf.extend_from_slice(tag.as_bytes());
-            if node.anchor.is_some() {
+            if node.anchor().is_some() {
                 self.buf.push(b' ');
             }
         }
-        if let Some(ref anchor) = node.anchor {
+        if let Some(anchor) = node.anchor() {
             self.buf.push(b'&');
             self.buf.extend_from_slice(anchor.as_bytes());
         }
@@ -2044,7 +2042,7 @@ impl RoundTripEmitter {
     /// [`IncludedStream::root_anchor`]), so it goes ahead of the directive,
     /// where it is usually written: `&a !include foo.yaml`.
     fn emit_directive(&mut self, node: &YamlNode, source: &IncludeSource) {
-        if let Some(ref anchor) = node.anchor {
+        if let Some(anchor) = node.anchor() {
             self.buf.push(b'&');
             self.buf.extend_from_slice(anchor.as_bytes());
             self.buf.push(b' ');
@@ -2113,7 +2111,7 @@ impl IncludedFile<'_> {
         match self {
             Self::Directive { stream, inner } => {
                 let mut root = directive_root(inner, root_anchor(*stream));
-                root.document_text = stream.and_then(|stream| stream.document_text.clone());
+                root.set_document_text(stream.and_then(|stream| stream.document_text.clone()));
                 WrittenFile::from_tree(emit_file(
                     file_roots(root, *stream),
                     *stream,
@@ -2125,14 +2123,14 @@ impl IncludedFile<'_> {
                 // this file, which that file writes. This file's root has its
                 // own, or none.
                 let mut root = content.to_root();
-                root.anchor = root_anchor(*stream);
+                root.set_anchor(root_anchor(*stream));
 
                 // The node is the file's first document as read, so while it
                 // is left alone it can be written as the file's text. Merged
                 // entries are not that document, only what it held.
                 let whole_document = matches!(content, FileContent::Node(_));
                 if whole_document {
-                    root.document_text = stream.and_then(|stream| stream.document_text.clone());
+                    root.set_document_text(stream.and_then(|stream| stream.document_text.clone()));
                 }
                 let roots = file_roots(root, *stream);
 
@@ -2242,10 +2240,10 @@ fn after_rootless_text(
 /// Whether `node` is an empty mapping with nothing else to write: no tag, no
 /// anchor and no comments.
 fn is_bare_empty_mapping(node: &YamlNode) -> bool {
-    let comments = &node.comments;
+    let comments = node.comments();
     matches!(&node.kind, YamlNodeKind::Mapping(pairs) if pairs.is_empty())
-        && node.tag.is_none()
-        && node.anchor.is_none()
+        && node.tag().is_none()
+        && node.anchor().is_none()
         && comments.head.is_empty()
         && comments.inline.is_none()
         && comments.foot.is_empty()
@@ -2268,7 +2266,7 @@ impl<'a> FileContent<'a> {
     fn modified(self) -> bool {
         match self {
             Self::Node(node) => local_modified(node),
-            Self::Merged { shell, entries } => shell.comments.modified || entries.modified(),
+            Self::Merged { shell, entries } => shell.modified || entries.modified(),
         }
     }
 
@@ -2279,7 +2277,7 @@ impl<'a> FileContent<'a> {
             Self::Node(node) => node.clone(),
             Self::Merged { shell, entries, .. } => entries.in_root(shell),
         };
-        root.source = None;
+        root.set_source(None);
         root
     }
 
@@ -2391,7 +2389,8 @@ impl<'a> MemberFile<'a> {
                 || match &document.layout {
                     DocumentLayout::Whole => place_modified(entries.single()),
                     DocumentLayout::Merged { shell, .. } => {
-                        shell.source.is_none() && FileContent::Merged { shell, entries }.modified()
+                        shell.source().is_none()
+                            && FileContent::Merged { shell, entries }.modified()
                     }
                     DocumentLayout::Removed => true,
                 }
@@ -2423,21 +2422,19 @@ impl<'a> MemberFile<'a> {
                 continue;
             };
             if !removed_any {
-                root.document_text = document.stream.document_text.clone();
+                root.set_document_text(document.stream.document_text.clone());
             }
 
             let mut document_roots = file_roots(root, Some(&document.stream));
             if !carried.is_empty() {
-                let empty = document_roots[0]
-                    .empty_documents
-                    .get_or_insert_with(Default::default);
+                let empty = document_roots[0].empty_documents_or_default();
                 empty.before.splice(0..0, carried.drain(..));
             }
             roots.extend(document_roots);
         }
 
         if let Some(last) = roots.last_mut() {
-            let empty = last.empty_documents.get_or_insert_with(Default::default);
+            let empty = last.empty_documents_or_default();
             empty.after.append(&mut carried);
         }
 
@@ -2464,8 +2461,8 @@ impl<'a> MemberFile<'a> {
         let root = match &document.layout {
             DocumentLayout::Whole => {
                 let entry = entries.single();
-                match &entry.source {
-                    Some(directive) => directive_root(directive, entry.anchor.clone()),
+                match entry.source() {
+                    Some(directive) => directive_root(directive, entry.anchor().map(str::to_owned)),
                     // A `_merge_list` flattens a document that is a sequence
                     // into its items. An entry replaced by a sequence is still
                     // one entry, so it is written as the one item of a
@@ -2480,18 +2477,18 @@ impl<'a> MemberFile<'a> {
                         // item they would be lost, as an empty one is written
                         // inline, where a foot comment has no place.
                         let mut wrapper = YamlNode::new(YamlNodeKind::Null, Span::default());
-                        wrapper.comments.blank_before = item.comments.blank_before;
-                        wrapper.comments.head = std::mem::take(&mut item.comments.head);
-                        wrapper.comments.foot = std::mem::take(&mut item.comments.foot);
-                        wrapper.comments.modified = true;
+                        wrapper.blank_before = item.blank_before;
+                        wrapper.set_head_comments(item.take_head_comments());
+                        wrapper.set_foot_comments(item.take_foot_comments());
+                        wrapper.modified = true;
                         wrapper.kind = YamlNodeKind::Sequence(vec![item]);
                         wrapper
                     }
                     None => entry.clone(),
                 }
             }
-            DocumentLayout::Merged { shell, .. } => match &shell.source {
-                Some(directive) => directive_root(directive, shell.anchor.clone()),
+            DocumentLayout::Merged { shell, .. } => match shell.source() {
+                Some(directive) => directive_root(directive, shell.anchor().map(str::to_owned)),
                 None => entries.in_root(shell),
             },
             DocumentLayout::Removed => return None,
@@ -2506,15 +2503,15 @@ impl<'a> MemberFile<'a> {
 /// The directive's own comments and anchor are this file's, so they are.
 fn directive_root(source: &IncludeSource, anchor: Option<String>) -> YamlNode {
     let mut root = YamlNode::new(YamlNodeKind::Null, Span::default());
-    root.anchor = anchor;
-    root.source = Some(Box::new(IncludeSource {
+    root.set_anchor(anchor);
+    root.set_source(Some(Box::new(IncludeSource {
         tag: source.tag.clone(),
         target: source.target.clone(),
         target_style: source.target_style,
         target_file_id: source.target_file_id,
         included: None,
         comments: source.comments.clone(),
-    }));
+    })));
     root
 }
 
@@ -2533,14 +2530,14 @@ fn file_roots(mut root: YamlNode, stream: Option<&IncludedStream>) -> Vec<YamlNo
 /// Give `root` a file's own stream parts, so it emits as that file's root.
 fn apply_stream(root: &mut YamlNode, stream: Option<&IncludedStream>) {
     let Some(stream) = stream else {
-        root.empty_documents = None;
-        root.directives = Box::default();
+        root.set_empty_documents(None);
+        root.set_directives(Box::default());
         root.explicit_start = false;
         return;
     };
 
-    root.empty_documents = stream.empty_documents.clone();
-    root.directives = stream.directives.clone();
+    root.set_empty_documents(stream.empty_documents.clone());
+    root.set_directives(stream.directives.clone());
     root.explicit_start = stream.explicit_start;
 }
 
@@ -2628,7 +2625,7 @@ fn walk_boundaries_inner(
     node: &YamlNode,
     visit: &mut impl FnMut(IncludedFile<'_>, u32),
 ) -> Result<(), UnstorableEdit> {
-    if let Some(ref source) = node.source {
+    if let Some(source) = node.source() {
         visit_include_chain(FileContent::Node(node), source, visit)?;
     }
     match &node.kind {
@@ -2718,7 +2715,7 @@ fn visit_directory<'a>(
             let DocumentLayout::Merged { shell, .. } = &document.layout else {
                 continue;
             };
-            if let Some(directive) = &shell.source {
+            if let Some(directive) = shell.source() {
                 let content = FileContent::Merged { shell, entries };
                 visit_include_chain(content, directive, visit)?;
             }
@@ -2748,7 +2745,7 @@ fn lines_up(entries: Entries<'_>, directory: &IncludedDirectory) -> bool {
 pub fn local_modified(node: &YamlNode) -> bool {
     // Grow the native stack on demand: the entries recurse back here once per
     // nesting level over attacker-controlled depth. See [`crate::stack`].
-    node.comments.modified
+    node.modified
         || Entries::of(node).is_some_and(|entries| crate::stack::guard(|| entries.modified()))
 }
 
@@ -2757,7 +2754,7 @@ pub fn local_modified(node: &YamlNode) -> bool {
 /// it: its content is in the file the directive reads, which owns any change
 /// to it.
 pub fn place_modified(node: &YamlNode) -> bool {
-    match node.source {
+    match node.source() {
         Some(_) => directive_modified(node),
         None => local_modified(node),
     }
@@ -2766,8 +2763,7 @@ pub fn place_modified(node: &YamlNode) -> bool {
 /// Whether the include directive `node` was resolved from changed, like an
 /// anchor set on it. `false` for a node no directive resolved to.
 fn directive_modified(node: &YamlNode) -> bool {
-    node.source
-        .as_ref()
+    node.source()
         .and_then(|source| source.comments.as_deref())
         .is_some_and(|comments| comments.modified)
 }
@@ -2783,9 +2779,9 @@ fn has_comment_lines_above(val: &YamlNode) -> bool {
         YamlNodeKind::Alias(_) => false,
     };
     inline
-        && val.source.is_none()
-        && !val.comments.inline_before_value
-        && val.comments.head_above_introducer().next().is_some()
+        && val.source().is_none()
+        && !val.inline_before_value
+        && val.comments().head_above_introducer().next().is_some()
 }
 
 /// Whether `node` is a null written as its properties alone (`key: !t`,
@@ -2797,7 +2793,7 @@ fn has_comment_lines_above(val: &YamlNode) -> bool {
 /// document's null style, as the fast encoder does.
 fn is_property_only_null(node: &YamlNode) -> bool {
     matches!(node.kind, YamlNodeKind::Null)
-        && (node.tag.is_some() || (!node.synthetic && node.anchor.is_some()))
+        && (node.tag().is_some() || (!node.synthetic && node.anchor().is_some()))
 }
 
 /// Whether `node` is a loaded null without properties: an entry the author
@@ -2805,8 +2801,8 @@ fn is_property_only_null(node: &YamlNode) -> bool {
 fn is_loaded_empty(node: &YamlNode) -> bool {
     matches!(node.kind, YamlNodeKind::Null)
         && !node.synthetic
-        && node.tag.is_none()
-        && node.anchor.is_none()
+        && node.tag().is_none()
+        && node.anchor().is_none()
 }
 
 /// Whether a node represents an empty scalar (renders as nothing after `key:`).
@@ -2921,7 +2917,7 @@ fn key_needs_explicit(key: &YamlNode, is_first: bool) -> bool {
         return true;
     }
 
-    !is_first && key.synthetic && (key.tag.is_some() || key.anchor.is_some())
+    !is_first && key.synthetic && (key.tag().is_some() || key.anchor().is_some())
 }
 
 /// Whether a flow collection, at any depth, holds a comment. The emitter gives
@@ -3030,12 +3026,13 @@ fn node_has_comments(node: &YamlNode) -> bool {
 /// directive resolved to holds the comments of the file it was read from:
 /// they are written back with that file, so here it has the directive's own,
 /// the ones around it in this file.
-pub(crate) fn written_comments(node: &YamlNode) -> &Comments {
-    static NONE: LazyLock<Comments> = LazyLock::new(Comments::default);
-
-    match &node.source {
-        Some(source) => source.comments.as_deref().unwrap_or(&NONE),
-        None => &node.comments,
+pub(crate) fn written_comments(node: &YamlNode) -> CommentsView<'_> {
+    match node.source() {
+        Some(source) => source
+            .comments
+            .as_deref()
+            .map_or(CommentsView::EMPTY, Comments::view),
+        None => node.comments(),
     }
 }
 
@@ -3192,7 +3189,7 @@ mod tests {
             b"---\n...\n%TAG !e! tag:x:\n---\n!e!t a\n"
         );
 
-        let empty = nodes[0].empty_documents.as_deref_mut().unwrap();
+        let empty = nodes[0].empty_documents_mut().unwrap();
         empty.before[0].text = "---\n".to_owned();
         empty.before[0].explicit_end = false;
         assert_eq!(
@@ -3427,7 +3424,7 @@ mod tests {
                 panic!("not a mapping: {src:?}");
             };
             let value = &mut pairs.last_mut().unwrap().1;
-            value.comments.inline = comment.map(str::to_owned);
+            value.set_inline_comment(comment.map(str::to_owned));
             value.mark_modified();
             let text =
                 String::from_utf8(super::emit_roundtrip_all_with(&nodes, NullStyle::Null)).unwrap();
@@ -3462,7 +3459,7 @@ mod tests {
                 YamlNodeKind::Scalar("a\rb\n".to_owned(), style),
                 Span::default(),
             );
-            value.comments.inline = Some("note".to_owned());
+            value.set_inline_comment(Some("note".to_owned()));
             value.mark_modified();
             let root = YamlNode::new(
                 YamlNodeKind::Mapping(vec![(scalar("k"), value)]),
@@ -3543,7 +3540,7 @@ mod tests {
         let YamlNodeKind::Mapping(pairs) = &nodes[0].kind else {
             panic!("expected a mapping");
         };
-        assert_eq!(pairs[1].0.comments.blank_before, 1);
+        assert_eq!(pairs[1].0.blank_before, 1);
     }
 
     /// The detected indentation is the leading spaces of the first line with
@@ -3635,7 +3632,7 @@ mod tests {
         let mut root = crate::roundtrip::composer::compose("!t\n")
             .unwrap()
             .remove(0);
-        root.comments.inline = Some("note".to_owned());
+        root.set_inline_comment(Some("note".to_owned()));
         let out = String::from_utf8(emit_roundtrip_with(&root, NullStyle::Null)).unwrap();
         assert_eq!(out, "!t # note\n");
     }
@@ -3647,7 +3644,7 @@ mod tests {
     fn synthetic_tagged_null_is_the_tag_alone() {
         let doc = |style| {
             let mut value = synthetic_null();
-            value.tag = Some("!t".into());
+            value.set_tag(Some("!t".into()));
             let root = YamlNode::new(
                 YamlNodeKind::Mapping(vec![(scalar("k"), value)]),
                 Span::default(),
@@ -3765,7 +3762,7 @@ mod tests {
 
         let mut synthetic = scalar("k");
         synthetic.synthetic = true;
-        synthetic.tag = Some("!t".into());
+        synthetic.set_tag(Some("!t".into()));
         assert!(super::key_needs_explicit(&synthetic, false));
         assert!(!super::key_needs_explicit(&synthetic, true));
     }
@@ -3901,8 +3898,8 @@ mod tests {
         };
 
         let mut content = scalar("v");
-        content.comments.inline = Some("from the included file".to_owned());
-        content.source = Some(Box::new(IncludeSource {
+        content.set_inline_comment(Some("from the included file".to_owned()));
+        content.set_source(Some(Box::new(IncludeSource {
             tag: "!include".into(),
             target: "leaf.yaml".into(),
             target_style: ScalarStyle::Plain,
@@ -3913,7 +3910,7 @@ mod tests {
                 inline_spaces: 2,
                 ..Comments::default()
             })),
-        }));
+        })));
         pairs[0].1 = content;
         pairs[1].1 = scalar("2");
 

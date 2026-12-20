@@ -6,6 +6,13 @@ use crate::resolver::Schema;
 use crate::scanner::{ScalarStyle, Span};
 
 /// A rich YAML node that preserves all structural information for round-tripping.
+///
+/// A document holds one of these per value and per key, so the struct keeps
+/// inline only what nearly every node uses. Everything most nodes leave empty
+/// (anchor, tag, comment lines, the verbatim source of a scalar, include and
+/// edit records, document root parts) sits behind one box, [`NodeExtras`],
+/// that a node without any of it never allocates. Read and write those
+/// through the accessors below.
 #[derive(Debug, Clone)]
 pub struct YamlNode {
     pub kind: YamlNodeKind,
@@ -28,43 +35,18 @@ pub struct YamlNode {
     /// The exact 0-based source column just past this node's last character. See
     /// [`end_line`](Self::end_line).
     pub end_column: u32,
-    pub anchor: Option<String>,
-    /// The node's tag. Reading it as a `str` gives the tag as written, which
-    /// is what emission and `node.tag` show; a data decision goes by
-    /// [`resolved_tag`](Self::resolved_tag) instead. See [`NodeTag`].
-    pub tag: Option<NodeTag>,
-    pub comments: Comments,
+    /// Number of blank source lines immediately before this node's leading block
+    /// (its head comments, or the node itself when it has none). Preserved so a
+    /// re-emitted document keeps the author's section spacing. Computed from the
+    /// original spans at compose time, so it survives the stale spans a modified
+    /// document carries; a synthetic (edited-in) node defaults to `0`.
+    pub blank_before: u32,
+    /// Number of spaces between this node's introducer (a mapping key's `:` or a
+    /// sequence `-`) and an inline value sharing its line, preserving alignment
+    /// like `example:      true` or `-    item`. `0` means "not captured" (a
+    /// synthetic or block-positioned value), which emits as a single space.
+    pub value_pad: u32,
     pub style: NodeStyle,
-    /// If this node was produced by resolving an `!include` directive, records
-    /// the original directive so it can be restored when writing the file that
-    /// contained it. `None` for ordinary nodes, which is nearly all of them,
-    /// so it sits behind a box.
-    pub source: Option<Box<IncludeSource>>,
-    /// Whether this document's source began with an explicit `---` marker. Only
-    /// meaningful on a document root node; `false` for nested nodes. Preserved so
-    /// re-emission (after an edit, or when writing an included file) keeps the
-    /// marker instead of silently dropping it.
-    pub explicit_start: bool,
-    /// The `%YAML`/`%TAG` directives that introduced this document, in source
-    /// order and without their leading `%` (`TAG !e! tag:example.com,2020:`).
-    /// Only meaningful on a document root node; empty for nested nodes. Preserved
-    /// so re-emission after an edit keeps a `%TAG` handle in scope (dropping it
-    /// would leave a `!e!foo` node with an undefined handle that no longer
-    /// reloads).
-    pub directives: Box<[String]>,
-    /// Whether the stream began with a UTF-8 byte order mark. Only meaningful on
-    /// the first document root; `false` otherwise. Preserved so re-emission keeps
-    /// the mark and a round-trip stays byte-for-byte.
-    pub leading_bom: bool,
-    /// The empty documents next to this document root in its stream. Only set
-    /// on a document root, and only by the round-trip composer; `None` for
-    /// nested nodes and for a root with no empty neighbours. See
-    /// [`EmptyDocuments`].
-    pub empty_documents: Option<Box<EmptyDocuments>>,
-    /// The document's source text, which it is written back as while nothing
-    /// in it changed. Only set on a document root, and only by the round-trip
-    /// composer; `None` for nested nodes. See [`DocumentText`].
-    pub document_text: Option<Box<DocumentText>>,
     /// Whether this node was created from a Python value (an edit) rather than
     /// parsed from source. A *synthetic* null follows the document's null style on
     /// re-emission; a *loaded* null always re-emits in its original form so an
@@ -77,23 +59,63 @@ pub struct YamlNode {
     /// implicit `key:` form. A key that structurally *requires* the explicit form
     /// (a block collection or block scalar) is emitted explicitly regardless.
     pub explicit_key: bool,
-    /// A number no other node shares, for a scalar or null created after
-    /// loading (an edit) or one the source wrote with no position (an empty
-    /// `?` key); `0` for every other node. Those nodes all sit at
-    /// `Span::default()`, so their span cannot tell two of them apart, and a
-    /// path step needs that to stay on the key node it was made from (see
-    /// [`origin`](Self::origin)). A clone keeps it. Being nonzero is what
-    /// tells the emitter a collection was added by an edit.
-    ///
-    /// A node that replaces a sequence item takes over that item's
-    /// [`item_id`](Self::item_id) as its serial, so a path step to the item
-    /// stays on it.
-    pub serial: u64,
-    /// What of the source text this node still holds after an edit, so it
-    /// can be written into a copy of that source. Any change to this node
-    /// that it cannot describe drops it, as the text around it then no longer
-    /// says what the node does. See [`SourcePlace`].
-    pub source_place: Option<Box<SourcePlace>>,
+    /// Whether this node was modified since loading (for diff-based emission).
+    pub modified: bool,
+    /// For a block sequence that is itself a sequence item: whether it was
+    /// written compactly on its parent's dash line (`- - 1`) rather than broken
+    /// to the next line. Preserved so the compact layout survives a re-emit.
+    pub compact: bool,
+    /// Whether the node's inline comment was written on the line that
+    /// *introduces* this value (after a mapping key's `:` or a sequence `-`)
+    /// while the value itself begins on a later line, as in `key: # note`. The
+    /// emitter keeps such a comment on the introducer line instead of moving it
+    /// past the value. `false` for the usual trailing comment
+    /// (`key: value # note`), which the emitter writes after the value.
+    pub inline_before_value: bool,
+    /// Whether this document's source began with an explicit `---` marker. Only
+    /// meaningful on a document root node; `false` for nested nodes. Preserved so
+    /// re-emission (after an edit, or when writing an included file) keeps the
+    /// marker instead of silently dropping it.
+    pub explicit_start: bool,
+    /// Whether the stream began with a UTF-8 byte order mark. Only meaningful on
+    /// the first document root; `false` otherwise. Preserved so re-emission keeps
+    /// the mark and a round-trip stays byte-for-byte.
+    pub leading_bom: bool,
+    /// The fields few nodes use. `None` until one of them is set.
+    extras: Option<Box<NodeExtras>>,
+}
+
+/// The fields of a [`YamlNode`] that most nodes leave empty, kept apart so
+/// they cost a node one pointer instead of their full size. A real-world
+/// corpus has about one node in twenty with any of them set, most often a
+/// multi-line scalar's verbatim source.
+///
+/// Once allocated, it stays: a node that loses its last extra keeps an empty
+/// box rather than paying for a check on every write.
+///
+/// The texts that never grow once set are boxed `str`s rather than `String`s,
+/// a word smaller each. A node with only a comment, or only a multi-line
+/// scalar's source, then costs no more than it did before the split.
+#[derive(Debug, Clone, Default)]
+struct NodeExtras {
+    anchor: Option<Box<str>>,
+    tag: Option<NodeTag>,
+    /// Comments on their own line(s) before this node.
+    head_comments: Vec<HeadComment>,
+    /// Comment on the same line after this node's value.
+    inline_comment: Option<Box<str>>,
+    /// Number of spaces between the value and the `#` of the inline comment.
+    inline_spaces: u32,
+    /// The verbatim source of a scalar whose layout its value cannot rebuild.
+    raw: Option<Box<str>>,
+    /// Comments after a blank line following this node.
+    foot_comments: Vec<String>,
+    source: Option<Box<IncludeSource>>,
+    directives: Box<[String]>,
+    empty_documents: Option<Box<EmptyDocuments>>,
+    document_text: Option<Box<DocumentText>>,
+    serial: u64,
+    source_place: Option<Box<SourcePlace>>,
 }
 
 /// The place in the source of a node that an edit changed.
@@ -170,11 +192,8 @@ impl RemovedEntry {
     /// source to take out. An entry an edit added has none.
     fn was_loaded(&self) -> bool {
         match &self.key {
-            Some(key) => !key.comments.modified,
-            None => {
-                !self.is_added()
-                    && (!self.node.comments.modified || self.node.source_place.is_some())
-            }
+            Some(key) => !key.modified,
+            None => !self.is_added() && (!self.node.modified || self.node.source_place().is_some()),
         }
     }
 
@@ -290,27 +309,389 @@ impl YamlNode {
             end_line: span.line,
             end_column: span.column,
             span,
-            anchor: None,
-            tag: None,
-            comments: Comments::default(),
+            blank_before: 0,
+            value_pad: 0,
             style: NodeStyle::Block,
-            source: None,
-            explicit_start: false,
-            directives: Box::default(),
-            leading_bom: false,
-            empty_documents: None,
-            document_text: None,
             synthetic: false,
             explicit_key: false,
-            serial: 0,
-            source_place: None,
+            modified: false,
+            compact: false,
+            inline_before_value: false,
+            explicit_start: false,
+            leading_bom: false,
+            extras: None,
         }
+    }
+
+    /// The extras of this node, allocated on the first write that needs them.
+    fn extras_mut(&mut self) -> &mut NodeExtras {
+        self.extras.get_or_insert_with(Box::default)
+    }
+
+    /// The extras of this node for a write that stores `needed` something,
+    /// and `None` for a write of an empty value to a node without any: that
+    /// write changes nothing, so it should not allocate either.
+    fn extras_for(&mut self, needed: bool) -> Option<&mut NodeExtras> {
+        if needed {
+            Some(self.extras_mut())
+        } else {
+            self.extras.as_deref_mut()
+        }
+    }
+
+    /// The anchor written on this node (`&name`), without its `&`.
+    pub fn anchor(&self) -> Option<&str> {
+        self.extras.as_ref()?.anchor.as_deref()
+    }
+
+    /// Set or clear the anchor, without its `&`.
+    pub fn set_anchor(&mut self, anchor: Option<String>) {
+        if let Some(extras) = self.extras_for(anchor.is_some()) {
+            extras.anchor = anchor.map(String::into_boxed_str);
+        }
+    }
+
+    /// Take the anchor off this node.
+    pub fn take_anchor(&mut self) -> Option<String> {
+        self.extras.as_mut()?.anchor.take().map(String::from)
+    }
+
+    /// The node's tag. Reading it as a `str` gives the tag as written, which
+    /// is what emission and `node.tag` show; a data decision goes by
+    /// [`resolved_tag`](Self::resolved_tag) instead. See [`NodeTag`].
+    pub fn tag(&self) -> Option<&NodeTag> {
+        self.extras.as_ref()?.tag.as_ref()
+    }
+
+    /// Set or clear the tag.
+    pub fn set_tag(&mut self, tag: Option<NodeTag>) {
+        if let Some(extras) = self.extras_for(tag.is_some()) {
+            extras.tag = tag;
+        }
+    }
+
+    /// Take the tag off this node.
+    pub fn take_tag(&mut self) -> Option<NodeTag> {
+        self.extras.as_mut()?.tag.take()
+    }
+
+    /// The comments and spacing around this node, read in one go. See
+    /// [`CommentsView`].
+    pub fn comments(&self) -> CommentsView<'_> {
+        let mut view = CommentsView {
+            blank_before: self.blank_before,
+            inline_before_value: self.inline_before_value,
+            value_pad: self.value_pad,
+            compact: self.compact,
+            modified: self.modified,
+            ..CommentsView::EMPTY
+        };
+        if let Some(extras) = &self.extras {
+            view.head = &extras.head_comments;
+            view.inline = extras.inline_comment.as_deref();
+            view.inline_spaces = extras.inline_spaces;
+            view.raw = extras.raw.as_deref();
+            view.foot = &extras.foot_comments;
+            view.storage = std::ptr::from_ref::<NodeExtras>(extras).cast();
+        }
+        view
+    }
+
+    /// The comment lines above this node, to change in place.
+    pub fn head_comments_mut(&mut self) -> &mut Vec<HeadComment> {
+        &mut self.extras_mut().head_comments
+    }
+
+    /// Take the comment lines above this node off it.
+    pub fn take_head_comments(&mut self) -> Vec<HeadComment> {
+        self.extras
+            .as_mut()
+            .map(|extras| std::mem::take(&mut extras.head_comments))
+            .unwrap_or_default()
+    }
+
+    /// Replace the comment lines above this node.
+    pub fn set_head_comments(&mut self, head: Vec<HeadComment>) {
+        if let Some(extras) = self.extras_for(!head.is_empty()) {
+            extras.head_comments = head;
+        }
+    }
+
+    /// Set the comment behind this node's value, without its `#`.
+    pub fn set_inline_comment(&mut self, inline: Option<String>) {
+        if let Some(extras) = self.extras_for(inline.is_some()) {
+            extras.inline_comment = inline.map(String::into_boxed_str);
+        }
+    }
+
+    /// Set the run of spaces between the value and the `#` of its inline
+    /// comment. `0` means "not captured", which emits as a single space.
+    pub fn set_inline_spaces(&mut self, spaces: u32) {
+        if let Some(extras) = self.extras_for(spaces != 0) {
+            extras.inline_spaces = spaces;
+        }
+    }
+
+    /// Set the verbatim source of this scalar, which the emitter replays while
+    /// the node is unmodified (see [`Comments::raw`]).
+    pub fn set_raw(&mut self, raw: Option<String>) {
+        if let Some(extras) = self.extras_for(raw.is_some()) {
+            extras.raw = raw.map(String::into_boxed_str);
+        }
+    }
+
+    /// The comment lines below this node, to change in place.
+    pub fn foot_comments_mut(&mut self) -> &mut Vec<String> {
+        &mut self.extras_mut().foot_comments
+    }
+
+    /// Take the comment lines below this node off it.
+    pub fn take_foot_comments(&mut self) -> Vec<String> {
+        self.extras
+            .as_mut()
+            .map(|extras| std::mem::take(&mut extras.foot_comments))
+            .unwrap_or_default()
+    }
+
+    /// Replace the comment lines below this node.
+    pub fn set_foot_comments(&mut self, foot: Vec<String>) {
+        if let Some(extras) = self.extras_for(!foot.is_empty()) {
+            extras.foot_comments = foot;
+        }
+    }
+
+    /// A copy of this node's comments and spacing as one [`Comments`] value,
+    /// for a record that outlives the node's own (an edit's snapshot of what
+    /// was loaded).
+    pub fn to_comments(&self) -> Comments {
+        self.comments().to_comments()
+    }
+
+    /// Replace this node's comments and spacing with `comments`.
+    pub fn set_comments(&mut self, comments: Comments) {
+        let Comments {
+            blank_before,
+            head,
+            inline,
+            inline_spaces,
+            inline_before_value,
+            value_pad,
+            compact,
+            raw,
+            foot,
+            modified,
+        } = comments;
+
+        self.blank_before = blank_before;
+        self.inline_before_value = inline_before_value;
+        self.value_pad = value_pad;
+        self.compact = compact;
+        self.modified = modified;
+
+        self.set_head_comments(head);
+        self.set_inline_comment(inline);
+        self.set_inline_spaces(inline_spaces);
+        self.set_raw(raw);
+        self.set_foot_comments(foot);
+    }
+
+    /// Take this node's comments and spacing out, leaving it with none, as a
+    /// fresh node has.
+    pub fn take_comments(&mut self) -> Comments {
+        let mut comments = Comments {
+            blank_before: std::mem::take(&mut self.blank_before),
+            inline_before_value: std::mem::take(&mut self.inline_before_value),
+            value_pad: std::mem::take(&mut self.value_pad),
+            compact: std::mem::take(&mut self.compact),
+            modified: std::mem::take(&mut self.modified),
+            ..Comments::default()
+        };
+        if let Some(extras) = &mut self.extras {
+            comments.head = std::mem::take(&mut extras.head_comments);
+            comments.inline = extras.inline_comment.take().map(String::from);
+            comments.inline_spaces = std::mem::take(&mut extras.inline_spaces);
+            comments.raw = extras.raw.take().map(String::from);
+            comments.foot = std::mem::take(&mut extras.foot_comments);
+        }
+        comments
+    }
+
+    /// Take over the trivia of `replaced`, the comments of the node this one
+    /// replaces in its slot. [`Comments::adopt_position_from`] says which.
+    pub fn adopt_position_from(&mut self, replaced: Comments) {
+        let mut comments = self.take_comments();
+        comments.adopt_position_from(replaced);
+        self.set_comments(comments);
+    }
+
+    /// If this node was produced by resolving an `!include` directive, records
+    /// the original directive so it can be restored when writing the file that
+    /// contained it. `None` for ordinary nodes, which is nearly all of them.
+    pub fn source(&self) -> Option<&IncludeSource> {
+        self.extras.as_ref()?.source.as_deref()
+    }
+
+    /// The include source of this node, to change in place.
+    pub fn source_mut(&mut self) -> Option<&mut IncludeSource> {
+        self.extras.as_mut()?.source.as_deref_mut()
+    }
+
+    /// The include source of this node next to its content, for changing the
+    /// content by what the source records.
+    pub fn source_and_kind_mut(&mut self) -> (Option<&IncludeSource>, &mut YamlNodeKind) {
+        let source = self
+            .extras
+            .as_ref()
+            .and_then(|extras| extras.source.as_deref());
+        (source, &mut self.kind)
+    }
+
+    /// Set or clear the include source.
+    pub fn set_source(&mut self, source: Option<Box<IncludeSource>>) {
+        if let Some(extras) = self.extras_for(source.is_some()) {
+            extras.source = source;
+        }
+    }
+
+    /// Take the include source off this node.
+    pub fn take_source(&mut self) -> Option<Box<IncludeSource>> {
+        self.extras.as_mut()?.source.take()
+    }
+
+    /// The `%YAML`/`%TAG` directives that introduced this document, in source
+    /// order and without their leading `%` (`TAG !e! tag:example.com,2020:`).
+    /// Only meaningful on a document root node; empty for nested nodes. Preserved
+    /// so re-emission after an edit keeps a `%TAG` handle in scope (dropping it
+    /// would leave a `!e!foo` node with an undefined handle that no longer
+    /// reloads).
+    pub fn directives(&self) -> &[String] {
+        self.extras
+            .as_ref()
+            .map_or(&[], |extras| &extras.directives)
+    }
+
+    /// Replace the `%YAML`/`%TAG` directives of this document root.
+    pub fn set_directives(&mut self, directives: Box<[String]>) {
+        if let Some(extras) = self.extras_for(!directives.is_empty()) {
+            extras.directives = directives;
+        }
+    }
+
+    /// Take the directives off this document root.
+    pub fn take_directives(&mut self) -> Box<[String]> {
+        self.extras
+            .as_mut()
+            .map(|extras| std::mem::take(&mut extras.directives))
+            .unwrap_or_default()
+    }
+
+    /// The empty documents next to this document root in its stream. Only set
+    /// on a document root, and only by the round-trip composer; `None` for
+    /// nested nodes and for a root with no empty neighbours. See
+    /// [`EmptyDocuments`].
+    pub fn empty_documents(&self) -> Option<&EmptyDocuments> {
+        self.extras.as_ref()?.empty_documents.as_deref()
+    }
+
+    /// The empty documents next to this root, to change in place.
+    pub fn empty_documents_mut(&mut self) -> Option<&mut EmptyDocuments> {
+        self.extras.as_mut()?.empty_documents.as_deref_mut()
+    }
+
+    /// The empty documents of this root, created empty when it had none.
+    pub fn empty_documents_or_default(&mut self) -> &mut EmptyDocuments {
+        self.extras_mut()
+            .empty_documents
+            .get_or_insert_with(Box::default)
+    }
+
+    /// Set or clear the empty documents next to this root.
+    pub fn set_empty_documents(&mut self, empty_documents: Option<Box<EmptyDocuments>>) {
+        if let Some(extras) = self.extras_for(empty_documents.is_some()) {
+            extras.empty_documents = empty_documents;
+        }
+    }
+
+    /// Take the empty documents next to this root off it.
+    pub fn take_empty_documents(&mut self) -> Option<Box<EmptyDocuments>> {
+        self.extras.as_mut()?.empty_documents.take()
+    }
+
+    /// The document's source text, which it is written back as while nothing
+    /// in it changed. Only set on a document root, and only by the round-trip
+    /// composer; `None` for nested nodes. See [`DocumentText`].
+    pub fn document_text(&self) -> Option<&DocumentText> {
+        self.extras.as_ref()?.document_text.as_deref()
+    }
+
+    /// The document's source text, to change in place.
+    pub fn document_text_mut(&mut self) -> Option<&mut DocumentText> {
+        self.extras.as_mut()?.document_text.as_deref_mut()
+    }
+
+    /// Set or clear the document's source text.
+    pub fn set_document_text(&mut self, document_text: Option<Box<DocumentText>>) {
+        if let Some(extras) = self.extras_for(document_text.is_some()) {
+            extras.document_text = document_text;
+        }
+    }
+
+    /// Take the document's source text off this root.
+    pub fn take_document_text(&mut self) -> Option<Box<DocumentText>> {
+        self.extras.as_mut()?.document_text.take()
+    }
+
+    /// A number no other node shares, for a scalar or null created after
+    /// loading (an edit) or one the source wrote with no position (an empty
+    /// `?` key); `0` for every other node. Those nodes all sit at
+    /// `Span::default()`, so their span cannot tell two of them apart, and a
+    /// path step needs that to stay on the key node it was made from (see
+    /// [`origin`](Self::origin)). A clone keeps it. Being nonzero is what
+    /// tells the emitter a collection was added by an edit.
+    ///
+    /// A node that replaces a sequence item takes over that item's
+    /// [`item_id`](Self::item_id) as its serial, so a path step to the item
+    /// stays on it.
+    pub fn serial(&self) -> u64 {
+        self.extras.as_ref().map_or(0, |extras| extras.serial)
+    }
+
+    /// Set the serial; `0` makes this node a loaded one again.
+    pub fn set_serial(&mut self, serial: u64) {
+        if let Some(extras) = self.extras_for(serial != 0) {
+            extras.serial = serial;
+        }
+    }
+
+    /// What of the source text this node still holds after an edit, so it
+    /// can be written into a copy of that source. Any change to this node
+    /// that it cannot describe drops it, as the text around it then no longer
+    /// says what the node does. See [`SourcePlace`].
+    pub fn source_place(&self) -> Option<&SourcePlace> {
+        self.extras.as_ref()?.source_place.as_deref()
+    }
+
+    /// What the source still holds of this node, to change in place.
+    pub fn source_place_mut(&mut self) -> Option<&mut SourcePlace> {
+        self.extras.as_mut()?.source_place.as_deref_mut()
+    }
+
+    /// Set or clear what the source still holds of this node.
+    pub fn set_source_place(&mut self, place: Option<Box<SourcePlace>>) {
+        if let Some(extras) = self.extras_for(place.is_some()) {
+            extras.source_place = place;
+        }
+    }
+
+    /// Take the record of what the source holds of this node off it.
+    pub fn take_source_place(&mut self) -> Option<Box<SourcePlace>> {
+        self.extras.as_mut()?.source_place.take()
     }
 
     /// This node, given a [`serial`](Self::serial) no other node has.
     pub fn with_fresh_serial(mut self) -> Self {
         // Only uniqueness matters, so no ordering with other memory is needed.
-        self.serial = LAST_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+        self.set_serial(LAST_SERIAL.fetch_add(1, Ordering::Relaxed) + 1);
         self
     }
 
@@ -319,7 +700,7 @@ impl YamlNode {
     pub fn origin(&self) -> NodeOrigin {
         NodeOrigin {
             span: self.span,
-            serial: self.serial,
+            serial: self.serial(),
         }
     }
 
@@ -336,8 +717,9 @@ impl YamlNode {
     /// [`serial`](Self::serial)), so its identity is derived here rather than
     /// stored at compose time, which keeps loading free of any extra work.
     pub fn item_id(&self) -> ItemId {
-        if self.serial != 0 {
-            return ItemId(self.serial);
+        let serial = self.serial();
+        if serial != 0 {
+            return ItemId(serial);
         }
 
         let file_mask = (1u64 << (63 - ITEM_OFFSET_BITS)) - 1;
@@ -353,16 +735,16 @@ impl YamlNode {
     /// The identity goes into the serial, which an edit's node has nonzero
     /// already and keeps nonzero, so the emitter still treats it as new.
     pub fn take_over_item_id(&mut self, id: ItemId) {
-        self.serial = id.0;
+        self.set_serial(id.0);
     }
 
     pub fn with_anchor(mut self, anchor: Option<String>) -> Self {
-        self.anchor = anchor;
+        self.set_anchor(anchor);
         self
     }
 
     pub fn with_tag(mut self, tag: Option<String>) -> Self {
-        self.tag = tag.map(NodeTag::from);
+        self.set_tag(tag.map(NodeTag::from));
         self
     }
 
@@ -372,11 +754,11 @@ impl YamlNode {
     /// (`%TAG !! tag:example.com,2000:` and then `!!int 5`) reads the way the
     /// fast decoder reads it.
     pub fn resolved_tag(&self) -> Option<&str> {
-        self.tag.as_ref().map(NodeTag::resolved)
+        self.tag().map(NodeTag::resolved)
     }
 
     pub fn with_comments(mut self, comments: Comments) -> Self {
-        self.comments = comments;
+        self.set_comments(comments);
         self
     }
 
@@ -384,7 +766,7 @@ impl YamlNode {
     /// the one the load's options select: the schema its own `%YAML`
     /// directive picks, when it has one (see [`Schema::for_document`]).
     pub fn document_schema(&self, options_schema: Schema) -> Schema {
-        options_schema.for_document(crate::version::declared_version(&self.directives))
+        options_schema.for_document(crate::version::declared_version(self.directives()))
     }
 
     pub fn with_style(mut self, style: NodeStyle) -> Self {
@@ -398,16 +780,16 @@ impl YamlNode {
     /// keeps that mark: it has no text either way, and the mark is what lets
     /// its collection write it into the source, or forget it again.
     pub fn mark_modified(&mut self) {
-        self.comments.modified = true;
+        self.modified = true;
         if !self.is_added() {
-            self.source_place = None;
+            self.set_source_place(None);
         }
     }
 
     /// Whether an edit added this node to its collection: the key of a new
     /// entry, or a new item (see [`SourcePlace::Added`]).
     pub fn is_added(&self) -> bool {
-        matches!(self.source_place.as_deref(), Some(SourcePlace::Added))
+        matches!(self.source_place(), Some(SourcePlace::Added))
     }
 
     /// Mark this collection modified by the deletion of `removed`, whose
@@ -432,7 +814,7 @@ impl YamlNode {
             return;
         }
 
-        self.comments.modified = true;
+        self.modified = true;
 
         // An entry an edit added has no lines to take out, so the source can
         // no longer be copied around it. Keeping the deleted entries would
@@ -442,19 +824,19 @@ impl YamlNode {
                 SourcePlace::WithoutEntries { .. }
                 | SourcePlace::Retouched { .. }
                 | SourcePlace::Rewritten { .. },
-            ) = self.source_place.as_deref()
+            ) = self.source_place()
             {
-                self.source_place = None;
+                self.set_source_place(None);
             }
             return;
         }
 
-        let earlier = match self.source_place.as_deref_mut() {
+        let earlier = match self.source_place_mut() {
             // A value an edit put here is written whole, whatever it lost.
             Some(SourcePlace::Replacing(_) | SourcePlace::Added) => return,
             // The comments it was loaded with go along with those entries.
             Some(SourcePlace::Retouched { .. } | SourcePlace::Rewritten { .. }) => {
-                self.source_place = None;
+                self.set_source_place(None);
                 return;
             }
             Some(SourcePlace::WithoutEntries { removed, .. }) => removed,
@@ -462,12 +844,11 @@ impl YamlNode {
                 let Some(text) = unedited else {
                     return;
                 };
-                self.source_place = Some(Box::new(SourcePlace::WithoutEntries {
+                self.set_source_place(Some(Box::new(SourcePlace::WithoutEntries {
                     text,
                     removed: RemovedEntries::default(),
-                }));
-                let Some(SourcePlace::WithoutEntries { removed, .. }) =
-                    self.source_place.as_deref_mut()
+                })));
+                let Some(SourcePlace::WithoutEntries { removed, .. }) = self.source_place_mut()
                 else {
                     unreachable!("just set");
                 };
@@ -491,8 +872,7 @@ impl YamlNode {
     /// collection lost, as written in front of the entry that was at `index`
     /// and behind those lost before that one.
     pub fn note_entry_inserted(&mut self, index: usize) {
-        let Some(SourcePlace::WithoutEntries { removed, .. }) = self.source_place.as_deref_mut()
-        else {
+        let Some(SourcePlace::WithoutEntries { removed, .. }) = self.source_place_mut() else {
             return;
         };
 
@@ -507,8 +887,7 @@ impl YamlNode {
     /// Stop counting the entry at `index` among the entries this collection
     /// lost: an entry an edit added, which goes without a trace.
     fn forget_entry(&mut self, index: usize) {
-        let Some(SourcePlace::WithoutEntries { removed, .. }) = self.source_place.as_deref_mut()
-        else {
+        let Some(SourcePlace::WithoutEntries { removed, .. }) = self.source_place_mut() else {
             return;
         };
 
@@ -532,13 +911,14 @@ impl YamlNode {
     /// ([`SourcePlace::Rewritten`]).
     pub fn restore_if_unedited(&mut self) {
         // A node that took the place of another is new, whatever it holds.
-        if self.serial != 0 || self.source.is_some() {
+        if self.serial() != 0 || self.source().is_some() {
             return;
         }
-        let Some(place) = self.source_place.take() else {
+        let Some(place) = self.take_source_place() else {
             return;
         };
-        self.source_place = self.settled_place(*place).map(Box::new);
+        let settled = self.settled_place(*place);
+        self.set_source_place(settled.map(Box::new));
     }
 
     /// What `place`, the record of this loaded node, becomes now an edit
@@ -562,11 +942,11 @@ impl YamlNode {
         let same_text = text.style == written_style;
         let comments_alike = loaded_comments
             .as_ref()
-            .is_none_or(|loaded| self.comments.written_alike(loaded));
-        let properties_alike = text.anchor == self.anchor
-            && text.tag.as_ref().map(NodeTag::written) == self.tag.as_ref().map(NodeTag::written);
+            .is_none_or(|loaded| self.comments().written_alike(loaded.view()));
+        let properties_alike = text.anchor.as_deref() == self.anchor()
+            && text.tag.as_ref().map(NodeTag::written) == self.tag().map(NodeTag::written);
         if same_text && comments_alike && properties_alike {
-            self.comments.modified = false;
+            self.modified = false;
             return None;
         }
 
@@ -576,7 +956,7 @@ impl YamlNode {
             // written anew, and the text stays as the source has it.
             (true, None) => SourcePlace::Retouched {
                 text,
-                comments: Box::new(self.comments.clone()),
+                comments: Box::new(self.to_comments()),
             },
             (false, Some(comments)) if !comments_alike => SourcePlace::Rewritten { text, comments },
             // Its comments are those of the source: its text, with its
@@ -591,18 +971,18 @@ impl YamlNode {
     /// whose key has an anchor or a tag (`[!t k: v]`), which the pair's own
     /// text starts behind.
     pub fn replaced_text(&mut self) -> Option<ReplacedText> {
-        if self.source.is_some() {
+        if self.source().is_some() {
             return None;
         }
-        if self.comments.modified {
-            return match *self.source_place.take()? {
+        if self.modified {
+            return match *self.take_source_place()? {
                 SourcePlace::Replacing(text) | SourcePlace::WithoutEntries { text, .. } => {
                     Some(text)
                 }
                 // Only its anchor or tag changed: the text keeps the ones it
                 // was loaded with, which the new value's are written over.
                 SourcePlace::Retouched { text, comments }
-                    if self.comments.written_alike(&comments) =>
+                    if self.comments().written_alike(comments.view()) =>
                 {
                     Some(text)
                 }
@@ -620,7 +1000,7 @@ impl YamlNode {
     /// none to point at, as for [`replaced_text`](Self::replaced_text), or
     /// when an edit changed it.
     pub fn unedited_text(&self) -> Option<ReplacedText> {
-        if self.source.is_some() {
+        if self.source().is_some() {
             return None;
         }
         self.loaded_text()
@@ -630,14 +1010,14 @@ impl YamlNode {
     /// also for the root of an included file. The file that includes it has
     /// only the directive, so only that file's own writer may use it.
     pub fn loaded_text(&self) -> Option<ReplacedText> {
-        if self.comments.modified || self.starts_behind_key_properties() {
+        if self.modified || self.starts_behind_key_properties() {
             return None;
         }
 
         Some(ReplacedText {
             range: self.span.offset..self.end_offset,
-            anchor: self.anchor.clone(),
-            tag: self.tag.clone(),
+            anchor: self.anchor().map(str::to_owned),
+            tag: self.tag().cloned(),
             is_block_collection: self.is_filled_block_collection(),
             keeps_line_breaks: self.ends_in_kept_line_breaks(),
             style: match &self.kind {
@@ -659,7 +1039,7 @@ impl YamlNode {
 
         self.style == NodeStyle::Flow
             && key.span.offset == self.span.offset
-            && (key.anchor.is_some() || key.tag.is_some())
+            && (key.anchor().is_some() || key.tag().is_some())
     }
 
     /// Whether this is a block mapping or sequence with entries, which starts
@@ -678,18 +1058,18 @@ impl YamlNode {
         let mut last = self;
         loop {
             // The text there is still that of the value an edit replaced.
-            if let Some(place) = &last.source_place {
+            if let Some(place) = last.source_place() {
                 return place.text().is_some_and(|text| text.keeps_line_breaks);
             }
             // Its last entry may be gone, and the one left says nothing.
-            if last.comments.modified {
+            if last.modified {
                 return false;
             }
             last = match &last.kind {
                 YamlNodeKind::Mapping(pairs) if !pairs.is_empty() => &pairs[pairs.len() - 1].1,
                 YamlNodeKind::Sequence(items) if !items.is_empty() => &items[items.len() - 1],
                 YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) => {
-                    let raw = last.comments.raw.as_deref();
+                    let raw = last.comments().raw;
                     return raw.is_some_and(super::emit::block_header_keeps);
                 }
                 _ => return false,
@@ -702,9 +1082,9 @@ impl YamlNode {
     /// `!env_var`) that is the directive's tag: the content's own tag is
     /// written in the file the directive reads.
     pub fn written_tag(&self) -> Option<&str> {
-        match &self.source {
+        match self.source() {
             Some(source) => Some(&source.tag),
-            None => self.tag.as_deref(),
+            None => self.tag().map(NodeTag::written),
         }
     }
 
@@ -718,7 +1098,7 @@ impl YamlNode {
     /// sees, so the `is_include`/`is_secret`/`is_env_var` predicates over it
     /// agree with what resolution did.
     pub fn source_tag(&self) -> Option<&str> {
-        if let Some(source) = &self.source {
+        if let Some(source) = self.source() {
             return Some(source.tag.resolved());
         }
         self.resolved_tag()
@@ -731,7 +1111,7 @@ impl YamlNode {
     /// (an inline scalar, or a custom tag, whose content is the value itself).
     /// Pairs with [`source_tag`](Self::source_tag) to reconstruct the directive.
     pub fn source_target(&self) -> Option<&str> {
-        self.source.as_ref().map(|source| &*source.target)
+        self.source().map(|source| &*source.target)
     }
 }
 
@@ -897,7 +1277,12 @@ fn free_collection(kind: &mut YamlNodeKind) {
     }
 }
 
-/// Comments attached to a node.
+/// The comments and spacing of a node, as one owned value.
+///
+/// A node stores these split, its spacing inline and its comment lines among
+/// its extras (see [`YamlNode::comments`]). This is the form kept by a record
+/// that outlives the node's own: the comments an edit found a node loaded
+/// with, or a directive's (see [`IncludeSource::comments`]).
 #[derive(Debug, Clone, Default)]
 pub struct Comments {
     /// Number of blank source lines immediately before this node's leading block
@@ -1015,21 +1400,81 @@ impl Comments {
         self.foot = foot;
     }
 
+    /// A read view of these comments, the shape a node's own read as (see
+    /// [`YamlNode::comments`]).
+    pub fn view(&self) -> CommentsView<'_> {
+        CommentsView {
+            blank_before: self.blank_before,
+            head: &self.head,
+            inline: self.inline.as_deref(),
+            inline_spaces: self.inline_spaces,
+            inline_before_value: self.inline_before_value,
+            value_pad: self.value_pad,
+            compact: self.compact,
+            raw: self.raw.as_deref(),
+            foot: &self.foot,
+            modified: self.modified,
+            storage: std::ptr::from_ref(self).cast(),
+        }
+    }
+}
+
+/// The comments and spacing of a node, borrowed for reading: each field means
+/// what the [`Comments`] field of its name does.
+///
+/// A node keeps its spacing inline and its comment lines among its extras, so
+/// it has no [`Comments`] value to lend out; this gathers both. A directive's
+/// comments (see [`IncludeSource::comments`]) read through the same view, so
+/// the emitter writes either the same way.
+#[derive(Debug, Clone, Copy)]
+pub struct CommentsView<'a> {
+    pub blank_before: u32,
+    pub head: &'a [HeadComment],
+    pub inline: Option<&'a str>,
+    pub inline_spaces: u32,
+    pub inline_before_value: bool,
+    pub value_pad: u32,
+    pub compact: bool,
+    pub raw: Option<&'a str>,
+    pub foot: &'a [String],
+    pub modified: bool,
+    /// Where the comment lines are stored: a node's extras, or a directive's
+    /// [`Comments`]. Tells the comments of two nodes apart by address, as
+    /// long as nothing moves (see [`identity`](Self::identity)).
+    storage: *const (),
+}
+
+impl<'a> CommentsView<'a> {
+    /// No comments and no spacing, as a fresh node has.
+    pub const EMPTY: CommentsView<'static> = CommentsView {
+        blank_before: 0,
+        head: &[],
+        inline: None,
+        inline_spaces: 0,
+        inline_before_value: false,
+        value_pad: 0,
+        compact: false,
+        raw: None,
+        foot: &[],
+        modified: false,
+        storage: std::ptr::null(),
+    };
+
     /// Whether these comments are written as `other` are: the same lines
     /// above the node, the same comment behind it, and the same below it.
-    pub fn written_alike(&self, other: &Comments) -> bool {
+    pub fn written_alike(self, other: CommentsView<'_>) -> bool {
         let same_head = self.head.len() == other.head.len()
             && self
                 .head
                 .iter()
-                .zip(&other.head)
+                .zip(other.head)
                 .all(|(a, b)| a.text == b.text && a.below_introducer == b.below_introducer);
         same_head && self.inline == other.inline && self.foot == other.foot
     }
 
     /// The head comments written above this node's introducer (a sequence `-`).
     /// Everything, for a node whose introducer carries no comment of its own.
-    pub fn head_above_introducer(&self) -> impl Iterator<Item = &str> {
+    pub fn head_above_introducer(self) -> impl Iterator<Item = &'a str> {
         self.head
             .iter()
             .filter(|comment| !comment.below_introducer)
@@ -1038,11 +1483,34 @@ impl Comments {
 
     /// The head comments written below that introducer, between its own comment
     /// and the node's first line.
-    pub fn head_below_introducer(&self) -> impl Iterator<Item = &str> {
+    pub fn head_below_introducer(self) -> impl Iterator<Item = &'a str> {
         self.head
             .iter()
             .filter(|comment| comment.below_introducer)
             .map(|comment| &*comment.text)
+    }
+
+    /// Which comments these are, by where they are stored: the same for two
+    /// views of one node's (or one directive's) comments, while the tree does
+    /// not move. Null for comments that hold no lines at all.
+    pub fn identity(self) -> *const () {
+        self.storage
+    }
+
+    /// These comments as an owned [`Comments`] value.
+    pub fn to_comments(self) -> Comments {
+        Comments {
+            blank_before: self.blank_before,
+            head: self.head.to_vec(),
+            inline: self.inline.map(str::to_owned),
+            inline_spaces: self.inline_spaces,
+            inline_before_value: self.inline_before_value,
+            value_pad: self.value_pad,
+            compact: self.compact,
+            raw: self.raw.map(str::to_owned),
+            foot: self.foot.to_vec(),
+            modified: self.modified,
+        }
     }
 }
 
@@ -1309,10 +1777,10 @@ impl IncludedStream {
     /// They belong to that file, not to the stream the root is included into.
     pub fn take_from(root: &mut YamlNode) -> Self {
         Self {
-            empty_documents: root.empty_documents.take(),
-            directives: std::mem::take(&mut root.directives),
+            empty_documents: root.take_empty_documents(),
+            directives: root.take_directives(),
             explicit_start: std::mem::take(&mut root.explicit_start),
-            document_text: root.document_text.take(),
+            document_text: root.take_document_text(),
             ..Self::default()
         }
     }
@@ -1623,8 +2091,7 @@ impl DocumentLayout {
                 // directory's files: its record has to follow too, so that file
                 // is the one rewritten.
                 let inner = shell
-                    .source
-                    .as_deref_mut()
+                    .source_mut()
                     .and_then(IncludeSource::content_directory_mut);
                 if let Some(directory) = inner {
                     directory.note_removed(&[position]);
@@ -1650,8 +2117,8 @@ pub enum DirectoryChange {
 #[cfg(test)]
 mod tests {
     use super::{
-        Comments, HeadComment, NodeStyle, RemovedEntry, ReplacedText, SourcePlace, YamlNode,
-        YamlNodeKind,
+        Comments, HeadComment, NodeStyle, NodeTag, RemovedEntry, ReplacedText, SourcePlace,
+        YamlNode, YamlNodeKind,
     };
     use crate::scanner::{ScalarStyle, Span};
 
@@ -1668,11 +2135,11 @@ mod tests {
     fn new_node_has_block_style_and_no_metadata() {
         let node = YamlNode::new(YamlNodeKind::Null, span());
         assert_eq!(node.style, NodeStyle::Block);
-        assert!(node.anchor.is_none());
-        assert!(node.tag.is_none());
-        assert!(node.source.is_none());
+        assert!(node.anchor().is_none());
+        assert!(node.tag().is_none());
+        assert!(node.source().is_none());
         assert!(!node.explicit_start);
-        assert!(!node.comments.modified);
+        assert!(!node.modified);
     }
 
     #[test]
@@ -1689,10 +2156,10 @@ mod tests {
         .with_tag(Some("!t".to_owned()))
         .with_style(NodeStyle::Flow)
         .with_comments(comments);
-        assert_eq!(node.anchor.as_deref(), Some("a"));
-        assert_eq!(node.tag.as_deref(), Some("!t"));
+        assert_eq!(node.anchor(), Some("a"));
+        assert_eq!(node.tag().map(NodeTag::written), Some("!t"));
         assert_eq!(node.style, NodeStyle::Flow);
-        assert_eq!(node.comments.head[0].text.as_ref(), "note");
+        assert_eq!(node.comments().head[0].text.as_ref(), "note");
         assert!(matches!(node.kind, YamlNodeKind::Scalar(..)));
     }
 
@@ -1714,11 +2181,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            comments.head_above_introducer().collect::<Vec<_>>(),
+            comments.view().head_above_introducer().collect::<Vec<_>>(),
             ["above"]
         );
         assert_eq!(
-            comments.head_below_introducer().collect::<Vec<_>>(),
+            comments.view().head_below_introducer().collect::<Vec<_>>(),
             ["below", "further"]
         );
     }
@@ -1763,7 +2230,7 @@ mod tests {
     fn mark_modified_sets_the_flag() {
         let mut node = YamlNode::new(YamlNodeKind::Null, span());
         node.mark_modified();
-        assert!(node.comments.modified);
+        assert!(node.modified);
     }
 
     /// Loaded items are told apart by file and offset, an edit's by serial,
@@ -1792,7 +2259,7 @@ mod tests {
             YamlNode::new(YamlNodeKind::Null, Span::default()).with_fresh_serial();
         replacement.take_over_item_id(loaded.item_id());
         assert_eq!(replacement.item_id(), loaded.item_id());
-        assert_ne!(replacement.serial, 0);
+        assert_ne!(replacement.serial(), 0);
         assert_eq!(replacement.span, Span::default());
 
         let mut again = YamlNode::new(YamlNodeKind::Null, Span::default()).with_fresh_serial();
@@ -1812,7 +2279,7 @@ mod tests {
     }
 
     fn removed_positions(node: &YamlNode) -> Vec<usize> {
-        match node.source_place.as_deref() {
+        match node.source_place() {
             Some(SourcePlace::WithoutEntries { removed, .. }) => {
                 removed.iter().map(|entry| entry.position).collect()
             }
@@ -1851,7 +2318,7 @@ mod tests {
 
         // Gone again, the first new item takes no place anymore.
         let mut added = scalar("n", 0);
-        added.source_place = Some(Box::new(SourcePlace::Added));
+        added.set_source_place(Some(Box::new(SourcePlace::Added)));
         let new_item = RemovedEntry {
             position: 0,
             key: None,
@@ -1863,8 +2330,9 @@ mod tests {
 
     #[test]
     #[cfg(target_pointer_width = "64")]
-    fn a_node_stays_its_size() {
-        assert_eq!(std::mem::size_of::<YamlNode>(), 296);
+    fn a_node_stays_small() {
+        // A document holds one node per key and value; anything rare belongs in `NodeExtras`.
+        assert!(std::mem::size_of::<YamlNode>() <= 96);
     }
 
     /// A tree far deeper than the nesting cap, alternating mappings and

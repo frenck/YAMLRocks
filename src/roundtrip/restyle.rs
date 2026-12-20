@@ -137,7 +137,8 @@ const MERGE_KEY_REFUSAL: &str = "an anchored '<<' that an alias can use as a map
 /// change. Without an anchor, nothing but the node itself can be a key, and
 /// a key's tag and style are not changed.
 fn changes_merge_key(node: &YamlNode, change: impl FnOnce(&mut YamlNode)) -> bool {
-    if node.anchor.is_none() || !matches!(node.kind, YamlNodeKind::Scalar(..) | YamlNodeKind::Null)
+    if node.anchor().is_none()
+        || !matches!(node.kind, YamlNodeKind::Scalar(..) | YamlNodeKind::Null)
     {
         return false;
     }
@@ -162,7 +163,7 @@ pub(crate) fn tag_refusal(
     schemas: &[Schema],
     resolve_tags: ResolveTags,
 ) -> Option<String> {
-    if changes_merge_key(node, |node| node.tag = tag.cloned()) {
+    if changes_merge_key(node, |node| node.set_tag(tag.cloned())) {
         return Some(MERGE_KEY_REFUSAL.to_owned());
     }
 
@@ -238,11 +239,10 @@ fn untagged_refusal(node: &YamlNode, schemas: &[Schema]) -> Option<String> {
         return None;
     };
 
-    let loaded_untagged = node.serial == 0
-        && node.comments.modified
+    let loaded_untagged = node.serial() == 0
+        && node.modified
         && node
-            .source_place
-            .as_deref()
+            .source_place()
             .and_then(SourcePlace::text)
             .is_some_and(|loaded| loaded.tag.is_none() && loaded.style == Some(*style));
     if loaded_untagged {

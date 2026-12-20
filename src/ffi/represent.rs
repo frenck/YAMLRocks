@@ -311,11 +311,11 @@ fn with_comments(
     }
 
     if let Some(text) = before {
-        node.comments.head = text.lines().map(HeadComment::above).collect();
+        node.set_head_comments(text.lines().map(HeadComment::above).collect());
     }
-    node.comments.inline = inline.map(str::to_owned);
+    node.set_inline_comment(inline.map(str::to_owned));
     if let Some(text) = after {
-        node.comments.foot = text.lines().map(str::to_owned).collect();
+        node.set_foot_comments(text.lines().map(str::to_owned).collect());
     }
     Ok(node)
 }
@@ -332,7 +332,10 @@ fn with_comments(
 #[inline(never)]
 fn lift_head_to_key(pairs: &mut [(YamlNode, YamlNode)]) {
     if let Some((key, value)) = pairs.last_mut() {
-        key.comments.head.append(&mut value.comments.head);
+        let lifted = value.take_head_comments();
+        if !lifted.is_empty() {
+            key.head_comments_mut().extend(lifted);
+        }
     }
 }
 
@@ -361,7 +364,7 @@ fn abandon_mapping(key: YamlNode, pairs: Vec<(YamlNode, YamlNode)>, err: PyErr) 
 /// work list would otherwise sit in every recursion frame.
 #[inline(never)]
 fn key_comment_error(key: &YamlNode) -> Option<PyErr> {
-    if key.comments.inline.is_some() || !key.comments.foot.is_empty() {
+    if key.comments().inline.is_some() || !key.comments().foot.is_empty() {
         return Some(PyValueError::new_err(
             "a mapping key cannot carry an inline comment or comment_after",
         ));
@@ -370,9 +373,9 @@ fn key_comment_error(key: &YamlNode) -> Option<PyErr> {
     let mut pending: Vec<&YamlNode> = Vec::new();
     push_children(key, &mut pending);
     while let Some(node) = pending.pop() {
-        let commented = !node.comments.head.is_empty()
-            || node.comments.inline.is_some()
-            || !node.comments.foot.is_empty();
+        let commented = !node.comments().head.is_empty()
+            || node.comments().inline.is_some()
+            || !node.comments().foot.is_empty();
         if commented {
             return Some(PyValueError::new_err(
                 "a comment inside a mapping key is not supported, since the key \
@@ -551,14 +554,15 @@ impl Lower<'_, '_, '_> {
         // reported explicitly by `delegated_child`. The node-shape checks stay
         // as a defensive backstop: a delegated child's node may carry the
         // child's anchor or be an alias, and neither may ever be re-owned here.
-        let delegated =
-            delegated_child || matches!(node.kind, YamlNodeKind::Alias(_)) || node.anchor.is_some();
+        let delegated = delegated_child
+            || matches!(node.kind, YamlNodeKind::Alias(_))
+            || node.anchor().is_some();
         if !delegated {
             // A node this object materialized itself: stamp its id, which
             // `name_anchors` later turns into a real anchor name (or strips if it
             // was never aliased). A cycle back into it (e.g. `d["self"] = d`) has
             // already recorded an alias to this id, which now resolves.
-            node.anchor = Some(id.to_string());
+            node.set_anchor(Some(id.to_string()));
             return Ok(node);
         }
         // Delegated: this object produced no node of its own. If something inside
@@ -917,7 +921,7 @@ impl Lower<'_, '_, '_> {
         // `YAMLRocksTag`, or an inner value whose type serializes tagged) would
         // silently drop one of the two, so it is rejected on both paths with
         // the same shared error.
-        if node.tag.is_some() {
+        if node.tag().is_some() {
             return Err(nested_tag_error());
         }
         // The tag belongs to *this* occurrence (the wrapper), not to the inner
@@ -927,18 +931,18 @@ impl Lower<'_, '_, '_> {
         // self-reference) cannot be untracked, and keeping its anchor is no
         // better: every inner self-alias, and any later bare occurrence, would
         // resolve to the *tagged* node and inherit the tag. Unrepresentable.
-        if let Some(marker) = node.anchor.as_deref() {
+        if let Some(marker) = node.anchor() {
             if let Ok(id) = marker.parse::<usize>() {
                 if self.aliased.contains(&id) {
                     return Err(pyo3::exceptions::PyValueError::new_err(
                         "cannot attach a tag to a self-referential or shared value",
                     ));
                 }
-                node.anchor = None;
+                node.set_anchor(None);
                 self.seen.remove(&id);
             }
         }
-        node.tag = Some(tag.into());
+        node.set_tag(Some(tag.into()));
         Ok(node)
     }
 
@@ -1065,7 +1069,7 @@ impl Lower<'_, '_, '_> {
             }
             V::Tagged(tag, inner) => {
                 let mut node = self.value_to_node(*inner, in_flow);
-                node.tag = Some(tag.into());
+                node.set_tag(Some(tag.into()));
                 node
             }
             // The value comes from Python objects, which never make one.
@@ -1235,7 +1239,7 @@ fn name_anchors_inner(
     names: &mut HashMap<usize, String>,
     counter: &mut usize,
 ) {
-    if let Some(marker) = node.anchor.take() {
+    if let Some(marker) = node.take_anchor() {
         // A marker is always a decimal `id()`; a real anchor never reaches here.
         if let Ok(id) = marker.parse::<usize>() {
             if aliased.contains(&id) {
@@ -1243,7 +1247,7 @@ fn name_anchors_inner(
                     *counter += 1;
                     format!("id{counter:03}")
                 });
-                node.anchor = Some(name.clone());
+                node.set_anchor(Some(name.clone()));
             }
         }
     }
@@ -1286,7 +1290,7 @@ fn synthetic(kind: YamlNodeKind, style: NodeStyle, tag: Option<String>) -> YamlN
     let mut node = YamlNode::new(kind, Span::default());
     node.synthetic = true;
     node.style = style;
-    node.tag = tag.map(NodeTag::from);
+    node.set_tag(tag.map(NodeTag::from));
     node
 }
 

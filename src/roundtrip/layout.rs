@@ -43,7 +43,7 @@ impl Layout {
                 break;
             }
             // A new node, or an included file's, says nothing about this one.
-            if node.serial != 0 || node.source.is_some() || node.style != NodeStyle::Block {
+            if node.serial() != 0 || node.source().is_some() || node.style != NodeStyle::Block {
                 continue;
             }
             if let Some(entry) = entry {

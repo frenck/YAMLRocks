@@ -62,16 +62,16 @@ impl IncludeResolver {
                 // directives to one aliased secret share its expanded copy,
                 // serial included.
                 resolved.span = node.span;
-                resolved.serial = 0;
+                resolved.set_serial(0);
                 renew_item_identities(&mut resolved);
-                resolved.source = Some(Box::new(IncludeSource {
+                resolved.set_source(Some(Box::new(IncludeSource {
                     tag: directive_tag(node, "!secret"),
                     target: name.into_boxed_str(),
                     target_style: target_style(node),
                     target_file_id: None,
                     included: None,
                     comments: directive_comments(node),
-                }));
+                })));
                 return Ok(resolved);
             }
             if current == self.canonical_base {
@@ -342,7 +342,7 @@ impl TargetWalk<'_, '_> {
         // A secrets file nests as deep as its author wrote it. See
         // [`crate::stack`].
         crate::stack::guard(|| {
-            if node.anchor.is_some() {
+            if node.anchor().is_some() {
                 let last = self.store_path();
                 self.definitions.insert(std::ptr::from_ref(node), last);
             }

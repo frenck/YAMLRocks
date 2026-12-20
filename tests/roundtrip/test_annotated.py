@@ -1029,3 +1029,57 @@ def test_a_subclass_whose_initializer_needs_arguments_copies(duplicate):
     assert duplicated == {"a": 1}
     assert duplicated.name == "first"
     assert duplicated.__config_file__ == "configuration.yaml"
+
+
+class _NewArgumentsDict(yamlrocks.YAMLRocksAnnotatedDict):
+    """A dict subclass whose `__new__` needs an argument, named for `pickle`."""
+
+    def __new__(cls, name):
+        node = super().__new__(cls)
+        node.name = name
+        return node
+
+    def __init__(self, name):
+        super().__init__()
+
+    def __getnewargs__(self):
+        return (self.name,)
+
+
+class _NewKeywordsList(yamlrocks.YAMLRocksAnnotatedList):
+    """A list subclass whose `__new__` needs a keyword, named for `pickle`."""
+
+    def __new__(cls, *, name):
+        node = super().__new__(cls)
+        node.name = name
+        return node
+
+    def __init__(self, *, name):
+        super().__init__()
+
+    def __getnewargs_ex__(self):
+        return (), {"name": self.name}
+
+
+@pytest.mark.parametrize("duplicate", _DUPLICATORS)
+def test_a_subclass_names_the_arguments_of_its_new(duplicate):
+    """`__getnewargs__` and `__getnewargs_ex__` supply what a subclass's `__new__` needs."""
+    mapping = _NewArgumentsDict("first")
+    mapping["a"] = 1
+    mapping.__line__ = 6
+
+    items = _NewKeywordsList(name="second")
+    items.append(1)
+    items.__line__ = 7
+
+    mapping_copy = duplicate(mapping)
+    items_copy = duplicate(items)
+
+    assert type(mapping_copy) is _NewArgumentsDict
+    assert (mapping_copy, mapping_copy.name, mapping_copy.__line__) == (
+        {"a": 1},
+        "first",
+        6,
+    )
+    assert type(items_copy) is _NewKeywordsList
+    assert (items_copy, items_copy.name, items_copy.__line__) == ([1], "second", 7)

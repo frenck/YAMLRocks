@@ -32,16 +32,52 @@ type AnnotationState = (
 /// optional subclass `__dict__` that follows them in a pickled state.
 const ANNOTATION_FIELDS: usize = 9;
 
-/// The callable an annotated container reduces to: `copyreg.__newobj__`, which
-/// rebuilds with `cls.__new__(cls)` and so never runs `__init__`.
+/// The callable and arguments an annotated container reduces to: a rebuild
+/// through `cls.__new__`, which never runs `__init__`.
 ///
 /// Reducing to the type itself would call a subclass's `__init__` on every
 /// copy and unpickle. An initializer that fills in defaults would then put
 /// back an entry the original had deleted, or double the items of a list, and
 /// one that needs arguments could not be rebuilt at all.
-fn new_without_init(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-    py.import(intern!(py, "copyreg"))?
-        .getattr(intern!(py, "__newobj__"))
+///
+/// A subclass whose `__new__` takes arguments names them the way `pickle`
+/// expects, with `__getnewargs_ex__` or `__getnewargs__`; both are honored, as
+/// `object.__reduce_ex__` does. Our own classes define neither, and the
+/// exact-type check spares them the two lookups.
+fn rebuild_without_init<'py, T: PyTypeInfo>(
+    slf: &Bound<'py, T>,
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)> {
+    let py = slf.py();
+    let copyreg = py.import(intern!(py, "copyreg"))?;
+    let cls = slf.as_any().get_type();
+    let subclass = !slf.as_any().is_exact_instance_of::<T>();
+
+    if subclass {
+        if let Some(hook) = slf.as_any().getattr_opt(intern!(py, "__getnewargs_ex__"))? {
+            let (args, kwargs) = hook
+                .call0()?
+                .extract::<(Bound<'py, PyTuple>, Bound<'py, PyDict>)>()?;
+            return Ok((
+                copyreg.getattr(intern!(py, "__newobj_ex__"))?,
+                (cls, args, kwargs).into_pyobject(py)?,
+            ));
+        }
+
+        if let Some(hook) = slf.as_any().getattr_opt(intern!(py, "__getnewargs__"))? {
+            let args = hook.call0()?.cast_into::<PyTuple>()?;
+            let mut with_cls: Vec<Bound<'py, PyAny>> = vec![cls.into_any()];
+            with_cls.extend(args.iter());
+            return Ok((
+                copyreg.getattr(intern!(py, "__newobj__"))?,
+                PyTuple::new(py, with_cls)?,
+            ));
+        }
+    }
+
+    Ok((
+        copyreg.getattr(intern!(py, "__newobj__"))?,
+        (cls,).into_pyobject(py)?,
+    ))
 }
 
 /// Build the `__reduce__` state for an annotated container: the annotation
@@ -258,7 +294,7 @@ impl YAMLRocksAnnotatedDict {
 
     /// Drive `pickle` and, by fallback, `copy`/`deepcopy`: rebuild an empty
     /// object of the same type without running `__init__` (so a subclass comes
-    /// back as that subclass, see [`new_without_init`]), repopulate the entries through the dict-items
+    /// back as that subclass, see [`rebuild_without_init`]), repopulate the entries through the dict-items
     /// iterator (so `copy` reuses values and `deepcopy` recurses into them), and
     /// restore the annotations via `__setstate__`.
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
@@ -279,13 +315,8 @@ impl YAMLRocksAnnotatedDict {
         };
         let state = reduce_state(slf, annotations)?;
         let items = slf.as_any().cast::<PyDict>()?.call_method0("items")?;
-        let reduced = (
-            new_without_init(py)?,
-            (slf.get_type(),),
-            state,
-            py.None(),
-            items.try_iter()?,
-        );
+        let (rebuild, arguments) = rebuild_without_init(slf)?;
+        let reduced = (rebuild, arguments, state, py.None(), items.try_iter()?);
         Ok(reduced.into_pyobject(py)?.into_any().unbind())
     }
 }
@@ -422,9 +453,10 @@ impl YAMLRocksAnnotatedList {
             )
         };
         let state = reduce_state(slf, annotations)?;
+        let (rebuild, arguments) = rebuild_without_init(slf)?;
         let reduced = (
-            new_without_init(py)?,
-            (slf.get_type(),),
+            rebuild,
+            arguments,
             state,
             slf.as_any().cast::<PyList>()?.try_iter()?,
             py.None(),

@@ -698,3 +698,388 @@ def test_empty_tagged_scalar_matches_fast_path(src, expected):
     assert (
         yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP).to_dict()["k"] == expected
     )
+
+
+# -- Home Assistant node classes: __config_file__, writable positions, subclasses
+# Home Assistant builds its NodeDictClass/NodeListClass/NodeStrClass on these
+# types: it names the file __config_file__, stamps positions on nodes it builds
+# by hand, and subclasses the containers under its own names.
+
+POSITIONS = {
+    "__line__": 12,
+    "__column__": 3,
+    "__file__": "configuration.yaml",
+    "__end_line__": 14,
+    "__end_column__": 9,
+    "__offset__": 120,
+    "__end_offset__": 180,
+    "__source_tag__": "!include",
+    "__source_target__": "automations.yaml",
+}
+
+CONTAINERS = [yamlrocks.YAMLRocksAnnotatedDict, yamlrocks.YAMLRocksAnnotatedList]
+
+
+class NodeDictClass(yamlrocks.YAMLRocksAnnotatedDict):
+    """A Home Assistant style subclass of the annotated dict."""
+
+
+class NodeListClass(yamlrocks.YAMLRocksAnnotatedList):
+    """A Home Assistant style subclass of the annotated list."""
+
+
+def _annotated_values(tmp_path):
+    """Load one of each annotated type from a real file, keyed by type name."""
+    path = tmp_path / "configuration.yaml"
+    path.write_text("map:\n  k: v\nseq:\n  - 1\ntext: hi\nnum: 7\nratio: 1.5\n")
+    data = yamlrocks.load(str(path), option=NUM)
+    return {
+        "dict": data,
+        "list": data["seq"],
+        "str": data["text"],
+        "int": data["num"],
+        "float": data["ratio"],
+    }
+
+
+def test_config_file_aliases_file_on_every_loaded_type(tmp_path):
+    """Every annotated type a load returns exposes __config_file__ equal to __file__."""
+    for value in _annotated_values(tmp_path).values():
+        assert value.__file__ == str(tmp_path / "configuration.yaml")
+        assert value.__config_file__ == value.__file__
+
+
+def test_config_file_is_none_without_a_file():
+    """__config_file__ mirrors a None __file__ for in-memory input."""
+    data = yamlrocks.loads(b"seq: [1]\ntext: hi\n", option=ANN)
+    for value in (data, data["seq"], data["text"]):
+        assert value.__file__ is None
+        assert value.__config_file__ is None
+
+
+def test_writing_either_file_name_writes_both(tmp_path):
+    """Writing __config_file__ or __file__ changes the one shared value on all types."""
+    for value in _annotated_values(tmp_path).values():
+        value.__config_file__ = "packages/one.yaml"
+        assert value.__file__ == "packages/one.yaml"
+        value.__file__ = "packages/two.yaml"
+        assert value.__config_file__ == "packages/two.yaml"
+        value.__config_file__ = None
+        assert value.__file__ is None
+
+
+def test_scalar_alias_adds_no_per_value_storage():
+    """The scalar alias is a class property, so a string still has no __dict__."""
+    text = yamlrocks.loads(b"a: hello\n", option=ANN)["a"]
+    assert isinstance(yamlrocks.YAMLRocksAnnotatedStr.__config_file__, property)
+    assert "__config_file__" not in yamlrocks.YAMLRocksAnnotatedStr.__slots__
+    assert not hasattr(text, "__dict__")
+
+
+@pytest.mark.parametrize("cls", CONTAINERS)
+def test_container_positions_are_writable(cls):
+    """Every position attribute on the annotated dict and list can be set and read back."""
+    node = cls()
+    for name, value in POSITIONS.items():
+        setattr(node, name, value)
+    for name, value in POSITIONS.items():
+        assert getattr(node, name) == value
+    assert node.__config_file__ == "configuration.yaml"
+    assert node.is_include
+
+
+@pytest.mark.parametrize("cls", CONTAINERS)
+def test_container_positions_are_writable_on_a_loaded_node(cls):
+    """A loaded container accepts new positions over the ones the load gave it."""
+    data = yamlrocks.loads(b"seq:\n  - 1\n", option=ANN)
+    node = data if cls is yamlrocks.YAMLRocksAnnotatedDict else data["seq"]
+    node.__line__ = 40
+    node.__source_tag__ = None
+    assert node.__line__ == 40
+    assert node.__source_tag__ is None
+
+
+@pytest.mark.parametrize("cls", CONTAINERS)
+@pytest.mark.parametrize(
+    "name",
+    ["__line__", "__column__", "__end_line__", "__end_column__", "__offset__"],
+)
+@pytest.mark.parametrize("value", ["12", 1.5, None])
+def test_container_number_positions_reject_wrong_types(cls, name, value):
+    """A number position raises TypeError for a non-integer instead of coercing it."""
+    node = cls()
+    with pytest.raises(TypeError):
+        setattr(node, name, value)
+    assert getattr(node, name) == 0
+
+
+@pytest.mark.parametrize("cls", CONTAINERS)
+@pytest.mark.parametrize("name", ["__line__", "__offset__", "__end_offset__"])
+def test_container_number_positions_reject_negative_numbers(cls, name):
+    """A number position raises OverflowError for a negative value."""
+    node = cls()
+    with pytest.raises(OverflowError):
+        setattr(node, name, -1)
+    assert getattr(node, name) == 0
+
+
+@pytest.mark.parametrize("cls", CONTAINERS)
+@pytest.mark.parametrize(
+    "name", ["__file__", "__config_file__", "__source_tag__", "__source_target__"]
+)
+def test_container_text_positions_reject_wrong_types(cls, name):
+    """A text position accepts str or None and raises TypeError for anything else."""
+    node = cls()
+    with pytest.raises(TypeError):
+        setattr(node, name, 3)
+    assert getattr(node, name) is None
+
+
+@pytest.mark.parametrize("cls", CONTAINERS)
+@pytest.mark.parametrize("name", [*POSITIONS, "__config_file__"])
+def test_container_positions_cannot_be_deleted(cls, name):
+    """Deleting a position attribute raises AttributeError and keeps the value."""
+    node = cls()
+    node.__line__ = 5
+    with pytest.raises(AttributeError):
+        delattr(node, name)
+    assert node.__line__ == 5
+
+
+def test_home_assistant_node_dict_pattern():
+    """Home Assistant's NodeDictClass pattern constructs and stamps a position."""
+    obj = NodeDictClass({"a": 1})
+    obj.__config_file__ = "configuration.yaml"
+    obj.__line__ = 12
+    assert obj == {"a": 1}
+    assert isinstance(obj, yamlrocks.YAMLRocksAnnotatedDict)
+    assert obj.__file__ == "configuration.yaml"
+    assert obj.__line__ == 12
+
+
+@pytest.mark.parametrize(
+    ("cls", "args", "expected"),
+    [
+        (NodeDictClass, (), {}),
+        (NodeDictClass, ({"a": 1},), {"a": 1}),
+        (NodeListClass, (), []),
+        (NodeListClass, ([1, 2],), [1, 2]),
+    ],
+)
+def test_subclass_constructs(cls, args, expected):
+    """A subclass of an annotated container constructs empty or from contents."""
+    node = cls(*args)
+    assert type(node) is cls
+    assert node == expected
+    assert node.__line__ == 0
+    assert node.__config_file__ is None
+
+
+def _stamped(cls, contents):
+    """Build a subclass instance with every position set and an own attribute."""
+    node = cls(contents)
+    for name, value in POSITIONS.items():
+        setattr(node, name, value)
+    node.origin = "hand built"
+    return node
+
+
+def _round_trips(node):
+    """Return the node after copy, deepcopy, and a pickle round trip."""
+    return {
+        "copy": copy.copy(node),
+        "deepcopy": copy.deepcopy(node),
+        "pickle": pickle.loads(pickle.dumps(node)),
+    }
+
+
+@pytest.mark.parametrize(
+    ("cls", "contents"),
+    [(NodeDictClass, {"a": [1, 2]}), (NodeListClass, [{"a": 1}, 2])],
+)
+def test_subclass_survives_copy_deepcopy_and_pickle(cls, contents):
+    """copy, deepcopy, and pickle keep the subclass, its positions, and its attributes."""
+    node = _stamped(cls, contents)
+    for how, restored in _round_trips(node).items():
+        assert type(restored) is cls, how
+        assert restored == contents, how
+        for name, value in POSITIONS.items():
+            assert getattr(restored, name) == value, (how, name)
+        assert restored.origin == "hand built", how
+
+
+def test_subclass_deepcopy_copies_contents_and_own_attributes():
+    """deepcopy of a subclass recurses into its contents and its own attributes."""
+    node = NodeDictClass({"a": [1]})
+    node.tags = ["x"]
+    deep = copy.deepcopy(node)
+    assert deep["a"] is not node["a"]
+    assert deep.tags == ["x"]
+    assert deep.tags is not node.tags
+
+
+def test_subclass_without_own_attributes_pickles_like_the_base():
+    """A subclass with an empty __dict__ reduces to the same nine-field state."""
+    node = NodeListClass([1])
+    node.__line__ = 3
+    assert node.__reduce__()[2] == (3, 0, None, 0, 0, None, None, 0, 0)
+
+
+def test_load_returns_the_base_classes_not_a_subclass():
+    """A load returns the library's own container classes, whatever subclasses exist."""
+    data = yamlrocks.loads(b"map:\n  k: v\nseq:\n  - 1\n", option=ANN)
+    assert type(data) is yamlrocks.YAMLRocksAnnotatedDict
+    assert type(data["map"]) is yamlrocks.YAMLRocksAnnotatedDict
+    assert type(data["seq"]) is yamlrocks.YAMLRocksAnnotatedList
+
+
+def test_loaded_containers_pickle_the_nine_field_state():
+    """An unmodified loaded container still reduces to the nine-field state."""
+    data = yamlrocks.loads(b"seq:\n  - 1\n", option=ANN)
+    assert len(data.__reduce__()[2]) == 9
+    assert len(data["seq"].__reduce__()[2]) == 9
+
+
+def test_unmodified_annotated_load_is_unchanged():
+    """Positions of an unmodified annotated load are exactly what they were."""
+    data = yamlrocks.loads(b"top:\n  k: v\n  seq:\n    - x\n", option=ANN)
+    top, seq, text = data["top"], data["top"]["seq"], data["top"]["k"]
+
+    def positions(node):
+        return (
+            node.__line__,
+            node.__column__,
+            node.__file__,
+            node.__end_line__,
+            node.__end_column__,
+            node.__offset__,
+            node.__end_offset__,
+            node.__source_tag__,
+            node.__source_target__,
+        )
+
+    assert positions(top) == (2, 3, None, 4, 8, 7, 26, None, None)
+    assert positions(seq) == (4, 5, None, 4, 8, 23, 26, None, None)
+    assert positions(text) == (2, 6, None, 2, 7, 10, 11, None, None)
+    assert data == {"top": {"k": "v", "seq": ["x"]}}
+
+
+class _DefaultsDict(yamlrocks.YAMLRocksAnnotatedDict):
+    """A dict subclass whose initializer fills in a default entry."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setdefault("default", True)
+
+
+class _DefaultsList(yamlrocks.YAMLRocksAnnotatedList):
+    """A list subclass whose initializer appends a default item."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.append("default")
+
+
+class _NeedsArgumentDict(yamlrocks.YAMLRocksAnnotatedDict):
+    """A dict subclass whose initializer cannot be called without arguments."""
+
+    def __init__(self, name):
+        super().__init__()
+        self.name = name
+
+
+_DUPLICATORS = [
+    copy.copy,
+    copy.deepcopy,
+    lambda node: pickle.loads(pickle.dumps(node)),
+]
+
+
+@pytest.mark.parametrize("duplicate", _DUPLICATORS)
+def test_copying_a_subclass_does_not_rerun_its_initializer(duplicate):
+    """A copy holds what the original holds, not what `__init__` would add again."""
+    mapping = _DefaultsDict({"a": 1})
+    del mapping["default"]
+    mapping.__line__ = 4
+
+    items = _DefaultsList([1])
+    items.__line__ = 5
+
+    mapping_copy = duplicate(mapping)
+    items_copy = duplicate(items)
+
+    assert type(mapping_copy) is _DefaultsDict
+    assert mapping_copy == {"a": 1}
+    assert mapping_copy.__line__ == 4
+    assert type(items_copy) is _DefaultsList
+    assert items_copy == [1, "default"]
+    assert items_copy.__line__ == 5
+
+
+@pytest.mark.parametrize("duplicate", _DUPLICATORS)
+def test_a_subclass_whose_initializer_needs_arguments_copies(duplicate):
+    """A subclass with a required `__init__` argument still copies and pickles."""
+    node = _NeedsArgumentDict("first")
+    node["a"] = 1
+    node.__config_file__ = "configuration.yaml"
+
+    duplicated = duplicate(node)
+
+    assert type(duplicated) is _NeedsArgumentDict
+    assert duplicated == {"a": 1}
+    assert duplicated.name == "first"
+    assert duplicated.__config_file__ == "configuration.yaml"
+
+
+class _NewArgumentsDict(yamlrocks.YAMLRocksAnnotatedDict):
+    """A dict subclass whose `__new__` needs an argument, named for `pickle`."""
+
+    def __new__(cls, name):
+        node = super().__new__(cls)
+        node.name = name
+        return node
+
+    def __init__(self, name):
+        super().__init__()
+
+    def __getnewargs__(self):
+        return (self.name,)
+
+
+class _NewKeywordsList(yamlrocks.YAMLRocksAnnotatedList):
+    """A list subclass whose `__new__` needs a keyword, named for `pickle`."""
+
+    def __new__(cls, *, name):
+        node = super().__new__(cls)
+        node.name = name
+        return node
+
+    def __init__(self, *, name):
+        super().__init__()
+
+    def __getnewargs_ex__(self):
+        return (), {"name": self.name}
+
+
+@pytest.mark.parametrize("duplicate", _DUPLICATORS)
+def test_a_subclass_names_the_arguments_of_its_new(duplicate):
+    """`__getnewargs__` and `__getnewargs_ex__` supply what a subclass's `__new__` needs."""
+    mapping = _NewArgumentsDict("first")
+    mapping["a"] = 1
+    mapping.__line__ = 6
+
+    items = _NewKeywordsList(name="second")
+    items.append(1)
+    items.__line__ = 7
+
+    mapping_copy = duplicate(mapping)
+    items_copy = duplicate(items)
+
+    assert type(mapping_copy) is _NewArgumentsDict
+    assert (mapping_copy, mapping_copy.name, mapping_copy.__line__) == (
+        {"a": 1},
+        "first",
+        6,
+    )
+    assert type(items_copy) is _NewKeywordsList
+    assert (items_copy, items_copy.name, items_copy.__line__) == ([1], "second", 7)

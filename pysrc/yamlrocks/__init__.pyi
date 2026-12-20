@@ -381,6 +381,7 @@ class YAMLRocksDocument:
     def anchors(self) -> dict[str, list[YAMLRocksNode]]: ...
 
 class _SourceTagProvenance:
+    __config_file__: str | None
     __source_tag__: str | None
     __source_target__: str | None
     @property
@@ -394,6 +395,7 @@ class YAMLRocksAnnotatedDict(dict[Any, Any]):
     __line__: int
     __column__: int
     __file__: str | None
+    __config_file__: str | None
     __end_line__: int
     __end_column__: int
     __offset__: int
@@ -411,6 +413,7 @@ class YAMLRocksAnnotatedList(list[Any]):
     __line__: int
     __column__: int
     __file__: str | None
+    __config_file__: str | None
     __end_line__: int
     __end_column__: int
     __offset__: int

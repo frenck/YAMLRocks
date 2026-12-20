@@ -30,17 +30,18 @@ data["server"]["host"].__line__  # 3
 data["server"]["host"].__column__  # 9
 ```
 
-Every annotated node exposes five attributes:
+Every annotated node exposes these attributes:
 
-| Attribute        | Meaning                                                 |
-| ---------------- | ------------------------------------------------------- |
-| `__line__`       | 1-based source line where the node starts               |
-| `__column__`     | 1-based source column where the node starts             |
-| `__file__`       | originating file path, or `None`                        |
-| `__end_line__`   | 1-based line just past the node's last character        |
-| `__end_column__` | 1-based column just past the node's last character      |
-| `__offset__`     | 0-based byte offset of the node's first character       |
-| `__end_offset__` | 0-based byte offset just past the node's last character |
+| Attribute         | Meaning                                                   |
+| ----------------- | --------------------------------------------------------- |
+| `__line__`        | 1-based source line where the node starts                 |
+| `__column__`      | 1-based source column where the node starts               |
+| `__file__`        | originating file path, or `None`                          |
+| `__config_file__` | the same value as `__file__`, under Home Assistant's name |
+| `__end_line__`    | 1-based line just past the node's last character          |
+| `__end_column__`  | 1-based column just past the node's last character        |
+| `__offset__`      | 0-based byte offset of the node's first character         |
+| `__end_offset__`  | 0-based byte offset just past the node's last character   |
 
 :::note[Lines and columns are 1-based]
 The first character of a file is line 1, column 1, matching how editors and
@@ -127,10 +128,42 @@ data["name"].__shout__()  # 'APP!'
 
 :::note[Class attributes, not instance attributes]
 You can always attach **class** attributes (as above). Setting an arbitrary
-**instance** attribute, such as `node.custom = 1`, works only on
-`YAMLRocksAnnotatedStr` instances; the native dict and list nodes reject it with
-`AttributeError`. Class attributes are the portable choice.
+**instance** attribute, such as `node.custom = 1`, is rejected with
+`AttributeError` on the dict, list, and string nodes, which keep no per-object
+`__dict__`. Class attributes are the portable choice, or subclass the dict or
+list (below) to get your own attributes.
 :::
+
+### Writing positions and subclassing
+
+The position attributes are writable on every annotated type, so code that
+builds a node by hand can stamp a location on it. `__file__` and
+`__config_file__` are one value under two names: writing either changes both. On
+the dict and list, a number position takes a non-negative `int` (a negative one
+raises `OverflowError`, anything else `TypeError`), a text one a `str` or
+`None`, and deleting a position raises `AttributeError`. The scalar types store
+what you assign without checking it.
+
+`YAMLRocksAnnotatedDict` and `YAMLRocksAnnotatedList` can be subclassed. A
+subclass keeps the positions and survives `copy`, `deepcopy`, and `pickle` as
+itself, along with the attributes in its `__dict__`. Values in a subclass's own
+`__slots__` are not carried over; define `__reduce__` if you need them. A copy
+is rebuilt without calling `__init__` again. A load still returns the library's
+own classes, never your subclass.
+
+```python
+import yamlrocks
+
+
+class NodeDictClass(yamlrocks.YAMLRocksAnnotatedDict):
+    pass
+
+
+node = NodeDictClass({"a": 1})
+node.__config_file__ = "configuration.yaml"
+node.__line__ = 12
+node.__file__  # 'configuration.yaml'
+```
 
 ## Which nodes are annotated
 
@@ -261,6 +294,11 @@ secret-derived values, or flag where an env var or include fed a value, without 
 separate bookkeeping pass. The same attribute and predicates are on the
 round-trip [`YAMLRocksNode`](/guides/round-trip/).
 
+The predicates read the node's current `__source_tag__`. The attributes are
+[writable](#writing-positions-and-subclassing), so they describe what the load
+produced only for as long as nobody has assigned to them: redact before handing
+the tree to code that edits annotations.
+
 :::note[Provenance, not the resolved tag]
 `__source_tag__` records _what produced_ the node, which is why it survives even
 though `!secret`/`!include` resolve the value in place (a secret's value is a
@@ -362,7 +400,8 @@ shared identity.
 Annotated mode mirrors the node classes Home Assistant uses internally for exactly
 this purpose. `YAMLRocksAnnotatedDict`, `YAMLRocksAnnotatedList`, and `YAMLRocksAnnotatedStr` stand in for
 Home Assistant's `NodeDictClass`, `NodeListClass`, and `NodeStrClass`, exposing
-the same `__line__`, `__column__`, and `__file__` attributes. Code that inspects
+the same `__line__`, `__column__`, and `__file__` attributes (and `__file__` as
+`__config_file__`, the name Home Assistant's classes use). Code that inspects
 those attributes to produce friendly, location-aware error messages works against
 YAMLRocks's annotated objects unchanged.
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 from collections.abc import Callable, Generator
-from typing import Any
+from typing import Any, Protocol
 
 from yamlrocks._yamlrocks import (
     OPT_ANNOTATE_NUMBERS,
@@ -143,9 +143,16 @@ _INCLUDE_TAGS = frozenset(
 )
 
 
+class _HasFile(Protocol):
+    """Anything with a writable ``__file__``: every annotated scalar class."""
+
+    __file__: str | None
+
+
 class _SourceTagProvenance:
     """Mixin adding the ``is_secret``/``is_env_var``/``is_include`` predicates over
-    ``__source_tag__``, shared by the annotated scalar subclasses.
+    ``__source_tag__`` and the ``__config_file__`` alias of ``__file__``, shared by
+    the annotated scalar subclasses.
 
     ``__source_tag__`` is the config/custom tag that produced the node (``!secret``,
     ``!env_var``, an ``!include*`` directive, or a custom ``!mytag``), or ``None``.
@@ -154,6 +161,7 @@ class _SourceTagProvenance:
 
     __slots__ = ()
 
+    __file__: str | None
     __source_tag__: str | None
     __source_target__: str | None
 
@@ -172,13 +180,27 @@ class _SourceTagProvenance:
         """Whether this value was produced by any ``!include`` directive."""
         return self.__source_tag__ in _INCLUDE_TAGS
 
+    # A property over the existing ``__file__`` storage rather than a slot of its
+    # own: the alias costs nothing per value, and the two names cannot drift.
+    @property
+    def __config_file__(self) -> str | None:
+        """A second name for ``__file__``, as Home Assistant's node classes use."""
+        return self.__file__
+
+    # The mixin itself has empty ``__slots__``; the storage lives on the concrete
+    # class (a slot on the string, the instance dict on the numbers).
+    @__config_file__.setter
+    def __config_file__(self: _HasFile, config_file: str | None) -> None:
+        self.__file__ = config_file
+
 
 class YAMLRocksAnnotatedStr(str, _SourceTagProvenance):
     """A ``str`` subclass carrying source-location metadata.
 
     Returned for string scalars in annotated mode (``OPT_ANNOTATED``), mirroring
     Home Assistant's ``NodeStrClass``. It behaves exactly like ``str`` while also
-    exposing ``__line__``, ``__column__``, ``__file__``, the end position
+    exposing ``__line__``, ``__column__``, ``__file__`` (also available as
+    ``__config_file__``, the name Home Assistant uses), the end position
     ``__end_line__`` / ``__end_column__`` (just past the last character, like
     PyYAML's ``end_mark``), ``__style__`` (the source scalar style: one of
     ``"plain"``, ``"single"``, ``"double"``, ``"literal"`` for ``|``, or

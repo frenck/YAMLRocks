@@ -842,6 +842,7 @@ that record where the value came from:
 | `__line__: int`                  | 1-based line where the node starts.                                                                                                                                                    |
 | `__column__: int`                | 1-based column where the node starts.                                                                                                                                                  |
 | `__file__: str \| None`          | Source file path, or `None` for in-memory input.                                                                                                                                       |
+| `__config_file__: str \| None`   | The same value as `__file__`, under the name Home Assistant uses. Writing either name writes both.                                                                                     |
 | `__end_line__: int`              | 1-based line just past the node's last character (like PyYAML's `end_mark`).                                                                                                           |
 | `__end_column__: int`            | 1-based column just past the node's last character.                                                                                                                                    |
 | `__offset__: int`                | 0-based byte offset of the node's first source character.                                                                                                                              |
@@ -849,6 +850,12 @@ that record where the value came from:
 | `__style__: str`                 | (`YAMLRocksAnnotatedStr` only) source style: `plain`, `single`, `double`, `literal` (`\|`), `folded` (`>`).                                                                            |
 | `__source_tag__: str \| None`    | The tag that produced the node: a config directive (`!secret`/`!env_var`/`!include*`) or a custom `!mytag`; `None` for a plain inline scalar or a core `!!type` tag.                   |
 | `__source_target__: str \| None` | The directive's argument (secret name, include path, env-var spec); `None` when there is no directive. With `__source_tag__`, reconstructs the directive (e.g. `!secret db_password`). |
+
+The position attributes are writable on every annotated type. On the dict and
+list a wrong type raises `TypeError`, a negative number `OverflowError`, and
+deleting one `AttributeError`. `YAMLRocksAnnotatedDict` and `YAMLRocksAnnotatedList` can be
+subclassed; a subclass keeps its positions through `copy`, `deepcopy`, and
+`pickle`, while a load always returns the base classes.
 
 The three booleans `is_secret`, `is_env_var`, and `is_include` are convenience
 predicates over `__source_tag__` for the built-in config tags (`is_include`

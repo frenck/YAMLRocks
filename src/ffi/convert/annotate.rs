@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::OnceLock;
 
 use pyo3::prelude::*;
@@ -180,13 +181,22 @@ impl ScalarClass {
                     // reference hands its ownership to the instance. The slot
                     // is empty on a fresh allocation; releasing what it held
                     // only matters when a replaced class filled it already.
+                    //
+                    // The instance is tracked by the garbage collector from
+                    // its allocation, so on a free-threaded build another
+                    // thread can find it through `gc.get_objects()` and read
+                    // a slot while this runs. CPython reads slots atomically,
+                    // so the store is atomic too.
                     unsafe {
-                        let slot = instance
-                            .as_ptr()
-                            .cast::<u8>()
-                            .offset(offset)
-                            .cast::<*mut ffi::PyObject>();
-                        let previous = std::ptr::replace(slot, attribute.into_ptr());
+                        let slot = AtomicPtr::from_ptr(
+                            instance
+                                .as_ptr()
+                                .cast::<u8>()
+                                .offset(offset)
+                                .cast::<*mut ffi::PyObject>(),
+                        );
+                        let previous = slot.load(Ordering::Relaxed);
+                        slot.store(attribute.into_ptr(), Ordering::Release);
                         ffi::Py_XDECREF(previous);
                     }
                 }

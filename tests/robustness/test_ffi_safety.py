@@ -353,11 +353,12 @@ def test_strings_a_default_callback_drops_still_dump_intact():
 # the list's references are gone while the text is still being read. Every
 # output must still hold whole strings from a single consistent snapshot.
 _STRINGS_REPLACED_DURING_EMIT_SCRIPT = """
-    import re, threading, yamlrocks
+    import re, threading, time, yamlrocks
 
     data = ["".join(["start", str(i), "-é"]) for i in range(2000)]
     whole = re.compile(r"start(\\d+)-é|gen[1-9]\\d*-(\\d+)-ü")
     stop = threading.Event()
+    replaced = [0]
 
     def replace():
         n = 0
@@ -365,12 +366,25 @@ _STRINGS_REPLACED_DURING_EMIT_SCRIPT = """
             n += 1
             for i in range(len(data)):
                 data[i] = "".join(["gen", str(n), "-", str(i), "-ü"])
+                replaced[0] += 1
 
     replacer = threading.Thread(target=replace)
     replacer.start()
+    overlapped = 0
+    rounds = 0
+    deadline = time.monotonic() + 60
     try:
-        for _ in range(300):
-            loaded = yamlrocks.loads(yamlrocks.dumps(data))
+        # On one busy core a replacement rarely lands inside a dump, so keep
+        # going past the 300 rounds until one has.
+        while rounds < 300 or (not overlapped and time.monotonic() < deadline):
+            rounds += 1
+            before = replaced[0]
+            dumped = yamlrocks.dumps(data)
+            # A replacement made while `dumps` ran: the proof that the other
+            # thread wrote to the list during the dump, not only between dumps.
+            overlapped += replaced[0] != before
+
+            loaded = yamlrocks.loads(dumped)
             assert len(loaded) == len(data)
             for index, text in enumerate(loaded):
                 match = whole.fullmatch(text)
@@ -378,6 +392,7 @@ _STRINGS_REPLACED_DURING_EMIT_SCRIPT = """
     finally:
         stop.set()
         replacer.join()
+    assert overlapped, "no replacement ever landed during a dump"
     print("OK")
 """
 

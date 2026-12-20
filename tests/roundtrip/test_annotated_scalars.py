@@ -487,6 +487,31 @@ def test_loaded_numbers_hash_and_compare_as_numbers():
     assert {8080: "port", 1.5: "ratio"}[ratio] == "ratio"
 
 
+@pytest.mark.parametrize(
+    ("class_name", "source", "option"),
+    [
+        ("YAMLRocksAnnotatedStr", b"value: kitchen", ANN),
+        ("YAMLRocksAnnotatedInt", b"value: 8080", NUM),
+        ("YAMLRocksAnnotatedFloat", b"value: 1.5", NUM),
+    ],
+)
+def test_a_load_does_not_call_the_python_constructor(
+    monkeypatch, class_name, source, option
+):
+    """A load builds the scalar itself: a ``__new__`` that raises is never reached."""
+    annotated = getattr(yamlrocks, class_name)
+
+    def refuse(cls, *args, **kwargs):
+        raise AssertionError(f"{cls.__name__}.__new__ was called by a load")
+
+    monkeypatch.setattr(annotated, "__new__", refuse)
+
+    value = yamlrocks.loads(source, option=option)["value"]
+
+    assert type(value) is annotated
+    assert value.__line__ == 1
+
+
 # The loader looks the slots up once per process, on the first annotated load,
 # so a tampered class is only seen by a process that has not loaded yet.
 _LOAD_WITH_A_TAMPERED_SLOT = """

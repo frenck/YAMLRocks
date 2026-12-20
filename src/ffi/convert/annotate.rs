@@ -97,11 +97,21 @@ impl ScalarClass {
             .getattr(class_name)?
             .cast_into::<PyType>()?;
 
-        // SAFETY: `class` is a live type object, so `tp_base` points to its
-        // (always present) solid base type: the builtin the class extends.
-        let base_new = unsafe { (*(*class.as_type_ptr()).tp_base).tp_new }.ok_or_else(|| {
+        let no_base_constructor = || {
             pyo3::exceptions::PyTypeError::new_err(format!("{class_name} has no base constructor"))
-        })?;
+        };
+
+        // SAFETY: `class` is a live type object. Its `tp_base` is null only
+        // for `object` itself (someone replaced the class), which the check
+        // refuses before the read of `tp_new`.
+        let base_new = unsafe {
+            let base = (*class.as_type_ptr()).tp_base;
+            if base.is_null() {
+                return Err(no_base_constructor());
+            }
+            (*base).tp_new
+        }
+        .ok_or_else(no_base_constructor)?;
 
         // A class that declares the attributes as `__slots__` holds a member
         // descriptor for each in its own `__dict__`; one that keeps them in
@@ -151,20 +161,33 @@ impl ScalarClass {
 
         match &self.storage {
             AttributeStorage::Slots(offsets) => {
+                // The offsets are those of `class`. A replaced class whose
+                // base constructor hands back some other type would get them
+                // written into an object they do not describe.
+                if !instance.is_exact_instance(self.class.bind(py)) {
+                    return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                        "the base constructor of {} returned a {}",
+                        self.class.bind(py).name()?,
+                        instance.get_type().name()?,
+                    )));
+                }
+
                 for (&offset, attribute) in offsets.iter().zip(attributes) {
-                    // SAFETY: `offset` is the offset of an object slot of
-                    // `class` (checked by `slot_offset`), and `instance` was
-                    // just allocated as an instance of exactly `class`, by
-                    // `tp_alloc`, which zero-fills: the slot is empty, so
-                    // storing the new reference there replaces nothing and
-                    // hands its ownership to the instance.
+                    // SAFETY: `offset` is the offset of an object slot that
+                    // `class` declared itself (checked by `slot_offset`), and
+                    // `instance` is an instance of exactly `class` (checked
+                    // above), so the slot lies inside it. Storing the new
+                    // reference hands its ownership to the instance. The slot
+                    // is empty on a fresh allocation; releasing what it held
+                    // only matters when a replaced class filled it already.
                     unsafe {
                         let slot = instance
                             .as_ptr()
                             .cast::<u8>()
                             .offset(offset)
                             .cast::<*mut ffi::PyObject>();
-                        *slot = attribute.into_ptr();
+                        let previous = std::ptr::replace(slot, attribute.into_ptr());
+                        ffi::Py_XDECREF(previous);
                     }
                 }
             }

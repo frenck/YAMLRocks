@@ -501,12 +501,19 @@ class Renamed(str):
     __slots__ = ("__column__",)
 
 
-replacement = {
-    "foreign": lambda: Wide.__dict__["__line__"],
-    "renamed": lambda: Renamed.__dict__["__column__"],
-    "property": lambda: property(lambda self: 1),
-}[input()]()
-yamlrocks.YAMLRocksAnnotatedStr.__line__ = replacement
+annotated = yamlrocks.YAMLRocksAnnotatedStr
+tamper = input()
+
+if tamper == "foreign":
+    annotated.__line__ = Wide.__dict__["__line__"]
+elif tamper == "renamed":
+    annotated.__line__ = Renamed.__dict__["__column__"]
+elif tamper == "alias":
+    annotated.__line__ = annotated.__dict__["__column__"]
+elif tamper == "property":
+    annotated.__line__ = property(lambda self: 1)
+elif tamper == "object":
+    yamlrocks.YAMLRocksAnnotatedStr = object
 
 try:
     yamlrocks.loads(b"name: kitchen", option=yamlrocks.OPT_ANNOTATED)
@@ -515,7 +522,7 @@ except TypeError as error:
 """
 
 
-@pytest.mark.parametrize("replacement", ["foreign", "renamed", "property"])
+@pytest.mark.parametrize("replacement", ["foreign", "renamed", "alias", "property"])
 def test_a_load_refuses_a_slot_the_class_did_not_declare(replacement):
     """A ``__line__`` swapped for another class's slot or a property raises ``TypeError``."""
     # A slot of a larger class has an offset past the end of an annotated str,
@@ -530,4 +537,19 @@ def test_a_load_refuses_a_slot_the_class_did_not_declare(replacement):
 
     assert result.stdout.decode().strip() == (
         "YAMLRocksAnnotatedStr.__line__ is not a writable object slot"
+    )
+
+
+def test_a_load_refuses_a_class_replaced_by_object():
+    """``object`` in place of the annotated str raises ``TypeError``, it has no base."""
+    result = subprocess.run(
+        [sys.executable, "-c", _LOAD_WITH_A_TAMPERED_SLOT],
+        input=b"object",
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+
+    assert result.stdout.decode().strip() == (
+        "YAMLRocksAnnotatedStr has no base constructor"
     )

@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::ast::{
-    Comments, HeadComment, NodeStyle, RemovedEntry, ReplacedText, SourcePlace, YamlNode,
-    YamlNodeKind,
+    Comments, CommentsView, HeadComment, NodeStyle, NodeTag, RemovedEntry, ReplacedText,
+    SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::emit::{self, local_modified, place_modified};
 use super::layout::Layout;
@@ -57,10 +57,10 @@ pub fn replace_in_source(
         // A replaced root has no entry around it to be written in. One that
         // lost entries, or got a new comment, is still where it was.
         let keeps_its_place = matches!(
-            root.source_place.as_deref(),
+            root.source_place(),
             Some(SourcePlace::WithoutEntries { .. } | SourcePlace::Retouched { .. })
         );
-        if root.source.is_none() && root.comments.modified && !keeps_its_place {
+        if root.source().is_none() && root.modified && !keeps_its_place {
             return None;
         }
         splicer.visit(root, Place::Root, false)?;
@@ -241,11 +241,11 @@ impl Splicer<'_> {
     fn visit(&mut self, node: &YamlNode, place: Place<'_>, in_flow: bool) -> Option<()> {
         // The content of a directive is in the file it reads, which is
         // written on its own.
-        if node.source.is_some() {
+        if node.source().is_some() {
             return (!place_modified(node)).then_some(());
         }
-        if node.comments.modified {
-            return match node.source_place.as_deref()? {
+        if node.modified {
+            return match node.source_place()? {
                 SourcePlace::Replacing(replaced) => {
                     self.write_replacement(node, replaced, place, in_flow)
                 }
@@ -720,7 +720,7 @@ impl Splicer<'_> {
     /// written between its commas. `None` for one that would not fit within
     /// a line, or has comments of its own, which need lines of their own.
     fn flow_item_text(&self, entry: Entry<'_>, opens_line: bool) -> Option<Vec<u8>> {
-        let comments = &entry.node.comments;
+        let comments = entry.node.comments();
         if entry.key.is_some()
             || !comments.head.is_empty()
             || comments.inline.is_some()
@@ -969,7 +969,7 @@ impl Splicer<'_> {
     /// and spaces may come before it on that line, so that a line of
     /// `column` spaces in front of the key reads the same.
     fn key_start_behind_dash(&self, key: &YamlNode, column: usize) -> Option<usize> {
-        if key.explicit_key || key.comments.modified {
+        if key.explicit_key || key.modified {
             return None;
         }
 
@@ -992,7 +992,7 @@ impl Splicer<'_> {
             opens = rest.trim_start_matches(' ');
             dashes += 1;
         }
-        let has_properties = key.anchor.is_some() || key.tag.is_some();
+        let has_properties = key.anchor().is_some() || key.tag().is_some();
         if dashes == 0 || !(opens.is_empty() || has_properties && opens.starts_with(['&', '!'])) {
             return None;
         }
@@ -1179,9 +1179,9 @@ impl Splicer<'_> {
     ) -> Option<()> {
         // A directive's content is in the file it reads. Here there is only
         // the directive, with the comments around it.
-        if let Some(directive) = node.source.as_deref() {
+        if let Some(directive) = node.source() {
             if let Some(comments) = directive.comments.as_deref() {
-                push_comment_texts(own, comments);
+                push_comment_texts(own, comments.view());
             }
             return Some(());
         }
@@ -1192,7 +1192,7 @@ impl Splicer<'_> {
         }
 
         // The source holds the comments it was loaded with.
-        let comments = match node.source_place.as_deref() {
+        let comments = match node.source_place() {
             Some(
                 SourcePlace::Retouched {
                     comments: loaded, ..
@@ -1200,12 +1200,12 @@ impl Splicer<'_> {
                 | SourcePlace::Rewritten {
                     comments: loaded, ..
                 },
-            ) => loaded,
-            _ => &node.comments,
+            ) => loaded.view(),
+            _ => node.comments(),
         };
         push_comment_texts(own, comments);
 
-        match node.source_place.as_deref() {
+        match node.source_place() {
             // What it holds now was never in the source; what was there went.
             // A `#` in that text can be a comment the tree gave to another
             // node, which no longer says where its own text ended.
@@ -1261,7 +1261,7 @@ impl Splicer<'_> {
         let source = self.source;
         let start = match entry.key {
             Some(key) => {
-                if key.comments.modified {
+                if key.modified {
                     return None;
                 }
                 self.key_start(key)?
@@ -1295,7 +1295,7 @@ impl Splicer<'_> {
             line_start += BYTE_ORDER_MARK.len_utf8();
         }
         let before = source[line_start..start].trim();
-        let has_properties = key.anchor.is_some() || key.tag.is_some();
+        let has_properties = key.anchor().is_some() || key.tag().is_some();
         if !(before.is_empty() || has_properties && before.starts_with(['&', '!'])) {
             return None;
         }
@@ -1330,10 +1330,10 @@ impl Splicer<'_> {
     /// that leaves its text unknown, and for the content of a directive: the
     /// place it keeps is in the file the directive reads, not in this one.
     fn text_of(&self, node: &YamlNode) -> Option<ReplacedText> {
-        if node.source.is_some() {
+        if node.source().is_some() {
             return None;
         }
-        match node.source_place.as_deref() {
+        match node.source_place() {
             Some(place) => place.text().cloned(),
             None => node.unedited_text(),
         }
@@ -1351,9 +1351,9 @@ impl Splicer<'_> {
         place: Place<'_>,
         in_flow: bool,
     ) -> Option<()> {
-        let comments = &node.comments;
-        let head_changed = !same_head(&comments.head, &loaded.head);
-        let inline_changed = comments.inline != loaded.inline;
+        let comments = node.comments();
+        let head_changed = !same_head(comments.head, &loaded.head);
+        let inline_changed = comments.inline != loaded.inline.as_deref();
         let foot_changed = comments.foot != loaded.foot;
 
         // In a flow collection, what follows on a line can be more of it.
@@ -1374,7 +1374,7 @@ impl Splicer<'_> {
         }
         if head_changed {
             let line_start = self.head_line(node, place)?;
-            self.write_comment_lines_above(line_start, &loaded.head, &comments.head)?;
+            self.write_comment_lines_above(line_start, &loaded.head, comments.head)?;
         }
         if inline_changed && on_line_above && head_first {
             self.write_comment_above(node, text, loaded, place)?;
@@ -1392,7 +1392,7 @@ impl Splicer<'_> {
     /// Write the changes to `key`, which stays the key of its entry: a new
     /// text, which only the upgrade gives a key, or new comments above it.
     fn write_modified_key(&mut self, key: &YamlNode, in_flow: bool) -> Option<()> {
-        match key.source_place.as_deref() {
+        match key.source_place() {
             Some(SourcePlace::Replacing(replaced)) => {
                 self.write_replaced_key(key, replaced, in_flow)
             }
@@ -1464,10 +1464,10 @@ impl Splicer<'_> {
     ) -> Option<usize> {
         let source = self.source;
         let mut properties = Vec::with_capacity(2);
-        if let Some(anchor) = &key.anchor {
+        if let Some(anchor) = key.anchor() {
             properties.push(format!("&{anchor}"));
         }
-        if let Some(tag) = &key.tag {
+        if let Some(tag) = key.tag() {
             properties.push(tag.written().to_owned());
         }
 
@@ -1494,23 +1494,23 @@ impl Splicer<'_> {
         let Some(SourcePlace::Retouched {
             comments: loaded,
             text,
-        }) = key.source_place.as_deref()
+        }) = key.source_place()
         else {
             return None;
         };
-        let comments = &key.comments;
+        let comments = key.comments();
         if in_flow
-            || comments.inline != loaded.inline
+            || comments.inline != loaded.inline.as_deref()
             || comments.foot != loaded.foot
-            || key.anchor != text.anchor
-            || key.tag != text.tag
+            || key.anchor() != text.anchor.as_deref()
+            || key.tag() != text.tag.as_ref()
         {
             return None;
         }
 
         let start = self.key_start(key)?;
         let line_start = start - blanks_before(self.source, start);
-        self.write_comment_lines_above(line_start, &loaded.head, &comments.head)
+        self.write_comment_lines_above(line_start, &loaded.head, comments.head)
     }
 
     /// Where the line starts that the comments above `node` are written
@@ -1658,7 +1658,7 @@ impl Splicer<'_> {
             Place::Root => 0,
             Place::Value { .. } | Place::Item { .. } => node.span.column as usize,
         };
-        let texts: Vec<&str> = node.comments.foot.iter().map(String::as_str).collect();
+        let texts: Vec<&str> = node.comments().foot.iter().map(String::as_str).collect();
         let written = match (lines.first(), lines.last()) {
             (Some((first, _)), Some((last, _))) => first.start..last.end,
             _ => end..end,
@@ -1730,7 +1730,7 @@ impl Splicer<'_> {
         // below its introducer when that has a comment: setting or clearing
         // the one on the line would hand them over.
         let line_end = introducer_end + rest.len();
-        if on_line.is_some() != node.comments.inline.is_some()
+        if on_line.is_some() != node.comments().inline.is_some()
             && has_comment_lines_below_introducer(source, introducer_end)
         {
             return None;
@@ -1738,7 +1738,7 @@ impl Splicer<'_> {
 
         let comment_at = introducer_end + properties.trim_end_matches([' ', '\t']).len();
         self.copy_up_to(comment_at)?;
-        self.push_comment_behind(node.comments.inline.as_deref());
+        self.push_comment_behind(node.comments().inline);
         self.copied = line_end;
         Some(())
     }
@@ -1808,8 +1808,8 @@ impl Splicer<'_> {
         place: Place<'_>,
         in_flow: bool,
     ) -> Option<Vec<PropertyEdit>> {
-        let anchor_changed = node.anchor != text.anchor;
-        let tag_changed = node.tag.as_deref() != text.tag.as_deref();
+        let anchor_changed = node.anchor() != text.anchor.as_deref();
+        let tag_changed = node.tag().map(NodeTag::written) != text.tag.as_deref();
         if !anchor_changed && !tag_changed {
             return Some(Vec::new());
         }
@@ -1820,7 +1820,7 @@ impl Splicer<'_> {
         // A value written as nothing at all keeps a property to stand for it
         // in a flow collection (`[!t , a]`) or a document of its own: left
         // with none, it would be no entry, or no document.
-        let bare = node.anchor.is_none() && node.tag.is_none();
+        let bare = node.anchor().is_none() && node.tag().is_none();
         if bare && text.range.is_empty() && (in_flow || matches!(place, Place::Root)) {
             return None;
         }
@@ -1828,12 +1828,12 @@ impl Splicer<'_> {
         let mut edits = Vec::with_capacity(2);
         let mut new_properties = Vec::with_capacity(2);
         if tag_changed {
-            match (&tokens.tag, node.tag.as_deref()) {
+            match (&tokens.tag, node.tag().map(NodeTag::written)) {
                 (Some(token), Some(tag)) => edits.push((token.clone(), tag.to_owned())),
                 (Some(token), None) => edits.push(self.property_removal(token.clone())?),
                 // In front of the anchor the source keeps.
                 (None, Some(tag)) => match &tokens.anchor {
-                    Some(anchor) if node.anchor.is_some() => {
+                    Some(anchor) if node.anchor().is_some() => {
                         edits.push((anchor.start..anchor.start, format!("{tag} ")));
                     }
                     _ => new_properties.push(tag.to_owned()),
@@ -1842,7 +1842,7 @@ impl Splicer<'_> {
             }
         }
         if anchor_changed {
-            let new = node.anchor.as_deref().map(|name| format!("&{name}"));
+            let new = node.anchor().map(|name| format!("&{name}"));
             match (&tokens.anchor, new) {
                 (Some(token), Some(new)) => edits.push((token.clone(), new)),
                 (Some(token), None) => edits.push(self.property_removal(token.clone())?),
@@ -2051,10 +2051,7 @@ impl Splicer<'_> {
 
         // Inside a flow collection, a new collection is written in flow,
         // whatever style it holds.
-        let rewritten = matches!(
-            node.source_place.as_deref(),
-            Some(SourcePlace::Replacing(_))
-        );
+        let rewritten = matches!(node.source_place(), Some(SourcePlace::Replacing(_)));
         if in_flow || !node.is_filled_block_collection() {
             // An empty value has no place of its own on the line, but one it
             // was loaded with a property for ends where that one does.
@@ -2189,7 +2186,7 @@ impl Splicer<'_> {
         }
 
         self.copy_up_to(comment_at)?;
-        self.push_comment_behind(node.comments.inline.as_deref());
+        self.push_comment_behind(node.comments().inline);
         self.copied = comment_at + rest.len();
         Some(())
     }
@@ -2684,7 +2681,7 @@ impl Splicer<'_> {
         let (start, column) = match place {
             Place::Root => return None,
             Place::Value { key, column } => {
-                if key.source.is_some() {
+                if key.source().is_some() {
                     return None;
                 }
                 let key_end = self.in_source(key.end_offset)?;
@@ -2713,7 +2710,7 @@ impl Splicer<'_> {
 
         // The comments below the last entry stay in the source.
         let mut entry = node.clone();
-        entry.comments.foot.clear();
+        entry.set_foot_comments(Vec::new());
 
         // One block collection for another: the lines between the key and the
         // first entry stay as well.
@@ -2724,7 +2721,7 @@ impl Splicer<'_> {
         if keeps_lines_between {
             // The line of its key stays too, with the anchor and tag on it.
             self.schedule_property_edits(node, replaced, place, false)?;
-            entry.comments.head.clear();
+            entry.set_head_comments(Vec::new());
             let text = emit::emit_mapping_value(&entry, self.null_style, self.layout(), column);
             let key_line_end = text.iter().position(|&byte| byte == b'\n')?;
             let first_entry = old.range.start - blanks_before(source, old.range.start);
@@ -2737,12 +2734,12 @@ impl Splicer<'_> {
         let between = &source[start..old.range.start];
         if between[first_line(between).len()..].contains('#') {
             self.schedule_property_edits(node, replaced, place, false)?;
-            entry.anchor = None;
-            entry.tag = None;
-            entry.comments.head.clear();
-            if entry.comments.inline_before_value {
-                entry.comments.inline = None;
-                entry.comments.inline_before_value = false;
+            entry.set_anchor(None);
+            entry.set_tag(None);
+            entry.set_head_comments(Vec::new());
+            if entry.inline_before_value {
+                entry.set_inline_comment(None);
+                entry.inline_before_value = false;
             }
             // The comment behind the old value goes with the new one.
             let commented_line = match old.form {
@@ -2750,7 +2747,7 @@ impl Splicer<'_> {
                 OldForm::BlockScalar => first_line(&source[old.range.clone()]),
                 OldForm::Empty | OldForm::Inline => rest_of_line,
             };
-            keep_comment_of(commented_line, &mut entry.comments)?;
+            keep_comment_of(commented_line, &mut entry)?;
 
             // The text of a block scalar or a collection lines up with the
             // line the value starts on: the emitter puts it a step in from the
@@ -2802,7 +2799,7 @@ impl Splicer<'_> {
 
         // A comment between the dash and the item that is not on the dash's
         // line is written above the dash, which is out of reach here.
-        let comments = &node.comments;
+        let comments = node.comments();
         if matches!(place, Place::Item { .. })
             && !comments.inline_before_value
             && !comments.head.is_empty()
@@ -2814,13 +2811,13 @@ impl Splicer<'_> {
         // A comment behind the `:` or the dash can also be one the tree gave
         // to the key (`[a]: # note`).
         let introducer_line = first_line(&source[start..old.range.start]);
-        keep_comment_of(introducer_line, &mut entry.comments)?;
+        keep_comment_of(introducer_line, &mut entry)?;
         let commented_line = match old.form {
             OldForm::BlockCollection => "",
             OldForm::BlockScalar => first_line(&source[old.range.clone()]),
             OldForm::Empty | OldForm::Inline => rest_of_line,
         };
-        keep_comment_of(commented_line, &mut entry.comments)?;
+        keep_comment_of(commented_line, &mut entry)?;
 
         let text = match place {
             Place::Item { .. } => emit::emit_item(&entry, self.null_style, self.layout(), column),
@@ -2975,7 +2972,7 @@ impl Splicer<'_> {
         node: &YamlNode,
         place: Place<'_>,
     ) -> Option<usize> {
-        if node.anchor.is_some() || node.tag.is_some() {
+        if node.anchor().is_some() || node.tag().is_some() {
             return Some(position);
         }
 
@@ -3016,14 +3013,14 @@ impl Splicer<'_> {
     }
 }
 
-/// Have `comments` hold the comment at the end of `line`, which is about to be
+/// Have `node` hold the comment at the end of `line`, which is about to be
 /// rewritten.
 ///
 /// Usually they do, as a new value takes over the comment of the old one. A
 /// comment the tree keeps as part of the old value's own text (`key: | # note`)
 /// is added. `None` when there is another comment already: the two were on
 /// lines of their own, and only one place is left.
-fn keep_comment_of(line: &str, comments: &mut Comments) -> Option<()> {
+fn keep_comment_of(line: &str, node: &mut YamlNode) -> Option<()> {
     // An anchor or a tag can hold a `#`: only one behind a blank opens a
     // comment.
     let opens_comment = |at: &usize| line[..*at].ends_with([' ', '\t']);
@@ -3034,11 +3031,11 @@ fn keep_comment_of(line: &str, comments: &mut Comments) -> Option<()> {
     let (before, comment) = (&line[..at], &line[at + 1..]);
 
     let comment = comment.strip_prefix(' ').unwrap_or(comment).trim_end();
-    if let Some(kept) = &comments.inline {
+    if let Some(kept) = node.comments().inline {
         return (kept == comment).then_some(());
     }
-    comments.inline_spaces = (before.len() - before.trim_end_matches(' ').len()) as u32;
-    comments.inline = Some(comment.to_owned());
+    node.set_inline_spaces((before.len() - before.trim_end_matches(' ').len()) as u32);
+    node.set_inline_comment(Some(comment.to_owned()));
     Some(())
 }
 
@@ -3463,10 +3460,10 @@ fn comment_in<'l>(
 }
 
 /// Add the texts of `comments` to the comments an entry owns.
-fn push_comment_texts<'n>(own: &mut OwnComments<'n>, comments: &'n Comments) {
+fn push_comment_texts<'n>(own: &mut OwnComments<'n>, comments: CommentsView<'n>) {
     own.texts
         .extend(comments.head.iter().map(|comment| comment.text.trim()));
-    own.texts.extend(comments.inline.as_deref().map(str::trim));
+    own.texts.extend(comments.inline.map(str::trim));
     own.texts
         .extend(comments.foot.iter().map(|comment| comment.trim()));
 }
@@ -3479,10 +3476,10 @@ fn may_end_in_block_scalar(node: &YamlNode) -> bool {
         // A node with other comments is still the one it was loaded as, and
         // a new item holds only what was put in it.
         let commented = matches!(
-            last.source_place.as_deref(),
+            last.source_place(),
             Some(SourcePlace::Retouched { .. } | SourcePlace::Added)
         );
-        if last.source_place.is_some() && !commented {
+        if last.source_place().is_some() && !commented {
             return true;
         }
         last = match &last.kind {
@@ -3693,7 +3690,7 @@ mod tests {
     /// The pair `key: value`, marked as one an edit added.
     fn added_pair(key: YamlNode, value: YamlNode) -> (YamlNode, YamlNode) {
         let mut key = key;
-        key.source_place = Some(Box::new(SourcePlace::Added));
+        key.set_source_place(Some(Box::new(SourcePlace::Added)));
         (key, value)
     }
 

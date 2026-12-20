@@ -91,7 +91,7 @@ fn upgrade_include_streams(source: &mut IncludeSource, parent: Schema, options: 
                     let DocumentLayout::Merged { shell, .. } = &mut document.layout else {
                         continue;
                     };
-                    if let Some(inner) = &mut shell.source {
+                    if let Some(inner) = shell.source_mut() {
                         upgrade_include_streams(inner, parent, options);
                     }
                 }
@@ -210,7 +210,7 @@ impl Stamper {
     /// them, in stream order.
     fn roots(&mut self, nodes: &mut [YamlNode]) {
         for root in nodes {
-            let mut empty_documents = root.empty_documents.take();
+            let mut empty_documents = root.take_empty_documents();
             if let Some(empty) = empty_documents.as_deref_mut() {
                 for document in &mut empty.before {
                     self.empty_document(document);
@@ -224,7 +224,7 @@ impl Stamper {
                     self.empty_document(document);
                 }
             }
-            root.empty_documents = empty_documents;
+            root.set_empty_documents(empty_documents);
         }
     }
 
@@ -235,9 +235,12 @@ impl Stamper {
 
         // A directive needs the `---` after it.
         let had_marker = root.explicit_start;
-        if self.directives(&mut root.directives) {
+        let mut directives = root.take_directives();
+        let stamped = self.directives(&mut directives);
+        root.set_directives(directives);
+        if stamped {
             root.explicit_start = true;
-            if let Some(text) = root.document_text.as_deref_mut() {
+            if let Some(text) = root.document_text_mut() {
                 stamp_document_text(text, had_marker);
             }
         }
@@ -516,7 +519,7 @@ pub fn mark_lenient_only_files_modified(
 fn for_each_included_stream(node: &mut YamlNode, visit: &mut impl FnMut(u32, &mut IncludedStream)) {
     // Recurses once per nesting level over attacker-controlled depth.
     crate::stack::guard(|| {
-        if let Some(source) = &mut node.source {
+        if let Some(source) = node.source_mut() {
             visit_source_streams(source, visit);
         }
 
@@ -561,7 +564,7 @@ fn visit_source_streams(
                     let DocumentLayout::Merged { shell, .. } = &mut document.layout else {
                         continue;
                     };
-                    if let Some(directive) = &mut shell.source {
+                    if let Some(directive) = shell.source_mut() {
                         visit_source_streams(directive, visit);
                     }
                 }
@@ -593,8 +596,7 @@ fn mark_include_boundaries(node: &mut YamlNode, files: &HashSet<u32>) {
     // Recurses once per nesting level over attacker-controlled depth.
     crate::stack::guard(|| {
         let target = node
-            .source
-            .as_ref()
+            .source()
             .and_then(|source| source.content_source().target_file());
         if target.is_some_and(|file_id| files.contains(&file_id)) {
             node.mark_modified();
@@ -626,9 +628,8 @@ fn mark_include_boundaries(node: &mut YamlNode, files: &HashSet<u32>) {
 /// A value that is an include boundary of its own is left alone. Marking it
 /// would rewrite the file it includes, which is not the lenient one.
 fn mark_directory_entries(node: &mut YamlNode, files: &HashSet<u32>) {
-    let YamlNode { source, kind, .. } = node;
+    let (source, kind) = node.source_and_kind_mut();
     let Some(directory) = source
-        .as_deref()
         .map(IncludeSource::content_source)
         .and_then(IncludeSource::directory)
     else {
@@ -655,7 +656,7 @@ fn mark_member_entries(
             // are the content of what the directive includes: one file, or a
             // directory of its own that attributes them further.
             let directive = match &document.layout {
-                DocumentLayout::Merged { shell, .. } => shell.source.as_deref(),
+                DocumentLayout::Merged { shell, .. } => shell.source(),
                 DocumentLayout::Whole | DocumentLayout::Removed => None,
             };
             let content_file = match directive.map(IncludeSource::content_source) {
@@ -682,14 +683,14 @@ fn mark_entries(kind: &mut YamlNodeKind, range: Range<usize>) {
         YamlNodeKind::Mapping(pairs) => {
             for (key, value) in pairs.get_mut(range).unwrap_or_default() {
                 key.mark_modified();
-                if value.source.is_none() {
+                if value.source().is_none() {
                     value.mark_modified();
                 }
             }
         }
         YamlNodeKind::Sequence(items) => {
             for item in items.get_mut(range).unwrap_or_default() {
-                if item.source.is_none() {
+                if item.source().is_none() {
                     item.mark_modified();
                 }
             }
@@ -704,7 +705,7 @@ fn mark_entries(kind: &mut YamlNodeKind, range: Range<usize>) {
 /// [`upgrade_include_streams`]); `options` is the schema the load's options
 /// select, which the parts of those files outside the tree read under.
 fn upgrade_node(node: &mut YamlNode, schema: Schema, options: Schema) {
-    if let Some(source) = &mut node.source {
+    if let Some(source) = node.source_mut() {
         upgrade_include_streams(source, schema, options);
     }
 
@@ -720,16 +721,18 @@ fn upgrade_value(node: &mut YamlNode, schema: Schema, options: Schema) {
         YamlNodeKind::Scalar(..) => node.unedited_text(),
         _ => None,
     };
+    // Read up front: the scalar's text is borrowed from the node below.
+    let own_tag = node.tag().cloned();
 
     match &mut node.kind {
         YamlNodeKind::Scalar(text, style) => {
             // An untagged quoted or block scalar is a string in both schemas.
             // An explicit tag types it whatever its style (`!!bool 'yes'` is
             // true under 1.1), so a tagged one is checked like a plain one.
-            if *style != ScalarStyle::Plain && node.tag.is_none() {
+            if *style != ScalarStyle::Plain && own_tag.is_none() {
                 return;
             }
-            let tag = node.tag.as_ref().map(NodeTag::resolved);
+            let tag = own_tag.as_ref().map(NodeTag::resolved);
             let v11 = schema.resolve(text, *style, tag);
             let v12 = Schema::Yaml12.resolve(text, *style, tag);
             if v11 == v12 {
@@ -745,7 +748,7 @@ fn upgrade_value(node: &mut YamlNode, schema: Schema, options: Schema) {
                 // `0o17` (the integer 15 under 1.2), stays that string only
                 // quoted. Left plain, the upgrade would change the value, and
                 // could make two different keys one.
-                None if node.tag.is_none() => {
+                None if own_tag.is_none() => {
                     *style = assigned_string_style(text, true, Schema::Yaml12);
                 }
                 // A core tag whose content does not fit it under 1.1 is that
@@ -754,17 +757,17 @@ fn upgrade_value(node: &mut YamlNode, schema: Schema, options: Schema) {
                 // and no spelling under `!!int` reads as that string there.
                 // `!!str` does, under both, whatever the scalar's style.
                 None => {
-                    node.tag = node.tag.as_ref().map(string_tag);
+                    node.set_tag(own_tag.as_ref().map(string_tag));
                     loaded_text = None;
                 }
             }
-            node.comments.modified = true;
+            node.modified = true;
             // The scalar holds another text than the source now, so it is
             // never as it was loaded again (see `restore_if_unedited`).
-            node.source_place = loaded_text.map(|mut text| {
+            node.set_source_place(loaded_text.map(|mut text| {
                 text.style = None;
                 Box::new(SourcePlace::Replacing(text))
-            });
+            }));
         }
         // Grow the native stack on demand: a collection recurses once per
         // nesting level over attacker-controlled depth. A scalar is a leaf and
@@ -901,7 +904,7 @@ mod tests {
         let mut nodes = vec![plain("yes")];
         upgrade_to_yaml_1_2(&mut nodes, crate::resolver::Schema::Yaml11);
         assert_eq!(text(&nodes[0]), "true");
-        assert!(nodes[0].comments.modified);
+        assert!(nodes[0].modified);
     }
 
     #[test]
@@ -916,7 +919,7 @@ mod tests {
         let mut nodes = vec![plain("hello")];
         upgrade_to_yaml_1_2(&mut nodes, crate::resolver::Schema::Yaml11);
         assert_eq!(text(&nodes[0]), "hello");
-        assert!(!nodes[0].comments.modified);
+        assert!(!nodes[0].modified);
     }
 
     #[test]
@@ -956,11 +959,11 @@ mod tests {
         let lenient = "command: [\n  'a'\n]\n";
         let mut nodes = vec![plain("x")];
         mark_lenient_only_files_modified(&mut nodes, lenient, &[]);
-        assert!(nodes[0].comments.modified);
+        assert!(nodes[0].modified);
 
         let valid = "command: [\n  'a'\n  ]\n";
         let mut nodes = vec![plain("x")];
         mark_lenient_only_files_modified(&mut nodes, valid, &[]);
-        assert!(!nodes[0].comments.modified);
+        assert!(!nodes[0].modified);
     }
 }

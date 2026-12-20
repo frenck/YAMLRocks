@@ -114,13 +114,13 @@ impl Walk<'_, '_> {
                             // comments are stored on the mapping itself.
                             let entry_before = if index == 0 {
                                 head_comment_text(
-                                    &node.comments,
+                                    node.comments(),
                                     head_scope_of_first_key(node, is_sequence_item),
                                 )
                             } else {
-                                head_comment_text(&key.comments, HeadScope::All)
+                                head_comment_text(key.comments(), HeadScope::All)
                             };
-                            let key_before = head_comment_text(&key.comments, HeadScope::All);
+                            let key_before = head_comment_text(key.comments(), HeadScope::All);
                             Ok((
                                 self.node(key, key_before, false, true)?,
                                 self.node(value, entry_before, false, false)?,
@@ -148,8 +148,8 @@ impl Walk<'_, '_> {
                     value,
                     style: node_style_name(node),
                     tag: node.written_tag().map(str::to_owned),
-                    anchor: node.anchor.clone(),
-                    comment: written_comments(node).inline.clone(),
+                    anchor: node.anchor().map(str::to_owned),
+                    comment: written_comments(node).inline.map(str::to_owned),
                     comment_before,
                     comment_after: (!written_comments(node).foot.is_empty())
                         .then(|| written_comments(node).foot.join("\n")),

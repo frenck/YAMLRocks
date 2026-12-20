@@ -215,8 +215,8 @@ fn joined_document_texts(input: &str) -> Option<String> {
 
     let mut joined = String::new();
     for root in &stream.roots {
-        let text = root.document_text.as_deref()?;
-        let empty = root.empty_documents.as_deref();
+        let text = root.document_text()?;
+        let empty = root.empty_documents();
         joined.push_str(&text.lead);
         for document in empty.map_or(&[][..], |empty| &empty.before) {
             joined.push_str(&document.text);

@@ -1265,7 +1265,7 @@ fn resolve(data: &Data<'_>, yaml_11: bool) -> Value<'static> {
         YamlNodeKind::Scalar(text, style) => (text.as_str(), *style),
         // An empty node under a tag resolves that tag against empty content,
         // as loading does: `key: !!str` is the empty string, not null.
-        YamlNodeKind::Null if node.tag.is_some() => ("", ScalarStyle::Plain),
+        YamlNodeKind::Null if node.tag().is_some() => ("", ScalarStyle::Plain),
         YamlNodeKind::Null | YamlNodeKind::Alias(_) => return Value::Null,
         YamlNodeKind::Sequence(_) => return Value::Sequence(Vec::new()),
         YamlNodeKind::Mapping(_) => return Value::Mapping(Vec::new()),

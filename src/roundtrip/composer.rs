@@ -140,7 +140,7 @@ impl<'input> Composition<'input> {
             .map(|(mut node, range)| {
                 // Each document stands alone here, with its own source to
                 // replay, so the text it holds as part of the stream goes.
-                node.document_text = None;
+                node.set_document_text(None);
                 (node, input[range[0]..range[1]].to_owned(), range[0])
             })
             .collect()
@@ -233,13 +233,13 @@ fn attach_document_texts(
     let last = extents.len() - 1;
     for (index, (node, extent)) in nodes.iter_mut().zip(extents).enumerate() {
         let bound = &bounds[index];
-        node.document_text = Some(Box::new(DocumentText {
+        node.set_document_text(Some(Box::new(DocumentText {
             lead: input[bound.start..extent.lead_end].to_owned(),
             lead_ends_document: index > 0 && extents[index - 1].explicit_end,
             own: input[extent.own_start..bound.end].to_owned(),
             own_end: bound.end,
             own_ends_document: index == last && extent.explicit_end,
-        }));
+        })));
     }
 }
 
@@ -973,7 +973,7 @@ fn attach_comments(
                 // to column 0 once the document is edited. A comment at the
                 // document's own indent stays on the outermost node.
                 let target = foot_target(&mut *last, comment.span.column);
-                target.comments.foot.push(comment.text.clone());
+                target.foot_comments_mut().push(comment.text.clone());
             }
         }
     }
@@ -1052,7 +1052,7 @@ fn mark_compact_nested_sequence(node: &mut YamlNode, dash_line: u32) {
         && node.style == NodeStyle::Block
         && node.span.line == dash_line
     {
-        node.comments.compact = true;
+        node.compact = true;
     }
 }
 
@@ -1066,10 +1066,10 @@ fn mark_dash_pad(node: &mut YamlNode, dash_span: Span) {
     if inline
         && node.span.line == dash_span.line
         && node.span.column > dash_span.column
-        && node.anchor.is_none()
-        && node.tag.is_none()
+        && node.anchor().is_none()
+        && node.tag().is_none()
     {
-        node.comments.value_pad = node.span.column - dash_span.column - 1;
+        node.value_pad = node.span.column - dash_span.column - 1;
     }
 }
 
@@ -1170,25 +1170,26 @@ fn attach_comment_above(
     intro: Intro,
     context: &CommentContext<'_>,
 ) {
-    if node.comments.inline.is_none() && on_introducer_line(intro, comment, context) {
-        node.comments.inline = Some(comment.text.clone());
+    if node.comments().inline.is_none() && on_introducer_line(intro, comment, context) {
+        node.set_inline_comment(Some(comment.text.clone()));
         // Alignment padding: the blanks in front of the `#`, which follow the
         // `:`/`-` however far the key's end is from its `:` (`a :`). An anchor
         // or tag is emitted in that gap (`key: &a # note`), and its own padding
         // is not kept; those fall back to a single space, as the `value_pad`
         // rule does.
-        if node.anchor.is_none() && node.tag.is_none() {
-            node.comments.inline_spaces = blanks_before(comment, context.input);
+        if node.anchor().is_none() && node.tag().is_none() {
+            node.set_inline_spaces(blanks_before(comment, context.input));
         }
-        node.comments.inline_before_value = true;
+        node.inline_before_value = true;
         return;
     }
 
     // A standalone line above the node. One reaching here *after* the
     // introducer's own comment was claimed was written below it.
-    node.comments.head.push(HeadComment {
+    let below_introducer = node.inline_before_value;
+    node.head_comments_mut().push(HeadComment {
         text: comment.text.as_str().into(),
-        below_introducer: node.comments.inline_before_value,
+        below_introducer,
     });
 }
 
@@ -1243,7 +1244,7 @@ fn visit_for_comments_inner(
         _ => line,
     };
     if let Some(prev) = state.prev_line {
-        node.comments.blank_before = blanks_between(context.blank_lines, prev, block_start);
+        node.blank_before = blanks_between(context.blank_lines, prev, block_start);
     }
 
     // The comments above this node's own line: the one written on the line that
@@ -1276,13 +1277,13 @@ fn visit_for_comments_inner(
                 let scalar_key = matches!(&key.kind, YamlNodeKind::Scalar(..));
                 if scalar_key
                     && key_end_line == val.span.line
-                    && val.anchor.is_none()
-                    && val.tag.is_none()
+                    && val.anchor().is_none()
+                    && val.tag().is_none()
                 {
                     if let Some(pad) =
                         pad_after_colon(context.input, key.end_offset, val.span.offset)
                     {
-                        val.comments.value_pad = pad;
+                        val.value_pad = pad;
                     }
                 }
                 // An explicit key (`? key`) carries its `:` on a line of its own,
@@ -1317,7 +1318,7 @@ fn visit_for_comments_inner(
     // (its text is folded/chomped), so use the line span of its verbatim source
     // instead; this also covers the trailing blank lines that source includes,
     // so the next node's `blank_before` does not re-count them.
-    match &node.comments.raw {
+    match node.comments().raw {
         Some(raw) => state.bump(line + count_line_breaks(raw)),
         None => state.bump(end.0),
     }
@@ -1343,22 +1344,22 @@ fn visit_for_comments_inner(
                 // padding is the blanks right in front of the `#`.
                 let (end_line, end_col) = end;
                 let empty = matches!(node.kind, YamlNodeKind::Null);
-                if empty && node.comments.inline.is_some() {
+                if empty && node.comments().inline.is_some() {
                     // The introducer's own comment already trails this entry
                     // (`key: # note`, then `!t # this one` below it). An empty
                     // value is written on the introducer's line, so this one
                     // goes on the line below.
-                    node.comments.head.push(HeadComment {
+                    node.head_comments_mut().push(HeadComment {
                         text: comment.text.as_str().into(),
                         below_introducer: true,
                     });
                 } else {
                     if empty {
-                        node.comments.inline_spaces = blanks_before(comment, context.input);
+                        node.set_inline_spaces(blanks_before(comment, context.input));
                     } else if end_line == comment.span.line && comment.span.column > end_col {
-                        node.comments.inline_spaces = comment.span.column - end_col;
+                        node.set_inline_spaces(comment.span.column - end_col);
                     }
-                    node.comments.inline = Some(comment.text.clone());
+                    node.set_inline_comment(Some(comment.text.clone()));
                 }
                 state.cursor += 1;
             }
@@ -1433,7 +1434,7 @@ fn blanks_before(comment: &Comment, input: &str) -> u32 {
 /// Whether `node` is an empty node without properties: an empty entry
 /// (`key:`, `-`) with nothing written for it but, perhaps, a comment.
 fn is_bare_empty(node: &YamlNode) -> bool {
-    matches!(node.kind, YamlNodeKind::Null) && node.tag.is_none() && node.anchor.is_none()
+    matches!(node.kind, YamlNodeKind::Null) && node.tag().is_none() && node.anchor().is_none()
 }
 
 /// The byte offset at which each source line begins, for turning a byte offset
@@ -1646,10 +1647,10 @@ impl<'input> ComposeState<'input> {
         }
 
         let before = self.finish_empty_run(run, start);
-        node.empty_documents = Some(Box::new(EmptyDocuments {
+        node.set_empty_documents(Some(Box::new(EmptyDocuments {
             before,
             after: Vec::new(),
-        }));
+        })));
     }
 
     /// Hand the run of empty documents that ends the stream to the last root.
@@ -1664,9 +1665,7 @@ impl<'input> ComposeState<'input> {
         let run = self.finish_empty_run(run, self.input.len());
         match documents.last_mut() {
             Some(last) => {
-                last.empty_documents
-                    .get_or_insert_with(Default::default)
-                    .after = run;
+                last.empty_documents_or_default().after = run;
             }
             None => self.rootless_empty_documents = run,
         }
@@ -1854,10 +1853,10 @@ impl<'input> ComposeState<'input> {
         if let Some(name) = &anchor {
             self.anchors_seen.insert(name.clone());
         }
-        node.anchor = anchor;
-        node.tag = tag.map(|tag| NodeTag::resolving(tag, &self.tag_handles));
+        node.set_anchor(anchor);
+        node.set_tag(tag.map(|tag| NodeTag::resolving(tag, &self.tag_handles)));
         // The data rules measure the node with its tag, so record it after.
-        if let (Some(name), Some(data)) = (&node.anchor, &mut self.data) {
+        if let (Some(name), Some(data)) = (node.anchor(), &mut self.data) {
             data.define_anchor(name, node);
         }
 
@@ -1869,7 +1868,7 @@ impl<'input> ComposeState<'input> {
         if let YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) = &node.kind {
             let followed = source_end < self.input.len();
             let raw = without_next_line_indent(&self.input[start..source_end], followed);
-            node.comments.raw = Some(raw.to_owned());
+            node.set_raw(Some(raw.to_owned()));
             self.set_end(node, start + raw.len());
             return;
         }
@@ -1884,11 +1883,12 @@ impl<'input> ComposeState<'input> {
             ScalarStyle::Plain | ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted,
         ) = &node.kind
         {
-            node.comments.raw = self
-                .input
-                .get(start..source_end)
-                .filter(|raw| raw.contains(['\n', '\r']))
-                .map(str::to_owned);
+            node.set_raw(
+                self.input
+                    .get(start..source_end)
+                    .filter(|raw| raw.contains(['\n', '\r']))
+                    .map(str::to_owned),
+            );
         }
     }
 }
@@ -2108,7 +2108,7 @@ impl<'input> Composer<'input> {
                 Some(mut node) => {
                     // Record the `---` so the marker is preserved on re-emission.
                     node.explicit_start = true;
-                    node.directives = directive_texts.into_boxed_slice();
+                    node.set_directives(directive_texts.into_boxed_slice());
                     self.state.push_document_extent(
                         &documents,
                         &empty_run,
@@ -2125,7 +2125,7 @@ impl<'input> Composer<'input> {
                     // (a null one) when the caller counts documents.
                     let mut node = YamlNode::new(YamlNodeKind::Null, marker_span);
                     node.explicit_start = true;
-                    node.directives = directive_texts.into_boxed_slice();
+                    node.set_directives(directive_texts.into_boxed_slice());
                     self.state.push_document_extent(
                         &documents,
                         &empty_run,
@@ -2506,7 +2506,7 @@ mod tests {
     use crate::encode::NullStyle;
     use crate::parser::ParseOptions;
     use crate::resolver::Schema;
-    use crate::roundtrip::ast::{Comments, NodeStyle, YamlNode, YamlNodeKind};
+    use crate::roundtrip::ast::{Comments, NodeStyle, NodeTag, YamlNode, YamlNodeKind};
     use crate::roundtrip::emit::emit_stream_with;
     use crate::scanner::ScalarStyle;
 
@@ -2965,9 +2965,9 @@ mod tests {
         let (k, v) = &pairs[0];
         // A leading comment before the first key is preserved in head position
         // (on the document root or the key itself, depending on attachment).
-        let head_seen = r.comments.head.iter().chain(&k.comments.head);
+        let head_seen = r.comments().head.iter().chain(k.comments().head);
         assert!(head_seen.into_iter().any(|c| c.text.contains("leading")));
-        assert_eq!(v.comments.inline.as_deref(), Some("trailing"));
+        assert_eq!(v.comments().inline, Some("trailing"));
     }
 
     #[test]
@@ -2978,9 +2978,9 @@ mod tests {
         // hand it to the first child.
         let r = root("key: # note\n  a: 1\n");
         let v = get(&r, "key");
-        assert_eq!(v.comments.inline.as_deref(), Some("note"));
-        assert!(v.comments.inline_before_value);
-        assert!(v.comments.head.is_empty());
+        assert_eq!(v.comments().inline, Some("note"));
+        assert!(v.inline_before_value);
+        assert!(v.comments().head.is_empty());
     }
 
     #[test]
@@ -2989,8 +2989,8 @@ mod tests {
         let YamlNodeKind::Sequence(items) = &r.kind else {
             panic!("expected a sequence");
         };
-        assert_eq!(items[0].comments.inline.as_deref(), Some("note"));
-        assert!(items[0].comments.inline_before_value);
+        assert_eq!(items[0].comments().inline, Some("note"));
+        assert!(items[0].inline_before_value);
     }
 
     #[test]
@@ -2999,21 +2999,21 @@ mod tests {
         // still belongs above the value it precedes.
         let r = root("key:\n  # note\n  a: 1\n");
         let v = get(&r, "key");
-        assert!(v.comments.inline.is_none());
-        assert_eq!(v.comments.head[0].text.as_ref(), "note");
+        assert!(v.comments().inline.is_none());
+        assert_eq!(v.comments().head[0].text.as_ref(), "note");
     }
 
     #[test]
     fn captures_anchor_and_alias() {
         let r = root("base: &a 1\nuse: *a\n");
-        assert_eq!(get(&r, "base").anchor.as_deref(), Some("a"));
+        assert_eq!(get(&r, "base").anchor(), Some("a"));
         assert!(matches!(&get(&r, "use").kind, YamlNodeKind::Alias(name) if name == "a"));
     }
 
     #[test]
     fn captures_tags() {
         let r = root("v: !mytag 5\n");
-        assert_eq!(get(&r, "v").tag.as_deref(), Some("!mytag"));
+        assert_eq!(get(&r, "v").tag().map(NodeTag::written), Some("!mytag"));
     }
 
     #[test]
@@ -3054,8 +3054,7 @@ mod tests {
                 .collect()
         }
 
-        node.empty_documents
-            .as_deref()
+        node.empty_documents()
             .map_or_else(Default::default, |empty| {
                 (texts(&empty.before), texts(&empty.after))
             })
@@ -3065,7 +3064,7 @@ mod tests {
     fn empty_documents_ride_on_the_next_root() {
         let nodes = compose("a: 1\n---\n# one\n---\n# two\n---\nb: 2\n").unwrap();
         assert_eq!(nodes.len(), 2);
-        assert!(nodes[0].empty_documents.is_none());
+        assert!(nodes[0].empty_documents().is_none());
         assert_eq!(
             empty_texts(&nodes[1]),
             (vec!["---\n# one\n", "---\n# two\n"], vec![])
@@ -3076,7 +3075,7 @@ mod tests {
     fn empty_documents_ending_the_stream_ride_on_the_last_root() {
         let nodes = compose("a: 1\n--- # note\n...\n").unwrap();
         assert_eq!(empty_texts(&nodes[0]), (vec![], vec!["--- # note\n...\n"]));
-        let after = &nodes[0].empty_documents.as_deref().unwrap().after[0];
+        let after = &nodes[0].empty_documents().unwrap().after[0];
         assert!(after.explicit_end);
         assert!(!after.has_directives);
     }
@@ -3089,9 +3088,9 @@ mod tests {
             empty_texts(&nodes[0]),
             (vec!["# head\n%YAML 1.2\n---\n"], vec![])
         );
-        assert!(nodes[0].empty_documents.as_deref().unwrap().before[0].has_directives);
+        assert!(nodes[0].empty_documents().unwrap().before[0].has_directives);
         assert!(nodes[0].leading_bom);
-        assert!(nodes[0].directives.is_empty());
+        assert!(nodes[0].directives().is_empty());
     }
 
     #[test]
@@ -3099,8 +3098,8 @@ mod tests {
         let nodes = compose("---\n# above\n---\na: 1\n--- # below\n").unwrap();
         assert_eq!(nodes.len(), 1);
         let a = get(&nodes[0], "a");
-        assert!(nodes[0].comments.head.is_empty() && a.comments.head.is_empty());
-        assert!(nodes[0].comments.foot.is_empty() && a.comments.foot.is_empty());
+        assert!(nodes[0].comments().head.is_empty() && a.comments().head.is_empty());
+        assert!(nodes[0].comments().foot.is_empty() && a.comments().foot.is_empty());
     }
 
     #[test]
@@ -3135,9 +3134,9 @@ mod tests {
         let nodes =
             compose("# a\n---\n# x\n---\nk: 1 # b\n---\n# y\n...\n# z\nm: 2 # c\n").unwrap();
         assert_eq!(nodes.len(), 2);
-        assert_eq!(nodes[0].comments.head.len(), 0);
-        assert_eq!(get(&nodes[0], "k").comments.inline.as_deref(), Some("b"));
-        assert_eq!(get(&nodes[1], "m").comments.inline.as_deref(), Some("c"));
+        assert_eq!(nodes[0].comments().head.len(), 0);
+        assert_eq!(get(&nodes[0], "k").comments().inline, Some("b"));
+        assert_eq!(get(&nodes[1], "m").comments().inline, Some("c"));
         let texts = empty_texts(&nodes[1]).0;
         assert_eq!(texts, vec!["---\n# y\n...\n# z\n"]);
     }
@@ -3470,7 +3469,7 @@ mod tests {
                 while let YamlNodeKind::Mapping(pairs) = &node.kind {
                     node = &pairs[0].1;
                 }
-                node.comments.inline_spaces
+                node.comments().inline_spaces
             })
             .unwrap()
             .join()
@@ -3520,10 +3519,10 @@ mod tests {
             at(node.end_line, node.end_column, node.end_offset)
         );
 
-        if let Some(anchor) = &node.anchor {
+        if let Some(anchor) = node.anchor() {
             line.push_str(&format!(" &{anchor}"));
         }
-        if let Some(tag) = &node.tag {
+        if let Some(tag) = node.tag() {
             line.push_str(&format!(" {tag:?}"));
         }
         if matches!(
@@ -3535,14 +3534,17 @@ mod tests {
         if node.explicit_key {
             line.push_str(" explicit-key");
         }
-        let comments = format!("{:?}", node.comments);
+        let comments = format!("{:?}", node.to_comments());
         if comments != format!("{:?}", Comments::default()) {
             line.push_str(&format!(" {comments}"));
         }
         if depth == 0 {
             line.push_str(&format!(
                 " | start {} directives {:?} bom {} {:?}",
-                node.explicit_start, node.directives, node.leading_bom, node.empty_documents
+                node.explicit_start,
+                node.directives(),
+                node.leading_bom,
+                node.empty_documents()
             ));
         }
         lines.push(line);
@@ -3799,7 +3801,7 @@ emits "\u{feff}x:\n  é: 1\n  [a]: b\n""#,
     fn joined_texts(nodes: &[YamlNode]) -> Option<String> {
         let mut joined = String::new();
         for node in nodes {
-            let text = node.document_text.as_deref()?;
+            let text = node.document_text()?;
             let (before, after) = empty_texts(node);
             joined.push_str(&text.lead);
             joined.extend(before);
@@ -3840,8 +3842,8 @@ emits "\u{feff}x:\n  é: 1\n  [a]: b\n""#,
         // A comment above a `---` belongs to the document after it, in the
         // tree, so it opens that document's text too.
         let nodes = compose("a: 1\n# c\n...\n---\nb: 1\n").unwrap();
-        let first = nodes[0].document_text.as_deref().unwrap();
-        let second = nodes[1].document_text.as_deref().unwrap();
+        let first = nodes[0].document_text().unwrap();
+        let second = nodes[1].document_text().unwrap();
         assert_eq!(first.own, "a: 1\n");
         assert_eq!(second.lead, "# c\n...\n");
         assert!(second.lead_ends_document);
@@ -3854,7 +3856,7 @@ emits "\u{feff}x:\n  é: 1\n  [a]: b\n""#,
         // line, but the tree gives it to the second document. No split can
         // hold it once, so neither document keeps a text.
         let nodes = compose("a: [\n  1\n  ] # c\n---\nb: 1\n").unwrap();
-        assert!(nodes.iter().all(|node| node.document_text.is_none()));
+        assert!(nodes.iter().all(|node| node.document_text().is_none()));
     }
 
     #[test]
@@ -3864,7 +3866,7 @@ emits "\u{feff}x:\n  é: 1\n  [a]: b\n""#,
         for input in ["a: 1\r\n---\r\nb: 2\r\n", "a: 1\r---\rb: 2\r"] {
             let nodes = compose(input).unwrap();
             assert!(
-                nodes.iter().all(|node| node.document_text.is_some()),
+                nodes.iter().all(|node| node.document_text().is_some()),
                 "{input:?}"
             );
         }
@@ -3878,7 +3880,7 @@ emits "\u{feff}x:\n  é: 1\n  [a]: b\n""#,
         for input in ["a: 1\n---\nb: 2\r\n", "a: 1\r\n---\rb: 2\r\n"] {
             let nodes = compose(input).unwrap();
             assert!(
-                nodes.iter().all(|node| node.document_text.is_none()),
+                nodes.iter().all(|node| node.document_text().is_none()),
                 "{input:?}"
             );
         }

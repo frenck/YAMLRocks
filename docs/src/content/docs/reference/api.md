@@ -63,11 +63,12 @@ Empty input (or input that is only comments) returns `None`.
   [handling a missing environment variable](/guides/tags/#handling-a-missing-environment-variable).
 
 An argument that has nothing to do under the flags raises `TypeError` before
-the input is read, naming every such argument: `include_dir` without
-`OPT_INCLUDES` or `OPT_SECRETS`, `on_missing_secret` without `OPT_SECRETS`,
-`on_missing_env_var` without `OPT_ENV_VAR`, and `tags` or `tag_handler` with
-`OPT_ROUND_TRIP` (a round-trip document keeps tags as written). Passing `None`
-is the same as not passing the argument. See
+the input is read: `include_dir` without `OPT_INCLUDES` or `OPT_SECRETS`,
+`on_missing_secret` without `OPT_SECRETS`, `on_missing_env_var` without
+`OPT_ENV_VAR`, and `tags` or `tag_handler` with `OPT_ROUND_TRIP` (a round-trip
+document keeps tags as written). Arguments that miss their flag are checked
+first, and the message names every argument that broke the rule that failed.
+Passing `None` is the same as not passing the argument. See
 [arguments that need a flag](/reference/options/#arguments-that-need-a-flag).
 
 With `OPT_ROUND_TRIP` it returns a [`YAMLRocksDocument`](#yamlrocksdocument) instead of a plain

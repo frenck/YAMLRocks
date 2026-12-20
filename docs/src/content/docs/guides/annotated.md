@@ -146,8 +146,10 @@ what you assign without checking it.
 
 `YAMLRocksAnnotatedDict` and `YAMLRocksAnnotatedList` can be subclassed. A
 subclass keeps the positions and survives `copy`, `deepcopy`, and `pickle` as
-itself, attributes of its own included. A load still returns the library's own
-classes, never your subclass.
+itself, along with the attributes in its `__dict__`. Values in a subclass's own
+`__slots__` are not carried over; define `__reduce__` if you need them. A copy
+is rebuilt without calling `__init__` again. A load still returns the library's
+own classes, never your subclass.
 
 ```python
 import yamlrocks

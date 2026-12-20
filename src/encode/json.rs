@@ -84,7 +84,7 @@ fn write_float(out: &mut String, value: f64) {
     // 101 digits. The `.`/mantissa keeps it distinguishable from an integer, and
     // the special values are already handled above (so `.inf`/`.nan` never reach
     // here). The exponent form (`1.0e+16`) is valid JSON and parses back exactly.
-    out.push_str(&crate::emit_util::canonical_float(value));
+    crate::emit_util::push_canonical_float(out, value);
 }
 
 fn write_array(

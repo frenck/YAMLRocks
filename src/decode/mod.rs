@@ -364,7 +364,8 @@ impl Drop for Anchors<'_> {
 /// String scalars hold a [`Cow`] that borrows directly from the input on the
 /// fast path (single-line plain scalars) and is owned only when the scanner had
 /// to transform the text. Values built from Python objects (the `dumps` path)
-/// are always owned, i.e. `Value<'static>`.
+/// borrow their strings from the Python `str` objects, which an `ObjectArena`
+/// keeps alive.
 ///
 /// Two values are equal when they hold the same data: a [`Value::Shared`]
 /// node equals the node it shares.

@@ -295,3 +295,82 @@ def test_bytearray_and_memoryview_input_decode():
     assert yamlrocks.loads(bytearray(text.encode())) == expected
     assert yamlrocks.loads(memoryview(text.encode())) == expected
     assert yamlrocks.loads(bytearray(text.encode("utf-16"))) == expected
+
+
+# -- dumps borrows the text of str objects --------------------------------------
+
+
+# `dumps` reads each string's text straight out of its `str` object instead of
+# copying it, so those objects must stay alive until the output is written. Here
+# a `default` callback drops the only references to strings that were already
+# converted (and to its own earlier results), then churns the allocator so freed
+# memory is reused. Any string read after its object died comes out garbled.
+_DROPPED_STRINGS_SCRIPT = """
+    import yamlrocks
+
+    class Opaque:
+        pass
+
+    def fresh(prefix, i):
+        # Built at runtime so no constant or interned copy keeps it alive.
+        return "".join([prefix, str(i), "-é✓"])
+
+    # The callback runs last, after both containers were converted.
+    items = [fresh("item", i) for i in range(500)]
+    mapping = {fresh("key", i): fresh("value", i) for i in range(500)}
+    mapping["items"] = items
+    mapping["last"] = Opaque()
+    expected = {key: value for key, value in mapping.items() if key != "last"}
+    expected = {**expected, "items": list(items), "last": {"result0-é✓": ["result1-é✓"]}}
+
+    def default(obj):
+        items.clear()
+        mapping.clear()
+        churn = [fresh("churn", i) * 3 for i in range(20000)]
+        del churn
+        return {fresh("result", 0): [fresh("result", 1)]}
+
+    assert yamlrocks.loads(yamlrocks.dumps(mapping, default=default)) == expected
+    print("OK")
+"""
+
+
+def test_strings_a_default_callback_drops_still_dump_intact():
+    """Strings whose last reference a default callback drops mid-dump still emit intact."""
+    _assert_ok(_run_script(_DROPPED_STRINGS_SCRIPT))
+
+
+# The emitter writes the output with the GIL released, reading the borrowed
+# string text. Another thread replaces every string in the list meanwhile, so
+# the list's references are gone while the text is still being read. Every
+# output must still hold whole strings from a single consistent snapshot.
+_STRINGS_REPLACED_DURING_EMIT_SCRIPT = """
+    import threading, yamlrocks
+
+    data = ["".join(["start", str(i), "-é"]) for i in range(2000)]
+    stop = threading.Event()
+
+    def replace():
+        n = 0
+        while not stop.is_set():
+            n += 1
+            for i in range(len(data)):
+                data[i] = "".join(["gen", str(n), "-", str(i), "-ü"])
+
+    replacer = threading.Thread(target=replace)
+    replacer.start()
+    try:
+        for _ in range(300):
+            for text in yamlrocks.loads(yamlrocks.dumps(data)):
+                head, _, tail = text.rpartition("-")
+                assert tail in ("é", "ü") and head[:3] in ("sta", "gen"), text
+    finally:
+        stop.set()
+        replacer.join()
+    print("OK")
+"""
+
+
+def test_strings_replaced_by_another_thread_during_emit_stay_intact():
+    """Strings another thread replaces while dumps emits are still written whole."""
+    _assert_ok(_run_script(_STRINGS_REPLACED_DURING_EMIT_SCRIPT, timeout=120))

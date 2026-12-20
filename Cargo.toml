@@ -38,6 +38,10 @@ pyo3 = { version = "0.30", features = ["extension-module", "py-clone"] }
 # schema pattern cannot be turned into a ReDoS against the validator.
 regex = "1"
 smallvec = "1"
+# Holds the Python objects a `dumps` value tree borrows its strings from: handles
+# stay put while the arena grows, so the tree can borrow from earlier ones while
+# later ones are added. Tiny and dependency-free.
+typed-arena = "2"
 # Grows the native stack on demand so recursive descent over deeply nested input
 # cannot overflow a small thread stack (musl/threadpool deployments) and abort the
 # interpreter; the depth cap still bounds total work. See `stack::guard`.

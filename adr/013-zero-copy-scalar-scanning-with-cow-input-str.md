@@ -18,6 +18,11 @@ from input to the final `PyString` with no intermediate Rust allocation. Quoted
 and block scalars (which always transform) stay `Cow::Owned`. `dumps` builds
 owned values, i.e. `Value<'static>`.
 
+_Update (2026-12-20):_ `dumps` now borrows too. Its tree holds
+`Cow::Borrowed` text that points into each Python `str` (and `bytes`) object,
+kept alive by an arena of object handles that outlives the tree; copying every
+string was most of the allocations a `dumps` made.
+
 **Rationale**:
 
 - The win lands on the dominant scalar kind without changing the delicate

@@ -16,6 +16,8 @@
 
 pub mod json;
 
+use smallvec::SmallVec;
+
 use crate::decode::Value;
 use crate::resolver::{ScalarKind, Schema};
 use crate::scanner::ScalarStyle;
@@ -129,6 +131,9 @@ struct Emitter<'a> {
     /// valid implicit key, so all width-driven line breaking (scalar folding and
     /// flow-separator breaks) is suppressed for the whole key subtree.
     emitting_key: bool,
+    /// Scratch space for spelling one float, reused so emitting a float does
+    /// not allocate.
+    float_text: String,
 }
 
 impl<'a> Emitter<'a> {
@@ -141,6 +146,7 @@ impl<'a> Emitter<'a> {
             buf: Vec::with_capacity(1024),
             options,
             emitting_key: false,
+            float_text: String::new(),
         }
     }
 
@@ -468,8 +474,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_float(&mut self, value: f64) {
-        self.buf
-            .extend_from_slice(crate::emit_util::canonical_float(value).as_bytes());
+        self.float_text.clear();
+        crate::emit_util::push_canonical_float(&mut self.float_text, value);
+        self.buf.extend_from_slice(self.float_text.as_bytes());
     }
 
     fn emit_string_inline(&mut self, value: &str, in_flow: bool) {
@@ -596,11 +603,14 @@ impl<'a> Emitter<'a> {
     // -- Helpers --
 
     /// Return the pairs in emission order, sorted by key when requested.
+    ///
+    /// The refs live inline for a typical small mapping, so emitting one does
+    /// not allocate.
     fn order_pairs<'p, 'v>(
         &self,
         pairs: &'p [(Value<'v>, Value<'v>)],
-    ) -> Vec<&'p (Value<'v>, Value<'v>)> {
-        let mut refs: Vec<&(Value<'v>, Value<'v>)> = pairs.iter().collect();
+    ) -> SmallVec<[&'p (Value<'v>, Value<'v>); 8]> {
+        let mut refs: SmallVec<[&(Value<'v>, Value<'v>); 8]> = pairs.iter().collect();
         if self.options.sort_keys {
             refs.sort_by(|(a, _), (b, _)| compare_keys(a, b));
         }

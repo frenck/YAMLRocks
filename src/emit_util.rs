@@ -3,56 +3,64 @@
 //! scalar quoting and float spelling have a single definition and cannot drift
 //! between the two paths.
 
+use std::fmt::Write as _;
+
 /// Render a float the way YAML expects: `.inf`/`-.inf`/`.nan` for the special
 /// values, and a trailing `.0` for whole numbers so the result reparses as a
 /// float rather than an integer.
 pub(crate) fn canonical_float(f: f64) -> String {
-    if f.is_infinite() {
-        if f.is_sign_positive() {
-            ".inf".to_owned()
-        } else {
-            "-.inf".to_owned()
-        }
-    } else if f.is_nan() {
-        ".nan".to_owned()
-    } else {
-        // Match Python's `repr`/PyYAML: scientific notation for very large or very
-        // small magnitudes (decimal exponent < -4 or >= 16), plain decimal
-        // otherwise. Rust's `{}` never uses exponents (so `1e308` would expand to
-        // 309 digits) and `{:e}` always does; pick per magnitude.
-        let exp = scientific_exponent(f);
-        if !(-4..16).contains(&exp) {
-            // `{:e}` yields the shortest mantissa (e.g. `6.022e23`, `1e308`). Give
-            // it a decimal point and a signed, zero-padded exponent so it reads
-            // back as a float in every parser (PyYAML 1.1 needs the dot).
-            let sci = format!("{f:e}");
-            let (mantissa, exp_str) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
-            let mantissa = if mantissa.contains('.') {
-                mantissa.to_owned()
-            } else {
-                format!("{mantissa}.0")
-            };
-            let exp: i32 = exp_str.parse().unwrap_or(0);
-            let sign = if exp < 0 { '-' } else { '+' };
-            format!("{mantissa}e{sign}{:02}", exp.abs())
-        } else {
-            let s = format!("{f}");
-            if s.contains('.') {
-                s
-            } else {
-                format!("{s}.0")
-            }
-        }
-    }
+    let mut out = String::new();
+    push_canonical_float(&mut out, f);
+    out
 }
 
-/// The base-10 exponent of `f`'s shortest representation (the exponent `{:e}`
-/// would print), used to choose between decimal and scientific notation.
-fn scientific_exponent(f: f64) -> i32 {
-    let sci = format!("{f:e}");
-    sci.split_once('e')
-        .and_then(|(_, e)| e.parse().ok())
-        .unwrap_or(0)
+/// Append the [`canonical_float`] spelling of `f` to `out`. The text is built
+/// in place, so a caller that reuses one buffer formats floats without
+/// allocating.
+pub(crate) fn push_canonical_float(out: &mut String, f: f64) {
+    if f.is_infinite() {
+        out.push_str(if f.is_sign_positive() {
+            ".inf"
+        } else {
+            "-.inf"
+        });
+        return;
+    }
+    if f.is_nan() {
+        out.push_str(".nan");
+        return;
+    }
+
+    // Match Python's `repr`/PyYAML: scientific notation for very large or very
+    // small magnitudes (decimal exponent < -4 or >= 16), plain decimal
+    // otherwise. Rust's `{}` never uses exponents (so `1e308` would expand to
+    // 309 digits) and `{:e}` always does; pick per magnitude. `{:e}` yields the
+    // shortest mantissa (`6.022e23`, `1e308`) and the exponent that decides.
+    let start = out.len();
+    let _ = write!(out, "{f:e}");
+    let sci = &out[start..];
+    let (mantissa_len, exp) = match sci.split_once('e') {
+        Some((mantissa, exp)) => (mantissa.len(), exp.parse::<i32>().unwrap_or(0)),
+        None => (sci.len(), 0),
+    };
+
+    if (-4..16).contains(&exp) {
+        out.truncate(start);
+        let _ = write!(out, "{f}");
+        if !out[start..].contains('.') {
+            out.push_str(".0");
+        }
+        return;
+    }
+
+    // Give the mantissa a decimal point and a signed, zero-padded exponent so
+    // it reads back as a float in every parser (PyYAML 1.1 needs the dot).
+    out.truncate(start + mantissa_len);
+    if !out[start..].contains('.') {
+        out.push_str(".0");
+    }
+    let sign = if exp < 0 { '-' } else { '+' };
+    let _ = write!(out, "e{sign}{:02}", exp.abs());
 }
 
 /// The body of a single-quoted scalar (no surrounding quotes), doubling any `'`.
@@ -355,8 +363,8 @@ pub(crate) fn push_folded(buf: &mut Vec<u8>, content: &str, cont_indent: usize, 
 #[cfg(test)]
 mod tests {
     use super::{
-        block_scalar_capable, canonical_float, push_block_scalar, push_double_quoted,
-        push_single_quoted,
+        block_scalar_capable, canonical_float, push_block_scalar, push_canonical_float,
+        push_double_quoted, push_single_quoted,
     };
 
     /// Write `value` as a mapping value's block scalar (parent at column 0,
@@ -498,6 +506,22 @@ mod tests {
         // The thresholds: 1e15 stays decimal, 1e16 switches to scientific.
         assert_eq!(canonical_float(1e15), "1000000000000000.0");
         assert_eq!(canonical_float(1e16), "1.0e+16");
+    }
+
+    #[test]
+    fn push_canonical_float_reads_only_its_own_text() {
+        // The spelling is built after whatever the buffer already holds. A dot
+        // or an `e` in that earlier text must not count as the float's own, or
+        // `3.0` would lose its `.0` and `1e20` would take the wrong exponent.
+        let mut out = String::from("a.b e9: ");
+        push_canonical_float(&mut out, 3.0);
+        assert_eq!(out, "a.b e9: 3.0");
+        out.push_str(", ");
+        push_canonical_float(&mut out, 1e20);
+        assert_eq!(out, "a.b e9: 3.0, 1.0e+20");
+        out.push_str(", ");
+        push_canonical_float(&mut out, -2.5e-7);
+        assert_eq!(out, "a.b e9: 3.0, 1.0e+20, -2.5e-07");
     }
 
     #[test]

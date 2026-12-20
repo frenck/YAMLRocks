@@ -76,10 +76,8 @@ How many times faster YAMLRocks is at serializing each payload:
 | deep    |   ~17x faster |      ~75x faster | ~163x faster |  ~8x faster |
 
 yamlium emits comparatively quickly, so its dump gap is the smallest of the four,
-but YAMLRocks still leads on every shape. The margin narrows as individual strings
-grow very long (where yamlium serializes straight from the original Python `str`
-objects and YAMLRocks copies each string once more), yet YAMLRocks stays ahead
-even for an array of 500 long plain strings.
+but YAMLRocks still leads on every shape, including an array of 500 long plain
+strings.
 
 ## Includes (Home Assistant-style split config)
 

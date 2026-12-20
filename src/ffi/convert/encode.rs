@@ -3,6 +3,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple, PyType,
 };
+use typed_arena::Arena;
 
 use crate::decode::Value;
 use crate::ffi::errors;
@@ -11,14 +12,63 @@ use crate::typeref;
 
 use super::EncodeCtx;
 
-/// Extract a Python `str` as an owned UTF-8 `String`, rejecting unpaired
-/// surrogates rather than silently replacing them with U+FFFD. PyO3's `Display`
-/// (`to_string`) is lossy; `to_str` is strict. This keeps any data loss visible,
-/// matching the strict `bytes` branch and the decode side, so a `str` carrying a
-/// lone surrogate (from `surrogateescape`/`surrogatepass`) errors instead of
-/// emitting mojibake that no longer round-trips.
-fn pystring_to_string(s: &Bound<'_, PyString>) -> PyResult<String> {
-    s.to_str().map(str::to_owned).map_err(|_| {
+/// Strong references to every Python object a [`Value`] tree built by
+/// [`python_to_value`] reads from, held until the tree is gone.
+///
+/// The tree borrows the text of each `str` (and `bytes`) straight out of its
+/// Python object instead of copying it, so the object has to outlive the tree.
+/// The borrow checker enforces that by tying the tree's lifetime to `&self`.
+/// Every object below the root lands here before it is converted, the entries
+/// of a list or dict as a snapshot taken before any entry is converted, so a
+/// callback that mutates or frees the container mid-walk cannot pull an object
+/// out from under the tree.
+///
+/// Arenas rather than a `Vec` per container: one handle store grows in place
+/// while earlier handles stay where they are (and stay borrowed), and the
+/// snapshots of thousands of small containers share a few large allocations.
+pub(crate) struct ObjectArena<'py> {
+    objects: Arena<Bound<'py, PyAny>>,
+    entries: Arena<(Bound<'py, PyAny>, Bound<'py, PyAny>)>,
+}
+
+impl<'py> ObjectArena<'py> {
+    /// An empty arena.
+    pub(crate) fn new() -> Self {
+        Self {
+            objects: Arena::new(),
+            entries: Arena::new(),
+        }
+    }
+
+    /// Keep `obj` alive for the arena's lifetime.
+    fn keep(&self, obj: Bound<'py, PyAny>) -> &Bound<'py, PyAny> {
+        self.objects.alloc(obj)
+    }
+
+    /// Snapshot the elements of a list.
+    fn list(&self, list: &Bound<'py, PyList>) -> &[Bound<'py, PyAny>] {
+        self.objects.alloc_extend(list.iter())
+    }
+
+    /// Snapshot the entries of a dict.
+    fn dict(&self, dict: &Bound<'py, PyDict>) -> &[(Bound<'py, PyAny>, Bound<'py, PyAny>)] {
+        self.entries.alloc_extend(dict.iter())
+    }
+}
+
+/// Borrow a Python `str` as UTF-8, rejecting unpaired surrogates rather than
+/// silently replacing them with U+FFFD. PyO3's `Display` (`to_string`) is lossy;
+/// `to_str` is strict. This keeps any data loss visible, matching the strict
+/// `bytes` branch and the decode side, so a `str` carrying a lone surrogate
+/// (from `surrogateescape`/`surrogatepass`) errors instead of emitting mojibake
+/// that no longer round-trips.
+///
+/// The text is the UTF-8 form CPython caches inside the object (for an ASCII
+/// string, its own storage). A `str` is immutable and the cache, once made, is
+/// never replaced or freed before the object is, also on a free-threaded build,
+/// so the borrow is valid for as long as `s` is.
+fn pystring_to_str<'a>(s: &'a Bound<'_, PyString>) -> PyResult<&'a str> {
+    s.to_str().map_err(|_| {
         errors::encode_error(
             "cannot serialize a str containing unpaired surrogates; convert it to \
              valid Unicode (or recover the original bytes and handle them \
@@ -35,22 +85,28 @@ fn pystring_to_string(s: &Bound<'_, PyString>) -> PyResult<String> {
 /// decoder's `MAX_DEPTH` and is far beyond any real document's nesting.
 const MAX_ENCODE_DEPTH: u32 = 1000;
 
-pub fn python_to_value(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
+/// Convert a Python object into a [`Value`] tree for the encoders.
+///
+/// Strings in the tree borrow from the Python objects, which `arena` keeps
+/// alive: the tree cannot outlive `obj` or `arena`.
+pub fn python_to_value<'a, 'py>(
+    py: Python<'py>,
+    obj: &'a Bound<'py, PyAny>,
+    arena: &'a ObjectArena<'py>,
     ctx: EncodeCtx<'_>,
-) -> PyResult<Value<'static>> {
+) -> PyResult<Value<'a>> {
     // Grow the native stack on demand so a deeply nested object (bounded by
     // `MAX_ENCODE_DEPTH`) cannot overflow a small thread stack while building the
     // value tree; the recursion re-enters here per level. See [`crate::stack`].
-    crate::stack::guard(|| python_to_value_inner(py, obj, ctx))
+    crate::stack::guard(|| python_to_value_inner(py, obj, arena, ctx))
 }
 
-fn python_to_value_inner(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
+fn python_to_value_inner<'a, 'py>(
+    py: Python<'py>,
+    obj: &'a Bound<'py, PyAny>,
+    arena: &'a ObjectArena<'py>,
     ctx: EncodeCtx<'_>,
-) -> PyResult<Value<'static>> {
+) -> PyResult<Value<'a>> {
     if ctx.depth >= MAX_ENCODE_DEPTH {
         return Err(errors::encode_error(
             "object is too deeply nested to serialize (possible self-reference)".to_string(),
@@ -72,7 +128,7 @@ fn python_to_value_inner(
     // identical; only the common case gets faster.
     if typeref::is_exact_str(obj) {
         return Ok(Value::String(
-            pystring_to_string(obj.cast::<PyString>()?)?.into(),
+            pystring_to_str(obj.cast::<PyString>()?)?.into(),
         ));
     }
     if typeref::is_exact_int(obj) {
@@ -85,10 +141,10 @@ fn python_to_value_inner(
         return Ok(Value::Bool(obj.cast::<PyBool>()?.is_true()));
     }
     if typeref::is_exact_list(obj) {
-        return Ok(Value::Sequence(list_to_values(py, obj, ctx)?));
+        return Ok(Value::Sequence(list_to_values(py, obj, arena, ctx)?));
     }
     if typeref::is_exact_dict(obj) {
-        return Ok(Value::Mapping(dict_to_pairs(py, obj, ctx)?));
+        return Ok(Value::Mapping(dict_to_pairs(py, obj, arena, ctx)?));
     }
 
     if let Ok(b) = obj.cast::<PyBool>() {
@@ -102,13 +158,13 @@ fn python_to_value_inner(
         return Ok(Value::Float(obj.extract()?));
     }
     if let Ok(s) = obj.cast::<PyString>() {
-        return Ok(Value::String(pystring_to_string(s)?.into()));
+        return Ok(Value::String(pystring_to_str(s)?.into()));
     }
     if let Ok(b) = obj.cast::<PyBytes>() {
         // Decode strictly: silently replacing invalid UTF-8 would corrupt
         // binary data on the way out. Reject it instead so the loss is visible.
         return match std::str::from_utf8(b.as_bytes()) {
-            Ok(s) => Ok(Value::String(s.to_owned().into())),
+            Ok(s) => Ok(Value::String(s.into())),
             Err(_) => Err(errors::encode_error(
                 "cannot serialize bytes that are not valid UTF-8; decode them \
                  yourself (e.g. base64) before dumping"
@@ -117,29 +173,33 @@ fn python_to_value_inner(
         };
     }
     if let Ok(list) = obj.cast::<PyList>() {
-        return Ok(Value::Sequence(seq_to_values(py, list.try_iter()?, ctx)?));
+        let items = seq_to_values(py, list.try_iter()?, arena, ctx)?;
+        return Ok(Value::Sequence(items));
     }
     if let Ok(tuple) = obj.cast::<PyTuple>() {
-        return Ok(Value::Sequence(seq_to_values(py, tuple.try_iter()?, ctx)?));
+        let items = seq_to_values(py, tuple.try_iter()?, arena, ctx)?;
+        return Ok(Value::Sequence(items));
     }
     if obj.cast::<PyDict>().is_ok() {
         // A dict subclass (OrderedDict, defaultdict, ...) reaches here; route it
         // through the same snapshotting helper as an exact dict so converting an
         // entry cannot free or resize the dict mid-walk (a use-after-free / a
         // `PyDict_Next` panic across the FFI boundary).
-        return Ok(Value::Mapping(dict_to_pairs(py, obj, ctx)?));
+        return Ok(Value::Mapping(dict_to_pairs(py, obj, arena, ctx)?));
     }
     if let Ok(set) = obj.cast::<PySet>() {
-        return Ok(Value::Sequence(seq_to_values(py, set.try_iter()?, ctx)?));
+        let items = seq_to_values(py, set.try_iter()?, arena, ctx)?;
+        return Ok(Value::Sequence(items));
     }
     if let Ok(set) = obj.cast::<PyFrozenSet>() {
-        return Ok(Value::Sequence(seq_to_values(py, set.try_iter()?, ctx)?));
+        let items = seq_to_values(py, set.try_iter()?, arena, ctx)?;
+        return Ok(Value::Sequence(items));
     }
 
     // A YAMLRocksTag emits a custom `!tag value`, the write-side inverse of
     // OPT_PASSTHROUGH_TAG. Its inner value is serialized with the normal rules.
     if let Ok(tag) = obj.cast::<YAMLRocksTag>() {
-        return tagged_to_value(py, tag, ctx);
+        return tagged_to_value(py, tag, arena, ctx);
     }
 
     // The `tags` registry maps an exact Python type to a callable returning a
@@ -148,20 +208,21 @@ fn python_to_value_inner(
     // rather than a plain mapping.
     if let Some(registry) = ctx.tags {
         if let Some(func) = registry.bind(py).get_item(obj.get_type())? {
-            let result = func.call1((obj,))?;
-            return tag_callback_result(py, &result, ctx);
+            let result = arena.keep(func.call1((obj,))?);
+            return tag_callback_result(py, result, arena, ctx);
         }
     }
 
-    if let Some(value) = special_type_to_value(py, obj, ctx)? {
+    if let Some(value) = special_type_to_value(py, obj, arena, ctx)? {
         return Ok(value);
     }
 
     if let Some(default_fn) = ctx.default {
-        let result = default_fn.call1(py, (obj,))?;
+        let result = arena.keep(default_fn.call1(py, (obj,))?.into_bound(py));
         return python_to_value(
             py,
-            result.bind(py),
+            result,
+            arena,
             EncodeCtx {
                 default: None,
                 ..ctx
@@ -185,33 +246,35 @@ pub(crate) fn validate_tag(tag: &str) -> PyResult<()> {
 
 /// Convert a [`YAMLRocksTag`] into a [`Value::Tagged`], serializing its inner
 /// value with the normal rules.
-fn tagged_to_value(
-    py: Python<'_>,
-    tag_obj: &Bound<'_, YAMLRocksTag>,
+fn tagged_to_value<'a, 'py>(
+    py: Python<'py>,
+    tag_obj: &Bound<'py, YAMLRocksTag>,
+    arena: &'a ObjectArena<'py>,
     ctx: EncodeCtx<'_>,
-) -> PyResult<Value<'static>> {
+) -> PyResult<Value<'a>> {
     let tagged = tag_obj.get();
     let (tag, value) = (tagged.tag.clone(), tagged.value.clone_ref(py));
     validate_tag(&tag)?;
-    let inner = python_to_value(py, value.bind(py), ctx)?;
+    let inner = python_to_value(py, arena.keep(value.into_bound(py)), arena, ctx)?;
     attach_tag(tag, inner)
 }
 
 /// Interpret a `tags` callback's return value, which may be a [`YAMLRocksTag`]
 /// or a `(tag, value)` tuple; both produce a [`Value::Tagged`].
-fn tag_callback_result(
-    py: Python<'_>,
-    result: &Bound<'_, PyAny>,
+fn tag_callback_result<'a, 'py>(
+    py: Python<'py>,
+    result: &Bound<'py, PyAny>,
+    arena: &'a ObjectArena<'py>,
     ctx: EncodeCtx<'_>,
-) -> PyResult<Value<'static>> {
+) -> PyResult<Value<'a>> {
     if let Ok(tag) = result.cast::<YAMLRocksTag>() {
-        return tagged_to_value(py, tag, ctx);
+        return tagged_to_value(py, tag, arena, ctx);
     }
     if let Ok(tuple) = result.cast::<PyTuple>() {
         if tuple.len() == 2 {
             let tag: String = tuple.get_item(0)?.extract()?;
             validate_tag(&tag)?;
-            let inner = python_to_value(py, &tuple.get_item(1)?, ctx)?;
+            let inner = python_to_value(py, arena.keep(tuple.get_item(1)?), arena, ctx)?;
             return attach_tag(tag, inner);
         }
     }
@@ -238,7 +301,7 @@ pub(crate) fn nested_tag_error() -> PyErr {
 /// already-tagged value (a nested `YAMLRocksTag`, or an inner value whose type
 /// serializes tagged) is rejected — the old double-tag output (`!a !b v`) was
 /// YAML that `loads` itself refuses. The represent path rejects the same shapes.
-fn attach_tag(tag: String, inner: Value<'static>) -> PyResult<Value<'static>> {
+fn attach_tag(tag: String, inner: Value<'_>) -> PyResult<Value<'_>> {
     if matches!(inner, Value::Tagged(..)) {
         crate::stack::drop_value_tree(inner);
         return Err(nested_tag_error());
@@ -268,14 +331,17 @@ fn int_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value<'static>> {
     }
 }
 
-fn seq_to_values<'py>(
+fn seq_to_values<'a, 'py>(
     py: Python<'py>,
     iter: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
+    arena: &'a ObjectArena<'py>,
     ctx: EncodeCtx<'_>,
-) -> PyResult<Vec<Value<'static>>> {
+) -> PyResult<Vec<Value<'a>>> {
+    // No presizing from `size_hint`: on a Python iterator that calls the
+    // object's `__length_hint__`, which is user code the walk never ran before.
     let mut items = Vec::new();
     for item in iter {
-        items.push(python_to_value(py, &item?, ctx)?);
+        items.push(python_to_value(py, arena.keep(item?), arena, ctx)?);
     }
     Ok(items)
 }
@@ -287,17 +353,20 @@ fn seq_to_values<'py>(
 /// `tags` registry, or the `getattr`/`call` probes for datetime/enum/dataclass/
 /// `__fspath__`/numpy types), which may mutate or free this very list. Walking
 /// its raw storage across that reentrancy would read a shifted or freed slot, a
-/// use-after-free. Materializing owned references up front makes the walk immune.
-fn list_to_values(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
+/// use-after-free. Materializing owned references up front makes the walk immune,
+/// and keeping them in `arena` lets the converted strings borrow from them.
+fn list_to_values<'a, 'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    arena: &'a ObjectArena<'py>,
     ctx: EncodeCtx<'_>,
-) -> PyResult<Vec<Value<'static>>> {
-    let snapshot: Vec<Bound<'_, PyAny>> = obj.cast::<PyList>()?.iter().collect();
-    snapshot
-        .iter()
-        .map(|item| python_to_value(py, item, ctx))
-        .collect()
+) -> PyResult<Vec<Value<'a>>> {
+    let snapshot = arena.list(obj.cast::<PyList>()?);
+    let mut items = Vec::with_capacity(snapshot.len());
+    for item in snapshot.iter() {
+        items.push(python_to_value(py, item, arena, ctx)?);
+    }
+    Ok(items)
 }
 
 /// Convert an exact `dict`, snapshotting its entries into owned handles first.
@@ -305,22 +374,19 @@ fn list_to_values(
 /// Like [`list_to_values`], converting an entry can run Python that mutates the
 /// dict mid-walk, which `PyDict_Next` explicitly forbids; the snapshot makes the
 /// conversion immune to that reentrancy.
-fn dict_to_pairs(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
+fn dict_to_pairs<'a, 'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    arena: &'a ObjectArena<'py>,
     ctx: EncodeCtx<'_>,
-) -> PyResult<Vec<(Value<'static>, Value<'static>)>> {
-    let snapshot: Vec<(Bound<'_, PyAny>, Bound<'_, PyAny>)> =
-        obj.cast::<PyDict>()?.iter().collect();
-    snapshot
-        .iter()
-        .map(|(key, val)| {
-            Ok((
-                python_to_value(py, key, ctx)?,
-                python_to_value(py, val, ctx)?,
-            ))
-        })
-        .collect()
+) -> PyResult<Vec<(Value<'a>, Value<'a>)>> {
+    let snapshot = arena.dict(obj.cast::<PyDict>()?);
+    let mut pairs = Vec::with_capacity(snapshot.len());
+    for (key, val) in snapshot.iter() {
+        let key = python_to_value(py, key, arena, ctx)?;
+        pairs.push((key, python_to_value(py, val, arena, ctx)?));
+    }
+    Ok(pairs)
 }
 
 /// Convert a `datetime`/`date`/`time` to an ISO 8601 string, applying the
@@ -396,11 +462,12 @@ fn split_iso_offset(s: &str) -> (&str, &str) {
 
 /// Handle the standard-library and numpy types, returning `None`
 /// when `obj` is not one of them (so the caller falls back to `default`).
-fn special_type_to_value(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
+fn special_type_to_value<'a, 'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    arena: &'a ObjectArena<'py>,
     ctx: EncodeCtx<'_>,
-) -> PyResult<Option<Value<'static>>> {
+) -> PyResult<Option<Value<'a>>> {
     // datetime / date / time → ISO 8601 string (honoring the datetime options),
     // unless datetimes are passed through to `default`.
     if let Some(value) = datetime_to_value(obj, ctx)? {
@@ -412,7 +479,8 @@ fn special_type_to_value(
 
     // Enum → its value (IntEnum/StrEnum are handled earlier as int/str).
     if is_enum(obj)? {
-        return Ok(Some(python_to_value(py, &obj.getattr("value")?, ctx)?));
+        let value = arena.keep(obj.getattr("value")?);
+        return Ok(Some(python_to_value(py, value, arena, ctx)?));
     }
 
     // Dataclass instance → mapping of its fields (unless passed through).
@@ -425,10 +493,10 @@ fn special_type_to_value(
         for key in fields.try_iter()? {
             let key = key?;
             let name: String = key.extract()?;
-            let value = obj.getattr(name.as_str())?;
+            let value = arena.keep(obj.getattr(name.as_str())?);
             pairs.push((
                 Value::String(name.into()),
-                python_to_value(py, &value, ctx)?,
+                python_to_value(py, value, arena, ctx)?,
             ));
         }
         return Ok(Some(Value::Mapping(pairs)));
@@ -436,7 +504,7 @@ fn special_type_to_value(
 
     // numpy arrays and scalars (opt-in).
     if ctx.serialize_numpy {
-        if let Some(value) = numpy_to_value(py, obj, ctx)? {
+        if let Some(value) = numpy_to_value(py, obj, arena, ctx)? {
             return Ok(Some(value));
         }
     }
@@ -560,13 +628,14 @@ static NUMPY_TYPES: PyOnceLock<Option<(Py<PyAny>, Py<PyAny>)>> = PyOnceLock::new
 /// Convert a numpy array (`tolist`) or scalar (`item`), but only for genuine
 /// numpy objects. Detection and decomposition live in [`numpy_child`], shared
 /// with the represent path, so both classify numpy objects identically.
-fn numpy_to_value(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
+fn numpy_to_value<'a, 'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    arena: &'a ObjectArena<'py>,
     ctx: EncodeCtx<'_>,
-) -> PyResult<Option<Value<'static>>> {
+) -> PyResult<Option<Value<'a>>> {
     match numpy_child(py, obj)? {
-        Some(child) => Ok(Some(python_to_value(py, &child, ctx)?)),
+        Some(child) => Ok(Some(python_to_value(py, arena.keep(child), arena, ctx)?)),
         None => Ok(None),
     }
 }

@@ -31,7 +31,7 @@ use pyo3::types::{
 use crate::decode::Value;
 use crate::ffi::convert::{
     bad_serializer_result, is_enum, nested_tag_error, numpy_child, python_to_value, validate_tag,
-    EncodeCtx,
+    EncodeCtx, ObjectArena,
 };
 use crate::ffi::options::DumpOptions;
 use crate::ffi::YAMLRocksTag;
@@ -443,6 +443,7 @@ pub(crate) fn represent_to_node(
         aliased: HashSet::new(),
         delegated: false,
         retained: Vec::new(),
+        arena: ObjectArena::new(),
     };
     let mut root = ctx
         .lower(obj, 0, false, false)
@@ -482,9 +483,12 @@ struct Lower<'py, 'r, 'c> {
     /// temporary from `default`/numpy could be freed and its address reused by a
     /// later temporary, which would then be misread as an alias to the first.
     retained: Vec<Py<PyAny>>,
+    /// Keeps alive what a scalar leaf's conversion through `python_to_value`
+    /// borrows from, while its value becomes a node.
+    arena: ObjectArena<'py>,
 }
 
-impl Lower<'_, '_, '_> {
+impl<'py> Lower<'py, '_, '_> {
     /// Lower one value. `in_flow` means the node lands inside a flow collection
     /// (block layout and block scalars are invalid there); `in_key` means it is
     /// a mapping key (emitted inline, so collections default to flow and block
@@ -637,7 +641,7 @@ impl Lower<'_, '_, '_> {
             || obj.is_instance_of::<PyString>()
             || obj.is_instance_of::<PyBytes>()
         {
-            let value = python_to_value(self.py, obj, self.encode)?;
+            let value = python_to_value(self.py, self.rebind(obj), &self.arena, self.encode)?;
             return Ok(self.value_to_node(value, in_flow || in_key));
         }
         if let Ok(dict) = obj.cast::<PyDict>() {
@@ -724,7 +728,7 @@ impl Lower<'_, '_, '_> {
             default: None,
             ..self.encode
         };
-        match python_to_value(self.py, obj, no_default) {
+        match python_to_value(self.py, self.rebind(obj), &self.arena, no_default) {
             Ok(value) => Ok(self.value_to_node(value, in_flow || in_key)),
             // Only an *unrecognized type* falls back to `default`, matching the
             // fast path; a genuine encode error (non-UTF-8 bytes, a lone
@@ -1015,6 +1019,12 @@ impl Lower<'_, '_, '_> {
             .collect();
         keyed.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
         keyed.into_iter().map(|(_, k, v)| (k, v)).collect()
+    }
+
+    /// `obj` as a handle of this lowering's own `'py`, which the arena
+    /// requires; a free reborrow, no new reference.
+    fn rebind<'a>(&self, obj: &'a Bound<'_, PyAny>) -> &'a Bound<'py, PyAny> {
+        obj.as_unbound().bind(self.py)
     }
 
     /// Bridge a fast-path [`Value`] (from the deferred scalar-leaf pipeline) into a

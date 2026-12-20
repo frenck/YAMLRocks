@@ -320,8 +320,14 @@ _DROPPED_STRINGS_SCRIPT = """
     mapping = {fresh("key", i): fresh("value", i) for i in range(500)}
     mapping["items"] = items
     mapping["last"] = Opaque()
-    expected = {key: value for key, value in mapping.items() if key != "last"}
-    expected = {**expected, "items": list(items), "last": {"result0-é✓": ["result1-é✓"]}}
+
+    def expected():
+        # Fresh strings: sharing the originals would keep them alive, and the
+        # point is that nothing but the dump does.
+        result = {fresh("key", i): fresh("value", i) for i in range(500)}
+        result["items"] = [fresh("item", i) for i in range(500)]
+        result["last"] = {"result0-é✓": ["result1-é✓"]}
+        return result
 
     def default(obj):
         items.clear()
@@ -330,7 +336,9 @@ _DROPPED_STRINGS_SCRIPT = """
         del churn
         return {fresh("result", 0): [fresh("result", 1)]}
 
-    assert yamlrocks.loads(yamlrocks.dumps(mapping, default=default)) == expected
+    dumped = yamlrocks.dumps(mapping, default=default)
+    assert not items and not mapping
+    assert yamlrocks.loads(dumped) == expected()
     print("OK")
 """
 
@@ -345,9 +353,10 @@ def test_strings_a_default_callback_drops_still_dump_intact():
 # the list's references are gone while the text is still being read. Every
 # output must still hold whole strings from a single consistent snapshot.
 _STRINGS_REPLACED_DURING_EMIT_SCRIPT = """
-    import threading, yamlrocks
+    import re, threading, yamlrocks
 
     data = ["".join(["start", str(i), "-é"]) for i in range(2000)]
+    whole = re.compile(r"start(\\d+)-é|gen[1-9]\\d*-(\\d+)-ü")
     stop = threading.Event()
 
     def replace():
@@ -361,9 +370,11 @@ _STRINGS_REPLACED_DURING_EMIT_SCRIPT = """
     replacer.start()
     try:
         for _ in range(300):
-            for text in yamlrocks.loads(yamlrocks.dumps(data)):
-                head, _, tail = text.rpartition("-")
-                assert tail in ("é", "ü") and head[:3] in ("sta", "gen"), text
+            loaded = yamlrocks.loads(yamlrocks.dumps(data))
+            assert len(loaded) == len(data)
+            for index, text in enumerate(loaded):
+                match = whole.fullmatch(text)
+                assert match and int(match[1] or match[2]) == index, (index, text)
     finally:
         stop.set()
         replacer.join()

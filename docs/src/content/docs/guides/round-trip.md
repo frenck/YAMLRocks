@@ -1202,7 +1202,9 @@ Round-trip mode keeps the parts of a document that carry human intent:
   document.
 - Blank lines and indentation
 - Anchors (`&name`), aliases (`*name`), and merge keys (`<<`)
-- Custom tags and `!include` directives (see [includes](/guides/includes/))
+- Custom tags and `!include` directives (see [includes](/guides/includes/)).
+  A custom tag stays as written, so a round-trip load takes no `tags` or
+  `tag_handler`: passing either raises `TypeError`.
 
 Editing a value keeps all of that alignment intact: only the value itself
 changes, and the spacing and comment on its line come along untouched.
@@ -1254,6 +1256,8 @@ after. A rewrite that changes a tag, or quotes a key past the length a key may
 have, rebuilds its document instead (see
 [the upgrade guide](/guides/yaml-11-vs-12/#the-upgrade-path)). This is the
 gentle way to ease a configuration off the old schema without a reformat.
+`OPT_UPGRADE_1_1` needs `OPT_ROUND_TRIP`: alone it raises, and for a plain 1.1
+read of Python values `OPT_YAML_1_1` is the flag.
 
 With `OPT_INCLUDES`, the content an `!include` brings into the tree follows the
 document that includes it: it is read, and so upgraded, under the schema that

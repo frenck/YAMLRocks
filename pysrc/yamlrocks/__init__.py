@@ -429,6 +429,11 @@ def _read_source(source: Any) -> tuple[bytes | str, str | None]:
         return handle.read(), os.path.dirname(os.path.abspath(path))
 
 
+def _given(**arguments: Any) -> list[str]:
+    """Return the names of the optional arguments a call gave, not ``None``."""
+    return [name for name, value in arguments.items() if value is not None]
+
+
 @contextlib.contextmanager
 def _origin(path: str | None) -> Generator[None]:
     """Tag any raised ``YAMLRocksError`` with the source file when it has none.
@@ -463,10 +468,21 @@ def load(
     and ``include_dir`` is not given, includes resolve relative to the file's
     own directory: the natural behavior for a split configuration.
     """
-    # An invalid `option` raises before the source is opened or read, with the
-    # same message `loads` would give. The checked int is what goes on, so an
-    # int-like is asked its value once.
-    option = _check_option(option, "loads")
+    # An invalid `option`, or an argument it leaves nothing to do, raises
+    # before the source is opened or read, with the same message `loads` would
+    # give. The checked int is what goes on, so an int-like is asked its value
+    # once.
+    option = _check_option(
+        option,
+        "loads",
+        _given(
+            include_dir=include_dir,
+            tags=tags,
+            tag_handler=tag_handler,
+            on_missing_secret=on_missing_secret,
+            on_missing_env_var=on_missing_env_var,
+        ),
+    )
 
     data, directory = _read_source(source)
     if include_dir is None and (option or 0) & OPT_INCLUDES and directory is not None:
@@ -503,10 +519,13 @@ def load_all(
     tags: dict[str, Callable[[Any], Any]] | None = None,
 ) -> list[Any]:
     """Parse every document into a list; OPT_ROUND_TRIP returns document objects."""
-    # An invalid `option` raises before the source is opened or read, with the
-    # same message `loads_all` would give. The checked int is what goes on, so
-    # an int-like is asked its value once.
-    option = _check_option(option, "loads_all")
+    # An invalid `option`, or an argument it leaves nothing to do, raises
+    # before the source is opened or read, with the same message `loads_all`
+    # would give. The checked int is what goes on, so an int-like is asked its
+    # value once.
+    option = _check_option(
+        option, "loads_all", _given(tags=tags, tag_handler=tag_handler)
+    )
 
     data, _ = _read_source(source)
     origin = None if hasattr(source, "read") else os.fspath(source)
@@ -597,7 +616,7 @@ def dump(
             obj.save()
             return
 
-        _check_option(option, "dumps")
+        _check_option(option, "dumps", ["represent"] if represent is not None else [])
         raise TypeError(
             "dump() requires a target unless given a YAMLRocksDocument from load()"
         )

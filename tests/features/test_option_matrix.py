@@ -128,6 +128,17 @@ CONFLICTS: dict[frozenset[str], str] = {
     frozenset({"NULL_AS_KEYWORD", "NULL_AS_TILDE"}): (
         "OPT_NULL_AS_KEYWORD and OPT_NULL_AS_TILDE are mutually exclusive"
     ),
+    frozenset({"INDENTLESS_SEQUENCES", "FLOW_STYLE"}): (
+        "OPT_INDENTLESS_SEQUENCES and OPT_FLOW_STYLE cannot be combined: flow "
+        "style writes no block sequences"
+    ),
+    **{
+        frozenset({"PASSTHROUGH_DATETIME", name}): (
+            f"OPT_PASSTHROUGH_DATETIME and OPT_{name} cannot be combined: the "
+            "default hook formats dates and times instead"
+        )
+        for name in ("OMIT_MICROSECONDS", "NAIVE_UTC", "UTC_Z")
+    },
 }
 
 # Modifiers, with the flag each one modifies. A modifier without it raises.
@@ -136,6 +147,11 @@ MODIFIERS: dict[str, str] = {
     "INCLUDE_DIR_RECURSIVE": "INCLUDES",
     "SECRET_NOT_FOUND_WARN": "SECRETS",
     "ENV_VAR_NOT_FOUND_WARN": "ENV_VAR",
+    "UPGRADE_1_1": "ROUND_TRIP",
+}
+# What the message of a modifier adds after the flag it needs, when anything.
+MODIFIER_HINTS: dict[str, str] = {
+    "UPGRADE_1_1": "for a plain 1.1 read, use OPT_YAML_1_1",
 }
 
 # Load flags about Python values, which a round-trip document has none of: it
@@ -322,11 +338,10 @@ def raising_combinations():
 
         for modifier, needed in MODIFIERS.items():
             if function in FLAGS[modifier]:
-                yield (
-                    function,
-                    frozenset({modifier}),
-                    f"OPT_{modifier} needs OPT_{needed}",
-                )
+                message = f"OPT_{modifier} needs OPT_{needed}"
+                if modifier in MODIFIER_HINTS:
+                    message += f": {MODIFIER_HINTS[modifier]}"
+                yield function, frozenset({modifier}), message
 
         if function not in READ:
             continue
@@ -364,10 +379,36 @@ def config_dir(tmp_path_factory):
         yield directory
 
 
+# The flags `include_dir` serves: `loads` refuses the argument without one.
+INCLUDE_DIR_FLAGS = yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS
+
+
+def include_dir_for(option, config_dir):
+    """`config_dir` when `option` sets a flag that looks there, else None.
+
+    An option that is no int, or one that answers `__index__` only once, gets
+    the directory unread: `loads` refuses that option before it looks at any
+    argument.
+    """
+    if option is None:
+        return None
+
+    if isinstance(option, IndexOnce):
+        return config_dir
+
+    try:
+        bits = operator.index(option)
+    except TypeError:
+        return config_dir
+
+    return config_dir if bits & INCLUDE_DIR_FLAGS else None
+
+
 def call(function, option, config_dir, *, document=DOCUMENT, second=None, value=VALUE):
     """Call `function` under `option` on the shared input, or the one given."""
     if function == LOADS:
-        return yamlrocks.loads(document, option=option, include_dir=config_dir)
+        include_dir = include_dir_for(option, config_dir)
+        return yamlrocks.loads(document, option=option, include_dir=include_dir)
 
     if function == LOADS_ALL:
         # Two documents, the same one twice unless told otherwise, so a flag
@@ -464,14 +505,24 @@ def load_data(function, option, config_dir, **inputs):
     return data(result)
 
 
+def same_reading(names):
+    """The flags of a load without ROUND_TRIP that reads as `names` do.
+
+    Upgrading reads as strict 1.1 does, and only a round-trip load upgrades.
+    """
+    if "UPGRADE_1_1" in names:
+        return names - {"UPGRADE_1_1"} | {"YAML_1_1"}
+    return names
+
+
 def assert_same_data_on_every_path(function, option, config_dir):
     """The plain, annotated and round-trip loads agree on the data under `option`."""
     names = names_in(option)
     # ANNOTATE_NUMBERS rides along with the annotated path it modifies.
     path_names = PATH_FLAGS | {"ANNOTATE_NUMBERS"}
     data_names = names - path_names - WRITE_STYLE_ON_LOAD
-    data_option = combine(data_names)
-    round_trip_option = combine(data_names - NOT_FOR_ROUND_TRIP)
+    data_option = combine(same_reading(data_names))
+    round_trip_names = data_names - NOT_FOR_ROUND_TRIP
 
     plain_data = load_data(function, data_option, config_dir)
     annotated_option = data_option | combine(
@@ -480,9 +531,10 @@ def assert_same_data_on_every_path(function, option, config_dir):
     assert load_data(function, annotated_option, config_dir) == plain_data
 
     round_trip_data = load_data(
-        function, round_trip_option | bit("ROUND_TRIP"), config_dir
+        function, combine(round_trip_names | {"ROUND_TRIP"}), config_dir
     )
-    assert round_trip_data == load_data(function, round_trip_option, config_dir)
+    plain_reading = combine(same_reading(round_trip_names))
+    assert round_trip_data == load_data(function, plain_reading, config_dir)
 
     # The call itself gives the data, and the shape, of the path it selects.
     expected = round_trip_data if "ROUND_TRIP" in names else plain_data
@@ -568,6 +620,7 @@ class Witness:
 WITNESSES: dict[str, Witness] = {
     "YAML_1_1_WARN": Witness(base=frozenset({"YAML_1_1"})),
     "ANNOTATE_NUMBERS": Witness(base=frozenset({"ANNOTATED"}), document=NUMBERS),
+    "UPGRADE_1_1": Witness(base=frozenset({"ROUND_TRIP"})),
     "INCLUDE_DIR_RECURSIVE": Witness(base=frozenset({"INCLUDES"})),
     "SECRET_NOT_FOUND_WARN": Witness(
         base=frozenset({"SECRETS"}),
@@ -768,8 +821,9 @@ def both(first, second, also):
 
 
 # The datetime flags combine on the same timestamp, so the pair pins the result.
-# PASSTHROUGH_DATETIME wins whatever the value: it hands every date, time and
-# datetime to `default` before the other three get to format it.
+# PASSTHROUGH_DATETIME next to any of the other three is a conflict instead:
+# it hands every date, time and datetime to `default` before they could format
+# it.
 DATETIME_INTERACTIONS = {
     frozenset({"NAIVE_UTC", "UTC_Z"}): both(
         "NAIVE_UTC", "UTC_Z", rb'naive"?:\s*"?2024-01-15T13:30:45\.123456Z'
@@ -782,11 +836,6 @@ DATETIME_INTERACTIONS = {
         "NAIVE_UTC",
         rb'naive"?:\s*"?2024-01-15T13:30:45\+00:00',
     ),
-    frozenset({"PASSTHROUGH_DATETIME", "OMIT_MICROSECONDS"}): wins(
-        "PASSTHROUGH_DATETIME"
-    ),
-    frozenset({"PASSTHROUGH_DATETIME", "NAIVE_UTC"}): wins("PASSTHROUGH_DATETIME"),
-    frozenset({"PASSTHROUGH_DATETIME", "UTC_Z"}): wins("PASSTHROUGH_DATETIME"),
 }
 
 # Writer pairs that interact, per function. Every other pair of writer flags
@@ -802,11 +851,12 @@ WRITER_INTERACTIONS: dict[tuple[str, frozenset[str]], Interaction] = {
         "SINGLE_QUOTES", "PYYAML_COMPAT", rb"stamp: '2024-01-15'"
     ),
     # Flow style has no block layout to indent, and always writes a null as
-    # `null`. Each "wins" holds for any value, and for any `width=` too, except
-    # the indent: it sets the continuation indent of a wrapped flow
-    # collection, which test_indent_sets_the_wrapped_flow_continuation pins.
+    # `null`. Both pairs stay allowed: the indent still sets the continuation
+    # indent of a wrapped flow collection (so its "wins" holds only unwrapped,
+    # and test_indent_sets_the_wrapped_flow_continuation pins the rest), and
+    # NULL_AS_KEYWORD names what flow style writes anyway. That one holds for
+    # any value and any `width=`.
     (DUMPS, frozenset({"FLOW_STYLE", "INDENT_4"})): wins("FLOW_STYLE"),
-    (DUMPS, frozenset({"FLOW_STYLE", "INDENTLESS_SEQUENCES"})): wins("FLOW_STYLE"),
     (DUMPS, frozenset({"FLOW_STYLE", "NULL_AS_KEYWORD"})): wins(
         "FLOW_STYLE", shows={"FLOW_STYLE", "NULL_AS_KEYWORD"}
     ),
@@ -991,13 +1041,9 @@ def annotated_numbers(document):
 
 
 def upgraded(document):
-    """Whether a round-trip document writes its 1.1 values as canonical 1.2.
-
-    A plain or annotated load has nothing written: there, upgrading reads as
-    strict 1.1 does, which the values check covers.
-    """
+    """Whether a round-trip document writes its 1.1 values as canonical 1.2."""
     if not isinstance(document.raw, yamlrocks.YAMLRocksDocument):
-        return True
+        return False
     return document.written.startswith(b"%YAML 1.2\n---\n") and all(
         line in document.written
         for line in (
@@ -1036,9 +1082,10 @@ LOAD_MARKERS: dict[str, LoadMarker] = {
     # strings, as the schema interaction cases pin. A document's own `%YAML`
     # directive winning over the flag is left to the version tests.
     "YAML_1_1": LoadMarker(has_values(letter=True, **ONE_ONE_VALUES)),
-    # Reads as strict 1.1, and a round-trip document writes canonical 1.2.
+    # Reads as strict 1.1, and the round-trip document writes canonical 1.2.
     "UPGRADE_1_1": LoadMarker(
-        all_of(has_values(letter=True, **ONE_ONE_VALUES), upgraded)
+        all_of(has_values(letter=True, **ONE_ONE_VALUES), upgraded),
+        needs=("ROUND_TRIP",),
     ),
     # PyYAML's variant: 1.1, but a bare `y` stays a string, and timestamps
     # resolve. Rejecting a multi-document stream in `loads` and accepting
@@ -1207,20 +1254,14 @@ def test_loads_all_error_flag_reaches_the_second_document(name, path, config_dir
 
 
 # Read pairs that interact: the flags whose marker shows, when that is not both.
-LOAD_INTERACTIONS: dict[frozenset[str], frozenset[str]] = {
-    # Upgrading reads with the schema the other flags pick: under PyYAML's
-    # variant of 1.1 a bare `y` stays a string.
-    frozenset({"UPGRADE_1_1", "PYYAML_COMPAT"}): frozenset({"PYYAML_COMPAT"}),
-}
+# Upgrading under PyYAML's variant of 1.1 interacts too, but takes a third
+# flag (ROUND_TRIP), so test_upgrade_under_pyyaml_compat_writes_its_reading
+# pins it.
+LOAD_INTERACTIONS: dict[frozenset[str], frozenset[str]] = {}
 # Read pairs where both markers show but cannot tell the flags apart, so
-# dropping one of them goes unseen by markers. On a plain load upgrading reads
-# as strict 1.1, and PyYAML's variant resolves timestamps by itself.
-OVERLAPPING_LOAD_PAIRS = frozenset(
-    {
-        frozenset({"YAML_1_1", "UPGRADE_1_1"}),
-        frozenset({"PYYAML_COMPAT", "TIMESTAMPS"}),
-    }
-)
+# dropping one of them goes unseen by markers. PyYAML's variant resolves
+# timestamps by itself.
+OVERLAPPING_LOAD_PAIRS = frozenset({frozenset({"PYYAML_COMPAT", "TIMESTAMPS"})})
 
 
 def test_load_interactions_name_acting_pairs():
@@ -1405,11 +1446,13 @@ def load_cases():
         yield label, names | {"TIMESTAMPS"}, TIMESTAMP_AND_LETTER, Expected(data=dated)
 
 
+# Upgrading takes a round-trip load, so its cases run on that path alone.
 LOAD_CASES = [
     (function, path, names, document, expected)
     for function in (LOADS, LOADS_ALL)
     for path in LOAD_PATHS
     for _, names, document, expected in load_cases()
+    if broken_rule(function, names | LOAD_PATHS[path]) is None
 ]
 
 
@@ -1451,7 +1494,7 @@ def test_schema_interaction_on_every_path(
         assert text in message, messages
 
     # The warnings read the same on every path, positions included.
-    assert messages == load(combine(names))[1]
+    assert messages == load(combine(same_reading(names)))[1]
 
 
 # -- The rules, one at a time -----------------------------------------------
@@ -2098,3 +2141,334 @@ def test_negative_option_too_long_for_decimal_is_reported_in_hex(function, confi
         sys.set_int_max_str_digits(limit)
 
     assert "must not be negative, got -0x1000" in str(raised.value)
+
+
+# -- The argument rules -----------------------------------------------------
+
+# The optional load arguments that serve a flag, with the flags each serves.
+# Given without any of them, `loads` raises a TypeError.
+ARGUMENT_NEEDS: dict[str, tuple[str, ...]] = {
+    "include_dir": ("INCLUDES", "SECRETS"),
+    "on_missing_secret": ("SECRETS",),
+    "on_missing_env_var": ("ENV_VAR",),
+}
+# The optional load arguments a round-trip load raises on, `loads` and
+# `loads_all` alike: the document keeps tags as written.
+NOT_FOR_ROUND_TRIP_ARGUMENTS = ("tags", "tag_handler")
+RT = yamlrocks.OPT_ROUND_TRIP
+
+ARGUMENT_VALUES = {
+    "include_dir": ".",
+    "on_missing_secret": print,
+    "on_missing_env_var": print,
+    # Empty, because an empty registry is given all the same.
+    "tags": {},
+    "tag_handler": lambda tag, value: value,
+}
+
+
+def needs_message(name):
+    """The exact message for argument `name` given to `loads` without its flags."""
+    flags = listed([f"OPT_{flag}" for flag in ARGUMENT_NEEDS[name]], "or")
+    return f"loads() does not take {name} without {flags}"
+
+
+def round_trip_message(function, names):
+    """The exact message for the arguments `names` given to `function` with OPT_ROUND_TRIP."""
+    return (
+        f"{function}() does not take {listed(names, 'or')} with OPT_ROUND_TRIP: a "
+        "round-trip document keeps tags as written"
+    )
+
+
+def given(*names):
+    """The keyword arguments `names`, each with a value that counts as given."""
+    return {name: ARGUMENT_VALUES[name] for name in names}
+
+
+@pytest.mark.parametrize("name", ARGUMENT_NEEDS)
+def test_argument_without_its_flag_raises(name):
+    """An argument that serves a flag raises when `loads` has none of its flags."""
+    message = f"^{re.escape(needs_message(name))}$"
+    with pytest.raises(TypeError, match=message):
+        yamlrocks.loads("a: 1\n", **given(name))
+
+
+ARGUMENT_WITH_FLAG = [
+    (name, flag) for name, flags in ARGUMENT_NEEDS.items() for flag in flags
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "flag"),
+    ARGUMENT_WITH_FLAG,
+    ids=[f"{name}:{flag}" for name, flag in ARGUMENT_WITH_FLAG],
+)
+def test_argument_with_its_flag_is_taken(name, flag, config_dir):
+    """An argument that serves a flag is taken next to any one of its flags."""
+    arguments = given(name)
+    if name == "include_dir":
+        arguments[name] = config_dir
+
+    assert yamlrocks.loads("a: 1\n", option=bit(flag), **arguments) == {"a": 1}
+
+
+def test_every_argument_without_its_flag_is_named():
+    """Several arguments without their flags raise once, naming each with what it needs."""
+    message = (
+        "loads() does not take include_dir, on_missing_secret or on_missing_env_var "
+        "without the flags they serve: include_dir needs OPT_INCLUDES or "
+        "OPT_SECRETS; on_missing_secret needs OPT_SECRETS; on_missing_env_var needs "
+        "OPT_ENV_VAR"
+    )
+    with pytest.raises(TypeError, match=f"^{re.escape(message)}$"):
+        yamlrocks.loads("a: 1\n", **given(*ARGUMENT_NEEDS))
+
+
+def test_argument_with_its_flag_is_not_named_next_to_one_without():
+    """Only the argument without its flag is named, not the ones next to theirs."""
+    message = f"^{re.escape(needs_message('on_missing_env_var'))}$"
+    with pytest.raises(TypeError, match=message):
+        yamlrocks.loads(
+            "a: 1\n", option=yamlrocks.OPT_SECRETS, **given(*ARGUMENT_NEEDS)
+        )
+
+
+ROUND_TRIP_ARGUMENT_CASES = [
+    (function, names)
+    for function in (LOADS, LOADS_ALL)
+    for names in (("tags",), ("tag_handler",), NOT_FOR_ROUND_TRIP_ARGUMENTS)
+]
+
+
+@pytest.mark.parametrize(
+    ("function", "names"),
+    ROUND_TRIP_ARGUMENT_CASES,
+    ids=[
+        f"{function}:{'|'.join(names)}" for function, names in ROUND_TRIP_ARGUMENT_CASES
+    ],
+)
+def test_tag_resolution_with_round_trip_raises(function, names):
+    """`tags` and `tag_handler` raise next to OPT_ROUND_TRIP, an empty registry too."""
+    message = f"^{re.escape(round_trip_message(function, names))}$"
+    with pytest.raises(TypeError, match=message):
+        getattr(yamlrocks, function)("a: 1\n", option=RT, **given(*names))
+
+
+@pytest.mark.parametrize("function", [LOADS, LOADS_ALL])
+def test_tag_resolution_without_round_trip_is_taken(function):
+    """`tags` and `tag_handler` are taken on a load that returns Python values."""
+    result = getattr(yamlrocks, function)(
+        "a: !up b\n",
+        tags={"!up": str.upper},
+        tag_handler=lambda tag, value: value,
+    )
+    assert result in ({"a": "B"}, [{"a": "B"}])
+
+
+@pytest.mark.parametrize(
+    "arguments", [{}, {"include_dir": None, "tags": None, "tag_handler": None}]
+)
+def test_argument_set_to_none_is_not_given(arguments):
+    """An argument passed as None counts as not given."""
+    assert yamlrocks.loads("a: 1\n", option=RT, **arguments).to_dict() == {"a": 1}
+
+
+def test_flag_rules_run_before_the_argument_rules():
+    """A flag that breaks a rule raises its option error, not the argument's TypeError."""
+    with pytest.raises(yamlrocks.YAMLRocksOptionError, match=r"^OPT_UPGRADE_1_1 needs"):
+        yamlrocks.loads("a: 1\n", option=yamlrocks.OPT_UPGRADE_1_1, include_dir=".")
+
+
+def test_arguments_without_their_flag_are_named_before_round_trip_ones():
+    """An argument without its flag is named before a tag argument next to round trip."""
+    with pytest.raises(TypeError, match=f"^{re.escape(needs_message('include_dir'))}$"):
+        yamlrocks.loads("a: 1\n", option=RT, **given("include_dir", "tags"))
+
+
+@pytest.mark.parametrize(
+    ("function", "option", "names"),
+    [
+        (LOADS, 0, ("include_dir",)),
+        (LOADS, RT, ("tags",)),
+        (LOADS_ALL, RT, ("tag_handler",)),
+    ],
+    ids=["loads:include_dir", "loads:tags", "loads_all:tag_handler"],
+)
+def test_arguments_are_checked_before_the_input(function, option, names):
+    """An argument the call cannot take raises before an input that would raise itself is looked at."""
+    entry = getattr(yamlrocks, function)
+    with pytest.raises(TypeError, match=" does not take "):
+        entry(BAD_INPUT[function], option=option, **given(*names))
+
+
+# The file and async wrappers, each with what they forward and the function
+# whose message they give.
+ARGUMENT_WRAPPERS = {
+    "load": (LOADS, lambda source, **arguments: yamlrocks.load(source, **arguments)),
+    "load_all": (
+        LOADS_ALL,
+        lambda source, **arguments: yamlrocks.load_all(source, **arguments),
+    ),
+    "async_load": (
+        LOADS,
+        lambda source, **arguments: asyncio.run(
+            yamlrocks.async_load(source, **arguments)
+        ),
+    ),
+    "async_load_all": (
+        LOADS_ALL,
+        lambda source, **arguments: asyncio.run(
+            yamlrocks.async_load_all(source, **arguments)
+        ),
+    ),
+    "async_loads": (
+        LOADS,
+        lambda source, **arguments: asyncio.run(
+            yamlrocks.async_loads(source.getvalue(), **arguments)
+        ),
+    ),
+    "async_loads_all": (
+        LOADS_ALL,
+        lambda source, **arguments: asyncio.run(
+            yamlrocks.async_loads_all(source.getvalue(), **arguments)
+        ),
+    ),
+}
+
+
+# The wrappers that read a file, and so must raise before opening one.
+FILE_WRAPPERS = frozenset({"load", "load_all", "async_load", "async_load_all"})
+
+
+@pytest.mark.parametrize("name", ARGUMENT_WRAPPERS)
+def test_wrappers_raise_on_tag_resolution_with_round_trip(name, tmp_path):
+    """Every load wrapper raises on `tags` next to OPT_ROUND_TRIP, as its function does, before reading."""
+    function, wrapper = ARGUMENT_WRAPPERS[name]
+    message = f"^{re.escape(round_trip_message(function, ['tags']))}$"
+    stream = io.BytesIO(b"a: 1\n")
+    with pytest.raises(TypeError, match=message):
+        wrapper(stream, option=RT, tags={})
+    assert stream.tell() == 0
+
+    if name in FILE_WRAPPERS:
+        with pytest.raises(TypeError, match=message):
+            wrapper(tmp_path / "missing.yaml", option=RT, tags={})
+
+
+LOAD_ONLY_WRAPPERS = {
+    name: wrapper
+    for name, (function, wrapper) in ARGUMENT_WRAPPERS.items()
+    if function == LOADS
+}
+
+
+@pytest.mark.parametrize(
+    "wrapper", LOAD_ONLY_WRAPPERS.values(), ids=LOAD_ONLY_WRAPPERS.keys()
+)
+def test_wrappers_raise_on_an_argument_without_its_flag(wrapper):
+    """Every `loads` wrapper raises on each argument without its flag, naming them all."""
+    message = (
+        "loads() does not take include_dir, on_missing_secret or on_missing_env_var "
+        "without the flags they serve"
+    )
+    stream = io.BytesIO(b"a: 1\n")
+    with pytest.raises(TypeError, match=f"^{re.escape(message)}"):
+        wrapper(stream, **given(*ARGUMENT_NEEDS))
+    assert stream.tell() == 0
+
+
+@pytest.mark.parametrize("name", ["load", "async_load"])
+def test_file_loader_raises_on_include_dir_before_opening(name, tmp_path):
+    """A file loader raises on `include_dir` without its flags before it opens the path."""
+    _, wrapper = ARGUMENT_WRAPPERS[name]
+    message = f"^{re.escape(needs_message('include_dir'))}$"
+    with pytest.raises(TypeError, match=message):
+        wrapper(tmp_path / "missing.yaml", include_dir=tmp_path)
+
+
+def test_load_fills_include_dir_only_for_includes(tmp_path):
+    """`load(path)` gives its own directory as include_dir only with OPT_INCLUDES, so no flag set raises."""
+    (tmp_path / "part.yaml").write_text("from: part\n")
+    path = tmp_path / "config.yaml"
+    path.write_text("part: !include part.yaml\n")
+
+    assert yamlrocks.load(path) == {"part": "part.yaml"}
+    assert yamlrocks.load(path, option=RT).to_dict() == {"part": "part.yaml"}
+    assert yamlrocks.load(path, option=yamlrocks.OPT_INCLUDES) == {
+        "part": {"from": "part"}
+    }
+
+
+def test_check_option_names_an_argument_it_knows():
+    """The wrappers' option check refuses an argument name it does not know."""
+    with pytest.raises(ValueError, match="unknown argument"):
+        yamlrocks._check_option(0, "loads", ["schema"])
+
+
+def _block_root(value):
+    """Ask for block style on the root mapping and on every sequence."""
+    if isinstance(value, list):
+        return yamlrocks.YAMLRocksSequence(value, flow=False)
+
+    if isinstance(value, dict) and "ports" in value:
+        return yamlrocks.YAMLRocksMapping(list(value.items()), flow=False)
+
+    return None
+
+
+def test_represent_lifts_the_indentless_and_flow_style_conflict():
+    """A descriptor's block sequence in a flow-style dump follows the indentless flag."""
+    data = {"ports": [80, 443], "labels": {"app": "web"}}
+    flow = yamlrocks.OPT_FLOW_STYLE
+    both = flow | yamlrocks.OPT_INDENTLESS_SEQUENCES
+
+    assert (
+        yamlrocks.dumps(data, option=flow, represent=_block_root)
+        == b"ports:\n  - 80\n  - 443\nlabels: {app: web}\n"
+    )
+    assert (
+        yamlrocks.dumps(data, option=both, represent=_block_root)
+        == b"ports:\n- 80\n- 443\nlabels: {app: web}\n"
+    )
+
+
+def test_the_indentless_and_flow_style_conflict_stays_without_represent():
+    """Without `represent` nothing can write a block sequence, so the pair raises."""
+    both = yamlrocks.OPT_FLOW_STYLE | yamlrocks.OPT_INDENTLESS_SEQUENCES
+    message = CONFLICTS[frozenset({"INDENTLESS_SEQUENCES", "FLOW_STYLE"})]
+
+    with pytest.raises(yamlrocks.YAMLRocksOptionError) as caught:
+        yamlrocks.dumps({"ports": [80]}, option=both)
+
+    assert str(caught.value) == message
+
+    # `represent=None` is the same as not passing it.
+    with pytest.raises(yamlrocks.YAMLRocksOptionError):
+        yamlrocks.dumps({"ports": [80]}, option=both, represent=None)
+
+
+def test_represent_lifts_no_other_conflict():
+    """Only the indentless pair is lifted: another conflict still raises with `represent`."""
+    option = (
+        yamlrocks.OPT_FLOW_STYLE
+        | yamlrocks.OPT_INDENTLESS_SEQUENCES
+        | yamlrocks.OPT_INDENT_2
+        | yamlrocks.OPT_INDENT_4
+    )
+
+    with pytest.raises(yamlrocks.YAMLRocksOptionError) as caught:
+        yamlrocks.dumps({"ports": [80]}, option=option, represent=_block_root)
+
+    assert str(caught.value) == CONFLICTS[frozenset({"INDENT_2", "INDENT_4"})]
+
+
+def test_dump_without_a_target_checks_the_pair_as_dumps_does():
+    """`dump` with no target judges the pair by whether `represent` was given."""
+    both = yamlrocks.OPT_FLOW_STYLE | yamlrocks.OPT_INDENTLESS_SEQUENCES
+
+    with pytest.raises(yamlrocks.YAMLRocksOptionError):
+        yamlrocks.dump({"ports": [80]}, option=both)
+
+    with pytest.raises(TypeError, match="requires a target"):
+        yamlrocks.dump({"ports": [80]}, option=both, represent=_block_root)

@@ -365,7 +365,9 @@ ROOTLESS_STREAMS_AND_BOM = [*ROOTLESS_STREAMS, b"\xef\xbb\xbf"]
 @pytest.mark.parametrize("option", [RT, INCLUDES], ids=["plain", "includes"])
 def test_stream_without_a_root_reemits_from_the_tree(source, option, include_dir):
     """A stream of only empty documents rendered from its tree is its source again."""
-    doc = yamlrocks.loads(source, option=option, include_dir=str(include_dir))
+    # Only the include load looks in a directory; the plain one refuses it.
+    directory = str(include_dir) if option == INCLUDES else None
+    doc = yamlrocks.loads(source, option=option, include_dir=directory)
 
     assert reemit.emit_from_tree(doc) == source
 

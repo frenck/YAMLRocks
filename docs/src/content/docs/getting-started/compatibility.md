@@ -26,8 +26,8 @@ behavior it needs for migration, legacy configuration, or domain-specific tags
 without weakening the default behavior for everyone else. A project can keep
 using PyYAML's practical behavior, even where it differs from strict YAML 1.1,
 by enabling `OPT_PYYAML_COMPAT`. Another project can choose strict YAML 1.1 with
-`OPT_YAML_1_1`, or read legacy 1.1 spellings while writing canonical 1.2 with
-`OPT_UPGRADE_1_1`.
+`OPT_YAML_1_1`, or read legacy 1.1 spellings in a round-trip document while
+writing canonical 1.2 with `OPT_UPGRADE_1_1`.
 
 In other words: YAMLRocks is opinionated by default, but configurable on purpose.
 See the [options reference](/reference/options/) for the full flag surface.
@@ -83,8 +83,8 @@ For a gradual migration, combine compatibility reading with the upgrade path:
 
 - use `OPT_YAML_1_1_WARN` to discover values that behave differently between
   schemas;
-- use `OPT_UPGRADE_1_1` when you want to accept old spellings while writing back
-  canonical YAML 1.2;
+- use `OPT_UPGRADE_1_1` with `OPT_ROUND_TRIP` when you want to accept old
+  spellings while writing back canonical YAML 1.2;
 - use `OPT_PYYAML_COMPAT` when the project is migrating from PyYAML behavior, not
   strict YAML 1.1 behavior.
 

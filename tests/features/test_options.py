@@ -399,7 +399,10 @@ def test_yaml_11_warn_fires_on_upgrade(caplog):
     against the original 1.1 spelling before the upgrade rewrites it."""
     with caplog.at_level("WARNING", logger="yamlrocks"):
         yamlrocks.loads(
-            b"a: yes\n", option=yamlrocks.OPT_UPGRADE_1_1 | yamlrocks.OPT_YAML_1_1_WARN
+            b"a: yes\n",
+            option=yamlrocks.OPT_ROUND_TRIP
+            | yamlrocks.OPT_UPGRADE_1_1
+            | yamlrocks.OPT_YAML_1_1_WARN,
         )
     assert any("'yes'" in r.message for r in caplog.records)
 

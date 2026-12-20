@@ -461,8 +461,8 @@ class Path:
 
     ``function`` and ``adds`` say which load the path makes and the flags it
     adds to the option set. A path whose load the option rules reject (a
-    round-trip load under OPT_REJECT_COMPLEX_KEYS, say) has no reading of that
-    option set and is not compared either.
+    round-trip load under OPT_REJECT_COMPLEX_KEYS, or with ``tags=``, say) has
+    no reading of that option set and is not compared either.
     """
 
     produce: Callable[[LoadCall, References], Any]
@@ -471,10 +471,12 @@ class Path:
     adds: int = 0
 
     def takes(self, option_set: OptionSet) -> bool:
-        """Whether the option rules accept this path's load under ``option_set``."""
+        """Whether the option rules accept this path's load under ``option_set``, arguments included."""
         try:
-            yamlrocks._check_option(option_set.option | self.adds, self.function)
-        except yamlrocks.YAMLRocksOptionError:
+            yamlrocks._check_option(
+                option_set.option | self.adds, self.function, list(option_set.kwargs)
+            )
+        except (yamlrocks.YAMLRocksOptionError, TypeError):
             return False
         return True
 
@@ -789,26 +791,17 @@ SUITE_CASES = _valid_suite_cases()
 # found by this net. D11 and D12 are not data differences, so they have no test.
 # D1, D2, D3, D5, D6, D7 and D9 are fixed, and their tests below guard the
 # fixes. D8 is how a schema is meant to read names and dates, and has a test too.
-# D16, and D14 for OPT_PASSTHROUGH_TAG, are gone because a round-trip load now
-# rejects those flags up front; their tests below guard that.
+# D14 and D16 are gone because a round-trip load now rejects OPT_PASSTHROUGH_TAG,
+# OPT_REJECT_COMPLEX_KEYS, tags= and tag_handler= up front; their tests below
+# guard that.
 DISAGREEMENTS: dict[str, str] = {
     "D4": "loads copies an alias, the other paths share one object",
     "D10": "by design: keys compare by source before handlers, so a fold is no repeat",
     "D13": "a secret that secrets.yaml defines through a merge key is not found",
-    "D14": "the round-trip document ignores custom tag resolution: tags= and tag_handler=",
     "D15": "a round-trip load drops the empty documents of a stream",
 }
 
 ALL_OPTIONS = tuple(OPTION_SETS)
-TAG_RESOLUTION_OPTIONS = ("tags_registry", "tag_handler")
-ROUND_TRIP_DOCUMENT_PATHS = (
-    "round_trip.to_dict",
-    "round_trip_all.to_dict",
-    "round_trip.node.value",
-    "round_trip[i]",
-)
-VIEW_PATHS = ("view[key]", "view.items()", "view.unwrap()")
-ROUND_TRIP_PATHS = (*ROUND_TRIP_DOCUMENT_PATHS, *VIEW_PATHS, "walk()")
 
 
 @dataclass(frozen=True)
@@ -844,47 +837,7 @@ _SUITE_ONLY_EMPTY_DOCUMENTS = (
     "suite:MUS6/05",
     "suite:MUS6/06",
 )
-# Valid suite cases with a custom tag the catch-all handler or the
-# passthrough option resolves (the handler leaves tagged collections alone).
-_SUITE_CUSTOM_TAGS = (
-    "suite:52DL",
-    "suite:5TYM",
-    "suite:6CK3",
-    "suite:6WLZ",
-    "suite:7FWL",
-    "suite:8MK2",
-    "suite:9WXW",
-    "suite:C4HZ",
-    "suite:CC74",
-    "suite:CUP7",
-    "suite:M5C3",
-    "suite:P76L",
-    "suite:S4JQ",
-    "suite:UGM3",
-    "suite:UKK6/02",
-    "suite:Z67P",
-    "suite:Z9M4",
-)
-_CURATED_CUSTOM_TAGS = (
-    "curated:merge_tagged_source",
-    "curated:tag_core_handle_redefined",
-    "curated:tagged_collections",
-    "curated:tagged_empty",
-    "curated:tagged_inside_complex_key",
-    "curated:tagged_keys",
-    "curated:tagged_scalars",
-)
-
 KNOWN_DISAGREEMENTS: list[Known] = [
-    # Round-trip reads skip tag resolution as a whole, which on the tagged merge
-    # source also means they merge through a tag that loads keeps under '<<'
-    # (the passthrough object does not merge).
-    Known(
-        "D14",
-        ROUND_TRIP_PATHS,
-        _CURATED_CUSTOM_TAGS + _SUITE_CUSTOM_TAGS,
-        TAG_RESOLUTION_OPTIONS,
-    ),
     Known(
         "D15",
         ("round_trip.to_dict", "round_trip.node.value", "round_trip[i]", "walk()"),
@@ -1164,6 +1117,8 @@ AST_LOAD_FLAGS = {
     "secrets": yamlrocks.OPT_SECRETS,
     "env_var": yamlrocks.OPT_ENV_VAR,
 }
+# The AST paths that look in ``include_dir``; ``loads`` refuses it on the others.
+INCLUDE_DIR_PATHS = frozenset({"includes", "secrets"})
 
 
 def _ast_load(
@@ -1171,7 +1126,9 @@ def _ast_load(
 ) -> Any:
     """Load through one of the AST paths that take ``loads``'s keyword arguments."""
     option |= AST_LOAD_FLAGS[path_name]
-    return yamlrocks.loads(source, option=option, include_dir=tmp_path, **kwargs)
+    if path_name in INCLUDE_DIR_PATHS:
+        kwargs["include_dir"] = tmp_path
+    return yamlrocks.loads(source, option=option, **kwargs)
 
 
 @pytest.mark.parametrize("path_name", ["includes", "secrets", "env_var"])
@@ -1337,26 +1294,21 @@ def test_d9_duplicate_check_flags_big_float_and_int_keys(extra: int) -> None:
         yamlrocks.loads(BIG_FLOAT_AND_INT_KEYS, option=option)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=f"D14: {DISAGREEMENTS['D14']} (may be kept by design)",
-)
+@pytest.mark.parametrize("load", [yamlrocks.loads, yamlrocks.loads_all])
 @pytest.mark.parametrize(
-    ("option", "kwargs"),
-    [
-        pytest.param(0, {"tags": {"!up": _upper_if_text}}, id="tags"),
-        pytest.param(0, {"tag_handler": _prefix_if_text}, id="tag_handler"),
-    ],
+    "kwargs",
+    [{"tags": {"!up": _upper_if_text}}, {"tag_handler": _prefix_if_text}],
+    ids=["tags", "tag_handler"],
 )
-def test_d14_round_trip_resolves_custom_tags(
-    option: int, kwargs: dict[str, Any]
+def test_d14_round_trip_refuses_custom_tag_resolution(
+    load: Callable[..., Any], kwargs: dict[str, Any]
 ) -> None:
-    """A round-trip snapshot resolves a custom tag the way loads does."""
-    source = "a: !up foo\n"
+    """A round-trip load raises on tags= and tag_handler=, which it used to ignore (D14)."""
+    (name,) = kwargs
+    message = f"does not take {name} with OPT_ROUND_TRIP"
 
-    got = yamlrocks.loads(source, option=option | RT, **kwargs).to_dict()
-    assert canonical(got) == canonical(yamlrocks.loads(source, option=option, **kwargs))
+    with pytest.raises(TypeError, match=message):
+        load("a: !up foo\n", option=RT, **kwargs)
 
 
 @pytest.mark.xfail(

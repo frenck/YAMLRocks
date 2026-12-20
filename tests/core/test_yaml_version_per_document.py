@@ -179,7 +179,9 @@ def test_upgraded_stream_reads_the_same_under_every_option(source):
     expected = yamlrocks.loads_all(out)
 
     assert yamlrocks.loads_all(out, option=yamlrocks.OPT_YAML_1_1) == expected
-    assert yamlrocks.loads_all(out, option=yamlrocks.OPT_UPGRADE_1_1) == expected
+    upgrading = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_UPGRADE_1_1
+    documents = yamlrocks.loads_all(out, option=upgrading)
+    assert [document.to_dict() for document in documents] == expected
     assert yamlrocks.upgrade(out) == out
 
 

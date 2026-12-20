@@ -4,11 +4,12 @@
 //! Each entry point takes its `option` as an [`OptionBits`], which checks the
 //! value as it is read, and turns that into a [`LoadOptions`] or a
 //! [`DumpOptions`] to hand down. Building one checks the flag rules for the
-//! function it serves (see [`check_rules`]). So what a valid `option` is,
-//! which flags a function takes and which combinations it refuses, and the
-//! meaning of every bit live here and nowhere else. Both structs are plain
-//! `Copy` data: building one costs a handful of mask tests, no heap unless it
-//! raises.
+//! function it serves (see [`check_rules`]), and for a load the rules on the
+//! optional arguments next to the flags (see [`check_arguments`]). So what a
+//! valid `option` is, which flags a function takes and which combinations it
+//! refuses, and the meaning of every bit live here and nowhere else. Both
+//! structs are plain `Copy` data: building one costs a handful of mask tests,
+//! no heap unless it raises.
 
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -214,7 +215,7 @@ const DUMPS_ONLY: u64 =
 
 /// Pairs that ask for two answers to one question, with why. An empty reason
 /// keeps the message the null pair has always had.
-const CONFLICTS: [(u64, u64, &str); 5] = [
+const CONFLICTS: [(u64, u64, &str); 9] = [
     (
         OPT_YAML_1_1,
         OPT_PYYAML_COMPAT,
@@ -232,14 +233,45 @@ const CONFLICTS: [(u64, u64, &str); 5] = [
     ),
     (OPT_INDENT_2, OPT_INDENT_4, "pick one indent"),
     (OPT_NULL_AS_KEYWORD, OPT_NULL_AS_TILDE, ""),
+    (
+        OPT_INDENTLESS_SEQUENCES,
+        OPT_FLOW_STYLE,
+        "flow style writes no block sequences",
+    ),
+    (
+        OPT_PASSTHROUGH_DATETIME,
+        OPT_OMIT_MICROSECONDS,
+        PASSTHROUGH_DATETIME_REASON,
+    ),
+    (
+        OPT_PASSTHROUGH_DATETIME,
+        OPT_NAIVE_UTC,
+        PASSTHROUGH_DATETIME_REASON,
+    ),
+    (
+        OPT_PASSTHROUGH_DATETIME,
+        OPT_UTC_Z,
+        PASSTHROUGH_DATETIME_REASON,
+    ),
 ];
 
-/// Flags that change what another flag does, each with that flag.
-const MODIFIERS: [(u64, u64); 4] = [
-    (OPT_ANNOTATE_NUMBERS, OPT_ANNOTATED),
-    (OPT_INCLUDE_DIR_RECURSIVE, OPT_INCLUDES),
-    (OPT_SECRET_NOT_FOUND_WARN, OPT_SECRETS),
-    (OPT_ENV_VAR_NOT_FOUND_WARN, OPT_ENV_VAR),
+/// Why the date and time flags refuse `OPT_PASSTHROUGH_DATETIME`.
+const PASSTHROUGH_DATETIME_REASON: &str = "the default hook formats dates and times instead";
+
+/// Flags that change what another flag does, each with that flag and, when
+/// one helps, a hint for what the caller likely meant.
+const MODIFIERS: [(u64, u64, &str); 5] = [
+    (OPT_ANNOTATE_NUMBERS, OPT_ANNOTATED, ""),
+    (OPT_INCLUDE_DIR_RECURSIVE, OPT_INCLUDES, ""),
+    (OPT_SECRET_NOT_FOUND_WARN, OPT_SECRETS, ""),
+    (OPT_ENV_VAR_NOT_FOUND_WARN, OPT_ENV_VAR, ""),
+    // Upgrading rewrites a round-trip document; there is nothing to rewrite
+    // in plain values.
+    (
+        OPT_UPGRADE_1_1,
+        OPT_ROUND_TRIP,
+        "for a plain 1.1 read, use OPT_YAML_1_1",
+    ),
 ];
 
 /// Load flags a round-trip document has no use for: it keeps tags and keys
@@ -277,11 +309,14 @@ fn join(items: &[&str], word: &str) -> String {
 /// the flag they modify, then load flags the chosen result has no use for.
 /// The first rule that fails raises, naming every flag it caught.
 ///
+/// `represent` says a `dumps()` call was given a `represent` callback, which
+/// lifts the one conflict a descriptor can make sense of.
+///
 /// Every call with an `option` comes through here, so a passing check is a
 /// few inlined mask tests. The messages are built out of line, and only once
 /// a rule has failed.
 #[inline]
-pub(crate) fn check_rules(bits: u64, entry: Entry) -> PyResult<()> {
+pub(crate) fn check_rules(bits: u64, entry: Entry, represent: bool) -> PyResult<()> {
     if bits == 0 {
         return Ok(());
     }
@@ -291,8 +326,12 @@ pub(crate) fn check_rules(bits: u64, entry: Entry) -> PyResult<()> {
         return Err(inapplicable_error(inapplicable, entry));
     }
 
-    if CONFLICTS.iter().any(|conflict| conflicting(bits, conflict)) {
-        return Err(conflicts_error(bits));
+    let judged = judged_for_conflicts(bits, represent);
+    if CONFLICTS
+        .iter()
+        .any(|conflict| conflicting(judged, conflict))
+    {
+        return Err(conflicts_error(judged));
     }
 
     if MODIFIERS.iter().any(|modifier| orphaned(bits, modifier)) {
@@ -315,13 +354,26 @@ pub(crate) fn check_rules(bits: u64, entry: Entry) -> PyResult<()> {
     Ok(())
 }
 
+/// `bits` as the conflict rule judges them. Flow style writes no block
+/// sequences, so `OPT_INDENTLESS_SEQUENCES` next to it has nothing to do,
+/// except under `represent`: a descriptor with `flow=False` writes a block
+/// sequence in a flow-style document, and the dashes follow the flag.
+#[inline]
+fn judged_for_conflicts(bits: u64, represent: bool) -> u64 {
+    if represent && bits & OPT_FLOW_STYLE != 0 {
+        bits & !OPT_INDENTLESS_SEQUENCES
+    } else {
+        bits
+    }
+}
+
 /// Whether `bits` sets both flags of a conflicting pair.
 fn conflicting(bits: u64, &(first, second, _): &(u64, u64, &str)) -> bool {
     bits & first != 0 && bits & second != 0
 }
 
 /// Whether `bits` sets a modifier without the flag it modifies.
-fn orphaned(bits: u64, &(modifier, parent): &(u64, u64)) -> bool {
+fn orphaned(bits: u64, &(modifier, parent, _): &(u64, u64, &str)) -> bool {
     bits & modifier != 0 && bits & parent == 0
 }
 
@@ -342,7 +394,14 @@ fn orphans_error(bits: u64) -> PyErr {
     let messages: Vec<String> = MODIFIERS
         .iter()
         .filter(|modifier| orphaned(bits, modifier))
-        .map(|&(modifier, parent)| format!("{} needs {}", flag_name(modifier), flag_name(parent)))
+        .map(|&(modifier, parent, hint)| {
+            let needs = format!("{} needs {}", flag_name(modifier), flag_name(parent));
+            if hint.is_empty() {
+                needs
+            } else {
+                format!("{needs}: {hint}")
+            }
+        })
         .collect();
     errors::option_error(messages.join("; "))
 }
@@ -459,6 +518,163 @@ pub(crate) fn check_document_dump(
     Ok(())
 }
 
+// -- The argument rules ------------------------------------------------------
+
+/// The optional arguments of a load that the rules know, as a set: one bit
+/// each, set when the call gave the argument (anything but `None`; an empty
+/// `tags={}` counts). Built at the entry point, so these rules run next to
+/// the flag rules, before the input is read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LoadArguments(u8);
+
+impl LoadArguments {
+    /// `include_dir`.
+    pub const INCLUDE_DIR: u8 = 1 << 0;
+    /// `on_missing_secret`.
+    pub const ON_MISSING_SECRET: u8 = 1 << 1;
+    /// `on_missing_env_var`.
+    pub const ON_MISSING_ENV_VAR: u8 = 1 << 2;
+    /// `tags`.
+    pub const TAGS: u8 = 1 << 3;
+    /// `tag_handler`.
+    pub const TAG_HANDLER: u8 = 1 << 4;
+
+    /// Every argument the rules know, by its Python name, in the order an
+    /// error lists them.
+    const NAMES: [(&'static str, u8); 5] = [
+        ("include_dir", Self::INCLUDE_DIR),
+        ("tags", Self::TAGS),
+        ("tag_handler", Self::TAG_HANDLER),
+        ("on_missing_secret", Self::ON_MISSING_SECRET),
+        ("on_missing_env_var", Self::ON_MISSING_ENV_VAR),
+    ];
+
+    /// This set, with `argument` in it when `given`.
+    #[inline]
+    #[must_use]
+    pub const fn with(self, argument: u8, given: bool) -> Self {
+        if given {
+            Self(self.0 | argument)
+        } else {
+            self
+        }
+    }
+
+    /// The set a Python wrapper names, by the arguments' Python names.
+    pub fn from_names(names: &[String]) -> PyResult<Self> {
+        names.iter().try_fold(Self::default(), |given, name| {
+            Self::NAMES
+                .iter()
+                .find(|(known, _)| known == name)
+                .map(|&(_, argument)| given.with(argument, true))
+                .ok_or_else(|| PyValueError::new_err(format!("unknown argument {name:?}")))
+        })
+    }
+}
+
+/// Arguments that serve a flag, each with the flags it serves: given
+/// without any of them, it has nothing to do. `include_dir` is where
+/// `!include` paths and `secrets.yaml` are looked up.
+const ARGUMENT_NEEDS: [(u8, u64); 3] = [
+    (LoadArguments::INCLUDE_DIR, OPT_INCLUDES | OPT_SECRETS),
+    (LoadArguments::ON_MISSING_SECRET, OPT_SECRETS),
+    (LoadArguments::ON_MISSING_ENV_VAR, OPT_ENV_VAR),
+];
+
+/// Arguments a round-trip load has no use for: the document keeps tags as
+/// written.
+const NOT_FOR_ROUND_TRIP_ARGUMENTS: u8 = LoadArguments::TAGS | LoadArguments::TAG_HANDLER;
+
+/// Check the optional arguments a load was `given` against its flags `bits`,
+/// after the flag rules passed: first arguments without the flag they serve,
+/// then arguments `OPT_ROUND_TRIP` has no use for. The first rule that fails
+/// raises a `TypeError`, as an argument a function does not take does,
+/// naming every argument it caught.
+///
+/// A call that gives none of them, the common case, costs one inlined test;
+/// the rules themselves stay out of line.
+#[inline(always)]
+pub(crate) fn check_arguments(bits: u64, given: LoadArguments, entry: Entry) -> PyResult<()> {
+    if given.0 == 0 {
+        return Ok(());
+    }
+
+    check_given_arguments(bits, given, entry)
+}
+
+/// [`check_arguments`] for a call that gave at least one of the arguments.
+fn check_given_arguments(bits: u64, given: LoadArguments, entry: Entry) -> PyResult<()> {
+    if ARGUMENT_NEEDS
+        .iter()
+        .any(|need| unserved(bits, given, need))
+    {
+        return Err(unserved_error(bits, given, entry));
+    }
+
+    let not_for_round_trip = given.0 & NOT_FOR_ROUND_TRIP_ARGUMENTS;
+    if bits & OPT_ROUND_TRIP != 0 && not_for_round_trip != 0 {
+        return Err(PyTypeError::new_err(format!(
+            "{}() does not take {} with OPT_ROUND_TRIP: a round-trip document keeps tags as \
+             written",
+            entry.name(),
+            join(&argument_names(not_for_round_trip), "or")
+        )));
+    }
+
+    Ok(())
+}
+
+/// Whether `given` holds an argument without any of the flags it serves.
+fn unserved(bits: u64, given: LoadArguments, &(argument, flags): &(u8, u64)) -> bool {
+    given.0 & argument != 0 && bits & flags == 0
+}
+
+/// The Python names of the arguments in `arguments`, in listing order.
+fn argument_names(arguments: u8) -> Vec<&'static str> {
+    LoadArguments::NAMES
+        .iter()
+        .filter(|(_, argument)| arguments & argument != 0)
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+/// The error for every argument in `given` without the flags it serves.
+#[cold]
+fn unserved_error(bits: u64, given: LoadArguments, entry: Entry) -> PyErr {
+    // `ARGUMENT_NEEDS` keeps the listing order, so the message does too.
+    let caught: Vec<(u8, u64)> = ARGUMENT_NEEDS
+        .into_iter()
+        .filter(|need| unserved(bits, given, need))
+        .collect();
+
+    let needs = |flags: u64| join(&flag_names(flags), "or");
+    let message = match caught.as_slice() {
+        [(argument, flags)] => format!(
+            "{}() does not take {} without {}",
+            entry.name(),
+            argument_names(*argument)[0],
+            needs(*flags)
+        ),
+        _ => {
+            let arguments = caught.iter().fold(0, |all, (argument, _)| all | argument);
+            let reasons: Vec<String> = caught
+                .iter()
+                .map(|(argument, flags)| {
+                    format!("{} needs {}", argument_names(*argument)[0], needs(*flags))
+                })
+                .collect();
+            format!(
+                "{}() does not take {} without the flags they serve: {}",
+                entry.name(),
+                join(&argument_names(arguments), "or"),
+                reasons.join("; ")
+            )
+        }
+    };
+
+    PyTypeError::new_err(message)
+}
+
 /// What a load does with a key that repeats in one mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DuplicateKeys {
@@ -533,11 +749,21 @@ pub(crate) struct LoadOptions {
 
 impl LoadOptions {
     /// Read the `option` argument of `entry`, a load, raising when the flags
-    /// break a rule.
-    #[inline]
-    pub fn from_option(option: Option<OptionBits>, entry: Entry) -> PyResult<Self> {
+    /// break a rule or do not fit the optional arguments the call was
+    /// `given`.
+    ///
+    /// Always inlined: it runs on every load, and left to itself the
+    /// compiler keeps it out of line, which the fast path measurably pays
+    /// for.
+    #[inline(always)]
+    pub fn from_option(
+        option: Option<OptionBits>,
+        given: LoadArguments,
+        entry: Entry,
+    ) -> PyResult<Self> {
         let opts = bits(option);
-        check_rules(opts, entry)?;
+        check_rules(opts, entry, false)?;
+        check_arguments(opts, given, entry)?;
 
         let pyyaml_compat = opts & OPT_PYYAML_COMPAT != 0;
         let upgrade = opts & OPT_UPGRADE_1_1 != 0;
@@ -643,11 +869,15 @@ pub(crate) struct DumpOptions {
 
 impl DumpOptions {
     /// Read the `option` argument of `entry`, a dump, raising when the flags
-    /// break a rule.
+    /// break a rule. `represent` says the call has a `represent` callback.
     #[inline]
-    pub fn from_option(option: Option<OptionBits>, entry: Entry) -> PyResult<Self> {
+    pub fn from_option(
+        option: Option<OptionBits>,
+        entry: Entry,
+        represent: bool,
+    ) -> PyResult<Self> {
         let opts = bits(option);
-        check_rules(opts, entry)?;
+        check_rules(opts, entry, represent)?;
         let indent_4 = opts & OPT_INDENT_4 != 0;
 
         Ok(Self {
@@ -788,11 +1018,27 @@ mod tests {
         for (first, second, _) in CONFLICTS {
             assert!(taken_together(first | second), "{}", flag_name(first));
         }
-        for (modifier, parent) in MODIFIERS {
+        for (modifier, parent, _) in MODIFIERS {
             assert!(taken_together(modifier | parent), "{}", flag_name(modifier));
         }
         assert!(taken_together(NOT_FOR_ROUND_TRIP | OPT_ROUND_TRIP));
         assert!(taken_together(ROUND_TRIP_ONLY | OPT_ROUND_TRIP));
+    }
+
+    #[test]
+    fn every_argument_rule_names_one_argument_and_flags_loads_takes() {
+        let all = LoadArguments::NAMES
+            .iter()
+            .fold(0u8, |seen, (name, argument)| {
+                assert_eq!(seen & argument, 0, "{name} shares a bit");
+                seen | argument
+            });
+
+        for (argument, flags) in ARGUMENT_NEEDS {
+            assert_eq!(argument_names(argument).len(), 1);
+            assert_eq!(Entry::Loads.accepts() & flags, flags);
+        }
+        assert_eq!(NOT_FOR_ROUND_TRIP_ARGUMENTS & !all, 0);
     }
 
     #[test]

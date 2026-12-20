@@ -97,6 +97,10 @@ assert data["sensors"] == [{"name": "A"}, {"name": "B"}]
 `loads` only sees bytes, so it cannot guess where includes live. Without
 `include_dir` it has no base directory to resolve against. `load` is different: it
 knows the source path and defaults `include_dir` to that file's directory.
+
+The other way around, `include_dir` is only for `OPT_INCLUDES` and
+`OPT_SECRETS`: passed without either, it would do nothing, so `loads` raises
+`TypeError`.
 :::
 
 ## The directory variants

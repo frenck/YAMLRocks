@@ -309,11 +309,14 @@ fn join(items: &[&str], word: &str) -> String {
 /// the flag they modify, then load flags the chosen result has no use for.
 /// The first rule that fails raises, naming every flag it caught.
 ///
+/// `represent` says a `dumps()` call was given a `represent` callback, which
+/// lifts the one conflict a descriptor can make sense of.
+///
 /// Every call with an `option` comes through here, so a passing check is a
 /// few inlined mask tests. The messages are built out of line, and only once
 /// a rule has failed.
 #[inline]
-pub(crate) fn check_rules(bits: u64, entry: Entry) -> PyResult<()> {
+pub(crate) fn check_rules(bits: u64, entry: Entry, represent: bool) -> PyResult<()> {
     if bits == 0 {
         return Ok(());
     }
@@ -323,8 +326,12 @@ pub(crate) fn check_rules(bits: u64, entry: Entry) -> PyResult<()> {
         return Err(inapplicable_error(inapplicable, entry));
     }
 
-    if CONFLICTS.iter().any(|conflict| conflicting(bits, conflict)) {
-        return Err(conflicts_error(bits));
+    let judged = judged_for_conflicts(bits, represent);
+    if CONFLICTS
+        .iter()
+        .any(|conflict| conflicting(judged, conflict))
+    {
+        return Err(conflicts_error(judged));
     }
 
     if MODIFIERS.iter().any(|modifier| orphaned(bits, modifier)) {
@@ -345,6 +352,19 @@ pub(crate) fn check_rules(bits: u64, entry: Entry) -> PyResult<()> {
     }
 
     Ok(())
+}
+
+/// `bits` as the conflict rule judges them. Flow style writes no block
+/// sequences, so `OPT_INDENTLESS_SEQUENCES` next to it has nothing to do,
+/// except under `represent`: a descriptor with `flow=False` writes a block
+/// sequence in a flow-style document, and the dashes follow the flag.
+#[inline]
+fn judged_for_conflicts(bits: u64, represent: bool) -> u64 {
+    if represent && bits & OPT_FLOW_STYLE != 0 {
+        bits & !OPT_INDENTLESS_SEQUENCES
+    } else {
+        bits
+    }
 }
 
 /// Whether `bits` sets both flags of a conflicting pair.
@@ -742,7 +762,7 @@ impl LoadOptions {
         entry: Entry,
     ) -> PyResult<Self> {
         let opts = bits(option);
-        check_rules(opts, entry)?;
+        check_rules(opts, entry, false)?;
         check_arguments(opts, given, entry)?;
 
         let pyyaml_compat = opts & OPT_PYYAML_COMPAT != 0;
@@ -849,11 +869,15 @@ pub(crate) struct DumpOptions {
 
 impl DumpOptions {
     /// Read the `option` argument of `entry`, a dump, raising when the flags
-    /// break a rule.
+    /// break a rule. `represent` says the call has a `represent` callback.
     #[inline]
-    pub fn from_option(option: Option<OptionBits>, entry: Entry) -> PyResult<Self> {
+    pub fn from_option(
+        option: Option<OptionBits>,
+        entry: Entry,
+        represent: bool,
+    ) -> PyResult<Self> {
         let opts = bits(option);
-        check_rules(opts, entry)?;
+        check_rules(opts, entry, represent)?;
         let indent_4 = opts & OPT_INDENT_4 != 0;
 
         Ok(Self {

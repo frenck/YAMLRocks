@@ -55,7 +55,8 @@ message names every flag that broke it:
   `OPT_NULL_AS_KEYWORD` and `OPT_NULL_AS_TILDE`, `OPT_YAML_1_1` and
   `OPT_PYYAML_COMPAT` (PyYAML's schema already is a variant of YAML 1.1),
   `OPT_INDENTLESS_SEQUENCES` and `OPT_FLOW_STYLE` (flow style writes no block
-  sequences), and `OPT_PASSTHROUGH_DATETIME` with any of `OPT_OMIT_MICROSECONDS`,
+  sequences, unless a `represent` callback is given: that can ask for one), and
+  `OPT_PASSTHROUGH_DATETIME` with any of `OPT_OMIT_MICROSECONDS`,
   `OPT_NAIVE_UTC` and `OPT_UTC_Z` (the `default` hook formats dates and times
   then). Each pair contradicts itself, so neither flag wins: the call raises.
 - **A modifier needs its flag.** `OPT_ANNOTATE_NUMBERS` needs `OPT_ANNOTATED`,
@@ -289,18 +290,18 @@ two spaces. `to_json` takes the indent flags and `OPT_SORT_KEYS` as well, and a
 round-trip load takes `OPT_SINGLE_QUOTES` and the null flags to style later
 edits.
 
-| Flag                       | Effect                                                                                                                   |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `OPT_INDENT_2`             | Two-space indentation (the default).                                                                                     |
-| `OPT_INDENT_4`             | Four-space indentation.                                                                                                  |
-| `OPT_SORT_KEYS`            | Sort mapping keys alphabetically.                                                                                        |
-| `OPT_FLOW_STYLE`           | Emit flow style (`{}` / `[]`) instead of block style.                                                                    |
-| `OPT_SINGLE_QUOTES`        | Use single quotes when quoting, instead of the default double.                                                           |
-| `OPT_INDENTLESS_SEQUENCES` | Align a sequence's dashes with its key instead of indenting. Not with `OPT_FLOW_STYLE`, which writes no block sequences. |
-| `OPT_EXPLICIT_START`       | Emit a `---` document-start marker.                                                                                      |
-| `OPT_EXPLICIT_END`         | Emit a `...` document-end marker.                                                                                        |
-| `OPT_NULL_AS_KEYWORD`      | Emit `None` as the explicit `null` keyword instead of blank.                                                             |
-| `OPT_NULL_AS_TILDE`        | Emit `None` as the `~` indicator instead of blank.                                                                       |
+| Flag                       | Effect                                                                                                                                                |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OPT_INDENT_2`             | Two-space indentation (the default).                                                                                                                  |
+| `OPT_INDENT_4`             | Four-space indentation.                                                                                                                               |
+| `OPT_SORT_KEYS`            | Sort mapping keys alphabetically.                                                                                                                     |
+| `OPT_FLOW_STYLE`           | Emit flow style (`{}` / `[]`) instead of block style.                                                                                                 |
+| `OPT_SINGLE_QUOTES`        | Use single quotes when quoting, instead of the default double.                                                                                        |
+| `OPT_INDENTLESS_SEQUENCES` | Align a sequence's dashes with its key instead of indenting. Not with `OPT_FLOW_STYLE`, which writes no block sequences, unless `represent` is given. |
+| `OPT_EXPLICIT_START`       | Emit a `---` document-start marker.                                                                                                                   |
+| `OPT_EXPLICIT_END`         | Emit a `...` document-end marker.                                                                                                                     |
+| `OPT_NULL_AS_KEYWORD`      | Emit `None` as the explicit `null` keyword instead of blank.                                                                                          |
+| `OPT_NULL_AS_TILDE`        | Emit `None` as the `~` indicator instead of blank.                                                                                                    |
 
 ```python
 import yamlrocks

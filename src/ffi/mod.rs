@@ -642,7 +642,7 @@ pub fn dumps(
     width: Option<usize>,
     represent: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    let options = DumpOptions::from_option(option, Entry::Dumps)?;
+    let options = DumpOptions::from_option(option, Entry::Dumps, represent.is_some())?;
 
     // A round-trip document re-emits from its own preserved layout, so none of
     // the emit-shaping arguments apply to it. Passing one is a mistake worth
@@ -723,7 +723,7 @@ pub fn to_json(
     default: Option<Py<PyAny>>,
     option: Option<OptionBits>,
 ) -> PyResult<Py<PyAny>> {
-    let options = DumpOptions::from_option(option, Entry::ToJson)?;
+    let options = DumpOptions::from_option(option, Entry::ToJson, false)?;
 
     // An empty round-trip document (no nodes) projects to `null`, matching the
     // fast path where empty input loads as `None`.
@@ -801,7 +801,8 @@ pub fn dump_includes_map(py: Python<'_>, doc: &YAMLRocksDocument) -> PyResult<Py
 /// `function` names the function the option is for (`"loads"`, `"loads_all"`,
 /// `"dumps"` or `"to_json"`), so the flag rules it will apply run here too,
 /// with the same messages. A load wrapper also names the optional arguments
-/// it was given in `arguments`, for the argument rules.
+/// it was given in `arguments`, for the argument rules; `dump` names
+/// `represent` there, which lifts the one conflict it can make sense of.
 #[pyfunction]
 #[pyo3(name = "_check_option", signature = (option, function=None, arguments=None, /))]
 pub fn check_option(
@@ -812,8 +813,13 @@ pub fn check_option(
     if let Some(function) = function {
         let bits = option.map_or(0, OptionBits::bits);
         let entry = Entry::from_name(function)?;
-        options::check_rules(bits, entry)?;
-        if let Some(arguments) = arguments {
+        let arguments = arguments.unwrap_or_default();
+
+        if matches!(entry, Entry::Dumps) {
+            let represent = arguments.iter().any(|name| name == "represent");
+            options::check_rules(bits, entry, represent)?;
+        } else {
+            options::check_rules(bits, entry, false)?;
             options::check_arguments(bits, LoadArguments::from_names(&arguments)?, entry)?;
         }
     }

@@ -616,7 +616,7 @@ def dump(
             obj.save()
             return
 
-        _check_option(option, "dumps")
+        _check_option(option, "dumps", ["represent"] if represent is not None else [])
         raise TypeError(
             "dump() requires a target unless given a YAMLRocksDocument from load()"
         )

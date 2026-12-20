@@ -2404,3 +2404,71 @@ def test_check_option_names_an_argument_it_knows():
     """The wrappers' option check refuses an argument name it does not know."""
     with pytest.raises(ValueError, match="unknown argument"):
         yamlrocks._check_option(0, "loads", ["schema"])
+
+
+def _block_root(value):
+    """Ask for block style on the root mapping and on every sequence."""
+    if isinstance(value, list):
+        return yamlrocks.YAMLRocksSequence(value, flow=False)
+
+    if isinstance(value, dict) and "ports" in value:
+        return yamlrocks.YAMLRocksMapping(list(value.items()), flow=False)
+
+    return None
+
+
+def test_represent_lifts_the_indentless_and_flow_style_conflict():
+    """A descriptor's block sequence in a flow-style dump follows the indentless flag."""
+    data = {"ports": [80, 443], "labels": {"app": "web"}}
+    flow = yamlrocks.OPT_FLOW_STYLE
+    both = flow | yamlrocks.OPT_INDENTLESS_SEQUENCES
+
+    assert (
+        yamlrocks.dumps(data, option=flow, represent=_block_root)
+        == b"ports:\n  - 80\n  - 443\nlabels: {app: web}\n"
+    )
+    assert (
+        yamlrocks.dumps(data, option=both, represent=_block_root)
+        == b"ports:\n- 80\n- 443\nlabels: {app: web}\n"
+    )
+
+
+def test_the_indentless_and_flow_style_conflict_stays_without_represent():
+    """Without `represent` nothing can write a block sequence, so the pair raises."""
+    both = yamlrocks.OPT_FLOW_STYLE | yamlrocks.OPT_INDENTLESS_SEQUENCES
+    message = CONFLICTS[frozenset({"INDENTLESS_SEQUENCES", "FLOW_STYLE"})]
+
+    with pytest.raises(yamlrocks.YAMLRocksOptionError) as caught:
+        yamlrocks.dumps({"ports": [80]}, option=both)
+
+    assert str(caught.value) == message
+
+    # `represent=None` is the same as not passing it.
+    with pytest.raises(yamlrocks.YAMLRocksOptionError):
+        yamlrocks.dumps({"ports": [80]}, option=both, represent=None)
+
+
+def test_represent_lifts_no_other_conflict():
+    """Only the indentless pair is lifted: another conflict still raises with `represent`."""
+    option = (
+        yamlrocks.OPT_FLOW_STYLE
+        | yamlrocks.OPT_INDENTLESS_SEQUENCES
+        | yamlrocks.OPT_INDENT_2
+        | yamlrocks.OPT_INDENT_4
+    )
+
+    with pytest.raises(yamlrocks.YAMLRocksOptionError) as caught:
+        yamlrocks.dumps({"ports": [80]}, option=option, represent=_block_root)
+
+    assert str(caught.value) == CONFLICTS[frozenset({"INDENT_2", "INDENT_4"})]
+
+
+def test_dump_without_a_target_checks_the_pair_as_dumps_does():
+    """`dump` with no target judges the pair by whether `represent` was given."""
+    both = yamlrocks.OPT_FLOW_STYLE | yamlrocks.OPT_INDENTLESS_SEQUENCES
+
+    with pytest.raises(yamlrocks.YAMLRocksOptionError):
+        yamlrocks.dump({"ports": [80]}, option=both)
+
+    with pytest.raises(TypeError, match="requires a target"):
+        yamlrocks.dump({"ports": [80]}, option=both, represent=_block_root)

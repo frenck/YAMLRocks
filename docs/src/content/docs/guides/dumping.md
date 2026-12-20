@@ -87,7 +87,9 @@ yamlrocks.dumps(data, option=yamlrocks.OPT_INDENTLESS_SEQUENCES)
 ```
 
 Flow style writes no block sequences, so `OPT_INDENTLESS_SEQUENCES` next to
-`OPT_FLOW_STYLE` raises `YAMLRocksOptionError`.
+`OPT_FLOW_STYLE` raises `YAMLRocksOptionError`. The exception is a call with
+[`represent`](#full-control-with-represent): a descriptor with `flow=False`
+writes a block sequence in a flow-style document, and the flag sets its dashes.
 
 ### Sorting keys: `OPT_SORT_KEYS`
 

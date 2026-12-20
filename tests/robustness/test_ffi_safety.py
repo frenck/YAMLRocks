@@ -388,7 +388,7 @@ _STRINGS_REPLACED_DURING_EMIT_SCRIPT = """
             assert len(loaded) == len(data)
             for index, text in enumerate(loaded):
                 match = whole.fullmatch(text)
-                assert match and int(match[1] or match[2]) == index, (index, text)
+                assert match and (match[1] or match[2]) == str(index), (index, text)
     finally:
         stop.set()
         replacer.join()

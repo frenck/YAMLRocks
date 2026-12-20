@@ -294,6 +294,11 @@ secret-derived values, or flag where an env var or include fed a value, without 
 separate bookkeeping pass. The same attribute and predicates are on the
 round-trip [`YAMLRocksNode`](/guides/round-trip/).
 
+The predicates read the node's current `__source_tag__`. The attributes are
+[writable](#writing-positions-and-subclassing), so they describe what the load
+produced only for as long as nobody has assigned to them: redact before handing
+the tree to code that edits annotations.
+
 :::note[Provenance, not the resolved tag]
 `__source_tag__` records _what produced_ the node, which is why it survives even
 though `!secret`/`!include` resolve the value in place (a secret's value is a

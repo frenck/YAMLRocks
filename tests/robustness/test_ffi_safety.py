@@ -295,3 +295,108 @@ def test_bytearray_and_memoryview_input_decode():
     assert yamlrocks.loads(bytearray(text.encode())) == expected
     assert yamlrocks.loads(memoryview(text.encode())) == expected
     assert yamlrocks.loads(bytearray(text.encode("utf-16"))) == expected
+
+
+# -- dumps borrows the text of str objects --------------------------------------
+
+
+# `dumps` reads each string's text straight out of its `str` object instead of
+# copying it, so those objects must stay alive until the output is written. Here
+# a `default` callback drops the only references to strings that were already
+# converted (and to its own earlier results), then churns the allocator so freed
+# memory is reused. Any string read after its object died comes out garbled.
+_DROPPED_STRINGS_SCRIPT = """
+    import yamlrocks
+
+    class Opaque:
+        pass
+
+    def fresh(prefix, i):
+        # Built at runtime so no constant or interned copy keeps it alive.
+        return "".join([prefix, str(i), "-é✓"])
+
+    # The callback runs last, after both containers were converted.
+    items = [fresh("item", i) for i in range(500)]
+    mapping = {fresh("key", i): fresh("value", i) for i in range(500)}
+    mapping["items"] = items
+    mapping["last"] = Opaque()
+
+    def expected():
+        # Fresh strings: sharing the originals would keep them alive, and the
+        # point is that nothing but the dump does.
+        result = {fresh("key", i): fresh("value", i) for i in range(500)}
+        result["items"] = [fresh("item", i) for i in range(500)]
+        result["last"] = {"result0-é✓": ["result1-é✓"]}
+        return result
+
+    def default(obj):
+        items.clear()
+        mapping.clear()
+        churn = [fresh("churn", i) * 3 for i in range(20000)]
+        del churn
+        return {fresh("result", 0): [fresh("result", 1)]}
+
+    dumped = yamlrocks.dumps(mapping, default=default)
+    assert not items and not mapping
+    assert yamlrocks.loads(dumped) == expected()
+    print("OK")
+"""
+
+
+def test_strings_a_default_callback_drops_still_dump_intact():
+    """Strings whose last reference a default callback drops mid-dump still emit intact."""
+    _assert_ok(_run_script(_DROPPED_STRINGS_SCRIPT))
+
+
+# The emitter writes the output with the GIL released, reading the borrowed
+# string text. Another thread replaces every string in the list meanwhile, so
+# the list's references are gone while the text is still being read. Every
+# output must still hold whole strings from a single consistent snapshot.
+_STRINGS_REPLACED_DURING_EMIT_SCRIPT = """
+    import re, threading, time, yamlrocks
+
+    data = ["".join(["start", str(i), "-é"]) for i in range(2000)]
+    whole = re.compile(r"start(\\d+)-é|gen[1-9]\\d*-(\\d+)-ü")
+    stop = threading.Event()
+    replaced = [0]
+
+    def replace():
+        n = 0
+        while not stop.is_set():
+            n += 1
+            for i in range(len(data)):
+                data[i] = "".join(["gen", str(n), "-", str(i), "-ü"])
+                replaced[0] += 1
+
+    replacer = threading.Thread(target=replace)
+    replacer.start()
+    overlapped = 0
+    rounds = 0
+    deadline = time.monotonic() + 60
+    try:
+        # On one busy core a replacement rarely lands inside a dump, so keep
+        # going past the 300 rounds until one has.
+        while rounds < 300 or (not overlapped and time.monotonic() < deadline):
+            rounds += 1
+            before = replaced[0]
+            dumped = yamlrocks.dumps(data)
+            # A replacement made while `dumps` ran: the proof that the other
+            # thread wrote to the list during the dump, not only between dumps.
+            overlapped += replaced[0] != before
+
+            loaded = yamlrocks.loads(dumped)
+            assert len(loaded) == len(data)
+            for index, text in enumerate(loaded):
+                match = whole.fullmatch(text)
+                assert match and (match[1] or match[2]) == str(index), (index, text)
+    finally:
+        stop.set()
+        replacer.join()
+    assert overlapped, "no replacement ever landed during a dump"
+    print("OK")
+"""
+
+
+def test_strings_replaced_by_another_thread_during_emit_stay_intact():
+    """Strings another thread replaces while dumps emits are still written whole."""
+    _assert_ok(_run_script(_STRINGS_REPLACED_DURING_EMIT_SCRIPT, timeout=120))

@@ -136,6 +136,7 @@ The PyO3 module lives here:
   builds containers with raw CPython calls (`PyList_New` + `PyList_SET_ITEM`,
   `PyDict_New` + `PyDict_SetItem`) to avoid per-element overhead, then hands back
   owned `Py` handles. `convert/encode.rs` is the reverse direction for `dumps`,
+  borrowing each string's text from its `str` object rather than copying it,
   and `convert/annotate.rs` is the sink of the round-trip AST walk that produces
   `YAMLRocksAnnotatedDict`/`YAMLRocksAnnotatedList`/`YAMLRocksAnnotatedStr`.
 - `types.rs`: the Python-facing `#[pyclass]` types defined here are `YAMLRocksTag`

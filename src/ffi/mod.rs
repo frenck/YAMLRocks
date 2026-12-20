@@ -24,7 +24,7 @@ use crate::roundtrip::{composer, YamlNode};
 
 use convert::{
     annotate_node, node_to_python_with_tags, python_to_value, value_to_python_stream,
-    value_to_python_with, EncodeCtx, TagPolicy,
+    value_to_python_with, EncodeCtx, ObjectArena, TagPolicy,
 };
 pub(crate) use convert::{int_literal, py_int_from_literal};
 use options::{DumpOptions, DuplicateKeys, Entry, LoadArguments, LoadOptions, OptionBits};
@@ -702,9 +702,13 @@ pub fn dumps(
 
     // Best-effort line wrapping; 0 (the default) leaves lines unwrapped.
     let emit_options = options.emit_options(width.unwrap_or(0));
-    let value = python_to_value(py, obj, ctx)?;
-    // Emission is pure Rust over an owned value tree, so release the GIL for it;
-    // this is what makes `async_dumps` non-blocking on the event loop.
+    let arena = ObjectArena::new();
+    let value = python_to_value(py, obj, &arena, ctx)?;
+    // Emission is pure Rust over the value tree, so release the GIL for it; this
+    // is what makes `async_dumps` non-blocking on the event loop. The tree's
+    // strings point into `str` objects `arena` holds a reference to, and a `str`
+    // never changes, so other threads running meanwhile cannot free or alter
+    // them. `arena` itself is dropped only once this thread is attached again.
     let bytes = py.detach(|| {
         let bytes = encode::encode(&value, &emit_options);
         // Drop the value tree iteratively (still GIL-free) so a deeply nested
@@ -749,7 +753,8 @@ pub fn to_json(
     // Custom tags carry no JSON meaning; `Value::Tagged` emits its inner
     // value and the tag is dropped, so no registry is consulted here.
     let ctx = options.encode_ctx(default.as_ref(), None);
-    let value = python_to_value(py, target, ctx)?;
+    let arena = ObjectArena::new();
+    let value = python_to_value(py, target, &arena, ctx)?;
 
     // JSON is compact by default; OPT_INDENT_2/4 pretty-print, OPT_SORT_KEYS sorts.
     let json_options = options.json_options();
@@ -1132,7 +1137,8 @@ fn validate_schema_node(
     handled: decode::HandledTags<'_>,
     files: &[PathBuf],
 ) -> PyResult<()> {
-    let schema_value = python_to_value(py, schema, EncodeCtx::default())?;
+    let arena = ObjectArena::new();
+    let schema_value = python_to_value(py, schema, &arena, EncodeCtx::default())?;
     let validated = crate::schema::validate(root, &schema_value, reading, handled);
     // The schema nests as deep as the caller built it; free it without
     // recursing. See [`crate::stack`].

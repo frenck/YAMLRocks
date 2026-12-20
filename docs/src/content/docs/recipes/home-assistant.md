@@ -271,11 +271,17 @@ rt.to_yaml()
 
 Replace the `annotatedyaml` load call with `yamlrocks.load(..., option=OPT_INCLUDES
 | OPT_SECRETS | OPT_ANNOTATED)`. The returned `YAMLRocksAnnotatedDict`/`YAMLRocksAnnotatedList` are real
-`dict`/`list` subclasses carrying `__line__`, `__column__`, and `__file__`,
-equivalent to `NodeDictClass`/`NodeListClass`. String **keys and values** become
-`YAMLRocksAnnotatedStr` (the equivalent of `NodeStrClass`), each carrying its own location,
-so an error can be attributed to the exact key. Nodes from the top-level file
-report the real path you passed to `load()` as their `__file__`.
+`dict`/`list` subclasses carrying `__line__`, `__column__`, and `__file__`
+(also as `__config_file__`), equivalent to `NodeDictClass`/`NodeListClass`.
+String **keys and values** become `YAMLRocksAnnotatedStr` (the equivalent of
+`NodeStrClass`), each carrying its own location, so an error can be attributed
+to the exact key. Nodes from the top-level file report the real path you passed
+to `load()` as their `__file__`.
+
+The positions are writable and the dict and list classes can be subclassed, so
+`NodeDictClass` and `NodeListClass` can be defined on top of them and still
+stamp a `__config_file__` and `__line__` on nodes built by hand. See
+[writing positions and subclassing](/guides/annotated/#writing-positions-and-subclassing).
 
 Numbers can carry locations too: add `OPT_ANNOTATE_NUMBERS` alongside
 `OPT_ANNOTATED` and integers and floats come back as `YAMLRocksAnnotatedInt` /

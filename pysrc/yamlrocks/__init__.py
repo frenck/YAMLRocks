@@ -211,6 +211,9 @@ class YAMLRocksAnnotatedStr(str, _SourceTagProvenance):
     immutable ``str`` type.
     """
 
+    # A load does not call ``__new__``: for speed, the loader makes the bare
+    # string and stores these slots itself (``src/ffi/convert/annotate.rs``), so
+    # a slot added or renamed here must be added or renamed there too.
     __slots__ = (
         "__column__",
         "__end_column__",
@@ -271,6 +274,8 @@ class YAMLRocksAnnotatedInt(int, _SourceTagProvenance):
     :class:`YAMLRocksAnnotatedStr`.
     """
 
+    # As with the string, a load skips ``__new__`` and fills the instance
+    # ``__dict__`` itself (``src/ffi/convert/annotate.rs``).
     __line__: int
     __column__: int
     __file__: str | None
@@ -315,6 +320,8 @@ class YAMLRocksAnnotatedFloat(float, _SourceTagProvenance):
     float scalars in annotated mode only when ``OPT_ANNOTATE_NUMBERS`` is set.
     """
 
+    # As with the string, a load skips ``__new__`` and fills the instance
+    # ``__dict__`` itself (``src/ffi/convert/annotate.rs``).
     __line__: int
     __column__: int
     __file__: str | None

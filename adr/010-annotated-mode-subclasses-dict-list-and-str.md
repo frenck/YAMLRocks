@@ -34,3 +34,13 @@ stay plain by default; `int` and `float` can be annotated by opting into
   see `OPT_ANNOTATE_NUMBERS`.
 - Annotated values deliberately do not back-reference the round-trip AST; see
   ADR-020 for why annotated mode and the `YAMLRocksNode` cursor stay separate.
+
+_Update (2026-12-20):_ The classes stay pure Python with the same `__new__`,
+but a load no longer calls it. Running a Python `__new__` with eleven arguments
+for every scalar cost more than the rest of building the value, so the loader
+now makes the bare `str`, `int` or `float` with the builtin's own constructor
+and fills the ten attributes itself: straight into the string's slots, and into
+the instance `__dict__` of the numbers. The style names and each file name are
+shared strings instead of a fresh copy per value. `__new__` remains the public
+constructor for values built by hand; a change to what it sets must be mirrored
+in `src/ffi/convert/annotate.rs`.

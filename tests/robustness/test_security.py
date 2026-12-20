@@ -120,8 +120,11 @@ _DATA_PATH_OPTIONS = {
 def test_alias_bomb_is_refused_on_the_annotated_path_like_loads(bomb, option, tmp_path):
     """An alias bomb on an annotated or strict tag load raises the error loads raises, at the same alias."""
     source, line, column = _DATA_PATH_BOMBS[bomb]
+    flags = _DATA_PATH_OPTIONS[option]
+    # Only the secrets load looks in a directory; the others refuse one.
+    include_dir = tmp_path if flags & yamlrocks.OPT_SECRETS else None
     with pytest.raises(yamlrocks.YAMLRocksParseError) as err:
-        yamlrocks.loads(source, option=_DATA_PATH_OPTIONS[option], include_dir=tmp_path)
+        yamlrocks.loads(source, option=flags, include_dir=include_dir)
     assert str(err.value) == (
         "document expands to too many nodes (possible alias bomb) "
         f"at line {line}, column {column}"

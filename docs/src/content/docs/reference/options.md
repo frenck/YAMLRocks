@@ -53,11 +53,17 @@ message names every flag that broke it:
 - **Pick one of a pair.** `OPT_INDENT_2` and `OPT_INDENT_4`, `OPT_ROUND_TRIP` and
   `OPT_ANNOTATED`, `OPT_DUPLICATE_KEYS_ERROR` and `OPT_DUPLICATE_KEYS_WARN`,
   `OPT_NULL_AS_KEYWORD` and `OPT_NULL_AS_TILDE`, `OPT_YAML_1_1` and
-  `OPT_PYYAML_COMPAT` (PyYAML's schema already is a variant of YAML 1.1). Each
-  pair contradicts itself, so neither flag wins: the call raises.
+  `OPT_PYYAML_COMPAT` (PyYAML's schema already is a variant of YAML 1.1),
+  `OPT_INDENTLESS_SEQUENCES` and `OPT_FLOW_STYLE` (flow style writes no block
+  sequences), and `OPT_PASSTHROUGH_DATETIME` with any of `OPT_OMIT_MICROSECONDS`,
+  `OPT_NAIVE_UTC` and `OPT_UTC_Z` (the `default` hook formats dates and times
+  then). Each pair contradicts itself, so neither flag wins: the call raises.
 - **A modifier needs its flag.** `OPT_ANNOTATE_NUMBERS` needs `OPT_ANNOTATED`,
   `OPT_INCLUDE_DIR_RECURSIVE` needs `OPT_INCLUDES`, `OPT_SECRET_NOT_FOUND_WARN`
-  needs `OPT_SECRETS`, and `OPT_ENV_VAR_NOT_FOUND_WARN` needs `OPT_ENV_VAR`.
+  needs `OPT_SECRETS`, `OPT_ENV_VAR_NOT_FOUND_WARN` needs `OPT_ENV_VAR`, and
+  `OPT_UPGRADE_1_1` needs `OPT_ROUND_TRIP`: upgrading rewrites a round-trip
+  document, and plain values have nothing to rewrite. For a plain 1.1 read, use
+  `OPT_YAML_1_1`.
 - **Write styles on a load need round trip.** On a load, `OPT_SINGLE_QUOTES`,
   `OPT_NULL_AS_KEYWORD` and `OPT_NULL_AS_TILDE` set how a round-trip document
   writes what you edit, so a load takes them only with `OPT_ROUND_TRIP`.
@@ -67,8 +73,12 @@ message names every flag that broke it:
   raise.
 
 `OPT_INDENT_2` names the default indent of `dumps`, and is accepted for exactly
-that. A round-trip document passed to `dumps` takes no flag at all: it writes
-its own layout (see [`dumps`](/reference/api/#dumps)).
+that. Two pairs stay allowed though one flag shapes what the other does.
+`OPT_FLOW_STYLE` with `OPT_INDENT_4` writes the same flow output as flow style
+alone, until a line wraps: the indent then sets how far the continuation lines
+are indented. `OPT_FLOW_STYLE` with `OPT_NULL_AS_KEYWORD` names what flow style
+writes anyway, a `null`. A round-trip document passed to `dumps` takes no flag
+at all: it writes its own layout (see [`dumps`](/reference/api/#dumps)).
 
 <!-- verify: raises YAMLRocksOptionError -->
 
@@ -89,9 +99,35 @@ whose message names the unknown bits in hex. A `bool` raises `TypeError`:
 `True` is the integer 1, and would otherwise quietly mean `OPT_YAML_1_1`. An
 `IntFlag` or `IntEnum` member is fine, it is an int.
 
+## Arguments that need a flag
+
+Some keyword arguments of `loads` serve a flag, and do nothing without it. Pass
+one without its flag and the call raises `TypeError`, as it would for an
+argument the function does not take at all. The message names every such
+argument:
+
+- `include_dir` needs `OPT_INCLUDES` or `OPT_SECRETS`: it is where `!include`
+  paths and `secrets.yaml` are looked up.
+- `on_missing_secret` needs `OPT_SECRETS`, and `on_missing_env_var` needs
+  `OPT_ENV_VAR`.
+- `tags` and `tag_handler` do not go with `OPT_ROUND_TRIP`, on `loads` and
+  `loads_all` alike: a round-trip document keeps tags as written.
+
+An argument counts as given when it is anything but `None`, so an empty
+`tags={}` counts too.
+
+<!-- verify: raises TypeError -->
+
+```python
+import yamlrocks
+
+yamlrocks.loads(b"a: 1\n", include_dir="config")
+# TypeError: loads() does not take include_dir without OPT_INCLUDES or OPT_SECRETS
+```
+
 Every check on this page runs before the input is read, on every function that
 takes `option`: first the value itself, then where each flag applies, then the
-combining rules, in that order.
+combining rules, then the arguments, in that order.
 
 ## Parsing
 
@@ -108,13 +144,13 @@ only.
 | `OPT_ANNOTATED`              | Return [`dict`/`list`/`str` subclasses](/reference/api/#yamlrocksannotateddict-yamlrocksannotatedlist-yamlrocksannotatedstr) carrying source line and column.                                                                                                                                                                                                                        |
 | `OPT_ANNOTATE_NUMBERS`       | With `OPT_ANNOTATED`, also annotate `int`/`float` (as `YAMLRocksAnnotatedInt`/`Float`) so numbers carry a source location. Off by default; makes `type(x) is int` false. `bool`/`None` stay plain.                                                                                                                                                                                   |
 | `OPT_REJECT_COMPLEX_KEYS`    | Reject a collection (sequence or mapping) used as a mapping key, raising [`YAMLRocksComplexKeyError`](/reference/exceptions/) with a location, instead of converting it to a `tuple` (a mapping key becomes a `tuple` of its pairs). Off by default (accept-and-convert is spec-compliant). For scalar-keyed consumers; catches the unquoted-template typo early.                    |
-| `OPT_INCLUDES`               | Resolve the `!include` family of tags. Needs `include_dir`, or use `load()` so includes resolve next to the file.                                                                                                                                                                                                                                                                    |
+| `OPT_INCLUDES`               | Resolve the `!include` family of tags. Needs `include_dir`, or use `load()` so includes resolve next to the file. `include_dir` without this flag or `OPT_SECRETS` raises `TypeError`.                                                                                                                                                                                               |
 | `OPT_INCLUDE_DIR_RECURSIVE`  | Make the `!include_dir_*` tags descend into subdirectories (`os.walk`-style); off by default (top level only).                                                                                                                                                                                                                                                                       |
 | `OPT_SECRETS`                | Resolve `!secret name` against a `secrets.yaml`, searching up to the config root. Needs `include_dir`, or use `load()`.                                                                                                                                                                                                                                                              |
-| `OPT_SECRET_NOT_FOUND_WARN`  | Downgrade an undefined `!secret` from a hard error to a logged WARNING that resolves to `None`, so one pass reports every miss. Off by default (loading stays fail-fast). For a structured per-miss callback, see [`on_missing_secret`](/reference/api/#loads).                                                                                                                      |
+| `OPT_SECRET_NOT_FOUND_WARN`  | Downgrade an undefined `!secret` from a hard error to a logged WARNING that resolves to `None`, so one pass reports every miss. Off by default (loading stays fail-fast). For a structured per-miss callback, see [`on_missing_secret`](/reference/api/#loads), which needs `OPT_SECRETS` too.                                                                                       |
 | `OPT_ENV_VAR`                | Resolve `!env_var NAME [default]` against the process environment.                                                                                                                                                                                                                                                                                                                   |
-| `OPT_ENV_VAR_NOT_FOUND_WARN` | Downgrade a bare undefined `!env_var` (no default) from a hard error to a logged WARNING that resolves to `None`, so one pass reports every miss. Off by default. For a structured per-miss callback, see [`on_missing_env_var`](/reference/api/#loads).                                                                                                                             |
-| `OPT_UPGRADE_1_1`            | Read as YAML 1.1 but always emit canonical 1.2, a bridge for [easing into 1.2](/guides/yaml-11-vs-12/#easing-into-yaml-12).                                                                                                                                                                                                                                                          |
+| `OPT_ENV_VAR_NOT_FOUND_WARN` | Downgrade a bare undefined `!env_var` (no default) from a hard error to a logged WARNING that resolves to `None`, so one pass reports every miss. Off by default. For a structured per-miss callback, see [`on_missing_env_var`](/reference/api/#loads), which needs `OPT_ENV_VAR` too.                                                                                              |
+| `OPT_UPGRADE_1_1`            | With `OPT_ROUND_TRIP`, read as YAML 1.1 and rewrite the document as canonical 1.2, a bridge for [easing into 1.2](/guides/yaml-11-vs-12/#easing-into-yaml-12). Needs `OPT_ROUND_TRIP`; for a plain 1.1 read, use `OPT_YAML_1_1`.                                                                                                                                                     |
 | `OPT_YAML_1_1_WARN`          | Log (on the `yamlrocks` logger) each scalar that resolves to a different type under 1.1 than 1.2, a migration aid. Covers each document read as 1.1: by `OPT_YAML_1_1` or `OPT_UPGRADE_1_1`, or by its own `%YAML 1.1`.                                                                                                                                                              |
 | `OPT_PASSTHROUGH_TAG`        | Surface custom-tagged values as [`YAMLRocksTag`](/reference/api/#yamlrockstag) objects instead of dropping the tag.                                                                                                                                                                                                                                                                  |
 | `OPT_DUPLICATE_KEYS_ERROR`   | Raise `YAMLRocksDecodeError` on a repeated mapping key (default: last wins). The merge key `<<` is exempt.                                                                                                                                                                                                                                                                           |
@@ -253,18 +289,18 @@ two spaces. `to_json` takes the indent flags and `OPT_SORT_KEYS` as well, and a
 round-trip load takes `OPT_SINGLE_QUOTES` and the null flags to style later
 edits.
 
-| Flag                       | Effect                                                         |
-| -------------------------- | -------------------------------------------------------------- |
-| `OPT_INDENT_2`             | Two-space indentation (the default).                           |
-| `OPT_INDENT_4`             | Four-space indentation.                                        |
-| `OPT_SORT_KEYS`            | Sort mapping keys alphabetically.                              |
-| `OPT_FLOW_STYLE`           | Emit flow style (`{}` / `[]`) instead of block style.          |
-| `OPT_SINGLE_QUOTES`        | Use single quotes when quoting, instead of the default double. |
-| `OPT_INDENTLESS_SEQUENCES` | Align a sequence's dashes with its key instead of indenting.   |
-| `OPT_EXPLICIT_START`       | Emit a `---` document-start marker.                            |
-| `OPT_EXPLICIT_END`         | Emit a `...` document-end marker.                              |
-| `OPT_NULL_AS_KEYWORD`      | Emit `None` as the explicit `null` keyword instead of blank.   |
-| `OPT_NULL_AS_TILDE`        | Emit `None` as the `~` indicator instead of blank.             |
+| Flag                       | Effect                                                                                                                   |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `OPT_INDENT_2`             | Two-space indentation (the default).                                                                                     |
+| `OPT_INDENT_4`             | Four-space indentation.                                                                                                  |
+| `OPT_SORT_KEYS`            | Sort mapping keys alphabetically.                                                                                        |
+| `OPT_FLOW_STYLE`           | Emit flow style (`{}` / `[]`) instead of block style.                                                                    |
+| `OPT_SINGLE_QUOTES`        | Use single quotes when quoting, instead of the default double.                                                           |
+| `OPT_INDENTLESS_SEQUENCES` | Align a sequence's dashes with its key instead of indenting. Not with `OPT_FLOW_STYLE`, which writes no block sequences. |
+| `OPT_EXPLICIT_START`       | Emit a `---` document-start marker.                                                                                      |
+| `OPT_EXPLICIT_END`         | Emit a `...` document-end marker.                                                                                        |
+| `OPT_NULL_AS_KEYWORD`      | Emit `None` as the explicit `null` keyword instead of blank.                                                             |
+| `OPT_NULL_AS_TILDE`        | Emit `None` as the `~` indicator instead of blank.                                                                       |
 
 ```python
 import yamlrocks
@@ -326,14 +362,14 @@ doc.to_yaml()
 
 These flags control how `dumps` and `to_json` render standard-library values.
 
-| Flag                        | Effect                                                                                             |
-| --------------------------- | -------------------------------------------------------------------------------------------------- |
-| `OPT_SERIALIZE_NUMPY`       | Serialize numpy arrays and scalars (off by default; without it they raise `YAMLRocksEncodeError`). |
-| `OPT_OMIT_MICROSECONDS`     | Drop the microsecond field from `datetime` and `time`.                                             |
-| `OPT_NAIVE_UTC`             | Treat a naive `datetime` as UTC, appending a `+00:00` offset.                                      |
-| `OPT_UTC_Z`                 | Render a `+00:00` UTC offset as `Z`.                                                               |
-| `OPT_PASSTHROUGH_DATETIME`  | Do not auto-serialize `datetime`/`date`/`time`; route them to `default`.                           |
-| `OPT_PASSTHROUGH_DATACLASS` | Do not auto-serialize dataclass instances; route them to `default`.                                |
+| Flag                        | Effect                                                                                                                                   |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `OPT_SERIALIZE_NUMPY`       | Serialize numpy arrays and scalars (off by default; without it they raise `YAMLRocksEncodeError`).                                       |
+| `OPT_OMIT_MICROSECONDS`     | Drop the microsecond field from `datetime` and `time`.                                                                                   |
+| `OPT_NAIVE_UTC`             | Treat a naive `datetime` as UTC, appending a `+00:00` offset.                                                                            |
+| `OPT_UTC_Z`                 | Render a `+00:00` UTC offset as `Z`.                                                                                                     |
+| `OPT_PASSTHROUGH_DATETIME`  | Do not auto-serialize `datetime`/`date`/`time`; route them to `default`. Not with the three flags above, as `default` formats them then. |
+| `OPT_PASSTHROUGH_DATACLASS` | Do not auto-serialize dataclass instances; route them to `default`.                                                                      |
 
 The datetime flags compose. A UTC datetime renders in full ISO 8601 by default;
 combine `OPT_OMIT_MICROSECONDS` and `OPT_UTC_Z` for the compact form:

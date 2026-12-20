@@ -9,6 +9,9 @@ import pytest
 import yamlrocks
 
 UPGRADE = yamlrocks.OPT_INCLUDES | yamlrocks.OPT_UPGRADE_1_1
+# A load that reads as the upgrade does, without upgrading: only a round-trip
+# document is upgraded.
+READ_AS_1_1 = yamlrocks.OPT_INCLUDES | yamlrocks.OPT_YAML_1_1
 
 # What the parent and the file under test declare: nothing, or a version.
 DIRECTIVES = {
@@ -98,8 +101,9 @@ def test_included_content_is_upgraded_under_the_including_schema(
 
     # The upgrade and the reads agree on what the included content holds.
     upgraded = doc.to_dict()
-    assert yamlrocks.load(root, option=UPGRADE) == upgraded
-    assert yamlrocks.load(root, option=yamlrocks.OPT_ANNOTATED | UPGRADE) == upgraded
+    assert yamlrocks.load(root, option=READ_AS_1_1) == upgraded
+    annotated = yamlrocks.OPT_ANNOTATED | READ_AS_1_1
+    assert yamlrocks.load(root, option=annotated) == upgraded
 
     doc.save()
 
@@ -117,7 +121,7 @@ def test_included_content_is_upgraded_under_the_including_schema(
         assert (tmp_path / relative).read_bytes() == expected
 
     # Reading it again gives what the upgrade held.
-    assert yamlrocks.load(root, option=UPGRADE) == upgraded
+    assert yamlrocks.load(root, option=READ_AS_1_1) == upgraded
 
 
 def _upgrade_and_save(root):

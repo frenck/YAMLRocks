@@ -137,7 +137,8 @@ def test_directive_overrides_the_flag():
     # %YAML 1.2 wins even when the caller asks for 1.1.
     src_12 = b"%YAML 1.2\n---\nx: yes\n"
     assert yamlrocks.loads(src_12, option=yamlrocks.OPT_YAML_1_1) == {"x": "yes"}
-    assert yamlrocks.loads(src_12, option=yamlrocks.OPT_UPGRADE_1_1) == {"x": "yes"}
+    upgrading = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_UPGRADE_1_1
+    assert yamlrocks.loads(src_12, option=upgrading).to_dict() == {"x": "yes"}
     # %YAML 1.1 wins even in the default 1.2 mode.
     assert yamlrocks.loads(b"%YAML 1.1\n---\nx: yes\n") == {"x": True}
 
@@ -169,8 +170,10 @@ def test_stamped_file_is_safe_under_persistent_upgrade_mode():
     """
     upgraded = yamlrocks.upgrade(b"enabled: yes\n")
     edited = upgraded + b"note: yes\n"
-    result = yamlrocks.loads(edited, option=yamlrocks.OPT_UPGRADE_1_1)
-    assert result == {"enabled": True, "note": "yes"}
+    doc = yamlrocks.loads(
+        edited, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_UPGRADE_1_1
+    )
+    assert doc.to_dict() == {"enabled": True, "note": "yes"}
 
 
 def test_roundtrip_upgrade_save_stamps(tmp_path):

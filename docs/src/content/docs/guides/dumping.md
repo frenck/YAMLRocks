@@ -86,6 +86,9 @@ yamlrocks.dumps(data, option=yamlrocks.OPT_INDENTLESS_SEQUENCES)
 # b'ports:\n- 80\n- 443\n'
 ```
 
+Flow style writes no block sequences, so `OPT_INDENTLESS_SEQUENCES` next to
+`OPT_FLOW_STYLE` raises `YAMLRocksOptionError`.
+
 ### Sorting keys: `OPT_SORT_KEYS`
 
 By default keys are emitted in insertion order. `OPT_SORT_KEYS` sorts every
@@ -495,6 +498,10 @@ yamlrocks.dumps(
 )
 # b'05/06/2026\n'
 ```
+
+Your `default` formats every date and time then, so `OPT_OMIT_MICROSECONDS`,
+`OPT_NAIVE_UTC` and `OPT_UTC_Z` have nothing left to format: next to
+`OPT_PASSTHROUGH_DATETIME` they raise `YAMLRocksOptionError`.
 
 `OPT_PASSTHROUGH_DATACLASS` routes dataclass instances to `default`, so you can
 emit them in a custom shape instead of a field mapping:

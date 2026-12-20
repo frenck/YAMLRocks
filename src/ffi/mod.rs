@@ -27,7 +27,7 @@ use convert::{
     value_to_python_with, EncodeCtx, TagPolicy,
 };
 pub(crate) use convert::{int_literal, py_int_from_literal};
-use options::{DumpOptions, DuplicateKeys, Entry, LoadOptions, OptionBits};
+use options::{DumpOptions, DuplicateKeys, Entry, LoadArguments, LoadOptions, OptionBits};
 pub(crate) use represent::{descriptor_tag, parse_style, scalar_node, style_lossiness};
 pub use represent::{YAMLRocksMapping, YAMLRocksScalar, YAMLRocksSequence};
 pub use types::{YAMLRocksAnnotatedDict, YAMLRocksAnnotatedList, YAMLRocksTag};
@@ -335,9 +335,21 @@ pub fn loads(
     // applied below when provided). It is either a schema `dict` or the string
     // `"auto"`, in which case the in-file `# yaml-language-server: $schema=...`
     // directive is detected and resolved via `schema_resolver`.
-    // The flag rules run before the input is read, so a rejected option never
-    // costs a parse (or a file read).
-    let options = LoadOptions::from_option(option, Entry::Loads)?;
+    // The flag and argument rules run before the input is read, so a rejected
+    // option never costs a parse (or a file read).
+    let given = LoadArguments::default()
+        .with(LoadArguments::INCLUDE_DIR, include_dir.is_some())
+        .with(LoadArguments::TAGS, tags.is_some())
+        .with(LoadArguments::TAG_HANDLER, tag_handler.is_some())
+        .with(
+            LoadArguments::ON_MISSING_SECRET,
+            on_missing_secret.is_some(),
+        )
+        .with(
+            LoadArguments::ON_MISSING_ENV_VAR,
+            on_missing_env_var.is_some(),
+        );
+    let options = LoadOptions::from_option(option, given, Entry::Loads)?;
     let input = extract_input(data)?;
     let schema = resolve_schema_arg(py, &input, schema.as_ref(), schema_resolver.as_ref())?;
     let registry = bind_registry(py, tags.as_ref())?;
@@ -443,7 +455,10 @@ pub fn loads_all(
     tag_handler: Option<Py<PyAny>>,
     tags: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    let options = LoadOptions::from_option(option, Entry::LoadsAll)?;
+    let given = LoadArguments::default()
+        .with(LoadArguments::TAGS, tags.is_some())
+        .with(LoadArguments::TAG_HANDLER, tag_handler.is_some());
+    let options = LoadOptions::from_option(option, given, Entry::LoadsAll)?;
     let input = extract_input(data)?;
     // A `%YAML` directive overrides the schema the options select (see
     // `loads`), but only for the one document it opens, so every reader below
@@ -785,15 +800,22 @@ pub fn dump_includes_map(py: Python<'_>, doc: &YAMLRocksDocument) -> PyResult<Py
 ///
 /// `function` names the function the option is for (`"loads"`, `"loads_all"`,
 /// `"dumps"` or `"to_json"`), so the flag rules it will apply run here too,
-/// with the same messages.
+/// with the same messages. A load wrapper also names the optional arguments
+/// it was given in `arguments`, for the argument rules.
 #[pyfunction]
-#[pyo3(name = "_check_option", signature = (option, function=None, /))]
-pub fn check_option(option: Option<OptionBits>, function: Option<&str>) -> PyResult<Option<u64>> {
+#[pyo3(name = "_check_option", signature = (option, function=None, arguments=None, /))]
+pub fn check_option(
+    option: Option<OptionBits>,
+    function: Option<&str>,
+    arguments: Option<Vec<String>>,
+) -> PyResult<Option<u64>> {
     if let Some(function) = function {
-        options::check_rules(
-            option.map_or(0, OptionBits::bits),
-            Entry::from_name(function)?,
-        )?;
+        let bits = option.map_or(0, OptionBits::bits);
+        let entry = Entry::from_name(function)?;
+        options::check_rules(bits, entry)?;
+        if let Some(arguments) = arguments {
+            options::check_arguments(bits, LoadArguments::from_names(&arguments)?, entry)?;
+        }
     }
 
     Ok(option.map(OptionBits::bits))

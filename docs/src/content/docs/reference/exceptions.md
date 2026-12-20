@@ -179,6 +179,13 @@ except yamlrocks.YAMLRocksOptionError as exc:
 A `bool` is not an option, though `True` is the integer 1: `option=True`
 raises `TypeError` rather than quietly meaning `OPT_YAML_1_1`.
 
+A keyword argument the flags leave with nothing to do, such as `include_dir`
+without `OPT_INCLUDES` or `OPT_SECRETS`, or `tags` next to `OPT_ROUND_TRIP`, is
+a `TypeError` too, as an argument the function does not take at all would be.
+It is checked right after the flags, still before the input is read. The
+[options reference](/reference/options/#arguments-that-need-a-flag) lists each
+one.
+
 ## Compatibility
 
 The [PyYAML shim](/getting-started/migrating-from-pyyaml/) exposes

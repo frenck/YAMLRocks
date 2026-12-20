@@ -246,14 +246,13 @@ then on the safer default protects every read.
 
 A one-time `upgrade` is not always practical. When you do not control the input,
 or you want to keep accepting legacy files while standardizing everything you
-write on the modern schema, reach for **`OPT_UPGRADE_1_1`**. It is a persistent
-"read 1.1, always write 1.2" mode: set it once on your loader, and every value
-you read is interpreted with the 1.1 rules while every value you dump comes out
-as canonical 1.2. No per-file conversion, and no manual `upgrade` call.
+write on the modern schema, you can make "read 1.1, always write 1.2" the way
+your loader works. No per-file conversion, and no manual `upgrade` call.
 
-On the fast path, the upgrade is automatic. Reading with the 1.1 schema turns
-`yes` into a real `True` and `0777` into `511`, and `dumps` is always canonical
-1.2, so a round trip standardizes the spellings for you:
+For plain Python values, `OPT_YAML_1_1` is all it takes. Reading with the 1.1
+schema turns `yes` into a real `True` and `0777` into `511`, and `dumps` is
+always canonical 1.2, so loading and dumping again standardizes the spellings
+for you:
 
 ```python
 import yamlrocks
@@ -263,16 +262,19 @@ enabled: yes
 mask: 0777
 """
 
-obj = yamlrocks.loads(source, option=yamlrocks.OPT_UPGRADE_1_1)
+obj = yamlrocks.loads(source, option=yamlrocks.OPT_YAML_1_1)
 # {'enabled': True, 'mask': 511}
 
 yamlrocks.dumps(obj)
 # b'enabled: true\nmask: 511\n'
 ```
 
-In round-trip mode the same flag rewrites the scalars in place while keeping the
-comments, anchors, and layout untouched, so you can upgrade a file's _spelling_
-without reformatting it:
+For a file you edit and save, reach for **`OPT_UPGRADE_1_1`** next to
+`OPT_ROUND_TRIP`. It reads the document as 1.1 and rewrites its scalars in place
+as canonical 1.2, keeping the comments, anchors, and layout untouched, so you
+can upgrade a file's _spelling_ without reformatting it. It needs
+`OPT_ROUND_TRIP`, as there is nothing to rewrite in plain values: alone it raises
+a `YAMLRocksOptionError` that points you at `OPT_YAML_1_1`.
 
 ```python
 import yamlrocks
@@ -320,7 +322,10 @@ import yamlrocks
 upgraded = yamlrocks.upgrade(b"enabled: yes\n")
 edited = upgraded + b"note: yes\n"  # the user adds a string later
 
-yamlrocks.loads(edited, option=yamlrocks.OPT_UPGRADE_1_1)
+doc = yamlrocks.loads(
+    edited, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_UPGRADE_1_1
+)
+doc.to_dict()
 # {'enabled': True, 'note': 'yes'}          (note stays a string)
 ```
 

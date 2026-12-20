@@ -193,6 +193,10 @@ first, then a `tag_handler` catch-all, then `OPT_PASSTHROUGH_TAG` wrapping, and
 finally the default of dropping the tag. So you can register the common tags by
 name and still pass a `tag_handler` to cover everything else, or fall back to
 `YAMLRocksTag` objects for tags you did not register.
+
+All three shape the Python values a load builds. A round-trip load keeps every
+tag as written instead, so `tags` and `tag_handler` next to `OPT_ROUND_TRIP`
+raise `TypeError`, as `OPT_PASSTHROUGH_TAG` raises `YAMLRocksOptionError`.
 :::
 
 ## Emitting custom tags
@@ -454,7 +458,9 @@ data = yamlrocks.loads(
 
 The secret and env-var callbacks are independent (each fires only for its own
 tag), matching the separate `OPT_SECRETS` and `OPT_ENV_VAR` flags, so a loader can
-treat a missing secret and a missing variable differently.
+treat a missing secret and a missing variable differently. Each one needs its
+flag: `on_missing_secret` without `OPT_SECRETS`, or `on_missing_env_var` without
+`OPT_ENV_VAR`, would never be called, so the load raises `TypeError` instead.
 
 ## See also
 

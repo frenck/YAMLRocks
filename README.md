@@ -114,8 +114,9 @@ yamlrocks.loads(b"enabled: yes")  # {'enabled': 'yes'}
 yamlrocks.loads(b"enabled: yes", option=yamlrocks.OPT_YAML_1_1)  # {'enabled': True}
 ```
 
-`OPT_UPGRADE_1_1` reads 1.1 and always emits canonical 1.2, so a project can
-ease off the legacy spellings without a manual conversion step.
+`OPT_UPGRADE_1_1`, next to `OPT_ROUND_TRIP`, reads 1.1 and always emits
+canonical 1.2, so a project can ease off the legacy spellings without a manual
+conversion step.
 
 ### Structure-preserving round-trip
 
@@ -166,7 +167,7 @@ Options compose with `|`, the integer bit-flag pattern:
 | Flag                                      | Effect                                                          |
 | ----------------------------------------- | --------------------------------------------------------------- |
 | `OPT_YAML_1_1`                            | YAML 1.1 schema (`yes`/`no` booleans, octals, etc.)             |
-| `OPT_UPGRADE_1_1`                         | Read 1.1, always emit canonical 1.2                             |
+| `OPT_UPGRADE_1_1`                         | With `OPT_ROUND_TRIP`: read 1.1, always emit canonical 1.2      |
 | `OPT_ROUND_TRIP`                          | Return a `YAMLRocksDocument` preserving comments and formatting |
 | `OPT_ANNOTATED`                           | Return subclasses with source locations                         |
 | `OPT_INCLUDES`                            | Resolve `!include` tags (needs `include_dir`)                   |

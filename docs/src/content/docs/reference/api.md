@@ -37,7 +37,9 @@ Parse the first YAML document from `data` and return native Python objects.
 Empty input (or input that is only comments) returns `None`.
 
 - `option`: a bitwise-OR of [`OPT_*` flags](/reference/options/).
-- `include_dir`: base directory for `!include` resolution (with `OPT_INCLUDES`).
+- `include_dir`: base directory for `!include` resolution (with `OPT_INCLUDES`)
+  and the `secrets.yaml` search (with `OPT_SECRETS`). Without either flag it
+  raises `TypeError`.
 - `root_path`: the on-disk path the in-memory `data` stands in for. Its nodes then
   report that path, and `!include` directives in it resolve relative to that
   file's own directory. Without it, includes resolve relative to `include_dir`.
@@ -59,6 +61,14 @@ Empty input (or input that is only comments) returns `None`.
 - `on_missing_env_var`: the `!env_var` counterpart (with `OPT_ENV_VAR`), called
   per bare undefined variable with no default. See
   [handling a missing environment variable](/guides/tags/#handling-a-missing-environment-variable).
+
+An argument that has nothing to do under the flags raises `TypeError` before
+the input is read, naming every such argument: `include_dir` without
+`OPT_INCLUDES` or `OPT_SECRETS`, `on_missing_secret` without `OPT_SECRETS`,
+`on_missing_env_var` without `OPT_ENV_VAR`, and `tags` or `tag_handler` with
+`OPT_ROUND_TRIP` (a round-trip document keeps tags as written). Passing `None`
+is the same as not passing the argument. See
+[arguments that need a flag](/reference/options/#arguments-that-need-a-flag).
 
 With `OPT_ROUND_TRIP` it returns a [`YAMLRocksDocument`](#yamlrocksdocument) instead of a plain
 value; with `OPT_ANNOTATED` it returns
@@ -95,7 +105,9 @@ def loads_all(
 Parse every `---`-separated document in the stream into a list, one entry per
 document. Each document is read under its own `%YAML` directive, if it has one,
 and under the options otherwise (see
-[staying upgraded](/guides/yaml-11-vs-12/#staying-upgraded)).
+[staying upgraded](/guides/yaml-11-vs-12/#staying-upgraded)). `tags` and
+`tag_handler` work as on [`loads`](#loads), and raise `TypeError` next to
+`OPT_ROUND_TRIP`.
 
 ```python
 import yamlrocks
@@ -154,7 +166,8 @@ any `os.PathLike`) or an already-open file object. The keyword arguments behave
 identically (there is no `root_path`: the source file's path supplies it).
 
 With `OPT_INCLUDES` and no `include_dir`, includes resolve relative to the
-source file's own directory, which is almost always what you want. A round-trip
+source file's own directory, which is almost always what you want. An argument
+that needs a flag raises before the file is opened, as on `loads`. A round-trip
 [`YAMLRocksDocument`](#yamlrocksdocument) returned by `load` remembers where it came from in
 `origin`, so `doc.save()` can write it back.
 

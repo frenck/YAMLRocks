@@ -1428,15 +1428,31 @@ impl Comments {
 /// the emitter writes either the same way.
 #[derive(Debug, Clone, Copy)]
 pub struct CommentsView<'a> {
+    /// Blank source lines before the node's leading block. See
+    /// [`Comments::blank_before`].
     pub blank_before: u32,
+    /// Comments on their own line(s) before the node.
     pub head: &'a [HeadComment],
+    /// Comment on the same line after the node's value.
     pub inline: Option<&'a str>,
+    /// Spaces between the value and the `#` of [`inline`](Self::inline). See
+    /// [`Comments::inline_spaces`].
     pub inline_spaces: u32,
+    /// Whether [`inline`](Self::inline) sits on the line that introduces the
+    /// value (`key: # note`). See [`Comments::inline_before_value`].
     pub inline_before_value: bool,
+    /// Spaces between the node's introducer and a value on its line. See
+    /// [`Comments::value_pad`].
     pub value_pad: u32,
+    /// Whether a nested block sequence was written on its parent's dash line
+    /// (`- - 1`). See [`Comments::compact`].
     pub compact: bool,
+    /// The verbatim source of a scalar whose layout its value cannot rebuild.
+    /// See [`Comments::raw`].
     pub raw: Option<&'a str>,
+    /// Comments after a blank line following the node.
     pub foot: &'a [String],
+    /// Whether the node was modified since loading.
     pub modified: bool,
     /// Where the comment lines are stored: a node's extras, or a directive's
     /// [`Comments`]. Tells the comments of two nodes apart by address, as

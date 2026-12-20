@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import copy
 import pickle
+import subprocess
+import sys
 
 import pytest
 
@@ -483,3 +485,49 @@ def test_loaded_numbers_hash_and_compare_as_numbers():
     assert (hash(port), hash(ratio)) == (hash(8080), hash(1.5))
     assert {8080: "port", 1.5: "ratio"}[port] == "port"
     assert {8080: "port", 1.5: "ratio"}[ratio] == "ratio"
+
+
+# The loader looks the slots up once per process, on the first annotated load,
+# so a tampered class is only seen by a process that has not loaded yet.
+_LOAD_WITH_A_TAMPERED_SLOT = """
+import yamlrocks
+
+
+class Wide(str):
+    __slots__ = tuple(f"pad{number}" for number in range(64)) + ("__line__",)
+
+
+class Renamed(str):
+    __slots__ = ("__column__",)
+
+
+replacement = {
+    "foreign": lambda: Wide.__dict__["__line__"],
+    "renamed": lambda: Renamed.__dict__["__column__"],
+    "property": lambda: property(lambda self: 1),
+}[input()]()
+yamlrocks.YAMLRocksAnnotatedStr.__line__ = replacement
+
+try:
+    yamlrocks.loads(b"name: kitchen", option=yamlrocks.OPT_ANNOTATED)
+except TypeError as error:
+    print(error)
+"""
+
+
+@pytest.mark.parametrize("replacement", ["foreign", "renamed", "property"])
+def test_a_load_refuses_a_slot_the_class_did_not_declare(replacement):
+    """A ``__line__`` swapped for another class's slot or a property raises ``TypeError``."""
+    # A slot of a larger class has an offset past the end of an annotated str,
+    # so writing through it would corrupt memory rather than fail.
+    result = subprocess.run(
+        [sys.executable, "-c", _LOAD_WITH_A_TAMPERED_SLOT],
+        input=replacement.encode(),
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+
+    assert result.stdout.decode().strip() == (
+        "YAMLRocksAnnotatedStr.__line__ is not a writable object slot"
+    )

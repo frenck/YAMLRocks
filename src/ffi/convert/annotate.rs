@@ -110,7 +110,7 @@ impl ScalarClass {
         let storage = if own_attributes.contains(ATTRIBUTE_NAMES[0])? {
             let mut offsets = [0; 10];
             for (offset, name) in offsets.iter_mut().zip(ATTRIBUTE_NAMES) {
-                *offset = slot_offset(&own_attributes.get_item(name)?, class_name, name)?;
+                *offset = slot_offset(&own_attributes.get_item(name)?, &class, name)?;
             }
             AttributeStorage::Slots(offsets)
         } else {
@@ -184,20 +184,40 @@ impl ScalarClass {
     }
 }
 
-/// The byte offset of the object slot `name` inside an instance of
-/// `class_name`, from `descriptor`, the member descriptor the class keeps for
-/// it. Refuses anything but a writable object slot, so [`ScalarClass::build`]
-/// can store into the offset blindly.
+/// The byte offset of the object slot `name` inside an instance of `class`,
+/// from `descriptor`, the member descriptor the class keeps for it. Refuses
+/// anything but a writable object slot that `class` itself declared under
+/// that name, so [`ScalarClass::build`] can store into the offset blindly.
 fn slot_offset(
     descriptor: &Bound<'_, PyAny>,
-    class_name: &str,
+    class: &Bound<'_, PyType>,
     name: &str,
 ) -> PyResult<ffi::Py_ssize_t> {
+    let py = descriptor.py();
     let not_a_slot = || {
+        let class_name = class
+            .name()
+            .map_or_else(|_| String::from("class"), |name| name.to_string());
+
         pyo3::exceptions::PyTypeError::new_err(format!(
             "{class_name}.{name} is not a writable object slot"
         ))
     };
+
+    // A descriptor borrowed from another class carries that class's offset,
+    // which may lie outside an instance of this one. Only a slot this class
+    // declared itself, under this name, is known to fit.
+    let declared_here = descriptor
+        .getattr(intern!(py, "__objclass__"))
+        .is_ok_and(|owner| owner.is(class))
+        && descriptor
+            .getattr(intern!(py, "__name__"))
+            .and_then(|declared| declared.eq(name))
+            .unwrap_or(false);
+
+    if !declared_here {
+        return Err(not_a_slot());
+    }
 
     // SAFETY: the type check comes first, so the cast only ever reads a real
     // member descriptor, whose `d_member` points to the static definition

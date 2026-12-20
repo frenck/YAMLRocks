@@ -962,3 +962,70 @@ def test_unmodified_annotated_load_is_unchanged():
     assert positions(seq) == (4, 5, None, 4, 8, 23, 26, None, None)
     assert positions(text) == (2, 6, None, 2, 7, 10, 11, None, None)
     assert data == {"top": {"k": "v", "seq": ["x"]}}
+
+
+class _DefaultsDict(yamlrocks.YAMLRocksAnnotatedDict):
+    """A dict subclass whose initializer fills in a default entry."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setdefault("default", True)
+
+
+class _DefaultsList(yamlrocks.YAMLRocksAnnotatedList):
+    """A list subclass whose initializer appends a default item."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.append("default")
+
+
+class _NeedsArgumentDict(yamlrocks.YAMLRocksAnnotatedDict):
+    """A dict subclass whose initializer cannot be called without arguments."""
+
+    def __init__(self, name):
+        super().__init__()
+        self.name = name
+
+
+_DUPLICATORS = [
+    copy.copy,
+    copy.deepcopy,
+    lambda node: pickle.loads(pickle.dumps(node)),
+]
+
+
+@pytest.mark.parametrize("duplicate", _DUPLICATORS)
+def test_copying_a_subclass_does_not_rerun_its_initializer(duplicate):
+    """A copy holds what the original holds, not what `__init__` would add again."""
+    mapping = _DefaultsDict({"a": 1})
+    del mapping["default"]
+    mapping.__line__ = 4
+
+    items = _DefaultsList([1])
+    items.__line__ = 5
+
+    mapping_copy = duplicate(mapping)
+    items_copy = duplicate(items)
+
+    assert type(mapping_copy) is _DefaultsDict
+    assert mapping_copy == {"a": 1}
+    assert mapping_copy.__line__ == 4
+    assert type(items_copy) is _DefaultsList
+    assert items_copy == [1, "default"]
+    assert items_copy.__line__ == 5
+
+
+@pytest.mark.parametrize("duplicate", _DUPLICATORS)
+def test_a_subclass_whose_initializer_needs_arguments_copies(duplicate):
+    """A subclass with a required `__init__` argument still copies and pickles."""
+    node = _NeedsArgumentDict("first")
+    node["a"] = 1
+    node.__config_file__ = "configuration.yaml"
+
+    duplicated = duplicate(node)
+
+    assert type(duplicated) is _NeedsArgumentDict
+    assert duplicated == {"a": 1}
+    assert duplicated.name == "first"
+    assert duplicated.__config_file__ == "configuration.yaml"

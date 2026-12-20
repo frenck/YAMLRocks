@@ -32,6 +32,18 @@ type AnnotationState = (
 /// optional subclass `__dict__` that follows them in a pickled state.
 const ANNOTATION_FIELDS: usize = 9;
 
+/// The callable an annotated container reduces to: `copyreg.__newobj__`, which
+/// rebuilds with `cls.__new__(cls)` and so never runs `__init__`.
+///
+/// Reducing to the type itself would call a subclass's `__init__` on every
+/// copy and unpickle. An initializer that fills in defaults would then put
+/// back an entry the original had deleted, or double the items of a list, and
+/// one that needs arguments could not be rebuilt at all.
+fn new_without_init(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    py.import(intern!(py, "copyreg"))?
+        .getattr(intern!(py, "__newobj__"))
+}
+
 /// Build the `__reduce__` state for an annotated container: the annotation
 /// fields, plus the instance `__dict__` when a Python subclass has put
 /// attributes there.
@@ -244,9 +256,9 @@ impl YAMLRocksAnnotatedDict {
         Ok(())
     }
 
-    /// Drive `pickle` and, by fallback, `copy`/`deepcopy`: rebuild via the
-    /// no-argument constructor of the object's own type (so a subclass comes
-    /// back as that subclass), repopulate the entries through the dict-items
+    /// Drive `pickle` and, by fallback, `copy`/`deepcopy`: rebuild an empty
+    /// object of the same type without running `__init__` (so a subclass comes
+    /// back as that subclass, see [`new_without_init`]), repopulate the entries through the dict-items
     /// iterator (so `copy` reuses values and `deepcopy` recurses into them), and
     /// restore the annotations via `__setstate__`.
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
@@ -268,8 +280,8 @@ impl YAMLRocksAnnotatedDict {
         let state = reduce_state(slf, annotations)?;
         let items = slf.as_any().cast::<PyDict>()?.call_method0("items")?;
         let reduced = (
-            slf.get_type(),
-            PyTuple::empty(py),
+            new_without_init(py)?,
+            (slf.get_type(),),
             state,
             py.None(),
             items.try_iter()?,
@@ -391,7 +403,7 @@ impl YAMLRocksAnnotatedList {
     }
 
     /// Drive `pickle`/`copy`/`deepcopy`: rebuild empty as the object's own
-    /// type, repopulate through the list-items iterator, restore annotations
+    /// type without running `__init__`, repopulate through the list-items iterator, restore annotations
     /// via `__setstate__`.
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
@@ -411,8 +423,8 @@ impl YAMLRocksAnnotatedList {
         };
         let state = reduce_state(slf, annotations)?;
         let reduced = (
-            slf.get_type(),
-            PyTuple::empty(py),
+            new_without_init(py)?,
+            (slf.get_type(),),
             state,
             slf.as_any().cast::<PyList>()?.try_iter()?,
             py.None(),

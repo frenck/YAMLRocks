@@ -30,7 +30,7 @@ use crate::resolver::{ResolvedValue, Schema};
 use crate::roundtrip::anchors::{AnchorMap, DefinitionId};
 use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
 use crate::roundtrip::value::{alias_bomb_error, is_ast_merge_key, mapping_has_merge_key};
-use crate::scanner::ScalarStyle;
+use crate::scanner::{ScalarStyle, Span};
 
 /// A per-read cache from anchor definition to the single Python object built
 /// for the anchored node. Sharing this across a whole-document walk makes
@@ -505,9 +505,12 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
 
         // What the key's aliases expand to counts toward the read's alias
         // budget as well, as the decoder counts an alias in a key like any
-        // other. Unless the key lies in a definition an alias paid for.
-        if !self.paid && !self.anchors.charge_expansion(copied) {
-            return Err(alias_bomb_error(self.py, node.span));
+        // other, and the alias that goes past it is the one the error names.
+        // Unless the key lies in a definition an alias paid for.
+        if !self.paid {
+            if let Some(alias) = first_key_alias_past_budget(node, self.anchors) {
+                return Err(alias_bomb_error(self.py, alias));
+            }
         }
 
         if self.anchors.expanded_height(node) > crate::limits::MAX_DEPTH {
@@ -617,6 +620,11 @@ pub(crate) fn node_to_python_cached(
 /// The mapping key `node` as `to_dict()` keys a `dict` with it (see
 /// [`NodeReader::key`]), sharing the objects of definitions with the
 /// other reads that use `cache`.
+///
+/// This is how a lookup compares a key, not data a read hands out. The tuple
+/// it builds is paid for as a copy, but it is not charged to the alias
+/// budget: finding a view must not use up what reading the view may expand
+/// to.
 pub(crate) fn node_to_python_key(
     py: Python<'_>,
     node: &YamlNode,
@@ -625,7 +633,9 @@ pub(crate) fn node_to_python_key(
     anchors: &AnchorMap<'_>,
     cache: &mut ObjectCache,
 ) -> PyResult<Py<PyAny>> {
-    NodeReader::data(py, schema, resolve_timestamps, anchors, cache).key(node)
+    let mut reader = NodeReader::data(py, schema, resolve_timestamps, anchors, cache);
+    reader.paid = true;
+    reader.key(node)
 }
 
 /// Hand a custom-tagged node's object to the load's tag handlers (see
@@ -687,6 +697,24 @@ fn aliased_key_size(node: &YamlNode, anchors: &AnchorMap<'_>) -> usize {
                 .saturating_add(aliased_key_size(value, anchors))
         }),
         YamlNodeKind::Scalar(..) | YamlNodeKind::Null => 0,
+    })
+}
+
+/// Charge each alias in the key `node` what it expands to, in the order they
+/// are written (see [`AnchorMap::charge_alias`]). Where the first alias past
+/// the budget is, or `None` when the key fits.
+fn first_key_alias_past_budget(node: &YamlNode, anchors: &AnchorMap<'_>) -> Option<Span> {
+    // A collection key nests as deep as the input does.
+    crate::stack::guard(|| match &node.kind {
+        YamlNodeKind::Alias(_) => (!anchors.charge_alias(node)).then_some(node.span),
+        YamlNodeKind::Sequence(items) => items
+            .iter()
+            .find_map(|item| first_key_alias_past_budget(item, anchors)),
+        YamlNodeKind::Mapping(pairs) => pairs.iter().find_map(|(key, value)| {
+            first_key_alias_past_budget(key, anchors)
+                .or_else(|| first_key_alias_past_budget(value, anchors))
+        }),
+        YamlNodeKind::Scalar(..) | YamlNodeKind::Null => None,
     })
 }
 

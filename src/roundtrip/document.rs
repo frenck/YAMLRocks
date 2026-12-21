@@ -6466,6 +6466,20 @@ impl<'a> KeptReader<'_, 'a, '_> {
             return Ok(object.clone_ref(self.py));
         }
 
+        // A definition converted inside another kept node is a repeat as
+        // well: the read below hands out its object without meeting an alias.
+        let converted_before = self
+            .anchors
+            .definition_of(node)
+            .is_some_and(|definition| self.cache.contains_key(&(definition, false)));
+        if converted_before
+            && !self
+                .anchors
+                .charge_expansion(self.anchors.expanded_size(node))
+        {
+            return Err(alias_bomb_error(self.py, node.span));
+        }
+
         let object = node_to_python_cached(
             self.py,
             node,

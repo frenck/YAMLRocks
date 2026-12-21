@@ -731,6 +731,42 @@ def test_kept_merge_list_is_charged_for_every_repeat_of_a_node():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+def test_kept_merge_list_is_charged_for_a_node_converted_inside_another():
+    """A `<<` list pays for a node again when an earlier item of it converted that node already."""
+    # `b` expands to 3.5 million nodes and `c` holds it twice. `c` alone fits
+    # in the budget, `c` and `b` together do not.
+    ones = ", ".join(["1"] * 1000)
+    anchors = f"a: &a [{ones}]\nb: &b [{', '.join(['*a'] * 3_500)}]\nc: &c [*b, *b]\n"
+    read = 'yamlrocks.loads(source, option=RT)["m"]["<<"]'
+
+    alone = anchors + "m: {<<: [*c, {}]}\n"
+    assert _read_merge_bomb(read, alone) == "read without an error"
+
+    together = anchors + "m: {<<: [*c, *b, {}]}\n"
+    assert _read_merge_bomb(read, together).startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+def test_finding_a_view_by_a_collection_key_leaves_its_budget_alone():
+    """Comparing collection keys on the way to a view is not charged to what the view expands to."""
+    # The key and the value each hold `b`, six million nodes: either fits in
+    # the budget, both together would not.
+    ones = ", ".join(["1"] * 1000)
+    source = (
+        f"a: &a [{ones}]\nb: &b [{', '.join(['*a'] * 6_000)}]\nm:\n  ? [*b]\n  : [*b]\n"
+    )
+    read = (
+        "key = (((1,) * 1000,) * 6000,); "
+        'value = yamlrocks.loads(source, option=RT)["m"][key].to_dict(); '
+        "assert len(value[0]) == 6000"
+    )
+
+    assert _read_merge_bomb(read, source) == "read without an error"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
 def test_aliases_in_collection_keys_and_in_values_share_one_budget():
     """Aliases in collection keys count toward the budget the aliases in values count toward."""
     # Five thousand aliases of a 1,001-node list fit in the budget on their
@@ -749,9 +785,8 @@ def test_aliases_in_collection_keys_and_in_values_share_one_budget():
     source = f"a: &a [{ones}]\n{values}{keys}"
     with pytest.raises(yamlrocks.YAMLRocksParseError) as err:
         yamlrocks.loads(source)
-    # The same key trips it: `loads` names the alias in it, the read the key.
-    refused_at = str(err.value).rsplit(", column", 1)[0]
-    assert _read_merge_bomb(read, source).rsplit(", column", 1)[0] == refused_at
+    # The read names the alias that goes past the budget, as `loads` does.
+    assert _read_merge_bomb(read, source) == str(err.value)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")

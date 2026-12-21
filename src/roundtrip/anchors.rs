@@ -1380,10 +1380,16 @@ impl<'a> AnchorMap<'a> {
     /// document instead of handing out data that size. Measured, never
     /// expanded (see [`expanded_size`](Self::expanded_size)).
     pub(crate) fn charge_alias(&self, alias: &YamlNode) -> bool {
-        let expanded = self
-            .aliases_expanded
-            .get()
-            .saturating_add(self.expanded_size(alias));
+        self.charge_expansion(self.expanded_size(alias))
+    }
+
+    /// Charge `nodes` that aliases bring into the read to the count
+    /// [`charge_alias`](Self::charge_alias) keeps, for a read that meets what
+    /// an alias repeats without meeting the alias node itself: a collection
+    /// key, measured whole before it is built, or a node a merge list holds
+    /// more than once. `false` once the count is past the budget.
+    pub(crate) fn charge_expansion(&self, nodes: usize) -> bool {
+        let expanded = self.aliases_expanded.get().saturating_add(nodes);
         self.aliases_expanded.set(expanded);
         expanded <= crate::limits::MAX_NODES
     }

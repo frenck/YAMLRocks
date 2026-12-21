@@ -1775,7 +1775,9 @@ impl YAMLRocksDocumentView {
     /// The resolved plain-Python value of this node (dict/list/scalar).
     fn unwrap(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
-        let contents = Contents::of(py, &doc, &self.path, stale_view)?;
+        // The node as written, not resolved: a view at an alias reads the
+        // alias, so the read charges what it expands to like any other.
+        let contents = Contents::walk(py, &doc, &self.path, stale_view)?;
         node_to_python_with(
             py,
             contents.node,
@@ -6377,7 +6379,8 @@ impl<'a> Kept<'a, YamlNode> {
 ///
 /// The list items it builds are charged before it starts (see
 /// [`Kept::to_python`]). A node repeated through aliases is converted once
-/// and shared, as `to_dict()` shares it.
+/// and shared, as `to_dict()` shares it, and each repeat is charged what the
+/// node expands to (see [`AnchorMap::charge_expansion`]).
 struct KeptReader<'r, 'a, 'py> {
     py: Python<'py>,
     reading: Reading,
@@ -6450,6 +6453,16 @@ impl<'a> KeptReader<'_, 'a, '_> {
     fn node(&mut self, node: &'a YamlNode) -> PyResult<Py<PyAny>> {
         let address = std::ptr::from_ref(node);
         if let Some(object) = self.nodes.get(&address) {
+            // The same node comes up again only where aliases repeat it. The
+            // object is shared, but the data holds it once more, so each
+            // repeat is charged what the node expands to, as an alias is.
+            if !self
+                .anchors
+                .charge_expansion(self.anchors.expanded_size(node))
+            {
+                return Err(alias_bomb_error(self.py, node.span));
+            }
+
             return Ok(object.clone_ref(self.py));
         }
 

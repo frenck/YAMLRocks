@@ -714,6 +714,74 @@ def test_a_view_is_charged_for_what_it_expands_to():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+def test_kept_merge_list_is_charged_for_every_repeat_of_a_node():
+    """A `<<` list read through a view pays for each time aliases repeat a node in it."""
+    # `a6` expands to 5.4 million nodes: once fits in the budget, twice does not.
+    laughs = _alias_bomb(width=9, depth=7).decode()
+    read = 'yamlrocks.loads(source, option=RT)["m"]["<<"]'
+
+    once = laughs + "m: {<<: [*a6, {}]}\n"
+    assert _read_merge_bomb(read, once) == "read without an error"
+
+    for repeats in (2, 50):
+        again = laughs + "m: {<<: [" + ", ".join(["*a6"] * repeats) + ", {}]}\n"
+        assert _read_merge_bomb(read, again).startswith(
+            "document expands to too many nodes (possible alias bomb)"
+        )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+def test_aliases_in_collection_keys_and_in_values_share_one_budget():
+    """Aliases in collection keys count toward the budget the aliases in values count toward."""
+    # Five thousand aliases of a 1,001-node list fit in the budget on their
+    # own, as values or inside keys. Together they do not, and `loads` refuses
+    # the document at the same key.
+    ones = ", ".join(["1"] * 1000)
+    values = "v:\n" + "- *a\n" * 5_000
+    keys = "k:\n" + "".join(f"  ? [*a, {i}]\n  : 1\n" for i in range(5_000))
+    read = "yamlrocks.loads(source, option=RT).to_dict()"
+
+    for half in (values, keys):
+        assert _read_merge_bomb(read, f"a: &a [{ones}]\n{half}") == (
+            "read without an error"
+        )
+
+    source = f"a: &a [{ones}]\n{values}{keys}"
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as err:
+        yamlrocks.loads(source)
+    # The same key trips it: `loads` names the alias in it, the read the key.
+    refused_at = str(err.value).rsplit(", column", 1)[0]
+    assert _read_merge_bomb(read, source).rsplit(", column", 1)[0] == refused_at
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize(
+    "read",
+    [
+        'yamlrocks.loads(source, option=RT)["ref"].to_dict()',
+        'yamlrocks.loads(source, option=RT)["ref"].unwrap()',
+        'yamlrocks.loads(source, option=RT).node["ref"].value',
+        'yamlrocks.dumps(yamlrocks.loads(source, option=RT)["ref"])',
+    ],
+)
+def test_a_view_at_an_alias_is_charged_for_the_alias(read):
+    """A view at an alias pays what the alias expands to, the definition's own nodes included."""
+    # Each `*a` expands to 1,001 nodes, so the aliases in `b` come to 9,999,990.
+    # With the list itself and its scalars on top, `*b` expands to two nodes
+    # more than the budget with eleven scalars, and to the budget with nine.
+    ones = ", ".join(["1"] * 1000)
+
+    def aliased(scalars: int) -> str:
+        fill = ", ".join(["*a"] * 9_990 + ["1"] * scalars)
+        return f"a: &a [{ones}]\nb: &b [{fill}]\nref: *b\n"
+
+    assert _read_merge_bomb(read, aliased(11)).startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+    assert _read_merge_bomb(read, aliased(9)) == "read without an error"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
 def test_secret_alias_bomb_is_refused(tmp_path):
     """A secrets.yaml whose aliases expand past the budget raises the alias bomb error."""
     lines = _nine_wide_laughs(7)

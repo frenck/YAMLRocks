@@ -130,7 +130,8 @@ impl Sink for Plain {
 /// [`AnchorMap::charge_alias`]). A definition an alias converts out of place
 /// is part of what that alias paid for, so the aliases inside it are free:
 /// a read of a subtree pays for what the subtree expands to, not for the
-/// whole document.
+/// whole document. A collection key is charged whole before it is built (see
+/// [`NodeReader::key`]), to the same count.
 ///
 /// Two exceptions. A collection read as a mapping key becomes a `tuple`, built
 /// in full, never the `list` or `dict` its aliases in value position share
@@ -155,9 +156,10 @@ pub(crate) struct NodeReader<'r, 'a, 'py, S> {
     /// Whether this reads what a tag handler gets inside a collection key,
     /// where a `<<` stays an ordinary key (see [`NodeReader::key`]).
     in_key: bool,
-    /// Whether this reads a definition an alias converts out of place, whose
-    /// aliases that alias paid for already.
-    in_alias: bool,
+    /// Whether the aliases this reads are paid for already: inside a
+    /// definition an alias converts out of place, which that alias paid for,
+    /// and inside a collection key, which is charged whole before it is built.
+    paid: bool,
 }
 
 /// An entry of a mapping, as [`NodeReader::entries`] lists it.
@@ -195,7 +197,7 @@ impl<'r, 'a, 'py> NodeReader<'r, 'a, 'py, Plain> {
             tags: None,
             cache,
             in_key: false,
-            in_alias: false,
+            paid: false,
         }
     }
 
@@ -271,7 +273,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             tags: Some(tags),
             cache,
             in_key: false,
-            in_alias: false,
+            paid: false,
         }
     }
 
@@ -300,7 +302,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
 
             // Every use of an alias is charged, shared object or not: what the
             // read hands out repeats the definition once more for each.
-            if !self.in_alias && !anchors.charge_alias(node) {
+            if !self.paid && !anchors.charge_alias(node) {
                 return Err(alias_bomb_error(py, node.span));
             }
 
@@ -309,9 +311,9 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
                 return Ok(obj.clone_ref(py));
             }
 
-            let outer = std::mem::replace(&mut self.in_alias, true);
+            let outer = std::mem::replace(&mut self.paid, true);
             let obj = anchors.converting(definition, || self.read(target));
-            self.in_alias = outer;
+            self.paid = outer;
             let obj = obj.unwrap_or_else(|| Err(alias_bomb_error(py, node.span)))?;
             // Not every definition records itself (see `Scalar::Unshared`),
             // so record it here as well, or every alias of it would make an
@@ -491,21 +493,37 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             return self.read(node);
         }
 
-        // The outermost key is paid for and measured with the keys inside it.
-        if !self.in_key {
-            let copied = aliased_key_size(node, self.anchors);
-            if !self.anchors.spend_on_copies(copied) {
-                return Err(alias_bomb_error(self.py, node.span));
-            }
-            if self.anchors.expanded_height(node) > crate::limits::MAX_DEPTH {
-                return Err(crate::ffi::errors::parse_error(
-                    self.py,
-                    &crate::parser::nesting_too_deep(node.span),
-                    None,
-                ));
-            }
+        // A key inside a key was paid for and measured with the outermost one.
+        if self.in_key {
+            return self.key_part(node, &mut ObjectCache::new());
         }
-        self.key_part(node, &mut ObjectCache::new())
+
+        let copied = aliased_key_size(node, self.anchors);
+        if !self.anchors.spend_on_copies(copied) {
+            return Err(alias_bomb_error(self.py, node.span));
+        }
+
+        // What the key's aliases expand to counts toward the read's alias
+        // budget as well, as the decoder counts an alias in a key like any
+        // other. Unless the key lies in a definition an alias paid for.
+        if !self.paid && !self.anchors.charge_expansion(copied) {
+            return Err(alias_bomb_error(self.py, node.span));
+        }
+
+        if self.anchors.expanded_height(node) > crate::limits::MAX_DEPTH {
+            return Err(crate::ffi::errors::parse_error(
+                self.py,
+                &crate::parser::nesting_too_deep(node.span),
+                None,
+            ));
+        }
+
+        // The whole key is paid for now, so nothing in it is charged again:
+        // not an alias a tag handler's part reads either.
+        let outer = std::mem::replace(&mut self.paid, true);
+        let key = self.key_part(node, &mut ObjectCache::new());
+        self.paid = outer;
+        key
     }
 
     /// [`key`](Self::key) for `node`, a part of a collection key that is paid

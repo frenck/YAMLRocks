@@ -27,8 +27,10 @@ use crate::scanner::ScalarStyle;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NullStyle {
     /// The explicit `null` keyword (unambiguous in every position). This is the
-    /// type's `Default`, which the internal re-emit paths use; `dumps` and
-    /// [`EmitOptions::default`] write [`NullStyle::Empty`] instead.
+    /// type's `Default`, which only the emitter entry points that take no
+    /// options use. It is not what a caller gets: `dumps` and a round-trip
+    /// document write [`NullStyle::Empty`] unless `OPT_NULL_AS_KEYWORD` or
+    /// `OPT_NULL_AS_TILDE` picks another form.
     #[default]
     Null,
     /// An empty node (`key:` with nothing after the colon). Only used where it is

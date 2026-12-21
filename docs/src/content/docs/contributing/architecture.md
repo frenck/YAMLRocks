@@ -345,9 +345,12 @@ The PyO3 module lives here:
   `YAMLRocksScalar`, `YAMLRocksSequence`, and `YAMLRocksMapping`) and writes it
   with the round-trip emitter, which makes that a `dumps` emitter too. A
   callback that defers on every value must give what plain `dumps` gives, byte
-  for byte, aliasing aside: `test_deferred_output_matches_plain_dumps` in
+  for byte: `test_deferred_output_matches_plain_dumps` in
   `tests/features/test_represent.py` sweeps that across types, positions, and
-  options.
+  options. The few accepted differences are listed there: a shared object gets
+  an anchor, a tagged key takes the explicit `?` form, and under
+  `OPT_SORT_KEYS` a key that needs converting (a date, a `Decimal`, an `Enum`)
+  keeps its input order.
 - `types.rs`: the `#[pyclass]` types `YAMLRocksTag` and the annotated
   containers `YAMLRocksAnnotatedDict`/`YAMLRocksAnnotatedList`. The annotated
   `str`, `int`, and `float` types are pure-Python subclasses, and

@@ -328,6 +328,14 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             .definition_of(node)
             .map(|definition| (definition, self.in_key && is_collection(node)));
         if let Some(obj) = slot.and_then(|slot| self.cache.get(&slot)) {
+            // Its aliases were paid for by the alias that converted it, not
+            // by this place. Read here it would charge each of them, as the
+            // decoder does for a definition where it is written, so charge
+            // them now: the data holds the definition once more.
+            if !self.paid && !anchors.charge_expansion(aliased_size(node, anchors)) {
+                return Err(alias_bomb_error(py, node.span));
+            }
+
             return Ok(obj.clone_ref(py));
         }
 
@@ -498,7 +506,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             return self.key_part(node, &mut ObjectCache::new());
         }
 
-        let copied = aliased_key_size(node, self.anchors);
+        let copied = aliased_size(node, self.anchors);
         if !self.anchors.spend_on_copies(copied) {
             return Err(alias_bomb_error(self.py, node.span));
         }
@@ -683,18 +691,19 @@ fn is_collection(node: &YamlNode) -> bool {
     )
 }
 
-/// The nodes the aliases in the key `node` bring in, as written out. What is
-/// written is no larger than the input, so only those are charged.
-fn aliased_key_size(node: &YamlNode, anchors: &AnchorMap<'_>) -> usize {
+/// The nodes the aliases in `node` bring in, as written out: what reading
+/// `node` where it is written charges. What is written is no larger than the
+/// input, so only the aliases are charged.
+fn aliased_size(node: &YamlNode, anchors: &AnchorMap<'_>) -> usize {
     // A collection key nests as deep as the input does.
     crate::stack::guard(|| match &node.kind {
         YamlNodeKind::Alias(_) => anchors.expanded_size(node),
         YamlNodeKind::Sequence(items) => items.iter().fold(0usize, |size, item| {
-            size.saturating_add(aliased_key_size(item, anchors))
+            size.saturating_add(aliased_size(item, anchors))
         }),
         YamlNodeKind::Mapping(pairs) => pairs.iter().fold(0usize, |size, (key, value)| {
-            size.saturating_add(aliased_key_size(key, anchors))
-                .saturating_add(aliased_key_size(value, anchors))
+            size.saturating_add(aliased_size(key, anchors))
+                .saturating_add(aliased_size(value, anchors))
         }),
         YamlNodeKind::Scalar(..) | YamlNodeKind::Null => 0,
     })

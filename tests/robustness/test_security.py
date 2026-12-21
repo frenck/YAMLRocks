@@ -749,6 +749,26 @@ def test_kept_merge_list_is_charged_for_a_node_converted_inside_another():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+def test_kept_merge_list_is_charged_for_a_definition_written_inside_another_node():
+    """A `<<` list pays for a definition again when it meets it written inside a later item."""
+    # `b` expands to six million nodes and is written inside `c`. Either fits
+    # in the budget on its own, in either order the two together do not.
+    ones = ", ".join(["1"] * 1000)
+    anchors = f"a: &a [{ones}]\nc: &c [&b [{', '.join(['*a'] * 6_000)}]]\n"
+    read = 'yamlrocks.loads(source, option=RT)["m"]["<<"]'
+
+    for alone in ("*b", "*c"):
+        fits = anchors + f"m: {{<<: [{alone}, {{}}]}}\n"
+        assert _read_merge_bomb(read, fits) == "read without an error"
+
+    for both in ("*b, *c", "*c, *b"):
+        together = anchors + f"m: {{<<: [{both}, {{}}]}}\n"
+        assert _read_merge_bomb(read, together).startswith(
+            "document expands to too many nodes (possible alias bomb)"
+        )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
 def test_finding_a_view_by_a_collection_key_leaves_its_budget_alone():
     """Comparing collection keys on the way to a view is not charged to what the view expands to."""
     # The key and the value each hold `b`, six million nodes: either fits in

@@ -15,10 +15,12 @@ fn at_document_marker(reader: &Reader) -> bool {
 
 /// Scan a single-quoted scalar: 'value'
 ///
-/// `parent_indent` is the indentation of the surrounding block context (or
-/// `i32::MIN` when inside a flow collection, which disables the check). In
-/// block context every continuation line of a multi-line quoted scalar must be
-/// indented strictly past `parent_indent`; a line that is not is malformed.
+/// `parent_indent` is the indentation of the surrounding block context. Inside
+/// a flow collection that is the block the collection opened in, or `i32::MIN`
+/// when the lenient flow indentation (PyYAML compatibility) is on, which
+/// disables the check. Every continuation line of a multi-line quoted scalar
+/// must be indented strictly past `parent_indent`; a line that is not is
+/// malformed.
 pub fn scan_single_quoted<'input>(
     reader: &mut Reader<'input>,
     parent_indent: i32,
@@ -180,7 +182,7 @@ fn fold_quoted_break(
 /// Append a run of ordinary (unescaped, single-line) double-quoted content to
 /// `buf`, advancing `nonblank_len` to just past the run's last non-blank byte. A
 /// literal space or tab is foldable whitespace and does not move the boundary,
-/// so this reproduces exactly what the old per-character bookkeeping produced.
+/// so the boundary lands exactly where a per-character scan would put it.
 fn push_dquoted_run(buf: &mut String, nonblank_len: &mut usize, run: &str) {
     let base = buf.len();
     buf.push_str(run);
@@ -193,7 +195,7 @@ fn push_dquoted_run(buf: &mut String, nonblank_len: &mut usize, run: &str) {
 /// Scan a double-quoted scalar: "value"
 ///
 /// `parent_indent` carries the same meaning as in [`scan_single_quoted`]:
-/// continuation lines in block context must be indented past it.
+/// continuation lines must be indented past it.
 pub fn scan_double_quoted<'input>(
     reader: &mut Reader<'input>,
     parent_indent: i32,
@@ -641,9 +643,7 @@ pub struct FlowLines {
 }
 
 /// Scan a plain (unquoted) scalar.
-// The break-out conditions below are intentionally separate `else if` arms for
-// readability even though several share a `break` body.
-#[allow(clippy::if_same_then_else)]
+///
 /// Returns the scalar value and the byte offset just past its last content
 /// character (the source end). The reader may advance past that point while
 /// folding trailing line breaks, so the returned `content_end` (not the reader's
@@ -651,6 +651,9 @@ pub struct FlowLines {
 ///
 /// `flow` describes the enclosing flow collection, or is `None` in block
 /// context; see [`FlowLines`].
+// The break-out conditions below are intentionally separate `else if` arms for
+// readability even though several share a `break` body.
+#[allow(clippy::if_same_then_else)]
 pub fn scan_plain<'input>(
     reader: &mut Reader<'input>,
     in_flow: bool,

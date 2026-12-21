@@ -228,12 +228,13 @@ const RECURSIVE_HEIGHT: usize = 32;
 /// An anchored node, shared between the tree it is written in, every alias to
 /// it, and the decoder's anchor table.
 ///
-/// Binding an anchor used to copy its node into the table, and every alias
-/// copied it again. Anchors nested inside one another then cost a full copy
-/// per level with no alias anywhere, so a 2 MB document could take
-/// gigabytes. Shared, binding an anchor and expanding an alias are both
-/// O(1). The node budget still charges an alias for every node it expands to
-/// (see [`MAX_NODES`](crate::limits::MAX_NODES)), so an alias bomb is refused as early as before.
+/// Sharing keeps binding an anchor and expanding an alias O(1). Copying the
+/// node into the table on every bind, and again on every alias, would cost a
+/// full copy per level of nested anchors even with no alias anywhere, so a
+/// 2 MB document could take gigabytes. The node budget still charges an alias
+/// for every node it expands to (see
+/// [`MAX_NODES`](crate::limits::MAX_NODES)), so sharing does not let an alias
+/// bomb past it.
 ///
 /// The sharing ends at the value tree: every alias still converts to a
 /// Python object of its own.

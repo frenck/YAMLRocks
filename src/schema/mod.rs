@@ -674,7 +674,7 @@ fn validate_node_inner<'d>(
     // not for equality), so resolve deeply here, only when one is present. The
     // deep tree is dropped iteratively (`drop_value_tree`): its depth is bounded
     // only by `MAX_DEPTH` over untrusted input, so a recursive teardown could
-    // overflow a small thread stack and, under `panic = "abort"`, abort.
+    // overflow a small thread stack and kill the interpreter.
     if let Some(Value::Sequence(options)) = get(schema, "enum") {
         let value = resolve_deep(node, ctx);
         if !options.iter().any(|opt| value_eq(opt, &value)) {
@@ -1638,7 +1638,8 @@ mod tests {
         ]);
         assert_eq!(errors("[1, two]\n", &schema), 0);
         assert!(errors("[one, two]\n", &schema) > 0); // first must be an integer
-                                                      // Extra items are allowed when `additionalItems` is absent.
+
+        // Extra items are allowed when `additionalItems` is absent.
         assert_eq!(errors("[1, two, 3]\n", &schema), 0);
 
         // `additionalItems: false` forbids elements past the tuple.

@@ -85,8 +85,8 @@ fn rebuild_without_init<'py, T: PyTypeInfo>(
 /// attributes there.
 ///
 /// Our own classes have no `__dict__`, so their state stays the plain
-/// nine-tuple and pickles exactly as before. The exact-type check keeps the
-/// common case free of a failing attribute lookup.
+/// nine-tuple. The exact-type check keeps the common case free of a failing
+/// attribute lookup.
 fn reduce_state<'py, T: PyTypeInfo>(
     slf: &Bound<'py, T>,
     annotations: AnnotationState,
@@ -109,8 +109,8 @@ fn reduce_state<'py, T: PyTypeInfo>(
 
 /// Split a pickled state into the annotation fields and, when present, copy
 /// the subclass attributes that [`reduce_state`] appended back into the
-/// instance `__dict__`. A plain nine-tuple (every state pickled by an older
-/// release) restores as before.
+/// instance `__dict__`. A plain nine-tuple (our own classes, and every state
+/// an older release pickled) restores the annotation fields alone.
 fn restore_state(slf: &Bound<'_, PyAny>, state: &Bound<'_, PyTuple>) -> PyResult<AnnotationState> {
     let annotations = state
         .get_slice(0, ANNOTATION_FIELDS)

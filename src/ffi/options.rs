@@ -31,7 +31,7 @@ use crate::roundtrip::emit::DumpConfig;
 /// point reads anything else. A bool is a `TypeError`: `True` is the int 1,
 /// which would silently mean `OPT_YAML_1_1`. Any other int, int subclass
 /// (`IntFlag`, `IntEnum`) or object with `__index__` (a numpy int) is read as
-/// an unsigned 64-bit int, as before. A negative value, one past 64 bits, or
+/// an unsigned 64-bit int. A negative value, one past 64 bits, or
 /// one with a bit no flag uses is a `YAMLRocksOptionError`. Other types keep
 /// the `TypeError` the int conversion gives them.
 #[derive(Debug, Clone, Copy)]

@@ -113,10 +113,12 @@ fn report_missing_refs(
     )
 }
 
-// Option flags for `loads`/`dumps`, grouped by concern. The values form a
-// contiguous bit set, so a new flag appends at the next free bit and joins
-// `OPTION_FLAGS` below, which exports it and makes `option` accept it. The
-// mask is `u64` because there are more than 32 flags.
+// Option flags for `loads`/`dumps`, in sections by concern. The values form a
+// contiguous bit set in definition order, so a new flag takes the next free bit
+// at the end, whatever its concern (which is why `OPT_TIMESTAMPS`, a reading
+// flag, comes last). It then joins `OPTION_FLAGS` below, which exports it and
+// makes `option` accept it. The mask is `u64` because there are more than 32
+// flags.
 
 // -- Reading: schema and YAML version --
 
@@ -244,6 +246,8 @@ pub const OPT_PASSTHROUGH_DATACLASS: u64 = 1 << 29;
 pub const OPT_OMIT_MICROSECONDS: u64 = 1 << 30;
 pub const OPT_NAIVE_UTC: u64 = 1 << 31;
 pub const OPT_UTC_Z: u64 = 1 << 32;
+
+// -- Reading: scalar types --
 
 /// Resolve a plain, untagged scalar matching a timestamp shape (`2024-01-15`,
 /// `2024-01-15T13:30:45Z`) to a Python `date`/`datetime`, the way PyYAML does.
@@ -674,9 +678,10 @@ pub fn dumps(
     };
 
     // The encode context is shared by the represent branch and the plain path
-    // below, built once so a new encode option cannot be wired into one and
-    // silently missed in the other (which would break the deferred byte-for-byte
-    // parity between the two).
+    // below. It comes from `DumpOptions::encode_ctx`, which `to_json` calls as
+    // well, so a new encode option is wired in one place and cannot be silently
+    // missed by one path (which would break the deferred byte-for-byte parity
+    // between the represent branch and the plain path).
     let ctx = options.encode_ctx(default.as_ref(), serializers.as_ref());
 
     // A `represent` callback shapes how the host's own objects emit, including

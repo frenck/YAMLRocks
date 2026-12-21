@@ -311,8 +311,9 @@ pub(crate) fn nested_tag_error() -> PyErr {
 
 /// Wrap a converted inner value in a tag. One node carries one tag: wrapping an
 /// already-tagged value (a nested `YAMLRocksTag`, or an inner value whose type
-/// serializes tagged) is rejected — the old double-tag output (`!a !b v`) was
-/// YAML that `loads` itself refuses. The represent path rejects the same shapes.
+/// serializes tagged) is rejected: the double-tag output (`!a !b v`) it would
+/// produce is YAML that `loads` itself refuses. The represent path rejects the
+/// same shapes.
 fn attach_tag(tag: String, inner: Value<'_>) -> PyResult<Value<'_>> {
     if matches!(inner, Value::Tagged(..)) {
         crate::stack::drop_value_tree(inner);
@@ -552,8 +553,8 @@ fn special_type_to_value<'a, 'py>(
 
 /// Convert a `decimal.Decimal` to a `Value` without silently losing precision.
 ///
-/// The old path extracted an `f64`, which rounds a 30-digit integer or a
-/// high-precision fraction down to a double. Instead:
+/// Extracting an `f64` would round a 30-digit integer or a high-precision
+/// fraction down to a double. Instead:
 /// - a non-finite Decimal (`NaN`/`Infinity`) keeps the `f64` path, so it renders
 ///   as `.nan`/`.inf` like any float;
 /// - an integral Decimal becomes a `BigInt` of its exact digits (arbitrary

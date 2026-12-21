@@ -2966,14 +2966,6 @@ pub(crate) fn renders_foot(node: &YamlNode) -> bool {
 
 // -- Path navigation --
 
-/// Resolve the node that owns the *head* (before) comment for `path`.
-///
-/// The emitter renders a head comment above a node, but where it is *stored*
-/// depends on position: for a mapping value the comment above its key normally
-/// lives on the key node, except the very first key of a mapping, whose leading
-/// comment the composer attaches to the enclosing mapping (which is rendered
-/// just above that first key). This returns whichever node actually holds it, so
-/// `comment_before` reads and writes the same place the emitter renders.
 /// Which part of a node's head comments a `comment_before` cursor addresses.
 ///
 /// A sequence item's head block can straddle its `-`: comments above the dash
@@ -2994,6 +2986,13 @@ pub(crate) enum HeadScope {
 
 /// Resolve the node holding this cursor's "before" comments, and which part of
 /// them the cursor addresses.
+///
+/// The emitter renders a head comment above a node, but where it is *stored*
+/// depends on position: for a mapping value the comment above its key normally
+/// lives on the key node, except the very first key of a mapping, whose leading
+/// comment the composer attaches to the enclosing mapping (which is rendered
+/// just above that first key). This returns whichever node actually holds it, so
+/// `comment_before` reads and writes the same place the emitter renders.
 ///
 /// Returning both together is deliberate: deciding the scope separately means a
 /// second copy of this walk, and the two then disagree about which node a path

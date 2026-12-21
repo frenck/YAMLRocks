@@ -949,7 +949,8 @@ impl<'input> Scanner<'input> {
     fn scan_comment(&mut self) {
         let span = self.reader.span();
         self.reader.advance(); // skip '#'
-                               // Skip a single optional space after '#'; the rest is the comment text.
+
+        // Skip a single optional space after '#'; the rest is the comment text.
         if self.reader.peek() == ' ' {
             self.reader.advance();
         }
@@ -1110,8 +1111,9 @@ impl<'input> Scanner<'input> {
         self.current_indent = -1;
         let span = self.reader.span();
         self.reader.advance_n(3); // skip '...'
-                                  // Only spaces and a comment may follow `...` on its line; a node cannot
-                                  // (unlike `---`, which may carry inline content).
+
+        // Only spaces and a comment may follow `...` on its line; a node cannot
+        // (unlike `---`, which may carry inline content).
         let next = self.reader.peek_after_blanks();
         if !matches!(next, None | Some('\n' | '\r' | '#')) {
             return Err(ScanError::new(

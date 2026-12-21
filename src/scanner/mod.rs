@@ -965,10 +965,13 @@ impl<'input> Scanner<'input> {
             explicit: self.flow_explicit_key,
         });
         self.simple_key_allowed = true;
-        // A freshly opened collection has no value in its first entry yet.
+        // A freshly opened collection has no value in its first entry yet, and
+        // no previous node: a collection that closed earlier at block level
+        // must not lend its adjacent-value state to this one (`[a]\n[:b]`).
         self.flow_value_seen = false;
         self.flow_need_sep = false;
         self.flow_explicit_key = false;
+        self.flow_prev_json = false;
         self.tokens.push_back(Token::new(kind, span));
         Ok(())
     }

@@ -16,6 +16,8 @@ pub(crate) mod comment;
 mod reader;
 mod scalar;
 mod token;
+#[cfg(test)]
+mod token_tests;
 
 use std::borrow::Cow;
 use std::collections::VecDeque;

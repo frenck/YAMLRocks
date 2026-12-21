@@ -549,9 +549,8 @@ fn the_nesting_depth_is_capped() {
 
 #[test]
 fn what_no_yaml_allows_is_rejected() {
-    // Each of these used to be read past, mostly as one more entry, until
-    // the parser owned the grammar. No YAML allows them, and PyYAML rejects
-    // them too.
+    // No YAML allows any of these, and PyYAML rejects them too. Each is an
+    // error at its own place, never read past as one more entry.
     for (input, message, line, column) in [
         ("- \"a\"\n  \"b\"\n", MISSING_DASH_MESSAGE, 1, 2),
         ("- [a]\n  [b]\n", MISSING_DASH_MESSAGE, 1, 2),

@@ -49,21 +49,19 @@
 //! one: a scanner error anywhere in the stream wins over a grammar error
 //! earlier in it. On any error that did not come from the scanner,
 //! [`Parser::prefer_scan_error`] scans the rest of the input and reports the
-//! scanner's error instead, if there is one. That is the order YAMLRocks
-//! reported errors in before there was one parser, when the whole stream was
-//! scanned before any of it was read, and keeping it kept every message and
-//! position the same. It only runs on the error path, so valid input pays
-//! nothing for it. The errors of the YAML test suite's invalid cases are
-//! pinned in `tests/compliance/yaml_test_suite_errors.txt`.
+//! scanner's error instead, if there is one. That is the order a reader that
+//! scans the whole stream before parsing any of it reports, so the message and
+//! position of an error do not depend on how far the grammar got. It only runs
+//! on the error path, so valid input pays nothing for it. The errors of the
+//! YAML test suite's invalid cases are pinned in
+//! `tests/compliance/yaml_test_suite_errors.txt`.
 //!
-//! The grammar errors kept their history too: the parser rejects a token
-//! with the message and position the readers used to, including the choice
+//! The grammar's own errors are pinned the same way, including the choice
 //! between a missing `:` and a block collection used as a key, and the way
-//! the nesting depth is counted. A few constructs no YAML allows used to be
-//! read past (a node in a block sequence without its `-`, a second entry in
-//! a flow collection without a `,`, a mapping key the scanner left without a
-//! mapping); those have errors of their own here, and PyYAML rejects them
-//! too.
+//! the nesting depth is counted. A few constructs no YAML allows (a node in a
+//! block sequence without its `-`, a second entry in a flow collection
+//! without a `,`, a mapping key the scanner left without a mapping) have
+//! errors of their own here, and PyYAML rejects them too.
 
 mod rules;
 mod tags;

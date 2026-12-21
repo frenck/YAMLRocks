@@ -657,8 +657,8 @@ fn deep_nesting_is_capped_without_overflowing_the_stack() {
 
 #[test]
 fn what_no_yaml_allows_is_rejected_under_every_option() {
-    // Each of these used to be read past. Under any options, the construct
-    // is the error, at the same place.
+    // None of these may be read past. Under any options, the construct is
+    // the error, at the same place.
     assert_outcomes(
         Options::default(),
         &[

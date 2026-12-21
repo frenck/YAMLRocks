@@ -440,8 +440,8 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
         if self.nodes > MAX_NODES {
             return Err(too_many_nodes(span));
         }
-        // The node's merge key markers now turn up here too, for the anchors
-        // around the alias to see.
+        // The shared node's merge key markers count here too, so the anchors
+        // around the alias see them.
         self.merge_markers += usize::from(shared.has_merge());
         let value = Value::Shared(Arc::clone(shared));
         Ok(self.signing.node(value))

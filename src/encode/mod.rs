@@ -26,7 +26,9 @@ use crate::scanner::ScalarStyle;
 /// YAML 1.2 core schema; the choice is purely stylistic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NullStyle {
-    /// The explicit `null` keyword (the default; unambiguous in every position).
+    /// The explicit `null` keyword (unambiguous in every position). This is the
+    /// type's `Default`, which the internal re-emit paths use; `dumps` and
+    /// [`EmitOptions::default`] write [`NullStyle::Empty`] instead.
     #[default]
     Null,
     /// An empty node (`key:` with nothing after the colon). Only used where it is
@@ -666,14 +668,13 @@ impl<'a> Emitter<'a> {
 }
 
 /// Total ordering of mapping keys for `sort_keys`, so *every* key type sorts
-/// deterministically, not just strings (previously a non-string key sorted as an
-/// empty string, leaving numeric/bool keys in insertion order and floating them
-/// ahead of string keys). Keys are grouped by type, then ordered within a group:
-/// booleans `false` before `true`, numbers numerically (matching PyYAML's numeric
-/// sort, so the PyYAML-compat `dumps` agrees), strings lexically. Every complex
-/// key (a sequence, mapping, or tagged node) shares one rank, so complex keys
-/// keep their relative input order via the stable sort. A pure string-keyed
-/// mapping, the common case, is unchanged.
+/// deterministically, not just strings. Keys are grouped by type, then ordered
+/// within a group: booleans `false` before `true`, numbers numerically (matching
+/// PyYAML's numeric sort, so the PyYAML-compat `dumps` agrees), strings
+/// lexically. Every complex key (a sequence, mapping, or tagged node) shares one
+/// rank, so complex keys keep their relative input order via the stable sort. A
+/// mapping with only string keys, the common case, sorts as a plain string sort
+/// would.
 fn compare_keys(a: &Value, b: &Value) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
@@ -898,7 +899,7 @@ pub(crate) fn needs_quoting(value: &str, schema: Schema) -> bool {
     // its boolean set (the bare `y`/`n` case handled above), not in numbers. The
     // 1.2 default keeps its conservative cross-schema quoting: it quotes 1.1
     // numbers for stability but leaves sexagesimal bare (it overlaps timestamps,
-    // and 1.2 does not read it), exactly as before.
+    // and 1.2 does not read it).
     //
     // Cheap gate first: every YAML int/float begins with a digit, sign, or dot
     // (and, under 1.1 only, a leading `_`), so a value that does not cannot be a
@@ -915,11 +916,12 @@ pub(crate) fn needs_quoting(value: &str, schema: Schema) -> bool {
     match schema {
         Schema::Yaml12 => !value.contains(':') && resolves_to_number(value, Schema::Yaml11),
         // A 1.1 reader (PyYAML, ruamel) also reads a timestamp/date (`2020-01-02`,
-        // `2020-01-02T10:00:00Z`) as a `datetime`, not a string. yamlrocks does
-        // not resolve timestamps itself, so `resolves_to_number` misses them;
+        // `2020-01-02T10:00:00Z`) as a `datetime`, not a string. Timestamp
+        // resolution is not part of the schema here (it is opt-in, see
+        // `crate::resolver::timestamp`), so `resolves_to_number` misses them;
         // quote them here so a dumped string re-reads as a string under 1.1
-        // rather than flipping to a date. The 1.2 default leaves them bare (1.2
-        // core does not read timestamps), as before.
+        // rather than flipping to a date. The 1.2 default leaves them bare: 1.2
+        // core does not read timestamps.
         Schema::Yaml11 | Schema::Yaml11PyYaml => {
             resolves_to_number(value, schema) || is_yaml_11_timestamp(value)
         }

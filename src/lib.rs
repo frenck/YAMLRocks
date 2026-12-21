@@ -871,9 +871,9 @@ mod tests {
 
     #[test]
     fn readers_reject_a_broken_stream_rule_alike() {
-        // Each was once a class the composer accepted and the decoder did not.
-        // With the rules shared, both readers reject each input with the same
-        // message at the same position, on every composer entry point.
+        // Each input breaks a stream rule the two readers share, so both must
+        // reject it with the same message at the same position, on every
+        // composer entry point.
         use crate::roundtrip::composer::{
             compose_all, compose_all_with_source, compose_stream_with, compose_with_file_id,
         };

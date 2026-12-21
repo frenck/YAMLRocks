@@ -522,7 +522,7 @@ impl IncludeResolver {
         file_stream.root_directive = resolved.take_source().map(|source| *source);
 
         // So does the anchor on the file's root. The node takes the one
-        // written on this directive instead (see `resolve_node_inner`).
+        // written on this directive instead (see `resolve_in_place_inner`).
         file_stream.root_anchor = resolved.take_anchor();
 
         // Remember the directive so it can be rewritten into its parent file.

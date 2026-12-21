@@ -4,9 +4,9 @@
 //! recurse once per level of nesting. The [`MAX_DEPTH`](crate::limits::MAX_DEPTH) cap bounds
 //! how deep that goes, but the cap alone assumes a generous (~8 MB) stack: a
 //! thread with a smaller stack (a thread-pool worker, or musl's ~128 KB default)
-//! can overflow *before* the cap fires, and under the release profile's
-//! `panic = "abort"` a stack overflow aborts the whole interpreter rather than
-//! raising a catchable error.
+//! can overflow *before* the cap fires. A stack overflow is not a panic: it
+//! kills the whole interpreter process (SIGSEGV or SIGABRT) whatever the panic
+//! strategy, so it can never surface as a catchable error.
 //!
 //! [`guard`] wraps a recursive step so that, whenever the remaining stack runs
 //! low, a fresh segment is allocated and the recursion continues on it. The depth
@@ -47,8 +47,8 @@ pub(crate) fn guard<R>(f: impl FnOnce() -> R) -> R {
 /// and Python code running on a detached segment trips a fatal "Unrecoverable
 /// stack overflow" abort instead of raising. The caller checks headroom per
 /// level and raises a clean depth error when it runs low. An unknown remaining
-/// size (no platform stack bounds) counts as headroom: that is the pre-guard
-/// status quo, and every tier-one platform reports bounds.
+/// size (no platform stack bounds) counts as headroom, so the descent runs
+/// unchecked there; every tier-one platform reports bounds.
 #[inline]
 pub(crate) fn python_call_headroom() -> bool {
     remaining_stack().is_none_or(|remaining| remaining > RED_ZONE)
@@ -152,12 +152,12 @@ use crate::decode::Value;
 ///
 /// The derived drop recurses once per level of nesting, so freeing a deeply
 /// nested tree (bounded only by `MAX_DEPTH`) can overflow a small thread stack
-/// and abort the interpreter under `panic = "abort"`. This moves every child
-/// onto an explicit heap work-list instead: each popped node's children are
-/// taken out before the node's shell drops, so the drop stays shallow regardless
-/// of depth. Call it wherever an owned deep tree would otherwise drop on the
-/// stack (the build paths grow the stack on demand via [`guard`], but a drop
-/// happens after those return).
+/// and kill the interpreter. This moves every child onto an explicit heap
+/// work-list instead: each popped node's children are taken out before the
+/// node's shell drops, so the drop stays shallow regardless of depth. Call it
+/// wherever an owned deep tree would otherwise drop on the stack (the build
+/// paths grow the stack on demand via [`guard`], but a drop happens after
+/// those return).
 ///
 /// A shared node (an anchor and its aliases) is walked into only by the last
 /// hold on it; any other just lets go of its hold.

@@ -3205,9 +3205,9 @@ mod tests {
     /// key) plus the data-preserving cases around it.
     #[test]
     fn complex_keys_use_explicit_form() {
-        // The exact fuzz finding: the old emitter produced `[>-\n\n]:` (a block
-        // scalar inside a flow collection), which the composer rejects. It must
-        // now re-parse.
+        // The exact fuzz finding. A block scalar cannot stand inside a flow
+        // collection, so `[>-\n\n]:` is output the composer rejects. The key
+        // takes the explicit form instead, and must re-parse.
         reemit("?\r-\r>");
 
         // A block-sequence key and a literal-block-scalar key both have real

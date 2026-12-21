@@ -2761,7 +2761,7 @@ impl YAMLRocksNode {
         let file_id = node.span.file_id;
         let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
         let enclosing = holders_in_file(&split.document[0], split.inner, file_id);
-        if enclosing + nesting_depth(&clone) > crate::parser::MAX_DEPTH {
+        if enclosing + nesting_depth(&clone) > crate::limits::MAX_DEPTH {
             // The root file is named by the caller that read it, if any.
             let file = (file_id != ROOT_FILE_ID)
                 .then(|| doc.file_map.get(file_id as usize))
@@ -5461,7 +5461,7 @@ fn marked_modified(mut node: YamlNode) -> YamlNode {
 /// so the collections around the entry and the levels of the value, its
 /// scalars counted as one, may add up to that and no more.
 ///
-/// [`MAX_DEPTH`]: crate::parser::MAX_DEPTH
+/// [`MAX_DEPTH`]: crate::limits::MAX_DEPTH
 fn refuse_too_deep(
     document_root: &YamlNode,
     steps: &[PathSeg],
@@ -5492,13 +5492,13 @@ fn refuse_too_deep(
         holders_in_file(document_root, steps, file_id) + usize::from(held) + usize::from(wrapped);
 
     let depth = enclosing + nesting_depth(value);
-    if depth <= crate::parser::MAX_DEPTH {
+    if depth <= crate::limits::MAX_DEPTH {
         return Some(Ok(()));
     }
     Some(Err(pyo3::exceptions::PyValueError::new_err(format!(
         "value is too deeply nested to write here: {depth} levels deep with what \
          holds it, past the maximum nesting depth ({}) the document is read back with",
-        crate::parser::MAX_DEPTH
+        crate::limits::MAX_DEPTH
     ))))
 }
 

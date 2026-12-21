@@ -24,7 +24,8 @@ use super::ast::{
 use super::emit::{self, local_modified, place_modified};
 use super::layout::Layout;
 use crate::encode::NullStyle;
-use crate::scanner::{ScalarStyle, MAX_IMPLICIT_KEY_CHARS};
+use crate::limits::MAX_IMPLICIT_KEY_CHARS;
+use crate::scanner::ScalarStyle;
 
 /// Not a character of the first line: columns are counted without it.
 const BYTE_ORDER_MARK: char = '\u{feff}';

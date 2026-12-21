@@ -29,25 +29,13 @@ use std::rc::Rc;
 use crate::decode::key_signature::{KeySignature, SeenKeys};
 use crate::decode::{DecodeError, HandledTags, Value};
 use crate::key_text::Reading;
+use crate::limits::{MAX_REF_DEPTH, MAX_REF_FOLLOWS};
 use crate::merge_plan::{Merge, MergeSource, MergeTree, SignedEntries, SourceOf};
 use crate::resolver::ResolvedValue;
 use crate::roundtrip::anchors::{build_anchor_map, AnchorMap};
 use crate::roundtrip::composer::KeySigner;
 use crate::roundtrip::{YamlNode, YamlNodeKind};
 use crate::scanner::{ScalarStyle, Span};
-
-/// Maximum chain of `$ref` follows before validation gives up, fast-failing a
-/// straight cyclic reference (`#/$defs/a` whose schema is `{"$ref": "#/$defs/a"}`).
-/// Counts only consecutive `$ref` hops at one node; descending into a child node
-/// resets it, so a legitimately deep document with many refs is not truncated.
-const MAX_REF_DEPTH: usize = 128;
-
-/// Total `$ref` follows allowed across the whole validation, shared through the
-/// walk. The per-chain [`MAX_REF_DEPTH`] cannot catch a *branching* cycle (a
-/// `$ref` reached twice from one node through `allOf`, which doubles the work at
-/// every level for `2^depth` total calls); this budget does. Set far above any
-/// real schema.
-const MAX_REF_FOLLOWS: usize = 100_000;
 
 /// Validation context threaded through the recursive walk: the root schema (for
 /// resolving `#/...` `$ref` pointers, which are document-relative), the
@@ -197,7 +185,7 @@ pub fn validate(
 ) -> Result<Vec<SchemaError>, DecodeError> {
     let roots = std::slice::from_ref(node);
     let anchors = build_anchor_map(roots);
-    let mut nodes_left = crate::decode::MAX_NODES;
+    let mut nodes_left = crate::limits::MAX_NODES;
     check_alias_copies(node, &anchors, &mut nodes_left)?;
 
     let mut errors = Vec::new();

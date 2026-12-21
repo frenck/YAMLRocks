@@ -24,6 +24,7 @@ mod tests;
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use crate::limits::MAX_NODES;
 use crate::parser::{
     expand_tag, node_start, Event, EventKind, NodeProperties, ParseOptions, Parser, TagHandles,
 };
@@ -36,7 +37,7 @@ use super::merge::apply_merge_keys;
 use super::{
     extra_document, resolve_scalar, tagged_empty_node, too_many_nodes, unknown_alias,
     yaml_11_warning, Anchors, DecodeError, DecodeErrorKind, HandledTags, KeyRules, Value,
-    WarnOptions, MAX_NODES,
+    WarnOptions,
 };
 
 /// Decode YAML input into one value tree per document, with the non-fatal

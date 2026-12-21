@@ -10,6 +10,7 @@ use typed_arena::Arena;
 use crate::decode::Value;
 use crate::ffi::errors;
 use crate::ffi::types::YAMLRocksTag;
+use crate::limits::MAX_OBJECT_DEPTH;
 use crate::typeref;
 
 use super::EncodeCtx;
@@ -95,11 +96,6 @@ fn pystring_to_str<'a>(s: &'a Bound<'_, PyString>) -> PyResult<&'a str> {
 }
 
 // -- Python -> Value (for dumps) --
-/// Maximum object nesting depth when serializing. A deeply nested or cyclic
-/// (self-referential) Python object would otherwise recurse without bound and
-/// overflow the native stack; past this depth we raise instead. Mirrors the
-/// decoder's `MAX_DEPTH` and is far beyond any real document's nesting.
-const MAX_ENCODE_DEPTH: u32 = 1000;
 
 /// Convert a Python object into a [`Value`] tree for the encoders.
 ///
@@ -112,7 +108,7 @@ pub fn python_to_value<'a, 'py>(
     ctx: EncodeCtx<'_>,
 ) -> PyResult<Value<'a>> {
     // Grow the native stack on demand so a deeply nested object (bounded by
-    // `MAX_ENCODE_DEPTH`) cannot overflow a small thread stack while building the
+    // `MAX_OBJECT_DEPTH`) cannot overflow a small thread stack while building the
     // value tree; the recursion re-enters here per level. See [`crate::stack`].
     crate::stack::guard(|| python_to_value_inner(py, obj, arena, ctx))
 }
@@ -123,7 +119,7 @@ fn python_to_value_inner<'a, 'py>(
     arena: &'a ObjectArena<'py>,
     ctx: EncodeCtx<'_>,
 ) -> PyResult<Value<'a>> {
-    if ctx.depth >= MAX_ENCODE_DEPTH {
+    if ctx.depth >= MAX_OBJECT_DEPTH {
         return Err(errors::encode_error(
             "object is too deeply nested to serialize (possible self-reference)".to_string(),
         ));

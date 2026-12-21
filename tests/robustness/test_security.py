@@ -769,6 +769,32 @@ def test_kept_merge_list_is_charged_for_a_definition_written_inside_another_node
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+def test_kept_merge_list_is_charged_for_definitions_nested_without_an_alias():
+    """A `<<` list pays for each alias of nested definitions that hold no alias themselves."""
+    # Each `n` wraps the next one around 30,000 scalars, and none of them holds
+    # an alias. One alias to each of 300 fits in the budget, to each of 400
+    # does not, which is where `loads()` draws the line too.
+    scalars = ", ".join(["1"] * 30_000)
+    read = 'yamlrocks.loads(source, option=RT)["m"]["<<"]'
+
+    def nested(count):
+        opened = "".join(f"&n{index} [" for index in range(count))
+        aliases = ", ".join(f"*n{index}" for index in range(count))
+        return f"a: {opened}[{scalars}]{']' * count}\nm: {{<<: [{aliases}, {{}}]}}\n"
+
+    assert _read_merge_bomb(read, nested(300)) == "read without an error"
+    yamlrocks.loads(nested(300))
+
+    refused = _read_merge_bomb(read, nested(400))
+    assert refused.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as loads_refused:
+        yamlrocks.loads(nested(400))
+    assert refused == str(loads_refused.value)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
 def test_finding_a_view_by_a_collection_key_leaves_its_budget_alone():
     """Comparing collection keys on the way to a view is not charged to what the view expands to."""
     # The key and the value each hold `b`, six million nodes: either fits in

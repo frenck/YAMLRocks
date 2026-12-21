@@ -230,7 +230,18 @@ where
                 None
             }
             MergeSource::List { items, .. } => {
-                let leftovers: Vec<_> = items.iter().filter_map(|item| self.source(item)).collect();
+                // An item kept whole stays the item as written, not the
+                // definition an alias leads to: reading it has to know it came
+                // through an alias, which is charged what it expands to.
+                let leftovers: Vec<_> = items
+                    .iter()
+                    .filter_map(|item| {
+                        self.source(item).map(|leftover| match leftover {
+                            Kept::Node(_) => Kept::Node(item),
+                            part => part,
+                        })
+                    })
+                    .collect();
 
                 // A list that keeps every item whole is the list as written.
                 let whole = leftovers.len() == items.len()

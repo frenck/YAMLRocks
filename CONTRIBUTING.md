@@ -302,5 +302,8 @@ scanning on top.
 
 ## Architecture
 
-See the [architecture decision records](adr/) for the major design choices and
+The [architecture page](https://yaml.rocks/contributing/architecture/) is the
+code map: it follows a document through the scanner, parser, and both back
+ends, and points at where each stage lives in `src/`. See the
+[architecture decision records](adr/) for the major design choices and
 [`docs/`](docs/) for user-facing documentation.

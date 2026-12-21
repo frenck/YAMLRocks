@@ -3418,6 +3418,12 @@ fn a_control_character_is_rejected_before_any_token() {
         error("a\u{1}\n"),
         "0:1@1 disallowed control character U+0001"
     );
+
+    // The whole input is checked before the first token, so not even
+    // `StreamStart` is queued.
+    let mut scanner = Scanner::new("a\u{1}\n");
+    assert!(scanner.next_token().is_err());
+    assert!(scanner.tokens.is_empty());
 }
 
 /// A quoted scalar or escape that runs into the end of input is rejected at the

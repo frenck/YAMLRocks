@@ -609,11 +609,22 @@ pub fn node_to_python_with(
     anchors: &AnchorMap<'_>,
 ) -> PyResult<Py<PyAny>> {
     let mut cache = ObjectCache::new();
-    node_to_python_cached(py, node, schema, resolve_timestamps, anchors, &mut cache)
+    node_to_python_cached(
+        py,
+        node,
+        schema,
+        resolve_timestamps,
+        anchors,
+        &mut cache,
+        false,
+    )
 }
 
 /// [`node_to_python_with`], sharing the objects of definitions with the
 /// other reads that use `cache`.
+///
+/// `paid` says an alias the caller charged already brought `node` in, so the
+/// aliases in it are not charged again (see [`AnchorMap::charge_alias`]).
 pub(crate) fn node_to_python_cached(
     py: Python<'_>,
     node: &YamlNode,
@@ -621,8 +632,11 @@ pub(crate) fn node_to_python_cached(
     resolve_timestamps: bool,
     anchors: &AnchorMap<'_>,
     cache: &mut ObjectCache,
+    paid: bool,
 ) -> PyResult<Py<PyAny>> {
-    NodeReader::data(py, schema, resolve_timestamps, anchors, cache).read(node)
+    let mut reader = NodeReader::data(py, schema, resolve_timestamps, anchors, cache);
+    reader.paid = paid;
+    reader.read(node)
 }
 
 /// The mapping key `node` as `to_dict()` keys a `dict` with it (see
@@ -644,6 +658,20 @@ pub(crate) fn node_to_python_key(
     let mut reader = NodeReader::data(py, schema, resolve_timestamps, anchors, cache);
     reader.paid = true;
     reader.key(node)
+}
+
+/// The mapping key `node` as `keys()` and `items()` hand it out: the key of
+/// [`node_to_python_key`], charged to the alias budget as `to_dict()` charges
+/// it, since this one is data the caller gets.
+pub(crate) fn node_to_python_entry_key(
+    py: Python<'_>,
+    node: &YamlNode,
+    schema: Schema,
+    resolve_timestamps: bool,
+    anchors: &AnchorMap<'_>,
+    cache: &mut ObjectCache,
+) -> PyResult<Py<PyAny>> {
+    NodeReader::data(py, schema, resolve_timestamps, anchors, cache).key(node)
 }
 
 /// Hand a custom-tagged node's object to the load's tag handlers (see

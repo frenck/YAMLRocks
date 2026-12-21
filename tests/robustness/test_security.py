@@ -795,6 +795,51 @@ def test_kept_merge_list_is_charged_for_definitions_nested_without_an_alias():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+def test_kept_merge_keys_are_each_charged_for_their_alias():
+    """Several `<<` keys that do not merge each pay for the alias they hold."""
+    # The same nested definitions as above, each behind a `<<` key of its own,
+    # so what they keep is joined into one list.
+    scalars = ", ".join(["1"] * 30_000)
+    read = 'yamlrocks.loads(source, option=RT)["m"]["<<"]'
+
+    def nested(count):
+        opened = "".join(f"&n{index} [" for index in range(count))
+        merges = "".join(f"  <<: *n{index}\n" for index in range(count))
+        return f"a: {opened}[{scalars}]{']' * count}\nm:\n{merges}"
+
+    assert _read_merge_bomb(read, nested(300)) == "read without an error"
+    yamlrocks.loads(nested(300))
+
+    refused = _read_merge_bomb(read, nested(400))
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as loads_refused:
+        yamlrocks.loads(nested(400))
+    assert refused == str(loads_refused.value)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+def test_items_charges_a_collection_key_and_a_kept_value_to_one_budget():
+    """`items()` draws one alias budget for the keys and the kept values it hands out."""
+    # The key and the kept `<<` value each hold `b`: at four million nodes
+    # both fit in the budget, at six million only one of them does.
+    ones = ", ".join(["1"] * 1000)
+
+    def source(repeats):
+        aliases = ", ".join(["*a"] * repeats)
+        return f"a: &a [{ones}]\nb: &b [{aliases}]\nm: {{? [*b]: 1, <<: [*b, {{}}]}}\n"
+
+    items = 'list(yamlrocks.loads(source, option=RT)["m"].items())'
+    to_dict = 'yamlrocks.loads(source, option=RT)["m"].to_dict()'
+
+    assert _read_merge_bomb(items, source(4_000)) == "read without an error"
+
+    refused = _read_merge_bomb(items, source(6_000))
+    assert refused.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+    assert refused == _read_merge_bomb(to_dict, source(6_000))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
 def test_finding_a_view_by_a_collection_key_leaves_its_budget_alone():
     """Comparing collection keys on the way to a view is not charged to what the view expands to."""
     # The key and the value each hold `b`, six million nodes: either fits in

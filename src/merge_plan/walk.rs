@@ -174,16 +174,20 @@ where
             let Some(leftover) = self.source(value) else {
                 continue;
             };
+
+            // A value kept whole stays the value as written, an alias
+            // included: reading it charges the alias what it expands to.
+            let leftover = match leftover {
+                Kept::Node(_) => Kept::Node(value),
+                part => part,
+            };
             if !leftovers.is_empty() {
                 leftovers.push(leftover);
                 continue;
             }
 
             // The first leftover gives the entry its place. Later ones join it.
-            leftovers.push(match leftover {
-                Kept::Node(_) => Kept::Node(value),
-                part => part,
-            });
+            leftovers.push(leftover);
             entry.leftover = true;
             entry.rank = self.next_rank;
             self.next_rank += 1;

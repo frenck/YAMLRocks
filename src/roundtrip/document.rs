@@ -34,8 +34,8 @@ use super::emit::{
 };
 use super::key::{is_collection, reads_as_str, KeyId, KeyStep, StepKey};
 use super::read::{
-    key_is_collection, node_to_python_cached, node_to_python_key, node_to_python_with, Entry,
-    NodeReader, ObjectCache, Plain,
+    key_is_collection, node_to_python_cached, node_to_python_entry_key, node_to_python_key,
+    node_to_python_with, Entry, NodeReader, ObjectCache, Plain,
 };
 use super::restyle;
 use super::splice::replace_in_source;
@@ -6318,6 +6318,7 @@ impl<'a> Kept<'a, YamlNode> {
             anchors,
             cache: ObjectCache::new(),
             nodes: HashMap::new(),
+            paid: false,
         }
         .value(self)
     }
@@ -6389,6 +6390,9 @@ struct KeptReader<'r, 'a, 'py> {
     cache: ObjectCache,
     /// The object of each kept node converted so far, by node.
     nodes: HashMap<*const YamlNode, Py<PyAny>>,
+    /// Whether an alias charged already brought in what is read now, so
+    /// nothing in it is charged again.
+    paid: bool,
 }
 
 impl<'a> KeptReader<'_, 'a, '_> {
@@ -6423,9 +6427,21 @@ impl<'a> KeptReader<'_, 'a, '_> {
         match kept {
             Kept::Node(node) => match &resolved(node, self.anchors).kind {
                 YamlNodeKind::Sequence(items) => {
-                    for item in items {
-                        list.append(self.item(&Kept::Node(item))?)?;
+                    // An alias is charged what it expands to before its
+                    // items are taken out of it, which then are paid for.
+                    let paid_before = self.paid;
+                    if !self.paid && matches!(node.kind, YamlNodeKind::Alias(_)) {
+                        if !self.anchors.charge_alias(node) {
+                            return Err(alias_bomb_error(self.py, node.span));
+                        }
+                        self.paid = true;
                     }
+
+                    let appended = items
+                        .iter()
+                        .try_for_each(|item| list.append(self.item(&Kept::Node(item))?));
+                    self.paid = paid_before;
+                    appended?;
                 }
                 _ => list.append(self.item(kept)?)?,
             },
@@ -6456,9 +6472,10 @@ impl<'a> KeptReader<'_, 'a, '_> {
             // The same node comes up again only where aliases repeat it. The
             // object is shared, but the data holds it once more, so each
             // repeat is charged what the node expands to, as an alias is.
-            if !self
-                .anchors
-                .charge_expansion(self.anchors.expanded_size(node))
+            if !self.paid
+                && !self
+                    .anchors
+                    .charge_expansion(self.anchors.expanded_size(node))
             {
                 return Err(alias_bomb_error(self.py, node.span));
             }
@@ -6475,6 +6492,7 @@ impl<'a> KeptReader<'_, 'a, '_> {
             self.reading.resolve_timestamps,
             self.anchors,
             &mut self.cache,
+            self.paid,
         )?;
         self.nodes.insert(address, object.clone_ref(self.py));
         Ok(object)
@@ -6987,7 +7005,7 @@ impl<'d> Contents<'d> {
         let places = PyDict::new(py);
         let walk = merge_walk(pairs, self.reading, &self.anchors, |_| true);
         let entries = walk.merged(|key_node, next_place| {
-            let key = node_to_python_key(
+            let key = node_to_python_entry_key(
                 py,
                 key_node,
                 self.reading.schema,

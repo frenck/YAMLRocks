@@ -756,3 +756,18 @@ def test_tagged_empty_sequence_entry_round_trips_and_keeps_structure():
     annotated = yamlrocks.loads(src, option=yamlrocks.OPT_ANNOTATED)
     assert len(annotated) == 2
     assert annotated[1] == "x"
+
+
+@pytest.mark.parametrize(
+    "option", [0, yamlrocks.OPT_ROUND_TRIP, yamlrocks.OPT_ANNOTATED]
+)
+def test_a_flow_collection_reads_the_same_after_an_earlier_one(option):
+    """A `:y` in a flow sequence stays a string when a flow collection came before."""
+    alone = yamlrocks.loads("b: [:y]\n", option=option)
+    after = yamlrocks.loads("a: [x]\nb: [:y]\n", option=option)
+
+    if option == yamlrocks.OPT_ROUND_TRIP:
+        alone, after = alone.to_dict(), after.to_dict()
+
+    assert alone == {"b": [":y"]}
+    assert after == {"a": ["x"], "b": [":y"]}

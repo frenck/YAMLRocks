@@ -2159,14 +2159,10 @@ fn a_second_flow_collection_starts_fresh() {
     );
 }
 
-/// A collection that closed earlier makes a leading `:b` in the next collection
-/// a `Value`, where alone it is the scalar `:b`.
+/// A collection that closed earlier does not lend its adjacent-value state to
+/// the next one: a leading `:b` there is the scalar `:b`, as it is alone.
 #[test]
-fn a_closed_flow_collection_leaks_its_adjacent_value_state() {
-    // This pins a bug: `flow_prev_json` stays set when the first collection
-    // closes and is not cleared when the next one opens, so `b: [:y]` loads as
-    // `[{None: 'y'}]` after `a: [x]`, and as `[':y']` without it. Compare
-    // `[:b]` in `a_colon_without_a_space_stays_in_a_plain_scalar`.
+fn a_closed_flow_collection_does_not_leak_its_adjacent_value_state() {
     assert_tokens(
         "[a]\n[:b]\n",
         r##"
@@ -2175,8 +2171,7 @@ fn a_closed_flow_collection_leaks_its_adjacent_value_state() {
         Scalar plain "a" 0:1@1..2
         FlowSequenceEnd 0:2@2
         FlowSequenceStart 1:0@4
-        Value 1:1@5
-        Scalar plain "b" 1:2@6..7
+        Scalar plain ":b" 1:1@5..7
         FlowSequenceEnd 1:3@7
         StreamEnd 2:0@9
         "##,
@@ -2197,11 +2192,26 @@ fn a_closed_flow_collection_leaks_its_adjacent_value_state() {
         Scalar plain "b" 1:0@7..8
         Value 1:1@8
         FlowSequenceStart 1:3@10
-        Value 1:4@11
-        Scalar plain "y" 1:5@12..13
+        Scalar plain ":y" 1:4@11..13
         FlowSequenceEnd 1:6@13
         BlockEnd 2:0@15
         StreamEnd 2:0@15
+        "##,
+    );
+
+    // Inside one collection the state still carries to the next token.
+    assert_tokens(
+        "[[a]:b]\n",
+        r##"
+        StreamStart 0:0@0
+        FlowSequenceStart 0:0@0
+        FlowSequenceStart 0:1@1
+        Scalar plain "a" 0:2@2..3
+        FlowSequenceEnd 0:3@3
+        Value 0:4@4
+        Scalar plain "b" 0:5@5..6
+        FlowSequenceEnd 0:6@6
+        StreamEnd 1:0@8
         "##,
     );
 }

@@ -400,8 +400,10 @@ Untrusted input is bounded at several points (see
   of exhausting memory, and merges an anchored node once for all its aliases
   (`src/decode/merge.rs`). Annotated loads (`src/roundtrip/data_rules.rs`) and
   schema validation count the same way. A round-trip read shares one object
-  per anchor (`src/roundtrip/anchors.rs`) and charges only what it copies (`<<`
-  merges, collection keys). `detach()` and `secrets.yaml`, which write a copy
+  per anchor (`src/roundtrip/anchors.rs`), but still charges every alias it
+  reads what the alias expands to, as the decoder does, so it refuses what
+  `loads()` refuses. What it copies (`<<` merges, collection keys) is charged
+  to the same bound. `detach()` and `secrets.yaml`, which write a copy
   out, are held to `MAX_ALIAS_NODES = 1_000_000`. Past a budget, a call raises;
   none hands back partial data.
 - **Includes**: cycles are rejected, a chain of includes is at most

@@ -603,6 +603,116 @@ def test_collection_key_alias_bomb_is_refused():
     )
 
 
+# Every way of reading a round-trip document as data, and of encoding what it
+# reads. The document shares one object per anchor, so the data is small in
+# memory, but it expands to everything its aliases repeat, and every encoder
+# writes that out. So each read is held to the budget `loads` is held to.
+_DATA_READS_OF_A_DOCUMENT = {
+    "to_dict": "yamlrocks.loads(source, option=RT).to_dict()",
+    "dumps of to_dict": "yamlrocks.dumps(yamlrocks.loads(source, option=RT).to_dict())",
+    "to_json": "yamlrocks.to_json(yamlrocks.loads(source, option=RT))",
+    "walk": "yamlrocks.loads(source, option=RT).walk()",
+    "includes": "yamlrocks.dumps(yamlrocks.loads(source, option=yamlrocks.OPT_INCLUDES))",
+}
+_DATA_READS_OF_A_VIEW = {
+    "view to_dict": 'yamlrocks.loads(source, option=RT)["a9"].to_dict()',
+    "view unwrap": 'yamlrocks.loads(source, option=RT)["a9"].unwrap()',
+    "dumps of a view": 'yamlrocks.dumps(yamlrocks.loads(source, option=RT)["a9"])',
+    "dumps of an unwrapped view": (
+        'yamlrocks.dumps(yamlrocks.loads(source, option=RT)["a9"].unwrap())'
+    ),
+    "to_json of a view": 'yamlrocks.to_json(yamlrocks.loads(source, option=RT)["a9"])',
+    "view walk": 'yamlrocks.loads(source, option=RT)["a9"].walk()',
+    "cursor value": 'yamlrocks.loads(source, option=RT).node["a9"].value',
+}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("read", _DATA_READS_OF_A_DOCUMENT)
+def test_alias_bomb_read_from_a_round_trip_document_is_refused_like_loads(read):
+    """Reading a round-trip alias bomb as data raises what loads raises, at the same alias."""
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as err:
+        yamlrocks.loads(_LAUGHS)
+
+    printed = _read_merge_bomb(_DATA_READS_OF_A_DOCUMENT[read], _LAUGHS)
+    assert printed == str(err.value)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+@pytest.mark.parametrize("read", _DATA_READS_OF_A_VIEW)
+def test_alias_bomb_read_from_a_round_trip_view_is_refused(read):
+    """Reading a view whose aliases expand past the budget raises the alias bomb error."""
+    printed = _read_merge_bomb(_DATA_READS_OF_A_VIEW[read], _LAUGHS)
+    assert printed.startswith(
+        "document expands to too many nodes (possible alias bomb)"
+    )
+
+
+def test_alias_bomb_still_loads_and_writes_back_as_a_round_trip_document():
+    """Only reading the bomb as data is refused: the document loads and re-emits byte for byte."""
+    doc = yamlrocks.loads(_LAUGHS, option=yamlrocks.OPT_ROUND_TRIP)
+
+    assert doc.to_yaml() == _LAUGHS.encode()
+    assert yamlrocks.dumps(doc) == _LAUGHS.encode()
+    # A part that expands within the budget still reads.
+    assert doc["a1"].to_dict() == [["x"] * 9] * 9
+
+
+def _aliases_of_a_wide_list(aliases: int) -> str:
+    """A list of a thousand and one nodes, and a list of `aliases` aliases of it."""
+    return "b: &b [" + ", ".join(["1"] * 1000) + "]\nrefs:\n" + "- *b\n" * aliases
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
+def test_round_trip_reads_draw_the_alias_budget_where_loads_does():
+    """A round-trip read takes what loads takes and refuses one alias more, like loads."""
+    # Each alias expands to 1,001 nodes: 9,990 of them fit in the budget of
+    # ten million, one more does not.
+    read = (
+        "data = yamlrocks.loads(source, option=RT).to_dict(); "
+        "assert data == yamlrocks.loads(source); "
+        'assert all(ref is data["b"] for ref in data["refs"])'
+    )
+
+    assert _read_merge_bomb(read, _aliases_of_a_wide_list(9_990)) == (
+        "read without an error"
+    )
+    printed = _read_merge_bomb(read, _aliases_of_a_wide_list(9_991))
+    assert printed == (
+        "document expands to too many nodes (possible alias bomb) "
+        "at line 9993, column 3"
+    )
+
+
+def test_round_trip_reads_below_the_budget_still_share_one_object():
+    """Heavy but legitimate aliasing reads from a round-trip document, each alias the anchor's object."""
+    source = _alias_bomb(width=10, depth=6).decode()
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+
+    data = doc.to_dict()
+    assert data["a5"][0] is data["a4"]
+    assert data["a5"][0] is data["a5"][9]
+    view = doc["a5"].to_dict()
+    assert view[0] is view[9]
+
+
+def test_a_view_is_charged_for_what_it_expands_to():
+    """A view within the budget reads, even when the whole document is past it."""
+    # `b` expands to 3.5 million nodes, and `c` to twice that: within the
+    # budget. The whole document holds `b` three times over, which is not.
+    ones = ", ".join(["1"] * 1000)
+    source = f"a: &a [{ones}]\nb: &b [{', '.join(['*a'] * 3_500)}]\nc: [*b, *b]\n"
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match="too many nodes"):
+        doc.to_dict()
+    # The definition `b` lies outside the view, and its aliases of `a` are
+    # part of what each `*b` expands to, not charged on top of it.
+    first, second = doc["c"].to_dict()
+    assert first is second
+    assert len(first) == 3_500
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
 def test_secret_alias_bomb_is_refused(tmp_path):
     """A secrets.yaml whose aliases expand past the budget raises the alias bomb error."""
@@ -2053,31 +2163,32 @@ _UNREAD_LAUGHS = _alias_bomb(width=9, depth=9).decode()
 
 
 def test_round_trip_alias_after_an_unread_bomb_reads_whole():
-    """An alias after an alias bomb reads its whole value on every round-trip read path."""
+    """An alias after an alias bomb reads its whole value on every read that leaves the bomb out."""
     doc = yamlrocks.loads(
         _UNREAD_LAUGHS + "ok: &o {v: 1}\nr: *o\n", option=yamlrocks.OPT_ROUND_TRIP
     )
     assert doc["r"].to_dict() == {"v": 1}
     assert doc.node["r"].value == {"v": 1}
     assert doc.node["r"]["v"].value == 1
-    assert doc.to_dict()["r"] == {"v": 1}
+
+    # The whole document holds the bomb, and is refused like `loads` refuses it.
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match="too many nodes"):
+        doc.to_dict()
 
 
-def test_round_trip_alias_into_a_bomb_reads_one_object_per_definition():
-    """An alias into a bomb reads whole, each definition one object every alias of it shares."""
+def test_round_trip_alias_into_a_bomb_is_refused():
+    """An alias into a bomb raises the alias bomb error at the alias, before anything is built."""
     doc = yamlrocks.loads(
         _UNREAD_LAUGHS + "top: *a8\n", option=yamlrocks.OPT_ROUND_TRIP
     )
-    value = doc.node["top"].value
 
-    # Nothing is cut short to a null, and nothing is copied: 9^9 leaves in
-    # nine objects. Comparing it with `to_dict()` would go through them all.
-    level = value
-    for _ in range(8):
-        assert len(level) == 9
-        assert all(item is level[0] for item in level)
-        level = level[0]
-    assert level == ["x"] * 9
+    # Nine objects would hold its 9^9 leaves, but anything that encodes them
+    # goes through them all.
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as err:
+        _ = doc.node["top"].value
+    assert str(err.value) == (
+        "document expands to too many nodes (possible alias bomb) at line 10, column 6"
+    )
 
 
 # Peak memory only grows, so this runs in a fresh process: what the reads add

@@ -46,9 +46,12 @@ pub(crate) const MAX_NODES: usize = 10_000_000;
 /// the fast path's [`MAX_NODES`]. Set far above any real round-trip document
 /// (config-sized, not bulk data). A copy past it is refused, never cut short.
 ///
-/// Reads need no such bound: they convert each definition once and share the
-/// object, and what they do copy (merges, collection keys) is charged to the
-/// fast path's budget instead (see `AnchorMap::spend_on_copies`).
+/// Reads are held to the fast path's [`MAX_NODES`] instead. They convert each
+/// definition once and share the object, so memory is no concern there, but
+/// the data they hand out expands to what the aliases repeat, and every
+/// encoder writes it out in full. So a read charges each alias the way the
+/// decoder does (see `AnchorMap::charge_alias`), and what it does copy
+/// (merges, collection keys) as well (see `AnchorMap::spend_on_copies`).
 pub(crate) const MAX_ALIAS_NODES: usize = 1_000_000;
 
 // -- Includes --

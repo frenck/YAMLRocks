@@ -122,6 +122,16 @@ impl Sink for Plain {
 /// So a read of a subtree gives exactly what the same subtree of `to_dict()`
 /// holds, and an alias bomb is one object per definition.
 ///
+/// Small in memory is not small as data: whatever encodes what the read
+/// hands out writes every alias out in full. So each alias the read meets is
+/// charged what it expands to, as the fast path's decoder charges it, and a
+/// read whose aliases expand past [`MAX_NODES`](crate::limits::MAX_NODES)
+/// raises the error `loads()` raises for the same document (see
+/// [`AnchorMap::charge_alias`]). A definition an alias converts out of place
+/// is part of what that alias paid for, so the aliases inside it are free:
+/// a read of a subtree pays for what the subtree expands to, not for the
+/// whole document.
+///
 /// Two exceptions. A collection read as a mapping key becomes a `tuple`, built
 /// in full, never the `list` or `dict` its aliases in value position share
 /// (see [`NodeReader::key`]). And a [`Scalar::Unshared`] definition is
@@ -145,6 +155,9 @@ pub(crate) struct NodeReader<'r, 'a, 'py, S> {
     /// Whether this reads what a tag handler gets inside a collection key,
     /// where a `<<` stays an ordinary key (see [`NodeReader::key`]).
     in_key: bool,
+    /// Whether this reads a definition an alias converts out of place, whose
+    /// aliases that alias paid for already.
+    in_alias: bool,
 }
 
 /// An entry of a mapping, as [`NodeReader::entries`] lists it.
@@ -182,6 +195,7 @@ impl<'r, 'a, 'py> NodeReader<'r, 'a, 'py, Plain> {
             tags: None,
             cache,
             in_key: false,
+            in_alias: false,
         }
     }
 
@@ -257,6 +271,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             tags: Some(tags),
             cache,
             in_key: false,
+            in_alias: false,
         }
     }
 
@@ -282,14 +297,22 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             else {
                 return Ok(py.None());
             };
+
+            // Every use of an alias is charged, shared object or not: what the
+            // read hands out repeats the definition once more for each.
+            if !self.in_alias && !anchors.charge_alias(node) {
+                return Err(alias_bomb_error(py, node.span));
+            }
+
             let slot = (definition, self.in_key && is_collection(target));
             if let Some(obj) = self.cache.get(&slot) {
                 return Ok(obj.clone_ref(py));
             }
 
-            let obj = anchors
-                .converting(definition, || self.read(target))
-                .unwrap_or_else(|| Err(alias_bomb_error(py, node.span)))?;
+            let outer = std::mem::replace(&mut self.in_alias, true);
+            let obj = anchors.converting(definition, || self.read(target));
+            self.in_alias = outer;
+            let obj = obj.unwrap_or_else(|| Err(alias_bomb_error(py, node.span)))?;
             // Not every definition records itself (see `Scalar::Unshared`),
             // so record it here as well, or every alias of it would make an
             // object of its own.

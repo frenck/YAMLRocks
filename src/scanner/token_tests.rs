@@ -3647,6 +3647,23 @@ fn an_overlong_implicit_key_is_rejected_where_it_starts() {
     );
 }
 
+/// Inside a flow collection a key is measured from the start of its own
+/// entry: not from an earlier entry, and not from the bracket that opened the
+/// collection.
+#[test]
+fn a_flow_key_is_measured_from_the_start_of_its_entry() {
+    let limit = "k".repeat(MAX_IMPLICIT_KEY_CHARS);
+
+    // The long first entry ends at the `,`, so `b` is a short key.
+    let after_a_long_entry = format!("[{limit}, b: c]\n");
+    assert!(render_stream(&mut Scanner::new(&after_a_long_entry)).is_ok());
+
+    // A key of exactly the limit fits, although its collection's opening
+    // bracket sits one character before it.
+    let at_the_limit = format!("[[{limit}: v]]\n");
+    assert!(render_stream(&mut Scanner::new(&at_the_limit)).is_ok());
+}
+
 /// A possible key dropped for its length only affects its own line: a `:`
 /// on the next line is an ordinary value indicator.
 #[test]

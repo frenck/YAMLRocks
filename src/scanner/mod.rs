@@ -68,10 +68,192 @@ struct PendingKey {
 /// while the collection is open: the inner entries have their own.
 #[derive(Clone, Copy)]
 struct FlowEntryKey {
-    /// See [`Scanner::flow_key_start`].
+    /// See [`FlowState::key_start`].
     start: Option<Span>,
-    /// See [`Scanner::flow_explicit_key`].
+    /// See [`FlowState::explicit_key`].
     explicit: bool,
+}
+
+/// What an open flow collection is: its opening bracket.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlowKind {
+    /// A flow mapping, opened by `{`.
+    Mapping,
+    /// A flow sequence, opened by `[`.
+    Sequence,
+}
+
+/// What an open block collection is: the token that opened its level.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    /// Opened by a `BlockMappingStart`.
+    Mapping,
+    /// Opened by a `BlockSequenceStart`.
+    Sequence,
+}
+
+/// One block indentation level, saved on [`Scanner::indent_stack`] while a
+/// deeper level is open.
+#[derive(Clone, Copy)]
+struct BlockLevel {
+    /// See [`Scanner::current_indent`].
+    indent: i32,
+    /// See [`Scanner::current_kind`].
+    kind: Option<BlockKind>,
+}
+
+impl BlockLevel {
+    /// The document level, outside every block collection.
+    const DOCUMENT: Self = Self {
+        indent: -1,
+        kind: None,
+    };
+}
+
+/// A line number no input reaches, for a line field that has not been set
+/// yet: it never equals the line of a real token.
+const NO_LINE: u32 = u32::MAX;
+
+/// The state that only means something inside a flow collection. Whether the
+/// scanner is inside one at all is [`Scanner::flow_level`], which block code
+/// reads too; [`Self::kinds`] always holds exactly `flow_level` entries.
+///
+/// The fields after `block_indent` describe the current entry of the
+/// innermost collection. They are reset by [`Self::open`] when a collection
+/// opens and by [`Self::start_entry`] at a `,`, and those two resets are not
+/// the same set of fields; see each. Closing a collection leaves them as the
+/// closed collection set them, and the `?` and `:` indicators write some of
+/// them in block context too, so at block level they hold stale values until
+/// the next [`Self::open`].
+struct FlowState {
+    /// The kind of each open flow collection, innermost last. A flow
+    /// sequence's single pair requires its implicit key and `:` on one line;
+    /// a flow mapping does not, so the two are distinguished here.
+    kinds: Vec<FlowKind>,
+    /// The key state of the entry each enclosing flow collection sits in,
+    /// innermost last. A nested collection used as a key (`{[a, b]: c}`) is
+    /// measured from its opening bracket once it closes, and an explicit `?`
+    /// in front of it (`{? [a, b]: c}`) still lifts the limit.
+    enclosing_keys: Vec<FlowEntryKey>,
+    /// Source line on which the outermost open flow collection began. Used to
+    /// reject a multiline flow collection used as an implicit mapping key.
+    outer_start_line: u32,
+    /// The block indentation in effect when the outermost flow collection
+    /// opened. A flow continuation line must be indented past it. Set before
+    /// anything reads it, so its starting value never matters.
+    block_indent: i32,
+    /// Whether a value has been scanned since the last flow separator (`,`) or
+    /// opening bracket. Used to reject empty flow entries (a leading or repeated
+    /// comma).
+    value_seen: bool,
+    /// Whether the previous flow token completed a node value, so the next
+    /// node must be preceded by a separator (`,`, or a `:`/`?` introducing a
+    /// fresh key/value). A node starting while this is set means a missing
+    /// entry comma (`[a b]`).
+    need_sep: bool,
+    /// The source line of the node that [`Self::need_sep`] is owed for: the
+    /// implicit key a following `:` would pair to. Used to enforce the
+    /// single-line key rule inside a flow sequence. Only read while
+    /// `need_sep` is set, and always written together with it.
+    pending_key_line: u32,
+    /// Whether an explicit `?` key indicator is pending in the current flow
+    /// entry. An explicit key may span multiple lines, so the single-line
+    /// flow-sequence key rule does not apply to it.
+    explicit_key: bool,
+    /// Whether the previous flow node was a JSON-like key (a quoted scalar or a
+    /// flow collection). After such a key a `:` may introduce the value with no
+    /// separating space (`"key":value`), the adjacent-value form. Every flow
+    /// token consumes it, so it only ever describes the token just before.
+    prev_json: bool,
+    /// Where the node of the current entry started: the implicit key a
+    /// following `:` would pair, measured against [`MAX_IMPLICIT_KEY_CHARS`].
+    /// Cleared by the `,`, `?` and `:` indicators.
+    key_start: Option<Span>,
+}
+
+impl FlowState {
+    /// The state before any flow collection has opened.
+    fn new() -> Self {
+        Self {
+            kinds: Vec::new(),
+            enclosing_keys: Vec::new(),
+            outer_start_line: 0,
+            block_indent: -1,
+            value_seen: false,
+            need_sep: false,
+            pending_key_line: 0,
+            explicit_key: false,
+            prev_json: false,
+            key_start: None,
+        }
+    }
+
+    /// The kind of the innermost open flow collection, if any.
+    fn innermost(&self) -> Option<FlowKind> {
+        self.kinds.last().copied()
+    }
+
+    /// A flow collection of `kind` opens: it is the node of the enclosing
+    /// entry, whose key waits for the collection to close, and its own first
+    /// entry starts fresh.
+    ///
+    /// Unlike [`Self::start_entry`] this clears [`Self::prev_json`], and it
+    /// moves [`Self::key_start`] onto the stack instead of dropping it.
+    fn open(&mut self, kind: FlowKind) {
+        self.kinds.push(kind);
+        self.enclosing_keys.push(FlowEntryKey {
+            start: self.key_start.take(),
+            explicit: self.explicit_key,
+        });
+
+        // A freshly opened collection has no value in its first entry yet, and
+        // no previous node: a collection that closed earlier at block level
+        // must not lend its adjacent-value state to this one (`[a]\n[:b]`).
+        self.value_seen = false;
+        self.need_sep = false;
+        self.explicit_key = false;
+        self.prev_json = false;
+    }
+
+    /// The innermost flow collection closes: back in the enclosing entry, with
+    /// its key as it was. An explicit key left open inside (`{? a}`) ends with
+    /// the collection. Returns the kind the collection was opened as, so the
+    /// caller can check the closing bracket against it.
+    ///
+    /// The closed collection is a node of the enclosing entry; the caller
+    /// marks that once the bracket is known to match.
+    fn close(&mut self) -> Option<FlowKind> {
+        let opened = self.kinds.pop();
+        if let Some(enclosing) = self.enclosing_keys.pop() {
+            self.key_start = enclosing.start;
+            self.explicit_key = enclosing.explicit;
+        }
+        opened
+    }
+
+    /// A `,` starts the next entry of the current collection. The `,` was
+    /// dispatched by a flow token, which already consumed
+    /// [`Self::prev_json`], so it is left alone here.
+    fn start_entry(&mut self) {
+        self.value_seen = false;
+        self.need_sep = false;
+        self.explicit_key = false;
+        self.key_start = None;
+    }
+
+    /// A node that started on `line` is complete: the next node needs a
+    /// separator first, and a `:` that follows pairs this node as its key.
+    fn finish_node(&mut self, line: u32) {
+        self.need_sep = true;
+        self.pending_key_line = line;
+    }
+
+    /// Like [`Self::finish_node`], for a JSON-like node (a quoted scalar or a
+    /// flow collection), which a `:` may also follow with no space.
+    fn finish_json_node(&mut self, line: u32) {
+        self.finish_node(line);
+        self.prev_json = true;
+    }
 }
 
 /// Read a block scalar from its source text alone, as if the node holding it
@@ -100,80 +282,95 @@ pub(crate) fn reread_block_scalar(source: &str, parent_indent: i32) -> Option<St
 ///
 /// The scanner handles indentation tracking, block/flow context management,
 /// and comment extraction as first-class tokens.
+///
+/// # How the state fits together
+///
+/// **Block or flow context.** [`Self::flow_level`] picks the context: zero is
+/// block context, anything else is inside a flow collection. The block
+/// indentation fields and flags only mean something in block context, and
+/// [`FlowState`] only in flow context. Neither is cleared when the other
+/// context takes over: in `a: [b]` the block mapping level stays open while
+/// `[b]` is scanned, and the entry state `[b]` left behind is still there,
+/// stale, after the `]`. The next flow collection to open resets it
+/// ([`FlowState::open`]). The simple key fields are only set in block
+/// context, but a flow collection can itself be the key (`[a, b]: c`), so a
+/// key noted at its `[` stays pending through it. `simple_key_allowed`, the
+/// queue and the document-level fields matter in both contexts.
+///
+/// **A line break resets per-line state, and a scalar that eats one must do
+/// that itself.** When [`Self::scan_to_next_token`] crosses a line break it
+/// clears `on_doc_start_line`, `tab_before_token` and `overlong_key`, measures
+/// `line_indent` afresh, drops a pending simple key from an earlier line, and
+/// in block context allows a simple key again. [`Self::fetch_more_tokens`]
+/// then checks the new line's indentation inside a flow collection. A scalar
+/// scanner that consumes line breaks on its own skips all of that, so today:
+///
+/// - `fetch_plain_scalar` allows a simple key again only when it crossed a
+///   line in block context, and drops a simple key left on an earlier line
+///   (`k:\n  !!str bar\n&a z: v`). `scan_plain` repeats the flow indentation
+///   and tab checks on each line it lands on, through [`scalar::FlowLines`].
+/// - `fetch_block_scalar` always drops the pending simple key and allows a new
+///   one (`- !t |-\n  x\n- !t k: v`).
+/// - The quoted scalars check their continuation lines against
+///   [`Self::quoted_parent_indent`] and leave the simple key alone. A `:` on a
+///   later line ignores a key from an earlier one, since [`Self::fetch_value`]
+///   only takes a key from its own line.
+/// - None of them clears `overlong_key`: `fetch_value` only reports one from
+///   its own line too. None updates `line_indent`, which is only read right
+///   after `scan_to_next_token` crossed a line break itself.
+/// - None of them clears `on_doc_start_line`. That only changes which error an
+///   invalid document gets: `--- |\n x\n- y` is reported as a block
+///   collection starting on the `---` line.
+///
+/// **Keys with something in front of them.** In block context a key that
+/// starts with a property, an alias or a flow collection (`&a key: v`,
+/// `*a : v`, `[a]: v`) is recorded as a [`PendingKey`]. The `:` that confirms
+/// it inserts `BlockMappingStart` and `Key` in front of the tokens queued
+/// since, so [`Self::next_token`] hands nothing out while one is pending. In
+/// flow context nothing is recorded: `{!t a: b}`, `{*a : b}` and the
+/// adjacent-value form `{"a":b}` emit a `Value` with no `Key` before it, and
+/// the parser pairs it with the node in front. A scalar key with nothing in
+/// front of it gets its `Key` straight away in both contexts (`a: b`,
+/// `{a: b}`).
+///
+/// **Sentinels.** `current_indent` is `-1` at the document level, below every
+/// column, so the first node at any column opens a level; the scalar scanners
+/// compare against it the same way. [`NO_LINE`] marks a line
+/// field that was never set. [`Self::quoted_parent_indent`] passes `i32::MIN`
+/// to switch the quoted scalar indentation check off.
+///
+/// **After an error** the state is not consistent and the scanner is not
+/// meant to be driven further; the order of writes around each error is kept
+/// as it is all the same.
 pub struct Scanner<'input> {
+    // Input and the token queue.
     reader: Reader<'input>,
     // A front-drained queue: `fetch_*` push tokens to the back, `next_token`
     // pops from the front. A `VecDeque` keeps the handoff O(1) per token
     // (`Vec::remove(0)` would be O(n), quadratic over a long token stream).
     tokens: VecDeque<Token<'input>>,
-    indent_stack: Vec<i32>,
+    stream_started: bool,
+    stream_ended: bool,
+
+    // Block indentation. Block context only.
+    /// The indentation of the innermost open block collection: the column its
+    /// level opened at, or `-1` at the document level.
     current_indent: i32,
-    /// Whether the current block-indent level is a sequence (opened by a
-    /// `BlockSequenceStart`). A non-`-` line at a sequence's own indent ends it;
-    /// a mapping at the same indent simply continues. Parallels `indent_stack`.
-    current_is_seq: bool,
-    indent_kinds: Vec<bool>,
-    flow_level: u32,
-    /// Whether a value has been scanned since the last flow separator (`,`) or
-    /// opening bracket. Used to reject empty flow entries (a leading or repeated
-    /// comma). Only meaningful inside a flow collection.
-    flow_value_seen: bool,
-    /// Whether the previous flow token completed a node value, so the next
-    /// node must be preceded by a separator (`,`, or a `:`/`?` introducing a
-    /// fresh key/value). A node starting while this is set means a missing
-    /// entry comma (`[a b]`). Only meaningful inside a flow collection.
-    flow_need_sep: bool,
-    /// The kind of each open flow collection, innermost last: `true` for a
-    /// mapping (`{`), `false` for a sequence (`[`). A flow sequence's single
-    /// pair requires its implicit key and `:` on one line; a flow mapping does
-    /// not, so the two are distinguished here.
-    flow_kinds: Vec<bool>,
-    /// The source line of the node that [`flow_need_sep`] is owed for: the
-    /// implicit key a following `:` would pair to. Used to enforce the
-    /// single-line key rule inside a flow sequence.
-    flow_pending_key_line: u32,
-    /// Whether an explicit `?` key indicator is pending in the current flow
-    /// entry. An explicit key may span multiple lines, so the single-line
-    /// flow-sequence key rule does not apply to it.
-    flow_explicit_key: bool,
-    /// Whether the previous flow node was a JSON-like key (a quoted scalar or a
-    /// flow collection). After such a key a `:` may introduce the value with no
-    /// separating space (`"key":value`), the adjacent-value form.
-    flow_prev_json: bool,
-    /// Whether the cursor is still on the line of a `---` document-start marker.
-    /// A block collection may not begin inline there (`--- key: value`).
-    on_doc_start_line: bool,
-    /// Whether a `%` directive is allowed at the current point: only at the start
-    /// of the stream or right after a `...` document-end marker. Any document
-    /// content or a `---` start closes the window; a `...` reopens it. A directive
-    /// reached while closed (`%YAML 1.2\n---\n%YAML 1.2`) is invalid.
-    directives_allowed: bool,
-    /// Source line on which the outermost open flow collection began. Used to
-    /// reject a multiline flow collection used as an implicit mapping key.
-    flow_start_line: u32,
-    /// The block indentation in effect when the outermost flow collection
-    /// opened. A flow continuation line must be indented past it.
-    flow_block_indent: i32,
-    /// Source line of the most recent `:` value indicator. A block sequence
-    /// entry on that same line (`key: - a`) is invalid: the sequence value must
-    /// begin on the next line.
-    value_indicator_line: u32,
-    /// Source line of the most recent anchor/tag property. A block sequence
-    /// entry on that same line (`&a - x`) is invalid.
-    property_line: u32,
-    /// Whether a block mapping value is awaiting its node (a `:` was emitted
-    /// whose value has not yet been produced). A node property (anchor/tag) at
-    /// or before the mapping's own indent cannot belong to that value; see
-    /// [`Self::unkeyed_property`].
-    block_value_pending: bool,
-    /// A node property found at or before the indent of a mapping whose value
-    /// is still pending. The value's own properties must be indented past its
-    /// key, so such a property can only start the next implicit key on its line
-    /// (`key:\n&a next: 1`, the empty `key` followed by an anchored key). It is
-    /// held here until a `:` on that line confirms the key; if the possible key
-    /// is dropped instead (`seq:\n&anchor\n- a`, `key: &x\n!!map\n  a: b`), the
-    /// property is rejected. Block context only.
-    unkeyed_property: Option<Span>,
+    /// What the innermost block level is, `None` at the document level. A
+    /// non-`-` line at a sequence's own indent ends it; a mapping at the same
+    /// indent simply continues.
+    current_kind: Option<BlockKind>,
+    /// The enclosing block levels, outermost first: what `current_indent` and
+    /// `current_kind` return to as deeper levels close.
+    indent_stack: Vec<BlockLevel>,
+    /// Whether a tab was consumed in the whitespace immediately before the token
+    /// now being fetched (block context only; reset at the start of each
+    /// [`Self::scan_to_next_token`]). A tab is valid separation before a plain or
+    /// flow scalar, but it cannot indent a block collection node, so a `-` entry
+    /// or a mapping key positioned right after such a tab is rejected. The check
+    /// is deferred to the node fetch because the tab alone does not say which it
+    /// is (`foo:\n \tbar` is a value and fine; `foo:\n \tbar: 1` is a key and not).
+    tab_before_token: bool,
     /// Whether the previous block token was a sequence entry `-` with no
     /// content yet. A `-` that opens a deeper indent is valid only as such an
     /// empty entry's value; otherwise it is a mis-indented item
@@ -185,10 +382,36 @@ pub struct Scanner<'input> {
     /// mapping (`- key: value\n - item`, an error) from a `-` that folds into a
     /// preceding plain scalar (`- a\n - b`, one scalar, no level was closed).
     unwound_block_level: bool,
-    /// A pending "possible simple key" introduced by an anchor/tag property at a
-    /// key position (`&a key:`). Such a key does not take the inline-key path, so
-    /// its `BlockMappingStart`/`Key` must be inserted retroactively, at the
-    /// property's column, once a `:` confirms it. Block context only.
+    /// Whether a block mapping value is awaiting its node (a `:` was emitted
+    /// whose value has not yet been produced). A node property (anchor/tag) at
+    /// or before the mapping's own indent cannot belong to that value; see
+    /// [`Self::unkeyed_property`].
+    block_value_pending: bool,
+    /// Source line of the most recent `:` value indicator, or [`NO_LINE`]. A
+    /// block sequence entry on that same line (`key: - a`) is invalid: the
+    /// sequence value must begin on the next line.
+    value_indicator_line: u32,
+    /// Source line of the most recent anchor/tag property, or [`NO_LINE`]. A
+    /// block sequence entry on that same line (`&a - x`) is invalid.
+    property_line: u32,
+
+    // Flow collections.
+    /// How many flow collections are open: zero in block context.
+    flow_level: u32,
+    /// The state of the open flow collections and their current entry.
+    flow: FlowState,
+    /// Leading spaces on the line [`Self::scan_to_next_token`] last moved onto:
+    /// the line's indentation. A tab is never indentation, so the flow indent
+    /// check compares this rather than the column after the blanks.
+    line_indent: u32,
+
+    // Simple keys.
+    simple_key_allowed: bool,
+    /// A pending "possible simple key" introduced by an anchor/tag property, an
+    /// alias or a flow collection at a key position (`&a key:`, `*a :`,
+    /// `[a]:`). Such a key does not take the inline-key path, so its
+    /// `BlockMappingStart`/`Key` must be inserted retroactively, at the column
+    /// it started at, once a `:` confirms it. Block context only.
     simple_key: Option<PendingKey>,
     /// Where a pending simple key started that grew past
     /// [`MAX_IMPLICIT_KEY_CHARS`] before any `:` came. It can no longer be a
@@ -196,39 +419,37 @@ pub struct Scanner<'input> {
     /// arriving on its line is then reported as an overlong key. Block context
     /// only.
     overlong_key: Option<Span>,
-    /// Inside a flow collection, where the node of the current entry started:
-    /// the implicit key a following `:` would pair, measured against
-    /// [`MAX_IMPLICIT_KEY_CHARS`]. Cleared by the `,`, `?` and `:` indicators.
-    flow_key_start: Option<Span>,
-    /// The key state of the entry each enclosing flow collection sits in,
-    /// innermost last. A nested collection used as a key (`{[a, b]: c}`) is
-    /// measured from its opening bracket once it closes, and an explicit `?`
-    /// in front of it (`{? [a, b]: c}`) still lifts the limit.
-    enclosing_flow_keys: Vec<FlowEntryKey>,
-    /// Whether a tab was consumed in the whitespace immediately before the token
-    /// now being fetched (block context only; reset at the start of each
-    /// [`Self::scan_to_next_token`]). A tab is valid separation before a plain or
-    /// flow scalar, but it cannot indent a block collection node, so a `-` entry
-    /// or a mapping key positioned right after such a tab is rejected. The check
-    /// is deferred to the node fetch because the tab alone does not say which it
-    /// is (`foo:\n \tbar` is a value and fine; `foo:\n \tbar: 1` is a key and not).
-    tab_before_token: bool,
-    stream_started: bool,
-    stream_ended: bool,
-    simple_key_allowed: bool,
+    /// A node property found at or before the indent of a mapping whose value
+    /// is still pending. The value's own properties must be indented past its
+    /// key, so such a property can only start the next implicit key on its line
+    /// (`key:\n&a next: 1`, the empty `key` followed by an anchored key). It is
+    /// held here until a `:` on that line confirms the key; if the possible key
+    /// is dropped instead (`seq:\n&anchor\n- a`, `key: &x\n!!map\n  a: b`), the
+    /// property is rejected. Block context only.
+    unkeyed_property: Option<Span>,
+
+    // Document level.
+    /// Whether the cursor is still on the line of a `---` document-start marker.
+    /// A block collection may not begin inline there (`--- key: value`).
+    on_doc_start_line: bool,
+    /// Whether a `%` directive is allowed at the current point: only at the start
+    /// of the stream or right after a `...` document-end marker. Any document
+    /// content or a `---` start closes the window; a `...` reopens it. A directive
+    /// reached while closed (`%YAML 1.2\n---\n%YAML 1.2`) is invalid.
+    directives_allowed: bool,
+
+    // Comments.
     /// All comments seen so far, in source order. Only populated when
     /// [`Scanner::record_comments`] is enabled (the round-trip path).
     comments: Vec<Comment>,
+
+    // Configuration.
     /// Whether to retain comments. The fast path leaves this `false` so
     /// comment scanning has near-zero cost; the round-trip path enables it.
     record_comments: bool,
     /// Accept a flow-collection line at or below the enclosing block's indent,
     /// the way PyYAML does. Off by default; see [`Self::set_lenient_flow_indent`].
     lenient_flow_indent: bool,
-    /// Leading spaces on the line [`Self::scan_to_next_token`] last moved onto:
-    /// the line's indentation. A tab is never indentation, so the flow indent
-    /// check compares this rather than the column after the blanks.
-    line_indent: u32,
 }
 
 impl<'input> Scanner<'input> {
@@ -236,42 +457,32 @@ impl<'input> Scanner<'input> {
         Self {
             reader: Reader::new(input),
             // Pre-sized so ordinary documents never grow them: the token
-            // queue holds a handful of lookahead tokens and the indent stacks
-            // track block nesting depth.
+            // queue holds a handful of lookahead tokens and the indent stack
+            // tracks block nesting depth.
             tokens: VecDeque::with_capacity(16),
-            indent_stack: Vec::with_capacity(16),
-            current_indent: -1,
-            current_is_seq: false,
-            indent_kinds: Vec::with_capacity(16),
-            flow_level: 0,
-            flow_value_seen: false,
-            flow_need_sep: false,
-            flow_kinds: Vec::new(),
-            flow_pending_key_line: 0,
-            flow_explicit_key: false,
-            flow_prev_json: false,
-            on_doc_start_line: false,
-            flow_start_line: 0,
-            flow_block_indent: -1,
-            value_indicator_line: u32::MAX,
-            property_line: u32::MAX,
-            block_value_pending: false,
-            unkeyed_property: None,
-            after_block_entry: false,
-            unwound_block_level: false,
-            simple_key: None,
-            overlong_key: None,
-            flow_key_start: None,
-            enclosing_flow_keys: Vec::new(),
-            tab_before_token: false,
-            directives_allowed: true,
             stream_started: false,
             stream_ended: false,
+            current_indent: BlockLevel::DOCUMENT.indent,
+            current_kind: BlockLevel::DOCUMENT.kind,
+            indent_stack: Vec::with_capacity(16),
+            tab_before_token: false,
+            after_block_entry: false,
+            unwound_block_level: false,
+            block_value_pending: false,
+            value_indicator_line: NO_LINE,
+            property_line: NO_LINE,
+            flow_level: 0,
+            flow: FlowState::new(),
+            line_indent: 0,
             simple_key_allowed: true,
+            simple_key: None,
+            overlong_key: None,
+            unkeyed_property: None,
+            on_doc_start_line: false,
+            directives_allowed: true,
             comments: Vec::new(),
             record_comments: false,
             lenient_flow_indent: false,
-            line_indent: 0,
         }
     }
 
@@ -390,7 +601,7 @@ impl<'input> Scanner<'input> {
             && !self.lenient_flow_indent
             && !self.reader.is_eof()
             && self.reader.line() > line_before
-            && (self.line_indent as i32) <= self.flow_block_indent
+            && (self.line_indent as i32) <= self.flow.block_indent
         {
             return Err(ScanError::new(FLOW_INDENT_MESSAGE, self.reader.span()));
         }
@@ -470,7 +681,7 @@ impl<'input> Scanner<'input> {
     /// entry's first property, when it has one, rather than at the scalar.
     fn check_inline_key_length(&mut self, scalar_span: Span) -> Result<(), ScanError> {
         let key_start = if self.flow_level > 0 {
-            self.flow_key_start.take().unwrap_or(scalar_span)
+            self.flow.key_start.take().unwrap_or(scalar_span)
         } else {
             scalar_span
         };
@@ -506,8 +717,8 @@ impl<'input> Scanner<'input> {
         // Whether the previous flow node was a JSON-like key, allowing this `:`
         // to introduce its value with no separating space. Consumed by this
         // token; a quoted scalar / flow collection re-arms it.
-        let prev_json = self.flow_prev_json;
-        self.flow_prev_json = false;
+        let prev_json = self.flow.prev_json;
+        self.flow.prev_json = false;
 
         // A new node may not begin while a separator is still owed from the
         // previous value (`[a b]`). The structural tokens `]`, `}`, `,` are
@@ -518,7 +729,7 @@ impl<'input> Scanner<'input> {
         let is_separator = matches!(ch, ']' | '}' | ',' | '#' | ':')
             || (matches!(ch, '?' | '-')
                 && self.reader.peek_next().is_none_or(is_whitespace_or_flow));
-        if !is_separator && self.flow_need_sep {
+        if !is_separator && self.flow.need_sep {
             return Err(ScanError::new(
                 "missing ',' between flow collection entries",
                 self.reader.span(),
@@ -528,8 +739,8 @@ impl<'input> Scanner<'input> {
         // The first node of an entry, its properties included, is where an
         // implicit key would start. A node after `?` is an explicit key, which
         // has no length limit.
-        if !is_separator && !self.flow_explicit_key && self.flow_key_start.is_none() {
-            self.flow_key_start = Some(self.reader.span());
+        if !is_separator && !self.flow.explicit_key && self.flow.key_start.is_none() {
+            self.flow.key_start = Some(self.reader.span());
         }
 
         // A `:` that pairs the preceding node as an implicit key: inside a flow
@@ -537,10 +748,10 @@ impl<'input> Scanner<'input> {
         // line (`[ key\n : value ]` and `[ "key"\n :value ]` are invalid). A
         // flow mapping permits the `:` on a following line.
         if ch == ':'
-            && self.flow_need_sep
-            && !self.flow_explicit_key
-            && self.flow_kinds.last() == Some(&false)
-            && self.flow_pending_key_line != self.reader.line()
+            && self.flow.need_sep
+            && !self.flow.explicit_key
+            && self.flow.innermost() == Some(FlowKind::Sequence)
+            && self.flow.pending_key_line != self.reader.line()
         {
             return Err(ScanError::new(
                 "the implicit key of a flow sequence pair must be on one line",
@@ -590,7 +801,7 @@ impl<'input> Scanner<'input> {
         fetch: fn(&mut Self) -> Result<(), ScanError>,
     ) -> Result<(), ScanError> {
         fetch(self)?;
-        self.flow_value_seen = true;
+        self.flow.value_seen = true;
         Ok(())
     }
 
@@ -829,10 +1040,12 @@ impl<'input> Scanner<'input> {
             ));
         }
         if column > self.current_indent {
-            self.indent_stack.push(self.current_indent);
-            self.indent_kinds.push(self.current_is_seq);
-            self.current_indent = column;
-            self.current_is_seq = matches!(kind, TokenKind::BlockSequenceStart);
+            let block_kind = if matches!(kind, TokenKind::BlockSequenceStart) {
+                BlockKind::Sequence
+            } else {
+                BlockKind::Mapping
+            };
+            self.push_block_level(column, block_kind);
             self.tokens.push_back(Token::new(kind, span));
         }
         Ok(())
@@ -845,8 +1058,7 @@ impl<'input> Scanner<'input> {
         while self.current_indent > column {
             let span = self.reader.span();
             self.tokens.push_back(Token::new(TokenKind::BlockEnd, span));
-            self.current_indent = self.indent_stack.pop().unwrap_or(-1);
-            self.current_is_seq = self.indent_kinds.pop().unwrap_or(false);
+            self.pop_block_level();
             self.unwound_block_level = true;
         }
     }
@@ -857,7 +1069,7 @@ impl<'input> Scanner<'input> {
     fn close_seq_if_non_entry(&mut self) {
         // Only when the current level is a sequence, the cursor sits exactly at
         // its indent, and the next token is not a block entry `-`.
-        if !self.current_is_seq || self.flow_level > 0 {
+        if self.current_kind != Some(BlockKind::Sequence) || self.flow_level > 0 {
             return;
         }
         if self.reader.column() as i32 != self.current_indent {
@@ -870,8 +1082,24 @@ impl<'input> Scanner<'input> {
         }
         let span = self.reader.span();
         self.tokens.push_back(Token::new(TokenKind::BlockEnd, span));
-        self.current_indent = self.indent_stack.pop().unwrap_or(-1);
-        self.current_is_seq = self.indent_kinds.pop().unwrap_or(false);
+        self.pop_block_level();
+    }
+
+    /// Open a block level of `kind` at `indent`, saving the current one.
+    fn push_block_level(&mut self, indent: i32, kind: BlockKind) {
+        self.indent_stack.push(BlockLevel {
+            indent: self.current_indent,
+            kind: self.current_kind,
+        });
+        self.current_indent = indent;
+        self.current_kind = Some(kind);
+    }
+
+    /// Close the current block level, back to the one it opened in.
+    fn pop_block_level(&mut self) {
+        let enclosing = self.indent_stack.pop().unwrap_or(BlockLevel::DOCUMENT);
+        self.current_indent = enclosing.indent;
+        self.current_kind = enclosing.kind;
     }
 
     // -- Document markers --
@@ -947,8 +1175,8 @@ impl<'input> Scanner<'input> {
             ));
         }
         if self.flow_level == 0 {
-            self.flow_start_line = span.line;
-            self.flow_block_indent = self.current_indent;
+            self.flow.outer_start_line = span.line;
+            self.flow.block_indent = self.current_indent;
             // A top-level flow collection may itself be a block mapping key
             // (`[a, b]: c`). Record it as a possible simple key so a following
             // `:` inserts the mapping start and `Key` marker before it.
@@ -956,22 +1184,13 @@ impl<'input> Scanner<'input> {
         }
         self.reader.advance();
         self.flow_level += 1;
-        self.flow_kinds
-            .push(matches!(kind, TokenKind::FlowMappingStart));
-        // The collection is the node of the enclosing entry, whose key waits
-        // for the collection to close; its own first entry starts fresh.
-        self.enclosing_flow_keys.push(FlowEntryKey {
-            start: self.flow_key_start.take(),
-            explicit: self.flow_explicit_key,
-        });
+        let flow_kind = if matches!(kind, TokenKind::FlowMappingStart) {
+            FlowKind::Mapping
+        } else {
+            FlowKind::Sequence
+        };
+        self.flow.open(flow_kind);
         self.simple_key_allowed = true;
-        // A freshly opened collection has no value in its first entry yet, and
-        // no previous node: a collection that closed earlier at block level
-        // must not lend its adjacent-value state to this one (`[a]\n[:b]`).
-        self.flow_value_seen = false;
-        self.flow_need_sep = false;
-        self.flow_explicit_key = false;
-        self.flow_prev_json = false;
         self.tokens.push_back(Token::new(kind, span));
         Ok(())
     }
@@ -994,16 +1213,14 @@ impl<'input> Scanner<'input> {
         // The closing indicator must match the opener: `]` closes a `[` and `}`
         // closes a `{`. A mismatch (`[a, b}` or `{a: b]`) is invalid YAML, which
         // the spec and the YAML test suite reject rather than silently accept.
-        let opened_mapping = self.flow_kinds.pop();
-        // Back in the enclosing entry, with its key as it was. An explicit key
-        // left open inside (`{? a}`) ends with the collection.
-        if let Some(enclosing) = self.enclosing_flow_keys.pop() {
-            self.flow_key_start = enclosing.start;
-            self.flow_explicit_key = enclosing.explicit;
-        }
-        let closing_mapping = matches!(kind, TokenKind::FlowMappingEnd);
-        if opened_mapping != Some(closing_mapping) {
-            let (opener, closer) = if closing_mapping {
+        let opened = self.flow.close();
+        let closing = if matches!(kind, TokenKind::FlowMappingEnd) {
+            FlowKind::Mapping
+        } else {
+            FlowKind::Sequence
+        };
+        if opened != Some(closing) {
+            let (opener, closer) = if closing == FlowKind::Mapping {
                 ('[', '}')
             } else {
                 ('{', ']')
@@ -1016,10 +1233,8 @@ impl<'input> Scanner<'input> {
         self.simple_key_allowed = false;
         // A closed collection is itself a value in the entry that contained it,
         // and a JSON-like key that a following `:` may bind adjacently.
-        self.flow_value_seen = true;
-        self.flow_need_sep = true;
-        self.flow_pending_key_line = span.line;
-        self.flow_prev_json = true;
+        self.flow.value_seen = true;
+        self.flow.finish_json_node(span.line);
         self.tokens.push_back(Token::new(kind, span));
         if self.flow_level == 0 {
             // Back at block level, a closed flow collection is a complete node;
@@ -1027,7 +1242,7 @@ impl<'input> Scanner<'input> {
             self.check_no_block_trailing("flow collection")?;
             // A flow collection used as an implicit key (`[a]: b`) must fit on a
             // single line.
-            if span.line != self.flow_start_line && self.followed_by_value_indicator() {
+            if span.line != self.flow.outer_start_line && self.followed_by_value_indicator() {
                 return Err(ScanError::new(
                     "a multiline flow collection cannot be an implicit mapping key",
                     span,
@@ -1046,15 +1261,12 @@ impl<'input> Scanner<'input> {
         let span = self.reader.span();
         // A `,` must separate two values; an empty entry (a leading or repeated
         // comma, as in `[, a]` or `[a, , b]`) is invalid.
-        if !self.flow_value_seen {
+        if !self.flow.value_seen {
             return Err(ScanError::new("empty flow entry (stray ',')", span));
         }
         self.reader.advance(); // skip ','
         self.simple_key_allowed = true;
-        self.flow_value_seen = false;
-        self.flow_need_sep = false;
-        self.flow_explicit_key = false;
-        self.flow_key_start = None;
+        self.flow.start_entry();
         self.tokens
             .push_back(Token::new(TokenKind::FlowEntry, span));
         Ok(())
@@ -1092,7 +1304,7 @@ impl<'input> Scanner<'input> {
         // closed the `-` belongs to a folding plain scalar (`- a\n - b`), so it
         // is left alone.
         if column > self.current_indent
-            && self.current_is_seq
+            && self.current_kind == Some(BlockKind::Sequence)
             && !after_entry
             && self.unwound_block_level
         {
@@ -1141,10 +1353,10 @@ impl<'input> Scanner<'input> {
         self.simple_key_allowed = true;
         // A `?` introduces a fresh key, satisfying any owed separator. Mark it
         // explicit so the single-line flow-sequence key rule is relaxed.
-        self.flow_need_sep = false;
+        self.flow.need_sep = false;
         if self.flow_level > 0 {
-            self.flow_explicit_key = true;
-            self.flow_key_start = None;
+            self.flow.explicit_key = true;
+            self.flow.key_start = None;
         }
         self.tokens
             .push_back(Token::new(TokenKind::Key { explicit: true }, span));
@@ -1153,14 +1365,14 @@ impl<'input> Scanner<'input> {
 
     fn fetch_value(&mut self) -> Result<(), ScanError> {
         let span = self.reader.span();
-        if self.flow_level > 0 && !self.flow_explicit_key {
-            if let Some(key_start) = self.flow_key_start.take() {
+        if self.flow_level > 0 && !self.flow.explicit_key {
+            if let Some(key_start) = self.flow.key_start.take() {
                 if self.implicit_key_too_long(key_start) {
                     return Err(overlong_key_error(key_start));
                 }
             }
         }
-        self.flow_key_start = None;
+        self.flow.key_start = None;
 
         if self.flow_level == 0 {
             if let Some(key_start) = self
@@ -1194,10 +1406,7 @@ impl<'input> Scanner<'input> {
                 let key_col = key.span.column as i32;
                 let mut at = key.token_index;
                 if key_col > self.current_indent {
-                    self.indent_stack.push(self.current_indent);
-                    self.indent_kinds.push(self.current_is_seq);
-                    self.current_indent = key_col;
-                    self.current_is_seq = false;
+                    self.push_block_level(key_col, BlockKind::Mapping);
                     self.tokens
                         .insert(at, Token::new(TokenKind::BlockMappingStart, key.span));
                     at += 1;
@@ -1219,8 +1428,8 @@ impl<'input> Scanner<'input> {
         self.simple_key_allowed = true;
         // A `:` introduces a fresh value, satisfying any owed separator and
         // closing out any explicit key.
-        self.flow_need_sep = false;
-        self.flow_explicit_key = false;
+        self.flow.need_sep = false;
+        self.flow.explicit_key = false;
         if self.flow_level == 0 {
             self.block_value_pending = true;
         }
@@ -1318,8 +1527,7 @@ impl<'input> Scanner<'input> {
         self.simple_key_allowed = false;
         // An alias is a complete node; a following node needs a separator.
         if self.flow_level > 0 {
-            self.flow_need_sep = true;
-            self.flow_pending_key_line = span.line;
+            self.flow.finish_node(span.line);
         }
         self.tokens
             .push_back(Token::new(TokenKind::Alias(name), span));
@@ -1455,7 +1663,7 @@ impl<'input> Scanner<'input> {
     /// indented past (test-suite case `9C9N`); `None` outside a flow collection
     /// or when the lenient flow indentation (PyYAML compatibility) is on.
     fn strict_flow_indent(&self) -> Option<i32> {
-        (self.flow_level > 0 && !self.lenient_flow_indent).then_some(self.flow_block_indent)
+        (self.flow_level > 0 && !self.lenient_flow_indent).then_some(self.flow.block_indent)
     }
 
     /// Shared tail of the single- and double-quoted scalar fetchers, which differ
@@ -1475,7 +1683,7 @@ impl<'input> Scanner<'input> {
         self.simple_key_allowed = false;
 
         if was_simple_key_allowed
-            && !(self.flow_level > 0 && self.flow_explicit_key)
+            && !(self.flow_level > 0 && self.flow.explicit_key)
             && self.check_value_after_scalar()
         {
             if self.flow_level == 0 && span.line != end_line {
@@ -1510,7 +1718,7 @@ impl<'input> Scanner<'input> {
             }
             self.tokens
                 .push_back(Token::new(TokenKind::Value, val_span));
-            self.flow_need_sep = false;
+            self.flow.need_sep = false;
             return Ok(());
         }
 
@@ -1519,9 +1727,7 @@ impl<'input> Scanner<'input> {
         scalar.end_offset = content_end;
         self.tokens.push_back(scalar);
         if self.flow_level > 0 {
-            self.flow_need_sep = true;
-            self.flow_pending_key_line = span.line;
-            self.flow_prev_json = true;
+            self.flow.finish_json_node(span.line);
         }
         Ok(())
     }
@@ -1559,7 +1765,7 @@ impl<'input> Scanner<'input> {
         // indent the mapping); a plain scalar value after a tab is fine.
         let had_leading_tab = self.tab_before_token;
         let flow = (self.flow_level > 0).then_some(scalar::FlowLines {
-            block_indent: self.flow_block_indent,
+            block_indent: self.flow.block_indent,
             strict_indent: !self.lenient_flow_indent,
         });
         let (value, content_end) = scalar::scan_plain(
@@ -1587,7 +1793,7 @@ impl<'input> Scanner<'input> {
 
         // An explicit `?` flow key already emitted its `Key` marker; this scalar
         // is that key's content, not a fresh implicit key, so do not re-key it.
-        let explicit_key_pending = self.flow_level > 0 && self.flow_explicit_key;
+        let explicit_key_pending = self.flow_level > 0 && self.flow.explicit_key;
         if was_simple_key_allowed
             && !explicit_key_pending
             && !self.reader.is_eof()
@@ -1617,8 +1823,8 @@ impl<'input> Scanner<'input> {
                 // share a line (`[ key\n : value ]` is invalid); a flow mapping
                 // allows the `:` on a following line.
                 if self.flow_level > 0
-                    && !self.flow_explicit_key
-                    && self.flow_kinds.last() == Some(&false)
+                    && !self.flow.explicit_key
+                    && self.flow.innermost() == Some(FlowKind::Sequence)
                     && self.reader.line() != start_line
                 {
                     return Err(ScanError::new(
@@ -1653,7 +1859,7 @@ impl<'input> Scanner<'input> {
                 self.tokens
                     .push_back(Token::new(TokenKind::Value, val_span));
                 // The `:` just emitted introduces a value; no separator owed.
-                self.flow_need_sep = false;
+                self.flow.need_sep = false;
                 return Ok(());
             }
         }
@@ -1683,8 +1889,7 @@ impl<'input> Scanner<'input> {
         self.tokens.push_back(scalar);
         // A completed plain value owes a separator before the next flow node.
         if self.flow_level > 0 {
-            self.flow_need_sep = true;
-            self.flow_pending_key_line = span.line;
+            self.flow.finish_node(span.line);
         }
         Ok(())
     }

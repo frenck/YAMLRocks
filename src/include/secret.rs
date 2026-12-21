@@ -10,7 +10,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::roundtrip::anchors::{expand_aliases, AnchorIndex, MAX_ALIAS_NODES};
+use crate::limits::MAX_ALIAS_NODES;
+use crate::roundtrip::anchors::{expand_aliases, AnchorIndex};
 use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
 use crate::roundtrip::composer::compose_with_file_id;
 use crate::scanner::Span;

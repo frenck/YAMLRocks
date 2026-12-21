@@ -1,7 +1,7 @@
 //! On-demand native stack growth for recursive descent.
 //!
 //! The decoder, composer, emitter, and their tree-to-Python conversions all
-//! recurse once per level of nesting. The [`MAX_DEPTH`](crate::decode) cap bounds
+//! recurse once per level of nesting. The [`MAX_DEPTH`](crate::limits::MAX_DEPTH) cap bounds
 //! how deep that goes, but the cap alone assumes a generous (~8 MB) stack: a
 //! thread with a smaller stack (a thread-pool worker, or musl's ~128 KB default)
 //! can overflow *before* the cap fires, and under the release profile's

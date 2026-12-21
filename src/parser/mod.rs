@@ -72,13 +72,14 @@ pub(crate) mod test_event;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use rules::{nesting_too_deep, MAX_DEPTH};
+pub(crate) use rules::nesting_too_deep;
 pub(crate) use tags::{expand_tag, named_tag_handle, tag_directive_handle, TagHandles};
 
 use std::borrow::Cow;
 
 use smallvec::SmallVec;
 
+use crate::limits::MAX_DEPTH;
 use crate::resolver::Schema;
 use crate::scanner::{Comment, ScalarStyle, ScanError, Scanner, Span, Token, TokenKind};
 

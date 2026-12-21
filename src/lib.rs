@@ -4,6 +4,7 @@ mod encode;
 mod ffi;
 mod include;
 mod key_text;
+mod limits;
 mod merge_plan;
 mod parser;
 mod resolver;
@@ -1052,8 +1053,8 @@ mod tests {
         // scalars), and the anchored sequence `u` holds 1 + 1 + 4 + 4 nodes and
         // its padding.
         let (charged, unit_nodes) = (1 + 4, 10 + padding);
-        let aliases = (crate::decode::MAX_NODES - charged) / unit_nodes;
-        let ones = crate::decode::MAX_NODES - charged - aliases * unit_nodes;
+        let aliases = (crate::limits::MAX_NODES - charged) / unit_nodes;
+        let ones = crate::limits::MAX_NODES - charged - aliases * unit_nodes;
 
         let stream = |extra: usize| {
             // `*o` charges a single node; `x` holds four by the end of `u`.
@@ -1085,8 +1086,8 @@ mod tests {
         let unit = format!("m: &m [{}]\n", vec!["<<, !!merge x"; pairs].join(", "));
         // The sequence itself, and two nodes for each of its markers.
         let unit_nodes = 1 + 2 * 2 * pairs;
-        let aliases = crate::decode::MAX_NODES / unit_nodes;
-        let ones = crate::decode::MAX_NODES - aliases * unit_nodes;
+        let aliases = crate::limits::MAX_NODES / unit_nodes;
+        let ones = crate::limits::MAX_NODES - aliases * unit_nodes;
 
         let stream = |extra: usize| {
             let mut input = String::from("o: &o 1\n");

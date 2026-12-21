@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 
+use crate::limits::{MAX_INCLUDE_DEPTH, MAX_INCLUDE_EXPANSIONS};
 use crate::parser::ParseOptions;
 use crate::roundtrip::ast::{
     is_include_tag, Comments, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout,
@@ -17,24 +18,6 @@ use crate::scanner::{ScalarStyle, Span};
 // `IncludeResolver` with `pub(super)` methods that the dispatch below calls.
 mod env_var;
 mod secret;
-
-/// Maximum depth of a chain of (acyclic) `!include`/`!include_dir_*` directives.
-/// Cycle detection already rejects self-referential chains; this bounds a long
-/// linear chain of distinct files so it cannot exhaust the stack or memory.
-const MAX_INCLUDE_DEPTH: usize = 50;
-
-/// Maximum number of file expansions a single load may perform across all
-/// `!include`/`!include_dir_*` directives. Depth and cycle detection only bound a
-/// single path through the include graph; neither stops a *diamond* lattice from
-/// re-expanding a shared subtree once per route to it. A handful of tiny files
-/// that each include the *next one twice* (`a.yaml`: `x: !include b.yaml` and
-/// `y: !include b.yaml`; `b.yaml` likewise includes `c.yaml` twice; and so on)
-/// then expand the deepest file `2^depth` times, a billion-laughs amplification
-/// that depth alone cannot catch. This total-work budget caps the whole expansion
-/// regardless of shape; 10,000 is far above any real configuration (the real-world
-/// corpus expands a few hundred) yet trips the doubling attack in well under a
-/// second.
-const MAX_INCLUDE_EXPANSIONS: usize = 10_000;
 
 /// The `file_id` of the root document: the first file a load registers.
 pub const ROOT_FILE_ID: u32 = 0;

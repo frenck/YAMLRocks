@@ -19,6 +19,7 @@ mod token;
 #[cfg(test)]
 mod token_tests;
 
+use crate::limits::{MAX_DEPTH, MAX_IMPLICIT_KEY_CHARS};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
@@ -31,23 +32,11 @@ use char_traits::{is_break, is_flow_indicator, is_whitespace_or_break, is_whites
 pub(crate) use char_traits::is_anchor_char;
 use reader::Reader;
 
-/// Maximum flow-collection nesting the scanner will open before rejecting the
-/// input, mirroring the decoder's depth cap so a `[[[[...` bomb is bounded at
-/// scan time. Kept in step with `decode::MAX_DEPTH`.
-const MAX_FLOW_DEPTH: usize = 1000;
-
 /// Diagnostic for flow-collection content at or below the indentation of the
 /// block the collection opened in (test-suite case `9C9N`). Shared so the
 /// token-level check and the plain scalar scanner, which can cross a line break
 /// on its own, report it identically.
 const FLOW_INDENT_MESSAGE: &str = "flow content must be indented more than its block context";
-
-/// The longest an implicit mapping key may be, in characters (YAML 1.2.2,
-/// sections 7.4.2 and 8.2.2). Like libyaml, the count runs from the key's
-/// first character, a property in front of it included, up to the `:` value
-/// indicator, so blanks between the key and the `:` count too. An explicit
-/// `? key` has no limit.
-pub(crate) const MAX_IMPLICIT_KEY_CHARS: usize = 1024;
 
 /// A possible block simple key started by a node property, an alias or a flow
 /// collection (`&a key:`, `*a :`, `[a, b]:`). These do not take the inline key
@@ -1168,9 +1157,9 @@ impl<'input> Scanner<'input> {
         let span = self.reader.span();
         // Bound flow nesting in the scanner so a `[[[[...` bomb trips the depth
         // guard here (before EOF) rather than building an unbounded token run.
-        if self.flow_level as usize >= MAX_FLOW_DEPTH {
+        if self.flow_level as usize >= MAX_DEPTH {
             return Err(ScanError::new(
-                format!("maximum nesting depth ({MAX_FLOW_DEPTH}) exceeded"),
+                format!("maximum nesting depth ({MAX_DEPTH}) exceeded"),
                 span,
             ));
         }

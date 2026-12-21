@@ -459,7 +459,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
     /// first, as the fast path charges the copy it makes, and a key that aliases
     /// repeat past it raises the alias bomb error. Aliases can also nest a key
     /// deeper than anything the parser reads, and Python hashes a tuple by
-    /// recursing into it, so a key nested past [`crate::parser::MAX_DEPTH`]
+    /// recursing into it, so a key nested past [`crate::limits::MAX_DEPTH`]
     /// raises the error `loads()` raises for nesting that deep. That goes for
     /// what a tag handler gets too, as it can return a tuple at every level.
     pub(crate) fn key(&mut self, node: &YamlNode) -> PyResult<Py<PyAny>> {
@@ -474,7 +474,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             if !self.anchors.spend_on_copies(copied) {
                 return Err(alias_bomb_error(self.py, node.span));
             }
-            if self.anchors.expanded_height(node) > crate::parser::MAX_DEPTH {
+            if self.anchors.expanded_height(node) > crate::limits::MAX_DEPTH {
                 return Err(crate::ffi::errors::parse_error(
                     self.py,
                     &crate::parser::nesting_too_deep(node.span),

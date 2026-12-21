@@ -35,6 +35,7 @@ use crate::ffi::convert::{
 };
 use crate::ffi::options::DumpOptions;
 use crate::ffi::YAMLRocksTag;
+use crate::limits::MAX_OBJECT_DEPTH;
 use crate::resolver::{ScalarKind, Schema};
 use crate::roundtrip::ast::{HeadComment, NodeStyle, NodeTag, YamlNode, YamlNodeKind};
 use crate::roundtrip::document::{inline_comment_text, renders_foot, split_comment_lines};
@@ -42,11 +43,6 @@ use crate::roundtrip::value::assigned_string_style;
 use crate::scanner::{ScalarStyle, Span};
 
 pyo3::import_exception!(yamlrocks.exceptions, YAMLRocksUnserializableError);
-
-/// Maximum object nesting depth when lowering a `represent` tree. Mirrors the
-/// assign/encode depth guards so a deeply nested or self-referential object
-/// cannot overflow the native stack; the recursion re-enters here per level.
-const MAX_REPRESENT_DEPTH: u32 = 1000;
 
 /// A scalar node descriptor returned by a `represent` callback: the text to emit,
 /// an optional explicit tag, and a style. `style="auto"` lets the emitter apply
@@ -522,7 +518,7 @@ impl<'py> Lower<'py, '_, '_> {
         in_flow: bool,
         in_key: bool,
     ) -> PyResult<YamlNode> {
-        if depth >= MAX_REPRESENT_DEPTH {
+        if depth >= MAX_OBJECT_DEPTH {
             return Err(too_deep_error());
         }
 
@@ -1238,7 +1234,7 @@ fn name_anchors(
     counter: &mut usize,
 ) {
     // Grow the native stack on demand so walking a deeply nested synthetic tree
-    // (bounded by `MAX_REPRESENT_DEPTH`) cannot overflow a small thread stack,
+    // (bounded by `MAX_OBJECT_DEPTH`) cannot overflow a small thread stack,
     // matching every other `YamlNode` descent. See [`crate::stack`].
     crate::stack::guard(|| name_anchors_inner(node, aliased, names, counter))
 }

@@ -12,6 +12,7 @@ use pyo3::types::{PyDict, PyList};
 use crate::ffi::{YAMLRocksMapping, YAMLRocksScalar, YAMLRocksSequence, YAMLRocksTag};
 use crate::include::ResolveTags;
 use crate::key_text::Reading;
+use crate::limits::MAX_OBJECT_DEPTH;
 use crate::parser::TagHandles;
 use crate::resolver::{ResolvedValue, Schema};
 use crate::roundtrip::anchors::AnchorMap;
@@ -74,11 +75,6 @@ pub(crate) fn mapping_has_merge_key(
 pub(crate) fn alias_bomb_error(py: Python<'_>, span: crate::scanner::Span) -> PyErr {
     crate::ffi::errors::decode_error(py, &crate::decode::too_many_nodes(span), None)
 }
-
-/// Maximum object nesting depth when building an AST node from a Python value.
-/// Bounds recursion so a deeply nested or cyclic (self-referential) value raises
-/// instead of overflowing the native stack. Mirrors the encoder's limit.
-const MAX_ASSIGN_DEPTH: u32 = 1000;
 
 /// How a document reads its scalars, and so how a freshly assigned scalar must
 /// be written to read back as the value it was given, and where it is written.
@@ -173,7 +169,7 @@ fn python_to_node_depth(
     place: Place,
 ) -> PyResult<YamlNode> {
     // Grow the native stack on demand so assigning a deeply nested object
-    // (bounded by `MAX_ASSIGN_DEPTH`) cannot overflow a small thread stack; the
+    // (bounded by `MAX_OBJECT_DEPTH`) cannot overflow a small thread stack; the
     // recursion re-enters here per level. See [`crate::stack`].
     crate::stack::guard(|| python_to_node_depth_inner(py, obj, target, place))
 }
@@ -187,7 +183,7 @@ fn python_to_node_depth_inner(
     use crate::scanner::Span;
     let span = Span::default();
 
-    if place.depth >= MAX_ASSIGN_DEPTH {
+    if place.depth >= MAX_OBJECT_DEPTH {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "value is too deeply nested to assign (possible self-reference)",
         ));

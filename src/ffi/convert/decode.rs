@@ -134,7 +134,7 @@ impl Scratch<'_> {
             // Allocated on first use: a document whose sequences hold only
             // plain scalars never needs it.
             items: Vec::new(),
-            merge_copies_left: crate::decode::MAX_NODES,
+            merge_copies_left: crate::limits::MAX_NODES,
             in_key: false,
         }
     }
@@ -188,7 +188,7 @@ pub fn value_to_python_stream(
     docs.iter()
         .map(|doc| {
             // The merge budget is per document, as the node budget is.
-            scratch.merge_copies_left = crate::decode::MAX_NODES;
+            scratch.merge_copies_left = crate::limits::MAX_NODES;
             value_to_python_cached(py, doc, tags, &mut scratch, 0)
         })
         .collect()
@@ -535,7 +535,7 @@ pub(crate) fn unhashable_key_error(py: Python<'_>, original: PyErr) -> PyErr {
 ///
 /// Aliases can nest a key deeper than anything the parser reads, and Python
 /// hashes a tuple by recursing into it, so a key nested past
-/// [`crate::parser::MAX_DEPTH`] raises the error the parser raises for
+/// [`crate::limits::MAX_DEPTH`] raises the error the parser raises for
 /// nesting that deep. The value tree has no positions, so it says no where.
 /// That goes for what a tag handler gets too, as it can return a tuple at every
 /// level. A key is measured whole, so one inside it (`in_key`) is not again.
@@ -545,10 +545,10 @@ fn value_to_hashable_key(
     tags: TagPolicy<'_, '_>,
     in_key: bool,
 ) -> PyResult<Py<PyAny>> {
-    if !in_key && nests_deeper_than(value, crate::parser::MAX_DEPTH) {
+    if !in_key && nests_deeper_than(value, crate::limits::MAX_DEPTH) {
         return Err(crate::ffi::errors::YAMLRocksParseError::new_err(format!(
             "maximum nesting depth ({}) exceeded",
-            crate::parser::MAX_DEPTH
+            crate::limits::MAX_DEPTH
         )));
     }
 

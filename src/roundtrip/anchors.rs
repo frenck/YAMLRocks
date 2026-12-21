@@ -15,6 +15,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use crate::key_text::Reading;
+use crate::limits::MAX_ALIAS_NODES;
 use crate::roundtrip::ast::{
     DocumentLayout, IncludeSource, IncludedDirectory, YamlNode, YamlNodeKind,
 };
@@ -453,17 +454,6 @@ fn detached_clone_budgeted_inner(
     // its own keeps every key of the copy apart.
     Some(out.with_fresh_serial())
 }
-
-/// Total nodes a copy that expands aliases may hold: a detached alias, or a
-/// secret of `secrets.yaml`. Such a copy is written out node by node, and a
-/// round-trip `YamlNode` is much heavier than a `Value`, so this sits below
-/// the fast path's `MAX_NODES`. Set far above any real round-trip document
-/// (config-sized, not bulk data). A copy past it is refused, never cut short.
-///
-/// Reads need no such bound: they convert each definition once and share the
-/// object, and what they do copy (merges, collection keys) is charged to the
-/// fast path's budget instead (see [`AnchorMap::spend_on_copies`]).
-pub(crate) const MAX_ALIAS_NODES: usize = 1_000_000;
 
 /// One anchor definition's position among all definitions an [`AnchorIndex`]
 /// found, in the order their content completes. Only meaningful for the index
@@ -1210,12 +1200,12 @@ impl Expansion {
 }
 
 /// The nodes the copies of one read may still hold, starting at the fast
-/// path's [`MAX_NODES`](crate::decode::MAX_NODES).
+/// path's [`MAX_NODES`](crate::limits::MAX_NODES).
 struct CopiesLeft(Cell<usize>);
 
 impl Default for CopiesLeft {
     fn default() -> Self {
-        Self(Cell::new(crate::decode::MAX_NODES))
+        Self(Cell::new(crate::limits::MAX_NODES))
     }
 }
 

@@ -14,7 +14,8 @@
 
 use std::collections::HashMap;
 
-use crate::decode::{self, is_custom_tag, DecodeError, MAX_NODES};
+use crate::decode::{self, is_custom_tag, DecodeError};
+use crate::limits::MAX_NODES;
 use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
 use crate::roundtrip::value::is_written_merge_key;
 use crate::scanner::Span;

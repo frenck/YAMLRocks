@@ -12,13 +12,10 @@
 //! them, see [`super::Parser`]. Where a directive may stand (at the start of
 //! the stream or after `...`) is the scanner's rule.
 
+use crate::limits::MAX_DEPTH;
 use crate::scanner::{ScanError, Span};
 
 use super::tags::{named_tag_handle, TagHandles};
-
-/// Maximum nesting depth, to bound recursion and prevent a stack overflow from
-/// pathological input such as `[[[[...`. A level per collection.
-pub(crate) const MAX_DEPTH: usize = 1000;
 
 /// Validate a directive's text, returning whether it is a `%YAML` directive.
 ///

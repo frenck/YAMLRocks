@@ -233,7 +233,7 @@ const RECURSIVE_HEIGHT: usize = 32;
 /// per level with no alias anywhere, so a 2 MB document could take
 /// gigabytes. Shared, binding an anchor and expanding an alias are both
 /// O(1). The node budget still charges an alias for every node it expands to
-/// (see [`MAX_NODES`]), so an alias bomb is refused as early as before.
+/// (see [`MAX_NODES`](crate::limits::MAX_NODES)), so an alias bomb is refused as early as before.
 ///
 /// The sharing ends at the value tree: every alias still converts to a
 /// Python object of its own.
@@ -505,17 +505,10 @@ impl From<ScanError> for DecodeError {
     }
 }
 
-/// Maximum number of value nodes a single document may expand to. Bounds alias
-/// expansion ("billion laughs") so untrusted input cannot exhaust memory. Ten
-/// million nodes is far more than any real document yet caps memory at a few
-/// hundred megabytes. The composer holds a document it reads as data to the
-/// same budget (see `roundtrip::data_rules`).
-pub(crate) const MAX_NODES: usize = 10_000_000;
-
-/// What a document whose aliases expand past [`MAX_NODES`] raises.
+/// What a document whose aliases expand past [`MAX_NODES`](crate::limits::MAX_NODES) raises.
 pub(crate) const TOO_MANY_NODES: &str = "document expands to too many nodes (possible alias bomb)";
 
-/// The error for a stream whose aliases expand past [`MAX_NODES`].
+/// The error for a stream whose aliases expand past [`MAX_NODES`](crate::limits::MAX_NODES).
 pub(crate) fn too_many_nodes(span: Span) -> DecodeError {
     DecodeError {
         kind: DecodeErrorKind::Parse,

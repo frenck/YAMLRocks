@@ -35,3 +35,12 @@ and the round-trip composer each checked the grammar on their own. It is now a
 single pull parser that owns the grammar and the stream rules, and every reader
 builds on its events. See
 [ADR-022](022-one-pull-parser-for-every-reader.md).
+
+_Update (2026-12-21):_ Two points under **Rationale** do not match how the
+parser was built. Comments are not tokens. When the round-trip path asks for
+them (`Scanner::set_record_comments`), the scanner keeps them in a list of their
+own, next to the token stream, and the composer attaches them to nodes by
+position ([ADR-011](011-reattach-comments-by-source-position-in-a-post-pass.md)).
+Includes are not part of the scanner either: `src/include/` resolves them on the
+composed tree. What the scanner does know is the file each token came from, as
+it stamps a file id on every span (`Scanner::new_with_file_id`).

@@ -64,3 +64,9 @@ indexing.
   threading the `flow` flag from `MappingStart`/`SequenceStart` into
   `NodeStyle`; flow layout now survives a re-emit, not just an untouched
   document.
+
+_Update (2026-12-21):_ `comment_after` is exposed now, as a getter and a setter
+on `YAMLRocksNode`. The emitter renders a foot comment after a block mapping or
+block sequence as well as at the document root, so the setter takes one there
+and raises `ValueError` on a scalar or a flow collection below the root.
+Clearing it with `None` always works.

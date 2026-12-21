@@ -25,3 +25,9 @@ node.
 - Inline spacing is normalized (multiple spaces before `#` collapse to one).
 - Comments in unusual positions (e.g. between a key's colon and a block value)
   may attach to the nearest reasonable node rather than their exact slot.
+
+_Update (2026-12-21):_ Inline spacing is not normalized. The composer records
+the spaces before the `#` of an inline comment, and a re-emit writes them back,
+also when other parts of the document changed. Only a comment set through the
+API is written with a single space. A comment between a key's colon and its
+block value (`key: # note`) now belongs to that value, so it keeps its slot.

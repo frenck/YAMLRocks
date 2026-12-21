@@ -34,7 +34,7 @@ string was most of the allocations a `dumps` made.
 **Consequences**:
 
 - Tokens and events now carry an `'input` lifetime. The round-trip composer
-  materializes owned text (`value.to_string()`) at its single scalar boundary,
+  materializes owned text (`value.into_owned()`) at its single scalar boundary,
   so the byte-for-byte round-trip guarantee is untouched (that path always
   copied into the AST anyway).
 - Measured (cumulative with ADR-012, vs the pre-optimization build): `loads`

@@ -87,8 +87,8 @@ print these lines; `assert_tokens` and `assert_comments` pin them in a test.
 This is the YAML test suite's `test.event` format: `+` opens, `-` closes,
 `=VAL :` is a plain scalar, `[]` marks flow. The flow sequence is a start and
 end pair around its items, and in the mapping a key and a value alternate.
-Positions, properties, and indicators ride on the events too; this format
-leaves them out. `read_events(input, ParseOptions::default())` in
+An anchor or tag would follow the event it sits on (`=VAL &x <tag> :a`).
+Positions and indicators ride on the events too; this format leaves them out. `read_events(input, ParseOptions::default())` in
 `src/parser/test_event.rs` writes these lines and checks the stream is
 well-formed. The Rust tests hold every valid YAML test suite case to its
 `test.event` this way, and the `events` fuzz target runs the same check.
@@ -193,9 +193,10 @@ Turns the text of a plain scalar into a type. A `Resolver` trait has two
 implementations, `yaml12.rs` (the default core schema) and `yaml11.rs`
 (`yes`/`no` booleans, `0777` octals, sexagesimal numbers). `Schema` picks one:
 YAML 1.2, YAML 1.1, or YAML 1.1 with PyYAML's boolean set
-(`OPT_PYYAML_COMPAT`). A document's own `%YAML` directive overrides the caller's
-choice for that document (`src/version.rs`); the scanner and parser only hand
-that directive through. `timestamp.rs` resolves dates when timestamps are on,
+(`OPT_PYYAML_COMPAT`). A document's own `%YAML` directive picks the version for that
+document over the caller's choice (`src/version.rs`), except under
+`OPT_PYYAML_COMPAT`, which reads YAML 1.1 whatever the directive says, as
+PyYAML does. The scanner and parser only hand the directive through. `timestamp.rs` resolves dates when timestamps are on,
 and `bigint.rs` carries integers too large for an `i64`. This is
 [ADR-004](https://github.com/frenck/yamlrocks/blob/main/adr/004-single-parser-with-dual-resolver-for-yaml-1-1-1-2.md):
 a single parser with a dual resolver.
@@ -249,14 +250,17 @@ With no cached source, for example after deleting a whole document, the emitter
 rebuilds the whole stream. A rebuild keeps comments, styles, and include
 directives, but normalizes the layout. `save()` writes the root file only when
 root-level content changed or a path is given, and an included file only when
-its own content changed.
+its own content changed. A file an earlier `save()` of the same document wrote
+is written again on every later one, so an edit that is set back reaches the
+file too.
 
 The cached source has a catch for tests. A Python test that asserts
 `doc.to_yaml() == raw` on an untouched document proves the source was stored,
 not that the emitter works. `src/roundtrip/fidelity.rs` runs the emitter itself
 (`compose_stream_with`, then `emit_stream_with`) over the curated corpus in
-`tests/data/corpus` and the single-document YAML test suite cases, and asserts
-each comes back byte for byte.
+`tests/data/corpus` and asserts every file comes back byte for byte. The same
+check over the YAML test suite cases is there too, but ignored: the suite's
+odd layouts still lose formatting in a rebuild, and that test tracks the gap.
 
 Every read of the AST as Python data goes through one walk, `NodeReader` in
 `read.rs`: `to_dict()` and the views, annotated loads, and include loads. It
@@ -273,9 +277,13 @@ the decoder's error at the same position.
 
 ### How the two paths compare
 
-Both paths pull from the one parser, so they accept and reject the same input
-with the same error at the same position
+Both paths pull from the one parser, so a grammar or stream error is the same
+error at the same position on either
 ([ADR-022](https://github.com/frenck/yamlrocks/blob/main/adr/022-one-pull-parser-for-every-reader.md)).
+The data rules are the fast path's own. A round-trip document keeps an alias
+as a reference, so it loads an alias bomb that `loads` refuses; read as data
+it shares one object per anchor and charges the budget only for what it
+copies.
 What a document means as data is shared as well
 ([ADR-023](https://github.com/frenck/yamlrocks/blob/main/adr/023-one-reading-of-data.md)):
 key identity, the `<<` rules, and one walk from the AST to Python. The fast
@@ -283,8 +291,9 @@ path keeps its own tree and walker for speed, and is the reference the others
 are held to, by `tests/core/test_data_paths_agree.py` and the `load_paths` fuzz
 target. ADR-023 lists the differences that remain. The main ones: plain `loads`
 gives every alias a copy of its own where the other paths share one object per
-anchor, and a round-trip document ignores tag handlers and
-`OPT_REJECT_COMPLEX_KEYS` and leaves out the empty documents of a stream.
+anchor, and a round-trip document leaves out the empty documents of a stream.
+It keeps tags and keys as written, so `OPT_ROUND_TRIP` refuses a `tag_handler`
+and `OPT_REJECT_COMPLEX_KEYS` at the call.
 
 ## Shared modules
 

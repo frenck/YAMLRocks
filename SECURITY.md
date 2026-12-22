@@ -41,8 +41,9 @@ process, for example:
 - arbitrary code execution, or constructing unexpected Python objects, from
   parsing;
 - memory-safety issues: the scanner, parser, resolver, and emitter are written in
-  safe Rust, and `unsafe` is confined to the small, audited FFI layer at the PyO3
-  boundary, so a soundness hole there is in scope;
+  safe Rust. `unsafe` is confined to small, commented blocks that call into
+  CPython (`src/ffi/`, `src/typeref.rs`) or the operating system (`src/stack.rs`,
+  `src/include/real_path.rs`), and a soundness hole in any of them is in scope;
 - a crash, panic, hang, or unbounded memory or stack use on an input that should
   be rejected cleanly;
 - reading or writing files or environment variables outside what the caller
@@ -90,7 +91,7 @@ vulnerability classes are addressed as follows, with regression tests in
 | "Billion laughs" alias-expansion memory bomb                                                                        | Bounded: alias expansion is charged against a node budget and rejected before allocating.               |
 | Stack exhaustion from deeply nested input                                                                           | Bounded: a maximum nesting depth is enforced in both the fast-path decoder and the round-trip composer. |
 | Infinite recursion from circular `!include` files                                                                   | Detected and rejected.                                                                                  |
-| Path traversal or symlink escape through `!include`/`!secret`                                                       | Confined: included paths are resolved and must stay within `include_dir`, also when written back.       |
+| Path traversal or symlink escape through `!include`/`!secret`                                                       | Confined: every file read must be inside `include_dir`, and paths are checked before a write-back.      |
 | Invalid UTF-8 / malformed input                                                                                     | Rejected with a clean `YAMLRocksDecodeError` (a `ValueError`); never crashes the interpreter.           |
 
 The full YAML test suite (300+ cases) plus the property and coverage-guided fuzz
@@ -132,6 +133,13 @@ edit to an existing one.
   the file's own directory, and `loads` or an open file object with
   `OPT_INCLUDES` or `OPT_SECRETS` and no `include_dir` raises `TypeError` rather
   than falling back to the current working directory.
+- On Linux, macOS, and Windows the boundary holds for the file that was opened,
+  so swapping a directory for a symlink during a load does not get an outside
+  file read. Elsewhere, on Linux without a readable `/proc/self/fd`, and on a
+  Windows drive that cannot report the path of an open file, only the path is
+  checked, before the open. Writing included files back is a check before the
+  write on every platform: do not write back into a tree that an untrusted
+  process can change at the same moment.
 - Resource limits (the node and depth bounds) are conservative defaults sized
   far above real documents; they exist to contain pathological input.
   </content>

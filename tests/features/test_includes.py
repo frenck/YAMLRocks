@@ -9,6 +9,7 @@ import re
 import pytest
 
 import deep
+import opened_file
 import reemit
 import yamlrocks
 
@@ -210,6 +211,59 @@ def _load_with_both_includes_edited(base):
     doc["top"]["v"] = 2
     doc["in"]["v"] = 2
     return doc
+
+
+def _read_when_inside(path, base):
+    """The check an include makes on the file it opened, without a load around it."""
+    return yamlrocks._yamlrocks._read_when_inside(path, base)
+
+
+@pytest.fixture
+def inside_and_outside(tmp_path):
+    """A `base` with `sub/Größe one.yaml` in it, and `base-two/one.yaml` beside it."""
+    base = tmp_path / "base"
+    (base / "sub").mkdir(parents=True)
+    (base / "sub" / "Größe one.yaml").write_bytes(b"v: inside\n")
+    outside = tmp_path / "base-two"
+    outside.mkdir()
+    (outside / "one.yaml").write_bytes(b"v: outside\n")
+    return base, outside
+
+
+def test_an_opened_file_inside_the_base_is_read(inside_and_outside):
+    """The file an include opened is read when it is inside the base."""
+    base, _ = inside_and_outside
+
+    assert _read_when_inside(base / "sub" / "Größe one.yaml", base) == "v: inside\n"
+
+
+def test_an_opened_file_outside_the_base_is_refused(inside_and_outside):
+    """The file an include opened is refused when it is outside the base."""
+    opened_file.skip_unless_located()
+    base, outside = inside_and_outside
+
+    assert _read_when_inside(outside / "one.yaml", base) is None
+    assert _read_when_inside(base / ".." / "base-two" / "one.yaml", base) is None
+
+
+def test_an_opened_file_that_is_missing_keeps_its_error(inside_and_outside):
+    """A file that cannot be opened is an error of its own, not a refusal."""
+    base, _ = inside_and_outside
+
+    with pytest.raises(FileNotFoundError):
+        _read_when_inside(base / "missing.yaml", base)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+def test_an_opened_file_is_judged_by_where_a_symlink_leads(inside_and_outside):
+    """A file opened through a symlink is inside or outside by where it really is."""
+    opened_file.skip_unless_located()
+    base, outside = inside_and_outside
+    (base / "swapped").symlink_to(outside, target_is_directory=True)
+    (base / "linked").symlink_to(base / "sub", target_is_directory=True)
+
+    assert _read_when_inside(base / "swapped" / "one.yaml", base) is None
+    assert _read_when_inside(base / "linked" / "Größe one.yaml", base) == "v: inside\n"
 
 
 def _swap_for_symlink(directory, target):
@@ -558,6 +612,54 @@ def test_missing_include_raises(tmp_path):
             option=yamlrocks.OPT_INCLUDES,
             include_dir=str(tmp_path),
         )
+
+
+def test_missing_include_names_the_file_as_written(tmp_path):
+    """The error for a missing file names the argument of the directive."""
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeNotFoundError,
+        match=r"cannot read included file 'sub/nope\.yaml'",
+    ):
+        yamlrocks.loads(
+            b"x: !include sub/nope.yaml\n",
+            option=yamlrocks.OPT_INCLUDES,
+            include_dir=tmp_path,
+        )
+
+
+def _assert_reads_every_way(base):
+    """A plain include, a directory include and a secret all read from `base`."""
+    data = yamlrocks.loads(
+        "one: !include Größe/Één file.yaml\n"
+        "all: !include_dir_named Größe\n"
+        "secret: !secret token\n".encode(),
+        option=yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS,
+        include_dir=base,
+    )
+    assert data == {"one": {"v": 1}, "all": {"Één file": {"v": 1}}, "secret": "abc"}
+
+
+@pytest.fixture
+def accented_config(tmp_path):
+    """An include base with spaces and accents in every name."""
+    base = tmp_path / "My Cönfig"
+    (base / "Größe").mkdir(parents=True)
+    (base / "Größe" / "Één file.yaml").write_text("v: 1\n")
+    (base / "secrets.yaml").write_text("token: abc\n")
+    return base
+
+
+def test_include_reads_paths_with_spaces_and_accents(accented_config):
+    """An opened file whose path the system may spell its own way is inside the base."""
+    _assert_reads_every_way(accented_config)
+
+
+def test_include_reads_through_a_base_in_another_case(accented_config):
+    """On a system that ignores case, a base given in another case still reads."""
+    recased = accented_config.with_name(accented_config.name.swapcase())
+    if not recased.exists():
+        pytest.skip("this file system tells case apart")
+    _assert_reads_every_way(recased)
 
 
 def test_missing_relative_include_is_not_found_not_confinement(tmp_path, monkeypatch):

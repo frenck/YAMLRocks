@@ -53,6 +53,20 @@ stacker = "0.1"
 # transitively (via stacker), so this adds no build cost.
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Asks where an open file really is, to confine includes (see
+# `include::real_path`). Already in the tree transitively (via stacker), so this
+# adds no build cost.
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# The same question on Windows, with only the API module that answers it. Already
+# in the tree transitively (via stacker), at this version.
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+] }
+
 [profile.release]
 codegen-units = 1
 lto = "fat"

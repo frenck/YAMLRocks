@@ -373,7 +373,14 @@ plus `!secret` (gated by `OPT_SECRETS`) and `!env_var` (gated by `OPT_ENV_VAR`).
 A `ResolveTags` struct threads which tags are enabled through the include
 resolver, so each tag is inert unless its flag is set. Each resolved node's span
 records the file it came from, which is what lets round-trip `save()` and
-`dump_includes()` write an edit back to the correct source file. The document also
+`dump_includes()` write an edit back to the correct source file.
+
+A path is confined to the include base twice: `confine` checks it before anything
+is opened, and `confined_read.rs` checks the file that was opened, which a
+directory swapped in between cannot change anymore. `real_path.rs` holds the one
+platform-specific question behind that: where an open file really is. Where a
+platform cannot answer it, the first check is all there is (see
+[security](/reference/security/)). The document
 keeps the canonical include base, and `confine_write_back` checks every included
 file against it before the first write. Include cycles
 (`a.yaml -> b.yaml -> a.yaml`) are detected and rejected before recursing.

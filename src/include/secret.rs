@@ -17,8 +17,8 @@ use crate::roundtrip::composer::compose_with_file_id;
 use crate::scanner::Span;
 
 use super::{
-    directive_comments, directive_tag, scalar_text, target_style, IncludeError, IncludeErrorKind,
-    IncludeResolver,
+    directive_comments, directive_tag, read_inside, scalar_text, target_style, IncludeError,
+    IncludeErrorKind, IncludeResolver, ReadError,
 };
 
 impl IncludeResolver {
@@ -119,14 +119,22 @@ impl IncludeResolver {
         // Only read a secrets.yaml that canonicalizes inside the base tree. A
         // symlink escaping the base (or a missing file) is treated as absent, so
         // the upward search continues without ever reading outside the config.
-        // Read the canonical path, not the original: validating one inode and
-        // then opening another (the symlink) would reintroduce a TOCTOU window.
-        let canonical = dunce::canonicalize(path).ok().filter(|c| {
-            self.canonical_base()
-                .is_some_and(|base| c.starts_with(base))
-        });
-        if let Some(canonical) = canonical {
-            if let Ok(content) = std::fs::read_to_string(&canonical) {
+        let canonical = dunce::canonicalize(path).ok();
+        let confined = canonical
+            .zip(self.canonical_base())
+            .filter(|(file, base)| file.starts_with(base));
+        if let Some((canonical, base)) = confined {
+            // A file that turns out to be outside once it is open is another
+            // matter: its path was fine a moment ago, so something moved under
+            // the load. Taking it for absent would hand out the value a
+            // `secrets.yaml` further up gives the name, in place of this one's,
+            // without a word. That is an error.
+            let content = match read_inside(&canonical, base) {
+                Ok(content) => Some(content),
+                Err(ReadError::Outside) => return Err(secrets_outside_the_base(path)),
+                Err(ReadError::Io(_)) => None,
+            };
+            if let Some(content) = content {
                 let file_id = self.register_file(path.to_path_buf(), Some(content.clone()));
                 let nodes =
                     compose_with_file_id(&content, file_id, self.parse_options).map_err(|e| {
@@ -404,6 +412,18 @@ fn renew_item_identities(value: &mut YamlNode) {
             .into_iter()
             .map(YamlNode::with_fresh_serial)
             .collect();
+    }
+}
+
+/// The error for a `secrets.yaml` at `path` whose opened file is outside the
+/// base, though its path was inside it when it was checked.
+fn secrets_outside_the_base(path: &Path) -> IncludeError {
+    IncludeError {
+        kind: IncludeErrorKind::Confinement,
+        message: "'secrets.yaml' resolves outside the configured include directory".into(),
+        path: path.to_path_buf(),
+        include_stack: Vec::new(),
+        span: None,
     }
 }
 

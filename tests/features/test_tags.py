@@ -259,6 +259,42 @@ def test_dumps_tag_with_whitespace_is_rejected():
             yamlrocks.dumps(yamlrocks.YAMLRocksTag(bad, "v"))
 
 
+def test_dumps_tag_with_non_printable_character_is_rejected():
+    """A tag holding a character no document can hold raw is refused by every way to emit one."""
+    import pytest
+
+    class Marker:
+        pass
+
+    for char in ["\x00", "\x07", "\x7f", "\x80", "\ufffe", "\uffff"]:
+        refusal = rf"non-printable character U\+{ord(char):04X}"
+
+        for tag in [f"!x{char}y", f"!!x{char}y", f"!<x{char}y>"]:
+            tagged = yamlrocks.YAMLRocksTag(tag, "v")
+            with pytest.raises(yamlrocks.YAMLRocksEncodeError, match=refusal):
+                yamlrocks.dumps(tagged)
+            with pytest.raises(yamlrocks.YAMLRocksEncodeError, match=refusal):
+                yamlrocks.dumps(
+                    {"x": Marker()},
+                    serializers={Marker: lambda _, tag=tag: (tag, "v")},
+                )
+
+            scalar = yamlrocks.YAMLRocksScalar("v", tag=tag)
+            with pytest.raises(yamlrocks.YAMLRocksEncodeError, match=refusal):
+                yamlrocks.dumps(1, represent=lambda _, scalar=scalar: scalar)
+
+
+def test_dumps_tag_with_unusual_printable_characters_is_allowed():
+    """A letter outside ASCII, a BOM and an emoji in a tag read back the same."""
+    for char in ["\xe9", "\ufeff", "\U0001f600"]:
+        tagged = yamlrocks.YAMLRocksTag(f"!x{char}y", "v")
+
+        out = yamlrocks.dumps(tagged)
+
+        loaded = yamlrocks.loads(out, option=yamlrocks.OPT_PASSTHROUGH_TAG)
+        assert loaded.tag == tagged.tag
+
+
 def test_dumps_tag_without_leading_bang_is_rejected():
     """A tag must start with `!`; otherwise it is not a tag at all."""
     import pytest

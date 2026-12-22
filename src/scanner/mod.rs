@@ -30,6 +30,9 @@ use char_traits::{is_break, is_flow_indicator, is_whitespace_or_break, is_whites
 // Re-exported for the round-trip anchor setter, which validates an edited anchor
 // name against the same rule the scanner uses to read one.
 pub(crate) use char_traits::is_anchor_char;
+// Re-exported for text that is emitted verbatim (a comment, an anchor name, a
+// tag), which is checked against the scan a load runs over the whole document.
+pub(crate) use reader::first_non_printable;
 use reader::Reader;
 
 /// Diagnostic for flow-collection content at or below the indentation of the

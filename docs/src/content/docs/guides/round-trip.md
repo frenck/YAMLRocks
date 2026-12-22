@@ -792,6 +792,11 @@ print(doc.to_yaml().decode())
 #   # end of server block
 ```
 
+A comment, an anchor name, and a tag are written as they are, without escapes.
+Text with a character YAML does not allow in a document (a control character
+other than a tab or a line break, or U+FFFE or U+FFFF) raises `ValueError`, and
+the document stays as it was.
+
 `comment_after` is the counterpart to `comment_before`: it writes a trailing
 comment block after a node. On a block mapping or sequence it lands at the
 collection's own indent, after its last entry; on a flow collection it lands

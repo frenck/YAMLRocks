@@ -106,6 +106,38 @@ def test_inline_comment_rejects_line_breaks(descriptor):
         )
 
 
+@pytest.mark.parametrize("attr", ["comment", "comment_before", "comment_after"])
+@pytest.mark.parametrize(
+    "char", ["\x00", "\x07", "\x1b", "\x7f", "\x80", "\ufffe", "\uffff"], ids=ascii
+)
+@pytest.mark.parametrize(
+    ("descriptor", "content"),
+    [
+        (yamlrocks.YAMLRocksScalar, "v"),
+        (yamlrocks.YAMLRocksSequence, []),
+        (yamlrocks.YAMLRocksMapping, []),
+    ],
+)
+def test_comment_rejects_non_printable_characters(descriptor, content, char, attr):
+    """A character no document can hold raw is refused when the descriptor is built."""
+    with pytest.raises(ValueError, match=rf"^{attr} cannot .* U\+{ord(char):04X}$"):
+        descriptor(content, **{attr: f"x{char}y"})
+
+
+@pytest.mark.parametrize("char", ["\t", "\xe9", "\ufeff", "\U0001f600"], ids=ascii)
+def test_comment_keeps_unusual_printable_characters(char):
+    """A tab, a letter outside ASCII, a BOM and an emoji in a comment read back the same."""
+    text = f"x{char}y"
+    items = yamlrocks.YAMLRocksSequence(
+        [1], comment=text, comment_before=text, comment_after=text
+    )
+
+    output = yamlrocks.dumps({"k": items}, represent=represent)
+
+    node = yamlrocks.loads(output, option=yamlrocks.OPT_ROUND_TRIP).node["k"]
+    assert (node.comment, node.comment_before, node.comment_after) == (text,) * 3
+
+
 def test_multi_line_comment_normalizes_line_breaks():
     """Every YAML line break starts a new comment line, as with the node cursor."""
     scalar = yamlrocks.YAMLRocksScalar("v", comment_before="one\rtwo\r\nthree")

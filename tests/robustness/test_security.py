@@ -2083,18 +2083,40 @@ def test_include_dir_entry_read_through_canonical_path(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
 def test_secrets_symlink_escape_is_not_read(tmp_path):
-    """A ``secrets.yaml`` symlinked outside the base tree is never read."""
+    """A ``secrets.yaml`` symlinked outside the base tree is refused, never read."""
     outside = tmp_path / "real_secrets.yaml"
     outside.write_text("api_key: leaked\n")
     cfg = tmp_path / "config"
     cfg.mkdir()
-    # secrets.yaml points outside the base, so the secret stays unresolved.
     (cfg / "secrets.yaml").symlink_to(outside)
     (cfg / "main.yaml").write_text("token: !secret api_key\n")
-    with pytest.raises(yamlrocks.YAMLRocksDecodeError, match="not defined"):
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeConfinementError, match="resolves outside"
+    ) as caught:
         yamlrocks.load(
             str(cfg / "main.yaml"),
             option=yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS,
+        )
+    assert "leaked" not in str(caught.value)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_secrets_symlink_escape_does_not_fall_back_to_one_above(tmp_path):
+    """A ``secrets.yaml`` that leads out of the base is not skipped for the one above."""
+    (tmp_path / "outside.yaml").write_text("api_key: leaked\n")
+    cfg = tmp_path / "config"
+    (cfg / "sub").mkdir(parents=True)
+    (cfg / "secrets.yaml").write_text("api_key: from-above\n")
+    (cfg / "sub" / "secrets.yaml").symlink_to(tmp_path / "outside.yaml")
+    (cfg / "sub" / "x.yaml").write_text("!secret api_key\n")
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeConfinementError, match="resolves outside"
+    ):
+        yamlrocks.loads(
+            b"token: !include sub/x.yaml",
+            option=yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS,
+            include_dir=cfg,
         )
 
 
@@ -2163,11 +2185,9 @@ def test_include_dir_skips_the_loop_of_two_siblings(tmp_path):
 def test_include_dir_through_directories_that_all_link_to_each_other_is_cut_off(
     tmp_path,
 ):
-    """Directories that all link to each other hit the limit of one walk.
-
-    No route through them is a loop, but there are more routes than any real
-    tree has directories, and listing them needs no file to be read.
-    """
+    """Directories that all link to each other hit the limit on listed directories."""
+    # No route through them is a loop, but there are more routes than any real
+    # tree has directories, and listing them needs no file to be read.
     names = "abcdefghi"
     for name in names:
         (tmp_path / "t" / name).mkdir(parents=True)
@@ -2250,11 +2270,9 @@ def test_directory_entries_looked_at_are_bounded(tmp_path):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="file leases are a Linux feature")
 def test_include_of_a_leased_file_waits_for_the_lease(tmp_path):
-    """A file another process holds a lease on is read once the lease is given up.
-
-    File servers take such leases. An open that may not wait fails on one, so
-    the loader has to try again until the holder has let go.
-    """
+    """A file another process holds a lease on is read once the lease is given up."""
+    # File servers take such leases. An open that may not wait fails on one, so
+    # the loader has to try again until the holder has let go.
     import fcntl
     import signal
     import threading
@@ -2313,11 +2331,9 @@ def test_secrets_yaml_that_is_a_named_pipe_is_an_error(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs named pipes")
 def test_an_unreadable_secrets_yaml_does_not_fall_back_to_one_above(tmp_path):
-    """A `secrets.yaml` that cannot be read is not skipped for the one above it.
-
-    Skipping it would hand out the parent's value for a name the nearer file
-    was meant to define, without a word.
-    """
+    """A `secrets.yaml` that cannot be read is not skipped for the one above it."""
+    # Skipping it would hand out the parent's value for a name the nearer file
+    # was meant to define, without a word.
     (tmp_path / "secrets.yaml").write_text("pw: from-above\n")
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "x.yaml").write_text("!secret pw\n")

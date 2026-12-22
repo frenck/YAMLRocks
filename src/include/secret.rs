@@ -117,18 +117,21 @@ impl IncludeResolver {
         let mut names = HashMap::new();
         let mut roots = Vec::new();
         // Only read a secrets.yaml that canonicalizes inside the base tree. A
-        // symlink escaping the base (or a missing file) is treated as absent, so
-        // the upward search continues without ever reading outside the config.
-        // A path that is there and does not resolve, like a symlink to itself,
-        // is not absent: see below for why that is an error.
+        // missing file is absent, so the upward search continues. A path that
+        // is there and does not resolve, like a symlink to itself, is not
+        // absent, and neither is one that leads out of the base: see below for
+        // why those are errors. Nothing outside the config is ever read.
         let canonical = match dunce::canonicalize(path) {
             Ok(canonical) => Some(canonical),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(secrets_unreadable(path, &error)),
         };
-        let confined = canonical
-            .zip(self.canonical_base())
-            .filter(|(file, base)| file.starts_with(base));
+        let confined = match canonical.zip(self.canonical_base()) {
+            Some((file, base)) if !file.starts_with(base) => {
+                return Err(secrets_outside_the_base(path));
+            }
+            confined => confined,
+        };
         if let Some((canonical, base)) = confined {
             // A file that is there and cannot be read is another matter, as is
             // one that turns out to be outside once it is open. Taking either
@@ -422,8 +425,8 @@ fn renew_item_identities(value: &mut YamlNode) {
     }
 }
 
-/// The error for a `secrets.yaml` at `path` whose opened file is outside the
-/// base, though its path was inside it when it was checked.
+/// The error for a `secrets.yaml` at `path` that leads out of the base,
+/// whether its path already does or only the file that was opened.
 fn secrets_outside_the_base(path: &Path) -> IncludeError {
     IncludeError {
         kind: IncludeErrorKind::Confinement,

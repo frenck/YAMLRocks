@@ -187,8 +187,9 @@ symlink back to a directory the walk is already inside is skipped, as following 
 would never end. Everything else is still included.
 
 The directories listed count toward the same limit as the files included: 10,000
-for one load. A load also looks at no more than a million directory entries, of
-any kind. Only a tree of directories that link to each other gets near either.
+for one load, over all its includes together. A load also looks at no more than a
+million directory entries, of any kind. Beyond either, the load raises
+`YAMLRocksIncludeDepthError`.
 
 ## Merging an included file with `<<`
 

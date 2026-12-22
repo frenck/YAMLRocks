@@ -285,8 +285,13 @@ def measure() -> list[dict[str, Any]]:
 
             seen = best.setdefault(row["label"], row)
             seen["load_us"] = min(seen["load_us"], row["load_us"])
-            if row["dump_us"] is not None and seen["dump_us"] is not None:
-                seen["dump_us"] = min(seen["dump_us"], row["dump_us"])
+
+            # A dump that failed in one pass has no time; keep the best of
+            # the passes that did produce one.
+            dump_times = [
+                time for time in (seen["dump_us"], row["dump_us"]) if time is not None
+            ]
+            seen["dump_us"] = min(dump_times, default=None)
 
     rows = list(best.values())
     rows.sort(key=lambda row: row["load_us"])

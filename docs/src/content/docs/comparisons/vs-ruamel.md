@@ -73,7 +73,10 @@ anchors, and formatting, with byte-for-byte output for unmodified documents.
 
 :::note[These are ratios]
 The numbers above are speed ratios, not wall-clock times. They depend on payload
-shape and hardware. Reproduce them with `python bench/bench.py`. The tables and
+shape and hardware. Reproduce them with `python bench/bench.py`. The round-trip
+figure is the exception: `bench.py` does not measure round-trip mode, so it came
+from a separate one-off run of `yamlrocks.loads(..., option=OPT_ROUND_TRIP)`
+against `YAML(typ="rt").load` on the same payloads. The tables and
 the chart are from December 2026, with ruamel.yaml 0.19.1. The chart comes from
 `python bench/compare.py`, which times the whole payload set in one call.
 :::

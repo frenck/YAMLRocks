@@ -655,3 +655,27 @@ def test_comment_behind_a_flow_key_stays_out_of_the_key(
     output = reemit.emit_from_tree(doc)
     assert output == (expected or source)
     assert reemit.data_of(output) == reemit.data_of(source)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"a: [1\n\n  ] # c\n\nz: 1\n", b"a: [1] # c\n\nz: 1\n", id="commented"
+        ),
+        pytest.param(b"a: [1\n\n  ]\n\nz: 1\n", b"a: [1]\n\nz: 1\n", id="plain"),
+        pytest.param(
+            b"a: {x: 1,\n\n  y: 2}\n\n\nz: 1\n",
+            b"a: {x: 1, y: 2}\n\n\nz: 1\n",
+            id="mapping",
+        ),
+        pytest.param(b"- [1\n\n  ]\n\n- 2\n", b"- [1]\n\n- 2\n", id="item"),
+    ],
+)
+def test_blank_lines_inside_a_flow_collection_are_not_the_next_entry_s(
+    source: bytes, expected: bytes
+) -> None:
+    """Only the blank lines past the closing bracket stand before the next entry."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == expected

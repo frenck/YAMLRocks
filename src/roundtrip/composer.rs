@@ -1331,9 +1331,12 @@ fn visit_for_comments_inner(
     // Advance past this node. A block scalar's approximate end underestimates
     // (its text is folded/chomped), so use the line span of its verbatim source
     // instead; this also covers the trailing blank lines that source includes,
-    // so the next node's `blank_before` does not re-count them.
+    // so the next node's `blank_before` does not re-count them. A flow
+    // collection ends at its closing bracket, which can sit lines below its
+    // last entry, with blank lines in between that are its own.
     match node.comments().raw {
         Some(raw) => state.bump(line + count_line_breaks(raw)),
+        None if bracketed => state.bump(node.end_line),
         None => state.bump(end.0),
     }
 
@@ -1441,8 +1444,13 @@ fn content_before(node: &YamlNode, bracketed: bool, comment: &Comment, input: &s
     (bracketed || matches!(node.kind, YamlNodeKind::Null))
         && input.get(end..comment.span.offset).is_some_and(|between| {
             // Only YAML's blanks: other white space (U+00A0) is content.
-            let between = between.trim_matches([' ', '\t']);
-            !between.is_empty() && between != ","
+            // Read from the node on, so a long run of blanks in front of the
+            // comment is not walked again for every entry on its line.
+            let rest = between.trim_start_matches([' ', '\t']);
+            let rest = rest
+                .strip_prefix(',')
+                .map_or(rest, |after| after.trim_start_matches([' ', '\t']));
+            !rest.is_empty()
         })
 }
 

@@ -176,10 +176,11 @@ fn retain_node_comments(comments: &mut Vec<Comment>, empty_document_ranges: &[(u
 /// A root's text ends with the line its content ends on. Past it, up to the
 /// next root, are only comment, blank and `...` lines, and the walk hands
 /// those comments to the next root, so the lines go with them. A comment can
-/// still land elsewhere, like one after a flow collection's closing bracket,
-/// which the walk hands on although it shares the bracket's line. No root
-/// gets a text then: the stream is rebuilt from the tree as a whole, as it
-/// always was, rather than write such a comment twice or not at all.
+/// still land elsewhere, like one on a line of its own above a flow
+/// collection's closing bracket, which the walk hands on although it sits
+/// inside the brackets. No root gets a text then: the stream is rebuilt from
+/// the tree as a whole, as it always was, rather than write such a comment
+/// twice or not at all.
 fn attach_document_texts(
     nodes: &mut [YamlNode],
     state: &ComposeState<'_>,
@@ -911,7 +912,8 @@ impl<'tree> KeySigner<'tree> {
 /// * A comment that sits on its own line(s) *above* a node becomes that node's
 ///   head comment.
 /// * A comment trailing a value on the same line becomes that value's inline
-///   comment.
+///   comment. Past the closing bracket of a flow collection, that value is the
+///   collection, not one of its entries.
 ///
 /// Any comments left after the walk (trailing the final node) become foot
 /// comments on the last top-level node.
@@ -953,6 +955,7 @@ fn attach_comments(
     let mut state = WalkState {
         cursor: 0,
         prev_line: None,
+        flow_end: usize::MAX,
     };
     let mut claimed = Vec::with_capacity(nodes.len());
     for node in nodes.iter_mut() {
@@ -1034,6 +1037,10 @@ struct WalkState {
     /// The last source line seen, or `None` before the first node, so the blank
     /// gap before a node can be measured.
     prev_line: Option<u32>,
+    /// The byte offset just past the closing bracket of the innermost flow
+    /// collection around the node being visited, or `usize::MAX` outside of
+    /// one. A comment from there on trails that collection, not its entries.
+    flow_end: usize,
 }
 
 impl WalkState {
@@ -1259,6 +1266,12 @@ fn visit_for_comments_inner(
     }
     state.bump(line);
 
+    let bracketed = is_bracketed(node, context.input);
+    let outer_flow_end = state.flow_end;
+    if bracketed {
+        state.flow_end = node.end_offset;
+    }
+
     // Recurse into children in document order, keeping the furthest child end:
     // that is where this collection ends.
     let mut children_end = None;
@@ -1312,6 +1325,7 @@ fn visit_for_comments_inner(
         }
         _ => {}
     }
+    state.flow_end = outer_flow_end;
     let end = empty_at.unwrap_or_else(|| approximate_end(node, children_end));
 
     // Advance past this node. A block scalar's approximate end underestimates
@@ -1323,38 +1337,46 @@ fn visit_for_comments_inner(
         None => state.bump(end.0),
     }
 
-    // Inline: a comment trailing this value on its own start line. An empty
-    // value the parser could not place (a key with no `:` at all, `{a, b}` or
-    // `? key`) has no line of its own: its span is the start of the document,
-    // and a comment there belongs to whatever really sits on that line. An
-    // empty item is placed by its dash, which can sit there too.
+    // Inline: a comment trailing this value on its own start line, or for a
+    // flow collection on the line of its closing bracket. An empty value the
+    // parser could not place (a key with no `:` at all, `{a, b}` or `? key`)
+    // has no line of its own: its span is the start of the document, and a
+    // comment there belongs to whatever really sits on that line. An empty
+    // item is placed by its dash, which can sit there too.
     let unplaced = empty_at.is_none() && is_bare_empty(node) && node.span == Span::default();
     if is_value && !unplaced {
+        let (own_line, own_column) = if bracketed {
+            (node.end_line, node.end_column)
+        } else {
+            (line, column + 1)
+        };
         if let Some(comment) = context.comments.get(state.cursor) {
-            if comment.span.line == line
-                && comment.span.column > column
-                && (empty_at.is_some() || !content_before(node, comment, context.input))
+            if comment.span.line == own_line
+                && comment.span.column >= own_column
+                && comment.span.offset < state.flow_end
+                && (empty_at.is_some() || !content_before(node, bracketed, comment, context.input))
             {
                 // Preserve the gap between the value's end and the `#` so
                 // alignment padding survives a re-emit. The value ends on this
                 // line for the single-line scalars inline comments attach to;
                 // otherwise the gap is left uncaptured (re-emits as one space).
-                // An empty value has no end of its own to measure from, and a
-                // `,` can sit between it and the `#` (`{a: , # note`): its
-                // padding is the blanks right in front of the `#`.
+                // An empty value has no end of its own to measure from, nor does
+                // `end` hold a flow collection's bracket, and a `,` can sit
+                // between either and the `#` (`{a: , # note`): their padding is
+                // the blanks right in front of the `#`.
                 let (end_line, end_col) = end;
                 let empty = matches!(node.kind, YamlNodeKind::Null);
-                if empty && node.comments().inline.is_some() {
+                if (empty || bracketed) && node.comments().inline.is_some() {
                     // The introducer's own comment already trails this entry
-                    // (`key: # note`, then `!t # this one` below it). An empty
-                    // value is written on the introducer's line, so this one
-                    // goes on the line below.
+                    // (`key: # note`, then `!t # this one` or `[1] # this one`
+                    // below it), and a node holds one of those. This one goes
+                    // on the line below the introducer.
                     node.head_comments_mut().push(HeadComment {
                         text: comment.text.as_str().into(),
                         below_introducer: true,
                     });
                 } else {
-                    if empty {
+                    if empty || bracketed {
                         node.set_inline_spaces(blanks_before(comment, context.input));
                     } else if end_line == comment.span.line && comment.span.column > end_col {
                         node.set_inline_spaces(comment.span.column - end_col);
@@ -1402,22 +1424,47 @@ fn approximate_end(node: &YamlNode, children_end: Option<(u32, u32)>) -> (u32, u
     }
 }
 
-/// Whether something other than its own entry stands between an empty value
-/// and `comment`. Only blanks and the `,` that ends the entry may
-/// (`{a: , # note`). Past a `}` the comment trails the collection
-/// (`{a: } # note`), and past the next entry it is that entry's
-/// (`{a: , b: 1 # note`). An empty value with properties ends past those, so
-/// the same goes for it (`{a: !t } # note`). A written value, and an empty
-/// item placed by its dash, are left alone.
-fn content_before(node: &YamlNode, comment: &Comment, input: &str) -> bool {
-    matches!(node.kind, YamlNodeKind::Null)
-        && input
-            .get(node.span.offset..comment.span.offset)
-            .is_some_and(|between| {
-                // Only YAML's blanks: other white space (U+00A0) is content.
-                let between = between.trim_matches([' ', '\t']);
-                !between.is_empty() && between != ","
-            })
+/// Whether something other than its own entry stands between an empty value,
+/// or a `bracketed` flow collection, and `comment`. Only blanks and the `,`
+/// that ends the entry may (`{a: , # note`, `[[1], # note`). Past a `}` the
+/// comment trails the collection (`{a: } # note`), and past the next entry it
+/// is that entry's (`{a: , b: 1 # note`, `[[1], 2 # note`). An empty value
+/// with properties ends past those, so the same goes for it
+/// (`{a: !t } # note`). Any other written value, and an empty item placed by
+/// its dash, are left alone.
+fn content_before(node: &YamlNode, bracketed: bool, comment: &Comment, input: &str) -> bool {
+    let end = if bracketed {
+        node.end_offset
+    } else {
+        node.span.offset
+    };
+    (bracketed || matches!(node.kind, YamlNodeKind::Null))
+        && input.get(end..comment.span.offset).is_some_and(|between| {
+            // Only YAML's blanks: other white space (U+00A0) is content.
+            let between = between.trim_matches([' ', '\t']);
+            !between.is_empty() && between != ","
+        })
+}
+
+/// Whether `node` is a flow collection written with its own brackets. The
+/// single-pair mapping of a flow sequence (`[a: 1]`) is not: it is a flow
+/// mapping without any. One whose key is a collection (`[[a]: 1]`) opens with
+/// the bracket of that key, so it starts where its key does.
+fn is_bracketed(node: &YamlNode, input: &str) -> bool {
+    if node.style != NodeStyle::Flow {
+        return false;
+    }
+
+    match &node.kind {
+        YamlNodeKind::Sequence(_) => true,
+        YamlNodeKind::Mapping(pairs) => {
+            let opens_with_key = pairs.first().is_some_and(|(key, _)| {
+                key.style == NodeStyle::Flow && key.span.offset == node.span.offset
+            });
+            !opens_with_key && input.as_bytes().get(node.span.offset) == Some(&b'{')
+        }
+        _ => false,
+    }
 }
 
 /// How many blanks (spaces or tabs) stand right in front of `comment`'s `#`
@@ -2270,7 +2317,8 @@ impl<'input> Composer<'input> {
             let explicit = explicit_key_of(&key_event);
             let key_span = explicit.unwrap_or_else(|| node_start(&key_event));
             // Where a scalar or alias key ends, or the `?` of an empty one, for
-            // placing a value it goes without.
+            // placing a value it goes without. A flow collection's end is only
+            // known once it is read.
             let missing = is_missing_node(&key_event);
             let inline_key_end = match key_event.kind {
                 _ if missing && explicit.is_some() => Some(past_indicator(explicit)),
@@ -2291,6 +2339,8 @@ impl<'input> Composer<'input> {
             // Remember an author-written `?` so re-emission after an edit keeps
             // the explicit-key form instead of collapsing it.
             key.explicit_key = explicit.is_some();
+            let inline_key_end =
+                inline_key_end.or((key.style == NodeStyle::Flow).then_some(key.end_offset));
 
             let value_event = self.next_event()?;
             let value = if is_missing_node(&value_event) {
@@ -2299,9 +2349,10 @@ impl<'input> Composer<'input> {
                 // next token. A `,` there still ends this entry (`{a, b}`), so
                 // a comment past it is the entry's own. Otherwise the token can
                 // sit lines further down (`{a # note` then `}`, or `? a # note`
-                // then the next key): a scalar or alias key's value goes right
-                // after the key instead, so a comment trailing the key stays
-                // the entry's own. A collection key's value gets no position.
+                // then the next key): the value of a scalar, alias or flow
+                // collection key goes right after the key instead, so a comment
+                // trailing the key stays the entry's own. A block collection
+                // key's value gets no position.
                 let input = self.state.input;
                 let span = if follows_colon(input, value_event.span)
                     || (flow && at_flow_entry(input, value_event.span))
@@ -3010,6 +3061,56 @@ mod tests {
         let v = get(&r, "key");
         assert!(v.comments().inline.is_none());
         assert_eq!(v.comments().head[0].text.as_ref(), "note");
+    }
+
+    #[test]
+    fn comment_past_a_closing_bracket_belongs_to_the_collection() {
+        for source in [
+            "k: [1, 2]  # note\n",
+            "k: {a: 1}  # note\n",
+            "k: {a: }  # note\n",
+            "k: [[1], a: 2]  # note\n",
+            "k: []  # note\n",
+            "k: &x !t [1, 2]  # note\n",
+            "k: [1,\n  2]  # note\n",
+            "k: {\n  a: 1\n  }  # note\n",
+        ] {
+            let r = root(source);
+            let v = get(&r, "k");
+            assert_eq!(v.comments().inline, Some("note"), "{source}");
+            assert_eq!(v.comments().inline_spaces, 2, "{source}");
+            let entries_commented = match &v.kind {
+                YamlNodeKind::Sequence(items) => {
+                    items.iter().any(|item| item.comments().inline.is_some())
+                }
+                YamlNodeKind::Mapping(pairs) => pairs
+                    .iter()
+                    .any(|(_, value)| value.comments().inline.is_some()),
+                _ => panic!("expected a collection: {source}"),
+            };
+            assert!(!entries_commented, "{source}");
+        }
+    }
+
+    #[test]
+    fn comment_inside_a_flow_collection_stays_with_its_entry() {
+        // The pair has no brackets of its own, so the comment is its value's,
+        // even where the pair opens or ends with the bracket of its key or
+        // value.
+        for source in [
+            "k: [a: 1 # note\n  ]\n",
+            "k: [{a: 1}: 1 # note\n  ]\n",
+            "k: [a: [1] # note\n  ]\n",
+        ] {
+            let r = root(source);
+            let YamlNodeKind::Sequence(items) = &get(&r, "k").kind else {
+                panic!("expected a sequence: {source}");
+            };
+            let YamlNodeKind::Mapping(pairs) = &items[0].kind else {
+                panic!("expected a pair: {source}");
+            };
+            assert_eq!(pairs[0].1.comments().inline, Some("note"), "{source}");
+        }
     }
 
     #[test]
@@ -3861,11 +3962,15 @@ emits "\u{feff}x:\n  é: 1\n  [a]: b\n""#,
 
     #[test]
     fn a_comment_the_split_cannot_place_leaves_no_document_texts() {
-        // The comment after the bracket shares the first document's last
-        // line, but the tree gives it to the second document. No split can
-        // hold it once, so neither document keeps a text.
-        let nodes = compose("a: [\n  1\n  ] # c\n---\nb: 1\n").unwrap();
+        // The comment above the bracket trails no item, so the tree gives it,
+        // and the one after the bracket, to the second document. No split can
+        // hold them once, so neither document keeps a text.
+        let nodes = compose("a: [\n  1\n  # in\n  ] # c\n---\nb: 1\n").unwrap();
         assert!(nodes.iter().all(|node| node.document_text().is_none()));
+
+        // On its own, the one after the bracket is the first document's.
+        let nodes = compose("a: [\n  1\n  ] # c\n---\nb: 1\n").unwrap();
+        assert!(nodes.iter().all(|node| node.document_text().is_some()));
     }
 
     #[test]

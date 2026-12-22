@@ -75,29 +75,40 @@ fn open_inside(path: &Path, base: &Path) -> Result<File, ReadError> {
 /// a named pipe. Reading a regular file is not affected.
 ///
 /// Opening one is, while another process holds a lease on it, as some file
-/// servers do: an open that may not wait fails there. The lease ends within a
-/// time the system bounds, so a path that is a regular file is then opened
-/// again the plain way, which waits for it.
+/// servers do: an open that may not wait fails there, and tells the holder to
+/// give the lease up. So the open is tried again for a while. It never turns
+/// into an open that waits: the file could be a named pipe by then.
 #[cfg(unix)]
 fn open_without_waiting(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path);
+    let started = std::time::Instant::now();
+    loop {
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path);
 
-    match opened {
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            if std::fs::metadata(path)?.is_file() {
-                File::open(path)
-            } else {
-                Err(error)
+        match opened {
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && started.elapsed() < LEASE_PATIENCE =>
+            {
+                std::thread::sleep(LEASE_RETRY_PAUSE);
             }
+            opened => return opened,
         }
-        opened => opened,
     }
 }
+
+/// How long an open waits for the holder of a lease to give it up, and how
+/// long it rests between two tries. A file server answers within
+/// milliseconds; the load holds the interpreter lock meanwhile, so this is
+/// kept short.
+#[cfg(unix)]
+const LEASE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(unix)]
+const LEASE_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// See the Unix version. Elsewhere no file in a directory waits when opened.
 #[cfg(not(unix))]

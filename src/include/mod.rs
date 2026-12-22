@@ -795,22 +795,8 @@ impl IncludeResolver {
             chain.truncate(depth);
             chain.push(current.clone());
 
-            // The files found are charged when they are read. Until then they
-            // count here, or a walk could collect them without end.
             self.listed_directories += 1;
-            let charged = self.expansions + self.listed_directories + out.len();
-            if charged > MAX_INCLUDE_EXPANSIONS {
-                return Err(IncludeError {
-                    kind: IncludeErrorKind::Depth,
-                    message: format!(
-                        "include expansion exceeded the maximum of {MAX_INCLUDE_EXPANSIONS} \
-                         files and directories (symlinked directories that lead to each other?)"
-                    ),
-                    path: current,
-                    include_stack: stack.to_vec(),
-                    span: None,
-                });
-            }
+            self.check_walk_budget(out.len() + dirs.len(), &current, stack)?;
 
             // One more than is left, so that going over shows.
             let entries_left = MAX_INCLUDE_DIR_ENTRIES - self.listed_entries;
@@ -852,6 +838,9 @@ impl IncludeResolver {
 
                         if !chain.contains(&subdir) {
                             subdirs.push(subdir);
+
+                            let waiting = out.len() + dirs.len() + subdirs.len();
+                            self.check_walk_budget(waiting, &current, stack)?;
                         }
                     }
                     continue;
@@ -883,6 +872,9 @@ impl IncludeResolver {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 out.push((stem, confined));
+
+                let waiting = out.len() + dirs.len() + subdirs.len();
+                self.check_walk_budget(waiting, &current, stack)?;
             }
             // Push subdirectories in reverse so the `pop()` above visits them in
             // ascending (sorted) order, immediately after the current directory.
@@ -891,6 +883,35 @@ impl IncludeResolver {
             }
         }
         Ok(out)
+    }
+
+    /// Refuse a directory walk that has found more than the load may expand.
+    ///
+    /// A file is charged to `expansions` when it is read, and a directory to
+    /// `listed_directories` when it is listed. `waiting` are the files and
+    /// directories a walk has found and not come to yet. They count from the
+    /// moment they are found, or a walk could collect them without end before
+    /// either charge is made.
+    fn check_walk_budget(
+        &self,
+        waiting: usize,
+        directory: &Path,
+        stack: &[(PathBuf, u32)],
+    ) -> Result<(), IncludeError> {
+        if self.expansions + self.listed_directories + waiting <= MAX_INCLUDE_EXPANSIONS {
+            return Ok(());
+        }
+
+        Err(IncludeError {
+            kind: IncludeErrorKind::Depth,
+            message: format!(
+                "include expansion exceeded the maximum of {MAX_INCLUDE_EXPANSIONS} \
+                 files and directories (symlinked directories that lead to each other?)"
+            ),
+            path: directory.to_path_buf(),
+            include_stack: stack.to_vec(),
+            span: None,
+        })
     }
 
     fn resolve_include_dir_merge_named(

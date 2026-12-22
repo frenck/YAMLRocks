@@ -2197,6 +2197,21 @@ def test_directories_listed_add_up_over_the_whole_load(tmp_path):
     )
 
 
+def test_one_directory_with_more_files_than_a_load_may_read_is_refused(tmp_path):
+    """Files count when the walk finds them, so a huge directory is refused up front."""
+    (tmp_path / "t").mkdir()
+    for number in range(10_000):
+        (tmp_path / "t" / f"f{number}.yaml").touch()
+
+    # The directory itself and its files are one more than the limit.
+    refused = _load_in_time(tmp_path, "k: !include_dir_list t")
+
+    assert refused.startswith(
+        "YAMLRocksIncludeDepthError include expansion exceeded the maximum of 10000"
+        " files and directories"
+    )
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
 def test_directory_entries_looked_at_are_bounded(tmp_path):
     """Entries that are never read still count: listing them is the work."""
@@ -2220,7 +2235,7 @@ def test_include_of_a_leased_file_waits_for_the_lease(tmp_path):
     """A file another process holds a lease on is read once the lease is given up.
 
     File servers take such leases. An open that may not wait fails on one, so
-    the loader has to fall back to an open that does.
+    the loader has to try again until the holder has let go.
     """
     import fcntl
     import signal

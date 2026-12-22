@@ -1530,13 +1530,14 @@ impl RoundTripEmitter {
                         return;
                     }
                 }
+                let keeps_raw_breaks = keeps_raw_yaml_11_breaks(node);
                 match style {
                     ScalarStyle::Literal | ScalarStyle::Folded if self.flow_depth == 0 => {
-                        self.emit_block_scalar(node, value, *style, indent);
+                        self.emit_block_scalar(node, value, *style, indent, keeps_raw_breaks);
                     }
                     _ => {
                         let before_colon = self.key_before_colon == Some(node as *const YamlNode);
-                        self.emit_scalar(value, *style, before_colon);
+                        self.emit_scalar(value, *style, before_colon, keeps_raw_breaks);
                     }
                 }
             }
@@ -1623,7 +1624,19 @@ impl RoundTripEmitter {
     /// Write a scalar from its value in its own style. `before_colon` says the
     /// scalar is a key written right before its `:` (see
     /// [`plain_reads_back`]).
-    fn emit_scalar(&mut self, value: &str, style: ScalarStyle, before_colon: bool) {
+    ///
+    /// A YAML 1.1 line break (NEL, LS, PS) in the value is written escaped in
+    /// double quotes, as a new scalar always is, unless `keeps_raw_breaks` says
+    /// the source wrote it raw in this very style (see
+    /// [`keeps_raw_yaml_11_breaks`]). A scalar whose style the emitter changes
+    /// here is written anew, and so escapes them too.
+    fn emit_scalar(
+        &mut self,
+        value: &str,
+        style: ScalarStyle,
+        before_colon: bool,
+        keeps_raw_breaks: bool,
+    ) {
         match style {
             // A plain scalar whose first character is U+FEFF cannot be emitted
             // verbatim: if it lands at the start of the stream, the scanner
@@ -1673,13 +1686,24 @@ impl RoundTripEmitter {
             {
                 self.push_quoted(value);
             }
+            // PyYAML would read a YAML 1.1 line break as the end of the line,
+            // so only an escape inside double quotes holds one safely. The
+            // producers already quote such a value; this keeps the emitter from
+            // ever writing one raw that the source did not.
+            ScalarStyle::Plain
+                if !keeps_raw_breaks && crate::emit_util::contains_yaml_11_line_break(value) =>
+            {
+                self.push_quoted(value);
+            }
             ScalarStyle::Plain => self.buf.extend_from_slice(value.as_bytes()),
             // Single quotes cannot escape a line break either, so a value with
             // one takes double quotes for the same reason as a plain one above.
             ScalarStyle::SingleQuoted => {
-                self.push_styled_quotes(value, !value.contains(['\n', '\r']));
+                let single = !value.contains(['\n', '\r'])
+                    && (keeps_raw_breaks || !crate::emit_util::contains_yaml_11_line_break(value));
+                self.push_styled_quotes(value, single, keeps_raw_breaks);
             }
-            ScalarStyle::DoubleQuoted => self.push_styled_quotes(value, false),
+            ScalarStyle::DoubleQuoted => self.push_styled_quotes(value, false, keeps_raw_breaks),
             // Block context writes these through `emit_block_scalar`, so they
             // only get here inside a flow collection, where a block scalar is
             // invalid. The producers downgrade them before that (the represent
@@ -1699,16 +1723,23 @@ impl RoundTripEmitter {
         self.push_styled_quotes(
             value,
             self.dump.single_quotes && crate::emit_util::single_quotable(value, false),
+            false,
         );
     }
 
-    fn push_styled_quotes(&mut self, value: &str, single: bool) {
+    /// Write `value` in single quotes when `single`, else in double quotes,
+    /// where a YAML 1.1 line break stays raw only when `keeps_raw_breaks` (see
+    /// [`keeps_raw_yaml_11_breaks`]).
+    fn push_styled_quotes(&mut self, value: &str, single: bool, keeps_raw_breaks: bool) {
         if self.dump.width > 0 && !self.emitting_key {
             let indent = crate::emit_util::current_column(&self.buf).max(1);
             let (quote, body) = if single {
                 (b'\'', crate::emit_util::single_quoted_body(value))
             } else {
-                (b'"', crate::emit_util::double_quoted_body(value))
+                (
+                    b'"',
+                    crate::emit_util::escaped_double_quoted_body(value, !keeps_raw_breaks),
+                )
             };
             self.buf.push(quote);
             crate::emit_util::push_folded(&mut self.buf, &body, indent, self.dump.width);
@@ -1716,7 +1747,7 @@ impl RoundTripEmitter {
         } else if single {
             crate::emit_util::push_single_quoted(&mut self.buf, value);
         } else {
-            crate::emit_util::push_double_quoted(&mut self.buf, value);
+            crate::emit_util::push_escaped_double_quoted(&mut self.buf, value, !keeps_raw_breaks);
         }
     }
 
@@ -1743,8 +1774,9 @@ impl RoundTripEmitter {
     ///
     /// Both block styles hold the same strings, so a folded scalar stays
     /// folded and a literal one literal. A value neither can hold (a carriage
-    /// return, a control character) is double-quoted instead, as it would be
-    /// inside a flow collection.
+    /// return, a control character, or a YAML 1.1 line break the source did not
+    /// write raw, see `keeps_raw_breaks` on [`emit_scalar`](Self::emit_scalar))
+    /// is double-quoted instead, as it would be inside a flow collection.
     ///
     /// A trailing comment belongs on the header line (`key: | # note`). After
     /// the body it would sit on a line of its own, and for an empty body that
@@ -1755,9 +1787,15 @@ impl RoundTripEmitter {
         value: &str,
         style: ScalarStyle,
         body_indent: usize,
+        keeps_raw_breaks: bool,
     ) {
-        if !crate::emit_util::block_scalar_capable(value) {
-            self.push_styled_quotes(value, false);
+        let capable = if keeps_raw_breaks {
+            crate::emit_util::loaded_block_scalar_capable(value)
+        } else {
+            crate::emit_util::block_scalar_capable(value)
+        };
+        if !capable {
+            self.push_styled_quotes(value, false, keeps_raw_breaks);
             return;
         }
 
@@ -2049,7 +2087,7 @@ impl RoundTripEmitter {
         }
         self.buf.extend_from_slice(source.tag.as_bytes());
         self.buf.push(b' ');
-        self.emit_scalar(&source.target, source.target_style, false);
+        self.emit_scalar(&source.target, source.target_style, false, false);
     }
 
     fn write_indent(&mut self, indent: usize) {
@@ -2812,6 +2850,23 @@ fn is_empty_scalar(node: &YamlNode) -> bool {
         YamlNodeKind::Scalar(value, ScalarStyle::Plain) => value.is_empty(),
         _ => false,
     }
+}
+
+/// Whether the scalar `node` is still as loaded from a source that wrote a
+/// YAML 1.1 line break (NEL, LS, PS) in it raw, which its verbatim source
+/// shows (the composer keeps it for such a scalar). Rebuilt in its own style,
+/// it keeps that character raw, so an unedited document re-emits byte for
+/// byte; every other scalar, new or edited, has it escaped.
+///
+/// This is decided for the whole scalar: a double-quoted one that holds a raw
+/// LS next to an escaped `\L` writes both raw when it is rebuilt. Either way,
+/// it reads back as the same value.
+fn keeps_raw_yaml_11_breaks(node: &YamlNode) -> bool {
+    !node.modified
+        && node
+            .comments()
+            .raw
+            .is_some_and(crate::emit_util::contains_yaml_11_line_break)
 }
 
 /// Whether a plain scalar's content would be misread inside a flow collection.

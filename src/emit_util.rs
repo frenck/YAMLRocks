@@ -80,8 +80,9 @@ pub(crate) fn single_quotable(value: &str, double_quotes: bool) -> bool {
 }
 
 /// Whether single quotes can hold `value` at all: they cannot span a line break
-/// nor escape anything, so a `\n`/`\r`, a C0/DEL control, a C1 control, or a
-/// non-character rules them out. An apostrophe does *not*: single quotes
+/// nor escape anything, so a `\n`/`\r`, a C0/DEL control, a C1 control, a
+/// non-character, or a YAML 1.1 line break ([`is_yaml_11_line_break`]) rules
+/// them out. An apostrophe does *not*: single quotes
 /// represent it by doubling (`'it''s'`), which [`push_single_quoted`] applies.
 /// Callers that mirror PyYAML's tagged-scalar style use this directly, since
 /// PyYAML keeps single quotes for apostrophe-carrying values.
@@ -89,7 +90,7 @@ pub(crate) fn single_capable(value: &str) -> bool {
     !value.contains('\n')
         && !value.contains('\r')
         && !value.bytes().any(|b| b < 0x20 || b == 0x7f)
-        && !value.chars().any(is_non_printable)
+        && !value.chars().any(needs_escape)
 }
 
 /// Whether `c` falls outside YAML 1.2's `c-printable` set and so cannot appear
@@ -99,6 +100,7 @@ pub(crate) fn single_capable(value: &str) -> bool {
 /// emits a control character that `loads` would refuse: the C0 controls except
 /// tab, line feed, and carriage return; DEL; the C1 controls except NEL
 /// (`U+0085`, which is printable); and the non-characters `U+FFFE`/`U+FFFF`.
+/// The emitter escapes NEL all the same, see [`needs_escape`].
 pub(crate) fn is_non_printable(c: char) -> bool {
     match c as u32 {
         0x09 | 0x0a | 0x0d => false, // tab, LF, CR are allowed
@@ -108,6 +110,33 @@ pub(crate) fn is_non_printable(c: char) -> bool {
         0xfffe | 0xffff => true,     // the two non-characters
         _ => false,
     }
+}
+
+/// Whether `c` is one of the line breaks only YAML 1.1 knows: NEL (`U+0085`),
+/// LS (`U+2028`) or PS (`U+2029`). YAML 1.2, and so this library, reads them as
+/// ordinary characters, but PyYAML and libyaml break lines on them. Written
+/// raw, one would let a string turn into new structure for those readers
+/// (`"bob\u{2028}admin: true"` reads there as an `admin` key), so the emitter
+/// writes every new scalar holding one double-quoted, with the character
+/// escaped as `\N`, `\L` or `\P`.
+pub(crate) fn is_yaml_11_line_break(c: char) -> bool {
+    matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Whether `c` cannot be written raw in a new scalar and needs a double-quoted
+/// escape: a non-printable character ([`is_non_printable`]) or a YAML 1.1 line
+/// break ([`is_yaml_11_line_break`]). This decides every style choice for a
+/// new scalar: such a character rules out plain, single-quoted and block
+/// scalars alike.
+pub(crate) fn needs_escape(c: char) -> bool {
+    is_yaml_11_line_break(c) || is_non_printable(c)
+}
+
+/// Whether `value` holds a YAML 1.1 line break ([`is_yaml_11_line_break`]).
+/// All three are multi-byte in UTF-8, so a string without a byte at or above
+/// `0x80` is settled by a byte scan, without decoding.
+pub(crate) fn contains_yaml_11_line_break(value: &str) -> bool {
+    !value.is_ascii() && value.chars().any(is_yaml_11_line_break)
 }
 
 /// Whether a multi-line string can be emitted as a literal block scalar (`|`)
@@ -131,17 +160,36 @@ pub(crate) fn use_literal_block(value: &str) -> bool {
 }
 
 /// Whether a block scalar (`|` or `>`) can hold `value` so it reads back
-/// identically. Block content is raw text without escapes: a carriage return
-/// in it is a line break, which reading normalizes to `\n`, and a non-printable
-/// character is rejected outright. Every other string fits both block styles,
-/// given the indentation indicator and folding rules of [`push_block_scalar`].
+/// identically, in this library and in a YAML 1.1 reader. Block content is raw
+/// text without escapes: a carriage return in it is a line break, which reading
+/// normalizes to `\n`, a non-printable character is rejected outright, and a
+/// YAML 1.1 line break would be a line break to PyYAML. Every other string fits
+/// both block styles, given the indentation indicator and folding rules of
+/// [`push_block_scalar`].
 pub(crate) fn block_scalar_capable(value: &str) -> bool {
+    !value.chars().any(|c| c == '\r' || needs_escape(c))
+}
+
+/// Whether a block scalar can hold `value` as loaded from a source that
+/// already wrote it that way: like [`block_scalar_capable`], but a YAML 1.1
+/// line break the author wrote raw stays raw. The round-trip emitter uses this
+/// for a loaded scalar it rebuilds, so an unedited document keeps its bytes.
+pub(crate) fn loaded_block_scalar_capable(value: &str) -> bool {
     !value.chars().any(|c| c == '\r' || is_non_printable(c))
 }
 
 /// The body of a double-quoted scalar (no surrounding quotes), with the escapes
-/// YAML requires inside double quotes applied.
+/// YAML requires inside double quotes applied, and the YAML 1.1 line breaks
+/// escaped too (see [`is_yaml_11_line_break`]).
 pub(crate) fn double_quoted_body(value: &str) -> String {
+    escaped_double_quoted_body(value, true)
+}
+
+/// The body of a double-quoted scalar as [`double_quoted_body`] writes it,
+/// except that a YAML 1.1 line break stays raw when `escape_yaml_11_breaks` is
+/// off. Only the round-trip emitter turns it off, for a loaded scalar whose
+/// source held the character raw, so an unedited document keeps its bytes.
+pub(crate) fn escaped_double_quoted_body(value: &str, escape_yaml_11_breaks: bool) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -151,6 +199,11 @@ pub(crate) fn double_quoted_body(value: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\0' => out.push_str("\\0"),
+            // YAML's own escapes for the three line breaks, which PyYAML also
+            // writes and reads.
+            '\u{85}' if escape_yaml_11_breaks => out.push_str("\\N"),
+            '\u{2028}' if escape_yaml_11_breaks => out.push_str("\\L"),
+            '\u{2029}' if escape_yaml_11_breaks => out.push_str("\\P"),
             // Any other non-printable character must be escaped: emitting it raw
             // makes YAML a spec-compliant reader rejects. `\xNN` is the escape for
             // a code point below U+0100 (the C0/C1 controls and DEL); `\uNNNN`
@@ -296,10 +349,21 @@ pub(crate) fn push_single_quoted(buf: &mut Vec<u8>, value: &str) {
 }
 
 /// Append `value` to `buf` as a double-quoted YAML scalar, escaping the
-/// characters YAML requires inside double quotes.
+/// characters YAML requires inside double quotes (see [`double_quoted_body`]).
 pub(crate) fn push_double_quoted(buf: &mut Vec<u8>, value: &str) {
+    push_escaped_double_quoted(buf, value, true);
+}
+
+/// Append `value` to `buf` as a double-quoted YAML scalar, with the YAML 1.1
+/// line breaks escaped or kept raw per `escape_yaml_11_breaks` (see
+/// [`escaped_double_quoted_body`]).
+pub(crate) fn push_escaped_double_quoted(
+    buf: &mut Vec<u8>,
+    value: &str,
+    escape_yaml_11_breaks: bool,
+) {
     buf.push(b'"');
-    buf.extend_from_slice(double_quoted_body(value).as_bytes());
+    buf.extend_from_slice(escaped_double_quoted_body(value, escape_yaml_11_breaks).as_bytes());
     buf.push(b'"');
 }
 
@@ -363,8 +427,10 @@ pub(crate) fn push_folded(buf: &mut Vec<u8>, content: &str, cont_indent: usize, 
 #[cfg(test)]
 mod tests {
     use super::{
-        block_scalar_capable, canonical_float, push_block_scalar, push_canonical_float,
-        push_double_quoted, push_single_quoted,
+        block_scalar_capable, canonical_float, contains_yaml_11_line_break,
+        loaded_block_scalar_capable, needs_escape, push_block_scalar, push_canonical_float,
+        push_double_quoted, push_escaped_double_quoted, push_single_quoted, single_capable,
+        use_literal_block,
     };
 
     /// Write `value` as a mapping value's block scalar (parent at column 0,
@@ -464,7 +530,7 @@ mod tests {
 
     #[test]
     fn block_scalars_cannot_hold_carriage_returns_or_controls() {
-        assert!(block_scalar_capable("a\n\tb \u{85}\u{feff}"));
+        assert!(block_scalar_capable("a\n\tb \u{a0}\u{feff}"));
         assert!(!block_scalar_capable("a\rb"));
         assert!(!block_scalar_capable("a\u{1}b"));
         assert!(!block_scalar_capable("a\u{fffe}b"));
@@ -567,13 +633,66 @@ mod tests {
     }
 
     #[test]
-    fn printable_high_controls_pass_through_double_quoted() {
-        // NEL (`U+0085`) and NBSP (`U+00A0`) are printable in YAML 1.2, so they
-        // stay raw rather than being escaped; this pins that they are not swept up
-        // with the neighboring C1 controls.
+    fn nbsp_passes_through_double_quoted() {
+        // NBSP (`U+00A0`) is printable, so it stays raw rather than being swept
+        // up with the neighboring C1 controls.
         let mut buf = Vec::new();
-        push_double_quoted(&mut buf, "a\u{85}\u{a0}b");
-        assert_eq!(buf, "\"a\u{85}\u{a0}b\"".as_bytes());
+        push_double_quoted(&mut buf, "a\u{a0}b");
+        assert_eq!(buf, "\"a\u{a0}b\"".as_bytes());
+    }
+
+    #[test]
+    fn yaml_11_line_breaks_escape_in_double_quotes() {
+        // PyYAML breaks lines on NEL, LS and PS, so a new scalar spells them
+        // with YAML's own escapes rather than writing them raw.
+        let mut buf = Vec::new();
+        push_double_quoted(&mut buf, "\u{85}a\u{2028}b\u{2029}");
+        assert_eq!(buf, b"\"\\Na\\Lb\\P\"");
+    }
+
+    #[test]
+    fn loaded_double_quoted_body_can_keep_yaml_11_line_breaks() {
+        // A loaded scalar whose source held them raw keeps them raw, so an
+        // unedited document re-emits byte for byte; the other escapes still
+        // apply.
+        let mut buf = Vec::new();
+        push_escaped_double_quoted(&mut buf, "a\u{85}\u{2028}\u{2029}\nb", false);
+        assert_eq!(buf, "\"a\u{85}\u{2028}\u{2029}\\nb\"".as_bytes());
+    }
+
+    #[test]
+    fn yaml_11_line_breaks_rule_out_every_unescaped_style() {
+        for value in [
+            "a\u{85}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "\u{2028}",
+            "a\n\u{2029}\n",
+        ] {
+            assert!(!single_capable(value), "single {value:?}");
+            assert!(!block_scalar_capable(value), "block {value:?}");
+            assert!(!use_literal_block(value), "literal {value:?}");
+            assert!(contains_yaml_11_line_break(value), "contains {value:?}");
+            assert!(loaded_block_scalar_capable(value), "loaded block {value:?}");
+        }
+        assert!(!contains_yaml_11_line_break("plain ascii"));
+        assert!(!contains_yaml_11_line_break(
+            "h\u{e9}llo \u{a0} \u{2027}\u{202a}"
+        ));
+    }
+
+    #[test]
+    fn needs_escape_covers_non_printables_and_yaml_11_line_breaks() {
+        for c in [
+            '\u{85}', '\u{2028}', '\u{2029}', '\u{1}', '\u{7f}', '\u{80}', '\u{fffe}',
+        ] {
+            assert!(needs_escape(c), "{c:?}");
+        }
+        for c in [
+            'a', '\t', '\n', '\u{a0}', '\u{2027}', '\u{202a}', '\u{feff}',
+        ] {
+            assert!(!needs_escape(c), "{c:?}");
+        }
     }
 
     #[test]

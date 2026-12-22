@@ -875,12 +875,15 @@ pub(crate) fn needs_quoting(value: &str, schema: Schema) -> bool {
     // A control character unsafe in a plain scalar forces quoting (and, in the
     // quoted path, escaping): every C0 control (`\t`/`\n`/`\r` included, since a
     // raw break or tab corrupts a plain scalar), plus everything
-    // [`is_non_printable`] rejects, DEL, the C1 controls, and the non-characters.
-    // Checked over `chars` because the C1 controls and non-characters are
-    // multi-byte in UTF-8.
+    // [`needs_escape`] covers: DEL, the C1 controls, the non-characters, and
+    // the YAML 1.1 line breaks NEL/LS/PS, which PyYAML would read as the end of
+    // the line. Checked over `chars` because all but DEL are multi-byte in
+    // UTF-8.
+    //
+    // [`needs_escape`]: crate::emit_util::needs_escape
     if value
         .chars()
-        .any(|c| (c as u32) < 0x20 || crate::emit_util::is_non_printable(c))
+        .any(|c| (c as u32) < 0x20 || crate::emit_util::needs_escape(c))
     {
         return true;
     }
@@ -1101,7 +1104,7 @@ pub(crate) fn emittable_tag(tag: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{emittable_tag, encode, EmitOptions, NullStyle};
+    use super::{emittable_tag, encode, needs_quoting, EmitOptions, NullStyle};
     use crate::decode::Value;
     use crate::resolver::Schema;
 
@@ -1474,6 +1477,31 @@ mod tests {
             ..EmitOptions::default()
         };
         assert!(emit(&v, &single).contains("'yes'"));
+    }
+
+    #[test]
+    fn yaml_11_line_breaks_are_double_quoted_and_escaped() {
+        // PyYAML breaks lines on NEL, LS and PS, so a string holding one is
+        // double-quoted with the escape in every schema, key and value alike,
+        // even where single quotes are preferred.
+        for schema in [Schema::Yaml12, Schema::Yaml11, Schema::Yaml11PyYaml] {
+            for value in ["a\u{85}b", "\u{2028}a", "a\u{2029}"] {
+                assert!(needs_quoting(value, schema), "{value:?} {schema:?}");
+            }
+        }
+
+        let v = Value::Mapping(vec![
+            (s("k\u{2028}"), s("bob\u{2028}admin: true")),
+            (s("multi"), s("one\n\u{85}two\n")),
+        ]);
+        let expected = "\"k\\L\": \"bob\\Ladmin: true\"\nmulti: \"one\\n\\Ntwo\\n\"\n";
+        assert_eq!(emit(&v, &EmitOptions::default()), expected);
+        assert_eq!(reparse(expected), v);
+        let single = EmitOptions {
+            double_quotes: false,
+            ..EmitOptions::default()
+        };
+        assert_eq!(emit(&v, &single), expected);
     }
 
     #[test]

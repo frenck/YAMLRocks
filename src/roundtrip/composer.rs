@@ -1878,6 +1878,12 @@ impl<'input> ComposeState<'input> {
         // breaks once folded into its value, so keep its source too. The emitter
         // replays it where the layout around it still holds it; single-line
         // scalars rebuild exactly from their value and need no copy.
+        //
+        // One exception: a scalar that holds a YAML 1.1 line break (NEL, LS,
+        // PS) raw. The emitter escapes those in a scalar it writes anew, so
+        // keep the source to replay, and to tell it the author wrote them raw:
+        // an unedited scalar keeps its bytes (see `keeps_raw_yaml_11_breaks`
+        // in the emitter).
         if let YamlNodeKind::Scalar(
             _,
             ScalarStyle::Plain | ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted,
@@ -1886,7 +1892,10 @@ impl<'input> ComposeState<'input> {
             node.set_raw(
                 self.input
                     .get(start..source_end)
-                    .filter(|raw| raw.contains(['\n', '\r']))
+                    .filter(|raw| {
+                        raw.contains(['\n', '\r'])
+                            || crate::emit_util::contains_yaml_11_line_break(raw)
+                    })
                     .map(str::to_owned),
             );
         }

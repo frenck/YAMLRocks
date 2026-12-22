@@ -366,7 +366,8 @@ print(doc.to_yaml().decode())
 
 Where a block cannot stand, the string is double-quoted, as before: inside a
 flow collection (`[a, b]`), as a key, and for a text a block cannot hold as it
-is, like one that starts with a blank or holds a `\r` or a control character.
+is, like one that starts with a blank or holds a `\r`, a control character, or a
+NEL, LS, or PS (see [Unicode line separators](/guides/dumping/#unicode-line-separators)).
 An empty string is `""`. The node's `style` tells which one was written. To
 pick the style yourself, assign a
 [`YAMLRocksScalar`](/reference/api/#yamlrocksscalar) with one; a number or any

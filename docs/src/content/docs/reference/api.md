@@ -607,8 +607,8 @@ value: `__setitem__`, `append`, `insert`, `extend`, a new key, and the strings
 inside an assigned `dict` or `list`. Over a block scalar a `str` keeps the
 style: `|` stays `|`, and `>` stays `>` unless the text has a line break
 inside, which makes it `|`. Inside a flow collection, as a key, and for a text a block
-cannot hold as it is (a leading blank, a `\r`, a control character), it is
-double-quoted; an empty string is `""`. A
+cannot hold as it is (a leading blank, a `\r`, a control character, a NEL, LS,
+or PS), it is double-quoted; an empty string is `""`. A
 [`YAMLRocksScalar`](#yamlrocksscalar) with a style of its own keeps that style.
 See [a text over more lines](/guides/round-trip/#a-text-over-more-lines).
 

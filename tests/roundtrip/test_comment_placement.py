@@ -1244,3 +1244,46 @@ def test_edits_around_a_comment_that_ends_a_block(edit, expected: bytes) -> None
     doc = yamlrocks.loads(SERVICE, option=RT)
     edit(doc)
     assert reemit.emit_both_ways(doc) == expected
+
+
+def test_a_replaced_value_keeps_its_tag_below_the_introducer() -> None:
+    """A new value keeps the tag of the old one on the line it was written."""
+    doc = yamlrocks.loads(b"a: # n\n  !t 1\n", option=RT)
+    doc["a"] = 2
+    assert reemit.emit_both_ways(doc) == b"a: # n\n  !t 2\n"
+
+
+def test_a_comment_below_a_replaced_scalar_stays_with_the_next_entry() -> None:
+    """A block that replaces a scalar does not take the comment below it."""
+    doc = yamlrocks.loads(b"a: 1\n  # note\nb: 2\n", option=RT)
+    doc["a"] = {"x": 3}
+    doc.insert("z", 1, before="b")
+
+    output = doc.to_yaml()
+    assert output == b"a:\n  x: 3\nz: 1\n  # note\nb: 2\n"
+    assert yamlrocks.loads(output, option=RT).node["b"].comment_before == "note"
+
+
+def test_the_comment_that_ends_a_block_goes_with_its_anchored_key() -> None:
+    """An anchor in front of the key does not hide the comment that ends its value."""
+    doc = yamlrocks.loads(b"&anchor a:\n  b: 1\n  # foot\nc: 2\n", option=RT)
+    del doc["a"]
+    assert reemit.emit_both_ways(doc) == b"c: 2\n"
+
+
+def test_setting_the_comment_that_ends_a_block_leaves_the_one_further_in() -> None:
+    """Two blocks ending in the same words each keep their own comment."""
+    doc = yamlrocks.loads(
+        b"a:\n  b:\n    x: 1\n    # foot\n  # foot\nc: 2\n", option=RT
+    )
+    doc.node["a"].comment_after = "new"
+    assert reemit.emit_both_ways(doc) == (
+        b"a:\n  b:\n    x: 1\n    # foot\n  # new\nc: 2\n"
+    )
+
+
+def test_replacing_a_block_takes_the_comments_that_end_what_is_in_it() -> None:
+    """A comment that ended a block inside the old value goes with the old value."""
+    doc = yamlrocks.loads(b"a:\n  b:\n    x: 1\n    # inner\nz: 2\n", option=RT)
+    doc["a"] = {"q": 1}
+    assert reemit.emit_both_ways(doc) == b"a:\n  q: 1\nz: 2\n"

@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::ast::{
-    Comments, CommentsView, HeadComment, NodeStyle, NodeTag, RemovedEntry, ReplacedText,
-    SourcePlace, YamlNode, YamlNodeKind,
+    Comments, CommentsView, FootComment, HeadComment, NodeStyle, NodeTag, RemovedEntry,
+    ReplacedText, SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::emit::{self, local_modified, place_modified};
 use super::layout::Layout;
@@ -401,7 +401,7 @@ impl Splicer<'_> {
                 // Only the first entry looks ahead: for every removed one, the
                 // search would cost time quadratic in a run of them.
                 if before.is_none() && is_followed_by_added(&entries[position + 1..]) {
-                    lines.end = self.entry_end(entry)?;
+                    lines.end = self.entry_end(entry, column)?;
                 }
                 self.holds_only_comments_of(lines.clone(), entry)?;
                 self.skip(lines)?;
@@ -811,7 +811,7 @@ impl Splicer<'_> {
             {
                 return None;
             }
-            let at = self.entry_end(before)?;
+            let at = self.entry_end(before, column)?;
             // A new block scalar above can have taken the blank and comment
             // lines below it along: the new entry follows those.
             if self.copied > at {
@@ -1084,7 +1084,7 @@ impl Splicer<'_> {
         let source = self.source;
         let start = self.entry_start(entry, column)?;
         let line_start = start - blanks_before(source, start);
-        let end = self.entry_end(entry)?;
+        let end = self.entry_end(entry, column)?;
 
         let Some(before) = before else {
             return Some(line_start..end + blank_lines_at(source, end));
@@ -1101,7 +1101,7 @@ impl Splicer<'_> {
                 return None;
             }
         }
-        let gap_start = self.entry_end(before)?;
+        let gap_start = self.entry_end(before, column)?;
         let gap = source.get(gap_start..line_start)?;
         let only_comments = gap
             .split(['\n', '\r'])
@@ -1307,10 +1307,10 @@ impl Splicer<'_> {
 
     /// Where the lines of `entry` end: past the line break of its last line,
     /// and past the comment lines below that which end the block collection
-    /// it holds.
-    fn entry_end(&self, entry: Entry<'_>) -> Option<usize> {
+    /// it holds. `column` is that of the entries of the collection it is in.
+    fn entry_end(&self, entry: Entry<'_>, column: usize) -> Option<usize> {
         let end = self.entry_content_end(entry)?;
-        Some(end + self.foot_lines_below(entry, end))
+        Some(end + self.foot_lines_below(entry, end, column))
     }
 
     /// The length of the comment lines from `end` on, where the content of
@@ -1318,27 +1318,24 @@ impl Splicer<'_> {
     /// The composer reads those as comments that end that collection, or one
     /// that ends in it (see `claim_foot_comments`): they follow its last
     /// entry with no blank line in between, at its column or further in, and
-    /// further in than the entry's key.
-    fn foot_lines_below(&self, entry: Entry<'_>, end: usize) -> usize {
-        if !entry.node.is_filled_block_collection() {
+    /// further in than the entries around it, at `column`.
+    ///
+    /// A value that replaced another has no column to go by. It took over the
+    /// comments that ended the old one, which stand below it as the emitter
+    /// writes them, or it is not written here (see
+    /// [`foot_comments_stay`](Self::foot_comments_stay)).
+    fn foot_lines_below(&self, entry: Entry<'_>, end: usize, column: usize) -> usize {
+        let node = entry.node;
+        if matches!(node.source_place(), Some(SourcePlace::Replacing(_))) {
+            let own = below_foot_comments(node).count();
+            return indented_comment_lines(self.source, end, column, own);
+        }
+        if !node.is_filled_block_collection() {
             return 0;
         }
 
-        let past_key = entry.key.map_or(0, |key| key.span.column as usize + 1);
-        let column = past_key.max(entry.node.span.column as usize);
-        let source = self.source;
-        let mut at = end;
-        while at < source.len() {
-            let line = first_line(&source[at..]);
-            let indentation = blanks_at(source, at);
-            let comment = &line[indentation..];
-            let spaces_only = !line[..indentation].contains('\t');
-            if !(comment.starts_with('#') && spaces_only && indentation >= column) {
-                break;
-            }
-            at += line.len() + line_break_at(source, at + line.len()).len();
-        }
-        at - end
+        let floor = (column + 1).max(node.span.column as usize);
+        indented_comment_lines(self.source, end, floor, usize::MAX)
     }
 
     /// Where the content of `entry` ends: past the line break of its last
@@ -1672,10 +1669,23 @@ impl Splicer<'_> {
             node,
             removed: false,
         })?;
-        // Its own come first. Below them, in the middle of a document, are
+        // In the middle of a document, the comments that end the block its
+        // last entry holds come first, further in. Then its own, and then
         // the comments above the next entry.
         let mut lines = comment_lines_below(source, end);
         if !place_is_root(place) {
+            if let Some(inner) = last_block_entry(node) {
+                // Where an edit left that block is not known.
+                if inner.source_place().is_some() {
+                    return None;
+                }
+                let inner_column = inner.span.column as usize;
+                let deeper = lines
+                    .iter()
+                    .take_while(|(line, _)| blanks_at(source, line.start) >= inner_column)
+                    .count();
+                lines.drain(..deeper);
+            }
             lines.truncate(loaded.foot.len());
         }
         let lines_texts = lines.iter().map(|(_, text)| *text);
@@ -2428,34 +2438,19 @@ impl Splicer<'_> {
         line_end + line_break_at(self.source, line_end).len()
     }
 
-    /// Whether the comments below the old value, which the new one took over,
-    /// stand in the source where the emitter writes them below the new one.
-    /// They are not written here, the lines below a replaced value are left
-    /// as they are. A value laid out differently moves them: a list whose
-    /// dashes sit in another column, or a scalar, which has them at the
-    /// column of its entry.
+    /// Whether the comments that ended the old value stand in the source
+    /// where the emitter writes the ones the new value took over. They are not
+    /// written here: the lines below a replaced value are left as they are.
+    ///
+    /// The new value took over the old one's own. Those of a block further in
+    /// went with the old value, and a value laid out differently moves its own:
+    /// a list whose dashes sit in another column, or a scalar, which has them
+    /// at the column of its entry.
     fn foot_comments_stay(&self, node: &YamlNode, old: &OldValue, place: Place<'_>) -> bool {
-        let below = node
-            .comments()
-            .foot
-            .iter()
-            .filter(|comment| !comment.in_brackets)
-            .count();
-        if below == 0 {
+        let (Place::Value { column, .. } | Place::Item { column }) = place else {
             return true;
-        }
-
-        let layout = self.layout();
-        let text = match place {
-            Place::Root => return true,
-            Place::Value { column, .. } => {
-                emit::emit_mapping_value(node, self.null_style, layout, column)
-            }
-            Place::Item { column } => emit::emit_item(node, self.null_style, layout, column),
         };
-        let Ok(text) = std::str::from_utf8(&text) else {
-            return false;
-        };
+        let source = self.source;
 
         // A comment is in place by its column and its text: the source can
         // write it without the blank behind its `#`.
@@ -2464,13 +2459,33 @@ impl Splicer<'_> {
             let text = comment.strip_prefix('#')?.trim().to_owned();
             Some((line.len() - comment.len(), text))
         };
-        let written: Vec<&str> = text.lines().collect();
-        let written = &written[written.len().saturating_sub(below)..];
-        let mut in_source = self.source[self.line_after(old)..].lines();
-        written.iter().all(|line| {
-            let source = in_source.next().and_then(placed);
-            source.is_some() && source == placed(line)
-        })
+
+        let after = self.line_after(old);
+        let in_source = if old.form == OldForm::BlockCollection {
+            let line_start = source[..old.range.start]
+                .rfind(['\n', '\r'])
+                .map_or(0, |at| at + 1);
+            let floor = (column + 1).max(old.range.start - line_start);
+            &source[after..after + indented_comment_lines(source, after, floor, usize::MAX)]
+        } else {
+            ""
+        };
+        let in_source: Vec<_> = in_source.lines().map(placed).collect();
+
+        let own = below_foot_comments(node).count();
+        if own == 0 {
+            return in_source.is_empty();
+        }
+
+        let text = match place {
+            Place::Item { .. } => emit::emit_item(node, self.null_style, self.layout(), column),
+            _ => emit::emit_mapping_value(node, self.null_style, self.layout(), column),
+        };
+        let Ok(text) = std::str::from_utf8(&text) else {
+            return false;
+        };
+        let written: Vec<_> = text.lines().map(placed).collect();
+        written[written.len().saturating_sub(own)..] == in_source[..]
     }
 
     /// The column of the entry at `place`: its key's, its dash's, or 0.
@@ -3431,6 +3446,43 @@ fn comment_lines_above(source: &str, line_start: usize) -> Vec<(Range<usize>, &s
     }
     lines.reverse();
     lines
+}
+
+/// The comments below `node` that are not inside a flow collection's brackets.
+fn below_foot_comments(node: &YamlNode) -> impl Iterator<Item = &FootComment> {
+    node.comments()
+        .foot
+        .iter()
+        .filter(|comment| !comment.in_brackets)
+}
+
+/// The block collection that is the last entry of the block collection
+/// `node`, which the comments right below `node`'s content can end.
+fn last_block_entry(node: &YamlNode) -> Option<&YamlNode> {
+    let last = match &node.kind {
+        YamlNodeKind::Mapping(pairs) => &pairs.last()?.1,
+        YamlNodeKind::Sequence(items) => items.last()?,
+        _ => return None,
+    };
+    (node.style == NodeStyle::Block && last.is_filled_block_collection()).then_some(last)
+}
+
+/// The length of the lines from `start` on, at most `limit` of them, that
+/// hold only a comment indented by `floor` spaces or more.
+fn indented_comment_lines(source: &str, start: usize, floor: usize, limit: usize) -> usize {
+    let mut at = start;
+    let mut lines = 0;
+    while at < source.len() && lines < limit {
+        let line = first_line(&source[at..]);
+        let indentation = blanks_at(source, at);
+        let spaces_only = !line[..indentation].contains('\t');
+        if !(line[indentation..].starts_with('#') && spaces_only && indentation >= floor) {
+            break;
+        }
+        at += line.len() + line_break_at(source, at + line.len()).len();
+        lines += 1;
+    }
+    at - start
 }
 
 /// The lines from `offset` on that hold only a comment, up to the first

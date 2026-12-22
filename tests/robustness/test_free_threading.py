@@ -184,6 +184,31 @@ def test_assigning_a_dict_another_thread_resizes_into_a_document_succeeds():
     )
 
 
+def test_merging_a_dict_another_thread_resizes_only_raises_runtime_error():
+    """A `<<` source a tag handler returns, resized by other threads, merges or raises."""
+    _run_scenario(
+        """
+        shared = {f"key{n}": n for n in range(100)}
+
+        def read():
+            try:
+                return yamlrocks.loads(
+                    b"{a: 1, <<: !shared x}", tags={"!shared": lambda _: shared}
+                )
+            except RuntimeError as error:
+                # The source changed size mid-merge, which Python's own dict
+                # iterator refuses the same way.
+                assert "changed size" in str(error), error
+                return None
+
+        def check(result):
+            assert result is None or result["a"] == 1, result
+
+        read_while_resized(shared, read, value=lambda n: n, check=check)
+        """
+    )
+
+
 def test_a_shared_document_only_raises_ordinary_exceptions():
     """Threads reading and editing one round-trip document never see a panic."""
     _run_scenario(

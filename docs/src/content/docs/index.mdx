@@ -42,10 +42,11 @@ feedback. See [stability and roadmap](/stability-roadmap/) for the 1.0 contract.
 
 <CardGrid>
   <Card title="Fast" icon="rocket">
-    Parsing runs about 7 to 12 times faster than PyYAML's C loader, and dumping
-    about 24 to 27 times faster. Native `!include` resolution over hundreds of
-    files is about 3 times faster than a PyYAML constructor on the C loader, and
-    about 19 times faster than the same constructor on the pure-Python loader.
+    On the benchmark payloads, parsing runs about 7 to 12 times faster than
+    PyYAML's C loader, and dumping about 24 to 27 times faster. Native
+    `!include` resolution over hundreds of files is about 3 times faster than a
+    PyYAML constructor on the C loader, and about 19 times faster than the same
+    constructor on the pure-Python loader.
   </Card>
   <Card title="Correct" icon="approve-check">
     A custom YAML 1.2 scanner and parser that passes the complete official YAML
@@ -187,7 +188,10 @@ behind. Release-build benchmarks, showing how many times faster YAMLRocks is:
   </tbody>
 </table>
 
-The `!include` row is measured against a PyYAML `!include` constructor on the C
+The ranges cover the four headline payloads (small, medium, large, and deep);
+the [performance guide](/guides/performance/#on-real-files-and-harder-shapes)
+shows the shapes where the gap is narrower. Both ruamel.yaml columns are its
+`safe` mode: with `pure=True`, and on its C extension. The `!include` row is measured against a PyYAML `!include` constructor on the C
 loader (`CSafeLoader`). On the pure-Python `SafeLoader`, the same constructor is
 about 19x slower than YAMLRocks.
 

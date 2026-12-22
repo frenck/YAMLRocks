@@ -182,7 +182,8 @@ with open("out.yaml", "wb") as f:  # note "wb"
 
 The tables on this page and on the [comparison pages](/comparisons/) were
 measured in December 2026 on one machine: an AMD Ryzen 7 3700X running Linux,
-with Python 3.14.10 and YAMLRocks built from source in release mode. The other
+with Python 3.14.10 and YAMLRocks built from source in release mode at commit
+`86ed469`. The other
 libraries were PyYAML 6.0.5 (with `libyaml`), ruamel.yaml 0.19.1 with
 ruamel.yaml.clib 0.2.15, yamlium 0.3.1, ryaml 0.6.0, py-yaml12 0.2.1, yaml-rs
 0.1.6, fastyaml-rs 0.8.0, oyaml 1.0, and strictyaml 1.7.3.
@@ -208,14 +209,41 @@ just bench-corpus   # bench/corpus_bench.py: loads over the real-world corpus
 just charts         # bench/compare.py across the field, redrawn as the charts
 ```
 
+`just charts` builds the release extension itself. For the other two, build it
+first with `just develop`. The benchmark dependency groups do not install
+ruamel.yaml's C extension; add it with `uv pip install ruamel.yaml.clib` to get
+the ruamel.yaml (C) rows.
+
 `bench.py` measures each library in turn rather than alternating them, so on a
 busy machine its ratios drift; pin it to one core (`taskset -c 2`) and rerun if
 two runs disagree. `bench.py` reports ruamel.yaml both ways, pure Python and,
-when `ruamel.yaml.clib` is installed, with the C extension. `corpus_bench.py`
-compares loads against PyYAML's C loader; the corpus dump ratios and the
-per-file medians above came from a separate one-off run over the same corpus.
-Run the harness on the machine and Python build you care about; numbers from
+when `ruamel.yaml.clib` is installed, with the C extension. Run the harness on the machine and Python build you care about; numbers from
 someone else's machine are only a rough guide.
+
+### Measurements outside the harness
+
+A few figures in these docs came from one-off scripts that are not in the
+repository, so the recipes above do not reproduce them. They used the same
+machine, versions, and paired timing as the ratio tables:
+
+- **Corpus dumps and per-file medians.** `corpus_bench.py` only compares loads
+  against PyYAML's C loader. The dump ratio is `yamlrocks.dumps` against
+  `yaml.dump(..., Dumper=CSafeDumper)` over everything YAMLRocks loads from the
+  corpus. The per-file figures are from a seeded sample of 2,000 files, each
+  file timed with the two libraries taking turns.
+- **yaml-rs on the corpus.** `yamlrocks.loads` against `yaml_rs.loads` over the
+  22,713 corpus files both accept. The per-file median and the share of files
+  yaml-rs wins are from a seeded sample of 3,000 of them.
+- **ruamel.yaml round-trip.** `yamlrocks.loads(data, option=OPT_ROUND_TRIP)`
+  against `YAML(typ="rt").load` on the `bench.py` payloads.
+- **Annotated loads on Home Assistant configurations.**
+  `yamlrocks.loads(data, option=OPT_ANNOTATED)` against a PyYAML `CSafeLoader`
+  subclass whose mapping, sequence, and string constructors return `dict`,
+  `list`, and `str` subclasses carrying the file name and line number. Measured
+  over the 1,506 files under the corpus's `home-assistant` directory that both
+  accept; no includes or secrets were resolved.
+- **`bytes` against `str` input.** `yamlrocks.loads` on each `bench.py` payload
+  as `bytes` and as the decoded `str`.
 
 ## Free-threaded Python (nogil)
 

@@ -197,8 +197,9 @@ faster and stricter choice.
   release-build benchmarks. With ruamel's C extension (`ruamel.yaml.clib`), the
   gap is about 18 to 32 times for parsing and 74 to 86 times for serializing.
   ruamel's round-trip mode always runs as pure Python, and YAMLRocks's round-trip
-  load is about 112 to 133 times faster than it. See
-  [Performance](/guides/performance/).
+  load is about 112 to 133 times faster than it (a
+  [separate run](/guides/performance/#measurements-outside-the-harness), not
+  part of `bench.py`). See [Performance](/guides/performance/).
 - **Native includes.** Resolve and write back `!include` files directly, about 3
   times faster than a PyYAML `!include` constructor on the C loader and about 19
   times faster than one on the pure-Python loader

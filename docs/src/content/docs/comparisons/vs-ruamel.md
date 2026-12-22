@@ -45,7 +45,7 @@ pure-Python ruamel.yaml.
 
 Indicative figures from `python bench/bench.py` (release build), showing how many
 times **faster YAMLRocks is** than ruamel.yaml in `safe` mode, both pure Python
-(`pure=True`, or no `ruamel.yaml.clib` installed) and with the C extension. The
+(`pure=True`) and on its C extension (`ruamel.yaml.clib`). The
 [performance guide](/guides/performance/#how-these-numbers-were-measured) has the
 machine, versions, and method.
 
@@ -74,9 +74,8 @@ anchors, and formatting, with byte-for-byte output for unmodified documents.
 :::note[These are ratios]
 The numbers above are speed ratios, not wall-clock times. They depend on payload
 shape and hardware. Reproduce them with `python bench/bench.py`. The round-trip
-figure is the exception: `bench.py` does not measure round-trip mode, so it came
-from a separate one-off run of `yamlrocks.loads(..., option=OPT_ROUND_TRIP)`
-against `YAML(typ="rt").load` on the same payloads. The tables and
+figure is the exception: `bench.py` does not measure round-trip mode. It came
+from a [separate run](/guides/performance/#measurements-outside-the-harness). The tables and
 the chart are from December 2026, with ruamel.yaml 0.19.1. The chart comes from
 `python bench/compare.py`, which times the whole payload set in one call.
 :::

@@ -33,7 +33,8 @@ The Python YAML ecosystem has long forced a trade-off. YAMLRocks refuses it:
 | **YAMLRocks** |    ✓ (Rust)     |      ✓       |           ✓           |        ✓        |
 
 It is also fast. Release-build benchmarks (`python bench/bench.py`) show how
-many times faster YAMLRocks is:
+many times faster YAMLRocks is on its four headline payloads (small, medium,
+large, and deep):
 
 | Operation                                    | vs PyYAML (C loader) | vs ruamel.yaml (pure Python) | vs ruamel.yaml (C extension) |
 | -------------------------------------------- | -------------------: | ---------------------------: | ---------------------------: |
@@ -43,8 +44,10 @@ many times faster YAMLRocks is:
 
 The `!include` row compares against a PyYAML `!include` constructor built on the
 C loader (`CSafeLoader`). The same constructor on the pure-Python `SafeLoader` is
-about 19x slower than YAMLRocks. The ruamel.yaml (pure Python) column is what you
-get without `ruamel.yaml.clib`, and what its round-trip mode always uses.
+about 19x slower than YAMLRocks. Both ruamel.yaml columns are its `safe` mode:
+with `pure=True`, and on its C extension (`ruamel.yaml.clib`). The gap to PyYAML
+is narrower on some shapes: literal block scalars are the low point, at about
+4.4x for loads and 10x for dumps.
 
 Across the wider field of Python YAML libraries, on both reading and writing:
 

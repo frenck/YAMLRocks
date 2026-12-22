@@ -14,7 +14,8 @@ Contenders:
 * **ruamel.yaml (pure)** - ruamel.yaml in its ``safe`` mode, forced to its
   pure-Python parser and emitter with ``pure=True``.
 * **ruamel.yaml (C)** - the same ``safe`` mode on the optional C extension
-  (``ruamel.yaml.clib``), only shown when that extension is importable. Without
+  (``ruamel.yaml.clib`` or ``ruamel.yaml.clibz``), only shown when ruamel
+  picks it. Without
   ``pure=True``, ruamel picks the C extension silently whenever it is installed,
   so both are measured explicitly to keep the numbers independent of what
   happens to be installed.
@@ -64,15 +65,23 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     RuamelYAML = None
 
-try:
-    # The optional C extension ruamel.yaml uses for ``typ="safe"`` when present
-    # (shipped as ``ruamel.yaml.clib``). Probed separately so the C path is only
-    # reported when it is really there.
-    import _ruamel_yaml  # noqa: F401
 
-    _RUAMEL_HAS_C = RuamelYAML is not None
-except Exception:  # pragma: no cover - optional dependency
-    _RUAMEL_HAS_C = False
+def ruamel_has_c_extension(ruamel_yaml=RuamelYAML) -> bool:
+    """Whether ruamel.yaml's ``safe`` mode runs on a C extension here.
+
+    The extension ships under more than one name (``ruamel.yaml.clib``,
+    ``ruamel.yaml.clibz``), so ask ruamel which parser it picked instead of
+    probing for a module.
+    """
+    if ruamel_yaml is None:
+        return False
+
+    picked = ruamel_yaml(typ="safe").Parser
+    pure = ruamel_yaml(typ="safe", pure=True).Parser
+    return picked is not pure
+
+
+_RUAMEL_HAS_C = ruamel_has_c_extension()
 
 try:
     import yamlium
@@ -309,12 +318,18 @@ def run() -> str:
 
 
 def _measure(out, contenders, arg) -> dict:
-    """Time every contender on ``arg``, skipping one that cannot handle it."""
+    """Time every contender on ``arg``, skipping a rival that cannot handle it.
+
+    YAMLRocks is the baseline of every ratio, so its failure is not skipped.
+    """
     results = {}
     for label, fn in contenders:
         try:
             results[label] = _bench(lambda: fn(arg))
         except Exception as error:
+            if label == "YAMLRocks":
+                raise
+
             out(f"note: {label} failed on this payload ({type(error).__name__})")
 
     return results

@@ -31,7 +31,8 @@ includes**: load the config, edit one automation, and save only the changed
 file. That unlocks reliable UI-driven config editing. With source lines tracked
 (annotated mode), it loads 1,506 real Home Assistant configuration files about
 3.4 times faster than a PyYAML `CSafeLoader` subclass that records a line number
-on every node.
+on every node
+([how this was measured](/guides/performance/#measurements-outside-the-harness)).
 
 See the [includes guide](/guides/includes/) and
 [annotated mode](/guides/annotated/).

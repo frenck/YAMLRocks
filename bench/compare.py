@@ -180,14 +180,13 @@ def _contenders() -> list[Contender]:
         from ruamel.yaml import YAML as RuamelYAML
 
         # Without `pure=True`, `typ="safe"` silently switches to the C extension
-        # whenever `ruamel.yaml.clib` is installed, so the numbers would depend on
-        # the environment. Measure the pure-Python path explicitly, and the C
-        # extension as its own contender when it is importable.
+        # whenever one is installed, so the numbers would depend on the
+        # environment. Measure the pure-Python path explicitly, and the C
+        # extension as its own contender when ruamel picks it.
         out.append(_ruamel_contender(RuamelYAML, "ruamel.yaml (pure)", pure=True))
 
-        import _ruamel_yaml  # noqa: F401  # the C extension, from ruamel.yaml.clib
-
-        out.append(_ruamel_contender(RuamelYAML, "ruamel.yaml (C)", pure=False))
+        if bench.ruamel_has_c_extension(RuamelYAML):
+            out.append(_ruamel_contender(RuamelYAML, "ruamel.yaml (C)", pure=False))
     except Exception:
         pass
 
@@ -280,7 +279,9 @@ def measure() -> list[dict[str, Any]]:
         for contender in list(contenders):
             row = _measure_one(contender)
             if row is None:
+                # Skipped means skipped: drop the times of earlier passes too.
                 contenders.remove(contender)
+                best.pop(contender.label, None)
                 continue
 
             seen = best.setdefault(row["label"], row)

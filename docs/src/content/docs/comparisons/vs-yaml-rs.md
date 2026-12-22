@@ -72,8 +72,11 @@ the closest of the measured libraries, and YAMLRocks is ahead on both directions
 On real files the reading gap is smaller. Over the 22,713 files of the
 [real-world corpus](/verification/real-world-corpus/) that both libraries load,
 YAMLRocks is 1.27x faster in total (1.23x if you leave out the `bytes` to `str`
-decode yaml-rs needs, since it only accepts text). File by file, the median gap
-is 1.07x, and yaml-rs is the faster of the two on about 14% of the files.
+decode yaml-rs needs, since it only accepts text). File by file, in a sample of
+3,000 of those files, the median gap is 1.07x, and yaml-rs is the faster of the
+two on about 14% of the files. These corpus figures are from a
+[separate run](/guides/performance/#measurements-outside-the-harness);
+`bench/compare.py` does not reproduce them.
 
 The gap is smaller than against a pure-Python library, as you would expect from
 two native implementations. Speed is real, but it is not the reason to choose

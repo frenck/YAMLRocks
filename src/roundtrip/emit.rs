@@ -2887,7 +2887,15 @@ fn keeps_raw_yaml_11_breaks(node: &YamlNode) -> bool {
     };
 
     node.comments().raw.is_some_and(|raw| {
-        let written_raw = yaml_11_line_breaks_in(raw);
+        // The source of a block scalar starts at its indicator, and a comment
+        // on that header line is not part of the value: count the body only.
+        let body = match style {
+            ScalarStyle::Literal | ScalarStyle::Folded => {
+                raw.split_once(['\n', '\r']).map_or("", |(_, body)| body)
+            }
+            _ => raw,
+        };
+        let written_raw = yaml_11_line_breaks_in(body);
         written_raw > 0
             && written_raw == yaml_11_line_breaks_in(value)
             && written_style(raw) == *style
@@ -4019,5 +4027,22 @@ mod tests {
             std::str::from_utf8(&out).unwrap(),
             "a: !include leaf.yaml  # note\nb: 2\n"
         );
+    }
+
+    #[test]
+    fn a_block_scalar_keeps_raw_breaks_whatever_its_header_comment_holds() {
+        // The source of a block scalar starts at its indicator, header comment
+        // included. Only the body is the value, so only the body is counted.
+        for src in [
+            "k: |\n  a\u{2028}b\n",
+            "k: | # n\u{2028}ote\n  a\u{2028}b\n",
+            "k: > # \u{85}\u{2029}\n  a\u{85}b\n",
+        ] {
+            let nodes = crate::roundtrip::composer::compose(src).unwrap();
+            let YamlNodeKind::Mapping(pairs) = &nodes[0].kind else {
+                panic!("not a mapping: {src:?}");
+            };
+            assert!(super::keeps_raw_yaml_11_breaks(&pairs[0].1), "{src:?}");
+        }
     }
 }

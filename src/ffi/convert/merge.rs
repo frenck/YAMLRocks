@@ -21,6 +21,7 @@ use pyo3::types::dict::BoundDictIterator;
 use pyo3::types::list::BoundListIterator;
 use pyo3::types::{PyDict, PyList};
 
+use super::encode::with_dict_locked;
 use crate::merge_plan::{MergeSource, MergeTree, SourceOf};
 
 /// A mapping merged into the `dict` it becomes, which is all the storage the
@@ -49,11 +50,14 @@ impl<'py> MergeTree for DictTree<'py> {
 
         let value = match value.cast_into::<PyDict>() {
             Ok(dict) => {
+                // Locked, so the size is the one the iterator starts from.
+                let (size, entries) = with_dict_locked(&dict, || (dict.len(), dict.iter()));
+
                 return Ok(MergeSource::Mapping(DictEntries {
-                    size: dict.len(),
-                    entries: dict.iter(),
                     dict,
-                }))
+                    size,
+                    entries,
+                }));
             }
             Err(error) => error.into_inner(),
         };
@@ -72,19 +76,33 @@ impl<'py> MergeTree for DictTree<'py> {
     /// raises when the `dict` changed size, and at the number of entries it
     /// started with when it only changed its keys. A list needs no such care,
     /// as its iterator looks at the length it has left at every step.
+    ///
+    /// On a free-threaded build another thread can change the source too, at
+    /// any moment. The check and the step it guards therefore share the
+    /// `dict`'s critical section, so no change fits between them.
     fn next_entry(
         &mut self,
         source: &mut DictEntries<'py>,
     ) -> PyResult<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
-        if source.dict.len() != source.size {
-            return Err(PyRuntimeError::new_err(
-                "dictionary changed size during iteration",
-            ));
-        }
-        if source.entries.len() == 0 {
-            return Ok(None);
-        }
-        Ok(source.entries.next())
+        let DictEntries {
+            dict,
+            size,
+            entries,
+        } = source;
+
+        with_dict_locked(dict, || {
+            if dict.len() != *size {
+                return Err(PyRuntimeError::new_err(
+                    "dictionary changed size during iteration",
+                ));
+            }
+
+            if entries.len() == 0 {
+                return Ok(None);
+            }
+
+            Ok(entries.next())
+        })
     }
 
     fn put(&mut self, key: Bound<'py, PyAny>, value: Bound<'py, PyAny>) -> PyResult<()> {

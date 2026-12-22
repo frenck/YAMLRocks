@@ -724,3 +724,286 @@ def test_comment_behind_an_opening_bracket_stays_with_an_empty_collection(
     output = reemit.emit_from_tree(doc)
     assert output == expected
     assert reemit.data_of(output) == reemit.data_of(source)
+
+
+def _rebuilt(source: bytes) -> bytes:
+    """`source` rebuilt from its tree, checked to keep its data, its comments, and still."""
+    doc = yamlrocks.loads(source, option=RT)
+    assert doc.to_yaml() == source
+
+    output = reemit.emit_from_tree(doc)
+    assert reemit.data_of(output) == reemit.data_of(source)
+
+    comments = re.compile(rb"# ?(\w+)")
+    assert sorted(comments.findall(output)) == sorted(comments.findall(source))
+
+    again = reemit.emit_from_tree(yamlrocks.loads(output, option=RT))
+    assert again == output
+    return output
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"a: # n\n  1 # c\nz: 2\n", b"a: # n\n  # c\n  1\nz: 2\n", id="value"
+        ),
+        pytest.param(b"- # n\n  1 # c\n", b"- # n\n  # c\n  1\n", id="item"),
+        pytest.param(b"a: # n\n  'q' # c\n", b"a: # n\n  # c\n  'q'\n", id="quoted"),
+        pytest.param(b"a: # n\n  !t 1 # c\n", b"a: !t # n\n  # c\n  1\n", id="tagged"),
+        pytest.param(b"a: # n\n  [1] # c\n", b"a: # n\n  # c\n  [1]\n", id="flow"),
+        pytest.param(
+            b"k: &x 1\na: # n\n  *x # c\n",
+            b"k: &x 1\na: # n\n  # c\n  *x\n",
+            id="alias",
+        ),
+        pytest.param(
+            b"a: # n\n  # m\n  1 # c\n",
+            b"a: # n\n  # m\n  # c\n  1\n",
+            id="comment-line-in-between",
+        ),
+        pytest.param(
+            b"a: # n\n  x\n  y # c\nz: 2\n",
+            b"a: # n\n  # c\n  x\n  y\nz: 2\n",
+            id="multi-line",
+        ),
+        pytest.param(b"a: # n\n  | # c\n  text\n", None, id="block-scalar"),
+    ],
+)
+def test_comments_on_the_introducer_and_behind_the_value_are_kept(
+    source: bytes, expected: bytes | None
+) -> None:
+    """The second comment goes on a line below the introducer, whatever the value is."""
+    assert _rebuilt(source) == (expected or source)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"a: [1,\n  # note\n  ]\nb: 2\n",
+            b"a: [\n    1,\n    # note\n  ]\nb: 2\n",
+            id="sequence",
+        ),
+        pytest.param(
+            b"a: [1\n  # note\n  ]\nb: 2\n",
+            b"a: [\n    1,\n    # note\n  ]\nb: 2\n",
+            id="no-comma",
+        ),
+        pytest.param(
+            b"a: [1,\n  # note\n  ] # c\nb: 2\n",
+            b"a: [\n    1,\n    # note\n  ] # c\nb: 2\n",
+            id="closing-bracket-commented-too",
+        ),
+        pytest.param(
+            b"a: {x: 1,\n  # note\n  }\nb: 2\n",
+            b"a: {\n    x: 1,\n    # note\n  }\nb: 2\n",
+            id="mapping",
+        ),
+        pytest.param(
+            b"a: {x: ,\n  # note\n  }\nb: 2\n",
+            b"a: {\n    x: ,\n    # note\n  }\nb: 2\n",
+            id="empty-value",
+        ),
+        pytest.param(
+            b"a: [\n  # only\n  ]\nb: 2\n",
+            b"a: [\n    # only\n  ]\nb: 2\n",
+            id="empty-collection",
+        ),
+        pytest.param(
+            b"a: [1,\n  # one\n  2,\n  # two\n  # three\n  ]\nb: 2\n",
+            b"a: [\n    1,\n    # one\n    2,\n    # two\n    # three\n  ]\nb: 2\n",
+            id="between-entries-too",
+        ),
+        pytest.param(
+            b"a: [[1,\n  # in\n  ], 2\n  # out\n  ]\nb: 2\n",
+            b"a: [\n    [\n      1,\n      # in\n    ],\n    2,\n    # out\n  ]\nb: 2\n",
+            id="nested",
+        ),
+        pytest.param(
+            b"- [1,\n  # note\n  ] # c\n- 2\n",
+            b"- [\n    1,\n    # note\n  ] # c\n- 2\n",
+            id="item",
+        ),
+        pytest.param(
+            b"? [1,\n  # note\n  ]\n: 2\n",
+            b"? [\n    1,\n    # note\n  ]\n: 2\n",
+            id="explicit-key",
+        ),
+        pytest.param(
+            b"a: # n\n  [ # o\n  # note\n  ] # c\nb: 2\n",
+            b"a: # n\n  # o\n  # c\n  [\n    # note\n  ]\nb: 2\n",
+            id="every-place",
+        ),
+        pytest.param(
+            b"a: [1,\n  # note\n  ]\n---\nb: 2\n",
+            b"a: [\n    1,\n    # note\n  ]\n---\nb: 2\n",
+            id="multi-document",
+        ),
+        pytest.param(
+            b"[1,\n  # note\n]\n---\n# lead\n{x: 1\n  # in\n}\n# after\n",
+            b"[\n    1,\n    # note\n  ]\n---\n# lead\n{\n    x: 1,\n    # in\n  }\n# after\n",
+            id="multi-document-roots",
+        ),
+    ],
+)
+def test_comment_above_a_closing_bracket_stays_inside(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment on its own line above a closing bracket never leaves the collection."""
+    assert _rebuilt(source) == expected
+
+
+def test_comment_above_a_closing_bracket_is_the_collection_s_comment_after() -> None:
+    """The collection reports it, and neither its last entry nor what follows does."""
+    doc = yamlrocks.loads(b"a: [1,\n  # note\n  ] # c\nb: 2\n", option=RT)
+
+    assert doc.node["a"].comment_after == "note"
+    assert doc.node["a"].comment == "c"
+    assert doc.node["a"][0].comment_after is None
+    assert doc.node["b"].comment_before is None
+    assert doc.to_tree().value[0][1].comment_after == "note"
+
+
+def test_editing_the_next_document_keeps_a_comment_above_a_closing_bracket() -> None:
+    """A document keeps its own text when another in the stream is edited."""
+    source = b"a: [1,\n  # note\n  ] # c\n---\nb: 2\nd: 1\n"
+    docs = yamlrocks.loads(source, option=RT)
+    assert docs[1].node["b"].comment_before is None
+
+    docs[1]["b"] = [3]
+    assert docs.to_yaml().startswith(b"a: [1,\n  # note\n  ] # c\n---\nb:\n")
+
+
+def test_replacing_a_flow_collection_takes_the_comments_inside_it() -> None:
+    """A comment inside the brackets goes with the old value, the one behind stays."""
+    doc = yamlrocks.loads(b"a: [1,\n  # note\n  ] # c\nb: 2\n", option=RT)
+    doc["a"] = 5
+
+    assert doc.node["a"].comment_after is None
+    assert reemit.emit_both_ways(doc) == b"a: 5 # c\nb: 2\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"a: [1, 2 # two\n  ]\n", b"a: [\n    1,\n    2 # two\n  ]\n", id="last"
+        ),
+        pytest.param(
+            b"a: [1, 2, # two\n  3]\n",
+            b"a: [\n    1,\n    2, # two\n    3\n  ]\n",
+            id="behind-the-comma",
+        ),
+        pytest.param(
+            b"a: {x: 1, y: 2 # two\n  }\n",
+            b"a: {\n    x: 1,\n    y: 2 # two\n  }\n",
+            id="mapping",
+        ),
+        pytest.param(
+            b"a: [1, [2, 3] # in\n  ]\n",
+            b"a: [\n    1,\n    [2, 3] # in\n  ]\n",
+            id="nested",
+        ),
+        pytest.param(
+            b"a: [1, # one\n  2, 3 # three\n  ]\n",
+            b"a: [\n    1, # one\n    2,\n    3 # three\n  ]\n",
+            id="two-lines",
+        ),
+        pytest.param(
+            b"- [1, 'b, c' # two\n  ] # c\n",
+            b"- [\n    1,\n    'b, c' # two\n  ] # c\n",
+            id="item-with-closing-bracket-commented",
+        ),
+        pytest.param(
+            b"a: [x: 1, y # two\n  ]\n",
+            b"a: [\n    {x: 1},\n    y # two\n  ]\n",
+            id="behind-a-single-pair",
+        ),
+        pytest.param(
+            b"a: ['x\n  y' # one\n  , 2]\n",
+            b"a: [\n    'x\n  y', # one\n    2\n  ]\n",
+            id="multi-line-scalar",
+        ),
+    ],
+)
+def test_comment_behind_the_last_entry_on_a_line_is_that_entry_s(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment belongs to the flow entry it directly follows, past at most a comma."""
+    assert _rebuilt(source) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"a: [\n  1, # one\n  2\n  ]\n",
+            b"a: [\n    1, # one\n    2\n  ]\n",
+            id="behind-a-comma",
+        ),
+        pytest.param(
+            b"a: [\n  'q', # one\n  \"d\" # two\n  ]\n",
+            b"a: [\n    'q', # one\n    \"d\" # two\n  ]\n",
+            id="quoted",
+        ),
+        pytest.param(
+            b"a: {\n  x: 1,   # one\n  y: 'q'  # two\n  }\n",
+            b"a: {\n    x: 1,   # one\n    y: 'q'  # two\n  }\n",
+            id="padded-mapping",
+        ),
+        pytest.param(b"a: 'q'   # c\n", None, id="quoted-block-value"),
+        pytest.param(b'- "a\\nb"  # c\n', None, id="escaped-block-item"),
+        pytest.param(b"- &x 1\n- *x   # c\n", None, id="alias"),
+        pytest.param(b"a: 'x\n  y'  # c\nz: 1\n", None, id="multi-line-scalar"),
+        pytest.param(b'a: "x\\ny"\n\nz: 1\n', None, id="blank-line-below-an-escape"),
+    ],
+)
+def test_padding_in_front_of_a_comment_is_stable(
+    source: bytes, expected: bytes | None
+) -> None:
+    """The blanks in front of a `#` are written as they were, rebuild after rebuild."""
+    assert _rebuilt(source) == (expected or source)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"{[a,\n  # c\n  ]: v}\n",
+            b"{\n    ? [\n      a,\n      # c\n    ]: v\n  }\n",
+            id="above-the-bracket",
+        ),
+        pytest.param(
+            b"{[a, # c\n  b]: v}\n",
+            b"{? [\n    a, # c\n    b\n  ]: v}\n",
+            id="on-an-item",
+        ),
+        pytest.param(
+            b"{{x: 1, # c\n  y: 2}: v}\n",
+            b"{? {\n    x: 1, # c\n    y: 2\n  }: v}\n",
+            id="mapping-key",
+        ),
+    ],
+)
+def test_a_flow_key_holding_comments_is_written_explicit(
+    source: bytes, expected: bytes
+) -> None:
+    """Comments spread a flow collection key over lines, so it gets a `?`."""
+    assert _rebuilt(source) == expected
+
+    # PyYAML takes an implicit key on one line only, and reads this one.
+    yaml.compose(expected)
+
+
+def test_setting_a_value_takes_the_comment_above_a_closing_bracket() -> None:
+    """A comment inside the old brackets goes with the old value; set it again to keep it."""
+    doc = yamlrocks.loads(b"a: [1,\n  # note\n  ] # c\nb: 2\n", option=RT)
+    node = doc.node["a"]
+    note = node.comment_after
+    node.value = [9]
+    assert doc.to_yaml() == b"a: # c\n- 9\nb: 2\n"
+
+    doc.node["a"].comment_after = note
+    assert doc.node["a"].comment_after == "note"
+    assert yamlrocks.loads(doc.to_yaml()) == {"a": [9], "b": 2}

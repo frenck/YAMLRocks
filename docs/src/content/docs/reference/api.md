@@ -822,7 +822,7 @@ afterwards.
 | `value`          | A scalar's resolved Python value, a tuple of child nodes, a tuple of `(key, value)` node pairs, or an alias's anchor name.                                                    |
 | `comment`        | Inline comment trailing the value, bare of `#`, or `None`.                                                                                                                    |
 | `comment_before` | Standalone comment line(s) above the node, or `None`. For a mapping value, the comment above its key.                                                                         |
-| `comment_after`  | Trailing comment block after a block collection or the document root, or `None`.                                                                                              |
+| `comment_after`  | Trailing comment block of a collection (above a flow one's bracket) or the root, or `None`.                                                                                   |
 | `style`          | `plain`, `single`, `double`, `literal`, `folded`, `block`, `flow`, `alias`, or `null`.                                                                                        |
 | `anchor`         | Anchor name (`&name`), or `None`.                                                                                                                                             |
 | `tag`            | Explicit tag (`!!str`, `!custom`), or `None`.                                                                                                                                 |
@@ -939,9 +939,9 @@ comments land where they would after loading and editing a document:
   a line break raises `ValueError`.
 - `comment_before` is the comment above the node. For a mapping value it
   renders above the key. It can span several lines.
-- `comment_after` is the comment block after a block mapping or sequence, or
-  at the end of the document for the root. Anywhere else there is no place to
-  render it, so it raises `ValueError`.
+- `comment_after` is the comment block after a block mapping or sequence, above
+  the closing bracket of a flow one, or at the end of the document for the root.
+  Anywhere else there is no place to render it, so it raises `ValueError`.
 - A mapping key must stay on one line, so a key accepts only `comment_before`.
 - Inside a flow collection, comments put each entry on its own line.
 

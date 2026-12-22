@@ -778,12 +778,15 @@ def test_deleting_entries_below_a_block_text(
         assert yamlrocks.loads(output) == expected, output
 
 
-def test_deleting_a_replaced_value_keeps_the_comments_of_others() -> None:
-    """A comment in the text it replaced can belong to the entry below."""
-    doc = edits.load(b"a: [x\n    y # keep\n  ]\nb: 2\n")
+@pytest.mark.parametrize("comment", [b"    y # gone\n", b"    y\n    # gone\n"])
+def test_deleting_a_replaced_value_takes_the_comments_in_its_text(
+    comment: bytes,
+) -> None:
+    """A comment in the text it replaced belongs to that text, not to the entry below."""
+    doc = edits.load(b"a: [x\n" + comment + b"  ]\nb: 2\n")
     doc["a"] = 1
     del doc["a"]
-    assert doc.to_yaml() == reemit.emit_from_tree(doc) == b"# keep\nb: 2\n"
+    assert doc.to_yaml() == reemit.emit_from_tree(doc) == b"b: 2\n"
 
 
 def test_deleting_and_replacing() -> None:

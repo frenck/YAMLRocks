@@ -6,7 +6,8 @@ use pyo3::types::PyTuple;
 use super::anchors::{build_anchor_map, AnchorMap};
 use super::ast::{YamlNode, YamlNodeKind};
 use super::document::{
-    head_comment_text, head_scope_of_first_key, head_scope_of_item, node_style_name, HeadScope,
+    head_comment_text, head_scope_of_first_key, head_scope_of_item, join_foot_comments,
+    node_style_name, HeadScope,
 };
 use super::emit::written_comments;
 use super::read::node_to_python_with;
@@ -151,8 +152,7 @@ impl Walk<'_, '_> {
                     anchor: node.anchor().map(str::to_owned),
                     comment: written_comments(node).inline.map(str::to_owned),
                     comment_before,
-                    comment_after: (!written_comments(node).foot.is_empty())
-                        .then(|| written_comments(node).foot.join("\n")),
+                    comment_after: join_foot_comments(written_comments(node).foot),
                     is_merge_key: if is_key {
                         is_ast_merge_key(node, &self.anchors)
                     } else {

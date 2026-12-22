@@ -794,15 +794,19 @@ print(doc.to_yaml().decode())
 
 `comment_after` is the counterpart to `comment_before`: it writes a trailing
 comment block after a node. On a block mapping or sequence it lands at the
-collection's own indent, after its last entry; on the document root it becomes a
-comment at the end of the file. Set it to `None` to remove the block. It applies
-only to block collections and the root: a scalar or a flow collection has nowhere
-to place a foot, so setting one there raises `ValueError` instead of silently
-dropping it.
+collection's own indent, after its last entry; on a flow collection it lands
+above the closing bracket, which spreads the collection over several lines; on
+the document root it becomes a comment at the end of the file. Set it to `None`
+to remove the block. It applies only to collections and the root: a scalar has
+nowhere to place a foot, so setting one there raises `ValueError` instead of
+silently dropping it.
 
 Setting `value` keeps the node's comments, anchor, and tag, so editing a value
 never silently drops the comment beside it. Set `comment` or `comment_before` to
-`None` to remove a comment entirely.
+`None` to remove a comment entirely. The one exception is what sits inside the
+brackets of a flow collection: the comments on its entries and the
+`comment_after` above its closing bracket are part of the old value, and go with
+it. Read `comment_after` first and set it on the new value to carry it over.
 
 :::note[Where "before" comments live]
 For a mapping pair, the comment _above_ the line belongs to the key, and

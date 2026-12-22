@@ -26,11 +26,10 @@ pub struct YamlNode {
     /// which line/column alone cannot do.
     pub end_offset: usize,
     /// The exact 0-based source position just past this node's last character,
-    /// derived from [`end_offset`](Self::end_offset) against the source. Unlike
-    /// the comment walk's approximate end, this is exact for quoted and escaped
-    /// scalars (it lands past the closing quote, not at the unescaped value's
-    /// length). The composer fills it in; synthetic (edited) nodes keep the
-    /// `span` start as a default.
+    /// derived from [`end_offset`](Self::end_offset) against the source. Exact
+    /// for quoted and escaped scalars too: it lands past the closing quote, not
+    /// at the unescaped value's length. The composer fills it in; synthetic
+    /// (edited) nodes keep the `span` start as a default.
     pub end_line: u32,
     /// The exact 0-based source column just past this node's last character. See
     /// [`end_line`](Self::end_line).
@@ -108,8 +107,9 @@ struct NodeExtras {
     inline_spaces: u32,
     /// The verbatim source of a scalar whose layout its value cannot rebuild.
     raw: Option<Box<str>>,
-    /// Comments after a blank line following this node.
-    foot_comments: Vec<String>,
+    /// Comments on their own line(s) that end this node. See
+    /// [`Comments::foot`].
+    foot_comments: Vec<FootComment>,
     source: Option<Box<IncludeSource>>,
     directives: Box<[String]>,
     empty_documents: Option<Box<EmptyDocuments>>,
@@ -441,12 +441,12 @@ impl YamlNode {
     }
 
     /// The comment lines below this node, to change in place.
-    pub fn foot_comments_mut(&mut self) -> &mut Vec<String> {
+    pub fn foot_comments_mut(&mut self) -> &mut Vec<FootComment> {
         &mut self.extras_mut().foot_comments
     }
 
     /// Take the comment lines below this node off it.
-    pub fn take_foot_comments(&mut self) -> Vec<String> {
+    pub fn take_foot_comments(&mut self) -> Vec<FootComment> {
         self.extras
             .as_mut()
             .map(|extras| std::mem::take(&mut extras.foot_comments))
@@ -454,7 +454,7 @@ impl YamlNode {
     }
 
     /// Replace the comment lines below this node.
-    pub fn set_foot_comments(&mut self, foot: Vec<String>) {
+    pub fn set_foot_comments(&mut self, foot: Vec<FootComment>) {
         if let Some(extras) = self.extras_for(!foot.is_empty()) {
             extras.foot_comments = foot;
         }
@@ -1323,8 +1323,9 @@ pub struct Comments {
     /// node is unmodified. `None` for every other node and for an edited
     /// (synthetic) scalar.
     pub raw: Option<String>,
-    /// Comments after a blank line following this node.
-    pub foot: Vec<String>,
+    /// Comments on their own line(s) that end this node: below the last entry
+    /// of a collection, or after the content of a document root.
+    pub foot: Vec<FootComment>,
     /// Whether this node was modified since loading (for diff-based emission).
     pub modified: bool,
 }
@@ -1359,6 +1360,38 @@ impl HeadComment {
     }
 }
 
+/// A standalone comment line that ends a node, and for a flow collection which
+/// side of its closing bracket it was written on.
+///
+/// Only a document root can have both: `[1` / `# in` / `]` / `# after`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FootComment {
+    /// The comment text, without the leading `#`.
+    pub text: Box<str>,
+    /// Whether it was written above the closing bracket of a flow collection,
+    /// so that it is part of that collection's text.
+    pub in_brackets: bool,
+}
+
+impl FootComment {
+    /// A comment below the node, the only place a node without brackets has.
+    pub fn below(text: impl Into<Box<str>>) -> Self {
+        Self {
+            text: text.into(),
+            in_brackets: false,
+        }
+    }
+
+    /// A comment between a flow collection's last entry and its closing
+    /// bracket.
+    pub fn in_brackets(text: impl Into<Box<str>>) -> Self {
+        Self {
+            text: text.into(),
+            in_brackets: true,
+        }
+    }
+}
+
 impl Comments {
     /// Take over the trivia of `replaced`, the node this one replaces in its
     /// mapping or sequence slot, so the edit changes the value's text and
@@ -1373,9 +1406,10 @@ impl Comments {
     ///   the introducer line (`key: # note`), and the gap between the `:` or `-`
     ///   and the value. None of these is part of the value's own text.
     /// - What describes the old value's own text is not: its verbatim source
-    ///   (`raw`), which would replay the old value, and the compact `- - 1`
-    ///   layout of an old nested sequence. The new value is laid out as any
-    ///   value added by an edit is.
+    ///   (`raw`), which would replay the old value, the compact `- - 1`
+    ///   layout of an old nested sequence, and the comments inside the brackets
+    ///   of an old flow collection. The new value is laid out as any value
+    ///   added by an edit is.
     /// - The modified flag is the caller's to set.
     pub fn adopt_position_from(&mut self, replaced: Comments) {
         let Comments {
@@ -1398,6 +1432,7 @@ impl Comments {
         self.inline_before_value = inline_before_value;
         self.value_pad = value_pad;
         self.foot = foot;
+        self.foot.retain(|comment| !comment.in_brackets);
     }
 
     /// A read view of these comments, the shape a node's own read as (see
@@ -1450,8 +1485,9 @@ pub struct CommentsView<'a> {
     /// The verbatim source of a scalar whose layout its value cannot rebuild.
     /// See [`Comments::raw`].
     pub raw: Option<&'a str>,
-    /// Comments after a blank line following the node.
-    pub foot: &'a [String],
+    /// Comments on their own line(s) that end the node. See
+    /// [`Comments::foot`].
+    pub foot: &'a [FootComment],
     /// Whether the node was modified since loading.
     pub modified: bool,
     /// Where the comment lines are stored: a node's extras, or a directive's
@@ -2133,8 +2169,8 @@ pub enum DirectoryChange {
 #[cfg(test)]
 mod tests {
     use super::{
-        Comments, HeadComment, NodeStyle, NodeTag, RemovedEntry, ReplacedText, SourcePlace,
-        YamlNode, YamlNodeKind,
+        Comments, FootComment, HeadComment, NodeStyle, NodeTag, RemovedEntry, ReplacedText,
+        SourcePlace, YamlNode, YamlNodeKind,
     };
     use crate::scanner::{ScalarStyle, Span};
 
@@ -2217,7 +2253,10 @@ mod tests {
             value_pad: 3,
             compact: true,
             raw: Some("|\n  old\n".to_owned()),
-            foot: vec!["after".to_owned()],
+            foot: vec![
+                FootComment::in_brackets("inside"),
+                FootComment::below("after"),
+            ],
             modified: false,
         };
         let mut replacement = Comments {
@@ -2234,9 +2273,10 @@ mod tests {
         assert_eq!(replacement.inline_spaces, 4);
         assert!(replacement.inline_before_value);
         assert_eq!(replacement.value_pad, 3);
-        assert_eq!(replacement.foot, ["after"]);
+        assert_eq!(replacement.foot, [FootComment::below("after")]);
 
-        // The old value's own text does not, and the replacement keeps its own.
+        // The old value's own text does not (a comment inside its brackets
+        // is part of that), and the replacement keeps its own.
         assert!(!replacement.compact);
         assert_eq!(replacement.raw.as_deref(), Some("new"));
         assert!(replacement.modified);

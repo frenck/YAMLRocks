@@ -288,7 +288,7 @@ struct Location<'n> {
     /// 1-based end position (just past the node's last character), mirroring
     /// PyYAML's `end_mark`, so consumers can report a full source span. Exact
     /// for quoted and escaped scalars (the composer derives it from the true
-    /// end byte offset), unlike the comment walk's approximate end.
+    /// end byte offset).
     end_line: u32,
     end_column: u32,
     /// 0-based source byte range. Exact (the scanner records each scalar's

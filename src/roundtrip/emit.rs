@@ -11,8 +11,8 @@ use std::path::PathBuf;
 
 use super::ast::{
     Comments, CommentsView, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout,
-    DocumentText, EmptyDocument, IncludeSource, IncludedDirectory, IncludedStream, MemberDocument,
-    NodeStyle, YamlNode, YamlNodeKind,
+    DocumentText, EmptyDocument, FootComment, IncludeSource, IncludedDirectory, IncludedStream,
+    MemberDocument, NodeStyle, YamlNode, YamlNodeKind,
 };
 use super::composer::ComposedStream;
 use super::layout::Layout;
@@ -915,9 +915,9 @@ impl RoundTripEmitter {
 
         let mut followed = written.to_owned();
         followed.push('#');
-        if !first_foot.is_empty() {
+        if !first_foot.text.is_empty() {
             followed.push(' ');
-            followed.push_str(first_foot);
+            followed.push_str(&first_foot.text);
         }
         followed.push('\n');
 
@@ -1545,8 +1545,12 @@ impl RoundTripEmitter {
                 self.buf.push(b'*');
                 self.buf.extend_from_slice(name.as_bytes());
             }
-            YamlNodeKind::Sequence(items) => self.emit_flow_sequence(items, indent),
-            YamlNodeKind::Mapping(pairs) => self.emit_flow_mapping(pairs, indent),
+            YamlNodeKind::Sequence(items) => {
+                self.emit_flow_sequence(items, node.comments().foot, indent);
+            }
+            YamlNodeKind::Mapping(pairs) => {
+                self.emit_flow_mapping(pairs, node.comments().foot, indent);
+            }
         }
     }
 
@@ -1835,9 +1839,9 @@ impl RoundTripEmitter {
         self.continuation_floor as i32 - 1
     }
 
-    fn emit_flow_sequence(&mut self, items: &[YamlNode], indent: usize) {
-        if items.iter().any(node_has_comments) {
-            self.emit_commented_flow_sequence(items, indent);
+    fn emit_flow_sequence(&mut self, items: &[YamlNode], foot: &[FootComment], indent: usize) {
+        if holds_closing_comment(foot) || items.iter().any(node_has_comments) {
+            self.emit_commented_flow_sequence(items, foot, indent);
             return;
         }
         self.buf.push(b'[');
@@ -1852,12 +1856,17 @@ impl RoundTripEmitter {
         self.buf.push(b']');
     }
 
-    fn emit_flow_mapping(&mut self, pairs: &[(YamlNode, YamlNode)], indent: usize) {
-        if pairs
-            .iter()
-            .any(|(key, value)| node_has_comments(key) || node_has_comments(value))
-        {
-            self.emit_commented_flow_mapping(pairs, indent);
+    fn emit_flow_mapping(
+        &mut self,
+        pairs: &[(YamlNode, YamlNode)],
+        foot: &[FootComment],
+        indent: usize,
+    ) {
+        let entry_has_comments = |(key, value): &(YamlNode, YamlNode)| {
+            node_has_comments(key) || node_has_comments(value)
+        };
+        if holds_closing_comment(foot) || pairs.iter().any(entry_has_comments) {
+            self.emit_commented_flow_mapping(pairs, foot, indent);
             return;
         }
         self.buf.push(b'{');
@@ -1903,24 +1912,33 @@ impl RoundTripEmitter {
     /// keeps it (`{? a: b}`); that also holds an empty key in place (`{? : b}`).
     ///
     /// A key too long to be implicit gets the `?` as well, which lifts the
-    /// length limit (`{? long-key: value}`).
+    /// length limit (`{? long-key: value}`). So does a flow collection key
+    /// that holds comments: those spread it over lines, and other parsers
+    /// take an implicit key on one line only.
     fn emit_flow_key(&mut self, key: &YamlNode, indent: usize) {
-        if key.explicit_key {
+        let explicit = key.explicit_key || flow_holds_comments(key);
+        if explicit {
             self.buf.extend_from_slice(b"? ");
         }
 
         let key_start = self.buf.len();
         self.emit_inline_key(key, indent);
-        if !key.explicit_key && self.key_too_long(key_start) {
+        if !explicit && self.key_too_long(key_start) {
             self.buf.splice(key_start..key_start, *b"? ");
         }
     }
 
-    /// A flow sequence whose items carry comments, one item per line so each
-    /// comment has a line to sit on (`[` / `  # above` / `  item, # note` / `]`).
-    /// Only head and inline comments reach here: a foot comment has no place
-    /// inside a flow collection and is rejected before emission.
-    fn emit_commented_flow_sequence(&mut self, items: &[YamlNode], indent: usize) {
+    /// A flow sequence that holds comments, one item per line so each comment
+    /// has a line to sit on (`[` / `  # above` / `  item, # note` / `  # below`
+    /// / `]`). `foot` is the sequence's own, of which only the comments above
+    /// its closing bracket are written here. They keep the `,` after the last
+    /// item, so an item added below them finds its separator in place.
+    fn emit_commented_flow_sequence(
+        &mut self,
+        items: &[YamlNode],
+        foot: &[FootComment],
+        indent: usize,
+    ) {
         self.buf.extend_from_slice(b"[\n");
         self.flow_depth += 1;
         let child_indent = indent + self.step();
@@ -1928,21 +1946,27 @@ impl RoundTripEmitter {
             self.emit_head(written_comments(item), child_indent);
             self.write_indent(child_indent);
             self.emit_flow_node(item, child_indent);
-            if index + 1 < items.len() {
+            if index + 1 < items.len() || holds_closing_comment(foot) {
                 self.buf.push(b',');
             }
             self.emit_inline_comment(written_comments(item));
             self.buf.push(b'\n');
         }
+        self.emit_closing_comments(foot, child_indent);
         self.flow_depth -= 1;
         self.write_indent(indent);
         self.buf.push(b']');
     }
 
-    /// A flow mapping whose entries carry comments, one entry per line. A key
-    /// never carries an inline or foot comment (it must stay on one line), so
-    /// only head comments above the entry and the value's inline comment render.
-    fn emit_commented_flow_mapping(&mut self, pairs: &[(YamlNode, YamlNode)], indent: usize) {
+    /// A flow mapping that holds comments, one entry per line, with those in
+    /// `foot` as for a sequence. A key never carries an inline comment, so only
+    /// head comments above the entry and the value's inline comment render.
+    fn emit_commented_flow_mapping(
+        &mut self,
+        pairs: &[(YamlNode, YamlNode)],
+        foot: &[FootComment],
+        indent: usize,
+    ) {
         self.buf.extend_from_slice(b"{\n");
         self.flow_depth += 1;
         let child_indent = indent + self.step();
@@ -1955,20 +1979,29 @@ impl RoundTripEmitter {
             // A last value left out writes nothing, so its comment's padding
             // follows the `:` directly (`a: # note`); otherwise a space
             // separates the `:` from the value or the `,` (`a: , # note`).
-            let last = index + 1 == pairs.len();
-            if !(last && value.source().is_none() && is_loaded_empty(value)) {
+            let ends_bare = index + 1 == pairs.len() && !holds_closing_comment(foot);
+            if !(ends_bare && value.source().is_none() && is_loaded_empty(value)) {
                 self.buf.push(b' ');
             }
             self.emit_flow_value(value, child_indent);
-            if !last {
+            if !ends_bare {
                 self.buf.push(b',');
             }
             self.emit_inline_comment(written_comments(value));
             self.buf.push(b'\n');
         }
+        self.emit_closing_comments(foot, child_indent);
         self.flow_depth -= 1;
         self.write_indent(indent);
         self.buf.push(b'}');
+    }
+
+    /// Emit the comments of `foot` that stand above a flow collection's closing
+    /// bracket, each on its own line at the entries' `indent`.
+    fn emit_closing_comments(&mut self, foot: &[FootComment], indent: usize) {
+        for comment in foot.iter().filter(|comment| comment.in_brackets) {
+            self.emit_comment_line(&comment.text, indent);
+        }
     }
 
     // -- Comments --
@@ -1979,9 +2012,11 @@ impl RoundTripEmitter {
         }
     }
 
+    /// Emit the comments below a node. The ones above a closing bracket are
+    /// written with the flow collection they are in.
     fn emit_foot(&mut self, comments: CommentsView<'_>, indent: usize) {
-        for comment in comments.foot {
-            self.emit_comment_line(comment, indent);
+        for comment in comments.foot.iter().filter(|comment| !comment.in_brackets) {
+            self.emit_comment_line(&comment.text, indent);
         }
     }
 
@@ -2526,11 +2561,17 @@ impl<'a> MemberFile<'a> {
                         // The comments above and below the document belong to
                         // the file's root, which is now the wrapper. On the
                         // item they would be lost, as an empty one is written
-                        // inline, where a foot comment has no place.
+                        // inline, where a foot comment has no place. Those
+                        // inside its brackets stay with it.
                         let mut wrapper = YamlNode::new(YamlNodeKind::Null, Span::default());
                         wrapper.blank_before = item.blank_before;
                         wrapper.set_head_comments(item.take_head_comments());
-                        wrapper.set_foot_comments(item.take_foot_comments());
+                        let (inside, below) = item
+                            .take_foot_comments()
+                            .into_iter()
+                            .partition(|comment| comment.in_brackets);
+                        item.set_foot_comments(inside);
+                        wrapper.set_foot_comments(below);
                         wrapper.modified = true;
                         wrapper.kind = YamlNodeKind::Sequence(vec![item]);
                         wrapper
@@ -3027,23 +3068,35 @@ fn key_needs_explicit(key: &YamlNode, is_first: bool) -> bool {
     !is_first && key.synthetic && (key.tag().is_some() || key.anchor().is_some())
 }
 
-/// Whether a flow collection, at any depth, holds a comment. The emitter gives
-/// each commented entry a line of its own, so such a collection is written over
-/// several lines.
+/// Whether `foot`, of a flow collection, holds a comment above its closing
+/// bracket.
+fn holds_closing_comment(foot: &[FootComment]) -> bool {
+    foot.iter().any(|comment| comment.in_brackets)
+}
+
+/// Whether a flow collection, at any depth, holds a comment inside its
+/// brackets. The emitter gives each commented entry a line of its own, so such
+/// a collection is written over several lines.
 fn flow_holds_comments(node: &YamlNode) -> bool {
     // Grow the native stack on demand: this recurses once per nesting level of
     // a key, whose depth the input controls. See [`crate::stack`].
-    crate::stack::guard(|| match &node.kind {
-        YamlNodeKind::Mapping(pairs) => pairs.iter().any(|(key, value)| {
-            node_has_comments(key)
-                || node_has_comments(value)
-                || flow_holds_comments(key)
-                || flow_holds_comments(value)
-        }),
-        YamlNodeKind::Sequence(items) => items
-            .iter()
-            .any(|item| node_has_comments(item) || flow_holds_comments(item)),
-        _ => false,
+    crate::stack::guard(|| {
+        if holds_closing_comment(node.comments().foot) {
+            return true;
+        }
+
+        match &node.kind {
+            YamlNodeKind::Mapping(pairs) => pairs.iter().any(|(key, value)| {
+                node_has_comments(key)
+                    || node_has_comments(value)
+                    || flow_holds_comments(key)
+                    || flow_holds_comments(value)
+            }),
+            YamlNodeKind::Sequence(items) => items
+                .iter()
+                .any(|item| node_has_comments(item) || flow_holds_comments(item)),
+            _ => false,
+        }
     })
 }
 

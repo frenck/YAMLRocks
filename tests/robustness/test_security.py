@@ -2156,8 +2156,7 @@ def _can_exchange(directory):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="needs renameat2")
 def test_directory_swapped_during_the_load_cannot_leave_the_base(tmp_path):
-    """No include or secret is read from a directory outside the base that is
-    swapped in between the check of a path and the open of the file."""
+    """A directory swapped during a load gets no include or secret read outside the base."""
     base, outside = tmp_path / "base", tmp_path / "outside"
     (base / "sub").mkdir(parents=True)
     outside.mkdir()
@@ -2170,6 +2169,10 @@ def test_directory_swapped_during_the_load_cannot_leave_the_base(tmp_path):
     (base / "swap").symlink_to(outside, target_is_directory=True)
     if not _can_exchange(base):
         pytest.skip("this system cannot exchange two directory entries")
+    # Without it the load has only the check of the path before the open,
+    # which a swap gets past: the documented fallback, not what is tested here.
+    if not os.path.isdir("/proc/self/fd"):
+        pytest.skip("this system cannot tell where an open file is")
 
     allowed = {
         b"a: !include sub/x.yaml\n": {"v": "inside"},
@@ -2183,7 +2186,9 @@ def test_directory_swapped_during_the_load_cannot_leave_the_base(tmp_path):
 
     with _running(_SWAPPER, base):
         deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
+        # At least one round, also when the process was held up past the
+        # deadline before it got here.
+        while True:
             for document, expected in allowed.items():
                 try:
                     data = yamlrocks.loads(document, option=option, include_dir=base)
@@ -2191,22 +2196,30 @@ def test_directory_swapped_during_the_load_cannot_leave_the_base(tmp_path):
                     continue
                 assert data == {"a": expected}
 
+            if time.monotonic() >= deadline:
+                break
+
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX rename semantics")
 def test_file_replaced_during_the_load_still_reads(tmp_path):
-    """A file replaced over and over by a rename always loads: the one that was
-    opened may be gone by the time it is checked, which is no escape."""
+    """A file replaced by a rename over and over during a load still reads."""
     (tmp_path / "x.yaml").write_text("v: inside\n")
 
     with _running(_REPLACER, tmp_path):
         deadline = time.monotonic() + 1
-        while time.monotonic() < deadline:
+        # The file that was opened may be gone by the time it is checked,
+        # which is no escape: it is opened again. At least one load, also
+        # when the process was held up past the deadline before it got here.
+        while True:
             data = yamlrocks.loads(
                 b"a: !include x.yaml\n",
                 option=yamlrocks.OPT_INCLUDES,
                 include_dir=tmp_path,
             )
             assert data == {"a": {"v": "inside"}}
+
+            if time.monotonic() >= deadline:
+                break
 
 
 # -- Environment exposure via !env_var ---------------------------------------

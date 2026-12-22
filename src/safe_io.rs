@@ -1,4 +1,5 @@
-//! Atomic, symlink-safe file writes for include write-back.
+//! Atomic file writes for include write-back that never follow a symlink at the
+//! target path.
 //!
 //! Writable includes (`dump_includes`, `YAMLRocksDocument.save`) re-write source
 //! files that were recorded when the document was loaded. A plain
@@ -8,13 +9,17 @@
 //! clobber-outside-the-tree vector when a privileged process writes back a tree
 //! an attacker can stage).
 //!
-//! [`atomic_write`] closes this: it writes the new content to a fresh temporary
-//! file in the same directory, created with `O_CREAT | O_EXCL` (which never
+//! [`atomic_write`] closes this for the target itself: it writes the new content
+//! to a fresh temporary file in the same directory, created with `O_CREAT | O_EXCL` (which never
 //! follows a symlink), then renames it over the target. `rename` replaces the
 //! path itself rather than following it, so a symlink swapped in at the target is
-//! overwritten, not traversed, and the write stays in the tree. The rename is
-//! also atomic, so a concurrent reader sees either the old file or the new one,
-//! never a half-written one.
+//! overwritten, not traversed. The rename is also atomic, so a concurrent reader
+//! sees either the old file or the new one, never a half-written one.
+//!
+//! The directories above the target are followed as usual. Callers that write
+//! included files check where those lead first, with
+//! [`confine_write_back`](crate::include::confine_write_back). That is a check
+//! before the write, so a directory swapped between the two is still followed.
 //!
 //! The rename swaps in a new file, which would also swap in new permissions. A
 //! `secrets.yaml` kept at `0600` would come back readable by everyone the umask

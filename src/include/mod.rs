@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io;
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 
@@ -1005,8 +1006,9 @@ impl IncludeResolver {
     }
 
     /// The canonical base directory, the boundary of every read, when there is
-    /// a base.
-    fn canonical_base(&self) -> Option<&Path> {
+    /// a base. A document keeps it, to hold its write-back to the same boundary
+    /// (see [`confine_write_back`]).
+    pub fn canonical_base(&self) -> Option<&Path> {
         self.base.as_ref().map(|base| base.canonical.as_path())
     }
 
@@ -1110,6 +1112,79 @@ fn canonical_boundary(dir: &Path) -> Option<PathBuf> {
         .unwrap_or_else(|_| lexical_normalize(&anchored_to_current_dir(dir)));
 
     canonical.is_absolute().then_some(canonical)
+}
+
+/// Why a write-back was refused before anything was written.
+#[derive(Debug)]
+pub enum WriteBackError {
+    /// A file would land outside the include base.
+    Outside(IncludeError),
+    /// Where the file at `path` would land cannot be told.
+    Unresolvable { path: PathBuf, error: io::Error },
+}
+
+/// Check that every included file in `targets` would still be written inside
+/// `base`, the canonical include base its document was loaded with.
+///
+/// Each target was inside the base when it was read, but a directory above it
+/// may have become a symlink since, and a write follows that. Call this with
+/// every target before the first write, so a refusal leaves the tree as it was.
+///
+/// This tells where a write lands at the time of the check. A directory
+/// swapped between the check and the write is not caught.
+pub fn confine_write_back<'a>(
+    base: Option<&Path>,
+    targets: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<(), WriteBackError> {
+    for target in targets {
+        let directory = write_directory(target).map_err(|error| WriteBackError::Unresolvable {
+            path: target.clone(),
+            error,
+        })?;
+
+        // Without a base nothing was included, so there is no file to allow.
+        if !base.is_some_and(|base| directory.starts_with(base)) {
+            return Err(WriteBackError::Outside(outside_the_base(target)));
+        }
+    }
+    Ok(())
+}
+
+/// The real directory a write to `target` lands in. The file itself is not
+/// resolved: a write replaces it, also when it is a symlink (see
+/// [`crate::safe_io`]).
+///
+/// For a directory that is missing this is its nearest ancestor that exists.
+/// The write then fails by itself, and says what is missing, unless that
+/// ancestor already leads out of the base. Any other failure to resolve the
+/// directory is returned, since the write might get past it.
+fn write_directory(target: &Path) -> io::Result<PathBuf> {
+    // A bare file name has an empty parent, which does not resolve: anchored,
+    // it is the current directory, where the write puts it.
+    let target = anchored_to_current_dir(target);
+
+    for directory in target.ancestors().skip(1) {
+        match dunce::canonicalize(directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            resolved => return resolved,
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
+/// The error for an included file whose write-back would leave the base.
+fn outside_the_base(target: &Path) -> IncludeError {
+    IncludeError {
+        kind: IncludeErrorKind::Confinement,
+        message: format!(
+            "'{}' now resolves outside the configured include directory; \
+             refusing to write it back",
+            target.display()
+        ),
+        path: target.to_path_buf(),
+        include_stack: Vec::new(),
+        span: None,
+    }
 }
 
 /// `path` as an absolute path: a relative one is joined to the current
@@ -1551,11 +1626,13 @@ impl std::error::Error for IncludeError {}
 #[cfg(all(test, unix))]
 mod tests {
     use super::{
-        canonical_boundary, lexical_normalize, one_version, IncludeErrorKind, IncludeResolver,
-        ResolveTags,
+        canonical_boundary, confine_write_back, lexical_normalize, one_version, IncludeErrorKind,
+        IncludeResolver, ResolveTags, WriteBackError,
     };
     use crate::roundtrip::emit::WrittenFile;
-    use std::path::Path;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
 
     /// A resolver for every tag family, without a base directory.
     fn without_base() -> IncludeResolver {
@@ -1616,6 +1693,72 @@ mod tests {
             canonical_boundary(Path::new("no-such-directory/nested")),
             Some(current.join("no-such-directory").join("nested"))
         );
+    }
+
+    /// A directory for the test `name` with a `base` and an `outside` in it,
+    /// as its canonical path.
+    fn write_back_tree(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("yamlrocks-{name}-{}", std::process::id()));
+        fs::create_dir_all(dir.join("base/sub")).unwrap();
+        fs::create_dir_all(dir.join("outside")).unwrap();
+        dunce::canonicalize(&dir).unwrap()
+    }
+
+    /// A target under a symlink out of the base is refused, also when the
+    /// directory it names there does not exist.
+    #[test]
+    fn a_write_back_through_a_symlink_out_of_the_base_is_refused() {
+        let dir = write_back_tree("write-outside");
+        let base = dir.join("base");
+        symlink(dir.join("outside"), base.join("link")).unwrap();
+
+        for target in ["link/inc.yaml", "link/missing/inc.yaml"] {
+            let target = base.join(target);
+            let refused = confine_write_back(Some(&base), [&base.join("sub/inc.yaml"), &target]);
+
+            let Err(WriteBackError::Outside(error)) = refused else {
+                panic!("{} was not refused: {refused:?}", target.display());
+            };
+            assert_eq!(error.kind, IncludeErrorKind::Confinement);
+            assert_eq!(error.path, target);
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A missing directory inside the base is left to the write to report, and
+    /// a symlink that stays inside the base is followed.
+    #[test]
+    fn a_write_back_inside_the_base_is_allowed() {
+        let dir = write_back_tree("write-inside");
+        let base = dir.join("base");
+        symlink(base.join("sub"), base.join("link")).unwrap();
+
+        for target in ["inc.yaml", "missing/inc.yaml", "link/inc.yaml"] {
+            let allowed = confine_write_back(Some(&base), [&base.join(target)]);
+            assert!(allowed.is_ok(), "{target} was refused: {allowed:?}");
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A directory that cannot be resolved for another reason than being
+    /// missing is refused, not taken to be inside the base.
+    #[test]
+    fn a_write_back_that_cannot_be_resolved_is_refused() {
+        let dir = write_back_tree("write-loop");
+        let base = dir.join("base");
+        symlink(base.join("loop"), base.join("loop")).unwrap();
+
+        let refused = confine_write_back(Some(&base), [&base.join("loop/inc.yaml")]);
+        assert!(matches!(refused, Err(WriteBackError::Unresolvable { .. })));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Without a base there is no included file to write back.
+    #[test]
+    fn a_write_back_without_a_base_is_refused() {
+        let target = std::env::temp_dir().join("inc.yaml");
+        let refused = confine_write_back(None, [&target]);
+        assert!(matches!(refused, Err(WriteBackError::Outside(_))));
     }
 
     fn written(bytes: &str, from_tree: &str) -> WrittenFile {

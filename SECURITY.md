@@ -90,7 +90,7 @@ vulnerability classes are addressed as follows, with regression tests in
 | "Billion laughs" alias-expansion memory bomb                                                                        | Bounded: alias expansion is charged against a node budget and rejected before allocating.               |
 | Stack exhaustion from deeply nested input                                                                           | Bounded: a maximum nesting depth is enforced in both the fast-path decoder and the round-trip composer. |
 | Infinite recursion from circular `!include` files                                                                   | Detected and rejected.                                                                                  |
-| Path traversal or symlink escape through `!include`/`!secret`                                                       | Confined: included paths are resolved and must stay within `include_dir`, which is never guessed.       |
+| Path traversal or symlink escape through `!include`/`!secret`                                                       | Confined: included paths are resolved and must stay within `include_dir`, also when written back.       |
 | Invalid UTF-8 / malformed input                                                                                     | Rejected with a clean `YAMLRocksDecodeError` (a `ValueError`); never crashes the interpreter.           |
 
 The full YAML test suite (300+ cases) plus the property and coverage-guided fuzz

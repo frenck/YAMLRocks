@@ -188,6 +188,272 @@ def test_dump_includes_does_not_write_through_a_swapped_symlink(config_dir):
     assert "civil_dusk" in target.read_text()
 
 
+@pytest.fixture
+def split_config(tmp_path):
+    """A base whose root includes a file at its top and one two levels down,
+    next to a directory outside the base."""
+    base = tmp_path / "base"
+    (base / "sub" / "deep").mkdir(parents=True)
+    (tmp_path / "outside").mkdir()
+
+    (base / "config.yaml").write_bytes(
+        b"top: !include top.yaml\nin: !include sub/deep/inc.yaml\n"
+    )
+    (base / "top.yaml").write_bytes(b"v: 1\n")
+    (base / "sub" / "deep" / "inc.yaml").write_bytes(b"v: 1\n")
+    return base
+
+
+def _load_with_both_includes_edited(base):
+    """The document of `split_config`, with an edit in each included file."""
+    doc = yamlrocks.load(base / "config.yaml", option=RT_INC)
+    doc["top"]["v"] = 2
+    doc["in"]["v"] = 2
+    return doc
+
+
+def _swap_for_symlink(directory, target):
+    """Move `directory` aside and put a symlink to `target` in its place."""
+    directory.rename(directory.with_name(directory.name + ".old"))
+    directory.symlink_to(target, target_is_directory=True)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+def test_save_refuses_a_root_swapped_out_of_the_base(tmp_path):
+    """A root loaded from inside the base is not saved through a swapped directory."""
+    base = tmp_path / "base"
+    (base / "site").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (base / "site" / "config.yaml").write_bytes(b"a: 1\nb: !include ../part.yaml\n")
+    (base / "part.yaml").write_bytes(b"v: 1\n")
+    doc = yamlrocks.load(base / "site" / "config.yaml", option=RT_INC, include_dir=base)
+    doc["a"] = 2
+    doc["b"]["v"] = 2
+    _swap_for_symlink(base / "site", outside)
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeConfinementError) as refused:
+        doc.save()
+
+    assert refused.value.file == str(base / "site" / "config.yaml")
+    assert list(outside.iterdir()) == []
+    assert (base / "part.yaml").read_bytes() == b"v: 1\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+def test_save_refuses_a_root_loaded_by_bare_name_and_swapped_out(tmp_path, monkeypatch):
+    """A root loaded by its bare file name is held to the base like any other."""
+    base = tmp_path / "base"
+    (base / "site").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (base / "site" / "config.yaml").write_bytes(b"a: 1\n")
+    monkeypatch.chdir(base / "site")
+    doc = yamlrocks.load("config.yaml", option=RT_INC, include_dir=base)
+    doc["a"] = 2
+    monkeypatch.chdir(base)
+    _swap_for_symlink(base / "site", outside)
+    monkeypatch.chdir(base / "site")
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeConfinementError):
+        doc.save()
+
+    assert list(outside.iterdir()) == []
+
+
+def test_save_writes_a_root_loaded_by_bare_name(tmp_path, monkeypatch):
+    """A root loaded by its bare file name, with includes, saves in place."""
+    (tmp_path / "config.yaml").write_bytes(b"a: 1\nb: !include part.yaml\n")
+    (tmp_path / "part.yaml").write_bytes(b"v: 1\n")
+    monkeypatch.chdir(tmp_path)
+    doc = yamlrocks.load("config.yaml", option=RT_INC)
+    doc["a"] = 2
+
+    assert doc.save() == ["config.yaml"]
+    assert (tmp_path / "config.yaml").read_bytes() == b"a: 2\nb: !include part.yaml\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+def test_save_to_a_given_path_is_not_held_to_the_base(tmp_path):
+    """A path given to save() is the caller's choice, also outside the base."""
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "config.yaml").write_bytes(b"a: 1\nb: !include part.yaml\n")
+    (base / "part.yaml").write_bytes(b"v: 1\n")
+    doc = yamlrocks.load(base / "config.yaml", option=RT_INC)
+    doc["a"] = 2
+    copy = tmp_path / "copy.yaml"
+
+    assert doc.save(str(copy)) == [str(copy)]
+    assert copy.read_bytes() == b"a: 2\nb: !include part.yaml\n"
+
+
+WRITE_BACKS = [
+    pytest.param(lambda doc: doc.save(), id="save"),
+    pytest.param(yamlrocks.dump_includes, id="dump_includes"),
+]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+@pytest.mark.parametrize("write_back", WRITE_BACKS)
+@pytest.mark.parametrize(
+    ("swapped", "lands_in"),
+    [("sub/deep", "."), ("sub", "deep"), ("sub", None)],
+    ids=["parent", "ancestor", "ancestor_without_the_directory"],
+)
+def test_write_back_refuses_a_directory_swapped_out_of_the_base(
+    split_config, write_back, swapped, lands_in
+):
+    """A directory swapped for a symlink out of the base refuses the whole write-back."""
+    base = split_config
+    outside = base.parent / "outside"
+    if lands_in is not None:
+        (outside / lands_in).mkdir(exist_ok=True)
+
+    doc = _load_with_both_includes_edited(base)
+    doc["added"] = "to the root"
+    _swap_for_symlink(base / swapped, outside)
+    root = (base / "config.yaml").read_bytes()
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeConfinementError, match=r"inc\.yaml"
+    ) as caught:
+        write_back(doc)
+
+    assert caught.value.file == str(base / "sub" / "deep" / "inc.yaml")
+    assert not [path for path in outside.rglob("*") if path.is_file()]
+    assert (base / "top.yaml").read_bytes() == b"v: 1\n"
+    assert (base / "config.yaml").read_bytes() == root
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+@pytest.mark.parametrize("write_back", WRITE_BACKS)
+def test_write_back_refuses_a_base_swapped_for_a_symlink(split_config, write_back):
+    """The boundary is where the base was at load, not where its path leads now."""
+    base = split_config
+    outside = base.parent / "outside"
+    (outside / "sub" / "deep").mkdir(parents=True)
+
+    doc = _load_with_both_includes_edited(base)
+    _swap_for_symlink(base, outside)
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeConfinementError):
+        write_back(doc)
+    assert not [path for path in outside.rglob("*") if path.is_file()]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+def test_save_ignores_a_swapped_directory_it_does_not_write_to(split_config):
+    """save() checks the files it writes, so an unedited one elsewhere is no obstacle."""
+    base = split_config
+    doc = yamlrocks.load(base / "config.yaml", option=RT_INC)
+    doc["top"]["v"] = 2
+    _swap_for_symlink(base / "sub", base.parent / "outside")
+
+    assert doc.save() == [str(base / "top.yaml")]
+    assert (base / "top.yaml").read_bytes() == b"v: 2\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+@pytest.mark.parametrize("write_back", WRITE_BACKS)
+def test_write_back_follows_a_symlink_that_stays_inside_the_base(
+    split_config, write_back
+):
+    """A directory swapped for a symlink to another place in the base is written through."""
+    base = split_config
+    (base / "moved").mkdir()
+
+    doc = _load_with_both_includes_edited(base)
+    _swap_for_symlink(base / "sub" / "deep", base / "moved")
+    write_back(doc)
+
+    assert (base / "moved" / "inc.yaml").read_bytes() == b"v: 2\n"
+    assert (base / "top.yaml").read_bytes() == b"v: 2\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+@pytest.mark.parametrize("write_back", WRITE_BACKS)
+def test_write_back_works_for_a_base_given_through_a_symlink(split_config, write_back):
+    """A base that is itself reached through a symlink is no escape."""
+    base = split_config
+    link = base.parent / "link"
+    link.symlink_to(base, target_is_directory=True)
+
+    write_back(_load_with_both_includes_edited(link))
+
+    assert (base / "top.yaml").read_bytes() == b"v: 2\n"
+    assert (base / "sub" / "deep" / "inc.yaml").read_bytes() == b"v: 2\n"
+
+
+@pytest.mark.parametrize(
+    ("write_back", "error"),
+    [
+        pytest.param(lambda doc: doc.save(), OSError, id="save"),
+        pytest.param(yamlrocks.dump_includes, ValueError, id="dump_includes"),
+    ],
+)
+def test_write_back_to_a_removed_directory_is_no_confinement_error(
+    split_config, write_back, error
+):
+    """A directory that is gone fails the write itself, as a file that cannot be written."""
+    base = split_config
+    doc = _load_with_both_includes_edited(base)
+    (base / "sub").rename(base / "sub.old")
+
+    with pytest.raises(error, match="cannot write") as caught:
+        write_back(doc)
+    assert not isinstance(caught.value, yamlrocks.YAMLRocksIncludeConfinementError)
+
+
+def test_save_writes_every_edited_file_inside_the_base(split_config):
+    """save() writes the root and each edited include, and reports their paths."""
+    base = split_config
+    doc = _load_with_both_includes_edited(base)
+    doc["added"] = 1
+
+    assert doc.save() == [
+        str(base / "top.yaml"),
+        str(base / "sub" / "deep" / "inc.yaml"),
+        str(base / "config.yaml"),
+    ]
+    assert (base / "top.yaml").read_bytes() == b"v: 2\n"
+    assert (base / "sub" / "deep" / "inc.yaml").read_bytes() == b"v: 2\n"
+    assert (base / "config.yaml").read_bytes().endswith(b"added: 1\n")
+
+
+def test_save_writes_a_root_outside_the_base(split_config):
+    """The root file is the caller's own path, so it may be outside the include base."""
+    base = split_config
+    root = base.parent / "outside" / "root.yaml"
+    text = b"top: !include ../base/top.yaml\nname: one\n"
+    root.write_bytes(text)
+
+    doc = yamlrocks.loads(text, option=RT_INC, include_dir=base, root_path=root)
+    doc.set_origin(str(root))
+    doc["name"] = "two"
+    doc["top"]["v"] = 2
+
+    assert doc.save() == [str(base / "top.yaml"), str(root)]
+    assert root.read_bytes() == b"top: !include ../base/top.yaml\nname: two\n"
+    assert (base / "top.yaml").read_bytes() == b"v: 2\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+def test_save_without_includes_has_no_boundary(tmp_path):
+    """A document loaded without includes saves to its path, wherever that leads."""
+    (tmp_path / "real").mkdir()
+    (tmp_path / "conf").mkdir()
+    path = tmp_path / "conf" / "app.yaml"
+    path.write_bytes(b"port: 1\n")
+
+    doc = yamlrocks.load(path, option=yamlrocks.OPT_ROUND_TRIP)
+    doc["port"] = 2
+    _swap_for_symlink(tmp_path / "conf", tmp_path / "real")
+
+    assert doc.save() == [str(path)]
+    assert (tmp_path / "real" / "app.yaml").read_bytes() == b"port: 2\n"
+
+
 def test_include_dir_list(tmp_path):
     """!include_dir_list yields one entry per file in sorted order."""
     # !include_dir_list yields one entry per file (in sorted filename order).

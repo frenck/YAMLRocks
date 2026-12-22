@@ -78,7 +78,7 @@ subclasses let you react to a specific cause:
 | `YAMLRocksIncludeNotFoundError`    | an `!include` target does not exist                                                                                                                            |
 | `YAMLRocksCircularIncludeError`    | an `!include` chain forms a cycle                                                                                                                              |
 | `YAMLRocksIncludeDepthError`       | an `!include` chain is too deep, or expands too many files in total (a fan-out)                                                                                |
-| `YAMLRocksIncludeConfinementError` | an `!include` resolves outside `include_dir`                                                                                                                   |
+| `YAMLRocksIncludeConfinementError` | an `!include` resolves outside `include_dir`, or an included file would be written back outside it                                                             |
 | `YAMLRocksSecretNotFoundError`     | a `!secret` name is not in any `secrets.yaml`                                                                                                                  |
 | `YAMLRocksEnvVarError`             | an `!env_var` is undefined and has no default                                                                                                                  |
 

@@ -317,8 +317,8 @@ A few modules at the top of `src/` serve both paths, so a rule lives once:
   into Python, which cannot run on a moved stack, so it checks the headroom
   instead (`python_call_headroom`).
 - `limits.rs`: every hard limit, in one place (see below).
-- `safe_io.rs`: the atomic, symlink-safe file writes behind `save()` and
-  `dump_includes()`.
+- `safe_io.rs`: the atomic file writes behind `save()` and `dump_includes()`,
+  which replace a symlink at the target instead of following it.
 
 ## PyO3 FFI materialization (`src/ffi/`)
 
@@ -373,7 +373,9 @@ plus `!secret` (gated by `OPT_SECRETS`) and `!env_var` (gated by `OPT_ENV_VAR`).
 A `ResolveTags` struct threads which tags are enabled through the include
 resolver, so each tag is inert unless its flag is set. Each resolved node's span
 records the file it came from, which is what lets round-trip `save()` and
-`dump_includes()` write an edit back to the correct source file. Include cycles
+`dump_includes()` write an edit back to the correct source file. The document also
+keeps the canonical include base, and `confine_write_back` checks every included
+file against it before the first write. Include cycles
 (`a.yaml -> b.yaml -> a.yaml`) are detected and rejected before recursing.
 
 ## Schema (`src/schema/`)

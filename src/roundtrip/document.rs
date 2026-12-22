@@ -44,7 +44,7 @@ use super::value::{
     python_to_key_node, python_to_node, OwnStyle, ScalarTarget,
 };
 use crate::encode::NullStyle;
-use crate::include::{ResolveTags, ROOT_FILE_ID};
+use crate::include::{ResolveTags, WriteBackError, ROOT_FILE_ID};
 use crate::key_text::Reading;
 use crate::merge_plan::{
     ranked_entries, Kept, MergeSource, RankedEntries, RankedEntry, WalkSource, WalkTree,
@@ -205,9 +205,17 @@ pub struct YAMLRocksDocument {
     /// (parallel to `file_map`). Lets an unmodified included file re-emit
     /// byte-for-byte on write-back; empty when includes are not used.
     pub file_sources: Vec<Option<String>>,
+    /// The canonical include base of the load, the boundary its included files
+    /// were read inside of and are written back inside of. `None` when the load
+    /// had no include base.
+    include_base: Option<PathBuf>,
     /// The path this document was loaded from, enabling `save()` with no
     /// argument to write back to the same file.
     pub origin_path: Option<String>,
+    /// Whether `origin_path` was inside the include base when the document was
+    /// loaded. Such a root is held to the base on write-back like an included
+    /// file; one the caller keeps outside the base is not.
+    origin_inside_base: bool,
     /// The files a `save()` wrote. Each is written by every later save too:
     /// an edit set back reads as unedited again, while the file holds what
     /// the earlier save wrote.
@@ -565,6 +573,13 @@ impl YAMLRocksDocument {
 
     /// Record the path this document was loaded from (used by `save`).
     fn set_origin(&mut self, path: String) {
+        // Only a root that is definitely outside the base is left unchecked
+        // on a save. One whose place cannot be told is held to the base.
+        let outside = matches!(
+            self.confine_write_back([&PathBuf::from(&path)]),
+            Err(WriteBackError::Outside(_))
+        );
+        self.origin_inside_base = self.include_base.is_some() && !outside;
         self.origin_path = Some(path);
     }
 
@@ -583,6 +598,11 @@ impl YAMLRocksDocument {
     /// * A file an earlier save wrote is written by every later save too, so
     ///   an edit set back after a save reaches the file as well. Each of its
     ///   occurrences then counts, edited or not: two that differ are refused.
+    ///
+    /// A file that would now land outside the include base, because a directory
+    /// above it became a symlink, is refused before any write. That goes for an
+    /// included file, and for the root when it was loaded from inside the base
+    /// and is saved back to its own path.
     ///
     /// With no `path`, the document must have been loaded from disk (so it knows
     /// its origin). Returns the list of paths that were written.
@@ -647,6 +667,25 @@ impl YAMLRocksDocument {
             .map_err(|error| crate::ffi::errors::include_error(py, &error))?;
             targets.extend(contents);
         }
+
+        //    Checked together before the first write, so a file that would land
+        //    outside the include base leaves the others unwritten too. The root
+        //    is checked with them when it goes back to where it was loaded from
+        //    and that was inside the base. A path the caller names for this save
+        //    is theirs to choose.
+        let confined_root = root_target
+            .as_ref()
+            .filter(|_| !explicit && self.origin_inside_base);
+        self.confine_write_back(
+            targets
+                .iter()
+                .map(|(target, _)| target)
+                .chain(confined_root),
+        )
+        .map_err(|error| match error {
+            WriteBackError::Outside(error) => crate::ffi::errors::include_error(py, &error),
+            WriteBackError::Unresolvable { path, error } => cannot_write(&path, &error),
+        })?;
         for (target, bytes) in targets {
             write_file(&target, &bytes)?;
             written.push(target.to_string_lossy().into_owned());
@@ -1024,7 +1063,9 @@ impl YAMLRocksDocument {
             line_break: None,
             file_map: Vec::new(),
             file_sources: Vec::new(),
+            include_base: None,
             origin_path: None,
+            origin_inside_base: false,
             saved_files: HashSet::new(),
             null_style: NullStyle::Empty,
             double_quotes: true,
@@ -1054,7 +1095,9 @@ impl YAMLRocksDocument {
             line_break: None,
             file_map,
             file_sources,
+            include_base: None,
             origin_path: None,
+            origin_inside_base: false,
             saved_files: HashSet::new(),
             null_style: NullStyle::Empty,
             double_quotes: true,
@@ -1146,6 +1189,24 @@ impl YAMLRocksDocument {
     pub fn with_resolve_timestamps(mut self, resolve_timestamps: bool) -> Self {
         self.resolve_timestamps = resolve_timestamps;
         self
+    }
+
+    /// Keep the canonical include base of the load, the boundary for write-back.
+    pub fn with_include_base(mut self, include_base: Option<PathBuf>) -> Self {
+        self.include_base = include_base;
+        self
+    }
+
+    /// Check that the files `targets` still are inside the include base, before
+    /// any of them is written.
+    ///
+    /// For included files, and for a root file that was inside the base when it
+    /// was loaded. A root the caller keeps outside the base is theirs to place.
+    pub fn confine_write_back<'a>(
+        &self,
+        targets: impl IntoIterator<Item = &'a PathBuf>,
+    ) -> Result<(), WriteBackError> {
+        crate::include::confine_write_back(self.include_base.as_deref(), targets)
     }
 
     /// Set the tags the load options resolve, so a tag edit leaves them alone.
@@ -7340,12 +7401,16 @@ fn lookup_item(
 
 /// Write `bytes` to `path`, surfacing IO errors as Python `OSError`.
 ///
-/// Uses an atomic, symlink-safe write so a source file swapped for a symlink
-/// between load and `save` cannot redirect the write outside the config tree.
+/// Uses an atomic write that replaces a symlink at `path` instead of following
+/// it. The directories above `path` are followed: for an included file,
+/// [`YAMLRocksDocument::confine_write_back`] checks where they lead.
 fn write_file(path: &std::path::Path, bytes: &[u8]) -> PyResult<()> {
-    crate::safe_io::atomic_write(path, bytes).map_err(|e| {
-        pyo3::exceptions::PyOSError::new_err(format!("cannot write {}: {e}", path.display()))
-    })
+    crate::safe_io::atomic_write(path, bytes).map_err(|error| cannot_write(path, &error))
+}
+
+/// The `OSError` for a file `save` cannot write.
+fn cannot_write(path: &Path, error: &std::io::Error) -> PyErr {
+    pyo3::exceptions::PyOSError::new_err(format!("cannot write {}: {error}", path.display()))
 }
 
 /// The 1-based `(start_line, start_column, end_line, end_column)` source range

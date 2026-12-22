@@ -139,9 +139,13 @@ can change at the same moment.
 
 Only regular files are read. An `!include` of a named pipe or a device raises
 `YAMLRocksIncludeNotFoundError`, like any file that cannot be read, instead of
-waiting for content that may never come or never end. A `secrets.yaml` that is one
-counts as missing, as an unreadable one does, and the search goes on in the
-directory above.
+waiting for content that may never come or never end.
+
+A `secrets.yaml` that exists and cannot be read, for that reason or any other,
+raises `YAMLRocksIncludeNotFoundError` too. It is not skipped: the search for a
+secret only moves on to the directory above when there is no `secrets.yaml` at
+all, so a value from further up never stands in for one the nearer file was
+meant to give.
 
 A directory include lists its directory by path. A process that swaps the
 directory at that moment can influence which files are listed, and the name of a

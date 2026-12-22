@@ -2104,9 +2104,11 @@ def test_secrets_symlink_escape_is_not_read(tmp_path):
 # in argv[1]. A load that hangs holds the GIL, so only a process of its own can
 # be stopped. The memory cap is for a walk that collects without end.
 _LOAD_IN_TIME_SCRIPT = """
-import resource, sys, yamlrocks
+import sys, yamlrocks
 # Free-threaded CPython reserves far more address space (see conftest.py).
 if getattr(sys, "_is_gil_enabled", lambda: True)() and sys.platform == "linux":
+    # Not on Windows, so imported where it is used.
+    import resource
     resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
 option = (
     yamlrocks.OPT_INCLUDES | yamlrocks.OPT_INCLUDE_DIR_RECURSIVE | yamlrocks.OPT_SECRETS
@@ -2197,6 +2199,22 @@ def test_directories_listed_add_up_over_the_whole_load(tmp_path):
     )
 
 
+def test_a_file_read_after_many_listed_directories_is_charged_with_them(tmp_path):
+    """A plain include counts against what directory includes have used up."""
+    (tmp_path / "one.yaml").write_text("one")
+    for number in range(9_998):
+        (tmp_path / "t" / f"d{number}").mkdir(parents=True)
+
+    # The walk lists `t` and its 9,998 directories, and reads nothing.
+    within = "d: !include_dir_list t\na: !include one.yaml"
+    assert _load_in_time(tmp_path, within) == "{'d': [], 'a': 'one'}"
+
+    beyond = within + "\nb: !include one.yaml"
+    assert _load_in_time(tmp_path, beyond).startswith(
+        "YAMLRocksIncludeDepthError include expansion exceeded the maximum of 10000"
+    )
+
+
 def test_one_directory_with_more_files_than_a_load_may_read_is_refused(tmp_path):
     """Files count when the walk finds them, so a huge directory is refused up front."""
     (tmp_path / "t").mkdir()
@@ -2281,13 +2299,38 @@ def test_include_of_a_named_pipe_is_refused(tmp_path, document):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs named pipes")
-def test_secrets_yaml_that_is_a_named_pipe_is_not_read(tmp_path):
-    """A `secrets.yaml` that is a named pipe defines nothing, as an unreadable one does."""
+def test_secrets_yaml_that_is_a_named_pipe_is_an_error(tmp_path):
+    """A `secrets.yaml` that is a named pipe fails the load without waiting for it."""
     os.mkfifo(tmp_path / "secrets.yaml")
 
     refused = _load_in_time(tmp_path, "k: !secret pw")
 
-    assert refused.startswith("YAMLRocksSecretNotFoundError secret 'pw' is not defined")
+    assert refused.startswith(
+        "YAMLRocksIncludeNotFoundError cannot read 'secrets.yaml'"
+    )
+    assert "not a regular file" in refused
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs named pipes")
+def test_an_unreadable_secrets_yaml_does_not_fall_back_to_one_above(tmp_path):
+    """A `secrets.yaml` that cannot be read is not skipped for the one above it.
+
+    Skipping it would hand out the parent's value for a name the nearer file
+    was meant to define, without a word.
+    """
+    (tmp_path / "secrets.yaml").write_text("pw: from-above\n")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "x.yaml").write_text("!secret pw\n")
+
+    # Without a nearer file the search does go up.
+    assert _load_in_time(tmp_path, "k: !include sub/x.yaml") == "{'k': 'from-above'}"
+
+    os.mkfifo(tmp_path / "sub" / "secrets.yaml")
+    refused = _load_in_time(tmp_path, "k: !include sub/x.yaml")
+
+    assert refused.startswith(
+        "YAMLRocksIncludeNotFoundError cannot read 'secrets.yaml'"
+    )
 
 
 # -- A tree that changes while it is read -------------------------------------

@@ -1157,8 +1157,10 @@ impl IncludeResolver {
         // otherwise blow up as `2^depth` from a few tiny files (see
         // [`MAX_INCLUDE_EXPANSIONS`]). Every include/dir file read funnels through
         // here, so this single check covers all directive families.
+        // The directories listed for `!include_dir_*` share the budget (see
+        // `check_walk_budget`).
         self.expansions += 1;
-        if self.expansions > MAX_INCLUDE_EXPANSIONS {
+        if self.expansions + self.listed_directories > MAX_INCLUDE_EXPANSIONS {
             return Err(IncludeError {
                 kind: IncludeErrorKind::Depth,
                 message: format!(

@@ -124,15 +124,16 @@ impl IncludeResolver {
             .zip(self.canonical_base())
             .filter(|(file, base)| file.starts_with(base));
         if let Some((canonical, base)) = confined {
-            // A file that turns out to be outside once it is open is another
-            // matter: its path was fine a moment ago, so something moved under
-            // the load. Taking it for absent would hand out the value a
-            // `secrets.yaml` further up gives the name, in place of this one's,
-            // without a word. That is an error.
+            // A file that is there and cannot be read is another matter, as is
+            // one that turns out to be outside once it is open. Taking either
+            // for absent would hand out the value a `secrets.yaml` further up
+            // gives the name, in place of this one's, without a word. That is
+            // an error. Only a file that is gone by now is absent.
             let content = match read_inside(&canonical, base) {
                 Ok(content) => Some(content),
                 Err(ReadError::Outside) => return Err(secrets_outside_the_base(path)),
-                Err(ReadError::Io(_)) => None,
+                Err(ReadError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(ReadError::Io(error)) => return Err(secrets_unreadable(path, &error)),
             };
             if let Some(content) = content {
                 let file_id = self.register_file(path.to_path_buf(), Some(content.clone()));
@@ -421,6 +422,17 @@ fn secrets_outside_the_base(path: &Path) -> IncludeError {
     IncludeError {
         kind: IncludeErrorKind::Confinement,
         message: "'secrets.yaml' resolves outside the configured include directory".into(),
+        path: path.to_path_buf(),
+        include_stack: Vec::new(),
+        span: None,
+    }
+}
+
+/// The error for a `secrets.yaml` at `path` that exists and cannot be read.
+fn secrets_unreadable(path: &Path, error: &std::io::Error) -> IncludeError {
+    IncludeError {
+        kind: IncludeErrorKind::NotFound,
+        message: format!("cannot read 'secrets.yaml': {error}"),
         path: path.to_path_buf(),
         include_stack: Vec::new(),
         span: None,

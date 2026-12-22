@@ -124,6 +124,20 @@ def test_comment_rejects_non_printable_characters(descriptor, content, char, att
         descriptor(content, **{attr: f"x{char}y"})
 
 
+@pytest.mark.parametrize("attr", ["comment", "comment_before", "comment_after"])
+@pytest.mark.parametrize(
+    "descriptor", [yamlrocks.YAMLRocksSequence, yamlrocks.YAMLRocksMapping]
+)
+def test_refused_comment_leaves_an_iterator_untouched(descriptor, attr):
+    """A comment is refused before the content is read, so a one-shot iterator is not drained."""
+    content = iter([("a", 1), ("b", 2)])
+
+    with pytest.raises(ValueError, match=attr):
+        descriptor(content, **{attr: "x\x07y"})
+
+    assert list(content) == [("a", 1), ("b", 2)]
+
+
 @pytest.mark.parametrize("char", ["\t", "\xe9", "\ufeff", "\U0001f600"], ids=ascii)
 def test_comment_keeps_unusual_printable_characters(char):
     """A tab, a letter outside ASCII, a BOM and an emoji in a comment read back the same."""

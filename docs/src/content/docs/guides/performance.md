@@ -253,6 +253,15 @@ dump YAML in parallel and actually use multiple cores. There is no special flag
 to set: the same `loads`/`dumps` calls scale across threads on a free-threaded
 interpreter.
 
+Sharing one object between threads is safe too, with two things to know:
+
+- `dumps` of a `dict` that another thread is changing writes the entries the
+  `dict` held at one moment. It does not fail halfway.
+- A round-trip document serves one call at a time. A call that arrives while
+  another thread is using the same document raises `RuntimeError`, and changes
+  nothing. Give each thread its own document, or guard a shared one with a
+  lock.
+
 ## See also
 
 - [Loading YAML](/guides/loading/) and [Dumping YAML](/guides/dumping/).

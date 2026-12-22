@@ -30,8 +30,8 @@ use pyo3::types::{
 
 use crate::decode::Value;
 use crate::ffi::convert::{
-    bad_serializer_result, is_enum, nested_tag_error, numpy_child, python_to_value, validate_tag,
-    EncodeCtx, ObjectArena,
+    bad_serializer_result, dict_entries, is_enum, nested_tag_error, numpy_child, python_to_value,
+    validate_tag, EncodeCtx, ObjectArena,
 };
 use crate::ffi::options::DumpOptions;
 use crate::ffi::YAMLRocksTag;
@@ -643,7 +643,7 @@ impl<'py> Lower<'py, '_, '_> {
         if let Ok(dict) = obj.cast::<PyDict>() {
             // Snapshot before recursing: `represent` runs arbitrary Python that
             // could mutate the dict mid-walk (which `PyDict_Next` forbids).
-            let entries: Vec<(Bound<'_, PyAny>, Bound<'_, PyAny>)> = dict.iter().collect();
+            let entries = dict_entries(dict);
             return self.mapping_node(entries, depth, None, None, in_flow, in_key);
         }
         if let Ok(list) = obj.cast::<PyList>() {

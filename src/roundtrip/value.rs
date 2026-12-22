@@ -237,7 +237,7 @@ fn python_to_node_depth_inner(
         // Python code (a key/value's `__float__`, `__index__`, `__str__`, ...),
         // and if that mutates the dict, iterating it live panics ("dictionary
         // changed size during iteration"). Mirrors the fast path's `dict_to_pairs`.
-        let snapshot: Vec<(Bound<'_, PyAny>, Bound<'_, PyAny>)> = dict.iter().collect();
+        let snapshot = crate::ffi::convert::dict_entries(dict);
         // Two keys of a `dict` never read as one, unless a value object
         // spells one of them: `YAMLRocksScalar("x")` and `"x"` are two keys
         // to Python, and the same one to YAML.

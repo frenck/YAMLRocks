@@ -67,10 +67,30 @@ impl<'py> ObjectArena<'py> {
             return &[];
         }
 
-        self.entries
-            .get_or_init(Arena::new)
-            .alloc_extend(dict.iter())
+        let entries = self.entries.get_or_init(Arena::new);
+        with_dict_locked(dict, || entries.alloc_extend(dict.iter()))
     }
+}
+
+/// Run `walk` with `dict` locked against other threads.
+///
+/// PyO3's dict iterator panics when the dict changes size under it. With the
+/// GIL that takes Python code running mid-walk, which a snapshot rules out. On
+/// a free-threaded build another thread can do it at any moment, so the walk
+/// holds the dict's critical section (which is nothing at all with the GIL).
+///
+/// `walk` must not run Python code: that could give the critical section up,
+/// and let the other thread in after all. Taking references to the entries, as
+/// a snapshot does, is fine.
+pub(crate) fn with_dict_locked<R>(dict: &Bound<'_, PyDict>, walk: impl FnOnce() -> R) -> R {
+    pyo3::sync::critical_section::with_critical_section(dict, walk)
+}
+
+/// The entries of `dict`, snapshotted while no other thread can change it.
+pub(crate) fn dict_entries<'py>(
+    dict: &Bound<'py, PyDict>,
+) -> Vec<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+    with_dict_locked(dict, || dict.iter().collect())
 }
 
 /// Borrow a Python `str` as UTF-8, rejecting unpaired surrogates rather than

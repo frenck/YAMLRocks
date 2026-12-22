@@ -1159,6 +1159,10 @@ pub fn confine_write_back<'a>(
 /// ancestor already leads out of the base. Any other failure to resolve the
 /// directory is returned, since the write might get past it.
 fn write_directory(target: &Path) -> io::Result<PathBuf> {
+    // A bare file name has an empty parent, which does not resolve: anchored,
+    // it is the current directory, where the write puts it.
+    let target = anchored_to_current_dir(target);
+
     for directory in target.ancestors().skip(1) {
         match dunce::canonicalize(directory) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}

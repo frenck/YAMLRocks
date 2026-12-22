@@ -573,8 +573,13 @@ impl YAMLRocksDocument {
 
     /// Record the path this document was loaded from (used by `save`).
     fn set_origin(&mut self, path: String) {
-        self.origin_inside_base =
-            self.include_base.is_some() && self.confine_write_back([&PathBuf::from(&path)]).is_ok();
+        // Only a root that is definitely outside the base is left unchecked
+        // on a save. One whose place cannot be told is held to the base.
+        let outside = matches!(
+            self.confine_write_back([&PathBuf::from(&path)]),
+            Err(WriteBackError::Outside(_))
+        );
+        self.origin_inside_base = self.include_base.is_some() && !outside;
         self.origin_path = Some(path);
     }
 

@@ -241,6 +241,39 @@ def test_save_refuses_a_root_swapped_out_of_the_base(tmp_path):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+def test_save_refuses_a_root_loaded_by_bare_name_and_swapped_out(tmp_path, monkeypatch):
+    """A root loaded by its bare file name is held to the base like any other."""
+    base = tmp_path / "base"
+    (base / "site").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (base / "site" / "config.yaml").write_bytes(b"a: 1\n")
+    monkeypatch.chdir(base / "site")
+    doc = yamlrocks.load("config.yaml", option=RT_INC, include_dir=base)
+    doc["a"] = 2
+    monkeypatch.chdir(base)
+    _swap_for_symlink(base / "site", outside)
+    monkeypatch.chdir(base / "site")
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeConfinementError):
+        doc.save()
+
+    assert list(outside.iterdir()) == []
+
+
+def test_save_writes_a_root_loaded_by_bare_name(tmp_path, monkeypatch):
+    """A root loaded by its bare file name, with includes, saves in place."""
+    (tmp_path / "config.yaml").write_bytes(b"a: 1\nb: !include part.yaml\n")
+    (tmp_path / "part.yaml").write_bytes(b"v: 1\n")
+    monkeypatch.chdir(tmp_path)
+    doc = yamlrocks.load("config.yaml", option=RT_INC)
+    doc["a"] = 2
+
+    assert doc.save() == ["config.yaml"]
+    assert (tmp_path / "config.yaml").read_bytes() == b"a: 2\nb: !include part.yaml\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
 def test_save_to_a_given_path_is_not_held_to_the_base(tmp_path):
     """A path given to save() is the caller's choice, also outside the base."""
     base = tmp_path / "base"

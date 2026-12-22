@@ -5,7 +5,7 @@ mod represent;
 mod types;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -1248,6 +1248,32 @@ fn prepare_roundtrip_nodes(
     Ok(())
 }
 
+/// The resolver for a load's tags, rooted at the load's `include_dir`.
+///
+/// There is no fallback base: the argument rules refuse `OPT_INCLUDES` and
+/// `OPT_SECRETS` without an `include_dir`, so a load gets here without one only
+/// when it resolves `!env_var` alone, which reads no file. That resolver has no
+/// base at all and reads nothing from disk, rather than borrowing the current
+/// directory.
+fn include_resolver(
+    options: &LoadOptions,
+    include_dir: Option<&Path>,
+    missing: &MissingPolicies<'_>,
+    parse_options: ParseOptions,
+) -> IncludeResolver {
+    let tags = options.resolve_tags;
+    let resolver = match include_dir {
+        Some(include_dir) => IncludeResolver::new(include_dir, tags),
+        None => IncludeResolver::without_base(tags),
+    };
+
+    resolver
+        .with_dir_recursive(options.include_dir_recursive)
+        .with_parse_options(parse_options)
+        .with_collect_missing_secrets(missing.secret.collect())
+        .with_collect_missing_env_vars(missing.env_var.collect())
+}
+
 /// Load `input` as a round-trip document. `options.schema` is the schema the
 /// load's options select, which each document without a `%YAML` directive of
 /// its own reads under.
@@ -1264,12 +1290,12 @@ fn loads_roundtrip(
     let tags = options.resolve_tags;
     let parse_options = ParseOptions::for_schema(options_schema);
     let (mut nodes, file_map, file_sources) = if tags.any() {
-        let base_dir = source.include_dir.unwrap_or_else(|| PathBuf::from("."));
-        let mut resolver = IncludeResolver::new(base_dir, tags)
-            .with_dir_recursive(options.include_dir_recursive)
-            .with_parse_options(parse_options)
-            .with_collect_missing_secrets(source.missing.secret.collect())
-            .with_collect_missing_env_vars(source.missing.env_var.collect());
+        let mut resolver = include_resolver(
+            options,
+            source.include_dir.as_deref(),
+            &source.missing,
+            parse_options,
+        );
         let nodes = resolver
             .load_str(input, source.root_path)
             .map_err(|e| errors::include_error(py, &e))?;
@@ -1422,12 +1448,12 @@ fn loads_via_ast(
     let tags = options.resolve_tags;
     let root_path = source.root_path;
     let (nodes, file_map, file_sources) = if tags.any() {
-        let base_dir = source.include_dir.unwrap_or_else(|| PathBuf::from("."));
-        let mut resolver = IncludeResolver::new(base_dir, tags)
-            .with_dir_recursive(options.include_dir_recursive)
-            .with_parse_options(parse_options)
-            .with_collect_missing_secrets(source.missing.secret.collect())
-            .with_collect_missing_env_vars(source.missing.env_var.collect());
+        let mut resolver = include_resolver(
+            options,
+            source.include_dir.as_deref(),
+            &source.missing,
+            parse_options,
+        );
         let resolved = match data_rules {
             // Under the data rules the root is composed here, so its error is
             // the decoder's, reported like `loads` reports it (no `.file`).

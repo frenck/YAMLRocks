@@ -111,7 +111,12 @@ than followed forever. In round-trip mode, `!secret` and `!env_var` directives
 are preserved on output, so a resolved secret value is never written back into a
 file on disk.
 
-Every path the include resolver touches is confined to `include_dir`. A target
+Every path the include resolver touches is confined to `include_dir`, and that
+boundary is never guessed. `load()` with a file path uses the file's own
+directory; `loads()`, and `load()` on an open file object, raise `TypeError` for
+`OPT_INCLUDES` or `OPT_SECRETS` without an `include_dir`, rather than falling back
+to the current working directory, which would make the boundary depend on where
+the process happens to run. A target
 that climbs out with `..`, an absolute path, or a symlink whose real location
 lands outside the directory is rejected, and that check applies equally to files
 discovered through `!include_dir_*` and to the `secrets.yaml` that `!secret`

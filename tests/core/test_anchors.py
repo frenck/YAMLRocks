@@ -112,7 +112,7 @@ def test_deleting_a_nested_anchor_target_still_referenced_raises():
     assert yamlrocks.loads(doc.to_yaml())["ref"] == 1
 
 
-def test_unknown_alias_is_rejected_on_every_load_path():
+def test_unknown_alias_is_rejected_on_every_load_path(tmp_path):
     """An `*alias` that names no anchor is an error on every path, not a silent
     null. The round-trip and includes paths run through the composer, which used
     to skip this check and quietly resolve an undefined (or forward) reference to
@@ -125,15 +125,16 @@ def test_unknown_alias_is_rejected_on_every_load_path():
         yamlrocks.OPT_ROUND_TRIP,
         yamlrocks.OPT_INCLUDES,
     ):
+        include_dir = tmp_path if opt & yamlrocks.OPT_INCLUDES else None
         with pytest.raises(yamlrocks.YAMLRocksError, match="unknown alias"):
-            yamlrocks.loads(b"a: 1\nb: *ghost\n", option=opt)
+            yamlrocks.loads(b"a: 1\nb: *ghost\n", option=opt, include_dir=include_dir)
     # A forward reference (`*x` before `&x`) is likewise rejected, and an anchor
     # does not leak across documents.
     with pytest.raises(yamlrocks.YAMLRocksError, match="unknown alias"):
         yamlrocks.loads(b"---\na: &x 1\n---\nb: *x\n", option=yamlrocks.OPT_ROUND_TRIP)
 
 
-def test_malformed_anchor_or_tag_is_rejected_on_every_load_path():
+def test_malformed_anchor_or_tag_is_rejected_on_every_load_path(tmp_path):
     """An alias cannot carry its own anchor/tag, and a node cannot have two
     anchors. The composer paths enforce this like the fast decoder (and PyYAML),
     instead of silently accepting the malformed node."""
@@ -145,12 +146,15 @@ def test_malformed_anchor_or_tag_is_rejected_on_every_load_path():
         yamlrocks.OPT_ROUND_TRIP,
         yamlrocks.OPT_INCLUDES,
     ):
+        include_dir = tmp_path if opt & yamlrocks.OPT_INCLUDES else None
         with pytest.raises(yamlrocks.YAMLRocksError, match="anchor or tag"):
-            yamlrocks.loads(b"a: &a 1\nb: &b *a\n", option=opt)
+            yamlrocks.loads(b"a: &a 1\nb: &b *a\n", option=opt, include_dir=include_dir)
         with pytest.raises(yamlrocks.YAMLRocksError, match="anchor or tag"):
-            yamlrocks.loads(b"a: &a 1\nb: !!str *a\n", option=opt)
+            yamlrocks.loads(
+                b"a: &a 1\nb: !!str *a\n", option=opt, include_dir=include_dir
+            )
         with pytest.raises(yamlrocks.YAMLRocksError, match="two anchors"):
-            yamlrocks.loads(b"a: &a\n  &b 1\n", option=opt)
+            yamlrocks.loads(b"a: &a\n  &b 1\n", option=opt, include_dir=include_dir)
 
 
 def test_recursive_self_referential_alias_is_rejected():

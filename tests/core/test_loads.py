@@ -494,15 +494,16 @@ def test_reject_flag_works_on_annotated_and_tag_paths():
         (b"ok: 1\n---\n{a: 1}: v\n", 3, 1),  # in a later document
     ],
 )
-def test_reject_flag_on_annotated_path_matches_loads(src, line, column):
+def test_reject_flag_on_annotated_path_matches_loads(src, line, column, tmp_path):
     """The annotated path rejects the complex keys loads rejects, at the same place."""
     for option in (
         REJECT,
         REJECT | yamlrocks.OPT_ANNOTATED,
         REJECT | yamlrocks.OPT_SECRETS,
     ):
+        include_dir = tmp_path if option & yamlrocks.OPT_SECRETS else None
         with pytest.raises(yamlrocks.YAMLRocksComplexKeyError) as err:
-            yamlrocks.loads(src, option=option)
+            yamlrocks.loads(src, option=option, include_dir=include_dir)
         assert (err.value.line, err.value.column, err.value.file) == (
             line,
             column,

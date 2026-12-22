@@ -1839,10 +1839,11 @@ def test_removing_the_tag_of_an_alias_is_a_no_op():
         pytest.param(yamlrocks.OPT_INCLUDES, "!include", id="include"),
     ],
 )
-def test_a_tag_the_load_options_resolve_is_refused(option, tag):
+def test_a_tag_the_load_options_resolve_is_refused(option, tag, tmp_path):
     """A tag the options resolve decides what the node is, so it is not set on one."""
     source = b"a: x\n"
-    doc = yamlrocks.loads(source, option=RT | option)
+    include_dir = None if option == yamlrocks.OPT_ENV_VAR else tmp_path
+    doc = yamlrocks.loads(source, option=RT | option, include_dir=include_dir)
     with pytest.raises(ValueError, match="resolved by the load options"):
         doc.node["a"].tag = tag
     assert doc.to_yaml() == source

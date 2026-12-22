@@ -41,6 +41,16 @@ impl ResolveTags {
     }
 }
 
+/// The directory includes and secrets resolve against, which is also the
+/// boundary: nothing outside it is ever read.
+struct Base {
+    /// The directory as the caller gave it.
+    dir: PathBuf,
+    /// `dir` resolved to a canonical, symlink-free path. Every resolved
+    /// include/secret path must stay under this boundary.
+    canonical: PathBuf,
+}
+
 /// Resolves `!include` and `!include_dir_*` tags into their target content.
 ///
 /// Produces an AST where include tags are replaced by the included content,
@@ -48,10 +58,9 @@ impl ResolveTags {
 /// `file_id` → path mapping ([`into_parts`](Self::into_parts)) drives
 /// write-back to the correct source files.
 pub struct IncludeResolver {
-    base_dir: PathBuf,
-    /// `base_dir` resolved to a canonical, symlink-free path. Every resolved
-    /// include/secret path must stay under this boundary.
-    canonical_base: PathBuf,
+    /// The base directory, or `None` for a resolver that reads no file (see
+    /// [`without_base`](Self::without_base)).
+    base: Option<Base>,
     file_map: Vec<PathBuf>,
     /// Original source text of each registered file, indexed by `file_id`
     /// (parallel to `file_map`). Lets the writable-include path re-emit an
@@ -105,17 +114,30 @@ pub struct MissingReference {
 }
 
 impl IncludeResolver {
+    /// A resolver rooted at `base_dir`: includes and secrets resolve against
+    /// it, and nothing outside it is read.
     pub fn new(base_dir: impl Into<PathBuf>, tags: ResolveTags) -> Self {
-        let base_dir = base_dir.into();
+        let dir = base_dir.into();
         // Resolve the boundary once. A base that does not yet exist falls back
         // to a lexical normalization so confinement still rejects `..` escapes.
         // `dunce::canonicalize` avoids Windows' `\\?\` verbatim prefix, so the
         // base compares equal to lexically-normalized candidates on every OS.
-        let canonical_base =
-            dunce::canonicalize(&base_dir).unwrap_or_else(|_| lexical_normalize(&base_dir));
+        let canonical = dunce::canonicalize(&dir).unwrap_or_else(|_| lexical_normalize(&dir));
+        Self::with_base(Some(Base { dir, canonical }), tags)
+    }
+
+    /// A resolver without a base directory, for a load that resolves only
+    /// `!env_var`, which reads no file. Rather than borrowing the current
+    /// directory as a base, it reads nothing from disk: an include is refused
+    /// as outside the include directory, and a `!secret` finds no
+    /// `secrets.yaml`.
+    pub fn without_base(tags: ResolveTags) -> Self {
+        Self::with_base(None, tags)
+    }
+
+    fn with_base(base: Option<Base>, tags: ResolveTags) -> Self {
         Self {
-            base_dir,
-            canonical_base,
+            base,
             file_map: Vec::new(),
             file_sources: Vec::new(),
             secrets_cache: HashMap::new(),
@@ -199,7 +221,7 @@ impl IncludeResolver {
     }
 
     /// Resolve includes in an in-memory document. The content is registered as
-    /// the root file (`file_id` 0); includes resolve relative to `base_dir`.
+    /// the root file (`file_id` 0); includes resolve relative to the base directory.
     pub fn load_str(
         &mut self,
         content: &str,
@@ -238,9 +260,9 @@ impl IncludeResolver {
     /// it (for example `load(path)`), so root nodes report that path and
     /// includes in the root resolve relative to its own directory. When there is
     /// no path (in-memory `loads(bytes)`), fall back to a placeholder *inside*
-    /// the base directory so includes still resolve relative to `base_dir`.
+    /// the base directory so includes still resolve relative to the base.
     fn register_root(&mut self, content: &str, root_path: Option<PathBuf>) -> PathBuf {
-        let root = root_path.unwrap_or_else(|| self.base_dir.join("<root>"));
+        let root = root_path.unwrap_or_else(|| self.base_dir().join("<root>"));
         let file_id = self.register_file(root.clone(), Some(content.to_owned()));
         debug_assert_eq!(
             file_id, ROOT_FILE_ID,
@@ -877,13 +899,13 @@ impl IncludeResolver {
             .file_map
             .get(span.file_id as usize)
             .and_then(|p| p.parent())
-            .unwrap_or(&self.base_dir);
+            .unwrap_or_else(|| self.base_dir());
         let candidate = file_dir.join(filename);
         self.confine(candidate, filename, span, stack)
     }
 
-    /// Reject a path that resolves outside [`Self::canonical_base`], returning the
-    /// path to read or walk.
+    /// Reject a path that resolves outside the base directory, returning the
+    /// path to read or walk. Without a base every path is outside.
     ///
     /// An existing path is canonicalized (fully symlink-resolved) and checked
     /// against the base, so a later read cannot be redirected by swapping a
@@ -910,20 +932,23 @@ impl IncludeResolver {
             include_stack: stack.to_vec(),
             span: None,
         };
+        let Some(base) = &self.base else {
+            return Err(confinement());
+        };
 
         match dunce::canonicalize(&candidate) {
             Ok(resolved) => {
-                if !resolved.starts_with(&self.canonical_base) {
+                if !resolved.starts_with(&base.canonical) {
                     return Err(confinement());
                 }
                 Ok(resolved)
             }
             Err(_) => {
                 // The path does not canonicalize (it is missing, or a dangling
-                // symlink), so it is checked lexically. `canonical_base` is
+                // symlink), so it is checked lexically. The canonical base is
                 // absolute, so a relative candidate must be anchored to the
-                // current directory first (the same directory `canonical_base`
-                // was resolved against). Otherwise a relative `include_dir` like
+                // current directory first (the same directory the canonical
+                // base was resolved against). Otherwise a relative `include_dir` like
                 // "." leaves the candidate relative, and a missing in-tree file
                 // (`missing.yaml`) fails `starts_with` and is misreported as a
                 // confinement escape instead of a plain not-found.
@@ -935,7 +960,7 @@ impl IncludeResolver {
                         .unwrap_or_else(|_| candidate.clone())
                 };
                 let lexical = lexical_normalize(&absolute);
-                if !lexical.starts_with(&self.canonical_base) {
+                if !lexical.starts_with(&base.canonical) {
                     return Err(confinement());
                 }
                 // A symlink whose target does not canonicalize must not be
@@ -968,7 +993,20 @@ impl IncludeResolver {
         self.file_map
             .get(span.file_id as usize)
             .cloned()
-            .unwrap_or_else(|| self.base_dir.clone())
+            .unwrap_or_else(|| self.base_dir().to_path_buf())
+    }
+
+    /// The base directory as the caller gave it, or an empty path without one,
+    /// so the in-memory root is named `<root>` rather than placed in a
+    /// directory nothing resolves against.
+    fn base_dir(&self) -> &Path {
+        self.base.as_ref().map_or(Path::new(""), |base| &base.dir)
+    }
+
+    /// The canonical base directory, the boundary of every read, when there is
+    /// a base.
+    fn canonical_base(&self) -> Option<&Path> {
+        self.base.as_ref().map(|base| base.canonical.as_path())
     }
 
     /// Read a confined file, register it for write-back, and compose it to AST
@@ -1477,9 +1515,47 @@ impl std::error::Error for IncludeError {}
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{lexical_normalize, one_version};
+    use super::{lexical_normalize, one_version, IncludeErrorKind, IncludeResolver, ResolveTags};
     use crate::roundtrip::emit::WrittenFile;
     use std::path::Path;
+
+    /// A resolver for every tag family, without a base directory.
+    fn without_base() -> IncludeResolver {
+        IncludeResolver::without_base(ResolveTags {
+            includes: true,
+            secrets: true,
+            env_var: true,
+        })
+    }
+
+    /// Without a base, an include is outside it, wherever the process runs:
+    /// nothing on disk is read.
+    #[test]
+    fn an_include_without_a_base_is_refused() {
+        let error = without_base()
+            .load_str("a: !include Cargo.toml\n", None)
+            .unwrap_err();
+        assert_eq!(error.kind, IncludeErrorKind::Confinement);
+    }
+
+    /// Without a base no `secrets.yaml` is searched, so a secret is undefined.
+    #[test]
+    fn a_secret_without_a_base_is_undefined() {
+        let error = without_base()
+            .load_str("a: !secret password\n", None)
+            .unwrap_err();
+        assert_eq!(error.kind, IncludeErrorKind::SecretNotFound);
+    }
+
+    /// The in-memory root of a resolver without a base is not placed in a
+    /// directory.
+    #[test]
+    fn the_root_without_a_base_is_named_on_its_own() {
+        let mut resolver = without_base();
+        resolver.load_str("a: 1\n", None).unwrap();
+        let (files, _) = resolver.into_parts();
+        assert_eq!(files[0], Path::new("<root>"));
+    }
 
     fn written(bytes: &str, from_tree: &str) -> WrittenFile {
         WrittenFile {

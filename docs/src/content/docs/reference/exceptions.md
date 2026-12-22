@@ -182,6 +182,8 @@ raises `TypeError` rather than quietly meaning `OPT_YAML_1_1`.
 A keyword argument the flags leave with nothing to do, such as `include_dir`
 without `OPT_INCLUDES` or `OPT_SECRETS`, or `tags` next to `OPT_ROUND_TRIP`, is
 a `TypeError` too, as an argument the function does not take at all would be.
+So is a flag without the argument it needs: `OPT_INCLUDES` or `OPT_SECRETS`
+without `include_dir`.
 It is checked right after the flags, still before the input is read. The
 [options reference](/reference/options/#arguments-that-need-a-flag) lists each
 one.

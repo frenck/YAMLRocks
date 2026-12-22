@@ -13,6 +13,8 @@ the separate ``!secret`` feature.
 
 from __future__ import annotations
 
+import io
+
 import pytest
 
 import yamlrocks
@@ -66,7 +68,7 @@ def test_env_var_present_ignores_default(monkeypatch):
     assert data == {"y": "real"}
 
 
-def test_env_var_requires_its_own_flag(monkeypatch):
+def test_env_var_requires_its_own_flag(monkeypatch, tmp_path):
     """Without OPT_ENV_VAR, !env_var is a plain custom tag and is not expanded."""
     monkeypatch.setenv("YAMLROCKS_HOST", "example.com")
     # No flag at all.
@@ -74,9 +76,19 @@ def test_env_var_requires_its_own_flag(monkeypatch):
         "host": "YAMLROCKS_HOST"
     }
     # Enabling includes alone does not enable env-var expansion.
-    assert yamlrocks.loads(b"host: !env_var YAMLROCKS_HOST\n", option=INC) == {
-        "host": "YAMLROCKS_HOST"
-    }
+    assert yamlrocks.loads(
+        b"host: !env_var YAMLROCKS_HOST\n", option=INC, include_dir=tmp_path
+    ) == {"host": "YAMLROCKS_HOST"}
+
+
+def test_env_var_alone_needs_no_include_dir(monkeypatch, tmp_path):
+    """OPT_ENV_VAR reads no file, so loads and a file object take it without include_dir."""
+    monkeypatch.setenv("YAMLROCKS_HOST", "example.com")
+    monkeypatch.chdir(tmp_path)
+    source = b"host: !env_var YAMLROCKS_HOST\n"
+
+    assert yamlrocks.loads(source, option=ENV) == {"host": "example.com"}
+    assert yamlrocks.load(io.BytesIO(source), option=ENV) == {"host": "example.com"}
 
 
 def test_env_var_round_trip_preserves_directive(monkeypatch):

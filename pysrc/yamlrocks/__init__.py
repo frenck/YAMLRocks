@@ -445,17 +445,18 @@ __all__ = [
 ]
 
 
-def _read_source(source: Any) -> tuple[bytes | str, str | None]:
-    """Return (data, directory) for a path or file-like object.
+# The flags that resolve against a base directory (`include_dir`): `!include*`
+# reads the files it names and `!secret` reads `secrets.yaml`, never outside
+# the base. `OPT_ENV_VAR` reads no file, so it needs none.
+_NEEDS_BASE = OPT_INCLUDES | OPT_SECRETS
 
-    ``directory`` is the containing directory when ``source`` is a filesystem
-    path (used to default ``include_dir``), otherwise ``None``.
-    """
+
+def _read_source(source: Any) -> bytes | str:
+    """Return the content of a path or file-like object."""
     if hasattr(source, "read"):
-        return source.read(), None
-    path = os.fspath(source)
-    with open(path, "rb") as handle:
-        return handle.read(), os.path.dirname(os.path.abspath(path))
+        return source.read()
+    with open(os.fspath(source), "rb") as handle:
+        return handle.read()
 
 
 def _given(**arguments: Any) -> list[str]:
@@ -493,15 +494,22 @@ def load(
 ) -> Any:
     """Parse YAML from a filesystem path or file-like object.
 
-    The file-oriented counterpart to :func:`loads`. When ``OPT_INCLUDES`` is set
-    and ``include_dir`` is not given, includes resolve relative to the file's
-    own directory: the natural behavior for a split configuration.
+    The file-oriented counterpart to :func:`loads`. When ``OPT_INCLUDES`` or
+    ``OPT_SECRETS`` is set and ``include_dir`` is not given, a path uses the
+    file's own directory: includes and ``secrets.yaml`` resolve against it, and
+    nothing outside it is read. A file-like object has no directory, so with
+    those flags it needs ``include_dir``, as :func:`loads` does.
     """
-    # An invalid `option`, or an argument it leaves nothing to do, raises
-    # before the source is opened or read, with the same message `loads` would
-    # give. The checked int is what goes on, so an int-like is asked its value
-    # once.
-    option = _check_option(
+    # The checked int is what goes on, so an int-like is asked its value once.
+    option = _check_option(option)
+    origin = None if hasattr(source, "read") else os.fspath(source)
+    if include_dir is None and origin is not None and (option or 0) & _NEEDS_BASE:
+        include_dir = os.path.dirname(os.path.abspath(origin))
+
+    # An invalid `option`, or an argument it leaves nothing to do or misses,
+    # raises before the source is opened or read, with the same message
+    # `loads` would give.
+    _check_option(
         option,
         "loads",
         _given(
@@ -513,10 +521,7 @@ def load(
         ),
     )
 
-    data, directory = _read_source(source)
-    if include_dir is None and (option or 0) & OPT_INCLUDES and directory is not None:
-        include_dir = directory
-    origin = None if hasattr(source, "read") else os.fspath(source)
+    data = _read_source(source)
     with _origin(origin):
         result = loads(
             data,
@@ -556,7 +561,7 @@ def load_all(
         option, "loads_all", _given(tags=tags, tag_handler=tag_handler)
     )
 
-    data, _ = _read_source(source)
+    data = _read_source(source)
     origin = None if hasattr(source, "read") else os.fspath(source)
     with _origin(origin):
         return loads_all(data, option=option, tag_handler=tag_handler, tags=tags)

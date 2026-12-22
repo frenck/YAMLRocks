@@ -33,52 +33,55 @@ impl IncludeResolver {
         let requester = self.resolve_path_from_span(node.span);
 
         // Climb from the requesting file's directory up to the base directory, in
-        // canonical space. The requester path and `base_dir` can live in different
-        // path spaces (a relative or symlinked `base_dir`, a relative root path,
+        // canonical space. The requester path and the base can live in different
+        // path spaces (a relative or symlinked base, a relative root path,
         // against canonicalized include paths), so the boundary is compared
-        // canonical-against-canonical via `canonical_base`, never the raw
-        // `base_dir`. Canonicalize the requesting file itself to resolve a
-        // relative path to an absolute directory; an in-memory root (no file on
-        // disk) starts the climb at the base directory.
-        let start = dunce::canonicalize(&requester)
-            .ok()
-            .and_then(|file| file.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| self.canonical_base.clone());
-        let mut dir = Some(start);
-        while let Some(current) = dir {
-            // Stop once we climb above the config directory.
-            if !current.starts_with(&self.canonical_base) {
-                break;
+        // canonical-against-canonical, never against the base as given.
+        // Canonicalize the requesting file itself to resolve a relative path to
+        // an absolute directory; an in-memory root (no file on disk) starts the
+        // climb at the base directory. Without a base there is nothing to climb
+        // and no `secrets.yaml` is read: the secret is undefined.
+        if let Some(canonical_base) = self.canonical_base().map(Path::to_path_buf) {
+            let start = dunce::canonicalize(&requester)
+                .ok()
+                .and_then(|file| file.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| canonical_base.clone());
+            let mut dir = Some(start);
+            while let Some(current) = dir {
+                // Stop once we climb above the config directory.
+                if !current.starts_with(&canonical_base) {
+                    break;
+                }
+                let secrets_path = current.join("secrets.yaml");
+                self.ensure_secrets_loaded(&secrets_path)?;
+                let found = self
+                    .secrets_cache
+                    .get_mut(&secrets_path)
+                    .and_then(|file| file.secret(&name, &secrets_path));
+                if let Some(value) = found {
+                    let mut resolved = value?;
+                    // The value stands where its directive is, and that position
+                    // is what tells it apart from another item of its sequence:
+                    // two directives to one aliased secret share its expanded
+                    // copy, serial included.
+                    resolved.span = node.span;
+                    resolved.set_serial(0);
+                    renew_item_identities(&mut resolved);
+                    resolved.set_source(Some(Box::new(IncludeSource {
+                        tag: directive_tag(node, "!secret"),
+                        target: name.into_boxed_str(),
+                        target_style: target_style(node),
+                        target_file_id: None,
+                        included: None,
+                        comments: directive_comments(node),
+                    })));
+                    return Ok(resolved);
+                }
+                if current == canonical_base {
+                    break;
+                }
+                dir = current.parent().map(Path::to_path_buf);
             }
-            let secrets_path = current.join("secrets.yaml");
-            self.ensure_secrets_loaded(&secrets_path)?;
-            let found = self
-                .secrets_cache
-                .get_mut(&secrets_path)
-                .and_then(|file| file.secret(&name, &secrets_path));
-            if let Some(value) = found {
-                let mut resolved = value?;
-                // The value stands where its directive is, and that position is
-                // what tells it apart from another item of its sequence: two
-                // directives to one aliased secret share its expanded copy,
-                // serial included.
-                resolved.span = node.span;
-                resolved.set_serial(0);
-                renew_item_identities(&mut resolved);
-                resolved.set_source(Some(Box::new(IncludeSource {
-                    tag: directive_tag(node, "!secret"),
-                    target: name.into_boxed_str(),
-                    target_style: target_style(node),
-                    target_file_id: None,
-                    included: None,
-                    comments: directive_comments(node),
-                })));
-                return Ok(resolved);
-            }
-            if current == self.canonical_base {
-                break;
-            }
-            dir = current.parent().map(Path::to_path_buf);
         }
 
         // The secret was not found in any `secrets.yaml`. By default this is a
@@ -118,9 +121,10 @@ impl IncludeResolver {
         // the upward search continues without ever reading outside the config.
         // Read the canonical path, not the original: validating one inode and
         // then opening another (the symlink) would reintroduce a TOCTOU window.
-        let canonical = dunce::canonicalize(path)
-            .ok()
-            .filter(|c| c.starts_with(&self.canonical_base));
+        let canonical = dunce::canonicalize(path).ok().filter(|c| {
+            self.canonical_base()
+                .is_some_and(|base| c.starts_with(base))
+        });
         if let Some(canonical) = canonical {
             if let Ok(content) = std::fs::read_to_string(&canonical) {
                 let file_id = self.register_file(path.to_path_buf(), Some(content.clone()));

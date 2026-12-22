@@ -107,6 +107,61 @@ def test_secret_round_trip_preserves_directive_no_leak(config):
     assert b"SECRET123" not in out  # the secret value must not leak into output
 
 
+# -- The base of `load(path)`: the file's own directory, never the cwd ---------
+
+
+def _config_below(root):
+    """A config at `root/app/conf/configuration.yaml` that asks for `!secret pw`."""
+    directory = root / "app" / "conf"
+    directory.mkdir(parents=True)
+    path = directory / "configuration.yaml"
+    path.write_bytes(b"pw: !secret pw\n")
+    return path
+
+
+def test_load_path_finds_its_own_secrets_from_another_cwd(tmp_path, monkeypatch):
+    """load(path) with only OPT_SECRETS reads the file's own secrets.yaml, whatever the cwd."""
+    path = _config_below(tmp_path / "tree")
+    (path.parent / "secrets.yaml").write_bytes(b"pw: own\n")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    assert yamlrocks.load(path, option=SECRETS) == {"pw": "own"}
+
+
+def test_load_path_reads_no_secrets_above_its_directory(tmp_path, monkeypatch):
+    """load(path) does not climb above the file's directory, even with an ancestor as cwd."""
+    path = _config_below(tmp_path)
+    (tmp_path / "secrets.yaml").write_bytes(b"pw: from-an-ancestor\n")
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(yamlrocks.YAMLRocksSecretNotFoundError, match="secret 'pw'"):
+        yamlrocks.load(path, option=SECRETS)
+
+
+def test_load_path_include_dir_still_widens_the_secret_search(tmp_path):
+    """An explicit include_dir on load(path) is the base, so an ancestor secrets.yaml is found."""
+    path = _config_below(tmp_path)
+    (tmp_path / "secrets.yaml").write_bytes(b"pw: from-the-base\n")
+
+    assert yamlrocks.load(path, option=SECRETS, include_dir=tmp_path) == {
+        "pw": "from-the-base"
+    }
+
+
+def test_loads_secrets_with_include_dir_dot_resolves_against_the_cwd(
+    tmp_path, monkeypatch
+):
+    """include_dir="." keeps the current directory as the base when asked for explicitly."""
+    (tmp_path / "secrets.yaml").write_bytes(b"pw: here\n")
+    monkeypatch.chdir(tmp_path)
+
+    assert yamlrocks.loads(b"pw: !secret pw\n", option=SECRETS, include_dir=".") == {
+        "pw": "here"
+    }
+
+
 # -- secrets.yaml validation semantics (matching annotatedyaml) ----------------
 
 

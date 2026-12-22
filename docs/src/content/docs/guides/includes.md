@@ -10,9 +10,13 @@ is no Python constructor to register and no per-file overhead, so a configuratio
 spread over hundreds of files resolves in one fast pass.
 
 Includes are opt-in. Pass `OPT_INCLUDES` and tell YAMLRocks where to look for the
-referenced files. With [`load`](/guides/loading/) you usually do not even have to:
-when you load a file and omit `include_dir`, includes resolve relative to that
-file's own directory, which is almost always what you want.
+referenced files. With [`load`](/guides/loading/) and a file path you usually do
+not even have to: when you omit `include_dir`, includes (and the `secrets.yaml`
+search of `OPT_SECRETS`) resolve against that file's own directory, which is
+almost always what you want.
+
+That directory is also the boundary: nothing outside it is read, not by an
+`!include`, not by a directory include, and not by the `secrets.yaml` search.
 
 ## Supported tags
 
@@ -72,7 +76,7 @@ for name, body in (("a.yaml", b"name: A\n"), ("b.yaml", b"name: B\n")):
     with open(os.path.join(config, "sensors", name), "wb") as handle:
         handle.write(body)
 
-# `load` infers include_dir from the file's own directory.
+# `load` with a path infers include_dir from the file's own directory.
 data = yamlrocks.load(
     os.path.join(config, "configuration.yaml"),
     option=yamlrocks.OPT_INCLUDES,
@@ -94,9 +98,15 @@ assert data["sensors"] == [{"name": "A"}, {"name": "B"}]
 ```
 
 :::caution[`loads` needs an explicit `include_dir`]
-`loads` only sees bytes, so it cannot guess where includes live. Without
-`include_dir` it has no base directory to resolve against. `load` is different: it
-knows the source path and defaults `include_dir` to that file's directory.
+`loads` only sees bytes, so it cannot guess where includes live. With
+`OPT_INCLUDES` or `OPT_SECRETS` and no `include_dir` it raises `TypeError` before
+it reads the input, rather than quietly borrowing the current working directory
+as the base and the boundary. The same goes for `load` on an open file object,
+which has no directory either. `load` with a path is different: it knows the
+source path and defaults `include_dir` to that file's directory.
+
+If you really mean the current working directory, say so with
+`include_dir="."`.
 
 The other way around, `include_dir` is only for `OPT_INCLUDES` and
 `OPT_SECRETS`: passed without either, it would do nothing, so `loads` raises

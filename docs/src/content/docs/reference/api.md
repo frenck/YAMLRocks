@@ -38,8 +38,11 @@ Empty input (or input that is only comments) returns `None`.
 
 - `option`: a bitwise-OR of [`OPT_*` flags](/reference/options/).
 - `include_dir`: base directory for `!include` resolution (with `OPT_INCLUDES`)
-  and the `secrets.yaml` search (with `OPT_SECRETS`). Without either flag it
-  raises `TypeError`.
+  and the `secrets.yaml` search (with `OPT_SECRETS`). It is also the boundary: nothing
+  outside it is read. Either flag needs it: without `include_dir` they raise
+  `TypeError`, and so does `include_dir` without either flag. There is no
+  default, not even the current working directory; pass `include_dir="."` if
+  that is what you mean.
 - `root_path`: the on-disk path the in-memory `data` stands in for. Its nodes then
   report that path, and `!include` directives in it resolve relative to that
   file's own directory. Without it, includes resolve relative to `include_dir`.
@@ -62,8 +65,9 @@ Empty input (or input that is only comments) returns `None`.
   per bare undefined variable with no default. See
   [handling a missing environment variable](/guides/tags/#handling-a-missing-environment-variable).
 
-An argument that has nothing to do under the flags raises `TypeError` before
-the input is read: `include_dir` without `OPT_INCLUDES` or `OPT_SECRETS`,
+A flag without the argument it needs, or an argument that has nothing to do
+under the flags, raises `TypeError` before the input is read: `OPT_INCLUDES` or
+`OPT_SECRETS` without `include_dir`, `include_dir` without either of them,
 `on_missing_secret` without `OPT_SECRETS`, `on_missing_env_var` without
 `OPT_ENV_VAR`, and `tags` or `tag_handler` with `OPT_ROUND_TRIP` (a round-trip
 document keeps tags as written). Arguments that miss their flag are checked
@@ -166,9 +170,12 @@ The file-oriented counterpart to [`loads`](#loads). `source` is a path (`str` or
 any `os.PathLike`) or an already-open file object. The keyword arguments behave
 identically (there is no `root_path`: the source file's path supplies it).
 
-With `OPT_INCLUDES` and no `include_dir`, includes resolve relative to the
-source file's own directory, which is almost always what you want. An argument
-that needs a flag raises before the file is opened, as on `loads`. A round-trip
+With `OPT_INCLUDES` or `OPT_SECRETS` and no `include_dir`, a path uses the
+source file's own directory: includes and the `secrets.yaml` search resolve
+against it, and nothing outside it is read. That is almost always what you want.
+An open file object has no directory, so with those flags it needs
+`include_dir`, as `loads` does. A flag or argument missing its counterpart
+raises before the file is opened, as on `loads`. A round-trip
 [`YAMLRocksDocument`](#yamlrocksdocument) returned by `load` remembers where it came from in
 `origin`, so `doc.save()` can write it back.
 

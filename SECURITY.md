@@ -90,7 +90,7 @@ vulnerability classes are addressed as follows, with regression tests in
 | "Billion laughs" alias-expansion memory bomb                                                                        | Bounded: alias expansion is charged against a node budget and rejected before allocating.               |
 | Stack exhaustion from deeply nested input                                                                           | Bounded: a maximum nesting depth is enforced in both the fast-path decoder and the round-trip composer. |
 | Infinite recursion from circular `!include` files                                                                   | Detected and rejected.                                                                                  |
-| Path traversal or symlink escape through `!include`/`!secret`                                                       | Confined: included paths are resolved and must stay within `include_dir`.                               |
+| Path traversal or symlink escape through `!include`/`!secret`                                                       | Confined: included paths are resolved and must stay within `include_dir`, which is never guessed.       |
 | Invalid UTF-8 / malformed input                                                                                     | Rejected with a clean `YAMLRocksDecodeError` (a `ValueError`); never crashes the interpreter.           |
 
 The full YAML test suite (300+ cases) plus the property and coverage-guided fuzz
@@ -122,9 +122,15 @@ edit to an existing one.
 
 ## Notes for callers
 
-- `!include`, `!secret`, and `!env_var` are opt-in (`OPT_INCLUDES`) and read the
-  filesystem and environment. Only enable them for configuration you trust, and
-  scope `include_dir` to the intended directory.
+- `!include`, `!secret`, and `!env_var` are opt-in (`OPT_INCLUDES`,
+  `OPT_SECRETS`, `OPT_ENV_VAR`) and read the filesystem and environment. Only
+  enable them for configuration you trust, and scope `include_dir` to the
+  intended directory.
+- `include_dir` is the base includes and secrets resolve against, and also the
+  boundary: nothing outside it is read. It is never guessed: `load(path)` uses
+  the file's own directory, and `loads` or an open file object with
+  `OPT_INCLUDES` or `OPT_SECRETS` and no `include_dir` raises `TypeError` rather
+  than falling back to the current working directory.
 - Resource limits (the node and depth bounds) are conservative defaults sized
   far above real documents; they exist to contain pathological input.
   </content>

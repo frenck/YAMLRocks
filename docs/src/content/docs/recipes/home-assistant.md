@@ -42,7 +42,10 @@ not enable the others.
 
 Against a live Home Assistant install you point `load` at `configuration.yaml`.
 When loading from a path, `include_dir` defaults to the file's own directory, so
-includes and secrets resolve exactly as Home Assistant resolves them:
+includes and secrets resolve exactly as Home Assistant resolves them, and nothing
+outside that directory is read. With `loads`, or `load` on an open file object,
+there is no path to go by: pass `include_dir` yourself (the configuration
+directory), or the call raises `TypeError`.
 
 <!-- verify: skip -->
 
@@ -157,7 +160,9 @@ opt = (
     yamlrocks.OPT_INCLUDES | yamlrocks.OPT_ANNOTATED | yamlrocks.OPT_REJECT_COMPLEX_KEYS
 )
 try:
-    yamlrocks.loads(b"state: {{ states('sensor.x') }}\n", option=opt)
+    yamlrocks.loads(
+        b"state: {{ states('sensor.x') }}\n", option=opt, include_dir="/config"
+    )
 except yamlrocks.YAMLRocksComplexKeyError as err:
     print(err.line, err.column)  # 1 9
 ```

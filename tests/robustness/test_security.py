@@ -2279,18 +2279,22 @@ def test_include_of_a_leased_file_waits_for_the_lease(tmp_path):
 
     (tmp_path / "x.yaml").write_text("leased")
     descriptor = os.open(tmp_path / "x.yaml", os.O_RDONLY)
-    # The kernel tells the holder of a broken lease with SIGIO, which ends a
-    # process that does not handle it.
-    previous = signal.signal(signal.SIGIO, lambda *_: None)
+    # The kernel tells the holder with SIGIO that an open ran into its lease.
+    # That signal ends a process that does not handle it, and it is the proof
+    # here that the loader's open did meet the lease.
+    met = threading.Event()
+    previous = signal.signal(signal.SIGIO, lambda *_: met.set())
     try:
         try:
             fcntl.fcntl(descriptor, fcntl.F_SETLEASE, fcntl.F_WRLCK)
         except OSError:
             pytest.skip("this filesystem or user cannot take a file lease")
 
-        release = threading.Timer(
-            1.0, fcntl.fcntl, (descriptor, fcntl.F_SETLEASE, fcntl.F_UNLCK)
-        )
+        def release_once_met():
+            met.wait(timeout=15)
+            fcntl.fcntl(descriptor, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+
+        release = threading.Thread(target=release_once_met)
         release.start()
         try:
             loaded = _load_in_time(tmp_path, "k: !include x.yaml")
@@ -2300,6 +2304,7 @@ def test_include_of_a_leased_file_waits_for_the_lease(tmp_path):
         signal.signal(signal.SIGIO, previous)
         os.close(descriptor)
 
+    assert met.is_set(), "the open of the include never met the lease"
     assert loaded == "{'k': 'leased'}"
 
 

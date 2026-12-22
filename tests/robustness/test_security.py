@@ -26,6 +26,7 @@ import time
 import pytest
 
 import deep
+import opened_file
 import yamlrocks
 import yamlrocks.compat
 
@@ -2171,8 +2172,7 @@ def test_directory_swapped_during_the_load_cannot_leave_the_base(tmp_path):
         pytest.skip("this system cannot exchange two directory entries")
     # Without it the load has only the check of the path before the open,
     # which a swap gets past: the documented fallback, not what is tested here.
-    if not os.path.isdir("/proc/self/fd"):
-        pytest.skip("this system cannot tell where an open file is")
+    opened_file.skip_unless_located()
 
     allowed = {
         b"a: !include sub/x.yaml\n": {"v": "inside"},

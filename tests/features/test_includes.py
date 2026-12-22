@@ -5,11 +5,11 @@ from __future__ import annotations
 import io
 import os
 import re
-import sys
 
 import pytest
 
 import deep
+import opened_file
 import reemit
 import yamlrocks
 
@@ -237,19 +237,9 @@ def test_an_opened_file_inside_the_base_is_read(inside_and_outside):
     assert _read_when_inside(base / "sub" / "Größe one.yaml", base) == "v: inside\n"
 
 
-def _needs_the_place_of_an_open_file():
-    """Skip where the system cannot tell where an open file is.
-
-    There the check of the opened file accepts what it is given, which is the
-    documented fallback, so a refusal cannot be asserted.
-    """
-    if sys.platform == "linux" and not os.path.isdir("/proc/self/fd"):
-        pytest.skip("this system cannot tell where an open file is")
-
-
 def test_an_opened_file_outside_the_base_is_refused(inside_and_outside):
     """The file an include opened is refused when it is outside the base."""
-    _needs_the_place_of_an_open_file()
+    opened_file.skip_unless_located()
     base, outside = inside_and_outside
 
     assert _read_when_inside(outside / "one.yaml", base) is None
@@ -267,7 +257,7 @@ def test_an_opened_file_that_is_missing_keeps_its_error(inside_and_outside):
 @pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
 def test_an_opened_file_is_judged_by_where_a_symlink_leads(inside_and_outside):
     """A file opened through a symlink is inside or outside by where it really is."""
-    _needs_the_place_of_an_open_file()
+    opened_file.skip_unless_located()
     base, outside = inside_and_outside
     (base / "swapped").symlink_to(outside, target_is_directory=True)
     (base / "linked").symlink_to(base / "sub", target_is_directory=True)

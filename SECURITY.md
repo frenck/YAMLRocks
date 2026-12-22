@@ -108,13 +108,14 @@ EU Cyber Resilience Act) looks for:
 - **Embedded SBOM**: every wheel ships a CycloneDX SBOM of the Rust dependency
   tree at `<name>.dist-info/sboms/yamlrocks.cyclonedx.json`, so the exact crates
   and versions a wheel was built from can be recovered from the artifact itself.
-- **Signed provenance**: build provenance and a CycloneDX SBOM for the release
-  are attested with Sigstore (GitHub Artifact Attestations).
+- **Signed provenance**: SLSA build provenance for every wheel and the source
+  distribution is attested with Sigstore (GitHub Artifact Attestations). It
+  covers the whole artifact, the embedded SBOM included.
 
 Verify a downloaded wheel or sdist against its attestation with the GitHub CLI:
 
 ```bash
-gh attestation verify ./yamlrocks-<version>-<tag>.whl --repo frenck/yamlrocks
+gh attestation verify ./yamlrocks-<version>-<tag>.whl --repo frenck/YAMLRocks
 ```
 
 Artifacts are immutable once published: a fix is always a new release, never an

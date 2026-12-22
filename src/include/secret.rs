@@ -119,7 +119,13 @@ impl IncludeResolver {
         // Only read a secrets.yaml that canonicalizes inside the base tree. A
         // symlink escaping the base (or a missing file) is treated as absent, so
         // the upward search continues without ever reading outside the config.
-        let canonical = dunce::canonicalize(path).ok();
+        // A path that is there and does not resolve, like a symlink to itself,
+        // is not absent: see below for why that is an error.
+        let canonical = match dunce::canonicalize(path) {
+            Ok(canonical) => Some(canonical),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(secrets_unreadable(path, &error)),
+        };
         let confined = canonical
             .zip(self.canonical_base())
             .filter(|(file, base)| file.starts_with(base));

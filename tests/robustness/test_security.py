@@ -2333,6 +2333,32 @@ def test_an_unreadable_secrets_yaml_does_not_fall_back_to_one_above(tmp_path):
     )
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_a_secrets_yaml_that_does_not_resolve_does_not_fall_back_either(tmp_path):
+    """A `secrets.yaml` that links to itself is there, so it is not skipped."""
+    (tmp_path / "secrets.yaml").write_text("pw: from-above\n")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "x.yaml").write_text("!secret pw\n")
+    (tmp_path / "sub" / "secrets.yaml").symlink_to("secrets.yaml")
+
+    refused = _load_in_time(tmp_path, "k: !include sub/x.yaml")
+
+    assert refused.startswith(
+        "YAMLRocksIncludeNotFoundError cannot read 'secrets.yaml'"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_a_secrets_yaml_that_links_to_nothing_is_missing(tmp_path):
+    """A `secrets.yaml` that is a link to a file that is not there counts as missing."""
+    (tmp_path / "secrets.yaml").write_text("pw: from-above\n")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "x.yaml").write_text("!secret pw\n")
+    (tmp_path / "sub" / "secrets.yaml").symlink_to("gone.yaml")
+
+    assert _load_in_time(tmp_path, "k: !include sub/x.yaml") == "{'k': 'from-above'}"
+
+
 # -- A tree that changes while it is read -------------------------------------
 
 # Swaps two directory entries as fast as it can, in the directory it runs in. It

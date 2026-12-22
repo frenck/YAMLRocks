@@ -428,6 +428,37 @@ def test_loads_with_include_dir_dot_resolves_against_the_cwd(cwd_with_a_tree):
     assert loaded == {"a": {"x": 1}, "pw": "from-the-cwd"}
 
 
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+@pytest.mark.parametrize(
+    ("include_dir", "target"),
+    [
+        (".", "link.yaml"),
+        (".", "missing/../link.yaml"),
+        (".", "missing/../linked/file.yaml"),
+        ("missing/..", "link.yaml"),
+    ],
+)
+def test_symlink_out_of_the_base_is_refused_past_a_missing_segment(
+    tmp_path, monkeypatch, include_dir, target
+):
+    """A path through a missing segment is confined by where it really leads."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file.yaml").write_bytes(b"x: 1\n")
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "link.yaml").symlink_to(outside / "file.yaml")
+    (base / "linked").symlink_to(outside, target_is_directory=True)
+    monkeypatch.chdir(base)
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeConfinementError):
+        yamlrocks.loads(
+            f"a: !include {target}\n".encode(),
+            option=yamlrocks.OPT_INCLUDES,
+            include_dir=include_dir,
+        )
+
+
 @pytest.mark.parametrize("include_dir", ["", "no-such-directory/.."])
 @pytest.mark.parametrize("target", ["../outside.yaml", "{absolute}"])
 def test_base_that_normalizes_to_nothing_is_still_a_boundary(

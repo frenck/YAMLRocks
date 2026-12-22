@@ -953,12 +953,23 @@ impl IncludeResolver {
                 if !lexical.starts_with(&base.canonical) {
                     return Err(confinement());
                 }
+                // The candidate may have failed to canonicalize only for a
+                // missing segment it steps back out of (`missing/../link.yaml`),
+                // while the path it comes down to exists. That path is what a
+                // read opens, so it gets the full check: a symlink in it that
+                // leaves the base is an escape like any other.
+                if let Ok(resolved) = dunce::canonicalize(&lexical) {
+                    if !resolved.starts_with(&base.canonical) {
+                        return Err(confinement());
+                    }
+                    return Ok(resolved);
+                }
                 // A symlink whose target does not canonicalize must not be
                 // returned: `read_to_string` would re-follow it, and the target
                 // could be swapped to point outside the base after this check.
                 // `symlink_metadata` does not follow the final component, so it
                 // detects exactly this dangling-symlink case.
-                let is_symlink = candidate
+                let is_symlink = lexical
                     .symlink_metadata()
                     .map(|m| m.file_type().is_symlink())
                     .unwrap_or(false);

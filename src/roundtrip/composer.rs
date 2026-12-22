@@ -1364,6 +1364,7 @@ fn visit_for_comments_inner(
                             next.span.line == node.end_line
                                 && next.span.offset >= node.end_offset
                                 && next.span.offset < state.flow_end
+                                && !content_before(node, bracketed, next, context.input)
                         });
 
                     if introduced || closing_follows {

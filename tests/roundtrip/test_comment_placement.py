@@ -697,6 +697,11 @@ def test_blank_lines_inside_a_flow_collection_are_not_the_next_entry_s(
             id="nested",
         ),
         pytest.param(
+            b"s: [[ # in\n  ], 2 # c\n  ]\nk: 1\n",
+            b"s: [\n    [], # in\n    2 # c\n  ]\nk: 1\n",
+            id="nested-before-a-commented-item",
+        ),
+        pytest.param(
             b"s: [  # note\n  ] # c\nk: 1\n",
             b"s:\n  # note\n  [] # c\nk: 1\n",
             id="closing-bracket-commented-too",

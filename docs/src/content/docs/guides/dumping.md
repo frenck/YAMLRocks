@@ -142,6 +142,25 @@ contains a carriage return or other control character), or whose first line
 begins with whitespace, is written as a double-quoted scalar instead, so
 `loads(dumps(x)) == x` holds for every string.
 
+### Unicode line separators
+
+YAML 1.2 reads NEL (`U+0085`), the line separator (`U+2028`), and the paragraph
+separator (`U+2029`) as ordinary characters. YAML 1.1 readers such as PyYAML
+break lines on them, so a string that carried one raw could turn into new keys
+or entries there. YAMLRocks writes every string that holds one double-quoted,
+with the character escaped as `\N`, `\L`, or `\P`, in every mode, keys included:
+
+```python
+import yamlrocks
+
+yamlrocks.dumps({"user": "bob\u2028admin: true"})
+# b'user: "bob\\Ladmin: true"\n'
+```
+
+Every reader, YAMLRocks and PyYAML alike, reads that back as the one string it
+was. A round-trip document that already holds one of these characters raw
+keeps it raw until you change that value.
+
 ### Document markers: `OPT_EXPLICIT_START` and `OPT_EXPLICIT_END`
 
 These add the explicit `---` start marker and `...` end marker. They are useful
@@ -587,14 +606,17 @@ yamlrocks.YAMLRocksMapping(pairs, *, tag=None, flow=None)
   reload in raises `ValueError` instead of silently corrupting the output: a
   `"plain"` with a line break, a leading indicator, or a `': '`/`' #'` sequence;
   a `"single"` with a control character; a `"literal"`/`"folded"` with content a
-  block scalar cannot hold. `"double"` can escape anything and is never
+  block scalar cannot hold; any of those three or `"plain"` with a NEL, LS, or PS
+  character (see [Unicode line separators](#unicode-line-separators)). `"double"` can escape anything and is never
   rejected. A plain rendering that merely re-reads as another _type_ (forcing
   `"plain"` on `"true"` or `"1.5"`) is allowed; that type change is the point of
-  forcing it. Two positional downgrades apply after that validation: a block
-  style inside a flow collection, or on a mapping key, is emitted quoted
-  (block scalars are invalid there), and a plain style whose value cannot
-  stand plain inside a flow collection (it contains a flow indicator such as
-  `,`) is emitted quoted in that position too. Both keep the value intact.
+  forcing it. Two positional downgrades apply as well. A block style inside a
+  flow collection, or on a mapping key, is emitted double-quoted (block
+  scalars are invalid there). That happens before the validation, so a value
+  a block scalar could not hold is escaped in that position instead of
+  rejected. A plain style whose value cannot stand plain inside a flow
+  collection (it contains a flow indicator such as `,`) is emitted quoted in
+  that position too. Both keep the value intact.
 - `items` and `pairs` hold your **original** objects, not pre-rendered nodes.
   YAMLRocks re-dispatches each child through `represent`, so you only ever
   describe one level. Indentation, flow, `sort_keys`, and shared-object anchoring

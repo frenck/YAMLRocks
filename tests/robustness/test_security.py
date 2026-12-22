@@ -22,6 +22,7 @@ import pytest
 
 import deep
 import yamlrocks
+import yamlrocks.compat
 
 # -- Arbitrary code execution (the PyYAML RCE CVEs) --------------------------
 
@@ -2495,3 +2496,290 @@ def test_schema_validation_resolves_aliases():
     }
     # Validates cleanly: `*d` resolves to `{port: 80}`, satisfying the schema.
     assert yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP, schema=schema)
+
+
+# -- YAML 1.1 line breaks in emitted scalars ---------------------------------
+#
+# NEL (U+0085), LS (U+2028) and PS (U+2029) are ordinary characters in YAML 1.2,
+# but PyYAML and libyaml break lines on them. Written raw, a string an honest
+# application dumps would turn into new structure for those readers, so every
+# new scalar holding one is written double-quoted with `\N`, `\L` or `\P`.
+
+YAML_11_LINE_BREAKS = ["\x85", "\u2028", "\u2029"]
+
+LINE_BREAK_STRINGS = [
+    pytest.param(text, id=f"{position}-U+{ord(char):04X}")
+    for char in YAML_11_LINE_BREAKS
+    for position, text in (
+        ("start", f"{char}value"),
+        ("middle", f"va{char}lue"),
+        ("end", f"value{char}"),
+    )
+]
+
+LINE_BREAK_DUMPS = {
+    "default": lambda data: yamlrocks.dumps(data),
+    "yaml-1.1": lambda data: yamlrocks.dumps(data, option=yamlrocks.OPT_YAML_1_1),
+    "pyyaml-compat": lambda data: yamlrocks.dumps(
+        data, option=yamlrocks.OPT_PYYAML_COMPAT
+    ),
+    "flow": lambda data: yamlrocks.dumps(data, option=yamlrocks.OPT_FLOW_STYLE),
+    "single-quotes": lambda data: yamlrocks.dumps(
+        data, option=yamlrocks.OPT_SINGLE_QUOTES
+    ),
+    "represent-auto": lambda data: yamlrocks.dumps(data, represent=lambda _: None),
+    "compat-safe-dump": lambda data: yamlrocks.compat.safe_dump(data).encode(),
+}
+
+
+def _pyyaml_loaders():
+    """The PyYAML safe loaders available here: the pure one, and libyaml's when built."""
+    yaml = pytest.importorskip("yaml")
+    loaders = [yaml.SafeLoader]
+    if hasattr(yaml, "CSafeLoader"):
+        loaders.append(yaml.CSafeLoader)
+    return yaml, loaders
+
+
+def _assert_reads_back_everywhere(out: bytes, expected) -> None:
+    """Assert `out` holds no raw NEL/LS/PS and reads as `expected` in YAMLRocks and PyYAML."""
+    text = out.decode("utf-8")
+    for char in YAML_11_LINE_BREAKS:
+        assert char not in text, f"raw U+{ord(char):04X} in {out!r}"
+
+    assert yamlrocks.loads(out) == expected
+
+    yaml, loaders = _pyyaml_loaders()
+    for loader in loaders:
+        assert yaml.load(text, Loader=loader) == expected, loader.__name__
+
+
+def _line_break_shapes(text: str):
+    """The shapes a string reaches the emitter in: block and flow, value and key."""
+    return [
+        {"value": text},
+        {text: "value"},
+        [text],
+        {"outer": {"key": [text, {text: text}]}},
+        {"multi": f"line one\n{text}\nline three\n"},
+    ]
+
+
+def test_line_separator_injection_into_admin_key_is_escaped():
+    """A string carrying LS-separated `admin: true` stays one string for PyYAML."""
+    evil = {"admin": False, "user": "bob\u2028admin:\u2028 true"}
+
+    out = yamlrocks.dumps(evil)
+
+    assert out == b'admin: false\nuser: "bob\\Ladmin:\\L true"\n'
+    _assert_reads_back_everywhere(out, evil)
+
+
+def test_nel_cannot_start_a_sequence_entry_or_a_comment():
+    """A NEL before `- ` or `#` neither adds an entry nor cuts the value in PyYAML."""
+    for data in (["bob\x85- evil"], {"k": "a\x85#b"}, ["a\x85b"]):
+        _assert_reads_back_everywhere(yamlrocks.dumps(data), data)
+
+
+@pytest.mark.parametrize("dump", LINE_BREAK_DUMPS.values(), ids=LINE_BREAK_DUMPS)
+@pytest.mark.parametrize("text", LINE_BREAK_STRINGS)
+def test_yaml_11_line_breaks_are_escaped_by_every_dumper(text, dump):
+    """Every dump mode writes NEL/LS/PS escaped, in keys and values, block and flow."""
+    for data in _line_break_shapes(text):
+        _assert_reads_back_everywhere(dump(data), data)
+
+
+@pytest.mark.parametrize("text", LINE_BREAK_STRINGS)
+def test_yaml_11_line_breaks_are_escaped_in_round_trip_assignment(text):
+    """A string assigned into a round-trip document is written with NEL/LS/PS escaped."""
+    source = "admin: false\nuser: bob\nflow: [a, {b: c}]\n"
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    doc["user"] = text
+    doc["flow"][0] = text
+    doc["flow"][1][text] = text
+    doc[text] = f"first\n{text}\n"
+
+    expected = {
+        "admin": False,
+        "user": text,
+        "flow": [text, {"b": "c", text: text}],
+        text: f"first\n{text}\n",
+    }
+    _assert_reads_back_everywhere(doc.to_yaml(), expected)
+
+
+@pytest.mark.parametrize("style", ["single", "plain", "literal", "folded"])
+@pytest.mark.parametrize("text", LINE_BREAK_STRINGS)
+def test_explicit_styles_refuse_yaml_11_line_breaks(text, style):
+    """An explicit style that cannot escape NEL/LS/PS refuses the value, like a control character."""
+    with pytest.raises(ValueError, match="NEL, LS, or PS"):
+        yamlrocks.dumps(
+            {"k": "s"},
+            represent=lambda v: (
+                yamlrocks.YAMLRocksScalar(text, style=style) if v == "s" else None
+            ),
+        )
+
+
+@pytest.mark.parametrize("text", LINE_BREAK_STRINGS)
+def test_explicit_double_style_escapes_yaml_11_line_breaks(text):
+    """An explicit double-quoted style writes NEL/LS/PS escaped, in a key and a value."""
+    out = yamlrocks.dumps(
+        {"k": "s"},
+        represent=lambda v: (
+            yamlrocks.YAMLRocksScalar(text, style="double") if v in ("k", "s") else None
+        ),
+    )
+    _assert_reads_back_everywhere(out, {text: text})
+
+
+@pytest.mark.parametrize("style", ["single", "plain", "literal", "folded"])
+def test_node_style_setter_refuses_yaml_11_line_breaks(style):
+    """Restyling a scalar holding LS to a style that cannot escape it is refused."""
+    doc = yamlrocks.loads("k: x\n", option=yamlrocks.OPT_ROUND_TRIP)
+    doc["k"] = "a\u2028b"
+    with pytest.raises(ValueError, match="NEL, LS, or PS"):
+        doc.node["k"].style = style
+
+    doc.node["k"].style = "double"
+    _assert_reads_back_everywhere(doc.to_yaml(), {"k": "a\u2028b"})
+
+
+def test_unmodified_source_with_raw_yaml_11_line_breaks_reemits_byte_for_byte():
+    """A source that wrote NEL/LS/PS raw re-emits byte for byte, also with edits elsewhere."""
+    source = (
+        "plain: a\u2028b\n"
+        "single: 'c\x85d'\n"
+        'double: "e\u2029f"\n'
+        "k\u2028ey: v\n"
+        "block: |\n  g\x85h\n"
+        "flow: [i\u2028j, 'k\u2029', {l\x85: \"m\u2028\"}]\n"
+    )
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    assert doc.to_yaml() == source.encode("utf-8")
+
+    # An edit next to them leaves the loaded scalars as they were written,
+    # also inside a flow collection the edit makes the emitter rebuild.
+    doc["flow"][2]["new"] = 1
+    doc["added"] = "n\u2028o"
+    out = doc.to_yaml().decode("utf-8")
+    assert out.startswith(source.replace("}]\n", ", new: 1}]\n"))
+    assert out.endswith('added: "n\\Lo"\n')
+    assert yamlrocks.loads(out)["flow"] == [
+        "i\u2028j",
+        "k\u2029",
+        {"l\x85": "m\u2028", "new": 1},
+    ]
+
+
+def test_comment_on_a_loaded_scalar_keeps_its_raw_yaml_11_line_breaks():
+    """A comment set on a loaded scalar leaves a NEL/LS/PS its source wrote raw as it was."""
+    doc = yamlrocks.loads(
+        "flow: [a\u2028b, 'c\x85d', \"e\u2029f\"]\n", option=yamlrocks.OPT_ROUND_TRIP
+    )
+
+    for index in range(3):
+        doc.locate(["flow", index]).comment = "note"
+
+    out = doc.to_yaml().decode("utf-8")
+    for written in ("a\u2028b,", "'c\x85d',", '"e\u2029f"'):
+        assert written in out
+    assert yamlrocks.loads(out) == {"flow": ["a\u2028b", "c\x85d", "e\u2029f"]}
+
+
+def test_restyling_a_loaded_scalar_escapes_its_raw_yaml_11_line_breaks():
+    """A loaded scalar given another style is written anew, so its NEL/LS/PS is escaped."""
+    doc = yamlrocks.loads(
+        "plain: a\u2028b\nsingle: 'c\x85x'\n", option=yamlrocks.OPT_ROUND_TRIP
+    )
+
+    doc.locate(["plain"]).style = "double"
+    doc.locate(["single"]).style = "double"
+
+    assert doc.to_yaml() == b'plain: "a\\Lb"\nsingle: "c\\Nx"\n'
+    _assert_reads_back_everywhere(
+        doc.to_yaml(), {"plain": "a\u2028b", "single": "c\x85x"}
+    )
+
+
+def test_rebuilt_include_directive_keeps_its_raw_yaml_11_line_breaks(tmp_path):
+    """An include directive written back keeps a NEL/LS/PS its target was written with."""
+    (tmp_path / "p\u2028q.yaml").write_bytes(b"k: v\n")
+    source = "d: {x: !include 'p\u2028q.yaml', y: 1}\n"
+    main = tmp_path / "main.yaml"
+    # As bytes: text mode would write `\r\n` on Windows.
+    main.write_bytes(source.encode("utf-8"))
+    doc = yamlrocks.load(main, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES)
+
+    # A new entry makes the emitter rebuild the flow mapping, directive included.
+    doc["d"]["z"] = 3
+
+    assert doc.to_yaml().decode("utf-8") == source.replace("y: 1}", "y: 1, z: 3}")
+
+
+def test_rebuilt_include_directive_keeps_an_escaped_yaml_11_line_break_escaped(
+    tmp_path,
+):
+    """An include directive whose double-quoted target escaped a NEL/LS/PS is written back escaped."""
+    (tmp_path / "p\u2028q.yaml").write_bytes(b"k: v\n")
+    source = 'd: {x: !include "p\\Lq.yaml", y: 1}\n'
+    main = tmp_path / "main.yaml"
+    # As bytes: text mode would write `\r\n` on Windows.
+    main.write_bytes(source.encode("utf-8"))
+    doc = yamlrocks.load(main, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES)
+
+    doc["d"]["z"] = 3
+
+    assert doc.to_yaml().decode("utf-8") == source.replace("y: 1}", "y: 1, z: 3}")
+
+
+def test_loaded_scalar_moved_to_double_quotes_escapes_its_yaml_11_line_breaks():
+    """A loaded scalar the emitter has to move to double quotes gets its raw NEL/LS/PS escaped."""
+    # Single quotes cannot hold the line break this scalar folds to, so a
+    # rebuild writes it in double quotes, where a raw NEL would be a line
+    # break to PyYAML.
+    doc = yamlrocks.loads("flow: ['a\x85b\n\n  c']\n", option=yamlrocks.OPT_ROUND_TRIP)
+
+    doc.locate(["flow", 0]).comment = "note"
+
+    out = doc.to_yaml()
+    assert b'"a\\Nb\\nc"' in out
+    _assert_reads_back_everywhere(out, {"flow": ["a\x85b\nc"]})
+
+
+@pytest.mark.parametrize("escaped", ["\\L", "\\u2028", "\\x85"])
+def test_rebuilt_scalar_mixing_raw_and_escaped_yaml_11_line_breaks_escapes_both(
+    escaped,
+):
+    """A loaded scalar that wrote one NEL/LS/PS raw and escaped another is rebuilt with both escaped."""
+    # Written raw, the escaped one would turn into a line break for PyYAML,
+    # which read it as the character before the rebuild.
+    source = f'flow: ["a\u2028b{escaped}c", two]\n'
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    assert doc.to_yaml() == source.encode("utf-8")
+    value = doc.to_dict()
+
+    doc.locate(["flow", 0]).comment = "note"
+
+    out = doc.to_yaml()
+    assert "\u2028".encode() not in out
+    assert "\x85".encode() not in out
+    _assert_reads_back_everywhere(out, value)
+
+
+def test_rebuilt_key_mixing_raw_and_escaped_yaml_11_line_breaks_escapes_both():
+    """A loaded key that wrote one NEL raw and escaped another is rebuilt with both escaped."""
+    # A key is never replayed from its source, so an edit anywhere in the
+    # document has it written anew.
+    source = '"x\x85y\\Nz": 1\nm: {"p\x85q\\Nr": 1}\n'
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    assert doc.to_yaml() == source.encode("utf-8")
+
+    doc["m"]["new"] = 2
+    doc["added"] = 3
+
+    out = doc.to_yaml()
+    assert out == b'"x\\Ny\\Nz": 1\nm: {"p\\Nq\\Nr": 1, new: 2}\nadded: 3\n'
+    _assert_reads_back_everywhere(
+        out, {"x\x85y\x85z": 1, "m": {"p\x85q\x85r": 1, "new": 2}, "added": 3}
+    )

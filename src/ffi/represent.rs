@@ -1341,6 +1341,10 @@ fn node_style(flow: bool) -> NodeStyle {
 /// on reload, or `None` if it can. Double quotes escape anything and are never
 /// rejected; every other style has content it cannot hold:
 ///
+/// - No style but double quotes can hold a YAML 1.1 line break (NEL, LS, PS):
+///   written raw, PyYAML reads it as the end of the line, so the rest of the
+///   value can turn into new structure there. Only an escape (`\N`, `\L`,
+///   `\P`) is safe.
 /// - A block scalar (`literal`/`folded`) normalizes line endings and cannot hold
 ///   a `\r` or a non-printable control. Anything else it holds exactly: the
 ///   emitter writes an indentation indicator for leading spaces and spells a
@@ -1353,6 +1357,10 @@ fn node_style(flow: bool) -> NodeStyle {
 ///   *type* (`"true"`, `"1.5"`) stays allowed — that type change is the
 ///   documented use of an explicit plain style.
 pub(crate) fn style_lossiness(value: &str, style: ScalarStyle) -> Option<&'static str> {
+    if style != ScalarStyle::DoubleQuoted && crate::emit_util::contains_yaml_11_line_break(value) {
+        return Some(YAML_11_LINE_BREAK_REASON);
+    }
+
     match style {
         ScalarStyle::DoubleQuoted => None,
         ScalarStyle::Plain => plain_lossiness(value),
@@ -1381,6 +1389,12 @@ pub(crate) fn style_lossiness(value: &str, style: ScalarStyle) -> Option<&'stati
         }
     }
 }
+
+/// The reason [`style_lossiness`] gives for a YAML 1.1 line break (NEL, LS,
+/// PS) in any style but double quotes.
+const YAML_11_LINE_BREAK_REASON: &str =
+    "it contains a NEL, LS, or PS character, which YAML 1.1 readers such as PyYAML \
+     read as a line break";
 
 /// Why an explicit `plain` style cannot represent `value`: with no quotes, any
 /// content the scanner reads as structure, a comment, another node kind, a

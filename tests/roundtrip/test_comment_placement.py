@@ -679,3 +679,43 @@ def test_blank_lines_inside_a_flow_collection_are_not_the_next_entry_s(
     doc = yamlrocks.loads(source, option=RT)
 
     assert reemit.emit_from_tree(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"s: [  # note\n  ]\nk: 1\n", b"s: []  # note\nk: 1\n", id="sequence"
+        ),
+        pytest.param(
+            b"s: {  # note\n  }\nk: 1\n", b"s: {}  # note\nk: 1\n", id="mapping"
+        ),
+        pytest.param(b"- [ # note\n  ]\n- 2\n", b"- [] # note\n- 2\n", id="item"),
+        pytest.param(
+            b"s: [[ # in\n  ], 2] # c\nk: 1\n",
+            b"s: [\n    [], # in\n    2\n  ] # c\nk: 1\n",
+            id="nested",
+        ),
+        pytest.param(
+            b"s: [  # note\n  ] # c\nk: 1\n",
+            b"s:\n  # note\n  [] # c\nk: 1\n",
+            id="closing-bracket-commented-too",
+        ),
+        pytest.param(
+            b"s: # up\n  [ # note\n  ] # c\nk: 1\n",
+            b"s: # up\n  # note\n  # c\n  []\nk: 1\n",
+            id="introducer-commented-too",
+        ),
+    ],
+)
+def test_comment_behind_an_opening_bracket_stays_with_an_empty_collection(
+    source: bytes, expected: bytes
+) -> None:
+    """With no entry to take it, a comment behind `[` or `{` is the collection's."""
+    doc = yamlrocks.loads(source, option=RT)
+    assert doc.node["k" if b"k:" in source else 1].comment_before is None
+    assert doc.to_yaml() == source
+
+    output = reemit.emit_from_tree(doc)
+    assert output == expected
+    assert reemit.data_of(output) == reemit.data_of(source)

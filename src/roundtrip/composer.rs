@@ -1348,6 +1348,38 @@ fn visit_for_comments_inner(
     // item is placed by its dash, which can sit there too.
     let unplaced = empty_at.is_none() && is_bare_empty(node) && node.span == Span::default();
     if is_value && !unplaced {
+        // A comment behind the opening bracket that no entry took (`[ # note`
+        // with the `]` on a later line) is the collection's own too. A node
+        // holds one inline comment, so where its introducer has one, or its
+        // closing bracket is about to get one, this one goes above instead.
+        if bracketed && node.end_line != line {
+            if let Some(comment) = context.comments.get(state.cursor) {
+                if comment.span.line == line
+                    && comment.span.column > column
+                    && comment.span.offset < node.end_offset
+                {
+                    let introduced = node.comments().inline.is_some();
+                    let closing_follows =
+                        context.comments.get(state.cursor + 1).is_some_and(|next| {
+                            next.span.line == node.end_line
+                                && next.span.offset >= node.end_offset
+                                && next.span.offset < state.flow_end
+                        });
+
+                    if introduced || closing_follows {
+                        node.head_comments_mut().push(HeadComment {
+                            text: comment.text.as_str().into(),
+                            below_introducer: introduced,
+                        });
+                    } else {
+                        node.set_inline_spaces(blanks_before(comment, context.input));
+                        node.set_inline_comment(Some(comment.text.clone()));
+                    }
+                    state.cursor += 1;
+                }
+            }
+        }
+
         let (own_line, own_column) = if bracketed {
             (node.end_line, node.end_column)
         } else {
@@ -1370,10 +1402,11 @@ fn visit_for_comments_inner(
                 let (end_line, end_col) = end;
                 let empty = matches!(node.kind, YamlNodeKind::Null);
                 if (empty || bracketed) && node.comments().inline.is_some() {
-                    // The introducer's own comment already trails this entry
-                    // (`key: # note`, then `!t # this one` or `[1] # this one`
-                    // below it), and a node holds one of those. This one goes
-                    // on the line below the introducer.
+                    // Another comment already trails this entry: the
+                    // introducer's own (`key: # note`, then `!t # this one` or
+                    // `[1] # this one` below it), or the one behind an opening
+                    // bracket. A node holds one of those, so this one goes on
+                    // the line below the introducer.
                     node.head_comments_mut().push(HeadComment {
                         text: comment.text.as_str().into(),
                         below_introducer: true,

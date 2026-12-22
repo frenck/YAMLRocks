@@ -1366,3 +1366,12 @@ def test_a_new_comment_that_ends_a_block_goes_below_the_one_further_in() -> None
     output = reemit.emit_both_ways(doc)
     assert output == b"a:\n  b:\n    x: 1\n    # inner\n  # outer\nz: 2\n"
     assert yamlrocks.loads(output, option=RT).node["a"]["b"].comment_after == "inner"
+
+
+@pytest.mark.parametrize("value", [1, {"q": 1}], ids=["scalar", "block"])
+def test_deleting_a_replaced_block_takes_the_comments_further_in(value: object) -> None:
+    """A comment that ended a block inside a replaced value goes when that value does."""
+    doc = yamlrocks.loads(b"a:\n  b:\n    x: 1\n    # inner\nc: 2\n", option=RT)
+    doc["a"] = value
+    del doc["a"]
+    assert reemit.emit_both_ways(doc) == b"c: 2\n"

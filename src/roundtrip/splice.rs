@@ -1085,6 +1085,13 @@ impl Splicer<'_> {
         let start = self.entry_start(entry, column)?;
         let line_start = start - blanks_before(source, start);
         let end = self.entry_end(entry, column)?;
+        // A value that replaced a block took over the comments that ended
+        // it, and not those that ended a block further in: such a line is
+        // still below it, and went with the old value.
+        let replaced_other = matches!(entry.node.source_place(), Some(SourcePlace::Replacing(_)));
+        if replaced_other && indented_comment_lines(source, end, column + 1, 1) > 0 {
+            return None;
+        }
 
         let Some(before) = before else {
             return Some(line_start..end + blank_lines_at(source, end));

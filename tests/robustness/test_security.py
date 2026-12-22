@@ -2765,3 +2765,21 @@ def test_rebuilt_scalar_mixing_raw_and_escaped_yaml_11_line_breaks_escapes_both(
     assert "\u2028".encode() not in out
     assert "\x85".encode() not in out
     _assert_reads_back_everywhere(out, value)
+
+
+def test_rebuilt_key_mixing_raw_and_escaped_yaml_11_line_breaks_escapes_both():
+    """A loaded key that wrote one NEL raw and escaped another is rebuilt with both escaped."""
+    # A key is never replayed from its source, so an edit anywhere in the
+    # document has it written anew.
+    source = '"x\x85y\\Nz": 1\nm: {"p\x85q\\Nr": 1}\n'
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    assert doc.to_yaml() == source.encode("utf-8")
+
+    doc["m"]["new"] = 2
+    doc["added"] = 3
+
+    out = doc.to_yaml()
+    assert out == b'"x\\Ny\\Nz": 1\nm: {"p\\Nq\\Nr": 1, new: 2}\nadded: 3\n'
+    _assert_reads_back_everywhere(
+        out, {"x\x85y\x85z": 1, "m": {"p\x85q\x85r": 1, "new": 2}, "added": 3}
+    )

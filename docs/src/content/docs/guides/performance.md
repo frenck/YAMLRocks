@@ -255,8 +255,10 @@ interpreter.
 
 Sharing one object between threads is safe too, with two things to know:
 
-- `dumps` of a `dict` that another thread is changing writes the entries the
-  `dict` held at one moment. It does not fail halfway.
+- `dumps` of a `dict` that another thread is changing writes the entries that
+  `dict` held at one moment. It does not fail halfway. That holds for each
+  `dict` on its own: a nested `dict` or `list` is read when `dumps` gets to it,
+  so the output as a whole can mix states from different moments.
 - A call that changes a round-trip document needs the document to itself. A
   call that arrives on another thread while that is not possible raises
   `RuntimeError` and changes nothing, instead of waiting. Give each thread its

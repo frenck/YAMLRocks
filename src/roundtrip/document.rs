@@ -2365,6 +2365,16 @@ impl YAMLRocksNode {
                      or flow indicators (found {bad:?})"
                 )));
             }
+
+            // A YAML 1.1 parser ends the line at any of these, so the name would
+            // split there for it and the rest would become document content.
+            if let Some(bad) = name.chars().find(|c| YAML_11_LINE_BREAKS.contains(c)) {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "invalid anchor name {name:?}: cannot contain the line break U+{:04X}",
+                    bad as u32
+                )));
+            }
+
             // Anchor names are scoped to their document: another document of
             // the stream may define the same name.
             let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;

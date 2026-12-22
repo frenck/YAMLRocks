@@ -795,7 +795,8 @@ print(doc.to_yaml().decode())
 A comment, an anchor name, and a tag are written as they are, without escapes.
 Text with a character YAML does not allow in a document (a control character
 other than a tab or a line break, or U+FFFE or U+FFFF) raises `ValueError`, and
-the document stays as it was.
+the document stays as it was. An anchor name also cannot hold NEL, LS, or PS
+(U+0085, U+2028, U+2029), which a YAML 1.1 parser reads as a line break.
 
 `comment_after` is the counterpart to `comment_before`: it writes a trailing
 comment block after a node. On a block mapping or sequence it lands at the

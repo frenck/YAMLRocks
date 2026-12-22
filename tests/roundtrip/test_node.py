@@ -798,6 +798,29 @@ def test_invalid_anchor_name_rejected(name):
         doc.node["a"].anchor = name
 
 
+@pytest.mark.parametrize("line_break", ["\x85", "\u2028", "\u2029"], ids=ascii)
+def test_anchor_name_rejects_yaml_11_line_breaks(line_break):
+    """A YAML 1.1 parser would split the name at NEL, LS or PS, so setting one is refused."""
+    source = b"a: 1\n"
+    doc = load(source)
+
+    refusal = rf"invalid anchor name .* line break U\+{ord(line_break):04X}"
+    with pytest.raises(ValueError, match=refusal):
+        doc.node["a"].anchor = f"x{line_break}y"
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize("line_break", ["\x85", "\u2028", "\u2029"], ids=ascii)
+def test_loaded_anchor_name_with_a_yaml_11_line_break_round_trips(line_break):
+    """A document that already has such an anchor name still loads and re-emits as it was."""
+    source = f"a: &x{line_break}y 1\nb: *x{line_break}y\n".encode()
+
+    doc = load(source)
+
+    assert doc.node["a"].anchor == f"x{line_break}y"
+    assert doc.to_yaml() == source
+
+
 def test_alias_to_undefined_anchor_rejected():
     """An alias needs an existing anchor to point at."""
     doc = load(b"a: 1\nb: 2\n")

@@ -803,7 +803,10 @@ silently dropping it.
 
 Setting `value` keeps the node's comments, anchor, and tag, so editing a value
 never silently drops the comment beside it. Set `comment` or `comment_before` to
-`None` to remove a comment entirely.
+`None` to remove a comment entirely. The one exception is what sits inside the
+brackets of a flow collection: the comments on its entries and the
+`comment_after` above its closing bracket are part of the old value, and go with
+it. Read `comment_after` first and set it on the new value to carry it over.
 
 :::note[Where "before" comments live]
 For a mapping pair, the comment _above_ the line belongs to the key, and

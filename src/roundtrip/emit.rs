@@ -1912,15 +1912,18 @@ impl RoundTripEmitter {
     /// keeps it (`{? a: b}`); that also holds an empty key in place (`{? : b}`).
     ///
     /// A key too long to be implicit gets the `?` as well, which lifts the
-    /// length limit (`{? long-key: value}`).
+    /// length limit (`{? long-key: value}`). So does a flow collection key
+    /// that holds comments: those spread it over lines, and other parsers
+    /// take an implicit key on one line only.
     fn emit_flow_key(&mut self, key: &YamlNode, indent: usize) {
-        if key.explicit_key {
+        let explicit = key.explicit_key || flow_holds_comments(key);
+        if explicit {
             self.buf.extend_from_slice(b"? ");
         }
 
         let key_start = self.buf.len();
         self.emit_inline_key(key, indent);
-        if !key.explicit_key && self.key_too_long(key_start) {
+        if !explicit && self.key_too_long(key_start) {
             self.buf.splice(key_start..key_start, *b"? ");
         }
     }

@@ -964,3 +964,46 @@ def test_padding_in_front_of_a_comment_is_stable(
 ) -> None:
     """The blanks in front of a `#` are written as they were, rebuild after rebuild."""
     assert _rebuilt(source) == (expected or source)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"{[a,\n  # c\n  ]: v}\n",
+            b"{\n    ? [\n      a,\n      # c\n    ]: v\n  }\n",
+            id="above-the-bracket",
+        ),
+        pytest.param(
+            b"{[a, # c\n  b]: v}\n",
+            b"{? [\n    a, # c\n    b\n  ]: v}\n",
+            id="on-an-item",
+        ),
+        pytest.param(
+            b"{{x: 1, # c\n  y: 2}: v}\n",
+            b"{? {\n    x: 1, # c\n    y: 2\n  }: v}\n",
+            id="mapping-key",
+        ),
+    ],
+)
+def test_a_flow_key_holding_comments_is_written_explicit(
+    source: bytes, expected: bytes
+) -> None:
+    """Comments spread a flow collection key over lines, so it gets a `?`."""
+    assert _rebuilt(source) == expected
+
+    # PyYAML takes an implicit key on one line only, and reads this one.
+    yaml.compose(expected)
+
+
+def test_setting_a_value_takes_the_comment_above_a_closing_bracket() -> None:
+    """A comment inside the old brackets goes with the old value; set it again to keep it."""
+    doc = yamlrocks.loads(b"a: [1,\n  # note\n  ] # c\nb: 2\n", option=RT)
+    node = doc.node["a"]
+    note = node.comment_after
+    node.value = [9]
+    assert doc.to_yaml() == b"a: # c\n- 9\nb: 2\n"
+
+    doc.node["a"].comment_after = note
+    assert doc.node["a"].comment_after == "note"
+    assert yamlrocks.loads(doc.to_yaml()) == {"a": [9], "b": 2}

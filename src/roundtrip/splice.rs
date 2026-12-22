@@ -1305,8 +1305,45 @@ impl Splicer<'_> {
         starts_line(source, start).then_some(start)
     }
 
-    /// Where the lines of `entry` end: past the line break of its last line.
+    /// Where the lines of `entry` end: past the line break of its last line,
+    /// and past the comment lines below that which end the block collection
+    /// it holds.
     fn entry_end(&self, entry: Entry<'_>) -> Option<usize> {
+        let end = self.entry_content_end(entry)?;
+        Some(end + self.foot_lines_below(entry, end))
+    }
+
+    /// The length of the comment lines from `end` on, where the content of
+    /// `entry` ends, that are indented into the block collection it holds.
+    /// The composer reads those as comments that end that collection, or one
+    /// that ends in it (see `claim_foot_comments`): they follow its last
+    /// entry with no blank line in between, at its column or further in, and
+    /// further in than the entry's key.
+    fn foot_lines_below(&self, entry: Entry<'_>, end: usize) -> usize {
+        if !entry.node.is_filled_block_collection() {
+            return 0;
+        }
+
+        let past_key = entry.key.map_or(0, |key| key.span.column as usize + 1);
+        let column = past_key.max(entry.node.span.column as usize);
+        let source = self.source;
+        let mut at = end;
+        while at < source.len() {
+            let line = first_line(&source[at..]);
+            let indentation = blanks_at(source, at);
+            let comment = &line[indentation..];
+            let spaces_only = !line[..indentation].contains('\t');
+            if !(comment.starts_with('#') && spaces_only && indentation >= column) {
+                break;
+            }
+            at += line.len() + line_break_at(source, at + line.len()).len();
+        }
+        at - end
+    }
+
+    /// Where the content of `entry` ends: past the line break of its last
+    /// line, the comments that end it left out.
+    fn entry_content_end(&self, entry: Entry<'_>) -> Option<usize> {
         let source = self.source;
         let text = self.text_of(entry.node)?;
         let start = self.in_source(text.range.start)?;
@@ -1592,7 +1629,11 @@ impl Splicer<'_> {
             return None;
         }
 
-        let lines = comment_lines_above(self.source, line_start);
+        // Its own are the ones closest to it. Above them can be the comments
+        // that end the collection of the entry before.
+        let mut lines = comment_lines_above(self.source, line_start);
+        let others = lines.len().saturating_sub(old.len());
+        lines.drain(..others);
         let old_texts = old.iter().map(|comment| &*comment.text);
         let lines_texts = lines.iter().map(|(_, text)| *text);
         if !old_texts.map(str::trim).eq(lines_texts) {
@@ -1626,12 +1667,17 @@ impl Splicer<'_> {
         }
 
         let source = self.source;
-        let end = self.entry_end(Entry {
+        let end = self.entry_content_end(Entry {
             key: None,
             node,
             removed: false,
         })?;
-        let lines = comment_lines_below(source, end);
+        // Its own come first. Below them, in the middle of a document, are
+        // the comments above the next entry.
+        let mut lines = comment_lines_below(source, end);
+        if !place_is_root(place) {
+            lines.truncate(loaded.foot.len());
+        }
         let lines_texts = lines.iter().map(|(_, text)| *text);
         if !loaded
             .foot
@@ -2312,6 +2358,9 @@ impl Splicer<'_> {
         in_flow: bool,
     ) -> Option<()> {
         let old = self.old_value(node, replaced, place, in_flow)?;
+        if !self.foot_comments_stay(node, &old, place) {
+            return None;
+        }
 
         // Its body is laid out for where it sits, by the emitter, from the
         // key's `:` or the dash on.
@@ -2377,6 +2426,51 @@ impl Splicer<'_> {
     fn line_after(&self, old: &OldValue) -> usize {
         let line_end = old.range.end + first_line(&self.source[old.range.end..]).len();
         line_end + line_break_at(self.source, line_end).len()
+    }
+
+    /// Whether the comments below the old value, which the new one took over,
+    /// stand in the source where the emitter writes them below the new one.
+    /// They are not written here, the lines below a replaced value are left
+    /// as they are. A value laid out differently moves them: a list whose
+    /// dashes sit in another column, or a scalar, which has them at the
+    /// column of its entry.
+    fn foot_comments_stay(&self, node: &YamlNode, old: &OldValue, place: Place<'_>) -> bool {
+        let below = node
+            .comments()
+            .foot
+            .iter()
+            .filter(|comment| !comment.in_brackets)
+            .count();
+        if below == 0 {
+            return true;
+        }
+
+        let layout = self.layout();
+        let text = match place {
+            Place::Root => return true,
+            Place::Value { column, .. } => {
+                emit::emit_mapping_value(node, self.null_style, layout, column)
+            }
+            Place::Item { column } => emit::emit_item(node, self.null_style, layout, column),
+        };
+        let Ok(text) = std::str::from_utf8(&text) else {
+            return false;
+        };
+
+        // A comment is in place by its column and its text: the source can
+        // write it without the blank behind its `#`.
+        let placed = |line: &str| {
+            let comment = line.trim_start_matches(' ');
+            let text = comment.strip_prefix('#')?.trim().to_owned();
+            Some((line.len() - comment.len(), text))
+        };
+        let written: Vec<&str> = text.lines().collect();
+        let written = &written[written.len().saturating_sub(below)..];
+        let mut in_source = self.source[self.line_after(old)..].lines();
+        written.iter().all(|line| {
+            let source = in_source.next().and_then(placed);
+            source.is_some() && source == placed(line)
+        })
     }
 
     /// The column of the entry at `place`: its key's, its dash's, or 0.

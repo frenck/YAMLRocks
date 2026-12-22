@@ -915,6 +915,8 @@ impl<'tree> KeySigner<'tree> {
 ///   collection, not one of its entries.
 /// * A comment above the closing bracket of a flow collection, below its last
 ///   entry, becomes a foot comment of that collection.
+/// * A comment below a block collection, indented into it, becomes a foot
+///   comment of that collection (see [`claim_foot_comments`]).
 ///
 /// Any comments left after the walk (trailing the final node) become foot
 /// comments on the last top-level node.
@@ -981,6 +983,75 @@ fn attach_comments(
         }
     }
     claimed
+}
+
+/// Give the comments below the block collection `previous` that are indented
+/// into it to that collection, as its foot comments. `entry` is the line and
+/// column the next entry of the collection holding both starts at:
+///
+/// ```yaml
+/// a:
+///   b: 1
+///   # indented into the value of `a`, so its foot comment
+/// c: 2
+/// ```
+///
+/// A comment at the column of the next entry, or left of it, is written
+/// above that entry and stays its head comment, and so does every comment
+/// below such a one, or below a blank line. Only a comment on a line of its
+/// own counts: one behind the `-` that opens the next entry (`- # note`)
+/// trails that entry, and what stands below that dash is inside the entry.
+fn claim_foot_comments(
+    previous: &mut YamlNode,
+    entry: (u32, u32),
+    context: &CommentContext<'_>,
+    state: &mut WalkState,
+) {
+    let (entry_line, entry_column) = entry;
+    if !is_block_collection(previous) {
+        return;
+    }
+
+    while let Some(comment) = context.comments.get(state.cursor) {
+        let indented_into_previous = comment.span.line < entry_line
+            && comment.span.column > entry_column
+            && comment.span.column >= previous.span.column
+            && on_own_line(comment, context.input);
+        if !indented_into_previous {
+            return;
+        }
+
+        // A foot comment has no blank line above it to keep, so one that
+        // follows a blank line stays above the next entry, which has.
+        let follows_blank_line = state
+            .prev_line
+            .is_some_and(|prev| blanks_between(context.blank_lines, prev, comment.span.line) > 0);
+        if follows_blank_line {
+            return;
+        }
+
+        // The next entry's dash, when its item starts further down, opens
+        // that entry at or above this comment.
+        let below_dash = (state.prev_line.map_or(0, |line| line + 1)..=comment.span.line)
+            .any(|line| context.dash_positions.contains(&(line, entry_column)));
+        if !context.dash_positions.is_empty() && below_dash {
+            return;
+        }
+
+        foot_target(previous, comment.span.column)
+            .foot_comments_mut()
+            .push(FootComment::below(comment.text.as_str()));
+        state.bump(comment.span.line);
+        state.cursor += 1;
+    }
+}
+
+/// Whether only spaces stand in front of `comment` on its line. A tab there
+/// is no indentation, so it says nothing about what the comment belongs to.
+fn on_own_line(comment: &Comment, input: &str) -> bool {
+    let line_start = comment.span.offset - blanks_before(comment, input) as usize;
+    let opens_line = line_start == 0 || matches!(input.as_bytes()[line_start - 1], b'\n' | b'\r');
+    opens_line && !input[line_start..comment.span.offset].contains('\t')
 }
 
 /// The node a trailing comment at `column` belongs to: the deepest block
@@ -1158,6 +1229,34 @@ fn on_introducer_line(intro: Intro, comment: &Comment, context: &CommentContext<
     comment.span.column >= after_intro
 }
 
+/// Whether nothing but the introducer itself (the `:` behind a key, or the
+/// `-` of an item) stands in front of `comment`, which is on its line. An
+/// anchor or a tag there would (`key: &a # note`), so without one the node's
+/// properties were written further down, with the value.
+fn only_introducer_before(intro: Intro, comment: &Comment, input: &str) -> bool {
+    // Where the introducer starts: the `:` at the key's end or further, the
+    // `-` in its own column.
+    let from_column = match intro {
+        Intro::None => return false,
+        Intro::AfterKey(_, column) | Intro::AfterDash(column) => column,
+    };
+    let width = comment.span.column.saturating_sub(from_column) as usize;
+
+    let mut indicators = 0;
+    input[..comment.span.offset]
+        .chars()
+        .rev()
+        .take(width)
+        .all(|character| match character {
+            ' ' | '\t' => true,
+            ':' | '-' => {
+                indicators += 1;
+                indicators == 1
+            }
+            _ => false,
+        })
+}
+
 /// Attach one comment written above `node`.
 ///
 /// A comment on the line that *introduces* the node (`key: # note`, `- # note`)
@@ -1184,6 +1283,10 @@ fn attach_comment_above(
             node.set_inline_spaces(blanks_before(comment, context.input));
         }
         node.inline_before_value = true;
+        let has_properties = node.anchor().is_some() || node.tag().is_some();
+        node.set_properties_below_introducer(
+            has_properties && only_introducer_before(intro, comment, context.input),
+        );
         return;
     }
 
@@ -1262,7 +1365,14 @@ fn visit_for_comments_inner(
     // Recurse into children in document order.
     match &mut node.kind {
         YamlNodeKind::Mapping(pairs) => {
-            for (key, val) in pairs.iter_mut() {
+            for index in 0..pairs.len() {
+                if style == NodeStyle::Block && index > 0 {
+                    let (before, rest) = pairs.split_at_mut(index);
+                    let entry = (rest[0].0.span.line, column);
+                    claim_foot_comments(&mut before[index - 1].1, entry, context, state);
+                }
+
+                let (key, val) = &mut pairs[index];
                 visit_for_comments(key, context, state, false, Intro::None);
                 // Padding between the key's `:` and an inline value sharing its
                 // line (`example:      true`). Measured from the colon itself,
@@ -1300,7 +1410,14 @@ fn visit_for_comments_inner(
             }
         }
         YamlNodeKind::Sequence(items) => {
-            for item in items.iter_mut() {
+            for index in 0..items.len() {
+                if style == NodeStyle::Block && index > 0 {
+                    let (before, rest) = items.split_at_mut(index);
+                    let entry = (rest[0].span.line, column);
+                    claim_foot_comments(&mut before[index - 1], entry, context, state);
+                }
+
+                let item = &mut items[index];
                 visit_for_comments(item, context, state, true, Intro::AfterDash(column));
             }
         }
@@ -2552,6 +2669,7 @@ impl<'input> Composer<'input> {
             .max(value.end_offset);
         let mut pair = YamlNode::new(YamlNodeKind::Mapping(vec![(key, value)]), span)
             .with_style(NodeStyle::Flow);
+        pair.compact = true;
         self.state.set_end(&mut pair, end);
         pair
     }
@@ -3223,6 +3341,48 @@ mod tests {
     }
 
     #[test]
+    fn properties_below_a_commented_introducer_are_told_from_those_on_it() {
+        for (source, below) in [
+            ("k: # n\n  !t 1\n", true),
+            ("k : # n\n  !t 1\n", true),
+            ("k:\t# n\n  &x 1\n", true),
+            ("k: !t # n\n  1\n", false),
+            ("k: &x # n\n  1\n", false),
+            // Nothing to place.
+            ("k: # n\n  1\n", false),
+        ] {
+            let r = root(source);
+            let value = get(&r, "k");
+            assert!(value.inline_before_value, "{source}");
+            assert_eq!(value.properties_below_introducer(), below, "{source}");
+        }
+
+        let items = compose("- # n\n  !t 1\n- !t # n\n  1\n").unwrap();
+        let YamlNodeKind::Sequence(items) = &items[0].kind else {
+            panic!("a sequence");
+        };
+        assert!(items[0].properties_below_introducer());
+        assert!(!items[1].properties_below_introducer());
+    }
+
+    #[test]
+    fn a_comment_indented_into_a_block_is_its_foot_comment() {
+        // Up to the first one that is not: a comment at the next entry's
+        // column, or below a blank line, is written above that entry.
+        let r = root("a:\n  b: 1\n  # one\n  # two\n# three\n  # four\nc: 2\n");
+        let foot: Vec<&str> = get(&r, "a")
+            .comments()
+            .foot
+            .iter()
+            .map(|comment| &*comment.text)
+            .collect();
+        assert_eq!(foot, ["one", "two"]);
+
+        let r = root("a:\n  b: 1\n\n  # one\nc: 2\n");
+        assert!(get(&r, "a").comments().foot.is_empty());
+    }
+
+    #[test]
     fn comment_above_a_closing_bracket_is_the_collection_s() {
         for source in [
             "k: [1,\n  # note\n  ] # c\nz: 1\n",
@@ -3869,57 +4029,57 @@ emits "{a: , b: , : c}\n""#,
                 "[a: , : b, ? c]\n",
                 r#"
 seq 0:0@0..0:15@15 Flow | start false directives [] bom false None
-  map 0:1@1..0:3@3 Flow
+  map 0:1@1..0:3@3 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     "a" Plain 0:1@1..0:2@2
     null 0:3@3..0:3@3
-  map 0:6@6..0:9@9 Flow
+  map 0:6@6..0:9@9 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     null 0:6@6..0:6@6
     "b" Plain 0:8@8..0:9@9
-  map 0:11@11..0:14@14 Flow
+  map 0:11@11..0:14@14 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     "c" Plain 0:13@13..0:14@14 explicit-key
     null 0:14@14..0:14@14
-emits "[{a: }, {: b}, {? c: }]\n""#,
+emits "[a: , {: b}, ? c: ]\n""#,
             ),
             (
                 "[[a]: b, {c: d}: , [e]]\n",
                 r#"
 seq 0:0@0..0:23@23 Flow | start false directives [] bom false None
-  map 0:1@1..0:7@7 Flow
+  map 0:1@1..0:7@7 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     seq 0:1@1..0:4@4 Flow
       "a" Plain 0:2@2..0:3@3
     "b" Plain 0:6@6..0:7@7
-  map 0:9@9..0:16@16 Flow
+  map 0:9@9..0:16@16 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     map 0:9@9..0:15@15 Flow
       "c" Plain 0:10@10..0:11@11
       "d" Plain 0:13@13..0:14@14 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
     null 0:16@16..0:16@16
   seq 0:19@19..0:22@22 Flow
     "e" Plain 0:20@20..0:21@21
-emits "[{[a]: b}, {{c: d}: }, [e]]\n""#,
+emits "[[a]: b, {c: d}: , [e]]\n""#,
             ),
             (
                 "[&c c: d, !t e: f]\n",
                 r#"
 seq 0:0@0..0:18@18 Flow | start false directives [] bom false None
-  map 0:4@4..0:8@8 Flow
+  map 0:4@4..0:8@8 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     "c" Plain 0:4@4..0:5@5 &c
     "d" Plain 0:7@7..0:8@8 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
-  map 0:13@13..0:17@17 Flow
+  map 0:13@13..0:17@17 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     "e" Plain 0:13@13..0:14@14 "!t"
     "f" Plain 0:16@16..0:17@17 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
-emits "[{&c c: d}, {!t e: f}]\n""#,
+emits "[&c c: d, !t e: f]\n""#,
             ),
             (
                 "[!t : x, &a\r: y, ? !t : z]\n",
                 r#"
 seq 0:0@0..1:14@26 Flow | start false directives [] bom false None
-  map 0:3@3..0:7@7 Flow
+  map 0:3@3..0:7@7 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     null 0:3@3..0:3@3 "!t"
     "x" Plain 0:6@6..0:7@7
-  map 0:11@11..1:3@15 Flow
+  map 0:11@11..1:3@15 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     null 0:11@11..0:11@11 &a
     "y" Plain 1:2@14..1:3@15
-  map 1:5@17..1:13@25 Flow
+  map 1:5@17..1:13@25 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     null 1:9@21..1:9@21 "!t" explicit-key
     "z" Plain 1:12@24..1:13@25
 emits "[{!t : x}, {&a : y}, {? !t : z}]\n""#,
@@ -3928,7 +4088,7 @@ emits "[{!t : x}, {&a : y}, {? !t : z}]\n""#,
                 "[!:\r:]\n",
                 r#"
 seq 0:0@0..1:2@6 Flow | start false directives [] bom false None
-  map 0:3@3..1:1@5 Flow
+  map 0:3@3..1:1@5 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     null 0:3@3..0:3@3 "!:"
     null 1:1@5..1:1@5
 emits "[{!: : }]\n""#,

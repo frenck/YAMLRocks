@@ -5,12 +5,6 @@
 # the rest of the file alone (remove it from the line, or the line once no edit
 # is left), and for an edit not on it that does not. One ecosystem/repo/path
 # per line, sorted by path.
-comment_above argo-workflows/argo-workflows/docs/workflow-controller-configmap.yaml
-comment_above docker-compose/haxxnet-examples/examples/n8n/docker-compose.yml
-comment_above docker-compose/haxxnet-examples/examples/ollama-ui/docker-compose.yml
 comment_above helm/helm-tool/internal/chart/v3/loader/testdata/frobnitz_with_bom/charts/alpine/values.yaml
 comment_above helm/helm-tool/pkg/chart/v2/loader/testdata/frobnitz_with_bom/charts/alpine/values.yaml
-comment_above opentelemetry/collector-contrib/exporter/datadogexporter/examples/logs.yaml
-comment_above opentelemetry/collector-contrib/exporter/pulsarexporter/metadata.yaml
-comment_above opentelemetry/collector-contrib/processor/filterprocessor/testdata/config_invalid.yaml
 comment_above opentelemetry/collector/cmd/mdatagen/metadata-schema.yaml

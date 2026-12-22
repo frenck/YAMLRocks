@@ -1135,6 +1135,14 @@ impl Splicer<'_> {
         {
             return None;
         }
+        // A comment line that then comes right below a block collection,
+        // indented further than the entries, would read as one that ends it.
+        // It is a comment above the entry after the deleted one.
+        if kept_node.is_some_and(YamlNode::is_filled_block_collection)
+            && indented_comment_lines(source, end, column + 1, 1) > 0
+        {
+            return None;
+        }
         Some(gap_start..end)
     }
 

@@ -1287,3 +1287,47 @@ def test_replacing_a_block_takes_the_comments_that_end_what_is_in_it() -> None:
     doc = yamlrocks.loads(b"a:\n  b:\n    x: 1\n    # inner\nz: 2\n", option=RT)
     doc["a"] = {"q": 1}
     assert reemit.emit_both_ways(doc) == b"a:\n  q: 1\nz: 2\n"
+
+
+def test_a_scalar_below_comment_lines_keeps_the_comment_that_ended_the_block() -> None:
+    """A scalar that replaces a block below comment lines keeps what ended it."""
+    doc = yamlrocks.loads(b"a:\n  # head\n  b: 1\n  # foot\nc: 2\n", option=RT)
+    doc["a"] = 7
+    assert reemit.emit_both_ways(doc) == b"a:\n  # head\n  7\n# foot\nc: 2\n"
+
+
+def test_an_emptied_value_below_comment_lines_keeps_the_comment_that_ended_it() -> None:
+    """An empty value that replaces a block below comment lines keeps what ended it."""
+    doc = yamlrocks.loads(b"a:\n  # head\n  b: 1\n  # foot\nc: 2\n", option=RT)
+    doc["a"] = None
+    assert reemit.emit_both_ways(doc) == b"a:\n  # head\n# foot\nc: 2\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "delete", "expected", "owner"),
+    [
+        (
+            b"a:\n  x: 1\nb: 2\n  # note\nc: 3\n",
+            lambda doc: doc.__delitem__("b"),
+            b"a:\n  x: 1\n# note\nc: 3\n",
+            "c",
+        ),
+        (
+            b"- - 1\n- 2\n  # note\n- 3\n",
+            lambda doc: doc.pop(1),
+            b"- - 1\n# note\n- 3\n",
+            1,
+        ),
+    ],
+    ids=["mapping", "sequence"],
+)
+def test_a_delete_keeps_an_indented_comment_with_the_entry_below_it(
+    source: bytes, delete, expected: bytes, owner: str | int
+) -> None:
+    """A comment above an entry is not left to end the block above a deleted one."""
+    doc = yamlrocks.loads(source, option=RT)
+    delete(doc)
+
+    output = reemit.emit_both_ways(doc)
+    assert output == expected
+    assert yamlrocks.loads(output, option=RT).node[owner].comment_before == "note"

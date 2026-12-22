@@ -993,6 +993,7 @@ impl RoundTripEmitter {
 
         if has_comment_lines_above(val) {
             self.emit_value_below_comment_lines(val, indent);
+            self.emit_foot_left_behind(val, indent);
             return;
         }
         self.emit_value_after_colon(val, indent);

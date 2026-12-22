@@ -158,7 +158,10 @@ class YAMLRocksIncludeDepthError(YAMLRocksIncludeError):
 
 
 class YAMLRocksIncludeConfinementError(YAMLRocksIncludeError):
-    """An include resolves to a path outside the configured include directory."""
+    """An include resolves to a path outside the configured include directory.
+
+    Also raised by a write-back when an included file would now land outside it.
+    """
 
 
 class YAMLRocksSecretError(YAMLRocksDecodeError):

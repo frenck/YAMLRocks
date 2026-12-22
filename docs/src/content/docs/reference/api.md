@@ -512,6 +512,10 @@ untouched. `include_dir` is optional and ignored; it is accepted only for
 call-site symmetry with `load`, and passing a different directory does **not**
 rebase the writes.
 
+Raises `YAMLRocksIncludeConfinementError`, before anything is written, when an
+included file would now land outside the include directory the document was
+loaded with. `save()` does the same. See [security](/reference/security/).
+
 ### `dump_includes_map`
 
 ```python

@@ -290,6 +290,13 @@ never rewritten. That keeps timestamps stable, diffs small, and version control
 quiet, even across a configuration split over hundreds of files.
 :::
 
+Writing back holds the same boundary as reading. When a directory was replaced by
+a symlink since the load and an included file would now land outside the include
+directory, `dump_includes()` and `save()` raise `YAMLRocksIncludeConfinementError`
+before anything is written. `dump_includes_map()` writes nothing and does not
+check: it reports the paths the files were read from. See
+[security](/reference/security/) for what the check covers.
+
 ### Directory includes
 
 The files an `!include_dir_*` directive reads are written back the same way. An

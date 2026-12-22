@@ -123,6 +123,21 @@ discovered through `!include_dir_*` and to the `secrets.yaml` that `!secret`
 searches for. A symlink planted inside the configuration tree cannot be used to
 read `/etc/passwd` or anything else beyond the base.
 
+Writing included files back holds the same boundary. The document remembers the
+real location of the `include_dir` it was loaded with, and `save()` and
+`dump_includes()` resolve the directory of every included file they are about to
+write. If one now leads outside, for example because a directory in the tree was
+replaced by a symlink after the load, they raise
+`YAMLRocksIncludeConfinementError` and write nothing. A symlink at the file's own
+path is replaced, not written through. The root file is held to the boundary
+too when it was loaded from inside `include_dir` and `save()` writes it back to
+its own path. A root you keep outside `include_dir`, or a path you give to
+`save()`, is yours to choose and is not checked.
+
+This is a check before the write, not a lock. A process that can swap a directory
+in the short time between the two can still redirect a write, so do not write back
+into a tree that an untrusted process can change at the same moment.
+
 `!env_var` is different in kind: when `OPT_ENV_VAR` is on, the document chooses
 which environment variable to read by name, with no allowlist or prefix
 restriction. A document you load can therefore surface any variable in the

@@ -14,7 +14,7 @@ use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString};
 
 use crate::decode;
 use crate::encode;
-use crate::include::IncludeResolver;
+use crate::include::{IncludeResolver, WriteBackError};
 use crate::key_text::Reading;
 use crate::parser::ParseOptions;
 use crate::resolver::Schema;
@@ -786,11 +786,23 @@ pub fn dump_includes(
     // rebase writes), so it is accepted only for call-site symmetry with `load`.
     let _ = include_dir;
     let changes = get_include_changes(py, doc, &doc.file_sources)?;
+    let cannot_write = |path: &Path, error: &std::io::Error| {
+        PyValueError::new_err(format!("cannot write {}: {error}", path.display()))
+    };
+
+    // Every file is checked before the first write, so one that would land
+    // outside the include base leaves the others unwritten too.
+    doc.confine_write_back(changes.keys())
+        .map_err(|error| match error {
+            WriteBackError::Outside(error) => errors::include_error(py, &error),
+            WriteBackError::Unresolvable { path, error } => cannot_write(&path, &error),
+        })?;
+
     for (path, content) in changes {
-        // Atomic, symlink-safe write: a tracked source file swapped for a symlink
-        // between load and write-back must not redirect the write out of the tree.
+        // Replaces a tracked file that was swapped for a symlink since the
+        // load, instead of writing through the link.
         crate::safe_io::atomic_write(&path, &content)
-            .map_err(|e| PyValueError::new_err(format!("cannot write {}: {e}", path.display())))?;
+            .map_err(|error| cannot_write(&path, &error))?;
     }
     Ok(())
 }
@@ -1289,7 +1301,7 @@ fn loads_roundtrip(
     let upgrade = options.upgrade;
     let tags = options.resolve_tags;
     let parse_options = ParseOptions::for_schema(options_schema);
-    let (mut nodes, file_map, file_sources) = if tags.any() {
+    let (mut nodes, file_map, file_sources, include_base) = if tags.any() {
         let mut resolver = include_resolver(
             options,
             source.include_dir.as_deref(),
@@ -1304,12 +1316,13 @@ fn loads_roundtrip(
             errors::log_warning(py, &warning);
         }
         report_missing_refs(py, &mut resolver, &source.missing)?;
+        let include_base = resolver.canonical_base().map(Path::to_path_buf);
         let (file_map, file_sources) = resolver.into_parts();
-        (nodes, file_map, file_sources)
+        (nodes, file_map, file_sources, include_base)
     } else {
         let nodes = composer::compose_with(input, parse_options)
             .map_err(|e| errors::parse_error(py, &e, None))?;
-        (nodes, Vec::new(), Vec::new())
+        (nodes, Vec::new(), Vec::new(), None)
     };
 
     // A stream that is a single document never writes it as its own text:
@@ -1373,6 +1386,7 @@ fn loads_roundtrip(
         None => options_schema.for_document(crate::version::leading_yaml_version(input)),
     };
     let doc = YAMLRocksDocument::with_file_map(nodes, file_map, file_sources)
+        .with_include_base(include_base)
         .with_source(input.to_owned(), 0)
         .with_rootless_stream(rootless.empty_documents, rootless.leading_bom)
         .with_null_style(null_style)

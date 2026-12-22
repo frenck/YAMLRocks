@@ -58,8 +58,9 @@ struct Base {
 /// `file_id` → path mapping ([`into_parts`](Self::into_parts)) drives
 /// write-back to the correct source files.
 pub struct IncludeResolver {
-    /// The base directory, or `None` for a resolver that reads no file (see
-    /// [`without_base`](Self::without_base)).
+    /// The base directory, or `None` for a resolver that reads no file: one
+    /// made [`without_base`](Self::without_base), or one whose base has no
+    /// absolute boundary.
     base: Option<Base>,
     file_map: Vec<PathBuf>,
     /// Original source text of each registered file, indexed by `file_id`
@@ -118,12 +119,8 @@ impl IncludeResolver {
     /// it, and nothing outside it is read.
     pub fn new(base_dir: impl Into<PathBuf>, tags: ResolveTags) -> Self {
         let dir = base_dir.into();
-        // Resolve the boundary once. A base that does not yet exist falls back
-        // to a lexical normalization so confinement still rejects `..` escapes.
-        // `dunce::canonicalize` avoids Windows' `\\?\` verbatim prefix, so the
-        // base compares equal to lexically-normalized candidates on every OS.
-        let canonical = dunce::canonicalize(&dir).unwrap_or_else(|_| lexical_normalize(&dir));
-        Self::with_base(Some(Base { dir, canonical }), tags)
+        let base = canonical_boundary(&dir).map(|canonical| Base { dir, canonical });
+        Self::with_base(base, tags)
     }
 
     /// A resolver without a base directory, for a load that resolves only
@@ -952,14 +949,7 @@ impl IncludeResolver {
                 // "." leaves the candidate relative, and a missing in-tree file
                 // (`missing.yaml`) fails `starts_with` and is misreported as a
                 // confinement escape instead of a plain not-found.
-                let absolute = if candidate.is_absolute() {
-                    candidate.clone()
-                } else {
-                    std::env::current_dir()
-                        .map(|cwd| cwd.join(&candidate))
-                        .unwrap_or_else(|_| candidate.clone())
-                };
-                let lexical = lexical_normalize(&absolute);
+                let lexical = lexical_normalize(&anchored_to_current_dir(&candidate));
                 if !lexical.starts_with(&base.canonical) {
                     return Err(confinement());
                 }
@@ -1085,6 +1075,40 @@ impl IncludeResolver {
             }),
         }
     }
+}
+
+/// The boundary for the base directory `dir`: its canonical, symlink-free
+/// path. `None` when no absolute boundary can be told, and then nothing is
+/// read at all.
+///
+/// An empty `dir` is the current directory, as it is for `pathlib`. A base
+/// that does not exist yet falls back to a lexical normalization, so
+/// confinement still rejects `..` escapes. That path is anchored to the
+/// current directory first: normalized on its own, a relative base such as
+/// `missing/..` (or the empty one) collapses to an empty path, and every path
+/// starts with that, which would leave no boundary at all.
+/// `dunce::canonicalize` avoids Windows' `\\?\` verbatim prefix, so the
+/// boundary compares equal to lexically normalized candidates on every OS.
+fn canonical_boundary(dir: &Path) -> Option<PathBuf> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let canonical = dunce::canonicalize(dir)
+        .unwrap_or_else(|_| lexical_normalize(&anchored_to_current_dir(dir)));
+
+    canonical.is_absolute().then_some(canonical)
+}
+
+/// `path` as an absolute path: a relative one is joined to the current
+/// directory. When that directory cannot be told, the path stays relative.
+fn anchored_to_current_dir(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+
+    std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
 }
 
 /// Normalize a path lexically (without touching the filesystem): collapse `.`
@@ -1515,7 +1539,10 @@ impl std::error::Error for IncludeError {}
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{lexical_normalize, one_version, IncludeErrorKind, IncludeResolver, ResolveTags};
+    use super::{
+        canonical_boundary, lexical_normalize, one_version, IncludeErrorKind, IncludeResolver,
+        ResolveTags,
+    };
     use crate::roundtrip::emit::WrittenFile;
     use std::path::Path;
 
@@ -1555,6 +1582,29 @@ mod tests {
         resolver.load_str("a: 1\n", None).unwrap();
         let (files, _) = resolver.into_parts();
         assert_eq!(files[0], Path::new("<root>"));
+    }
+
+    /// An empty base is the current directory, not an empty boundary every
+    /// path would be inside of.
+    #[test]
+    fn an_empty_base_is_the_current_directory() {
+        let current = dunce::canonicalize(".").unwrap();
+        assert_eq!(canonical_boundary(Path::new("")), Some(current));
+    }
+
+    /// A missing relative base that climbs back out keeps an absolute
+    /// boundary: the directory it names, under the current one.
+    #[test]
+    fn a_missing_relative_base_keeps_an_absolute_boundary() {
+        let current = std::env::current_dir().unwrap();
+        assert_eq!(
+            canonical_boundary(Path::new("no-such-directory/..")),
+            Some(lexical_normalize(&current))
+        );
+        assert_eq!(
+            canonical_boundary(Path::new("no-such-directory/nested")),
+            Some(current.join("no-such-directory").join("nested"))
+        );
     }
 
     fn written(bytes: &str, from_tree: &str) -> WrittenFile {

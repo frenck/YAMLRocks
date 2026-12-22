@@ -428,6 +428,32 @@ def test_loads_with_include_dir_dot_resolves_against_the_cwd(cwd_with_a_tree):
     assert loaded == {"a": {"x": 1}, "pw": "from-the-cwd"}
 
 
+@pytest.mark.parametrize("include_dir", ["", "no-such-directory/.."])
+@pytest.mark.parametrize("target", ["../outside.yaml", "{absolute}"])
+def test_base_that_normalizes_to_nothing_is_still_a_boundary(
+    tmp_path, monkeypatch, include_dir, target
+):
+    """An empty include_dir, or one that collapses to it, confines to the cwd."""
+    outside = tmp_path / "outside.yaml"
+    outside.write_bytes(b"x: 1\n")
+    inside = tmp_path / "inside"
+    inside.mkdir()
+    (inside / "part.yaml").write_bytes(b"x: 2\n")
+    monkeypatch.chdir(inside)
+    escape = f"a: !include {target.format(absolute=outside.as_posix())}\n"
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeConfinementError):
+        yamlrocks.loads(
+            escape.encode(), option=yamlrocks.OPT_INCLUDES, include_dir=include_dir
+        )
+
+    assert yamlrocks.loads(
+        b"a: !include part.yaml\n",
+        option=yamlrocks.OPT_INCLUDES,
+        include_dir=include_dir,
+    ) == {"a": {"x": 2}}
+
+
 def test_load_path_resolves_against_its_own_directory_not_the_cwd(
     tmp_path, cwd_with_a_tree
 ):

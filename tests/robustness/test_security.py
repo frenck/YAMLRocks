@@ -2704,10 +2704,11 @@ def test_restyling_a_loaded_scalar_escapes_its_raw_yaml_11_line_breaks():
 
 def test_rebuilt_include_directive_keeps_its_raw_yaml_11_line_breaks(tmp_path):
     """An include directive written back keeps a NEL/LS/PS its target was written with."""
-    (tmp_path / "p\u2028q.yaml").write_text("k: v\n", encoding="utf-8")
+    (tmp_path / "p\u2028q.yaml").write_bytes(b"k: v\n")
     source = "d: {x: !include 'p\u2028q.yaml', y: 1}\n"
     main = tmp_path / "main.yaml"
-    main.write_text(source, encoding="utf-8")
+    # As bytes: text mode would write `\r\n` on Windows.
+    main.write_bytes(source.encode("utf-8"))
     doc = yamlrocks.load(main, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES)
 
     # A new entry makes the emitter rebuild the flow mapping, directive included.
@@ -2720,10 +2721,11 @@ def test_rebuilt_include_directive_keeps_an_escaped_yaml_11_line_break_escaped(
     tmp_path,
 ):
     """An include directive whose double-quoted target escaped a NEL/LS/PS is written back escaped."""
-    (tmp_path / "p\u2028q.yaml").write_text("k: v\n", encoding="utf-8")
+    (tmp_path / "p\u2028q.yaml").write_bytes(b"k: v\n")
     source = 'd: {x: !include "p\\Lq.yaml", y: 1}\n'
     main = tmp_path / "main.yaml"
-    main.write_text(source, encoding="utf-8")
+    # As bytes: text mode would write `\r\n` on Windows.
+    main.write_bytes(source.encode("utf-8"))
     doc = yamlrocks.load(main, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES)
 
     doc["d"]["z"] = 3

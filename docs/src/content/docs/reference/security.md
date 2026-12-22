@@ -158,7 +158,9 @@ real location of the `include_dir` it was loaded with, and `save()` and
 write. If one now leads outside, for example because a directory in the tree was
 replaced by a symlink after the load, they raise
 `YAMLRocksIncludeConfinementError` and write nothing. A symlink at the file's own
-path is replaced, not written through. The root file is held to the boundary
+path is replaced, not written through. The file that replaces it gets the
+permissions of the file the link led to, so a link to a private file does not
+come back as a copy others can read. The root file is held to the boundary
 too when it was loaded from inside `include_dir` and `save()` writes it back to
 its own path. A root you keep outside `include_dir`, or a path you give to
 `save()`, is yours to choose and is not checked.

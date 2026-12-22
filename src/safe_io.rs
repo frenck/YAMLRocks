@@ -25,6 +25,12 @@
 //! `secrets.yaml` kept at `0600` would come back readable by everyone the umask
 //! allows. So on Unix the new file takes over the permission bits of the regular
 //! file it replaces, and it is created private until it has them.
+//!
+//! A symlink at the target is replaced by a regular file, and the content of
+//! that file was read through the link. So it takes over the permission bits of
+//! the file the link leads to: a link to a `0600` file must not come back as a
+//! copy everyone can read. Looking at those bits follows the link, writing never
+//! does.
 
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -38,7 +44,8 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 ///
 /// Writes to a temporary sibling file and renames it over `path`. See the module
 /// docs for why this is the safe write for include write-back. On Unix the
-/// permission bits of an existing regular file at `path` are kept.
+/// permission bits of an existing regular file at `path` are kept, and a symlink
+/// at `path` hands over those of the file it leads to.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -86,10 +93,10 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// The permission bits of the regular file at `path`, which the file that
-/// replaces it takes over. `None` when there is nothing to keep: no file yet, or
-/// a symlink (never followed, its target is not ours to copy from), or a
-/// platform without Unix permissions.
+/// The permission bits the file written to `path` takes over: those of the
+/// regular file it replaces, or of the file a symlink it replaces leads to.
+/// `None` when there is nothing to keep: no file yet, something that is neither
+/// a file nor a symlink, or a platform without Unix permissions.
 ///
 /// Only a missing file counts as "no file yet". Any other failure to look at
 /// the target is returned: guessing default permissions there could replace a
@@ -103,12 +110,36 @@ fn existing_mode(path: &Path) -> io::Result<Option<u32>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    if !metadata.file_type().is_file() {
+
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Ok(Some(linked_mode(path)));
+    }
+    if !file_type.is_file() {
         return Ok(None);
     }
+
     // Read, write and execute bits only: setuid, setgid and sticky are not
     // carried over to a file with new content.
     Ok(Some(metadata.permissions().mode() & 0o777))
+}
+
+/// The permission bits of the regular file the symlink at `path` leads to.
+///
+/// When they cannot be told (a link to nothing, a loop, a directory, no
+/// permission to look), the answer is owner-only: the content was most likely
+/// read through this link, and too private is the mistake that exposes nothing.
+#[cfg(unix)]
+fn linked_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Readable and writable by the owner, by nobody else.
+    const PRIVATE: u32 = 0o600;
+
+    match std::fs::metadata(path) {
+        Ok(target) if target.is_file() => target.permissions().mode() & 0o777,
+        _ => PRIVATE,
+    }
 }
 
 #[cfg(not(unix))]
@@ -189,6 +220,63 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(fs::read(&target).unwrap(), b"new: data\n");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The file that replaces a symlink takes over the permission bits of the
+    /// file the link led to, and that file keeps its own bits and content.
+    #[test]
+    #[cfg(unix)]
+    fn replacing_a_symlink_keeps_the_mode_of_its_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("yamlrocks-safeio-linkmode-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let linked = dir.join("linked.yaml");
+        let target = dir.join("link.yaml");
+
+        for mode in [0o600, 0o640, 0o644] {
+            fs::write(&linked, b"old\n").unwrap();
+            fs::set_permissions(&linked, fs::Permissions::from_mode(mode)).unwrap();
+            fs::remove_file(&target).ok();
+            std::os::unix::fs::symlink(&linked, &target).unwrap();
+
+            atomic_write(&target, b"new\n").unwrap();
+
+            let written = fs::symlink_metadata(&target).unwrap();
+            assert!(written.file_type().is_file());
+            assert_eq!(written.permissions().mode() & 0o777, mode, "{mode:o}");
+            assert_eq!(fs::read(&linked).unwrap(), b"old\n");
+            let untouched = fs::metadata(&linked).unwrap().permissions().mode() & 0o777;
+            assert_eq!(untouched, mode);
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A symlink that leads to no regular file gives an owner-only file: there
+    /// are no bits to take over, and the content may have been private.
+    #[test]
+    #[cfg(unix)]
+    fn replacing_a_symlink_to_no_file_writes_a_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("yamlrocks-safeio-nolink-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("link.yaml");
+
+        let itself = dir.join("link.yaml");
+        for leads_to in [dir.join("missing.yaml"), dir.clone(), itself] {
+            fs::remove_file(&target).ok();
+            std::os::unix::fs::symlink(&leads_to, &target).unwrap();
+
+            atomic_write(&target, b"new\n").unwrap();
+
+            let written = fs::symlink_metadata(&target).unwrap();
+            assert!(written.file_type().is_file());
+            assert_eq!(written.permissions().mode() & 0o777, 0o600);
+        }
         fs::remove_dir_all(&dir).ok();
     }
 

@@ -75,6 +75,12 @@ yamlrocks.loads(bomb)
 #                         (possible alias bomb) at line 9, column 8
 ```
 
+A round-trip document (`OPT_ROUND_TRIP`) keeps each alias as a reference, so
+the same bomb still loads and writes back byte for byte. Reading it as data is
+held to the same budget: `to_dict()`, a view, `.value`, `walk()`, `to_json()`,
+and `dumps()` of a view raise the same error, instead of handing back something
+no encoder can write out.
+
 Deeply nested input hits the depth cap instead of overflowing the stack:
 
 <!-- verify: skip -->

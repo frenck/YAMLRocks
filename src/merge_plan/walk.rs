@@ -174,16 +174,20 @@ where
             let Some(leftover) = self.source(value) else {
                 continue;
             };
+
+            // A value kept whole stays the value as written, an alias
+            // included: reading it charges the alias what it expands to.
+            let leftover = match leftover {
+                Kept::Node(_) => Kept::Node(value),
+                part => part,
+            };
             if !leftovers.is_empty() {
                 leftovers.push(leftover);
                 continue;
             }
 
             // The first leftover gives the entry its place. Later ones join it.
-            leftovers.push(match leftover {
-                Kept::Node(_) => Kept::Node(value),
-                part => part,
-            });
+            leftovers.push(leftover);
             entry.leftover = true;
             entry.rank = self.next_rank;
             self.next_rank += 1;
@@ -230,7 +234,18 @@ where
                 None
             }
             MergeSource::List { items, .. } => {
-                let leftovers: Vec<_> = items.iter().filter_map(|item| self.source(item)).collect();
+                // An item kept whole stays the item as written, not the
+                // definition an alias leads to: reading it has to know it came
+                // through an alias, which is charged what it expands to.
+                let leftovers: Vec<_> = items
+                    .iter()
+                    .filter_map(|item| {
+                        self.source(item).map(|leftover| match leftover {
+                            Kept::Node(_) => Kept::Node(item),
+                            part => part,
+                        })
+                    })
+                    .collect();
 
                 // A list that keeps every item whole is the list as written.
                 let whole = leftovers.len() == items.len()

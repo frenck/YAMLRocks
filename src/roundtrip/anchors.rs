@@ -1149,9 +1149,18 @@ impl<'a> AnchorIndex<'a> {
 /// converts the definition as it is written, once, and every alias of it
 /// shares that object (see `node_to_python_cached`). So an alias bomb costs a
 /// read one object per definition, and a read of part of a document gives
-/// exactly what the same part of `to_dict()` gives. What a read does copy out
-/// of what aliases repeat (the entries of a `<<` merge, a collection key) is
-/// charged to one budget the map holds, the fast path's own.
+/// exactly what the same part of `to_dict()` gives.
+///
+/// What the read hands out is still the data with every alias written out,
+/// and anything that encodes it (`dumps()`, `to_json()`) goes through all of
+/// it. So the map holds the read to the fast path's own bound twice over:
+/// every alias the read meets is charged what it expands to, as the decoder
+/// charges it (see [`charge_alias`](Self::charge_alias)), and what a read
+/// does copy out of what aliases repeat (the entries of a `<<` merge, a
+/// collection key) is charged as well (see
+/// [`spend_on_copies`](Self::spend_on_copies)). So a document `loads()`
+/// refuses as an alias bomb is refused by every read of it as data, while the
+/// document itself still loads and writes back as it is.
 #[derive(Default)]
 pub struct AnchorMap<'a> {
     /// The document roots the anchors are looked up in.
@@ -1168,6 +1177,9 @@ pub struct AnchorMap<'a> {
     /// what `loads()` copies too, so it is held to the fast path's bound,
     /// and a document `loads()` takes is never refused here.
     copies_left: CopiesLeft,
+    /// The nodes the aliases this read met expand to, so far. Kept apart from
+    /// `copies_left`, so it counts exactly what the decoder counts.
+    aliases_expanded: Cell<usize>,
 }
 
 /// What a node measures with every alias in it written out (see
@@ -1359,6 +1371,34 @@ impl<'a> AnchorMap<'a> {
                 false
             }
         }
+    }
+
+    /// Charge the alias node `alias` what it expands to, as the fast path's
+    /// decoder charges each alias it reads: saturating, against one count for
+    /// the whole read. `false` once the read's aliases expand past
+    /// [`MAX_NODES`](crate::limits::MAX_NODES), and the read must refuse the
+    /// document instead of handing out data that size. Measured, never
+    /// expanded (see [`expanded_size`](Self::expanded_size)).
+    pub(crate) fn charge_alias(&self, alias: &YamlNode) -> bool {
+        self.charge_expansion(self.expanded_size(alias))
+    }
+
+    /// Charge `nodes` that aliases bring into the read to the count
+    /// [`charge_alias`](Self::charge_alias) keeps, for a read that meets what
+    /// an alias repeats without meeting the alias node itself: a collection
+    /// key, measured whole before it is built, or a node a merge list holds
+    /// more than once. `false` once the count is past the budget.
+    pub(crate) fn charge_expansion(&self, nodes: usize) -> bool {
+        let expanded = self.aliases_expanded.get().saturating_add(nodes);
+        self.aliases_expanded.set(expanded);
+        expanded <= crate::limits::MAX_NODES
+    }
+
+    /// Start this map's count where the map of an earlier document of the
+    /// same read left off. Anchors end with their document, the budget does
+    /// not: a read of a whole stream is one read, as the decoder counts it.
+    pub(crate) fn continue_budget_of(&self, earlier: &AnchorMap<'_>) {
+        self.aliases_expanded.set(earlier.aliases_expanded.get());
     }
 
     /// Whether the map has built its index yet.
@@ -1874,6 +1914,47 @@ mod tests {
         // 9^9 scalars, and the sequences holding them.
         let size = map.expanded_size(at(&r, &[key("top")]));
         assert_eq!(size, (0..=9).map(|level| 9usize.pow(level)).sum::<usize>());
+    }
+
+    #[test]
+    fn an_alias_is_charged_what_it_expands_to_each_time_it_is_read() {
+        let r = roots(&format!("{}top: *a5\n", billion_laughs(6)));
+        let map = build_anchor_map(&r);
+        let top = at(&r, &[key("top")]);
+
+        // Each read of the alias costs the whole expansion again, as the
+        // decoder charges every use, until the read's aliases pass the budget.
+        let size = map.expanded_size(top);
+        let fits = crate::limits::MAX_NODES / size;
+        for _ in 0..fits {
+            assert!(map.charge_alias(top));
+        }
+        assert!(!map.charge_alias(top));
+
+        // Past the budget stays past it.
+        assert!(!map.charge_alias(at(&r, &[key("a0")])));
+    }
+
+    #[test]
+    fn an_alias_bomb_is_refused_at_its_first_read() {
+        let r = roots(&format!("{}top: *a8\n", billion_laughs(9)));
+        let map = build_anchor_map(&r);
+
+        assert!(!map.charge_alias(at(&r, &[key("top")])));
+    }
+
+    #[test]
+    fn an_alias_of_itself_is_refused_without_overflowing() {
+        let node = self_alias();
+        let map = build_anchor_map(std::slice::from_ref(&node));
+        let YamlNodeKind::Mapping(pairs) = &node.kind else {
+            panic!("expected a mapping");
+        };
+        let alias = &pairs[0].1;
+
+        // It measures as `usize::MAX`; the count saturates there.
+        assert!(!map.charge_alias(alias));
+        assert!(!map.charge_alias(alias));
     }
 
     #[test]

@@ -34,8 +34,8 @@ use super::emit::{
 };
 use super::key::{is_collection, reads_as_str, KeyId, KeyStep, StepKey};
 use super::read::{
-    key_is_collection, node_to_python_cached, node_to_python_key, node_to_python_with, Entry,
-    NodeReader, ObjectCache, Plain,
+    key_is_collection, node_to_python_cached, node_to_python_entry_key, node_to_python_key,
+    node_to_python_with, Entry, NodeReader, ObjectCache, Plain,
 };
 use super::restyle;
 use super::splice::replace_in_source;
@@ -762,9 +762,15 @@ impl YAMLRocksDocument {
             )
         } else {
             let list = PyList::empty(py);
+            let mut earlier: Option<AnchorMap<'_>> = None;
             for node in &self.nodes {
-                // Each document resolves its aliases against its own anchors.
+                // Each document resolves its aliases against its own anchors,
+                // and all of them draw one alias budget, as `loads_all()` has
+                // it.
                 let anchors = build_anchor_map(std::slice::from_ref(node));
+                if let Some(earlier) = &earlier {
+                    anchors.continue_budget_of(earlier);
+                }
                 list.append(node_to_python_with(
                     py,
                     node,
@@ -772,6 +778,7 @@ impl YAMLRocksDocument {
                     self.resolve_timestamps,
                     &anchors,
                 )?)?;
+                earlier = Some(anchors);
             }
             Ok(list.into_any().unbind())
         }
@@ -1775,7 +1782,9 @@ impl YAMLRocksDocumentView {
     /// The resolved plain-Python value of this node (dict/list/scalar).
     fn unwrap(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
-        let contents = Contents::of(py, &doc, &self.path, stale_view)?;
+        // The node as written, not resolved: a view at an alias reads the
+        // alias, so the read charges what it expands to like any other.
+        let contents = Contents::walk(py, &doc, &self.path, stale_view)?;
         node_to_python_with(
             py,
             contents.node,
@@ -6316,6 +6325,7 @@ impl<'a> Kept<'a, YamlNode> {
             anchors,
             cache: ObjectCache::new(),
             nodes: HashMap::new(),
+            paid: false,
         }
         .value(self)
     }
@@ -6377,7 +6387,8 @@ impl<'a> Kept<'a, YamlNode> {
 ///
 /// The list items it builds are charged before it starts (see
 /// [`Kept::to_python`]). A node repeated through aliases is converted once
-/// and shared, as `to_dict()` shares it.
+/// and shared, as `to_dict()` shares it, and each repeat is charged what the
+/// node expands to (see [`AnchorMap::charge_expansion`]).
 struct KeptReader<'r, 'a, 'py> {
     py: Python<'py>,
     reading: Reading,
@@ -6386,6 +6397,9 @@ struct KeptReader<'r, 'a, 'py> {
     cache: ObjectCache,
     /// The object of each kept node converted so far, by node.
     nodes: HashMap<*const YamlNode, Py<PyAny>>,
+    /// Whether an alias charged already brought in what is read now, so
+    /// nothing in it is charged again.
+    paid: bool,
 }
 
 impl<'a> KeptReader<'_, 'a, '_> {
@@ -6420,9 +6434,21 @@ impl<'a> KeptReader<'_, 'a, '_> {
         match kept {
             Kept::Node(node) => match &resolved(node, self.anchors).kind {
                 YamlNodeKind::Sequence(items) => {
-                    for item in items {
-                        list.append(self.item(&Kept::Node(item))?)?;
+                    // An alias is charged what it expands to before its
+                    // items are taken out of it, which then are paid for.
+                    let paid_before = self.paid;
+                    if !self.paid && matches!(node.kind, YamlNodeKind::Alias(_)) {
+                        if !self.anchors.charge_alias(node) {
+                            return Err(alias_bomb_error(self.py, node.span));
+                        }
+                        self.paid = true;
                     }
+
+                    let appended = items
+                        .iter()
+                        .try_for_each(|item| list.append(self.item(&Kept::Node(item))?));
+                    self.paid = paid_before;
+                    appended?;
                 }
                 _ => list.append(self.item(kept)?)?,
             },
@@ -6450,9 +6476,22 @@ impl<'a> KeptReader<'_, 'a, '_> {
     fn node(&mut self, node: &'a YamlNode) -> PyResult<Py<PyAny>> {
         let address = std::ptr::from_ref(node);
         if let Some(object) = self.nodes.get(&address) {
+            // The same node comes up again only where aliases repeat it. The
+            // object is shared, but the data holds it once more, so each
+            // repeat is charged what the node expands to, as an alias is.
+            if !self.paid
+                && !self
+                    .anchors
+                    .charge_expansion(self.anchors.expanded_size(node))
+            {
+                return Err(alias_bomb_error(self.py, node.span));
+            }
+
             return Ok(object.clone_ref(self.py));
         }
 
+        // A definition another kept node converted already is charged by the
+        // read below, which finds it converted (see `NodeReader::read_node`).
         let object = node_to_python_cached(
             self.py,
             node,
@@ -6460,6 +6499,7 @@ impl<'a> KeptReader<'_, 'a, '_> {
             self.reading.resolve_timestamps,
             self.anchors,
             &mut self.cache,
+            self.paid,
         )?;
         self.nodes.insert(address, object.clone_ref(self.py));
         Ok(object)
@@ -6972,7 +7012,7 @@ impl<'d> Contents<'d> {
         let places = PyDict::new(py);
         let walk = merge_walk(pairs, self.reading, &self.anchors, |_| true);
         let entries = walk.merged(|key_node, next_place| {
-            let key = node_to_python_key(
+            let key = node_to_python_entry_key(
                 py,
                 key_node,
                 self.reading.schema,

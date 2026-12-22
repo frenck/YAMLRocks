@@ -18,8 +18,9 @@ import textwrap
 
 # Shared by every scenario. `run` puts `work` on several threads at once and
 # collects anything that is not an ordinary exception. `read_while_resized` is
-# for the dict scenarios: one thread reads while the others keep resizing, until
-# the reader is done.
+# for the dict scenarios: one thread makes the call under test (`read`) while the
+# others keep resizing the dict, until the reader is done. `check` looks at what
+# each call returned, outside the window in which a resize counts as overlap.
 _PRELUDE = """
     import sys
     import threading
@@ -39,18 +40,22 @@ _PRELUDE = """
     # often, so the threads interleave and a waiting reader is not starved.
     sys.setswitchinterval(1e-5)
 
-    def read_while_resized(shared, read, value):
+    def read_while_resized(shared, read, value, check=lambda result: None):
         stop = threading.Event()
         resizes = [0] * THREADS
+        writer_errors = []
         overlapped = False
 
         def resize(number):
             round_number = 0
-            while not stop.is_set():
-                shared[f"new{number}_{round_number % 50}"] = value(round_number)
-                shared.pop(f"new{number}_{(round_number - 7) % 50}", None)
-                round_number += 1
-                resizes[number] = round_number
+            try:
+                while not stop.is_set():
+                    shared[f"new{number}_{round_number % 50}"] = value(round_number)
+                    shared.pop(f"new{number}_{(round_number - 7) % 50}", None)
+                    round_number += 1
+                    resizes[number] = round_number
+            except BaseException as error:
+                writer_errors.append(f"{type(error).__name__}: {error}")
 
         writers = [threading.Thread(target=resize, args=(n,)) for n in range(1, THREADS)]
         for writer in writers:
@@ -58,12 +63,15 @@ _PRELUDE = """
         try:
             for _ in range(ROUNDS):
                 before = sum(resizes)
-                read()
+                result = read()
                 overlapped = overlapped or sum(resizes) > before
+                check(result)
         finally:
             stop.set()
             for writer in writers:
                 writer.join()
+
+        assert not writer_errors, writer_errors[:3]
 
         # Without the GIL the writers must have got in while a read was running,
         # or the scenario never raced at all.
@@ -115,9 +123,11 @@ def test_dumps_of_a_dict_another_thread_resizes_succeeds():
         shared = {f"key{n}": [n, {"x": n}] for n in range(200)}
 
         def read():
-            yamlrocks.loads(yamlrocks.dumps(shared))
+            return yamlrocks.dumps(shared)
 
-        read_while_resized(shared, read, value=lambda n: [1, 2, n])
+        read_while_resized(
+            shared, read, value=lambda n: [1, 2, n], check=yamlrocks.loads
+        )
         """
     )
 
@@ -138,7 +148,7 @@ def test_dumps_with_represent_of_a_dict_another_thread_resizes_succeeds():
         shared = {f"key{n}": Point(n) for n in range(100)}
 
         def read():
-            yamlrocks.dumps(shared, represent=represent)
+            return yamlrocks.dumps(shared, represent=represent)
 
         read_while_resized(shared, read, value=Point)
         """
@@ -154,9 +164,11 @@ def test_assigning_a_dict_another_thread_resizes_into_a_document_succeeds():
 
         def read():
             document["a"] = shared
+
+        def check(result):
             yamlrocks.loads(document.to_yaml())
 
-        read_while_resized(shared, read, value=lambda n: n)
+        read_while_resized(shared, read, value=lambda n: n, check=check)
         """
     )
 

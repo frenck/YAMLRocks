@@ -16,14 +16,58 @@ import subprocess
 import sys
 import textwrap
 
-# Shared by every scenario: run `work(thread_number)` on several threads at
-# once, and collect anything that is not an ordinary exception.
+# Shared by every scenario. `run` puts `work` on several threads at once and
+# collects anything that is not an ordinary exception. `read_while_resized` is
+# for the dict scenarios: one thread reads while the others keep resizing, until
+# the reader is done.
 _PRELUDE = """
+    import sys
     import threading
+
+    FREE_THREADED = not getattr(sys, "_is_gil_enabled", lambda: True)()
+
     import yamlrocks
+
+    # Importing the extension must not switch the GIL back on, or nothing below
+    # would run in parallel and every scenario would pass without testing much.
+    assert FREE_THREADED == (not getattr(sys, "_is_gil_enabled", lambda: True)())
 
     THREADS = 4
     ROUNDS = 1500
+
+    # With the GIL, a thread keeps it for 5 ms by default. Hand it over far more
+    # often, so the threads interleave and a waiting reader is not starved.
+    sys.setswitchinterval(1e-5)
+
+    def read_while_resized(shared, read, value):
+        stop = threading.Event()
+        resizes = [0] * THREADS
+        overlapped = False
+
+        def resize(number):
+            round_number = 0
+            while not stop.is_set():
+                shared[f"new{number}_{round_number % 50}"] = value(round_number)
+                shared.pop(f"new{number}_{(round_number - 7) % 50}", None)
+                round_number += 1
+                resizes[number] = round_number
+
+        writers = [threading.Thread(target=resize, args=(n,)) for n in range(1, THREADS)]
+        for writer in writers:
+            writer.start()
+        try:
+            for _ in range(ROUNDS):
+                before = sum(resizes)
+                read()
+                overlapped = overlapped or sum(resizes) > before
+        finally:
+            stop.set()
+            for writer in writers:
+                writer.join()
+
+        # Without the GIL the writers must have got in while a read was running,
+        # or the scenario never raced at all.
+        assert overlapped or not FREE_THREADED
 
     def run(work, allowed=()):
         unexpected = []
@@ -70,15 +114,10 @@ def test_dumps_of_a_dict_another_thread_resizes_succeeds():
         """
         shared = {f"key{n}": [n, {"x": n}] for n in range(200)}
 
-        def work(number, round_number):
-            if number == 0:
-                yamlrocks.loads(yamlrocks.dumps(shared))
-            elif round_number % 2:
-                shared[f"new{number}_{round_number % 50}"] = [1, 2, 3]
-            else:
-                shared.pop(f"new{number}_{(round_number - 1) % 50}", None)
+        def read():
+            yamlrocks.loads(yamlrocks.dumps(shared))
 
-        run(work)
+        read_while_resized(shared, read, value=lambda n: [1, 2, n])
         """
     )
 
@@ -98,15 +137,10 @@ def test_dumps_with_represent_of_a_dict_another_thread_resizes_succeeds():
 
         shared = {f"key{n}": Point(n) for n in range(100)}
 
-        def work(number, round_number):
-            if number == 0:
-                yamlrocks.dumps(shared, represent=represent)
-            elif round_number % 2:
-                shared[f"new{number}_{round_number % 50}"] = Point(round_number)
-            else:
-                shared.pop(f"new{number}_{(round_number - 1) % 50}", None)
+        def read():
+            yamlrocks.dumps(shared, represent=represent)
 
-        run(work)
+        read_while_resized(shared, read, value=Point)
         """
     )
 
@@ -116,21 +150,13 @@ def test_assigning_a_dict_another_thread_resizes_into_a_document_succeeds():
     _run_scenario(
         """
         shared = {f"key{n}": n for n in range(100)}
-        documents = [
-            yamlrocks.loads(b"a: 1\\n", option=yamlrocks.OPT_ROUND_TRIP)
-            for _ in range(THREADS)
-        ]
+        document = yamlrocks.loads(b"a: 1\\n", option=yamlrocks.OPT_ROUND_TRIP)
 
-        def work(number, round_number):
-            if number == 0:
-                documents[0]["a"] = shared
-                yamlrocks.loads(documents[0].to_yaml())
-            elif round_number % 2:
-                shared[f"new{number}_{round_number % 50}"] = round_number
-            else:
-                shared.pop(f"new{number}_{(round_number - 1) % 50}", None)
+        def read():
+            document["a"] = shared
+            yamlrocks.loads(document.to_yaml())
 
-        run(work)
+        read_while_resized(shared, read, value=lambda n: n)
         """
     )
 
@@ -191,10 +217,14 @@ def test_a_shared_annotated_dict_only_raises_ordinary_exceptions():
             elif step == 3:
                 shared["b"].__line__, shared.__line__
             else:
-                dict(shared), list(shared["b"])
+                list(shared["b"])
+                try:
+                    dict(shared)
+                except RuntimeError:
+                    # Python itself raises this when it copies a dict another
+                    # thread resizes.
+                    pass
 
-        # Copying a dict another thread resizes raises RuntimeError in Python
-        # itself.
-        run(work, allowed=(RuntimeError,))
+        run(work)
         """
     )

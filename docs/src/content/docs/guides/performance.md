@@ -257,10 +257,10 @@ Sharing one object between threads is safe too, with two things to know:
 
 - `dumps` of a `dict` that another thread is changing writes the entries the
   `dict` held at one moment. It does not fail halfway.
-- A round-trip document serves one call at a time. A call that arrives while
-  another thread is using the same document raises `RuntimeError`, and changes
-  nothing. Give each thread its own document, or guard a shared one with a
-  lock.
+- A call that changes a round-trip document needs the document to itself. A
+  call that arrives on another thread while that is not possible raises
+  `RuntimeError` and changes nothing, instead of waiting. Give each thread its
+  own document, or guard a shared one with a lock.
 
 ## See also
 

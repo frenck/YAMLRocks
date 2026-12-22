@@ -26,10 +26,14 @@ and it applies here unchanged.
 | Round-trip (byte-for-byte) |        No        |         Yes          |
 | Native `!include`          |        No        |         Yes          |
 | JSON Schema validation     |        No        |         Yes          |
-| Speed (parse)              |     baseline     |     ~104x faster     |
-| Speed (dump)               |     baseline     |     ~107x faster     |
+| Speed (parse)              |     baseline     |     ~112x faster     |
+| Speed (dump)               |     baseline     |     ~154x faster     |
 
 ![YAMLRocks vs oyaml on reading and writing: YAMLRocks is about two orders of magnitude faster, because oyaml is PyYAML underneath.](/benchmarks/vs-oyaml.svg)
+
+The chart and the speed rows in the table above are from the same run in
+December 2026. See
+[how these numbers were measured](/guides/performance/#how-these-numbers-were-measured).
 
 ## Order preservation is free now
 
@@ -49,7 +53,7 @@ There is no scenario where oyaml is preferable to plain PyYAML on a supported
 Python, and none where it beats YAMLRocks. If you are on oyaml today, you are on
 PyYAML with a patch that no longer does anything; move straight to YAMLRocks for
 YAML 1.2, comment-preserving round-trip, native includes, schema validation, and
-one to two orders of magnitude more speed.
+about two orders of magnitude more speed.
 
 ## See also
 

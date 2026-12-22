@@ -26,9 +26,12 @@ primary motivation for its feature set.
 
 Home Assistant has a large, split YAML configuration with `!include`, `!secret`,
 and `!env_var`, and it tracks source lines for friendly error messages. YAMLRocks
-implements that entire tag set with matching semantics, parses faster, and adds
-**writable includes**: load the config, edit one automation, and save only the
-changed file. That unlocks reliable UI-driven config editing.
+implements that entire tag set with matching semantics, and adds **writable
+includes**: load the config, edit one automation, and save only the changed
+file. That unlocks reliable UI-driven config editing. With source lines tracked
+(annotated mode), it loads 1,506 real Home Assistant configuration files about
+3.4 times faster than a PyYAML `CSafeLoader` subclass that records a line number
+on every node.
 
 See the [includes guide](/guides/includes/) and
 [annotated mode](/guides/annotated/).
@@ -38,8 +41,9 @@ See the [includes guide](/guides/includes/) and
 ESPHome compiles YAML device configurations with `!include`, `!secret`,
 `!lambda`, `!extend`, and a substitutions system. YAMLRocks covers the include and
 secret tags directly, and the ESPHome-specific tags map onto a `tag_handler`.
-The native include resolver is dramatically faster for configs split across many
-files.
+For configs split across many files, the native include resolver is about 3
+times faster than a PyYAML `!include` constructor on the C loader, and about 19
+times faster than one on the pure-Python loader.
 
 ### Ansible
 
@@ -50,8 +54,9 @@ subclasses is an area still being explored.
 
 ## Why choose YAMLRocks
 
-- **Fast**: Rust-backed; competitive with PyYAML's C loader and far faster than
-  pure-Python round-trip libraries. See [Performance](/guides/performance/).
+- **Fast**: Rust-backed; about 7 to 12 times faster than PyYAML's C loader at
+  parsing, and one to two orders of magnitude faster than pure-Python round-trip
+  libraries. See [Performance](/guides/performance/).
 - **Correct**: validated against the official YAML test suite plus snapshot and
   fuzz corpora, and a public real-world compatibility corpus.
 - **Round-trip**: edit a value and re-emit with the rest of the document preserved.

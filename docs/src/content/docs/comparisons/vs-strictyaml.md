@@ -44,7 +44,7 @@ giving up numbers, booleans, or a dumper.
 | Dumping arbitrary data    |  No general dumper   |          Yes          |
 | Comment preservation      |   Yes (via ruamel)   |          Yes          |
 | Implementation            | Pure Python (ruamel) |    Rust extension     |
-| Speed (parse)             |       baseline       |     ~810x faster      |
+| Speed (parse)             |       baseline       |     ~870x faster      |
 
 ## Speed
 
@@ -56,12 +56,14 @@ no general-purpose dumper to benchmark at all.
 
 | Operation | strictyaml | YAMLRocks | YAMLRocks is |
 | --------- | ---------: | --------: | -----------: |
-| load      |    ~1.38 s |   ~1.7 ms | ~810x faster |
-| dump      |  no dumper |   ~1.0 ms |            - |
+| load      |    ~1.36 s |   ~1.6 ms | ~870x faster |
+| dump      |  no dumper |   ~0.7 ms |            - |
 
 :::note[Reproduce it]
-Wall-clock times from one machine and payload set. Run `python bench/compare.py`
-to measure on your own hardware.
+Wall-clock times from one machine and payload set. The table and the
+chart are from the same run in December 2026, with strictyaml 1.7.3. See
+[how these numbers were measured](/guides/performance/#how-these-numbers-were-measured),
+and run `python bench/compare.py` to measure on your own hardware.
 :::
 
 ## What strictyaml gives up

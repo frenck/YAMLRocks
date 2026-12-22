@@ -11,9 +11,18 @@ Contenders:
   shown when ``libyaml`` is available).
 * **PyYAML (pure)** - the pure-Python ``SafeLoader``/``SafeDumper``, the
   fallback most environments use when ``libyaml`` is not installed.
-* **ruamel.yaml** - the pure-Python round-trip library, in its ``safe`` mode.
+* **ruamel.yaml (pure)** - ruamel.yaml in its ``safe`` mode, forced to its
+  pure-Python parser and emitter with ``pure=True``.
+* **ruamel.yaml (C)** - the same ``safe`` mode on the optional C extension
+  (``ruamel.yaml.clib``), only shown when that extension is importable. Without
+  ``pure=True``, ruamel picks the C extension silently whenever it is installed,
+  so both are measured explicitly to keep the numbers independent of what
+  happens to be installed.
 * **yamlium** - a pure-Python round-trip parser; parsed via ``to_dict`` and
   emitted via ``from_dict`` so the comparison is like for like.
+
+The include benchmark compares against the same PyYAML ``!include`` constructor
+twice: once on the pure-Python ``SafeLoader`` and once on the C ``CSafeLoader``.
 
 Usage::
 
@@ -54,6 +63,16 @@ try:
     from ruamel.yaml import YAML as RuamelYAML
 except Exception:  # pragma: no cover - optional dependency
     RuamelYAML = None
+
+try:
+    # The optional C extension ruamel.yaml uses for ``typ="safe"`` when present
+    # (shipped as ``ruamel.yaml.clib``). Probed separately so the C path is only
+    # reported when it is really there.
+    import _ruamel_yaml  # noqa: F401
+
+    _RUAMEL_HAS_C = RuamelYAML is not None
+except Exception:  # pragma: no cover - optional dependency
+    _RUAMEL_HAS_C = False
 
 try:
     import yamlium
@@ -139,6 +158,26 @@ PAYLOADS = {
     "quoted_strings (500 quoted scalars)": QUOTED_STRINGS,
 }
 
+# Two shapes where the gap to PyYAML's C loader and dumper is at its narrowest:
+# a flat list of floats (number formatting dominates the dump) and literal block
+# scalars. Kept out of ``PAYLOADS`` so ``compare.py``'s blended set stays the
+# same; yamlium cannot parse block scalars inside a sequence, so that one cell
+# is reported as a failure.
+FLOATS = b"values:\n" + b"".join(
+    b"  - %d.%03d\n" % (i, (i * 37) % 1000) for i in range(500)
+)
+
+BLOCK_SCALARS = b"docs:\n" + b"".join(
+    b"  - |\n    line one of block %d with some words\n"
+    b"    line two of block %d\n    line three\n" % (i, i)
+    for i in range(500)
+)
+
+NARROW_PAYLOADS = {
+    "floats (500 floats)": FLOATS,
+    "block_scalars (500 literal blocks)": BLOCK_SCALARS,
+}
+
 
 # -- Timing helpers ----------------------------------------------------------
 
@@ -190,8 +229,11 @@ def loaders():
     if pyyaml is not None:
         yield "PyYAML (pure)", lambda data: pyyaml.load(data, Loader=pyyaml.SafeLoader)
     if RuamelYAML is not None:
-        ry = RuamelYAML(typ="safe")
-        yield "ruamel(safe)", lambda data: ry.load(io.BytesIO(data))
+        ry_pure = RuamelYAML(typ="safe", pure=True)
+        yield "ruamel(safe, pure)", lambda data: ry_pure.load(io.BytesIO(data))
+    if _RUAMEL_HAS_C:
+        ry_c = RuamelYAML(typ="safe")
+        yield "ruamel(safe, C)", lambda data: ry_c.load(io.BytesIO(data))
     if yamlium is not None:
         # yamlium parses text into a round-trip tree; to_dict yields native data,
         # the fair counterpart to the other loaders.
@@ -205,18 +247,24 @@ def dumpers():
     if pyyaml is not None:
         yield "PyYAML (pure)", lambda obj: pyyaml.dump(obj, Dumper=pyyaml.SafeDumper)
     if RuamelYAML is not None:
-        ry = RuamelYAML(typ="safe")
-        ry.default_flow_style = False
-
-        def _ru(obj):
-            buf = io.BytesIO()
-            ry.dump(obj, buf)
-            return buf.getvalue()
-
-        yield "ruamel(safe)", _ru
+        yield "ruamel(safe, pure)", _ruamel_dumper(pure=True)
+    if _RUAMEL_HAS_C:
+        yield "ruamel(safe, C)", _ruamel_dumper(pure=False)
     if yamlium is not None:
         # Build a yamlium tree from native data, then emit it.
         yield "yamlium", lambda obj: yamlium.from_dict(obj).to_yaml()
+
+
+def _ruamel_dumper(*, pure: bool):
+    ry = RuamelYAML(typ="safe", pure=pure)
+    ry.default_flow_style = False
+
+    def _ru(obj):
+        buf = io.BytesIO()
+        ry.dump(obj, buf)
+        return buf.getvalue()
+
+    return _ru
 
 
 # -- Reporting ---------------------------------------------------------------
@@ -234,20 +282,22 @@ def run() -> str:
     out(f"Python {sys.version.split()[0]}")
     out()
 
+    payloads = {**PAYLOADS, **NARROW_PAYLOADS}
+
     out("## loads (parse)")
     out()
-    for name, data in PAYLOADS.items():
+    for name, data in payloads.items():
         out(f"### {name}")
-        results = {label: _bench(lambda: fn(data)) for label, fn in loaders()}
+        results = _measure(out, loaders(), data)
         _table(out, results)
         out()
 
     out("## dumps (serialize)")
     out()
-    for name, data in PAYLOADS.items():
+    for name, data in payloads.items():
         obj = yamlrocks.loads(data)
         out(f"### {name}")
-        results = {label: _bench(lambda: fn(obj)) for label, fn in dumpers()}
+        results = _measure(out, dumpers(), obj)
         _table(out, results)
         out()
 
@@ -256,6 +306,18 @@ def run() -> str:
     _bench_includes(out)
 
     return "\n".join(lines)
+
+
+def _measure(out, contenders, arg) -> dict:
+    """Time every contender on ``arg``, skipping one that cannot handle it."""
+    results = {}
+    for label, fn in contenders:
+        try:
+            results[label] = _bench(lambda: fn(arg))
+        except Exception as error:
+            out(f"note: {label} failed on this payload ({type(error).__name__})")
+
+    return results
 
 
 def _make_include_tree(root_dir: str, count: int) -> bytes:
@@ -280,12 +342,10 @@ def _make_include_tree(root_dir: str, count: int) -> bytes:
     return ("\n".join(root_lines) + "\n").encode()
 
 
-def _pyyaml_include_loader():
-    """A PyYAML SafeLoader with an ``!include`` constructor (HA-style)."""
-    if pyyaml is None:
-        return None
+def _pyyaml_include_loader(base):
+    """A PyYAML loader on ``base`` with an ``!include`` constructor (HA-style)."""
 
-    class IncludeLoader(pyyaml.SafeLoader):
+    class IncludeLoader(base):
         pass
 
     def _construct_include(loader, node):
@@ -318,14 +378,21 @@ def _bench_includes(out) -> None:
                 )
             }
 
-            loader = _pyyaml_include_loader()
-            if loader is not None:
-                _, bind = loader
+            # The same constructor on both PyYAML loaders: the pure-Python one
+            # (what you get without libyaml) and the C one (the faster baseline).
+            bases = []
+            if pyyaml is not None:
+                bases.append(("PyYAML (pure, !include ctor)", pyyaml.SafeLoader))
+            if _PY_C_LOADER is not None:
+                bases.append(("PyYAML (C, !include ctor)", _PY_C_LOADER))
 
-                def _py_load():
+            for label, base in bases:
+                _, bind = _pyyaml_include_loader(base)
+
+                def _py_load(bind=bind):
                     return pyyaml.load(io.BytesIO(root), Loader=lambda s: bind(s, tmp))
 
-                results["PyYAML (pure, !include ctor)"] = _bench(_py_load, min_time=0.5)
+                results[label] = _bench(_py_load, min_time=0.5)
 
             _table(out, results)
             out()

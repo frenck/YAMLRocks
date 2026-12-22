@@ -82,6 +82,20 @@ class Contender:
         self.dump = dump
 
 
+def _ruamel_contender(ruamel_yaml: Any, label: str, *, pure: bool) -> Contender:
+    """ruamel.yaml in its ``safe`` mode, on the pure-Python or the C path."""
+    ruamel = ruamel_yaml(typ="safe", pure=pure)
+    ruamel.default_flow_style = False
+
+    def _ruamel_dump(obj: Any) -> str:
+        buf = io.StringIO()
+        ruamel.dump(obj, buf)
+        return buf.getvalue()
+
+    impl = "python" if pure else "c"
+    return Contender(label, impl, lambda s: ruamel.load(io.StringIO(s)), _ruamel_dump)
+
+
 def _contenders() -> list[Contender]:
     """Every installed contender, each with its native load/dump entry points.
 
@@ -165,22 +179,15 @@ def _contenders() -> list[Contender]:
     try:
         from ruamel.yaml import YAML as RuamelYAML
 
-        ruamel = RuamelYAML(typ="safe")
-        ruamel.default_flow_style = False
+        # Without `pure=True`, `typ="safe"` silently switches to the C extension
+        # whenever `ruamel.yaml.clib` is installed, so the numbers would depend on
+        # the environment. Measure the pure-Python path explicitly, and the C
+        # extension as its own contender when it is importable.
+        out.append(_ruamel_contender(RuamelYAML, "ruamel.yaml (pure)", pure=True))
 
-        def _ruamel_dump(obj: Any) -> str:
-            buf = io.StringIO()
-            ruamel.dump(obj, buf)
-            return buf.getvalue()
+        import _ruamel_yaml  # noqa: F401  # the C extension, from ruamel.yaml.clib
 
-        out.append(
-            Contender(
-                "ruamel.yaml",
-                "python",
-                lambda s: ruamel.load(io.StringIO(s)),
-                _ruamel_dump,
-            )
-        )
+        out.append(_ruamel_contender(RuamelYAML, "ruamel.yaml (C)", pure=False))
     except Exception:
         pass
 
@@ -215,49 +222,73 @@ def _contenders() -> list[Contender]:
     return out
 
 
-def measure() -> list[dict[str, Any]]:
-    """Time load (and dump) of the whole payload set once, per installed library.
+# How many times `measure` goes over the whole field. The contenders run one
+# after another, so a busy moment on the machine would otherwise land on one
+# library and skew its ratio. Each keeps its best time across the passes.
+PASSES = 3
 
-    Sorted fastest load first, so the charts can plot in order.
-    """
-    rows: list[dict[str, Any]] = []
-    for contender in _contenders():
-        load = contender.load
 
-        # A plain for-loop, not a list comprehension: building a list each call
-        # would add allocation overhead to the measurement, which matters for the
-        # fastest contenders. We only want to time the library calls.
-        def _load_all() -> None:
-            for text in _TEXTS:
-                load(text)
+def _measure_one(contender: Contender) -> dict[str, Any] | None:
+    """Time load (and dump) of the whole payload set once for one library."""
+    load = contender.load
+
+    # A plain for-loop, not a list comprehension: building a list each call
+    # would add allocation overhead to the measurement, which matters for the
+    # fastest contenders. We only want to time the library calls.
+    def _load_all() -> None:
+        for text in _TEXTS:
+            load(text)
+
+    try:
+        load_us = _time(_load_all)
+    except Exception as error:
+        # A contender that cannot parse the corpus (a parse error or an
+        # unsupported construct) is reported and dropped, not fatal.
+        print(f"skipping {contender.label}: cannot load the corpus ({error})")
+        return None
+
+    dump_us: float | None = None
+    if contender.dump is not None:
+        dump = contender.dump
+
+        def _dump_all() -> None:
+            for obj in _OBJECTS:
+                dump(obj)
 
         try:
-            load_us = _time(_load_all)
+            dump_us = _time(_dump_all)
         except Exception as error:
-            # A contender that cannot parse the corpus (a parse error or an
-            # unsupported construct) is reported and dropped, not fatal.
-            print(f"skipping {contender.label}: cannot load the corpus ({error})")
-            continue
-        dump_us: float | None = None
-        if contender.dump is not None:
-            dump = contender.dump
+            print(f"note: {contender.label} cannot dump the corpus ({error})")
 
-            def _dump_all() -> None:
-                for obj in _OBJECTS:
-                    dump(obj)
+    return {
+        "label": contender.label,
+        "impl": contender.impl,
+        "load_us": load_us,
+        "dump_us": dump_us,
+    }
 
-            try:
-                dump_us = _time(_dump_all)
-            except Exception as error:
-                print(f"note: {contender.label} cannot dump the corpus ({error})")
-        rows.append(
-            {
-                "label": contender.label,
-                "impl": contender.impl,
-                "load_us": load_us,
-                "dump_us": dump_us,
-            }
-        )
+
+def measure() -> list[dict[str, Any]]:
+    """Time load (and dump) of the whole payload set, per installed library.
+
+    Goes over the field `PASSES` times and keeps each library's best time.
+    Sorted fastest load first, so the charts can plot in order.
+    """
+    contenders = _contenders()
+    best: dict[str, dict[str, Any]] = {}
+    for _ in range(PASSES):
+        for contender in list(contenders):
+            row = _measure_one(contender)
+            if row is None:
+                contenders.remove(contender)
+                continue
+
+            seen = best.setdefault(row["label"], row)
+            seen["load_us"] = min(seen["load_us"], row["load_us"])
+            if row["dump_us"] is not None and seen["dump_us"] is not None:
+                seen["dump_us"] = min(seen["dump_us"], row["dump_us"])
+
+    rows = list(best.values())
     rows.sort(key=lambda row: row["load_us"])
     return rows
 

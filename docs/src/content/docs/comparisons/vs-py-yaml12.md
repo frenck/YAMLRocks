@@ -22,7 +22,7 @@ schema, and YAMLRocks is both more complete and faster.
 | Multi-document streams        |        Yes        |            Yes             |
 | Merge keys (`<<`)             |        No         |            Yes             |
 | Implementation                |   Rust (saphyr)   | Rust (own scanner/emitter) |
-| Speed (parse / dump)          |     baseline      |    ~2.4x / ~1.4x faster    |
+| Speed (parse / dump)          |     baseline      |    ~2.4x / ~3.3x faster    |
 
 ## A parser, or a toolkit
 
@@ -50,12 +50,14 @@ both directions.
 
 | Operation | py-yaml12 | YAMLRocks | YAMLRocks is |
 | --------- | --------: | --------: | -----------: |
-| Reading   |   ~4.0 ms |   ~1.7 ms | ~2.4x faster |
-| Writing   |   ~1.4 ms |   ~1.0 ms | ~1.4x faster |
+| Reading   |   ~3.7 ms |   ~1.6 ms | ~2.4x faster |
+| Writing   |   ~2.3 ms |   ~0.7 ms | ~3.3x faster |
 
 :::note[Reproduce it]
-Wall-clock times from one machine and payload set. Run `python bench/compare.py`
-to measure on your own hardware.
+Wall-clock times from one machine and payload set. The table and the
+chart are from the same run in December 2026, with py-yaml12 0.2.1. See
+[how these numbers were measured](/guides/performance/#how-these-numbers-were-measured),
+and run `python bench/compare.py` to measure on your own hardware.
 :::
 
 ## Correctness, verified rather than assumed

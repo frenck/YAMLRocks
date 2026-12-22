@@ -6,9 +6,9 @@ description: A detailed comparison of YAMLRocks and yamlium, with benchmarks and
 [yamlium](https://pypi.org/project/yamlium/) is a pure-Python, dependency-free
 YAML library that preserves comments and structure through a manipulation API,
 a real feature for a zero-dependency package. Where YAMLRocks pulls ahead is
-everything around that: it is one to two orders of magnitude faster, it commits
-to YAML 1.2 and proves it against the test suite, and it adds native includes and
-schema validation that yamlium has no equivalent for.
+everything around that: it is about 46x faster to read and 16x faster to write,
+it commits to YAML 1.2 and proves it against the test suite, and it adds native
+includes and schema validation that yamlium has no equivalent for.
 
 ## Feature comparison
 
@@ -22,23 +22,30 @@ schema validation that yamlium has no equivalent for.
 | Declared YAML version         |  Undocumented   |  1.2 (1.1 optional)  |
 | Anchors / merge keys          | Preserved / yes |   Preserved / yes    |
 | Implementation                |   Pure Python   |    Rust extension    |
-| Speed (parse / dump)          |    baseline     |  ~42x / ~11x faster  |
+| Speed (parse / dump)          |    baseline     |  ~46x / ~16x faster  |
 
 ## Speed: Rust vs pure Python
 
 yamlium is pure Python, which makes it portable but slow. YAMLRocks does the same
-work in Rust, one to two orders of magnitude faster on both directions.
+work in Rust, more than ten times faster in both directions.
 
-![YAMLRocks vs yamlium on reading and writing: YAMLRocks is an order of magnitude faster on both loads and dumps.](/benchmarks/vs-yamlium.svg)
+![YAMLRocks vs yamlium on reading and writing: YAMLRocks is more than ten times faster on both loads and dumps.](/benchmarks/vs-yamlium.svg)
 
 | Operation | yamlium | YAMLRocks | YAMLRocks is |
 | --------- | ------: | --------: | -----------: |
-| Reading   |  ~71 ms |   ~1.7 ms |  ~42x faster |
-| Writing   |  ~11 ms |   ~1.0 ms |  ~11x faster |
+| Reading   |  ~72 ms |   ~1.6 ms |  ~46x faster |
+| Writing   |  ~11 ms |   ~0.7 ms |  ~16x faster |
+
+These are `python bench/compare.py` numbers: the whole payload set, once. The
+[performance guide](/guides/performance/) lists `python bench/bench.py`'s
+per-payload numbers, which come out at ~24-37x for reading and ~14-18x for
+writing on its four headline payloads.
 
 :::note[Reproduce it]
-Wall-clock times from one machine and payload set. Run `python bench/compare.py`
-to measure on your own hardware.
+Wall-clock times from one machine and payload set. The table and the
+chart are from the same run in December 2026, with yamlium 0.3.1. See
+[how these numbers were measured](/guides/performance/#how-these-numbers-were-measured),
+and run `python bench/compare.py` to measure on your own hardware.
 :::
 
 ## Same round-trip, more of everything else

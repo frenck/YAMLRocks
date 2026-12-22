@@ -67,7 +67,8 @@ _DIST = {
     "yamlium": "yamlium",
     "strictyaml": "strictyaml",
     "oyaml": "oyaml",
-    "ruamel.yaml": "ruamel.yaml",
+    "ruamel.yaml (pure)": "ruamel.yaml",
+    "ruamel.yaml (C)": "ruamel.yaml",
     "PyYAML (C)": "PyYAML",
     "PyYAML (pure)": "PyYAML",
 }
@@ -162,7 +163,7 @@ _HEAD_TO_HEAD = [
         "vs-pyyaml.svg",
         [("PyYAML (C)", "PyYAML (C loader)"), ("PyYAML (pure)", "PyYAML (pure)")],
     ),
-    ("vs-ruamel.svg", [("ruamel.yaml", "ruamel.yaml")]),
+    ("vs-ruamel.svg", [("ruamel.yaml (pure)", "ruamel.yaml (pure)")]),
     ("vs-yaml-rs.svg", [("yaml_rs", "yaml-rs")]),
     ("vs-fast-yaml.svg", [("fast-yaml", "fast-yaml")]),
     ("vs-ryaml.svg", [("ryaml", "ryaml")]),

@@ -381,9 +381,11 @@ yamlrocks.dump_includes(doc, include_dir="/config")
 
 ## Performance
 
-Native include resolution is roughly **18x faster** than a PyYAML `!include`
-constructor for configurations split across hundreds of files, because the work
-happens in Rust without bouncing back into Python for every file. See
+For configurations split across hundreds of files, native include resolution is
+about **3x faster** than a PyYAML `!include` constructor on the C loader
+(`CSafeLoader`), and about **19x faster** than the same constructor on the
+pure-Python `SafeLoader`, because the work happens in Rust without going back
+into Python for every file. See
 [performance](/guides/performance/) for the full benchmarks.
 
 ## See also

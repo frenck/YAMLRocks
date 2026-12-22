@@ -5,8 +5,9 @@ description: Move from ruamel.yaml to YAMLRocks while keeping round-trip fidelit
 
 [ruamel.yaml](https://yaml.dev/doc/ruamel.yaml/) is the library people reach for
 when they need to preserve comments and formatting through an edit. YAMLRocks offers
-that same round-trip fidelity, but it is Rust-backed and dramatically faster, it
-returns a byte-for-byte round trip when you do not modify the document, and it
+that same round-trip fidelity, but it is Rust-backed and one to two orders of
+magnitude faster, it returns a byte-for-byte round trip when you do not modify
+the document, and it
 adds native `!include` resolution and a JSON-Schema validator. This page maps
 ruamel's round-trip API onto YAMLRocks's, shows the edit workflow side by side, and
 is honest about what ruamel still does that YAMLRocks does not.
@@ -191,11 +192,17 @@ faster and stricter choice.
 
 ## What you gain
 
-- **Speed.** Against ruamel, YAMLRocks parses on the order of 85 to 135 times
-  faster and serializes on the order of 155 to 210 times faster in release-build
-  benchmarks. See [Performance](/guides/performance/).
-- **Native includes.** Resolve and write back `!include` files directly, far
-  faster than a Python constructor ([Includes](/guides/includes/)).
+- **Speed.** Against ruamel's pure-Python `safe` mode, YAMLRocks parses about
+  108 to 156 times faster and serializes about 259 to 287 times faster in
+  release-build benchmarks. With ruamel's C extension (`ruamel.yaml.clib`), the
+  gap is about 18 to 32 times for parsing and 74 to 86 times for serializing.
+  ruamel's round-trip mode always runs as pure Python, and YAMLRocks's round-trip
+  load is about 112 to 133 times faster than it. See
+  [Performance](/guides/performance/).
+- **Native includes.** Resolve and write back `!include` files directly, about 3
+  times faster than a PyYAML `!include` constructor on the C loader and about 19
+  times faster than one on the pure-Python loader
+  ([Includes](/guides/includes/)).
 - **Schema validation.** Validate during the parse with line-numbered errors
   ([Schema validation](/guides/schema-validation/)).
 - **Source locations.** `OPT_ANNOTATED` attaches `__line__` and `__column__` to

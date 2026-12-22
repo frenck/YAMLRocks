@@ -2670,3 +2670,47 @@ def test_unmodified_source_with_raw_yaml_11_line_breaks_reemits_byte_for_byte():
         "k\u2029",
         {"l\x85": "m\u2028", "new": 1},
     ]
+
+
+def test_comment_on_a_loaded_scalar_keeps_its_raw_yaml_11_line_breaks():
+    """A comment set on a loaded scalar leaves a NEL/LS/PS its source wrote raw as it was."""
+    doc = yamlrocks.loads(
+        "flow: [a\u2028b, 'c\x85d', \"e\u2029f\"]\n", option=yamlrocks.OPT_ROUND_TRIP
+    )
+
+    for index in range(3):
+        doc.locate(["flow", index]).comment = "note"
+
+    out = doc.to_yaml().decode("utf-8")
+    for written in ("a\u2028b,", "'c\x85d',", '"e\u2029f"'):
+        assert written in out
+    assert yamlrocks.loads(out) == {"flow": ["a\u2028b", "c\x85d", "e\u2029f"]}
+
+
+def test_restyling_a_loaded_scalar_escapes_its_raw_yaml_11_line_breaks():
+    """A loaded scalar given another style is written anew, so its NEL/LS/PS is escaped."""
+    doc = yamlrocks.loads(
+        "plain: a\u2028b\nsingle: 'c\x85x'\n", option=yamlrocks.OPT_ROUND_TRIP
+    )
+
+    doc.locate(["plain"]).style = "double"
+    doc.locate(["single"]).style = "double"
+
+    assert doc.to_yaml() == b'plain: "a\\Lb"\nsingle: "c\\Nx"\n'
+    _assert_reads_back_everywhere(
+        doc.to_yaml(), {"plain": "a\u2028b", "single": "c\x85x"}
+    )
+
+
+def test_rebuilt_include_directive_keeps_its_raw_yaml_11_line_breaks(tmp_path):
+    """An include directive written back keeps a NEL/LS/PS its target was written with."""
+    (tmp_path / "p\u2028q.yaml").write_text("k: v\n", encoding="utf-8")
+    source = "d: {x: !include 'p\u2028q.yaml', y: 1}\n"
+    main = tmp_path / "main.yaml"
+    main.write_text(source, encoding="utf-8")
+    doc = yamlrocks.load(main, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES)
+
+    # A new entry makes the emitter rebuild the flow mapping, directive included.
+    doc["d"]["z"] = 3
+
+    assert doc.to_yaml().decode("utf-8") == source.replace("y: 1}", "y: 1, z: 3}")

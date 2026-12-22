@@ -2087,7 +2087,9 @@ impl RoundTripEmitter {
         }
         self.buf.extend_from_slice(source.tag.as_bytes());
         self.buf.push(b' ');
-        self.emit_scalar(&source.target, source.target_style, false, false);
+        // The target is always the argument as a source wrote it, in the
+        // style it was written in, so a YAML 1.1 line break in it stays raw.
+        self.emit_scalar(&source.target, source.target_style, false, true);
     }
 
     fn write_indent(&mut self, indent: usize) {
@@ -2852,21 +2854,40 @@ fn is_empty_scalar(node: &YamlNode) -> bool {
     }
 }
 
-/// Whether the scalar `node` is still as loaded from a source that wrote a
-/// YAML 1.1 line break (NEL, LS, PS) in it raw, which its verbatim source
-/// shows (the composer keeps it for such a scalar). Rebuilt in its own style,
-/// it keeps that character raw, so an unedited document re-emits byte for
-/// byte; every other scalar, new or edited, has it escaped.
+/// Whether the scalar `node` still has the value and the style of a source
+/// that wrote a YAML 1.1 line break (NEL, LS, PS) in it raw, which its
+/// verbatim source shows (the composer keeps it for such a scalar). Rebuilt in
+/// its own style, it keeps that character raw, so a document re-emits what
+/// was loaded; every other scalar has it escaped.
+///
+/// A new value is a new node, without a source. A comment set on the node
+/// leaves both alone, so the scalar stays as it was written. A style set on
+/// it does not: the scalar is then written anew, and the source no longer
+/// starts the way that style does.
 ///
 /// This is decided for the whole scalar: a double-quoted one that holds a raw
 /// LS next to an escaped `\L` writes both raw when it is rebuilt. Either way,
 /// it reads back as the same value.
 fn keeps_raw_yaml_11_breaks(node: &YamlNode) -> bool {
-    !node.modified
-        && node
-            .comments()
-            .raw
-            .is_some_and(crate::emit_util::contains_yaml_11_line_break)
+    let YamlNodeKind::Scalar(_, style) = &node.kind else {
+        return false;
+    };
+
+    node.comments().raw.is_some_and(|raw| {
+        crate::emit_util::contains_yaml_11_line_break(raw) && written_style(raw) == *style
+    })
+}
+
+/// The style the verbatim source `raw` of a scalar is written in, which its
+/// first character tells.
+fn written_style(raw: &str) -> ScalarStyle {
+    match raw.as_bytes().first() {
+        Some(b'"') => ScalarStyle::DoubleQuoted,
+        Some(b'\'') => ScalarStyle::SingleQuoted,
+        Some(b'|') => ScalarStyle::Literal,
+        Some(b'>') => ScalarStyle::Folded,
+        _ => ScalarStyle::Plain,
+    }
 }
 
 /// Whether a plain scalar's content would be misread inside a flow collection.

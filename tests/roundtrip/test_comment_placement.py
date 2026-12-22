@@ -1375,3 +1375,26 @@ def test_deleting_a_replaced_block_takes_the_comments_further_in(value: object) 
     doc["a"] = value
     del doc["a"]
     assert reemit.emit_both_ways(doc) == b"c: 2\n"
+
+
+def test_a_pair_added_below_a_list_at_its_keys_column_leaves_the_comment() -> None:
+    """A pair added above a commented entry goes above that entry's comment."""
+    doc = yamlrocks.loads(b"a:\n- 1\n  # note\nb: 2\n", option=RT)
+    doc.insert("z", 1, before="b")
+
+    output = doc.to_yaml()
+    assert output == b"a:\n- 1\nz: 1\n  # note\nb: 2\n"
+    assert yamlrocks.loads(output, option=RT).node["b"].comment_before == "note"
+
+
+def test_a_new_comment_that_ends_a_block_goes_above_a_blank_line() -> None:
+    """A comment below a blank line stays with the entry under it."""
+    doc = yamlrocks.loads(b"a:\n  b:\n    x: 1\n\n    # note\nc: 2\n", option=RT)
+    doc.node["a"].comment_after = "outer"
+
+    output = doc.to_yaml()
+    assert output == b"a:\n  b:\n    x: 1\n  # outer\n\n    # note\nc: 2\n"
+
+    reloaded = yamlrocks.loads(output, option=RT)
+    assert reloaded.node["a"].comment_after == "outer"
+    assert reloaded.node["c"].comment_before == "note"

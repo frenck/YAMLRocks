@@ -1349,7 +1349,17 @@ impl Splicer<'_> {
             return 0;
         }
 
-        let floor = (column + 1).max(node.span.column as usize);
+        // A list at the column of its key (`a:` above `- 1`) takes no comment
+        // itself: only a block its last item holds does, from its own column on.
+        let node_column = node.span.column as usize;
+        let floor = if node_column > column {
+            node_column
+        } else {
+            match last_block_entry(node) {
+                Some(inner) => inner.span.column as usize,
+                None => return 0,
+            }
+        };
         indented_comment_lines(self.source, end, floor, usize::MAX)
     }
 
@@ -1690,6 +1700,18 @@ impl Splicer<'_> {
         let mut lines = comment_lines_below(source, end);
         let mut own_start = end;
         if !place_is_root(place) {
+            // A comment below a blank line is one above the next entry.
+            let mut next_start = end;
+            let adjoining = lines
+                .iter()
+                .take_while(|(line, _)| {
+                    let adjoins = line.start == next_start;
+                    next_start = line.end;
+                    adjoins
+                })
+                .count();
+            lines.truncate(adjoining);
+
             if let Some(inner) = last_block_entry(node) {
                 // Where an edit left that block is not known.
                 if inner.source_place().is_some() {

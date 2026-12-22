@@ -46,6 +46,9 @@ _PRELUDE = """
         writer_errors = []
         overlapped = False
 
+        # The pair the writers keep setting together, there from the start.
+        shared.update(left=[0, 0], right=[0, 0])
+
         def resize(number):
             round_number = 0
             try:
@@ -133,7 +136,7 @@ def test_dumps_of_a_dict_another_thread_resizes_succeeds():
             # The output is the dict as it stood at one moment, not a mix of
             # two: the pair the writers always set together still matches.
             written = yamlrocks.loads(result)
-            assert written.get("left") == written.get("right"), written
+            assert written["left"] == written["right"], written
 
         read_while_resized(shared, read, value=lambda n: [1, 2, n], check=check)
         """

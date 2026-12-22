@@ -157,5 +157,6 @@ following ship in v0.7 except line width:
 _Update (2026-12-21):_ The three descriptors also take comments. Each accepts
 `comment`, `comment_before` and `comment_after` as keyword arguments (`None` by
 default, readable as properties). As on the node cursor, `comment_after` is only
-taken where it renders: after a block mapping or block sequence, or at the
-document root. Anywhere else `dumps` raises `ValueError`.
+taken where it renders: after a block mapping or block sequence that has
+entries, or at the document root. Anywhere else, an empty collection included,
+`dumps` raises `ValueError`.

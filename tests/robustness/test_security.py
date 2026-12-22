@@ -2177,7 +2177,41 @@ def test_include_dir_through_directories_that_all_link_to_each_other_is_cut_off(
     refused = _load_in_time(tmp_path, "k: !include_dir_list t")
 
     assert refused.startswith(
-        "YAMLRocksIncludeDepthError directory include exceeded the maximum of 10000"
+        "YAMLRocksIncludeDepthError include expansion exceeded the maximum of 10000"
+    )
+
+
+def test_directories_listed_add_up_over_the_whole_load(tmp_path):
+    """The limit on listed directories is one for the load, not one per directive."""
+    for number in range(100):
+        (tmp_path / "t" / f"d{number}").mkdir(parents=True)
+    (tmp_path / "t" / "one.yaml").write_text("one")
+
+    # One walk lists 101 directories and reads one file.
+    few = "\n".join(f"k{number}: !include_dir_list t" for number in range(50))
+    assert _load_in_time(tmp_path, few).count("'one'") == 50
+
+    many = "\n".join(f"k{number}: !include_dir_list t" for number in range(200))
+    assert _load_in_time(tmp_path, many).startswith(
+        "YAMLRocksIncludeDepthError include expansion exceeded the maximum of 10000"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_directory_entries_looked_at_are_bounded(tmp_path):
+    """Entries that are never read still count: listing them is the work."""
+    (tmp_path / "t" / "big").mkdir(parents=True)
+    for number in range(2000):
+        (tmp_path / "t" / "big" / f"asset{number}.png").touch()
+    # Every link lists the 2000 entries again, without one YAML file in them.
+    for number in range(600):
+        (tmp_path / "t" / f"link{number}").symlink_to("big", target_is_directory=True)
+
+    refused = _load_in_time(tmp_path, "k: !include_dir_list t")
+
+    assert refused.startswith(
+        "YAMLRocksIncludeDepthError directory includes listed more than the maximum"
+        " of 1000000 directory entries"
     )
 
 

@@ -3,7 +3,7 @@ use std::io;
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 
-use crate::limits::{MAX_INCLUDE_DEPTH, MAX_INCLUDE_EXPANSIONS};
+use crate::limits::{MAX_INCLUDE_DEPTH, MAX_INCLUDE_DIR_ENTRIES, MAX_INCLUDE_EXPANSIONS};
 use crate::parser::ParseOptions;
 use crate::roundtrip::ast::{
     is_include_tag, Comments, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout,
@@ -106,6 +106,12 @@ pub struct IncludeResolver {
     /// [`MAX_INCLUDE_EXPANSIONS`] to stop a diamond-lattice fan-out (see that
     /// constant). Incremented once per included-file read in `read_and_compose`.
     expansions: usize,
+    /// Running count of the directories this load has listed for
+    /// `!include_dir_*` directives. They share the budget of `expansions`.
+    listed_directories: usize,
+    /// Running count of the entries found in those directories, bounded by
+    /// [`MAX_INCLUDE_DIR_ENTRIES`].
+    listed_entries: usize,
     /// Non-fatal diagnostics gathered during resolution (e.g. a non-`debug`
     /// `logger:` value in a `secrets.yaml`), surfaced to the caller to emit
     /// through Python logging.
@@ -168,6 +174,8 @@ impl IncludeResolver {
             dir_recursive: false,
             parse_options: ParseOptions::default(),
             expansions: 0,
+            listed_directories: 0,
+            listed_entries: 0,
             warnings: Vec::new(),
             collect_missing_secrets: false,
             missing_secrets: Vec::new(),
@@ -740,17 +748,21 @@ impl IncludeResolver {
     /// following it would never end. A symlink to any other directory is
     /// followed, so a directory two links lead to is listed twice.
     ///
-    /// One walk lists at most [`MAX_INCLUDE_EXPANSIONS`] directories and files
-    /// together. Directories that link to each other are no loop on any single
-    /// route, yet the routes through a handful of them outnumber any real
-    /// tree, and no file needs to be read for that work to pile up.
+    /// Directories that link to each other are no loop on any single route,
+    /// yet the routes through a handful of them outnumber any real tree, and
+    /// no file needs to be read for that work to pile up. So a listed
+    /// directory is charged to the budget of the whole load that the files
+    /// read share ([`MAX_INCLUDE_EXPANSIONS`]), and every entry looked at to
+    /// one of its own ([`MAX_INCLUDE_DIR_ENTRIES`]).
     fn collect_dir_files(
-        &self,
+        &mut self,
         dir: &Path,
         span: Span,
         stack: &[(PathBuf, u32)],
     ) -> Result<Vec<(String, PathBuf)>, IncludeError> {
-        let read = |path: &Path| -> Result<Vec<std::fs::DirEntry>, IncludeError> {
+        // At most `limit` entries are collected, so a directory far beyond
+        // the budget is not read to its end first.
+        let read = |path: &Path, limit: usize| -> Result<Vec<std::fs::DirEntry>, IncludeError> {
             let mut entries: Vec<_> = std::fs::read_dir(path)
                 .map_err(|e| IncludeError {
                     kind: IncludeErrorKind::NotFound,
@@ -760,6 +772,7 @@ impl IncludeResolver {
                     span: None,
                 })?
                 .filter_map(Result::ok)
+                .take(limit)
                 .collect();
             entries.sort_by_key(std::fs::DirEntry::file_name);
             Ok(entries)
@@ -776,23 +789,22 @@ impl IncludeResolver {
         // so the parents in a path do not tell which these are.
         let mut chain: Vec<PathBuf> = Vec::new();
 
-        // The directories listed so far. With the files found, this is what
-        // the walk has cost.
-        let mut listed = 0;
-
         while let Some((current, depth)) = dirs.pop() {
             // Everything below the previous directory is done, so what is left
             // of the chain up to this depth leads to this one.
             chain.truncate(depth);
             chain.push(current.clone());
 
-            listed += 1;
-            if listed + out.len() > MAX_INCLUDE_EXPANSIONS {
+            // The files found are charged when they are read. Until then they
+            // count here, or a walk could collect them without end.
+            self.listed_directories += 1;
+            let charged = self.expansions + self.listed_directories + out.len();
+            if charged > MAX_INCLUDE_EXPANSIONS {
                 return Err(IncludeError {
                     kind: IncludeErrorKind::Depth,
                     message: format!(
-                        "directory include exceeded the maximum of {MAX_INCLUDE_EXPANSIONS} \
-                         directories and files (symlinked directories that lead to each other?)"
+                        "include expansion exceeded the maximum of {MAX_INCLUDE_EXPANSIONS} \
+                         files and directories (symlinked directories that lead to each other?)"
                     ),
                     path: current,
                     include_stack: stack.to_vec(),
@@ -800,7 +812,23 @@ impl IncludeResolver {
                 });
             }
 
-            let entries = read(&current)?;
+            // One more than is left, so that going over shows.
+            let entries_left = MAX_INCLUDE_DIR_ENTRIES - self.listed_entries;
+            let entries = read(&current, entries_left + 1)?;
+            if entries.len() > entries_left {
+                return Err(IncludeError {
+                    kind: IncludeErrorKind::Depth,
+                    message: format!(
+                        "directory includes listed more than the maximum of \
+                         {MAX_INCLUDE_DIR_ENTRIES} directory entries"
+                    ),
+                    path: current,
+                    include_stack: stack.to_vec(),
+                    span: None,
+                });
+            }
+            self.listed_entries += entries.len();
+
             let mut subdirs = Vec::new();
             for entry in entries {
                 let name = entry.file_name();
@@ -1838,7 +1866,7 @@ mod tests {
         });
         assert!(error
             .message
-            .starts_with("directory include exceeded the maximum of"));
+            .starts_with("include expansion exceeded the maximum of"));
         fs::remove_dir_all(&dir).ok();
     }
 

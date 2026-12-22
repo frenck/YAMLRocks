@@ -74,6 +74,15 @@ pub(crate) const MAX_INCLUDE_DEPTH: usize = 50;
 /// second.
 pub(crate) const MAX_INCLUDE_EXPANSIONS: usize = 10_000;
 
+/// Maximum number of directory entries a single load may look at across all
+/// `!include_dir_*` directives, whatever they are: files of any kind and
+/// subdirectories. Listing a directory costs time per entry, also for the
+/// entries that are not YAML and are never read, and symlinks can lead a
+/// recursive walk through one large directory many times. A million is far
+/// above a configuration tree with a few big asset directories in it, and is
+/// listed in seconds.
+pub(crate) const MAX_INCLUDE_DIR_ENTRIES: usize = 1_000_000;
+
 // -- Schema references --
 
 /// Maximum chain of `$ref` follows before validation gives up, fast-failing a

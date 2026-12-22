@@ -13,12 +13,16 @@
 //! `minimum`/`maximum`, `exclusiveMinimum`/`exclusiveMaximum`, `multipleOf`,
 //! `minLength`/`maxLength`, `pattern`, the `allOf`/`anyOf`/`oneOf`/`not`
 //! combinators, and `$ref` to local `#/...` pointers (including `#/$defs/...`).
-//! Remaining keywords (`format`, `if`/`then`/`else`, ...) are ignored; an
-//! unresolvable `$ref` and an invalid `pattern` regex are errors rather than
-//! silently permissive.
+//! Remaining keywords (`format`, `if`/`then`/`else`, ...) are ignored. A
+//! supported keyword with a value of the wrong shape is refused before any
+//! document is read (see [`CheckedSchema`]); an unresolvable `$ref` and an
+//! invalid `pattern` regex are errors for the document that reaches them.
+//! Nothing is silently permissive.
 
+mod check;
 mod directive;
 
+pub use check::{CheckedSchema, MalformedSchema};
 pub use directive::schema_ref;
 
 use std::cell::RefCell;
@@ -155,6 +159,10 @@ pub struct SchemaError {
     pub message: String,
     pub span: Span,
     pub path: String,
+    /// The schema is at fault, not the value: a `$ref` that leads nowhere or
+    /// a `pattern` that does not compile. Such a branch says nothing about
+    /// the value, so `not` and its kind may not read it as a mismatch.
+    pub schema_fault: bool,
 }
 
 /// Validate `node` against `schema`, returning all collected errors.
@@ -179,7 +187,7 @@ pub struct SchemaError {
 /// full.
 pub fn validate(
     node: &YamlNode,
-    schema: &Value,
+    schema: &CheckedSchema<'_>,
     reading: Reading,
     handled: HandledTags<'_>,
 ) -> Result<Vec<SchemaError>, DecodeError> {
@@ -188,6 +196,7 @@ pub fn validate(
     let mut nodes_left = crate::limits::MAX_NODES;
     check_alias_copies(node, &anchors, &mut nodes_left)?;
 
+    let schema = schema.value();
     let mut errors = Vec::new();
     let ref_budget = std::cell::Cell::new(MAX_REF_FOLLOWS);
     let mappings = RefCell::new(Mappings::new(node, reading, handled));
@@ -627,7 +636,9 @@ fn validate_node_inner<'d>(
     }
 
     let Value::Mapping(_) = schema else {
-        return; // non-object schemas other than booleans are treated as permissive
+        // Never met: the up-front check takes a schema as a mapping or a
+        // boolean only, here and behind every `$ref`.
+        return;
     };
 
     // `$ref`: resolve the `#/...` pointer against the root schema and validate
@@ -638,7 +649,7 @@ fn validate_node_inner<'d>(
     // shared total-follow budget, which a depth cap alone cannot bound.
     if let Some(Value::String(reference)) = get(schema, "$ref") {
         if ctx.ref_depth >= MAX_REF_DEPTH || ctx.ref_budget.get() == 0 {
-            errors.push(err(
+            errors.push(schema_fault(
                 node,
                 path,
                 "schema $ref nesting too deep (cyclic reference?)",
@@ -654,7 +665,7 @@ fn validate_node_inner<'d>(
                 };
                 validate_node(node, target, path, next, errors);
             }
-            None => errors.push(err(
+            None => errors.push(schema_fault(
                 node,
                 path,
                 &format!("unresolvable schema $ref '{reference}'"),
@@ -900,7 +911,7 @@ fn check_string(
                 path,
                 &format!("string does not match pattern /{pattern}/"),
             )),
-            Err(message) => errors.push(err(node, path, &message)),
+            Err(message) => errors.push(schema_fault(node, path, &message)),
             _ => {}
         }
     }
@@ -961,7 +972,7 @@ fn check_object<'d>(
         .collect();
     for (compiled, _) in &compiled_patterns {
         if let Err(message) = compiled {
-            errors.push(err(node, path, message));
+            errors.push(schema_fault(node, path, message));
         }
     }
     for (key, val) in pairs.iter() {
@@ -1166,11 +1177,9 @@ fn check_array<'d>(
 
     // contains: at least one element must validate against the subschema.
     if let Some(contains) = get(schema, "contains") {
-        let any = items.iter().any(|item| {
-            let mut probe = Vec::new();
-            validate_node(item, contains, path, ctx.child(), &mut probe);
-            probe.is_empty()
-        });
+        let any = items
+            .iter()
+            .any(|item| matches(item, contains, path, ctx.child(), errors));
         if !any {
             errors.push(err(
                 node,
@@ -1199,11 +1208,7 @@ fn check_combinators<'d>(
         }
     }
     if let Some(Value::Sequence(subs)) = get(schema, "anyOf") {
-        let any = subs.iter().any(|sub| {
-            let mut tmp = Vec::new();
-            validate_node(node, sub, path, ctx, &mut tmp);
-            tmp.is_empty()
-        });
+        let any = subs.iter().any(|sub| matches(node, sub, path, ctx, errors));
         if !any {
             errors.push(err(
                 node,
@@ -1215,11 +1220,7 @@ fn check_combinators<'d>(
     if let Some(Value::Sequence(subs)) = get(schema, "oneOf") {
         let count = subs
             .iter()
-            .filter(|sub| {
-                let mut tmp = Vec::new();
-                validate_node(node, sub, path, ctx, &mut tmp);
-                tmp.is_empty()
-            })
+            .filter(|sub| matches(node, sub, path, ctx, errors))
             .count();
         if count != 1 {
             errors.push(err(
@@ -1230,15 +1231,32 @@ fn check_combinators<'d>(
         }
     }
     if let Some(sub) = get(schema, "not") {
-        let mut tmp = Vec::new();
-        validate_node(node, sub, path, ctx, &mut tmp);
-        if tmp.is_empty() {
+        if matches(node, sub, path, ctx, errors) {
             errors.push(err(node, path, "value must not match the 'not' schema"));
         }
     }
 }
 
 // -- Helpers --
+
+/// Whether `node` matches `schema`, for a keyword that only asks (`anyOf`,
+/// `oneOf`, `not`, `contains`). What the node fails on stays out of `errors`.
+/// A fault in the schema itself is passed on: a broken branch is no mismatch,
+/// and read as one, `not` would turn it into a pass.
+fn matches<'d>(
+    node: &Data<'d>,
+    schema: &Value,
+    path: &str,
+    ctx: Ctx<'_, '_, 'd>,
+    errors: &mut Vec<SchemaError>,
+) -> bool {
+    let mut probe = Vec::new();
+    validate_node(node, schema, path, ctx, &mut probe);
+
+    let matched = probe.is_empty();
+    errors.extend(probe.into_iter().filter(|error| error.schema_fault));
+    matched
+}
 
 /// Resolve a value to a plain `Value` for comparison and type checks. Schema
 /// validation uses the spec schema (1.1 or 1.2); the PyYAML-compat bool variant
@@ -1320,9 +1338,18 @@ fn resolve_tree<'d>(data: &Data<'d>, ctx: Ctx<'_, '_, 'd>, merging: bool) -> Val
 /// `#/$defs/name` / `#/definitions/name` form, or any deeper path). Returns the
 /// referenced subschema, or `None` for a remote reference (one not starting with
 /// `#`, which would need a network or external resolver) or a pointer that does
-/// not exist. `None` is reported by the caller as an error, never silently
+/// not exist. `None` is reported by the validator as an error, never silently
 /// treated as a permissive schema.
 fn resolve_ref<'a, 'v>(root: &'a Value<'v>, reference: &str) -> Option<&'a Value<'v>> {
+    resolve_ref_with(root, reference, get)
+}
+
+/// [`resolve_ref`], with the lookup of a key in a mapping left to `lookup`.
+fn resolve_ref_with<'a, 'v>(
+    root: &'a Value<'v>,
+    reference: &str,
+    mut lookup: impl FnMut(&'a Value<'v>, &str) -> Option<&'a Value<'v>>,
+) -> Option<&'a Value<'v>> {
     let pointer = reference.strip_prefix('#')?;
     if pointer.is_empty() {
         return Some(root); // `#` is the whole schema
@@ -1334,7 +1361,7 @@ fn resolve_ref<'a, 'v>(root: &'a Value<'v>, reference: &str) -> Option<&'a Value
         // JSON Pointer unescaping: `~1` -> `/`, then `~0` -> `~` (RFC 6901).
         let token = raw.replace("~1", "/").replace("~0", "~");
         current = match current {
-            Value::Mapping(_) => get(current, &token)?,
+            Value::Mapping(_) => lookup(current, &token)?,
             Value::Sequence(items) => items.get(token.parse::<usize>().ok()?)?,
             _ => return None,
         };
@@ -1364,12 +1391,14 @@ fn as_f64(value: &Value) -> Option<f64> {
     }
 }
 
-/// A non-negative count bound (`minLength`/`maxItems` and friends), accepting an
-/// integer or an integer-valued float, as JSON Schema permits either spelling.
+/// A count bound (`minLength`/`maxItems` and friends), accepting an integer or an
+/// integer-valued float, as JSON Schema permits either spelling. One beyond `i64`
+/// reads as the nearest `i64`, which no count gets past either.
 fn as_count_bound(value: &Value) -> Option<i64> {
     match value {
         Value::Int(i) => Some(*i),
         Value::Float(f) if f.fract() == 0.0 && f.is_finite() => Some(*f as i64),
+        Value::BigInt(s) => Some(crate::resolver::bigint::to_f64(s) as i64),
         _ => None,
     }
 }
@@ -1420,13 +1449,22 @@ fn err(node: &Data<'_>, path: &str, message: &str) -> SchemaError {
         message: message.to_owned(),
         span: node.span(),
         path: path.to_owned(),
+        schema_fault: false,
+    }
+}
+
+/// An error for a part of the schema the validator cannot use, met at `node`.
+fn schema_fault(node: &Data<'_>, path: &str, message: &str) -> SchemaError {
+    SchemaError {
+        schema_fault: true,
+        ..err(node, path, message)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::validate;
-    use crate::decode::{HandledTags, Value};
+    use super::{CheckedSchema, SchemaError};
+    use crate::decode::{DecodeError, HandledTags, Value};
     use crate::key_text::Reading;
     use crate::roundtrip::composer::compose;
     use crate::roundtrip::YamlNode;
@@ -1440,10 +1478,12 @@ mod tests {
     fn obj(pairs: Vec<(&str, Value<'static>)>) -> Value<'static> {
         Value::Mapping(pairs.into_iter().map(|(k, v)| (s(k), v)).collect())
     }
+    fn validate(node: &YamlNode, schema: &Value) -> Result<Vec<SchemaError>, DecodeError> {
+        let schema = CheckedSchema::new(schema.clone()).expect("a well-formed schema");
+        super::validate(node, &schema, Reading::default(), HandledTags::None)
+    }
     fn errors(src: &str, schema: &Value) -> usize {
-        validate(&node(src), schema, Reading::default(), HandledTags::None)
-            .expect("no alias bomb")
-            .len()
+        validate(&node(src), schema).expect("no alias bomb").len()
     }
 
     #[test]
@@ -1486,13 +1526,7 @@ mod tests {
                 obj(vec![("port", obj(vec![("type", s("integer"))]))]),
             ),
         ]);
-        let report = validate(
-            &node("port: not_an_int\n"),
-            &schema,
-            Reading::default(),
-            HandledTags::None,
-        )
-        .expect("no alias bomb");
+        let report = validate(&node("port: not_an_int\n"), &schema).expect("no alias bomb");
         assert_eq!(report.len(), 1);
         assert_eq!(report[0].path, "$.port");
     }
@@ -1549,14 +1583,9 @@ mod tests {
         }
         source.push_str("top: *a8\n");
 
-        let error = validate(
-            &node(&source),
-            &obj(vec![]),
-            Reading::default(),
-            HandledTags::None,
-        )
-        .err()
-        .expect("an alias bomb");
+        let error = validate(&node(&source), &obj(vec![]))
+            .err()
+            .expect("an alias bomb");
         assert_eq!(
             error.message,
             "document expands to too many nodes (possible alias bomb)"

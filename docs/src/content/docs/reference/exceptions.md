@@ -82,6 +82,12 @@ subclasses let you react to a specific cause:
 | `YAMLRocksSecretNotFoundError`     | a `!secret` name is not in any `secrets.yaml`                                                                                                                  |
 | `YAMLRocksEnvVarError`             | an `!env_var` is undefined and has no default                                                                                                                  |
 
+A mistake in the `schema` argument itself is not a reading error: it raises a
+plain `ValueError` or `TypeError`, see
+[mistakes in the schema](/guides/schema-validation/#mistakes-in-the-schema).
+`YAMLRocksSchemaError` is a `ValueError` too, so catch it first to tell the two
+apart.
+
 Include errors also carry `include_stack`, the chain of `(file, line)` pairs that
 led to the failure:
 

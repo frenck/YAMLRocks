@@ -21,6 +21,7 @@ use crate::resolver::Schema;
 use crate::roundtrip::data_rules::DataRules;
 use crate::roundtrip::document::{read_document, YAMLRocksDocument, YAMLRocksDocumentView};
 use crate::roundtrip::{composer, YamlNode};
+use crate::schema::CheckedSchema;
 
 use convert::{
     annotate_node, node_to_python_with_tags, python_to_value, value_to_python_stream,
@@ -356,6 +357,13 @@ pub fn loads(
     let options = LoadOptions::from_option(option, given, Entry::Loads)?;
     let input = extract_input(data)?;
     let schema = resolve_schema_arg(py, &input, schema.as_ref(), schema_resolver.as_ref())?;
+    // Checked here, once for every path below, so a malformed schema raises
+    // whatever the document holds, also when that is nothing.
+    let schema_objects = ObjectArena::new();
+    let schema = schema
+        .as_ref()
+        .map(|schema| check_schema_arg(py, schema.bind(py), &schema_objects))
+        .transpose()?;
     let registry = bind_registry(py, tags.as_ref())?;
     // How to handle an undefined `!secret`/`!env_var` (default: raise).
     let source = LoadSource {
@@ -374,21 +382,19 @@ pub fn loads(
     };
 
     if options.round_trip {
-        let schema = schema.as_ref().map(|s| s.bind(py));
-        return loads_roundtrip(py, &input, &options, source, schema);
+        return loads_roundtrip(py, &input, &options, source, schema.as_ref());
     }
 
     // Annotated mode and any application-tag resolution need source spans, so
     // they route through the rich AST rather than the fast-path Value tree.
     if options.annotated || options.resolve_tags.any() {
-        let schema = schema.as_ref().map(|s| s.bind(py));
         let handler = tag_handler.as_ref().map(|h| h.bind(py));
         let tag_policy = TagPolicy {
             registry: registry.as_ref(),
             handler,
             passthrough: options.passthrough_tags,
         };
-        return loads_via_ast(py, &input, &options, tag_policy, source, schema);
+        return loads_via_ast(py, &input, &options, tag_policy, source, schema.as_ref());
     }
 
     let handler = tag_handler.as_ref().map(|h| h.bind(py));
@@ -429,8 +435,7 @@ pub fn loads(
     }
 
     if let Some(schema) = schema.as_ref() {
-        let validated =
-            validate_schema(py, &input, schema.bind(py), options.reading(), handled_tags);
+        let validated = validate_schema(py, &input, schema, options.reading(), handled_tags);
         if let Err(error) = validated {
             // Free the decoded tree without recursing, as the success path
             // below does.
@@ -1101,12 +1106,23 @@ fn resolve_schema_arg(
     Ok(Some(resolved.unbind()))
 }
 
-/// Validate `input` against a JSON Schema (a Python dict). Re-parses to the
-/// rich AST so that errors carry an accurate source location.
+/// Convert the resolved `schema` argument and check that the validator can use
+/// all of it. The result borrows its strings from the objects `arena` keeps.
+fn check_schema_arg<'a, 'py>(
+    py: Python<'py>,
+    schema: &'a Bound<'py, PyAny>,
+    arena: &'a ObjectArena<'py>,
+) -> PyResult<CheckedSchema<'a>> {
+    let schema = python_to_value(py, schema, arena, EncodeCtx::default())?;
+    CheckedSchema::new(schema).map_err(errors::malformed_schema)
+}
+
+/// Validate `input` against a JSON Schema. Re-parses to the rich AST so that
+/// errors carry an accurate source location.
 fn validate_schema(
     py: Python<'_>,
     input: &str,
-    schema: &Bound<'_, PyAny>,
+    schema: &CheckedSchema<'_>,
     options: Reading,
     handled: decode::HandledTags<'_>,
 ) -> PyResult<()> {
@@ -1145,7 +1161,7 @@ fn first_document(nodes: &[YamlNode]) -> Option<&YamlNode> {
 fn validate_schema_root(
     py: Python<'_>,
     root: Option<&YamlNode>,
-    schema: Option<&Bound<'_, PyAny>>,
+    schema: Option<&CheckedSchema<'_>>,
     options: Reading,
     handled: decode::HandledTags<'_>,
     files: &[PathBuf],
@@ -1163,17 +1179,12 @@ fn validate_schema_root(
 fn validate_schema_node(
     py: Python<'_>,
     root: &YamlNode,
-    schema: &Bound<'_, PyAny>,
+    schema: &CheckedSchema<'_>,
     reading: Reading,
     handled: decode::HandledTags<'_>,
     files: &[PathBuf],
 ) -> PyResult<()> {
-    let arena = ObjectArena::new();
-    let schema_value = python_to_value(py, schema, &arena, EncodeCtx::default())?;
-    let validated = crate::schema::validate(root, &schema_value, reading, handled);
-    // The schema nests as deep as the caller built it; free it without
-    // recursing. See [`crate::stack`].
-    crate::stack::drop_value_tree(schema_value);
+    let validated = crate::schema::validate(root, schema, reading, handled);
     // An alias bomb can sit in an included file, and is then reported in it.
     // The root document is left unnamed: a `load(path)` names it on the way
     // out, and a string has no name.
@@ -1308,7 +1319,7 @@ fn loads_roundtrip(
     input: &str,
     options: &LoadOptions,
     source: LoadSource<'_>,
-    schema: Option<&Bound<'_, PyAny>>,
+    schema: Option<&CheckedSchema<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let null_style = options.null_style;
     let options_schema = options.schema;
@@ -1423,7 +1434,7 @@ fn loads_via_ast(
     options: &LoadOptions,
     tag_policy: TagPolicy<'_, '_>,
     source: LoadSource<'_>,
-    schema: Option<&Bound<'_, PyAny>>,
+    schema: Option<&CheckedSchema<'_>>,
 ) -> PyResult<Py<PyAny>> {
     let options_schema = options.schema;
     let annotated = options.annotated;

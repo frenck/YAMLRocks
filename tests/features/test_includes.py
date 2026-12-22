@@ -915,6 +915,41 @@ def test_include_dir_named_recursive_keys_by_stem(tmp_path):
     assert data == {"k": {"a": {"x": 1}, "b": {"y": 2}}}
 
 
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+def test_include_dir_recursive_follows_a_symlinked_directory(tmp_path):
+    """A recursive directory include descends into a symlink to another directory."""
+    (tmp_path / "t").mkdir()
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "one.yaml").write_text("one")
+    (tmp_path / "t" / "link").symlink_to("../other", target_is_directory=True)
+
+    data = yamlrocks.loads(
+        b"k: !include_dir_list t",
+        option=yamlrocks.OPT_INCLUDES | yamlrocks.OPT_INCLUDE_DIR_RECURSIVE,
+        include_dir=tmp_path,
+    )
+
+    assert data == {"k": ["one"]}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+def test_include_dir_recursive_reads_a_directory_for_every_link_to_it(tmp_path):
+    """A directory two symlinks lead to is included twice: that is no loop."""
+    (tmp_path / "t").mkdir()
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "one.yaml").write_text("one")
+    for link in ("first", "second"):
+        (tmp_path / "t" / link).symlink_to("../other", target_is_directory=True)
+
+    data = yamlrocks.loads(
+        b"k: !include_dir_list t",
+        option=yamlrocks.OPT_INCLUDES | yamlrocks.OPT_INCLUDE_DIR_RECURSIVE,
+        include_dir=tmp_path,
+    )
+
+    assert data == {"k": ["one", "one"]}
+
+
 def test_include_dir_skips_secrets_yaml_only_with_secrets_opt(tmp_path):
     """secrets.yaml is content without OPT_SECRETS, skipped with it."""
     (tmp_path / "t").mkdir()

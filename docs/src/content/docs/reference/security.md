@@ -107,9 +107,10 @@ The flags are independent on purpose: enabling includes does not grant a
 document access to your secrets store or environment. Turn on only what a given
 input is trusted to reach, and scope `include_dir` to the directory you intend.
 Include cycles (file A includes B includes A) are detected and rejected rather
-than followed forever. In round-trip mode, `!secret` and `!env_var` directives
-are preserved on output, so a resolved secret value is never written back into a
-file on disk.
+than followed forever. A symlink that leads a recursive directory include back
+to a directory it is already inside is skipped. In round-trip mode, `!secret` and
+`!env_var` directives are preserved on output, so a resolved secret value is never
+written back into a file on disk.
 
 Every path the include resolver touches is confined to `include_dir`, and that
 boundary is never guessed. `load()` with a file path uses the file's own
@@ -135,6 +136,12 @@ On other platforms, on Linux without a readable `/proc/self/fd` (a minimal
 open file (some RAM disks), loading keeps working with the check of the path
 before the open alone. There, do not load from a tree that an untrusted process
 can change at the same moment.
+
+Only regular files are read. An `!include` of a named pipe or a device raises
+`YAMLRocksIncludeNotFoundError`, like any file that cannot be read, instead of
+waiting for content that may never come or never end. A `secrets.yaml` that is one
+counts as missing, as an unreadable one does, and the search goes on in the
+directory above.
 
 A directory include lists its directory by path. A process that swaps the
 directory at that moment can influence which files are listed, and the name of a

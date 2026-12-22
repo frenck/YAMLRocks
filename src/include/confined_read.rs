@@ -4,6 +4,10 @@
 //! path can be swapped for a symlink out of the base in between, and the open
 //! follows it. So the file that was opened is checked as well, and its content
 //! is read from that same open file: a later swap does not change what it is.
+//!
+//! The open never waits, and only a regular file is read. A named pipe has no
+//! content until some process writes to it, and a device may never end, so
+//! either could keep a load from returning.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -42,7 +46,8 @@ pub(super) fn read_inside(path: &Path, base: &Path) -> Result<String, ReadError>
     Ok(content)
 }
 
-/// Open the file at `path` when that turns out to be a file inside `base`.
+/// Open the file at `path` when that turns out to be a file inside `base`, and
+/// one that can be read to its end.
 ///
 /// Where the system cannot tell the path of an open file, the check of the
 /// path before the open is all there is, and the file is taken as it is.
@@ -50,25 +55,80 @@ fn open_inside(path: &Path, base: &Path) -> Result<File, ReadError> {
     let mut refusal = ReadError::Outside;
 
     for _ in 0..OPEN_ATTEMPTS {
-        let file = File::open(path)?;
+        let file = open_without_waiting(path)?;
 
+        // What kind of file it is comes after where it is: a special file
+        // outside the base is refused for being outside.
         refusal = match real_path_of(&file) {
-            Ok(real) if real.starts_with(base) => return Ok(file),
+            Ok(real) if real.starts_with(base) => return refuse_special(file),
             Ok(_) => ReadError::Outside,
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => return Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                return refuse_special(file)
+            }
             Err(error) => ReadError::Io(error),
         };
     }
     Err(refusal)
 }
 
+/// Open the file at `path` for reading, without waiting for a writer when it is
+/// a named pipe. Reading a regular file is not affected.
+///
+/// Opening one is, while another process holds a lease on it, as some file
+/// servers do: an open that may not wait fails there. The lease ends within a
+/// time the system bounds, so a path that is a regular file is then opened
+/// again the plain way, which waits for it.
+#[cfg(unix)]
+fn open_without_waiting(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path);
+
+    match opened {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            if std::fs::metadata(path)?.is_file() {
+                File::open(path)
+            } else {
+                Err(error)
+            }
+        }
+        opened => opened,
+    }
+}
+
+/// See the Unix version. Elsewhere no file in a directory waits when opened.
+#[cfg(not(unix))]
+fn open_without_waiting(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+/// `file` itself, unless it is a special file such as a named pipe or a device.
+///
+/// Asked of the open file, so it holds for the content read from it. A
+/// directory passes: reading it fails with an error that says what it is.
+fn refuse_special(file: File) -> Result<File, ReadError> {
+    let kind = file.metadata()?.file_type();
+    if kind.is_file() || kind.is_dir() {
+        return Ok(file);
+    }
+
+    Err(ReadError::Io(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "not a regular file",
+    )))
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
+    use super::super::tests::{finish_in_time, make_fifo};
     use super::{read_inside, ReadError};
     use std::fs;
     use std::io;
     use std::os::unix::fs::symlink;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     /// A canonical directory for the test `name`, with `base/sub/one.yaml` and
     /// `outside/one.yaml` in it.
@@ -145,5 +205,65 @@ mod tests {
         };
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A named pipe is refused at once, without a writer and with one.
+    #[test]
+    fn a_named_pipe_is_refused() {
+        let dir = tree("fifo");
+        let base = dir.join("base");
+        let pipe = base.join("pipe.yaml");
+        make_fifo(&pipe);
+
+        let read = {
+            let (pipe, base) = (pipe.clone(), base.clone());
+            move || read_inside(&pipe, &base)
+        };
+        assert_not_regular(finish_in_time(read.clone()));
+
+        // Open for both, so that this open does not wait for a reader.
+        let writer = fs::OpenOptions::new().read(true).write(true).open(&pipe);
+        assert_not_regular(finish_in_time(read));
+        drop(writer.unwrap());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A device is refused, also one that would read as an empty file.
+    #[test]
+    fn a_device_is_refused() {
+        assert_not_regular(read_inside(Path::new("/dev/null"), Path::new("/dev")));
+    }
+
+    /// A named pipe outside the base is refused for being outside.
+    #[test]
+    fn a_named_pipe_outside_the_base_is_outside() {
+        let dir = tree("fifo-outside");
+        let pipe = dir.join("outside/pipe.yaml");
+        make_fifo(&pipe);
+
+        let base = dir.join("base");
+        let refused = finish_in_time(move || read_inside(&pipe, &base));
+        assert!(matches!(refused, Err(ReadError::Outside)));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A directory keeps the error that reading it gives.
+    #[test]
+    fn a_directory_says_that_it_is_one() {
+        let dir = tree("directory");
+        let base = dir.join("base");
+        let Err(ReadError::Io(error)) = read_inside(&base.join("sub"), &base) else {
+            panic!("a directory was read or refused as outside");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Assert that a read was refused because the file is a special one.
+    fn assert_not_regular(refused: Result<String, ReadError>) {
+        let Err(ReadError::Io(error)) = refused else {
+            panic!("a special file was read or refused as outside: {refused:?}");
+        };
+        assert_eq!(error.to_string(), "not a regular file");
     }
 }

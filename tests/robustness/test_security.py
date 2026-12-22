@@ -2098,6 +2098,149 @@ def test_secrets_symlink_escape_is_not_read(tmp_path):
         )
 
 
+# -- A tree that would never finish loading -----------------------------------
+
+# Loads the document in argv[2] with every include feature on, against the base
+# in argv[1]. A load that hangs holds the GIL, so only a process of its own can
+# be stopped. The memory cap is for a walk that collects without end.
+_LOAD_IN_TIME_SCRIPT = """
+import resource, sys, yamlrocks
+# Free-threaded CPython reserves far more address space (see conftest.py).
+if getattr(sys, "_is_gil_enabled", lambda: True)() and sys.platform == "linux":
+    resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
+option = (
+    yamlrocks.OPT_INCLUDES | yamlrocks.OPT_INCLUDE_DIR_RECURSIVE | yamlrocks.OPT_SECRETS
+)
+try:
+    print(yamlrocks.loads(sys.argv[2].encode(), option=option, include_dir=sys.argv[1]))
+except yamlrocks.YAMLRocksError as error:
+    print(type(error).__name__, error)
+"""
+
+
+def _load_in_time(base, document):
+    """Load `document` against `base` in a process that may not hang; what it printed."""
+    process = subprocess.run(
+        [sys.executable, "-c", _LOAD_IN_TIME_SCRIPT, str(base), document],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert process.returncode == 0, process.stderr[-300:]
+    return process.stdout.strip()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+@pytest.mark.parametrize("target", ["..", "."], ids=["parent", "itself"])
+def test_include_dir_skips_a_symlink_to_a_directory_it_is_inside(tmp_path, target):
+    """A symlink back into the walk is skipped, and the rest is still included."""
+    (tmp_path / "t" / "sub").mkdir(parents=True)
+    (tmp_path / "t" / "one.yaml").write_text("one")
+    (tmp_path / "t" / "sub" / "two.yaml").write_text("two")
+    (tmp_path / "t" / "sub" / "loop").symlink_to(target, target_is_directory=True)
+
+    assert _load_in_time(tmp_path, "k: !include_dir_list t") == "{'k': ['one', 'two']}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_include_dir_skips_the_loop_of_two_siblings(tmp_path):
+    """Two directories linking to each other are each read from both sides, once."""
+    for name, other in (("a", "b"), ("b", "a")):
+        (tmp_path / "t" / name).mkdir(parents=True)
+        (tmp_path / "t" / name / f"in_{name}.yaml").write_text(f"in_{name}")
+        (tmp_path / "t" / name / "link").symlink_to(
+            f"../{other}", target_is_directory=True
+        )
+
+    loaded = _load_in_time(tmp_path, "k: !include_dir_list t")
+
+    assert loaded == "{'k': ['in_a', 'in_b', 'in_b', 'in_a']}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_include_dir_through_directories_that_all_link_to_each_other_is_cut_off(
+    tmp_path,
+):
+    """Directories that all link to each other hit the limit of one walk.
+
+    No route through them is a loop, but there are more routes than any real
+    tree has directories, and listing them needs no file to be read.
+    """
+    names = "abcdefghi"
+    for name in names:
+        (tmp_path / "t" / name).mkdir(parents=True)
+        for other in names.replace(name, ""):
+            (tmp_path / "t" / name / other).symlink_to(
+                f"../{other}", target_is_directory=True
+            )
+
+    refused = _load_in_time(tmp_path, "k: !include_dir_list t")
+
+    assert refused.startswith(
+        "YAMLRocksIncludeDepthError directory include exceeded the maximum of 10000"
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="file leases are a Linux feature")
+def test_include_of_a_leased_file_waits_for_the_lease(tmp_path):
+    """A file another process holds a lease on is read once the lease is given up.
+
+    File servers take such leases. An open that may not wait fails on one, so
+    the loader has to fall back to an open that does.
+    """
+    import fcntl
+    import signal
+    import threading
+
+    (tmp_path / "x.yaml").write_text("leased")
+    descriptor = os.open(tmp_path / "x.yaml", os.O_RDONLY)
+    # The kernel tells the holder of a broken lease with SIGIO, which ends a
+    # process that does not handle it.
+    previous = signal.signal(signal.SIGIO, lambda *_: None)
+    try:
+        try:
+            fcntl.fcntl(descriptor, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+        except OSError:
+            pytest.skip("this filesystem or user cannot take a file lease")
+
+        release = threading.Timer(
+            1.0, fcntl.fcntl, (descriptor, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+        )
+        release.start()
+        try:
+            loaded = _load_in_time(tmp_path, "k: !include x.yaml")
+        finally:
+            release.join()
+    finally:
+        signal.signal(signal.SIGIO, previous)
+        os.close(descriptor)
+
+    assert loaded == "{'k': 'leased'}"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs named pipes")
+@pytest.mark.parametrize("document", ["k: !include t/x.yaml", "k: !include_dir_list t"])
+def test_include_of_a_named_pipe_is_refused(tmp_path, document):
+    """A named pipe is an unreadable include, not one to wait for."""
+    (tmp_path / "t").mkdir()
+    os.mkfifo(tmp_path / "t" / "x.yaml")
+
+    refused = _load_in_time(tmp_path, document)
+
+    assert refused.startswith("YAMLRocksIncludeNotFoundError cannot read included file")
+    assert "not a regular file" in refused
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs named pipes")
+def test_secrets_yaml_that_is_a_named_pipe_is_not_read(tmp_path):
+    """A `secrets.yaml` that is a named pipe defines nothing, as an unreadable one does."""
+    os.mkfifo(tmp_path / "secrets.yaml")
+
+    refused = _load_in_time(tmp_path, "k: !secret pw")
+
+    assert refused.startswith("YAMLRocksSecretNotFoundError secret 'pw' is not defined")
+
+
 # -- A tree that changes while it is read -------------------------------------
 
 # Swaps two directory entries as fast as it can, in the directory it runs in. It

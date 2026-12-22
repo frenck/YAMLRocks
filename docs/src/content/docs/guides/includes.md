@@ -182,6 +182,12 @@ Either way the walk skips hidden entries (any file or directory whose name begin
 with `.`), and when `OPT_SECRETS` is active it also skips a `secrets.yaml` (it is
 configuration for the [`!secret`](/guides/tags/) feature, not content to include).
 
+A recursive walk follows a symlink to another directory inside `include_dir`. A
+symlink back to a directory the walk is already inside is skipped, as following it
+would never end. Everything else is still included. One directory include lists
+at most 10,000 directories and files together, which only a tree of directories
+that link to each other reaches.
+
 ## Merging an included file with `<<`
 
 A [merge key](/guides/loading/#anchors-aliases-and-merge-keys) can take an

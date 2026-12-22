@@ -52,6 +52,10 @@ _PRELUDE = """
                 while not stop.is_set():
                     shared[f"new{number}_{round_number % 50}"] = value(round_number)
                     shared.pop(f"new{number}_{(round_number - 7) % 50}", None)
+                    # One call that sets both, so no moment exists at which
+                    # the dict holds two different values here.
+                    pair = [number, round_number]
+                    shared.update(left=pair, right=pair)
                     round_number += 1
                     resizes[number] = round_number
             except BaseException as error:
@@ -125,9 +129,13 @@ def test_dumps_of_a_dict_another_thread_resizes_succeeds():
         def read():
             return yamlrocks.dumps(shared)
 
-        read_while_resized(
-            shared, read, value=lambda n: [1, 2, n], check=yamlrocks.loads
-        )
+        def check(result):
+            # The output is the dict as it stood at one moment, not a mix of
+            # two: the pair the writers always set together still matches.
+            written = yamlrocks.loads(result)
+            assert written.get("left") == written.get("right"), written
+
+        read_while_resized(shared, read, value=lambda n: [1, 2, n], check=check)
         """
     )
 
@@ -191,7 +199,10 @@ def test_a_shared_document_only_raises_ordinary_exceptions():
             elif step == 3:
                 document[f"new{round_number % 5}"] = {"x": [1, 2]}
             elif step == 4:
-                del document[f"new{round_number % 5}"]
+                try:
+                    del document[f"new{round_number % 5}"]
+                except KeyError:
+                    pass  # another thread deleted it first, or none added it yet
             elif step == 5:
                 document.to_dict()
             elif step == 6:
@@ -199,9 +210,8 @@ def test_a_shared_document_only_raises_ordinary_exceptions():
             else:
                 document["items"][0]["name"] = f"name{round_number}"
 
-        # A document that is busy on another thread says so with RuntimeError,
-        # and a key another thread already deleted is a KeyError.
-        run(work, allowed=(RuntimeError, KeyError))
+        # A document that is busy on another thread says so with RuntimeError.
+        run(work, allowed=(RuntimeError,))
 
         reloaded = yamlrocks.loads(document.to_yaml())
         assert reloaded["b"] == [1, 2, 3]

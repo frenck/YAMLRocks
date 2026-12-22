@@ -2731,3 +2731,17 @@ def test_rebuilt_include_directive_keeps_an_escaped_yaml_11_line_break_escaped(
     doc["d"]["z"] = 3
 
     assert doc.to_yaml().decode("utf-8") == source.replace("y: 1}", "y: 1, z: 3}")
+
+
+def test_loaded_scalar_moved_to_double_quotes_escapes_its_yaml_11_line_breaks():
+    """A loaded scalar the emitter has to move to double quotes gets its raw NEL/LS/PS escaped."""
+    # Single quotes cannot hold the line break this scalar folds to, so a
+    # rebuild writes it in double quotes, where a raw NEL would be a line
+    # break to PyYAML.
+    doc = yamlrocks.loads("flow: ['a\x85b\n\n  c']\n", option=yamlrocks.OPT_ROUND_TRIP)
+
+    doc.locate(["flow", 0]).comment = "note"
+
+    out = doc.to_yaml()
+    assert b'"a\\Nb\\nc"' in out
+    _assert_reads_back_everywhere(out, {"flow": ["a\x85b\nc"]})

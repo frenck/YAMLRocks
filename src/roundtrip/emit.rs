@@ -1701,7 +1701,9 @@ impl RoundTripEmitter {
             ScalarStyle::SingleQuoted => {
                 let single = !value.contains(['\n', '\r'])
                     && (keeps_raw_breaks || !crate::emit_util::contains_yaml_11_line_break(value));
-                self.push_styled_quotes(value, single, keeps_raw_breaks);
+                // Moved to double quotes, the scalar is written anew, and a
+                // YAML 1.1 line break in it is escaped.
+                self.push_styled_quotes(value, single, keeps_raw_breaks && single);
             }
             ScalarStyle::DoubleQuoted => self.push_styled_quotes(value, false, keeps_raw_breaks),
             // Block context writes these through `emit_block_scalar`, so they
@@ -1795,7 +1797,9 @@ impl RoundTripEmitter {
             crate::emit_util::block_scalar_capable(value)
         };
         if !capable {
-            self.push_styled_quotes(value, false, keeps_raw_breaks);
+            // No longer a block scalar, so written anew: a YAML 1.1 line
+            // break is escaped, whatever the source did.
+            self.push_styled_quotes(value, false, false);
             return;
         }
 

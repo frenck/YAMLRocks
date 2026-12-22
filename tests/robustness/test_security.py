@@ -16,7 +16,12 @@ Every test runs under the suite-wide memory cap from ``conftest.py``.
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import os
+import subprocess
 import sys
+import time
 
 import pytest
 
@@ -242,8 +247,6 @@ else:
 
 def _read_merge_bomb(read: str, source: str) -> str:
     """Run `read` over `source` in a capped subprocess; what it printed."""
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-c", _MERGE_BOMB_SCRIPT.format(read=read)],
         input=source.encode(),
@@ -434,8 +437,6 @@ thread.join()
 
 def _read_handled_list(read: str, make: str, source: str, stack: int) -> str:
     """Run `read` on a thread with a `stack` of that size, in a capped subprocess; what it printed."""
-    import subprocess
-
     script = _HANDLED_LIST_SCRIPT.format(read=read, make=make, stack=stack)
     proc = subprocess.run(
         [sys.executable, "-c", script],
@@ -1002,8 +1003,6 @@ print("OK")
 
 def test_many_aliased_secrets_resolve_the_file_once(tmp_path):
     """Asking for 20,000 aliased secrets resolves the aliases of their file once, not once per secret."""
-    import subprocess
-
     # Well under a second when the file is resolved once.
     proc = subprocess.run(
         [sys.executable, "-c", _MANY_ALIASED_SECRETS_SCRIPT, str(tmp_path)],
@@ -1034,8 +1033,6 @@ print(grown // (1024 * 1024 if sys.platform == "darwin" else 1024))
 @pytest.mark.skipif(sys.platform == "win32", reason="no resource module")
 def test_secret_aliases_resolve_in_memory_linear_in_the_file(tmp_path):
     """Resolving the aliases of a secrets file with deeply nested anchors takes memory linear in the file."""
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-c", _DEEP_SECRET_ANCHORS_SCRIPT, str(tmp_path)],
         capture_output=True,
@@ -1103,8 +1100,6 @@ print(failures or "OK")
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
 def test_schema_validates_deep_merges_on_a_small_thread_stack():
     """A schema validates merges nested 1,000 deep through aliases, and 500 written out, on a 128 KB thread stack."""
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-c", _DEEP_MERGE_SCHEMA_SCRIPT],
         capture_output=True,
@@ -1141,8 +1136,6 @@ print("OK")
 
 def test_schema_merges_each_mapping_once():
     """A schema whose branches all read a deeply merged mapping merges it once, not once per branch."""
-    import subprocess
-
     # Well under a second when each mapping merges once.
     proc = subprocess.run(
         [sys.executable, "-c", _MERGE_PER_BRANCH_SCRIPT],
@@ -1172,8 +1165,6 @@ print("OK")
 
 def test_schema_merges_the_items_of_a_shared_merge_list_once():
     """Mappings merging one aliased list of merged mappings merge each item once, not once per mapping."""
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-c", _SHARED_MERGE_LIST_SCRIPT],
         capture_output=True,
@@ -1208,8 +1199,6 @@ print("OK")
 )
 def test_schema_reads_a_long_aliased_key_once(keys):
     """A long key behind many aliases costs the validator its length once."""
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-c", _LONG_KEY_SCRIPT.format(keys=keys)],
         capture_output=True,
@@ -1246,8 +1235,6 @@ print("OK")
 
 def test_a_key_of_aliases_measures_each_nested_definition_once():
     """A key aliasing many nested definitions measures each one once, not once per alias around it."""
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-c", _NESTED_DEFINITIONS_KEY_SCRIPT],
         capture_output=True,
@@ -1302,8 +1289,6 @@ print(outcomes or "OK")
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
 def test_a_key_aliases_nest_past_the_nesting_limit_is_refused():
     """A mapping key aliases nest deeper than the parser reads is refused with its nesting error on every read path."""
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-c", _DEEP_ALIASED_KEY_SCRIPT],
         capture_output=True,
@@ -1388,8 +1373,6 @@ print("OK")
 
 def test_schema_counts_aliases_of_custom_tagged_nodes_as_loads_does():
     """A tag the decoder wraps a node in counts toward the alias budget, so the schema refuses what `loads()` refuses."""
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-c", _TAGGED_ALIAS_BUDGET_SCRIPT],
         capture_output=True,
@@ -1427,8 +1410,6 @@ print(failures or "OK")
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
 def test_schema_frees_deeply_nested_merge_leftovers_on_a_small_thread_stack():
     """What a merge list nested 3,000 deep leaves over is freed on a 128 KB thread stack."""
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-c", _DEEP_LEFTOVER_SCRIPT],
         capture_output=True,
@@ -1461,8 +1442,6 @@ print(grown // (1024 * 1024 if sys.platform == "darwin" else 1024))
 @pytest.mark.skipif(sys.platform == "win32", reason="no resource module")
 def test_schema_memory_stays_flat_on_nested_merge_sources():
     """Validating merge sources written inside one another takes memory for one level, not for every level."""
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-c", _NESTED_MERGE_MEMORY_SCRIPT],
         capture_output=True,
@@ -1505,8 +1484,6 @@ print("OK")
 @pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
 def test_nested_anchors_load_without_copying_what_they_hold():
     """Anchors nested 900 deep load in memory for the document, not for a copy of it per anchor."""
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-c", _NESTED_ANCHORS_MEMORY_SCRIPT],
         capture_output=True,
@@ -1617,8 +1594,6 @@ def test_deeply_nested_input_survives_small_thread_stack():
     segfaulting the interpreter under ``panic = "abort"`` (it overflowed around
     depth 400 before). Runs in a subprocess so a regression cannot abort pytest.
     """
-    import subprocess
-
     script = _SMALL_STACK_SCRIPT % {"depth": 900}
     proc = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, timeout=60
@@ -1658,8 +1633,6 @@ def test_deep_complex_key_survives_small_thread_stack():
     segfaulting the interpreter. Runs in a subprocess so a regression cannot
     abort pytest.
     """
-    import subprocess
-
     script = _COMPLEX_KEY_SCRIPT % {"depth": 900}
     proc = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, timeout=60
@@ -1725,8 +1698,6 @@ def test_deep_anchored_value_survives_small_thread_stack():
     must stay within the stack the decoder grows on demand. Runs in a subprocess
     so a regression cannot abort pytest.
     """
-    import subprocess
-
     script = _DEEP_ANCHOR_SCRIPT % {"depth": 998}
     proc = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, timeout=60
@@ -1763,8 +1734,6 @@ print(*outcome)
 
 def _run_deep_stream(first: str) -> bytes:
     """Run `_DEEP_STREAM_SCRIPT` in a subprocess and return what it printed."""
-    import subprocess
-
     script = _DEEP_STREAM_SCRIPT % {"first": first}
     proc = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, timeout=60
@@ -2128,6 +2097,118 @@ def test_secrets_symlink_escape_is_not_read(tmp_path):
         )
 
 
+# -- A tree that changes while it is read -------------------------------------
+
+# Swaps two directory entries as fast as it can, in the directory it runs in. It
+# ends on its own after a while, so it cannot outlive a test that was killed.
+_SWAPPER = """
+import ctypes, time
+
+AT_FDCWD, RENAME_EXCHANGE = -100, 2
+renameat2 = ctypes.CDLL(None).renameat2
+deadline = time.monotonic() + 20
+print("ready", flush=True)
+while time.monotonic() < deadline:
+    for _ in range(200):
+        renameat2(AT_FDCWD, b"sub", AT_FDCWD, b"swap", RENAME_EXCHANGE)
+"""
+
+# Replaces a file with a new one of the same content, the way editors and
+# configuration tools save: write beside it, then rename over it.
+_REPLACER = """
+import os, time
+
+deadline = time.monotonic() + 20
+print("ready", flush=True)
+while time.monotonic() < deadline:
+    for _ in range(200):
+        with open("new.tmp", "w") as file:
+            file.write("v: inside\\n")
+        os.replace("new.tmp", "x.yaml")
+"""
+
+
+@contextlib.contextmanager
+def _running(script, directory):
+    """Run `script` in `directory` for as long as the block lasts."""
+    process = subprocess.Popen(
+        [sys.executable, "-c", script], cwd=directory, stdout=subprocess.PIPE
+    )
+    try:
+        assert process.stdout.readline().strip() == b"ready"
+        yield
+        assert process.poll() is None, "the process stopped before the test did"
+    finally:
+        process.kill()
+        process.communicate()
+
+
+def _can_exchange(directory):
+    """Whether two entries of `directory` can be exchanged in one step."""
+    renameat2 = getattr(ctypes.CDLL(None), "renameat2", None)
+    if renameat2 is None:
+        return False
+
+    one, two = os.fsencode(directory / "sub"), os.fsencode(directory / "swap")
+    # Twice, which leaves the two entries where they were.
+    return all(renameat2(-100, one, -100, two, 2) == 0 for _ in range(2))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs renameat2")
+def test_directory_swapped_during_the_load_cannot_leave_the_base(tmp_path):
+    """No include or secret is read from a directory outside the base that is
+    swapped in between the check of a path and the open of the file."""
+    base, outside = tmp_path / "base", tmp_path / "outside"
+    (base / "sub").mkdir(parents=True)
+    outside.mkdir()
+    # The same names on both sides: a directory is listed by its path, so a
+    # swapped one decides which files are read, though never what is in them.
+    for name in ("x.yaml", "token.yaml", "secrets.yaml"):
+        (base / "sub" / name).write_text("v: inside\n")
+        (outside / name).write_text("v: outside\n")
+    (base / "sub" / "token.yaml").write_text("v: !secret v\n")
+    (base / "swap").symlink_to(outside, target_is_directory=True)
+    if not _can_exchange(base):
+        pytest.skip("this system cannot exchange two directory entries")
+
+    allowed = {
+        b"a: !include sub/x.yaml\n": {"v": "inside"},
+        b"a: !include sub/token.yaml\n": {"v": "inside"},
+        b"a: !include_dir_named sub\n": {
+            "token": {"v": "inside"},
+            "x": {"v": "inside"},
+        },
+    }
+    option = yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS
+
+    with _running(_SWAPPER, base):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            for document, expected in allowed.items():
+                try:
+                    data = yamlrocks.loads(document, option=option, include_dir=base)
+                except yamlrocks.YAMLRocksError:
+                    continue
+                assert data == {"a": expected}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX rename semantics")
+def test_file_replaced_during_the_load_still_reads(tmp_path):
+    """A file replaced over and over by a rename always loads: the one that was
+    opened may be gone by the time it is checked, which is no escape."""
+    (tmp_path / "x.yaml").write_text("v: inside\n")
+
+    with _running(_REPLACER, tmp_path):
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            data = yamlrocks.loads(
+                b"a: !include x.yaml\n",
+                option=yamlrocks.OPT_INCLUDES,
+                include_dir=tmp_path,
+            )
+            assert data == {"a": {"v": "inside"}}
+
+
 # -- Environment exposure via !env_var ---------------------------------------
 
 
@@ -2362,8 +2443,6 @@ def test_alias_bomb_terminates_within_time_budget():
     that lets it expand unbounded would hang; the subprocess timeout turns that
     into a clean failure instead of a multi-minute (or infinite) test.
     """
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-c", _ALIAS_BOMB_SCRIPT], capture_output=True, timeout=30
     )
@@ -2428,8 +2507,6 @@ print((after - before) * (1 if sys.platform == "darwin" else 1024))
 @pytest.mark.skipif(sys.platform == "win32", reason="no resource module")
 def test_round_trip_reads_past_an_unread_bomb_do_not_expand_it():
     """Reading a key next to an alias bomb does not expand the bomb."""
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-c", _UNREAD_BOMB_SCRIPT],
         input=(_UNREAD_LAUGHS + "z: 1\n").encode(),
@@ -2472,8 +2549,6 @@ def test_include_fanout_terminates_within_time_budget():
     regression that drops it would re-expand a shared subtree 2**depth times and
     hang, which the subprocess timeout turns into a clean failure.
     """
-    import subprocess
-
     proc = subprocess.run(
         [sys.executable, "-c", _INCLUDE_FANOUT_SCRIPT], capture_output=True, timeout=30
     )

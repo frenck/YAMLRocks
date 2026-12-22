@@ -123,6 +123,23 @@ discovered through `!include_dir_*` and to the `secrets.yaml` that `!secret`
 searches for. A symlink planted inside the configuration tree cannot be used to
 read `/etc/passwd` or anything else beyond the base.
 
+The check covers the file that is read, not only the path that leads to it. After
+opening an included file or a `secrets.yaml`, YAMLRocks asks the operating system
+where that open file really is, refuses it when that is outside `include_dir`, and
+reads the content from the same open file. Swapping a directory for a symlink
+while a load is running therefore does not get a file outside the base read. This
+works on Linux, macOS, and Windows.
+
+On other platforms, on Linux without a readable `/proc/self/fd` (a minimal
+`chroot`, for example), and on a Windows drive that cannot report the path of an
+open file (some RAM disks), loading keeps working with the check of the path
+before the open alone. There, do not load from a tree that an untrusted process
+can change at the same moment.
+
+A directory include lists its directory by path. A process that swaps the
+directory at that moment can influence which files are listed, and the name of a
+file outside the base can end up in the error message. Its content cannot.
+
 Writing included files back holds the same boundary. The document remembers the
 real location of the `include_dir` it was loaded with, and `save()` and
 `dump_includes()` resolve the directory of every included file they are about to
@@ -134,9 +151,10 @@ too when it was loaded from inside `include_dir` and `save()` writes it back to
 its own path. A root you keep outside `include_dir`, or a path you give to
 `save()`, is yours to choose and is not checked.
 
-This is a check before the write, not a lock. A process that can swap a directory
-in the short time between the two can still redirect a write, so do not write back
-into a tree that an untrusted process can change at the same moment.
+Unlike a read, this is a check before the write, not a lock. A process that can
+swap a directory in the short time between the two can still redirect a write, so
+do not write back into a tree that an untrusted process can change at the same
+moment.
 
 `!env_var` is different in kind: when `OPT_ENV_VAR` is on, the document chooses
 which environment variable to read by name, with no allowlist or prefix
@@ -167,8 +185,8 @@ Medium severity or above get a published GitHub Security Advisory with a CVE.
 Parsing untrusted input is the whole job of a YAML library, so reports are taken
 seriously: a crash, panic, hang, or unbounded memory or stack use on input that
 should be rejected cleanly is in scope, as is any memory-safety issue at the
-`unsafe` FFI boundary or any escape from the opt-in `OPT_INCLUDES` / `include_dir`
-sandbox. See `SECURITY.md` for the full scope and out-of-scope list.
+`unsafe` boundary with CPython and the operating system, or any escape from the
+opt-in `OPT_INCLUDES` / `include_dir` sandbox. See `SECURITY.md` for the full scope and out-of-scope list.
 
 ## See also
 

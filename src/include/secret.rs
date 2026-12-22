@@ -17,8 +17,8 @@ use crate::roundtrip::composer::compose_with_file_id;
 use crate::scanner::Span;
 
 use super::{
-    directive_comments, directive_tag, scalar_text, target_style, IncludeError, IncludeErrorKind,
-    IncludeResolver,
+    directive_comments, directive_tag, read_inside, scalar_text, target_style, IncludeError,
+    IncludeErrorKind, IncludeResolver,
 };
 
 impl IncludeResolver {
@@ -119,14 +119,14 @@ impl IncludeResolver {
         // Only read a secrets.yaml that canonicalizes inside the base tree. A
         // symlink escaping the base (or a missing file) is treated as absent, so
         // the upward search continues without ever reading outside the config.
-        // Read the canonical path, not the original: validating one inode and
-        // then opening another (the symlink) would reintroduce a TOCTOU window.
-        let canonical = dunce::canonicalize(path).ok().filter(|c| {
-            self.canonical_base()
-                .is_some_and(|base| c.starts_with(base))
-        });
-        if let Some(canonical) = canonical {
-            if let Ok(content) = std::fs::read_to_string(&canonical) {
+        // The same goes for a file that turns out to be outside once it is open,
+        // because a directory above it was swapped after the path was checked.
+        let canonical = dunce::canonicalize(path).ok();
+        let confined = canonical
+            .zip(self.canonical_base())
+            .filter(|(file, base)| file.starts_with(base));
+        if let Some((canonical, base)) = confined {
+            if let Ok(content) = read_inside(&canonical, base) {
                 let file_id = self.register_file(path.to_path_buf(), Some(content.clone()));
                 let nodes =
                     compose_with_file_id(&content, file_id, self.parse_options).map_err(|e| {

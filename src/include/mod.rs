@@ -20,6 +20,13 @@ use crate::scanner::{ScalarStyle, Span};
 mod env_var;
 mod secret;
 
+// Every file an include or a secret is read from goes through `confined_read`,
+// which checks the file it opened and not only the path.
+mod confined_read;
+mod real_path;
+
+use confined_read::{read_inside, ReadError};
+
 /// The `file_id` of the root document: the first file a load registers.
 pub const ROOT_FILE_ID: u32 = 0;
 
@@ -508,7 +515,7 @@ impl IncludeResolver {
             file_id,
             nodes,
             rootless_text,
-        } = self.read_and_compose(&include_path, &filename, stack)?;
+        } = self.read_and_compose(&include_path, &filename, node.span, stack)?;
 
         let mut new_stack = stack.to_vec();
         new_stack.push((include_path, node.span.line));
@@ -659,7 +666,12 @@ impl IncludeResolver {
                     file_id,
                     nodes,
                     rootless_text,
-                } = self.read_and_compose(&file_path, &file_path.to_string_lossy(), stack)?;
+                } = self.read_and_compose(
+                    &file_path,
+                    &file_path.to_string_lossy(),
+                    node.span,
+                    stack,
+                )?;
 
                 let mut new_stack = stack.to_vec();
                 new_stack.push((file_path.clone(), node.span.line));
@@ -905,17 +917,19 @@ impl IncludeResolver {
     /// Reject a path that resolves outside the base directory, returning the
     /// path to read or walk. Without a base every path is outside.
     ///
+    /// This is the check before anything is opened. A directory on the path can
+    /// still be swapped after it, so a file is checked once more when it is open
+    /// (see [`confined_read`]).
+    ///
     /// An existing path is canonicalized (fully symlink-resolved) and checked
-    /// against the base, so a later read cannot be redirected by swapping a
-    /// symlink after the check. When canonicalization fails the path is checked
+    /// against the base. When canonicalization fails the path is checked
     /// lexically instead, which distinguishes a traversal attempt (reported as
     /// confinement) from an in-base path that simply does not exist (returned so
     /// the caller can treat a missing file as not-found and a missing directory
     /// as empty, matching Home Assistant). The one case that is refused outright
     /// is a *symlink* that does not canonicalize: its target is dangling or
     /// untrusted, and re-following it at read time could escape the base after
-    /// this check (the TOCTOU vector), so it is reported as not-found rather than
-    /// opened.
+    /// this check, so it is reported as not-found rather than opened.
     fn confine(
         &self,
         candidate: PathBuf,
@@ -923,13 +937,7 @@ impl IncludeResolver {
         span: Span,
         stack: &[(PathBuf, u32)],
     ) -> Result<PathBuf, IncludeError> {
-        let confinement = || IncludeError {
-            kind: IncludeErrorKind::Confinement,
-            message: format!("'{filename}' resolves outside the configured include directory"),
-            path: self.resolve_path_from_span(span),
-            include_stack: stack.to_vec(),
-            span: None,
-        };
+        let confinement = || self.outside_error(filename, span, stack);
         let Some(base) = &self.base else {
             return Err(confinement());
         };
@@ -991,6 +999,18 @@ impl IncludeResolver {
         }
     }
 
+    /// The error for the target `filename` of the directive at `span`, which
+    /// resolves outside the base directory.
+    fn outside_error(&self, filename: &str, span: Span, stack: &[(PathBuf, u32)]) -> IncludeError {
+        IncludeError {
+            kind: IncludeErrorKind::Confinement,
+            message: format!("'{filename}' resolves outside the configured include directory"),
+            path: self.resolve_path_from_span(span),
+            include_stack: stack.to_vec(),
+            span: None,
+        }
+    }
+
     fn resolve_path_from_span(&self, span: Span) -> PathBuf {
         self.file_map
             .get(span.file_id as usize)
@@ -1014,11 +1034,13 @@ impl IncludeResolver {
 
     /// Read a confined file, register it for write-back, and compose it to AST
     /// nodes. These three steps always occur together at an include boundary;
-    /// `display` names the file in the read error.
+    /// `display` names the file in the read error, and `span` is the directive
+    /// that includes it.
     fn read_and_compose(
         &mut self,
         path: &Path,
         display: &str,
+        span: Span,
         stack: &[(PathBuf, u32)],
     ) -> Result<IncludedFile, IncludeError> {
         // Bound the total number of file expansions, not just the chain depth: a
@@ -1040,13 +1062,20 @@ impl IncludeResolver {
             });
         }
 
-        let content = std::fs::read_to_string(path).map_err(|e| IncludeError {
-            kind: IncludeErrorKind::NotFound,
-            message: format!("cannot read included file '{display}': {e}"),
-            path: path.to_path_buf(),
-            include_stack: stack.to_vec(),
-            span: None,
-        })?;
+        let content = self
+            .canonical_base()
+            .ok_or(ReadError::Outside)
+            .and_then(|base| read_inside(path, base))
+            .map_err(|error| match error {
+                ReadError::Outside => self.outside_error(display, span, stack),
+                ReadError::Io(e) => IncludeError {
+                    kind: IncludeErrorKind::NotFound,
+                    message: format!("cannot read included file '{display}': {e}"),
+                    path: path.to_path_buf(),
+                    include_stack: stack.to_vec(),
+                    span: None,
+                },
+            })?;
         let file_id = self.register_file(path.to_path_buf(), Some(content.clone()));
         let nodes = compose_with_file_id(&content, file_id, self.parse_options).map_err(|e| {
             IncludeError {

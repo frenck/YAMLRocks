@@ -839,6 +839,26 @@ def test_items_charges_a_collection_key_and_a_kept_value_to_one_budget():
     assert refused == _read_merge_bomb(to_dict, source(6_000))
 
 
+def test_a_stream_read_whole_draws_one_alias_budget_for_all_its_documents():
+    """`to_dict()` of a multi-document stream charges every document to one alias budget."""
+    # Each document expands to six million nodes: one fits in the budget, two
+    # read in one go do not, which is how `loads_all()` counts them.
+    ones = ", ".join(["1"] * 1000)
+    document = f"a: &a [{ones}]\nb: [{', '.join(['*a'] * 6_000)}]\n"
+    stream = f"{document}---\n{document}"
+
+    assert (
+        len(yamlrocks.loads(document, option=yamlrocks.OPT_ROUND_TRIP).to_dict()["b"])
+        == 6_000
+    )
+
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as loads_refused:
+        yamlrocks.loads_all(stream)
+    with pytest.raises(yamlrocks.YAMLRocksParseError) as refused:
+        yamlrocks.loads(stream, option=yamlrocks.OPT_ROUND_TRIP).to_dict()
+    assert str(refused.value) == str(loads_refused.value)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="subprocess memory cap")
 def test_finding_a_view_by_a_collection_key_leaves_its_budget_alone():
     """Comparing collection keys on the way to a view is not charged to what the view expands to."""

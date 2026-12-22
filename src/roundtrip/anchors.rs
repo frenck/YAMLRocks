@@ -1394,6 +1394,13 @@ impl<'a> AnchorMap<'a> {
         expanded <= crate::limits::MAX_NODES
     }
 
+    /// Start this map's count where the map of an earlier document of the
+    /// same read left off. Anchors end with their document, the budget does
+    /// not: a read of a whole stream is one read, as the decoder counts it.
+    pub(crate) fn continue_budget_of(&self, earlier: &AnchorMap<'_>) {
+        self.aliases_expanded.set(earlier.aliases_expanded.get());
+    }
+
     /// Whether the map has built its index yet.
     #[cfg(test)]
     fn is_indexed(&self) -> bool {

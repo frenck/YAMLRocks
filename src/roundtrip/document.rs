@@ -762,9 +762,15 @@ impl YAMLRocksDocument {
             )
         } else {
             let list = PyList::empty(py);
+            let mut earlier: Option<AnchorMap<'_>> = None;
             for node in &self.nodes {
-                // Each document resolves its aliases against its own anchors.
+                // Each document resolves its aliases against its own anchors,
+                // and all of them draw one alias budget, as `loads_all()` has
+                // it.
                 let anchors = build_anchor_map(std::slice::from_ref(node));
+                if let Some(earlier) = &earlier {
+                    anchors.continue_budget_of(earlier);
+                }
                 list.append(node_to_python_with(
                     py,
                     node,
@@ -772,6 +778,7 @@ impl YAMLRocksDocument {
                     self.resolve_timestamps,
                     &anchors,
                 )?)?;
+                earlier = Some(anchors);
             }
             Ok(list.into_any().unbind())
         }

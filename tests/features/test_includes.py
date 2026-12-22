@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import re
 
@@ -352,6 +353,158 @@ def test_root_includes_resolve_relative_to_root_file_directory(tmp_path):
     assert data == {"section": {"value": 42}}
 
 
+# -- The base directory is given or inferred, never the cwd ---------------------
+
+# The flags that resolve against `include_dir`, alone and together.
+_NEEDS_INCLUDE_DIR = {
+    "includes": yamlrocks.OPT_INCLUDES,
+    "secrets": yamlrocks.OPT_SECRETS,
+    "both": yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS,
+}
+
+
+@pytest.fixture
+def cwd_with_a_tree(tmp_path, monkeypatch):
+    """A cwd that would satisfy an include and a secret, were it used as the base."""
+    (tmp_path / "part.yaml").write_bytes(b"x: 1\n")
+    (tmp_path / "secrets.yaml").write_bytes(b"pw: from-the-cwd\n")
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+@pytest.mark.parametrize("option", _NEEDS_INCLUDE_DIR.values(), ids=_NEEDS_INCLUDE_DIR)
+@pytest.mark.parametrize(
+    "source",
+    [b"a: !include part.yaml\npw: !secret pw\n", b"a: [unclosed\n"],
+    ids=["resolvable-from-the-cwd", "not-yaml"],
+)
+def test_loads_without_include_dir_raises_before_parsing(
+    option, source, cwd_with_a_tree
+):
+    """loads with a flag that resolves against include_dir raises TypeError without one, unparsed."""
+    with pytest.raises(TypeError, match=r"^loads\(\) needs include_dir with OPT_"):
+        yamlrocks.loads(source, option=option)
+
+
+class _Unread(io.BytesIO):
+    """A file object that fails the test if it is read."""
+
+    def read(self, *args):
+        """Fail: the call should have raised before reading the source."""
+        pytest.fail("the source was read")
+
+
+@pytest.mark.parametrize("option", _NEEDS_INCLUDE_DIR.values(), ids=_NEEDS_INCLUDE_DIR)
+def test_load_file_object_without_include_dir_raises_before_reading(
+    option, cwd_with_a_tree
+):
+    """load on a file object has no directory, so it raises like loads, before reading."""
+    with pytest.raises(TypeError) as from_a_file_object:
+        yamlrocks.load(_Unread(b"a: !include part.yaml\n"), option=option)
+    with pytest.raises(TypeError) as from_bytes:
+        yamlrocks.loads(b"a: !include part.yaml\n", option=option)
+
+    assert str(from_a_file_object.value) == str(from_bytes.value)
+
+
+def test_load_file_object_with_include_dir_resolves(tmp_path):
+    """load on a file object resolves includes against the include_dir it is given."""
+    (tmp_path / "part.yaml").write_bytes(b"x: 1\n")
+    source = io.BytesIO(b"a: !include part.yaml\n")
+
+    assert yamlrocks.load(
+        source, option=yamlrocks.OPT_INCLUDES, include_dir=tmp_path
+    ) == {"a": {"x": 1}}
+
+
+def test_loads_with_include_dir_dot_resolves_against_the_cwd(cwd_with_a_tree):
+    """include_dir="." keeps the current directory as the base when asked for explicitly."""
+    loaded = yamlrocks.loads(
+        b"a: !include part.yaml\npw: !secret pw\n",
+        option=yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS,
+        include_dir=".",
+    )
+
+    assert loaded == {"a": {"x": 1}, "pw": "from-the-cwd"}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+@pytest.mark.parametrize(
+    ("include_dir", "target"),
+    [
+        (".", "link.yaml"),
+        (".", "missing/../link.yaml"),
+        (".", "missing/../linked/file.yaml"),
+        ("missing/..", "link.yaml"),
+    ],
+)
+def test_symlink_out_of_the_base_is_refused_past_a_missing_segment(
+    tmp_path, monkeypatch, include_dir, target
+):
+    """A path through a missing segment is confined by where it really leads."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file.yaml").write_bytes(b"x: 1\n")
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "link.yaml").symlink_to(outside / "file.yaml")
+    (base / "linked").symlink_to(outside, target_is_directory=True)
+    monkeypatch.chdir(base)
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeConfinementError):
+        yamlrocks.loads(
+            f"a: !include {target}\n".encode(),
+            option=yamlrocks.OPT_INCLUDES,
+            include_dir=include_dir,
+        )
+
+
+@pytest.mark.parametrize("include_dir", ["", "no-such-directory/.."])
+@pytest.mark.parametrize("target", ["../outside.yaml", "{absolute}"])
+def test_base_that_normalizes_to_nothing_is_still_a_boundary(
+    tmp_path, monkeypatch, include_dir, target
+):
+    """An empty include_dir, or one that collapses to it, confines to the cwd."""
+    outside = tmp_path / "outside.yaml"
+    outside.write_bytes(b"x: 1\n")
+    inside = tmp_path / "inside"
+    inside.mkdir()
+    (inside / "part.yaml").write_bytes(b"x: 2\n")
+    monkeypatch.chdir(inside)
+    escape = f"a: !include {target.format(absolute=outside.as_posix())}\n"
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeConfinementError):
+        yamlrocks.loads(
+            escape.encode(), option=yamlrocks.OPT_INCLUDES, include_dir=include_dir
+        )
+
+    assert yamlrocks.loads(
+        b"a: !include part.yaml\n",
+        option=yamlrocks.OPT_INCLUDES,
+        include_dir=include_dir,
+    ) == {"a": {"x": 2}}
+
+
+def test_load_path_resolves_against_its_own_directory_not_the_cwd(
+    tmp_path, cwd_with_a_tree
+):
+    """load(path) resolves includes and secrets next to the file, not in the cwd."""
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "part.yaml").write_bytes(b"x: 2\n")
+    (config / "secrets.yaml").write_bytes(b"pw: next-to-the-file\n")
+    (config / "configuration.yaml").write_bytes(
+        b"a: !include part.yaml\npw: !secret pw\n"
+    )
+
+    loaded = yamlrocks.load(
+        config / "configuration.yaml",
+        option=yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS,
+    )
+
+    assert loaded == {"a": {"x": 2}, "pw": "next-to-the-file"}
+
+
 # -- Directory-include enumeration: recursion, secrets, dotfiles ---------------
 
 
@@ -455,10 +608,12 @@ def test_empty_dir_named_entry_resolves_to_empty_mapping(tmp_path):
         "!include_dir_merge_list",
     ],
 )
-def test_include_tag_without_argument_errors(tag):
+def test_include_tag_without_argument_errors(tag, tmp_path):
     """Every include tag requires a target; a bare tag is an error."""
     with pytest.raises(yamlrocks.YAMLRocksIncludeError, match="needs an argument"):
-        yamlrocks.loads(f"key: {tag}".encode(), option=yamlrocks.OPT_INCLUDES)
+        yamlrocks.loads(
+            f"key: {tag}".encode(), option=yamlrocks.OPT_INCLUDES, include_dir=tmp_path
+        )
 
 
 def test_dir_named_key_annotated_with_included_file_location(tmp_path):
@@ -489,7 +644,12 @@ def test_invalid_root_and_included_raise_identical_error(tmp_path):
     opt = yamlrocks.OPT_ANNOTATED | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_YAML_1_1
 
     with pytest.raises(yamlrocks.YAMLRocksParseError) as root:
-        yamlrocks.loads(_BAD, option=opt, root_path=str(tmp_path / "bad.yaml"))
+        yamlrocks.loads(
+            _BAD,
+            option=opt,
+            include_dir=tmp_path,
+            root_path=str(tmp_path / "bad.yaml"),
+        )
 
     (tmp_path / "configuration.yaml").write_text("iot_domain: !include bad.yaml\n")
     with pytest.raises(yamlrocks.YAMLRocksParseError) as via_include:

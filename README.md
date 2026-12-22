@@ -181,7 +181,7 @@ Options compose with `|`, the integer bit-flag pattern:
 | `OPT_UPGRADE_1_1`                         | With `OPT_ROUND_TRIP`: read 1.1, always emit canonical 1.2      |
 | `OPT_ROUND_TRIP`                          | Return a `YAMLRocksDocument` preserving comments and formatting |
 | `OPT_ANNOTATED`                           | Return subclasses with source locations                         |
-| `OPT_INCLUDES`                            | Resolve `!include` tags (needs `include_dir`)                   |
+| `OPT_INCLUDES`                            | Resolve `!include` tags (needs `include_dir`, or `load(path)`)  |
 | `OPT_DUPLICATE_KEYS_ERROR`                | Reject a repeated mapping key                                   |
 | `OPT_INDENT_2` / `OPT_INDENT_4`           | Indentation width for `dumps`                                   |
 | `OPT_SORT_KEYS`                           | Sort mapping keys when dumping                                  |

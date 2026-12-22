@@ -576,34 +576,49 @@ impl LoadArguments {
 /// without any of them, it has nothing to do. `include_dir` is where
 /// `!include` paths and `secrets.yaml` are looked up.
 const ARGUMENT_NEEDS: [(u8, u64); 3] = [
-    (LoadArguments::INCLUDE_DIR, OPT_INCLUDES | OPT_SECRETS),
+    (LoadArguments::INCLUDE_DIR, NEEDS_INCLUDE_DIR),
     (LoadArguments::ON_MISSING_SECRET, OPT_SECRETS),
     (LoadArguments::ON_MISSING_ENV_VAR, OPT_ENV_VAR),
 ];
+
+/// Flags that read files under a base directory, which only `include_dir`
+/// names: `!include*` resolves against it and `!secret` climbs to it, and
+/// nothing outside it is read. Set without `include_dir` they have no base, and
+/// borrowing the current directory as one would make the confinement boundary
+/// depend on where the process happens to run. `OPT_ENV_VAR` reads no file, so
+/// it needs none.
+const NEEDS_INCLUDE_DIR: u64 = OPT_INCLUDES | OPT_SECRETS;
 
 /// Arguments a round-trip load has no use for: the document keeps tags as
 /// written.
 const NOT_FOR_ROUND_TRIP_ARGUMENTS: u8 = LoadArguments::TAGS | LoadArguments::TAG_HANDLER;
 
 /// Check the optional arguments a load was `given` against its flags `bits`,
-/// after the flag rules passed: first arguments without the flag they serve,
-/// then arguments `OPT_ROUND_TRIP` has no use for. The first rule that fails
-/// raises a `TypeError`, as an argument a function does not take does,
-/// naming every argument it caught.
+/// after the flag rules passed: first flags without the `include_dir` they
+/// need, then arguments without the flag they serve, then arguments
+/// `OPT_ROUND_TRIP` has no use for. The first rule that fails raises a
+/// `TypeError`, as a missing or unexpected argument does, naming every
+/// argument it caught.
 ///
-/// A call that gives none of them, the common case, costs one inlined test;
-/// the rules themselves stay out of line.
+/// A call that gives none of the arguments and sets none of the flags that
+/// need one, the common case, costs one inlined test; the rules themselves
+/// stay out of line.
 #[inline(always)]
 pub(crate) fn check_arguments(bits: u64, given: LoadArguments, entry: Entry) -> PyResult<()> {
-    if given.0 == 0 {
+    if given.0 == 0 && bits & NEEDS_INCLUDE_DIR == 0 {
         return Ok(());
     }
 
     check_given_arguments(bits, given, entry)
 }
 
-/// [`check_arguments`] for a call that gave at least one of the arguments.
+/// [`check_arguments`] for a call that gave at least one of the arguments or
+/// set a flag that needs one.
 fn check_given_arguments(bits: u64, given: LoadArguments, entry: Entry) -> PyResult<()> {
+    if bits & NEEDS_INCLUDE_DIR != 0 && given.0 & LoadArguments::INCLUDE_DIR == 0 {
+        return Err(missing_include_dir_error(bits, entry));
+    }
+
     if ARGUMENT_NEEDS
         .iter()
         .any(|need| unserved(bits, given, need))
@@ -636,6 +651,18 @@ fn argument_names(arguments: u8) -> Vec<&'static str> {
         .filter(|(_, argument)| arguments & argument != 0)
         .map(|(name, _)| *name)
         .collect()
+}
+
+/// The error for flags that need a base directory set without `include_dir`.
+/// It says what to pass, and that `load()` with a path infers it.
+#[cold]
+fn missing_include_dir_error(bits: u64, entry: Entry) -> PyErr {
+    PyTypeError::new_err(format!(
+        "{}() needs include_dir with {}: pass the directory to resolve against (nothing \
+         outside it is read); load() with a file path uses the file's own directory",
+        entry.name(),
+        join(&flag_names(bits & NEEDS_INCLUDE_DIR), "and")
+    ))
 }
 
 /// The error for every argument in `given` without the flags it serves.

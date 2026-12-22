@@ -2456,10 +2456,12 @@ def test_a_value_object_that_cannot_be_written_in_flow_is_refused(value, message
     assert doc.to_yaml() == source
 
 
-def test_a_value_object_with_a_tag_of_the_load_options_is_refused():
+def test_a_value_object_with_a_tag_of_the_load_options_is_refused(tmp_path):
     """A `!secret` value object is refused where the options resolve secrets."""
     doc = yamlrocks.loads(
-        b"a: 1\n", option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_SECRETS
+        b"a: 1\n",
+        option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_SECRETS,
+        include_dir=tmp_path,
     )
     with pytest.raises(ValueError, match="resolved by the load options"):
         doc["a"] = _T("!secret", "x")

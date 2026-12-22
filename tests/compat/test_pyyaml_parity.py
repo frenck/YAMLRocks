@@ -180,13 +180,15 @@ def _location_of_second_document(load, stream: str) -> tuple[int, int] | None:
 
 @pytest.mark.parametrize("mode", _COMPAT_LOAD_MODES)
 @pytest.mark.parametrize("stream", _STREAMS)
-def test_pyyaml_compat_single_document_matches_pyyaml(stream, mode):
+def test_pyyaml_compat_single_document_matches_pyyaml(stream, mode, tmp_path):
     """Under OPT_PYYAML_COMPAT, loads raises on exactly the streams PyYAML's
     safe_load rejects for holding more than one document, at the same spot."""
     option = _COMPAT_LOAD_MODES[mode]
+    include_dir = tmp_path if option & yamlrocks.OPT_SECRETS else None
 
     ours = _location_of_second_document(
-        lambda text: yamlrocks.loads(text, option=option), stream
+        lambda text: yamlrocks.loads(text, option=option, include_dir=include_dir),
+        stream,
     )
     theirs = _location_of_second_document(yaml.safe_load, stream)
 
@@ -233,10 +235,12 @@ _COMPAT_FLOW_MODES = {
 
 @pytest.mark.parametrize("mode", _COMPAT_FLOW_MODES)
 @pytest.mark.parametrize("source", _LENIENT_FLOW)
-def test_pyyaml_compat_accepts_flow_at_the_block_indent(source, mode):
+def test_pyyaml_compat_accepts_flow_at_the_block_indent(source, mode, tmp_path):
     """Under OPT_PYYAML_COMPAT, a flow collection whose lines sit at or below
     the enclosing block's indent loads like PyYAML, on every load path."""
-    loaded = yamlrocks.loads(source, option=_COMPAT_FLOW_MODES[mode])
+    option = _COMPAT_FLOW_MODES[mode]
+    include_dir = tmp_path if option & yamlrocks.OPT_SECRETS else None
+    loaded = yamlrocks.loads(source, option=option, include_dir=include_dir)
 
     if isinstance(loaded, yamlrocks.YAMLRocksDocument):
         assert loaded.to_yaml() == source.encode()

@@ -109,7 +109,10 @@ def test_passthrough_carries_the_tag_loads_carries(src, tmp_path):
     expected = typed(yamlrocks.loads(src, option=passthrough))
 
     for option in (yamlrocks.OPT_ANNOTATED, yamlrocks.OPT_SECRETS):
-        value = yamlrocks.loads(src, option=option | passthrough)
+        include_dir = tmp_path if option & yamlrocks.OPT_SECRETS else None
+        value = yamlrocks.loads(
+            src, option=option | passthrough, include_dir=include_dir
+        )
         assert typed(value) == expected, option
 
 

@@ -152,7 +152,7 @@ def test_merge_key_inside_a_complex_key_does_not_leak_to_tag_handler():
     assert seen == []
 
 
-def test_merge_applied_on_all_data_paths_not_just_fast():
+def test_merge_applied_on_all_data_paths_not_just_fast(tmp_path):
     """`<<` merges must be applied on every path that returns DATA (annotated,
     includes, round-trip to_dict), matching the fast `loads()`. Round-trip
     `to_yaml()` still keeps `<<` literal for byte-for-byte fidelity."""
@@ -160,7 +160,10 @@ def test_merge_applied_on_all_data_paths_not_just_fast():
     expected = {"x": 1, "y": 9}
     assert yamlrocks.loads(src)["o"] == expected
     assert dict(yamlrocks.loads(src, option=yamlrocks.OPT_ANNOTATED)["o"]) == expected
-    assert yamlrocks.loads(src, option=yamlrocks.OPT_INCLUDES)["o"] == expected
+    assert (
+        yamlrocks.loads(src, option=yamlrocks.OPT_INCLUDES, include_dir=tmp_path)["o"]
+        == expected
+    )
     doc = yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP)
     assert doc.to_dict()["o"] == expected
     # Fidelity: the emitted source still carries the literal merge key.
@@ -178,14 +181,16 @@ def test_merge_via_include_is_applied_after_resolution(tmp_path):
     assert out == {"obj": {"x": 1, "y": 9}}
 
 
-def test_quoted_merge_key_stays_literal_on_data_paths():
+def test_quoted_merge_key_stays_literal_on_data_paths(tmp_path):
     """A quoted `"<<"` is a literal key, never a merge, on the AST paths too."""
     src = b'o:\n  "<<": 1\n'
     assert yamlrocks.loads(src, option=yamlrocks.OPT_ANNOTATED)["o"] == {"<<": 1}
-    assert yamlrocks.loads(src, option=yamlrocks.OPT_INCLUDES)["o"] == {"<<": 1}
+    assert yamlrocks.loads(src, option=yamlrocks.OPT_INCLUDES, include_dir=tmp_path)[
+        "o"
+    ] == {"<<": 1}
 
 
-def test_merge_sequence_with_non_mergeable_element_keeps_only_leftover():
+def test_merge_sequence_with_non_mergeable_element_keeps_only_leftover(tmp_path):
     """A `<<` sequence mixing a mapping and a non-mergeable element merges the
     mapping and keeps only the leftover under the literal `<<`, not the whole
     list, so the merged keys are not also duplicated. All data paths agree with
@@ -194,7 +199,10 @@ def test_merge_sequence_with_non_mergeable_element_keeps_only_leftover():
     expected = {"x": 1, "<<": ["plain"]}
     assert yamlrocks.loads(src)["o"] == expected
     assert dict(yamlrocks.loads(src, option=yamlrocks.OPT_ANNOTATED)["o"]) == expected
-    assert yamlrocks.loads(src, option=yamlrocks.OPT_INCLUDES)["o"] == expected
+    assert (
+        yamlrocks.loads(src, option=yamlrocks.OPT_INCLUDES, include_dir=tmp_path)["o"]
+        == expected
+    )
     assert (
         yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP).to_dict()["o"] == expected
     )
@@ -242,7 +250,7 @@ def test_duplicate_key_in_merge_source_uses_last_value():
     }
 
 
-def test_null_merge_value_is_dropped_on_every_path():
+def test_null_merge_value_is_dropped_on_every_path(tmp_path):
     """A null `<<` value (`<<: ~`, an empty `<<:`, or a null element of a merge
     list) contributes nothing and leaves no `<<` key, on every data path. The
     composer paths used to keep a literal `<<: None`, diverging from the fast
@@ -257,14 +265,19 @@ def test_null_merge_value_is_dropped_on_every_path():
             dict(yamlrocks.loads(src, option=yamlrocks.OPT_ANNOTATED)["base"])
             == expected
         )
-        assert yamlrocks.loads(src, option=yamlrocks.OPT_INCLUDES)["base"] == expected
+        assert (
+            yamlrocks.loads(src, option=yamlrocks.OPT_INCLUDES, include_dir=tmp_path)[
+                "base"
+            ]
+            == expected
+        )
         assert (
             yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP).to_dict()["base"]
             == expected
         )
 
 
-def test_repeated_unmergeable_merge_keys_collect_into_a_list():
+def test_repeated_unmergeable_merge_keys_collect_into_a_list(tmp_path):
     """A mapping may carry `<<` more than once (`<<: !include a` / `<<: !include
     b`). When the values are deferred (resolved by the host, not mergeable here),
     a Python dict cannot hold two `<<` slots, so both are kept under one `<<` as
@@ -281,7 +294,12 @@ def test_repeated_unmergeable_merge_keys_collect_into_a_list():
         dict(yamlrocks.loads(src, option=yamlrocks.OPT_ANNOTATED, tags=tags))
         == expected
     )
-    assert yamlrocks.loads(src, option=yamlrocks.OPT_INCLUDES, tags=tags) == expected
+    assert (
+        yamlrocks.loads(
+            src, option=yamlrocks.OPT_INCLUDES, include_dir=tmp_path, tags=tags
+        )
+        == expected
+    )
     # The round-trip `to_dict()` path does not run the tag callback, so the
     # deferred values stay as their scalar text, but they still collect into one
     # list in document order.
@@ -300,7 +318,7 @@ def test_repeated_unmergeable_merge_keys_collect_into_a_list():
     assert dict(yamlrocks.loads(src, option=esphome, tags=tags)) == expected
 
 
-def test_repeated_merge_flattens_a_preserved_sequence_one_level():
+def test_repeated_merge_flattens_a_preserved_sequence_one_level(tmp_path):
     """A `<<` sequence value meeting a later `<<` flattens into one list rather
     than nesting, so either order yields the same flat sequence, on every path."""
     tags = {"!x": lambda v: f"<{v}>"}
@@ -311,10 +329,15 @@ def test_repeated_merge_flattens_a_preserved_sequence_one_level():
             dict(yamlrocks.loads(src, option=yamlrocks.OPT_ANNOTATED, tags=tags))
             == flat
         )
-        assert yamlrocks.loads(src, option=yamlrocks.OPT_INCLUDES, tags=tags) == flat
+        assert (
+            yamlrocks.loads(
+                src, option=yamlrocks.OPT_INCLUDES, include_dir=tmp_path, tags=tags
+            )
+            == flat
+        )
 
 
-def test_explicit_quoted_merge_key_is_not_corrupted_by_a_deferred_merge():
+def test_explicit_quoted_merge_key_is_not_corrupted_by_a_deferred_merge(tmp_path):
     """A quoted `"<<"` is a literal string key, not a merge marker, so a deferred
     `<<` must never rewrite it into a collected sequence. The explicit data wins
     and the unmergeable merge is dropped (a dict holds one `<<`), whichever order
@@ -328,7 +351,10 @@ def test_explicit_quoted_merge_key_is_not_corrupted_by_a_deferred_merge():
             == expected
         )
         assert (
-            yamlrocks.loads(src, option=yamlrocks.OPT_INCLUDES, tags=tags) == expected
+            yamlrocks.loads(
+                src, option=yamlrocks.OPT_INCLUDES, include_dir=tmp_path, tags=tags
+            )
+            == expected
         )
         assert (
             yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP).to_dict() == expected

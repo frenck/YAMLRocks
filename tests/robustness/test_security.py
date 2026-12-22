@@ -213,7 +213,7 @@ _MERGE_BOMB_READS = {
     "annotated": "yamlrocks.loads(source, option=yamlrocks.OPT_ANNOTATED)",
     "round-trip loads_all": "[d.to_dict() for d in yamlrocks.loads_all(source, option=RT)]",
     "includes": "yamlrocks.loads(source, option=yamlrocks.OPT_INCLUDES, include_dir='.')",
-    "secrets": "yamlrocks.loads(source, option=yamlrocks.OPT_SECRETS)",
+    "secrets": "yamlrocks.loads(source, option=yamlrocks.OPT_SECRETS, include_dir='.')",
     "env_var": "yamlrocks.loads(source, option=yamlrocks.OPT_ENV_VAR)",
 }
 
@@ -613,7 +613,10 @@ _DATA_READS_OF_A_DOCUMENT = {
     "dumps of to_dict": "yamlrocks.dumps(yamlrocks.loads(source, option=RT).to_dict())",
     "to_json": "yamlrocks.to_json(yamlrocks.loads(source, option=RT))",
     "walk": "yamlrocks.loads(source, option=RT).walk()",
-    "includes": "yamlrocks.dumps(yamlrocks.loads(source, option=yamlrocks.OPT_INCLUDES))",
+    "includes": (
+        "yamlrocks.dumps(yamlrocks.loads(source, option=yamlrocks.OPT_INCLUDES, "
+        "include_dir='.'))"
+    ),
 }
 _DATA_READS_OF_A_VIEW = {
     "view to_dict": 'yamlrocks.loads(source, option=RT)["a9"].to_dict()',

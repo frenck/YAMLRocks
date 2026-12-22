@@ -126,6 +126,22 @@ yamlrocks.loads(b"a: 1\n", include_dir="config")
 # TypeError: loads() does not take include_dir without OPT_INCLUDES or OPT_SECRETS
 ```
 
+It works the other way around too: `OPT_INCLUDES` and `OPT_SECRETS` need
+`include_dir`. It is the directory they resolve against and the boundary of what they
+read, so `loads` does not guess it, and does not fall back to the
+current working directory. `load()` with a file path passes the file's own
+directory for you; `load()` on an open file object has no directory, so it needs
+`include_dir` as `loads` does. `OPT_ENV_VAR` reads no file and needs none.
+
+<!-- verify: raises TypeError -->
+
+```python
+import yamlrocks
+
+yamlrocks.loads(b"a: 1\n", option=yamlrocks.OPT_SECRETS)
+# TypeError: loads() needs include_dir with OPT_SECRETS: pass the directory to resolve against (nothing outside it is read); load() with a file path uses the file's own directory
+```
+
 Every check on this page runs before the input is read, on every function that
 takes `option`: first the value itself, then where each flag applies, then the
 combining rules, then the arguments, in that order.
@@ -145,9 +161,9 @@ only.
 | `OPT_ANNOTATED`              | Return [`dict`/`list`/`str` subclasses](/reference/api/#yamlrocksannotateddict-yamlrocksannotatedlist-yamlrocksannotatedstr) carrying source line and column.                                                                                                                                                                                                                        |
 | `OPT_ANNOTATE_NUMBERS`       | With `OPT_ANNOTATED`, also annotate `int`/`float` (as `YAMLRocksAnnotatedInt`/`Float`) so numbers carry a source location. Off by default; makes `type(x) is int` false. `bool`/`None` stay plain.                                                                                                                                                                                   |
 | `OPT_REJECT_COMPLEX_KEYS`    | Reject a collection (sequence or mapping) used as a mapping key, raising [`YAMLRocksComplexKeyError`](/reference/exceptions/) with a location, instead of converting it to a `tuple` (a mapping key becomes a `tuple` of its pairs). Off by default (accept-and-convert is spec-compliant). For scalar-keyed consumers; catches the unquoted-template typo early.                    |
-| `OPT_INCLUDES`               | Resolve the `!include` family of tags. Needs `include_dir`, or use `load()` so includes resolve next to the file. `include_dir` without this flag or `OPT_SECRETS` raises `TypeError`.                                                                                                                                                                                               |
+| `OPT_INCLUDES`               | Resolve the `!include` family of tags. Needs `include_dir`, or use `load()` with a path so includes resolve next to the file; without either it raises `TypeError`. `include_dir` without this flag or `OPT_SECRETS` raises `TypeError` too.                                                                                                                                         |
 | `OPT_INCLUDE_DIR_RECURSIVE`  | Make the `!include_dir_*` tags descend into subdirectories (`os.walk`-style); off by default (top level only).                                                                                                                                                                                                                                                                       |
-| `OPT_SECRETS`                | Resolve `!secret name` against a `secrets.yaml`, searching up to the config root. Needs `include_dir`, or use `load()`.                                                                                                                                                                                                                                                              |
+| `OPT_SECRETS`                | Resolve `!secret name` against a `secrets.yaml`, searching up to the config root (`include_dir`). Needs `include_dir`, or use `load()` with a path; without either it raises `TypeError`.                                                                                                                                                                                            |
 | `OPT_SECRET_NOT_FOUND_WARN`  | Downgrade an undefined `!secret` from a hard error to a logged WARNING that resolves to `None`, so one pass reports every miss. Off by default (loading stays fail-fast). For a structured per-miss callback, see [`on_missing_secret`](/reference/api/#loads), which needs `OPT_SECRETS` too.                                                                                       |
 | `OPT_ENV_VAR`                | Resolve `!env_var NAME [default]` against the process environment.                                                                                                                                                                                                                                                                                                                   |
 | `OPT_ENV_VAR_NOT_FOUND_WARN` | Downgrade a bare undefined `!env_var` (no default) from a hard error to a logged WARNING that resolves to `None`, so one pass reports every miss. Off by default. For a structured per-miss callback, see [`on_missing_env_var`](/reference/api/#loads), which needs `OPT_ENV_VAR` too.                                                                                              |

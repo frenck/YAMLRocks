@@ -2206,11 +2206,12 @@ ARGUMENT_WITH_FLAG = [
 )
 def test_argument_with_its_flag_is_taken(name, flag, config_dir):
     """An argument that serves a flag is taken next to any one of its flags."""
+    option = bit(flag)
     arguments = given(name)
-    if name == "include_dir":
-        arguments[name] = config_dir
+    if name == "include_dir" or option & INCLUDE_DIR_FLAGS:
+        arguments["include_dir"] = config_dir
 
-    assert yamlrocks.loads("a: 1\n", option=bit(flag), **arguments) == {"a": 1}
+    assert yamlrocks.loads("a: 1\n", option=option, **arguments) == {"a": 1}
 
 
 def test_every_argument_without_its_flag_is_named():
@@ -2223,6 +2224,32 @@ def test_every_argument_without_its_flag_is_named():
     )
     with pytest.raises(TypeError, match=f"^{re.escape(message)}$"):
         yamlrocks.loads("a: 1\n", **given(*ARGUMENT_NEEDS))
+
+
+# The flags `loads` refuses without an `include_dir`, alone and together: they
+# resolve against it, and nothing outside it is read.
+FLAGS_NEEDING_INCLUDE_DIR = [("INCLUDES",), ("SECRETS",), ("INCLUDES", "SECRETS")]
+
+
+def missing_include_dir_message(flags):
+    """The exact message for `loads` given `flags` without an `include_dir`."""
+    return (
+        f"loads() needs include_dir with {listed([f'OPT_{flag}' for flag in flags], 'and')}: "
+        "pass the directory to resolve against (nothing outside it is read); load() "
+        "with a file path uses the file's own directory"
+    )
+
+
+@pytest.mark.parametrize(
+    "flags",
+    FLAGS_NEEDING_INCLUDE_DIR,
+    ids=["|".join(f) for f in FLAGS_NEEDING_INCLUDE_DIR],
+)
+def test_flag_without_its_include_dir_raises(flags):
+    """A flag that resolves against `include_dir` raises without one, naming every such flag."""
+    message = f"^{re.escape(missing_include_dir_message(flags))}$"
+    with pytest.raises(TypeError, match=message):
+        yamlrocks.loads("a: 1\n", option=combine(set(flags)))
 
 
 def test_argument_with_its_flag_is_not_named_next_to_one_without():

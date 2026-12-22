@@ -919,6 +919,17 @@ LOADS_THAT_VALIDATE = pytest.mark.parametrize(
 )
 
 
+def _validating(option, directory):
+    """The `loads` arguments for one of `LOADS_THAT_VALIDATE`.
+
+    The includes path resolves against a directory, so it gets an empty one:
+    these documents include nothing.
+    """
+    if option & yamlrocks.OPT_INCLUDES:
+        return {"option": option, "include_dir": directory}
+    return {"option": option}
+
+
 def _is_valid(source, schema, **kwargs):
     """Whether `source` passes `schema`."""
     try:
@@ -953,10 +964,10 @@ def _is_valid(source, schema, **kwargs):
     ],
 )
 def test_a_repeated_key_is_validated_once_with_its_last_value(
-    source, schema, valid, option
+    source, schema, valid, option, tmp_path
 ):
     """A schema sees a repeated key as the data has it: one entry, with the last value."""
-    assert _is_valid(source, schema, option=option) is valid
+    assert _is_valid(source, schema, **_validating(option, tmp_path)) is valid
 
 
 @LOADS_THAT_VALIDATE
@@ -972,7 +983,7 @@ def test_a_repeated_key_is_validated_once_with_its_last_value(
     ],
     ids=["int-first", "float-first", "merged-first", "written-first"],
 )
-def test_equal_keys_go_by_the_name_the_data_keeps(source, name, gone, option):
+def test_equal_keys_go_by_the_name_the_data_keeps(source, name, gone, option, tmp_path):
     """Two spellings of one key are one property, under the first spelling."""
     (key,) = yamlrocks.loads(source)
     assert str(key) == name
@@ -983,8 +994,9 @@ def test_equal_keys_go_by_the_name_the_data_keeps(source, name, gone, option):
         "propertyNames": {"enum": [name]},
     }
 
-    assert _is_valid(source, schema, option=option)
-    assert not _is_valid(source, {"required": [gone]}, option=option)
+    load = _validating(option, tmp_path)
+    assert _is_valid(source, schema, **load)
+    assert not _is_valid(source, {"required": [gone]}, **load)
 
 
 def test_two_spellings_of_a_moment_are_one_property():
@@ -1057,12 +1069,13 @@ def test_a_repeated_passthrough_key_is_checked_every_time(key, extra):
     ],
     ids=["scalar", "sequence", "mapping", "over-a-merge", "in-a-merge", "two-merges"],
 )
-def test_every_nan_key_is_checked(source, option):
+def test_every_nan_key_is_checked(source, option, tmp_path):
     """Two NaN keys stay two keys in a `dict`, so the values of both are checked."""
-    assert _is_valid(source, {"minProperties": 2}, option=option)
+    load = _validating(option, tmp_path)
+    assert _is_valid(source, {"minProperties": 2}, **load)
     if "[.nan]" not in source and "{a:" not in source:
         schema = {"additionalProperties": {"type": "integer"}}
-        assert not _is_valid(source, schema, option=option)
+        assert not _is_valid(source, schema, **load)
 
 
 @pytest.mark.parametrize(
@@ -1073,13 +1086,22 @@ def test_every_nan_key_is_checked(source, option):
         pytest.param(yamlrocks.OPT_SECRETS, id="secrets"),
     ],
 )
-def test_schema_checks_the_document_the_load_returns(option):
+def test_schema_checks_the_document_the_load_returns(option, tmp_path):
     """An empty first document loads as None, without validating the one after it."""
     schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+    # The secrets path resolves against a directory; an empty one does here.
+    include_dir = tmp_path if option & yamlrocks.OPT_SECRETS else None
 
-    assert yamlrocks.loads("---\n---\na: 1\n", option=option, schema=schema) is None
+    assert (
+        yamlrocks.loads(
+            "---\n---\na: 1\n", option=option, schema=schema, include_dir=include_dir
+        )
+        is None
+    )
     with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="expected type string"):
-        yamlrocks.loads("---\na: 1\n---\n", option=option, schema=schema)
+        yamlrocks.loads(
+            "---\na: 1\n---\n", option=option, schema=schema, include_dir=include_dir
+        )
 
 
 def test_round_trip_schema_checks_the_first_document_with_content():

@@ -101,9 +101,12 @@ with open("config.yaml") as f:
     yamlrocks.load(f)  # {'name': 'app', 'port': 8080}
 ```
 
-`load` shines with split configurations: when you set `OPT_INCLUDES` and do not
-pass an `include_dir`, includes resolve relative to the file's own directory,
-which is almost always what you want. See [includes](/guides/includes/).
+`load` shines with split configurations: when you load a path with
+`OPT_INCLUDES` or `OPT_SECRETS` and do not pass an `include_dir`, includes and
+the `secrets.yaml` search resolve against the file's own directory, which is
+almost always what you want. `loads` and an open file object have no directory
+to go by, so with those flags they need `include_dir`. See
+[includes](/guides/includes/).
 
 ## Multiple documents
 

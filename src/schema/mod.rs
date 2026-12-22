@@ -13,12 +13,16 @@
 //! `minimum`/`maximum`, `exclusiveMinimum`/`exclusiveMaximum`, `multipleOf`,
 //! `minLength`/`maxLength`, `pattern`, the `allOf`/`anyOf`/`oneOf`/`not`
 //! combinators, and `$ref` to local `#/...` pointers (including `#/$defs/...`).
-//! Remaining keywords (`format`, `if`/`then`/`else`, ...) are ignored; an
-//! unresolvable `$ref` and an invalid `pattern` regex are errors rather than
-//! silently permissive.
+//! Remaining keywords (`format`, `if`/`then`/`else`, ...) are ignored. A
+//! supported keyword with a value of the wrong shape is refused before any
+//! document is read (see [`CheckedSchema`]); an unresolvable `$ref` and an
+//! invalid `pattern` regex are errors for the document that reaches them.
+//! Nothing is silently permissive.
 
+mod check;
 mod directive;
 
+pub use check::{CheckedSchema, MalformedSchema};
 pub use directive::schema_ref;
 
 use std::cell::RefCell;
@@ -179,7 +183,7 @@ pub struct SchemaError {
 /// full.
 pub fn validate(
     node: &YamlNode,
-    schema: &Value,
+    schema: &CheckedSchema<'_>,
     reading: Reading,
     handled: HandledTags<'_>,
 ) -> Result<Vec<SchemaError>, DecodeError> {
@@ -188,6 +192,7 @@ pub fn validate(
     let mut nodes_left = crate::limits::MAX_NODES;
     check_alias_copies(node, &anchors, &mut nodes_left)?;
 
+    let schema = schema.value();
     let mut errors = Vec::new();
     let ref_budget = std::cell::Cell::new(MAX_REF_FOLLOWS);
     let mappings = RefCell::new(Mappings::new(node, reading, handled));
@@ -627,7 +632,9 @@ fn validate_node_inner<'d>(
     }
 
     let Value::Mapping(_) = schema else {
-        return; // non-object schemas other than booleans are treated as permissive
+        // Never met: the up-front check takes a schema as a mapping or a
+        // boolean only, here and behind every `$ref`.
+        return;
     };
 
     // `$ref`: resolve the `#/...` pointer against the root schema and validate
@@ -1320,7 +1327,7 @@ fn resolve_tree<'d>(data: &Data<'d>, ctx: Ctx<'_, '_, 'd>, merging: bool) -> Val
 /// `#/$defs/name` / `#/definitions/name` form, or any deeper path). Returns the
 /// referenced subschema, or `None` for a remote reference (one not starting with
 /// `#`, which would need a network or external resolver) or a pointer that does
-/// not exist. `None` is reported by the caller as an error, never silently
+/// not exist. `None` is reported by the validator as an error, never silently
 /// treated as a permissive schema.
 fn resolve_ref<'a, 'v>(root: &'a Value<'v>, reference: &str) -> Option<&'a Value<'v>> {
     let pointer = reference.strip_prefix('#')?;
@@ -1364,12 +1371,14 @@ fn as_f64(value: &Value) -> Option<f64> {
     }
 }
 
-/// A non-negative count bound (`minLength`/`maxItems` and friends), accepting an
-/// integer or an integer-valued float, as JSON Schema permits either spelling.
+/// A count bound (`minLength`/`maxItems` and friends), accepting an integer or an
+/// integer-valued float, as JSON Schema permits either spelling. One beyond `i64`
+/// reads as the nearest `i64`, which no count gets past either.
 fn as_count_bound(value: &Value) -> Option<i64> {
     match value {
         Value::Int(i) => Some(*i),
         Value::Float(f) if f.fract() == 0.0 && f.is_finite() => Some(*f as i64),
+        Value::BigInt(s) => Some(crate::resolver::bigint::to_f64(s) as i64),
         _ => None,
     }
 }
@@ -1425,8 +1434,8 @@ fn err(node: &Data<'_>, path: &str, message: &str) -> SchemaError {
 
 #[cfg(test)]
 mod tests {
-    use super::validate;
-    use crate::decode::{HandledTags, Value};
+    use super::{CheckedSchema, SchemaError};
+    use crate::decode::{DecodeError, HandledTags, Value};
     use crate::key_text::Reading;
     use crate::roundtrip::composer::compose;
     use crate::roundtrip::YamlNode;
@@ -1440,10 +1449,12 @@ mod tests {
     fn obj(pairs: Vec<(&str, Value<'static>)>) -> Value<'static> {
         Value::Mapping(pairs.into_iter().map(|(k, v)| (s(k), v)).collect())
     }
+    fn validate(node: &YamlNode, schema: &Value) -> Result<Vec<SchemaError>, DecodeError> {
+        let schema = CheckedSchema::new(schema.clone()).expect("a well-formed schema");
+        super::validate(node, &schema, Reading::default(), HandledTags::None)
+    }
     fn errors(src: &str, schema: &Value) -> usize {
-        validate(&node(src), schema, Reading::default(), HandledTags::None)
-            .expect("no alias bomb")
-            .len()
+        validate(&node(src), schema).expect("no alias bomb").len()
     }
 
     #[test]
@@ -1486,13 +1497,7 @@ mod tests {
                 obj(vec![("port", obj(vec![("type", s("integer"))]))]),
             ),
         ]);
-        let report = validate(
-            &node("port: not_an_int\n"),
-            &schema,
-            Reading::default(),
-            HandledTags::None,
-        )
-        .expect("no alias bomb");
+        let report = validate(&node("port: not_an_int\n"), &schema).expect("no alias bomb");
         assert_eq!(report.len(), 1);
         assert_eq!(report[0].path, "$.port");
     }
@@ -1549,14 +1554,9 @@ mod tests {
         }
         source.push_str("top: *a8\n");
 
-        let error = validate(
-            &node(&source),
-            &obj(vec![]),
-            Reading::default(),
-            HandledTags::None,
-        )
-        .err()
-        .expect("an alias bomb");
+        let error = validate(&node(&source), &obj(vec![]))
+            .err()
+            .expect("an alias bomb");
         assert_eq!(
             error.message,
             "document expands to too many nodes (possible alias bomb)"

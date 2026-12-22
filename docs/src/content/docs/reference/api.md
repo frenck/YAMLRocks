@@ -49,6 +49,8 @@ Empty input (or input that is only comments) returns `None`.
 - `schema`: a JSON Schema `dict` to [validate](/guides/schema-validation/)
   against, or the string `"auto"` to validate against the document's in-file
   `# yaml-language-server: $schema=...` reference (requires `schema_resolver`).
+  A [mistake in the schema](/guides/schema-validation/#mistakes-in-the-schema)
+  itself raises `ValueError`, or `TypeError` when it is no schema at all.
 - `schema_resolver`: a callable `ref -> dict | None` used only with
   `schema="auto"`: it receives the declared reference and returns a schema
   `dict` (or `None` to skip validation). Passing it without `schema="auto"`

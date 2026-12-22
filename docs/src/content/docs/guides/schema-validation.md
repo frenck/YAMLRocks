@@ -260,8 +260,9 @@ yamlrocks.loads(b"3.14", schema=schema)
 `pattern` constrains a string with a regular expression, and `patternProperties`
 applies a schema to every key that matches a pattern. The regex engine runs in
 guaranteed linear time, so an untrusted schema pattern cannot stall the
-validator, and an invalid pattern is reported as a schema error rather than
-silently skipped.
+validator. That engine has no lookaround (like `(?!...)`) and no backreferences.
+A pattern it cannot compile is reported as a schema error for the document that
+reaches it, rather than silently skipped.
 
 ```python
 import yamlrocks
@@ -347,6 +348,49 @@ schema written for another validator still works here; it just validates against
 the keywords listed above. If you need a feature that is missing, validate with a
 dedicated JSON Schema library after `loads` returns.
 :::
+
+### Mistakes in the schema
+
+A supported keyword with a value of the wrong shape would check nothing, so
+YAMLRocks refuses it. The whole schema is checked before the document is read,
+including the parts your document never reaches. The error is a plain
+`ValueError`, not a `YAMLRocksSchemaError`: the document did nothing wrong. It
+names the keyword and where in the schema it sits:
+
+<!-- verify: raises ValueError -->
+
+```python
+import yamlrocks
+
+schema = {
+    "type": "object",
+    "properties": {"user": {"type": "object", "required": "admin"}},
+}
+
+yamlrocks.loads(b"user: {}\n", schema=schema)
+# ValueError: schema keyword 'required' at #/properties/user must be a list of
+#             strings, found a string
+```
+
+This covers a misspelled type name and a `$ref` that points at something that
+is no schema too. A `schema` that is neither a mapping nor a boolean raises
+`TypeError`.
+
+Two mistakes are not caught up front: a `$ref` that does not resolve and a
+`pattern` the regex engine cannot compile. Schemas written for other validators
+often hold a remote `$ref` or a lookahead somewhere, and stay usable as long as
+your document does not reach that part. A document that does reach it fails with
+a `YAMLRocksSchemaError`, so neither lets anything through.
+
+Two things follow from the draft-7 rules:
+
+- `exclusiveMinimum` and `exclusiveMaximum` are numbers. The older draft-4
+  spelling, a boolean next to `minimum`, is refused.
+- Names under `properties` and `patternProperties` are strings. Write the
+  property `8080` as `"8080"`.
+
+What sits under a keyword YAMLRocks does not implement is not checked, unless a
+`$ref` points into it.
 
 ### Known limits of the built-in validator
 

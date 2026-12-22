@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 import yamlrocks
@@ -148,6 +150,12 @@ def test_unresolvable_ref_is_an_error():
     # A remote reference, which would need an external resolver.
     with pytest.raises(yamlrocks.YAMLRocksDecodeError, match="unresolvable schema"):
         yamlrocks.loads(b"1", schema={"$ref": "https://example.com/s.json"})
+
+
+def test_an_unresolvable_ref_no_document_reaches_is_no_error():
+    """A schema may hold a remote `$ref` in a part the document does not touch."""
+    schema = {"properties": {"other": {"$ref": "https://example.com/s.json"}}}
+    assert yamlrocks.loads(b"port: 1\n", schema=schema) == {"port": 1}
 
 
 def test_cyclic_ref_is_bounded():
@@ -536,9 +544,25 @@ def test_not_combinator():
         yamlrocks.loads(b"5", schema=schema)
 
 
-def test_non_object_schema_is_permissive():
-    """A schema that is neither a boolean nor an object accepts anything."""
-    assert yamlrocks.loads(b"x: 1\n", schema=[1, 2, 3]) == {"x": 1}
+@pytest.mark.parametrize(
+    ("schema", "found"),
+    [
+        ([1, 2, 3], "a list"),
+        (5, "the number 5"),
+        ("Auto", "a string"),
+    ],
+)
+def test_a_schema_that_is_no_schema_is_a_type_error(schema, found):
+    """A schema that is neither a mapping nor a boolean raises TypeError."""
+    with pytest.raises(TypeError, match=f"^schema must be .*, found {found}$"):
+        yamlrocks.loads(b"x: 1\n", schema=schema)
+
+
+def test_a_boolean_schema_is_valid_at_the_top():
+    """A whole schema of `True` accepts any document, and `False` none."""
+    assert yamlrocks.loads(b"x: 1\n", schema=True) == {"x": 1}
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="schema is false"):
+        yamlrocks.loads(b"x: 1\n", schema=False)
 
 
 def test_schema_bigint_is_integer_and_bounded():
@@ -703,6 +727,12 @@ def test_schema_invalid_pattern_is_reported_not_ignored():
         yamlrocks.loads(
             b'v: "x"', schema={"properties": {"v": {"pattern": "[unclosed"}}}
         )
+
+
+def test_an_invalid_pattern_no_document_reaches_is_no_error():
+    """A schema may hold a regex the engine lacks in a part the document does not touch."""
+    schema = {"properties": {"other": {"pattern": "(?!x)y"}}}
+    assert yamlrocks.loads(b"port: 1\n", schema=schema) == {"port": 1}
 
 
 def test_multiple_of_is_exact_for_integers():
@@ -1122,3 +1152,246 @@ def test_round_trip_schema_checks_the_first_document_with_content():
         yamlrocks.loads(
             "---\n---\na: 1\n", option=yamlrocks.OPT_ROUND_TRIP, schema=schema
         )
+
+
+# -- Malformed schemas -------------------------------------------------------
+
+
+def _refusal(source, schema, **kwargs):
+    """The message a malformed `schema` is refused with.
+
+    `YAMLRocksSchemaError` is a `ValueError` too, but means the document
+    failed, so the exact type counts.
+    """
+    with pytest.raises(ValueError, match=r"^schema ") as caught:
+        yamlrocks.loads(source, schema=schema, **kwargs)
+    assert caught.type is ValueError
+    return str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("keyword", "value", "expected", "found"),
+    [
+        ("type", "integr", "one of array, ", "'integr'"),
+        ("type", 5, "one of array, ", "the number 5"),
+        ("type", ["string", "nul"], "one of array, ", "'nul'"),
+        ("type", [None], "one of array, ", "null"),
+        ("enum", "a", "a list of allowed values", "a string"),
+        ("required", "admin", "a list of strings", "a string"),
+        ("required", ["a", 1], "a list of strings", "the number 1 at index 1"),
+        ("minimum", "1", "a number", "a string"),
+        ("maximum", True, "a number", "a boolean"),
+        ("maximum", float("nan"), "a number", "the number NaN"),
+        ("exclusiveMinimum", True, "a number", "a boolean"),
+        ("exclusiveMaximum", None, "a number", "null"),
+        ("multipleOf", "2", "a number greater than 0", "a string"),
+        ("multipleOf", 0, "a number greater than 0", "the number 0"),
+        ("multipleOf", -2, "a number greater than 0", "the number -2"),
+        ("minLength", "1", "a non-negative integer", "a string"),
+        ("maxLength", 2.5, "a non-negative integer", "the number 2.5"),
+        ("minItems", -1, "a non-negative integer", "the number -1"),
+        ("maxItems", -(2**64), "a non-negative integer", "a number beyond 64 bits"),
+        ("minProperties", True, "a non-negative integer", "a boolean"),
+        ("maxProperties", [], "a non-negative integer", "a list"),
+        ("uniqueItems", "true", "a boolean", "a string"),
+        ("pattern", 5, "a string", "the number 5"),
+        ("properties", ["a"], "a mapping of names to schemas", "a list"),
+        (
+            "properties",
+            {8080: {}},
+            "a mapping of names to schemas",
+            "the number 8080 as a key, which must be a string",
+        ),
+        ("$defs", "a", "a mapping of names to schemas", "a string"),
+        ("definitions", 1, "a mapping of names to schemas", "the number 1"),
+        ("patternProperties", [], "a mapping of names to schemas", "a list"),
+        (
+            "dependencies",
+            ["a"],
+            "a mapping of names to schemas or lists of strings",
+            "a list",
+        ),
+        (
+            "dependencies",
+            {"a": "b"},
+            "a mapping of names to schemas or lists of strings",
+            "a string for 'a'",
+        ),
+        (
+            "dependencies",
+            {"a": ["b", 2]},
+            "a mapping of names to schemas or lists of strings",
+            "the number 2 at index 1 for 'a'",
+        ),
+        ("allOf", {}, "a list of schemas", "a mapping"),
+        ("anyOf", "x", "a list of schemas", "a string"),
+        ("oneOf", True, "a list of schemas", "a boolean"),
+        ("$ref", 5, "a string", "the number 5"),
+    ],
+)
+def test_a_malformed_keyword_is_refused(keyword, value, expected, found):
+    """A supported keyword of the wrong shape names itself, its place, and what it takes."""
+    message = _refusal(b"x: 1\n", {"properties": {"port": {keyword: value}}})
+
+    assert message.startswith(
+        f"schema keyword '{keyword}' at #/properties/port must be {expected}"
+    )
+    assert message.endswith(f", found {found}")
+
+
+def test_a_ref_to_something_that_is_no_schema_is_refused():
+    """A `$ref` to a string in the schema would check nothing, so it is refused."""
+    message = _refusal(b"1", {"$ref": "#/title", "title": "x"})
+    assert message.endswith("found '#/title', which is a string")
+
+
+def test_a_ref_is_followed_into_an_unsupported_keyword():
+    """What a `$ref` points at is checked, also under a keyword that is ignored."""
+    schema = {
+        "properties": {"port": {"$ref": "#/components/port"}},
+        "components": {"port": {"type": "integr"}},
+    }
+    message = _refusal(b"other: 1\n", schema)
+    assert message.startswith("schema keyword 'type' at #/components/port must be ")
+
+
+@pytest.mark.parametrize(
+    ("wrap", "path"),
+    [
+        (lambda schema: {"properties": {"a/b": schema}}, "#/properties/a~1b"),
+        (
+            lambda schema: {"patternProperties": {"^a": schema}},
+            "#/patternProperties/^a",
+        ),
+        (lambda schema: {"additionalProperties": schema}, "#/additionalProperties"),
+        (lambda schema: {"propertyNames": schema}, "#/propertyNames"),
+        (lambda schema: {"dependencies": {"a": schema}}, "#/dependencies/a"),
+        (lambda schema: {"items": schema}, "#/items"),
+        (lambda schema: {"items": [{}, schema]}, "#/items/1"),
+        (lambda schema: {"additionalItems": schema}, "#/additionalItems"),
+        (lambda schema: {"contains": schema}, "#/contains"),
+        (lambda schema: {"allOf": [schema]}, "#/allOf/0"),
+        (lambda schema: {"anyOf": [schema]}, "#/anyOf/0"),
+        (lambda schema: {"oneOf": [{}, schema]}, "#/oneOf/1"),
+        (lambda schema: {"not": schema}, "#/not"),
+        (lambda schema: {"$defs": {"a": schema}}, "#/$defs/a"),
+        (lambda schema: {"definitions": {"a": schema}}, "#/definitions/a"),
+        (lambda schema: {"$ref": "#", "$defs": {"a": schema}}, "#/$defs/a"),
+    ],
+)
+def test_a_subschema_the_document_never_reaches_is_checked(wrap, path):
+    """Every subschema is checked, also when nothing in the document leads to it."""
+    message = _refusal(b"text", wrap({"type": "integr"}))
+    assert message.startswith(f"schema keyword 'type' at {path} must be ")
+
+    if "dependencies" not in path:
+        message = _refusal(b"text", wrap(5))
+        assert message == (
+            f"schema at {path} must be a mapping or a boolean, found the number 5"
+        )
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": ["array", "boolean", "integer", "null", "number", "object", "string"]},
+        {"minimum": -1.5, "maximum": float("inf"), "exclusiveMinimum": -(2**70)},
+        {"minLength": 0, "maxLength": 2.0, "maxItems": 2**64, "multipleOf": 0.1},
+        {"items": [True, {}], "additionalItems": False},
+        {"items": False, "contains": True, "not": False, "uniqueItems": False},
+        {"additionalProperties": True, "propertyNames": True},
+        {"dependencies": {"a": [], "b": {"required": ["c"]}, "c": True}},
+        {"required": ("a",), "enum": [], "const": None},
+        {"properties": {"type": {"const": 1}, "required": True, "$ref": {}}},
+        {"$defs": {"a": {"$ref": "#/$defs/a"}}, "definitions": {}},
+    ],
+)
+def test_a_well_formed_schema_is_accepted(schema):
+    """Every shape draft-07 gives a supported keyword passes the check."""
+    # A `$ref` to a schema that rejects everything means no document has to
+    # pass: a refused schema would raise a plain ValueError instead.
+    schema = {"$ref": "#/$defs/never", "definitions": {"case": schema}}
+    schema["$defs"] = {"never": False, "a": True}
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="schema is false"):
+        yamlrocks.loads(b"x", schema=schema)
+
+
+def test_unsupported_keywords_take_any_value():
+    """A keyword the validator does not know stays ignored, whatever is in it."""
+    schema = {
+        "$schema": 1,
+        "$id": [],
+        "title": None,
+        "description": {"type": "integr"},
+        "default": {"required": "a"},
+        "examples": "x",
+        "format": 5,
+        "if": {"type": 5},
+        "then": 5,
+        "else": [],
+        "custom": {"properties": []},
+        5: "x",
+    }
+    assert yamlrocks.loads(b"x: 1\n", schema=schema) == {"x": 1}
+
+
+def test_a_count_beyond_64_bits_is_enforced():
+    """A huge count is a valid bound: no list is that long."""
+    assert yamlrocks.loads(b"[1]", schema={"maxItems": 2**64}) == [1]
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="minItems"):
+        yamlrocks.loads(b"[1]", schema={"minItems": 2**64})
+
+
+@LOADS_THAT_VALIDATE
+@pytest.mark.parametrize(
+    "source",
+    ["a: 1\n", "", "# note\n", "---\n---\na: 1\n", "a: [\n"],
+    ids=["content", "empty", "comment", "empty-first", "invalid"],
+)
+def test_a_malformed_schema_is_refused_on_every_load(source, option, tmp_path):
+    """The schema is checked before the document, so what that holds does not matter."""
+    kwargs = _validating(option, tmp_path)
+    assert "'required'" in _refusal(source, {"required": "a"}, **kwargs)
+
+
+def test_load_refuses_a_malformed_schema(tmp_path):
+    """`load` checks the schema as `loads` does."""
+    path = tmp_path / "config.yaml"
+    path.write_text("a: 1\n")
+
+    with pytest.raises(ValueError, match="'required'") as caught:
+        yamlrocks.load(path, schema={"required": "a"})
+    assert caught.type is ValueError
+
+
+def test_schema_auto_refuses_a_malformed_schema():
+    """A schema from the resolver is checked as one passed directly."""
+    data = DIRECTIVE + b"port: 1\n"
+    message = _refusal(
+        data, "auto", schema_resolver=lambda ref: {"properties": {"port": 5}}
+    )
+    assert "#/properties/port" in message
+
+    with pytest.raises(TypeError, match="found a list"):
+        yamlrocks.loads(data, schema="auto", schema_resolver=lambda ref: [])
+
+
+def test_a_deeply_nested_schema_is_checked_on_a_small_stack():
+    """A schema nested close to the depth limit is checked without overflowing."""
+    schema = {"type": "integr"}
+    for _ in range(900):
+        schema = {"not": schema}
+
+    messages = []
+    previous = threading.stack_size(256 * 1024)
+    try:
+        thread = threading.Thread(
+            target=lambda: messages.append(_refusal(b"x", schema))
+        )
+        thread.start()
+        thread.join()
+    finally:
+        threading.stack_size(previous)
+
+    assert len(messages) == 1
+    assert "'type' at #/not/not" in messages[0]

@@ -2,12 +2,14 @@
 //! the core's internal error types, populating the structured `file`/`line`/
 //! `column` attributes (and `include_stack`/`schema_path` where relevant).
 
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::import_exception;
 use pyo3::prelude::*;
 
 use crate::decode::{DecodeError, DecodeErrorKind};
 use crate::include::{IncludeError, IncludeErrorKind};
 use crate::scanner::ScanError;
+use crate::schema::MalformedSchema;
 
 import_exception!(yamlrocks.exceptions, YAMLRocksDecodeError);
 import_exception!(yamlrocks.exceptions, YAMLRocksParseError);
@@ -110,6 +112,16 @@ pub fn schema_error(
     let _ = value.setattr("line", line + 1);
     let _ = value.setattr("column", column + 1);
     err
+}
+
+/// A `schema` argument the validator cannot use. The caller got the schema
+/// wrong, no document failed it, so this is a builtin and not a
+/// `YAMLRocksSchemaError`.
+pub fn malformed_schema(e: MalformedSchema) -> PyErr {
+    match e {
+        MalformedSchema::NotASchema(message) => PyTypeError::new_err(message),
+        MalformedSchema::Keyword(message) => PyValueError::new_err(message),
+    }
 }
 
 /// An `!include`/`!secret`/`!env_var` resolution failure, mapped to the precise

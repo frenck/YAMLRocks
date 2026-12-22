@@ -286,6 +286,49 @@ def test_save_keeps_the_permissions_of_the_files_it_rewrites(config):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+@pytest.mark.parametrize("mode", [0o600, 0o640, 0o644])
+@pytest.mark.parametrize("option", [RT_INC, yamlrocks.OPT_ROUND_TRIP])
+def test_save_over_a_symlink_keeps_the_permissions_of_its_target(
+    tmp_path, option, mode
+):
+    """save() replaces a symlinked root with a file as private as the one the link led to."""
+    stored = tmp_path / "stored.yaml"
+    stored.write_text("name: Home\n")
+    stored.chmod(mode)
+    root = tmp_path / "configuration.yaml"
+    root.symlink_to(stored)
+
+    doc = yamlrocks.load(root, option=option)
+    doc["name"] = "Away"
+    doc.save()
+
+    assert not root.is_symlink()
+    assert root.read_text() == "name: Away\n"
+    assert root.stat().st_mode & 0o777 == mode
+    assert stored.read_text() == "name: Home\n"
+    assert stored.stat().st_mode & 0o777 == mode
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_save_of_a_symlinked_include_keeps_the_link_and_the_permissions(config):
+    """save() writes a symlinked include to the file it leads to, which stays as private as it was."""
+    tmp_path, root = config
+    automations = tmp_path / "automations.yaml"
+    stored = tmp_path / "stored.yaml"
+    automations.rename(stored)
+    stored.chmod(0o600)
+    automations.symlink_to(stored)
+
+    doc = yamlrocks.load(root, option=RT_INC)
+    doc["automation"][0]["trigger"] = "sunset"
+    doc.save()
+
+    assert automations.is_symlink()
+    assert "sunset" in stored.read_text()
+    assert stored.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
 def test_dump_includes_keeps_the_permissions_of_the_files_it_rewrites(config):
     """dump_includes() leaves a private included file private, as save() does."""
     tmp_path, root = config

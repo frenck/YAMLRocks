@@ -70,3 +70,19 @@ runs, relative to the pre-change build):
   zero-copy/arena rewrite of the _shared_ token and event types, which would
   also touch the round-trip composer and its byte-exact guarantee. That work is
   deliberately left as a separate, larger effort rather than bundled here.
+
+_Update (2026-12-21):_ Items 1 and 2 still describe the code; items 3 and 4 no
+longer do. For item 3, converting an entry can run Python that changes or frees
+the container being walked, so `dumps` takes a snapshot of a list's items or a
+dict's entries before it converts any of them, and never walks the raw storage.
+The snapshots live in an arena of object handles (`ObjectArena` in
+`src/ffi/convert/encode.rs`), which also keeps each `str` alive while the tree
+borrows its text instead of copying it (see
+[ADR-013](013-zero-copy-scalar-scanning-with-cow-input-str.md)). `encode.rs`
+holds no `unsafe` code now. For item 4, `take_scalar_strings` is gone: the
+decoder takes each scalar's text from its event as it reads it, and still moves
+it into `Value::String` after `classify`, so the copy stays removed. The token
+allocation and the event vector named under **Consequences** were addressed
+later, by ADR-013 and [ADR-022](022-one-pull-parser-for-every-reader.md). The
+figures under **Measured impact** are from June 2026 and were not measured
+again.

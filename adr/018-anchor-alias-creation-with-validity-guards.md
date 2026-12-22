@@ -37,3 +37,7 @@ validated up front:
   is permitted, as it is valid YAML; `value`/resolution already guard cycles with
   `MAX_ALIAS_DEPTH`.
 - This closes the last consciously-deferred feature from the original plan.
+
+_Update (2026-12-21):_ The first consequence does not hold. `make_alias` refuses
+to alias a node to one of its own ancestors: the anchored node would contain its
+own alias, a cycle, so it raises `ValueError`. `MAX_ALIAS_DEPTH` is gone too.

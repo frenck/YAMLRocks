@@ -57,3 +57,12 @@ Surface added:
   the safe, common "break this shared reference" path is `detach()`.
 - Editing through a followed alias mutates shared state by design, documented so
   it is not a surprise.
+
+_Update (2026-12-21):_ Three details above changed. Anchors on mapping keys are
+surfaced: discovery walks key nodes too, so for `&k key: value` the name `k` is
+listed and an alias `*k` has the key node as its `target`. A key that is a
+collection is still skipped. `YAMLRocksDocument.anchors` returns
+`dict[str, list[YAMLRocksNode]]`, every definition of a name in source order,
+as a document may define a name again and each included file has anchors of its
+own. `detached_clone` is bounded by a node budget, `MAX_ALIAS_NODES`, instead of
+`MAX_ALIAS_DEPTH`, which is gone. A copy past that budget is refused.

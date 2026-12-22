@@ -153,3 +153,10 @@ following ship in v0.7 except line width:
   now raises on the plain path too. It used to emit `!a !b v`, a double-tagged
   scalar `loads` itself rejects, so the old behavior was output no one could
   read back; both paths reject the shape identically now.
+
+_Update (2026-12-21):_ The three descriptors also take comments. Each accepts
+`comment`, `comment_before` and `comment_after` as keyword arguments (`None` by
+default, readable as properties). As on the node cursor, `comment_after` is only
+taken where it renders: after a block mapping or block sequence that has
+entries, or at the document root. Anywhere else, an empty collection included,
+`dumps` raises `ValueError`.

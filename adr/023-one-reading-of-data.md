@@ -95,3 +95,10 @@ validation (#751) and the fuzz target (#754).
     depending on the path. Merged `.nan` keys have the same problem.
   - With `OPT_DUPLICATE_KEYS_ERROR`, every path rejects a repeated key, but the
     reported position can differ.
+
+_Update (2026-12-21):_ One of the known differences changed. A round-trip load
+now refuses a tag handler and `OPT_REJECT_COMPLEX_KEYS` instead of ignoring them:
+`loads(..., tag_handler=..., option=OPT_ROUND_TRIP)` raises `TypeError` (so does
+`tags=`), and `OPT_ROUND_TRIP | OPT_REJECT_COMPLEX_KEYS` raises
+`YAMLRocksOptionError`. A round-trip document still leaves out the empty
+documents of a stream.

@@ -81,8 +81,8 @@ impl YAMLRocksScalar {
             tag,
             style: parse_style(style)?,
             comment: inline_comment_text(comment)?,
-            comment_before: comment_lines(comment_before)?,
-            comment_after: comment_lines(comment_after)?,
+            comment_before: comment_lines(comment_before, "comment_before")?,
+            comment_after: comment_lines(comment_after, "comment_after")?,
         })
     }
 
@@ -158,13 +158,20 @@ impl YAMLRocksSequence {
         comment_before: Option<String>,
         comment_after: Option<String>,
     ) -> PyResult<Self> {
+        // The comments are checked first: a refusal after the snapshot would
+        // leave a one-shot iterator of the caller drained, with nothing to show
+        // for it.
+        let comment = inline_comment_text(comment)?;
+        let comment_before = comment_lines(comment_before, "comment_before")?;
+        let comment_after = comment_lines(comment_after, "comment_after")?;
+
         Ok(Self {
             items: snapshot_iterable(py, items)?,
             tag,
             flow,
-            comment: inline_comment_text(comment)?,
-            comment_before: comment_lines(comment_before)?,
-            comment_after: comment_lines(comment_after)?,
+            comment,
+            comment_before,
+            comment_after,
         })
     }
 
@@ -219,13 +226,20 @@ impl YAMLRocksMapping {
         comment_before: Option<String>,
         comment_after: Option<String>,
     ) -> PyResult<Self> {
+        // The comments are checked first: a refusal after the snapshot would
+        // leave a one-shot iterator of the caller drained, with nothing to show
+        // for it.
+        let comment = inline_comment_text(comment)?;
+        let comment_before = comment_lines(comment_before, "comment_before")?;
+        let comment_after = comment_lines(comment_after, "comment_after")?;
+
         Ok(Self {
             pairs: snapshot_iterable(py, pairs)?,
             tag,
             flow,
-            comment: inline_comment_text(comment)?,
-            comment_before: comment_lines(comment_before)?,
-            comment_after: comment_lines(comment_after)?,
+            comment,
+            comment_before,
+            comment_after,
         })
     }
 
@@ -282,11 +296,11 @@ impl YAMLRocksMapping {
 
 /// Validate a descriptor's multi-line comment with the same rules as the node
 /// cursor, normalizing every line break to `\n` (the form the getter returns).
-fn comment_lines(text: Option<String>) -> PyResult<Option<String>> {
+fn comment_lines(text: Option<String>, attribute: &str) -> PyResult<Option<String>> {
     if text.is_none() {
         return Ok(None);
     }
-    Ok(Some(split_comment_lines(text)?.join("\n")))
+    Ok(Some(split_comment_lines(text, attribute)?.join("\n")))
 }
 
 /// Attach descriptor comments to the existing emitter's node representation.

@@ -20,7 +20,7 @@ use smallvec::SmallVec;
 
 use crate::decode::Value;
 use crate::resolver::{ScalarKind, Schema};
-use crate::scanner::ScalarStyle;
+use crate::scanner::{first_non_printable, ScalarStyle};
 
 /// How a null value is rendered. All three forms parse back to null under the
 /// YAML 1.2 core schema; the choice is purely stylistic.
@@ -1045,7 +1045,7 @@ fn resolves_to_number(value: &str, schema: Schema) -> bool {
 /// A tag is written verbatim before its value (`!tag value`), so one the scanner
 /// would read only part of splits on re-parse and silently corrupts the document.
 ///
-/// Whitespace and control characters are invalid in any tag. For a shorthand tag
+/// Whitespace and non-printable characters are invalid in any tag. For a shorthand tag
 /// (`!foo`, `!!foo`, `!handle!foo`) a flow indicator `,`/`]`/`}` also terminates
 /// the scan, so a `YAMLRocksTag("!foo,bar", "v")` would emit `!foo,bar v` and
 /// reload as the tag `!foo` on a (broken) value `,bar v`. A verbatim tag
@@ -1060,9 +1060,15 @@ pub(crate) fn emittable_tag(tag: &str) -> Result<(), String> {
     if tag.is_empty() || !tag.starts_with('!') {
         return Err(format!("invalid tag {tag:?}: a tag must start with '!'"));
     }
-    if let Some(bad) = tag.chars().find(|c| c.is_whitespace() || c.is_control()) {
+    if let Some(bad) = first_non_printable(tag) {
         return Err(format!(
-            "invalid tag {tag:?}: a tag cannot contain whitespace or control characters (found {bad:?})"
+            "invalid tag {tag:?}: a tag cannot contain the non-printable character U+{:04X}",
+            bad as u32
+        ));
+    }
+    if let Some(bad) = tag.chars().find(|c| c.is_whitespace()) {
+        return Err(format!(
+            "invalid tag {tag:?}: a tag cannot contain whitespace (found {bad:?})"
         ));
     }
     if let Some(verbatim) = tag.strip_prefix("!<") {
@@ -1654,6 +1660,13 @@ mod tests {
         // A flow indicator or whitespace would end the tag token early.
         assert!(emittable_tag("!foo,bar").is_err());
         assert!(emittable_tag("!foo bar").is_err());
+        assert!(emittable_tag("!foo\u{85}bar").is_err());
+
+        // A character no document can hold raw, in either kind of tag.
+        for tag in ["!foo\u{7}bar", "!foo\u{fffe}bar", "!<tag:a\u{ffff}b>"] {
+            let message = emittable_tag(tag).unwrap_err();
+            assert!(message.contains("non-printable character U+"), "{message}");
+        }
         assert!(emittable_tag("!<>").is_err());
         // The scanner stops at the first `>`, so an interior one would truncate
         // the tag and leave the rest as document content.

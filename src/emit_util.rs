@@ -100,6 +100,7 @@ pub(crate) fn single_capable(value: &str) -> bool {
 /// emits a control character that `loads` would refuse: the C0 controls except
 /// tab, line feed, and carriage return; DEL; the C1 controls except NEL
 /// (`U+0085`, which is printable); and the non-characters `U+FFFE`/`U+FFFF`.
+/// A test compares the two over every character, so they cannot drift apart.
 /// The emitter escapes NEL all the same, see [`needs_escape`].
 pub(crate) fn is_non_printable(c: char) -> bool {
     match c as u32 {
@@ -427,11 +428,12 @@ pub(crate) fn push_folded(buf: &mut Vec<u8>, content: &str, cont_indent: usize, 
 #[cfg(test)]
 mod tests {
     use super::{
-        block_scalar_capable, canonical_float, contains_yaml_11_line_break,
+        block_scalar_capable, canonical_float, contains_yaml_11_line_break, is_non_printable,
         loaded_block_scalar_capable, needs_escape, push_block_scalar, push_canonical_float,
         push_double_quoted, push_escaped_double_quoted, push_single_quoted, single_capable,
         use_literal_block,
     };
+    use crate::scanner::first_non_printable;
 
     /// Write `value` as a mapping value's block scalar (parent at column 0,
     /// body at column 2), returning the header and body text.
@@ -679,6 +681,19 @@ mod tests {
         assert!(!contains_yaml_11_line_break(
             "h\u{e9}llo \u{a0} \u{2027}\u{202a}"
         ));
+    }
+
+    #[test]
+    fn is_non_printable_is_what_the_scanner_refuses() {
+        let mut buffer = [0; 4];
+        for c in '\0'..=char::MAX {
+            let text: &str = c.encode_utf8(&mut buffer);
+            assert_eq!(
+                first_non_printable(text),
+                is_non_printable(c).then_some(c),
+                "{c:?}"
+            );
+        }
     }
 
     #[test]

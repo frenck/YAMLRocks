@@ -798,6 +798,29 @@ def test_invalid_anchor_name_rejected(name):
         doc.node["a"].anchor = name
 
 
+@pytest.mark.parametrize("line_break", ["\x85", "\u2028", "\u2029"], ids=ascii)
+def test_anchor_name_rejects_yaml_11_line_breaks(line_break):
+    """A YAML 1.1 parser would split the name at NEL, LS or PS, so setting one is refused."""
+    source = b"a: 1\n"
+    doc = load(source)
+
+    refusal = rf"invalid anchor name .* line break U\+{ord(line_break):04X}"
+    with pytest.raises(ValueError, match=refusal):
+        doc.node["a"].anchor = f"x{line_break}y"
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize("line_break", ["\x85", "\u2028", "\u2029"], ids=ascii)
+def test_loaded_anchor_name_with_a_yaml_11_line_break_round_trips(line_break):
+    """A document that already has such an anchor name still loads and re-emits as it was."""
+    source = f"a: &x{line_break}y 1\nb: *x{line_break}y\n".encode()
+
+    doc = load(source)
+
+    assert doc.node["a"].anchor == f"x{line_break}y"
+    assert doc.to_yaml() == source
+
+
 def test_alias_to_undefined_anchor_rejected():
     """An alias needs an existing anchor to point at."""
     doc = load(b"a: 1\nb: 2\n")
@@ -1096,6 +1119,109 @@ def test_multi_line_comments_reject_yaml_11_line_breaks(attr, line_break):
     with pytest.raises(ValueError, match="NEL, LS, or PS"):
         setattr(doc.node["m"], attr, f"first{line_break}injected: 1")
     assert doc.to_yaml() == b"m:\n  k: v\n"
+
+
+# Comments, anchors and tags are emitted verbatim, with no escape to fall back
+# on, so a setter has to refuse what a load refuses. What a load takes, it has
+# to take too: the accepted ones below pin that the check does not over-reject.
+NON_PRINTABLE = ["\x00", "\x07", "\x1b", "\x7f", "\x80", "\ufffe", "\uffff"]
+PRINTABLE = ["\xe9", "\ufeff", "\ufffd", "\U0001f600", "\U0001fffe"]
+
+
+def char_id(char):
+    """Name a character by its code point, since a raw control is no usable test id."""
+    return f"U+{ord(char):04X}"
+
+
+# A document, the node to set text on (`None` is the root), and what to set. The
+# text is wrapped so the character always sits inside the comment, name or tag.
+VERBATIM_TEXT = [
+    *(
+        pytest.param(b"a: 1\nb: [1, 2]\nm:\n  k: v\n", path, attr, "x{}y", id=name)
+        for name, path, attr in [
+            ("scalar-comment", ["a"], "comment"),
+            ("scalar-comment_before", ["a"], "comment_before"),
+            ("scalar-anchor", ["a"], "anchor"),
+            ("flow-comment", ["b"], "comment"),
+            ("flow-comment_after", ["b"], "comment_after"),
+            ("flow-anchor", ["b"], "anchor"),
+            ("flow-item-comment", ["b", 0], "comment"),
+            ("block-comment", ["m"], "comment"),
+            ("block-comment_before", ["m"], "comment_before"),
+            ("block-comment_after", ["m"], "comment_after"),
+            ("block-anchor", ["m"], "anchor"),
+            ("root-comment_before", [], "comment_before"),
+            ("root-comment_after", [], "comment_after"),
+        ]
+    ),
+    pytest.param(b"a: 1\n", ["a"], "tag", "!x{}y", id="primary-tag"),
+    pytest.param(b"a: v\n", ["a"], "tag", "!!x{}y", id="secondary-tag"),
+    pytest.param(b"a: 1\n", ["a"], "tag", "!<x{}y>", id="verbatim-tag"),
+    pytest.param(
+        b"%TAG !e! tag:e,2000:\n---\na: 1\n",
+        ["a"],
+        "tag",
+        "!e!x{}y",
+        id="named-handle-tag",
+    ),
+]
+
+
+def node_at(doc, path):
+    """Return the node of `doc` at `path`, the root for an empty one."""
+    node = doc.node
+    for step in path:
+        node = node[step]
+    return node
+
+
+@pytest.mark.parametrize("char", ["\t", *NON_PRINTABLE, *PRINTABLE], ids=char_id)
+@pytest.mark.parametrize(("source", "path", "attr", "template"), VERBATIM_TEXT)
+def test_verbatim_text_is_refused_or_round_trips(source, path, attr, template, char):
+    """Text for a comment, anchor or tag is refused with the document untouched, or it loads back the same."""
+    doc = load(source)
+    text = template.format(char)
+
+    # A tab is fine in a comment, but it ends an anchor name or a tag.
+    is_comment = attr.startswith("comment")
+    if char in PRINTABLE or (char == "\t" and is_comment):
+        setattr(node_at(doc, path), attr, text)
+        assert getattr(node_at(load(doc.to_yaml()), path), attr) == text
+        return
+
+    with pytest.raises(ValueError) as refusal:
+        setattr(node_at(doc, path), attr, text)
+    assert doc.to_yaml() == source
+    assert getattr(node_at(doc, path), attr) is None
+
+    if char != "\t":
+        message = str(refusal.value)
+        assert attr in message
+        assert f"non-printable character {char_id(char)}" in message
+
+
+@pytest.mark.parametrize("attr", ["comment", "comment_before"])
+def test_comment_on_a_key_refuses_a_non_printable_character(attr):
+    """A comment set through the cursor of a mapping key is checked like one on a value."""
+    source = b"&k key: 1\nother: *k\n"
+    doc = load(source)
+    key = doc.anchors["k"][0]
+
+    with pytest.raises(ValueError, match=rf"{attr} cannot contain .* U\+0007"):
+        setattr(key, attr, "x\x07y")
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize("attr", ["comment_before", "comment_after"])
+def test_a_later_comment_line_refuses_a_non_printable_character(attr):
+    """Every line of a comment is checked, and a comment already there stays when one is refused."""
+    doc = load(b"m:\n  k: v\n")
+    setattr(doc.node["m"], attr, "kept")
+    before = doc.to_yaml()
+
+    with pytest.raises(ValueError, match=rf"{attr} cannot contain .* U\+001B"):
+        setattr(doc.node["m"], attr, "first\nsecond \x1b[31m")
+    assert doc.to_yaml() == before
 
 
 @pytest.mark.parametrize(

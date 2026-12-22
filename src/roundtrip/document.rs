@@ -2173,7 +2173,7 @@ impl YAMLRocksNode {
 
         // Setting the lines this cursor reads is no edit, whatever side of a
         // dash they are stored on. See `set_comment`.
-        let lines = split_comment_lines(text)?;
+        let lines = split_comment_lines(text, "comment_before")?;
         let read: Vec<&str> = match scope {
             HeadScope::All => current.head.iter().map(|comment| &*comment.text).collect(),
             HeadScope::AboveDash => current.head_above_introducer().collect(),
@@ -2257,7 +2257,7 @@ impl YAMLRocksNode {
         self.writable()?;
 
         let setting = text.is_some();
-        let foot = split_comment_lines(text)?;
+        let foot = split_comment_lines(text, "comment_after")?;
         let mut doc = write_document(self.root.bind(py))?;
         let in_root = written_in_root(&doc.nodes, &self.path);
         let (root, inner) =
@@ -2347,6 +2347,14 @@ impl YAMLRocksNode {
         }
 
         if let Some(ref name) = name {
+            if let Some(bad) = crate::scanner::first_non_printable(name) {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "invalid anchor name {name:?}: cannot contain the non-printable \
+                     character U+{:04X}",
+                    bad as u32
+                )));
+            }
+
             // The name must be a single anchor token: an emitted `&name` is read
             // back by the same rule, so whitespace, a line break, or a flow
             // indicator (`,[]{}`) would split it and corrupt the document
@@ -2357,6 +2365,16 @@ impl YAMLRocksNode {
                      or flow indicators (found {bad:?})"
                 )));
             }
+
+            // A YAML 1.1 parser ends the line at any of these, so the name would
+            // split there for it and the rest would become document content.
+            if let Some(bad) = name.chars().find(|c| YAML_11_LINE_BREAKS.contains(c)) {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "invalid anchor name {name:?}: cannot contain the line break U+{:04X}",
+                    bad as u32
+                )));
+            }
+
             // Anchor names are scoped to their document: another document of
             // the stream may define the same name.
             let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
@@ -2995,27 +3013,45 @@ pub(crate) fn join_foot_comments(comments: &[FootComment]) -> Option<String> {
 /// end it there and turn the rest of the text into document content.
 const YAML_11_LINE_BREAKS: [char; 3] = ['\u{85}', '\u{2028}', '\u{2029}'];
 
+/// Refuse comment text holding a character no YAML document can hold raw. A
+/// comment has no escapes, so it would be emitted as it is and the document
+/// would not load again. `attribute` names the comment in the message.
+fn refuse_non_printable(text: &str, attribute: &str) -> PyResult<()> {
+    match crate::scanner::first_non_printable(text) {
+        Some(bad) => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{attribute} cannot contain the non-printable character U+{:04X}",
+            bad as u32
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// Validate a user-supplied inline comment. It must stay on one line: a line
 /// break would end the comment and emit the rest as document content (`k: v #
-/// a\nnot: comment` adds a `not` key), so any break is a `ValueError`.
+/// a\nnot: comment` adds a `not` key), so any break is a `ValueError`, and so is
+/// a non-printable character.
 pub(crate) fn inline_comment_text(text: Option<String>) -> PyResult<Option<String>> {
-    let has_break = text
-        .as_deref()
-        .is_some_and(|text| text.contains(['\n', '\r']) || text.contains(YAML_11_LINE_BREAKS));
-    if has_break {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+
+    if text.contains(['\n', '\r']) || text.contains(YAML_11_LINE_BREAKS) {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "an inline comment cannot contain a line break; use comment_before or \
              comment_after for a multi-line comment",
         ));
     }
-    Ok(text)
+    refuse_non_printable(&text, "comment")?;
+
+    Ok(Some(text))
 }
 
 /// Split a user-supplied comment string into stored lines, one per line. Every
 /// YAML line break separates lines (`\r\n`, a lone `\r`, and `\n`), so none can
 /// survive inside a line and turn the rest of it into document content. The
-/// YAML 1.1-only breaks are rejected rather than guessed at.
-pub(crate) fn split_comment_lines(text: Option<String>) -> PyResult<Vec<String>> {
+/// YAML 1.1-only breaks are rejected rather than guessed at, and non-printable
+/// characters are rejected too. `attribute` is the name the caller set it by.
+pub(crate) fn split_comment_lines(text: Option<String>, attribute: &str) -> PyResult<Vec<String>> {
     let Some(text) = text else {
         return Ok(Vec::new());
     };
@@ -3026,6 +3062,8 @@ pub(crate) fn split_comment_lines(text: Option<String>) -> PyResult<Vec<String>>
              separate comment lines",
         ));
     }
+    refuse_non_printable(&text, attribute)?;
+
     Ok(text
         .replace("\r\n", "\n")
         .split(['\n', '\r'])

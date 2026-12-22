@@ -937,6 +937,8 @@ comments land where they would after loading and editing a document:
 - The text is bare, without the leading `#`.
 - `comment` is the inline comment after the value. It must be a single line;
   a line break raises `ValueError`.
+- A character YAML does not allow in a document, such as a control character
+  other than a tab, raises `ValueError` in any of the three.
 - `comment_before` is the comment above the node. For a mapping value it
   renders above the key. It can span several lines.
 - `comment_after` is the comment block after a block mapping or sequence, above

@@ -21,6 +21,60 @@ pub struct Reader<'input> {
 /// offset at which scanning starts when one is present at the head of the input.
 const BOM_LEN: usize = 3;
 
+/// The byte offset of the first character of `text`, at or after the byte
+/// `start`, that a YAML stream cannot hold raw, or `None` when there is none.
+///
+/// This is a byte scan, not a `char` scan: the fast path is a handful of
+/// comparisons per byte, so validating the whole input stays cheap. The only
+/// non-ASCII offenders are the C1 controls (`U+0080..=U+009F`, encoded
+/// `0xC2 0x80..0x9F`) and the two non-characters `U+FFFE`/`U+FFFF` (encoded
+/// `0xEF 0xBF 0xBE`/`0xBF`), so they need a small look-ahead on their lead
+/// byte; every other lead/continuation byte falls straight through.
+fn non_printable_offset(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Fast path: printable ASCII (`0x20..=0x7E`) is the overwhelming
+        // majority of bytes, and `wrapping_sub` folds the range check into a
+        // single comparison that pipelines cleanly.
+        if b.wrapping_sub(0x20) < 0x5f {
+            i += 1;
+            continue;
+        }
+        let bad = if b < 0x20 {
+            b != b'\t' && b != b'\n' && b != b'\r'
+        } else if b == 0x7f {
+            true
+        } else if b == 0xc2 && i + 1 < bytes.len() {
+            // C1 control, but NEL (`U+0085`, `0xC2 0x85`) is printable.
+            let n = bytes[i + 1];
+            (0x80..=0x9f).contains(&n) && n != 0x85
+        } else if b == 0xef && i + 2 < bytes.len() {
+            bytes[i + 1] == 0xbf && (bytes[i + 2] == 0xbe || bytes[i + 2] == 0xbf)
+        } else {
+            false
+        };
+        if bad {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The first character of `text` that a load would refuse, or `None` when a
+/// document can hold all of them.
+///
+/// For text from Python that is emitted verbatim (a comment, an anchor name, a
+/// tag), where no escape is possible. It asks the scan that
+/// [`Reader::check_printable`] runs over a whole document, so what is taken here
+/// is what loads again.
+pub(crate) fn first_non_printable(text: &str) -> Option<char> {
+    let offset = non_printable_offset(text, 0)?;
+    text[offset..].chars().next()
+}
+
 impl<'input> Reader<'input> {
     /// Create a reader over `input`, with `file_id` 0 (the single-source case).
     pub fn new(input: &'input str) -> Self {
@@ -80,45 +134,13 @@ impl<'input> Reader<'input> {
     /// control in a double-quoted scalar is unaffected, since the scalar scanner
     /// produces it later from an escape sequence, not from a raw byte here. Runs
     /// once, before the first token, so every load path is covered.
-    ///
-    /// This is a byte scan, not a `char` scan: the fast path is a handful of
-    /// comparisons per byte, so validating the whole input stays cheap. The only
-    /// non-ASCII offenders are the C1 controls (`U+0080..=U+009F`, encoded
-    /// `0xC2 0x80..0x9F`) and the two non-characters `U+FFFE`/`U+FFFF` (encoded
-    /// `0xEF 0xBF 0xBE`/`0xBF`), so they need a small look-ahead on their lead
-    /// byte; every other lead/continuation byte falls straight through.
     pub fn check_printable(&self) -> Result<(), ScanError> {
-        let bytes = self.input.as_bytes();
         let start = if self.had_bom { BOM_LEN } else { 0 };
-        let mut i = start;
-        while i < bytes.len() {
-            let b = bytes[i];
-            // Fast path: printable ASCII (`0x20..=0x7E`) is the overwhelming
-            // majority of bytes, and `wrapping_sub` folds the range check into a
-            // single comparison that pipelines cleanly.
-            if b.wrapping_sub(0x20) < 0x5f {
-                i += 1;
-                continue;
-            }
-            let bad = if b < 0x20 {
-                b != b'\t' && b != b'\n' && b != b'\r'
-            } else if b == 0x7f {
-                true
-            } else if b == 0xc2 && i + 1 < bytes.len() {
-                // C1 control, but NEL (`U+0085`, `0xC2 0x85`) is printable.
-                let n = bytes[i + 1];
-                (0x80..=0x9f).contains(&n) && n != 0x85
-            } else if b == 0xef && i + 2 < bytes.len() {
-                bytes[i + 1] == 0xbf && (bytes[i + 2] == 0xbe || bytes[i + 2] == 0xbf)
-            } else {
-                false
-            };
-            if bad {
-                return Err(self.non_printable_error(i));
-            }
-            i += 1;
+
+        match non_printable_offset(self.input, start) {
+            Some(offset) => Err(self.non_printable_error(offset)),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Build the error for a non-printable byte at `offset`, decoding the

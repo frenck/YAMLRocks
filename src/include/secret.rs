@@ -117,22 +117,32 @@ impl IncludeResolver {
         let mut names = HashMap::new();
         let mut roots = Vec::new();
         // Only read a secrets.yaml that canonicalizes inside the base tree. A
-        // symlink escaping the base (or a missing file) is treated as absent, so
-        // the upward search continues without ever reading outside the config.
-        let canonical = dunce::canonicalize(path).ok();
-        let confined = canonical
-            .zip(self.canonical_base())
-            .filter(|(file, base)| file.starts_with(base));
+        // missing file is absent, so the upward search continues. A path that
+        // is there and does not resolve, like a symlink to itself, is not
+        // absent, and neither is one that leads out of the base: see below for
+        // why those are errors. Nothing outside the config is ever read.
+        let canonical = match dunce::canonicalize(path) {
+            Ok(canonical) => Some(canonical),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(secrets_unreadable(path, &error)),
+        };
+        let confined = match canonical.zip(self.canonical_base()) {
+            Some((file, base)) if !file.starts_with(base) => {
+                return Err(secrets_outside_the_base(path));
+            }
+            confined => confined,
+        };
         if let Some((canonical, base)) = confined {
-            // A file that turns out to be outside once it is open is another
-            // matter: its path was fine a moment ago, so something moved under
-            // the load. Taking it for absent would hand out the value a
-            // `secrets.yaml` further up gives the name, in place of this one's,
-            // without a word. That is an error.
+            // A file that is there and cannot be read is another matter, as is
+            // one that turns out to be outside once it is open. Taking either
+            // for absent would hand out the value a `secrets.yaml` further up
+            // gives the name, in place of this one's, without a word. That is
+            // an error. Only a file that is gone by now is absent.
             let content = match read_inside(&canonical, base) {
                 Ok(content) => Some(content),
                 Err(ReadError::Outside) => return Err(secrets_outside_the_base(path)),
-                Err(ReadError::Io(_)) => None,
+                Err(ReadError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(ReadError::Io(error)) => return Err(secrets_unreadable(path, &error)),
             };
             if let Some(content) = content {
                 let file_id = self.register_file(path.to_path_buf(), Some(content.clone()));
@@ -415,12 +425,23 @@ fn renew_item_identities(value: &mut YamlNode) {
     }
 }
 
-/// The error for a `secrets.yaml` at `path` whose opened file is outside the
-/// base, though its path was inside it when it was checked.
+/// The error for a `secrets.yaml` at `path` that leads out of the base,
+/// whether its path already does or only the file that was opened.
 fn secrets_outside_the_base(path: &Path) -> IncludeError {
     IncludeError {
         kind: IncludeErrorKind::Confinement,
         message: "'secrets.yaml' resolves outside the configured include directory".into(),
+        path: path.to_path_buf(),
+        include_stack: Vec::new(),
+        span: None,
+    }
+}
+
+/// The error for a `secrets.yaml` at `path` that exists and cannot be read.
+fn secrets_unreadable(path: &Path, error: &std::io::Error) -> IncludeError {
+    IncludeError {
+        kind: IncludeErrorKind::NotFound,
+        message: format!("cannot read 'secrets.yaml': {error}"),
         path: path.to_path_buf(),
         include_stack: Vec::new(),
         span: None,

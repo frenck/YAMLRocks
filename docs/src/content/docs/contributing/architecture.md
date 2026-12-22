@@ -418,7 +418,10 @@ Untrusted input is bounded at several points (see
 - **Includes**: cycles are rejected, a chain of includes is at most
   `MAX_INCLUDE_DEPTH = 50` files deep, and one load expands at most
   `MAX_INCLUDE_EXPANSIONS = 10_000` files, which stops a lattice of files that
-  each include the next one twice (`src/include/mod.rs`).
+  each include the next one twice (`src/include/mod.rs`). A directory listed
+  for an `!include_dir_*` counts toward that same number, and one load looks at
+  no more than `MAX_INCLUDE_DIR_ENTRIES = 1_000_000` directory entries, which
+  stops a walk through directories that link to each other.
 - **Schema references**: a chain of `$ref` stops after `MAX_REF_DEPTH = 128`
   hops, and one validation follows at most `MAX_REF_FOLLOWS = 100_000`
   (`src/schema/mod.rs`).

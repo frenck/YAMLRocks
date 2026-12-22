@@ -3,7 +3,7 @@ use std::io;
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 
-use crate::limits::{MAX_INCLUDE_DEPTH, MAX_INCLUDE_EXPANSIONS};
+use crate::limits::{MAX_INCLUDE_DEPTH, MAX_INCLUDE_DIR_ENTRIES, MAX_INCLUDE_EXPANSIONS};
 use crate::parser::ParseOptions;
 use crate::roundtrip::ast::{
     is_include_tag, Comments, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout,
@@ -106,6 +106,12 @@ pub struct IncludeResolver {
     /// [`MAX_INCLUDE_EXPANSIONS`] to stop a diamond-lattice fan-out (see that
     /// constant). Incremented once per included-file read in `read_and_compose`.
     expansions: usize,
+    /// Running count of the directories this load has listed for
+    /// `!include_dir_*` directives. They share the budget of `expansions`.
+    listed_directories: usize,
+    /// Running count of the entries found in those directories, bounded by
+    /// [`MAX_INCLUDE_DIR_ENTRIES`].
+    listed_entries: usize,
     /// Non-fatal diagnostics gathered during resolution (e.g. a non-`debug`
     /// `logger:` value in a `secrets.yaml`), surfaced to the caller to emit
     /// through Python logging.
@@ -168,6 +174,8 @@ impl IncludeResolver {
             dir_recursive: false,
             parse_options: ParseOptions::default(),
             expansions: 0,
+            listed_directories: 0,
+            listed_entries: 0,
             warnings: Vec::new(),
             collect_missing_secrets: false,
             missing_secrets: Vec::new(),
@@ -735,13 +743,26 @@ impl IncludeResolver {
     /// recursion is enabled, subdirectories are walked top-down with each
     /// directory's files and subdirectories visited in sorted order, so a stable
     /// top-level-then-deeper ordering results regardless of filesystem order.
+    ///
+    /// A symlink back to a directory the walk is already inside is skipped, as
+    /// following it would never end. A symlink to any other directory is
+    /// followed, so a directory two links lead to is listed twice.
+    ///
+    /// Directories that link to each other are no loop on any single route,
+    /// yet the routes through a handful of them outnumber any real tree, and
+    /// no file needs to be read for that work to pile up. So a listed
+    /// directory is charged to the budget of the whole load that the files
+    /// read share ([`MAX_INCLUDE_EXPANSIONS`]), and every entry looked at to
+    /// one of its own ([`MAX_INCLUDE_DIR_ENTRIES`]).
     fn collect_dir_files(
-        &self,
+        &mut self,
         dir: &Path,
         span: Span,
         stack: &[(PathBuf, u32)],
     ) -> Result<Vec<(String, PathBuf)>, IncludeError> {
-        let read = |path: &Path| -> Result<Vec<std::fs::DirEntry>, IncludeError> {
+        // At most `limit` entries are collected, so a directory far beyond
+        // the budget is not read to its end first.
+        let read = |path: &Path, limit: usize| -> Result<Vec<std::fs::DirEntry>, IncludeError> {
             let mut entries: Vec<_> = std::fs::read_dir(path)
                 .map_err(|e| IncludeError {
                     kind: IncludeErrorKind::NotFound,
@@ -751,6 +772,7 @@ impl IncludeResolver {
                     span: None,
                 })?
                 .filter_map(Result::ok)
+                .take(limit)
                 .collect();
             entries.sort_by_key(std::fs::DirEntry::file_name);
             Ok(entries)
@@ -760,9 +782,39 @@ impl IncludeResolver {
         // An explicit work stack keeps the walk iterative (no recursion limit of
         // its own) and preserves top-down, sorted order: a directory's files are
         // emitted before its subdirectories are descended into.
-        let mut dirs = vec![dir.to_path_buf()];
-        while let Some(current) = dirs.pop() {
-            let entries = read(&current)?;
+        // Each directory carries its depth below `dir`.
+        let mut dirs = vec![(dir.to_path_buf(), 0)];
+        // The directories the walk went through to reach the current one, which
+        // is last, as canonical paths. A symlink can lead anywhere in the base,
+        // so the parents in a path do not tell which these are.
+        let mut chain: Vec<PathBuf> = Vec::new();
+
+        while let Some((current, depth)) = dirs.pop() {
+            // Everything below the previous directory is done, so what is left
+            // of the chain up to this depth leads to this one.
+            chain.truncate(depth);
+            chain.push(current.clone());
+
+            self.listed_directories += 1;
+            self.check_walk_budget(out.len() + dirs.len(), &current, stack)?;
+
+            // One more than is left, so that going over shows.
+            let entries_left = MAX_INCLUDE_DIR_ENTRIES - self.listed_entries;
+            let entries = read(&current, entries_left + 1)?;
+            if entries.len() > entries_left {
+                return Err(IncludeError {
+                    kind: IncludeErrorKind::Depth,
+                    message: format!(
+                        "directory includes listed more than the maximum of \
+                         {MAX_INCLUDE_DIR_ENTRIES} directory entries"
+                    ),
+                    path: current,
+                    include_stack: stack.to_vec(),
+                    span: None,
+                });
+            }
+            self.listed_entries += entries.len();
+
             let mut subdirs = Vec::new();
             for entry in entries {
                 let name = entry.file_name();
@@ -777,12 +829,19 @@ impl IncludeResolver {
                     if self.dir_recursive {
                         // Confine subdirectories too, so a symlinked directory
                         // cannot redirect the walk outside the base tree.
-                        subdirs.push(self.confine(
+                        let subdir = self.confine(
                             entry_path.clone(),
                             &entry_path.to_string_lossy(),
                             span,
                             stack,
-                        )?);
+                        )?;
+
+                        if !chain.contains(&subdir) {
+                            subdirs.push(subdir);
+
+                            let waiting = out.len() + dirs.len() + subdirs.len();
+                            self.check_walk_budget(waiting, &current, stack)?;
+                        }
                     }
                     continue;
                 }
@@ -813,14 +872,46 @@ impl IncludeResolver {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 out.push((stem, confined));
+
+                let waiting = out.len() + dirs.len() + subdirs.len();
+                self.check_walk_budget(waiting, &current, stack)?;
             }
             // Push subdirectories in reverse so the `pop()` above visits them in
             // ascending (sorted) order, immediately after the current directory.
             for subdir in subdirs.into_iter().rev() {
-                dirs.push(subdir);
+                dirs.push((subdir, depth + 1));
             }
         }
         Ok(out)
+    }
+
+    /// Refuse a directory walk that has found more than the load may expand.
+    ///
+    /// A file is charged to `expansions` when it is read, and a directory to
+    /// `listed_directories` when it is listed. `waiting` are the files and
+    /// directories a walk has found and not come to yet. They count from the
+    /// moment they are found, or a walk could collect them without end before
+    /// either charge is made.
+    fn check_walk_budget(
+        &self,
+        waiting: usize,
+        directory: &Path,
+        stack: &[(PathBuf, u32)],
+    ) -> Result<(), IncludeError> {
+        if self.expansions + self.listed_directories + waiting <= MAX_INCLUDE_EXPANSIONS {
+            return Ok(());
+        }
+
+        Err(IncludeError {
+            kind: IncludeErrorKind::Depth,
+            message: format!(
+                "include expansion exceeded the maximum of {MAX_INCLUDE_EXPANSIONS} \
+                 files and directories (symlinked directories that lead to each other?)"
+            ),
+            path: directory.to_path_buf(),
+            include_stack: stack.to_vec(),
+            span: None,
+        })
     }
 
     fn resolve_include_dir_merge_named(
@@ -1066,8 +1157,10 @@ impl IncludeResolver {
         // otherwise blow up as `2^depth` from a few tiny files (see
         // [`MAX_INCLUDE_EXPANSIONS`]). Every include/dir file read funnels through
         // here, so this single check covers all directive families.
+        // The directories listed for `!include_dir_*` share the budget (see
+        // `check_walk_budget`).
         self.expansions += 1;
-        if self.expansions > MAX_INCLUDE_EXPANSIONS {
+        if self.expansions + self.listed_directories > MAX_INCLUDE_EXPANSIONS {
             return Err(IncludeError {
                 kind: IncludeErrorKind::Depth,
                 message: format!(
@@ -1677,9 +1770,141 @@ mod tests {
         IncludeResolver, ResolveTags, WriteBackError,
     };
     use crate::roundtrip::emit::WrittenFile;
+    use crate::scanner::Span;
+    use std::ffi::CString;
     use std::fs;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// What `work` returns, or a failed test when it takes too long. It runs on
+    /// a thread of its own, so work that never ends does not hold up the suite.
+    pub(super) fn finish_in_time<T: Send + 'static>(
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || sender.send(work()));
+
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the work did not finish in time")
+    }
+
+    /// Create a named pipe at `path`.
+    pub(super) fn make_fifo(path: &Path) {
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a string that ends in a null byte, and it lives
+        // until after the call.
+        let status = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+        assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    /// An empty directory for a walk test `name`, as its canonical path.
+    fn walk_tree(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("yamlrocks-walk-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dunce::canonicalize(&dir).unwrap()
+    }
+
+    /// Write an empty YAML file at `path`, with the directories above it.
+    fn touch(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+
+    /// The stems of the files a recursive walk of `dir` finds, in order.
+    fn walked(dir: &Path) -> Vec<String> {
+        let dir = dir.to_path_buf();
+        finish_in_time(move || {
+            let tags = ResolveTags {
+                includes: true,
+                secrets: false,
+                env_var: false,
+            };
+            let files = IncludeResolver::new(dir.clone(), tags)
+                .with_dir_recursive(true)
+                .collect_dir_files(&dir, Span::new(0, 0, 0, 0), &[])
+                .unwrap();
+            files.into_iter().map(|(stem, _)| stem).collect()
+        })
+    }
+
+    /// A link back to the directory it is in, or to one above it, is skipped,
+    /// and everything else is still found, top-down and sorted.
+    #[test]
+    fn a_walk_skips_a_link_to_a_directory_it_is_inside() {
+        let dir = walk_tree("loop");
+        for file in ["zero.yaml", "a/one.yaml", "a/deep/two.yaml", "b/three.yaml"] {
+            touch(&dir.join(file));
+        }
+        symlink(".", dir.join("a/again")).unwrap();
+        symlink("../..", dir.join("a/deep/top")).unwrap();
+
+        assert_eq!(walked(&dir), ["zero", "one", "two", "three"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two directories that link to each other are each walked once from either
+    /// side. Neither path is a prefix of the other, so only the way the walk
+    /// came tells that it is a loop.
+    #[test]
+    fn a_walk_skips_the_loop_of_two_siblings() {
+        let dir = walk_tree("siblings");
+        touch(&dir.join("a/one.yaml"));
+        touch(&dir.join("b/two.yaml"));
+        symlink("../b", dir.join("a/link")).unwrap();
+        symlink("../a", dir.join("b/link")).unwrap();
+
+        assert_eq!(walked(&dir), ["one", "two", "two", "one"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Directories that all link to each other are no loop on any one route,
+    /// but the routes through them outnumber the limit of one walk.
+    #[test]
+    fn a_walk_through_directories_that_all_link_to_each_other_is_cut_off() {
+        let dir = walk_tree("mesh");
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+        for name in names {
+            fs::create_dir_all(dir.join(name)).unwrap();
+            for other in names.iter().filter(|other| **other != name) {
+                symlink(format!("../{other}"), dir.join(name).join(other)).unwrap();
+            }
+        }
+
+        let walk = dir.clone();
+        let error = finish_in_time(move || {
+            let tags = ResolveTags {
+                includes: true,
+                secrets: false,
+                env_var: false,
+            };
+            IncludeResolver::new(walk.clone(), tags)
+                .with_dir_recursive(true)
+                .collect_dir_files(&walk, Span::new(0, 0, 0, 0), &[])
+                .unwrap_err()
+        });
+        assert!(error
+            .message
+            .starts_with("include expansion exceeded the maximum of"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A directory that several links lead to is walked for each of them, also
+    /// after the walk has been in it and left again.
+    #[test]
+    fn a_walk_follows_every_link_that_is_not_a_loop() {
+        let dir = walk_tree("twice");
+        touch(&dir.join("shared/deep/one.yaml"));
+        symlink("shared", dir.join("link")).unwrap();
+        symlink("shared/deep", dir.join("zlink")).unwrap();
+
+        assert_eq!(walked(&dir), ["one", "one", "one"]);
+        fs::remove_dir_all(&dir).ok();
+    }
 
     /// A resolver for every tag family, without a base directory.
     fn without_base() -> IncludeResolver {

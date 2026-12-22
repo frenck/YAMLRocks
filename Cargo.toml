@@ -47,16 +47,13 @@ typed-arena = "2"
 # interpreter; the depth cap still bounds total work. See `stack::guard`.
 stacker = "0.1"
 
-[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
-# Reads the main thread's real stack bound on musl, whose `pthread_getattr_np`
-# under-reports it (see `stack::remaining_stack`). Already in the tree
-# transitively (via stacker), so this adds no build cost.
-libc = "0.2"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# Asks where an open file really is, to confine includes (see
-# `include::real_path`). Already in the tree transitively (via stacker), so this
-# adds no build cost.
+[target.'cfg(unix)'.dependencies]
+# Opens an included file without waiting for the other end of a named pipe (see
+# `include::confined_read`). On macOS it also asks where an open file really is
+# (see `include::real_path`), and on musl it reads the main thread's real stack
+# bound, which `pthread_getattr_np` under-reports there (see
+# `stack::remaining_stack`). Already in the tree transitively (via stacker), so
+# this adds no build cost.
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

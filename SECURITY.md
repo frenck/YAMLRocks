@@ -91,6 +91,8 @@ vulnerability classes are addressed as follows, with regression tests in
 | "Billion laughs" alias-expansion memory bomb                                                                        | Bounded: alias expansion is charged against a node budget and rejected before allocating.               |
 | Stack exhaustion from deeply nested input                                                                           | Bounded: a maximum nesting depth is enforced in both the fast-path decoder and the round-trip composer. |
 | Infinite recursion from circular `!include` files                                                                   | Detected and rejected.                                                                                  |
+| Endless directory include through a symlink loop                                                                    | Detected: a symlink back into the walk is skipped.                                                      |
+| Load that waits forever on a named pipe or device given as an include or `secrets.yaml`                             | Refused: only regular files are read, and opening one never waits.                                      |
 | Path traversal or symlink escape through `!include`/`!secret`                                                       | Confined: every file read must be inside `include_dir`, and paths are checked before a write-back.      |
 | Invalid UTF-8 / malformed input                                                                                     | Rejected with a clean `YAMLRocksDecodeError` (a `ValueError`); never crashes the interpreter.           |
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 import pytest
 
@@ -1253,6 +1254,44 @@ def test_a_ref_is_followed_into_an_unsupported_keyword():
     }
     message = _refusal(b"other: 1\n", schema)
     assert message.startswith("schema keyword 'type' at #/components/port must be ")
+
+
+def test_references_to_overlapping_parts_find_a_mistake_once():
+    """`$ref`s to every level of one nested schema still reach its deepest part."""
+    depth = 900
+
+    def schema_around(innermost):
+        nested = innermost
+        for _ in range(depth):
+            nested = {"items": nested}
+
+        # One reference to every level: each target holds all the levels below.
+        pointers = ["#/components/nested" + "/items" * level for level in range(depth)]
+        return {
+            "components": {"nested": nested},
+            "anyOf": [{"$ref": pointer} for pointer in pointers],
+        }
+
+    assert yamlrocks.loads(b"x: 1\n", schema=schema_around({})) == {"x": 1}
+
+    message = _refusal(b"x: 1\n", schema_around({"type": "integr"}))
+    assert message.startswith("schema keyword 'type' at #/components/nested/items")
+
+
+def test_many_references_into_many_definitions_stay_quick():
+    """Looking up every `$ref` of a schema with many definitions is not quadratic."""
+    # A scan per reference takes seconds at this size, an index milliseconds.
+    count = 60_000
+    schema = {
+        "$defs": {f"d{number}": {"type": "string"} for number in range(count)},
+        "properties": {
+            f"p{number}": {"$ref": f"#/$defs/d{number}"} for number in range(count)
+        },
+    }
+
+    started = time.perf_counter()
+    assert yamlrocks.loads(b"x: 1\n", schema=schema) == {"x": 1}
+    assert time.perf_counter() - started < 2
 
 
 @pytest.mark.parametrize(

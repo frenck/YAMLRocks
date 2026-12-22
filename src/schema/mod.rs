@@ -1330,6 +1330,15 @@ fn resolve_tree<'d>(data: &Data<'d>, ctx: Ctx<'_, '_, 'd>, merging: bool) -> Val
 /// not exist. `None` is reported by the validator as an error, never silently
 /// treated as a permissive schema.
 fn resolve_ref<'a, 'v>(root: &'a Value<'v>, reference: &str) -> Option<&'a Value<'v>> {
+    resolve_ref_with(root, reference, get)
+}
+
+/// [`resolve_ref`], with the lookup of a key in a mapping left to `lookup`.
+fn resolve_ref_with<'a, 'v>(
+    root: &'a Value<'v>,
+    reference: &str,
+    mut lookup: impl FnMut(&'a Value<'v>, &str) -> Option<&'a Value<'v>>,
+) -> Option<&'a Value<'v>> {
     let pointer = reference.strip_prefix('#')?;
     if pointer.is_empty() {
         return Some(root); // `#` is the whole schema
@@ -1341,7 +1350,7 @@ fn resolve_ref<'a, 'v>(root: &'a Value<'v>, reference: &str) -> Option<&'a Value
         // JSON Pointer unescaping: `~1` -> `/`, then `~0` -> `~` (RFC 6901).
         let token = raw.replace("~1", "/").replace("~0", "~");
         current = match current {
-            Value::Mapping(_) => get(current, &token)?,
+            Value::Mapping(_) => lookup(current, &token)?,
             Value::Sequence(items) => items.get(token.parse::<usize>().ok()?)?,
             _ => return None,
         };

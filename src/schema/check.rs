@@ -8,8 +8,9 @@
 //! in a subschema no document reaches.
 //!
 //! The walk covers every subschema under a supported keyword, and whatever a
-//! `$ref` points at, wherever in the schema that sits. A target is walked once,
-//! so a cycle of references ends. Keywords the validator does not support are
+//! `$ref` points at, wherever in the schema that sits. A schema is walked once,
+//! however many references lead to it, so a cycle of references ends and the
+//! work stays in step with the size of the schema. Keywords the validator does not support are
 //! ignored, with everything under them that no `$ref` leads to.
 //!
 //! Two mistakes are left to the validator, which fails any document that
@@ -19,10 +20,10 @@
 //! document may never touch.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use super::{as_count_bound, as_f64, resolve_ref};
+use super::{as_count_bound, as_f64, get, resolve_ref_with};
 use crate::decode::Value;
 
 /// The type names JSON Schema defines, all of which the validator knows.
@@ -58,7 +59,8 @@ impl<'v> CheckedSchema<'v> {
 
         let walk = Walk {
             root,
-            followed: RefCell::new(HashSet::new()),
+            walked: RefCell::new(HashSet::new()),
+            indexes: RefCell::new(HashMap::new()),
         };
         check_schema(root, &walk, &SchemaPath::ROOT).map_err(MalformedSchema::Keyword)?;
         Ok(schema)
@@ -82,9 +84,52 @@ impl Drop for CheckedSchema<'_> {
 struct Walk<'a, 'v> {
     /// The whole schema, which a `$ref` points into.
     root: &'a Value<'v>,
-    /// The address of every `$ref` target walked so far. A target is walked
-    /// once, which is what ends a cycle of references.
-    followed: RefCell<HashSet<usize>>,
+    /// The address of every schema walked so far. A `$ref` can lead to one
+    /// again, or to one above it; walking each once ends a cycle and keeps
+    /// overlapping targets from being checked over and over.
+    walked: RefCell<HashSet<usize>>,
+    /// The entries of each large mapping a `$ref` was looked up in, by key
+    /// and by the address of the mapping. See [`Walk::resolve`].
+    indexes: RefCell<HashMap<usize, HashMap<&'a str, &'a Value<'v>>>>,
+}
+
+/// A mapping with more entries than this is indexed when a `$ref` is looked
+/// up in it. A smaller one is quicker to scan.
+const INDEXED_FROM: usize = 16;
+
+impl<'a, 'v> Walk<'a, 'v> {
+    /// What a `$ref` points at, as the validator resolves it. The validator
+    /// scans a mapping for each step of a pointer. Done here for every
+    /// reference of a schema with thousands of definitions, that is
+    /// quadratic, so a large mapping is indexed the first time it is used.
+    fn resolve(&self, reference: &str) -> Option<&'a Value<'v>> {
+        resolve_ref_with(self.root, reference, |mapping, key| {
+            let Value::Mapping(pairs) = mapping else {
+                return None;
+            };
+            if pairs.len() <= INDEXED_FROM {
+                return get(mapping, key);
+            }
+
+            let mut indexes = self.indexes.borrow_mut();
+            let index = indexes.entry(address(mapping)).or_insert_with(|| {
+                let mut index = HashMap::with_capacity(pairs.len());
+                for (name, value) in pairs {
+                    if let Value::String(name) = name {
+                        // The first of two equal keys, as a scan finds it.
+                        index.entry(name.as_ref()).or_insert(value);
+                    }
+                }
+                index
+            });
+            index.get(key).copied()
+        })
+    }
+}
+
+/// The address of a value in the schema, which identifies it during a walk.
+fn address(value: &Value) -> usize {
+    std::ptr::from_ref(value) as usize
 }
 
 /// Where a value sits in the schema, as a chain back to the root. A step costs
@@ -154,16 +199,20 @@ impl fmt::Display for SchemaPath<'_> {
 }
 
 /// A supported keyword of one schema.
-struct Keyword<'a, 'v> {
+struct Keyword<'k, 'a, 'v> {
     name: &'a str,
     value: &'a Value<'v>,
     /// The schema that holds the keyword.
-    schema: &'a SchemaPath<'a>,
-    walk: &'a Walk<'a, 'v>,
+    schema: &'k SchemaPath<'k>,
+    walk: &'k Walk<'a, 'v>,
 }
 
-/// Check one schema and every subschema in it.
-fn check_schema(schema: &Value, walk: &Walk, path: &SchemaPath) -> Result<(), String> {
+/// Check one schema and every subschema in it, unless the walk has been here.
+fn check_schema<'a, 'v>(
+    schema: &'a Value<'v>,
+    walk: &Walk<'a, 'v>,
+    path: &SchemaPath,
+) -> Result<(), String> {
     let pairs = match schema {
         Value::Bool(_) => return Ok(()),
         Value::Mapping(pairs) => pairs,
@@ -174,6 +223,11 @@ fn check_schema(schema: &Value, walk: &Walk, path: &SchemaPath) -> Result<(), St
             ))
         }
     };
+
+    let first_visit = walk.walked.borrow_mut().insert(address(schema));
+    if !first_visit {
+        return Ok(());
+    }
 
     // Schemas nest as deep as the caller built them, and the recursion
     // re-enters here per level. See [`crate::stack`].
@@ -194,7 +248,7 @@ fn check_schema(schema: &Value, walk: &Walk, path: &SchemaPath) -> Result<(), St
     })
 }
 
-impl Keyword<'_, '_> {
+impl<'a, 'v> Keyword<'_, 'a, 'v> {
     /// Check the value against what the validator reads for this keyword.
     /// Every keyword it reads is listed here; one that is not is ignored.
     fn check(&self) -> Result<(), String> {
@@ -253,7 +307,7 @@ impl Keyword<'_, '_> {
         )
     }
 
-    fn list(&self, expected: &str) -> Result<&[Value<'_>], String> {
+    fn list(&self, expected: &str) -> Result<&'a [Value<'v>], String> {
         match self.value {
             Value::Sequence(items) => Ok(items),
             _ => Err(self.must_be(expected)),
@@ -262,7 +316,7 @@ impl Keyword<'_, '_> {
 
     /// The entries of a mapping keyword, by name. The validator looks a name up
     /// as a string, so an entry under any other key would never apply.
-    fn entries(&self, expected: &str) -> Result<Vec<(&str, &Value<'_>)>, String> {
+    fn entries(&self, expected: &str) -> Result<Vec<(&'a str, &'a Value<'v>)>, String> {
         let Value::Mapping(pairs) = self.value else {
             return Err(self.must_be(expected));
         };
@@ -326,7 +380,7 @@ impl Keyword<'_, '_> {
 
         // One that does not resolve is left to the validator, see the module
         // documentation.
-        let Some(target) = resolve_ref(self.walk.root, reference) else {
+        let Some(target) = self.walk.resolve(reference) else {
             return Ok(());
         };
 
@@ -335,15 +389,6 @@ impl Keyword<'_, '_> {
                 "a pointer to a schema",
                 &format!("'{reference}', which is {}", describe(target)),
             ));
-        }
-
-        let first_visit = self
-            .walk
-            .followed
-            .borrow_mut()
-            .insert(std::ptr::from_ref(target) as usize);
-        if !first_visit {
-            return Ok(());
         }
 
         check_schema(target, self.walk, &SchemaPath::reference(reference))
@@ -501,6 +546,25 @@ mod tests {
             ("components", mapping(vec![("port", port)])),
         ]);
         assert!(refusal(schema).starts_with("schema keyword 'type' at #/components/port must be"));
+    }
+
+    #[test]
+    fn a_reference_finds_its_target_in_a_large_mapping() {
+        // More definitions than a mapping is scanned for, so the index is used.
+        let names: Vec<String> = (0..40).map(|number| format!("d{number}")).collect();
+        let mut definitions: Vec<(&str, Value<'static>)> = names
+            .iter()
+            .map(|name| (name.as_str(), mapping(vec![])))
+            .collect();
+        definitions.push(("wrong", mapping(vec![("type", text("integr"))])));
+        // A second entry under the same key is not the one a `$ref` finds.
+        definitions.push(("wrong", mapping(vec![])));
+
+        let schema = mapping(vec![
+            ("$ref", text("#/components/wrong")),
+            ("components", mapping(definitions)),
+        ]);
+        assert!(refusal(schema).starts_with("schema keyword 'type' at #/components/wrong must be"));
     }
 
     #[test]

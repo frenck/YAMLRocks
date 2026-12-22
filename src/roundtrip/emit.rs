@@ -1517,6 +1517,10 @@ impl RoundTripEmitter {
                         // character, and the line break after it is the
                         // emitter's to write.
                         let block = matches!(style, ScalarStyle::Literal | ScalarStyle::Folded);
+                        if block {
+                            // The comment behind its header is in that source.
+                            self.inline_comment_written = Some(node.comments().identity());
+                        }
                         if block && block_header_keeps(raw) {
                             self.keep_chomped_end = Some(self.buf.len());
                         }

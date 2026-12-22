@@ -1320,6 +1320,18 @@ fn visit_for_comments_inner(
         None => {}
     }
 
+    // The scanner reads past the comment behind a block scalar's header
+    // (`| # note`), so it is in none of the comments walked here, only in the
+    // source the scalar keeps. Take it from there, or a rebuilt scalar loses
+    // it. A comment the scalar's introducer already gave it (`key: # note`
+    // above the header) stays the one it holds.
+    if node.comments().inline.is_none() {
+        if let Some((spaces, text)) = block_scalar_header_comment(node) {
+            node.set_inline_spaces(spaces);
+            node.set_inline_comment(Some(text));
+        }
+    }
+
     // Inline: a comment trailing this value on its own start line, or for a
     // flow collection on the line of its closing bracket. An empty value the
     // parser could not place (a key with no `:` at all, `{a, b}` or `? key`)
@@ -1418,6 +1430,31 @@ fn visit_for_comments_inner(
             }
         }
     }
+}
+
+/// The comment behind the header of the block scalar `node` (`| # note`), with
+/// the number of blanks in front of its `#`. Its text is what the scanner
+/// records for any other comment: without the `#`, the one space after it, and
+/// white space at its end. `None` for any other node, and for a header without
+/// a comment.
+fn block_scalar_header_comment(node: &YamlNode) -> Option<(u32, String)> {
+    let YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) = &node.kind else {
+        return None;
+    };
+
+    let raw = node.comments().raw?;
+    let header = raw.split(['\n', '\r']).next()?;
+
+    // The style indicator, then the indentation and chomping indicators.
+    let behind_indicators = header.get(1..)?.trim_start_matches(|indicator: char| {
+        indicator.is_ascii_digit() || matches!(indicator, '+' | '-')
+    });
+    let comment = behind_indicators.trim_start_matches([' ', '\t']);
+    let spaces = behind_indicators.len() - comment.len();
+
+    let text = comment.strip_prefix('#')?;
+    let text = text.strip_prefix(' ').unwrap_or(text);
+    Some((spaces as u32, text.trim_end().to_owned()))
 }
 
 /// Whether something other than its own entry stands between the end of `node`
@@ -3149,6 +3186,40 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn a_block_scalar_holds_the_comment_behind_its_header() {
+        // The scanner reads past it, so it comes from the scalar's source.
+        for (source, comment, spaces) in [
+            ("k: | # note\n  x\n", "note", 1),
+            ("k: >-   # note\n  x\n", "note", 3),
+            ("k: |2+\t#note  \n    x\n", "note", 1),
+            ("k: | #\n  x\n", "", 1),
+            ("k: | # note\r\n  x\r\n", "note", 1),
+        ] {
+            let r = root(source);
+            let comments = get(&r, "k").comments();
+            assert_eq!(comments.inline, Some(comment), "{source}");
+            assert_eq!(comments.inline_spaces, spaces, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_comment_line_in_a_block_scalar_is_no_header_comment() {
+        for source in ["k: |\n  # text\n", "k: |\n  x\n# below\n", "k: |-\n"] {
+            assert_eq!(get(&root(source), "k").comments().inline, None, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_block_scalar_keeps_the_comment_of_its_introducer() {
+        // A node holds one comment behind it. The one behind the header stays
+        // in the scalar's source.
+        let r = root("k: # intro\n  | # header\n  x\n");
+        let comments = get(&r, "k").comments();
+        assert_eq!(comments.inline, Some("intro"));
+        assert!(comments.inline_before_value);
     }
 
     #[test]

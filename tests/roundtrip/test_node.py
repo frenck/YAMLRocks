@@ -20,6 +20,7 @@ import sys
 import pytest
 
 import deep
+import reemit
 import yamlrocks
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -1115,6 +1116,61 @@ def test_block_scalar_comment_goes_on_its_header_line(source, expected):
     assert out == expected
     assert yamlrocks.loads(out) == yamlrocks.loads(source)
     assert yaml.safe_load(out) == yaml.safe_load(source)
+
+
+@pytest.mark.parametrize(
+    ("source", "comment"),
+    [
+        (b"k: | # note\n  text\nz: 1\n", "note"),
+        (b"k: >-   # note\n  text\nz: 1\n", "note"),
+        (b"k: |2+ #note\n    text\n\nz: 1\n", "note"),
+        (b"k: !t | # note\n  text\nz: 1\n", "note"),
+        (b"k: |\n  # text\nz: 1\n", None),
+    ],
+)
+def test_block_scalar_reads_the_comment_behind_its_header(source, comment):
+    """The comment behind a block scalar's header reads as its `comment`, and a `#` line in its text does not."""
+    doc = yamlrocks.loads(source, option=RT)
+    assert doc.node["k"].comment == comment
+    assert doc.to_yaml() == source
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"k: | # note\n  text\nz: 1\n", b"k: | # note\n  new\n  text\nz: 1\n"),
+        (b"k: |-   # note\n  text\nz: 1\n", b"k: |   # note\n  new\n  text\nz: 1\n"),
+        (b"k: > # note\n  text\nz: 1\n", b"k: | # note\n  new\n  text\nz: 1\n"),
+    ],
+)
+def test_block_scalar_keeps_its_header_comment_when_its_value_changes(source, expected):
+    """A block scalar given new text keeps the comment behind its header, also when rebuilt from the tree."""
+    doc = yamlrocks.loads(source, option=RT)
+    doc.node["k"].value = "new\ntext\n"
+    assert reemit.emit_both_ways(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (5, b"k: 5 # note\nz: 1\n"),
+        ([1, 2], b"k: # note\n- 1\n- 2\nz: 1\n"),
+        ({"a": 1}, b"k: # note\n  a: 1\nz: 1\n"),
+    ],
+)
+def test_value_replacing_a_block_scalar_takes_its_header_comment(value, expected):
+    """The comment behind a block scalar's header stays with the entry when another value replaces the scalar."""
+    doc = yamlrocks.loads(b"k: | # note\n  text\nz: 1\n", option=RT)
+    doc["k"] = value
+    assert reemit.emit_both_ways(doc) == expected
+
+
+def test_block_scalar_header_comment_can_be_removed():
+    """Clearing `comment` on a block scalar removes the comment behind its header."""
+    doc = yamlrocks.loads(b"k: | # note\n  text\nz: 1\n", option=RT)
+    doc.node["k"].comment = None
+    assert reemit.emit_both_ways(doc) == b"k: |\n  text\nz: 1\n"
 
 
 # -- Anchors: an edit never moves an alias to another definition --------------

@@ -1036,7 +1036,8 @@ fn decode_utf32(bytes: &[u8], big_endian: bool) -> PyResult<String> {
 
 /// Resolve the `schema` argument to a concrete schema object (or `None`).
 ///
-/// - A schema `dict` (or any non-string value) is returned unchanged.
+/// - A schema `dict` (or any non-string value) is returned unchanged. Passing
+///   a `schema_resolver` next to it is an error, as it is with no schema.
 /// - The string `"auto"` triggers in-file detection: the
 ///   `# yaml-language-server: $schema=...` directive is read from `input` and,
 ///   if present, passed to `schema_resolver` (a caller-supplied callable
@@ -1052,22 +1053,23 @@ fn resolve_schema_arg(
     schema: Option<&Py<PyAny>>,
     schema_resolver: Option<&Py<PyAny>>,
 ) -> PyResult<Option<Py<PyAny>>> {
-    let Some(schema) = schema else {
+    let is_auto = schema.is_some_and(|schema| {
+        schema
+            .bind(py)
+            .cast::<PyString>()
+            .is_ok_and(|s| s.to_str().is_ok_and(|s| s == "auto"))
+    });
+
+    if !is_auto {
+        // A resolver next to a schema of the caller's own would be two
+        // sources for one schema, with the resolver the one never asked.
         if schema_resolver.is_some() {
             return Err(PyValueError::new_err(
                 "schema_resolver requires schema=\"auto\"",
             ));
         }
-        return Ok(None);
-    };
 
-    let bound = schema.bind(py);
-    let is_auto = bound
-        .cast::<PyString>()
-        .is_ok_and(|s| s.to_str().is_ok_and(|s| s == "auto"));
-
-    if !is_auto {
-        return Ok(Some(schema.clone_ref(py)));
+        return Ok(schema.map(|schema| schema.clone_ref(py)));
     }
 
     let Some(resolver) = schema_resolver else {

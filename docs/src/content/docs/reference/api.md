@@ -51,8 +51,9 @@ Empty input (or input that is only comments) returns `None`.
   `# yaml-language-server: $schema=...` reference (requires `schema_resolver`).
 - `schema_resolver`: a callable `ref -> dict | None` used only with
   `schema="auto"`: it receives the declared reference and returns a schema
-  `dict` (or `None` to skip validation). YAMLRocks never fetches the reference
-  itself. See [in-file schema references](/guides/schema-validation/#in-file-schema-references).
+  `dict` (or `None` to skip validation). Passing it without `schema="auto"`
+  raises `ValueError`. YAMLRocks never fetches the reference itself. See
+  [in-file schema references](/guides/schema-validation/#in-file-schema-references).
 - `tags`: a `{tag: func}` mapping (or a [`YAMLRocksTags`](#yamlrockstags) registry) resolving
   [custom tags](/guides/tags/) by name; `func` receives the inner value.
 - `tag_handler`: a catch-all callback `(tag, value) -> value` for any tag not in

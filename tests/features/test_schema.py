@@ -394,6 +394,16 @@ def test_schema_resolver_requires_auto():
         )
 
 
+def test_schema_resolver_next_to_a_schema_dict_is_refused():
+    """A resolver next to a schema dict is a usage error, not silently ignored."""
+    with pytest.raises(ValueError, match='schema="auto"'):
+        yamlrocks.loads(
+            DIRECTIVE + b"port: 1\n",
+            schema={"type": "object"},
+            schema_resolver=lambda ref: {"type": "object"},
+        )
+
+
 def test_schema_auto_propagates_resolver_error():
     """An exception raised by the resolver surfaces to the caller."""
 

@@ -873,6 +873,18 @@ pub fn dumps_from_tree(py: Python<'_>, doc: &YAMLRocksDocument) -> Py<PyAny> {
         .unbind()
 }
 
+/// Private test hook: the text of the file at `path` when the file that opens
+/// there is inside the directory `base`, and `None` when it is outside.
+///
+/// This is the check an include makes on the file it opened. A load refuses
+/// most outside paths before it opens anything, so the tests reach the check
+/// here, on every platform. Not part of the public API.
+#[pyfunction]
+#[pyo3(name = "_read_when_inside", signature = (path, base, /))]
+pub fn read_when_inside(path: PathBuf, base: PathBuf) -> PyResult<Option<String>> {
+    Ok(crate::include::read_when_inside(&path, &base)?)
+}
+
 /// Private test hook: `dump_includes_map(doc)`, but with every included file
 /// rendered from the tree, even one whose content is unmodified and whose
 /// cached source would otherwise come back. Not part of the public API.

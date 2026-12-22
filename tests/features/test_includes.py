@@ -212,6 +212,57 @@ def _load_with_both_includes_edited(base):
     return doc
 
 
+def _read_when_inside(path, base):
+    """The check an include makes on the file it opened, without a load around it."""
+    return yamlrocks._yamlrocks._read_when_inside(path, base)
+
+
+@pytest.fixture
+def inside_and_outside(tmp_path):
+    """A `base` with `sub/Größe one.yaml` in it, and `base-two/one.yaml` beside it."""
+    base = tmp_path / "base"
+    (base / "sub").mkdir(parents=True)
+    (base / "sub" / "Größe one.yaml").write_bytes(b"v: inside\n")
+    outside = tmp_path / "base-two"
+    outside.mkdir()
+    (outside / "one.yaml").write_bytes(b"v: outside\n")
+    return base, outside
+
+
+def test_an_opened_file_inside_the_base_is_read(inside_and_outside):
+    """The file an include opened is read when it is inside the base."""
+    base, _ = inside_and_outside
+
+    assert _read_when_inside(base / "sub" / "Größe one.yaml", base) == "v: inside\n"
+
+
+def test_an_opened_file_outside_the_base_is_refused(inside_and_outside):
+    """The file an include opened is refused when it is outside the base."""
+    base, outside = inside_and_outside
+
+    assert _read_when_inside(outside / "one.yaml", base) is None
+    assert _read_when_inside(base / ".." / "base-two" / "one.yaml", base) is None
+
+
+def test_an_opened_file_that_is_missing_keeps_its_error(inside_and_outside):
+    """A file that cannot be opened is an error of its own, not a refusal."""
+    base, _ = inside_and_outside
+
+    with pytest.raises(FileNotFoundError):
+        _read_when_inside(base / "missing.yaml", base)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink semantics differ on Windows")
+def test_an_opened_file_is_judged_by_where_a_symlink_leads(inside_and_outside):
+    """A file opened through a symlink is inside or outside by where it really is."""
+    base, outside = inside_and_outside
+    (base / "swapped").symlink_to(outside, target_is_directory=True)
+    (base / "linked").symlink_to(base / "sub", target_is_directory=True)
+
+    assert _read_when_inside(base / "swapped" / "one.yaml", base) is None
+    assert _read_when_inside(base / "linked" / "Größe one.yaml", base) == "v: inside\n"
+
+
 def _swap_for_symlink(directory, target):
     """Move `directory` aside and put a symlink to `target` in its place."""
     directory.rename(directory.with_name(directory.name + ".old"))

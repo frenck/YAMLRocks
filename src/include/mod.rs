@@ -27,6 +27,24 @@ mod real_path;
 
 use confined_read::{read_inside, ReadError};
 
+/// The text of the file at `path` when the file that opens there is inside the
+/// directory `base`, and `None` when it is outside.
+///
+/// A load refuses most outside paths before it opens anything, so only a swap
+/// at the right moment reaches the check of the opened file. This gives the
+/// tests a way to reach it on every platform, through a private hook.
+pub fn read_when_inside(path: &Path, base: &Path) -> io::Result<Option<String>> {
+    let Some(base) = canonical_boundary(base) else {
+        return Ok(None);
+    };
+
+    match read_inside(path, &base) {
+        Ok(content) => Ok(Some(content)),
+        Err(ReadError::Outside) => Ok(None),
+        Err(ReadError::Io(error)) => Err(error),
+    }
+}
+
 /// The `file_id` of the root document: the first file a load registers.
 pub const ROOT_FILE_ID: u32 = 0;
 

@@ -1681,6 +1681,7 @@ impl Splicer<'_> {
         // last entry holds come first, further in. Then its own, and then
         // the comments above the next entry.
         let mut lines = comment_lines_below(source, end);
+        let mut own_start = end;
         if !place_is_root(place) {
             if let Some(inner) = last_block_entry(node) {
                 // Where an edit left that block is not known.
@@ -1692,7 +1693,9 @@ impl Splicer<'_> {
                     .iter()
                     .take_while(|(line, _)| blanks_at(source, line.start) >= inner_column)
                     .count();
-                lines.drain(..deeper);
+                if let Some((last_deeper, _)) = lines.drain(..deeper).next_back() {
+                    own_start = last_deeper.end;
+                }
             }
             lines.truncate(loaded.foot.len());
         }
@@ -1705,7 +1708,7 @@ impl Splicer<'_> {
         {
             return None;
         }
-        let below_end = lines.last().map_or(end, |(last, _)| last.end);
+        let below_end = lines.last().map_or(own_start, |(last, _)| last.end);
         let mut below_end = below_end + blank_lines_at(source, below_end);
         // So are the blanks a file ends in, with no line break after them.
         if source[below_end..].trim_matches([' ', '\t']).is_empty() {
@@ -1743,7 +1746,7 @@ impl Splicer<'_> {
             .collect();
         let written = match (lines.first(), lines.last()) {
             (Some((first, _)), Some((last, _))) => first.start..last.end,
-            _ => end..end,
+            _ => own_start..own_start,
         };
         self.copy_up_to(written.start)?;
 

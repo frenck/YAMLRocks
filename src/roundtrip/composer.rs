@@ -1038,12 +1038,70 @@ fn claim_foot_comments(
             return;
         }
 
-        foot_target(previous, comment.span.column)
+        // A list at the column of its key (`a:` above `- 1`) is rebuilt
+        // there, where a comment reads as one above the next entry. So that
+        // is what a comment below such a list stays.
+        let target = foot_target(previous, comment.span.column);
+        if target.span.column <= entry_column {
+            return;
+        }
+
+        target
             .foot_comments_mut()
             .push(FootComment::below(comment.text.as_str()));
         state.bump(comment.span.line);
         state.cursor += 1;
     }
+}
+
+/// The line the mapping entry of `key` starts on, its entries at `column`.
+/// That is the line of the key, or the line of its `?` when the key stands
+/// below that, with only blank and comment lines in between:
+///
+/// ```yaml
+/// ?
+///   # inside the entry, so no comment of what is above it
+///   key
+/// : value
+/// ```
+fn entry_line(key: &YamlNode, column: u32, input: &str) -> u32 {
+    let key_line = key.span.line;
+    if !key.explicit_key {
+        return key_line;
+    }
+
+    let mut line = key_line;
+    let mut line_start = input[..key.span.offset]
+        .rfind(['\n', '\r'])
+        .map_or(0, |at| at + 1);
+    // The `?` is on the key's own line.
+    if input[line_start..key.span.offset].contains('?') {
+        return key_line;
+    }
+
+    while line_start > 0 && line > 0 {
+        let above = &input[..line_start];
+        let above = above
+            .strip_suffix("\r\n")
+            .or_else(|| above.strip_suffix(['\n', '\r']))
+            .unwrap_or(above);
+        line_start = above.rfind(['\n', '\r']).map_or(0, |at| at + 1);
+        line -= 1;
+
+        let text = &above[line_start..];
+        let content = text.trim_start_matches(' ');
+        let indentation = text.len() - content.len();
+        if let Some(rest) = content.strip_prefix('?') {
+            let is_indicator = rest.is_empty() || rest.starts_with([' ', '\t']);
+            if is_indicator && indentation == column as usize {
+                return line;
+            }
+        }
+        if !(content.trim().is_empty() || content.starts_with('#')) {
+            break;
+        }
+    }
+    key_line
 }
 
 /// Whether only spaces stand in front of `comment` on its line. A tab there
@@ -1368,7 +1426,7 @@ fn visit_for_comments_inner(
             for index in 0..pairs.len() {
                 if style == NodeStyle::Block && index > 0 {
                     let (before, rest) = pairs.split_at_mut(index);
-                    let entry = (rest[0].0.span.line, column);
+                    let entry = (entry_line(&rest[0].0, column, context.input), column);
                     claim_foot_comments(&mut before[index - 1].1, entry, context, state);
                 }
 

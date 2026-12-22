@@ -1331,3 +1331,38 @@ def test_a_delete_keeps_an_indented_comment_with_the_entry_below_it(
     output = reemit.emit_both_ways(doc)
     assert output == expected
     assert yamlrocks.loads(output, option=RT).node[owner].comment_before == "note"
+
+
+def test_a_comment_below_a_list_at_its_keys_column_stays_with_the_next_entry() -> None:
+    """A list written at its key's column does not take the comment below it."""
+    doc = yamlrocks.loads(b"a:\n- 1\n  # note\nb: 2\n", option=RT)
+    assert doc.node["a"].comment_after is None
+    assert doc.node["b"].comment_before == "note"
+
+    rebuilt = yamlrocks.loads(reemit.emit_from_tree(doc), option=RT)
+    assert rebuilt.node["b"].comment_before == "note"
+
+
+def test_a_comment_below_a_question_mark_is_inside_that_entry() -> None:
+    """A comment between a `?` and its key does not end the block above them."""
+    doc = yamlrocks.loads(b"a:\n  b: 1\n?\n  # note\n  c\n: 2\n", option=RT)
+    assert doc.node["a"].comment_after is None
+
+    del doc["a"]
+    assert b"# note" in doc.to_yaml()
+
+
+def test_a_comment_above_a_question_mark_ends_the_block_above_it() -> None:
+    """A comment indented into a block still ends it in front of a `?` entry."""
+    doc = yamlrocks.loads(b"a:\n  b: 1\n  # foot\n?\n  c\n: 2\n", option=RT)
+    assert doc.node["a"].comment_after == "foot"
+
+
+def test_a_new_comment_that_ends_a_block_goes_below_the_one_further_in() -> None:
+    """A block given a closing comment keeps the one that ends its last entry above it."""
+    doc = yamlrocks.loads(b"a:\n  b:\n    x: 1\n    # inner\nz: 2\n", option=RT)
+    doc.node["a"].comment_after = "outer"
+
+    output = reemit.emit_both_ways(doc)
+    assert output == b"a:\n  b:\n    x: 1\n    # inner\n  # outer\nz: 2\n"
+    assert yamlrocks.loads(output, option=RT).node["a"]["b"].comment_after == "inner"

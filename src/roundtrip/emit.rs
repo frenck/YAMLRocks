@@ -2088,8 +2088,15 @@ impl RoundTripEmitter {
         self.buf.extend_from_slice(source.tag.as_bytes());
         self.buf.push(b' ');
         // The target is always the argument as a source wrote it, in the
-        // style it was written in, so a YAML 1.1 line break in it stays raw.
-        self.emit_scalar(&source.target, source.target_style, false, true);
+        // style it was written in. Plain and in single quotes there are no
+        // escapes, so a YAML 1.1 line break in it was written raw and stays
+        // raw. In double quotes the source may have escaped it, which the
+        // directive does not record, so there it is escaped.
+        let wrote_breaks_raw = matches!(
+            source.target_style,
+            ScalarStyle::Plain | ScalarStyle::SingleQuoted
+        );
+        self.emit_scalar(&source.target, source.target_style, false, wrote_breaks_raw);
     }
 
     fn write_indent(&mut self, indent: usize) {

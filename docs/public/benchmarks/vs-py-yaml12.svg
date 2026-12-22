@@ -6,11 +6,11 @@
   <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
    <cc:Work>
     <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-07-06T11:56:45.604901</dc:date>
+    <dc:date>2026-12-22T07:42:29.329885</dc:date>
     <dc:format>image/svg+xml</dc:format>
     <dc:creator>
      <cc:Agent>
-      <dc:title>Matplotlib v3.11.0, https://matplotlib.org/</dc:title>
+      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
      </cc:Agent>
     </dc:creator>
    </cc:Work>
@@ -59,14 +59,14 @@ L 548.938125 202.941969
    </g>
    <g id="patch_4">
     <path d="M 91.378125 38.889969
-L 195.736698 38.889969
-L 195.736698 70.14506
+L 192.989904 38.889969
+L 192.989904 70.14506
 L 91.378125 70.14506
 z
-" clip-path="url(#p89eafe20a3)" style="fill: #24fefd"/>
+" clip-path="url(#pac5170c174)" style="fill: #24fefd"/>
    </g>
    <g id="text_3">
-    <text style="font-weight: 700; font-size: 8.5px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #24fefd" x="198.62655" y="56.725854" transform="rotate(-0 198.62655 56.725854)">2.3x faster · 1.7 ms</text>
+    <text style="font-weight: 700; font-size: 8.5px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #24fefd" x="195.879756" y="56.725854" transform="rotate(-0 195.879756 56.725854)">2.4x faster · 1.6 ms</text>
    </g>
    <g id="patch_5">
     <path d="M 91.378125 75.233098
@@ -74,32 +74,32 @@ L 332.199178 75.233098
 L 332.199178 106.48819
 L 91.378125 106.48819
 z
-" clip-path="url(#p89eafe20a3)" style="fill: #5b626d"/>
+" clip-path="url(#pac5170c174)" style="fill: #5b626d"/>
    </g>
    <g id="text_4">
-    <text style="font-size: 8px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #9aa3ad" x="335.08903" y="92.938769" transform="rotate(-0 335.08903 92.938769)">4.0 ms</text>
+    <text style="font-size: 8px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #9aa3ad" x="335.08903" y="92.938769" transform="rotate(-0 335.08903 92.938769)">3.7 ms</text>
    </g>
    <g id="patch_6">
     <path d="M 91.378125 127.531748
-L 151.864142 127.531748
-L 151.864142 158.786839
+L 137.303033 127.531748
+L 137.303033 158.786839
 L 91.378125 158.786839
 z
-" clip-path="url(#p89eafe20a3)" style="fill: #24fefd"/>
+" clip-path="url(#pac5170c174)" style="fill: #24fefd"/>
    </g>
    <g id="text_5">
-    <text style="font-weight: 700; font-size: 8.5px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #24fefd" x="154.753994" y="145.367633" transform="rotate(-0 154.753994 145.367633)">1.3x faster · 1.0 ms</text>
+    <text style="font-weight: 700; font-size: 8.5px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #24fefd" x="140.192886" y="145.367633" transform="rotate(-0 140.192886 145.367633)">3.3x faster · 708 µs</text>
    </g>
    <g id="patch_7">
     <path d="M 91.378125 163.874877
-L 172.74679 163.874877
-L 172.74679 195.129969
+L 241.827661 163.874877
+L 241.827661 195.129969
 L 91.378125 195.129969
 z
-" clip-path="url(#p89eafe20a3)" style="fill: #5b626d"/>
+" clip-path="url(#pac5170c174)" style="fill: #5b626d"/>
    </g>
    <g id="text_6">
-    <text style="font-size: 8px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #9aa3ad" x="175.636643" y="181.580548" transform="rotate(-0 175.636643 181.580548)">1.4 ms</text>
+    <text style="font-size: 8px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #9aa3ad" x="244.717514" y="181.580548" transform="rotate(-0 244.717514 181.580548)">2.3 ms</text>
    </g>
    <g id="text_7">
     <text style="font-weight: 700; font-size: 13px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #e6edf3" x="91.378125" y="17.077969" transform="rotate(-0 91.378125 17.077969)">YAMLRocks vs py-yaml12</text>
@@ -125,13 +125,13 @@ z
 " style="fill: #5b626d; stroke: #5b626d; stroke-linejoin: miter"/>
     </g>
     <g id="text_9">
-     <text style="font-size: 9px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #e6edf3" x="342.681328" y="238.504243" transform="rotate(-0 342.681328 238.504243)">py-yaml12 0.1.0</text>
+     <text style="font-size: 9px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #e6edf3" x="342.681328" y="238.504243" transform="rotate(-0 342.681328 238.504243)">py-yaml12 0.2.1</text>
     </g>
    </g>
   </g>
  </g>
  <defs>
-  <clipPath id="p89eafe20a3">
+  <clipPath id="pac5170c174">
    <rect x="91.378125" y="31.077969" width="457.56" height="171.864"/>
   </clipPath>
  </defs>

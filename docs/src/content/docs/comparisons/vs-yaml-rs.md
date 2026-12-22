@@ -3,13 +3,16 @@ title: YAMLRocks vs yaml-rs
 description: A detailed comparison of YAMLRocks and yaml-rs, with benchmarks and the capabilities that set them apart.
 ---
 
-[yaml-rs](https://pypi.org/project/yaml-rs/) is a young Rust-backed YAML 1.2
-parser that markets itself as the fastest in the ecosystem. It is genuinely fast,
-and the closest competitor to YAMLRocks on raw throughput. But it is only a
-parser: text in, Python values out. YAMLRocks is the whole toolkit real
+[yaml-rs](https://pypi.org/project/yaml-rs/) is a Rust-backed YAML 1.2 parser
+that describes itself as the fastest in the ecosystem. It is fast: of the
+libraries measured here, it comes closest to YAMLRocks on raw throughput. But it
+is only a parser: text in, Python values out. YAMLRocks is the whole toolkit real
 configuration work needs, comment-preserving round-trip, native includes, schema
 validation, source locations, rigorously verified correctness, and it is faster
 on top.
+
+The yaml-rs [repository](https://github.com/lava-sh/yaml-rs) has been archived by
+its maintainers. The numbers on this page are for yaml-rs 0.1.6.
 
 ## Feature comparison
 
@@ -26,7 +29,7 @@ on top.
 | Merge keys (`<<`)             |             No              |            Yes             |
 | Timestamp resolution          | On by default, incl. quoted | Opt-in, plain scalars only |
 | Implementation                |     Rust (saphyr fork)      | Rust (own scanner/emitter) |
-| Speed (parse / dump)          |          baseline           |    ~1.2x / ~1.3x faster    |
+| Speed (parse / dump)          |          baseline           |    ~1.3x / ~1.7x faster    |
 | Maturity                      |    0.1.x, public domain     |    Battle-tested corpus    |
 
 ## A parser, or a toolkit
@@ -57,22 +60,33 @@ See [round-trip editing](/guides/round-trip/), [includes](/guides/includes/),
 ## Speed
 
 Both are Rust extensions, so this is Rust vs Rust, not Rust vs Python. yaml-rs is
-the nearest rival on the field, and YAMLRocks is still ahead on both directions.
+the closest of the measured libraries, and YAMLRocks is ahead on both directions.
 
 ![YAMLRocks vs yaml-rs on reading and writing: YAMLRocks is faster on both loads and dumps.](/benchmarks/vs-yaml-rs.svg)
 
 | Operation | yaml-rs | YAMLRocks | YAMLRocks is |
 | --------- | ------: | --------: | -----------: |
-| Reading   | ~2.1 ms |   ~1.7 ms | ~1.2x faster |
-| Writing   | ~1.3 ms |   ~1.0 ms | ~1.3x faster |
+| Reading   | ~2.1 ms |   ~1.6 ms | ~1.3x faster |
+| Writing   | ~1.2 ms |   ~0.7 ms | ~1.7x faster |
+
+On real files the reading gap is smaller. Over the 22,713 files of the
+[real-world corpus](/verification/real-world-corpus/) that both libraries load,
+YAMLRocks is 1.27x faster in total (1.23x if you leave out the `bytes` to `str`
+decode yaml-rs needs, since it only accepts text). File by file, in a sample of
+3,000 of those files, the median gap is 1.07x, and yaml-rs is the faster of the
+two on about 14% of the files. These corpus figures are from a
+[separate run](/guides/performance/#measurements-outside-the-harness);
+`bench/compare.py` does not reproduce them.
 
 The gap is smaller than against a pure-Python library, as you would expect from
 two native implementations. Speed is real, but it is not the reason to choose
 between them, the capabilities above and the correctness below are.
 
 :::note[Reproduce it]
-Wall-clock times from one machine and payload set, not a fixed law. Run
-`python bench/compare.py` to measure both on your own hardware.
+Wall-clock times from one machine and payload set, not a fixed law. The table and the
+chart are from the same run in December 2026, with yaml-rs 0.1.6. See
+[how these numbers were measured](/guides/performance/#how-these-numbers-were-measured),
+and run `python bench/compare.py` to measure both on your own hardware.
 :::
 
 ## Correctness, verified rather than assumed
@@ -117,8 +131,8 @@ against the whole suite" is a real difference, not a slogan.
 
 yaml-rs is a small, fast, public-domain (Unlicense) parser. If all you need is to
 turn a trusted YAML 1.2 file into Python data as quickly as possible, and never
-write YAML back out, it does that one job well. It is early software (0.1.x) with
-a deliberately thin surface.
+write YAML back out, it does that one job well. It is 0.1.x software with a
+deliberately thin surface.
 
 ## When to choose YAMLRocks
 

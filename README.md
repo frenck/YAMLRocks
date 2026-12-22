@@ -33,22 +33,33 @@ The Python YAML ecosystem has long forced a trade-off. YAMLRocks refuses it:
 | **YAMLRocks** |    ✓ (Rust)     |      ✓       |           ✓           |        ✓        |
 
 It is also fast. Release-build benchmarks (`python bench/bench.py`) show how
-many times faster YAMLRocks is:
+many times faster YAMLRocks is on its four headline payloads (small, medium,
+large, and deep):
 
-| Operation                                    | vs PyYAML (C loader) |   vs ruamel.yaml |
-| -------------------------------------------- | -------------------: | ---------------: |
-| Parse (`loads`)                              |        ~6-10x faster | ~105-141x faster |
-| Serialize (`dumps`)                          |       ~17-19x faster | ~160-208x faster |
-| Split config (`!include`, hundreds of files) |          ~17x faster |              n/a |
+| Operation                                    | vs PyYAML (C loader) | vs ruamel.yaml (pure Python) | vs ruamel.yaml (C extension) |
+| -------------------------------------------- | -------------------: | ---------------------------: | ---------------------------: |
+| Parse (`loads`)                              |        ~7-12x faster |             ~108-156x faster |               ~18-32x faster |
+| Serialize (`dumps`)                          |       ~24-27x faster |             ~259-287x faster |               ~74-86x faster |
+| Split config (`!include`, hundreds of files) |           ~3x faster |                          n/a |                          n/a |
+
+The `!include` row compares against a PyYAML `!include` constructor built on the
+C loader (`CSafeLoader`). The same constructor on the pure-Python `SafeLoader` is
+about 19x slower than YAMLRocks. Both ruamel.yaml columns are its `safe` mode:
+with `pure=True`, and on its C extension (`ruamel.yaml.clib`). The gap to PyYAML
+is narrower on some shapes: literal block scalars are the low point, at about
+4.4x for loads and 10x for dumps.
 
 Across the wider field of Python YAML libraries, on both reading and writing:
 
-![Parsing throughput across Python YAML libraries: YAMLRocks is the fastest, ahead of yaml-rs, fast-yaml, py-yaml12, ryaml, PyYAML's C loader, and far ahead of the pure-Python libraries.](docs/public/benchmarks/load.svg)
+![Parsing throughput across Python YAML libraries: YAMLRocks is the fastest, ahead of the other Rust-backed libraries (yaml-rs, ryaml, fast-yaml, py-yaml12), PyYAML's C loader, and far ahead of the pure-Python libraries.](docs/public/benchmarks/load.svg)
 
-![Serializing throughput across Python YAML libraries: YAMLRocks is the fastest, ahead of yaml-rs, fast-yaml, py-yaml12, ryaml, PyYAML's C dumper, and the pure-Python libraries.](docs/public/benchmarks/dump.svg)
+![Serializing throughput across Python YAML libraries: YAMLRocks is the fastest, ahead of the other Rust-backed libraries (yaml-rs, ryaml, fast-yaml, py-yaml12), yamlium, PyYAML's C dumper, and the pure-Python libraries.](docs/public/benchmarks/dump.svg)
 
 See the [comparisons][comparisons] for head-to-head benchmarks and feature
-tables against each library. Numbers are machine-dependent; reproduce them with
+tables against each library, and the [performance guide][performance] for the
+machine, versions, and method behind every number. The tables and charts are
+from December 2026, and the charts print the library versions. Numbers are
+machine-dependent; reproduce them with `python bench/bench.py` and
 `python bench/compare.py`.
 
 It is safe against the common YAML attack classes, free-threaded (nogil) ready,
@@ -310,5 +321,6 @@ SOFTWARE.
 [scorecard]: https://scorecard.dev/viewer/?uri=github.com/frenck/YAMLRocks
 [semver]: http://semver.org/spec/v2.0.0.html
 [comparisons]: https://yaml.rocks/comparisons/
+[performance]: https://yaml.rocks/guides/performance/
 [stability-roadmap]: https://yaml.rocks/stability-roadmap/
 [uv]: https://docs.astral.sh/uv/

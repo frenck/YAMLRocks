@@ -42,9 +42,11 @@ feedback. See [stability and roadmap](/stability-roadmap/) for the 1.0 contract.
 
 <CardGrid>
   <Card title="Fast" icon="rocket">
-    Parsing runs about 6 to 10 times faster than PyYAML's C loader, and dumping
-    about 17 to 19 times faster. Native `!include` resolution over hundreds of
-    files is roughly 17 times faster than a PyYAML constructor.
+    On the benchmark payloads, parsing runs about 7 to 12 times faster than
+    PyYAML's C loader, and dumping about 24 to 27 times faster. Native
+    `!include` resolution over hundreds of files is about 3 times faster than a
+    PyYAML constructor on the C loader, and about 19 times faster than the same
+    constructor on the pure-Python loader.
   </Card>
   <Card title="Correct" icon="approve-check">
     A custom YAML 1.2 scanner and parser that passes the complete official YAML
@@ -154,7 +156,8 @@ behind. Release-build benchmarks, showing how many times faster YAMLRocks is:
     <tr>
       <th>Operation</th>
       <th>vs PyYAML (C)</th>
-      <th>vs ruamel.yaml</th>
+      <th>vs ruamel.yaml (pure Python)</th>
+      <th>vs ruamel.yaml (C extension)</th>
     </tr>
   </thead>
   <tbody>
@@ -162,28 +165,39 @@ behind. Release-build benchmarks, showing how many times faster YAMLRocks is:
       <td>
         Parse (<code>loads</code>)
       </td>
-      <td>~6-10x faster</td>
-      <td>~105-141x faster</td>
+      <td>~7-12x faster</td>
+      <td>~108-156x faster</td>
+      <td>~18-32x faster</td>
     </tr>
     <tr>
       <td>
         Serialize (<code>dumps</code>)
       </td>
-      <td>~17-19x faster</td>
-      <td>~160-208x faster</td>
+      <td>~24-27x faster</td>
+      <td>~259-287x faster</td>
+      <td>~74-86x faster</td>
     </tr>
     <tr>
       <td>
         Split config (<code>!include</code>)
       </td>
-      <td>~17x faster</td>
+      <td>~3x faster</td>
+      <td>n/a</td>
       <td>n/a</td>
     </tr>
   </tbody>
 </table>
 
+The ranges cover the four headline payloads (small, medium, large, and deep);
+the [performance guide](/guides/performance/#on-real-files-and-harder-shapes)
+shows the shapes where the gap is narrower. Both ruamel.yaml columns are its
+`safe` mode: with `pure=True`, and on its C extension. The `!include` row is measured against a PyYAML `!include` constructor on the C
+loader (`CSafeLoader`). On the pure-Python `SafeLoader`, the same constructor is
+about 19x slower than YAMLRocks.
+
 See the full [comparisons](/comparisons/) and
-[performance guide](/guides/performance/). Planning a migration? Start with the
+[performance guide](/guides/performance/), which also states the machine,
+versions, and method. Planning a migration? Start with the
 [migration compatibility](/getting-started/compatibility/) matrix.
 
 ## Real-world verification

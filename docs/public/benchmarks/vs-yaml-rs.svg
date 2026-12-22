@@ -6,11 +6,11 @@
   <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
    <cc:Work>
     <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
-    <dc:date>2026-07-06T11:56:45.504241</dc:date>
+    <dc:date>2026-12-22T07:42:29.239444</dc:date>
     <dc:format>image/svg+xml</dc:format>
     <dc:creator>
      <cc:Agent>
-      <dc:title>Matplotlib v3.11.0, https://matplotlib.org/</dc:title>
+      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
      </cc:Agent>
     </dc:creator>
    </cc:Work>
@@ -59,14 +59,14 @@ L 548.938125 202.941969
    </g>
    <g id="patch_4">
     <path d="M 91.378125 38.889969
-L 293.952994 38.889969
-L 293.952994 70.14506
+L 275.134803 38.889969
+L 275.134803 70.14506
 L 91.378125 70.14506
 z
-" clip-path="url(#pd0b157ccd4)" style="fill: #24fefd"/>
+" clip-path="url(#pdf0ca41863)" style="fill: #24fefd"/>
    </g>
    <g id="text_3">
-    <text style="font-weight: 700; font-size: 8.5px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #24fefd" x="296.842846" y="56.725854" transform="rotate(-0 296.842846 56.725854)">1.2x faster · 1.7 ms</text>
+    <text style="font-weight: 700; font-size: 8.5px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #24fefd" x="278.024656" y="56.725854" transform="rotate(-0 278.024656 56.725854)">1.3x faster · 1.6 ms</text>
    </g>
    <g id="patch_5">
     <path d="M 91.378125 75.233098
@@ -74,32 +74,32 @@ L 332.199178 75.233098
 L 332.199178 106.48819
 L 91.378125 106.48819
 z
-" clip-path="url(#pd0b157ccd4)" style="fill: #5b626d"/>
+" clip-path="url(#pdf0ca41863)" style="fill: #5b626d"/>
    </g>
    <g id="text_4">
     <text style="font-size: 8px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #9aa3ad" x="335.08903" y="92.938769" transform="rotate(-0 335.08903 92.938769)">2.1 ms</text>
    </g>
    <g id="patch_6">
     <path d="M 91.378125 127.531748
-L 208.790107 127.531748
-L 208.790107 158.786839
+L 174.429605 127.531748
+L 174.429605 158.786839
 L 91.378125 158.786839
 z
-" clip-path="url(#pd0b157ccd4)" style="fill: #24fefd"/>
+" clip-path="url(#pdf0ca41863)" style="fill: #24fefd"/>
    </g>
    <g id="text_5">
-    <text style="font-weight: 700; font-size: 8.5px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #24fefd" x="211.67996" y="145.367633" transform="rotate(-0 211.67996 145.367633)">1.3x faster · 1.0 ms</text>
+    <text style="font-weight: 700; font-size: 8.5px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #24fefd" x="177.319457" y="145.367633" transform="rotate(-0 177.319457 145.367633)">1.7x faster · 708 µs</text>
    </g>
    <g id="patch_7">
     <path d="M 91.378125 163.874877
-L 239.108121 163.874877
-L 239.108121 195.129969
+L 231.966054 163.874877
+L 231.966054 195.129969
 L 91.378125 195.129969
 z
-" clip-path="url(#pd0b157ccd4)" style="fill: #5b626d"/>
+" clip-path="url(#pdf0ca41863)" style="fill: #5b626d"/>
    </g>
    <g id="text_6">
-    <text style="font-size: 8px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #9aa3ad" x="241.997973" y="181.580548" transform="rotate(-0 241.997973 181.580548)">1.3 ms</text>
+    <text style="font-size: 8px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #9aa3ad" x="234.855906" y="181.580548" transform="rotate(-0 234.855906 181.580548)">1.2 ms</text>
    </g>
    <g id="text_7">
     <text style="font-weight: 700; font-size: 13px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #e6edf3" x="91.378125" y="17.077969" transform="rotate(-0 91.378125 17.077969)">YAMLRocks vs yaml-rs</text>
@@ -125,13 +125,13 @@ z
 " style="fill: #5b626d; stroke: #5b626d; stroke-linejoin: miter"/>
     </g>
     <g id="text_9">
-     <text style="font-size: 9px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #e6edf3" x="349.576172" y="238.504243" transform="rotate(-0 349.576172 238.504243)">yaml-rs 0.1.4</text>
+     <text style="font-size: 9px; font-family: 'Inter', 'Inter Variable', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #e6edf3" x="349.576172" y="238.504243" transform="rotate(-0 349.576172 238.504243)">yaml-rs 0.1.6</text>
     </g>
    </g>
   </g>
  </g>
  <defs>
-  <clipPath id="pd0b157ccd4">
+  <clipPath id="pdf0ca41863">
    <rect x="91.378125" y="31.077969" width="457.56" height="171.864"/>
   </clipPath>
  </defs>

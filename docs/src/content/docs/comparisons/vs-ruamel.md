@@ -5,67 +5,79 @@ description: A detailed comparison of YAMLRocks and ruamel.yaml, with benchmarks
 
 [ruamel.yaml](https://yaml.dev/doc/ruamel.yaml/) is the reference for
 comment-preserving, round-trip YAML in Python. It is excellent and
-feature-rich, but it is pure Python and therefore slow. YAMLRocks offers the same
-round-trip fidelity, backed by Rust, at one to two orders of magnitude more
-throughput, and adds native includes and schema validation. YAMLRocks now scripts
-comments per node too (inline and leading); ruamel still wins on the most
-exhaustive comment surgery, covered honestly below.
+feature-rich, but it is written in Python, and its round-trip mode always runs
+as pure Python (an optional C extension speeds up only its `safe` mode).
+YAMLRocks offers the same round-trip fidelity, backed by Rust, at one to two
+orders of magnitude more throughput, and adds native includes and schema
+validation. YAMLRocks now scripts comments per node too (inline and leading);
+ruamel still wins on the most exhaustive comment surgery, covered honestly
+below.
 
 ## Feature comparison
 
-| Feature                        |       ruamel.yaml       |            YAMLRocks            |
-| ------------------------------ | :---------------------: | :-----------------------------: |
-| YAML 1.2                       |           Yes           |               Yes               |
-| Comment preservation           |           Yes           |               Yes               |
-| Round-trip (unmodified)        |          Close          |          Byte-for-byte          |
-| Anchors/aliases preserved      |           Yes           |               Yes               |
-| Merge keys (`<<`)              |           Yes           |               Yes               |
-| Implementation                 |       Pure Python       |         Rust extension          |
-| Speed (parse)                  |        baseline         |        ~105-141x faster         |
-| Speed (dump)                   |        baseline         |        ~160-208x faster         |
-| Native `!include` + write-back |           No            |               Yes               |
-| Source line/column             |         partial         |      Yes (annotated mode)       |
-| JSON Schema validation         |           No            |               Yes               |
-| Save only changed files        |           No            |               Yes               |
-| Per-node comment editing API   | Yes (`.ca`, exhaustive) | Yes (inline, leading, trailing) |
-| Output type                    |   `str` (to a stream)   |             `bytes`             |
+| Feature                        |          ruamel.yaml           |            YAMLRocks            |
+| ------------------------------ | :----------------------------: | :-----------------------------: |
+| YAML 1.2                       |              Yes               |               Yes               |
+| Comment preservation           |              Yes               |               Yes               |
+| Round-trip (unmodified)        |             Close              |          Byte-for-byte          |
+| Anchors/aliases preserved      |              Yes               |               Yes               |
+| Merge keys (`<<`)              |              Yes               |               Yes               |
+| Implementation                 | Python (optional C for `safe`) |         Rust extension          |
+| Speed (parse, pure / C ext)    |            baseline            |   ~108-156x / ~18-32x faster    |
+| Speed (dump, pure / C ext)     |            baseline            |   ~259-287x / ~74-86x faster    |
+| Native `!include` + write-back |               No               |               Yes               |
+| Source line/column             |            partial             |      Yes (annotated mode)       |
+| JSON Schema validation         |               No               |               Yes               |
+| Save only changed files        |               No               |               Yes               |
+| Per-node comment editing API   |    Yes (`.ca`, exhaustive)     | Yes (inline, leading, trailing) |
+| Output type                    |      `str` (to a stream)       |             `bytes`             |
 
 ## Speed: Rust vs pure Python
 
-![YAMLRocks vs ruamel.yaml on reading and writing: YAMLRocks is one to two orders of magnitude faster on both.](/benchmarks/vs-ruamel.svg)
+![YAMLRocks vs pure-Python ruamel.yaml on reading and writing: YAMLRocks is more than a hundred times faster on both.](/benchmarks/vs-ruamel.svg)
 
-ruamel.yaml is implemented entirely in Python, which makes it flexible but slow.
-YAMLRocks does the same work in Rust and materializes results across the PyO3
-boundary, so the same parse or dump is one to two orders of magnitude faster.
+ruamel.yaml is implemented in Python, which makes it flexible but slow. Its
+`safe` mode can use an optional C extension (`ruamel.yaml.clib`) when it is
+installed; its round-trip mode always runs in pure Python. YAMLRocks does the
+same work in Rust and materializes results across the PyO3 boundary, so the same
+parse or dump is one to two orders of magnitude faster. The chart shows
+pure-Python ruamel.yaml.
 
 Indicative figures from `python bench/bench.py` (release build), showing how many
-times **faster YAMLRocks is** than ruamel.yaml in `safe` mode.
+times **faster YAMLRocks is** than ruamel.yaml in `safe` mode, both pure Python
+(`pure=True`) and on its C extension (`ruamel.yaml.clib`). The
+[performance guide](/guides/performance/#how-these-numbers-were-measured) has the
+machine, versions, and method.
 
 **Parsing (`loads`)**
 
-| Payload           | YAMLRocks is |
-| ----------------- | -----------: |
-| small             | ~105x faster |
-| medium            | ~124x faster |
-| large (500 items) | ~141x faster |
-| deep              | ~105x faster |
+| Payload           | vs pure Python | vs C extension |
+| ----------------- | -------------: | -------------: |
+| small             |   ~109x faster |    ~31x faster |
+| medium            |   ~132x faster |    ~25x faster |
+| large (500 items) |   ~156x faster |    ~32x faster |
+| deep              |   ~108x faster |    ~18x faster |
 
 **Serializing (`dumps`)**
 
-| Payload | YAMLRocks is |
-| ------- | -----------: |
-| small   | ~208x faster |
-| medium  | ~201x faster |
-| large   | ~199x faster |
-| deep    | ~163x faster |
+| Payload | vs pure Python | vs C extension |
+| ------- | -------------: | -------------: |
+| small   |   ~259x faster |    ~86x faster |
+| medium  |   ~287x faster |    ~82x faster |
+| large   |   ~278x faster |    ~85x faster |
+| deep    |   ~263x faster |    ~74x faster |
 
-ruamel's round-trip mode is heavier still. YAMLRocks's round-trip path stays far
-faster while preserving comments, anchors, and formatting, with byte-for-byte
-output for unmodified documents.
+ruamel's round-trip mode is heavier still. Against it, YAMLRocks's round-trip
+path loads ~112-133x faster across the benchmark payloads, while preserving comments,
+anchors, and formatting, with byte-for-byte output for unmodified documents.
 
 :::note[These are ratios]
 The numbers above are speed ratios, not wall-clock times. They depend on payload
-shape and hardware. Reproduce them with `python bench/bench.py`.
+shape and hardware. Reproduce them with `python bench/bench.py`. The round-trip
+figure is the exception: `bench.py` does not measure round-trip mode. It came
+from a [separate run](/guides/performance/#measurements-outside-the-harness). The tables and
+the chart are from December 2026, with ruamel.yaml 0.19.1. The chart comes from
+`python bench/compare.py`, which times the whole payload set in one call.
 :::
 
 ## Byte-for-byte round-trip

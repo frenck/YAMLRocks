@@ -14,8 +14,8 @@ operation, safe by default, and far more capable.
 | Feature                       |      PyYAML       |            YAMLRocks             |
 | ----------------------------- | :---------------: | :------------------------------: |
 | YAML 1.2                      |   No (1.1 only)   |   Yes (1.2 default, 1.1 mode)    |
-| Speed (parse)                 |     C loader      | ~6-10x faster than the C loader  |
-| Speed (dump)                  |     C dumper      | ~17-19x faster than the C dumper |
+| Speed (parse)                 |     C loader      | ~7-12x faster than the C loader  |
+| Speed (dump)                  |     C dumper      | ~24-27x faster than the C dumper |
 | Comment preservation          |        No         |               Yes                |
 | Round-trip (byte-for-byte)    |        No         |               Yes                |
 | Anchors/aliases preserved     |        No         |               Yes                |
@@ -165,42 +165,47 @@ to be [yamllint](https://yamllint.readthedocs.io/)-clean by default.
 
 ## Performance
 
-![YAMLRocks vs PyYAML's C loader on reading and writing: YAMLRocks is about ten times faster on both.](/benchmarks/vs-pyyaml.svg)
+![YAMLRocks vs PyYAML's C loader on reading and writing: YAMLRocks is about ten times faster on loads and more than twenty times faster on dumps.](/benchmarks/vs-pyyaml.svg)
 
 Indicative figures from `python bench/bench.py` (release build), showing how many
-times **faster YAMLRocks is** than PyYAML. The C loader (`libyaml`) is the harder
+times **faster YAMLRocks is** than PyYAML. The
+[performance guide](/guides/performance/#how-these-numbers-were-measured) has the
+machine, versions, and method, and the numbers over a large real-world corpus. The C loader (`libyaml`) is the harder
 target; the pure-Python loader is what most environments fall back to.
 
 **Parsing (`loads`)**
 
 | Payload               | vs PyYAML (C) | vs PyYAML (pure) |
 | --------------------- | ------------: | ---------------: |
-| small (10 lines)      |    ~8x faster |      ~64x faster |
-| medium (k8s manifest) |    ~9x faster |      ~80x faster |
-| large (500 items)     |   ~10x faster |      ~87x faster |
-| deep (30 levels)      |    ~6x faster |      ~69x faster |
+| small (10 lines)      |    ~8x faster |      ~67x faster |
+| medium (k8s manifest) |    ~9x faster |      ~84x faster |
+| large (500 items)     |   ~12x faster |      ~95x faster |
+| deep (30 levels)      |    ~7x faster |      ~73x faster |
 
 **Serializing (`dumps`)**
 
 | Payload | vs PyYAML (C) | vs PyYAML (pure) |
 | ------- | ------------: | ---------------: |
-| small   |   ~18x faster |      ~94x faster |
-| medium  |   ~18x faster |      ~92x faster |
-| large   |   ~17x faster |      ~86x faster |
-| deep    |   ~17x faster |      ~75x faster |
+| small   |   ~25x faster |     ~121x faster |
+| medium  |   ~27x faster |     ~137x faster |
+| large   |   ~25x faster |     ~121x faster |
+| deep    |   ~24x faster |     ~120x faster |
 
 **Split configuration with `!include`** (Home Assistant style): YAMLRocks's native
-resolver versus a PyYAML `!include` constructor.
+resolver versus the same PyYAML `!include` constructor, built once on the C
+loader (`CSafeLoader`) and once on the pure-Python `SafeLoader`.
 
-| Files | YAMLRocks is |
-| ----- | -----------: |
-| 50    |  ~17x faster |
-| 200   |  ~17x faster |
-| 500   |  ~17x faster |
+| Files | vs constructor on C loader | vs constructor on pure loader |
+| ----- | -------------------------: | ----------------------------: |
+| 50    |               ~2.9x faster |                   ~19x faster |
+| 200   |               ~3.0x faster |                   ~19x faster |
+| 500   |               ~3.0x faster |                   ~19x faster |
 
 :::note[These are ratios]
 The numbers above are speed ratios, not wall-clock times. They depend on payload
-shape and hardware. Reproduce them with `python bench/bench.py`.
+shape and hardware. Reproduce them with `python bench/bench.py`. The tables and
+the chart are from December 2026, with PyYAML 6.0.5. The chart comes from
+`python bench/compare.py`, which times the whole payload set in one call.
 :::
 
 ## Migrating

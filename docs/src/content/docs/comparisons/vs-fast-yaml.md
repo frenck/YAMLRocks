@@ -24,7 +24,7 @@ and YAMLRocks is both more complete and faster.
 | Anchors/aliases resolved      |      Yes      |            Yes             |
 | Multi-document streams        |      Yes      |            Yes             |
 | Implementation                | Rust (saphyr) | Rust (own scanner/emitter) |
-| Speed (parse / dump)          |   baseline    |    ~1.7x / ~1.7x faster    |
+| Speed (parse / dump)          |   baseline    |    ~2.3x / ~2.6x faster    |
 
 ## A parser, or a toolkit
 
@@ -53,12 +53,14 @@ directions.
 
 | Operation | fast-yaml | YAMLRocks | YAMLRocks is |
 | --------- | --------: | --------: | -----------: |
-| Reading   |   ~2.9 ms |   ~1.7 ms | ~1.7x faster |
-| Writing   |   ~1.7 ms |   ~1.0 ms | ~1.7x faster |
+| Reading   |   ~3.6 ms |   ~1.6 ms | ~2.3x faster |
+| Writing   |   ~1.8 ms |   ~0.7 ms | ~2.6x faster |
 
 :::note[Reproduce it]
-Wall-clock times from one machine and payload set. Run `python bench/compare.py`
-to measure both on your own hardware.
+Wall-clock times from one machine and payload set. The table and the
+chart are from the same run in December 2026, with fast-yaml 0.8.0. See
+[how these numbers were measured](/guides/performance/#how-these-numbers-were-measured),
+and run `python bench/compare.py` to measure both on your own hardware.
 :::
 
 ## Correctness, verified rather than assumed

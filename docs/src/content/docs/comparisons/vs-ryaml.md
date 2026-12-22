@@ -5,10 +5,10 @@ description: A detailed comparison of YAMLRocks and ryaml, with benchmarks and t
 
 [ryaml](https://pypi.org/project/ryaml/) is a Rust-backed YAML reader with a
 deliberately small, `json`-module-style API. It is a fine way to turn a trusted
-file into Python data, but that is all it does, and it is alpha software. YAMLRocks
+file into Python data, but that is all it does, and it is beta software. YAMLRocks
 is the full configuration toolkit, comment-preserving round-trip, native
 includes, schema validation, source locations, and verified-correct parsing, and
-it is several times faster.
+it is faster.
 
 ## Feature comparison
 
@@ -23,8 +23,8 @@ it is several times faster.
 | Merge keys (`<<`)             |          No          |            Yes             |
 | Anchors/aliases resolved      |         Yes          |            Yes             |
 | Implementation                | Rust (libyaml-safer) | Rust (own scanner/emitter) |
-| Speed (parse / dump)          |       baseline       |    ~2.8x / ~3.4x faster    |
-| Maturity                      |     0.5.x, alpha     |    Battle-tested corpus    |
+| Speed (parse / dump)          |       baseline       |    ~1.4x / ~1.9x faster    |
+| Maturity                      |     0.6.x, beta      |    Battle-tested corpus    |
 
 ## A parser, or a toolkit
 
@@ -46,18 +46,20 @@ See [round-trip editing](/guides/round-trip/), [includes](/guides/includes/),
 
 ## Speed
 
-Both are Rust extensions, so this is Rust vs Rust. YAMLRocks is well ahead on both.
+Both are Rust extensions, so this is Rust vs Rust. YAMLRocks is ahead on both.
 
-![YAMLRocks vs ryaml on reading and writing: YAMLRocks is several times faster on both loads and dumps.](/benchmarks/vs-ryaml.svg)
+![YAMLRocks vs ryaml on reading and writing: YAMLRocks is faster on both loads and dumps.](/benchmarks/vs-ryaml.svg)
 
 | Operation |   ryaml | YAMLRocks | YAMLRocks is |
 | --------- | ------: | --------: | -----------: |
-| Reading   | ~4.7 ms |   ~1.7 ms | ~2.8x faster |
-| Writing   | ~3.4 ms |   ~1.0 ms | ~3.4x faster |
+| Reading   | ~2.2 ms |   ~1.6 ms | ~1.4x faster |
+| Writing   | ~1.4 ms |   ~0.7 ms | ~1.9x faster |
 
 :::note[Reproduce it]
-Wall-clock times from one machine and payload set. Run `python bench/compare.py`
-to measure on your own hardware.
+Wall-clock times from one machine and payload set. The table and the
+chart are from the same run in December 2026, with ryaml 0.6.0. See
+[how these numbers were measured](/guides/performance/#how-these-numbers-were-measured),
+and run `python bench/compare.py` to measure on your own hardware.
 :::
 
 ## Correctness, verified rather than assumed
@@ -81,13 +83,13 @@ proves it, so you always know which reading you get.
 
 ryaml is a small, MIT-licensed, `json`-style reader. For quickly loading trusted
 YAML 1.2 data with no writing and no merge keys, it is easy to reach for. It is
-alpha (0.5.x) with a thin surface by design.
+beta (0.6.x) with a thin surface by design.
 
 ## When to choose YAMLRocks
 
 Choose YAMLRocks when YAML is something you edit, validate, and depend on:
 round-trip with comments, includes, schema validation, and source locations, on
-a verified-correct parser that is also several times faster.
+a verified-correct parser that is also faster.
 
 ## See also
 

@@ -2745,3 +2745,23 @@ def test_loaded_scalar_moved_to_double_quotes_escapes_its_yaml_11_line_breaks():
     out = doc.to_yaml()
     assert b'"a\\Nb\\nc"' in out
     _assert_reads_back_everywhere(out, {"flow": ["a\x85b\nc"]})
+
+
+@pytest.mark.parametrize("escaped", ["\\L", "\\u2028", "\\x85"])
+def test_rebuilt_scalar_mixing_raw_and_escaped_yaml_11_line_breaks_escapes_both(
+    escaped,
+):
+    """A loaded scalar that wrote one NEL/LS/PS raw and escaped another is rebuilt with both escaped."""
+    # Written raw, the escaped one would turn into a line break for PyYAML,
+    # which read it as the character before the rebuild.
+    source = f'flow: ["a\u2028b{escaped}c", two]\n'
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
+    assert doc.to_yaml() == source.encode("utf-8")
+    value = doc.to_dict()
+
+    doc.locate(["flow", 0]).comment = "note"
+
+    out = doc.to_yaml()
+    assert "\u2028".encode() not in out
+    assert "\x85".encode() not in out
+    _assert_reads_back_everywhere(out, value)

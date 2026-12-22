@@ -2876,17 +2876,29 @@ fn is_empty_scalar(node: &YamlNode) -> bool {
 /// it does not: the scalar is then written anew, and the source no longer
 /// starts the way that style does.
 ///
-/// This is decided for the whole scalar: a double-quoted one that holds a raw
-/// LS next to an escaped `\L` writes both raw when it is rebuilt. Either way,
-/// it reads back as the same value.
+/// This is decided for the whole scalar, so it has to hold for every such
+/// character in it. A double-quoted source can write one raw and escape the
+/// next (`\L`, `\u2028`); rebuilt raw, the escaped one would become a line
+/// break to PyYAML. The value then holds more of them than the source wrote
+/// raw, and the scalar is escaped as a whole.
 fn keeps_raw_yaml_11_breaks(node: &YamlNode) -> bool {
-    let YamlNodeKind::Scalar(_, style) = &node.kind else {
+    let YamlNodeKind::Scalar(value, style) = &node.kind else {
         return false;
     };
 
     node.comments().raw.is_some_and(|raw| {
-        crate::emit_util::contains_yaml_11_line_break(raw) && written_style(raw) == *style
+        let written_raw = yaml_11_line_breaks_in(raw);
+        written_raw > 0
+            && written_raw == yaml_11_line_breaks_in(value)
+            && written_style(raw) == *style
     })
+}
+
+/// How many YAML 1.1 line breaks (NEL, LS, PS) `text` holds.
+fn yaml_11_line_breaks_in(text: &str) -> usize {
+    text.chars()
+        .filter(|&c| crate::emit_util::is_yaml_11_line_break(c))
+        .count()
 }
 
 /// The style the verbatim source `raw` of a scalar is written in, which its

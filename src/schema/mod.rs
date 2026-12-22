@@ -159,6 +159,10 @@ pub struct SchemaError {
     pub message: String,
     pub span: Span,
     pub path: String,
+    /// The schema is at fault, not the value: a `$ref` that leads nowhere or
+    /// a `pattern` that does not compile. Such a branch says nothing about
+    /// the value, so `not` and its kind may not read it as a mismatch.
+    pub schema_fault: bool,
 }
 
 /// Validate `node` against `schema`, returning all collected errors.
@@ -645,7 +649,7 @@ fn validate_node_inner<'d>(
     // shared total-follow budget, which a depth cap alone cannot bound.
     if let Some(Value::String(reference)) = get(schema, "$ref") {
         if ctx.ref_depth >= MAX_REF_DEPTH || ctx.ref_budget.get() == 0 {
-            errors.push(err(
+            errors.push(schema_fault(
                 node,
                 path,
                 "schema $ref nesting too deep (cyclic reference?)",
@@ -661,7 +665,7 @@ fn validate_node_inner<'d>(
                 };
                 validate_node(node, target, path, next, errors);
             }
-            None => errors.push(err(
+            None => errors.push(schema_fault(
                 node,
                 path,
                 &format!("unresolvable schema $ref '{reference}'"),
@@ -907,7 +911,7 @@ fn check_string(
                 path,
                 &format!("string does not match pattern /{pattern}/"),
             )),
-            Err(message) => errors.push(err(node, path, &message)),
+            Err(message) => errors.push(schema_fault(node, path, &message)),
             _ => {}
         }
     }
@@ -968,7 +972,7 @@ fn check_object<'d>(
         .collect();
     for (compiled, _) in &compiled_patterns {
         if let Err(message) = compiled {
-            errors.push(err(node, path, message));
+            errors.push(schema_fault(node, path, message));
         }
     }
     for (key, val) in pairs.iter() {
@@ -1173,11 +1177,9 @@ fn check_array<'d>(
 
     // contains: at least one element must validate against the subschema.
     if let Some(contains) = get(schema, "contains") {
-        let any = items.iter().any(|item| {
-            let mut probe = Vec::new();
-            validate_node(item, contains, path, ctx.child(), &mut probe);
-            probe.is_empty()
-        });
+        let any = items
+            .iter()
+            .any(|item| matches(item, contains, path, ctx.child(), errors));
         if !any {
             errors.push(err(
                 node,
@@ -1206,11 +1208,7 @@ fn check_combinators<'d>(
         }
     }
     if let Some(Value::Sequence(subs)) = get(schema, "anyOf") {
-        let any = subs.iter().any(|sub| {
-            let mut tmp = Vec::new();
-            validate_node(node, sub, path, ctx, &mut tmp);
-            tmp.is_empty()
-        });
+        let any = subs.iter().any(|sub| matches(node, sub, path, ctx, errors));
         if !any {
             errors.push(err(
                 node,
@@ -1222,11 +1220,7 @@ fn check_combinators<'d>(
     if let Some(Value::Sequence(subs)) = get(schema, "oneOf") {
         let count = subs
             .iter()
-            .filter(|sub| {
-                let mut tmp = Vec::new();
-                validate_node(node, sub, path, ctx, &mut tmp);
-                tmp.is_empty()
-            })
+            .filter(|sub| matches(node, sub, path, ctx, errors))
             .count();
         if count != 1 {
             errors.push(err(
@@ -1237,15 +1231,32 @@ fn check_combinators<'d>(
         }
     }
     if let Some(sub) = get(schema, "not") {
-        let mut tmp = Vec::new();
-        validate_node(node, sub, path, ctx, &mut tmp);
-        if tmp.is_empty() {
+        if matches(node, sub, path, ctx, errors) {
             errors.push(err(node, path, "value must not match the 'not' schema"));
         }
     }
 }
 
 // -- Helpers --
+
+/// Whether `node` matches `schema`, for a keyword that only asks (`anyOf`,
+/// `oneOf`, `not`, `contains`). What the node fails on stays out of `errors`.
+/// A fault in the schema itself is passed on: a broken branch is no mismatch,
+/// and read as one, `not` would turn it into a pass.
+fn matches<'d>(
+    node: &Data<'d>,
+    schema: &Value,
+    path: &str,
+    ctx: Ctx<'_, '_, 'd>,
+    errors: &mut Vec<SchemaError>,
+) -> bool {
+    let mut probe = Vec::new();
+    validate_node(node, schema, path, ctx, &mut probe);
+
+    let matched = probe.is_empty();
+    errors.extend(probe.into_iter().filter(|error| error.schema_fault));
+    matched
+}
 
 /// Resolve a value to a plain `Value` for comparison and type checks. Schema
 /// validation uses the spec schema (1.1 or 1.2); the PyYAML-compat bool variant
@@ -1438,6 +1449,15 @@ fn err(node: &Data<'_>, path: &str, message: &str) -> SchemaError {
         message: message.to_owned(),
         span: node.span(),
         path: path.to_owned(),
+        schema_fault: false,
+    }
+}
+
+/// An error for a part of the schema the validator cannot use, met at `node`.
+fn schema_fault(node: &Data<'_>, path: &str, message: &str) -> SchemaError {
+    SchemaError {
+        schema_fault: true,
+        ..err(node, path, message)
     }
 }
 

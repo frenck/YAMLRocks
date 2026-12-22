@@ -730,6 +730,39 @@ def test_schema_invalid_pattern_is_reported_not_ignored():
         )
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        {"$ref": "#/$defs/nope"},
+        {"$ref": "https://example.com/s.json"},
+        {"pattern": "(?!x)y"},
+        {"patternProperties": {"[unclosed": {}}},
+    ],
+    ids=["missing-ref", "remote-ref", "pattern", "pattern-properties"],
+)
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda fault: {"not": fault},
+        lambda fault: {"not": {"not": fault}},
+        lambda fault: {"anyOf": [fault, True]},
+        lambda fault: {"oneOf": [fault, True]},
+        lambda fault: {"contains": fault},
+        lambda fault: {"not": {"allOf": [fault]}},
+    ],
+    ids=["not", "not-not", "anyOf", "oneOf", "contains", "not-allOf"],
+)
+def test_a_fault_in_the_schema_is_not_read_as_a_mismatch(wrap, fault):
+    """A branch the validator cannot use fails the document, also under `not`."""
+    # A pattern is only compiled for a value it applies to: a string, or the
+    # keys of a mapping.
+    value = "{a: 1}" if "patternProperties" in fault else "text"
+    source = f"[{value}]" if "contains" in wrap(fault) else value
+
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match=r"\$ref|regex"):
+        yamlrocks.loads(source, schema=wrap(fault))
+
+
 def test_an_invalid_pattern_no_document_reaches_is_no_error():
     """A schema may hold a regex the engine lacks in a part the document does not touch."""
     schema = {"properties": {"other": {"pattern": "(?!x)y"}}}

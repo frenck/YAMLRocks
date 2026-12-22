@@ -380,7 +380,8 @@ Two mistakes are not caught up front: a `$ref` that does not resolve and a
 `pattern` the regex engine cannot compile. Schemas written for other validators
 often hold a remote `$ref` or a lookahead somewhere, and stay usable as long as
 your document does not reach that part. A document that does reach it fails with
-a `YAMLRocksSchemaError`, so neither lets anything through.
+a `YAMLRocksSchemaError`, also when that part sits under `not`, `anyOf`, `oneOf`
+or `contains`, so neither lets anything through.
 
 Two things follow from the draft-7 rules:
 

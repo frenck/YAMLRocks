@@ -2142,13 +2142,13 @@ except yamlrocks.YAMLRocksError as error:
 """
 
 
-def _load_in_time(base, document):
+def _load_in_time(base, document, timeout=20):
     """Load `document` against `base` in a process that may not hang; what it printed."""
     process = subprocess.run(
         [sys.executable, "-c", _LOAD_IN_TIME_SCRIPT, str(base), document],
         capture_output=True,
         text=True,
-        timeout=20,
+        timeout=timeout,
     )
     assert process.returncode == 0, process.stderr[-300:]
     return process.stdout.strip()
@@ -2260,7 +2260,10 @@ def test_directory_entries_looked_at_are_bounded(tmp_path):
     for number in range(600):
         (tmp_path / "t" / f"link{number}").symlink_to("big", target_is_directory=True)
 
-    refused = _load_in_time(tmp_path, "k: !include_dir_list t")
+    # A million entries are looked at before the budget ends it. That is quick
+    # on real hardware and takes minutes on an emulated one, where the usual
+    # limit failed a run that was not hanging.
+    refused = _load_in_time(tmp_path, "k: !include_dir_list t", timeout=300)
 
     assert refused.startswith(
         "YAMLRocksIncludeDepthError directory includes listed more than the maximum"

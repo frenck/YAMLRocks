@@ -3146,7 +3146,7 @@ pub(crate) fn written_comments(node: &YamlNode) -> CommentsView<'_> {
 #[cfg(test)]
 mod tests {
     use super::{emit_roundtrip_with, line_break_of, with_line_break, NullStyle};
-    use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
+    use crate::roundtrip::ast::{NodeStyle, YamlNode, YamlNodeKind};
     use crate::scanner::{ScalarStyle, Span};
 
     #[test]
@@ -3816,10 +3816,9 @@ mod tests {
             // out keeps the anchor off the explicit key.
             ("?\n&a : 1\n", "?\n:\n&a : 1\n"),
             ("a: 1\n? b\n&x c: 3\n", "a: 1\n? b\n:\n&x c: 3\n"),
-            // A comment inside a flow key spreads it over several lines.
-            ("[Y]:\t#\n", "? [\n    Y   #\n  ]\n:\n"),
-            // The comment after `{a}:` trails the empty value, not the empty
-            // `a` inside the key, so this key stays on one line.
+            // The comment after a flow key's `:` trails the empty value, not
+            // the entry inside the key, so the key stays on one line.
+            ("[Y]:\t#\n", "[Y]: #\n"),
             ("{a}: #\n", "{a: }: #\n"),
             // A keep-chomped block scalar that ended the input, now followed by
             // the explicit key's `:`.
@@ -3856,15 +3855,23 @@ mod tests {
             "? [a]\n: 1\n",
             "? - a\n: 1\n",
             "? |\n x\n: 1\n",
-            "[a]: # c\n",
-            "[[a]]: # c\n",
         ] {
             assert!(first_key_explicit(input, true), "{input:?}");
         }
 
-        for input in ["a: 1\n", ": 1\n", "!t : 1\n", "[a]: 1\n"] {
+        for input in ["a: 1\n", ": 1\n", "!t : 1\n", "[a]: 1\n", "[a]: # c\n"] {
             assert!(!first_key_explicit(input, true), "{input:?}");
             assert!(!first_key_explicit(input, false), "{input:?}");
+        }
+
+        // A comment inside a flow key, at any depth, spreads it over lines.
+        let mut item = scalar("a");
+        item.set_inline_comment(Some("c".to_owned()));
+        for _ in 0..2 {
+            let key = YamlNode::new(YamlNodeKind::Sequence(vec![item]), Span::default())
+                .with_style(NodeStyle::Flow);
+            assert!(super::key_needs_explicit(&key, true));
+            item = key;
         }
 
         let mut synthetic = scalar("k");

@@ -44,6 +44,8 @@ SHAPES = {
     "seq-nested": b"- x\n# c1\n- # c2\n  - 1\n",
     "map-trailing": b"k: v # c2\nz: 9\n",
     "seq-trailing": b"- y\n- v # c2\n",
+    "map-flow-trailing": b"k: [1, 2] # c2\nz: 9\n",
+    "seq-flow-trailing": b"- y\n- {a: 1, b: 2} # c2\n",
 }
 
 # Each operation is applied to the commented entry, except the first, which
@@ -491,3 +493,234 @@ def test_comment_above_an_explicit_entrys_include_stays(tmp_path: pathlib.Path) 
     doc["z"] = 2
 
     assert reemit.emit_both_ways(doc) == b"? a\n# keep\n: !include child.yaml\nz: 2\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "path", "expected"),
+    [
+        pytest.param(
+            b"a: [1, 2] # c\nz: {p: 1}\n",
+            ["z", "p"],
+            b"a: [1, 2] # c\nz: {}\n",
+            id="edit-elsewhere",
+        ),
+        pytest.param(
+            b"a: [1, 2] # c\nz:\n- k: 1\n  m: 2\n",
+            ["z", 0, "k"],
+            b"a: [1, 2] # c\nz:\n- m: 2\n",
+            id="edit-in-a-block-elsewhere",
+        ),
+        pytest.param(
+            b"a: {x: 1, y: 2} # c\n", ["a", "x"], b"a: {y: 2} # c\n", id="first-entry"
+        ),
+        pytest.param(
+            b"a: {x: 1, y: 2} # c\n", ["a", "y"], b"a: {x: 1} # c\n", id="last-entry"
+        ),
+        pytest.param(b"a: {x: 1} # c\n", ["a", "x"], b"a: {} # c\n", id="only-entry"),
+        pytest.param(b"a: [1, 2] # c\n", ["a", 0], b"a: [2] # c\n", id="first-item"),
+    ],
+)
+def test_deleting_keeps_a_comment_behind_a_flow_collection(
+    source: bytes, path: list[str | int], expected: bytes
+) -> None:
+    """A comment past the closing bracket stays there, on one line, when an entry goes."""
+    doc = yamlrocks.loads(source, option=RT)
+    parent = doc
+    for step in path[:-1]:
+        parent = parent[step]
+    del parent[path[-1]]
+
+    output = doc.to_yaml()
+    assert output == expected
+    assert yamlrocks.loads(output) == doc.to_dict()
+
+
+def test_adding_an_entry_keeps_a_comment_behind_a_flow_mapping() -> None:
+    """A new entry goes inside the braces, with the comment still behind them."""
+    doc = yamlrocks.loads(b"a: {x: 1, y: 2} # c\n", option=RT)
+    doc["a"]["w"] = 5
+
+    output = doc.to_yaml()
+    assert output == b"a: {x: 1, y: 2, w: 5} # c\n"
+    assert yamlrocks.loads(output) == {"a": {"x": 1, "y": 2, "w": 5}}
+
+
+# Every place a flow collection can carry a comment past its closing bracket.
+# `None` is a document that re-emits from its tree as it was written.
+FLOW_TRAILING = [
+    pytest.param(b"a: [1, 2] # c\n", ["a"], None, id="sequence"),
+    pytest.param(b"a: {x: 1, y: 2} # c\n", ["a"], None, id="mapping"),
+    pytest.param(b"a: [1, 2]   # c\n", ["a"], None, id="padded"),
+    pytest.param(b"- [1, 2] # c\n- 3\n", [0], None, id="sequence-item"),
+    pytest.param(b"- {x: 1} # c\n- 3\n", [0], None, id="mapping-item"),
+    pytest.param(b"- - [1] # c\n  - 2\n", [0, 0], None, id="compact-item"),
+    pytest.param(b"a: [1, [2, 3]] # c\n", ["a"], None, id="nested-last"),
+    pytest.param(b"a: [[1, 2], 3] # c\n", ["a"], None, id="nested-first"),
+    pytest.param(b"a: {x: {y: [1]}} # c\n", ["a"], None, id="nested-mapping"),
+    pytest.param(b"a: [] # c\n", ["a"], None, id="empty-sequence"),
+    pytest.param(b"a: {} # c\n", ["a"], None, id="empty-mapping"),
+    pytest.param(b"a: {x: } # c\n", ["a"], None, id="empty-value"),
+    pytest.param(b"a: &x [1, 2] # c\n", ["a"], None, id="anchored"),
+    pytest.param(b"a: !t [1, 2] # c\n", ["a"], None, id="tagged"),
+    pytest.param(b"[1, 2] # c\n", [], None, id="root-sequence"),
+    pytest.param(b"{x: 1} # c\n", [], None, id="root-mapping"),
+    pytest.param(
+        b"a: [1,\n  2] # c\nz: 1\n", ["a"], b"a: [1, 2] # c\nz: 1\n", id="two-lines"
+    ),
+    pytest.param(
+        b"a: {\n  x: 1\n  }  # c\nz: 1\n",
+        ["a"],
+        b"a: {x: 1}  # c\nz: 1\n",
+        id="bracket-on-its-own-line",
+    ),
+    pytest.param(b"[1,\n 2\n] # c\n", [], b"[1, 2] # c\n", id="multi-line-root"),
+]
+
+
+@pytest.mark.parametrize(("source", "path", "expected"), FLOW_TRAILING)
+def test_comment_past_a_closing_bracket_is_the_collection_s(
+    source: bytes, path: list[str | int], expected: bytes | None
+) -> None:
+    """The comment is read from the collection, and written behind its bracket again."""
+    doc = yamlrocks.loads(source, option=RT)
+    node = doc.node
+    for step in path:
+        node = node[step]
+    assert node.comment == "c"
+    assert doc.to_yaml() == source
+
+    output = reemit.emit_from_tree(doc)
+    assert output == (expected or source)
+    assert reemit.data_of(output) == reemit.data_of(source)
+
+
+def test_no_entry_reports_the_comment_behind_its_flow_collection() -> None:
+    """Neither an item nor the key below has a comment past a closing bracket."""
+    doc = yamlrocks.loads(b"a: [1, [2]] # c\nb: {\n  x: 1\n  } # d\nz: 1\n", option=RT)
+
+    assert doc.node["a"][0].comment is None
+    assert doc.node["a"][1].comment is None
+    assert doc.node["b"]["x"].comment is None
+    assert doc.node["z"].comment_before is None
+
+
+def test_comments_inside_and_behind_a_flow_collection_are_both_kept() -> None:
+    """An item's own comment stays with it, next to the one behind the bracket."""
+    source = b"a: [1, # one\n  2] # c\nz: 1\n"
+    doc = yamlrocks.loads(source, option=RT)
+    assert doc.node["a"][0].comment == "one"
+    assert doc.node["a"].comment == "c"
+
+    output = reemit.emit_from_tree(doc)
+    assert re.findall(rb"# (\w+)", output) == [b"one", b"c"]
+    assert output.index(b"# one") < output.index(b"]") < output.index(b"# c")
+    assert yamlrocks.loads(output) == yamlrocks.loads(source)
+
+
+def test_comment_behind_a_nested_flow_collection_is_the_nested_one_s() -> None:
+    """A comment after an inner `],` trails that item, not the first scalar in it."""
+    doc = yamlrocks.loads(b"a: [[1, 2], # in\n  3]\n", option=RT)
+    assert doc.node["a"][0].comment == "in"
+
+    assert reemit.emit_from_tree(doc) == b"a: [\n    [1, 2], # in\n    3\n  ]\n"
+
+
+@pytest.mark.parametrize("introducer", [b"a:", b"-"])
+def test_comments_on_both_lines_of_a_flow_value_are_kept(introducer: bytes) -> None:
+    """A flow value below a commented introducer keeps that comment and its own."""
+    source = introducer + b" # up\n  [1, 2] # c\n"
+    doc = yamlrocks.loads(source, option=RT)
+    node = doc.node["a" if introducer == b"a:" else 0]
+    assert node.comment == "up"
+
+    output = reemit.emit_from_tree(doc)
+    assert output == introducer + b" # up\n  # c\n  [1, 2]\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(b"[1, 2]: v # c\n", None, id="implicit"),
+        pytest.param(b"[1, 2]: # c\n  - v\n", None, id="block-value"),
+        pytest.param(b"? [1, 2] # c\n: v\n", b"? [1, 2]\n# c\n: v\n", id="explicit"),
+        pytest.param(b"? {x: 1} # c\n", b"? {x: 1}\n: # c\n", id="explicit-no-value"),
+    ],
+)
+def test_comment_behind_a_flow_key_stays_out_of_the_key(
+    source: bytes, expected: bytes | None
+) -> None:
+    """A comment on the line of a flow key goes with the entry, as for a scalar key."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    output = reemit.emit_from_tree(doc)
+    assert output == (expected or source)
+    assert reemit.data_of(output) == reemit.data_of(source)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"a: [1\n\n  ] # c\n\nz: 1\n", b"a: [1] # c\n\nz: 1\n", id="commented"
+        ),
+        pytest.param(b"a: [1\n\n  ]\n\nz: 1\n", b"a: [1]\n\nz: 1\n", id="plain"),
+        pytest.param(
+            b"a: {x: 1,\n\n  y: 2}\n\n\nz: 1\n",
+            b"a: {x: 1, y: 2}\n\n\nz: 1\n",
+            id="mapping",
+        ),
+        pytest.param(b"- [1\n\n  ]\n\n- 2\n", b"- [1]\n\n- 2\n", id="item"),
+    ],
+)
+def test_blank_lines_inside_a_flow_collection_are_not_the_next_entry_s(
+    source: bytes, expected: bytes
+) -> None:
+    """Only the blank lines past the closing bracket stand before the next entry."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"s: [  # note\n  ]\nk: 1\n", b"s: []  # note\nk: 1\n", id="sequence"
+        ),
+        pytest.param(
+            b"s: {  # note\n  }\nk: 1\n", b"s: {}  # note\nk: 1\n", id="mapping"
+        ),
+        pytest.param(b"- [ # note\n  ]\n- 2\n", b"- [] # note\n- 2\n", id="item"),
+        pytest.param(
+            b"s: [[ # in\n  ], 2] # c\nk: 1\n",
+            b"s: [\n    [], # in\n    2\n  ] # c\nk: 1\n",
+            id="nested",
+        ),
+        pytest.param(
+            b"s: [[ # in\n  ], 2 # c\n  ]\nk: 1\n",
+            b"s: [\n    [], # in\n    2 # c\n  ]\nk: 1\n",
+            id="nested-before-a-commented-item",
+        ),
+        pytest.param(
+            b"s: [  # note\n  ] # c\nk: 1\n",
+            b"s:\n  # note\n  [] # c\nk: 1\n",
+            id="closing-bracket-commented-too",
+        ),
+        pytest.param(
+            b"s: # up\n  [ # note\n  ] # c\nk: 1\n",
+            b"s: # up\n  # note\n  # c\n  []\nk: 1\n",
+            id="introducer-commented-too",
+        ),
+    ],
+)
+def test_comment_behind_an_opening_bracket_stays_with_an_empty_collection(
+    source: bytes, expected: bytes
+) -> None:
+    """With no entry to take it, a comment behind `[` or `{` is the collection's."""
+    doc = yamlrocks.loads(source, option=RT)
+    assert doc.node["k" if b"k:" in source else 1].comment_before is None
+    assert doc.to_yaml() == source
+
+    output = reemit.emit_from_tree(doc)
+    assert output == expected
+    assert reemit.data_of(output) == reemit.data_of(source)

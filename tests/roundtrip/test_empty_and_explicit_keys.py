@@ -71,6 +71,7 @@ KEPT = [
         "a: 2\ns:\n- k:\n  - b\n  -\n  : v\n",
         id="item-mapping-empty-item-before-empty-key",
     ),
+    pytest.param("a: 2\nk:\n  [b]: #\n", id="comment-after-nested-flow-key"),
 ]
 
 
@@ -102,13 +103,8 @@ REWRITTEN = [
     ),
     pytest.param(
         "a: 2\n[b]:\t#\n",
-        "a: 2\n? [\n    b   #\n  ]\n:\n",
+        "a: 2\n[b]: #\n",
         id="comment-after-flow-sequence-key",
-    ),
-    pytest.param(
-        "a: 2\nk:\n  [b]: #\n",
-        "a: 2\nk:\n  ? [\n      b   #\n    ]\n  :\n",
-        id="comment-after-nested-flow-key",
     ),
     pytest.param(
         "a: 2\n? |+\n x",

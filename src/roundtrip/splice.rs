@@ -1357,6 +1357,13 @@ impl Splicer<'_> {
         let inline_changed = comments.inline != loaded.inline.as_deref();
         let foot_changed = comments.foot != loaded.foot;
 
+        // A comment above a closing bracket spreads the collection over
+        // lines, which it may not be written on.
+        let mut feet = comments.foot.iter().chain(&loaded.foot);
+        if foot_changed && feet.any(|comment| comment.in_brackets) {
+            return None;
+        }
+
         // In a flow collection, what follows on a line can be more of it.
         // An empty value has no line of its own to write them around.
         if (head_changed || inline_changed || foot_changed) && (in_flow || text.range.is_empty()) {
@@ -1626,7 +1633,12 @@ impl Splicer<'_> {
         })?;
         let lines = comment_lines_below(source, end);
         let lines_texts = lines.iter().map(|(_, text)| *text);
-        if !loaded.foot.iter().map(|text| text.trim()).eq(lines_texts) {
+        if !loaded
+            .foot
+            .iter()
+            .map(|comment| comment.text.trim())
+            .eq(lines_texts)
+        {
             return None;
         }
         let below_end = lines.last().map_or(end, |(last, _)| last.end);
@@ -1659,7 +1671,12 @@ impl Splicer<'_> {
             Place::Root => 0,
             Place::Value { .. } | Place::Item { .. } => node.span.column as usize,
         };
-        let texts: Vec<&str> = node.comments().foot.iter().map(String::as_str).collect();
+        let texts: Vec<&str> = node
+            .comments()
+            .foot
+            .iter()
+            .map(|comment| &*comment.text)
+            .collect();
         let written = match (lines.first(), lines.last()) {
             (Some((first, _)), Some((last, _))) => first.start..last.end,
             _ => end..end,
@@ -2711,7 +2728,9 @@ impl Splicer<'_> {
 
         // The comments below the last entry stay in the source.
         let mut entry = node.clone();
-        entry.set_foot_comments(Vec::new());
+        let mut foot = entry.take_foot_comments();
+        foot.retain(|comment| comment.in_brackets);
+        entry.set_foot_comments(foot);
 
         // One block collection for another: the lines between the key and the
         // first entry stay as well.
@@ -3466,7 +3485,7 @@ fn push_comment_texts<'n>(own: &mut OwnComments<'n>, comments: CommentsView<'n>)
         .extend(comments.head.iter().map(|comment| comment.text.trim()));
     own.texts.extend(comments.inline.map(str::trim));
     own.texts
-        .extend(comments.foot.iter().map(|comment| comment.trim()));
+        .extend(comments.foot.iter().map(|comment| comment.text.trim()));
 }
 
 /// Whether the source text of `node` can end in a block scalar. Unknown for

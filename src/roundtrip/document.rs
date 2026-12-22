@@ -24,8 +24,8 @@ use super::anchors::{
 };
 use super::ast::{
     Comments, CommentsView, DirectoryForm, DocumentLayout, EmptyDocument, EmptyDocuments,
-    HeadComment, IncludeSource, Included, IncludedDirectory, ItemId, MemberDocument, NodeStyle,
-    NodeTag, RemovedEntry, SourcePlace, YamlNode, YamlNodeKind,
+    FootComment, HeadComment, IncludeSource, Included, IncludedDirectory, ItemId, MemberDocument,
+    NodeStyle, NodeTag, RemovedEntry, SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::emit;
 use super::emit::{
@@ -2226,8 +2226,9 @@ impl YAMLRocksNode {
 
     /// The trailing comment line(s) after this node, joined by newlines, or
     /// `None`. For a block collection this is the comment block at the end of the
-    /// mapping or sequence, indented with its contents; for the document root it
-    /// is the comment block at the end of the file.
+    /// mapping or sequence, indented with its contents; for a flow collection it
+    /// is the one above the closing bracket; for the document root it is the
+    /// comment block at the end of the file.
     ///
     /// On a value a directive resolved to it is the directive's own, in the
     /// file that holds the directive.
@@ -2235,18 +2236,20 @@ impl YAMLRocksNode {
     fn comment_after(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let doc = read_document(self.root.bind(py))?;
         let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        Ok(join_comment_lines(emit::written_comments(node).foot))
+        Ok(join_foot_comments(emit::written_comments(node).foot))
     }
 
     /// Set or clear the trailing comment after this node. A multi-line string
     /// becomes one comment line per line; `None` removes it. On a block mapping or
     /// sequence the block is emitted at the collection's own indent, after its
-    /// last entry; on the document root it is a comment at the end of the file.
+    /// last entry; on a flow collection above its closing bracket, which spreads
+    /// it over several lines; on the document root it is a comment at the end of
+    /// the file.
     ///
-    /// A foot comment only has a well-defined rendered position after a block
-    /// collection or at the document root. Setting one on a scalar or a flow
-    /// collection (anywhere but the root) has nowhere to emit, so it is rejected
-    /// with `ValueError` rather than stored and silently dropped on re-emit.
+    /// A foot comment only has a well-defined rendered position at the end of a
+    /// collection or of the document. Setting one on a scalar (anywhere but the
+    /// root) has nowhere to emit, so it is rejected with `ValueError` rather
+    /// than stored and silently dropped on re-emit.
     /// Clearing (`None`) is always allowed. A directive is a single line in
     /// the file that holds it, so it takes one only as the document root.
     #[setter]
@@ -2261,8 +2264,8 @@ impl YAMLRocksNode {
             split_document_mut(&mut doc.nodes, &self.path).ok_or_else(stale_node)?;
         // A document root renders a foot for any node kind, and so does the
         // root of a document a directory include read, in its own file.
-        // Elsewhere only a non-empty block mapping or sequence does, written
-        // in this file: a directive there is a single line.
+        // Elsewhere only a collection does (see `renders_foot`), written in
+        // this file: a directive there is a single line.
         let document_root = inner.is_empty()
             || entry_at(root, inner)
                 .is_some_and(|(container, position)| is_member_document(container, position));
@@ -2270,14 +2273,18 @@ impl YAMLRocksNode {
         let renders = document_root || (node.source().is_none() && renders_foot(node));
         if setting && !renders {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "comment_after is only supported on a block mapping, a block \
-                 sequence, or the document root",
+                "comment_after is only supported on a mapping, a sequence, or the \
+                 document root",
             ));
         }
         // Setting the comments already there is no edit. See `set_comment`.
-        if emit::written_comments(node).foot == foot {
+        let written = emit::written_comments(node).foot;
+        if written.iter().map(|comment| &*comment.text).eq(&foot) {
             return Ok(());
         }
+
+        let in_brackets = !document_root && node.style == NodeStyle::Flow;
+        let foot = foot_comments(foot, in_brackets);
 
         let loaded = node.to_comments();
         change_place_comments(node, |comments| comments.foot = foot);
@@ -2976,6 +2983,13 @@ fn join_comment_lines(lines: &[String]) -> Option<String> {
     }
 }
 
+/// Join the comments below a node, one per line, for return to Python: those
+/// inside a flow collection's brackets first, as they are written.
+pub(crate) fn join_foot_comments(comments: &[FootComment]) -> Option<String> {
+    let lines: Vec<&str> = comments.iter().map(|comment| &*comment.text).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// The line breaks only a YAML 1.1 reader honors (NEL, LS, PS). This library
 /// does not break lines on them, but PyYAML does, so one inside a comment would
 /// end it there and turn the rest of the text into document content.
@@ -3019,15 +3033,31 @@ pub(crate) fn split_comment_lines(text: Option<String>) -> PyResult<Vec<String>>
         .collect())
 }
 
-/// Whether the emitter renders a node's foot comment in place: only after a
-/// non-empty block mapping or sequence (an empty or flow collection emits inline
-/// with no foot position). The document root is handled separately by its caller,
-/// since its foot renders for any node kind.
+/// The foot comments of a node, one per line of `lines`. `in_brackets` says
+/// they go above the closing bracket of a flow collection.
+pub(crate) fn foot_comments(
+    lines: impl IntoIterator<Item = String>,
+    in_brackets: bool,
+) -> Vec<FootComment> {
+    lines
+        .into_iter()
+        .map(|line| FootComment {
+            text: line.into(),
+            in_brackets,
+        })
+        .collect()
+}
+
+/// Whether the emitter renders a node's foot comment in place: after the last
+/// entry of a non-empty block mapping or sequence, or above the closing bracket
+/// of a flow one. An empty collection in block style emits inline, with no foot
+/// position. The document root is handled separately by its caller, since its
+/// foot renders for any node kind.
 pub(crate) fn renders_foot(node: &YamlNode) -> bool {
-    if node.style != NodeStyle::Block {
-        return false;
-    }
     match &node.kind {
+        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) if node.style == NodeStyle::Flow => {
+            true
+        }
         YamlNodeKind::Mapping(pairs) => !pairs.is_empty(),
         YamlNodeKind::Sequence(items) => !items.is_empty(),
         _ => false,

@@ -454,11 +454,30 @@ def test_comment_after_on_scalar_is_rejected():
     doc.node["a"].comment_after = None
 
 
-def test_comment_after_on_flow_collection_is_rejected():
-    """A flow collection emits inline with no foot position, so setting it raises."""
-    doc = load(b"tags: [web, edge]\n")
-    with pytest.raises(ValueError, match="comment_after"):
-        doc.node["tags"].comment_after = "no foot in flow"
+def test_comment_after_on_flow_collection():
+    """comment_after on a flow collection goes above its closing bracket, and off again."""
+    doc = load(b"tags: [web, edge]\nz: {}\n")
+    doc.node["tags"].comment_after = "one\ntwo"
+    doc.node["z"].comment_after = "empty"
+    output = doc.to_yaml()
+    assert output == (
+        b"tags: [\n    web,\n    edge,\n    # one\n    # two\n  ]\n"
+        b"z: {\n    # empty\n  }\n"
+    )
+    assert load(output).node["tags"].comment_after == "one\ntwo"
+
+    doc.node["tags"].comment_after = None
+    doc.node["z"].comment_after = None
+    assert doc.to_yaml() == b"tags: [web, edge]\nz: {}\n"
+
+
+def test_comment_after_on_a_flow_root_ends_the_document():
+    """On a flow root it is read from both sides of the bracket, and set below it."""
+    doc = load(b"[1,\n  # in\n]\n# after\n")
+    assert doc.node.comment_after == "in\nafter"
+
+    doc.node.comment_after = "end"
+    assert doc.to_yaml() == b"[1]\n# end\n"
 
 
 # -- Value editing -----------------------------------------------------------

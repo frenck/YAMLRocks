@@ -114,8 +114,19 @@ def test_multi_line_comment_normalizes_line_breaks():
     assert output == b"# one\n# two\n# three\nk: v\n"
 
 
+def test_comment_after_on_a_flow_collection():
+    """comment_after on a flow collection goes above its closing bracket."""
+    items = yamlrocks.YAMLRocksSequence([1, 2], flow=True, comment_after="foot")
+    output = yamlrocks.dumps({"k": items}, represent=represent)
+    assert output == b"k: [\n    1,\n    2,\n    # foot\n  ]\n"
+    assert yamlrocks.loads(output) == {"k": [1, 2]}
+
+    # At the root it ends the document, as for any other node.
+    assert yamlrocks.dumps(items, represent=represent) == b"[1, 2]\n# foot\n"
+
+
 def test_comment_after_needs_a_place_to_render():
-    """comment_after follows the cursor's rule: a block collection or the document root only."""
+    """comment_after follows the cursor's rule: a collection or the document root only."""
     after = yamlrocks.YAMLRocksScalar("v", comment_after="foot")
     with pytest.raises(ValueError, match="comment_after is only supported"):
         yamlrocks.dumps({"k": after, "z": 1}, represent=represent)

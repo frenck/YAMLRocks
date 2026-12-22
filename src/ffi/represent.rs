@@ -38,7 +38,9 @@ use crate::ffi::YAMLRocksTag;
 use crate::limits::MAX_OBJECT_DEPTH;
 use crate::resolver::{ScalarKind, Schema};
 use crate::roundtrip::ast::{HeadComment, NodeStyle, NodeTag, YamlNode, YamlNodeKind};
-use crate::roundtrip::document::{inline_comment_text, renders_foot, split_comment_lines};
+use crate::roundtrip::document::{
+    foot_comments, inline_comment_text, renders_foot, split_comment_lines,
+};
 use crate::roundtrip::value::assigned_string_style;
 use crate::scanner::{ScalarStyle, Span};
 
@@ -290,7 +292,7 @@ fn comment_lines(text: Option<String>) -> PyResult<Option<String>> {
 /// Attach descriptor comments to the existing emitter's node representation.
 ///
 /// `comment_after` follows the node cursor's rule: it only has a place to render
-/// after a block collection or at the document root, so anywhere else it is a
+/// at the end of a collection or at the document root, so anywhere else it is a
 /// `ValueError` rather than a comment that silently disappears.
 fn with_comments(
     mut node: YamlNode,
@@ -301,8 +303,8 @@ fn with_comments(
 ) -> PyResult<YamlNode> {
     if after.is_some() && !is_root && !renders_foot(&node) {
         return Err(PyValueError::new_err(
-            "comment_after is only supported on a block mapping, a block sequence, \
-             or the document root",
+            "comment_after is only supported on a mapping, a sequence, or the \
+             document root",
         ));
     }
 
@@ -311,7 +313,8 @@ fn with_comments(
     }
     node.set_inline_comment(inline.map(str::to_owned));
     if let Some(text) = after {
-        node.set_foot_comments(text.lines().map(str::to_owned).collect());
+        let in_brackets = !is_root && node.style == NodeStyle::Flow;
+        node.set_foot_comments(foot_comments(text.lines().map(str::to_owned), in_brackets));
     }
     Ok(node)
 }

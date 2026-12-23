@@ -10,9 +10,14 @@ name: Build wheels
 # release.yaml.
 #
 # Every job uploads its wheels the moment they are built, before the suite runs.
-# The suite and what it installs then have no way to change what a release
-# publishes; a failed suite still fails the job, and release.yaml publishes only
+# What the suite installs or runs can then no longer change dist/ before it is
+# uploaded. A failed suite still fails the job, and release.yaml publishes only
 # when every job passed.
+#
+# That is not full isolation. On the native legs the suite runs on the runner
+# that did the upload, and code that takes over that runner could still replace
+# the uploaded artifact. Those legs install from the hash-locked uv.lock; the
+# emulated legs run the suite inside a container.
 #
 # Native legs (Linux x86_64, Windows, macOS) build the wheel with maturin and
 # then install that exact wheel and run the suite against it, split by CPython

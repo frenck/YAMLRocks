@@ -1014,7 +1014,7 @@ impl RoundTripEmitter {
     fn emit_value_below_comment_lines(&mut self, val: &YamlNode, indent: usize) {
         let child = indent + self.step();
         let empty = self.is_empty_entry(val);
-        self.emit_anchor_tag_compact(val);
+        self.emit_properties_on_introducer(val);
         // An empty value has nothing below the comments to carry its own.
         if empty {
             self.emit_inline_comment(val.comments());
@@ -1024,9 +1024,14 @@ impl RoundTripEmitter {
             self.emit_comment_line(comment, child);
         }
         if empty {
+            self.emit_properties_below_introducer(val, child);
             return;
         }
         self.write_indent(child);
+        // A value that took the place of such an empty one has them in front.
+        if val.properties_below_introducer() {
+            self.emit_anchor_tag(val);
+        }
         self.continuation_floor = indent + 1;
         self.emit_inline_content(val, child);
         self.emit_inline_comment(val.comments());

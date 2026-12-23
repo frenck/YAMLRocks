@@ -2860,6 +2860,8 @@ def test_a_merge_key_text_without_an_anchor_takes_another_style():
         b"a:\n  &x\nb: 1\n",
         b"- # note\n  &x\n- 1\n",
         b"a:\r\n  &x\r\n  k: v\r\n",
+        b"a:\n  # note\n  &x\nb: 1\n",
+        b"a:\n  # note\n  !t\nb: 1\n",
     ],
     ids=[
         "mapping below a commented key",
@@ -2876,6 +2878,8 @@ def test_a_merge_key_text_without_an_anchor_takes_another_style():
         "empty value below a bare key",
         "empty item below a commented dash",
         "carriage return line breaks",
+        "anchored empty value below comment lines",
+        "tagged empty value below comment lines",
     ],
 )
 def test_properties_on_a_line_of_their_own_stay_there_on_a_rebuild(source):
@@ -2914,6 +2918,14 @@ def test_replaced_value_keeps_one_anchor_below_its_key(value, expected):
     output = reemit.emit_both_ways(doc)
     assert output == expected
     assert yamlrocks.loads(output)["b"] == value
+
+
+def test_value_for_an_anchored_empty_entry_below_comment_lines_joins_its_anchor():
+    """A scalar set on an empty value whose anchor has its own line goes behind that anchor."""
+    doc = yamlrocks.loads(b"a:\n  # note\n  &x\nb: *x\n", option=RT)
+    doc["a"] = 5
+
+    assert reemit.emit_both_ways(doc) == b"a:\n  # note\n  &x 5\nb: *x\n"
 
 
 def test_edit_inside_a_collection_keeps_its_anchor_line():

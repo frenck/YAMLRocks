@@ -2442,6 +2442,15 @@ impl Splicer<'_> {
             && emit::emit_inline_value(node, self.null_style, false, false).is_empty();
         if (needs_own_lines || empties_line) && !new_is_block {
             if let Some(column) = self.column_below_comments(&old, place) {
+                // An item with nothing written for it cannot keep comment
+                // lines below its dash: read back, they would be the next
+                // entry's. A rebuild puts them above the dash.
+                let leaves_item_empty = matches!(place, Place::Item { .. })
+                    && emit::emit_inline_value(node, self.null_style, false, false).is_empty();
+                if leaves_item_empty {
+                    return None;
+                }
+
                 self.schedule_property_edits(node, replaced, place, in_flow)?;
                 self.write_below_comments(node, &old, column)?;
                 return self.write_properties_due();

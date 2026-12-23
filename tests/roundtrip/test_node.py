@@ -1532,33 +1532,176 @@ def test_detached_item_of_a_nested_sequence_keeps_its_comment_through_a_reload()
         b"copy:\n  - -\n      # header\n      ? | # intro\n        word\n      : value\n"
     )
 
-    rebuilt = reemit.emit_from_tree(yamlrocks.loads(output, option=RT))
-    assert rebuilt.endswith(
-        b"copy:\n  # header\n  - - ? | # intro\n        word\n      : value\n"
-    )
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
 
 
 @pytest.mark.parametrize(
-    ("source", "expected"),
+    "source",
     [
-        (b"- -\n    # note\n    a: 1\n", b"# note\n- - a: 1\n"),
-        (b"- - -\n      # note\n      - 1\n", b"# note\n- - -\n      - 1\n"),
-        (
-            b"k:\n  - -\n      # note\n      a: 1\n  - 2\n",
-            b"k:\n  # note\n  - - a: 1\n  - 2\n",
-        ),
+        b"- -\n    # note\n    a: 1\n",
+        b"- - -\n      # note\n      - 1\n",
+        b"k:\n  - -\n      # note\n      a: 1\n  - 2\n",
     ],
     ids=["mapping item", "sequence item", "under a key"],
 )
-def test_comment_below_the_dashes_of_a_nested_sequence_survives_a_rebuild(
-    source, expected
-):
-    """A comment below the dashes of a compact nested sequence is kept by a rebuild, above those dashes."""
+def test_comment_below_the_dashes_of_a_nested_sequence_survives_a_rebuild(source):
+    """A comment below the dashes of a compact nested sequence stays there on a rebuild."""
     doc = yamlrocks.loads(source, option=RT)
 
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"-\n  # note\n  a: 1\n- 2\n",
+        b"-\n  # note\n  7\n- 2\n",
+        b"-\n  # note\n  - 7\n- 2\n",
+        b"- x\n-\n  # one\n  # two\n  a: 1\n",
+        b"# above\n-\n  # note\n  a: 1\n",
+        b"k:\n  -\n    # note\n    a: 1\n  - 2\n",
+    ],
+    ids=["mapping", "scalar", "sequence", "later item", "both sides", "under a key"],
+)
+def test_comment_below_a_bare_dash_stays_there_on_a_rebuild(source):
+    """A comment between a bare dash and its item is not moved above the dash by a rebuild."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (7, b"-\n  # note\n  7\n# foot\n- 2\n"),
+        ({"c": 3}, b"-\n  # note\n  c: 3\n  # foot\n- 2\n"),
+        ([1], b"-\n  # note\n  - 1\n  # foot\n- 2\n"),
+    ],
+    ids=["scalar", "mapping", "sequence"],
+)
+def test_replaced_item_keeps_its_comment_below_the_dash(value, expected):
+    """Replacing an item whose comment stands below its bare dash leaves the comment there."""
+    doc = yamlrocks.loads(b"-\n  # note\n  b: 1\n  # foot\n- 2\n", option=RT)
+    doc[0] = value
+
+    assert reemit.emit_both_ways(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "comment"),
+    [
+        (b"-\n  # note\n  7 # tail\n- 2\n", "tail"),
+        (b"-\n  # note\n  [7] # tail\n- 2\n", "tail"),
+        (b"-\n  # note\n  | # header\n    x\n- 2\n", "header"),
+        (b"-\n  # note\n  &a 7 # tail\n", "tail"),
+        (b"-\n  # note\n  !t 7\n", None),
+    ],
+    ids=["scalar", "flow", "block scalar header", "anchor", "tag"],
+)
+def test_item_below_a_bare_dash_keeps_its_own_comment_and_properties(source, comment):
+    """An item below a bare dash keeps its trailing comment, anchor and tag on its own line."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert doc.node[0].comment_before == "note"
+    assert doc.node[0].comment == comment
+    assert reemit.emit_from_tree(doc) == source
+
+
+def test_blank_line_below_a_bare_dash_does_not_move_above_it():
+    """A blank line between a bare dash and its comment is dropped, and a rebuild is stable."""
+    doc = yamlrocks.loads(b"- 1\n\n-\n\n  # note\n  7\n", option=RT)
+
     rebuilt = reemit.emit_from_tree(doc)
-    assert rebuilt == expected
-    assert reemit.emit_from_tree(yamlrocks.loads(rebuilt, option=RT)) == expected
+    assert rebuilt == b"- 1\n\n-\n  # note\n  7\n"
+    assert reemit.emit_from_tree(yamlrocks.loads(rebuilt, option=RT)) == rebuilt
+
+
+def test_blank_line_above_a_commented_dash_with_lines_below_is_kept():
+    """A blank line above a commented dash stays when comment lines follow that dash."""
+    source = b"- 1\n\n- # dash\n  # note\n  7\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source
+
+
+def test_cleared_comment_below_a_bare_dash_closes_the_item_up():
+    """Clearing the comment below a bare dash writes the item on its dash line, as a reload reads it."""
+    doc = yamlrocks.loads(b"-\n  # note\n  7\n- 2\n", option=RT)
+    doc.node[0].comment_before = None
+
+    output = reemit.emit_both_ways(doc)
+    assert output == b"- 7\n- 2\n"
+
+
+@pytest.mark.parametrize(
+    ("value", "copy"),
+    [
+        (b"&a 7", b"k:\n  # note\n  7\n"),
+        (b"&a [1]", b"k:\n  # note\n  [1]\n"),
+        (b"&a\n    b: 1", b"k:\n  # note\n  b: 1\n"),
+    ],
+    ids=["scalar", "flow", "mapping"],
+)
+def test_copy_of_an_item_below_a_bare_dash_keeps_its_comment_under_a_key(value, copy):
+    """An item with a comment below its bare dash keeps that comment when copied in as a mapping value."""
+    doc = yamlrocks.loads(
+        b"l:\n  -\n    # note\n    " + value + b"\nk: *a\n", option=RT
+    )
+    doc.node["k"].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(copy)
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
+@pytest.mark.parametrize(
+    ("value", "copy"),
+    [
+        (b"&a 7", b"? k\n# note\n: 7\n"),
+        (b"&a [1]", b"? k\n# note\n: [1]\n"),
+        (b"&a\n    b: 1", b"? k\n:\n  # note\n  b: 1\n"),
+    ],
+    ids=["scalar", "flow", "mapping"],
+)
+def test_copy_of_an_item_below_a_bare_dash_keeps_its_comment_under_an_explicit_key(
+    value, copy
+):
+    """An item with a comment below its bare dash keeps that comment when copied in below an explicit key."""
+    doc = yamlrocks.loads(
+        b"l:\n  -\n    # note\n    " + value + b"\n? k\n: *a\n", option=RT
+    )
+    doc.node["k"].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(copy)
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
+@pytest.mark.parametrize(
+    "source",
+    [b"- 1\n-\n  # note\n  7\n- 2\n", b"- 1\n-\n  # note\n  b: 1\n- 2\n"],
+    ids=["scalar", "mapping"],
+)
+def test_item_below_a_bare_dash_replaced_by_nothing_keeps_its_comment(source):
+    """An item emptied below its bare dash gets its comment above the dash, where a reload leaves it."""
+    doc = yamlrocks.loads(source, option=RT)
+    doc[1] = None
+
+    output = reemit.emit_both_ways(doc)
+    assert output == b"- 1\n# note\n-\n- 2\n"
+
+    reloaded = yamlrocks.loads(output, option=RT)
+    assert reloaded.node[1].comment_before == "note"
+    assert reemit.emit_from_tree(reloaded) == output
+
+
+def test_comment_below_a_bare_dash_reads_and_writes_in_place():
+    """The item reads the comment below its bare dash, and a new text lands in the same place."""
+    doc = yamlrocks.loads(b"-\n  # note\n  7\n- 2\n", option=RT)
+    assert doc.node[0].comment_before == "note"
+
+    doc.node[0].comment_before = "new"
+    assert reemit.emit_both_ways(doc) == b"-\n  # new\n  7\n- 2\n"
 
 
 @pytest.mark.parametrize(

@@ -2201,9 +2201,15 @@ impl YAMLRocksNode {
                 .cloned()
                 .collect(),
         };
+        // Without a comment on the dash both sides of it read as one block.
+        // When all of it stands below the dash, so does what replaces it.
+        let all_below_dash = scope == HeadScope::All
+            && !current.head.is_empty()
+            && current.head.iter().all(|comment| comment.below_introducer);
+        let below_introducer = scope == HeadScope::BelowDash || all_below_dash;
         let written = lines.into_iter().map(|text| HeadComment {
             text: text.into_boxed_str(),
-            below_introducer: scope == HeadScope::BelowDash,
+            below_introducer,
             behind_header: false,
             header_spaces: 0,
         });

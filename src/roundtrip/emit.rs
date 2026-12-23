@@ -1020,7 +1020,7 @@ impl RoundTripEmitter {
             self.emit_inline_comment(val.comments());
         }
         self.buf.push(b'\n');
-        for comment in val.comments().head_above_introducer() {
+        for comment in val.comments().head_below_key() {
             self.emit_comment_line(comment, child);
         }
         if empty {
@@ -1126,7 +1126,12 @@ impl RoundTripEmitter {
         // Only a block collection writes its head itself, above its first entry.
         let comments = written_comments(val);
         if val.source().is_some() || !val.is_filled_block_collection() {
-            for comment in comments.head.iter().filter(|c| !c.below_introducer) {
+            // Those below a commented `:` follow it. A copied sequence item
+            // has lines marked as below its bare dash, which is no place here.
+            let below_colon = |comment: &super::ast::HeadComment| {
+                comments.inline_before_value && comment.below_introducer
+            };
+            for comment in comments.head.iter().filter(|c| !below_colon(c)) {
                 self.emit_comment_line(&comment.text, indent);
             }
         }
@@ -1259,14 +1264,21 @@ impl RoundTripEmitter {
     /// (see [`emit_value_below_introducer`](Self::emit_value_below_introducer)).
     fn emit_directive_value(&mut self, node: &YamlNode, source: &IncludeSource, indent: usize) {
         let comments = written_comments(node);
-        if comments.inline_before_value {
-            self.emit_inline_comment(comments);
+        if comments.opens_below_introducer() {
+            // Below a bare dash the inline comment is the directive's own.
+            let comment_on_introducer = comments.inline_before_value;
+            if comment_on_introducer {
+                self.emit_inline_comment(comments);
+            }
             self.buf.push(b'\n');
             for comment in comments.head_below_introducer() {
                 self.emit_comment_line(comment, indent);
             }
             self.write_indent(indent);
             self.emit_directive(node, source);
+            if !comment_on_introducer {
+                self.emit_inline_comment(comments);
+            }
         } else {
             self.buf.push(b' ');
             self.emit_directive(node, source);
@@ -1287,7 +1299,11 @@ impl RoundTripEmitter {
         if !val.properties_below_introducer() {
             self.emit_anchor_tag_compact(val);
         }
-        self.emit_inline_comment(val.comments());
+        // Below a bare dash the inline comment is the value's own, behind it.
+        let comment_on_introducer = val.inline_before_value;
+        if comment_on_introducer {
+            self.emit_inline_comment(val.comments());
+        }
         self.buf.push(b'\n');
         // Only the comments written below the introducer: a sequence item's own
         // caller has already emitted the ones above its `-`, and a mapping value
@@ -1300,6 +1316,9 @@ impl RoundTripEmitter {
             self.emit_anchor_tag(val);
         }
         self.emit_inline_content(val, indent);
+        if !comment_on_introducer {
+            self.emit_inline_comment(val.comments());
+        }
         self.end_line();
     }
 
@@ -1311,8 +1330,11 @@ impl RoundTripEmitter {
         self.emit_anchor_tag_compact(node);
         self.emit_inline_comment(node.comments());
         self.buf.push(b'\n');
-        for comment in node.comments().head_below_introducer() {
-            self.emit_comment_line(comment, indent);
+        // Those below a bare dash went above it, see `emit_head_above_dash`.
+        if node.inline_before_value {
+            for comment in node.comments().head_below_introducer() {
+                self.emit_comment_line(comment, indent);
+            }
         }
         // An empty value has no header left to write these behind.
         for (comment, _) in node.comments().head_behind_header() {
@@ -1374,7 +1396,13 @@ impl RoundTripEmitter {
         let mut on_this_line = Some(item);
         while let Some(node) = on_this_line {
             let comments = written_comments(node);
-            if comments.inline_before_value {
+            // An empty item has nothing below its dash to hold comment lines
+            // there: read back, they would be the next entry's. Without a
+            // comment on the dash they go above it, with the rest.
+            let nothing_below_dash = !comments.inline_before_value
+                && node.source().is_none()
+                && self.is_empty_entry(node);
+            if comments.opens_below_introducer() && !nothing_below_dash {
                 for comment in comments.head_above_introducer() {
                     self.emit_comment_line(comment, indent);
                 }
@@ -1386,9 +1414,9 @@ impl RoundTripEmitter {
     }
 
     /// The counterpart: emit the head comments an item carries *below* its dash,
-    /// on the lines between a dash-line comment and the item's own content.
+    /// on the lines between that dash and the item's own content.
     fn emit_head_below_dash(&mut self, item: &YamlNode, indent: usize) {
-        if item.inline_before_value {
+        if item.comments().opens_below_introducer() {
             for comment in item.comments().head_below_introducer() {
                 self.emit_comment_line(comment, indent);
             }
@@ -1454,7 +1482,9 @@ impl RoundTripEmitter {
                     self.buf.push(b'\n');
                     self.emit_head_below_dash(item, indent + self.step());
                     self.emit_block_mapping(m, indent + self.step());
-                } else if item.comments().inline.is_some() || item.inline_before_value {
+                } else if item.comments().inline.is_some()
+                    || item.comments().opens_below_introducer()
+                {
                     // A comment closing the dash line (`- # note`) keeps the
                     // first key off it, so the mapping opens on the next line at
                     // the item indent instead of sharing the dash. The placement
@@ -1508,8 +1538,9 @@ impl RoundTripEmitter {
                 self.emit_foot(item.comments(), child);
             }
             // An item written below its `-`, with a comment left on the dash
-            // line; both keep their place (see the mapping-value arm).
-            _ if item.inline_before_value => {
+            // line or comment lines in between; all keep their place (see the
+            // mapping-value arm).
+            _ if item.comments().opens_below_introducer() => {
                 self.continuation_floor = indent + 1;
                 self.emit_value_below_introducer(item, child);
             }
@@ -3034,7 +3065,7 @@ fn has_comment_lines_above(val: &YamlNode) -> bool {
     inline
         && val.source().is_none()
         && !val.inline_before_value
-        && val.comments().head_above_introducer().next().is_some()
+        && val.comments().head_below_key().next().is_some()
 }
 
 /// Whether `node` is a null written as its properties alone (`key: !t`,

@@ -48,6 +48,10 @@ const SCANS_BEFORE_INDEX: u32 = 32;
 /// The most merged entries kept indexed at once. Many mappings can merge one
 /// large mapping, and each has an index of its own over all of it, so without
 /// a limit these could outgrow the document many times over.
+///
+/// One index larger than this is still kept, on its own: it holds at most one
+/// entry for each key the document has, and without it the mapping that needs
+/// an index most would have none.
 const MAX_MERGED_ENTRIES: usize = 1 << 18;
 
 /// The document roots, and the [indexes](self) over them.
@@ -417,8 +421,7 @@ impl DocumentTree {
                 };
                 self.lock()
                     .get_or_insert_default()
-                    .keep_merged(mapping, kept);
-                keys
+                    .keep_merged(mapping, kept)
             }
         };
         (keys.reading == reading).then_some(keys)
@@ -451,8 +454,19 @@ impl DocumentTree {
 
 impl Indexes {
     /// Keep `keys`, making room for it first when the indexes of merged entries
-    /// would hold more than [`MAX_MERGED_ENTRIES`] together.
-    fn keep_merged(&mut self, mapping: usize, keys: Arc<MergedKeys<'static>>) {
+    /// would hold more than [`MAX_MERGED_ENTRIES`] together. Gives the index to
+    /// use from here on.
+    fn keep_merged(
+        &mut self,
+        mapping: usize,
+        keys: Arc<MergedKeys<'static>>,
+    ) -> Arc<MergedKeys<'static>> {
+        // Another reader built the same index in the meantime. Its entries are
+        // counted already, so counting these too would evict the others early.
+        if let Some(Slot::Ready(kept)) = self.merged.get(&mapping) {
+            return Arc::clone(kept);
+        }
+
         let added = keys.entries.len();
         if self.merged_entries + added > MAX_MERGED_ENTRIES {
             self.merged.clear();
@@ -460,7 +474,8 @@ impl Indexes {
         }
 
         self.merged_entries += added;
-        self.merged.insert(mapping, Slot::Ready(keys));
+        self.merged.insert(mapping, Slot::Ready(Arc::clone(&keys)));
+        keys
     }
 }
 

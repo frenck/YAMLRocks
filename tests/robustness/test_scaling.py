@@ -339,6 +339,17 @@ def handles_of_shrunk_mapping(count: int) -> object:
     return handles
 
 
+def mapping_source(count: int) -> bytes:
+    """The source of one long mapping."""
+    return b"".join(b"k%d: %d\n" % (index, index) for index in range(count))
+
+
+def merged_mapping_source(count: int) -> bytes:
+    """The source of a mapping that has all of its keys through a merge."""
+    base = b"".join(b"  k%d: %d\n" % (index, index) for index in range(count))
+    return b"base: &base\n" + base + b"m:\n  <<: *base\n"
+
+
 def python_records(count: int) -> dict[str, Any]:
     """A Python dict of small nested records, the input for ``dumps``."""
     return {
@@ -411,6 +422,16 @@ def look_up_every_key(container: Any) -> object:
 def look_up_missing_keys(container: Any) -> object:
     """Ask a round-trip mapping for as many keys as it has, none of them there."""
     return [f"missing{index}" in container for index in range(len(container))]
+
+
+def load_and_look_up_every_key(data: bytes) -> object:
+    """Look every key up in a document nothing was looked up in before."""
+    return look_up_every_key(round_trip_load(data))
+
+
+def load_and_look_up_merged_keys(data: bytes) -> object:
+    """Look every merged key up in a document nothing was looked up in before."""
+    return look_up_every_key(round_trip_load(data)["m"])
 
 
 def read_through_cursors(container: Any) -> object:
@@ -515,6 +536,20 @@ LINEAR_CASES = [
         look_up_missing_keys,
         5000,
         id="round-trip-look-up-missing-keys",
+    ),
+    # The cases above reuse one document, so only its first run builds an
+    # index. These two load a new one each run and time that first pass.
+    pytest.param(
+        mapping_source,
+        load_and_look_up_every_key,
+        2500,
+        id="round-trip-first-look-up-every-key",
+    ),
+    pytest.param(
+        merged_mapping_source,
+        load_and_look_up_merged_keys,
+        1000,
+        id="round-trip-first-look-up-merged-keys",
     ),
     pytest.param(
         round_trip_mapping, read_through_cursors, 2500, id="round-trip-cursors"

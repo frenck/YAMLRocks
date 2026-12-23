@@ -291,20 +291,42 @@ def test_threads_looking_into_one_document_while_it_changes_read_whole_entries()
             option=yamlrocks.OPT_ROUND_TRIP,
         )
         own, merged, cursor = document["base"], document["m"], document.node["m"]
-        mismatches = []
+        mismatches, reads, writes = [], [], []
 
-        def work(number, round_number):
-            index = (number * 50 + round_number) % SIZE
+        def read(index):
             key = f"k{index}"
-            # One thread now and then writes, so indexes come and go. Each value
-            # stays the number of its key, whichever edit a lookup sees.
-            if number == 0 and round_number % 100 == 0:
-                own[key] = index
             found = (own[key], merged[key], cursor[key].value, f"no{index}" in merged)
             if found != (index, index, index, False):
                 mismatches.append((key, found))
+            reads.append(key)
 
+        def shift():
+            # An entry above all others comes and goes, so every key moves one
+            # place and an index that outlived the edit would point one off.
+            if "shift" in own:
+                del own["shift"]
+            else:
+                own.insert("shift", -1, before="k0")
+            writes.append(1)
+
+        # On one thread first: enough lookups for the indexes to exist, then
+        # an edit that moves every entry, then the same lookups again.
+        for _ in range(3):
+            for index in range(SIZE):
+                read(index)
+            shift()
+        assert not mismatches, mismatches[:3]
+
+        def work(number, round_number):
+            # One thread now and then writes, so indexes come and go. Each value
+            # stays the number of its key, whichever edit a lookup sees.
+            if number == 0 and round_number % 100 == 0:
+                shift()
+            read((number * 50 + round_number) % SIZE)
+
+        before = len(reads), len(writes)
         run(work, allowed=(RuntimeError,))
         assert not mismatches, mismatches[:3]
+        assert len(reads) > before[0] and len(writes) > before[1]
         """
     )

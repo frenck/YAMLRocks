@@ -23,7 +23,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyList, PyString, PyTuple};
 
 use crate::ffi::convert::merge::{merge_size, DictTree};
-use crate::ffi::convert::{resolve_tagged, unhashable_key_error, TagPolicy};
+use crate::ffi::convert::{dict_key_error, resolve_tagged, TagPolicy};
 use crate::key_text::Reading;
 use crate::merge_plan::Merge;
 use crate::resolver::timestamp::Timestamp;
@@ -406,8 +406,9 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             } else {
                 for (key, value) in pairs {
                     let value = self.read(value)?;
-                    dict.set_item(self.key(key)?, value)
-                        .map_err(|error| unhashable_key_error(py, error))?;
+                    let py_key = self.key(key)?.into_bound(py);
+                    dict.set_item(&py_key, value)
+                        .map_err(|error| self.key_error(error, key, &py_key))?;
                 }
             }
             return Ok(dict.into_any().unbind());
@@ -437,15 +438,60 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
         let mut merge = Merge::new(&mut tree);
         for (key, value) in pairs {
             let py_value = self.read(value)?.into_bound(py);
-            let merged = if is_ast_merge_key(key, anchors) {
+            if is_ast_merge_key(key, anchors) {
                 self.charge_merge(value, &py_value)?;
-                merge.merge(py_value, || Ok(self.key(key)?.into_bound(py)))
+                merge
+                    .merge(py_value, || Ok(self.key(key)?.into_bound(py)))
+                    .map_err(|error| {
+                        dict_key_error(py, error, || Some(key.span), anchors.files())
+                    })?;
             } else {
-                merge.write(self.key(key)?.into_bound(py), py_value)
-            };
-            merged.map_err(|error| unhashable_key_error(py, error))?;
+                let py_key = self.key(key)?.into_bound(py);
+                merge
+                    .write(py_key.clone(), py_value)
+                    .map_err(|error| self.key_error(error, key, &py_key))?;
+            }
         }
         Ok(tree.0.into_any().unbind())
+    }
+
+    /// The error to raise for `original`, raised putting `key`, read as
+    /// `object`, into a `dict` (see [`dict_key_error`]). It names the tag at
+    /// fault, or the key itself when no part of it is.
+    fn key_error(&self, original: PyErr, key: &YamlNode, object: &Bound<'py, PyAny>) -> PyErr {
+        let start = || {
+            let start = self.unhashable_tag(key, object);
+            Some(start.unwrap_or_else(|| key.tagged_start().unwrap_or(key.span)))
+        };
+        dict_key_error(self.py, original, start, self.anchors.files())
+    }
+
+    /// Where the tag starts that makes `key`, read as `object`, unhashable, as
+    /// the fast path finds it.
+    fn unhashable_tag(&self, key: &YamlNode, object: &Bound<'py, PyAny>) -> Option<Span> {
+        if has_handled_tag(key, self.tags).unwrap_or(false) {
+            return object.hash().is_err().then(|| key.tagged_start())?;
+        }
+
+        crate::stack::guard(|| match &key.kind {
+            YamlNodeKind::Alias(_) => self.unhashable_tag(self.anchors.definition(key)?, object),
+            YamlNodeKind::Sequence(items) => {
+                let parts = object.cast::<PyTuple>().ok()?;
+                items
+                    .iter()
+                    .zip(parts)
+                    .find_map(|(item, part)| self.unhashable_tag(item, &part))
+            }
+            YamlNodeKind::Mapping(pairs) => {
+                let entries = object.cast::<PyTuple>().ok()?;
+                pairs.iter().zip(entries).find_map(|((key, value), entry)| {
+                    let entry = entry.cast_into::<PyTuple>().ok()?;
+                    self.unhashable_tag(key, &entry.get_item(0).ok()?)
+                        .or_else(|| self.unhashable_tag(value, &entry.get_item(1).ok()?))
+                })
+            }
+            _ => None,
+        })
     }
 
     /// Charge merging the `<<` value `at`, read as `value`, to the read's copy

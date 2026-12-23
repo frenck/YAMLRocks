@@ -275,7 +275,7 @@ fn value_to_python_inner<'tree>(
                 let rc =
                     unsafe { ffi::PyDict_SetItem(dict.as_ptr(), py_key.as_ptr(), py_val.as_ptr()) };
                 if rc != 0 {
-                    return Err(dict_insert_error(py));
+                    return Err(dict_insert_error(py, key, py_key.bind(py), tags));
                 }
             }
             dict.into_any().unbind()
@@ -344,11 +344,13 @@ fn merged_mapping<'tree>(
         let mut tree = DictTree(PyDict::new(py));
         let mut merge = Merge::new(&mut tree);
         for (key, value) in pairs {
-            let merged = if is_merge_key(key) {
+            if is_merge_key(key) {
                 let source = value_to_python_cached(py, value, tags, scratch, depth + 1)?;
                 let source = source.into_bound(py);
                 scratch.charge_merge(&source)?;
-                merge.merge(source, || Ok(PyString::intern(py, "<<").into_any()))
+                merge
+                    .merge(source, || Ok(PyString::intern(py, "<<").into_any()))
+                    .map_err(|error| dict_key_error(py, error, || None, &[]))?;
             } else {
                 // Interned past the key cache: the same objects, and the
                 // cache stays in line in the conversion of every other
@@ -358,9 +360,12 @@ fn merged_mapping<'tree>(
                     other => other_key(py, other, tags, scratch, depth)?.into_bound(py),
                 };
                 let py_value = value_to_python_cached(py, value, tags, scratch, depth + 1)?;
-                merge.write(py_key, py_value.into_bound(py))
-            };
-            merged.map_err(|error| unhashable_key_error(py, error))?;
+                merge
+                    .write(py_key.clone(), py_value.into_bound(py))
+                    .map_err(|error| {
+                        dict_key_error(py, error, || unhashable_tag(key, &py_key, tags), &[])
+                    })?;
+            }
         }
         Ok(tree.0.into_any().unbind())
     })
@@ -506,10 +511,50 @@ fn collection_list<'tree>(
     Ok(list.into_any().unbind())
 }
 
-/// The error to raise after `PyDict_SetItem` failed while building a mapping
-/// (see [`unhashable_key_error`]).
-fn dict_insert_error(py: Python<'_>) -> PyErr {
-    unhashable_key_error(py, PyErr::fetch(py))
+/// The error to raise after `PyDict_SetItem` failed on `key`, read as `object`,
+/// while building a mapping (see [`dict_key_error`]).
+#[cold]
+#[inline(never)]
+fn dict_insert_error(
+    py: Python<'_>,
+    key: &Value<'_>,
+    object: &Bound<'_, PyAny>,
+    tags: TagPolicy<'_, '_>,
+) -> PyErr {
+    let original = PyErr::fetch(py);
+    dict_key_error(py, original, || unhashable_tag(key, object, tags), &[])
+}
+
+/// Where the tag starts that makes `key`, read as `object`, unhashable. Only
+/// what a tag handler returns can be, as every other part of a key reads as
+/// something hashable.
+fn unhashable_tag(
+    key: &Value<'_>,
+    object: &Bound<'_, PyAny>,
+    tags: TagPolicy<'_, '_>,
+) -> Option<Span> {
+    crate::stack::guard(|| match key.resolved() {
+        Value::Tagged(tag, inner) if tags.handles(tag).unwrap_or(false) => {
+            object.hash().is_err().then_some(inner.start)?
+        }
+        Value::Tagged(_, inner) => unhashable_tag(inner, object, tags),
+        Value::Sequence(items) => {
+            let parts = object.cast::<PyTuple>().ok()?;
+            items
+                .iter()
+                .zip(parts)
+                .find_map(|(item, part)| unhashable_tag(item, &part, tags))
+        }
+        Value::Mapping(pairs) => {
+            let entries = object.cast::<PyTuple>().ok()?;
+            pairs.iter().zip(entries).find_map(|((key, value), entry)| {
+                let entry = entry.cast_into::<PyTuple>().ok()?;
+                unhashable_tag(key, &entry.get_item(0).ok()?, tags)
+                    .or_else(|| unhashable_tag(value, &entry.get_item(1).ok()?, tags))
+            })
+        }
+        _ => None,
+    })
 }
 
 /// The error to raise for `original`, raised putting a key into a mapping.
@@ -519,14 +564,27 @@ fn dict_insert_error(py: Python<'_>) -> PyErr {
 /// the original kept as its cause. Anything else, such as a `KeyboardInterrupt`
 /// or a `MemoryError` raised from a key's `__hash__` or `__eq__`, says nothing
 /// about the document and propagates unchanged.
-pub(crate) fn unhashable_key_error(py: Python<'_>, original: PyErr) -> PyErr {
-    if !original.is_instance_of::<PyTypeError>(py) {
+///
+/// `start` finds the place of the key at fault, in one of `files`. A YAMLRocks
+/// error a key raises is placed there too, as any from a tag handler is (see
+/// [`errors::place_callback_error`]).
+pub(crate) fn dict_key_error(
+    py: Python<'_>,
+    original: PyErr,
+    start: impl FnOnce() -> Option<Span>,
+    files: &[PathBuf],
+) -> PyErr {
+    let error = if original.is_instance_of::<PyTypeError>(py) {
+        let error = errors::decode_message("mapping key is not hashable in Python");
+        error.set_cause(py, Some(original));
+        error
+    } else if original.is_instance_of::<errors::YAMLRocksError>(py) {
+        original
+    } else {
         return original;
-    }
+    };
 
-    let error = errors::decode_message("mapping key is not hashable in Python");
-    error.set_cause(py, Some(original));
-    error
+    errors::place_callback_error(py, error, start(), files)
 }
 
 /// Convert a [`Value`] used as a mapping key into a *hashable* Python object.

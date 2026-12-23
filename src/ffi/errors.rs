@@ -8,12 +8,14 @@ use std::string::FromUtf8Error;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::import_exception;
 use pyo3::prelude::*;
+use pyo3::types::PyList;
 
 use crate::decode::{DecodeError, DecodeErrorKind, LoadWarning};
 use crate::include::{IncludeError, IncludeErrorKind, ROOT_FILE_ID};
 use crate::scanner::{invalid_utf8_error, ScanError, Span};
 use crate::schema::{MalformedSchema, SchemaError};
 
+import_exception!(yamlrocks.exceptions, YAMLRocksError);
 import_exception!(yamlrocks.exceptions, YAMLRocksDecodeError);
 import_exception!(yamlrocks.exceptions, YAMLRocksParseError);
 import_exception!(yamlrocks.exceptions, YAMLRocksDuplicateKeyError);
@@ -89,6 +91,41 @@ fn locate(py: Python<'_>, err: PyErr, span: Span, files: &[PathBuf]) -> PyErr {
         .flatten();
     set_location(py, &err, file.map(PathBuf::as_path), Some(span));
     err
+}
+
+/// Place an error a tag handler raised at `start`, where the tagged node
+/// starts, which is what someone has to open and fix. `files` are the load's,
+/// see [`locate`].
+///
+/// Only a YAMLRocks error that names no file is placed. A handler that loads
+/// another file raises one that does. One that parses the text it is given
+/// raises an error with a position in that text, which moves to the message:
+/// the line of an error is always one of its file.
+pub fn place_handler_error(
+    py: Python<'_>,
+    err: PyErr,
+    start: Option<Span>,
+    files: &[PathBuf],
+) -> PyErr {
+    let Some(start) = start else {
+        return err;
+    };
+    let value = err.value(py);
+    let is_known = |name| value.getattr(name).is_ok_and(|known| !known.is_none());
+    if !err.is_instance_of::<YAMLRocksError>(py) || is_known("file") {
+        return err;
+    }
+
+    if is_known("line") {
+        if let Ok(text) = value.str() {
+            let _ = value.setattr("message", text);
+            // The text holds the directives that lead to that position too.
+            if is_known("include_stack") {
+                let _ = value.setattr("include_stack", PyList::empty(py));
+            }
+        }
+    }
+    locate(py, err, start, files)
 }
 
 /// A malformed-YAML error from the composer/parser (round-trip and AST paths).

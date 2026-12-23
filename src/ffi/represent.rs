@@ -1091,7 +1091,7 @@ impl<'py> Lower<'py, '_, '_> {
                 synthetic(YamlNodeKind::Mapping(pairs), NodeStyle::Block, None)
             }
             V::Tagged(tag, inner) => {
-                let mut node = self.value_to_node(*inner, in_flow);
+                let mut node = self.value_to_node(inner.value, in_flow);
                 node.set_tag(Some(tag.into()));
                 node
             }

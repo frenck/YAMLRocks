@@ -102,6 +102,8 @@ pub struct YamlNode {
 struct NodeExtras {
     anchor: Option<Box<str>>,
     tag: Option<NodeTag>,
+    /// See [`YamlNode::tagged_start`].
+    tagged_at: Option<(u32, u32)>,
     /// Comments on their own line(s) before this node.
     head_comments: Vec<HeadComment>,
     /// Comment on the same line after this node's value.
@@ -373,6 +375,23 @@ impl YamlNode {
         if let Some(extras) = self.extras_for(tag.is_some()) {
             extras.tag = tag;
         }
+    }
+
+    /// Record that this tagged node, properties included, starts at `span`.
+    pub fn set_tagged_at(&mut self, span: Span) {
+        self.extras_mut().tagged_at = Some((span.line, span.column));
+    }
+
+    /// Where this node starts with its anchor and tag, when it was loaded with
+    /// a tag. [`span`](Self::span) is where its content starts, which can be
+    /// lines further down.
+    pub fn tagged_start(&self) -> Option<Span> {
+        let (line, column) = self.extras.as_ref()?.tagged_at?;
+        Some(Span {
+            line,
+            column,
+            ..self.span
+        })
     }
 
     /// Take the tag off this node.

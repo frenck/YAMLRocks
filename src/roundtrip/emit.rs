@@ -1172,17 +1172,18 @@ impl RoundTripEmitter {
                     Some(step) => indent + step,
                     None => child,
                 };
-                self.emit_anchor_tag_compact(val);
+                self.emit_properties_on_introducer(val);
                 self.emit_inline_comment(val.comments());
                 self.buf.push(b'\n');
                 self.emit_head(val.comments(), child);
+                self.emit_properties_below_introducer(val, child);
                 self.emit_block_mapping(m, child);
                 // A trailing comment block at the end of the mapping, indented
                 // with its keys.
                 self.emit_foot(val.comments(), child);
             }
             YamlNodeKind::Sequence(s) if val.style == NodeStyle::Block && !s.is_empty() => {
-                self.emit_anchor_tag_compact(val);
+                self.emit_properties_on_introducer(val);
                 self.emit_inline_comment(val.comments());
                 self.buf.push(b'\n');
                 // Preserve the source's block-sequence indentation. YAML allows a
@@ -1218,6 +1219,9 @@ impl RoundTripEmitter {
                     child
                 };
                 self.emit_head(val.comments(), seq_indent);
+                // Properties bind to the list from further in than its key,
+                // also when the dashes stand in the key's column.
+                self.emit_properties_below_introducer(val, child);
                 self.emit_block_sequence(s, seq_indent);
                 // A trailing comment block at the end of the sequence, aligned
                 // with its dashes.
@@ -1327,7 +1331,7 @@ impl RoundTripEmitter {
     /// wrote below that line follow it at `indent`, where the value would have
     /// started.
     fn emit_empty_entry(&mut self, node: &YamlNode, indent: usize) {
-        self.emit_anchor_tag_compact(node);
+        self.emit_properties_on_introducer(node);
         self.emit_inline_comment(node.comments());
         self.buf.push(b'\n');
         // Those below a bare dash went above it, see `emit_head_above_dash`.
@@ -1340,6 +1344,7 @@ impl RoundTripEmitter {
         for (comment, _) in node.comments().head_behind_header() {
             self.emit_comment_line(comment, indent);
         }
+        self.emit_properties_below_introducer(node, indent);
     }
 
     /// Ensure the buffer ends with exactly one newline (block scalars emit
@@ -1477,10 +1482,11 @@ impl RoundTripEmitter {
                     // configured step (like the fast path, which routes a tagged
                     // item through `emit_value_after_colon`), not the fixed +2 of
                     // the compact inline form below.
-                    self.emit_anchor_tag_compact(item);
+                    self.emit_properties_on_introducer(item);
                     self.emit_inline_comment(item.comments());
                     self.buf.push(b'\n');
                     self.emit_head_below_dash(item, indent + self.step());
+                    self.emit_properties_below_introducer(item, indent + self.step());
                     self.emit_block_mapping(m, indent + self.step());
                 } else if item.comments().inline.is_some()
                     || item.comments().opens_below_introducer()
@@ -1516,10 +1522,11 @@ impl RoundTripEmitter {
                     // compact `- -` form cannot hold a leading `&anchor`/tag). A
                     // nested sequence's items sit two columns past the dash (the
                     // fast path's fixed offset), unlike a mapping item above.
-                    self.emit_anchor_tag_compact(item);
+                    self.emit_properties_on_introducer(item);
                     self.emit_inline_comment(item.comments());
                     self.buf.push(b'\n');
                     self.emit_head_below_dash(item, child);
+                    self.emit_properties_below_introducer(item, child);
                     self.emit_block_sequence(s, child);
                 } else if item.compact {
                     // A compact nested sequence (`- - 1`) keeps its first item on
@@ -2275,6 +2282,23 @@ impl RoundTripEmitter {
             self.buf.push(b' ');
             self.buf.push(b'&');
             self.buf.extend_from_slice(anchor.as_bytes());
+        }
+    }
+
+    /// Emit the anchor and tag of a block collection or an empty entry behind
+    /// its `key:` or `-`, unless the author wrote them on a line of their own
+    /// below it. See [`YamlNode::properties_below_introducer`].
+    fn emit_properties_on_introducer(&mut self, node: &YamlNode) {
+        if !node.properties_below_introducer() {
+            self.emit_anchor_tag_compact(node);
+        }
+    }
+
+    /// The counterpart: emit them on their own line at `indent`, below the
+    /// introducer and the comment lines that follow it.
+    fn emit_properties_below_introducer(&mut self, node: &YamlNode, indent: usize) {
+        if node.properties_below_introducer() {
+            self.emit_anchor_tag_line(node, indent);
         }
     }
 

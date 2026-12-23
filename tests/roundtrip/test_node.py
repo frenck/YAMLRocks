@@ -2841,3 +2841,84 @@ def test_a_merge_key_text_without_an_anchor_takes_another_style():
     doc.node["k"].style = "single"
     assert doc.to_yaml() == b"k: '<<'\n"
     assert doc.to_dict() == {"k": "<<"}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"a: # note\n  &x\n  k: v\n",
+        b"a: # note\n  !t\n  - 1\n",
+        b"a: # note\n  # below\n  &x\n  k: v\n",
+        b"a:\n  &x\n  k: v\n",
+        b"a:\n  &x\n- 1\n- 2\nb: 1\n",
+        b"- # note\n  !t\n  k: v\n",
+        b"- # note\n  &x\n  - 1\n",
+        b"-\n  &x\n  k: v\n- 2\n",
+        b"-\n  # note\n  &x\n  k: v\n",
+        b"? k\n:\n  &x\n  a: 1\n",
+        b"a: # note\n  !t\nb: 1\n",
+        b"a:\n  &x\nb: 1\n",
+        b"- # note\n  &x\n- 1\n",
+        b"a:\r\n  &x\r\n  k: v\r\n",
+    ],
+    ids=[
+        "mapping below a commented key",
+        "sequence below a commented key",
+        "below comment lines",
+        "mapping below a bare key",
+        "sequence in the column of its key",
+        "mapping below a commented dash",
+        "sequence below a commented dash",
+        "mapping below a bare dash",
+        "below comment lines of a bare dash",
+        "below an explicit key",
+        "empty value below a commented key",
+        "empty value below a bare key",
+        "empty item below a commented dash",
+        "carriage return line breaks",
+    ],
+)
+def test_properties_on_a_line_of_their_own_stay_there_on_a_rebuild(source):
+    """An anchor or tag written on its own line below a key or dash is not moved up to that line."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    "source",
+    [b"a: &x # note\n  k: v\n", b"a: !t\n  - 1\n", b"- &x\n  k: v\n", b"a: &x\nb: 1\n"],
+    ids=["commented key", "bare key", "dash", "empty value"],
+)
+def test_properties_on_the_line_of_their_introducer_stay_there_on_a_rebuild(source):
+    """An anchor or tag written behind its key or dash stays on that line."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ({"z": 1}, b"a: # note\n  &x\n  z: 1\nb: *x\n"),
+        ([1], b"a: # note\n  &x\n- 1\nb: *x\n"),
+        (7, b"a: # note\n  &x 7\nb: *x\n"),
+    ],
+    ids=["mapping", "sequence", "scalar"],
+)
+def test_replaced_value_keeps_one_anchor_below_its_key(value, expected):
+    """Replacing a collection whose anchor has its own line writes that anchor once."""
+    doc = yamlrocks.loads(b"a: # note\n  &x\n  k: v\nb: *x\n", option=RT)
+    doc["a"] = value
+
+    output = reemit.emit_both_ways(doc)
+    assert output == expected
+    assert yamlrocks.loads(output)["b"] == value
+
+
+def test_edit_inside_a_collection_keeps_its_anchor_line():
+    """An edit inside a collection leaves the anchor on its own line in both output paths."""
+    doc = yamlrocks.loads(b"a: # note\n  &x\n  k: v\nb: *x\n", option=RT)
+    doc["a"]["k"] = 2
+
+    assert reemit.emit_both_ways(doc) == b"a: # note\n  &x\n  k: 2\nb: *x\n"

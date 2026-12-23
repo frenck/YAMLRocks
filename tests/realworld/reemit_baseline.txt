@@ -1468,7 +1468,6 @@ cloudformation/awslabs/VPC/VPC_EC2_Instance_With_Multiple_Static_IPAddresses.yam
 cloudformation/widdix/.readthedocs.yaml
 cloudformation/widdix/ecs/cluster-cost-optimized.yaml
 cloudformation/widdix/ecs/cluster.yaml
-cloudformation/widdix/state/secretsmanager-dbsecret.yaml
 cloudformation/widdix/vpc/vpc-2azs.yaml
 cloudformation/widdix/vpc/vpc-3azs.yaml
 cloudformation/widdix/vpc/vpc-4azs.yaml

@@ -1464,36 +1464,43 @@ const HASHED_PAIRS: usize = 16;
 /// equal to it by [`value_eq`]. No pair of `pairs` counts for two of `wanted`.
 ///
 /// Two large mappings of a document can be written in any order, so each pair
-/// is found by the hash of its key instead of by going over all of the other
-/// mapping.
+/// is found by its hash instead of by going over all of the other mapping.
 fn has_every_pair(pairs: &[(Value, Value)], wanted: &[(Value, Value)]) -> bool {
-    // Equality is transitive, so taking the first free pair that is equal
-    // never leaves a later one of `wanted` without its match.
-    let mut taken = vec![false; pairs.len()];
-    let mut take = |position: usize, (wanted_key, wanted_value): &(Value, Value)| {
-        let (key, value) = &pairs[position];
-        let is_match =
-            !taken[position] && value_eq(key, wanted_key) && value_eq(value, wanted_value);
-        taken[position] |= is_match;
-        is_match
+    let is_pair = |(key, value): &(Value, Value), (wanted_key, wanted_value): &(Value, Value)| {
+        value_eq(key, wanted_key) && value_eq(value, wanted_value)
     };
 
+    // Equality is transitive, so taking the first free pair that is equal
+    // never leaves a later one of `wanted` without its match.
     if pairs.len() < HASHED_PAIRS {
-        return wanted
-            .iter()
-            .all(|wanted| (0..pairs.len()).any(|position| take(position, wanted)));
+        let mut taken = vec![false; pairs.len()];
+        return wanted.iter().all(|wanted| {
+            let free = (0..pairs.len()).find(|&at| !taken[at] && is_pair(&pairs[at], wanted));
+            free.is_some_and(|at| {
+                taken[at] = true;
+                true
+            })
+        });
     }
 
+    // By the hash of the whole pair, and a pair leaves once it is taken: a
+    // mapping inside a key can repeat one key, or one pair, any number of
+    // times, and neither may make a lookup go over the repeats.
     let hasher = ValueHasher::default();
-    let mut by_key: HashMap<u64, Vec<usize>, ahash::RandomState> = HashMap::default();
-    for (position, (key, _)) in pairs.iter().enumerate() {
-        by_key.entry(hasher.hash(key)).or_default().push(position);
+    let mut free: HashMap<u64, Vec<&(Value, Value)>, ahash::RandomState> = HashMap::default();
+    for pair in pairs {
+        free.entry(hasher.pair(pair)).or_default().push(pair);
     }
 
     wanted.iter().all(|wanted| {
-        by_key
-            .get(&hasher.hash(&wanted.0))
-            .is_some_and(|same_hash| same_hash.iter().any(|&position| take(position, wanted)))
+        let Some(same_hash) = free.get_mut(&hasher.pair(wanted)) else {
+            return false;
+        };
+        let equal = same_hash.iter().position(|pair| is_pair(pair, wanted));
+        equal.is_some_and(|at| {
+            same_hash.swap_remove(at);
+            true
+        })
     })
 }
 
@@ -1559,17 +1566,21 @@ impl ValueHasher {
             }),
             // Added up, as the pairs of two equal mappings can come in any order.
             Value::Mapping(pairs) => crate::stack::guard(|| {
-                pairs.iter().fold(
-                    self.state.hash_one((7u8, pairs.len())),
-                    |hash, (key, value)| {
-                        hash.wrapping_add(self.state.hash_one((self.hash(key), self.hash(value))))
-                    },
-                )
+                pairs
+                    .iter()
+                    .fold(self.state.hash_one((7u8, pairs.len())), |hash, pair| {
+                        hash.wrapping_add(self.pair(pair))
+                    })
             }),
             Value::Tagged(tag, tagged) => self.state.hash_one((8u8, tag, self.hash(tagged))),
             // `resolved()` never gives a shared node.
             Value::Shared(_) => self.state.hash_one(9u8),
         }
+    }
+
+    /// The hash of a pair of a mapping.
+    fn pair(&self, (key, value): &(Value, Value)) -> u64 {
+        self.state.hash_one((self.hash(key), self.hash(value)))
     }
 
     fn integer(&self, number: i64) -> u64 {

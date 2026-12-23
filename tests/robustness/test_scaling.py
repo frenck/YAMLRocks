@@ -178,6 +178,20 @@ def two_mappings_in_opposite_order(count: int) -> bytes:
     return b"-\n" + first + b"-\n" + second
 
 
+def two_keys_repeating_one_pair(count: int) -> bytes:
+    """Two items whose key is a mapping that repeats one pair over and over."""
+    key = b"? {" + b", ".join([b"a: 1"] * count) + b"}\n  : x\n"
+    return b"- " + key + b"- " + key
+
+
+def two_keys_repeating_one_key(count: int) -> bytes:
+    """Two items whose key is a mapping of one key with many values, in opposite order."""
+    values = [b"a: %d" % index for index in range(count)]
+    first = b"? {" + b", ".join(values) + b"}\n  : x\n"
+    second = b"? {" + b", ".join(reversed(values)) + b"}\n  : x\n"
+    return b"- " + first + b"- " + second
+
+
 def multi_line_plain_scalar(count: int) -> bytes:
     """One plain scalar folded over many lines."""
     return b"text: first\n" + b"".join(
@@ -648,6 +662,18 @@ LINEAR_CASES = [
     ),
     pytest.param(
         nested_sequence, unique_items_validation, 2500, id="schema-unique-items-nested"
+    ),
+    pytest.param(
+        two_keys_repeating_one_pair,
+        unique_items_rejection,
+        2500,
+        id="schema-unique-items-repeated-pair",
+    ),
+    pytest.param(
+        two_keys_repeating_one_key,
+        unique_items_rejection,
+        2500,
+        id="schema-unique-items-repeated-key",
     ),
     pytest.param(
         large_integer_triples,

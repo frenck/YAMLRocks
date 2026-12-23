@@ -139,6 +139,10 @@ depth error instead. How deep a tag handler still runs depends on the stack:
 If you see this error, give the thread a larger stack before you start it, with
 `threading.stack_size(2 * 1024 * 1024)`.
 
+This covers the calls YAMLRocks makes itself. A method that Python calls on its
+own while YAMLRocks handles an object, like the `__iter__` of a `list` subclass
+or the `__hash__` of a custom key, still runs at any depth.
+
 CPython 3.14.0 itself can still abort in rare corners on a thread with a small
 stack, inside its own C code. Python 3.14.1 and newer do not.
 

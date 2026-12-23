@@ -43,6 +43,10 @@ class Custom:
     def __float__(self):
         return 1.5
 
+class Indexed(str):
+    def __index__(self):
+        return 7
+
 def flow(leaf, depth):
     return "[" * depth + leaf + "]" * depth
 
@@ -119,6 +123,7 @@ _PYTHON_AT_THE_BOTTOM = {
     ),
     "to_json": ("YAMLRocksUnserializableError", "Y.to_json(nested(Color.RED, depth))"),
     "assignment": ("ValueError", "assigned(nested(Custom(), depth))"),
+    "assignment_of_a_subclass": ("ValueError", "assigned(nested(Indexed('x'), depth))"),
 }
 
 # None of these calls Python code while it descends.

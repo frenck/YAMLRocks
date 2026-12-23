@@ -317,7 +317,9 @@ A few modules at the top of `src/` serve both paths, so a rule lives once:
   a grown segment: CPython 3.14.0 aborts the process, and other versions lose
   their protection against C recursion. So a conversion asks `on_grown_segment`
   right before it runs a callback or converts an object by a method of its own,
-  and raises a depth error there. The `represent` path calls into Python for
+  and raises a depth error there. A method that CPython calls on its own
+  inside a C API call, like the `__hash__` of a key or the `__iter__` of a
+  `list` subclass, is not looked for. The `represent` path calls into Python for
   every value, so it never grows and checks the headroom instead
   (`python_call_headroom`).
 - `limits.rs`: every hard limit, in one place (see below).

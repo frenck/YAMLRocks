@@ -277,13 +277,18 @@ fn python_to_node_depth_inner(
     )))
 }
 
-/// Whether `obj` is an instance of a type YAML has a kind of node for.
+/// Whether `obj` is of a type YAML has a kind of node for, so that reading its
+/// value runs no method of its own.
+///
+/// Exact types only: a subclass can define `__index__`, which the integer
+/// conversion asks for first. An `int` subclass is the exception, as its value
+/// is read straight from the object.
 fn is_plain_data(obj: &Bound<'_, PyAny>) -> bool {
-    obj.is_instance_of::<PyString>()
-        || obj.is_instance_of::<PyInt>()
-        || obj.is_instance_of::<PyFloat>()
-        || obj.is_instance_of::<PyList>()
-        || obj.is_instance_of::<PyDict>()
+    obj.is_instance_of::<PyInt>()
+        || obj.is_exact_instance_of::<PyString>()
+        || obj.is_exact_instance_of::<PyFloat>()
+        || obj.is_exact_instance_of::<PyList>()
+        || obj.is_exact_instance_of::<PyDict>()
 }
 
 /// Convert the entries of a mapping, the keys on one line, and inside a flow

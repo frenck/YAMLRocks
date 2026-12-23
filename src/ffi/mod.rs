@@ -933,7 +933,11 @@ fn extract_input(data: &Bound<'_, PyAny>) -> PyResult<String> {
     }
     // memoryview and other buffer-protocol objects.
     if let Ok(buffer) = PyBuffer::<u8>::get(data) {
-        return owned_bytes_to_string(data.py(), buffer.to_vec(data.py())?);
+        let bytes = buffer.to_vec(data.py())?;
+        // An object cannot be resized while its buffer is in use, and decoding
+        // may release the GIL, so let go of the buffer before that.
+        drop(buffer);
+        return owned_bytes_to_string(data.py(), bytes);
     }
     Err(PyTypeError::new_err(
         "loads() requires str, bytes, bytearray, or a buffer (e.g. memoryview)",

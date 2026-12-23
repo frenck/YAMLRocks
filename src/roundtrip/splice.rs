@@ -13,7 +13,7 @@
 //! tree, which is always possible but also normalizes the layout around the
 //! edit.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -25,6 +25,7 @@ use super::document::set_blank_above_first_entry;
 use super::emit::{self, local_modified, place_modified};
 use super::layout::Layout;
 use crate::encode::NullStyle;
+use crate::fallible::{OutOfMemory, Output};
 use crate::limits::MAX_IMPLICIT_KEY_CHARS;
 use crate::scanner::ScalarStyle;
 
@@ -41,7 +42,7 @@ pub fn replace_in_source(
     source: &str,
     source_start: usize,
     null_style: NullStyle,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>, OutOfMemory> {
     let mut splicer = Splicer {
         roots: nodes,
         layout: OnceCell::new(),
@@ -49,27 +50,22 @@ pub fn replace_in_source(
         source_start,
         null_style,
         line_break: first_line_break(source),
-        output: Vec::with_capacity(source.len()),
+        output: Output::with_capacity(source.len()),
+        out_of_memory: Cell::new(false),
         copied: 0,
         skipped_last: false,
         blank_lines_found: None,
         properties_due: Vec::new(),
     };
-    for root in nodes {
-        // A replaced root has no entry around it to be written in. One that
-        // lost entries, or got a new comment, is still where it was.
-        let keeps_its_place = matches!(
-            root.source_place(),
-            Some(SourcePlace::WithoutEntries { .. } | SourcePlace::Retouched { .. })
-        );
-        if root.source().is_none() && root.modified && !keeps_its_place {
-            return None;
-        }
-        splicer.visit(root, Place::Root, false)?;
-    }
+    let written = splicer.write_roots();
 
-    splicer.copy_up_to(source.len())?;
-    Some(splicer.output)
+    // Checked first: a write that got lost can also be why the splicer gave up,
+    // and the rebuild that follows then would lay the document out anew.
+    if splicer.out_of_memory.get() {
+        return Err(OutOfMemory);
+    }
+    let output = splicer.output.into_bytes()?;
+    Ok(written.map(|()| output))
 }
 
 /// An entry of a collection: a pair of a mapping, or an item of a sequence.
@@ -124,7 +120,10 @@ struct Splicer<'a> {
     null_style: NullStyle,
     /// The line break the source uses, which new lines get as well.
     line_break: &'static str,
-    output: Vec<u8>,
+    output: Output,
+    /// Whether the emitter ran out of memory for a part (see
+    /// [`Splicer::emitted`]).
+    out_of_memory: Cell<bool>,
     /// How far the source has been copied or replaced.
     copied: usize,
     /// Whether the last thing done was leaving out the lines of an entry.
@@ -246,6 +245,43 @@ struct BlankLines {
 }
 
 impl Splicer<'_> {
+    /// Write every document, with its changes.
+    fn write_roots(&mut self) -> Option<()> {
+        for root in self.roots {
+            // A replaced root has no entry around it to be written in. One that
+            // lost entries, or got a new comment, is still where it was.
+            let keeps_its_place = matches!(
+                root.source_place(),
+                Some(SourcePlace::WithoutEntries { .. } | SourcePlace::Retouched { .. })
+            );
+            if root.source().is_none() && root.modified && !keeps_its_place {
+                return None;
+            }
+            self.visit(root, Place::Root, false)?;
+        }
+
+        self.copy_up_to(self.source.len())
+    }
+
+    /// The text of a part written by the emitter. Without memory for it the
+    /// splicer stops, and remembers that this is why.
+    fn emitted(&self, text: Result<Vec<u8>, OutOfMemory>) -> Option<Vec<u8>> {
+        if text.is_err() {
+            self.out_of_memory.set(true);
+        }
+        text.ok()
+    }
+
+    /// Make room in `text` for `additional` more bytes. Without memory for it
+    /// the splicer stops, and remembers that this is why.
+    fn room_for(&self, text: &mut Vec<u8>, additional: usize) -> Option<()> {
+        if text.try_reserve(additional).is_err() {
+            self.out_of_memory.set(true);
+            return None;
+        }
+        Some(())
+    }
+
     /// Write the changes in `node` and below it, in source order.
     fn visit(&mut self, node: &YamlNode, place: Place<'_>, in_flow: bool) -> Option<()> {
         // The content of a directive is in the file it reads, which is
@@ -644,7 +680,7 @@ impl Splicer<'_> {
                 };
                 let text = self.flow_item_text(entry, indentation == 0)?;
                 self.copy_up_to(at)?;
-                self.output.resize(self.output.len() + indentation, b' ');
+                self.output.push_spaces(indentation);
                 self.output.extend_from_slice(&text);
                 if followed || layout.trailing_comma {
                     self.output.push(b',');
@@ -694,10 +730,12 @@ impl Splicer<'_> {
         let source = self.source;
         let mut text = Vec::new();
         for entry in entries.iter().filter(|entry| !entry.removed) {
+            let item = self.flow_item_text(*entry, false)?;
+            self.room_for(&mut text, layout.separator.len() + item.len())?;
             if !text.is_empty() {
                 text.extend_from_slice(layout.separator.as_bytes());
             }
-            text.extend_from_slice(&self.flow_item_text(*entry, false)?);
+            text.extend_from_slice(&item);
         }
 
         // The spaces inside the brackets stay around the new items, as long
@@ -711,6 +749,7 @@ impl Splicer<'_> {
                 let lead = &source[inner.start..first.start];
                 let trail = &source[last.comma.map_or(last.end, |comma| comma + 1)..inner.end];
                 if padding(lead) && padding(trail) {
+                    self.room_for(&mut text, lead.len() + trail.len())?;
                     text.splice(0..0, lead.bytes());
                     text.extend_from_slice(trail.as_bytes());
                 }
@@ -741,9 +780,13 @@ impl Splicer<'_> {
         // What opens with a document marker is written as if it opens a
         // line, which quotes it: where the item lands can differ from where
         // the source had its neighbours, once others were cut.
-        let mut text = emit::emit_flow_item(entry.node, self.null_style, opens_line);
+        let mut text = self.emitted(emit::emit_flow_item(
+            entry.node,
+            self.null_style,
+            opens_line,
+        ))?;
         if !opens_line && has_marker_line(&text) {
-            text = emit::emit_flow_item(entry.node, self.null_style, true);
+            text = self.emitted(emit::emit_flow_item(entry.node, self.null_style, true))?;
         }
         if has_marker_line(&text) {
             return None;
@@ -879,7 +922,7 @@ impl Splicer<'_> {
         if ends_without_break && !self.output.ends_with(b"\n") && !self.output.ends_with(b"\r") {
             self.output.extend_from_slice(self.line_break.as_bytes());
         }
-        let text = self.added_text(entry, column);
+        let text = self.added_text(entry, column)?;
         // A `|+` text copied from the end of its file can come without its
         // last line break, which the line break written here would add to it.
         // One copied from a `\r` source ends in its own `\r`.
@@ -911,7 +954,7 @@ impl Splicer<'_> {
 
         let start = self.entry_start(first, column)?;
         let line_start = start - blanks_before(self.source, start);
-        let text = self.added_text(entry, column);
+        let text = self.added_text(entry, column)?;
         // A `|+` text copied from the end of its file can come without its
         // last line break; the dash line below would read on into it.
         if !text.ends_with(b"\n") && !text.ends_with(b"\r") {
@@ -940,13 +983,14 @@ impl Splicer<'_> {
         let key = first.key?;
         let mut text = Vec::new();
         for &entry in added {
-            let pair = self.added_text(entry, column);
+            let pair = self.added_text(entry, column)?;
             // A block scalar copied from the end of its file can come without
             // its last line break; the next line would read on into it. Each
             // pair is checked, as the next one would hide it in the whole.
             if !pair.ends_with(b"\n") && !pair.ends_with(b"\r") {
                 return None;
             }
+            self.room_for(&mut text, pair.len())?;
             text.extend(pair);
         }
 
@@ -1040,7 +1084,7 @@ impl Splicer<'_> {
             return None;
         }
 
-        let text = self.added_text(entry, column);
+        let text = self.added_text(entry, column)?;
         // The lines of the item that follows come right below it.
         if !text.ends_with(b"\n") && !text.ends_with(b"\r") {
             return None;
@@ -1048,7 +1092,7 @@ impl Splicer<'_> {
         self.copy_up_to(at)?;
         // A byte order mark is no line of its own: the first line starts
         // right behind it.
-        let opens_output = self.output.is_empty() || self.output == "\u{feff}".as_bytes();
+        let opens_output = self.output.is_empty() || *self.output == *"\u{feff}".as_bytes();
         if ends_without_break
             && !opens_output
             && !self.output.ends_with(b"\n")
@@ -1068,11 +1112,11 @@ impl Splicer<'_> {
     /// The text of `entry`, an entry an edit added, as the emitter lays it
     /// out at `column`: a pair, or an item with its dash, with the comments
     /// above it.
-    fn added_text(&self, entry: Entry<'_>, column: usize) -> Vec<u8> {
-        match entry.key {
+    fn added_text(&self, entry: Entry<'_>, column: usize) -> Option<Vec<u8>> {
+        self.emitted(match entry.key {
             Some(key) => emit::emit_pair(key, entry.node, self.null_style, self.layout(), column),
             None => emit::emit_added_item(entry.node, self.null_style, self.layout(), column),
-        }
+        })
     }
 
     /// The lines of the deleted entry `entry`, given the entry `before` it
@@ -1488,7 +1532,7 @@ impl Splicer<'_> {
         }
         let start = self.in_source(replaced.range.start)?;
         let end = self.in_source(replaced.range.end)?;
-        let text = emit::emit_key_text(key, self.null_style, in_flow);
+        let text = self.emitted(emit::emit_key_text(key, self.null_style, in_flow))?;
 
         // An empty key has no text to write over, and a key on more than
         // one line, old or new, would have to be laid out anew. A block
@@ -2372,7 +2416,7 @@ impl Splicer<'_> {
     /// `last_break`.
     fn push_comment_lines(&mut self, texts: &[&str], indentation: usize, last_break: &str) {
         for (position, text) in texts.iter().enumerate() {
-            self.output.extend(std::iter::repeat_n(b' ', indentation));
+            self.output.push_spaces(indentation);
             self.output.push(b'#');
             if !text.is_empty() {
                 self.output.push(b' ');
@@ -2447,14 +2491,18 @@ impl Splicer<'_> {
         let empties_line = old.form == OldForm::Inline
             && !in_flow
             && first_line(&self.source[old.range.end..]).trim().is_empty()
-            && emit::emit_inline_value(node, self.null_style, false, false).is_empty();
+            && self
+                .emitted(emit::emit_inline_value(node, self.null_style, false, false))?
+                .is_empty();
         if (needs_own_lines || empties_line) && !new_is_block {
             if let Some(column) = self.column_below_comments(&old, place) {
                 // An item with nothing written for it cannot keep comment
                 // lines below its dash: read back, they would be the next
                 // entry's. A rebuild puts them above the dash.
                 let leaves_item_empty = matches!(place, Place::Item { .. })
-                    && emit::emit_inline_value(node, self.null_style, false, false).is_empty();
+                    && self
+                        .emitted(emit::emit_inline_value(node, self.null_style, false, false))?
+                        .is_empty();
                 if leaves_item_empty {
                     return None;
                 }
@@ -2544,6 +2592,9 @@ impl Splicer<'_> {
                 column,
             ),
         };
+        let Some(text) = self.emitted(text) else {
+            return false;
+        };
         let Ok(text) = std::str::from_utf8(&text) else {
             return false;
         };
@@ -2592,7 +2643,7 @@ impl Splicer<'_> {
         while at < lines.end {
             let line = first_line(&self.source[at..]);
             let line_break = line_break_at(self.source, at + line.len());
-            self.output.extend(std::iter::repeat_n(b' ', column));
+            self.output.push_spaces(column);
             self.output
                 .extend_from_slice(line.trim_start_matches([' ', '\t']).as_bytes());
             self.output.extend_from_slice(line_break.as_bytes());
@@ -2727,7 +2778,12 @@ impl Splicer<'_> {
     ) -> Option<()> {
         let Range { start, end } = old.range;
         let opens_line = start == 0 || self.source[..start].ends_with(['\n', '\r']);
-        let text = emit::emit_inline_value(node, self.null_style, in_flow, opens_line);
+        let text = self.emitted(emit::emit_inline_value(
+            node,
+            self.null_style,
+            in_flow,
+            opens_line,
+        ))?;
 
         // Comments set inside a new flow collection spread it over lines.
         if text.contains(&b'\n') {
@@ -2834,7 +2890,7 @@ impl Splicer<'_> {
         column: usize,
     ) -> Option<()> {
         let Range { start, end } = old.range;
-        let text = emit::emit_inline_value(node, self.null_style, false, false);
+        let text = self.emitted(emit::emit_inline_value(node, self.null_style, false, false))?;
         let has_header_comment =
             old.form == OldForm::BlockScalar && first_line(&self.source[start..end]).contains('#');
         if text.contains(&b'\n') || has_header_comment {
@@ -2844,7 +2900,7 @@ impl Splicer<'_> {
         let indentation = blanks_before(self.source, start);
         self.copy_up_to(start - indentation)?;
         if !text.is_empty() {
-            self.output.resize(self.output.len() + column, b' ');
+            self.output.push_spaces(column);
             self.output.extend_from_slice(&text);
         }
 
@@ -2919,13 +2975,13 @@ impl Splicer<'_> {
             // so the text has them on the line of the key, which is cut off.
             entry.set_properties_below_introducer(false);
             drop_blank_lines_above_value(&mut entry);
-            let text = emit::emit_mapping_value(
+            let text = self.emitted(emit::emit_mapping_value(
                 &entry,
                 explicit_key,
                 self.null_style,
                 self.layout(),
                 column,
-            );
+            ))?;
             let key_line_end = text.iter().position(|&byte| byte == b'\n')?;
             let first_entry = old.range.start - blanks_before(source, old.range.start);
             return self.write_over_lines(&text[key_line_end + 1..], first_entry, old.range.end);
@@ -2969,20 +3025,25 @@ impl Splicer<'_> {
                 layout.step.unwrap_or(2)
             };
             let value_column = line_column.saturating_sub(step).max(column);
-            let mut text = emit::emit_mapping_value(
+            let mut text = self.emitted(emit::emit_mapping_value(
                 &entry,
                 explicit_key,
                 self.null_style,
                 layout,
                 value_column,
-            );
+            ))?;
             let mut header = text.iter().position(|&byte| byte != b' ')?;
 
             // An indentation indicator counts from the column of the key or
             // the dash, which the text has to keep to then.
             if value_column != column && has_indentation_indicator(&text[header..]) {
-                text =
-                    emit::emit_mapping_value(&entry, explicit_key, self.null_style, layout, column);
+                text = self.emitted(emit::emit_mapping_value(
+                    &entry,
+                    explicit_key,
+                    self.null_style,
+                    layout,
+                    column,
+                ))?;
                 header = text.iter().position(|&byte| byte != b' ')?;
             }
             let text = &text[header..];
@@ -3041,6 +3102,7 @@ impl Splicer<'_> {
                 column,
             ),
         };
+        let text = self.emitted(text)?;
 
         self.write_over_lines(&text, start, old.range.end)
     }
@@ -3974,6 +4036,9 @@ mod tests {
 
         // Written in front of `a`, the second new pair would read as more of
         // the text of the first one. The document is rebuilt instead.
-        assert_eq!(replace_in_source(&roots, source, 0, NullStyle::Null), None);
+        assert_eq!(
+            replace_in_source(&roots, source, 0, NullStyle::Null),
+            Ok(None)
+        );
     }
 }

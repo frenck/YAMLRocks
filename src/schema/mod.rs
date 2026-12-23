@@ -25,13 +25,13 @@ mod directive;
 pub use check::{CheckedSchema, MalformedSchema};
 pub use directive::find_schema_ref;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::convert::Infallible;
 use std::rc::Rc;
 
 use crate::decode::key_signature::{KeySignature, SeenKeys};
 use crate::decode::{DecodeError, HandledTags, Value};
+use crate::fallible::{self, OutOfMemory};
 use crate::key_text::Reading;
 use crate::limits::{MAX_REF_DEPTH, MAX_REF_FOLLOWS};
 use crate::merge_plan::{Merge, MergeSource, MergeTree, SignedEntries, SourceOf};
@@ -54,7 +54,10 @@ struct Ctx<'a, 'v, 'd> {
     mappings: &'a RefCell<Mappings<'d>>,
     yaml_11: bool,
     ref_depth: usize,
-    ref_budget: &'a std::cell::Cell<usize>,
+    ref_budget: &'a Cell<usize>,
+    /// Set once there was no memory left to read a part of the document. What
+    /// the walk finds from there on counts for nothing.
+    out_of_memory: &'a Cell<bool>,
 }
 
 impl<'a, 'v, 'd> Ctx<'a, 'v, 'd> {
@@ -66,6 +69,15 @@ impl<'a, 'v, 'd> Ctx<'a, 'v, 'd> {
             ref_depth: 0,
             ..self
         }
+    }
+
+    /// What was read, or `None` for lack of memory. The walk has no error of
+    /// its own to stop at, so [`validate`] reports it at the end.
+    fn read<T>(self, result: Result<T, OutOfMemory>) -> Option<T> {
+        if result.is_err() {
+            self.out_of_memory.set(true);
+        }
+        result.ok()
     }
 }
 
@@ -109,7 +121,7 @@ impl<'d> Mappings<'d> {
 
     /// The signature of a mapping key: two keys are one key to `loads()`
     /// exactly when these are equal (`1` and `1.0` are, `1` and `"1"` not).
-    fn sign(&mut self, key: &Data<'d>) -> KeySignature {
+    fn sign(&mut self, key: &Data<'d>) -> Result<KeySignature, OutOfMemory> {
         match key {
             // However often a long key is aliased, it is signed once.
             Data::Node {
@@ -142,15 +154,19 @@ impl<'d> Mappings<'d> {
 
     /// Whether a key of `entries` repeats an earlier one the loaded data folds
     /// it into.
-    fn repeats_a_key(&mut self, entries: &[(Data<'d>, Data<'d>)]) -> bool {
+    fn repeats_a_key(&mut self, entries: &[(Data<'d>, Data<'d>)]) -> Result<bool, OutOfMemory> {
         if entries.len() < 2 {
-            return false;
+            return Ok(false);
         }
 
-        let mut seen = SeenKeys::with_capacity_and_hasher(entries.len(), Default::default());
-        entries
-            .iter()
-            .any(|(key, _)| !seen.insert(self.sign(key)) && self.folding(key) == Folding::Always)
+        let mut seen = SeenKeys::default();
+        seen.try_reserve(entries.len())?;
+        for (key, _) in entries {
+            if !seen.insert(self.sign(key)?) && self.folding(key) == Folding::Always {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -198,7 +214,8 @@ pub fn validate(
 
     let schema = schema.value();
     let mut errors = Vec::new();
-    let ref_budget = std::cell::Cell::new(MAX_REF_FOLLOWS);
+    let ref_budget = Cell::new(MAX_REF_FOLLOWS);
+    let out_of_memory = Cell::new(false);
     let mappings = RefCell::new(Mappings::new(node, reading, handled));
     let ctx = Ctx {
         root: schema,
@@ -207,8 +224,12 @@ pub fn validate(
         yaml_11: reading.schema.is_yaml_11(),
         ref_depth: 0,
         ref_budget: &ref_budget,
+        out_of_memory: &out_of_memory,
     };
     validate_node(&Data::read(node, &anchors), schema, "$", ctx, &mut errors);
+    if out_of_memory.get() {
+        return Err(OutOfMemory.into());
+    }
     Ok(errors)
 }
 
@@ -325,11 +346,12 @@ impl<'d> Data<'d> {
     }
 
     /// The items of a sequence.
-    fn items(&self, anchors: &AnchorMap<'d>) -> Option<Vec<Data<'d>>> {
+    fn items(&self, ctx: Ctx<'_, '_, 'd>) -> Option<Vec<Data<'d>>> {
         match self {
             Data::Node { node, .. } => match &node.kind {
                 YamlNodeKind::Sequence(items) => {
-                    Some(items.iter().map(|item| Data::read(item, anchors)).collect())
+                    let items = items.iter().map(|item| Ok(Data::read(item, ctx.anchors)));
+                    ctx.read(fallible::collect(items))
                 }
                 _ => None,
             },
@@ -340,19 +362,14 @@ impl<'d> Data<'d> {
 
     /// The entries of a mapping as written, with no merge applied: what a
     /// mapping inside a key holds, where `<<` is a key like any other.
-    fn written_entries(&self, anchors: &AnchorMap<'d>) -> Option<Entries<'d>> {
+    fn written_entries(&self, ctx: Ctx<'_, '_, 'd>) -> Option<Entries<'d>> {
         let Data::Node { node, .. } = self else {
             return None;
         };
         let YamlNodeKind::Mapping(pairs) = &node.kind else {
             return None;
         };
-        Some(Rc::new(
-            pairs
-                .iter()
-                .map(|(key, value)| (Data::read(key, anchors), Data::read(value, anchors)))
-                .collect(),
-        ))
+        ctx.read(read_pairs(pairs, ctx.anchors)).map(Rc::new)
     }
 
     /// The entries of a mapping as `loads()` returns them, each key once: a
@@ -384,17 +401,14 @@ impl<'d> Data<'d> {
             return Some(Rc::clone(folded));
         }
 
-        let written: Vec<_> = pairs
-            .iter()
-            .map(|(key, value)| (Data::read(key, ctx.anchors), Data::read(value, ctx.anchors)))
-            .collect();
+        let written = ctx.read(read_pairs(pairs, ctx.anchors))?;
         if !written.iter().any(|(key, _)| key.is_merge_key()) {
             let mut mappings = ctx.mappings.borrow_mut();
             if mappings.as_written.contains(&address) {
                 return Some(Rc::new(written));
             }
-            if !mappings.repeats_a_key(&written) {
-                mappings.as_written.insert(address);
+            if !ctx.read(mappings.repeats_a_key(&written))? {
+                ctx.read(fallible::insert_item(&mut mappings.as_written, address))?;
                 return Some(Rc::new(written));
             }
         }
@@ -412,7 +426,7 @@ impl<'d> Data<'d> {
             let mut merge = Merge::new(&mut tree);
             for (key, value) in written {
                 if !key.is_merge_key() {
-                    let Ok(()) = merge.write(key, value);
+                    merge.write(key, value)?;
                     continue;
                 }
 
@@ -422,18 +436,32 @@ impl<'d> Data<'d> {
                         span: key.span(),
                     })
                 };
-                let Ok(()) = merge.merge(value, literal);
+                merge.merge(value, literal)?;
             }
-            tree.entries.into_entries()
+
+            let (entries, complete) = tree.entries.into_entries();
+            complete.map(|()| entries)
         });
 
-        let folded = Rc::new(folded);
+        let folded = Rc::new(ctx.read(folded)?);
         if keep {
             let mut mappings = ctx.mappings.borrow_mut();
-            mappings.folded.insert(address, Rc::clone(&folded));
+            let kept = fallible::insert(&mut mappings.folded, address, Rc::clone(&folded));
+            ctx.read(kept)?;
         }
         Some(folded)
     }
+}
+
+/// The entries `pairs` of a mapping, as the validator reads each.
+fn read_pairs<'d>(
+    pairs: &'d [(YamlNode, YamlNode)],
+    anchors: &AnchorMap<'d>,
+) -> Result<Vec<(Data<'d>, Data<'d>)>, OutOfMemory> {
+    let pairs = pairs.iter();
+    fallible::collect(
+        pairs.map(|(key, value)| Ok((Data::read(key, anchors), Data::read(value, anchors)))),
+    )
 }
 
 /// The entries of a mapping merge source, read off the list its mapping
@@ -465,7 +493,7 @@ struct DataTree<'a, 'v, 'd> {
 }
 
 impl<'d> DataTree<'_, '_, 'd> {
-    fn sign(&mut self, key: &Data<'d>) -> KeySignature {
+    fn sign(&mut self, key: &Data<'d>) -> Result<KeySignature, OutOfMemory> {
         self.ctx.mappings.borrow_mut().sign(key)
     }
 }
@@ -475,7 +503,7 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
     type Entries = SharedEntries<'d>;
     type Items = Vec<Data<'d>>;
     type Place = Span;
-    type Error = Infallible;
+    type Error = OutOfMemory;
 
     /// A mapping merges by its entries, its own merges applied. An alias is
     /// read as its definition. A null contributes nothing, written
@@ -483,7 +511,7 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
     /// either a value (`<<: !!str` is the empty string), and a quoted
     /// `"null"` is a string: those cannot be merged, and are kept as they
     /// are (with their span and tag) under `<<`.
-    fn source(&mut self, value: Data<'d>) -> Result<SourceOf<Self>, Infallible> {
+    fn source(&mut self, value: Data<'d>) -> Result<SourceOf<Self>, OutOfMemory> {
         let aliased = matches!(value, Data::Node { aliased: true, .. });
         if let Some(entries) = value.entries(self.ctx, aliased) {
             self.entries.start_source(entries.len());
@@ -529,13 +557,13 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
     fn next_entry(
         &mut self,
         entries: &mut SharedEntries<'d>,
-    ) -> Result<Option<(Data<'d>, Data<'d>)>, Infallible> {
+    ) -> Result<Option<(Data<'d>, Data<'d>)>, OutOfMemory> {
         Ok(entries.next())
     }
 
-    fn put(&mut self, key: Data<'d>, value: Data<'d>) -> Result<(), Infallible> {
-        let signature = self.sign(&key);
-        let repeats_written = !self.written.insert(signature);
+    fn put(&mut self, key: Data<'d>, value: Data<'d>) -> Result<(), OutOfMemory> {
+        let signature = self.sign(&key)?;
+        let repeats_written = !fallible::insert_item(&mut self.written, signature)?;
         if self.entries.holds(&signature) {
             let folds = match self.ctx.mappings.borrow_mut().folding(&key) {
                 Folding::Always => true,
@@ -553,8 +581,8 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
         Ok(())
     }
 
-    fn add(&mut self, key: Data<'d>, value: Data<'d>) -> Result<(), Infallible> {
-        let signature = self.sign(&key);
+    fn add(&mut self, key: Data<'d>, value: Data<'d>) -> Result<(), OutOfMemory> {
+        let signature = self.sign(&key)?;
         if self.entries.holds(&signature) {
             let folding = self.ctx.mappings.borrow_mut().folding(&key);
             if folding == Folding::Never {
@@ -567,24 +595,28 @@ impl<'d> MergeTree for DataTree<'_, '_, 'd> {
         Ok(())
     }
 
-    fn add_if_absent(&mut self, key: Data<'d>, value: Data<'d>) -> Result<bool, Infallible> {
-        let signature = self.sign(&key);
+    fn add_if_absent(&mut self, key: Data<'d>, value: Data<'d>) -> Result<bool, OutOfMemory> {
+        let signature = self.sign(&key)?;
         Ok(self.entries.add_if_absent(signature, key, value).is_none())
     }
 
-    fn is_same_key(&mut self, one: &Data<'d>, other: &Data<'d>) -> Result<bool, Infallible> {
-        Ok(self.sign(one) == self.sign(other))
+    fn is_same_key(&mut self, one: &Data<'d>, other: &Data<'d>) -> Result<bool, OutOfMemory> {
+        Ok(self.sign(one)? == self.sign(other)?)
     }
 
-    fn leftover_list(&mut self, items: Vec<Data<'d>>, place: Span) -> Result<Data<'d>, Infallible> {
+    fn leftover_list(
+        &mut self,
+        items: Vec<Data<'d>>,
+        place: Span,
+    ) -> Result<Data<'d>, OutOfMemory> {
         Ok(Data::Kept {
             span: place,
             items: Rc::new(Leftovers(items)),
         })
     }
 
-    fn join_leftovers(&mut self, literal: &Data<'d>, more: Data<'d>) -> Result<(), Infallible> {
-        let signature = self.sign(literal);
+    fn join_leftovers(&mut self, literal: &Data<'d>, more: Data<'d>) -> Result<(), OutOfMemory> {
+        let signature = self.sign(literal)?;
         let kept = self
             .entries
             .value_mut(&signature)
@@ -1099,7 +1131,7 @@ fn check_array<'d>(
     ctx: Ctx<'_, '_, 'd>,
     errors: &mut Vec<SchemaError>,
 ) {
-    let Some(items) = node.items(ctx.anchors) else {
+    let Some(items) = node.items(ctx) else {
         return;
     };
     let len = items.len() as i64;
@@ -1294,6 +1326,8 @@ fn resolve(data: &Data<'_>, yaml_11: bool) -> Value<'static> {
 /// structure is materialized. Used only by `enum`/`const`, which compare the
 /// whole value; the shallow [`resolve`] leaves containers empty, which would make
 /// `const {}` match any mapping and a non-empty `const`/`enum` match nothing.
+///
+/// Incomplete when there was no memory left for all of it, which `ctx` records.
 fn resolve_deep<'d>(data: &Data<'d>, ctx: Ctx<'_, '_, 'd>) -> Value<'static> {
     resolve_tree(data, ctx, true)
 }
@@ -1305,7 +1339,7 @@ fn resolve_tree<'d>(data: &Data<'d>, ctx: Ctx<'_, '_, 'd>, merging: bool) -> Val
     // Grow the native stack on demand: this recurses once per nesting level over
     // the (depth-bounded) AST, matching `validate_node`. See [`crate::stack`].
     crate::stack::guard(|| {
-        if let Some(items) = data.items(ctx.anchors) {
+        if let Some(items) = data.items(ctx) {
             return Value::Sequence(
                 items
                     .iter()
@@ -1316,7 +1350,7 @@ fn resolve_tree<'d>(data: &Data<'d>, ctx: Ctx<'_, '_, 'd>, merging: bool) -> Val
         let entries = if merging {
             data.entries(ctx, true)
         } else {
-            data.written_entries(ctx.anchors)
+            data.written_entries(ctx)
         };
         if let Some(entries) = entries {
             return Value::Mapping(

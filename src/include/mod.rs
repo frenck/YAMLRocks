@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 
 use crate::decode::LoadWarning;
+use crate::fallible::{self, OutOfMemory};
 use crate::limits::{MAX_INCLUDE_DEPTH, MAX_INCLUDE_DIR_ENTRIES, MAX_INCLUDE_EXPANSIONS};
 use crate::parser::ParseOptions;
 use crate::roundtrip::ast::{
@@ -13,7 +14,7 @@ use crate::roundtrip::ast::{
 };
 use crate::roundtrip::composer::compose_with_file_id;
 use crate::roundtrip::emit::{UnstorableEdit, WrittenFile};
-use crate::scanner::{invalid_utf8_error, ScalarStyle, ScanError, Span};
+use crate::scanner::{invalid_utf8_error, ScalarStyle, ScanError, ScanErrorKind, Span};
 
 // `!env_var` and `!secret` are two distinct, independently gated tag features;
 // each lives in its own module with its own resolver. Both extend
@@ -281,9 +282,9 @@ impl IncludeResolver {
         content: &str,
         root_path: Option<PathBuf>,
     ) -> Result<Vec<YamlNode>, IncludeError> {
-        self.register_root(content, root_path);
+        self.register_root(content, root_path)?;
         let nodes = compose_with_file_id(content, ROOT_FILE_ID, self.parse_options)
-            .map_err(|e| self.error_at(IncludeErrorKind::Parse, e.message, e.span, &[]))?;
+            .map_err(|e| self.error_at(kind_of(&e), e.message, e.span, &[]))?;
 
         self.resolve_roots(nodes)
     }
@@ -298,7 +299,7 @@ impl IncludeResolver {
         root_path: Option<PathBuf>,
         nodes: Vec<YamlNode>,
     ) -> Result<Vec<YamlNode>, IncludeError> {
-        self.register_root(content, root_path);
+        self.register_root(content, root_path)?;
         self.resolve_roots(nodes)
     }
 
@@ -307,14 +308,19 @@ impl IncludeResolver {
     /// includes in the root resolve relative to its own directory. When there is
     /// no path (in-memory `loads(bytes)`), fall back to a placeholder *inside*
     /// the base directory so includes still resolve relative to the base.
-    fn register_root(&mut self, content: &str, root_path: Option<PathBuf>) {
+    fn register_root(
+        &mut self,
+        content: &str,
+        root_path: Option<PathBuf>,
+    ) -> Result<(), OutOfMemory> {
         self.root_is_a_file = root_path.is_some();
         let root = root_path.unwrap_or_else(|| self.base_dir().join("<root>"));
-        let file_id = self.register_file(root, Some(content.to_owned()));
+        let file_id = self.register_file(root, Some(fallible::copy_text(content)?));
         debug_assert_eq!(
             file_id, ROOT_FILE_ID,
             "the root is the first file a load registers"
         );
+        Ok(())
     }
 
     /// Resolve the tags of the root document's composed `nodes`.
@@ -1267,9 +1273,10 @@ impl IncludeResolver {
                     self.error_inside(IncludeErrorKind::Encoding, invalid, path, span, stack)
                 }
             })?;
-        let file_id = self.register_file(path.to_path_buf(), Some(content.clone()));
+        let source = fallible::copy_text(&content)?;
+        let file_id = self.register_file(path.to_path_buf(), Some(source));
         let nodes = compose_with_file_id(&content, file_id, self.parse_options)
-            .map_err(|e| self.error_inside(IncludeErrorKind::Parse, e, path, span, stack))?;
+            .map_err(|e| self.error_inside(kind_of(&e), e, path, span, stack))?;
         // A file without a root has nothing of its own in the tree, so its
         // text is kept whole to write new content after.
         let rootless_text = nodes.is_empty().then_some(content);
@@ -1510,7 +1517,7 @@ fn compute_file_contents(
     let mut occurrences: HashMap<PathBuf, Vec<WrittenFile>> = HashMap::new();
     for (file_id, written) in collected {
         if let Some(path) = file_map.get(file_id as usize).filter(|path| wanted(path)) {
-            occurrences.entry(path.clone()).or_default().push(written);
+            occurrences.entry(path.clone()).or_default().push(written?);
         }
     }
     occurrences
@@ -1622,6 +1629,7 @@ pub fn compute_changed_include_changes(
         let Some(path) = file_map.get(file_id as usize) else {
             continue;
         };
+        let written = written?;
 
         match position.get(path.as_path()) {
             Some(&index) => changes[index].1.push(written),
@@ -1726,6 +1734,28 @@ pub enum IncludeErrorKind {
     /// A malformed argument or other resolution failure. The catch-all.
     #[default]
     Invalid,
+    /// There was no memory left to load the files into. Has no message or place.
+    OutOfMemory,
+}
+
+/// The kind of failure `error`, from composing a file, is.
+fn kind_of(error: &ScanError) -> IncludeErrorKind {
+    match error.kind {
+        ScanErrorKind::Syntax => IncludeErrorKind::Parse,
+        ScanErrorKind::OutOfMemory => IncludeErrorKind::OutOfMemory,
+    }
+}
+
+impl From<OutOfMemory> for IncludeError {
+    fn from(_: OutOfMemory) -> Self {
+        Self {
+            kind: IncludeErrorKind::OutOfMemory,
+            message: String::new(),
+            path: None,
+            include_stack: Vec::new(),
+            span: None,
+        }
+    }
 }
 
 /// A file read for an include, composed to its document roots.
@@ -2198,7 +2228,7 @@ mod tests {
             .map(|(file_id, written)| {
                 let path = &file_map[file_id as usize];
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                (name, String::from_utf8(written.bytes).unwrap())
+                (name, String::from_utf8(written.unwrap().bytes).unwrap())
             })
             .collect();
         fs::remove_dir_all(&dir).ok();

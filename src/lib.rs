@@ -1,6 +1,7 @@
 mod decode;
 mod emit_util;
 mod encode;
+mod fallible;
 mod ffi;
 mod include;
 mod key_text;
@@ -67,6 +68,9 @@ pub mod fuzz {
     /// takes Python seconds and gigabytes to build long before the decoder
     /// refuses it.
     const MAX_LOADED_NODES: usize = 20_000;
+
+    /// A fuzz input is far too small to run out of memory writing it.
+    const ENOUGH_MEMORY: &str = "a fuzz input fits in memory";
 
     /// The function [`load_paths`] hands its input to.
     static LOAD_PATHS_CHECK: std::sync::OnceLock<pyo3::Py<pyo3::PyAny>> =
@@ -188,7 +192,7 @@ pub mod fuzz {
     /// path is caught.
     pub fn roundtrip(input: &str) {
         let Ok(nodes) = compose(input) else { return };
-        let emitted = emit_roundtrip_all_with(&nodes, NullStyle::default());
+        let emitted = emit_roundtrip_all_with(&nodes, NullStyle::default()).expect(ENOUGH_MEMORY);
         if let Ok(text) = std::str::from_utf8(&emitted) {
             let _ = compose(text);
         }
@@ -255,7 +259,7 @@ pub mod fuzz {
         expected: &[crate::decode::Value<'_>],
         stage: &str,
     ) {
-        let emitted = emit_stream_with(stream, NullStyle::default());
+        let emitted = emit_stream_with(stream, NullStyle::default()).expect(ENOUGH_MEMORY);
         let text = std::str::from_utf8(&emitted).unwrap_or_else(|e| {
             panic!("round-trip re-emit wrote invalid UTF-8\n  stage:    {stage}\n  input:    {input:?}\n  error:    {e}")
         });
@@ -643,7 +647,7 @@ pub mod fuzz {
         // The emitter takes trees built from Python, which share no node, so
         // the aliases are written out first.
         let expanded = crate::stack::expand_value_tree(document);
-        let emitted = encode(&expanded, options);
+        let emitted = encode(&expanded, options).expect(ENOUGH_MEMORY);
         crate::stack::drop_value_tree(expanded);
         let text = std::str::from_utf8(&emitted).unwrap_or_else(|e| {
             panic!("dumps emitted invalid UTF-8\n  options:  {options:?}\n  input:    {input:?}\n  error:    {e}")

@@ -79,7 +79,9 @@ use smallvec::SmallVec;
 
 use crate::limits::MAX_DEPTH;
 use crate::resolver::Schema;
-use crate::scanner::{Comment, ScalarStyle, ScanError, Scanner, Span, Token, TokenKind};
+use crate::scanner::{
+    Comment, ScalarStyle, ScanError, ScanErrorKind, Scanner, Span, Token, TokenKind,
+};
 
 /// How strictly to read the input. The default is spec-strict.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -520,8 +522,12 @@ impl<'input> Parser<'input> {
     /// Unless `error` came from the scanner itself, scan the rest of the
     /// input and return its first scanner error, or `error` when there is
     /// none. Leaves the parser at the end of the input; call it once, on the
-    /// error path only.
+    /// error path only. Running out of memory says nothing about the input, so
+    /// that error stays.
     pub(crate) fn prefer_scan_error(&mut self, error: ScanError) -> ScanError {
+        if error.kind == ScanErrorKind::OutOfMemory {
+            return error;
+        }
         self.later_scan_error().unwrap_or(error)
     }
 

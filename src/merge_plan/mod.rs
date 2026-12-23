@@ -45,6 +45,8 @@ use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::hash::Hash;
 
+use crate::fallible::OutOfMemory;
+
 /// What the value of a `<<` key is, to a merge.
 pub(crate) enum MergeSource<N, E, L, P> {
     /// A mapping, by its entries, its own merges already applied.
@@ -225,6 +227,9 @@ impl<'t, T: MergeTree> Merge<'t, T> {
 /// What an operation leaves out it hands back. A node can be as deep as the
 /// nesting cap, so a tree that owns its nodes has to free them without
 /// recursing.
+///
+/// An entry there is no memory left for is left out too, and handed back like
+/// the others. [`SignedEntries::into_entries`] then reports it.
 pub(crate) struct SignedEntries<S, N> {
     entries: Vec<(N, N)>,
     /// The position of each key placed so far, by its signature, so
@@ -234,27 +239,63 @@ pub(crate) struct SignedEntries<S, N> {
     /// Where the entries of the merge source being merged start. Entries are
     /// only ever appended, so an entry at or past it came from that source.
     source_start: usize,
+    /// Whether an entry got lost for want of memory.
+    out_of_memory: bool,
 }
 
 impl<S: Eq + Hash, N> SignedEntries<S, N> {
     /// No entries yet, with room for `capacity` of them.
     pub(crate) fn with_capacity(capacity: usize) -> Self {
-        Self {
-            entries: Vec::with_capacity(capacity),
-            positions: HashMap::with_capacity_and_hasher(capacity, ahash::RandomState::default()),
+        let mut entries = Self {
+            entries: Vec::new(),
+            positions: HashMap::default(),
             source_start: 0,
-        }
+            out_of_memory: false,
+        };
+        entries.reserve(capacity);
+        entries
     }
 
-    pub(crate) fn into_entries(self) -> Vec<(N, N)> {
-        self.entries
+    /// The entries placed, and the error when some are missing.
+    pub(crate) fn into_entries(self) -> (Vec<(N, N)>, Result<(), OutOfMemory>) {
+        let complete = if self.out_of_memory {
+            Err(OutOfMemory)
+        } else {
+            Ok(())
+        };
+        (self.entries, complete)
+    }
+
+    /// Make room for `additional` more entries. Without the memory for it,
+    /// nothing more is placed.
+    #[cold]
+    #[inline(never)]
+    fn reserve(&mut self, additional: usize) {
+        self.out_of_memory |= self.entries.try_reserve(additional).is_err()
+            || self.positions.try_reserve(additional).is_err();
+    }
+
+    /// Whether one more entry fits, after growing if it needs to.
+    #[inline(always)]
+    fn has_room(&mut self) -> bool {
+        let full = self.entries.len() == self.entries.capacity()
+            || self.positions.len() == self.positions.capacity();
+        if full && !self.out_of_memory {
+            self.reserve(1);
+        }
+        !self.out_of_memory
+    }
+
+    /// Record an entry that got lost before it could be placed, for one a
+    /// caller had no memory to sign.
+    pub(crate) fn fail(&mut self) {
+        self.out_of_memory = true;
     }
 
     /// The `expected` entries of one merge source follow. Makes room for them
     /// at once, rather than growing as they come.
     pub(crate) fn start_source(&mut self, expected: usize) {
-        self.entries.reserve(expected);
-        self.positions.reserve(expected);
+        self.reserve(expected);
         self.source_start = self.entries.len();
     }
 
@@ -263,6 +304,10 @@ impl<S: Eq + Hash, N> SignedEntries<S, N> {
     #[must_use]
     #[inline(always)]
     pub(crate) fn put(&mut self, signature: S, key: N, value: N) -> Option<(N, N)> {
+        if !self.has_room() {
+            return Some((key, value));
+        }
+
         match self.positions.entry(signature) {
             Entry::Vacant(position) => {
                 position.insert(self.entries.len());
@@ -284,7 +329,9 @@ impl<S: Eq + Hash, N> SignedEntries<S, N> {
     /// Add an entry at the end whatever its key is, for a key that signs like
     /// a held one but may still be a key of its own.
     pub(crate) fn push(&mut self, key: N, value: N) {
-        self.entries.push((key, value));
+        if self.has_room() {
+            self.entries.push((key, value));
+        }
     }
 
     /// See [`MergeTree::add`]. Hands back what it left out: the entry when
@@ -292,6 +339,10 @@ impl<S: Eq + Hash, N> SignedEntries<S, N> {
     #[must_use]
     #[inline(always)]
     pub(crate) fn add(&mut self, signature: S, key: N, value: N) -> Option<(N, N)> {
+        if !self.has_room() {
+            return Some((key, value));
+        }
+
         match self.positions.entry(signature) {
             Entry::Vacant(position) => {
                 position.insert(self.entries.len());
@@ -311,6 +362,10 @@ impl<S: Eq + Hash, N> SignedEntries<S, N> {
     /// held.
     #[must_use]
     pub(crate) fn add_if_absent(&mut self, signature: S, key: N, value: N) -> Option<(N, N)> {
+        if !self.has_room() {
+            return Some((key, value));
+        }
+
         match self.positions.entry(signature) {
             Entry::Vacant(position) => {
                 position.insert(self.entries.len());

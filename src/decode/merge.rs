@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use super::key_signature::{KeySignature, KeySignatures};
 use super::{HandledTags, Shared, Value};
+use crate::fallible::OutOfMemory;
 use crate::merge_plan::{Merge, MergeSource, MergeTree, SignedEntries, SourceOf};
 use crate::scalar_key::KeyEquality;
 
@@ -97,9 +98,16 @@ struct ValueTree<'i, 'h> {
 }
 
 impl<'i> ValueTree<'i, '_> {
-    fn sign(&mut self, key: &Value<'i>) -> KeySignature {
-        self.signatures
-            .value(key, self.handled, KeyEquality::Python)
+    /// The signature of `key`, or `None` when there was no memory left for
+    /// it: the merged entries then miss one, which their end reports.
+    fn sign(&mut self, key: &Value<'i>) -> Option<KeySignature> {
+        let signature = self
+            .signatures
+            .value(key, self.handled, KeyEquality::Python);
+        if signature.is_err() {
+            self.entries.fail();
+        }
+        signature.ok()
     }
 }
 
@@ -150,8 +158,10 @@ impl<'i> MergeTree for ValueTree<'i, '_> {
     }
 
     fn put(&mut self, key: Value<'i>, value: Value<'i>) -> Result<(), Infallible> {
-        let signature = self.sign(&key);
-        discard(self.entries.put(signature, key, value));
+        discard(match self.sign(&key) {
+            Some(signature) => self.entries.put(signature, key, value),
+            None => Some((key, value)),
+        });
         Ok(())
     }
 
@@ -159,14 +169,18 @@ impl<'i> MergeTree for ValueTree<'i, '_> {
     /// moves the key and value once more.
     #[inline(always)]
     fn add(&mut self, key: Value<'i>, value: Value<'i>) -> Result<(), Infallible> {
-        let signature = self.sign(&key);
-        discard(self.entries.add(signature, key, value));
+        discard(match self.sign(&key) {
+            Some(signature) => self.entries.add(signature, key, value),
+            None => Some((key, value)),
+        });
         Ok(())
     }
 
     fn add_if_absent(&mut self, key: Value<'i>, value: Value<'i>) -> Result<bool, Infallible> {
-        let signature = self.sign(&key);
-        let left_out = self.entries.add_if_absent(signature, key, value);
+        let left_out = match self.sign(&key) {
+            Some(signature) => self.entries.add_if_absent(signature, key, value),
+            None => Some((key, value)),
+        };
         let added = left_out.is_none();
         discard(left_out);
         Ok(added)
@@ -193,7 +207,10 @@ impl<'i> MergeTree for ValueTree<'i, '_> {
     /// fold, so they are only gathered for the host to apply its own merge
     /// semantics over the list, every value instead of just one.
     fn join_leftovers(&mut self, literal: &Value<'i>, more: Value<'i>) -> Result<(), Infallible> {
-        let signature = self.sign(literal);
+        let Some(signature) = self.sign(literal) else {
+            crate::stack::drop_value_tree(more);
+            return Ok(());
+        };
         let kept = self
             .entries
             .value_mut(&signature)
@@ -219,12 +236,17 @@ impl<'i> MergeTree for ValueTree<'i, '_> {
 /// tag is one of the `handled` ones (see [`HandledTags`]): what that source
 /// merges as is up to its handler, so the mapping holding it is left to merge
 /// once the handler ran (see [`waiting_merge`]).
-pub(crate) fn apply_merge_keys(value: &mut Value<'_>, handled: HandledTags<'_>) {
+///
+/// An error leaves `value` incomplete, for the caller to release.
+pub(crate) fn apply_merge_keys(
+    value: &mut Value<'_>,
+    handled: HandledTags<'_>,
+) -> Result<(), OutOfMemory> {
     let mut pass = MergePass {
         handled,
         merged: HashMap::default(),
     };
-    pass.apply(value);
+    pass.apply(value)
 }
 
 /// Replace every internal merge marker in `value` with the literal string `<<`,
@@ -288,11 +310,11 @@ impl<'i> MergePass<'i, '_> {
     /// Merge the merge keys in `value`. Each level grows the native stack on
     /// demand, so walking a deeply nested tree (bounded by `MAX_DEPTH`) cannot
     /// overflow a small thread stack. See [`crate::stack`].
-    fn apply(&mut self, value: &mut Value<'i>) {
+    fn apply(&mut self, value: &mut Value<'i>) -> Result<(), OutOfMemory> {
         crate::stack::guard(|| self.apply_inner(value))
     }
 
-    fn apply_inner(&mut self, value: &mut Value<'i>) {
+    fn apply_inner(&mut self, value: &mut Value<'i>) -> Result<(), OutOfMemory> {
         match value {
             Value::Mapping(pairs) => {
                 for (key, val) in pairs.iter_mut() {
@@ -311,10 +333,10 @@ impl<'i> MergePass<'i, '_> {
                     if complex && !is_merge_key(key) {
                         strip_merge_markers(key);
                     }
-                    self.apply(val);
+                    self.apply(val)?;
                 }
                 if !pairs.iter().any(|(k, _)| is_merge_key(k)) {
-                    return;
+                    return Ok(());
                 }
 
                 // A source a tag handler resolves, such as `<<: !include
@@ -328,7 +350,7 @@ impl<'i> MergePass<'i, '_> {
                 if waits {
                     let waiting = Value::Mapping(std::mem::take(pairs));
                     *value = Value::tagged(WAITING_MERGE_TAG.to_owned(), waiting);
-                    return;
+                    return Ok(());
                 }
 
                 // Rebuild the mapping in source order, so the fast path's key
@@ -350,11 +372,13 @@ impl<'i> MergePass<'i, '_> {
                         merge.write(key, value)
                     };
                 }
-                *pairs = tree.entries.into_entries();
+                let (merged, complete) = tree.entries.into_entries();
+                *pairs = merged;
+                complete?;
             }
             Value::Sequence(items) => {
                 for item in items {
-                    self.apply(item);
+                    self.apply(item)?;
                 }
             }
             Value::Tagged(tag, inner) => {
@@ -365,7 +389,7 @@ impl<'i> MergePass<'i, '_> {
                     // FFI layer.
                     *value = literal_merge_key();
                 } else {
-                    self.apply(inner);
+                    self.apply(inner)?;
                 }
             }
             // A shared node (an anchor or an alias) without a marker in it has
@@ -375,34 +399,40 @@ impl<'i> MergePass<'i, '_> {
                 let Value::Shared(shared) = std::mem::replace(value, Value::Null) else {
                     unreachable!("checked to be shared above");
                 };
-                *value = self.merge_shared(shared);
+                *value = self.merge_shared(shared)?;
             }
             _ => {}
         }
+        Ok(())
     }
 
     /// The shared node `shared`, which holds a marker, merged. The merge
     /// changes it, so it is merged as a node of its own: every other holder
     /// would otherwise see the change too. The merged node is shared in turn,
     /// and the next holder of `shared` takes it as it is.
-    fn merge_shared(&mut self, shared: Arc<Shared<'i>>) -> Value<'i> {
+    fn merge_shared(&mut self, shared: Arc<Shared<'i>>) -> Result<Value<'i>, OutOfMemory> {
         // Held nowhere else, so no one else asks for it: merge it in place
         // rather than copy it.
         if Arc::strong_count(&shared) == 1 {
             let mut value = Shared::into_value(shared);
-            self.apply_inner(&mut value);
-            return value;
+            let applied = self.apply_inner(&mut value);
+            crate::stack::release_on_error(applied, [&mut value])?;
+            return Ok(value);
         }
 
         let address = Arc::as_ptr(&shared);
         if let Some(done) = self.merged.get(&address) {
             let merged = Arc::clone(&done.merged);
             Shared::release(shared);
-            return Value::Shared(merged);
+            return Ok(Value::Shared(merged));
         }
 
         let mut value = Shared::into_value(Arc::clone(&shared));
-        self.apply_inner(&mut value);
+        if let Err(error) = self.apply_inner(&mut value) {
+            crate::stack::drop_value_tree(value);
+            Shared::release(shared);
+            return Err(error);
+        }
 
         // Merged, the node holds no marker any more.
         let merged = Arc::new(Shared::new(value, false));
@@ -413,7 +443,7 @@ impl<'i> MergePass<'i, '_> {
                 merged: Arc::clone(&merged),
             },
         );
-        Value::Shared(merged)
+        Ok(Value::Shared(merged))
     }
 }
 
@@ -466,7 +496,7 @@ mod tests {
             (s("b"), Value::Int(20)),
             (s("c"), Value::Int(3)),
         ]);
-        apply_merge_keys(&mut doc, HandledTags::None);
+        apply_merge_keys(&mut doc, HandledTags::None).unwrap();
         // Explicit `b` wins; `a` is pulled in from the merge; `c` stays.
         assert_eq!(get(&doc, "a"), Some(&Value::Int(1)));
         assert_eq!(get(&doc, "b"), Some(&Value::Int(20)));
@@ -481,7 +511,7 @@ mod tests {
         // collapse to one `<<` slot; keep both as a sequence in document order
         // rather than dropping all but the first.
         let mut doc = Value::Mapping(vec![(merge_key(), s("a")), (merge_key(), s("b"))]);
-        apply_merge_keys(&mut doc, HandledTags::None);
+        apply_merge_keys(&mut doc, HandledTags::None).unwrap();
         assert_eq!(
             get(&doc, "<<"),
             Some(&Value::Sequence(vec![s("a"), s("b")]))
@@ -497,11 +527,11 @@ mod tests {
         let tagged = || Value::tagged("!t".to_owned(), s("x"));
         // Explicit first, then a deferred merge.
         let mut doc = Value::Mapping(vec![(s("<<"), Value::Int(1)), (merge_key(), tagged())]);
-        apply_merge_keys(&mut doc, HandledTags::None);
+        apply_merge_keys(&mut doc, HandledTags::None).unwrap();
         assert_eq!(get(&doc, "<<"), Some(&Value::Int(1)));
         // Deferred merge first, then the explicit key overwrites it.
         let mut doc = Value::Mapping(vec![(merge_key(), tagged()), (s("<<"), Value::Int(1))]);
-        apply_merge_keys(&mut doc, HandledTags::None);
+        apply_merge_keys(&mut doc, HandledTags::None).unwrap();
         assert_eq!(get(&doc, "<<"), Some(&Value::Int(1)));
     }
 
@@ -513,7 +543,7 @@ mod tests {
             (merge_key(), Value::Sequence(vec![s("a"), s("b")])),
             (merge_key(), s("c")),
         ]);
-        apply_merge_keys(&mut doc, HandledTags::None);
+        apply_merge_keys(&mut doc, HandledTags::None).unwrap();
         assert_eq!(
             get(&doc, "<<"),
             Some(&Value::Sequence(vec![s("a"), s("b"), s("c")]))
@@ -526,7 +556,7 @@ mod tests {
         let first = Value::Mapping(vec![(s("a"), Value::Int(1))]);
         let second = Value::Mapping(vec![(s("a"), Value::Int(99)), (s("b"), Value::Int(2))]);
         let mut doc = Value::Mapping(vec![(merge_key(), Value::Sequence(vec![first, second]))]);
-        apply_merge_keys(&mut doc, HandledTags::None);
+        apply_merge_keys(&mut doc, HandledTags::None).unwrap();
         assert_eq!(get(&doc, "a"), Some(&Value::Int(1)));
         assert_eq!(get(&doc, "b"), Some(&Value::Int(2)));
     }
@@ -536,7 +566,7 @@ mod tests {
         // A `<<` whose value is a scalar is preserved under `<<`, not
         // dropped, so a host can resolve it later.
         let mut doc = Value::Mapping(vec![(s("existing"), s("value")), (merge_key(), s("foo"))]);
-        apply_merge_keys(&mut doc, HandledTags::None);
+        apply_merge_keys(&mut doc, HandledTags::None).unwrap();
         assert_eq!(get(&doc, "existing"), Some(&s("value")));
         assert_eq!(get(&doc, "<<"), Some(&s("foo")));
     }
@@ -563,14 +593,14 @@ mod tests {
         let nothing_handled = HashSet::new();
         for handled in [HandledTags::None, HandledTags::Some(&nothing_handled)] {
             let mut doc = Value::Mapping(vec![(merge_key(), source())]);
-            apply_merge_keys(&mut doc, handled);
+            apply_merge_keys(&mut doc, handled).unwrap();
             assert_eq!(get(&doc, "a"), Some(&Value::Int(1)), "{handled:?}");
             assert_eq!(get(&doc, "<<"), None, "{handled:?}");
         }
 
         for handled in [HandledTags::All, HandledTags::Some(&handled_tags)] {
             let mut doc = Value::Mapping(vec![(merge_key(), source())]);
-            apply_merge_keys(&mut doc, handled);
+            apply_merge_keys(&mut doc, handled).unwrap();
             assert_eq!(
                 waiting(&doc),
                 Some([(merge_key(), source())].as_slice()),
@@ -585,7 +615,7 @@ mod tests {
         // so nothing waits: the source is kept under `<<` as it is.
         let tagged = Value::tagged("!t".to_owned(), s("foo"));
         let mut doc = Value::Mapping(vec![(s("existing"), s("value")), (merge_key(), tagged)]);
-        apply_merge_keys(&mut doc, HandledTags::Passthrough { resolved: None });
+        apply_merge_keys(&mut doc, HandledTags::Passthrough { resolved: None }).unwrap();
         assert_eq!(get(&doc, "existing"), Some(&s("value")));
         match get(&doc, "<<") {
             Some(Value::Tagged(tag, _)) => assert_eq!(tag, "!t"),
@@ -601,7 +631,7 @@ mod tests {
         let base = Value::Mapping(vec![(s("a"), Value::Int(1))]);
         let list = Value::Sequence(vec![Value::Sequence(vec![handled]), base]);
         let mut doc = Value::Mapping(vec![(merge_key(), list), (s("b"), Value::Int(2))]);
-        apply_merge_keys(&mut doc, HandledTags::All);
+        apply_merge_keys(&mut doc, HandledTags::All).unwrap();
 
         let pairs = waiting(&doc).expect("the mapping waits");
         assert_eq!(pairs.len(), 2);
@@ -615,7 +645,7 @@ mod tests {
         let handled = Value::tagged("!t".to_owned(), s("x"));
         let inner = Value::Mapping(vec![(merge_key(), handled)]);
         let mut doc = Value::Mapping(vec![(merge_key(), inner), (s("b"), Value::Int(2))]);
-        apply_merge_keys(&mut doc, HandledTags::All);
+        apply_merge_keys(&mut doc, HandledTags::All).unwrap();
 
         let pairs = waiting(&doc).expect("the outer mapping waits");
         assert!(waiting(&pairs[0].1).is_some(), "{pairs:?}");
@@ -628,7 +658,7 @@ mod tests {
         let tagged_key = Value::tagged("!t".to_owned(), s("a"));
         let base = Value::Mapping(vec![(s("a"), Value::Int(1)), (s("b"), Value::Int(2))]);
         let mut doc = Value::Mapping(vec![(tagged_key, Value::Int(2)), (merge_key(), base)]);
-        apply_merge_keys(&mut doc, HandledTags::None);
+        apply_merge_keys(&mut doc, HandledTags::None).unwrap();
 
         let Value::Mapping(pairs) = &doc else {
             panic!("expected a mapping, got {doc:?}");
@@ -672,7 +702,7 @@ mod tests {
     fn empty_merge_value_is_dropped() {
         // An empty `<<:` (null) contributes nothing and leaves no `<<` key.
         let mut doc = Value::Mapping(vec![(s("a"), Value::Int(1)), (merge_key(), Value::Null)]);
-        apply_merge_keys(&mut doc, HandledTags::None);
+        apply_merge_keys(&mut doc, HandledTags::None).unwrap();
         assert_eq!(get(&doc, "a"), Some(&Value::Int(1)));
         assert_eq!(get(&doc, "<<"), None);
     }
@@ -683,7 +713,7 @@ mod tests {
         let base = Value::Mapping(vec![(s("a"), Value::Int(1))]);
         let nested = Value::Mapping(vec![(merge_key(), base)]);
         let mut doc = Value::Sequence(vec![nested]);
-        apply_merge_keys(&mut doc, HandledTags::None);
+        apply_merge_keys(&mut doc, HandledTags::None).unwrap();
         match &doc {
             Value::Sequence(items) => {
                 assert_eq!(get(&items[0], "a"), Some(&Value::Int(1)));
@@ -699,7 +729,7 @@ mod tests {
         let base = Value::Mapping(vec![(s("a"), Value::Int(1))]);
         let inner = Value::Mapping(vec![(merge_key(), base)]);
         let mut doc = Value::tagged("!custom".to_owned(), inner);
-        apply_merge_keys(&mut doc, HandledTags::None);
+        apply_merge_keys(&mut doc, HandledTags::None).unwrap();
         match &doc {
             Value::Tagged(_, inner) => {
                 assert_eq!(get(inner, "a"), Some(&Value::Int(1)));

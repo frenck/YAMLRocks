@@ -19,6 +19,7 @@ mod token;
 #[cfg(test)]
 mod token_tests;
 
+use crate::fallible::{self, OutOfMemory};
 use crate::limits::{MAX_DEPTH, MAX_IMPLICIT_KEY_CHARS};
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -255,22 +256,28 @@ impl FlowState {
 /// had the indentation `parent_indent` (-1 at the document root). `source`
 /// starts at the `|` or `>` header and ends after the scalar's last line, as
 /// the round-trip composer keeps it. Returns `None` when that text is not a
-/// block scalar at that indentation.
+/// block scalar at that indentation, and an error when there was no memory to
+/// read it.
 ///
 /// The round-trip emitter uses this to decide whether replaying the source
 /// where the scalar is written now still yields its value: the block's
 /// indentation, and so what its lines mean, depends on where it sits.
-pub(crate) fn reread_block_scalar(source: &str, parent_indent: i32) -> Option<String> {
-    let literal = match source.as_bytes().first()? {
-        b'|' => true,
-        b'>' => false,
-        _ => return None,
+pub(crate) fn reread_block_scalar(
+    source: &str,
+    parent_indent: i32,
+) -> Result<Option<String>, OutOfMemory> {
+    let literal = match source.as_bytes().first() {
+        Some(b'|') => true,
+        Some(b'>') => false,
+        _ => return Ok(None),
     };
 
     let mut reader = Reader::new(source);
-    scalar::scan_block(&mut reader, literal, parent_indent)
-        .ok()
-        .map(Cow::into_owned)
+    match scalar::scan_block(&mut reader, literal, parent_indent) {
+        Ok(value) => Ok(Some(fallible::into_owned(value)?)),
+        Err(error) if error.kind == ScanErrorKind::OutOfMemory => Err(OutOfMemory),
+        Err(_) => Ok(None),
+    }
 }
 
 /// YAML scanner: converts a byte stream into a sequence of tokens.
@@ -944,7 +951,7 @@ impl<'input> Scanner<'input> {
                     }
                 }
                 '#' if self.reader.prev_is_whitespace_or_start() => {
-                    self.scan_comment();
+                    self.scan_comment()?;
                 }
                 _ => break,
             }
@@ -952,7 +959,7 @@ impl<'input> Scanner<'input> {
         Ok(())
     }
 
-    fn scan_comment(&mut self) {
+    fn scan_comment(&mut self) -> Result<(), ScanError> {
         let span = self.reader.span();
         self.reader.advance(); // skip '#'
 
@@ -965,15 +972,13 @@ impl<'input> Scanner<'input> {
             self.reader.advance();
         }
         if !self.record_comments {
-            return;
+            return Ok(());
         }
         // Trim trailing whitespace so emitted comments stay tidy.
-        let text = self
-            .reader
-            .slice(start, self.reader.offset())
-            .trim_end()
-            .to_owned();
-        self.comments.push(Comment { text, span });
+        let text = self.reader.slice(start, self.reader.offset()).trim_end();
+        let text = fallible::copy_text(text)?;
+        fallible::push(&mut self.comments, Comment { text, span })?;
+        Ok(())
     }
 
     /// Check if ':' (value indicator) follows the current position, skipping spaces.
@@ -1152,7 +1157,7 @@ impl<'input> Scanner<'input> {
         while !self.reader.is_eof() && !is_break(self.reader.peek()) {
             self.reader.advance();
         }
-        let text = self.reader.slice(start, self.reader.offset()).to_owned();
+        let text = fallible::copy_text(self.reader.slice(start, self.reader.offset()))?;
         self.simple_key_allowed = false;
         self.tokens
             .push_back(Token::new(TokenKind::Directive(text), span));
@@ -1496,7 +1501,7 @@ impl<'input> Scanner<'input> {
         if self.reader.offset() == start {
             return Err(ScanError::new("expected anchor name", span));
         }
-        let name = self.reader.slice(start, self.reader.offset()).to_owned();
+        let name = fallible::copy_text(self.reader.slice(start, self.reader.offset()))?;
         self.simple_key_allowed = false;
         if self.flow_level == 0 {
             self.property_line = span.line;
@@ -1520,7 +1525,7 @@ impl<'input> Scanner<'input> {
         if self.reader.offset() == start {
             return Err(ScanError::new("expected alias name", span));
         }
-        let name = self.reader.slice(start, self.reader.offset()).to_owned();
+        let name = fallible::copy_text(self.reader.slice(start, self.reader.offset()))?;
         self.simple_key_allowed = false;
         // An alias is a complete node; a following node needs a separator.
         if self.flow_level > 0 {
@@ -1578,10 +1583,7 @@ impl<'input> Scanner<'input> {
                     span,
                 ));
             }
-            let tag = self
-                .reader
-                .slice(inner_start, self.reader.offset())
-                .to_owned();
+            let tag = fallible::copy_text(self.reader.slice(inner_start, self.reader.offset()))?;
             self.reader.advance(); // skip '>'
             if tag.is_empty() {
                 return Err(ScanError::new("a verbatim tag must not be empty", span));
@@ -1920,15 +1922,37 @@ impl ScalarStyle {
 /// Error during scanning.
 #[derive(Debug, Clone)]
 pub struct ScanError {
+    pub kind: ScanErrorKind,
     pub message: String,
     pub span: Span,
+}
+
+/// Whether the input is at fault for a [`ScanError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanErrorKind {
+    /// Malformed YAML.
+    Syntax,
+    /// There was no memory left to read the input. Has no message or position.
+    OutOfMemory,
 }
 
 impl ScanError {
     pub fn new(message: impl Into<String>, span: Span) -> Self {
         Self {
+            kind: ScanErrorKind::Syntax,
             message: message.into(),
             span,
+        }
+    }
+}
+
+impl From<OutOfMemory> for ScanError {
+    fn from(_: OutOfMemory) -> Self {
+        Self {
+            kind: ScanErrorKind::OutOfMemory,
+            // Allocates nothing.
+            message: String::new(),
+            span: Span::default(),
         }
     }
 }

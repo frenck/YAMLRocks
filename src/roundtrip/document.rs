@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use super::anchors::{
     alias_bindings, alias_bindings_and_use_of, alias_paths_of, alias_resolves, alias_target_path,
@@ -47,6 +47,8 @@ use super::value::{
     python_to_key_node, python_to_node, OwnStyle, ScalarTarget,
 };
 use crate::encode::NullStyle;
+use crate::fallible::{self, OutOfMemory};
+use crate::ffi::output_bytes;
 use crate::include::{ResolveTags, WriteBackError, ROOT_FILE_ID};
 use crate::key_text::Reading;
 use crate::merge_plan::{
@@ -575,7 +577,8 @@ impl YAMLRocksDocument {
     /// styles, and include directives). When loaded with includes, directives
     /// are restored.
     pub fn to_yaml(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        Ok(PyBytes::new(py, &self.root_bytes()).into_any().unbind())
+        let bytes = output_bytes(py, &self.root_bytes()?)?;
+        Ok(bytes.into_any().unbind())
     }
 
     /// Record the path this document was loaded from (used by `save`).
@@ -701,7 +704,7 @@ impl YAMLRocksDocument {
 
         // 2. The root file.
         if let Some(target) = root_target {
-            write_file(&target, &self.root_bytes())?;
+            write_file(&target, &self.root_bytes()?)?;
             written.push(target.to_string_lossy().into_owned());
             self.saved_files.insert(target);
         }
@@ -1264,27 +1267,29 @@ impl YAMLRocksDocument {
     /// from the tree where it does not.
     /// Deleting a document drops the cached source, and with it that: the
     /// texts were split from the stream as it was loaded.
-    fn root_bytes(&self) -> Vec<u8> {
+    fn root_bytes(&self) -> Result<Vec<u8>, OutOfMemory> {
         let bytes = match &self.source {
             Some(source) if !self.directive_edited && !nodes_modified(&self.nodes) => {
-                source.as_bytes().to_vec()
+                fallible::copy_bytes(source.as_bytes())?
             }
             Some(source) if !self.nodes.is_empty() => {
-                self.in_own_line_break(self.source_with_replacements(source).unwrap_or_else(|| {
-                    emit_changed_documents_in_place(&self.nodes, self.null_style)
-                }))
+                let written = match self.source_with_replacements(source)? {
+                    Some(written) => written,
+                    None => emit_changed_documents_in_place(&self.nodes, self.null_style)?,
+                };
+                self.in_own_line_break(written)?
             }
-            _ => self.in_own_line_break(self.emit_nodes()),
+            _ => self.in_own_line_break(self.emit_nodes()?)?,
         };
         self.stamped(bytes)
     }
 
     /// `source` with the edits written into it, or `None` when that cannot
     /// hold every change. See [`splice`](super::splice).
-    fn source_with_replacements(&self, source: &str) -> Option<Vec<u8>> {
+    fn source_with_replacements(&self, source: &str) -> Result<Option<Vec<u8>>, OutOfMemory> {
         // The edit of a directive does not show in the text of the values.
         if self.directive_edited {
-            return None;
+            return Ok(None);
         }
         replace_in_source(&self.nodes, source, self.source_start, self.null_style)
     }
@@ -1295,15 +1300,15 @@ impl YAMLRocksDocument {
     /// The test suite uses this to run the round-trip emitter over documents
     /// that `to_yaml` would answer from the cache, so a fidelity regression in
     /// the composer or the emitter cannot hide behind it.
-    pub fn root_bytes_from_tree(&self) -> Vec<u8> {
-        self.stamped(self.in_own_line_break(self.emit_nodes()))
+    pub fn root_bytes_from_tree(&self) -> Result<Vec<u8>, OutOfMemory> {
+        self.stamped(self.in_own_line_break(self.emit_nodes()?)?)
     }
 
     /// `bytes` in the line break of the source, see [`Self::line_break`].
-    fn in_own_line_break(&self, bytes: Vec<u8>) -> Vec<u8> {
+    fn in_own_line_break(&self, bytes: Vec<u8>) -> Result<Vec<u8>, OutOfMemory> {
         match self.line_break {
             Some(line_break) => with_line_break(bytes, line_break),
-            None => bytes,
+            None => Ok(bytes),
         }
     }
 
@@ -1313,11 +1318,12 @@ impl YAMLRocksDocument {
     /// A stream without a single document (empty, or only a byte order mark,
     /// comments and blank lines) is left alone: a directive needs a document
     /// to belong to, so stamping one would add a document the source never had.
-    fn stamped(&self, mut bytes: Vec<u8>) -> Vec<u8> {
+    fn stamped(&self, mut bytes: Vec<u8>) -> Result<Vec<u8>, OutOfMemory> {
         if self.upgraded && self.has_documents() {
+            bytes.try_reserve(MAX_STAMP)?;
             stamp_yaml_1_2(&mut bytes);
         }
-        bytes
+        Ok(bytes)
     }
 
     /// Whether the stream holds at least one document, a root or an empty one.
@@ -1485,7 +1491,7 @@ impl YAMLRocksDocument {
     /// tests through [`Self::root_bytes_from_tree`].
     /// Always as a stream, even for one root: the empty documents around it
     /// are part of the stream, not of the root.
-    fn emit_nodes(&self) -> Vec<u8> {
+    fn emit_nodes(&self) -> Result<Vec<u8>, OutOfMemory> {
         if self.nodes.is_empty() {
             return emit_rootless_stream(&self.rootless_empty_documents, self.rootless_leading_bom);
         }
@@ -1509,6 +1515,10 @@ fn keep_empty_documents(nodes: &mut [YamlNode], idx: usize, removed: EmptyDocume
         carried.after.extend(removed.after);
     }
 }
+
+/// The most bytes [`stamp_yaml_1_2`] adds: the directive and a `---`, each
+/// with a `\r\n`.
+const MAX_STAMP: usize = "%YAML 1.2\r\n---\r\n".len();
 
 /// Prepend a `%YAML 1.2` version directive to `buf` so an upgraded document
 /// declares its version (and is read back as 1.2, not re-upgraded). A leading
@@ -1910,11 +1920,8 @@ impl YAMLRocksDocumentView {
     fn to_yaml(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
         let contents = Contents::walk(py, &doc, &self.path, stale_view)?;
-        Ok(
-            PyBytes::new(py, &emit_roundtrip_with(contents.node, doc.null_style))
-                .into_any()
-                .unbind(),
-        )
+        let bytes = output_bytes(py, &emit_roundtrip_with(contents.node, doc.null_style)?)?;
+        Ok(bytes.into_any().unbind())
     }
 
     fn __repr__(&self, py: Python<'_>) -> String {
@@ -7885,7 +7892,7 @@ mod tests {
         if let Some(empty_documents) = removed.take_empty_documents() {
             keep_empty_documents(&mut nodes, idx, *empty_documents);
         }
-        String::from_utf8(emit_roundtrip_all_with(&nodes, NullStyle::Null)).unwrap()
+        String::from_utf8(emit_roundtrip_all_with(&nodes, NullStyle::Null).unwrap()).unwrap()
     }
 
     #[test]
@@ -8028,10 +8035,14 @@ mod tests {
             let upgraded = load_round_trip(input, true);
             let plain = load_round_trip(input, false);
 
-            assert_eq!(upgraded.root_bytes(), input.as_bytes(), "{input:?}");
             assert_eq!(
-                upgraded.root_bytes_from_tree(),
-                plain.root_bytes_from_tree(),
+                upgraded.root_bytes().unwrap(),
+                input.as_bytes(),
+                "{input:?}"
+            );
+            assert_eq!(
+                upgraded.root_bytes_from_tree().unwrap(),
+                plain.root_bytes_from_tree().unwrap(),
                 "{input:?}"
             );
         }
@@ -8041,8 +8052,11 @@ mod tests {
     fn stamps_a_stream_of_only_empty_documents() {
         let upgraded = load_round_trip("# head\n---\n", true);
 
-        assert_eq!(upgraded.root_bytes(), b"%YAML 1.2\n# head\n---\n");
-        assert_eq!(upgraded.root_bytes_from_tree(), b"%YAML 1.2\n# head\n---\n");
+        assert_eq!(upgraded.root_bytes().unwrap(), b"%YAML 1.2\n# head\n---\n");
+        assert_eq!(
+            upgraded.root_bytes_from_tree().unwrap(),
+            b"%YAML 1.2\n# head\n---\n"
+        );
     }
 
     fn key(name: &str) -> PathSeg {

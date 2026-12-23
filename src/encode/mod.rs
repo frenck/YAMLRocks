@@ -19,6 +19,7 @@ pub mod json;
 use smallvec::SmallVec;
 
 use crate::decode::Value;
+use crate::fallible::{OutOfMemory, Output};
 use crate::resolver::{ScalarKind, Schema};
 use crate::scanner::{first_non_printable, ScalarStyle};
 
@@ -116,7 +117,7 @@ const SHARED_IS_DECODED_ONLY: &str =
 
 /// Encode a single [`Value`] into YAML bytes. `value` holds no
 /// [`Value::Shared`] node (see [`SHARED_IS_DECODED_ONLY`]).
-pub fn encode(value: &Value<'_>, options: &EmitOptions) -> Vec<u8> {
+pub fn encode(value: &Value<'_>, options: &EmitOptions) -> Result<Vec<u8>, OutOfMemory> {
     let mut emitter = Emitter::new(options);
     if options.explicit_start {
         emitter.buf.extend_from_slice(b"---\n");
@@ -125,19 +126,16 @@ pub fn encode(value: &Value<'_>, options: &EmitOptions) -> Vec<u8> {
     if options.explicit_end {
         emitter.buf.extend_from_slice(b"...\n");
     }
-    emitter.buf
+    emitter.buf.into_bytes()
 }
 
 struct Emitter<'a> {
-    buf: Vec<u8>,
+    buf: Output,
     options: &'a EmitOptions,
     /// True while emitting a mapping key. A key must stay on one line to remain a
     /// valid implicit key, so all width-driven line breaking (scalar folding and
     /// flow-separator breaks) is suppressed for the whole key subtree.
     emitting_key: bool,
-    /// Scratch space for spelling one float, reused so emitting a float does
-    /// not allocate.
-    float_text: String,
 }
 
 impl<'a> Emitter<'a> {
@@ -147,10 +145,9 @@ impl<'a> Emitter<'a> {
             // larger skips the first few doubling reallocations (each of which
             // copies the whole buffer) for the common case, at a negligible cost
             // for tiny ones.
-            buf: Vec::with_capacity(1024),
+            buf: Output::with_capacity(1024),
             options,
             emitting_key: false,
-            float_text: String::new(),
         }
     }
 
@@ -241,7 +238,7 @@ impl<'a> Emitter<'a> {
 
         let tagged_after_sibling = not_first && matches!(key, Value::Tagged(..));
         if tagged_after_sibling || self.key_too_long(key_start) {
-            self.buf.splice(key_start..key_start, *b"? ");
+            self.buf.insert(key_start, b"? ");
             // A tagged null key ends in the space that separates its tag from
             // the `:`; on a line of its own that space would only trail.
             if matches!(key, Value::Tagged(_, inner) if matches!(inner.value, Value::Null)) {
@@ -441,7 +438,7 @@ impl<'a> Emitter<'a> {
             // Python's decimal digit limit) hex; emit it verbatim. Both read
             // back as the same int under either schema and need no quoting.
             Value::BigInt(s) => self.buf.extend_from_slice(s.as_bytes()),
-            Value::Float(f) => self.emit_float(*f),
+            Value::Float(f) => crate::emit_util::push_canonical_float(&mut self.buf, *f),
             Value::String(s) => self.emit_string_inline(s, in_flow),
             // A resolved timestamp emits as its ISO scalar. The fast dump path
             // builds a string from a Python date/datetime, so this is only
@@ -475,12 +472,6 @@ impl<'a> Emitter<'a> {
         self.emitting_key = true;
         self.emit_inline(key, in_flow);
         self.emitting_key = was_key;
-    }
-
-    fn emit_float(&mut self, value: f64) {
-        self.float_text.clear();
-        crate::emit_util::push_canonical_float(&mut self.float_text, value);
-        self.buf.extend_from_slice(self.float_text.as_bytes());
     }
 
     fn emit_string_inline(&mut self, value: &str, in_flow: bool) {
@@ -538,14 +529,7 @@ impl<'a> Emitter<'a> {
             // already strips a continuation line's leading whitespace on reload, so
             // the extra space leaves the value unchanged.
             let cont_indent = self.current_column().max(1);
-            let (quote, body) = if single_ok {
-                (b'\'', crate::emit_util::single_quoted_body(value))
-            } else {
-                (b'"', crate::emit_util::double_quoted_body(value))
-            };
-            self.buf.push(quote);
-            self.emit_folded(&body, cont_indent);
-            self.buf.push(quote);
+            self.emit_folded(value, single_ok, cont_indent);
         } else if single_ok {
             crate::emit_util::push_single_quoted(&mut self.buf, value);
         } else {
@@ -579,7 +563,7 @@ impl<'a> Emitter<'a> {
             let key_start = self.buf.len();
             self.emit_key(key, true);
             if self.key_too_long(key_start) {
-                self.buf.splice(key_start..key_start, *b"? ");
+                self.buf.insert(key_start, b"? ");
             }
             self.buf.extend_from_slice(b": ");
             self.emit_inline(val, true);
@@ -611,10 +595,16 @@ impl<'a> Emitter<'a> {
     /// The refs live inline for a typical small mapping, so emitting one does
     /// not allocate.
     fn order_pairs<'p, 'v>(
-        &self,
+        &mut self,
         pairs: &'p [(Value<'v>, Value<'v>)],
     ) -> SmallVec<[&'p (Value<'v>, Value<'v>); 8]> {
-        let mut refs: SmallVec<[&(Value<'v>, Value<'v>); 8]> = pairs.iter().collect();
+        let mut refs: SmallVec<[&(Value<'v>, Value<'v>); 8]> = SmallVec::new();
+        if refs.try_reserve_exact(pairs.len()).is_err() {
+            self.buf.fail();
+            return refs;
+        }
+
+        refs.extend(pairs);
         if self.options.sort_keys {
             refs.sort_by(|(a, _), (b, _)| compare_keys(a, b));
         }
@@ -622,7 +612,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn write_indent(&mut self, indent: usize) {
-        self.buf.resize(self.buf.len() + indent, b' ');
+        self.buf.push_spaces(indent);
     }
 
     /// The column (in bytes) reached on the current, last line of `buf`.
@@ -656,7 +646,8 @@ impl<'a> Emitter<'a> {
             && has_breakable_space(value)
     }
 
-    /// Append `content` to `buf`, folding it across lines so each stays at or
+    /// Append `value` to `buf` as a quoted scalar, in single quotes when
+    /// `single`, folding it across lines so each stays at or
     /// below `self.options.width`. A fold replaces one space with a newline plus
     /// `cont_indent` spaces; on reload that whole break collapses back to the
     /// single space, so the decoded value is unchanged. Breaks are only taken at
@@ -664,8 +655,16 @@ impl<'a> Emitter<'a> {
     /// would lose one), so a run of spaces or a break-free span may exceed the
     /// width. Used only for quoted scalar bodies (a break inside quotes is safe);
     /// a plain scalar that needs wrapping is quoted first (see `emit_string_inline`).
-    fn emit_folded(&mut self, content: &str, cont_indent: usize) {
-        crate::emit_util::push_folded(&mut self.buf, content, cont_indent, self.options.width);
+    fn emit_folded(&mut self, value: &str, single: bool, cont_indent: usize) {
+        let width = self.options.width;
+        crate::emit_util::push_folded_quoted(
+            &mut self.buf,
+            value,
+            single,
+            true,
+            cont_indent,
+            width,
+        );
     }
 }
 
@@ -1118,7 +1117,7 @@ mod tests {
         Value::String(text.to_owned().into())
     }
     fn emit(value: &Value<'_>, options: &EmitOptions) -> String {
-        String::from_utf8(encode(value, options)).unwrap()
+        String::from_utf8(encode(value, options).unwrap()).unwrap()
     }
 
     /// Decode `out` under the 1.2 schema, asserting it is a single document, and

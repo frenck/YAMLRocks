@@ -33,7 +33,7 @@ fn data_dir() -> PathBuf {
 /// emitter produced non-UTF-8 (which is itself a failure the callers assert on).
 fn reemit(input: &str) -> Option<String> {
     let stream = compose_stream_with(input, ParseOptions::default()).ok()?;
-    String::from_utf8(emit_stream_with(&stream, NullStyle::default())).ok()
+    String::from_utf8(emit_stream_with(&stream, NullStyle::default()).unwrap()).ok()
 }
 
 /// `(name, input)` for every single-document YAML test suite case, or empty when

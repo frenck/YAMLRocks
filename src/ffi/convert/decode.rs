@@ -8,6 +8,7 @@ use pyo3::types::{PyDate, PyDateTime, PyDelta, PyDict, PyFloat, PyString, PyTupl
 
 use crate::decode::merge::{is_merge_key, waiting_merge};
 use crate::decode::Value;
+use crate::fallible::{self, OutOfMemory};
 use crate::ffi::errors;
 use crate::ffi::types::YAMLRocksTag;
 use crate::merge_plan::Merge;
@@ -195,13 +196,11 @@ pub fn value_to_python_stream(
     tags: TagPolicy<'_, '_>,
 ) -> PyResult<Vec<Py<PyAny>>> {
     let mut scratch = Scratch::new();
-    docs.iter()
-        .map(|doc| {
-            // The merge budget is per document, as the node budget is.
-            scratch.merge_copies_left = crate::limits::MAX_NODES;
-            value_to_python_cached(py, doc, tags, &mut scratch, 0)
-        })
-        .collect()
+    fallible::collect(docs.iter().map(|doc| {
+        // The merge budget is per document, as the node budget is.
+        scratch.merge_copies_left = crate::limits::MAX_NODES;
+        value_to_python_cached(py, doc, tags, &mut scratch, 0)
+    }))
 }
 
 fn value_to_python_cached<'tree>(
@@ -261,7 +260,11 @@ fn value_to_python_inner<'tree>(
                         Some(cached) => cached.clone_ref(py),
                         None => {
                             let interned = PyString::intern(py, s).into_any().unbind();
-                            scratch.keys.insert(s.as_ref(), interned.clone_ref(py));
+                            fallible::insert(
+                                &mut scratch.keys,
+                                s.as_ref(),
+                                interned.clone_ref(py),
+                            )?;
                             interned
                         }
                     },
@@ -476,7 +479,10 @@ fn collection_list<'tree>(
     let base = scratch.items.len();
     // Reserve the whole sequence at once: growing by doubling would copy the
     // stack repeatedly for a long sequence.
-    scratch.items.reserve(items.len());
+    scratch
+        .items
+        .try_reserve(items.len())
+        .map_err(OutOfMemory::from)?;
     for item in items {
         let child = value_to_python_cached(py, item, tags, scratch, depth + 1)?;
         scratch.items.push(child);

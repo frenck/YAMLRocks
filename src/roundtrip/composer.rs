@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::decode::key_signature::{Collection, KeySignature, KeySignatures, SeenKeys};
-use crate::decode::{DecodeError, HandledTags, LoadWarning};
+use crate::decode::{DecodeError, DecodeErrorKind, HandledTags, LoadWarning};
+use crate::fallible::{self, OutOfMemory};
 use crate::parser::{
     node_start, Directives, Event, EventKind, Indicators, ParseOptions, Parser, Properties,
     TagHandles,
@@ -60,6 +61,7 @@ pub fn compose_stream_with(
     options: ParseOptions,
 ) -> Result<ComposedStream, ScanError> {
     Composer::new(input, 0, options, None)
+        .map_err(ScanError::from)?
         .compose(false)
         .map(Composition::into_stream)
         .map_err(grammar_error)
@@ -81,7 +83,7 @@ impl<'input> Composition<'input> {
         mut comments: Vec<Comment>,
         state: ComposeState<'input>,
         had_bom: bool,
-    ) -> Self {
+    ) -> Result<Self, OutOfMemory> {
         retain_node_comments(&mut comments, &state.empty_document_ranges);
         let claimed = attach_comments(
             &mut nodes,
@@ -89,18 +91,18 @@ impl<'input> Composition<'input> {
             state.input,
             &state.line_starts,
             &state.dash_positions,
-        );
+        )?;
         // Only a round-trip document is ever written back. A read that hands
         // the documents over as data has no use for their text.
         if state.data.is_none() {
-            attach_document_texts(&mut nodes, &state, &comments, &claimed);
+            attach_document_texts(&mut nodes, &state, &comments, &claimed)?;
         }
         mark_leading_bom(&mut nodes, had_bom);
-        Self {
+        Ok(Self {
             nodes,
             state,
             had_bom,
-        }
+        })
     }
 
     /// The stream with the empty documents of a stream without a root.
@@ -114,36 +116,30 @@ impl<'input> Composition<'input> {
 
     /// Each document with its verbatim source slice, which runs up to where
     /// the next document starts, and where that slice starts in the stream.
-    fn into_documents_with_source(self) -> Vec<(YamlNode, String, usize)> {
+    fn into_documents_with_source(self) -> Result<Vec<(YamlNode, String, usize)>, OutOfMemory> {
         let input = self.state.input;
         // A document without a `---` starts at its first key or dash. The
         // indentation in front of that belongs to it: without it, its first
         // line would not line up with the ones below.
-        let mut starts: Vec<usize> = self
-            .state
-            .document_starts
-            .iter()
-            .map(|&start| {
-                let before = input[..start].trim_end_matches(' ');
-                let indented = before.is_empty() || before.ends_with(['\n', '\r']);
-                if indented {
-                    before.len()
-                } else {
-                    start
-                }
-            })
-            .collect();
-        starts.push(input.len());
-        self.nodes
-            .into_iter()
-            .zip(starts.windows(2))
-            .map(|(mut node, range)| {
-                // Each document stands alone here, with its own source to
-                // replay, so the text it holds as part of the stream goes.
-                node.set_document_text(None);
-                (node, input[range[0]..range[1]].to_owned(), range[0])
-            })
-            .collect()
+        let starts = self.state.document_starts.iter();
+        let mut starts = fallible::gather(starts.map(|&start| {
+            let before = input[..start].trim_end_matches(' ');
+            let indented = before.is_empty() || before.ends_with(['\n', '\r']);
+            if indented {
+                before.len()
+            } else {
+                start
+            }
+        }))?;
+        fallible::push(&mut starts, input.len())?;
+        let documents = self.nodes.into_iter().zip(starts.windows(2));
+        fallible::collect(documents.map(|(mut node, range)| {
+            // Each document stands alone here, with its own source to
+            // replay, so the text it holds as part of the stream goes.
+            node.set_document_text(None);
+            let source = fallible::copy_text(&input[range[0]..range[1]])?;
+            Ok((node, source, range[0]))
+        }))
     }
 }
 
@@ -185,10 +181,10 @@ fn attach_document_texts(
     state: &ComposeState<'_>,
     comments: &[Comment],
     claimed: &[std::ops::Range<usize>],
-) {
+) -> Result<(), OutOfMemory> {
     let extents = &state.document_extents;
     if nodes.is_empty() || nodes.len() != extents.len() || claimed.len() != extents.len() {
-        return;
+        return Ok(());
     }
 
     // The emitter writes `\n`, for the documents it rebuilds and for the
@@ -198,12 +194,12 @@ fn attach_document_texts(
     // to rebuilt documents would mix them more, so it is rebuilt as a whole,
     // all of it in `\n`.
     if line_break_of(state.input).is_none() {
-        return;
+        return Ok(());
     }
 
     // Where each root's text starts and ends: one runs on where the one
     // before it ends, and the last one up to the empty documents after it.
-    let mut bounds = Vec::with_capacity(extents.len());
+    let mut bounds = fallible::with_capacity(extents.len())?;
     let mut start = state.line_starts[0];
     for (index, extent) in extents.iter().enumerate() {
         let end = match extents.get(index + 1) {
@@ -214,7 +210,7 @@ fn attach_document_texts(
             && extent.lead_end <= extent.own_start
             && extent.own_start <= end;
         if !ordered {
-            return;
+            return Ok(());
         }
         bounds.push(start..end);
         start = end;
@@ -226,7 +222,7 @@ fn attach_document_texts(
             .all(|comment| bound.contains(&comment.span.offset))
     });
     if !split_holds {
-        return;
+        return Ok(());
     }
 
     let input = state.input;
@@ -234,13 +230,14 @@ fn attach_document_texts(
     for (index, (node, extent)) in nodes.iter_mut().zip(extents).enumerate() {
         let bound = &bounds[index];
         node.set_document_text(Some(Box::new(DocumentText {
-            lead: input[bound.start..extent.lead_end].to_owned(),
+            lead: fallible::copy_text(&input[bound.start..extent.lead_end])?,
             lead_ends_document: index > 0 && extents[index - 1].explicit_end,
-            own: input[extent.own_start..bound.end].to_owned(),
+            own: fallible::copy_text(&input[extent.own_start..bound.end])?,
             own_end: bound.end,
             own_ends_document: index == last && extent.explicit_end,
         })));
     }
+    Ok(())
 }
 
 /// Where the text of the root `extent` describes ends, when the next root's
@@ -339,7 +336,7 @@ fn compose_all_reading(
     options: ParseOptions,
     data: Option<DataReading>,
 ) -> Result<Vec<YamlNode>, DecodeError> {
-    let composition = Composer::new(input, 0, options, data).compose(true)?;
+    let composition = Composer::new(input, 0, options, data)?.compose(true)?;
     Ok(composition.nodes)
 }
 
@@ -351,9 +348,11 @@ pub fn compose_all_with_source(
     options: ParseOptions,
 ) -> Result<Vec<(YamlNode, String, usize)>, ScanError> {
     Composer::new(input, 0, options, None)
+        .map_err(ScanError::from)?
         .compose(true)
-        .map(Composition::into_documents_with_source)
-        .map_err(grammar_error)
+        .map_err(grammar_error)?
+        .into_documents_with_source()
+        .map_err(ScanError::from)
 }
 
 /// A block scalar's source slice without the indentation of the line after it.
@@ -413,13 +412,16 @@ fn compose_file_reading(
     options: ParseOptions,
     data: Option<DataReading>,
 ) -> Result<Vec<YamlNode>, DecodeError> {
-    let composition = Composer::new(input, file_id, options, data).compose(false)?;
+    let composition = Composer::new(input, file_id, options, data)?.compose(false)?;
     Ok(composition.nodes)
 }
 
 /// A composer error as the grammar error it is. Only a read under
 /// [`DataRules`] reports any other kind, so a plain composition loses nothing.
 fn grammar_error(error: DecodeError) -> ScanError {
+    if error.kind == DecodeErrorKind::OutOfMemory {
+        return OutOfMemory.into();
+    }
     ScanError::new(error.message, error.span)
 }
 
@@ -468,10 +470,10 @@ fn check_node_duplicate_keys_inner<'tree>(
         YamlNodeKind::Mapping(pairs) => {
             // A `HashSet` of key signatures gives O(1) membership; a linear scan
             // made a large mapping quadratic. `<<` is exempt and never recorded.
-            let mut seen =
-                SeenKeys::with_capacity_and_hasher(pairs.len(), ahash::RandomState::new());
+            let mut seen = SeenKeys::default();
+            seen.try_reserve(pairs.len()).map_err(OutOfMemory::from)?;
             for (key, val) in pairs {
-                let signature = signer.signature(key);
+                let signature = signer.signature(key)?;
                 if !signer.is_merge_directive(key) && !seen.insert(signature) {
                     return Err(ScanError::new(
                         format!("duplicate mapping key: {}", signer.key_text(key)),
@@ -504,21 +506,21 @@ pub fn collect_duplicate_keys(
     schema: Schema,
     resolve_timestamps: bool,
     handled: HandledTags<'_>,
-) -> Vec<LoadWarning> {
+) -> Result<Vec<LoadWarning>, OutOfMemory> {
     let mut signer = KeySigner::new(schema, resolve_timestamps, handled);
     let mut out = Vec::new();
     for node in nodes {
         signer.start_document(node);
-        collect_node_duplicate_keys(node, &mut signer, &mut out);
+        collect_node_duplicate_keys(node, &mut signer, &mut out)?;
     }
-    out
+    Ok(out)
 }
 
 fn collect_node_duplicate_keys<'tree>(
     node: &'tree YamlNode,
     signer: &mut KeySigner<'tree>,
     out: &mut Vec<LoadWarning>,
-) {
+) -> Result<(), OutOfMemory> {
     // Grow the native stack on demand (see `check_node_duplicate_keys`); this
     // recurses over attacker-controlled AST depth.
     crate::stack::guard(|| collect_node_duplicate_keys_inner(node, signer, out))
@@ -528,29 +530,30 @@ fn collect_node_duplicate_keys_inner<'tree>(
     node: &'tree YamlNode,
     signer: &mut KeySigner<'tree>,
     out: &mut Vec<LoadWarning>,
-) {
+) -> Result<(), OutOfMemory> {
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
             // `HashSet` membership is O(1); a linear scan made a large mapping
             // quadratic. `<<` is exempt and never recorded.
-            let mut seen =
-                SeenKeys::with_capacity_and_hasher(pairs.len(), ahash::RandomState::new());
+            let mut seen = SeenKeys::default();
+            seen.try_reserve(pairs.len())?;
             for (key, val) in pairs {
-                let signature = signer.signature(key);
+                let signature = signer.signature(key)?;
                 if !signer.is_merge_directive(key) && !seen.insert(signature) {
                     out.push(LoadWarning::duplicate_key(&signer.key_text(key), key.span));
                 }
-                collect_node_duplicate_keys(key, signer, out);
-                collect_node_duplicate_keys(val, signer, out);
+                collect_node_duplicate_keys(key, signer, out)?;
+                collect_node_duplicate_keys(val, signer, out)?;
             }
         }
         YamlNodeKind::Sequence(items) => {
             for item in items {
-                collect_node_duplicate_keys(item, signer, out);
+                collect_node_duplicate_keys(item, signer, out)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Collect a diagnostic for every plain scalar whose resolved type differs
@@ -740,7 +743,7 @@ impl<'tree> KeySigner<'tree> {
     /// It compares the way Python does, except under a tag a handler resolves:
     /// the handler runs on what is in there as written, so that compares by
     /// type, as it does for the fast decoder.
-    pub(crate) fn signature(&mut self, node: &'tree YamlNode) -> KeySignature {
+    pub(crate) fn signature(&mut self, node: &'tree YamlNode) -> Result<KeySignature, OutOfMemory> {
         if matches!(node.kind, YamlNodeKind::Alias(_)) {
             if let Some(target) = self.alias_target(node) {
                 return self.target_signature(target);
@@ -748,7 +751,7 @@ impl<'tree> KeySigner<'tree> {
         }
         let memo = (std::ptr::from_ref(node), self.equality);
         if let Some(&signature) = self.signed.get(&memo) {
-            return signature;
+            return Ok(signature);
         }
 
         // A custom tag nothing handles is dropped from the value, so it is not
@@ -761,9 +764,9 @@ impl<'tree> KeySigner<'tree> {
                 let untagged = self.untagged_signature(node);
                 self.equality = outer;
                 self.signatures
-                    .collection(Collection::Tagged(tag.to_owned(), untagged))
+                    .collection(Collection::Tagged(tag.to_owned(), untagged?))?
             }
-            None => self.untagged_signature(node),
+            None => self.untagged_signature(node)?,
         };
 
         // The rest are cheap to sign again, and most keys are scalars, so only
@@ -772,32 +775,32 @@ impl<'tree> KeySigner<'tree> {
             node.kind,
             YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_)
         ) {
-            self.signed.insert(memo, signature);
+            fallible::insert(&mut self.signed, memo, signature)?;
         }
-        signature
+        Ok(signature)
     }
 
     /// The signature of the string `text`, for a key no node holds.
-    pub(crate) fn text_signature(&mut self, text: &str) -> KeySignature {
+    pub(crate) fn text_signature(&mut self, text: &str) -> Result<KeySignature, OutOfMemory> {
         self.signatures
-            .scalar(ScalarKey::Str(text.to_owned().into()))
+            .scalar(ScalarKey::Str(fallible::copy_text(text)?.into()))
     }
 
     /// The signature of `node` without its tag.
-    fn untagged_signature(&mut self, node: &'tree YamlNode) -> KeySignature {
+    fn untagged_signature(&mut self, node: &'tree YamlNode) -> Result<KeySignature, OutOfMemory> {
         match &node.kind {
             // A key can be as deep as the document, so grow the native stack on
             // the way down. See [`crate::stack`].
             YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
-                let items = items.iter().map(|item| self.signature(item)).collect();
+                let items = fallible::collect(items.iter().map(|item| self.signature(item)))?;
                 self.signatures.sequence(items)
             }),
             YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
-                let keys_and_values = pairs
-                    .iter()
-                    .flat_map(|(key, value)| [key, value])
-                    .map(|node| self.signature(node))
-                    .collect();
+                let mut keys_and_values = fallible::with_capacity(2 * pairs.len())?;
+                for (key, value) in pairs {
+                    keys_and_values.push(self.signature(key)?);
+                    keys_and_values.push(self.signature(value)?);
+                }
                 self.signatures.mapping(keys_and_values, self.equality)
             }),
             YamlNodeKind::Scalar(..) | YamlNodeKind::Null => {
@@ -826,15 +829,18 @@ impl<'tree> KeySigner<'tree> {
     /// each would cost its length every time. So a definition is signed once
     /// however many aliases name it, and aliases nested in aliases (an alias
     /// bomb) cost one signature per definition, never their expansion.
-    pub(crate) fn target_signature(&mut self, target: &'tree YamlNode) -> KeySignature {
+    pub(crate) fn target_signature(
+        &mut self,
+        target: &'tree YamlNode,
+    ) -> Result<KeySignature, OutOfMemory> {
         let memo = (std::ptr::from_ref(target), self.equality);
         if let Some(&signature) = self.signed.get(&memo) {
-            return signature;
+            return Ok(signature);
         }
 
-        let signature = self.signature(target);
-        self.signed.insert(memo, signature);
-        signature
+        let signature = self.signature(target)?;
+        fallible::insert(&mut self.signed, memo, signature)?;
+        Ok(signature)
     }
 
     /// The custom tag on `node` a handler resolves, if it has one.
@@ -919,7 +925,7 @@ fn attach_comments(
     input: &str,
     line_starts: &[usize],
     dash_positions: &std::collections::HashSet<(u32, u32)>,
-) -> Vec<std::ops::Range<usize>> {
+) -> Result<Vec<std::ops::Range<usize>>, OutOfMemory> {
     // Unlike comment attachment, blank-line spacing must be recorded even for a
     // document with no comments at all, so this walk always runs.
     //
@@ -928,15 +934,13 @@ fn attach_comments(
     // the intersection of the gap before it with this set. The lines are the
     // scanner's (see [`build_line_starts`]: a lone `\r` ends one too), so their
     // numbers line up with the nodes' spans.
-    let blank_lines: std::collections::HashSet<u32> = line_starts
-        .iter()
-        .enumerate()
-        .filter(|&(line, &start)| {
-            let end = line_starts.get(line + 1).copied().unwrap_or(input.len());
-            input[start..end].trim().is_empty()
-        })
-        .map(|(line, _)| line as u32)
-        .collect();
+    let mut blank_lines: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    for (line, &start) in line_starts.iter().enumerate() {
+        let end = line_starts.get(line + 1).copied().unwrap_or(input.len());
+        if input[start..end].trim().is_empty() {
+            fallible::insert_item(&mut blank_lines, line as u32)?;
+        }
+    }
     let context = CommentContext {
         comments,
         input,
@@ -947,7 +951,7 @@ fn attach_comments(
         cursor: 0,
         prev_line: None,
     };
-    let mut claimed = Vec::with_capacity(nodes.len());
+    let mut claimed = fallible::with_capacity(nodes.len())?;
     for node in nodes.iter_mut() {
         let first = state.cursor;
         visit_for_comments(node, &context, &mut state, true, Intro::None);
@@ -972,7 +976,7 @@ fn attach_comments(
             }
         }
     }
-    claimed
+    Ok(claimed)
 }
 
 /// Give the comments below the block collection `previous` that are indented
@@ -1860,7 +1864,7 @@ fn is_bare_empty(node: &YamlNode) -> bool {
 /// reader counts them: `\r\n` and `\r` are single breaks, and a leading BOM is not
 /// content, so line 0 begins just after it (matching `column == 0` at the first
 /// real character).
-fn build_line_starts(input: &str) -> Vec<usize> {
+fn build_line_starts(input: &str) -> Result<Vec<usize>, OutOfMemory> {
     let first = if input.starts_with('\u{feff}') {
         '\u{feff}'.len_utf8()
     } else {
@@ -1872,23 +1876,23 @@ fn build_line_starts(input: &str) -> Vec<usize> {
     while i < bytes.len() {
         match bytes[i] {
             b'\n' => {
-                starts.push(i + 1);
+                fallible::push(&mut starts, i + 1)?;
                 i += 1;
             }
             b'\r' => {
                 // `\r\n` is one break; the next line starts past both bytes.
                 if bytes.get(i + 1) == Some(&b'\n') {
-                    starts.push(i + 2);
+                    fallible::push(&mut starts, i + 2)?;
                     i += 2;
                 } else {
-                    starts.push(i + 1);
+                    fallible::push(&mut starts, i + 1)?;
                     i += 1;
                 }
             }
             _ => i += 1,
         }
     }
-    starts
+    Ok(starts)
 }
 
 /// The 0-based `(line, column)` of byte `offset`, counted from the start of its
@@ -1997,8 +2001,8 @@ struct PendingEmptyDocument {
 }
 
 impl<'input> ComposeState<'input> {
-    fn new(input: &'input str, data: Option<DataReading>) -> Self {
-        let line_starts = build_line_starts(input);
+    fn new(input: &'input str, data: Option<DataReading>) -> Result<Self, OutOfMemory> {
+        let line_starts = build_line_starts(input)?;
         // Counting starts where the first line does, past a leading BOM.
         let end_cursor = EndCursor {
             offset: line_starts[0],
@@ -2006,7 +2010,7 @@ impl<'input> ComposeState<'input> {
             column: 0,
         };
 
-        Self {
+        Ok(Self {
             input,
             line_starts,
             end_cursor,
@@ -2020,7 +2024,7 @@ impl<'input> ComposeState<'input> {
             content_end: 0,
             stream_tail: input.len(),
             data,
-        }
+        })
     }
 
     /// Turn a run of consecutive empty documents into their verbatim records.
@@ -2098,27 +2102,32 @@ impl<'input> ComposeState<'input> {
         run: &[PendingEmptyDocument],
         start: usize,
         explicit_end: bool,
-    ) {
+    ) -> Result<(), OutOfMemory> {
         let own_start = if documents.is_empty() && run.is_empty() {
             // Past a byte order mark, which the emitter writes itself.
             self.line_starts[0]
         } else {
             start
         };
-        self.document_extents.push(DocumentExtent {
+        let extent = DocumentExtent {
             lead_end: run.first().map_or(own_start, |pending| pending.start),
             own_start,
             content_end: self.content_end,
             explicit_end,
-        });
+        };
+        fallible::push(&mut self.document_extents, extent)
     }
 
     /// Where the document about to join `documents` starts, for the source
     /// slice [`compose_all_with_source`] hands out with it. The first document
     /// owns everything before it.
-    fn push_document_start(&mut self, documents: &[YamlNode], start: usize) {
-        self.document_starts
-            .push(if documents.is_empty() { 0 } else { start });
+    fn push_document_start(
+        &mut self,
+        documents: &[YamlNode],
+        start: usize,
+    ) -> Result<(), OutOfMemory> {
+        let start = if documents.is_empty() { 0 } else { start };
+        fallible::push(&mut self.document_starts, start)
     }
 
     /// Where an empty document kept as text starts. The first document of the
@@ -2264,7 +2273,7 @@ impl<'input> ComposeState<'input> {
         anchor: Option<String>,
         tag: Option<String>,
         source_end: usize,
-    ) {
+    ) -> Result<(), OutOfMemory> {
         // Record this node's anchor only now, after its children are composed, so
         // a self-referential alias (`&a [*a]`) is still an unknown reference when
         // the inner `*a` is reached, matching the fast decoder.
@@ -2286,9 +2295,9 @@ impl<'input> ComposeState<'input> {
         if let YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) = &node.kind {
             let followed = source_end < self.input.len();
             let raw = without_next_line_indent(&self.input[start..source_end], followed);
-            node.set_raw(Some(raw.to_owned()));
+            node.set_raw(Some(fallible::copy_text(raw)?));
             self.set_end(node, start + raw.len());
-            return;
+            return Ok(());
         }
         self.set_end(node, source_end);
 
@@ -2307,16 +2316,12 @@ impl<'input> ComposeState<'input> {
             ScalarStyle::Plain | ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted,
         ) = &node.kind
         {
-            node.set_raw(
-                self.input
-                    .get(start..source_end)
-                    .filter(|raw| {
-                        raw.contains(['\n', '\r'])
-                            || crate::emit_util::contains_yaml_11_line_break(raw)
-                    })
-                    .map(str::to_owned),
-            );
+            let raw = self.input.get(start..source_end).filter(|raw| {
+                raw.contains(['\n', '\r']) || crate::emit_util::contains_yaml_11_line_break(raw)
+            });
+            node.set_raw(raw.map(fallible::copy_text).transpose()?);
         }
+        Ok(())
     }
 }
 
@@ -2402,15 +2407,15 @@ impl<'input> Composer<'input> {
         file_id: u32,
         options: ParseOptions,
         data: Option<DataReading>,
-    ) -> Self {
+    ) -> Result<Self, OutOfMemory> {
         let mut parser = Parser::new_with_file_id(input, file_id).with_options(options);
         parser.set_record_comments(true);
         parser.set_record_dashes(true);
-        Self {
+        Ok(Self {
             parser,
             peeked: None,
-            state: ComposeState::new(input, data),
-        }
+            state: ComposeState::new(input, data)?,
+        })
     }
 
     /// Compose the whole stream, then hand over what it learned.
@@ -2420,12 +2425,14 @@ impl<'input> Composer<'input> {
             // A scanner error anywhere wins over an error found earlier in
             // the stream, the order the decoder reports in too (see "Which
             // error wins" in the parser's module docs).
+            // Running out of memory says nothing about the input.
+            Err(error) if error.kind == DecodeErrorKind::OutOfMemory => return Err(error),
             Err(error) => return Err(self.parser.later_scan_error().map_or(error, Into::into)),
         };
 
         let comments = self.parser.take_comments();
         let had_bom = self.parser.had_bom();
-        Ok(Composition::new(nodes, comments, self.state, had_bom))
+        Ok(Composition::new(nodes, comments, self.state, had_bom)?)
     }
 
     fn next_event(&mut self) -> Result<Event<'input>, DecodeError> {
@@ -2522,11 +2529,11 @@ impl<'input> Composer<'input> {
                         &empty_run,
                         line_start,
                         explicit_end,
-                    );
+                    )?;
                     self.state
                         .attach_empty_run(&mut node, &mut empty_run, line_start);
-                    self.state.push_document_start(&documents, document_start);
-                    documents.push(node);
+                    self.state.push_document_start(&documents, document_start)?;
+                    fallible::push(&mut documents, node)?;
                 }
                 continue;
             }
@@ -2541,11 +2548,11 @@ impl<'input> Composer<'input> {
                         &empty_run,
                         document_start,
                         explicit_end,
-                    );
+                    )?;
                     self.state
                         .attach_empty_run(&mut node, &mut empty_run, document_start);
-                    self.state.push_document_start(&documents, document_start);
-                    documents.push(node);
+                    self.state.push_document_start(&documents, document_start)?;
+                    fallible::push(&mut documents, node)?;
                 }
                 None if keep_empty => {
                     // A lone/trailing `---` with no body is still a document
@@ -2558,9 +2565,9 @@ impl<'input> Composer<'input> {
                         &empty_run,
                         document_start,
                         explicit_end,
-                    );
-                    self.state.push_document_start(&documents, document_start);
-                    documents.push(node);
+                    )?;
+                    self.state.push_document_start(&documents, document_start)?;
+                    fallible::push(&mut documents, node)?;
                 }
                 None => {
                     // Without a node of its own, an empty document is kept as
@@ -2613,7 +2620,7 @@ impl<'input> Composer<'input> {
                 } else {
                     // The round-trip AST owns its scalar text (the document
                     // outlives the borrowed input).
-                    YamlNodeKind::Scalar(value.into_owned(), style)
+                    YamlNodeKind::Scalar(fallible::into_owned(value)?, style)
                 };
                 (properties, YamlNode::new(kind, span), event_end)
             }
@@ -2665,7 +2672,7 @@ impl<'input> Composer<'input> {
             }
             None => (None, None),
         };
-        self.state.finish_node(&mut node, anchor, tag, end);
+        self.state.finish_node(&mut node, anchor, tag, end)?;
         Ok(node)
     }
 
@@ -2753,7 +2760,7 @@ impl<'input> Composer<'input> {
                 .max(past_indicator(explicit))
                 .max(key.end_offset)
                 .max(value.end_offset);
-            pairs.push((key, value));
+            fallible::push(&mut pairs, (key, value))?;
         };
 
         Ok((pairs, collection_end(flow, &end_event, entries_end)))
@@ -2776,7 +2783,7 @@ impl<'input> Composer<'input> {
                     single_pair: true, ..
                 } => {
                     let pair = self.compose_single_pair(item_event.span)?;
-                    items.push(pair);
+                    fallible::push(&mut items, pair)?;
                     continue;
                 }
                 _ => {}
@@ -2805,7 +2812,7 @@ impl<'input> Composer<'input> {
             }
 
             entries_end = entries_end.max(past_indicator(dash)).max(node.end_offset);
-            items.push(node);
+            fallible::push(&mut items, node)?;
         };
 
         Ok((items, collection_end(flow, &end_event, entries_end)))
@@ -2985,7 +2992,7 @@ mod tests {
         let mut signer = KeySigner::new(Schema::Yaml12, false, HandledTags::None);
         signer.start_document(&nodes[0]);
         for (key, _) in pairs {
-            signer.signature(key);
+            signer.signature(key).unwrap();
         }
         let before = crate::key_text::alias_targets_written();
         let texts: Vec<String> = pairs[1..]
@@ -3014,7 +3021,7 @@ mod tests {
         let mut signer = KeySigner::new(Schema::Yaml12, false, HandledTags::None);
         signer.start_document(&nodes[0]);
         for (key, _) in pairs {
-            signer.signature(key);
+            signer.signature(key).unwrap();
         }
         let before = crate::key_text::alias_targets_written();
         let texts: Vec<String> = pairs[1..]
@@ -3049,7 +3056,7 @@ mod tests {
         let mut signer = KeySigner::new(Schema::Yaml12, false, HandledTags::None);
         signer.start_document(&nodes[0]);
         for (key, _) in pairs {
-            signer.signature(key);
+            signer.signature(key).unwrap();
         }
         let before = crate::key_text::alias_targets_written();
         let text = signer.key_text(&pairs[pairs.len() - 1].0);
@@ -3245,7 +3252,7 @@ mod tests {
                 .collect();
 
             for order in [&boundaries, &reversed, &scattered] {
-                let mut state = ComposeState::new(input, None);
+                let mut state = ComposeState::new(input, None).unwrap();
                 for &offset in order {
                     assert_eq!(
                         state.end_position(offset),
@@ -3339,7 +3346,8 @@ mod tests {
         };
         assert_eq!(items.len(), 1, "the empty entry survives as one null");
         assert!(matches!(items[0].kind, YamlNodeKind::Null));
-        let out = crate::roundtrip::emit::emit_roundtrip_with(&r, crate::encode::NullStyle::Null);
+        let out = crate::roundtrip::emit::emit_roundtrip_with(&r, crate::encode::NullStyle::Null)
+            .unwrap();
         assert_eq!(out, src.as_bytes(), "re-emits byte-for-byte");
     }
 
@@ -3362,7 +3370,8 @@ mod tests {
         assert_eq!(items.len(), 2, "the empty entry survives as a null");
         assert!(matches!(items[1].kind, YamlNodeKind::Null));
 
-        let out = crate::roundtrip::emit::emit_roundtrip_with(&r, crate::encode::NullStyle::Null);
+        let out = crate::roundtrip::emit::emit_roundtrip_with(&r, crate::encode::NullStyle::Null)
+            .unwrap();
         assert_eq!(out, src.as_bytes(), "re-emits byte-for-byte");
     }
 
@@ -3376,7 +3385,8 @@ mod tests {
         // And it round-trips byte-for-byte (the emitter restores the mark).
         let src = "\u{feff}name: value\n";
         let out =
-            crate::roundtrip::emit::emit_roundtrip_with(&root(src), crate::encode::NullStyle::Null);
+            crate::roundtrip::emit::emit_roundtrip_with(&root(src), crate::encode::NullStyle::Null)
+                .unwrap();
         assert_eq!(out, src.as_bytes());
 
         // No BOM means no flag and no emitted mark.
@@ -3901,8 +3911,9 @@ mod tests {
         let nodes = compose(input).expect("valid YAML");
         let rejected =
             super::check_duplicate_keys(&nodes, schema, false, HandledTags::None).is_err();
-        let warned =
-            !super::collect_duplicate_keys(&nodes, schema, false, HandledTags::None).is_empty();
+        let warned = !super::collect_duplicate_keys(&nodes, schema, false, HandledTags::None)
+            .unwrap()
+            .is_empty();
 
         assert_eq!(rejected, warned, "{input:?}: the checks disagree");
         rejected
@@ -3999,7 +4010,9 @@ mod tests {
             "duplicate mapping key: 2001-12-15T02:59:43+00:00"
         );
         assert_eq!(
-            super::collect_duplicate_keys(&nodes, Schema::Yaml12, true, HandledTags::None).len(),
+            super::collect_duplicate_keys(&nodes, Schema::Yaml12, true, HandledTags::None)
+                .unwrap()
+                .len(),
             1
         );
 
@@ -4023,7 +4036,8 @@ mod tests {
         assert_eq!((error.span.line, error.span.column), (2, 2));
 
         let warnings =
-            super::collect_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None);
+            super::collect_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None)
+                .unwrap();
         let texts: Vec<_> = warnings.iter().map(|warning| warning.text(None)).collect();
         assert_eq!(
             texts,
@@ -4042,7 +4056,8 @@ mod tests {
         assert_eq!((error.span.line, error.span.column), (2, 0));
 
         let warnings =
-            super::collect_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None);
+            super::collect_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None)
+                .unwrap();
         let texts: Vec<_> = warnings.iter().map(|warning| warning.text(None)).collect();
         assert_eq!(
             texts,
@@ -4085,6 +4100,7 @@ mod tests {
         );
         assert!(
             super::collect_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None)
+                .unwrap()
                 .is_empty()
         );
         let signed = crate::decode::key_signature::collections_signed() - before;
@@ -4142,7 +4158,7 @@ mod tests {
 
         // What the emitter writes from the tree, as `to_yaml` does once the
         // document is edited.
-        let emitted = emit_stream_with(&stream, NullStyle::default());
+        let emitted = emit_stream_with(&stream, NullStyle::default()).unwrap();
         lines.push(format!("emits {:?}", String::from_utf8_lossy(&emitted)));
         lines.join("\n")
     }

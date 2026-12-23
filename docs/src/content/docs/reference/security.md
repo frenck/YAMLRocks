@@ -92,6 +92,19 @@ yamlrocks.loads(b"a: " + b"[" * 5000 + b"]" * 5000)
 # yamlrocks.YAMLRocksDecodeError: maximum nesting depth (1000) exceeded ...
 ```
 
+Running out of memory raises `MemoryError` where the limit makes an allocation
+fail, as `ulimit -v` and `RLIMIT_AS` do. That covers the large blocks that grow
+with the input: long texts, the lists that hold a parsed tree, the tables of keys,
+and the output. It does not cover everything. When the allocation that fails is a
+small one, or the copy of the objects that `dumps` and `to_json` make first, the
+process still aborts, as in any native extension. When it is a Python object, it
+can raise a `PanicException`, which `except Exception` does not catch. So treat
+the `MemoryError` as a help, not as a guarantee. Many container limits never make
+an allocation fail at all: the kernel kills the process instead, and no library
+can turn that into an exception. If you handle untrusted input under a memory
+limit, also cap the size of the input before you parse it. The parsed result takes
+many times the memory of its text.
+
 The full YAML test suite plus fuzz testing confirm that no input crashes
 or hangs the interpreter; a broken document always returns a `YAMLRocksDecodeError`,
 never a segfault or an infinite loop. A dedicated differential fuzz target goes

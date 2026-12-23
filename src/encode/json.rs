@@ -11,9 +11,11 @@
 //! * a collection used as a mapping key has no JSON representation and is an
 //!   error.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use crate::decode::Value;
+use crate::fallible::{self, OutOfMemory, Output};
 
 /// Formatting options for JSON output.
 #[derive(Clone, Copy, Default)]
@@ -24,20 +26,35 @@ pub struct JsonOptions {
     pub sort_keys: bool,
 }
 
-/// Serialize a value tree to JSON bytes, or return an error message for content
-/// JSON cannot represent (a collection used as a mapping key).
-pub fn encode_json(value: &Value<'_>, options: &JsonOptions) -> Result<Vec<u8>, String> {
-    let mut out = String::new();
+/// Why a value tree has no JSON.
+#[derive(Debug, PartialEq, Eq)]
+pub enum JsonError {
+    /// It holds something JSON cannot represent, like a collection used as a
+    /// mapping key. The message says what.
+    Unsupported(&'static str),
+    /// There was no memory left for it.
+    OutOfMemory,
+}
+
+impl From<OutOfMemory> for JsonError {
+    fn from(_: OutOfMemory) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+/// Serialize a value tree to JSON bytes.
+pub fn encode_json(value: &Value<'_>, options: &JsonOptions) -> Result<Vec<u8>, JsonError> {
+    let mut out = Output::default();
     write_value(&mut out, value, options, 0)?;
-    Ok(out.into_bytes())
+    Ok(out.into_bytes()?)
 }
 
 fn write_value(
-    out: &mut String,
+    out: &mut Output,
     value: &Value<'_>,
     options: &JsonOptions,
     depth: usize,
-) -> Result<(), String> {
+) -> Result<(), JsonError> {
     // Grow the native stack on demand so writing a deeply nested value cannot
     // overflow a small thread stack; the recursion re-enters here per level. See
     // [`crate::stack`].
@@ -45,11 +62,11 @@ fn write_value(
 }
 
 fn write_value_inner(
-    out: &mut String,
+    out: &mut Output,
     value: &Value<'_>,
     options: &JsonOptions,
     depth: usize,
-) -> Result<(), String> {
+) -> Result<(), JsonError> {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
@@ -72,10 +89,12 @@ fn write_value_inner(
     Ok(())
 }
 
-fn write_float(out: &mut String, value: f64) {
+/// How NaN and ±Infinity are written, which are not valid JSON.
+const NON_FINITE: &str = "null";
+
+fn write_float(out: &mut Output, value: f64) {
     if !value.is_finite() {
-        // NaN and ±Infinity are not valid JSON; project them to null.
-        out.push_str("null");
+        out.push_str(NON_FINITE);
         return;
     }
     // Reuse the shared canonical spelling (the YAML path uses it too), so a large
@@ -88,41 +107,41 @@ fn write_float(out: &mut String, value: f64) {
 }
 
 fn write_array(
-    out: &mut String,
+    out: &mut Output,
     items: &[Value<'_>],
     options: &JsonOptions,
     depth: usize,
-) -> Result<(), String> {
+) -> Result<(), JsonError> {
     if items.is_empty() {
         out.push_str("[]");
         return Ok(());
     }
-    out.push('[');
+    out.push(b'[');
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
-            out.push(',');
+            out.push(b',');
         }
         newline_indent(out, options, depth + 1);
         write_value(out, item, options, depth + 1)?;
     }
     newline_indent(out, options, depth);
-    out.push(']');
+    out.push(b']');
     Ok(())
 }
 
 fn write_object(
-    out: &mut String,
+    out: &mut Output,
     pairs: &[(Value<'_>, Value<'_>)],
     options: &JsonOptions,
     depth: usize,
-) -> Result<(), String> {
+) -> Result<(), JsonError> {
     if pairs.is_empty() {
         out.push_str("{}");
         return Ok(());
     }
     // Resolve every key to its JSON string first (this is where a collection key
     // is rejected), so sorting and emission work on plain strings.
-    let mut entries: Vec<(String, &Value<'_>)> = Vec::with_capacity(pairs.len());
+    let mut entries = fallible::with_capacity(pairs.len())?;
     for (key, val) in pairs {
         entries.push((key_string(key)?, val));
     }
@@ -130,44 +149,41 @@ fn write_object(
         entries.sort_by(|a, b| a.0.cmp(&b.0));
     }
 
-    out.push('{');
+    out.push(b'{');
     for (i, (key, val)) in entries.iter().enumerate() {
         if i > 0 {
-            out.push(',');
+            out.push(b',');
         }
         newline_indent(out, options, depth + 1);
         write_string(out, key);
-        out.push(':');
+        out.push(b':');
         if options.indent > 0 {
-            out.push(' ');
+            out.push(b' ');
         }
         write_value(out, val, options, depth + 1)?;
     }
     newline_indent(out, options, depth);
-    out.push('}');
+    out.push(b'}');
     Ok(())
 }
 
 /// The JSON object-key string for a mapping key. Scalars stringify to their JSON
 /// scalar text; a collection key has no JSON form and is an error.
-fn key_string(key: &Value<'_>) -> Result<String, String> {
+fn key_string<'a>(key: &'a Value<'_>) -> Result<Cow<'a, str>, JsonError> {
     match key {
-        Value::Null => Ok("null".to_owned()),
-        Value::Bool(b) => Ok(b.to_string()),
-        Value::Int(i) => Ok(i.to_string()),
-        Value::BigInt(s) => Ok(json_integer(s)?.to_owned()),
-        Value::Float(f) => {
-            let mut s = String::new();
-            write_float(&mut s, *f);
-            Ok(s)
-        }
-        Value::String(s) => Ok(s.as_ref().to_owned()),
-        Value::Timestamp(ts) => Ok(ts.to_iso()),
+        Value::Null => Ok("null".into()),
+        Value::Bool(b) => Ok(b.to_string().into()),
+        Value::Int(i) => Ok(i.to_string().into()),
+        Value::BigInt(s) => Ok(json_integer(s)?.into()),
+        Value::Float(f) if !f.is_finite() => Ok(NON_FINITE.into()),
+        Value::Float(f) => Ok(crate::emit_util::canonical_float(*f).into()),
+        Value::String(s) => Ok(s.as_ref().into()),
+        Value::Timestamp(ts) => Ok(ts.to_iso().into()),
         Value::Tagged(_, inner) => key_string(inner),
         Value::Shared(shared) => key_string(shared.value()),
-        Value::Sequence(_) | Value::Mapping(_) => {
-            Err("a collection cannot be a JSON object key".to_owned())
-        }
+        Value::Sequence(_) | Value::Mapping(_) => Err(JsonError::Unsupported(
+            "a collection cannot be a JSON object key",
+        )),
     }
 }
 
@@ -179,26 +195,24 @@ const TOO_LONG_FOR_DECIMAL: &str = "an integer this large has no JSON form: it e
 /// only arrives when Python refused to write that many decimal digits
 /// (`sys.get_int_max_str_digits()`), and JSON has no other way to spell it, so
 /// it is refused here too, as `json.dumps` refuses it.
-fn json_integer(literal: &str) -> Result<&str, String> {
+fn json_integer(literal: &str) -> Result<&str, JsonError> {
     if crate::resolver::bigint::is_decimal(literal) {
         return Ok(literal);
     }
 
-    Err(TOO_LONG_FOR_DECIMAL.to_owned())
+    Err(JsonError::Unsupported(TOO_LONG_FOR_DECIMAL))
 }
 
-fn newline_indent(out: &mut String, options: &JsonOptions, depth: usize) {
+fn newline_indent(out: &mut Output, options: &JsonOptions, depth: usize) {
     if options.indent > 0 {
-        out.push('\n');
-        for _ in 0..(options.indent * depth) {
-            out.push(' ');
-        }
+        out.push(b'\n');
+        out.push_spaces(options.indent * depth);
     }
 }
 
 /// Write `value` as a quoted, escaped JSON string.
-fn write_string(out: &mut String, value: &str) {
-    out.push('"');
+fn write_string(out: &mut Output, value: &str) {
+    out.push(b'"');
     for ch in value.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -215,8 +229,8 @@ fn write_string(out: &mut String, value: &str) {
             // escape them for parity with orjson and safe embedding in scripts.
             '\u{2028}' => out.push_str("\\u2028"),
             '\u{2029}' => out.push_str("\\u2029"),
-            c => out.push(c),
+            c => out.push_char(c),
         }
     }
-    out.push('"');
+    out.push(b'"');
 }

@@ -5,14 +5,15 @@
 use std::path::{Path, PathBuf};
 use std::string::FromUtf8Error;
 
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::import_exception;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
 use crate::decode::{DecodeError, DecodeErrorKind, LoadWarning};
+use crate::fallible::OutOfMemory;
 use crate::include::{IncludeError, IncludeErrorKind, ROOT_FILE_ID};
-use crate::scanner::{invalid_utf8_error, ScanError, Span};
+use crate::scanner::{invalid_utf8_error, ScanError, ScanErrorKind, Span};
 use crate::schema::{MalformedSchema, SchemaError};
 
 import_exception!(yamlrocks.exceptions, YAMLRocksError);
@@ -153,9 +154,21 @@ pub fn place_callback_error(
     locate(py, err, start, files)
 }
 
+/// No memory left for what a call builds. A bare `MemoryError`, as Python
+/// raises itself: a message would only take more.
+impl From<OutOfMemory> for PyErr {
+    fn from(_: OutOfMemory) -> Self {
+        PyMemoryError::new_err(())
+    }
+}
+
 /// A malformed-YAML error from the composer/parser (round-trip and AST paths).
 /// `files` are the load's, see [`locate`].
 pub fn parse_error(py: Python<'_>, e: &ScanError, files: &[PathBuf]) -> PyErr {
+    if e.kind == ScanErrorKind::OutOfMemory {
+        return OutOfMemory.into();
+    }
+
     let err = YAMLRocksParseError::new_err(e.message.clone());
     locate(py, err, e.span, files)
 }
@@ -171,6 +184,7 @@ pub fn decode_error(py: Python<'_>, e: &DecodeError, files: &[PathBuf]) -> PyErr
         DecodeErrorKind::Parse | DecodeErrorKind::ExtraDocument => {
             YAMLRocksParseError::new_err(message)
         }
+        DecodeErrorKind::OutOfMemory => return OutOfMemory.into(),
     };
     locate(py, err, e.span, files)
 }
@@ -178,6 +192,10 @@ pub fn decode_error(py: Python<'_>, e: &DecodeError, files: &[PathBuf]) -> PyErr
 /// A duplicate mapping key reported by the dedicated round-trip check.
 /// `files` are the load's, see [`locate`].
 pub fn duplicate_key_error(py: Python<'_>, e: &ScanError, files: &[PathBuf]) -> PyErr {
+    if e.kind == ScanErrorKind::OutOfMemory {
+        return OutOfMemory.into();
+    }
+
     let err = YAMLRocksDuplicateKeyError::new_err(e.message.clone());
     locate(py, err, e.span, files)
 }
@@ -218,6 +236,7 @@ pub fn include_error(py: Python<'_>, e: &IncludeError) -> PyErr {
         IncludeErrorKind::SecretNotFound => YAMLRocksSecretNotFoundError::new_err(message),
         IncludeErrorKind::EnvVarUndefined => YAMLRocksEnvVarError::new_err(message),
         IncludeErrorKind::Invalid => YAMLRocksIncludeError::new_err(message),
+        IncludeErrorKind::OutOfMemory => return OutOfMemory.into(),
     };
     set_location(py, &err, e.path.as_deref(), e.span);
 

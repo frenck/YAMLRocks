@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use super::char_traits::{is_blank_byte, is_flow_indicator, is_whitespace_or_break};
 use super::reader::Reader;
 use super::ScanError;
+use crate::fallible::{self, OutOfMemory};
 
 /// Whether the reader sits at the start of a line that is a `---` or `...`
 /// document marker (column 0, the three characters, then whitespace/break/EOF).
@@ -57,15 +58,15 @@ pub fn scan_single_quoted<'input>(
                 if reader.peek() == '\'' {
                     // Escaped `''`: flush the clean run, emit one quote, continue.
                     let buf = owned.get_or_insert_with(String::new);
-                    buf.push_str(reader.slice(run_start, quote_off));
-                    buf.push('\'');
+                    fallible::push_text(buf, reader.slice(run_start, quote_off))?;
+                    fallible::push_char(buf, '\'')?;
                     reader.advance();
                     run_start = reader.offset();
                 } else {
                     // Closing quote at `quote_off`.
                     return Ok(match owned {
                         Some(mut buf) => {
-                            buf.push_str(reader.slice(run_start, quote_off));
+                            fallible::push_text(&mut buf, reader.slice(run_start, quote_off))?;
                             Cow::Owned(buf)
                         }
                         None => Cow::Borrowed(reader.slice(content_start, quote_off)),
@@ -78,7 +79,7 @@ pub fn scan_single_quoted<'input>(
                 // trailing blank is foldable whitespace), then fold the break.
                 let here = reader.offset();
                 let buf = owned.get_or_insert_with(String::new);
-                buf.push_str(reader.slice(run_start, here));
+                fallible::push_text(buf, reader.slice(run_start, here))?;
                 trim_trailing_blanks(buf);
                 fold_quoted_break(reader, buf, parent_indent)?;
                 // A document marker (`---`/`...`) can only begin at column 0, so it
@@ -170,11 +171,9 @@ fn fold_quoted_break(
     check_quoted_continuation_indent(reader, parent_indent)?;
     skip_blanks(reader);
     if blank_lines > 0 {
-        for _ in 0..blank_lines {
-            value.push('\n');
-        }
+        fallible::push_line_feeds(value, blank_lines)?;
     } else {
-        value.push(' ');
+        fallible::push_char(value, ' ')?;
     }
     Ok(())
 }
@@ -183,13 +182,18 @@ fn fold_quoted_break(
 /// `buf`, advancing `nonblank_len` to just past the run's last non-blank byte. A
 /// literal space or tab is foldable whitespace and does not move the boundary,
 /// so the boundary lands exactly where a per-character scan would put it.
-fn push_dquoted_run(buf: &mut String, nonblank_len: &mut usize, run: &str) {
+fn push_dquoted_run(
+    buf: &mut String,
+    nonblank_len: &mut usize,
+    run: &str,
+) -> Result<(), OutOfMemory> {
     let base = buf.len();
-    buf.push_str(run);
+    fallible::push_text(buf, run)?;
     if let Some(i) = run.rfind(|c: char| c != ' ' && c != '\t') {
         let ch_len = run[i..].chars().next().unwrap().len_utf8();
         *nonblank_len = base + i + ch_len;
     }
+    Ok(())
 }
 
 /// Scan a double-quoted scalar: "value"
@@ -237,7 +241,7 @@ pub fn scan_double_quoted<'input>(
                             &mut buf,
                             &mut nonblank_len,
                             reader.slice(run_start, quote_off),
-                        );
+                        )?;
                         Cow::Owned(buf)
                     }
                     None => Cow::Borrowed(reader.slice(content_start, quote_off)),
@@ -247,96 +251,96 @@ pub fn scan_double_quoted<'input>(
                 // An escape forces an owned buffer; flush the clean run first.
                 let esc_off = reader.offset();
                 let buf = owned.get_or_insert_with(String::new);
-                push_dquoted_run(buf, &mut nonblank_len, reader.slice(run_start, esc_off));
+                push_dquoted_run(buf, &mut nonblank_len, reader.slice(run_start, esc_off))?;
                 reader.advance();
                 if reader.is_eof() {
                     return Err(ScanError::new("unterminated escape sequence", start_span));
                 }
                 match reader.peek() {
                     '0' => {
-                        buf.push('\0');
+                        fallible::push_char(buf, '\0')?;
                         reader.advance();
                     }
                     'a' => {
-                        buf.push('\x07');
+                        fallible::push_char(buf, '\x07')?;
                         reader.advance();
                     }
                     'b' => {
-                        buf.push('\x08');
+                        fallible::push_char(buf, '\x08')?;
                         reader.advance();
                     }
                     't' | '\t' => {
                         // `\t` and a backslash before a literal tab are both the
                         // escaped horizontal tab (`ns-esc-horizontal-tab`, x09).
-                        buf.push('\t');
+                        fallible::push_char(buf, '\t')?;
                         reader.advance();
                     }
                     'n' => {
-                        buf.push('\n');
+                        fallible::push_char(buf, '\n')?;
                         reader.advance();
                     }
                     'v' => {
-                        buf.push('\x0B');
+                        fallible::push_char(buf, '\x0B')?;
                         reader.advance();
                     }
                     'f' => {
-                        buf.push('\x0C');
+                        fallible::push_char(buf, '\x0C')?;
                         reader.advance();
                     }
                     'r' => {
-                        buf.push('\r');
+                        fallible::push_char(buf, '\r')?;
                         reader.advance();
                     }
                     'e' => {
-                        buf.push('\x1B');
+                        fallible::push_char(buf, '\x1B')?;
                         reader.advance();
                     }
                     ' ' => {
-                        buf.push(' ');
+                        fallible::push_char(buf, ' ')?;
                         reader.advance();
                     }
                     '"' => {
-                        buf.push('"');
+                        fallible::push_char(buf, '"')?;
                         reader.advance();
                     }
                     '/' => {
-                        buf.push('/');
+                        fallible::push_char(buf, '/')?;
                         reader.advance();
                     }
                     '\\' => {
-                        buf.push('\\');
+                        fallible::push_char(buf, '\\')?;
                         reader.advance();
                     }
                     'N' => {
-                        buf.push('\u{0085}');
+                        fallible::push_char(buf, '\u{0085}')?;
                         reader.advance();
                     }
                     '_' => {
-                        buf.push('\u{00A0}');
+                        fallible::push_char(buf, '\u{00A0}')?;
                         reader.advance();
                     }
                     'L' => {
-                        buf.push('\u{2028}');
+                        fallible::push_char(buf, '\u{2028}')?;
                         reader.advance();
                     }
                     'P' => {
-                        buf.push('\u{2029}');
+                        fallible::push_char(buf, '\u{2029}')?;
                         reader.advance();
                     }
                     'x' => {
                         reader.advance();
                         let ch = scan_unicode_escape(reader, 2, start_span)?;
-                        buf.push(ch);
+                        fallible::push_char(buf, ch)?;
                     }
                     'u' => {
                         reader.advance();
                         let ch = scan_unicode_escape(reader, 4, start_span)?;
-                        buf.push(ch);
+                        fallible::push_char(buf, ch)?;
                     }
                     'U' => {
                         reader.advance();
                         let ch = scan_unicode_escape(reader, 8, start_span)?;
-                        buf.push(ch);
+                        fallible::push_char(buf, ch)?;
                     }
                     '\n' | '\r' => {
                         // Line continuation
@@ -344,7 +348,7 @@ pub fn scan_double_quoted<'input>(
                         skip_spaces(reader);
                         // Skip blank lines
                         while !reader.is_eof() && (reader.peek() == '\n' || reader.peek() == '\r') {
-                            buf.push('\n');
+                            fallible::push_char(buf, '\n')?;
                             reader.advance_line();
                             skip_spaces(reader);
                         }
@@ -386,7 +390,7 @@ pub fn scan_double_quoted<'input>(
                 // non-blank boundary, keeping any escaped blanks), then fold.
                 let here = reader.offset();
                 let buf = owned.get_or_insert_with(String::new);
-                push_dquoted_run(buf, &mut nonblank_len, reader.slice(run_start, here));
+                push_dquoted_run(buf, &mut nonblank_len, reader.slice(run_start, here))?;
                 buf.truncate(nonblank_len);
                 fold_quoted_break(reader, buf, parent_indent)?;
                 // A document marker (`---`/`...`) can only begin at column 0, so
@@ -577,12 +581,10 @@ pub fn scan_block<'input>(
     let mut trailing = breaks;
 
     while reader.column() == indent && !reader.is_eof() && !at_document_marker(reader) {
-        for _ in 0..breaks {
-            value.push('\n');
-        }
+        fallible::push_line_feeds(&mut value, breaks)?;
         let leading_non_space = !matches!(reader.peek(), ' ' | '\t');
         // Copy the whole content line in one pass instead of char by char.
-        value.push_str(reader.take_until_line_break());
+        fallible::push_text(&mut value, reader.take_until_line_break())?;
         let had_break = !reader.is_eof();
         if had_break {
             reader.advance_line();
@@ -594,10 +596,10 @@ pub fn scan_block<'input>(
                 // A foldable break collapses to a space, unless empty lines
                 // follow, then it is absorbed and the empties become feeds.
                 if breaks == 0 {
-                    value.push(' ');
+                    fallible::push_char(&mut value, ' ')?;
                 }
             } else {
-                value.push('\n');
+                fallible::push_char(&mut value, '\n')?;
             }
         } else {
             trailing = u32::from(had_break) + breaks;
@@ -609,13 +611,11 @@ pub fn scan_block<'input>(
         Chomping::Strip => {}
         Chomping::Clip => {
             if !value.is_empty() {
-                value.push('\n');
+                fallible::push_char(&mut value, '\n')?;
             }
         }
         Chomping::Keep => {
-            for _ in 0..trailing {
-                value.push('\n');
-            }
+            fallible::push_line_feeds(&mut value, trailing)?;
         }
     }
 
@@ -828,21 +828,21 @@ pub fn scan_plain<'input>(
             // Committed to folding onto another line: materialize the owned
             // buffer from the slice scanned so far, then record the fold
             // whitespace for the next content character to flush.
-            owned.get_or_insert_with(|| reader.slice(start, content_end).to_owned());
+            if owned.is_none() {
+                owned = Some(fallible::copy_text(reader.slice(start, content_end))?);
+            }
             spaces.clear();
             if blank_lines > 0 {
-                for _ in 0..blank_lines {
-                    spaces.push('\n');
-                }
+                fallible::push_line_feeds(&mut spaces, blank_lines)?;
             } else {
-                spaces.push(' ');
+                fallible::push_char(&mut spaces, ' ')?;
             }
             continue;
         }
 
         if ch == ' ' || ch == '\t' {
             if owned.is_some() {
-                spaces.push(ch);
+                fallible::push_char(&mut spaces, ch)?;
             }
             prev_was_space = true;
             reader.advance();
@@ -862,10 +862,10 @@ pub fn scan_plain<'input>(
                 let run = reader.take_plain_run(in_flow);
                 if !run.is_empty() {
                     if !spaces.is_empty() {
-                        buf.push_str(&spaces);
+                        fallible::push_text(buf, &spaces)?;
                         spaces.clear();
                     }
-                    buf.push_str(run);
+                    fallible::push_text(buf, run)?;
                     prev_was_space = false;
                     content_end = reader.offset();
                     continue;
@@ -889,10 +889,10 @@ pub fn scan_plain<'input>(
         // the bulk run stopped at).
         if let Some(buf) = owned.as_mut() {
             if !spaces.is_empty() {
-                buf.push_str(&spaces);
+                fallible::push_text(buf, &spaces)?;
                 spaces.clear();
             }
-            buf.push(ch);
+            fallible::push_char(buf, ch)?;
         }
         prev_was_space = false;
         reader.advance();
@@ -960,9 +960,7 @@ fn scan_empty_block(reader: &mut Reader<'_>, chomping: &Chomping) -> Result<Stri
     }
     let mut value = String::new();
     if matches!(chomping, Chomping::Keep) {
-        for _ in 0..feeds {
-            value.push('\n');
-        }
+        fallible::push_line_feeds(&mut value, feeds)?;
     }
     Ok(value)
 }

@@ -425,7 +425,7 @@ mod tests {
                 };
                 merged.expect("data in memory always merges");
             }
-            tree.0.into_entries()
+            tree.0.into_entries().0
         }
 
         /// What a mapping holds that kept `kept`.

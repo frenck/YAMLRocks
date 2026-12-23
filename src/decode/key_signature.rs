@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 
 use super::{DecodeError, HandledTags, KeyRules, LoadWarning, Value};
+use crate::fallible::{self, OutOfMemory};
 use crate::scalar_key::{KeyEquality, ScalarKey};
 use crate::scanner::Span;
 
@@ -71,13 +72,14 @@ pub(crate) struct KeySignatures<'k> {
 
 impl<'k> KeySignatures<'k> {
     /// The signature of the scalar `key`, the same for every equal one.
-    pub(crate) fn scalar(&mut self, key: ScalarKey<'k>) -> KeySignature {
+    pub(crate) fn scalar(&mut self, key: ScalarKey<'k>) -> Result<KeySignature, OutOfMemory> {
         if let ScalarKey::Str(text) = &key {
             return self.string(text);
         }
 
         let next = self.next();
-        *self.scalars.entry(key).or_insert(next)
+        self.scalars.try_reserve(1)?;
+        Ok(*self.scalars.entry(key).or_insert(next))
     }
 
     /// The signature of the string scalar `text`, the same for every equal
@@ -85,27 +87,38 @@ impl<'k> KeySignatures<'k> {
     // It takes the `Cow`, not a `&str`, so a borrowed text stays borrowed
     // when stored instead of being copied.
     #[allow(clippy::ptr_arg)]
-    fn string(&mut self, text: &Cow<'k, str>) -> KeySignature {
+    fn string(&mut self, text: &Cow<'k, str>) -> Result<KeySignature, OutOfMemory> {
         if let Some(signature) = self.strings.get(text.as_ref()) {
-            return *signature;
+            return Ok(*signature);
         }
 
         let next = self.next();
-        self.strings.insert(text.clone(), next);
-        next
+        let text = match text {
+            Cow::Borrowed(text) => Cow::Borrowed(*text),
+            Cow::Owned(text) => Cow::Owned(fallible::copy_text(text)?),
+        };
+        fallible::insert(&mut self.strings, text, next)?;
+        Ok(next)
     }
 
     /// The signature of `collection`, the same for every equal one.
-    pub(crate) fn collection(&mut self, collection: Collection) -> KeySignature {
+    pub(crate) fn collection(
+        &mut self,
+        collection: Collection,
+    ) -> Result<KeySignature, OutOfMemory> {
         #[cfg(test)]
         COLLECTIONS_SIGNED.set(COLLECTIONS_SIGNED.get() + 1);
 
         let next = self.next();
-        *self.collections.entry(collection).or_insert(next)
+        self.collections.try_reserve(1)?;
+        Ok(*self.collections.entry(collection).or_insert(next))
     }
 
     /// The signature of a sequence, from those of its items in order.
-    pub(crate) fn sequence(&mut self, items: Vec<KeySignature>) -> KeySignature {
+    pub(crate) fn sequence(
+        &mut self,
+        items: Vec<KeySignature>,
+    ) -> Result<KeySignature, OutOfMemory> {
         self.collection(Collection::Sequence(items))
     }
 
@@ -120,17 +133,13 @@ impl<'k> KeySignatures<'k> {
         &mut self,
         keys_and_values: Vec<KeySignature>,
         equality: KeyEquality,
-    ) -> KeySignature {
+    ) -> Result<KeySignature, OutOfMemory> {
         if equality == KeyEquality::SameType {
             return self.collection(Collection::Mapping(keys_and_values));
         }
 
-        let pairs = keys_and_values
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| self.sequence(pair.to_vec()))
-            .collect();
+        let pairs = keys_and_values.as_chunks::<2>().0.iter();
+        let pairs = fallible::collect(pairs.map(|pair| self.sequence(pair.to_vec())))?;
         self.sequence(pairs)
     }
 
@@ -143,7 +152,7 @@ impl<'k> KeySignatures<'k> {
         value: &Value<'k>,
         handled: HandledTags<'_>,
         equality: KeyEquality,
-    ) -> KeySignature {
+    ) -> Result<KeySignature, OutOfMemory> {
         match value {
             Value::Null => self.scalar(ScalarKey::Null),
             Value::Bool(value) => self.scalar(ScalarKey::bool(*value, equality)),
@@ -162,22 +171,21 @@ impl<'k> KeySignatures<'k> {
                 crate::stack::guard(|| self.value(inner, handled, equality))
             }
             Value::Tagged(tag, inner) => crate::stack::guard(|| {
-                let inner = self.value(inner, handled, KeyEquality::SameType);
+                let inner = self.value(inner, handled, KeyEquality::SameType)?;
                 self.collection(Collection::Tagged(tag.clone(), inner))
             }),
             Value::Sequence(items) => crate::stack::guard(|| {
-                let items = items
-                    .iter()
-                    .map(|item| self.value(item, handled, equality))
-                    .collect();
+                let items = items.iter();
+                let items =
+                    fallible::collect(items.map(|item| self.value(item, handled, equality)))?;
                 self.sequence(items)
             }),
             Value::Mapping(pairs) => crate::stack::guard(|| {
-                let keys_and_values = pairs
-                    .iter()
-                    .flat_map(|(key, value)| [key, value])
-                    .map(|node| self.value(node, handled, equality))
-                    .collect();
+                let mut keys_and_values = fallible::with_capacity(2 * pairs.len())?;
+                for (key, value) in pairs {
+                    keys_and_values.push(self.value(key, handled, equality)?);
+                    keys_and_values.push(self.value(value, handled, equality)?);
+                }
                 self.mapping(keys_and_values, equality)
             }),
         }
@@ -237,9 +245,14 @@ struct ChildSignatures {
 
 impl ChildSignatures {
     #[inline(always)]
-    fn push(&mut self, node: &Node<'_>) {
-        self.signatures.extend(node.signature);
-        self.python_signatures.extend(node.python_signature);
+    fn push(&mut self, node: &Node<'_>) -> Result<(), OutOfMemory> {
+        if let Some(signature) = node.signature {
+            fallible::push(&mut self.signatures, signature)?;
+        }
+        if let Some(signature) = node.python_signature {
+            fallible::push(&mut self.python_signatures, signature)?;
+        }
+        Ok(())
     }
 
     /// Take the last child's signatures back.
@@ -247,6 +260,14 @@ impl ChildSignatures {
         (self.signatures.pop(), self.python_signatures.pop())
     }
 }
+
+/// Makes one signature from the `children` of a collection and how they
+/// compare.
+type Sign<'input> = fn(
+    &mut KeySignatures<'input>,
+    Vec<KeySignature>,
+    KeyEquality,
+) -> Result<KeySignature, OutOfMemory>;
 
 /// Signs the keys a decoder checks for duplicates, as it decodes them.
 ///
@@ -343,44 +364,45 @@ impl<'tags, 'input> KeySigning<'tags, 'input> {
     /// for anything else whose children were not signed as they were decoded,
     /// such as an alias's copy of its anchor.
     #[inline(always)]
-    pub(super) fn node(&mut self, value: Value<'input>) -> Node<'input> {
+    pub(super) fn node(&mut self, value: Value<'input>) -> Result<Node<'input>, OutOfMemory> {
         let handled = self.handled;
-        let signature = self.in_key.then(|| {
+        let mut signature = None;
+        if self.in_key {
             let equality = self.equality;
-            self.signatures().value(&value, handled, equality)
-        });
-        let python_signature = self.signs_twice().then(|| {
-            self.signatures()
-                .value(&value, handled, KeyEquality::Python)
-        });
-        Node {
+            signature = Some(self.signatures().value(&value, handled, equality)?);
+        }
+
+        let mut python_signature = None;
+        if self.signs_twice() {
+            let equality = KeyEquality::Python;
+            python_signature = Some(self.signatures().value(&value, handled, equality)?);
+        }
+
+        Ok(Node {
             value,
             signature,
             python_signature,
-        }
+        })
     }
 
-    /// A collection's signatures, from its children's: `sign` makes one from
-    /// a list of child signatures and how they compare.
+    /// A collection's signatures, from its children's: `sign` makes one.
     fn collection(
         &mut self,
         children: ChildSignatures,
-        sign: fn(&mut KeySignatures<'input>, Vec<KeySignature>, KeyEquality) -> KeySignature,
-    ) -> (Option<KeySignature>, Option<KeySignature>) {
+        sign: Sign<'input>,
+    ) -> Result<(Option<KeySignature>, Option<KeySignature>), OutOfMemory> {
         if !self.in_key {
-            return (None, None);
+            return Ok((None, None));
         }
 
         let equality = self.equality;
-        let python_signature = self.signs_twice().then(|| {
-            sign(
-                self.signatures(),
-                children.python_signatures,
-                KeyEquality::Python,
-            )
-        });
-        let signature = sign(self.signatures(), children.signatures, equality);
-        (Some(signature), python_signature)
+        let mut python_signature = None;
+        if self.signs_twice() {
+            let children = children.python_signatures;
+            python_signature = Some(sign(self.signatures(), children, KeyEquality::Python)?);
+        }
+        let signature = sign(self.signatures(), children.signatures, equality)?;
+        Ok((Some(signature), python_signature))
     }
 
     /// A mapping of `pairs` as a node, from the signatures of its keys and
@@ -390,35 +412,49 @@ impl<'tags, 'input> KeySigning<'tags, 'input> {
         &mut self,
         pairs: Vec<(Value<'input>, Value<'input>)>,
         children: ChildSignatures,
-    ) -> Node<'input> {
+    ) -> Result<Node<'input>, OutOfMemory> {
         debug_assert!(!self.in_key || children.signatures.len() == 2 * pairs.len());
-        let (signature, python_signature) = self.collection(children, KeySignatures::mapping);
-        Node {
-            value: Value::Mapping(pairs),
+        let signatures = self.collection(children, KeySignatures::mapping);
+        let mut value = Value::Mapping(pairs);
+        let (signature, python_signature) =
+            crate::stack::release_on_error(signatures, [&mut value])?;
+        Ok(Node {
+            value,
             signature,
             python_signature,
-        }
+        })
     }
 
     /// A sequence of `items` as a node, from the signatures of its items in
     /// order.
     #[inline]
-    fn sequence(&mut self, items: Vec<Value<'input>>, children: ChildSignatures) -> Node<'input> {
+    fn sequence(
+        &mut self,
+        items: Vec<Value<'input>>,
+        children: ChildSignatures,
+    ) -> Result<Node<'input>, OutOfMemory> {
         debug_assert!(!self.in_key || children.signatures.len() == items.len());
-        let (signature, python_signature) =
+        let signatures =
             self.collection(children, |signatures, items, _| signatures.sequence(items));
-        Node {
-            value: Value::Sequence(items),
+        let mut value = Value::Sequence(items);
+        let (signature, python_signature) =
+            crate::stack::release_on_error(signatures, [&mut value])?;
+        Ok(Node {
+            value,
             signature,
             python_signature,
-        }
+        })
     }
 
     /// A flow sequence's single-pair mapping (`[a: b]`) as a node. Its one key
     /// has nothing to repeat, so it is not checked.
-    pub(super) fn single_pair(&mut self, key: Node<'input>, value: Node<'input>) -> Node<'input> {
+    pub(super) fn single_pair(
+        &mut self,
+        key: Node<'input>,
+        value: Node<'input>,
+    ) -> Result<Node<'input>, OutOfMemory> {
         let mut mapping = MappingBuilder::new();
-        mapping.push_unchecked(key, value);
+        mapping.push_unchecked(key, value)?;
         mapping.finish(self)
     }
 
@@ -428,22 +464,26 @@ impl<'tags, 'input> KeySigning<'tags, 'input> {
     /// compares by type whichever way the key around it compares, so it has
     /// one signature.
     #[inline(always)]
-    pub(super) fn tagged(&mut self, tag: Option<&str>, node: Node<'input>) -> Node<'input> {
-        let value = super::with_custom_tag(tag, node.value);
+    pub(super) fn tagged(
+        &mut self,
+        tag: Option<&str>,
+        node: Node<'input>,
+    ) -> Result<Node<'input>, OutOfMemory> {
+        let mut value = super::with_custom_tag(tag, node.value);
         let (signature, python_signature) = match (&value, node.signature) {
             (Value::Tagged(tag, _), Some(inner)) if !self.handled.is_transparent(tag) => {
-                let signature = self
-                    .signatures()
-                    .collection(Collection::Tagged(tag.clone(), inner));
+                let tagged = Collection::Tagged(tag.clone(), inner);
+                let signature = self.signatures().collection(tagged);
+                let signature = crate::stack::release_on_error(signature, [&mut value])?;
                 (Some(signature), self.signs_twice().then_some(signature))
             }
             (_, signature) => (signature, node.python_signature),
         };
-        Node {
+        Ok(Node {
             value,
             signature,
             python_signature,
-        }
+        })
     }
 }
 
@@ -483,8 +523,8 @@ impl<'input> MappingBuilder<'input> {
     ) -> Result<(), DecodeError> {
         // Outside a key the checked key is signed for the check alone.
         if signing.in_key() {
-            self.children.push(&key);
-            self.children.push(&value);
+            let pushed = self.push_signatures(&key, &value);
+            crate::stack::release_on_error(pushed, [&mut key.value, &mut value.value])?;
         }
 
         // A key is signed exactly when the check is on.
@@ -496,6 +536,9 @@ impl<'input> MappingBuilder<'input> {
             // it can be as deep as the nesting cap.
             crate::stack::release_on_error(checked, [&mut key.value, &mut value.value])?;
         }
+
+        let room = fallible::make_room(&mut self.pairs);
+        crate::stack::release_on_error(room, [&mut key.value, &mut value.value])?;
         self.pairs.push((key.value, value.value));
         Ok(())
     }
@@ -503,15 +546,32 @@ impl<'input> MappingBuilder<'input> {
     /// Add a pair whose key is not checked: the one pair of a flow
     /// sequence's single-pair mapping (`[a: b]`) has nothing to repeat.
     #[inline]
-    pub(super) fn push_unchecked(&mut self, key: Node<'input>, value: Node<'input>) {
-        self.children.push(&key);
-        self.children.push(&value);
+    pub(super) fn push_unchecked(
+        &mut self,
+        mut key: Node<'input>,
+        mut value: Node<'input>,
+    ) -> Result<(), OutOfMemory> {
+        let pushed = self
+            .push_signatures(&key, &value)
+            .and_then(|()| fallible::make_room(&mut self.pairs));
+        crate::stack::release_on_error(pushed, [&mut key.value, &mut value.value])?;
+
         self.pairs.push((key.value, value.value));
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_signatures(&mut self, key: &Node<'_>, value: &Node<'_>) -> Result<(), OutOfMemory> {
+        self.children.push(key)?;
+        self.children.push(value)
     }
 
     /// The finished mapping, as a node.
     #[inline(always)]
-    pub(super) fn finish(self, signing: &mut KeySigning<'_, 'input>) -> Node<'input> {
+    pub(super) fn finish(
+        self,
+        signing: &mut KeySigning<'_, 'input>,
+    ) -> Result<Node<'input>, OutOfMemory> {
         // The pairs move on into the node, so the error-path drop below has
         // nothing to do. Skipping it keeps that drop off the hot path, where
         // every finished collection would otherwise pay for it.
@@ -553,9 +613,15 @@ impl<'input> SequenceBuilder<'input> {
     }
 
     #[inline(always)]
-    pub(super) fn push(&mut self, item: Node<'input>) {
-        self.children.push(&item);
+    pub(super) fn push(&mut self, mut item: Node<'input>) -> Result<(), OutOfMemory> {
+        let pushed = self
+            .children
+            .push(&item)
+            .and_then(|()| fallible::make_room(&mut self.items));
+        crate::stack::release_on_error(pushed, [&mut item.value])?;
+
         self.items.push(item.value);
+        Ok(())
     }
 
     /// Take the last item back, for a flow pair that turns out to be its key
@@ -574,7 +640,10 @@ impl<'input> SequenceBuilder<'input> {
 
     /// The finished sequence, as a node.
     #[inline(always)]
-    pub(super) fn finish(self, signing: &mut KeySigning<'_, 'input>) -> Node<'input> {
+    pub(super) fn finish(
+        self,
+        signing: &mut KeySigning<'_, 'input>,
+    ) -> Result<Node<'input>, OutOfMemory> {
         // As for a mapping: the items move on into the node, so the error-path
         // drop below is skipped.
         let mut builder = std::mem::ManuallyDrop::new(self);

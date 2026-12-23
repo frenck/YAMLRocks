@@ -1,5 +1,6 @@
 use std::cell::OnceCell;
 
+use pyo3::exceptions::PyMemoryError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
@@ -8,6 +9,7 @@ use pyo3::types::{
 use typed_arena::Arena;
 
 use crate::decode::Value;
+use crate::fallible;
 use crate::ffi::errors;
 use crate::ffi::types::YAMLRocksTag;
 use crate::limits::MAX_OBJECT_DEPTH;
@@ -105,7 +107,12 @@ pub(crate) fn dict_entries<'py>(
 /// never replaced or freed before the object is, also on a free-threaded build,
 /// so the borrow is valid for as long as `s` is.
 fn pystring_to_str<'a>(s: &'a Bound<'_, PyString>) -> PyResult<&'a str> {
-    s.to_str().map_err(|_| {
+    s.to_str().map_err(|error| {
+        // The UTF-8 form of a string that is not ASCII is made here.
+        if error.is_instance_of::<PyMemoryError>(s.py()) {
+            return error;
+        }
+
         errors::encode_error(
             "cannot serialize a str containing unpaired surrogates; convert it to \
              valid Unicode (or recover the original bytes and handle them \
@@ -374,7 +381,10 @@ fn seq_to_values<'a, 'py>(
     // object's `__length_hint__`, which is user code the walk never ran before.
     let mut items = Vec::new();
     for item in iter {
-        items.push(python_to_value(py, arena.keep(item?), arena, ctx)?);
+        fallible::push(
+            &mut items,
+            python_to_value(py, arena.keep(item?), arena, ctx)?,
+        )?;
     }
     Ok(items)
 }
@@ -395,7 +405,7 @@ fn list_to_values<'a, 'py>(
     ctx: EncodeCtx<'_>,
 ) -> PyResult<Vec<Value<'a>>> {
     let snapshot = arena.list(obj.cast::<PyList>()?);
-    let mut items = Vec::with_capacity(snapshot.len());
+    let mut items = fallible::with_capacity(snapshot.len())?;
     for item in snapshot.iter() {
         items.push(python_to_value(py, item, arena, ctx)?);
     }
@@ -414,7 +424,7 @@ fn dict_to_pairs<'a, 'py>(
     ctx: EncodeCtx<'_>,
 ) -> PyResult<Vec<(Value<'a>, Value<'a>)>> {
     let snapshot = arena.dict(obj.cast::<PyDict>()?);
-    let mut pairs = Vec::with_capacity(snapshot.len());
+    let mut pairs = fallible::with_capacity(snapshot.len())?;
     for (key, val) in snapshot.iter() {
         let key = python_to_value(py, key, arena, ctx)?;
         pairs.push((key, python_to_value(py, val, arena, ctx)?));

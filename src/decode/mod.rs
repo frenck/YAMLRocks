@@ -19,8 +19,9 @@ pub(crate) mod merge;
 
 pub(crate) use decoder::decode_collecting;
 
+use crate::fallible::{self, OutOfMemory};
 use crate::resolver::{ScalarKind, Schema};
-use crate::scanner::{ScalarStyle, ScanError, Span};
+use crate::scanner::{ScalarStyle, ScanError, ScanErrorKind, Span};
 use key_signature::{KeySignature, SeenKeys};
 use merge::is_merge_key;
 
@@ -545,6 +546,8 @@ pub enum DecodeErrorKind {
     /// surfaces as a plain parse error; the separate kind only lets a caller
     /// that runs the decoder purely as this check tell it apart from the rest.
     ExtraDocument,
+    /// There was no memory left to decode into. Has no message or position.
+    OutOfMemory,
 }
 
 /// The error for a second document in a single-document load. It mirrors
@@ -585,14 +588,24 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// A scanner, parser or stream-rule error is malformed YAML.
+/// A scanner, parser or stream-rule error is malformed YAML, unless there was
+/// no memory left to read it.
 impl From<ScanError> for DecodeError {
     fn from(error: ScanError) -> Self {
         Self {
-            kind: DecodeErrorKind::Parse,
+            kind: match error.kind {
+                ScanErrorKind::Syntax => DecodeErrorKind::Parse,
+                ScanErrorKind::OutOfMemory => DecodeErrorKind::OutOfMemory,
+            },
             message: error.message,
             span: error.span,
         }
+    }
+}
+
+impl From<OutOfMemory> for DecodeError {
+    fn from(error: OutOfMemory) -> Self {
+        ScanError::from(error).into()
     }
 }
 
@@ -774,7 +787,7 @@ impl KeyRules {
         // `insert` returns true when the key is new; a false means a duplicate.
         // The signature follows Python equality, so `1`/`1.0`/`True` collide the
         // way they will once the mapping is a `dict`.
-        if seen.insert(signature) {
+        if fallible::insert_item(seen, signature)? {
             return Ok(());
         }
         let name = crate::key_text::value_key_text(key, self.reading);

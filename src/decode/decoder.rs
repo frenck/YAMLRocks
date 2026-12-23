@@ -24,6 +24,7 @@ mod tests;
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use crate::fallible;
 use crate::limits::MAX_NODES;
 use crate::parser::{
     expand_tag, node_start, Event, EventKind, NodeProperties, ParseOptions, Parser, TagHandles,
@@ -95,8 +96,14 @@ pub(crate) fn decode_collecting<'input>(
             // The merge post-pass walks the whole tree; skip it unless a `<<`
             // was seen.
             if decoder.merge_markers > 0 {
-                for document in &mut documents {
-                    apply_merge_keys(document, handled_tags);
+                let merged = documents
+                    .iter_mut()
+                    .try_for_each(|document| apply_merge_keys(document, handled_tags));
+                if let Err(error) = merged {
+                    documents
+                        .into_iter()
+                        .for_each(crate::stack::drop_value_tree);
+                    return Err(error.into());
                 }
             }
             Ok((documents, decoder.warnings))
@@ -213,7 +220,12 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
     /// checks: reading `input` again under those rules stops at it, since it
     /// starts before the scanner error.
     fn reported_error(mut self, input: &'input str, error: DecodeError) -> DecodeError {
-        if error.kind == DecodeErrorKind::ExtraDocument {
+        // Running out of memory says nothing about the input, and reading the
+        // rest of it would take more.
+        if matches!(
+            error.kind,
+            DecodeErrorKind::ExtraDocument | DecodeErrorKind::OutOfMemory
+        ) {
             return error;
         }
         let Some(scan_error) = self.parser.later_scan_error() else {
@@ -283,6 +295,7 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
                     }
 
                     let root = self.next_event()?;
+                    fallible::make_room(documents)?;
                     documents.push(self.decode_node(root)?.value);
 
                     let end = self.next_event()?;
@@ -325,14 +338,18 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
                 // The common case first: no anchor, no tag.
                 let Some(properties) = properties else {
                     let value = self.scalar(value, style, None, span);
-                    return Ok(self.signing.node(value));
+                    return Ok(self.signing.node(value)?);
                 };
 
                 let tag = properties
                     .tag
                     .map(|tag| expand_tag(&tag, &self.tag_handles));
                 let value = self.scalar(value, style, tag.as_deref(), span);
-                (self.signing.node(value), properties.anchor, properties.span)
+                (
+                    self.signing.node(value)?,
+                    properties.anchor,
+                    properties.span,
+                )
             }
 
             EventKind::MappingStart {
@@ -350,7 +367,11 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
                 let outer = self.signing.start_tagged(tag.as_deref());
                 let mapping = self.decode_mapping(single_pair_key);
                 self.signing.end_tagged(outer);
-                (self.signing.tagged(tag.as_deref(), mapping?), anchor, start)
+                (
+                    self.signing.tagged(tag.as_deref(), mapping?)?,
+                    anchor,
+                    start,
+                )
             }
 
             EventKind::SequenceStart { properties, .. } => {
@@ -362,7 +383,7 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
                 let sequence = self.decode_sequence();
                 self.signing.end_tagged(outer);
                 (
-                    self.signing.tagged(tag.as_deref(), sequence?),
+                    self.signing.tagged(tag.as_deref(), sequence?)?,
                     anchor,
                     start,
                 )
@@ -458,7 +479,7 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
         // around the alias see them.
         self.merge_markers += usize::from(shared.has_merge());
         let value = Value::Shared(Arc::clone(shared));
-        Ok(self.signing.node(value))
+        Ok(self.signing.node(value)?)
     }
 
     /// A mapping, up to its end, as a node. `single_pair_key` is where a
@@ -473,7 +494,7 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
         loop {
             let event = self.next_event()?;
             if matches!(event.kind, EventKind::MappingEnd) {
-                return Ok(mapping.finish(&mut self.signing));
+                return Ok(mapping.finish(&mut self.signing)?);
             }
 
             let key_span = single_pair_key.unwrap_or_else(|| key_start(&event));
@@ -489,7 +510,7 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
             let rules = self.rules.keys;
             rules.reject_complex_key(&mut key.value, &mut value.value, key_span)?;
             match single_pair_key {
-                Some(_) => mapping.push_unchecked(key, value),
+                Some(_) => mapping.push_unchecked(key, value)?,
                 None => mapping.push_checked(
                     rules,
                     &self.signing,
@@ -530,7 +551,7 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
         loop {
             let event = self.next_event()?;
             match event.kind {
-                EventKind::SequenceEnd => return Ok(sequence.finish(&mut self.signing)),
+                EventKind::SequenceEnd => return Ok(sequence.finish(&mut self.signing)?),
                 EventKind::RetroactivePair => {
                     let mut key = sequence.pop().expect("a retroactive pair follows its key");
                     let value = self.decode_next();
@@ -546,11 +567,11 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
                         &mut value.value,
                         last_item_start,
                     )?;
-                    sequence.push(self.signing.single_pair(key, value));
+                    sequence.push(self.signing.single_pair(key, value)?)?;
                 }
                 _ => {
                     last_item_start = node_start(&event);
-                    sequence.push(self.decode_node(event)?);
+                    sequence.push(self.decode_node(event)?)?;
                 }
             }
         }

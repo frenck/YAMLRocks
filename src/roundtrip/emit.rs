@@ -18,6 +18,7 @@ use super::composer::ComposedStream;
 use super::layout::Layout;
 use super::splice::{keeps_line_breaks_at_end, replace_in_source};
 use crate::encode::NullStyle;
+use crate::fallible::{self, OutOfMemory, Output};
 use crate::scanner::{ScalarStyle, Span};
 
 /// Indentation step (spaces per nesting level) for emitted block structures.
@@ -29,7 +30,7 @@ const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 /// Emit a single document AST to YAML bytes, rendering synthetic (edited-in)
 /// nulls in `null_style`.
-pub fn emit_roundtrip_with(node: &YamlNode, null_style: NullStyle) -> Vec<u8> {
+pub fn emit_roundtrip_with(node: &YamlNode, null_style: NullStyle) -> Result<Vec<u8>, OutOfMemory> {
     let dump = DumpConfig::laid_out_like(std::slice::from_ref(node));
     run_emitter(null_style, dump, |emitter| {
         if node.leading_bom {
@@ -52,7 +53,7 @@ fn run_emitter(
     null_style: NullStyle,
     dump: DumpConfig,
     write: impl Fn(&mut RoundTripEmitter),
-) -> Vec<u8> {
+) -> Result<Vec<u8>, OutOfMemory> {
     let mut emitter = RoundTripEmitter::new(null_style, dump);
     write(&mut emitter);
     if !emitter.unterminated_keep_followed() {
@@ -76,7 +77,10 @@ fn run_emitter(
 /// around it, so the stream keeps every document its source had.
 ///
 /// [`EmptyDocuments`]: super::ast::EmptyDocuments
-pub fn emit_roundtrip_all_with(nodes: &[YamlNode], null_style: NullStyle) -> Vec<u8> {
+pub fn emit_roundtrip_all_with(
+    nodes: &[YamlNode],
+    null_style: NullStyle,
+) -> Result<Vec<u8>, OutOfMemory> {
     run_emitter(null_style, DumpConfig::laid_out_like(nodes), |emitter| {
         write_stream(emitter, nodes, Rebuild::All);
     })
@@ -88,7 +92,10 @@ pub fn emit_roundtrip_all_with(nodes: &[YamlNode], null_style: NullStyle) -> Vec
 ///
 /// `nodes` must still be the stream the texts were split from: the same
 /// documents, in the same order.
-pub fn emit_changed_documents_with(nodes: &[YamlNode], null_style: NullStyle) -> Vec<u8> {
+pub fn emit_changed_documents_with(
+    nodes: &[YamlNode],
+    null_style: NullStyle,
+) -> Result<Vec<u8>, OutOfMemory> {
     run_emitter(null_style, DumpConfig::laid_out_like(nodes), |emitter| {
         write_stream(emitter, nodes, Rebuild::Changed);
     })
@@ -101,7 +108,10 @@ pub fn emit_changed_documents_with(nodes: &[YamlNode], null_style: NullStyle) ->
 /// What it writes depends on how the source was laid out. Two copies of one
 /// tree, read from files laid out apart, are told equal by
 /// [`emit_changed_documents_with`], which does not.
-pub fn emit_changed_documents_in_place(nodes: &[YamlNode], null_style: NullStyle) -> Vec<u8> {
+pub fn emit_changed_documents_in_place(
+    nodes: &[YamlNode],
+    null_style: NullStyle,
+) -> Result<Vec<u8>, OutOfMemory> {
     run_emitter(null_style, DumpConfig::laid_out_like(nodes), |emitter| {
         write_stream(emitter, nodes, Rebuild::ChangedInPlace);
     })
@@ -118,10 +128,10 @@ pub fn emit_inline_value(
     null_style: NullStyle,
     in_flow: bool,
     opens_line: bool,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, OutOfMemory> {
     let mut emitter = RoundTripEmitter::new(null_style, DumpConfig::default());
     if !in_flow && emitter.is_empty_entry(node) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     emitter.flow_depth = usize::from(in_flow);
@@ -133,13 +143,17 @@ pub fn emit_inline_value(
     }
     emitter.buf.push(b' ');
     emitter.emit_inline_content(node, 0);
-    emitter.finish().split_off(1)
+    Ok(without_first_byte(emitter.finish()?))
 }
 
 /// The item `node` of a flow sequence, with its anchor and tag, as written
 /// between the commas of its sequence. `opens_line` says it starts a line in
 /// column 0, where a plain scalar can need quotes.
-pub fn emit_flow_item(node: &YamlNode, null_style: NullStyle, opens_line: bool) -> Vec<u8> {
+pub fn emit_flow_item(
+    node: &YamlNode,
+    null_style: NullStyle,
+    opens_line: bool,
+) -> Result<Vec<u8>, OutOfMemory> {
     let mut emitter = RoundTripEmitter::new(null_style, DumpConfig::default());
     emitter.flow_depth = 1;
     if opens_line {
@@ -148,7 +162,13 @@ pub fn emit_flow_item(node: &YamlNode, null_style: NullStyle, opens_line: bool) 
     }
     emitter.buf.push(b' ');
     emitter.emit_flow_node(node, 0);
-    emitter.finish().split_off(1)
+    Ok(without_first_byte(emitter.finish()?))
+}
+
+/// `text` without its first byte.
+fn without_first_byte(mut text: Vec<u8>) -> Vec<u8> {
+    text.remove(0);
+    text
 }
 
 /// The one line break `text` ends its lines with: `\n`, `\r\n`, or a lone
@@ -186,12 +206,12 @@ pub fn line_break_of(text: &str) -> Option<&'static str> {
 /// A `\r\n` is one line break. That holds for a `\r` copied from a source
 /// that ends its lines in `\r` too, as the emitter writes no `\n` right
 /// behind one (see `RoundTripEmitter::end_line`).
-pub fn with_line_break(bytes: Vec<u8>, line_break: &str) -> Vec<u8> {
+pub fn with_line_break(bytes: Vec<u8>, line_break: &str) -> Result<Vec<u8>, OutOfMemory> {
     if line_break == "\n" && !bytes.contains(&b'\r') {
-        return bytes;
+        return Ok(bytes);
     }
 
-    let mut written = Vec::with_capacity(bytes.len() + bytes.len() / 16);
+    let mut written = Output::with_capacity(bytes.len() + bytes.len() / 16);
     let mut rest = bytes.as_slice();
     while let Some((&byte, after)) = rest.split_first() {
         rest = after;
@@ -206,21 +226,25 @@ pub fn with_line_break(bytes: Vec<u8>, line_break: &str) -> Vec<u8> {
             _ => written.push(byte),
         }
     }
-    written
+    written.into_bytes()
 }
 
 /// `bytes`, written for `source`, in the line break the source ends its
 /// lines with, where it has one throughout. See [`with_line_break`].
-pub fn in_line_break_of(bytes: Vec<u8>, source: Option<&str>) -> Vec<u8> {
+pub fn in_line_break_of(bytes: Vec<u8>, source: Option<&str>) -> Result<Vec<u8>, OutOfMemory> {
     match source.and_then(line_break_of) {
         Some(line_break) => with_line_break(bytes, line_break),
-        None => bytes,
+        None => Ok(bytes),
     }
 }
 
 /// The text of `key` without its anchor and tag, as written in front of the
 /// `:` of its entry. `in_flow` says the entry is inside a flow collection.
-pub fn emit_key_text(key: &YamlNode, null_style: NullStyle, in_flow: bool) -> Vec<u8> {
+pub fn emit_key_text(
+    key: &YamlNode,
+    null_style: NullStyle,
+    in_flow: bool,
+) -> Result<Vec<u8>, OutOfMemory> {
     let mut emitter = RoundTripEmitter::new(null_style, DumpConfig::default());
     emitter.flow_depth = usize::from(in_flow);
     emitter.key_before_colon = Some(key as *const YamlNode);
@@ -238,7 +262,7 @@ pub fn emit_mapping_value(
     null_style: NullStyle,
     layout: Layout,
     indent: usize,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, OutOfMemory> {
     run_emitter(null_style, DumpConfig::with_layout(layout), |emitter| {
         if explicit_key {
             emitter.emit_value_after_colon(node, indent);
@@ -257,7 +281,7 @@ pub fn emit_pair(
     null_style: NullStyle,
     layout: Layout,
     indent: usize,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, OutOfMemory> {
     run_emitter(null_style, DumpConfig::with_layout(layout), |emitter| {
         emitter.emit_comments_above_key(key, comment_behind_key(key), indent);
         emitter.write_indent(indent);
@@ -268,7 +292,12 @@ pub fn emit_pair(
 /// The block sequence item `node` with its dash, through the end of its last
 /// line, in a sequence at the column `indent`. New collections in it are laid
 /// out as `layout` says.
-pub fn emit_item(node: &YamlNode, null_style: NullStyle, layout: Layout, indent: usize) -> Vec<u8> {
+pub fn emit_item(
+    node: &YamlNode,
+    null_style: NullStyle,
+    layout: Layout,
+    indent: usize,
+) -> Result<Vec<u8>, OutOfMemory> {
     run_emitter(null_style, DumpConfig::with_layout(layout), |emitter| {
         emitter.emit_sequence_item_body(node, indent);
     })
@@ -282,7 +311,7 @@ pub fn emit_added_item(
     null_style: NullStyle,
     layout: Layout,
     indent: usize,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, OutOfMemory> {
     run_emitter(null_style, DumpConfig::with_layout(layout), |emitter| {
         emitter.emit_head_above_dash(node, indent);
         emitter.write_indent(indent);
@@ -294,7 +323,10 @@ pub fn emit_added_item(
 /// Its roots are written as [`emit_roundtrip_all_with`] writes them. A stream
 /// without a root still holds its empty documents, which are replayed instead,
 /// so the stream keeps as many documents as its source had.
-pub fn emit_stream_with(stream: &ComposedStream, null_style: NullStyle) -> Vec<u8> {
+pub fn emit_stream_with(
+    stream: &ComposedStream,
+    null_style: NullStyle,
+) -> Result<Vec<u8>, OutOfMemory> {
     if !stream.roots.is_empty() {
         return emit_roundtrip_all_with(&stream.roots, null_style);
     }
@@ -306,14 +338,17 @@ pub fn emit_stream_with(stream: &ComposedStream, null_style: NullStyle) -> Vec<u
 /// [`ComposedStream`]), behind a byte order mark when `leading_bom` says the
 /// source had one. Their verbatim text holds nothing to render a null in, so
 /// no null style is needed.
-pub fn emit_rootless_stream(empty_documents: &[EmptyDocument], leading_bom: bool) -> Vec<u8> {
+pub fn emit_rootless_stream(
+    empty_documents: &[EmptyDocument],
+    leading_bom: bool,
+) -> Result<Vec<u8>, OutOfMemory> {
     // A stream of nothing but a byte order mark still has that mark.
     if empty_documents.is_empty() {
-        return if leading_bom {
+        return Ok(if leading_bom {
             BOM.to_vec()
         } else {
             Vec::new()
-        };
+        });
     }
 
     let mut emitter = RoundTripEmitter::new(NullStyle::default(), DumpConfig::default());
@@ -356,7 +391,15 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
                 if rebuild == Rebuild::Changed {
                     return None;
                 }
-                with_replacements(node, text, emitter.null_style).map(Cow::Owned)
+                let replaced = with_replacements(node, text, emitter.null_style);
+                // Without memory for it there is none for a rebuild either,
+                // and which of the two gets written may not depend on that.
+                replaced
+                    .unwrap_or_else(|OutOfMemory| {
+                        emitter.buf.fail();
+                        None
+                    })
+                    .map(Cow::Owned)
             }),
             Rebuild::All => None,
         };
@@ -498,14 +541,20 @@ fn with_replacements(
     node: &YamlNode,
     text: &DocumentText,
     null_style: NullStyle,
-) -> Option<DocumentText> {
-    let content_length = text.own_end.checked_sub(node.span.offset)?;
-    let content_start = text.own.len().checked_sub(content_length)?;
-    let before_content = text.own.get(..content_start)?;
+) -> Result<Option<DocumentText>, OutOfMemory> {
+    let content_start = text
+        .own_end
+        .checked_sub(node.span.offset)
+        .and_then(|content_length| text.own.len().checked_sub(content_length));
+    let Some((content_start, before_content)) =
+        content_start.and_then(|start| Some((start, text.own.get(..start)?)))
+    else {
+        return Ok(None);
+    };
     let indentation = before_content.len() - before_content.trim_end_matches([' ', '\t']).len();
     let line_start = content_start - indentation;
     if line_start > 0 && !text.own[..line_start].ends_with(['\n', '\r']) {
-        return None;
+        return Ok(None);
     }
 
     let (head, content) = text.own.split_at(line_start);
@@ -515,14 +564,20 @@ fn with_replacements(
         node.span.offset - indentation,
         null_style,
     )?;
+    let Some(content) = content
+        .as_deref()
+        .and_then(|text| std::str::from_utf8(text).ok())
+    else {
+        return Ok(None);
+    };
 
-    let mut own = head.to_owned();
-    own.push_str(std::str::from_utf8(&content).ok()?);
-    Some(DocumentText {
-        lead: text.lead.clone(),
+    let mut own = fallible::copy_text(head)?;
+    fallible::push_text(&mut own, content)?;
+    Ok(Some(DocumentText {
+        lead: fallible::copy_text(&text.lead)?,
         own,
         ..*text
-    })
+    }))
 }
 
 /// Write a document that did not change as its source text, and return how
@@ -610,7 +665,11 @@ impl DumpConfig {
 /// Emit a single synthetic document tree with dump-shaping options applied. Used
 /// by the `represent` emitter path, which builds edited-in nodes and wants a
 /// PyYAML-style dump rather than round-trip fidelity.
-pub fn emit_roundtrip_dump(node: &YamlNode, null_style: NullStyle, dump: DumpConfig) -> Vec<u8> {
+pub fn emit_roundtrip_dump(
+    node: &YamlNode,
+    null_style: NullStyle,
+    dump: DumpConfig,
+) -> Result<Vec<u8>, OutOfMemory> {
     run_emitter(null_style, dump, |emitter| {
         if node.leading_bom {
             emitter.buf.extend_from_slice(BOM);
@@ -623,7 +682,7 @@ pub fn emit_roundtrip_dump(node: &YamlNode, null_style: NullStyle, dump: DumpCon
 }
 
 struct RoundTripEmitter {
-    buf: Vec<u8>,
+    buf: Output,
     /// Dump-shaping options for a synthetic tree (the `represent` path). Default
     /// (all off) preserves the fidelity behavior for loaded documents.
     dump: DumpConfig,
@@ -693,7 +752,7 @@ struct RoundTripEmitter {
 impl RoundTripEmitter {
     fn new(null_style: NullStyle, dump: DumpConfig) -> Self {
         Self {
-            buf: Vec::with_capacity(256),
+            buf: Output::with_capacity(256),
             dump,
             null_style,
             flow_depth: 0,
@@ -803,13 +862,13 @@ impl RoundTripEmitter {
     /// line break (it ended the input) stays that way when nothing follows it in
     /// the output: the line break [`end_line`](Self::end_line) added after it is
     /// not part of the source, and under keep chomping it would change the value.
-    fn finish(mut self) -> Vec<u8> {
+    fn finish(mut self) -> Result<Vec<u8>, OutOfMemory> {
         if let Some(end) = self.unterminated_raw_end {
             if self.buf.len() == end + 1 && self.buf[end] == b'\n' {
                 self.buf.truncate(end);
             }
         }
-        self.buf
+        self.buf.into_bytes()
     }
 
     /// Replay an empty document from its source text, after `stream_end`, and
@@ -927,6 +986,8 @@ impl RoundTripEmitter {
             return false;
         };
 
+        // Only a scalar with a foot comment gets here, and one that fits in the
+        // output twice is far from the size that runs out first.
         let mut followed = written.to_owned();
         followed.push('#');
         if !first_foot.text.is_empty() {
@@ -1085,8 +1146,10 @@ impl RoundTripEmitter {
     /// `key_start` on, its `:` last, is too long to read back as an implicit
     /// key, so it needs the explicit `? key` form.
     fn key_too_long(&self, key_start: usize) -> bool {
-        let before_colon = self.buf.len() - 1;
-        crate::emit_util::exceeds_implicit_key_limit(&self.buf[key_start..before_colon])
+        // Without memory left the `:` may be missing.
+        let before_colon = self.buf.len().saturating_sub(1);
+        let key = self.buf.get(key_start..before_colon).unwrap_or_default();
+        crate::emit_util::exceeds_implicit_key_limit(key)
     }
 
     /// Write a mapping key that shares its line with the `:` after it, with
@@ -1450,7 +1513,7 @@ impl RoundTripEmitter {
     fn at_line_start(&self) -> bool {
         match self.buf.last() {
             None | Some(b'\n' | b'\r') => true,
-            Some(_) => self.buf == BOM,
+            Some(_) => *self.buf == *BOM,
         }
     }
 
@@ -1948,17 +2011,14 @@ impl RoundTripEmitter {
     fn push_styled_quotes(&mut self, value: &str, single: bool, keeps_raw_breaks: bool) {
         if self.dump.width > 0 && !self.emitting_key {
             let indent = crate::emit_util::current_column(&self.buf).max(1);
-            let (quote, body) = if single {
-                (b'\'', crate::emit_util::single_quoted_body(value))
-            } else {
-                (
-                    b'"',
-                    crate::emit_util::escaped_double_quoted_body(value, !keeps_raw_breaks),
-                )
-            };
-            self.buf.push(quote);
-            crate::emit_util::push_folded(&mut self.buf, &body, indent, self.dump.width);
-            self.buf.push(quote);
+            crate::emit_util::push_folded_quoted(
+                &mut self.buf,
+                value,
+                single,
+                !keeps_raw_breaks,
+                indent,
+                self.dump.width,
+            );
         } else if single {
             crate::emit_util::push_single_quoted(&mut self.buf, value);
         } else {
@@ -2146,7 +2206,7 @@ impl RoundTripEmitter {
         let key_start = self.buf.len();
         self.emit_inline_key(key, indent);
         if !explicit && self.key_too_long(key_start) {
-            self.buf.splice(key_start..key_start, *b"? ");
+            self.buf.insert(key_start, b"? ");
         }
     }
 
@@ -2453,7 +2513,7 @@ impl RoundTripEmitter {
     }
 
     fn write_indent(&mut self, indent: usize) {
-        self.buf.resize(self.buf.len() + indent, b' ');
+        self.buf.push_spaces(indent);
     }
 }
 
@@ -2495,19 +2555,19 @@ impl IncludedFile<'_> {
     /// The file written back: its own text with the edits written in place,
     /// where `source`, the text it was read from, can hold them, and rendered
     /// from the tree otherwise.
-    fn emit(&self, source: Option<&str>) -> WrittenFile {
+    fn emit(&self, source: Option<&str>) -> Result<WrittenFile, OutOfMemory> {
         // A file is written back in the line break it ends its lines with,
         // also where it is rebuilt.
-        let WrittenFile { bytes, from_tree } = self.emit_in_line_feeds(source);
-        WrittenFile {
-            bytes: in_line_break_of(bytes, source),
-            from_tree: in_line_break_of(from_tree, source),
-        }
+        let WrittenFile { bytes, from_tree } = self.emit_in_line_feeds(source)?;
+        Ok(WrittenFile {
+            bytes: in_line_break_of(bytes, source)?,
+            from_tree: in_line_break_of(from_tree, source)?,
+        })
     }
 
     /// The file written, with `\n` for the lines the emitter writes. See
     /// [`emit`](Self::emit).
-    fn emit_in_line_feeds(&self, source: Option<&str>) -> WrittenFile {
+    fn emit_in_line_feeds(&self, source: Option<&str>) -> Result<WrittenFile, OutOfMemory> {
         match self {
             Self::Directive { stream, inner } => {
                 let mut root = directive_root(inner, root_anchor(*stream));
@@ -2516,7 +2576,7 @@ impl IncludedFile<'_> {
                     file_roots(root, *stream),
                     *stream,
                     Rebuild::Changed,
-                ))
+                )?)
             }
             Self::Content { content, stream } => {
                 // The node carries the anchor of the directive that includes
@@ -2537,22 +2597,25 @@ impl IncludedFile<'_> {
                 // Its nodes count their offsets from the start of the file,
                 // so the edits go into its text as they do in the root file.
                 // A file rewritten as a whole has no text left to keep.
-                let in_source = source
-                    .filter(|_| whole_document && !rewritten(*stream))
-                    .and_then(|source| replace_in_source(&roots, source, 0, NullStyle::Null));
+                let in_source = match source {
+                    Some(source) if whole_document && !rewritten(*stream) => {
+                        replace_in_source(&roots, source, 0, NullStyle::Null)?
+                    }
+                    _ => None,
+                };
 
                 // A file rewritten as a whole, as the upgrade does to stamp
                 // it, still keeps the text of each document where it can.
                 // The two places that read one file compare the rendering
                 // that does not, which only the tree decides.
-                let from_tree = emit_file(roots.clone(), *stream, Rebuild::Changed);
+                let from_tree = emit_file(roots.clone(), *stream, Rebuild::Changed)?;
                 let bytes = match in_source {
                     Some(bytes) => bytes,
-                    None => emit_file(roots, *stream, Rebuild::ChangedInPlace),
+                    None => emit_file(roots, *stream, Rebuild::ChangedInPlace)?,
                 };
-                WrittenFile { bytes, from_tree }
+                Ok(WrittenFile { bytes, from_tree })
             }
-            Self::Member(file) => WrittenFile::from_tree(file.emit()),
+            Self::Member(file) => WrittenFile::from_tree(file.emit()?),
         }
     }
 }
@@ -2567,13 +2630,16 @@ pub struct WrittenFile {
     pub from_tree: Vec<u8>,
 }
 
+/// A changed file, by its `file_id`, or that there was no memory to render it.
+pub type RenderedFile = (u32, Result<WrittenFile, OutOfMemory>);
+
 impl WrittenFile {
     /// A file written as it renders from the tree.
-    fn from_tree(bytes: Vec<u8>) -> Self {
-        Self {
-            from_tree: bytes.clone(),
+    fn from_tree(bytes: Vec<u8>) -> Result<Self, OutOfMemory> {
+        Ok(Self {
+            from_tree: fallible::copy_bytes(&bytes)?,
             bytes,
-        }
+        })
     }
 
     /// Whether its text was kept, with the edits written into it.
@@ -2596,7 +2662,11 @@ fn rewritten(stream: Option<&IncludedStream>) -> bool {
 
 /// The text of a file written from `roots`, after the text of a file that
 /// held no root, if it was one (see [`IncludedStream::rootless_text`]).
-fn emit_file(roots: Vec<YamlNode>, stream: Option<&IncludedStream>, rebuild: Rebuild) -> Vec<u8> {
+fn emit_file(
+    roots: Vec<YamlNode>,
+    stream: Option<&IncludedStream>,
+    rebuild: Rebuild,
+) -> Result<Vec<u8>, OutOfMemory> {
     let rootless_text = stream.and_then(|stream| stream.rootless_text.as_deref());
     after_rootless_text(rootless_text, roots, |roots| {
         run_emitter(
@@ -2619,22 +2689,23 @@ fn emit_file(roots: Vec<YamlNode>, stream: Option<&IncludedStream>, rebuild: Reb
 fn after_rootless_text(
     rootless_text: Option<&str>,
     roots: Vec<YamlNode>,
-    emit: impl FnOnce(Vec<YamlNode>) -> Vec<u8>,
-) -> Vec<u8> {
+    emit: impl FnOnce(Vec<YamlNode>) -> Result<Vec<u8>, OutOfMemory>,
+) -> Result<Vec<u8>, OutOfMemory> {
     let Some(rootless_text) = rootless_text else {
         return emit(roots);
     };
 
     if matches!(roots.as_slice(), [root] if is_bare_empty_mapping(root)) {
-        return rootless_text.as_bytes().to_vec();
+        return fallible::copy_bytes(rootless_text.as_bytes());
     }
 
-    let mut bytes = rootless_text.as_bytes().to_vec();
+    let mut bytes = Output::default();
+    bytes.push_str(rootless_text);
     if !bytes.is_empty() && !bytes.ends_with(b"\n") && !bytes.ends_with(b"\r") {
         bytes.push(b'\n');
     }
-    bytes.extend(emit(roots));
-    bytes
+    bytes.extend_from_slice(&emit(roots)?);
+    bytes.into_bytes()
 }
 
 /// Whether `node` is an empty mapping with nothing else to write: no tag, no
@@ -2799,7 +2870,7 @@ impl<'a> MemberFile<'a> {
 
     /// The file rendered from the tree, every document with its own stream
     /// parts around it.
-    fn emit(self) -> Vec<u8> {
+    fn emit(self) -> Result<Vec<u8>, OutOfMemory> {
         let mut roots: Vec<YamlNode> = Vec::new();
         // The empty documents around a removed document were not removed with
         // it: they go before the next document, or after the last one.
@@ -2978,13 +3049,15 @@ pub struct UnstorableEdit {
 pub fn collect_include_changes(
     nodes: &[YamlNode],
     file_sources: &[Option<String>],
-) -> Result<Vec<(u32, WrittenFile)>, UnstorableEdit> {
+) -> Result<Vec<RenderedFile>, UnstorableEdit> {
     let mut out = Vec::new();
     for node in nodes {
         walk_boundaries(node, &mut |file, file_id| {
             let cached = file_sources.get(file_id as usize).and_then(Option::as_ref);
             let written = match cached {
-                Some(src) if !file.modified() => WrittenFile::from_tree(src.clone().into_bytes()),
+                Some(src) if !file.modified() => {
+                    fallible::copy_bytes(src.as_bytes()).and_then(WrittenFile::from_tree)
+                }
                 _ => file.emit(cached.map(String::as_str)),
             };
             out.push((file_id, written));
@@ -2999,7 +3072,7 @@ pub fn collect_include_changes(
 pub fn collect_changed_include_changes(
     nodes: &[YamlNode],
     file_sources: &[Option<String>],
-) -> Result<Vec<(u32, WrittenFile)>, UnstorableEdit> {
+) -> Result<Vec<RenderedFile>, UnstorableEdit> {
     let mut out = Vec::new();
     for node in nodes {
         walk_boundaries(node, &mut |file, file_id| {
@@ -3597,26 +3670,35 @@ mod tests {
     #[test]
     fn with_line_break_writes_every_line_break_in_it() {
         assert_eq!(
-            with_line_break(b"a\nb\r\nc\n".to_vec(), "\r\n"),
+            with_line_break(b"a\nb\r\nc\n".to_vec(), "\r\n").unwrap(),
             b"a\r\nb\r\nc\r\n"
         );
-        assert_eq!(with_line_break(b"a\nb\rc\n".to_vec(), "\r"), b"a\rb\rc\r");
-        assert_eq!(with_line_break(b"a\nb\n".to_vec(), "\n"), b"a\nb\n");
+        assert_eq!(
+            with_line_break(b"a\nb\rc\n".to_vec(), "\r").unwrap(),
+            b"a\rb\rc\r"
+        );
+        assert_eq!(
+            with_line_break(b"a\nb\n".to_vec(), "\n").unwrap(),
+            b"a\nb\n"
+        );
         // Text copied from another source is written in it too, one line
         // break for each of its own.
         assert_eq!(
-            with_line_break(b"|+\r\n x\r\n\n".to_vec(), "\r"),
+            with_line_break(b"|+\r\n x\r\n\n".to_vec(), "\r").unwrap(),
             b"|+\r x\r\r"
         );
         assert_eq!(
-            with_line_break(b"|+\r x\r\r\n".to_vec(), "\r\n"),
+            with_line_break(b"|+\r x\r\r\n".to_vec(), "\r\n").unwrap(),
             b"|+\r\n x\r\n\r\n"
         );
         assert_eq!(
-            with_line_break(b"|+\r\n x\r\r".to_vec(), "\n"),
+            with_line_break(b"|+\r\n x\r\r".to_vec(), "\n").unwrap(),
             b"|+\n x\n\n"
         );
-        assert_eq!(with_line_break(b"\n\n".to_vec(), "\r\n"), b"\r\n\r\n");
+        assert_eq!(
+            with_line_break(b"\n\n".to_vec(), "\r\n").unwrap(),
+            b"\r\n\r\n"
+        );
     }
 
     fn scalar(text: &str) -> YamlNode {
@@ -3637,7 +3719,7 @@ mod tests {
     fn reemit(input: &str) -> String {
         let stream =
             crate::roundtrip::composer::compose_stream_with(input, Default::default()).unwrap();
-        let out = super::emit_stream_with(&stream, NullStyle::Null);
+        let out = super::emit_stream_with(&stream, NullStyle::Null).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(
             crate::roundtrip::composer::compose(&text).is_ok(),
@@ -3725,7 +3807,7 @@ mod tests {
             crate::roundtrip::composer::compose("---\n...\n%TAG !e! tag:x:\n---\n!e!t a\n")
                 .unwrap();
         assert_eq!(
-            super::emit_roundtrip_all_with(&nodes, NullStyle::Null),
+            super::emit_roundtrip_all_with(&nodes, NullStyle::Null).unwrap(),
             b"---\n...\n%TAG !e! tag:x:\n---\n!e!t a\n"
         );
 
@@ -3733,7 +3815,7 @@ mod tests {
         empty.before[0].text = "---\n".to_owned();
         empty.before[0].explicit_end = false;
         assert_eq!(
-            super::emit_roundtrip_all_with(&nodes, NullStyle::Null),
+            super::emit_roundtrip_all_with(&nodes, NullStyle::Null).unwrap(),
             b"---\n...\n%TAG !e! tag:x:\n---\n!e!t a\n"
         );
     }
@@ -3771,7 +3853,7 @@ mod tests {
     #[test]
     fn leading_bom_plain_scalar_is_quoted_on_reemit() {
         let nodes = crate::roundtrip::composer::compose("\n\u{FEFF}*").unwrap();
-        let out = super::emit_roundtrip_all_with(&nodes, NullStyle::Null);
+        let out = super::emit_roundtrip_all_with(&nodes, NullStyle::Null).unwrap();
         let text = std::str::from_utf8(&out).unwrap();
         // The re-emitted document must parse again (the whole point of the fix).
         let reparsed = crate::roundtrip::composer::compose(text).unwrap();
@@ -3816,7 +3898,7 @@ mod tests {
                 YamlNodeKind::Mapping(vec![(scalar("k"), val)]),
                 Span::default(),
             );
-            String::from_utf8(emit_roundtrip_with(&root, style)).unwrap()
+            String::from_utf8(emit_roundtrip_with(&root, style).unwrap()).unwrap()
         };
         // Loaded empty null: always `k:` (preserved), even under the tilde style.
         let loaded = || YamlNode::new(YamlNodeKind::Null, Span::default());
@@ -3901,7 +3983,7 @@ mod tests {
                 YamlNodeKind::Mapping(vec![(scalar("k"), value)]),
                 Span::default(),
             );
-            String::from_utf8(emit_roundtrip_with(&root, NullStyle::Null)).unwrap()
+            String::from_utf8(emit_roundtrip_with(&root, NullStyle::Null).unwrap()).unwrap()
         };
 
         assert_eq!(doc("a\n...", ScalarStyle::Plain), "k: \"a\\n...\"\n");
@@ -3967,7 +4049,8 @@ mod tests {
             value.set_inline_comment(comment.map(str::to_owned));
             value.mark_modified();
             let text =
-                String::from_utf8(super::emit_roundtrip_all_with(&nodes, NullStyle::Null)).unwrap();
+                String::from_utf8(super::emit_roundtrip_all_with(&nodes, NullStyle::Null).unwrap())
+                    .unwrap();
             assert!(same_value(src, &text), "data changed: {src:?} -> {text:?}");
             text
         };
@@ -4006,7 +4089,7 @@ mod tests {
                 Span::default(),
             );
             assert_eq!(
-                String::from_utf8(emit_roundtrip_with(&root, NullStyle::Null)).unwrap(),
+                String::from_utf8(emit_roundtrip_with(&root, NullStyle::Null).unwrap()).unwrap(),
                 "k: \"a\\rb\\n\" # note\n"
             );
         }
@@ -4048,7 +4131,8 @@ mod tests {
             panic!("expected a sequence");
         };
         items[0].mark_modified();
-        let out = String::from_utf8(super::emit_roundtrip_all_with(&nodes, NullStyle::Null));
+        let out =
+            String::from_utf8(super::emit_roundtrip_all_with(&nodes, NullStyle::Null).unwrap());
         assert_eq!(out.unwrap(), "- |+\n  x\n\n- !t\n\n  y\n");
     }
 
@@ -4160,7 +4244,7 @@ mod tests {
         ] {
             for style in [NullStyle::Empty, NullStyle::Tilde, NullStyle::Null] {
                 let nodes = crate::roundtrip::composer::compose(input).unwrap();
-                let out = super::emit_roundtrip_all_with(&nodes, style);
+                let out = super::emit_roundtrip_all_with(&nodes, style).unwrap();
                 assert_eq!(std::str::from_utf8(&out).unwrap(), input, "{style:?}");
             }
         }
@@ -4173,7 +4257,7 @@ mod tests {
             .unwrap()
             .remove(0);
         root.set_inline_comment(Some("note".to_owned()));
-        let out = String::from_utf8(emit_roundtrip_with(&root, NullStyle::Null)).unwrap();
+        let out = String::from_utf8(emit_roundtrip_with(&root, NullStyle::Null).unwrap()).unwrap();
         assert_eq!(out, "!t # note\n");
     }
 
@@ -4189,7 +4273,7 @@ mod tests {
                 YamlNodeKind::Mapping(vec![(scalar("k"), value)]),
                 Span::default(),
             );
-            String::from_utf8(emit_roundtrip_with(&root, style)).unwrap()
+            String::from_utf8(emit_roundtrip_with(&root, style).unwrap()).unwrap()
         };
 
         assert_eq!(doc(NullStyle::Empty), "k: !t\n");
@@ -4217,7 +4301,7 @@ mod tests {
         ] {
             for style in [NullStyle::Empty, NullStyle::Tilde, NullStyle::Null] {
                 let nodes = crate::roundtrip::composer::compose(input).unwrap();
-                let out = super::emit_roundtrip_all_with(&nodes, style);
+                let out = super::emit_roundtrip_all_with(&nodes, style).unwrap();
                 assert_eq!(std::str::from_utf8(&out).unwrap(), input, "{style:?}");
             }
         }
@@ -4232,7 +4316,7 @@ mod tests {
                 YamlNodeKind::Mapping(vec![(synthetic_null(), scalar("v"))]),
                 Span::default(),
             );
-            String::from_utf8(emit_roundtrip_with(&root, style)).unwrap()
+            String::from_utf8(emit_roundtrip_with(&root, style).unwrap()).unwrap()
         };
 
         assert_eq!(doc(NullStyle::Empty), "null: v\n");
@@ -4425,7 +4509,7 @@ mod tests {
             panic!("not a mapping");
         };
         pairs.push((scalar("b"), scalar("1")));
-        let out = super::emit_roundtrip_all_with(&nodes, NullStyle::Null);
+        let out = super::emit_roundtrip_all_with(&nodes, NullStyle::Null).unwrap();
         let out = std::str::from_utf8(&out).unwrap();
 
         assert_eq!(out, "k: |-\n  x\nb: 1\n");
@@ -4461,7 +4545,7 @@ mod tests {
         pairs[0].1 = content;
         pairs[1].1 = scalar("2");
 
-        let out = super::emit_roundtrip_all_with(&nodes, NullStyle::Null);
+        let out = super::emit_roundtrip_all_with(&nodes, NullStyle::Null).unwrap();
 
         assert_eq!(
             std::str::from_utf8(&out).unwrap(),

@@ -13,7 +13,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString};
 
 use crate::decode;
-use crate::encode;
+use crate::encode::{self, json::JsonError};
+use crate::fallible::{self, OutOfMemory};
 use crate::include::{IncludeResolver, WriteBackError, ROOT_FILE_ID};
 use crate::key_text::Reading;
 use crate::parser::ParseOptions;
@@ -615,7 +616,7 @@ fn load_documents(
                     options_schema,
                     options.resolve_timestamps,
                     handled,
-                );
+                )?;
                 errors::log_load_warnings(py, &warnings, path, &[]);
             }
             DuplicateKeys::Allow => {}
@@ -774,7 +775,7 @@ pub fn dumps(
             drop(node);
             bytes
         });
-        return Ok(PyBytes::new(py, &bytes).into_any().unbind());
+        return Ok(output_bytes(py, &bytes?)?.into_any().unbind());
     }
 
     // Best-effort line wrapping; 0 (the default) leaves lines unwrapped.
@@ -793,7 +794,7 @@ pub fn dumps(
         crate::stack::drop_value_tree(value);
         bytes
     });
-    Ok(PyBytes::new(py, &bytes).into_any().unbind())
+    Ok(output_bytes(py, &bytes?)?.into_any().unbind())
 }
 
 #[pyfunction]
@@ -842,8 +843,11 @@ pub fn to_json(
         crate::stack::drop_value_tree(value);
         bytes
     });
-    let bytes = bytes.map_err(errors::encode_error)?;
-    Ok(PyBytes::new(py, &bytes).into_any().unbind())
+    let bytes = bytes.map_err(|error| match error {
+        JsonError::Unsupported(message) => errors::encode_error(message.to_owned()),
+        JsonError::OutOfMemory => OutOfMemory.into(),
+    })?;
+    Ok(output_bytes(py, &bytes)?.into_any().unbind())
 }
 
 #[pyfunction]
@@ -939,10 +943,9 @@ pub fn check_document_save(option: Option<OptionBits>, arguments: Vec<String>) -
 /// it run the emitter. Not part of the public API.
 #[pyfunction]
 #[pyo3(name = "_dumps_from_tree", signature = (doc, /))]
-pub fn dumps_from_tree(py: Python<'_>, doc: &YAMLRocksDocument) -> Py<PyAny> {
-    PyBytes::new(py, &doc.root_bytes_from_tree())
-        .into_any()
-        .unbind()
+pub fn dumps_from_tree(py: Python<'_>, doc: &YAMLRocksDocument) -> PyResult<Py<PyAny>> {
+    let bytes = output_bytes(py, &doc.root_bytes_from_tree()?)?;
+    Ok(bytes.into_any().unbind())
 }
 
 /// Private test hook: the text of the file at `path` when the file that opens
@@ -968,6 +971,15 @@ pub fn dump_includes_map_from_tree(py: Python<'_>, doc: &YAMLRocksDocument) -> P
     include_changes_to_dict(py, changes)
 }
 
+/// What a dump wrote, as `bytes`. `PyBytes::new` panics when Python has no
+/// memory for it, and this is as large as the output is.
+pub(crate) fn output_bytes<'py>(py: Python<'py>, output: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    PyBytes::new_with(py, output.len(), |bytes| {
+        bytes.copy_from_slice(output);
+        Ok(())
+    })
+}
+
 /// The write-back `changes` as a Python dict of path string to bytes.
 fn include_changes_to_dict(
     py: Python<'_>,
@@ -975,7 +987,7 @@ fn include_changes_to_dict(
 ) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     for (path, content) in changes {
-        dict.set_item(path.to_string_lossy().as_ref(), PyBytes::new(py, &content))?;
+        dict.set_item(path.to_string_lossy().as_ref(), output_bytes(py, &content)?)?;
     }
     Ok(dict.into_any().unbind())
 }
@@ -987,7 +999,7 @@ fn extract_input(data: &Bound<'_, PyAny>) -> PyResult<String> {
         // `to_str` rejects a string carrying lone surrogates (not valid UTF-8)
         // instead of silently replacing them with U+FFFD, matching the strict
         // handling of `bytes` input and keeping any data loss visible.
-        return Ok(s.to_str()?.to_owned());
+        return Ok(fallible::copy_text(s.to_str()?)?);
     }
     if let Ok(b) = data.cast::<PyBytes>() {
         return bytes_to_string(data.py(), b.as_bytes());
@@ -1058,9 +1070,8 @@ fn detect_encoding(b: &[u8]) -> Encoding {
 /// mis-parsing UTF-16 as Latin-1.
 fn bytes_to_string(py: Python<'_>, bytes: &[u8]) -> PyResult<String> {
     match detect_encoding(bytes) {
-        Encoding::Utf8 => {
-            String::from_utf8(bytes.to_vec()).map_err(|e| errors::invalid_utf8(py, &e))
-        }
+        Encoding::Utf8 => String::from_utf8(fallible::copy_bytes(bytes)?)
+            .map_err(|e| errors::invalid_utf8(py, &e)),
         Encoding::Utf16Le => decode_utf16(bytes, false),
         Encoding::Utf16Be => decode_utf16(bytes, true),
         Encoding::Utf32Le => decode_utf32(bytes, false),
@@ -1086,18 +1097,21 @@ fn decode_utf16(bytes: &[u8], big_endian: bool) -> PyResult<String> {
     }
     // The length check above means `as_chunks` leaves no remainder.
     let (pairs, _) = bytes.as_chunks::<2>();
-    let units: Vec<u16> = pairs
-        .iter()
-        .map(|&pair| {
-            if big_endian {
-                u16::from_be_bytes(pair)
-            } else {
-                u16::from_le_bytes(pair)
-            }
-        })
-        .collect();
-    String::from_utf16(&units)
-        .map_err(|_| errors::decode_message("invalid UTF-16: unpaired surrogate"))
+    let units = pairs.iter().map(|&pair| {
+        if big_endian {
+            u16::from_be_bytes(pair)
+        } else {
+            u16::from_le_bytes(pair)
+        }
+    });
+
+    let mut text = String::new();
+    for character in char::decode_utf16(units) {
+        let character =
+            character.map_err(|_| errors::decode_message("invalid UTF-16: unpaired surrogate"))?;
+        fallible::push_char(&mut text, character)?;
+    }
+    Ok(text)
 }
 
 fn decode_utf32(bytes: &[u8], big_endian: bool) -> PyResult<String> {
@@ -1108,18 +1122,19 @@ fn decode_utf32(bytes: &[u8], big_endian: bool) -> PyResult<String> {
     }
     // The length check above means `as_chunks` leaves no remainder.
     let (quads, _) = bytes.as_chunks::<4>();
-    quads
-        .iter()
-        .map(|&quad| {
-            let code = if big_endian {
-                u32::from_be_bytes(quad)
-            } else {
-                u32::from_le_bytes(quad)
-            };
-            char::from_u32(code)
-                .ok_or_else(|| errors::decode_message("invalid UTF-32: not a Unicode scalar value"))
-        })
-        .collect()
+
+    let mut text = String::new();
+    for &quad in quads {
+        let code = if big_endian {
+            u32::from_be_bytes(quad)
+        } else {
+            u32::from_le_bytes(quad)
+        };
+        let character = char::from_u32(code)
+            .ok_or_else(|| errors::decode_message("invalid UTF-32: not a Unicode scalar value"))?;
+        fallible::push_char(&mut text, character)?;
+    }
+    Ok(text)
 }
 
 /// Resolve the `schema` argument to a concrete schema object (or `None`).
@@ -1334,7 +1349,7 @@ fn prepare_roundtrip_nodes(
                 options_schema,
                 resolve_timestamps,
                 handled,
-            );
+            )?;
             errors::log_load_warnings(py, &warnings, root_path, files);
         }
         DuplicateKeys::Allow => {}
@@ -1544,7 +1559,12 @@ fn loads_via_ast(
             )
         });
         if let Err(error) = checked {
-            if error.kind == decode::DecodeErrorKind::ExtraDocument {
+            // Without the memory to finish the check, the rule is not known to
+            // hold, so that is an error too and not a pass.
+            if matches!(
+                error.kind,
+                decode::DecodeErrorKind::ExtraDocument | decode::DecodeErrorKind::OutOfMemory
+            ) {
                 return Err(errors::decode_error(py, &error, &[]));
             }
         }
@@ -1644,7 +1664,7 @@ fn loads_via_ast(
                 options_schema,
                 resolve_timestamps,
                 handled,
-            );
+            )?;
             errors::log_load_warnings(py, &warnings, root_path.as_deref(), &file_map);
         }
         DuplicateKeys::Allow => {}

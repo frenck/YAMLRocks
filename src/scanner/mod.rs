@@ -19,6 +19,7 @@ mod token;
 #[cfg(test)]
 mod token_tests;
 
+use crate::fallible::{self, OutOfMemory};
 use crate::limits::{MAX_DEPTH, MAX_IMPLICIT_KEY_CHARS};
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -944,7 +945,7 @@ impl<'input> Scanner<'input> {
                     }
                 }
                 '#' if self.reader.prev_is_whitespace_or_start() => {
-                    self.scan_comment();
+                    self.scan_comment()?;
                 }
                 _ => break,
             }
@@ -952,7 +953,7 @@ impl<'input> Scanner<'input> {
         Ok(())
     }
 
-    fn scan_comment(&mut self) {
+    fn scan_comment(&mut self) -> Result<(), ScanError> {
         let span = self.reader.span();
         self.reader.advance(); // skip '#'
 
@@ -965,15 +966,13 @@ impl<'input> Scanner<'input> {
             self.reader.advance();
         }
         if !self.record_comments {
-            return;
+            return Ok(());
         }
         // Trim trailing whitespace so emitted comments stay tidy.
-        let text = self
-            .reader
-            .slice(start, self.reader.offset())
-            .trim_end()
-            .to_owned();
-        self.comments.push(Comment { text, span });
+        let text = self.reader.slice(start, self.reader.offset()).trim_end();
+        let text = fallible::copy_text(text)?;
+        fallible::push(&mut self.comments, Comment { text, span })?;
+        Ok(())
     }
 
     /// Check if ':' (value indicator) follows the current position, skipping spaces.
@@ -1920,15 +1919,37 @@ impl ScalarStyle {
 /// Error during scanning.
 #[derive(Debug, Clone)]
 pub struct ScanError {
+    pub kind: ScanErrorKind,
     pub message: String,
     pub span: Span,
+}
+
+/// Whether the input is at fault for a [`ScanError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanErrorKind {
+    /// Malformed YAML.
+    Syntax,
+    /// There was no memory left to read the input. Has no message or position.
+    OutOfMemory,
 }
 
 impl ScanError {
     pub fn new(message: impl Into<String>, span: Span) -> Self {
         Self {
+            kind: ScanErrorKind::Syntax,
             message: message.into(),
             span,
+        }
+    }
+}
+
+impl From<OutOfMemory> for ScanError {
+    fn from(_: OutOfMemory) -> Self {
+        Self {
+            kind: ScanErrorKind::OutOfMemory,
+            // Allocates nothing.
+            message: String::new(),
+            span: Span::default(),
         }
     }
 }

@@ -11,11 +11,12 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::decode::LoadWarning;
+use crate::fallible::OutOfMemory;
 use crate::limits::MAX_ALIAS_NODES;
 use crate::roundtrip::anchors::{expand_aliases, AnchorIndex};
 use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
 use crate::roundtrip::composer::compose_with_file_id;
-use crate::scanner::{invalid_utf8_error, Span};
+use crate::scanner::{invalid_utf8_error, ScanErrorKind, Span};
 
 use super::{
     directive_comments, directive_tag, read_inside, scalar_text, target_style, IncludeError,
@@ -154,6 +155,9 @@ impl IncludeResolver {
                 let file_id = self.register_file(path.to_path_buf(), Some(content.clone()));
                 let nodes =
                     compose_with_file_id(&content, file_id, self.parse_options).map_err(|e| {
+                        if e.kind == ScanErrorKind::OutOfMemory {
+                            return OutOfMemory.into();
+                        }
                         invalid_secrets(
                             path,
                             format!("invalid secrets.yaml: {}", e.message),

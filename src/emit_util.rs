@@ -5,19 +5,26 @@
 
 use std::fmt::Write as _;
 
+use crate::fallible::Output;
+
 /// Render a float the way YAML expects: `.inf`/`-.inf`/`.nan` for the special
 /// values, and a trailing `.0` for whole numbers so the result reparses as a
 /// float rather than an integer.
 pub(crate) fn canonical_float(f: f64) -> String {
-    let mut out = String::new();
+    let mut out = Output::default();
     push_canonical_float(&mut out, f);
-    out
+    into_text(out)
+}
+
+/// The text of a short `out`, of a size the input does not decide.
+fn into_text(out: Output) -> String {
+    let bytes = out.into_bytes().expect("a short text fits in memory");
+    String::from_utf8(bytes).expect("only text was written")
 }
 
 /// Append the [`canonical_float`] spelling of `f` to `out`. The text is built
-/// in place, so a caller that reuses one buffer formats floats without
-/// allocating.
-pub(crate) fn push_canonical_float(out: &mut String, f: f64) {
+/// in place, so formatting a float does not allocate.
+pub(crate) fn push_canonical_float(out: &mut Output, f: f64) {
     if f.is_infinite() {
         out.push_str(if f.is_sign_positive() {
             ".inf"
@@ -38,7 +45,7 @@ pub(crate) fn push_canonical_float(out: &mut String, f: f64) {
     // shortest mantissa (`6.022e23`, `1e308`) and the exponent that decides.
     let start = out.len();
     let _ = write!(out, "{f:e}");
-    let sci = &out[start..];
+    let sci = std::str::from_utf8(&out[start..]).unwrap_or_default();
     let (mantissa_len, exp) = match sci.split_once('e') {
         Some((mantissa, exp)) => (mantissa.len(), exp.parse::<i32>().unwrap_or(0)),
         None => (sci.len(), 0),
@@ -47,7 +54,7 @@ pub(crate) fn push_canonical_float(out: &mut String, f: f64) {
     if (-4..16).contains(&exp) {
         out.truncate(start);
         let _ = write!(out, "{f}");
-        if !out[start..].contains('.') {
+        if !out[start..].contains(&b'.') {
             out.push_str(".0");
         }
         return;
@@ -56,17 +63,22 @@ pub(crate) fn push_canonical_float(out: &mut String, f: f64) {
     // Give the mantissa a decimal point and a signed, zero-padded exponent so
     // it reads back as a float in every parser (PyYAML 1.1 needs the dot).
     out.truncate(start + mantissa_len);
-    if !out[start..].contains('.') {
+    if !out[start..].contains(&b'.') {
         out.push_str(".0");
     }
     let sign = if exp < 0 { '-' } else { '+' };
     let _ = write!(out, "e{sign}{:02}", exp.abs());
 }
 
-/// The body of a single-quoted scalar (no surrounding quotes), doubling any `'`.
-/// Returned separately from the quotes so the caller can fold it across lines.
-pub(crate) fn single_quoted_body(value: &str) -> String {
-    value.replace('\'', "''")
+/// Append the body of a single-quoted scalar (no surrounding quotes) to `out`,
+/// doubling any `'`. Separate from the quotes so it can be folded across lines.
+fn push_single_quoted_body(out: &mut Output, value: &str) {
+    for (index, part) in value.split('\'').enumerate() {
+        if index > 0 {
+            out.push_str("''");
+        }
+        out.push_str(part);
+    }
 }
 
 /// Whether a value that needs quoting can be single-quoted, or must be
@@ -181,17 +193,19 @@ pub(crate) fn loaded_block_scalar_capable(value: &str) -> bool {
 
 /// The body of a double-quoted scalar (no surrounding quotes), with the escapes
 /// YAML requires inside double quotes applied, and the YAML 1.1 line breaks
-/// escaped too (see [`is_yaml_11_line_break`]).
+/// escaped too (see [`is_yaml_11_line_break`]). For the short text of a
+/// message.
 pub(crate) fn double_quoted_body(value: &str) -> String {
-    escaped_double_quoted_body(value, true)
+    let mut out = Output::default();
+    push_double_quoted_body(&mut out, value, true);
+    into_text(out)
 }
 
-/// The body of a double-quoted scalar as [`double_quoted_body`] writes it,
-/// except that a YAML 1.1 line break stays raw when `escape_yaml_11_breaks` is
+/// Append the body of a double-quoted scalar as [`double_quoted_body`] writes
+/// it, except that a YAML 1.1 line break stays raw when `escape_yaml_11_breaks` is
 /// off. Only the round-trip emitter turns it off, for a loaded scalar whose
 /// source held the character raw, so an unedited document keeps its bytes.
-pub(crate) fn escaped_double_quoted_body(value: &str, escape_yaml_11_breaks: bool) -> String {
-    let mut out = String::with_capacity(value.len());
+fn push_double_quoted_body(out: &mut Output, value: &str, escape_yaml_11_breaks: bool) {
     for ch in value.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -212,15 +226,14 @@ pub(crate) fn escaped_double_quoted_body(value: &str, escape_yaml_11_breaks: boo
             c if is_non_printable(c) => {
                 let n = c as u32;
                 if n <= 0xff {
-                    out.push_str(&format!("\\x{n:02x}"));
+                    let _ = write!(out, "\\x{n:02x}");
                 } else {
-                    out.push_str(&format!("\\u{n:04x}"));
+                    let _ = write!(out, "\\u{n:04x}");
                 }
             }
-            _ => out.push(ch),
+            _ => out.push_char(ch),
         }
     }
-    out
 }
 
 /// Append `value` to `buf` as a block scalar (`|` or `>` per `marker`) that
@@ -245,7 +258,7 @@ pub(crate) fn escaped_double_quoted_body(value: &str, escape_yaml_11_breaks: boo
 /// Shared by the fast encoder and the round-trip emitter so both write block
 /// scalars, and their edge cases, identically.
 pub(crate) fn push_block_scalar(
-    buf: &mut Vec<u8>,
+    buf: &mut Output,
     value: &str,
     marker: u8,
     parent_indent: usize,
@@ -262,7 +275,7 @@ pub(crate) fn push_block_scalar(
 /// from [`push_block_scalar_body`] so a comment can close the header line
 /// (`key: | # note`), the one place a block scalar's trailing comment can go.
 pub(crate) fn push_block_scalar_header(
-    buf: &mut Vec<u8>,
+    buf: &mut Output,
     value: &str,
     marker: u8,
     indentation: usize,
@@ -305,7 +318,7 @@ fn needs_indentation_indicator(body: &str) -> bool {
 /// breaks next to a more-indented line, leading empty lines and trailing ones
 /// are read as written and need nothing extra.
 pub(crate) fn push_block_scalar_body(
-    buf: &mut Vec<u8>,
+    buf: &mut Output,
     value: &str,
     marker: u8,
     body_indent: usize,
@@ -331,7 +344,7 @@ pub(crate) fn push_block_scalar_body(
             after_text_line = text_line;
         }
 
-        buf.resize(buf.len() + body_indent, b' ');
+        buf.push_spaces(body_indent);
         buf.extend_from_slice(line.as_bytes());
         buf.push(b'\n');
     }
@@ -343,28 +356,28 @@ pub(crate) fn push_block_scalar_body(
 }
 
 /// Append `value` to `buf` as a single-quoted YAML scalar, doubling any `'`.
-pub(crate) fn push_single_quoted(buf: &mut Vec<u8>, value: &str) {
+pub(crate) fn push_single_quoted(buf: &mut Output, value: &str) {
     buf.push(b'\'');
-    buf.extend_from_slice(single_quoted_body(value).as_bytes());
+    push_single_quoted_body(buf, value);
     buf.push(b'\'');
 }
 
 /// Append `value` to `buf` as a double-quoted YAML scalar, escaping the
 /// characters YAML requires inside double quotes (see [`double_quoted_body`]).
-pub(crate) fn push_double_quoted(buf: &mut Vec<u8>, value: &str) {
+pub(crate) fn push_double_quoted(buf: &mut Output, value: &str) {
     push_escaped_double_quoted(buf, value, true);
 }
 
 /// Append `value` to `buf` as a double-quoted YAML scalar, with the YAML 1.1
 /// line breaks escaped or kept raw per `escape_yaml_11_breaks` (see
-/// [`escaped_double_quoted_body`]).
+/// [`push_double_quoted_body`]).
 pub(crate) fn push_escaped_double_quoted(
-    buf: &mut Vec<u8>,
+    buf: &mut Output,
     value: &str,
     escape_yaml_11_breaks: bool,
 ) {
     buf.push(b'"');
-    buf.extend_from_slice(escaped_double_quoted_body(value, escape_yaml_11_breaks).as_bytes());
+    push_double_quoted_body(buf, value, escape_yaml_11_breaks);
     buf.push(b'"');
 }
 
@@ -393,9 +406,37 @@ pub(crate) fn current_column(buf: &[u8]) -> usize {
         .map_or(buf.len(), |newline| buf.len() - newline - 1)
 }
 
+/// Append `value` to `buf` as a quoted scalar, in single quotes when `single`
+/// and else as [`push_escaped_double_quoted`] writes it, folded to stay within
+/// `width`. Its further lines start at the column `cont_indent`.
+pub(crate) fn push_folded_quoted(
+    buf: &mut Output,
+    value: &str,
+    single: bool,
+    escape_yaml_11_breaks: bool,
+    cont_indent: usize,
+    width: usize,
+) {
+    let mut body = Output::default();
+    let quote = if single {
+        push_single_quoted_body(&mut body, value);
+        b'\''
+    } else {
+        push_double_quoted_body(&mut body, value, escape_yaml_11_breaks);
+        b'"'
+    };
+    let Ok(body) = body.into_bytes() else {
+        buf.fail();
+        return;
+    };
+
+    buf.push(quote);
+    push_folded(buf, &body, cont_indent, width);
+    buf.push(quote);
+}
+
 /// Fold an escaped quoted-scalar body at isolated spaces, preserving its value.
-pub(crate) fn push_folded(buf: &mut Vec<u8>, content: &str, cont_indent: usize, width: usize) {
-    let bytes = content.as_bytes();
+fn push_folded(buf: &mut Output, bytes: &[u8], cont_indent: usize, width: usize) {
     let breakable = |i: usize| -> bool {
         bytes[i] == b' '
             && i > 0
@@ -414,7 +455,7 @@ pub(crate) fn push_folded(buf: &mut Vec<u8>, content: &str, cont_indent: usize, 
         let piece_end = next_break(after).unwrap_or(bytes.len());
         if col + 1 + (piece_end - after) > width {
             buf.push(b'\n');
-            buf.resize(buf.len() + cont_indent, b' ');
+            buf.push_spaces(cont_indent);
             col = cont_indent;
         } else {
             buf.push(b' ');
@@ -433,14 +474,15 @@ mod tests {
         push_double_quoted, push_escaped_double_quoted, push_single_quoted, single_capable,
         use_literal_block,
     };
+    use crate::fallible::Output;
     use crate::scanner::first_non_printable;
 
     /// Write `value` as a mapping value's block scalar (parent at column 0,
     /// body at column 2), returning the header and body text.
     fn block(value: &str, marker: u8) -> String {
-        let mut buf = Vec::new();
+        let mut buf = Output::default();
         push_block_scalar(&mut buf, value, marker, 0, 2);
-        String::from_utf8(buf).unwrap()
+        String::from_utf8(buf.into_bytes().unwrap()).unwrap()
     }
 
     #[test]
@@ -515,9 +557,9 @@ mod tests {
             for marker in *b"|>" {
                 for (parent, step) in [(-1, 2), (0, 2), (0, 4), (2, 2), (4, 4), (6, 2)] {
                     let parent_column = parent.max(0) as usize;
-                    let mut buf = Vec::new();
+                    let mut buf = Output::default();
                     push_block_scalar(&mut buf, value, marker, parent_column, parent_column + step);
-                    let text = String::from_utf8(buf).unwrap();
+                    let text = String::from_utf8(buf.into_bytes().unwrap()).unwrap();
                     let reread = crate::scanner::reread_block_scalar(&text, parent);
                     assert_eq!(
                         reread.as_deref(),
@@ -581,29 +623,30 @@ mod tests {
         // The spelling is built after whatever the buffer already holds. A dot
         // or an `e` in that earlier text must not count as the float's own, or
         // `3.0` would lose its `.0` and `1e20` would take the wrong exponent.
-        let mut out = String::from("a.b e9: ");
+        let mut out = Output::default();
+        out.push_str("a.b e9: ");
         push_canonical_float(&mut out, 3.0);
-        assert_eq!(out, "a.b e9: 3.0");
+        assert_eq!(*out, *b"a.b e9: 3.0");
         out.push_str(", ");
         push_canonical_float(&mut out, 1e20);
-        assert_eq!(out, "a.b e9: 3.0, 1.0e+20");
+        assert_eq!(*out, *b"a.b e9: 3.0, 1.0e+20");
         out.push_str(", ");
         push_canonical_float(&mut out, -2.5e-7);
-        assert_eq!(out, "a.b e9: 3.0, 1.0e+20, -2.5e-07");
+        assert_eq!(*out, *b"a.b e9: 3.0, 1.0e+20, -2.5e-07");
     }
 
     #[test]
     fn single_quoted_doubles_apostrophes() {
-        let mut buf = Vec::new();
+        let mut buf = Output::default();
         push_single_quoted(&mut buf, "it's a 'test'");
-        assert_eq!(buf, b"'it''s a ''test'''");
+        assert_eq!(*buf, *b"'it''s a ''test'''");
     }
 
     #[test]
     fn single_quoted_passes_other_text_through() {
-        let mut buf = Vec::new();
+        let mut buf = Output::default();
         push_single_quoted(&mut buf, "plain");
-        assert_eq!(buf, b"'plain'");
+        assert_eq!(*buf, *b"'plain'");
     }
 
     #[test]
@@ -628,9 +671,9 @@ mod tests {
             ("a\u{ffff}b", b"\"a\\uffffb\""),
         ];
         for (input, expected) in cases {
-            let mut buf = Vec::new();
+            let mut buf = Output::default();
             push_double_quoted(&mut buf, input);
-            assert_eq!(&buf, expected, "input {input:?}");
+            assert_eq!(*buf, **expected, "input {input:?}");
         }
     }
 
@@ -638,18 +681,18 @@ mod tests {
     fn nbsp_passes_through_double_quoted() {
         // NBSP (`U+00A0`) is printable, so it stays raw rather than being swept
         // up with the neighboring C1 controls.
-        let mut buf = Vec::new();
+        let mut buf = Output::default();
         push_double_quoted(&mut buf, "a\u{a0}b");
-        assert_eq!(buf, "\"a\u{a0}b\"".as_bytes());
+        assert_eq!(*buf, *"\"a\u{a0}b\"".as_bytes());
     }
 
     #[test]
     fn yaml_11_line_breaks_escape_in_double_quotes() {
         // PyYAML breaks lines on NEL, LS and PS, so a new scalar spells them
         // with YAML's own escapes rather than writing them raw.
-        let mut buf = Vec::new();
+        let mut buf = Output::default();
         push_double_quoted(&mut buf, "\u{85}a\u{2028}b\u{2029}");
-        assert_eq!(buf, b"\"\\Na\\Lb\\P\"");
+        assert_eq!(*buf, *b"\"\\Na\\Lb\\P\"");
     }
 
     #[test]
@@ -657,9 +700,9 @@ mod tests {
         // A loaded scalar whose source held them raw keeps them raw, so an
         // unedited document re-emits byte for byte; the other escapes still
         // apply.
-        let mut buf = Vec::new();
+        let mut buf = Output::default();
         push_escaped_double_quoted(&mut buf, "a\u{85}\u{2028}\u{2029}\nb", false);
-        assert_eq!(buf, "\"a\u{85}\u{2028}\u{2029}\\nb\"".as_bytes());
+        assert_eq!(*buf, *"\"a\u{85}\u{2028}\u{2029}\\nb\"".as_bytes());
     }
 
     #[test]
@@ -712,8 +755,8 @@ mod tests {
 
     #[test]
     fn double_quoted_passes_ordinary_text_through() {
-        let mut buf = Vec::new();
+        let mut buf = Output::default();
         push_double_quoted(&mut buf, "héllo");
-        assert_eq!(buf, "\"héllo\"".as_bytes());
+        assert_eq!(*buf, *"\"héllo\"".as_bytes());
     }
 }

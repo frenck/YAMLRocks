@@ -146,53 +146,104 @@ fn musl_growable_stack() -> Option<(usize, usize)> {
 
 use std::sync::Arc;
 
+use smallvec::SmallVec;
+
 use crate::decode::{TaggedNode, Value};
 
 /// Drop a [`Value`] tree iteratively, never recursing.
 ///
 /// The derived drop recurses once per level of nesting, so freeing a deeply
 /// nested tree (bounded only by `MAX_DEPTH`) can overflow a small thread stack
-/// and kill the interpreter. This moves every child onto an explicit heap
-/// work-list instead: each popped node's children are taken out before the
-/// node's shell drops, so the drop stays shallow regardless of depth. Call it
-/// wherever an owned deep tree would otherwise drop on the stack (the build
-/// paths grow the stack on demand via [`guard`], but a drop happens after
-/// those return).
+/// and kill the interpreter. This keeps the collections it is in the middle of
+/// on an explicit list instead, and takes each child out before its shell
+/// drops, so the drop stays shallow regardless of depth. Call it wherever an
+/// owned deep tree would otherwise drop on the stack (the build paths grow the
+/// stack on demand via [`guard`], but a drop happens after those return).
+///
+/// That list is as long as the tree is deep, however wide it is. It also runs
+/// after an allocation failed, when there may be no memory for a list of
+/// every item.
 ///
 /// A shared node (an anchor and its aliases) is walked into only by the last
 /// hold on it; any other just lets go of its hold.
 pub(crate) fn drop_value_tree(value: Value<'_>) {
-    // A scalar drops shallowly as it is, with no work list to allocate.
-    if !matches!(
-        value,
-        Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(..) | Value::Shared(_)
-    ) {
-        return;
-    }
-
-    // Pre-sized so small trees drop with a single work-list allocation instead
-    // of doubling through the first pushes.
-    let mut work = Vec::with_capacity(32);
-    work.push(value);
-    while let Some(node) = work.pop() {
-        match node {
-            Value::Sequence(items) => work.extend(items),
+    let mut open: SmallVec<[Children<'_>; 8]> = SmallVec::new();
+    let mut next = Some(value);
+    while let Some(node) = next {
+        next = match node {
+            Value::Sequence(items) => {
+                open.push(Children::Items(items.into_iter()));
+                None
+            }
             Value::Mapping(pairs) => {
-                for (key, val) in pairs {
-                    work.push(key);
-                    work.push(val);
-                }
+                open.push(Children::Pairs {
+                    pairs: pairs.into_iter(),
+                    value: None,
+                });
+                None
             }
-            Value::Tagged(_, inner) => work.push(inner.value),
-            Value::Shared(shared) => {
-                if let Ok(shared) = Arc::try_unwrap(shared) {
-                    work.push(shared.into_inner());
-                }
+            Value::Tagged(_, inner) => Some(inner.value),
+            Value::Shared(shared) => Arc::try_unwrap(shared)
+                .ok()
+                .map(|shared| shared.into_inner()),
+            // A leaf drops shallowly as it is.
+            _ => None,
+        };
+
+        while next.is_none() {
+            let Some(children) = open.last_mut() else {
+                return;
+            };
+            next = children.next_with_children();
+            if next.is_none() {
+                open.pop();
             }
-            // A leaf (scalar/null/bool/int/float): its shell drops shallowly here.
-            _ => {}
         }
     }
+}
+
+/// What is left to drop of a collection.
+enum Children<'input> {
+    Items(std::vec::IntoIter<Value<'input>>),
+    Pairs {
+        pairs: std::vec::IntoIter<(Value<'input>, Value<'input>)>,
+        /// The value of the pair whose key is being dropped.
+        value: Option<Value<'input>>,
+    },
+}
+
+impl<'input> Children<'input> {
+    /// The next child that can hold children of its own, after dropping the
+    /// leaves in front of it.
+    fn next_with_children(&mut self) -> Option<Value<'input>> {
+        match self {
+            Self::Items(items) => items.find(can_have_children),
+            Self::Pairs { pairs, value } => {
+                if value.is_some() {
+                    return value.take();
+                }
+
+                for (key, val) in pairs {
+                    if can_have_children(&key) {
+                        *value = Some(val);
+                        return Some(key);
+                    }
+                    if can_have_children(&val) {
+                        return Some(val);
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Whether `value` can hold other values.
+fn can_have_children(value: &Value<'_>) -> bool {
+    matches!(
+        value,
+        Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(..) | Value::Shared(_)
+    )
 }
 
 /// Pass `result` on, but when it is an error, first release each of `held`

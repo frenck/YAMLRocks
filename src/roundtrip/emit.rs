@@ -1493,8 +1493,10 @@ impl RoundTripEmitter {
         // With nothing written below them, the blank lines would be the next
         // entry's.
         if self.buf.len() == below_introducer {
+            // Without memory left the blank lines may be missing.
+            let blank_lines = node.blank_below_introducer() as usize;
             self.buf
-                .truncate(below_introducer - node.blank_below_introducer() as usize);
+                .truncate(below_introducer.saturating_sub(blank_lines));
         }
     }
 
@@ -1513,8 +1515,10 @@ impl RoundTripEmitter {
     /// since a keep-chomped block scalar (see
     /// [`keep_chomped_end`](Self::keep_chomped_end)).
     fn follows_keep_chomped_scalar(&self) -> bool {
+        // Without memory left the text can end before `end`.
         self.keep_chomped_end.is_some_and(|end| {
-            self.buf.len() <= end + 1 && self.buf[end..].iter().all(|&byte| byte == b'\n')
+            let written_since = self.buf.get(end..).unwrap_or_default();
+            written_since.len() <= 1 && written_since.iter().all(|&byte| byte == b'\n')
         })
     }
 

@@ -234,7 +234,10 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
 
         if self.rules.single_document {
             if let Some(error) = extra_document_check(input, self.options_schema) {
-                if error.kind == DecodeErrorKind::ExtraDocument {
+                if matches!(
+                    error.kind,
+                    DecodeErrorKind::ExtraDocument | DecodeErrorKind::OutOfMemory
+                ) {
                     return error;
                 }
             }

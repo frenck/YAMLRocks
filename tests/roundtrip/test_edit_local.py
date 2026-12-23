@@ -1136,7 +1136,7 @@ def test_adding_a_key_keeps_the_layout(
         pytest.param(b"b: |-\n  x \n\nc: 1\n", b"b: 5\n\nc: 1\n", id="space-in-text"),
         pytest.param(b"b: |\r\n  x\r\nc:  1\r\n", b"b: 5\r\nc:  1\r\n", id="crlf"),
         pytest.param(b"c:  1\nb: |\n  x", b"c:  1\nb: 5", id="no-final-line-break"),
-        pytest.param(b"b:\n|\n x\nc:  1\n", b"b: 5\nc:  1\n", id="below-its-key"),
+        pytest.param(b"b:\n|\n x\nc:  1\n", b"b:\n  5\nc:  1\n", id="below-its-key"),
     ],
 )
 def test_replacing_a_block_scalar_takes_its_lines(

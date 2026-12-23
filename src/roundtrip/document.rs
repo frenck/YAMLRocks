@@ -2918,6 +2918,7 @@ impl YAMLRocksNode {
             clone.take_over_item_id(id);
         }
         let slot = descend_mut(document_root, steps).ok_or_else(stale_node)?;
+        clone.start_in_place_of(slot);
         // The copy of an alias an edit added is as new as the alias was.
         if slot.is_added() {
             clone.set_source_place(Some(Box::new(SourcePlace::Added)));
@@ -5975,9 +5976,17 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     // is as new as it was.
     let added = target.is_added();
     let replaced = target.replaced_text();
-    // The anchor and tag stay on the line they were written, as they stay
-    // with the position.
-    let properties_below = target.properties_below_introducer();
+    // The new value starts on the line the old one did, its anchor and tag
+    // stay on the line they were written, as they stay with the position. Ones
+    // set in front of a value on a line of its own have no such line in the
+    // source: with a block collection, they go behind its key or dash.
+    let starts_below = target.starts_below_introducer();
+    let has_properties = match &replaced {
+        Some(loaded) => loaded.anchor.is_some() || loaded.tag.is_some(),
+        None => target.anchor().is_some() || target.tag().is_some(),
+    };
+    let properties_below = target.properties_below_introducer()
+        && (has_properties || !new_val.is_filled_block_collection());
     let blank_below = target.blank_below_introducer();
 
     // A value an include directive resolved to carries the comments of the
@@ -5988,6 +5997,7 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
         None => target.take_comments(),
     };
     new_val.adopt_position_from(position_comments);
+    new_val.set_starts_below_introducer(starts_below);
     new_val.set_properties_below_introducer(properties_below);
     new_val.set_blank_below_introducer(blank_below);
 

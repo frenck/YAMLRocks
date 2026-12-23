@@ -230,15 +230,21 @@ pub fn emit_key_text(key: &YamlNode, null_style: NullStyle, in_flow: bool) -> Ve
 
 /// Everything behind the `:` of a mapping entry with the value `node`, through
 /// the end of its last line, in a block mapping at the column `indent`. New
-/// collections in it are laid out as `layout` says.
+/// collections in it are laid out as `layout` says. `explicit_key` says the key
+/// is written as `? key`, which has the comments above the value above the `:`.
 pub fn emit_mapping_value(
     node: &YamlNode,
+    explicit_key: bool,
     null_style: NullStyle,
     layout: Layout,
     indent: usize,
 ) -> Vec<u8> {
     run_emitter(null_style, DumpConfig::with_layout(layout), |emitter| {
-        emitter.emit_value_after_colon(node, indent);
+        if explicit_key {
+            emitter.emit_value_after_colon(node, indent);
+        } else {
+            emitter.emit_value_after_implicit_key(node, indent);
+        }
     })
 }
 
@@ -1008,15 +1014,20 @@ impl RoundTripEmitter {
             return;
         }
 
-        if has_comment_lines_above(val) {
-            self.emit_value_below_comment_lines(val, indent);
+        self.emit_value_after_implicit_key(val, indent);
+    }
+
+    /// Emit everything after the `:` of an implicit key: a value the author
+    /// wrote on a line below the key stays below it.
+    fn emit_value_after_implicit_key(&mut self, val: &YamlNode, indent: usize) {
+        if self.goes_below_key(val) {
+            self.emit_value_below_key(val, indent);
             self.emit_foot_left_behind(val, indent);
             return;
         }
 
-        // So was a directive: pulled up to its key, it would leave them behind.
         if let Some(source) = val.source() {
-            if directive_has_comment_lines_above(val) {
+            if directive_goes_below_key(val) {
                 let child = indent + self.step();
                 self.emit_directive_value(val, source, child, DirectiveHead::AllBelowKey);
                 return;
@@ -1025,11 +1036,26 @@ impl RoundTripEmitter {
         self.emit_value_after_colon(val, indent);
     }
 
-    /// Emit a value the author wrote below its key, after comment lines
-    /// between the two (`key:`, `# note`, `value`), on a line of its own
-    /// under them. The cursor sits just past the `:`. Its anchor and tag stay
-    /// on the key's line, as for a value below a comment on that line.
-    fn emit_value_below_comment_lines(&mut self, val: &YamlNode, indent: usize) {
+    /// Whether the mapping value `val` goes on a line of its own below its
+    /// implicit key: the author wrote it there, or it has comment lines above
+    /// it (`key:`, `# note`, `value`), which it holds as its head. A block
+    /// collection writes its head itself, above its first entry, and a value
+    /// below a comment on the key's line has its own way there.
+    fn goes_below_key(&self, val: &YamlNode) -> bool {
+        if val.source().is_some() || val.inline_before_value || val.is_filled_block_collection() {
+            return false;
+        }
+
+        // An empty value has nothing to write on a line of its own.
+        val.comments().head_below_key().next().is_some()
+            || (val.starts_below_introducer() && !self.is_empty_entry(val))
+    }
+
+    /// Emit a value that goes below its key (see
+    /// [`goes_below_key`](Self::goes_below_key)) on a line of its own, under
+    /// the comment lines between the two. The cursor sits just past the `:`.
+    /// Its anchor and tag stay on the line they were written on.
+    fn emit_value_below_key(&mut self, val: &YamlNode, indent: usize) {
         let child = indent + self.step();
         let empty = self.is_empty_entry(val);
         self.emit_properties_on_introducer(val);
@@ -1046,7 +1072,6 @@ impl RoundTripEmitter {
             return;
         }
         self.write_indent(child);
-        // A value that took the place of such an empty one has them in front.
         if val.properties_below_introducer() {
             self.emit_anchor_tag(val);
         }
@@ -1289,7 +1314,7 @@ impl RoundTripEmitter {
     /// (`key: # note`) stays there, with the directive and any comments written
     /// between the two on the lines below at `indent`, as for any other value
     /// (see [`emit_value_below_introducer`](Self::emit_value_below_introducer)).
-    ///
+    /// One the author wrote below a bare introducer stays below it.
     ///
     /// Comment lines below a bare introducer hold the directive below them as
     /// well (`key:`, `# note`, `!include file`). `head` says which of its head
@@ -1307,7 +1332,10 @@ impl RoundTripEmitter {
             DirectiveHead::MarkedBelow => comments.head_below_introducer().collect(),
         };
 
-        if comments.opens_below_introducer() || !lines_below.is_empty() {
+        if comments.opens_below_introducer()
+            || !lines_below.is_empty()
+            || node.starts_below_introducer()
+        {
             // Below a bare key or dash the inline comment is the directive's own.
             let comment_on_introducer = comments.inline_before_value;
             if comment_on_introducer {
@@ -1331,8 +1359,8 @@ impl RoundTripEmitter {
     }
 
     /// Emit a value that sits on the line(s) below its introducer, after the
-    /// comment the author left on the `key:`/`-` line itself. The cursor sits
-    /// just past that introducer; the comment closes the line, any standalone
+    /// comment the author left on the `key:`/`-` line itself, if any. The cursor
+    /// sits just past that introducer; the comment closes the line, any standalone
     /// comments between the two follow, then the value at `indent`.
     fn emit_value_below_introducer(&mut self, val: &YamlNode, indent: usize) {
         // An anchor or tag stays where the author wrote it: on the introducer
@@ -1597,10 +1625,10 @@ impl RoundTripEmitter {
                 // A trailing comment block at the end of this item's sequence.
                 self.emit_foot(item.comments(), child);
             }
-            // An item written below its `-`, with a comment left on the dash
-            // line or comment lines in between; all keep their place (see the
-            // mapping-value arm).
-            _ if item.comments().opens_below_introducer() => {
+            // An item written below its `-`, perhaps with a comment left on the
+            // dash line or comment lines in between; all keep their place (see
+            // the mapping-value arm).
+            _ if item.comments().opens_below_introducer() || item.starts_below_introducer() => {
                 self.continuation_floor = indent + 1;
                 self.emit_value_below_introducer(item, child);
             }
@@ -3158,31 +3186,14 @@ enum DirectiveHead {
     MarkedBelow,
 }
 
-/// Whether the directive `val` was written below its implicit key with comment
-/// lines between the two (`key:`, `# note`, `!include file`), as
-/// [`has_comment_lines_above`] tells for any other value. One below a comment
-/// on the key's line has its lines marked, and needs no help.
-fn directive_has_comment_lines_above(val: &YamlNode) -> bool {
+/// Whether the directive `val` goes below its implicit key with comment lines
+/// between the two (`key:`, `# note`, `!include file`), as
+/// [`RoundTripEmitter::goes_below_key`] tells for any other value. One below a
+/// comment on the key's line has its lines marked, and needs no help.
+fn directive_goes_below_key(val: &YamlNode) -> bool {
     let comments = written_comments(val);
 
     !comments.inline_before_value && comments.head_below_key().next().is_some()
-}
-
-/// Whether the mapping value `val` was written below its key with comment
-/// lines between the two (`key:`, `# note`, `value`), which it holds as its
-/// head. A block collection writes its head itself, above its first entry,
-/// and a value below a comment on the key's line has its own way there.
-fn has_comment_lines_above(val: &YamlNode) -> bool {
-    let inline = match &val.kind {
-        YamlNodeKind::Scalar(..) | YamlNodeKind::Null => true,
-        // An empty one is written in flow form (`{}`), whatever its style.
-        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) => !val.is_filled_block_collection(),
-        YamlNodeKind::Alias(_) => false,
-    };
-    inline
-        && val.source().is_none()
-        && !val.inline_before_value
-        && val.comments().head_below_key().next().is_some()
 }
 
 /// Whether `node` is a null written as its properties alone (`key: !t`,
@@ -4038,7 +4049,7 @@ mod tests {
         };
         items[0].mark_modified();
         let out = String::from_utf8(super::emit_roundtrip_all_with(&nodes, NullStyle::Null));
-        assert_eq!(out.unwrap(), "- |+\n  x\n\n- !t y\n");
+        assert_eq!(out.unwrap(), "- |+\n  x\n\n- !t\n\n  y\n");
     }
 
     /// A root block scalar whose lines start at column 0 was ended by a `...`

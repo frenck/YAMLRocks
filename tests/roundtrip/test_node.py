@@ -1659,13 +1659,13 @@ def test_blank_line_above_a_commented_dash_with_lines_below_is_kept():
     assert reemit.emit_from_tree(doc) == source
 
 
-def test_cleared_comment_below_a_bare_dash_closes_the_item_up():
-    """Clearing the comment below a bare dash writes the item on its dash line, as a reload reads it."""
+def test_cleared_comment_below_a_bare_dash_leaves_the_item_there():
+    """Clearing the comment below a bare dash leaves the item on the line below it."""
     doc = yamlrocks.loads(b"-\n  # note\n  7\n- 2\n", option=RT)
     doc.node[0].comment_before = None
 
     output = reemit.emit_both_ways(doc)
-    assert output == b"- 7\n- 2\n"
+    assert output == b"-\n  7\n- 2\n"
 
 
 @pytest.mark.parametrize(
@@ -3298,5 +3298,290 @@ def test_emptied_mapping_keeps_the_comment_lines_above_it(source, expected):
     doc = yamlrocks.loads(source, option=RT)
 
     del doc["k"]["a"]
+
+    assert reemit.emit_both_ways(doc) == expected
+
+
+VALUES_BELOW = {
+    "plain scalar": b"7",
+    "quoted scalar": b"'q'",
+    "scalar with a comment": b"7  # c",
+    "spelled out null": b"null",
+    "flow sequence": b"[1, 2]",
+    "flow mapping": b"{a: 1}",
+    "empty flow mapping": b"{}",
+    "literal block scalar": b"|\n    text",
+    "folded block scalar with a comment": b">- # c\n    text\n    more",
+    "block scalar that keeps its line breaks": b"|+\n    text\n",
+    "block scalar with an indentation indicator": b"|2\n      text",
+    "plain scalar over two lines": b"one\n    two",
+    "quoted scalar over two lines": b'"one\n\n    two"',
+    "anchor in front": b"&x 7",
+    "tag in front": b"!t [1]",
+    "tag and anchor in front of a block scalar": b"!t &x |\n    text",
+    "alias": b"*top",
+    "alias with a comment": b"*top # c",
+}
+
+
+@pytest.mark.parametrize("value", VALUES_BELOW.values(), ids=VALUES_BELOW)
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (b"a: &top 1\nk:\n  v:\n    ", b"\n  z: 1\n"),
+        (b"a: &top 1\nk:\n  v:\n\n    ", b"\n  z: 1\n"),
+        (b"a: &top 1\nk:\n  v:\n    # note\n    ", b"\n  z: 1\n"),
+        (b"a: &top 1\nk:\n  -\n    ", b"\n  - 1\n"),
+        (b"a: &top 1\nk:\n  - 0\n  -\n\n    ", b"\n  - 1\n"),
+        (b"a: &top 1\nk:\n  -\n    # note\n    ", b"\n  - 1\n"),
+        (b"- &top 1\n- -\n    ", b"\n  - 1\n"),
+    ],
+    ids=[
+        "key",
+        "key and blank line",
+        "key and comment line",
+        "dash",
+        "dash and blank line",
+        "dash and comment line",
+        "nested dash",
+    ],
+)
+def test_value_below_its_key_or_dash_stays_there_on_a_rebuild(before, after, value):
+    """A value written on the line below its key or dash is not pulled up to it."""
+    source = before + value + after
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"k: &x\n  7\nz: *x\n",
+        b"k: !t\n  7\n",
+        b"k: !t &x\n  |\n  text\nz: *x\n",
+        b"k: &x\n\n  [1]\n",
+        b"- &x\n  7\n- *x\n",
+        b"- !t\n  {a: 1}\n",
+        b"k:\r\n  7\r\nl:\r\n\r\n  |\r\n  a\r\n  b\r\nm:\r\n  -\r\n    one\r\n    two\r\n",
+        b":\n  7\n",
+        b"&k k:\n  7\n",
+    ],
+    ids=[
+        "below an anchored key",
+        "below a tagged key",
+        "block scalar below a tagged and anchored key",
+        "below an anchored key and a blank line",
+        "below an anchored dash",
+        "below a tagged dash",
+        "carriage return line breaks",
+        "below an empty key",
+        "below a key with an anchor of its own",
+    ],
+)
+def test_value_below_the_properties_on_its_introducer_stays_there(source):
+    """An anchor or tag on the line of the key or dash stays there, with the value below it."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    "source",
+    [b"? a\n: 7\n", b"[a: 7]\n", b"k: [&x 1, *x]\n", b"k: 7\n", b"- 7\n"],
+)
+def test_value_on_the_line_of_its_introducer_stays_on_it(source):
+    """A value that no line break separates from its introducer is written behind it."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    ("value", "below_key", "below_dash"),
+    [
+        (8, b"\n  8", b"\n  8"),
+        ("a\nb\n", b"\n  |\n  a\n  b", b"\n  |\n  a\n  b"),
+        ({}, b"\n  {}", b"\n  {}"),
+        ([], b"\n  []", b"\n  []"),
+        (None, b"", b""),
+        ({"n": 1}, b"\n  n: 1", b" n: 1"),
+        ([3, 4], b"\n- 3\n- 4", b"\n  - 3\n  - 4"),
+    ],
+    ids=[
+        "scalar",
+        "multi-line string",
+        "empty mapping",
+        "empty sequence",
+        "empty value",
+        "mapping",
+        "sequence",
+    ],
+)
+@pytest.mark.parametrize(
+    "old", [b"7", b"[1]", b"|\n  x"], ids=["scalar", "flow", "block scalar"]
+)
+def test_replacing_a_value_below_its_introducer(old, value, below_key, below_dash):
+    """A new value takes the line of the old one, unless it is a collection or empty."""
+    doc = yamlrocks.loads(b"k:\n  " + old + b"\nz: 1\n", option=RT)
+    doc["k"] = value
+
+    output = reemit.emit_both_ways(doc)
+    assert output == b"k:" + below_key + b"\nz: 1\n"
+    assert yamlrocks.loads(output) == {"k": value, "z": 1}
+
+    items = yamlrocks.loads(b"-\n  " + old + b"\n- 1\n", option=RT)
+    items[0] = value
+
+    output = reemit.emit_both_ways(items)
+    assert output == b"-" + below_dash + b"\n- 1\n"
+    assert yamlrocks.loads(output) == [value, 1]
+
+
+@pytest.mark.parametrize(
+    ("source", "value", "expected"),
+    [
+        (b"k:\n  &x 7\n", 8, b"k:\n  &x 8\n"),
+        (b"k: &x\n  7\n", 8, b"k: &x\n  8\n"),
+        (b"k:\n  &x 7\n", {"n": 1}, b"k:\n  &x\n  n: 1\n"),
+        (b"k: &x\n  7\n", {"n": 1}, b"k: &x\n  n: 1\n"),
+        (b"k:\n\n  7\n", {"n": 1}, b"k:\n\n  n: 1\n"),
+        (b"k:\n  &x\nz: 1\n", 8, b"k:\n  &x 8\nz: 1\n"),
+        (b"k: 7\n", 8, b"k: 8\n"),
+        (b"k:\n", 8, b"k: 8\n"),
+        (b"k:\r\n  7\r\n", "a\nb\n", b"k:\r\n  |\r\n  a\r\n  b\r\n"),
+        (b"? a\n:\n  |\n  x\n", 8, b"? a\n: 8\n"),
+    ],
+    ids=[
+        "anchor in front",
+        "anchor behind the key",
+        "mapping with the anchor in front",
+        "mapping with the anchor behind the key",
+        "mapping below a blank line",
+        "for an empty value below its key",
+        "on the line of its key",
+        "for an empty value",
+        "carriage return line breaks",
+        "behind an explicit key",
+    ],
+)
+def test_new_value_keeps_the_place_of_the_old_one(source, value, expected):
+    """A new value starts where the old one did, and its anchor stays on its line."""
+    doc = yamlrocks.loads(source, option=RT)
+    doc["a" if source.startswith(b"?") else "k"] = value
+
+    assert reemit.emit_both_ways(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value", "expected"),
+    [
+        ("comment", "new", b"  text # new\n"),
+        ("anchor", "n", b"  &n text\n"),
+        ("tag", "!n", b"  !n text\n"),
+        ("style", "double", b'  "text"\n'),
+        ("style", "literal", b"  |-\n  text\n"),
+    ],
+)
+def test_editing_a_node_below_its_introducer_leaves_it_there(
+    attribute, value, expected
+):
+    """A comment, anchor, tag or style set on a value below its key or dash does not move it."""
+    doc = yamlrocks.loads(b"k:\n  text\nl:\n  -\n    text\n", option=RT)
+    setattr(doc.node["k"], attribute, value)
+    assert reemit.emit_both_ways(doc) == b"k:\n" + expected + b"l:\n  -\n    text\n"
+
+    doc = yamlrocks.loads(b"-\n  text\n- 1\n", option=RT)
+    setattr(doc.node[0], attribute, value)
+    assert reemit.emit_both_ways(doc) == b"-\n" + expected + b"- 1\n"
+
+
+def test_anchor_set_below_a_comment_goes_behind_the_key_of_a_new_mapping():
+    """An anchor set in front of a value moves up to the key once that value is a mapping."""
+    doc = yamlrocks.loads(b"k:\n  # note\n  7\n", option=RT)
+    doc.node["k"].anchor = "n"
+    assert reemit.emit_both_ways(doc) == b"k:\n  # note\n  &n 7\n"
+
+    doc["k"] = {"a": 1}
+    assert reemit.emit_both_ways(doc) == b"k: &n\n  # note\n  a: 1\n"
+
+
+def test_deleting_an_entry_with_its_value_below_the_key():
+    """The line of the value goes with the entry, and the values around it stay below."""
+    doc = yamlrocks.loads(b"a:\n  1\nk:\n  7\nz:\n  2\n", option=RT)
+    del doc["k"]
+
+    assert reemit.emit_both_ways(doc) == b"a:\n  1\nz:\n  2\n"
+
+
+@pytest.mark.parametrize(
+    ("place", "steps", "expected"),
+    [
+        (b"c: *x\n", ["c"], b"c: !t 7\n"),
+        (b"c:\n\n  *x\n", ["c"], b"c:\n\n  !t 7\n"),
+        (b"c:\n  - *x\n", ["c", 0], b"c:\n  - !t 7\n"),
+        (b"c:\n  -\n    *x\n", ["c", 0], b"c:\n  -\n    !t 7\n"),
+        (b"c: [*x]\n", ["c", 0], b"c: [!t 7]\n"),
+        (b"m: &m\n  *x : v\nc: *m\n", ["c"], b"c:\n  !t 7: v\n"),
+        (b"m: &m\n  n:\n    *x\nc: *m\n", ["c"], b"c:\n  n:\n    !t 7\n"),
+        (b"m: &m\n  n:\n    !u 8\nc: *m\n", ["c"], b"c:\n  n:\n    !u 8\n"),
+    ],
+    ids=[
+        "value",
+        "value below its key",
+        "sequence item",
+        "item below its dash",
+        "flow sequence item",
+        "key",
+        "alias inside the copy",
+        "value inside the copy",
+    ],
+)
+@pytest.mark.parametrize(
+    "base",
+    [b"base:\n  &x !t 7\n", b"base: &x\n  !t 7\n", b"base: &x !t 7\n"],
+    ids=["below its key", "below its anchor", "on the line of its key"],
+)
+def test_detached_copy_starts_where_the_alias_did(base, place, steps, expected):
+    """A copy goes on the line the alias was on, wherever the original starts."""
+    doc = yamlrocks.loads(base + place, option=RT)
+    node = doc.node
+    for step in steps:
+        node = node[step]
+    node.detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(expected)
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
+def test_copied_entry_with_an_explicit_key_writes_its_value_once():
+    """A copied value whose key turns explicit goes behind the `:`, with its comment above it."""
+    doc = yamlrocks.loads(
+        b"b: &x\n  a: 1\nm: &m\n  *x :\n    # note\n    7\nc: *m\n", option=RT
+    )
+    doc.node["c"].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(b"c:\n  ?\n    a: 1\n  # note\n  : 7\n")
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"k: # note\n  7\nz: 1\n", b"k: # note\n  &a 7\nz: 1\n"),
+        (b"k: # note\n  # more\n  7\nz: 1\n", b"k: # note\n  # more\n  &a 7\nz: 1\n"),
+        (b"k: # note\n  [1, 2]\nz: 1\n", b"k: # note\n  &a [1, 2]\nz: 1\n"),
+        (b"k: # note\n  a: 1\nz: 1\n", b"k: &a # note\n  a: 1\nz: 1\n"),
+        (b"k: # note\nz: 1\n", b"k: &a # note\nz: 1\n"),
+    ],
+    ids=["scalar", "comment lines", "flow sequence", "block mapping", "empty"],
+)
+def test_anchor_set_below_a_commented_key_goes_in_front_of_the_value(source, expected):
+    """An anchor set on a value below a commented key goes in front of it, or behind the key of a block."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc.node["k"].anchor = "a"
 
     assert reemit.emit_both_ways(doc) == expected

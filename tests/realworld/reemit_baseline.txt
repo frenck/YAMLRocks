@@ -45,12 +45,9 @@ ansible/geerlingguy-nginx/.github/FUNDING.yml
 ansible/geerlingguy-nginx/.github/workflows/release.yml
 ansible/geerlingguy-nginx/defaults/main.yml
 ansible/prometheus-community/.config/molecule/config.yml
-ansible/prometheus-community/.github/workflows/ansible-ci.yml
 ansible/prometheus-community/.github/workflows/approve-workflows.yml
-ansible/prometheus-community/.github/workflows/docs-pr.yml
 ansible/prometheus-community/roles/_common/tasks/configure.yml
 ansible/prometheus-community/roles/alertmanager/defaults/main.yml
-ansible/prometheus-community/roles/alertmanager/tasks/preflight.yml
 ansible/prometheus-community/roles/blackbox_exporter/defaults/main.yml
 ansible/prometheus-community/roles/cadvisor/molecule/alternative/molecule.yml
 ansible/prometheus-community/roles/chrony_exporter/defaults/main.yml
@@ -273,10 +270,6 @@ argo-workflows/argo-cd/resource_customizations/argoproj.io/Rollout/testdata/heal
 argo-workflows/argo-cd/resource_customizations/argoproj.io/Rollout/testdata/healthy_legacy_v0.9_observedGeneration_numeric.yaml
 argo-workflows/argo-cd/resource_customizations/argoproj.io/Rollout/testdata/suspended_controllerPause.yaml
 argo-workflows/argo-cd/resource_customizations/argoproj.io/Rollout/testdata/suspended_userPause.yaml
-argo-workflows/argo-cd/resource_customizations/astra.netapp.io/AppVault/testdata/degraded.yaml
-argo-workflows/argo-cd/resource_customizations/astra.netapp.io/Backup/testdata/degraded.yaml
-argo-workflows/argo-cd/resource_customizations/astra.netapp.io/ResourceBackup/testdata/degraded.yaml
-argo-workflows/argo-cd/resource_customizations/astra.netapp.io/ResticVolumeBackup/testdata/degraded.yaml
 argo-workflows/argo-cd/resource_customizations/batch/CronJob/actions/testdata/cronjob.yaml
 argo-workflows/argo-cd/resource_customizations/bitnami.com/SealedSecret/testdata/degraded.yaml
 argo-workflows/argo-cd/resource_customizations/bitnami.com/SealedSecret/testdata/healthy.yaml
@@ -838,7 +831,6 @@ argo-workflows/argo-workflows/.github/workflows/ci-build.yaml
 argo-workflows/argo-workflows/.github/workflows/pr-readiness-test.yaml
 argo-workflows/argo-workflows/.github/workflows/pr-readiness.yaml
 argo-workflows/argo-workflows/.github/workflows/release.yaml
-argo-workflows/argo-workflows/.github/workflows/stale.yaml
 argo-workflows/argo-workflows/devenv.yaml
 argo-workflows/argo-workflows/docs/workflow-controller-configmap.yaml
 argo-workflows/argo-workflows/examples/artifact-repository-ref.yaml
@@ -912,8 +904,6 @@ argo-workflows/argo-workflows/manifests/cluster-install-no-crds/workflow-control
 argo-workflows/argo-workflows/manifests/cluster-install-no-crds/workflow-controller-rbac/workflow-controller-role.yaml
 argo-workflows/argo-workflows/manifests/components/postgres/postgres-deployment.yaml
 argo-workflows/argo-workflows/manifests/components/postgres/postgres-service.yaml
-argo-workflows/argo-workflows/manifests/namespace-install/overlays/argo-server-deployment.yaml
-argo-workflows/argo-workflows/manifests/namespace-install/overlays/workflow-controller-deployment.yaml
 argo-workflows/argo-workflows/manifests/namespace-install/workflow-controller-rbac/workflow-controller-rolebinding.yaml
 argo-workflows/argo-workflows/manifests/quick-start/base/default.service-account-token-secret.yaml
 argo-workflows/argo-workflows/manifests/quick-start/base/prometheus/prometheus-deployment.yaml
@@ -1429,8 +1419,6 @@ cloudformation/awslabs/Solutions/CodeBuildAndCodePipeline/cloudformation-codepip
 cloudformation/awslabs/Solutions/CodeBuildAndCodePipeline/codebuild-app-build.yml
 cloudformation/awslabs/Solutions/GitLab/GitLabServer-pkg.yaml
 cloudformation/widdix/.readthedocs.yaml
-cloudformation/widdix/ecs/cluster-cost-optimized.yaml
-cloudformation/widdix/ecs/cluster.yaml
 cloudformation/widdix/vpc/vpc-2azs.yaml
 cloudformation/widdix/vpc/vpc-3azs.yaml
 cloudformation/widdix/vpc/vpc-4azs.yaml
@@ -1543,7 +1531,6 @@ concourse/concourse/testflight/fixtures/idtoken.yml
 concourse/concourse/testflight/fixtures/image-resource-test.yml
 concourse/concourse/testflight/fixtures/input-mapping-test.yml
 concourse/concourse/testflight/fixtures/prototype.yml
-concourse/concourse/testflight/fixtures/volume-mounting.yml
 concourse/concourse/topgun/operations/encryption-already-rotated.yml
 concourse/concourse/topgun/operations/encryption-bogus.yml
 concourse/concourse/topgun/operations/encryption-removed.yml
@@ -1558,7 +1545,6 @@ concourse/concourse/topgun/tasks/garden-deny-network.yml
 concourse/concourse/web/wats/fixtures/smoke-internet-pipeline.yml
 crossplane/crossplane/.coderabbit.yaml
 crossplane/crossplane/.github/workflows/backport.yml
-crossplane/crossplane/.github/workflows/stale.yml
 crossplane/crossplane/.golangci.yml
 crossplane/crossplane/cluster/composition/kustomization.yaml
 crossplane/crossplane/cluster/crd-patches/pkg.crossplane.io_deploymentruntimeconfigs.yaml
@@ -2164,7 +2150,6 @@ esphome/esphome-core/tests/integration/fixtures/uart_mock_ld2450.yaml
 esphome/esphome-core/tests/integration/fixtures/uart_mock_modbus_fairness.yaml
 esphome/esphome-core/tests/integration/fixtures/uart_mock_modbus_no_threshold.yaml
 esphome/esphome-core/tests/integration/fixtures/uart_mock_modbus_server_injected.yaml
-esphome/esphome-core/tests/integration/fixtures/uart_mock_modbus_server_read_write_invalid.yaml
 esphome/esphome-core/tests/integration/fixtures/uart_mock_modbus_timing.yaml
 esphome/esphome-core/tests/integration/fixtures/wait_until_mid_loop_timing.yaml
 esphome/esphome-core/tests/integration/fixtures/wait_until_on_boot.yaml
@@ -2330,7 +2315,6 @@ esphome/jesserockz/devices/network/bt-proxy-lounge.yaml
 esphome/jesserockz/devices/other/alarm.yaml
 esphome/jesserockz/devices/sensors/sdm230.yaml
 esphome/jesserockz/templates/athom/athom-sw03-bathroom-switch.yaml
-esphome/jesserockz/templates/garage-panel/home-page.yaml
 esphome/jesserockz/templates/other/iglo_light/remote.yaml
 esphome/jesserockz/templates/smartape/smart-ape-power-strip.yaml
 esphome/jesserockz/templates/zemismart/3gang.yaml
@@ -2685,7 +2669,6 @@ goss/goss/docs/myapp_gossfile.yaml
 goss/goss/docs/schema.yaml
 goss/goss/integration-tests/goss/darwin/tests/addr.goss.yaml
 goss/goss/integration-tests/goss/windows/tests/interface.goss.yaml
-goss/goss/testdata/matching_basic_failing.yaml
 helm/grafana/.github/workflows/linter.yml
 helm/grafana/charts/agent-operator/values.yaml
 helm/grafana/charts/enterprise-logs/values.yaml
@@ -2860,7 +2843,6 @@ helm/helm-tool/testdata/releases.yaml
 helm/jenkinsci/.github/ISSUE_TEMPLATE/1-bug-report.yml
 helm/jenkinsci/.github/ISSUE_TEMPLATE/2-feature-request.yml
 helm/jenkinsci/charts/jenkins/unittests/jenkins-controller-httproute-test.yaml
-helm/jenkinsci/charts/jenkins/unittests/jenkins-controller-statefulset-test.yaml
 helm/jenkinsci/charts/jenkins/unittests/rbac-test.yaml
 helm/jenkinsci/charts/jenkins/values.yaml
 helm/prometheus-community/.github/advanced-issue-labeler.yml
@@ -3381,7 +3363,6 @@ home-assistant/dubhad/automation/toilet/toilet_unoccupied.yaml
 home-assistant/dubhad/automation/vestibule/modes/vestibule_mode_bedtime.yaml
 home-assistant/dubhad/automation/vestibule/modes/vestibule_mode_night_on.yaml
 home-assistant/dubhad/automation/vestibule/modes/vestibule_mode_on.yaml
-home-assistant/dubhad/blueprints/automation/awtrix/awtrix_calendar_notifier.yaml
 home-assistant/dubhad/blueprints/automation/light_motion.yaml
 home-assistant/dubhad/blueprints/automation/person_away.yaml
 home-assistant/dubhad/blueprints/automation/person_home.yaml
@@ -3726,7 +3707,6 @@ kubernetes/examples/web/guestbook/frontend-deployment.yaml
 kubernetes/kubespray/contrib/azurerm/roles/generate-inventory/tasks/main.yml
 kubernetes/kubespray/contrib/azurerm/roles/generate-inventory_2/tasks/main.yml
 kubernetes/kubespray/contrib/os-services/os-services.yml
-kubernetes/kubespray/contrib/os-services/roles/prepare/tasks/main.yml
 kubernetes/kubespray/docs/calico_peer_example/new-york.yml
 kubernetes/kubespray/docs/calico_peer_example/paris.yml
 kubernetes/kubespray/extra_playbooks/upgrade-only-k8s.yml
@@ -4090,10 +4070,7 @@ mkdocs/mkdocs-material/src/plugins/social/templates/default/variant.yml
 mkdocs/mkdocs-material/src/templates/mkdocs_theme.yml
 mkdocs/mkdocstrings/.copier-answers.yml
 mkdocs/mkdocstrings/.github/workflows/release.yml
-openapi/oas-examples/3.0/yaml/http-status-codes.yaml
 openapi/oas-examples/3.0/yaml/readme.yaml
-openapi/oas-examples/3.0/yaml/response-examples.yaml
-openapi/oas-examples/3.0/yaml/response-multiple-mediatypes.yaml
 openapi/oas-examples/3.0/yaml/security.yaml
 openapi/oas-examples/3.0/yaml/uspto.yaml
 openapi/oas-examples/3.1/yaml/security.yaml
@@ -4551,7 +4528,6 @@ opentelemetry/collector-contrib/receiver/httpcheckreceiver/internal/metadata/tes
 opentelemetry/collector-contrib/receiver/huaweicloudcesreceiver/testdata/golden/metrics_golden.yaml
 opentelemetry/collector-contrib/receiver/icmpcheckreceiver/testdata/integration/expected.yaml
 opentelemetry/collector-contrib/receiver/journaldreceiver/examples/container/manifest.yml
-opentelemetry/collector-contrib/receiver/k8sclusterreceiver/internal/clusterresourcequota/testdata/expected.yaml
 opentelemetry/collector-contrib/receiver/k8sclusterreceiver/internal/metadata/testdata/config.yaml
 opentelemetry/collector-contrib/receiver/k8sclusterreceiver/metadata.yaml
 opentelemetry/collector-contrib/receiver/k8sclusterreceiver/testdata/config.yaml
@@ -4743,7 +4719,6 @@ opentelemetry/collector/config/confighttp/testdata/config.yaml
 opentelemetry/collector/config/confighttp/testdata/middlewares.yaml
 opentelemetry/collector/config/configretry/metadata.yaml
 opentelemetry/collector/config/configtls/metadata.yaml
-opentelemetry/collector/confmap/internal/e2e/testdata/issue-10787-main.yaml
 opentelemetry/collector/confmap/internal/testdata/config.yaml
 opentelemetry/collector/confmap/internal/testdata/config2.yaml
 opentelemetry/collector/confmap/testdata/config.yaml
@@ -5860,7 +5835,6 @@ tekton/pipeline/examples/v1/taskruns/no-ci/git-basic-auth-multiple-repos.yaml
 tekton/pipeline/examples/v1/taskruns/no-ci/git-ssh-auth-multiple-repos.yaml
 tekton/pipeline/examples/v1/taskruns/no-ci/pull-private-image.yaml
 tekton/pipeline/examples/v1/taskruns/stepactions-steptemplate.yaml
-tekton/pipeline/examples/v1/taskruns/workspace-readonly.yaml
 tekton/pipeline/pkg/apis/config/resolver/testdata/feature-flags-all-flags-set.yaml
 tekton/pipeline/pkg/apis/config/resolver/testdata/feature-flags-empty.yaml
 tekton/pipeline/pkg/apis/config/resolver/testdata/feature-flags-invalid-boolean.yaml

@@ -426,7 +426,11 @@ fn detached_clone_budgeted_inner(
     *nodes_left = nodes_left.checked_sub(1)?;
     let kind = match &node.kind {
         YamlNodeKind::Alias(_) => match refs.target(node) {
-            Some(target) => return detached_clone_budgeted(target, refs, nodes_left),
+            Some(target) => {
+                let mut copy = detached_clone_budgeted(target, refs, nodes_left)?;
+                copy.start_in_place_of(node);
+                return Some(copy);
+            }
             None => YamlNodeKind::Null,
         },
         YamlNodeKind::Mapping(pairs) => YamlNodeKind::Mapping(
@@ -453,6 +457,8 @@ fn detached_clone_budgeted_inner(
     let mut out = YamlNode::new(kind, node.span).with_tag_of(node);
     out.style = node.style;
     out.set_comments(node.to_comments());
+    out.set_starts_below_introducer(node.starts_below_introducer());
+    out.set_properties_below_introducer(node.properties_below_introducer());
     out.set_blank_below_introducer(node.blank_below_introducer());
     // The copy is moved into the alias's file, so keys an edit created (all
     // at the default span) and keys merged from several included files (each

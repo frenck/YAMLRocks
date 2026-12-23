@@ -1454,6 +1454,22 @@ def test_detached_mapping_keeps_the_introducer_comment_of_its_block_scalar_key(
     assert reloaded["copy"] == {reloaded["base"]: "value"}
 
 
+def test_detached_item_keeps_both_comments_of_its_block_scalar_key():
+    """A mapping copied in as a sequence item keeps both comments of a block scalar that is its first key."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  | # header\n    word\n"
+        b"box: &m\n  ? *a\n  : value\ncopy:\n  - *m\n",
+        option=RT,
+    )
+    doc.node["copy"][0].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(
+        b"copy:\n  -\n    # header\n    ? | # intro\n      word\n    : value\n"
+    )
+    assert yamlrocks.loads(output)["copy"] == [{"word\n": "value"}]
+
+
 # -- Anchors: an edit never moves an alias to another definition --------------
 # An alias means the nearest `&name` before it. Removing or renaming that
 # definition does not only orphan the alias: with an earlier `&name` around, the

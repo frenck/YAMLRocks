@@ -1456,6 +1456,13 @@ impl RoundTripEmitter {
                     self.buf.push(b'\n');
                     self.emit_head_below_dash(item, child);
                     self.emit_block_mapping(m, child);
+                } else if m[0].0.comments().head_behind_header().next().is_some() {
+                    // A first key that is a block scalar with a comment behind
+                    // its header and one from its introducer has room for one
+                    // of them on its header line. The other is a line above
+                    // it, which it only has below the dash.
+                    self.buf.push(b'\n');
+                    self.emit_block_mapping(m, child);
                 } else {
                     self.buf.push(b' ');
                     self.emit_block_mapping_after_dash(m, child);

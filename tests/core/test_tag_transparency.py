@@ -7,6 +7,7 @@ The round-trip ``to_dict()`` is the reference.
 
 from __future__ import annotations
 
+import threading
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -259,6 +260,20 @@ def test_a_handled_key_nested_past_the_limit_by_aliases_raises(key, path, tmp_pa
         LOAD_PATHS[path](f"{chain}? {key}\n: 1\n", 0, tmp_path, tags={"!vec": tuple})
 
 
+def _on_a_roomy_stack(load: Callable[[], Any]) -> Any:
+    """What `load` returns, run on a thread with a 16 MB stack."""
+    outcome: list[Any] = []
+    previous = threading.stack_size(16 * 1024 * 1024)
+    try:
+        thread = threading.Thread(target=lambda: outcome.append(load()))
+        thread.start()
+        thread.join()
+    finally:
+        threading.stack_size(previous)
+
+    return outcome[0]
+
+
 @pytest.mark.parametrize("path", DATA_PATHS)
 def test_a_handled_key_nested_up_to_the_limit_by_aliases_loads(path, tmp_path):
     """A handled key of exactly the nesting the parser reads still loads."""
@@ -266,8 +281,12 @@ def test_a_handled_key_nested_up_to_the_limit_by_aliases_loads(path, tmp_path):
         f"a{level}: &a{level} !vec [*a{level - 1}]\n" for level in range(1, 999)
     )
 
-    loaded = LOAD_PATHS[path](
-        f"{chain}? *a998\n: 1\n", 0, tmp_path, tags={"!vec": tuple}
+    # A handler only runs on the thread's own stack, and the main thread of
+    # Windows has too little of it for this depth.
+    loaded = _on_a_roomy_stack(
+        lambda: LOAD_PATHS[path](
+            f"{chain}? *a998\n: 1\n", 0, tmp_path, tags={"!vec": tuple}
+        )
     )
 
     assert len(loaded) == 1000

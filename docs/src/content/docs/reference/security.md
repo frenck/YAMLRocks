@@ -136,6 +136,9 @@ depth error instead. How deep a tag handler still runs depends on the stack:
 | 256 KB           | about 200                 |
 | 2 MB (or more)   | all of them               |
 
+The main thread on Windows has 1 MB, which can be too little for a handler at
+the deepest nesting YAMLRocks reads (1,000 levels).
+
 If you see this error, give the thread a larger stack before you start it, with
 `threading.stack_size(2 * 1024 * 1024)`.
 

@@ -1597,6 +1597,20 @@ def test_detached_flow_item_keeps_the_comments_of_its_key_in_order():
     )
 
 
+def test_detached_flow_key_keeps_the_comments_around_its_dash_in_order():
+    """A sequence item copied into a flow mapping as a key keeps the comment above its dash first."""
+    doc = yamlrocks.loads(
+        b"base:\n  - first\n  # above\n  - &a # intro\n    # below\n    word\n"
+        b"copy: {*a : value}\n",
+        option=RT,
+    )
+    doc.anchors["a"][0].aliases[0].detach()
+
+    assert reemit.emit_both_ways(doc).endswith(
+        b"copy: {\n    # above\n    # intro\n    # below\n    word: value\n  }\n"
+    )
+
+
 # -- Anchors: an edit never moves an alias to another definition --------------
 # An alias means the nearest `&name` before it. Removing or renaming that
 # definition does not only orphan the alias: with an earlier `&name` around, the

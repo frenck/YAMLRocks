@@ -2102,18 +2102,23 @@ impl RoundTripEmitter {
     ) {
         // A comment behind the key would hide its `:`, so it goes above the
         // entry, as one read there does. A key copied in from elsewhere has
-        // one: a value's own, or the one its introducer had (`key: # note`),
-        // which was written before the comment lines below that.
+        // one: a value's own, or the one its introducer had (`- # note`),
+        // which was written between the comment lines above that introducer
+        // and those below it.
         let key_comments = key.comments();
-        let behind_key = key_comments.inline.filter(|_| !key.inline_before_value);
-        let on_introducer = key_comments.inline.filter(|_| key.inline_before_value);
+        let (above, below): (Vec<_>, Vec<_>) = key_comments
+            .head
+            .iter()
+            .partition(|comment| !(key.inline_before_value && comment.below_introducer));
 
-        if let Some(comment) = on_introducer {
+        for comment in above {
+            self.emit_comment_line(&comment.text, indent);
+        }
+        if let Some(comment) = key_comments.inline {
             self.emit_comment_line(comment, indent);
         }
-        self.emit_head(key_comments, indent);
-        if let Some(comment) = behind_key {
-            self.emit_comment_line(comment, indent);
+        for comment in below {
+            self.emit_comment_line(&comment.text, indent);
         }
         self.emit_head(written_comments(value), indent);
         self.write_indent(indent);

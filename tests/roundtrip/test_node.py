@@ -3825,3 +3825,15 @@ def test_detached_copy_with_spaced_comment_lines(place, steps, expected):
     assert output.endswith(expected)
     assert reemit.data_of(output) == reemit.data_of(source)
     assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
+def test_comment_set_back_above_a_dash_has_its_blank_lines_again():
+    """Comments above a dash set back to the loaded ones keep their blank line, whatever changed below it."""
+    source = b"- 0\n# up1\n\n# up2\n- # n\n  # below\n  a: 1\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc.node[1]["a"].comment_before = "changed"
+    doc.node[1].comment_before = "tmp"
+    doc.node[1].comment_before = "up1\nup2"
+
+    assert reemit.emit_both_ways(doc) == source.replace(b"# below", b"# changed")

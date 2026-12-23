@@ -1081,22 +1081,37 @@ impl YamlNode {
     /// source holds there: an edit written in the source leaves them where they
     /// are. Lines set back to those loaded have all of them. Any others stand
     /// in the place of the loaded ones, above the blank lines below the last.
+    ///
+    /// The lines above an introducer and those below it are told apart: an
+    /// edit changes one side at a time, and the other keeps what it had.
     fn space_head_as_loaded(&mut self, loaded: &[HeadComment]) {
-        if same_head_lines(self.comments().head, loaded) {
-            self.set_head_comments(loaded.to_vec());
+        if self.comments().head.is_empty() {
             return;
         }
 
-        // With the lines below a dash gone, the last one left is above it, and
-        // has its own blank lines still.
-        let (Some(last), Some(last_loaded)) = (self.comments().head.last(), loaded.last()) else {
-            return;
-        };
-        if last.below_introducer != last_loaded.below_introducer {
-            return;
-        }
-        if let Some(last) = self.head_comments_mut().last_mut() {
-            last.blank_after = last_loaded.blank_after;
+        for below_introducer in [false, true] {
+            let loaded_side: Vec<&HeadComment> = loaded
+                .iter()
+                .filter(|comment| comment.below_introducer == below_introducer)
+                .collect();
+            let mut side: Vec<&mut HeadComment> = self
+                .head_comments_mut()
+                .iter_mut()
+                .filter(|comment| comment.below_introducer == below_introducer)
+                .collect();
+
+            let set_back = side.len() == loaded_side.len()
+                && side.iter().zip(&loaded_side).all(|(a, b)| a.text == b.text);
+            if set_back {
+                for (comment, loaded) in side.iter_mut().zip(&loaded_side) {
+                    comment.blank_after = loaded.blank_after;
+                }
+                continue;
+            }
+
+            if let (Some(last), Some(last_loaded)) = (side.last_mut(), loaded_side.last()) {
+                last.blank_after = last_loaded.blank_after;
+            }
         }
     }
 

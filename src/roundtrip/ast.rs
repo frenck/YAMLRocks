@@ -1588,6 +1588,13 @@ impl<'a> CommentsView<'a> {
             .map(|comment| &*comment.text)
     }
 
+    /// Whether this node starts on the lines below its introducer: one with a
+    /// comment of its own (`- # note`), or a bare dash with comment lines
+    /// between it and the node.
+    pub fn opens_below_introducer(self) -> bool {
+        self.inline_before_value || self.head_below_introducer().next().is_some()
+    }
+
     /// The comments written behind the header of this block scalar, where its
     /// introducer has the inline comment (see [`HeadComment::behind_header`]).
     /// Each comes with the number of blanks in front of its `#`.

@@ -1315,8 +1315,9 @@ fn only_introducer_before(intro: Intro, comment: &Comment, input: &str) -> bool 
         })
 }
 
-/// Whether `comment` is a standalone line below the dash of the item it
-/// belongs to (`-`, then `# note`, then the item).
+/// The line of the dash `comment` stands below as a standalone line, when
+/// that dash is the one of the item it belongs to (`-`, then `# note`, then
+/// the item).
 ///
 /// `previous_line` is the last line the walk has passed. A recorded dash from
 /// there on is this item's own: only a dash whose item starts further down is
@@ -1328,16 +1329,30 @@ fn below_own_dash(
     comment: &Comment,
     previous_line: Option<u32>,
     context: &CommentContext<'_>,
-) -> bool {
+) -> Option<u32> {
     let Intro::AfterDash(column) = intro else {
-        return false;
+        return None;
     };
     if context.dash_positions.is_empty() {
-        return false;
+        return None;
     }
 
     let first_line = previous_line.unwrap_or(0);
-    (first_line..comment.span.line).any(|line| context.dash_positions.contains(&(line, column)))
+    (first_line..comment.span.line).find(|&line| context.dash_positions.contains(&(line, column)))
+}
+
+/// Whether the line above `comment`, blank lines aside, holds a dash and
+/// nothing behind it. An anchor or a tag on that line would stand there.
+fn directly_below_bare_dash(comment: &Comment, input: &str) -> bool {
+    let above = input[..comment.span.offset].trim_end();
+    let Some(before_dash) = above.strip_suffix('-') else {
+        return false;
+    };
+
+    before_dash
+        .chars()
+        .next_back()
+        .is_none_or(char::is_whitespace)
 }
 
 /// Attach one comment written above `node`.
@@ -1376,12 +1391,36 @@ fn attach_comment_above(
 
     // A standalone line above the node. One reaching here *after* the
     // introducer's own comment was claimed was written below it, and so was
-    // one below a dash that has no comment of its own. The node then opens
-    // below its dash too, which is what the flag says with no inline comment.
-    if !node.inline_before_value && below_own_dash(intro, comment, previous_line, context) {
-        node.inline_before_value = true;
+    // one below a dash that has no comment of its own, with every line after
+    // it. The inline comment of such an item is still its value's.
+    let follows_one_below = node
+        .comments()
+        .head
+        .last()
+        .is_some_and(|previous| previous.below_introducer);
+    let dash_line = if follows_one_below {
+        None
+    } else {
+        below_own_dash(intro, comment, previous_line, context)
+    };
+    let first_below_dash = dash_line.is_some();
+    let below_introducer = node.inline_before_value || follows_one_below || first_below_dash;
+
+    // The entry starts at its dash when no comment stands above that, so the
+    // blank lines above the entry are the ones above the dash. Those between
+    // the dash and this comment are not kept, as below a commented dash.
+    if let (Some(dash_line), Some(previous_line)) = (dash_line, previous_line) {
+        if node.comments().head.is_empty() {
+            node.blank_before = blanks_between(context.blank_lines, previous_line, dash_line);
+        }
     }
-    let below_introducer = node.inline_before_value;
+
+    // An anchor or a tag written below these lines, with the value, stays
+    // there: on the dash line it would be the only thing to move.
+    let has_properties = node.anchor().is_some() || node.tag().is_some();
+    if first_below_dash && has_properties && directly_below_bare_dash(comment, context.input) {
+        node.set_properties_below_introducer(true);
+    }
     node.head_comments_mut().push(HeadComment {
         text: comment.text.as_str().into(),
         below_introducer,
@@ -4209,7 +4248,7 @@ seq 0:0@0..5:3@28 Block | start false directives [] bom false None
   seq 1:2@4..1:5@7 Block Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     "a" Plain 1:4@6..1:5@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
   "b" Plain 2:4@12..2:5@13 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 3, compact: false, raw: None, foot: [], modified: false }
-  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", below_introducer: true, behind_header: false, header_spaces: 0 }], inline: None, inline_spaces: 0, inline_before_value: true, value_pad: 0, compact: false, raw: None, foot: [], modified: false }
+  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", below_introducer: true, behind_header: false, header_spaces: 0 }], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false }
 emits "-\n- - a\n-   b\n-\n  # note\n  c\n""#,
             ),
             (

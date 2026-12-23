@@ -1587,6 +1587,44 @@ def test_replaced_item_keeps_its_comment_below_the_dash(value, expected):
     assert reemit.emit_both_ways(doc) == expected
 
 
+@pytest.mark.parametrize(
+    ("source", "comment"),
+    [
+        (b"-\n  # note\n  7 # tail\n- 2\n", "tail"),
+        (b"-\n  # note\n  [7] # tail\n- 2\n", "tail"),
+        (b"-\n  # note\n  | # header\n    x\n- 2\n", "header"),
+        (b"-\n  # note\n  &a 7 # tail\n", "tail"),
+        (b"-\n  # note\n  !t 7\n", None),
+    ],
+    ids=["scalar", "flow", "block scalar header", "anchor", "tag"],
+)
+def test_item_below_a_bare_dash_keeps_its_own_comment_and_properties(source, comment):
+    """An item below a bare dash keeps its trailing comment, anchor and tag on its own line."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert doc.node[0].comment_before == "note"
+    assert doc.node[0].comment == comment
+    assert reemit.emit_from_tree(doc) == source
+
+
+def test_blank_line_below_a_bare_dash_does_not_move_above_it():
+    """A blank line between a bare dash and its comment is dropped, and a rebuild is stable."""
+    doc = yamlrocks.loads(b"- 1\n\n-\n\n  # note\n  7\n", option=RT)
+
+    rebuilt = reemit.emit_from_tree(doc)
+    assert rebuilt == b"- 1\n\n-\n  # note\n  7\n"
+    assert reemit.emit_from_tree(yamlrocks.loads(rebuilt, option=RT)) == rebuilt
+
+
+def test_cleared_comment_below_a_bare_dash_closes_the_item_up():
+    """Clearing the comment below a bare dash writes the item on its dash line, as a reload reads it."""
+    doc = yamlrocks.loads(b"-\n  # note\n  7\n- 2\n", option=RT)
+    doc.node[0].comment_before = None
+
+    output = reemit.emit_both_ways(doc)
+    assert output == b"- 7\n- 2\n"
+
+
 def test_comment_below_a_bare_dash_reads_and_writes_in_place():
     """The item reads the comment below its bare dash, and a new text lands in the same place."""
     doc = yamlrocks.loads(b"-\n  # note\n  7\n- 2\n", option=RT)

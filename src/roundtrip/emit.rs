@@ -1287,7 +1287,11 @@ impl RoundTripEmitter {
         if !val.properties_below_introducer() {
             self.emit_anchor_tag_compact(val);
         }
-        self.emit_inline_comment(val.comments());
+        // Below a bare dash the inline comment is the value's own, behind it.
+        let comment_on_introducer = val.inline_before_value;
+        if comment_on_introducer {
+            self.emit_inline_comment(val.comments());
+        }
         self.buf.push(b'\n');
         // Only the comments written below the introducer: a sequence item's own
         // caller has already emitted the ones above its `-`, and a mapping value
@@ -1300,6 +1304,9 @@ impl RoundTripEmitter {
             self.emit_anchor_tag(val);
         }
         self.emit_inline_content(val, indent);
+        if !comment_on_introducer {
+            self.emit_inline_comment(val.comments());
+        }
         self.end_line();
     }
 
@@ -1374,7 +1381,7 @@ impl RoundTripEmitter {
         let mut on_this_line = Some(item);
         while let Some(node) = on_this_line {
             let comments = written_comments(node);
-            if comments.inline_before_value {
+            if comments.opens_below_introducer() {
                 for comment in comments.head_above_introducer() {
                     self.emit_comment_line(comment, indent);
                 }
@@ -1386,9 +1393,9 @@ impl RoundTripEmitter {
     }
 
     /// The counterpart: emit the head comments an item carries *below* its dash,
-    /// on the lines between a dash-line comment and the item's own content.
+    /// on the lines between that dash and the item's own content.
     fn emit_head_below_dash(&mut self, item: &YamlNode, indent: usize) {
-        if item.inline_before_value {
+        if item.comments().opens_below_introducer() {
             for comment in item.comments().head_below_introducer() {
                 self.emit_comment_line(comment, indent);
             }
@@ -1454,7 +1461,9 @@ impl RoundTripEmitter {
                     self.buf.push(b'\n');
                     self.emit_head_below_dash(item, indent + self.step());
                     self.emit_block_mapping(m, indent + self.step());
-                } else if item.comments().inline.is_some() || item.inline_before_value {
+                } else if item.comments().inline.is_some()
+                    || item.comments().opens_below_introducer()
+                {
                     // A comment closing the dash line (`- # note`) keeps the
                     // first key off it, so the mapping opens on the next line at
                     // the item indent instead of sharing the dash. The placement
@@ -1508,8 +1517,9 @@ impl RoundTripEmitter {
                 self.emit_foot(item.comments(), child);
             }
             // An item written below its `-`, with a comment left on the dash
-            // line; both keep their place (see the mapping-value arm).
-            _ if item.inline_before_value => {
+            // line or comment lines in between; all keep their place (see the
+            // mapping-value arm).
+            _ if item.comments().opens_below_introducer() => {
                 self.continuation_floor = indent + 1;
                 self.emit_value_below_introducer(item, child);
             }

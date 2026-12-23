@@ -2990,3 +2990,20 @@ def test_comment_set_on_a_block_mapping_key_is_written_above_it():
     output = reemit.emit_both_ways(doc)
     assert output == b"a: 1\n# note\n&k key: v\n"
     assert yamlrocks.loads(output, option=RT).anchors["k"][0].comment_before == "note"
+
+
+def test_long_copied_key_writes_its_header_comment_once():
+    """A restyled block scalar copied in as a key too long to be implicit keeps one copy of each comment."""
+    word = b"w" * 1100
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  | # header\n    "
+        + word
+        + b"\nbox: &m\n  ? *a\n  : value\ncopy: *m\n",
+        option=RT,
+    )
+    doc.node["base"].style = "double"
+    doc.node["copy"].detach()
+
+    output = reemit.emit_both_ways(doc)
+    copy = output[output.index(b"copy:") :]
+    assert copy == b'copy:\n  # intro\n  # header\n  ? "' + word + b'\\n"\n  : value\n'

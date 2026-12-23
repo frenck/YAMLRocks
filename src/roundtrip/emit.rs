@@ -2162,6 +2162,12 @@ impl RoundTripEmitter {
         for comment in below {
             self.emit_comment_line(&comment.text, indent);
         }
+
+        // Written as lines here, so not behind the header again, as in
+        // `emit_head`.
+        if comments.head.iter().any(|comment| comment.behind_header) {
+            self.header_comments_settled = Some(comments.identity());
+        }
     }
 
     /// One `key: value` entry of a flow collection that holds comments, on a

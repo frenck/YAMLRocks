@@ -1013,6 +1013,15 @@ impl RoundTripEmitter {
             self.emit_foot_left_behind(val, indent);
             return;
         }
+
+        // So was a directive: pulled up to its key, it would leave them behind.
+        if let Some(source) = val.source() {
+            if directive_has_comment_lines_above(val) {
+                let child = indent + self.step();
+                self.emit_directive_value(val, source, child, DirectiveHead::AllBelowKey);
+                return;
+            }
+        }
         self.emit_value_after_colon(val, indent);
     }
 
@@ -1176,7 +1185,7 @@ impl RoundTripEmitter {
     fn emit_value_after_colon_inner(&mut self, val: &YamlNode, indent: usize) {
         let child = indent + self.step();
         if let Some(source) = val.source() {
-            self.emit_directive_value(val, source, child);
+            self.emit_directive_value(val, source, child, DirectiveHead::MarkedBelow);
             return;
         }
         match &val.kind {
@@ -1280,16 +1289,32 @@ impl RoundTripEmitter {
     /// (`key: # note`) stays there, with the directive and any comments written
     /// between the two on the lines below at `indent`, as for any other value
     /// (see [`emit_value_below_introducer`](Self::emit_value_below_introducer)).
-    fn emit_directive_value(&mut self, node: &YamlNode, source: &IncludeSource, indent: usize) {
+    ///
+    ///
+    /// Comment lines below a bare introducer hold the directive below them as
+    /// well (`key:`, `# note`, `!include file`). `head` says which of its head
+    /// comments stand there.
+    fn emit_directive_value(
+        &mut self,
+        node: &YamlNode,
+        source: &IncludeSource,
+        indent: usize,
+        head: DirectiveHead,
+    ) {
         let comments = written_comments(node);
-        if comments.opens_below_introducer() {
-            // Below a bare dash the inline comment is the directive's own.
+        let lines_below: Vec<&str> = match head {
+            DirectiveHead::AllBelowKey => comments.head_below_key().collect(),
+            DirectiveHead::MarkedBelow => comments.head_below_introducer().collect(),
+        };
+
+        if comments.opens_below_introducer() || !lines_below.is_empty() {
+            // Below a bare key or dash the inline comment is the directive's own.
             let comment_on_introducer = comments.inline_before_value;
             if comment_on_introducer {
                 self.emit_inline_comment(comments);
             }
             self.end_introducer_line(node);
-            for comment in comments.head_below_introducer() {
+            for comment in lines_below {
                 self.emit_comment_line(comment, indent);
             }
             self.write_indent(indent);
@@ -1480,7 +1505,7 @@ impl RoundTripEmitter {
         let child = indent + STEP;
         self.buf.push(b'-');
         if let Some(source) = item.source() {
-            self.emit_directive_value(item, source, child);
+            self.emit_directive_value(item, source, child, DirectiveHead::MarkedBelow);
             return;
         }
         // A bare `-` (an empty entry) re-emits as a bare `-`: a loaded null
@@ -3119,6 +3144,28 @@ fn directive_modified(node: &YamlNode) -> bool {
     node.source()
         .and_then(|source| source.comments.as_deref())
         .is_some_and(|comments| comments.modified)
+}
+
+/// Which head comments of a directive stand between its introducer and the
+/// directive itself, see [`RoundTripEmitter::emit_directive_value`].
+#[derive(Clone, Copy)]
+enum DirectiveHead {
+    /// All of them: the value of an implicit key has no other place for one,
+    /// the lines above the key are the key's.
+    AllBelowKey,
+    /// The ones marked as below the introducer. The others stand above a dash
+    /// or above the `:` of an explicit key, where the caller wrote them.
+    MarkedBelow,
+}
+
+/// Whether the directive `val` was written below its implicit key with comment
+/// lines between the two (`key:`, `# note`, `!include file`), as
+/// [`has_comment_lines_above`] tells for any other value. One below a comment
+/// on the key's line has its lines marked, and needs no help.
+fn directive_has_comment_lines_above(val: &YamlNode) -> bool {
+    let comments = written_comments(val);
+
+    !comments.inline_before_value && comments.head_below_key().next().is_some()
 }
 
 /// Whether the mapping value `val` was written below its key with comment

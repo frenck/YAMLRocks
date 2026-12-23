@@ -3099,6 +3099,28 @@ COMMENTED_DIRECTIVES = {
         (1,),
     ),
     "secret below a bare dash": ("-\n  # below\n  !secret pw  # note\n- 1\n", (1,)),
+    "comment below a bare key": ("a:\n  # below\n  !include leaf.yaml\nb: 1\n", ("b",)),
+    "comment below a bare key and one behind": (
+        "a:\n  # below\n  # more\n  !include leaf.yaml  # note\nb: 1\n",
+        ("b",),
+    ),
+    "blank line and comment below a bare key": (
+        "a:\n\n  # below\n  !include leaf.yaml\nb: 1\n",
+        ("b",),
+    ),
+    "anchored directive below a comment": (
+        "a:\n  # below\n  &x !include leaf.yaml\nb: 1\n",
+        ("b",),
+    ),
+    "nested below a bare key": (
+        "top:\n  a:\n    # below\n    !include_dir_named d\n  b: 1\n",
+        ("top", "b"),
+    ),
+    "secret below a bare key": ("a:\n  # below\n  !secret pw  # note\nb: 1\n", ("b",)),
+    "env_var below a bare key": (
+        "a:\n  # below\n  !env_var YAMLROCKS_DIRECTIVE_COMMENT\nb: 1\n",
+        ("b",),
+    ),
 }
 
 

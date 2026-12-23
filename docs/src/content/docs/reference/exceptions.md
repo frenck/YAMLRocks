@@ -110,9 +110,10 @@ load got to that file. An error about a file _as a whole_, such as one that is
 missing, has none: `file` is the missing file, and the directive to fix is the
 last pair of the stack.
 
-An included file that is not valid UTF-8 raises a plain `YAMLRocksDecodeError`,
-the class it raises when you load it by itself. Its `line` and `column` are those
-of the first bad byte.
+Invalid UTF-8 raises a plain `YAMLRocksDecodeError`, in an included file and in
+one loaded by itself. Its `line` and `column` are those of the first bad byte. An
+included file has to be UTF-8. The main file can be UTF-16 or UTF-32 too, but
+text that is malformed in one of those is reported without a position.
 
 ```python
 import os

@@ -3,6 +3,7 @@
 //! `column` attributes (and `include_stack`/`schema_path` where relevant).
 
 use std::path::{Path, PathBuf};
+use std::string::FromUtf8Error;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::import_exception;
@@ -10,7 +11,7 @@ use pyo3::prelude::*;
 
 use crate::decode::{DecodeError, DecodeErrorKind};
 use crate::include::{IncludeError, IncludeErrorKind, ROOT_FILE_ID};
-use crate::scanner::{ScanError, Span};
+use crate::scanner::{invalid_utf8_error, ScanError, Span};
 use crate::schema::{MalformedSchema, SchemaError};
 
 import_exception!(yamlrocks.exceptions, YAMLRocksDecodeError);
@@ -162,6 +163,14 @@ pub fn encode_error(message: String) -> PyErr {
 /// A read-side failure with no specific category or source location.
 pub fn decode_message(message: impl Into<String>) -> PyErr {
     YAMLRocksDecodeError::new_err(message.into())
+}
+
+/// Input that is not valid UTF-8, located at its first bad byte.
+pub fn invalid_utf8(py: Python<'_>, e: &FromUtf8Error) -> PyErr {
+    // Finding the position reads everything before it, which touches no Python
+    // objects, so release the GIL around it as a load does around its parse.
+    let invalid = py.detach(|| invalid_utf8_error(e, ROOT_FILE_ID));
+    locate(py, decode_message(invalid.message), invalid.span, &[])
 }
 
 /// An `option` value that is no combination of `OPT_*` flags.

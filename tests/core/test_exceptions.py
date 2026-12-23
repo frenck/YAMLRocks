@@ -59,6 +59,18 @@ def test_malformed_encoding_is_a_yamlrocks_error(raw):
     assert isinstance(info.value, ValueError)
 
 
+@pytest.mark.parametrize("kind", [bytes, bytearray, memoryview])
+@pytest.mark.parametrize(
+    "read", [yamlrocks.loads, yamlrocks.loads_all, yamlrocks.upgrade]
+)
+def test_invalid_utf8_input_is_located(read, kind):
+    """Bytes that are not UTF-8 carry a position, however they are passed in."""
+    with pytest.raises(ex.YAMLRocksDecodeError) as info:
+        read(kind(b"a: 1\nb: \xff\n"))
+    assert (info.value.file, info.value.line, info.value.column) == (None, 2, 4)
+    assert str(info.value).endswith(" from index 8 at line 2, column 4")
+
+
 def test_duplicate_key_error(tmp_path):
     """A duplicate key under OPT_DUPLICATE_KEYS_ERROR is its own class."""
     with pytest.raises(ex.YAMLRocksDuplicateKeyError):
@@ -438,7 +450,11 @@ def test_invalid_utf8_names_the_included_file(directive, result, config, tmp_pat
     ids=["first byte", "behind a BOM", "wide characters", "CR and CRLF", "cut off"],
 )
 def test_invalid_utf8_is_located_in_characters(content, line, column, config, tmp_path):
-    """The position is the one an editor shows, not a count of bytes."""
+    """The position is the one an editor shows, in an included file and the main one."""
+    exc = config({"main.yaml": content})
+    assert type(exc) is ex.YAMLRocksDecodeError
+    assert _location(exc, tmp_path) == ("main.yaml", line, column, [])
+
     exc = config({"main.yaml": "k: !include i.yaml\n", "i.yaml": content}, option=INC)
     assert _location(exc, tmp_path) == ("i.yaml", line, column, [("main.yaml", 1)])
 

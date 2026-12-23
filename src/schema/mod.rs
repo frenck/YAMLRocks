@@ -1160,13 +1160,12 @@ fn check_array<'d>(
     // reference): `1` equals `1.0`, and objects compare order-independently, so
     // `[1, 1.0]` and `[{a: 1, b: 2}, {b: 2, a: 1}]` are flagged as duplicates. The
     // resolved values are dropped iteratively to keep a deep tree from
-    // overflowing the stack on teardown.
+    // overflowing the stack on teardown. An untrusted document decides how many
+    // items there are, so they are not compared pair by pair (see
+    // [`has_equal_values`]).
     if matches!(get(schema, "uniqueItems"), Some(Value::Bool(true))) {
         let resolved: Vec<Value> = items.iter().map(|item| resolve_deep(item, ctx)).collect();
-        let duplicate = resolved
-            .iter()
-            .enumerate()
-            .any(|(i, a)| resolved[i + 1..].iter().any(|b| value_eq(a, b)));
+        let duplicate = has_equal_values(&resolved);
         for value in resolved {
             crate::stack::drop_value_tree(value);
         }
@@ -1425,14 +1424,127 @@ fn value_eq(a: &Value, b: &Value) -> bool {
         // Objects are equal as sets of pairs: order does not matter, but every
         // pair on one side must have an equal pair on the other (sizes match, and
         // a loaded mapping has no duplicate keys, so this is true set equality).
-        (Value::Mapping(xs), Value::Mapping(ys)) => crate::stack::guard(|| {
-            xs.len() == ys.len()
-                && xs.iter().all(|(xk, xv)| {
-                    ys.iter()
-                        .any(|(yk, yv)| value_eq(xk, yk) && value_eq(xv, yv))
-                })
-        }),
+        (Value::Mapping(xs), Value::Mapping(ys)) => {
+            crate::stack::guard(|| xs.len() == ys.len() && has_every_pair(ys, xs))
+        }
         _ => a == b,
+    }
+}
+
+/// The fewest pairs for which [`has_every_pair`] hashes the keys. Below it,
+/// comparing them all is cheaper than hashing them.
+const HASHED_PAIRS: usize = 16;
+
+/// Whether the mapping `pairs` has a pair equal to each one of `wanted`, by
+/// [`value_eq`].
+///
+/// Two large mappings of a document can be written in any order, so each pair
+/// is found by the hash of its key instead of by going over all of the other
+/// mapping.
+fn has_every_pair(pairs: &[(Value, Value)], wanted: &[(Value, Value)]) -> bool {
+    let is_pair = |(key, value): &(Value, Value), (wanted_key, wanted_value): &(Value, Value)| {
+        value_eq(key, wanted_key) && value_eq(value, wanted_value)
+    };
+    if pairs.len() < HASHED_PAIRS {
+        return wanted
+            .iter()
+            .all(|wanted| pairs.iter().any(|pair| is_pair(pair, wanted)));
+    }
+
+    let hasher = ValueHasher::default();
+    let mut by_key: HashMap<u64, Vec<&(Value, Value)>, ahash::RandomState> = HashMap::default();
+    for pair in pairs {
+        by_key.entry(hasher.hash(&pair.0)).or_default().push(pair);
+    }
+
+    wanted.iter().all(|wanted| {
+        by_key
+            .get(&hasher.hash(&wanted.0))
+            .is_some_and(|same_hash| same_hash.iter().any(|pair| is_pair(pair, wanted)))
+    })
+}
+
+/// Whether two of `values` are equal, by [`value_eq`].
+///
+/// Only values with the same hash are compared, so this takes time in line
+/// with how much there is to look at, not with the number of pairs of values.
+fn has_equal_values(values: &[Value]) -> bool {
+    let hasher = ValueHasher::default();
+    let mut seen: HashMap<u64, Vec<&Value>, ahash::RandomState> = HashMap::default();
+    for value in values {
+        let same_hash = seen.entry(hasher.hash(value)).or_default();
+        if same_hash.iter().any(|earlier| value_eq(earlier, value)) {
+            return true;
+        }
+        same_hash.push(value);
+    }
+
+    false
+}
+
+/// Hashes values so that two that are equal by [`value_eq`] have the same
+/// hash. Seeded at random, so a document cannot be written to make its values
+/// collide.
+#[derive(Default)]
+struct ValueHasher {
+    state: ahash::RandomState,
+    /// How many NaNs were hashed. A NaN equals nothing, itself included, and
+    /// neither does anything that holds one. Each gets a hash of its own, or
+    /// a sequence of them would all be compared with each other for nothing.
+    nans: std::cell::Cell<u64>,
+}
+
+impl ValueHasher {
+    fn hash(&self, value: &Value) -> u64 {
+        match value.resolved() {
+            Value::Null => self.state.hash_one(0u8),
+            Value::Bool(flag) => self.state.hash_one((1u8, flag)),
+            // `1` equals `1.0`, so every number is hashed as the float it is.
+            Value::Int(number) => self.number(*number as f64),
+            Value::Float(number) => self.number(*number),
+            // A big integer equals an `i64` of its value, and another spelling
+            // of itself.
+            Value::BigInt(literal) => match crate::resolver::bigint::to_i64(literal) {
+                Some(number) => self.number(number as f64),
+                None => self
+                    .state
+                    .hash_one((3u8, crate::resolver::bigint::identity(literal))),
+            },
+            Value::String(text) => self.state.hash_one((4u8, text.as_ref())),
+            Value::Timestamp(timestamp) => self.state.hash_one((5u8, format!("{timestamp:?}"))),
+            // As deep as the document nests, so the stack grows on demand, as
+            // it does in `value_eq`.
+            Value::Sequence(items) => crate::stack::guard(|| {
+                items
+                    .iter()
+                    .fold(self.state.hash_one((6u8, items.len())), |hash, item| {
+                        self.state.hash_one((hash, self.hash(item)))
+                    })
+            }),
+            // Added up, as the pairs of two equal mappings can come in any order.
+            Value::Mapping(pairs) => crate::stack::guard(|| {
+                pairs.iter().fold(
+                    self.state.hash_one((7u8, pairs.len())),
+                    |hash, (key, value)| {
+                        hash.wrapping_add(self.state.hash_one((self.hash(key), self.hash(value))))
+                    },
+                )
+            }),
+            Value::Tagged(tag, tagged) => self.state.hash_one((8u8, tag, self.hash(tagged))),
+            // `resolved()` never gives a shared node.
+            Value::Shared(_) => self.state.hash_one(9u8),
+        }
+    }
+
+    /// The hash of a number. `0.0` equals `-0.0`.
+    fn number(&self, number: f64) -> u64 {
+        if number.is_nan() {
+            self.nans.set(self.nans.get() + 1);
+            return self.state.hash_one((10u8, self.nans.get()));
+        }
+
+        let number = if number == 0.0 { 0.0 } else { number };
+        self.state.hash_one((2u8, number.to_bits()))
     }
 }
 

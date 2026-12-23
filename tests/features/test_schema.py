@@ -678,6 +678,33 @@ def test_tuple_form_items_additional_items_false_forbids_extras():
         yamlrocks.loads(b"[1, 2]\n", schema=schema)
 
 
+@pytest.mark.parametrize("size", [3, 15, 16, 17, 200])
+def test_unique_items_compares_mappings_of_any_size_in_any_order(size):
+    """Two mappings with the same pairs are equal items however they are ordered."""
+    forward = ", ".join(f"k{index}: {index}" for index in range(size))
+    backward = ", ".join(f"k{index}: {index}.0" for index in reversed(range(size)))
+    other_value = backward.replace("k0: 0.0", "k0: 1")
+    other_key = backward.replace("k0: 0.0", "j0: 0")
+    schema = {"uniqueItems": True}
+
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="not unique"):
+        yamlrocks.loads(f"[{{{forward}}}, {{{backward}}}]", schema=schema)
+    for different in (other_value, other_key):
+        yamlrocks.loads(f"[{{{forward}}}, {{{different}}}]", schema=schema)
+
+
+def test_unique_items_finds_a_repeat_among_many_items():
+    """A repeat is found wherever it is in a long sequence, and only a repeat."""
+    items = [f"- item {index}\n" for index in range(3000)]
+    schema = {"uniqueItems": True}
+
+    yamlrocks.loads("".join(items), schema=schema)
+    for position in (0, 1500, 2999):
+        repeated = [*items, items[position]]
+        with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="not unique"):
+            yamlrocks.loads("".join(repeated), schema=schema)
+
+
 @pytest.mark.parametrize(
     ("doc", "schema", "valid"),
     [
@@ -689,6 +716,16 @@ def test_tuple_form_items_additional_items_false_forbids_extras():
         # order-independently, so these are duplicates.
         (b"[1, 1.0]", {"uniqueItems": True}, False),
         (b"[{a: 1, b: 2}, {b: 2, a: 1}]", {"uniqueItems": True}, False),
+        (b"[{a: 1, b: 2}, {b: 2, a: 3}]", {"uniqueItems": True}, True),
+        (b"[0, -0.0]", {"uniqueItems": True}, False),
+        (b"[.nan, .nan]", {"uniqueItems": True}, True),
+        (b"[[.nan], [.nan]]", {"uniqueItems": True}, True),
+        (b"[[1, 2], [1.0, 2.0]]", {"uniqueItems": True}, False),
+        (b"[[1, 2], [2, 1]]", {"uniqueItems": True}, True),
+        (b'[1, "1", true, null, [1], {1: 1}]', {"uniqueItems": True}, True),
+        (b"[18446744073709551616, 0x10000000000000000]", {"uniqueItems": True}, False),
+        (b"[18446744073709551616, 18446744073709551617]", {"uniqueItems": True}, True),
+        (b"[9007199254740993, 9007199254740992.0]", {"uniqueItems": True}, False),
         (b'[1, "x"]', {"type": "array", "contains": {"type": "string"}}, True),
         (b"[1, 2]", {"type": "array", "contains": {"type": "string"}}, False),
         (b"{a: 1, b: 2}", {"minProperties": 2, "maxProperties": 2}, True),

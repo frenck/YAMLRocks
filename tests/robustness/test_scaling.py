@@ -143,6 +143,32 @@ def block_sequence(count: int) -> bytes:
     return b"".join(b"- item number %d\n" % index for index in range(count))
 
 
+def nan_sequence(count: int) -> bytes:
+    """A long block sequence of NaNs, which all differ from each other."""
+    return b"- .nan\n" * count
+
+
+def number_sequence(count: int) -> bytes:
+    """A long block sequence of distinct integers and floats."""
+    return b"".join(b"- %d\n- %d.5\n" % (index, index) for index in range(count // 2))
+
+
+def nested_sequence(count: int) -> bytes:
+    """A long block sequence of small collections that all differ."""
+    return b"".join(
+        b"- {id: %d, tags: [a, %d]}\n" % (index, index) for index in range(count)
+    )
+
+
+def two_mappings_in_opposite_order(count: int) -> bytes:
+    """A sequence of two long mappings, the second with a last value of its own."""
+    first = b"".join(b"  k%d: %d\n" % (index, index) for index in range(count))
+    second = b"".join(
+        b"  k%d: %d\n" % (index, index) for index in reversed(range(1, count))
+    )
+    return b"-\n" + first + b"-\n" + second + b"  k0: other\n"
+
+
 def multi_line_plain_scalar(count: int) -> bytes:
     """One plain scalar folded over many lines."""
     return b"text: first\n" + b"".join(
@@ -595,6 +621,24 @@ LINEAR_CASES = [
         5000,
         id="round-trip-cursors-after-deletes",
     ),
+    pytest.param(
+        block_sequence, unique_items_validation, 5000, id="schema-unique-items"
+    ),
+    pytest.param(
+        nan_sequence, unique_items_validation, 5000, id="schema-unique-items-nan"
+    ),
+    pytest.param(
+        number_sequence, unique_items_validation, 5000, id="schema-unique-items-numbers"
+    ),
+    pytest.param(
+        nested_sequence, unique_items_validation, 2500, id="schema-unique-items-nested"
+    ),
+    pytest.param(
+        two_mappings_in_opposite_order,
+        unique_items_validation,
+        2500,
+        id="schema-unique-items-large-mappings",
+    ),
     pytest.param(records, annotated_load, 500, id="annotated-records"),
     pytest.param(merge_keys, annotated_load, 1000, id="annotated-merge-keys"),
     pytest.param(
@@ -652,20 +696,9 @@ def _known_quadratic(reason: str) -> pytest.MarkDecorator:
     return pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)
 
 
-# Quadratic work grows 64x here, so these sizes are kept small: the large run
-# stays around a tenth of a second.
-QUADRATIC_CASES = [
-    pytest.param(
-        block_sequence,
-        unique_items_validation,
-        250,
-        id="schema-unique-items",
-        marks=_known_quadratic(
-            "the uniqueItems check in check_array (src/schema/mod.rs) compares "
-            "every pair of items"
-        ),
-    ),
-]
+# Quadratic work grows 64x here, so sizes are kept small: the large run should
+# stay around a tenth of a second. None is known right now.
+QUADRATIC_CASES: list[Any] = []
 
 
 @pytest.mark.parametrize(("build", "operation", "size"), QUADRATIC_CASES)

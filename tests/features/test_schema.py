@@ -708,6 +708,25 @@ def test_unique_items_counts_a_pair_a_mapping_key_repeats(padding):
         yamlrocks.loads(f"- {twice_a}- {reordered}", schema=schema)
 
 
+def test_unique_items_finds_a_key_that_repeats_a_pair_in_a_large_mapping():
+    """A large mapping finds a key that is a mapping with a repeated pair by its pairs."""
+    others = "".join(f"  k{index}: {index}\n" for index in range(20))
+    twice_a = "{a: 1, a: 1, b: 2}"
+    schema = {"uniqueItems": True}
+
+    def items(first_key: str, second_key: str) -> str:
+        return (
+            f"-\n{others}  ? {first_key}\n  : x\n-\n  ? {second_key}\n  : x\n{others}"
+        )
+
+    for different in ("{a: 1, b: 2, b: 2}", "{a: 1, b: 2}", "{a: 1, a: 1, a: 1, b: 2}"):
+        yamlrocks.loads(items(twice_a, different), schema=schema)
+        yamlrocks.loads(items(different, twice_a), schema=schema)
+    for same in (twice_a, "{b: 2, a: 1, a: 1}", "{a: 1, b: 2, a: 1.0}"):
+        with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="not unique"):
+            yamlrocks.loads(items(twice_a, same), schema=schema)
+
+
 def test_unique_items_finds_a_repeat_among_many_items():
     """A repeat is found wherever it is in a long sequence, and only a repeat."""
     items = [f"- item {index}\n" for index in range(3000)]

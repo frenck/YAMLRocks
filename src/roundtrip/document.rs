@@ -2220,8 +2220,8 @@ impl YAMLRocksNode {
         let lines = split_comment_lines(text, "comment_before")?;
         let read: Vec<&str> = match scope {
             HeadScope::All => current.head.iter().map(|comment| &*comment.text).collect(),
-            HeadScope::AboveDash => current.head_above_introducer().collect(),
-            HeadScope::BelowDash => current.head_below_introducer().collect(),
+            HeadScope::AboveDash => comment_texts(current.head_above_introducer()).collect(),
+            HeadScope::BelowDash => comment_texts(current.head_below_introducer()).collect(),
         };
         if read == lines {
             return Ok(());
@@ -2245,12 +2245,25 @@ impl YAMLRocksNode {
             && !current.head.is_empty()
             && current.head.iter().all(|comment| comment.below_introducer);
         let below_introducer = scope == HeadScope::BelowDash || all_below_dash;
-        let written = lines.into_iter().map(|text| HeadComment {
-            text: text.into_boxed_str(),
-            below_introducer,
-            behind_header: false,
-            header_spaces: 0,
-        });
+        // The new lines go where the old ones were, so the blank lines below
+        // the last of those stay. The ones between them went with their lines.
+        let blank_below = match scope {
+            HeadScope::All => current.head.last(),
+            HeadScope::AboveDash => current.head_above_introducer().last(),
+            HeadScope::BelowDash => current.head_below_introducer().last(),
+        }
+        .map_or(0, |comment| comment.blank_after);
+        let last = lines.len().saturating_sub(1);
+        let written = lines
+            .into_iter()
+            .enumerate()
+            .map(|(position, text)| HeadComment {
+                text: text.into_boxed_str(),
+                below_introducer,
+                behind_header: false,
+                header_spaces: 0,
+                blank_after: if position == last { blank_below } else { 0 },
+            });
         // Source order: everything above the dash, then everything below it.
         let head: Vec<HeadComment> = if scope == HeadScope::BelowDash {
             kept.into_iter().chain(written).collect()
@@ -3028,16 +3041,21 @@ pub(crate) fn head_comment_text(comments: CommentsView<'_>, scope: HeadScope) ->
             .iter()
             .map(|comment| comment.text.to_string())
             .collect(),
-        HeadScope::AboveDash => comments
-            .head_above_introducer()
+        HeadScope::AboveDash => comment_texts(comments.head_above_introducer())
             .map(str::to_owned)
             .collect(),
-        HeadScope::BelowDash => comments
-            .head_below_introducer()
+        HeadScope::BelowDash => comment_texts(comments.head_below_introducer())
             .map(str::to_owned)
             .collect(),
     };
     join_comment_lines(&lines)
+}
+
+/// The text of each of `comments`, without the `#`.
+fn comment_texts<'a>(
+    comments: impl Iterator<Item = &'a HeadComment>,
+) -> impl Iterator<Item = &'a str> {
+    comments.map(|comment| &*comment.text)
 }
 
 /// Join stored comment lines (text without `#`) for return to Python.
@@ -5532,6 +5550,25 @@ pub(super) fn set_blank_above_first_entry(node: &mut YamlNode, blank_lines: u32)
     }
 }
 
+/// Whether the anchor or tag of `node` stands on a line below its introducer,
+/// between the comment lines there and the value.
+fn has_properties_below_introducer(node: &YamlNode) -> bool {
+    node.properties_below_introducer() && (node.anchor().is_some() || node.tag().is_some())
+}
+
+/// Leave `blank_lines` below the last head comment of `node`, which are there
+/// for its first entry while it is a block collection (see
+/// [`HeadComment::blank_after`]). Nothing changes without a comment or blank
+/// lines.
+fn set_blank_below_head(node: &mut YamlNode, blank_lines: u32) {
+    if blank_lines == 0 {
+        return;
+    }
+    if let Some(last) = node.head_comments_mut().last_mut() {
+        last.blank_after = blank_lines;
+    }
+}
+
 /// Change the comments that hold `node`'s place in the file being edited:
 /// its blank lines and the comments around it. For a value an include
 /// directive resolved to, those are the directive's; its own belong to the
@@ -6021,15 +6058,16 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     new_val.set_properties_below_introducer(properties_below);
     new_val.set_blank_below_introducer(blank_below);
 
-    // One block collection for another: the blank lines between the comments
-    // or properties and the first entry stay as well. The entries of an
-    // include directive's value are in another file, with their blank lines.
-    if target.source().is_none()
-        && target.is_filled_block_collection()
-        && new_val.is_filled_block_collection()
-    {
+    // The blank lines between the comments or properties and the first entry
+    // of a block collection stay as well. The entries of an include
+    // directive's value are in another file, with their blank lines.
+    if target.source().is_none() && target.is_filled_block_collection() {
         let blank_lines = blank_above_first_entry(target).unwrap_or(0);
-        set_blank_above_first_entry(&mut new_val, blank_lines);
+        if new_val.is_filled_block_collection() {
+            set_blank_above_first_entry(&mut new_val, blank_lines);
+        } else if !(properties_below && has_properties) {
+            set_blank_below_head(&mut new_val, blank_lines);
+        }
     }
 
     // Its anchor is the directive's, so it is the position's too: an alias in
@@ -6415,6 +6453,7 @@ fn remove_entries(
         document_has_aliases(std::slice::from_ref(document_root)).then(|| document_root.clone());
     let node = descend_mut(document_root, inner).ok_or_else(stale)?;
     let leading_blank_lines = blank_above_first_entry(node);
+    let was_block = node.is_filled_block_collection();
     let removes_first = match &removal {
         Removal::Pairs(positions) => positions.first() == Some(&0),
         Removal::Item(index) => *index == 0,
@@ -6468,6 +6507,13 @@ fn remove_entries(
     if removes_first {
         if let Some(blank_lines) = leading_blank_lines {
             set_blank_above_first_entry(node, blank_lines);
+
+            // Without an entry left, they stay below the comment lines that
+            // stood above the first one.
+            let emptied = was_block && !node.is_filled_block_collection();
+            if emptied && node.source().is_none() && !has_properties_below_introducer(node) {
+                set_blank_below_head(node, blank_lines);
+            }
         }
     }
 

@@ -1041,6 +1041,9 @@ impl YamlNode {
             SourcePlace::Replacing(text) => (text, None),
             other => return Some(other),
         };
+        if let Some(loaded) = &loaded_comments {
+            self.space_head_as_loaded(&loaded.head);
+        }
 
         // The upgrade leaves out the style of a text it changed, which then
         // never reads as loaded again.
@@ -1072,6 +1075,44 @@ impl YamlNode {
             // anchor and tag, is written over the one it was loaded with.
             _ => SourcePlace::Replacing(text),
         })
+    }
+
+    /// Take the blank lines below the head comments from `loaded`, the ones the
+    /// source holds there: an edit written in the source leaves them where they
+    /// are. Lines set back to those loaded have all of them. Any others stand
+    /// in the place of the loaded ones, above the blank lines below the last.
+    ///
+    /// The lines above an introducer and those below it are told apart: an
+    /// edit changes one side at a time, and the other keeps what it had.
+    fn space_head_as_loaded(&mut self, loaded: &[HeadComment]) {
+        if self.comments().head.is_empty() {
+            return;
+        }
+
+        for below_introducer in [false, true] {
+            let loaded_side: Vec<&HeadComment> = loaded
+                .iter()
+                .filter(|comment| comment.below_introducer == below_introducer)
+                .collect();
+            let mut side: Vec<&mut HeadComment> = self
+                .head_comments_mut()
+                .iter_mut()
+                .filter(|comment| comment.below_introducer == below_introducer)
+                .collect();
+
+            let set_back = side.len() == loaded_side.len()
+                && side.iter().zip(&loaded_side).all(|(a, b)| a.text == b.text);
+            if set_back {
+                for (comment, loaded) in side.iter_mut().zip(&loaded_side) {
+                    comment.blank_after = loaded.blank_after;
+                }
+                continue;
+            }
+
+            if let (Some(last), Some(last_loaded)) = (side.last_mut(), loaded_side.last()) {
+                last.blank_after = last_loaded.blank_after;
+            }
+        }
     }
 
     /// The source text a value taking the place of this one is written over.
@@ -1451,9 +1492,8 @@ pub struct Comments {
 #[derive(Debug, Clone)]
 pub struct HeadComment {
     /// The comment text, without the leading `#`. A `Box<str>` rather than a
-    /// `String`: the text never grows after attachment, and dropping the unused
-    /// capacity keeps this the same size the plain `String` was, so recording
-    /// the side costs nothing.
+    /// `String`: the text never grows after attachment, so there is no spare
+    /// capacity to record.
     pub text: Box<str>,
     /// Whether it was written *below* the comment on the node's introducer,
     /// rather than above the introducer itself. Always `false` for a node whose
@@ -1465,6 +1505,19 @@ pub struct HeadComment {
     pub behind_header: bool,
     /// For a comment behind a header, the number of blanks in front of its `#`.
     pub header_spaces: u32,
+    /// Number of blank source lines right below this line, above whatever the
+    /// node has next: another comment line, its introducer, its anchor and
+    /// tag, or the node itself. Kept per line, so the counts on both sides of a
+    /// dash stay apart, and one goes when its line does.
+    ///
+    /// The blank lines above the first line are counted elsewhere: in
+    /// [`Comments::blank_before`], or below an introducer in
+    /// [`YamlNode::blank_below_introducer`]. Below an introducer, the ones
+    /// right above the first entry of a block collection are that entry's
+    /// `blank_before`, so this is `0` there.
+    ///
+    /// Not written inside a flow collection, whose blank lines are not kept.
+    pub blank_after: u32,
 }
 
 impl HeadComment {
@@ -1476,6 +1529,7 @@ impl HeadComment {
             below_introducer: false,
             behind_header: false,
             header_spaces: 0,
+            blank_after: 0,
         }
     }
 
@@ -1487,6 +1541,7 @@ impl HeadComment {
             below_introducer: true,
             behind_header: false,
             header_spaces: 0,
+            blank_after: 0,
         }
     }
 }
@@ -1521,6 +1576,15 @@ impl FootComment {
             in_brackets: true,
         }
     }
+}
+
+/// Whether `a` and `b` hold the same comment lines, on the same side of an
+/// introducer. The blank lines around them do not count.
+pub(super) fn same_head_lines(a: &[HeadComment], b: &[HeadComment]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.text == b.text && a.below_introducer == b.below_introducer)
 }
 
 impl Comments {
@@ -1646,41 +1710,30 @@ impl<'a> CommentsView<'a> {
     /// Whether these comments are written as `other` are: the same lines
     /// above the node, the same comment behind it, and the same below it.
     pub fn written_alike(self, other: CommentsView<'_>) -> bool {
-        let same_head = self.head.len() == other.head.len()
-            && self
-                .head
-                .iter()
-                .zip(other.head)
-                .all(|(a, b)| a.text == b.text && a.below_introducer == b.below_introducer);
-        same_head && self.inline == other.inline && self.foot == other.foot
+        same_head_lines(self.head, other.head)
+            && self.inline == other.inline
+            && self.foot == other.foot
     }
 
     /// The head comments written above this node's introducer (a sequence `-`).
     /// Everything, for a node whose introducer carries no comment of its own.
-    pub fn head_above_introducer(self) -> impl Iterator<Item = &'a str> {
-        self.head
-            .iter()
-            .filter(|comment| !comment.below_introducer)
-            .map(|comment| &*comment.text)
+    pub fn head_above_introducer(self) -> impl Iterator<Item = &'a HeadComment> {
+        self.head.iter().filter(|comment| !comment.below_introducer)
     }
 
     /// The head comments written below that introducer, between its own comment
     /// and the node's first line.
-    pub fn head_below_introducer(self) -> impl Iterator<Item = &'a str> {
+    pub fn head_below_introducer(self) -> impl Iterator<Item = &'a HeadComment> {
         self.head
             .iter()
             .filter(|comment| comment.below_introducer && !comment.behind_header)
-            .map(|comment| &*comment.text)
     }
 
     /// The comment lines between a key and a value written below it (`key:`,
     /// `# note`, `value`). A key has no line above it for a value's comment,
     /// so every line counts, also one a copied sequence item had below its dash.
-    pub fn head_below_key(self) -> impl Iterator<Item = &'a str> {
-        self.head
-            .iter()
-            .filter(|comment| !comment.behind_header)
-            .map(|comment| &*comment.text)
+    pub fn head_below_key(self) -> impl Iterator<Item = &'a HeadComment> {
+        self.head.iter().filter(|comment| !comment.behind_header)
     }
 
     /// Whether this node starts on the lines below its introducer: one with a
@@ -2385,11 +2438,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            comments.view().head_above_introducer().collect::<Vec<_>>(),
+            comments
+                .view()
+                .head_above_introducer()
+                .map(|comment| &*comment.text)
+                .collect::<Vec<_>>(),
             ["above"]
         );
         assert_eq!(
-            comments.view().head_below_introducer().collect::<Vec<_>>(),
+            comments
+                .view()
+                .head_below_introducer()
+                .map(|comment| &*comment.text)
+                .collect::<Vec<_>>(),
             ["below", "further"]
         );
     }

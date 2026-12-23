@@ -3132,6 +3132,26 @@ COMMENTED_DIRECTIVES = {
         (1,),
     ),
     "secret directly below a bare key": ("a:\n  !secret pw  # note\nb: 1\n", ("b",)),
+    "blank lines around the comments above the key": (
+        "# above\n\n# more\n\na: !include leaf.yaml  # note\nb: 1\n",
+        ("b",),
+    ),
+    "blank lines around the comments above the item": (
+        "- 0\n\n# above\n\n# more\n\n- !include leaf.yaml\n- 1\n",
+        (2,),
+    ),
+    "blank lines around the comments below a bare key": (
+        "a:\n  # below\n\n  # more\n\n  !include leaf.yaml\nb: 1\n",
+        ("b",),
+    ),
+    "blank lines around the comments below a commented key": (
+        "a: # note\n  # below\n\n  # more\n\n  &x !secret pw\nb: 1\n",
+        ("b",),
+    ),
+    "blank lines around the comments at a bare dash": (
+        "- 0\n# above\n\n-\n  # below\n\n  !include leaf.yaml\n- 1\n",
+        (2,),
+    ),
 }
 
 
@@ -3164,8 +3184,25 @@ def test_a_directive_keeps_its_own_comment_on_an_edit(tmp_path, monkeypatch, sha
         ("a:\n  &x !include leaf.yaml\nb: 1\n", 7, b"a:\n  &x 7\nb: 1\n"),
         ("a:\n  !include leaf.yaml\nb: 1\n", {"n": 1}, b"a:\n  n: 1\nb: 1\n"),
         ("a: !include\n  leaf.yaml\nb: 1\n", 7, b"a: 7\nb: 1\n"),
+        (
+            "a:\n  # c\n\n  !include leaf.yaml\nb: 1\n",
+            7,
+            b"a:\n  # c\n\n  7\nb: 1\n",
+        ),
+        (
+            "a:\n  # c\n\n  !include leaf.yaml\nb: 1\n",
+            {"n": 1},
+            b"a:\n  # c\n\n  n: 1\nb: 1\n",
+        ),
     ],
-    ids=["scalar", "anchored", "mapping", "tag on the line of the key"],
+    ids=[
+        "scalar",
+        "anchored",
+        "mapping",
+        "tag on the line of the key",
+        "scalar below a comment and a blank line",
+        "mapping below a comment and a blank line",
+    ],
 )
 def test_a_value_for_a_directive_takes_its_line(tmp_path, root, value, expected):
     """A value that replaces a directive starts on the line that one was written on."""

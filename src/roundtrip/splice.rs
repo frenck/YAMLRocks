@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::ast::{
-    Comments, CommentsView, FootComment, HeadComment, NodeStyle, NodeTag, RemovedEntry,
-    ReplacedText, SourcePlace, YamlNode, YamlNodeKind,
+    same_head_lines, Comments, CommentsView, FootComment, HeadComment, NodeStyle, NodeTag,
+    RemovedEntry, ReplacedText, SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::document::set_blank_above_first_entry;
 use super::emit::{self, local_modified, place_modified};
@@ -1464,7 +1464,7 @@ impl Splicer<'_> {
         in_flow: bool,
     ) -> Option<()> {
         let comments = node.comments();
-        let head_changed = !same_head(comments.head, &loaded.head);
+        let head_changed = !same_head_lines(comments.head, &loaded.head);
         let inline_changed = comments.inline != loaded.inline.as_deref();
         let foot_changed = comments.foot != loaded.foot;
 
@@ -3565,15 +3565,6 @@ fn only_blank_and_comment_lines(text: &str) -> bool {
 /// Whether `place` is that of a document.
 fn place_is_root(place: Place<'_>) -> bool {
     matches!(place, Place::Root)
-}
-
-/// Whether `a` and `b` hold the same comment lines, on the same side of an
-/// introducer.
-fn same_head(a: &[HeadComment], b: &[HeadComment]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(a, b)| a.text == b.text && a.below_introducer == b.below_introducer)
 }
 
 /// The lines right above `line_start` that hold only a comment, each with

@@ -1431,6 +1431,22 @@ fn passed_line(
     }
 }
 
+/// Count the blank lines right below `comment`, a line above a node that
+/// starts on `line`. `passed_line` is what the function of that name gives for
+/// the node: the blank lines below that are its first entry's, so they do not
+/// count here.
+fn blank_lines_after(
+    comment: &Comment,
+    line: u32,
+    passed_line: u32,
+    context: &CommentContext<'_>,
+) -> u32 {
+    if comment.span.line == passed_line {
+        return 0;
+    }
+    blank_run_below(context.blank_lines, comment.span.line, line)
+}
+
 /// Whether the line above `comment`, blank lines aside, holds a dash and
 /// nothing behind it. An anchor or a tag on that line would stand there.
 fn directly_below_bare_dash(comment: &Comment, input: &str) -> bool {
@@ -1465,9 +1481,13 @@ fn open_their_line(properties_start: usize, input: &str) -> bool {
 /// `comment_before`. Every other comment above the node is a standalone line and
 /// becomes a head comment, so the two can interleave: a section comment above a
 /// `-`, the dash's own comment, then more lines below it.
+///
+/// `blank_after` is the number of blank lines below the comment, which only a
+/// standalone line keeps (see [`blank_lines_after`]).
 fn attach_comment_above(
     node: &mut YamlNode,
     comment: &Comment,
+    blank_after: u32,
     intro: Intro,
     previous_line: Option<u32>,
     context: &CommentContext<'_>,
@@ -1523,6 +1543,7 @@ fn attach_comment_above(
         below_introducer,
         behind_header: false,
         header_spaces: 0,
+        blank_after,
     });
 }
 
@@ -1564,6 +1585,7 @@ fn visit_for_comments_inner(
     let style = node.style;
 
     let introducer_line = record_blank_lines(node, line, intro, context, state);
+    let content_line = passed_line(node, line, introducer_line, context);
 
     // The comments above this node's own line: the one written on the line that
     // introduced it trails this entry, the rest are standalone lines above it.
@@ -1571,11 +1593,12 @@ fn visit_for_comments_inner(
         if comment.span.line >= line {
             break;
         }
-        attach_comment_above(node, comment, intro, state.prev_line, context);
+        let blank_after = blank_lines_after(comment, line, content_line, context);
+        attach_comment_above(node, comment, blank_after, intro, state.prev_line, context);
         state.bump(comment.span.line);
         state.cursor += 1;
     }
-    state.bump(passed_line(node, line, introducer_line, context));
+    state.bump(content_line);
 
     // Recurse into children in document order.
     match &mut node.kind {
@@ -1668,6 +1691,7 @@ fn visit_for_comments_inner(
                 below_introducer: true,
                 behind_header: true,
                 header_spaces: spaces,
+                blank_after: 0,
             });
         }
     }
@@ -1705,6 +1729,7 @@ fn visit_for_comments_inner(
                             below_introducer: introduced,
                             behind_header: false,
                             header_spaces: 0,
+                            blank_after: 0,
                         });
                     } else {
                         node.set_inline_spaces(blanks_before(comment, context.input));
@@ -3578,7 +3603,10 @@ mod tests {
         assert!(comments.inline_before_value);
 
         assert_eq!(
-            comments.head_below_introducer().collect::<Vec<_>>(),
+            comments
+                .head_below_introducer()
+                .map(|comment| &*comment.text)
+                .collect::<Vec<_>>(),
             ["line"]
         );
         assert_eq!(
@@ -4356,7 +4384,7 @@ seq 0:0@0..5:3@28 Block | start false directives [] bom false None
   seq 1:2@4..1:5@7 Block Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     "a" Plain 1:4@6..1:5@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
   "b" Plain 2:4@12..2:5@13 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 3, compact: false, raw: None, foot: [], modified: false }
-  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", below_introducer: true, behind_header: false, header_spaces: 0 }], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false }
+  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", below_introducer: true, behind_header: false, header_spaces: 0, blank_after: 0 }], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false }
 emits "-\n- - a\n-   b\n-\n  # note\n  c\n""#,
             ),
             (

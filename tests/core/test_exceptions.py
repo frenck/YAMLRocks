@@ -168,7 +168,7 @@ def config(tmp_path):
         for name, text in files.items():
             path = tmp_path / name
             path.parent.mkdir(exist_ok=True)
-            path.write_text(text)
+            path.write_bytes(text if isinstance(text, bytes) else text.encode())
         with pytest.raises(yamlrocks.YAMLRocksDecodeError) as info:
             yamlrocks.load(str(tmp_path / "main.yaml"), **options)
         return info.value
@@ -413,14 +413,45 @@ def test_a_too_deep_include_is_located_where_it_is_written(config, tmp_path):
     assert _location(exc, tmp_path) == ("f49.yaml", 2, 13, stack)
 
 
+@each_result
+@each_include
+def test_invalid_utf8_names_the_included_file(directive, result, config, tmp_path):
+    """An included file that is not UTF-8 is there, so it is not reported missing."""
+    exc = config(
+        {"main.yaml": f"a: 1\nk: {directive}\n", "d/inc.yaml": b"a: 1\nb: \xff\n"},
+        option=INC | result,
+    )
+    assert type(exc) is ex.YAMLRocksDecodeError
+    assert exc.message.startswith("invalid UTF-8: ")
+    assert _location(exc, tmp_path) == ("d/inc.yaml", 2, 4, [("main.yaml", 2)])
+
+
+@pytest.mark.parametrize(
+    ("content", "line", "column"),
+    [
+        (b"\xff", 1, 1),
+        (b"\xef\xbb\xbfa: \xff", 1, 4),
+        ("é: ☃".encode() + b"\xff", 1, 5),
+        (b"a: 1\r\nb: 2\rc: \xff", 3, 4),
+        (b"a: 1\nb: \xe2\x98", 2, 4),
+    ],
+    ids=["first byte", "behind a BOM", "wide characters", "CR and CRLF", "cut off"],
+)
+def test_invalid_utf8_is_located_in_characters(content, line, column, config, tmp_path):
+    """The position is the one an editor shows, not a count of bytes."""
+    exc = config({"main.yaml": "k: !include i.yaml\n", "i.yaml": content}, option=INC)
+    assert _location(exc, tmp_path) == ("i.yaml", line, column, [("main.yaml", 1)])
+
+
 @pytest.mark.parametrize(
     ("secrets", "line", "column"),
     [
+        (b"a: 1\ns: \xff\n", 2, 4),
         ("a: 1\ns: 'x\n", 2, 4),
         ("# c\n- 1\n", 2, 1),
         ("s: 1\nt: [1, !secret s]\n", 2, 16),
     ],
-    ids=["malformed", "a list", "nested secret"],
+    ids=["invalid UTF-8", "malformed", "a list", "nested secret"],
 )
 def test_a_broken_secrets_file_is_located(secrets, line, column, config, tmp_path):
     """An error in a secrets.yaml carries that file and the line in it."""
@@ -428,6 +459,7 @@ def test_a_broken_secrets_file_is_located(secrets, line, column, config, tmp_pat
         {"main.yaml": "x: 1\nk: !secret s\n", "secrets.yaml": secrets},
         option=yamlrocks.OPT_SECRETS,
     )
+    assert type(exc) is ex.YAMLRocksIncludeError
     assert _location(exc, tmp_path) == ("secrets.yaml", line, column, [])
 
 

@@ -1,3 +1,5 @@
+use std::string::FromUtf8Error;
+
 use super::char_traits::{
     is_blank_byte, is_whitespace_or_break_byte, PLAIN_LINE_STOP_BLOCK, PLAIN_LINE_STOP_FLOW,
     PLAIN_STOP_BLOCK, PLAIN_STOP_FLOW,
@@ -75,6 +77,53 @@ pub(crate) fn first_non_printable(text: &str) -> Option<char> {
     text[offset..].chars().next()
 }
 
+/// The error for the bytes of file `file_id` that are not UTF-8, at the first
+/// byte that is not. The scanner takes text only, so this comes before it.
+pub(crate) fn invalid_utf8_error(error: &FromUtf8Error, file_id: u32) -> ScanError {
+    let reason = error.utf8_error();
+    let valid = &error.as_bytes()[..reason.valid_up_to()];
+    // Valid up to there by definition, so nothing is replaced.
+    let text = String::from_utf8_lossy(valid);
+
+    ScanError::new(
+        format!("invalid UTF-8: {reason}"),
+        span_after(&text, file_id),
+    )
+}
+
+/// The position right behind `text`, which is the start of file `file_id`. A
+/// byte order mark takes no column, as it takes none in a [`Reader`].
+fn span_after(text: &str, file_id: u32) -> Span {
+    let mut line = 0u32;
+    let mut column = 0u32;
+    let mut prev_cr = false;
+
+    for ch in text.strip_prefix('\u{feff}').unwrap_or(text).chars() {
+        match ch {
+            '\n' => {
+                // A `\n` right after a `\r` is the tail of one CRLF break,
+                // already counted, so do not count it twice.
+                if !prev_cr {
+                    line += 1;
+                    column = 0;
+                }
+                prev_cr = false;
+            }
+            '\r' => {
+                line += 1;
+                column = 0;
+                prev_cr = true;
+            }
+            _ => {
+                column += 1;
+                prev_cr = false;
+            }
+        }
+    }
+
+    Span::new(file_id, line, column, text.len())
+}
+
 impl<'input> Reader<'input> {
     /// Create a reader over `input`, with `file_id` 0 (the single-source case).
     pub fn new(input: &'input str) -> Self {
@@ -147,36 +196,10 @@ impl<'input> Reader<'input> {
     /// character and computing its line/column from the preceding text. Only
     /// runs on the rejection path, so the extra scan here is off the hot path.
     fn non_printable_error(&self, offset: usize) -> ScanError {
-        let start = if self.had_bom { BOM_LEN } else { 0 };
-        let mut line = 0u32;
-        let mut column = 0u32;
-        let mut prev_cr = false;
-        for ch in self.input[start..offset].chars() {
-            match ch {
-                '\n' => {
-                    // A `\n` right after a `\r` is the tail of one CRLF break,
-                    // already counted, so do not count it twice.
-                    if !prev_cr {
-                        line += 1;
-                        column = 0;
-                    }
-                    prev_cr = false;
-                }
-                '\r' => {
-                    line += 1;
-                    column = 0;
-                    prev_cr = true;
-                }
-                _ => {
-                    column += 1;
-                    prev_cr = false;
-                }
-            }
-        }
         let ch = self.input[offset..].chars().next().unwrap_or('\u{0}');
         ScanError::new(
             format!("disallowed control character U+{:04X}", ch as u32),
-            Span::new(self.file_id, line, column, offset),
+            span_after(&self.input[..offset], self.file_id),
         )
     }
 

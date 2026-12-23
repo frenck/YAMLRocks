@@ -14,7 +14,7 @@ use crate::limits::MAX_ALIAS_NODES;
 use crate::roundtrip::anchors::{expand_aliases, AnchorIndex};
 use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
 use crate::roundtrip::composer::compose_with_file_id;
-use crate::scanner::Span;
+use crate::scanner::{invalid_utf8_error, Span};
 
 use super::{
     directive_comments, directive_tag, read_inside, scalar_text, target_style, IncludeError,
@@ -138,6 +138,15 @@ impl IncludeResolver {
                 Err(ReadError::Outside) => return Err(secrets_outside_the_base(path)),
                 Err(ReadError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(ReadError::Io(error)) => return Err(secrets_unreadable(path, &error)),
+                Err(ReadError::NotUtf8(error)) => {
+                    let file_id = self.register_file(path.to_path_buf(), None);
+                    let invalid = invalid_utf8_error(&error, file_id);
+                    return Err(invalid_secrets(
+                        path,
+                        format!("invalid secrets.yaml: {}", invalid.message),
+                        invalid.span,
+                    ));
+                }
             };
             if let Some(content) = content {
                 let file_id = self.register_file(path.to_path_buf(), Some(content.clone()));

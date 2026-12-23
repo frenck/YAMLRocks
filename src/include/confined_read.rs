@@ -12,6 +12,7 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+use std::string::FromUtf8Error;
 
 use super::real_path::real_path_of;
 
@@ -28,6 +29,8 @@ pub(super) enum ReadError {
     Outside,
     /// It could not be opened, located or read.
     Io(io::Error),
+    /// It was read, and what it holds is not UTF-8.
+    NotUtf8(FromUtf8Error),
 }
 
 impl From<io::Error> for ReadError {
@@ -41,9 +44,11 @@ impl From<io::Error> for ReadError {
 pub(super) fn read_inside(path: &Path, base: &Path) -> Result<String, ReadError> {
     let mut file = open_inside(path, base)?;
 
-    let mut content = String::new();
-    file.read_to_string(&mut content)?;
-    Ok(content)
+    // Read as bytes first: reading straight into a `String` reports content
+    // that is not UTF-8 as a file that could not be read.
+    let mut content = Vec::new();
+    file.read_to_end(&mut content)?;
+    String::from_utf8(content).map_err(ReadError::NotUtf8)
 }
 
 /// Open the file at `path` when that turns out to be a file inside `base`, and

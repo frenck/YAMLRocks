@@ -12,7 +12,7 @@ use crate::roundtrip::ast::{
 };
 use crate::roundtrip::composer::compose_with_file_id;
 use crate::roundtrip::emit::{UnstorableEdit, WrittenFile};
-use crate::scanner::{ScalarStyle, Span};
+use crate::scanner::{invalid_utf8_error, ScalarStyle, ScanError, Span};
 
 // `!env_var` and `!secret` are two distinct, independently gated tag features;
 // each lives in its own module with its own resolver. Both extend
@@ -42,6 +42,7 @@ pub fn read_when_inside(path: &Path, base: &Path) -> io::Result<Option<String>> 
         Ok(content) => Ok(Some(content)),
         Err(ReadError::Outside) => Ok(None),
         Err(ReadError::Io(error)) => Err(error),
+        Err(ReadError::NotUtf8(error)) => Err(io::Error::new(io::ErrorKind::InvalidData, error)),
     }
 }
 
@@ -1153,6 +1154,23 @@ impl IncludeResolver {
         }
     }
 
+    /// The error for what is wrong in `path`, the file the directive at
+    /// `directive` includes. It has a position in that file, on top of the
+    /// directive.
+    fn error_inside(
+        &self,
+        kind: IncludeErrorKind,
+        error: ScanError,
+        path: &Path,
+        directive: Span,
+        stack: &[Inclusion],
+    ) -> IncludeError {
+        IncludeError {
+            span: Some(error.span),
+            ..self.error_about(kind, error.message, path, directive, stack)
+        }
+    }
+
     /// Where each directive that led into `stack` is written.
     fn directives(&self, stack: &[Inclusion]) -> Vec<(Option<PathBuf>, u32)> {
         stack
@@ -1234,14 +1252,15 @@ impl IncludeResolver {
                     let message = format!("cannot read included file '{display}': {e}");
                     self.error_about(IncludeErrorKind::NotFound, message, path, span, stack)
                 }
+                ReadError::NotUtf8(e) => {
+                    let file_id = self.register_file(path.to_path_buf(), None);
+                    let invalid = invalid_utf8_error(&e, file_id);
+                    self.error_inside(IncludeErrorKind::Encoding, invalid, path, span, stack)
+                }
             })?;
         let file_id = self.register_file(path.to_path_buf(), Some(content.clone()));
-        let nodes = compose_with_file_id(&content, file_id, self.parse_options).map_err(|e| {
-            // In the file, so on top of the directive that includes it.
-            let mut error = self.error_about(IncludeErrorKind::Parse, e.message, path, span, stack);
-            error.span = Some(e.span);
-            error
-        })?;
+        let nodes = compose_with_file_id(&content, file_id, self.parse_options)
+            .map_err(|e| self.error_inside(IncludeErrorKind::Parse, e, path, span, stack))?;
         // A file without a root has nothing of its own in the tree, so its
         // text is kept whole to write new content after.
         let rootless_text = nodes.is_empty().then_some(content);
@@ -1692,6 +1711,9 @@ pub enum IncludeErrorKind {
     /// failing span so it surfaces as a located `YAMLRocksParseError` pointing at
     /// the included file, identical to how the same content errors as a root.
     Parse,
+    /// An included file is not valid UTF-8. Raises the same class as a root
+    /// with the same content, like [`Self::Parse`].
+    Encoding,
     /// A malformed argument or other resolution failure. The catch-all.
     #[default]
     Invalid,

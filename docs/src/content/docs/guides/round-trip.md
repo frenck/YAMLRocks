@@ -732,17 +732,17 @@ doc.node["server"]["tags"].style  # 'flow'
 
 Every `YAMLRocksNode` exposes the same attributes, whatever it points at:
 
-| Attribute         | Meaning                                                               |
-| ----------------- | --------------------------------------------------------------------- |
-| `value`           | the resolved Python value (scalar, `dict`, or `list`)                 |
-| `comment`         | the inline comment trailing the value, or `None`                      |
-| `comment_before`  | the standalone comment line(s) above the node, or `None`              |
-| `comment_after`   | the trailing comment block after the node (a block's foot), or `None` |
-| `line` / `column` | 1-based source position                                               |
-| `file`            | the source file the node came from, or `None` without includes        |
-| `style`           | `plain`, `single`, `double`, `literal`, `folded`, `block`, or `flow`  |
-| `anchor`          | the node's anchor name (`&name`), or `None`                           |
-| `tag`             | the node's explicit tag (`!!str`, `!custom`), or `None`               |
+| Attribute         | Meaning                                                                        |
+| ----------------- | ------------------------------------------------------------------------------ |
+| `value`           | the resolved Python value (scalar, `dict`, or `list`)                          |
+| `comment`         | the inline comment trailing the value, or `None`                               |
+| `comment_before`  | the standalone comment line(s) above the node, or `None`                       |
+| `comment_after`   | the trailing comment block after the node (a block's foot), or `None`          |
+| `line` / `column` | 1-based source position                                                        |
+| `file`            | the source file the node came from, or `None` for a string or without includes |
+| `style`           | `plain`, `single`, `double`, `literal`, `folded`, `block`, or `flow`           |
+| `anchor`          | the node's anchor name (`&name`), or `None`                                    |
+| `tag`             | the node's explicit tag (`!!str`, `!custom`), or `None`                        |
 
 Comment text is always bare (no leading `#`, no surrounding whitespace), so you
 read and write the words, not the punctuation. A multi-line `comment_before` or

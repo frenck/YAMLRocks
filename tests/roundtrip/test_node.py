@@ -94,6 +94,42 @@ def test_file_is_none_without_includes():
     assert load().node["server"]["port"].file is None
 
 
+@pytest.mark.parametrize(
+    "option", [yamlrocks.OPT_INCLUDES, yamlrocks.OPT_SECRETS, yamlrocks.OPT_ENV_VAR]
+)
+def test_file_is_none_for_a_node_in_a_string(tmp_path, option):
+    """A string is no file, also when the load has a directory to read from."""
+    reads_files = option != yamlrocks.OPT_ENV_VAR
+    doc = yamlrocks.loads(
+        CONFIG, option=RT | option, include_dir=str(tmp_path) if reads_files else None
+    )
+    assert doc.node["server"].file is None
+    assert doc.node["server"]["port"].file is None
+
+
+def test_what_a_string_includes_keeps_its_file(tmp_path):
+    """Only what is in the string has no file, an edited value included."""
+    sub = tmp_path / "sub.yaml"
+    sub.write_bytes(b"port: 1\n")
+    doc = yamlrocks.loads(
+        b"name: app\nserver: !include sub.yaml\n",
+        option=RT | yamlrocks.OPT_INCLUDES,
+        include_dir=str(tmp_path),
+    )
+    doc["name"] = "other"
+    doc["server"]["port"] = 2
+    assert doc.node["name"].file is None
+    assert doc.node["server"]["port"].file == os.path.realpath(sub)
+
+
+def test_file_is_the_root_path_of_the_text():
+    """Text with a ``root_path`` came from that file, so its nodes name it."""
+    doc = yamlrocks.loads(
+        CONFIG, option=RT | yamlrocks.OPT_ENV_VAR, root_path="main.yaml"
+    )
+    assert doc.node["server"]["port"].file == "main.yaml"
+
+
 def test_offset_and_end_offset_slice_exact_source():
     """`offset`/`end_offset` give a node's exact source byte range.
 

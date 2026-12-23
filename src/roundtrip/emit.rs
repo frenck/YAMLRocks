@@ -738,6 +738,10 @@ struct RoundTripEmitter {
     /// the buffer, so no blank line is written right after it (see
     /// [`emit_blank_before`](Self::emit_blank_before)).
     keep_chomped_end: Option<usize>,
+    /// Where the last other block scalar replayed from its source ended in the
+    /// buffer. That source holds the blank lines below the scalar, which are
+    /// not part of its value (see [`emit_blank_before`](Self::emit_blank_before)).
+    replayed_scalar_end: Option<usize>,
     /// The lowest column a continuation line of a multi-line plain or quoted
     /// scalar may start at in the block position being written: one past the
     /// column of the mapping key or sequence dash that holds it, zero at the
@@ -765,6 +769,7 @@ impl RoundTripEmitter {
             earlier_keep_followed: false,
             replay_unterminated_keep: true,
             keep_chomped_end: None,
+            replayed_scalar_end: None,
             continuation_floor: 0,
         }
     }
@@ -1014,25 +1019,53 @@ impl RoundTripEmitter {
 
     // -- Block mapping --
 
-    /// Emit the blank source lines recorded before a node, preserving the
-    /// author's section spacing on re-emit.
+    /// Emit the `count` blank source lines recorded before a node or above a
+    /// comment below one, preserving the author's section spacing on re-emit.
     ///
     /// Not right after a keep-chomped block scalar (`|+`): there they would be
     /// read back as its trailing empty lines. In the source such lines belong
     /// to the scalar; a node can still record some when its own line is not
     /// where its entry starts (`? !t`, the blank lines, then the key).
-    fn emit_blank_before(&mut self, comments: CommentsView<'_>) {
-        if self.follows_keep_chomped_scalar() {
+    ///
+    /// Any other block scalar replayed from its source brings the blank lines
+    /// that stood below it. After an edit took out what was in between, those
+    /// went along with that: only the ones counted here are written.
+    fn emit_blank_before(&mut self, count: u32) {
+        if count == 0 || self.follows_keep_chomped_scalar() {
             return;
         }
 
-        self.emit_blank_lines(comments.blank_before);
+        if self.replayed_scalar_end == Some(self.buf.len()) {
+            self.drop_blank_lines_at_end();
+        }
+        self.emit_blank_lines(count);
     }
 
-    /// Write `count` blank lines. The cursor sits at the start of a line.
+    /// Take the blank lines off the end of the buffer, down to the line break
+    /// that ends the last line with text on it.
+    fn drop_blank_lines_at_end(&mut self) {
+        let ends_line = |text: &[u8]| matches!(text.last(), Some(b'\n' | b'\r'));
+
+        while ends_line(&self.buf) {
+            let line_break = if self.buf.ends_with(b"\r\n") { 2 } else { 1 };
+            let without_last = self.buf.len() - line_break;
+            if !ends_line(&self.buf[..without_last]) {
+                return;
+            }
+            self.buf.truncate(without_last);
+        }
+    }
+
+    /// Write `count` blank lines. The cursor sits at the start of a line. Below
+    /// a block scalar replayed from a source that ends its lines in a lone
+    /// `\r`, a `\n` would be the second half of that line break.
     fn emit_blank_lines(&mut self, count: u32) {
+        let line_break = match self.buf.last() {
+            Some(b'\r') => b'\r',
+            _ => b'\n',
+        };
         for _ in 0..count {
-            self.buf.push(b'\n');
+            self.buf.push(line_break);
         }
     }
 
@@ -1045,7 +1078,7 @@ impl RoundTripEmitter {
 
     fn emit_block_mapping(&mut self, pairs: &[(YamlNode, YamlNode)], indent: usize) {
         for (i, (key, val)) in pairs.iter().enumerate() {
-            self.emit_blank_before(key.comments());
+            self.emit_blank_before(key.comments().blank_before);
             self.emit_comments_above_key(key, comment_behind_key(key), indent);
             self.write_indent(indent);
             self.emit_block_pair(key, val, indent, i == 0);
@@ -1060,7 +1093,7 @@ impl RoundTripEmitter {
             // the cursor at the key column, so do not re-indent it. Later pairs
             // open their own line.
             if i > 0 {
-                self.emit_blank_before(key.comments());
+                self.emit_blank_before(key.comments().blank_before);
                 self.emit_comments_above_key(key, comment_behind_key(key), indent);
                 self.write_indent(indent);
             }
@@ -1539,7 +1572,7 @@ impl RoundTripEmitter {
 
     fn emit_block_sequence(&mut self, items: &[YamlNode], indent: usize) {
         for item in items {
-            self.emit_blank_before(written_comments(item));
+            self.emit_blank_before(written_comments(item).blank_before);
             self.emit_head_above_dash(item, indent);
             self.write_indent(indent);
             self.emit_sequence_item_body(item, indent);
@@ -1592,7 +1625,7 @@ impl RoundTripEmitter {
     fn emit_block_sequence_after_dash(&mut self, items: &[YamlNode], indent: usize) {
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
-                self.emit_blank_before(written_comments(item));
+                self.emit_blank_before(written_comments(item).blank_before);
                 self.emit_head_above_dash(item, indent);
                 self.write_indent(indent);
             }
@@ -1769,6 +1802,8 @@ impl RoundTripEmitter {
                         }
                         if block && block_header_keeps(raw) {
                             self.keep_chomped_end = Some(self.buf.len());
+                        } else if block {
+                            self.replayed_scalar_end = Some(self.buf.len());
                         }
                         if block && !raw.ends_with(['\n', '\r']) {
                             // Tracking this one replaces the previous one, so
@@ -2375,10 +2410,12 @@ impl RoundTripEmitter {
         }
     }
 
-    /// Emit the comments below a node. The ones above a closing bracket are
-    /// written with the flow collection they are in.
+    /// Emit the comments below a node, each with the blank lines above it. The
+    /// ones above a closing bracket are written with the flow collection they
+    /// are in.
     fn emit_foot(&mut self, comments: CommentsView<'_>, indent: usize) {
         for comment in comments.foot.iter().filter(|comment| !comment.in_brackets) {
+            self.emit_blank_before(comment.blank_before);
             self.emit_comment_line(&comment.text, indent);
         }
     }

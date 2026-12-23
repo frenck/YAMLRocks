@@ -26,9 +26,9 @@ use super::anchors::{
     AnchorMap, Binding, EntrySteps, ReboundAlias,
 };
 use super::ast::{
-    Comments, CommentsView, DirectoryForm, DocumentLayout, EmptyDocument, EmptyDocuments,
-    FootComment, HeadComment, IncludeSource, Included, IncludedDirectory, ItemId, MemberDocument,
-    NodeStyle, NodeTag, RemovedEntry, SourcePlace, YamlNode, YamlNodeKind,
+    blank_above_foot, Comments, CommentsView, DirectoryForm, DocumentLayout, EmptyDocument,
+    EmptyDocuments, FootComment, HeadComment, IncludeSource, Included, IncludedDirectory, ItemId,
+    MemberDocument, NodeStyle, NodeTag, RemovedEntry, SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::emit;
 use super::emit::{
@@ -2349,7 +2349,13 @@ impl YAMLRocksNode {
         }
 
         let in_brackets = !document_root && node.style == NodeStyle::Flow;
-        let foot = foot_comments(foot, in_brackets);
+        // The new lines go where the old ones were, so the blank lines above
+        // the first of those stay. The ones between them went with their lines.
+        let blank_above = blank_above_foot(written);
+        let mut foot = foot_comments(foot, in_brackets);
+        if let Some(first) = foot.first_mut().filter(|_| !in_brackets) {
+            first.blank_before = blank_above;
+        }
 
         let loaded = node.to_comments();
         change_place_comments(node, |comments| comments.foot = foot);
@@ -3148,6 +3154,7 @@ pub(crate) fn foot_comments(
         .map(|line| FootComment {
             text: line.into(),
             in_brackets,
+            blank_before: 0,
         })
         .collect()
 }

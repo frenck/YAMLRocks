@@ -4167,3 +4167,53 @@ def test_detached_copy_with_spaced_closing_comments(place, steps, expected):
     output = reemit.emit_both_ways(doc)
     assert output.endswith(expected)
     assert reemit.data_of(output) == reemit.data_of(source)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            b"k:\n  a: 1\n    # c\n\n    # d\nz: 1\n",
+            b"k:\n  a:\n    n: 1\n  # c\n\n  # d\nz: 1\n",
+        ),
+        (
+            b"k:\n  a: 1\n    # c\n\n    # d\n\n    # e\nz: 1\n",
+            b"k:\n  a:\n    n: 1\n  # c\n\n  # d\n\n  # e\nz: 1\n",
+        ),
+    ],
+    ids=["two runs", "three runs"],
+)
+def test_new_collection_moves_every_comment_below_it_out(source, expected):
+    """Comments below a value that becomes a collection stay its parent's, also below a blank line."""
+    doc = yamlrocks.loads(source, option=RT)
+    before = doc.node["k"].comment_after
+
+    doc["k"]["a"] = {"n": 1}
+
+    output = reemit.emit_both_ways(doc)
+    assert output == expected
+    reloaded = yamlrocks.loads(output, option=RT)
+    assert reloaded.node["k"].comment_after == before
+    assert reloaded.node["k"]["a"].comment_after is None
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"k:\n  a: |\n    t\n\n  # f\n\n# g\n", b"k:\n  a: |\n    t\n\n# g\n"),
+        (b"k:\n  a: |\n    t\n\n  # f\nz: 1\n", b"k:\n  a: |\n    t\n\nz: 1\n"),
+        (b"k:\n  a: 1\n\n  # f\n\n# g\n", b"k:\n  a: 1\n\n# g\n"),
+    ],
+    ids=[
+        "below a block scalar",
+        "block scalar and a next entry",
+        "below a plain scalar",
+    ],
+)
+def test_cleared_foot_comment_leaves_one_run_of_blank_lines(source, expected):
+    """Clearing the comment that ends a collection leaves the blank lines of what follows, once."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc.node["k"].comment_after = None
+
+    assert reemit.emit_both_ways(doc) == expected

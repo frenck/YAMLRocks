@@ -991,6 +991,13 @@ impl Splicer<'_> {
         }
         let comments_start = end + blank_lines_at(self.source, end);
         let comments = self.deeper_comment_lines(comments_start, column);
+
+        // More of them below a blank line would stay where they are, and read
+        // as comments that end the new collection. The rebuild moves them all.
+        let next_start = comments.end + blank_lines_at(self.source, comments.end);
+        if next_start > comments.end && !self.deeper_comment_lines(next_start, column).is_empty() {
+            return None;
+        }
         self.write_comment_lines_at(comments, column)
     }
 
@@ -1872,6 +1879,13 @@ impl Splicer<'_> {
         // Without the comments, the blank lines above them go as well, but for
         // those the source of a block scalar ends in.
         let blank_lines_go = texts.is_empty() && blank_above_foot(&loaded.foot) > 0;
+
+        // Those stay here, above the blank lines of whatever follows, where
+        // the rebuild writes only the latter. So that writes this one.
+        let ends_in_scalar_blanks = blank_lines_at(source, own_start) > 0 && !blank_lines_go;
+        if texts.is_empty() && ends_in_scalar_blanks {
+            return None;
+        }
         let written = match (lines.first(), lines.last()) {
             (_, Some((last, _))) if blank_lines_go => own_start..last.end,
             (Some((first, _)), Some((last, _))) => first.start..last.end,

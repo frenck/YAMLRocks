@@ -64,7 +64,7 @@ pub(crate) fn timestamp_to_py(py: Python<'_>, ts: &Timestamp) -> PyResult<Py<PyA
 
 /// What the load's tag handlers make of `inner`, the object of a node under
 /// `tag`. An error one raises is placed at `start`, where the node starts, in
-/// one of `files` (see [`errors::place_handler_error`]).
+/// one of `files` (see [`errors::place_callback_error`]).
 pub(crate) fn resolve_tagged(
     py: Python<'_>,
     tag: &str,
@@ -73,7 +73,7 @@ pub(crate) fn resolve_tagged(
     start: Option<Span>,
     files: &[PathBuf],
 ) -> PyResult<Py<PyAny>> {
-    let place = |error| errors::place_handler_error(py, error, start, files);
+    let place = |error| errors::place_callback_error(py, error, start, files);
 
     // Canonicalize a verbatim `!<uri>` to its bare URI for a registry lookup and
     // the handler callback, so both see the resolved tag (`tag:example.com,2020:foo`),

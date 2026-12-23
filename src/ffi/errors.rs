@@ -93,16 +93,17 @@ fn locate(py: Python<'_>, err: PyErr, span: Span, files: &[PathBuf]) -> PyErr {
     err
 }
 
-/// Place an error a tag handler raised at `start`, where the tagged node
-/// starts, which is what someone has to open and fix. `files` are the load's,
-/// see [`locate`].
+/// Place an error a callback of the caller raised (a tag handler,
+/// `on_missing_secret`, `on_missing_env_var`, `schema_resolver`) at `start`,
+/// where the text it was called for starts, which is what someone has to open
+/// and fix. `files` are the load's, see [`locate`].
 ///
-/// Only a YAMLRocks error that names no file is placed. A handler that loads
+/// Only a YAMLRocks error that names no file is placed. A callback that loads
 /// another file raises one that does. One that parses the text it is given
 /// raises an error with a position in that text, or with the include
 /// directives in it that lead to the error. Those move to the message: the
 /// line of an error is always one of its file.
-pub fn place_handler_error(
+pub fn place_callback_error(
     py: Python<'_>,
     err: PyErr,
     start: Option<Span>,

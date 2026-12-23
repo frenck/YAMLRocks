@@ -157,8 +157,9 @@ pub struct MissingReference {
     /// The file containing the reference (a real path, or the in-memory root
     /// placeholder).
     pub file: PathBuf,
-    /// 0-based line of the reference (the caller adds 1 for display).
-    pub line: u32,
+    /// Where the name is written, as in the error an undefined one raises
+    /// without the opt-in. Counted from 0.
+    pub span: Span,
 }
 
 impl IncludeResolver {
@@ -249,6 +250,11 @@ impl IncludeResolver {
     /// Take the undefined-env-var references gathered during resolution.
     pub fn take_missing_env_vars(&mut self) -> Vec<MissingReference> {
         std::mem::take(&mut self.missing_env_vars)
+    }
+
+    /// The path of each file read so far, by `file_id`.
+    pub fn files(&self) -> &[PathBuf] {
+        &self.file_map
     }
 
     /// Register a file (with its original source, when known) and return its

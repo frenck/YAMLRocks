@@ -38,7 +38,7 @@ impl IncludeResolver {
                     self.missing_env_vars.push(super::MissingReference {
                         name: (*name).to_owned(),
                         file: self.resolve_path_from_span(node.span),
-                        line: node.span.line,
+                        span: node.span,
                     });
                     return Ok(YamlNode::new(YamlNodeKind::Null, node.span));
                 }

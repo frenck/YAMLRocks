@@ -6,7 +6,7 @@
 //! stream prefix (an optional byte order mark, blank lines, comments, and
 //! `%`-directives) for the first document's declaration, for the callers that
 //! need it without parsing (`yaml_version()`). It is pure, parses no body, and
-//! does no I/O, in the same spirit as [`crate::schema::schema_ref`].
+//! does no I/O, in the same spirit as [`crate::schema::find_schema_ref`].
 //!
 //! When present, the directive is authoritative for which schema resolves the
 //! document's scalars: a `%YAML 1.1` document reads under the 1.1 schema and a

@@ -1315,6 +1315,31 @@ fn only_introducer_before(intro: Intro, comment: &Comment, input: &str) -> bool 
         })
 }
 
+/// Whether `comment` is a standalone line below the dash of the item it
+/// belongs to (`-`, then `# note`, then the item).
+///
+/// `previous_line` is the last line the walk has passed. A recorded dash from
+/// there on is this item's own: only a dash whose item starts further down is
+/// recorded, so an earlier item's dash lies above its content, and with that
+/// above `previous_line`. The line itself counts, because a sequence starts on
+/// the line of its first dash.
+fn below_own_dash(
+    intro: Intro,
+    comment: &Comment,
+    previous_line: Option<u32>,
+    context: &CommentContext<'_>,
+) -> bool {
+    let Intro::AfterDash(column) = intro else {
+        return false;
+    };
+    if context.dash_positions.is_empty() {
+        return false;
+    }
+
+    let first_line = previous_line.unwrap_or(0);
+    (first_line..comment.span.line).any(|line| context.dash_positions.contains(&(line, column)))
+}
+
 /// Attach one comment written above `node`.
 ///
 /// A comment on the line that *introduces* the node (`key: # note`, `- # note`)
@@ -1328,6 +1353,7 @@ fn attach_comment_above(
     node: &mut YamlNode,
     comment: &Comment,
     intro: Intro,
+    previous_line: Option<u32>,
     context: &CommentContext<'_>,
 ) {
     if node.comments().inline.is_none() && on_introducer_line(intro, comment, context) {
@@ -1349,7 +1375,12 @@ fn attach_comment_above(
     }
 
     // A standalone line above the node. One reaching here *after* the
-    // introducer's own comment was claimed was written below it.
+    // introducer's own comment was claimed was written below it, and so was
+    // one below a dash that has no comment of its own. The node then opens
+    // below its dash too, which is what the flag says with no inline comment.
+    if !node.inline_before_value && below_own_dash(intro, comment, previous_line, context) {
+        node.inline_before_value = true;
+    }
     let below_introducer = node.inline_before_value;
     node.head_comments_mut().push(HeadComment {
         text: comment.text.as_str().into(),
@@ -1416,7 +1447,7 @@ fn visit_for_comments_inner(
         if comment.span.line >= line {
             break;
         }
-        attach_comment_above(node, comment, intro, context);
+        attach_comment_above(node, comment, intro, state.prev_line, context);
         state.bump(comment.span.line);
         state.cursor += 1;
     }
@@ -4178,8 +4209,8 @@ seq 0:0@0..5:3@28 Block | start false directives [] bom false None
   seq 1:2@4..1:5@7 Block Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     "a" Plain 1:4@6..1:5@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
   "b" Plain 2:4@12..2:5@13 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 3, compact: false, raw: None, foot: [], modified: false }
-  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", below_introducer: false, behind_header: false, header_spaces: 0 }], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false }
-emits "-\n- - a\n-   b\n# note\n- c\n""#,
+  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", below_introducer: true, behind_header: false, header_spaces: 0 }], inline: None, inline_spaces: 0, inline_before_value: true, value_pad: 0, compact: false, raw: None, foot: [], modified: false }
+emits "-\n- - a\n-   b\n-\n  # note\n  c\n""#,
             ),
             (
                 "k:\n-\n- x\nq:\n",

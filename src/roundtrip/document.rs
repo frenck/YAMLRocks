@@ -2197,9 +2197,15 @@ impl YAMLRocksNode {
                 .cloned()
                 .collect(),
         };
+        // An item below a bare dash reads both sides of that dash as one
+        // block. When all of it stands below the dash, so does what replaces it.
+        let all_below_dash = scope == HeadScope::All
+            && !current.head.is_empty()
+            && current.head.iter().all(|comment| comment.below_introducer);
+        let below_introducer = scope == HeadScope::BelowDash || all_below_dash;
         let written = lines.into_iter().map(|text| HeadComment {
             text: text.into_boxed_str(),
-            below_introducer: scope == HeadScope::BelowDash,
+            below_introducer,
             behind_header: false,
             header_spaces: 0,
         });
@@ -3189,10 +3195,14 @@ pub(crate) fn head_scope_of_first_key(mapping: &YamlNode, is_sequence_item: bool
     }
 }
 
-/// The scope for a cursor addressing a sequence item itself. Without a comment
-/// on its dash there is no dividing line, so the item owns its whole block.
+/// The scope for a cursor addressing a sequence item itself. A comment on its
+/// dash divides the block, and the item reads the part above it. Without one
+/// there is no dividing line, so the item owns its whole block, also the lines
+/// between a bare dash and an item that opens below it.
 pub(crate) fn head_scope_of_item(item: &YamlNode) -> HeadScope {
-    if emit::written_comments(item).inline_before_value {
+    let comments = emit::written_comments(item);
+
+    if comments.inline_before_value && comments.inline.is_some() {
         HeadScope::AboveDash
     } else {
         HeadScope::All

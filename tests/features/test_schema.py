@@ -693,6 +693,21 @@ def test_unique_items_compares_mappings_of_any_size_in_any_order(size):
         yamlrocks.loads(f"[{{{forward}}}, {{{different}}}]", schema=schema)
 
 
+@pytest.mark.parametrize("padding", [0, 20])
+def test_unique_items_counts_a_pair_a_mapping_key_repeats(padding):
+    """A mapping in a key keeps a repeated pair, and equals one that repeats it too."""
+    more = "".join(f", k{index}: {index}" for index in range(padding))
+    twice_a = f"? {{a: 1, a: 1, b: 2{more}}}\n  : x\n"
+    twice_b = f"? {{a: 1, b: 2, b: 2{more}}}\n  : x\n"
+    reordered = f"? {{b: 2, a: 1, a: 1{more}}}\n  : x\n"
+    schema = {"uniqueItems": True}
+
+    yamlrocks.loads(f"- {twice_a}- {twice_b}", schema=schema)
+    yamlrocks.loads(f"- {twice_b}- {twice_a}", schema=schema)
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="not unique"):
+        yamlrocks.loads(f"- {twice_a}- {reordered}", schema=schema)
+
+
 def test_unique_items_finds_a_repeat_among_many_items():
     """A repeat is found wherever it is in a long sequence, and only a repeat."""
     items = [f"- item {index}\n" for index in range(3000)]
@@ -737,6 +752,17 @@ def test_unique_items_finds_a_repeat_among_many_items():
         ),
         (
             b"[-4611686018427387905, -4611686018427387904.0]",
+            {"uniqueItems": True},
+            True,
+        ),
+        # The lowest 64-bit integer is read as a big integer.
+        (
+            b"[-9223372036854775808, -9223372036854775808.0]",
+            {"uniqueItems": True},
+            False,
+        ),
+        (
+            b"[-9223372036854775809, -9223372036854775808.0]",
             {"uniqueItems": True},
             True,
         ),

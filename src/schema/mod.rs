@@ -1416,6 +1416,12 @@ fn value_eq(a: &Value, b: &Value) -> bool {
         (Value::Int(i), Value::BigInt(big)) | (Value::BigInt(big), Value::Int(i)) => {
             crate::resolver::bigint::to_i64(big) == Some(*i)
         }
+        // The lowest `i64` is read as a big integer, and equals the float it
+        // is like any other integer does.
+        (Value::Float(f), Value::BigInt(big)) | (Value::BigInt(big), Value::Float(f)) => {
+            let integer = crate::resolver::bigint::to_i64(big);
+            integer.is_some() && integer == integer_of(*f)
+        }
         // Arrays are equal element-wise, in order. Both sides can be document
         // values (`uniqueItems` compares two items), as deep as the input
         // nests, so each collection level grows the stack on demand. See
@@ -1423,9 +1429,10 @@ fn value_eq(a: &Value, b: &Value) -> bool {
         (Value::Sequence(xs), Value::Sequence(ys)) => crate::stack::guard(|| {
             xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| value_eq(x, y))
         }),
-        // Objects are equal as sets of pairs: order does not matter, but every
-        // pair on one side must have an equal pair on the other (sizes match, and
-        // a loaded mapping has no duplicate keys, so this is true set equality).
+        // Objects are equal when they hold the same pairs: order does not
+        // matter, and each pair on one side has an equal pair of its own on
+        // the other. A mapping inside a key keeps a pair it repeats, so
+        // `{a: 1, a: 1, b: 2}` is not `{a: 1, b: 2, b: 2}`.
         (Value::Mapping(xs), Value::Mapping(ys)) => {
             crate::stack::guard(|| xs.len() == ys.len() && has_every_pair(ys, xs))
         }
@@ -1453,32 +1460,40 @@ fn integer_of(number: f64) -> Option<i64> {
 /// comparing them all is cheaper than hashing them.
 const HASHED_PAIRS: usize = 16;
 
-/// Whether the mapping `pairs` has a pair equal to each one of `wanted`, by
-/// [`value_eq`].
+/// Whether the mapping `pairs` has a pair of its own for each one of `wanted`,
+/// equal to it by [`value_eq`]. No pair of `pairs` counts for two of `wanted`.
 ///
 /// Two large mappings of a document can be written in any order, so each pair
 /// is found by the hash of its key instead of by going over all of the other
 /// mapping.
 fn has_every_pair(pairs: &[(Value, Value)], wanted: &[(Value, Value)]) -> bool {
-    let is_pair = |(key, value): &(Value, Value), (wanted_key, wanted_value): &(Value, Value)| {
-        value_eq(key, wanted_key) && value_eq(value, wanted_value)
+    // Equality is transitive, so taking the first free pair that is equal
+    // never leaves a later one of `wanted` without its match.
+    let mut taken = vec![false; pairs.len()];
+    let mut take = |position: usize, (wanted_key, wanted_value): &(Value, Value)| {
+        let (key, value) = &pairs[position];
+        let is_match =
+            !taken[position] && value_eq(key, wanted_key) && value_eq(value, wanted_value);
+        taken[position] |= is_match;
+        is_match
     };
+
     if pairs.len() < HASHED_PAIRS {
         return wanted
             .iter()
-            .all(|wanted| pairs.iter().any(|pair| is_pair(pair, wanted)));
+            .all(|wanted| (0..pairs.len()).any(|position| take(position, wanted)));
     }
 
     let hasher = ValueHasher::default();
-    let mut by_key: HashMap<u64, Vec<&(Value, Value)>, ahash::RandomState> = HashMap::default();
-    for pair in pairs {
-        by_key.entry(hasher.hash(&pair.0)).or_default().push(pair);
+    let mut by_key: HashMap<u64, Vec<usize>, ahash::RandomState> = HashMap::default();
+    for (position, (key, _)) in pairs.iter().enumerate() {
+        by_key.entry(hasher.hash(key)).or_default().push(position);
     }
 
     wanted.iter().all(|wanted| {
         by_key
             .get(&hasher.hash(&wanted.0))
-            .is_some_and(|same_hash| same_hash.iter().any(|pair| is_pair(pair, wanted)))
+            .is_some_and(|same_hash| same_hash.iter().any(|&position| take(position, wanted)))
     })
 }
 

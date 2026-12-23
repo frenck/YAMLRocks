@@ -170,12 +170,12 @@ def nested_sequence(count: int) -> bytes:
 
 
 def two_mappings_in_opposite_order(count: int) -> bytes:
-    """A sequence of two long mappings, the second with a last value of its own."""
+    """A sequence of two long mappings with the same pairs, in opposite order."""
     first = b"".join(b"  k%d: %d\n" % (index, index) for index in range(count))
     second = b"".join(
-        b"  k%d: %d\n" % (index, index) for index in reversed(range(1, count))
+        b"  k%d: %d\n" % (index, index) for index in reversed(range(count))
     )
-    return b"-\n" + first + b"-\n" + second + b"  k0: other\n"
+    return b"-\n" + first + b"-\n" + second
 
 
 def multi_line_plain_scalar(count: int) -> bytes:
@@ -492,6 +492,13 @@ def read_lines(handles: Any) -> object:
     return [handle.line for handle in handles]
 
 
+def unique_items_rejection(data: bytes) -> object:
+    """Validate a document whose items are not unique, which has to be refused."""
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="not unique"):
+        unique_items_validation(data)
+    return None
+
+
 def unique_items_validation(data: bytes) -> object:
     """Load while validating a schema that demands unique array items."""
     return yamlrocks.loads(data, schema={"type": "array", "uniqueItems": True})
@@ -650,7 +657,7 @@ LINEAR_CASES = [
     ),
     pytest.param(
         two_mappings_in_opposite_order,
-        unique_items_validation,
+        unique_items_rejection,
         2500,
         id="schema-unique-items-large-mappings",
     ),

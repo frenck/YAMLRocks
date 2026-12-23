@@ -291,7 +291,7 @@ def test_threads_looking_into_one_document_while_it_changes_read_whole_entries()
             option=yamlrocks.OPT_ROUND_TRIP,
         )
         own, merged, cursor = document["base"], document["m"], document.node["m"]
-        mismatches, reads, writes = [], [], []
+        mismatches, reads = [], []
 
         def read(index):
             key = f"k{index}"
@@ -307,7 +307,6 @@ def test_threads_looking_into_one_document_while_it_changes_read_whole_entries()
                 del own["shift"]
             else:
                 own.insert("shift", -1, before="k0")
-            writes.append(1)
 
         # On one thread first: enough lookups for the indexes to exist, then
         # an edit that moves every entry, then the same lookups again.
@@ -324,9 +323,11 @@ def test_threads_looking_into_one_document_while_it_changes_read_whole_entries()
                 shift()
             read((number * 50 + round_number) % SIZE)
 
-        before = len(reads), len(writes)
+        before = len(reads)
         run(work, allowed=(RuntimeError,))
         assert not mismatches, mismatches[:3]
-        assert len(reads) > before[0] and len(writes) > before[1]
+        # A write is refused while a reader holds the document, so on a build
+        # without the GIL none may get through. The reads must.
+        assert len(reads) > before
         """
     )

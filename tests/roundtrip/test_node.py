@@ -1616,6 +1616,14 @@ def test_blank_line_below_a_bare_dash_does_not_move_above_it():
     assert reemit.emit_from_tree(yamlrocks.loads(rebuilt, option=RT)) == rebuilt
 
 
+def test_blank_line_above_a_commented_dash_with_lines_below_is_kept():
+    """A blank line above a commented dash stays when comment lines follow that dash."""
+    source = b"- 1\n\n- # dash\n  # note\n  7\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source
+
+
 def test_cleared_comment_below_a_bare_dash_closes_the_item_up():
     """Clearing the comment below a bare dash writes the item on its dash line, as a reload reads it."""
     doc = yamlrocks.loads(b"-\n  # note\n  7\n- 2\n", option=RT)

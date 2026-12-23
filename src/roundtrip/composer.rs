@@ -1398,7 +1398,8 @@ fn attach_comment_above(
         .head
         .last()
         .is_some_and(|previous| previous.below_introducer);
-    let dash_line = if follows_one_below {
+    // Only a bare dash is looked for: below a commented one the flag says it.
+    let dash_line = if follows_one_below || node.inline_before_value {
         None
     } else {
         below_own_dash(intro, comment, previous_line, context)

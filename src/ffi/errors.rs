@@ -167,7 +167,9 @@ pub fn decode_message(message: impl Into<String>) -> PyErr {
 
 /// Input that is not valid UTF-8, located at its first bad byte.
 pub fn invalid_utf8(py: Python<'_>, e: &FromUtf8Error) -> PyErr {
-    let invalid = invalid_utf8_error(e, ROOT_FILE_ID);
+    // Finding the position reads everything before it, which touches no Python
+    // objects, so release the GIL around it as a load does around its parse.
+    let invalid = py.detach(|| invalid_utf8_error(e, ROOT_FILE_ID));
     locate(py, decode_message(invalid.message), invalid.span, &[])
 }
 

@@ -1355,9 +1355,8 @@ fn loads_roundtrip(
             .load_str(input, source.root_path.clone())
             .map_err(|e| errors::include_error(py, &e))?;
         // Surface any non-fatal diagnostics gathered during resolution.
-        for warning in resolver.take_warnings() {
-            errors::log_warning(py, &warning);
-        }
+        let warnings = resolver.take_warnings();
+        errors::log_load_warnings(py, &warnings, source.root_path.as_deref(), resolver.files());
         report_missing_refs(py, &mut resolver, &source.missing)?;
         let include_base = resolver.canonical_base().map(Path::to_path_buf);
         let (file_map, file_sources) = resolver.into_parts();
@@ -1529,9 +1528,8 @@ fn loads_via_ast(
         };
         let nodes = resolved.map_err(|e| errors::include_error(py, &e))?;
         // Surface any non-fatal diagnostics gathered during resolution.
-        for warning in resolver.take_warnings() {
-            errors::log_warning(py, &warning);
-        }
+        let warnings = resolver.take_warnings();
+        errors::log_load_warnings(py, &warnings, root_path.as_deref(), resolver.files());
         report_missing_refs(py, &mut resolver, &source.missing)?;
         let (file_map, file_sources) = resolver.into_parts();
         (nodes, file_map, file_sources)

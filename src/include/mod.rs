@@ -3,6 +3,7 @@ use std::io;
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 
+use crate::decode::LoadWarning;
 use crate::limits::{MAX_INCLUDE_DEPTH, MAX_INCLUDE_DIR_ENTRIES, MAX_INCLUDE_EXPANSIONS};
 use crate::parser::ParseOptions;
 use crate::roundtrip::ast::{
@@ -130,7 +131,7 @@ pub struct IncludeResolver {
     /// Non-fatal diagnostics gathered during resolution (e.g. a non-`debug`
     /// `logger:` value in a `secrets.yaml`), surfaced to the caller to emit
     /// through Python logging.
-    warnings: Vec<String>,
+    warnings: Vec<LoadWarning>,
     /// When set, an undefined `!secret` is collected in `missing_secrets` and
     /// resolved to null rather than raising, so the caller can gather every miss
     /// in one pass (`OPT_SECRET_NOT_FOUND_WARN` or an `on_missing_secret`
@@ -203,13 +204,13 @@ impl IncludeResolver {
 
     /// Take the non-fatal diagnostics gathered during resolution, leaving the
     /// resolver's list empty. Call before consuming the resolver to surface them.
-    pub fn take_warnings(&mut self) -> Vec<String> {
+    pub fn take_warnings(&mut self) -> Vec<LoadWarning> {
         std::mem::take(&mut self.warnings)
     }
 
     /// Record a non-fatal diagnostic for the caller to log.
-    pub(super) fn warn(&mut self, message: String) {
-        self.warnings.push(message);
+    pub(super) fn warn(&mut self, warning: LoadWarning) {
+        self.warnings.push(warning);
     }
 
     /// Enable recursive directory walking for the `!include_dir_*` tags, so they

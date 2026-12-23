@@ -937,6 +937,24 @@ def test_a_warning_names_the_included_file(directive, result, caplog, tmp_path):
 
 
 @each_result
+def test_a_logger_warning_names_its_secrets_file(result, caplog, tmp_path):
+    """Of several secrets.yaml files, the one with the wrong `logger` value is named."""
+    (tmp_path / "d").mkdir()
+    (tmp_path / "main.yaml").write_text("a: !secret one\nb: !include d/inc.yaml\n")
+    (tmp_path / "d" / "inc.yaml").write_text("c: !secret two\n")
+    (tmp_path / "secrets.yaml").write_text("logger: debug\none: 1\n")
+    secrets = tmp_path / "d" / "secrets.yaml"
+    secrets.write_text("two: 2\nlogger: hunter2\n")
+
+    option = INC | yamlrocks.OPT_SECRETS | result
+    messages = _warnings(caplog, yamlrocks.load, tmp_path / "main.yaml", option=option)
+    assert messages == [
+        "secrets.yaml: 'logger: debug' expected, but a different value was found "
+        f'in "{secrets}", line 2, column 9'
+    ]
+
+
+@each_result
 @pytest.mark.parametrize("extra", [0, INC], ids=["plain", "with includes"])
 def test_a_warning_names_the_main_file(extra, result, caplog, tmp_path):
     """`load()` and `load_all()` name the file they read, and a string has no name."""

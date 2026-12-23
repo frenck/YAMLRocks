@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::decode::LoadWarning;
 use crate::limits::MAX_ALIAS_NODES;
 use crate::roundtrip::anchors::{expand_aliases, AnchorIndex};
 use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
@@ -178,18 +179,10 @@ impl IncludeResolver {
                                 // logger's level), so it is never a usable secret.
                                 // Its only valid value is `debug`; anything else
                                 // is a non-fatal misconfiguration worth surfacing.
-                                // The offending value is deliberately not echoed:
-                                // it is content from `secrets.yaml`, and the warning
-                                // goes to logs, which may be less protected than the
-                                // secrets file itself.
                                 if key_name == "logger" {
                                     let value = scalar_text(val).unwrap_or_default();
                                     if !value.eq_ignore_ascii_case("debug") {
-                                        self.warn(
-                                            "secrets.yaml: 'logger: debug' expected, but a \
-                                             different value was found"
-                                                .to_owned(),
-                                        );
+                                        self.warn(LoadWarning::secrets_logger(val.span));
                                     }
                                 } else {
                                     names.insert(key_name, index);

@@ -88,6 +88,18 @@ impl LoadWarning {
         }
     }
 
+    /// The `logger` entry of a `secrets.yaml` has a value other than `debug`,
+    /// the only one it takes. The value is deliberately not echoed: it is
+    /// content from a secrets file, and logs may be less protected than that.
+    pub fn secrets_logger(span: Span) -> Self {
+        Self {
+            subject: "secrets.yaml: 'logger: debug' expected, but a different value was found"
+                .to_owned(),
+            span,
+            outcome: "",
+        }
+    }
+
     /// The whole message. `file` is the one the position is in, and the
     /// location reads as it does in an exception (`YAMLRocksError.__str__`).
     pub fn text(&self, file: Option<&Path>) -> String {

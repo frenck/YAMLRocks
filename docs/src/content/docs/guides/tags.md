@@ -403,6 +403,9 @@ data = yamlrocks.loads(
 # missing == [('one', 1), ('two', 2)]
 ```
 
+`file` is the path of the file the reference is written in, or `None` when that is
+the string or bytes passed to `loads()`.
+
 The **`OPT_SECRET_NOT_FOUND_WARN` flag** is the zero-code convenience: instead of a
 callback, each miss is logged as a `WARNING` on the `yamlrocks` logger (same
 channel as `OPT_DUPLICATE_KEYS_WARN`) and resolution continues. Reach for it in a
@@ -423,9 +426,11 @@ data = yamlrocks.loads(
     include_dir=".",
 )
 # data == {'a': None, 'b': None}
-# logs: secret 'one' is not defined in any secrets.yaml at <file>:1
-# logs: secret 'two' is not defined in any secrets.yaml at <file>:2
+# logs: secret 'one' is not defined in any secrets.yaml at line 1
+# logs: secret 'two' is not defined in any secrets.yaml at line 2
 ```
+
+For a reference in a file, the message ends in `<file>:<line>` instead.
 
 Both default off, so unless you opt in, a missing secret still fails fast.
 

@@ -70,27 +70,32 @@ struct LoadSource<'py> {
 }
 
 /// Report each gathered miss: invoke the callback (if any) and log a WARNING (if
-/// the flag is set), in resolution order, with 1-based locations. `warn_message`
-/// builds the log text for the specific tag kind from `(name, file, line)`. An
-/// error the callback raises is placed at the reference, in one of `files` (see
-/// [`errors::place_callback_error`]).
+/// the flag is set), in resolution order, with 1-based locations. `undefined`
+/// says for the specific tag kind that a name has no value. In text that came
+/// from no file, the callback gets `None` for the file and the log gives the
+/// line alone. An error the callback raises is placed at the reference, in one
+/// of `files` (see [`errors::place_callback_error`]).
 fn dispatch_missing(
     py: Python<'_>,
     misses: Vec<crate::include::MissingReference>,
     policy: &MissingRefPolicy<'_>,
     files: &[PathBuf],
-    warn_message: impl Fn(&str, &str, u32) -> String,
+    undefined: impl Fn(&str) -> String,
 ) -> PyResult<()> {
     for miss in misses {
-        let file = miss.file.to_string_lossy();
+        let file = miss.file.as_deref().map(Path::to_string_lossy);
         let line = miss.span.line + 1;
         if let Some(callback) = &policy.callback {
             callback
-                .call1((&miss.name, file.as_ref(), line))
+                .call1((&miss.name, file.as_deref(), line))
                 .map_err(|error| errors::place_callback_error(py, error, Some(miss.span), files))?;
         }
         if policy.warn {
-            errors::log_warning(py, &warn_message(&miss.name, &file, line));
+            let place = match &file {
+                Some(file) => format!("{file}:{line}"),
+                None => format!("line {line}"),
+            };
+            errors::log_warning(py, &format!("{} at {place}", undefined(&miss.name)));
         }
     }
     Ok(())
@@ -107,11 +112,11 @@ fn report_missing_refs(
     let env_vars = resolver.take_missing_env_vars();
     let files = resolver.files();
 
-    dispatch_missing(py, secrets, &missing.secret, files, |name, file, line| {
-        format!("secret '{name}' is not defined in any secrets.yaml at {file}:{line}")
+    dispatch_missing(py, secrets, &missing.secret, files, |name| {
+        format!("secret '{name}' is not defined in any secrets.yaml")
     })?;
-    dispatch_missing(py, env_vars, &missing.env_var, files, |name, file, line| {
-        format!("environment variable '{name}' is not defined at {file}:{line}")
+    dispatch_missing(py, env_vars, &missing.env_var, files, |name| {
+        format!("environment variable '{name}' is not defined")
     })
 }
 

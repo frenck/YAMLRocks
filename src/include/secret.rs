@@ -31,7 +31,7 @@ impl IncludeResolver {
         stack: &[Inclusion],
     ) -> Result<YamlNode, IncludeError> {
         let name = scalar_text(node).unwrap_or_default();
-        let requester = self.resolve_path_from_span(node.span);
+        let requester = self.source_file(node.span);
 
         // Climb from the requesting file's directory up to the base directory, in
         // canonical space. The requester path and the base can live in different
@@ -43,8 +43,9 @@ impl IncludeResolver {
         // climb at the base directory. Without a base there is nothing to climb
         // and no `secrets.yaml` is read: the secret is undefined.
         if let Some(canonical_base) = self.canonical_base().map(Path::to_path_buf) {
-            let start = dunce::canonicalize(&requester)
-                .ok()
+            let start = requester
+                .as_ref()
+                .and_then(|file| dunce::canonicalize(file).ok())
                 .and_then(|file| file.parent().map(Path::to_path_buf))
                 .unwrap_or_else(|| canonical_base.clone());
             let mut dir = Some(start);

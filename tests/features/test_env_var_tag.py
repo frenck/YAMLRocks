@@ -125,6 +125,40 @@ def test_on_missing_env_var_callback_collects_every_miss(monkeypatch):
     assert misses == [("YR_A", 1), ("YR_B", 2)]
 
 
+def test_a_missing_env_var_in_a_string_names_no_file(monkeypatch, caplog):
+    """A string has no path to report, to the callback or in the log."""
+    monkeypatch.delenv("YR_A", raising=False)
+    seen = []
+    with caplog.at_level("WARNING", logger="yamlrocks"):
+        yamlrocks.loads(
+            b"a: !env_var YR_A\n",
+            option=ENV | yamlrocks.OPT_ENV_VAR_NOT_FOUND_WARN,
+            on_missing_env_var=lambda *miss: seen.append(miss),
+        )
+    assert seen == [("YR_A", None, 1)]
+    assert [record.message for record in caplog.records] == [
+        "environment variable 'YR_A' is not defined at line 1"
+    ]
+
+
+def test_a_missing_env_var_in_a_file_names_it(monkeypatch, tmp_path, caplog):
+    """The path given to ``load()`` reaches the callback and the log."""
+    monkeypatch.delenv("YR_A", raising=False)
+    path = str(tmp_path / "main.yaml")
+    (tmp_path / "main.yaml").write_bytes(b"a: !env_var YR_A\n")
+    seen = []
+    with caplog.at_level("WARNING", logger="yamlrocks"):
+        yamlrocks.load(
+            path,
+            option=ENV | yamlrocks.OPT_ENV_VAR_NOT_FOUND_WARN,
+            on_missing_env_var=lambda *miss: seen.append(miss),
+        )
+    assert seen == [("YR_A", path, 1)]
+    assert [record.message for record in caplog.records] == [
+        f"environment variable 'YR_A' is not defined at {path}:1"
+    ]
+
+
 def test_env_var_with_default_is_not_a_miss(monkeypatch):
     """A variable that supplies a default uses it and never counts as missing."""
     monkeypatch.delenv("YR_A", raising=False)

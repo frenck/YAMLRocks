@@ -22,6 +22,10 @@ use super::TagPolicy;
 /// A date-only value becomes a `date`; a date-time becomes a `datetime`, naive
 /// when no zone was given and timezone-aware (a fixed `datetime.timezone`) when
 /// an offset or `Z` was. Shared by the fast path and the round-trip AST path.
+///
+/// This goes through the datetime C API, which runs no Python code, so a
+/// timestamp nested past the thread's own stack still reads (see
+/// [`crate::stack::on_grown_segment`]).
 pub(crate) fn timestamp_to_py(py: Python<'_>, ts: &Timestamp) -> PyResult<Py<PyAny>> {
     match ts {
         Timestamp::Date { year, month, day } => {
@@ -41,8 +45,7 @@ pub(crate) fn timestamp_to_py(py: Python<'_>, ts: &Timestamp) -> PyResult<Py<PyA
                 None => None,
                 Some(offset) => {
                     let delta = PyDelta::new(py, 0, offset * 60, 0, true)?;
-                    let timezone = py.import("datetime")?.getattr("timezone")?;
-                    Some(timezone.call1((delta,))?.cast_into::<PyTzInfo>()?)
+                    Some(PyTzInfo::fixed_offset(py, delta)?)
                 }
             };
             let dt = PyDateTime::new(
@@ -75,6 +78,7 @@ pub(crate) fn resolve_tagged(
     files: &[PathBuf],
 ) -> PyResult<Py<PyAny>> {
     let place = |error| errors::place_callback_error(py, error, start, files);
+    let too_deep = crate::stack::on_grown_segment();
 
     // Canonicalize a verbatim `!<uri>` to its bare URI for a registry lookup and
     // the handler callback, so both see the resolved tag (`tag:example.com,2020:foo`),
@@ -84,10 +88,16 @@ pub(crate) fn resolve_tagged(
     let canonical = crate::decode::canonical_tag(tag);
     if let Some(registry) = tags.registry {
         if let Some(func) = registry.get_item(canonical)? {
+            if too_deep {
+                return Err(errors::too_deep_to_read(py, start, files));
+            }
             return Ok(func.call1((inner,)).map_err(place)?.unbind());
         }
     }
     if let Some(handler) = tags.handler {
+        if too_deep {
+            return Err(errors::too_deep_to_read(py, start, files));
+        }
         return Ok(handler.call1((canonical, inner)).map_err(place)?.unbind());
     }
     if tags.passthrough {

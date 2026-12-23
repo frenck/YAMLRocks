@@ -117,6 +117,31 @@ never a segfault or an infinite loop. A dedicated differential fuzz target goes
 further, checking that data is never silently corrupted in transit: anything
 `loads` accepts must survive a `dumps`/`loads` round-trip with identical values.
 
+### Threads with a small stack
+
+Every thread has a stack: a fixed block of memory that nested calls use up. The
+main thread usually has 8 MB, but a thread can have far less, for example after
+`threading.stack_size(256 * 1024)`, or on Alpine Linux, where the default is
+128 KB. Deep plain data still loads and dumps on such a thread.
+
+A callback, like a `tag_handler` or `default=`, needs room on the thread's own
+stack. So does a value like an `Enum`, a dataclass, or a `Decimal` that you dump
+or assign. When it is nested deeper than that stack can hold, you get a clean
+depth error instead. How deep a tag handler still runs depends on the stack:
+
+| Stack size       | Levels                    |
+| ---------------- | ------------------------- |
+| 104 KB (or less) | none, not even at the top |
+| 128 KB           | about 30                  |
+| 256 KB           | about 200                 |
+| 2 MB (or more)   | all of them               |
+
+If you see this error, give the thread a larger stack before you start it, with
+`threading.stack_size(2 * 1024 * 1024)`.
+
+CPython 3.14.0 itself can still abort in rare corners on a thread with a small
+stack, inside its own C code. Python 3.14.1 and newer do not.
+
 ## Includes and secrets
 
 `!include`, `!secret`, and `!env_var` read the filesystem and environment, so

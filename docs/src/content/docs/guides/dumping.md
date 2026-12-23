@@ -689,7 +689,9 @@ converted form (`bytes` keys sort with the strings, as a plain `dumps` does);
 and because the lowering re-enters
 Python for every value, the supported nesting depth is bounded by the thread's
 stack (hundreds of levels; deeper raises a clean error where a plain `dumps`
-goes further).
+goes further). `default=` and `serializers` have a similar limit on a thread with
+a small stack; see
+[Threads with a small stack](/reference/security/#threads-with-a-small-stack).
 
 ## Writing to a file with `dump`
 

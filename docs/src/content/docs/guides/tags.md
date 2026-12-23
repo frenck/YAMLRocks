@@ -88,8 +88,10 @@ yamlrocks.loads(
 ```
 
 The handler receives the tag string and the node's already-resolved inner value,
-so nested tags are handled inside-out. You can use it to build real objects from
-tagged data:
+so nested tags are handled inside-out. On a thread with a small stack, a tag
+that is nested too deep raises an error instead of calling your handler; see
+[Threads with a small stack](/reference/security/#threads-with-a-small-stack).
+You can use it to build real objects from tagged data:
 
 ```python
 import yamlrocks

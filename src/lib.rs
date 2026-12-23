@@ -1295,6 +1295,11 @@ use pyo3::prelude::*;
 // never changed after.
 #[pymodule(gil_used = false)]
 fn _yamlrocks(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // The datetime C API is imported on its first use, which runs Python code.
+    // That use can be a timestamp nested too deep for it (see
+    // `stack::on_grown_segment`), so do it now.
+    pyo3::types::PyTzInfo::utc(m.py())?;
+
     m.add_function(wrap_pyfunction!(ffi::loads, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::loads_all, m)?)?;
     m.add_function(wrap_pyfunction!(ffi::dumps, m)?)?;

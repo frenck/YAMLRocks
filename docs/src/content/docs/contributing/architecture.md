@@ -313,9 +313,13 @@ A few modules at the top of `src/` serve both paths, so a rule lives once:
   worker or a musl thread (about 128 KiB) could otherwise overflow before the
   depth cap fires, and a stack overflow is no panic: it kills the process.
   Deep `Value` trees are dropped iteratively (`drop_value_tree`), and a
-  `YamlNode` frees its children on a guarded stack. The `represent` path calls
-  into Python, which cannot run on a moved stack, so it checks the headroom
-  instead (`python_call_headroom`).
+  `YamlNode` frees its children on a guarded stack. Python code must not run on
+  a grown segment: CPython 3.14.0 aborts the process, and other versions lose
+  their protection against C recursion. So a conversion asks `on_grown_segment`
+  right before it runs a callback or converts an object by a method of its own,
+  and raises a depth error there. The `represent` path calls into Python for
+  every value, so it never grows and checks the headroom instead
+  (`python_call_headroom`).
 - `limits.rs`: every hard limit, in one place (see below).
 - `safe_io.rs`: the atomic file writes behind `save()` and `dump_includes()`,
   which replace a symlink at the target instead of following it.

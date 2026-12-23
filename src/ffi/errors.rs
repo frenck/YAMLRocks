@@ -9,6 +9,7 @@ use pyo3::exceptions::{PyMemoryError, PyTypeError, PyValueError};
 use pyo3::import_exception;
 use pyo3::prelude::*;
 use pyo3::types::PyList;
+use pyo3::PyErrArguments;
 
 use crate::decode::{DecodeError, DecodeErrorKind, LoadWarning};
 use crate::fallible::OutOfMemory;
@@ -90,8 +91,34 @@ fn locate(py: Python<'_>, err: PyErr, span: Span, files: &[PathBuf]) -> PyErr {
     let file = (span.file_id != ROOT_FILE_ID)
         .then(|| files.get(span.file_id as usize))
         .flatten();
+    if crate::stack::on_grown_segment() {
+        let file = file.cloned();
+        return YAMLRocksError::new_err(LocateLater { err, file, span });
+    }
+
     set_location(py, &err, file.map(PathBuf::as_path), Some(span));
     err
+}
+
+/// An error to locate once it is raised.
+///
+/// Setting an attribute makes the exception, whose `__init__` is Python code,
+/// which must not run on a grown stack segment (see
+/// [`crate::stack::on_grown_segment`]). PyO3 asks for the arguments of an
+/// error only when something looks at it, which is after the descent. The
+/// "argument" is then the finished exception, which Python raises as it is,
+/// with its own class.
+struct LocateLater {
+    err: PyErr,
+    file: Option<PathBuf>,
+    span: Span,
+}
+
+impl PyErrArguments for LocateLater {
+    fn arguments(self, py: Python<'_>) -> Py<PyAny> {
+        set_location(py, &self.err, self.file.as_deref(), Some(self.span));
+        self.err.into_value(py).into_any()
+    }
 }
 
 /// Name `root`, the file a load read its text from, on an error that names no
@@ -247,6 +274,40 @@ pub fn include_error(py: Python<'_>, e: &IncludeError) -> PyErr {
         .collect();
     let _ = err.value(py).setattr("include_stack", stack);
     err
+}
+
+/// Input nested so deep that reading it left the thread's own stack, at a value
+/// that takes Python code to read. That code must not run there (see
+/// [`crate::stack::on_grown_segment`]).
+///
+/// The value starts at `start`, when that is known. `files` are the load's, see
+/// [`locate`].
+pub fn too_deep_to_read(py: Python<'_>, start: Option<Span>, files: &[PathBuf]) -> PyErr {
+    let err = YAMLRocksParseError::new_err(
+        "maximum nesting depth for this thread exceeded: \
+         its stack has no room left to call Python code",
+    );
+    match start {
+        Some(start) => locate(py, err, start, files),
+        None => err,
+    }
+}
+
+/// [`too_deep_to_read`] for an object to write.
+pub fn too_deep_to_write() -> PyErr {
+    unserializable_error(
+        "object is too deeply nested to serialize on this thread: \
+         its stack has no room left to call Python code"
+            .to_string(),
+    )
+}
+
+/// [`too_deep_to_read`] for an object to assign into a round-trip document.
+pub fn too_deep_to_assign() -> PyErr {
+    PyValueError::new_err(
+        "value is too deeply nested to assign on this thread: \
+         its stack has no room left to call Python code",
+    )
 }
 
 /// A value that cannot be serialized to YAML (no `default` handled it).

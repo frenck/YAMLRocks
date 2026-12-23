@@ -241,6 +241,12 @@ fn python_to_value_inner<'a, 'py>(
         return tagged_to_value(py, tag, arena, ctx);
     }
 
+    // Everything below runs Python code: a callback, or an attribute or method
+    // of the object.
+    if crate::stack::on_grown_segment() {
+        return Err(errors::too_deep_to_write());
+    }
+
     // The `tags` registry maps an exact Python type to a callable returning a
     // YAMLRocksTag (or `(tag, value)` tuple). Consulted before dataclass
     // auto-serialization (below), so a registered dataclass becomes `!tag ...`
@@ -364,8 +370,15 @@ fn int_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value<'static>> {
             // the `__index__`/`__int__` protocol (`int(obj)`), which yields the
             // genuine numeric value, then write that out: its formatter is the
             // real integer one, so the exact value is always serialized.
-            let py = obj.py();
-            let base = py.get_type::<PyInt>().call1((obj,))?;
+            // An exact `int` is that value already.
+            if typeref::is_exact_int(obj) {
+                return Ok(Value::BigInt(super::int_literal(obj)?.into()));
+            }
+            if crate::stack::on_grown_segment() {
+                return Err(errors::too_deep_to_write());
+            }
+
+            let base = obj.py().get_type::<PyInt>().call1((obj,))?;
             Ok(Value::BigInt(super::int_literal(&base)?.into()))
         }
     }

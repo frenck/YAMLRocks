@@ -7,8 +7,9 @@
 use std::collections::HashSet;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString};
 
+use crate::ffi::errors::too_deep_to_assign;
 use crate::ffi::{YAMLRocksMapping, YAMLRocksScalar, YAMLRocksSequence, YAMLRocksTag};
 use crate::include::ResolveTags;
 use crate::key_text::Reading;
@@ -196,6 +197,12 @@ fn python_to_node_depth_inner(
     if obj.is_none() {
         return Ok(assigned_null());
     }
+    // Any other object is asked for its value by a method of its own, such as
+    // `__index__` or `__float__`, or for the `repr` the error names.
+    if crate::stack::on_grown_segment() && !is_plain_data(obj) && !is_value_object(obj) {
+        return Err(too_deep_to_assign());
+    }
+
     if let Ok(b) = obj.extract::<bool>() {
         return Ok(assigned_scalar(ResolvedValue::Bool(b), target));
     }
@@ -207,8 +214,16 @@ fn python_to_node_depth_inner(
     // rather than being lossily coerced to a float below. Reduce a subclass to
     // a true `int` first: its `__str__` can say anything (an `IntEnum` gives
     // its name).
-    if obj.cast::<pyo3::types::PyInt>().is_ok() {
-        let base = py.get_type::<pyo3::types::PyInt>().call1((obj,))?;
+    if obj.cast::<PyInt>().is_ok() {
+        if crate::typeref::is_exact_int(obj) {
+            let literal = crate::ffi::int_literal(obj)?;
+            return Ok(assigned_scalar(ResolvedValue::BigInt(literal), target));
+        }
+        if crate::stack::on_grown_segment() {
+            return Err(too_deep_to_assign());
+        }
+
+        let base = py.get_type::<PyInt>().call1((obj,))?;
         let literal = crate::ffi::int_literal(&base)?;
         return Ok(assigned_scalar(ResolvedValue::BigInt(literal), target));
     }
@@ -260,6 +275,15 @@ fn python_to_node_depth_inner(
     Err(pyo3::exceptions::PyTypeError::new_err(format!(
         "cannot convert {repr} to a YAML node"
     )))
+}
+
+/// Whether `obj` is an instance of a type YAML has a kind of node for.
+fn is_plain_data(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_instance_of::<PyString>()
+        || obj.is_instance_of::<PyInt>()
+        || obj.is_instance_of::<PyFloat>()
+        || obj.is_instance_of::<PyList>()
+        || obj.is_instance_of::<PyDict>()
 }
 
 /// Convert the entries of a mapping, the keys on one line, and inside a flow

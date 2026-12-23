@@ -509,6 +509,14 @@ pub fn annotate_node(
     anchors: &AnchorMap<'_>,
     annotate_numbers: bool,
 ) -> PyResult<Py<PyAny>> {
+    // The first use of a class imports it, which runs Python code. A scalar
+    // can sit too deep for that (see `crate::stack::on_grown_segment`).
+    ScalarClass::cached(py, &ANNOTATED_STR, "YAMLRocksAnnotatedStr")?;
+    if annotate_numbers {
+        ScalarClass::cached(py, &ANNOTATED_INT, "YAMLRocksAnnotatedInt")?;
+        ScalarClass::cached(py, &ANNOTATED_FLOAT, "YAMLRocksAnnotatedFloat")?;
+    }
+
     let sink = Annotated {
         paths,
         file_names: RefCell::new(Vec::new()),

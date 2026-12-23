@@ -725,7 +725,24 @@ def test_unique_items_finds_a_repeat_among_many_items():
         (b'[1, "1", true, null, [1], {1: 1}]', {"uniqueItems": True}, True),
         (b"[18446744073709551616, 0x10000000000000000]", {"uniqueItems": True}, False),
         (b"[18446744073709551616, 18446744073709551617]", {"uniqueItems": True}, True),
-        (b"[9007199254740993, 9007199254740992.0]", {"uniqueItems": True}, False),
+        # An integer equals a float only when they are the same number, also
+        # where a float cannot hold every integer any more.
+        (b"[9007199254740992, 9007199254740992.0]", {"uniqueItems": True}, False),
+        (b"[9007199254740993, 9007199254740992.0]", {"uniqueItems": True}, True),
+        (b"[9223372036854775807, 9223372036854775808.0]", {"uniqueItems": True}, True),
+        (
+            b"[-4611686018427387904, -4611686018427387904.0]",
+            {"uniqueItems": True},
+            False,
+        ),
+        (
+            b"[-4611686018427387905, -4611686018427387904.0]",
+            {"uniqueItems": True},
+            True,
+        ),
+        (b"9007199254740993", {"const": 9007199254740992.0}, False),
+        (b"9007199254740992", {"const": 9007199254740992.0}, True),
+        (b"9007199254740993", {"enum": [9007199254740992.0, 1]}, False),
         (b'[1, "x"]', {"type": "array", "contains": {"type": "string"}}, True),
         (b"[1, 2]", {"type": "array", "contains": {"type": "string"}}, False),
         (b"{a: 1, b: 2}", {"minProperties": 2, "maxProperties": 2}, True),

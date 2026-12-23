@@ -153,6 +153,15 @@ def number_sequence(count: int) -> bytes:
     return b"".join(b"- %d\n- %d.5\n" % (index, index) for index in range(count // 2))
 
 
+def large_integer_triples(count: int) -> bytes:
+    """Sequences of integers so large that many of them round to one float."""
+    base = 2**62
+    return b"".join(
+        b"- [%d, %d, %d]\n" % (base + index % 1000, base + index // 1000, base)
+        for index in range(count)
+    )
+
+
 def nested_sequence(count: int) -> bytes:
     """A long block sequence of small collections that all differ."""
     return b"".join(
@@ -632,6 +641,12 @@ LINEAR_CASES = [
     ),
     pytest.param(
         nested_sequence, unique_items_validation, 2500, id="schema-unique-items-nested"
+    ),
+    pytest.param(
+        large_integer_triples,
+        unique_items_validation,
+        2500,
+        id="schema-unique-items-large-integers",
     ),
     pytest.param(
         two_mappings_in_opposite_order,

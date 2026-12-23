@@ -1404,7 +1404,9 @@ fn as_count_bound(value: &Value) -> Option<i64> {
 
 fn value_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Int(i), Value::Float(f)) | (Value::Float(f), Value::Int(i)) => *i as f64 == *f,
+        (Value::Int(i), Value::Float(f)) | (Value::Float(f), Value::Int(i)) => {
+            integer_of(*f) == Some(*i)
+        }
         // A big integer keeps the radix it was written in, so two spellings of
         // one value (`18446744073709551616`, `0x10000000000000000`) differ as
         // text and are compared by value.
@@ -1429,6 +1431,22 @@ fn value_eq(a: &Value, b: &Value) -> bool {
         }
         _ => a == b,
     }
+}
+
+/// The integer the float `number` is exactly, if it is one an `i64` holds.
+///
+/// An integer equals a float only when they are the same number. Above 2^53 a
+/// float cannot hold every integer, so converting the integer to a float
+/// instead would make `9007199254740993` equal `9007199254740992.0`, and equal
+/// to every other integer that rounds to that float.
+fn integer_of(number: f64) -> Option<i64> {
+    // Both bounds are exact as floats: -2^63 is an `i64`, 2^63 is one past
+    // the last.
+    const FIRST: f64 = i64::MIN as f64;
+    const PAST_LAST: f64 = -FIRST;
+
+    let is_integer = number.fract() == 0.0 && (FIRST..PAST_LAST).contains(&number);
+    is_integer.then_some(number as i64)
 }
 
 /// The fewest pairs for which [`has_every_pair`] hashes the keys. Below it,
@@ -1499,13 +1517,16 @@ impl ValueHasher {
         match value.resolved() {
             Value::Null => self.state.hash_one(0u8),
             Value::Bool(flag) => self.state.hash_one((1u8, flag)),
-            // `1` equals `1.0`, so every number is hashed as the float it is.
-            Value::Int(number) => self.number(*number as f64),
-            Value::Float(number) => self.number(*number),
+            // `1` equals `1.0`, so a float that is an integer is hashed as it.
+            Value::Int(number) => self.integer(*number),
+            Value::Float(number) => match integer_of(*number) {
+                Some(integer) => self.integer(integer),
+                None => self.float(*number),
+            },
             // A big integer equals an `i64` of its value, and another spelling
             // of itself.
             Value::BigInt(literal) => match crate::resolver::bigint::to_i64(literal) {
-                Some(number) => self.number(number as f64),
+                Some(number) => self.integer(number),
                 None => self
                     .state
                     .hash_one((3u8, crate::resolver::bigint::identity(literal))),
@@ -1536,15 +1557,18 @@ impl ValueHasher {
         }
     }
 
-    /// The hash of a number. `0.0` equals `-0.0`.
-    fn number(&self, number: f64) -> u64 {
+    fn integer(&self, number: i64) -> u64 {
+        self.state.hash_one((2u8, number))
+    }
+
+    /// The hash of a float that is no integer an `i64` holds.
+    fn float(&self, number: f64) -> u64 {
         if number.is_nan() {
             self.nans.set(self.nans.get() + 1);
             return self.state.hash_one((10u8, self.nans.get()));
         }
 
-        let number = if number == 0.0 { 0.0 } else { number };
-        self.state.hash_one((2u8, number.to_bits()))
+        self.state.hash_one((11u8, number.to_bits()))
     }
 }
 

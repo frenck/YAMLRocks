@@ -103,7 +103,7 @@ struct NodeExtras {
     anchor: Option<Box<str>>,
     tag: Option<NodeTag>,
     /// See [`YamlNode::tagged_start`].
-    tagged_at: Option<(u32, u32)>,
+    tagged_at: Option<Span>,
     /// Comments on their own line(s) before this node.
     head_comments: Vec<HeadComment>,
     /// Comment on the same line after this node's value.
@@ -379,19 +379,24 @@ impl YamlNode {
 
     /// Record that this tagged node, properties included, starts at `span`.
     pub fn set_tagged_at(&mut self, span: Span) {
-        self.extras_mut().tagged_at = Some((span.line, span.column));
+        self.extras_mut().tagged_at = Some(span);
     }
 
     /// Where this node starts with its anchor and tag, when it was loaded with
     /// a tag. [`span`](Self::span) is where its content starts, which can be
-    /// lines further down.
+    /// lines further down, or where the `!secret` is that the node stands for,
+    /// which is another file.
     pub fn tagged_start(&self) -> Option<Span> {
-        let (line, column) = self.extras.as_ref()?.tagged_at?;
-        Some(Span {
-            line,
-            column,
-            ..self.span
-        })
+        self.extras.as_ref()?.tagged_at
+    }
+
+    /// This node under the tag of `original`, which it is a copy of.
+    pub fn with_tag_of(mut self, original: &Self) -> Self {
+        self.set_tag(original.tag().cloned());
+        if let Some(start) = original.tagged_start() {
+            self.set_tagged_at(start);
+        }
+        self
     }
 
     /// Take the tag off this node.

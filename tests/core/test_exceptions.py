@@ -631,6 +631,34 @@ def test_a_handler_error_points_at_the_tag(source, line, column, result):
 
 
 @each_data_result
+@pytest.mark.parametrize(
+    ("secrets", "line", "column"),
+    [
+        ("# note\ns: !j x\n", 2, 4),
+        ("s:\n  k: !j x\n", 2, 6),
+        ("b: &b 1\ns: !j\n  k: *b\n", 2, 4),
+        ("b: &b 1\ns: {k: !j [*b]}\n", 2, 8),
+        ("b: &b !j [1]\ns: [*b]\n", 1, 4),
+    ],
+    ids=["value", "inside", "mapping with an alias", "sequence with one", "aliased"],
+)
+def test_a_handler_error_names_the_secrets_file(
+    secrets, line, column, result, config, tmp_path
+):
+    """A tag in a secret is placed in its secrets.yaml, not at the `!secret`."""
+
+    def refuse(value):
+        raise ex.YAMLRocksDecodeError("no good")
+
+    exc = config(
+        {"main.yaml": "x: 1\ny: 2\nk: !secret s\n", "secrets.yaml": secrets},
+        option=yamlrocks.OPT_SECRETS | result,
+        tags={"!j": refuse},
+    )
+    assert _location(exc, tmp_path) == ("secrets.yaml", line, column, [])
+
+
+@each_data_result
 def test_a_handler_error_that_names_a_file_keeps_it(result, config, tmp_path):
     """A handler that loads a file of its own raises an error about that file."""
     exc = config(

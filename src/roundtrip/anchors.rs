@@ -1492,18 +1492,16 @@ fn expand_aliases_inner<'r>(
                     ))
                 })
                 .collect::<Option<_>>()?;
-            let mut out = YamlNode::new(YamlNodeKind::Mapping(resolved), node.span);
-            out.set_tag(node.tag().cloned());
-            Some(out)
+            let out = YamlNode::new(YamlNodeKind::Mapping(resolved), node.span);
+            Some(out.with_tag_of(node))
         }
         YamlNodeKind::Sequence(items) => {
             let resolved = items
                 .iter()
                 .map(|item| expand_aliases(item, target, nodes_left))
                 .collect::<Option<_>>()?;
-            let mut out = YamlNode::new(YamlNodeKind::Sequence(resolved), node.span);
-            out.set_tag(node.tag().cloned());
-            Some(out)
+            let out = YamlNode::new(YamlNodeKind::Sequence(resolved), node.span);
+            Some(out.with_tag_of(node))
         }
         _ => Some(node.clone()),
     }

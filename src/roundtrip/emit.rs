@@ -2101,6 +2101,12 @@ impl RoundTripEmitter {
         indent: usize,
     ) {
         self.emit_head(key.comments(), indent);
+        // A comment behind the key would hide its `:`, so it goes above the
+        // entry, as one read there does. A key copied in from elsewhere has
+        // one: a value's own, or the one a block scalar's introducer had.
+        if let Some(comment) = key.comments().inline {
+            self.emit_comment_line(comment, indent);
+        }
         self.emit_head(written_comments(value), indent);
         self.write_indent(indent);
         self.emit_flow_key(key, indent);

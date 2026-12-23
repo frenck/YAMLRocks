@@ -1561,6 +1561,28 @@ def test_comment_below_the_dashes_of_a_nested_sequence_survives_a_rebuild(
     assert reemit.emit_from_tree(yamlrocks.loads(rebuilt, option=RT)) == expected
 
 
+@pytest.mark.parametrize(
+    ("scalar", "key"),
+    [(b"|\n    word\n", b'"word\\n"'), (b"1 # intro\n", b"1")],
+    ids=["block scalar", "plain scalar"],
+)
+def test_detached_flow_item_keeps_the_comment_of_its_key(scalar, key):
+    """A mapping copied into a flow sequence keeps the comment its key brings along, above the entry."""
+    introducer = b"base: &a # intro\n  " if scalar.startswith(b"|") else b"base: &a "
+    doc = yamlrocks.loads(
+        introducer + scalar + b"box: &m\n  ? *a\n  : value\ncopy: [*m]\n",
+        option=RT,
+    )
+    doc.node["copy"][0].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(b"copy: [{\n    # intro\n    " + key + b": value\n  }]\n")
+
+    reloaded = yamlrocks.loads(output)
+    assert reloaded["copy"] == [{reloaded["base"]: "value"}]
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
 # -- Anchors: an edit never moves an alias to another definition --------------
 # An alias means the nearest `&name` before it. Removing or renaming that
 # definition does not only orphan the alias: with an earlier `&name` around, the

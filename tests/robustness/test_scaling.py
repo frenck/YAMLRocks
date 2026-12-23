@@ -192,6 +192,29 @@ def two_keys_repeating_one_key(count: int) -> bytes:
     return b"- " + first + b"- " + second
 
 
+def _nested_mappings(depth: int, through_keys: bool) -> bytes:
+    """Two equal items: mappings of 16 pairs, nested ``depth`` deep."""
+    siblings = ", ".join(f"k{index}: {index}" for index in range(15))
+    nested = "[1, 2, 3]"
+    for _ in range(depth):
+        nested = (
+            f"{{{siblings}, ? {nested} : 0}}"
+            if through_keys
+            else f"{{{siblings}, deeper: {nested}}}"
+        )
+    return f"- {nested}\n- {nested}\n".encode()
+
+
+def two_items_nested_through_values(depth: int) -> bytes:
+    """Two equal items of large mappings nested through their values."""
+    return _nested_mappings(depth, through_keys=False)
+
+
+def two_items_nested_through_keys(depth: int) -> bytes:
+    """Two equal items of large mappings nested through their keys."""
+    return _nested_mappings(depth, through_keys=True)
+
+
 def multi_line_plain_scalar(count: int) -> bytes:
     """One plain scalar folded over many lines."""
     return b"text: first\n" + b"".join(
@@ -674,6 +697,18 @@ LINEAR_CASES = [
         unique_items_rejection,
         2500,
         id="schema-unique-items-repeated-key",
+    ),
+    pytest.param(
+        two_items_nested_through_values,
+        unique_items_rejection,
+        60,
+        id="schema-unique-items-nested-values",
+    ),
+    pytest.param(
+        two_items_nested_through_keys,
+        unique_items_rejection,
+        60,
+        id="schema-unique-items-nested-keys",
     ),
     pytest.param(
         large_integer_triples,

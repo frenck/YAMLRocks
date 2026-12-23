@@ -154,19 +154,73 @@ use crate::decode::{TaggedNode, Value};
 ///
 /// The derived drop recurses once per level of nesting, so freeing a deeply
 /// nested tree (bounded only by `MAX_DEPTH`) can overflow a small thread stack
-/// and kill the interpreter. This keeps the collections it is in the middle of
-/// on an explicit list instead, and takes each child out before its shell
-/// drops, so the drop stays shallow regardless of depth. Call it wherever an
-/// owned deep tree would otherwise drop on the stack (the build paths grow the
-/// stack on demand via [`guard`], but a drop happens after those return).
+/// and kill the interpreter. This moves every child onto an explicit heap
+/// work-list instead: each popped node's children are taken out before the
+/// node's shell drops, so the drop stays shallow regardless of depth. Call it
+/// wherever an owned deep tree would otherwise drop on the stack (the build
+/// paths grow the stack on demand via [`guard`], but a drop happens after
+/// those return).
 ///
-/// That list is as long as the tree is deep, however wide it is. It also runs
-/// after an allocation failed, when there may be no memory for a list of
-/// every item.
+/// It also runs right after an allocation failed, when there may be no memory
+/// for that list. What does not fit on it is dropped by
+/// [`drop_in_little_memory`], which is slower but needs next to none.
 ///
 /// A shared node (an anchor and its aliases) is walked into only by the last
 /// hold on it; any other just lets go of its hold.
 pub(crate) fn drop_value_tree(value: Value<'_>) {
+    // A scalar drops shallowly as it is, with no work list to allocate.
+    if !can_have_children(&value) {
+        return;
+    }
+
+    // Pre-sized so small trees drop with a single work-list allocation instead
+    // of doubling through the first pushes.
+    let mut work = Vec::new();
+    if work.try_reserve_exact(32).is_err() {
+        return drop_in_little_memory(value);
+    }
+
+    work.push(value);
+    while let Some(node) = work.pop() {
+        match node {
+            Value::Sequence(items) => {
+                if work.try_reserve(items.len()).is_err() {
+                    drop_in_little_memory(Value::Sequence(items));
+                    continue;
+                }
+                work.extend(items);
+            }
+            Value::Mapping(pairs) => {
+                if work.try_reserve(pairs.len().saturating_mul(2)).is_err() {
+                    drop_in_little_memory(Value::Mapping(pairs));
+                    continue;
+                }
+                for (key, val) in pairs {
+                    work.push(key);
+                    work.push(val);
+                }
+            }
+            // The node just popped left room for one, so these two pushes do
+            // not allocate.
+            Value::Tagged(_, inner) => work.push(inner.value),
+            Value::Shared(shared) => {
+                if let Ok(shared) = Arc::try_unwrap(shared) {
+                    work.push(shared.into_inner());
+                }
+            }
+            // A leaf (scalar/null/bool/int/float): its shell drops shallowly here.
+            _ => {}
+        }
+    }
+}
+
+/// Drop a [`Value`] tree as [`drop_value_tree`] does, for when there is no
+/// memory for its work list.
+///
+/// This keeps only the collections it is in the middle of on a list, and takes
+/// each child out before its shell drops. That list is as long as the tree is
+/// deep, however wide it is, and its first levels need no allocation at all.
+fn drop_in_little_memory(value: Value<'_>) {
     let mut open: SmallVec<[Children<'_>; 8]> = SmallVec::new();
     let mut next = Some(value);
     while let Some(node) = next {
@@ -336,5 +390,50 @@ pub(crate) fn expand_value_tree<'input>(value: &Value<'input>) -> Value<'input> 
         }),
         Value::Tagged(tag, inner) => guard(|| copy_tagged(tag, inner, expand_value_tree)),
         leaf => leaf.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{drop_in_little_memory, drop_value_tree};
+    use crate::decode::Value;
+
+    /// A tree `depth` levels deep that goes down through a sequence item, a
+    /// mapping key, a mapping value and a tag in turn, with leaves beside
+    /// each.
+    fn deep_tree(depth: usize) -> Value<'static> {
+        let leaf = || Value::String("leaf".to_owned().into());
+        let mut tree = leaf();
+        for level in 0..depth {
+            tree = match level % 4 {
+                0 => Value::Sequence(vec![leaf(), tree, leaf()]),
+                1 => Value::Mapping(vec![(leaf(), leaf()), (tree, leaf())]),
+                2 => Value::Mapping(vec![(leaf(), tree), (leaf(), leaf())]),
+                _ => Value::tagged("!t".to_owned(), tree),
+            };
+        }
+        tree
+    }
+
+    /// Run `release` on a deep tree in a thread whose stack is far too small
+    /// to drop it by recursing.
+    fn releases_without_recursing(release: fn(Value<'static>)) {
+        let tree = deep_tree(100_000);
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || release(tree))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_deep_tree_drops_without_recursing() {
+        releases_without_recursing(drop_value_tree);
+    }
+
+    #[test]
+    fn a_deep_tree_drops_without_recursing_in_little_memory() {
+        releases_without_recursing(drop_in_little_memory);
     }
 }

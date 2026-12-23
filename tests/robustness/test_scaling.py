@@ -304,6 +304,41 @@ def nested_anchors_kept_by_a_merge(depth: int, copies: int = 25) -> object:
     return yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
 
 
+def round_trip_mapping(count: int) -> object:
+    """A round-trip document of one long mapping."""
+    return round_trip_load(
+        b"".join(b"k%d: %d\n" % (index, index) for index in range(count))
+    )
+
+
+def anchored_mapping(count: int) -> object:
+    """A round-trip document whose values are anchored, or aliases of those."""
+    return round_trip_load(
+        b"".join(
+            b"k%d: &a%d %d\n" % (index, index, index)
+            if index % 2 == 0
+            else b"k%d: *a%d\n" % (index, index - 1)
+            for index in range(count)
+        )
+    )
+
+
+def merged_mapping(count: int) -> object:
+    """The view of a mapping that has all of its keys through a merge."""
+    base = b"".join(b"  k%d: %d\n" % (index, index) for index in range(count))
+    return round_trip_load(b"base: &base\n" + base + b"m:\n  <<: *base\n")["m"]
+
+
+def handles_of_shrunk_mapping(count: int) -> object:
+    """Cursors on all entries of a long mapping, taken before its first few were deleted."""
+    document = round_trip_mapping(count + 5)
+    cursor = document.node
+    handles = [cursor[f"k{index}"] for index in range(5, count + 5)]
+    for index in range(5):
+        del document[f"k{index}"]
+    return handles
+
+
 def python_records(count: int) -> dict[str, Any]:
     """A Python dict of small nested records, the input for ``dumps``."""
     return {
@@ -366,6 +401,28 @@ def edit_and_render(data: bytes) -> object:
 def read_merge_string(document: Any) -> object:
     """Read the `"<<"` entry of the mapping `m` of a round-trip document."""
     return document["m"]["<<"]
+
+
+def look_up_every_key(container: Any) -> object:
+    """Read each key of a round-trip mapping on its own, as item access does."""
+    return [container[key] for key in container]
+
+
+def look_up_missing_keys(container: Any) -> object:
+    """Ask a round-trip mapping for as many keys as it has, none of them there."""
+    return [f"missing{index}" in container for index in range(len(container))]
+
+
+def read_through_cursors(container: Any) -> object:
+    """Read the line and the value of each entry through a cursor of its own."""
+    cursor = container.node
+    nodes = [cursor[key] for key in container]
+    return [(node.line, node.value) for node in nodes]
+
+
+def read_lines(handles: Any) -> object:
+    """Read the line of every cursor."""
+    return [handle.line for handle in handles]
 
 
 def unique_items_validation(data: bytes) -> object:
@@ -449,6 +506,36 @@ LINEAR_CASES = [
         read_merge_string,
         100,
         id="round-trip-kept-merge-list-nested-anchors",
+    ),
+    pytest.param(
+        round_trip_mapping, look_up_every_key, 5000, id="round-trip-look-up-every-key"
+    ),
+    pytest.param(
+        round_trip_mapping,
+        look_up_missing_keys,
+        5000,
+        id="round-trip-look-up-missing-keys",
+    ),
+    pytest.param(
+        round_trip_mapping, read_through_cursors, 2500, id="round-trip-cursors"
+    ),
+    pytest.param(
+        anchored_mapping, look_up_every_key, 2500, id="round-trip-look-up-aliases"
+    ),
+    pytest.param(
+        anchored_mapping, read_through_cursors, 1500, id="round-trip-cursors-anchors"
+    ),
+    pytest.param(
+        merged_mapping, look_up_every_key, 2500, id="round-trip-look-up-merged-keys"
+    ),
+    pytest.param(
+        merged_mapping, read_through_cursors, 1000, id="round-trip-cursors-merged-keys"
+    ),
+    pytest.param(
+        handles_of_shrunk_mapping,
+        read_lines,
+        5000,
+        id="round-trip-cursors-after-deletes",
     ),
     pytest.param(records, annotated_load, 500, id="annotated-records"),
     pytest.param(merge_keys, annotated_load, 1000, id="annotated-merge-keys"),

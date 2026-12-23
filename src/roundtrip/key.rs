@@ -182,7 +182,11 @@ pub(crate) fn reads_as_str(key: &YamlNode, text: &str, reading: Reading) -> bool
 /// The new key node has an origin of its own, so a step to the old one is
 /// stale instead of quietly reaching another entry. The identity is checked
 /// too, so a key node that reads as another key no longer counts either.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// The step remembers where its entry was, so following it is one comparison
+/// while nothing moved. That is only where the search starts, never what the
+/// step means: the entry there is checked like any other.
+#[derive(Debug, Clone)]
 pub(crate) struct KeyStep {
     /// What the key reads as.
     pub(crate) key: StepKey,
@@ -194,6 +198,25 @@ pub(crate) struct KeyStep {
     /// Whether the key node the step was made from is an alias (`*k : v`),
     /// whose identity only the document's anchors can read.
     pub(crate) alias_key: bool,
+    /// Where the entry was last seen in its mapping.
+    pub(crate) last_seen: usize,
+}
+
+/// Two steps to one entry are equal, wherever each last saw it.
+impl PartialEq for KeyStep {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            key,
+            reading,
+            origin,
+            alias_key,
+            last_seen: _,
+        } = self;
+        *key == other.key
+            && *reading == other.reading
+            && *origin == other.origin
+            && *alias_key == other.alias_key
+    }
 }
 
 /// What the key a [`KeyStep`] was made from reads as, as far as following the
@@ -248,6 +271,7 @@ impl KeyStep {
             reading,
             origin: Some(key.origin()),
             alias_key: false,
+            last_seen: 0,
         })
     }
 
@@ -264,6 +288,7 @@ impl KeyStep {
             reading,
             origin: Some(key.origin()),
             alias_key: true,
+            last_seen: 0,
         })
     }
 
@@ -278,7 +303,24 @@ impl KeyStep {
             reading,
             origin: Some(key.origin()),
             alias_key: matches!(key.kind, YamlNodeKind::Alias(_)),
+            last_seen: 0,
         }
+    }
+
+    /// This step, to its entry at `position` of the mapping.
+    pub(crate) fn at(self, position: usize) -> Self {
+        Self {
+            last_seen: position,
+            ..self
+        }
+    }
+
+    /// Whether the key node this step was made from is still where it was
+    /// last seen in `pairs`.
+    pub(crate) fn is_in_place(&self, pairs: &[(YamlNode, YamlNode)]) -> bool {
+        pairs
+            .get(self.last_seen)
+            .is_some_and(|(key, _)| self.origin == Some(key.origin()))
     }
 
     /// Whether the key the step was made from reads as a collection.
@@ -297,9 +339,9 @@ impl KeyStep {
 
         // Every path is followed again on each access, so the cheap origin
         // comparison runs first, and the identity is read only for the one
-        // key node it picks. A step most often leads to a late entry, so the
-        // search starts at the end.
-        let position = pairs.iter().rposition(|(key, _)| key.origin() == origin)?;
+        // key node it picks. The search starts where the entry was last seen:
+        // each entry added or removed since moved it by one at most.
+        let position = nearest(pairs, self.last_seen, |(key, _)| key.origin() == origin)?;
         let key = &pairs[position].0;
 
         // An alias key reads as its definition, which only the document's
@@ -315,9 +357,21 @@ impl KeyStep {
     }
 }
 
+/// The position of the item of `items` closest to `start` that `is_wanted`.
+fn nearest<T>(items: &[T], start: usize, is_wanted: impl Fn(&T) -> bool) -> Option<usize> {
+    let start = start.min(items.len());
+    let is_wanted_at = |position: &usize| items.get(*position).is_some_and(&is_wanted);
+
+    let furthest = start.max(items.len() - start);
+    (0..=furthest).find_map(|distance| {
+        let before = start.checked_sub(distance).filter(is_wanted_at);
+        before.or_else(|| Some(start + distance).filter(is_wanted_at))
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{reads_as_str, KeyId, KeyStep, StepKey};
+    use super::{nearest, reads_as_str, KeyId, KeyStep, StepKey};
     use crate::key_text::Reading;
     use crate::resolver::bigint::Identity;
     use crate::resolver::Schema;
@@ -531,6 +585,42 @@ mod tests {
         pairs[2].0.kind = YamlNodeKind::Null;
         assert_eq!(steps[2].position(&pairs), None);
         assert_eq!(steps[0].position(&pairs), Some(0));
+    }
+
+    #[test]
+    fn the_nearest_item_is_found_from_any_start() {
+        let items = [1, 0, 0, 1, 0];
+        let found: Vec<_> = (0..8)
+            .map(|start| nearest(&items, start, |item| *item == 1))
+            .collect();
+        assert_eq!(
+            found,
+            [0, 0, 3, 3, 3, 3, 3, 3].map(Some),
+            "starting past the end searches backwards"
+        );
+        assert_eq!(nearest(&items, 2, |item| *item == 2), None);
+        assert_eq!(nearest::<u8>(&[], 0, |_| true), None);
+    }
+
+    #[test]
+    fn a_step_finds_its_entry_wherever_it_last_saw_it() {
+        let reading = reading(Schema::Yaml12);
+        let mut pairs = pairs_of("a: 1\nb: 2\nc: 3\nd: 4\n");
+        let step = KeyStep::of(&pairs[2].0, reading).unwrap();
+        for last_seen in 0..6 {
+            let step = step.clone().at(last_seen);
+            assert_eq!(step.position(&pairs), Some(2));
+            assert_eq!(step.is_in_place(&pairs), last_seen == 2);
+        }
+
+        // Another entry now sits where the step last saw its own.
+        let seen = step.clone().at(2);
+        assert_eq!(seen, step, "where an entry was seen is not what it is");
+        pairs.remove(0);
+        assert!(!seen.is_in_place(&pairs));
+        assert_eq!(seen.position(&pairs), Some(1));
+        pairs.remove(1);
+        assert_eq!(seen.position(&pairs), None);
     }
 
     #[test]

@@ -1560,6 +1560,11 @@ impl RoundTripEmitter {
                     _ => {
                         let before_colon = self.key_before_colon == Some(node as *const YamlNode);
                         self.emit_scalar(value, *style, before_colon, keeps_raw_breaks);
+                        // A block scalar that got another style keeps the
+                        // comment its header had behind it.
+                        if self.flow_depth == 0 && !before_colon {
+                            self.emit_comments_behind_header(node);
+                        }
                     }
                 }
             }
@@ -1847,6 +1852,7 @@ impl RoundTripEmitter {
         );
         let keeps = self.buf[header_start..].contains(&b'+');
         self.emit_inline_comment(node.comments());
+        self.emit_comments_behind_header(node);
         crate::emit_util::push_block_scalar_body(&mut self.buf, value, marker, body_indent);
 
         if keeps {
@@ -2082,6 +2088,14 @@ impl RoundTripEmitter {
             self.buf.extend_from_slice(comment.as_bytes());
         }
         self.buf.push(b'\n');
+    }
+
+    /// Write the comment `node` had behind its block scalar header while its
+    /// introducer holds its inline comment (`key: # note` above `| # this`).
+    fn emit_comments_behind_header(&mut self, node: &YamlNode) {
+        for comment in node.comments().head_behind_header() {
+            self.push_inline_comment(comment, 1);
+        }
     }
 
     fn emit_inline_comment(&mut self, comments: CommentsView<'_>) {

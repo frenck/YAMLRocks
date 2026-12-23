@@ -2198,6 +2198,7 @@ impl YAMLRocksNode {
         let written = lines.into_iter().map(|text| HeadComment {
             text: text.into_boxed_str(),
             below_introducer: scope == HeadScope::BelowDash,
+            behind_header: false,
         });
         // Source order: everything above the dash, then everything below it.
         let head: Vec<HeadComment> = if scope == HeadScope::BelowDash {
@@ -5900,6 +5901,13 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
                 in_flow: false,
             };
             restyle::keep_block_style(*old_style, &mut new_val, context);
+        }
+    }
+    // Only a scalar has a line of its own to keep the comment behind a block
+    // scalar's header on. Any other value gets it on a line above it.
+    if !matches!(new_val.kind, YamlNodeKind::Scalar(..)) {
+        for comment in new_val.head_comments_mut() {
+            comment.behind_header = false;
         }
     }
     keep_document_header(target, &mut new_val);

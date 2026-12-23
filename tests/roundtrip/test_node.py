@@ -1299,6 +1299,75 @@ def test_block_scalar_header_comment_can_be_removed():
     assert reemit.emit_both_ways(doc) == b"k: |\n  text\nz: 1\n"
 
 
+@pytest.mark.parametrize(
+    ("source", "value", "expected"),
+    [
+        (
+            b"k: # intro\n  | # note\n  text\nz: 1\n",
+            "new",
+            b"k: # intro\n  |- # note\n  new\nz: 1\n",
+        ),
+        (
+            b"k: # intro\n  # line\n  > # note\n  text\nz: 1\n",
+            "new\ntext\n",
+            b"k: # intro\n  # line\n  | # note\n  new\n  text\nz: 1\n",
+        ),
+        (
+            b"- # intro\n  | # note\n  text\n- 1\n",
+            "new",
+            b"- # intro\n  |- # note\n  new\n- 1\n",
+        ),
+        (
+            b"k: # intro\r\n  | # note\r\n  text\r\nz: 1\r\n",
+            "new",
+            b"k: # intro\r\n  |- # note\r\n  new\r\nz: 1\r\n",
+        ),
+    ],
+    ids=["mapping value", "below a comment line", "sequence item", "crlf"],
+)
+def test_block_scalar_keeps_its_header_comment_next_to_its_introducers(
+    source, value, expected
+):
+    """A block scalar whose key or dash has a comment too keeps the one behind its header when replaced."""
+    doc = yamlrocks.loads(source, option=RT)
+    assert reemit.emit_from_tree(doc) == source
+
+    key = 0 if source.startswith(b"-") else "k"
+    doc[key] = value
+    assert reemit.emit_both_ways(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (5, b"k: # intro\n  5 # note\nz: 1\n"),
+        ({"a": 1}, b"k: # intro\n  # note\n  a: 1\nz: 1\n"),
+        ([1, 2], b"k: # intro\n# note\n- 1\n- 2\nz: 1\n"),
+    ],
+)
+def test_value_replacing_a_block_scalar_takes_both_its_comments(value, expected):
+    """The comments on a block scalar's introducer and behind its header both stay when another value replaces it."""
+    doc = yamlrocks.loads(b"k: # intro\n  | # note\n  text\nz: 1\n", option=RT)
+    doc["k"] = value
+    assert reemit.emit_both_ways(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("comment", "expected"),
+    [
+        ("other", b"k: # other\n  | # note\n  text\nz: 1\n"),
+        (None, b"k:\n  | # note\n  text\nz: 1\n"),
+    ],
+)
+def test_block_scalar_header_comment_stays_when_its_introducers_comment_changes(
+    comment, expected
+):
+    """Changing the comment on a block scalar's key leaves the one behind its header."""
+    doc = yamlrocks.loads(b"k: # intro\n  | # note\n  text\nz: 1\n", option=RT)
+    doc.node["k"].comment = comment
+    assert reemit.emit_both_ways(doc) == expected
+
+
 # -- Anchors: an edit never moves an alias to another definition --------------
 # An alias means the nearest `&name` before it. Removing or renaming that
 # definition does not only orphan the alias: with an earlier `&name` around, the

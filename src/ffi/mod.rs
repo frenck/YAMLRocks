@@ -1477,6 +1477,7 @@ fn loads_roundtrip(
         None => options_schema.for_document(crate::version::leading_yaml_version(input)),
     };
     let doc = YAMLRocksDocument::with_file_map(nodes, file_map, file_sources)
+        .with_root_is_a_file(source.root_path.is_some())
         .with_include_base(include_base)
         .with_source(input.to_owned(), 0)
         .with_rootless_stream(rootless.empty_documents, rootless.leading_bom)

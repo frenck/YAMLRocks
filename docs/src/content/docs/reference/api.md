@@ -742,7 +742,7 @@ the tree. See the [round-trip guide](/guides/round-trip/#the-node-cursor-comment
 | `comment_before`   | Standalone comment line(s) above the node; assignable, `None` to clear.                                                     |
 | `line` / `column`  | 1-based source position.                                                                                                    |
 | `range()`          | `(start_line, start_col, end_line, end_col)`, all 1-based, for underlining the span.                                        |
-| `file`             | Source file path, or `None` without includes.                                                                               |
+| `file`             | Source file path, or `None` for a node written in a string or bytes, and without includes.                                  |
 | `style`            | `plain`, `single`, `double`, `literal`, `folded`, `block`, `flow`, `alias`, or `null`. Assignable on a scalar, see below.   |
 | `anchor`           | Anchor name (`&name`), or `None`; assignable. Unique; `None` clears. Refused on an alias, or while an alias uses it.        |
 | `tag`              | Explicit tag (`!!str`, `!custom`), or `None`. Assignable, `None` removes it; see below.                                     |

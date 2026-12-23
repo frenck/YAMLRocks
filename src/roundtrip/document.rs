@@ -204,6 +204,9 @@ pub struct YAMLRocksDocument {
     line_break: Option<&'static str>,
     /// Source files indexed by `file_id`; empty when includes are not used.
     pub file_map: Vec<PathBuf>,
+    /// Whether the root was read from a file. The path `file_map` has for one
+    /// that was not is a placeholder.
+    root_is_a_file: bool,
     /// Original source text of each included file, indexed by `file_id`
     /// (parallel to `file_map`). Lets an unmodified included file re-emit
     /// byte-for-byte on write-back; empty when includes are not used.
@@ -1068,6 +1071,7 @@ impl YAMLRocksDocument {
             source_start: 0,
             line_break: None,
             file_map: Vec::new(),
+            root_is_a_file: false,
             file_sources: Vec::new(),
             include_base: None,
             origin_path: None,
@@ -1100,6 +1104,7 @@ impl YAMLRocksDocument {
             source_start: 0,
             line_break: None,
             file_map,
+            root_is_a_file: false,
             file_sources,
             include_base: None,
             origin_path: None,
@@ -1194,6 +1199,13 @@ impl YAMLRocksDocument {
     /// (`OPT_TIMESTAMPS` or `OPT_PYYAML_COMPAT`).
     pub fn with_resolve_timestamps(mut self, resolve_timestamps: bool) -> Self {
         self.resolve_timestamps = resolve_timestamps;
+        self
+    }
+
+    /// Set whether the root was read from a file, whose path is then the first
+    /// of the file map.
+    pub fn with_root_is_a_file(mut self, root_is_a_file: bool) -> Self {
+        self.root_is_a_file = root_is_a_file;
         self
     }
 
@@ -2080,15 +2092,21 @@ impl YAMLRocksNode {
         Ok(node.end_offset)
     }
 
-    /// The path of the source file this node came from, or `None` when the
-    /// document was not loaded with includes (so there is a single source).
+    /// The path of the source file this node came from. `None` when the
+    /// document was not loaded with includes (so there is a single source), and
+    /// for a node written in a string, which is no file.
     #[getter]
     fn file(&self, py: Python<'_>) -> PyResult<Option<String>> {
         let doc = read_document(self.root.bind(py))?;
         let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
+        let file_id = node.span.file_id;
+        if file_id == ROOT_FILE_ID && !doc.root_is_a_file {
+            return Ok(None);
+        }
+
         Ok(doc
             .file_map
-            .get(node.span.file_id as usize)
+            .get(file_id as usize)
             .map(|p| p.to_string_lossy().into_owned()))
     }
 

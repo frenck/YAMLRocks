@@ -2100,11 +2100,19 @@ impl RoundTripEmitter {
         ends_bare: bool,
         indent: usize,
     ) {
-        self.emit_head(key.comments(), indent);
         // A comment behind the key would hide its `:`, so it goes above the
         // entry, as one read there does. A key copied in from elsewhere has
-        // one: a value's own, or the one a block scalar's introducer had.
-        if let Some(comment) = key.comments().inline {
+        // one: a value's own, or the one its introducer had (`key: # note`),
+        // which was written before the comment lines below that.
+        let key_comments = key.comments();
+        let behind_key = key_comments.inline.filter(|_| !key.inline_before_value);
+        let on_introducer = key_comments.inline.filter(|_| key.inline_before_value);
+
+        if let Some(comment) = on_introducer {
+            self.emit_comment_line(comment, indent);
+        }
+        self.emit_head(key_comments, indent);
+        if let Some(comment) = behind_key {
             self.emit_comment_line(comment, indent);
         }
         self.emit_head(written_comments(value), indent);

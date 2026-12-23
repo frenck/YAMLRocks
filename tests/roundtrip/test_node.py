@@ -1583,6 +1583,20 @@ def test_detached_flow_item_keeps_the_comment_of_its_key(scalar, key):
     assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
 
 
+def test_detached_flow_item_keeps_the_comments_of_its_key_in_order():
+    """The comments a block scalar key brings into a flow sequence stay in the order they were written."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  # line\n  | # header\n    word\n"
+        b"box: &m\n  ? *a\n  : value\ncopy: [*m]\n",
+        option=RT,
+    )
+    doc.node["copy"][0].detach()
+
+    assert reemit.emit_both_ways(doc).endswith(
+        b'copy: [{\n    # intro\n    # line\n    # header\n    "word\\n": value\n  }]\n'
+    )
+
+
 # -- Anchors: an edit never moves an alias to another definition --------------
 # An alias means the nearest `&name` before it. Removing or renaming that
 # definition does not only orphan the alias: with an earlier `&name` around, the

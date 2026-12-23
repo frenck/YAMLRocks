@@ -155,9 +155,9 @@ pub struct IncludeResolver {
 /// requesting tag. Never carries a resolved value.
 pub struct MissingReference {
     pub name: String,
-    /// The file containing the reference (a real path, or the in-memory root
-    /// placeholder).
-    pub file: PathBuf,
+    /// The file containing the reference, or `None` in an in-memory root, which
+    /// has none.
+    pub file: Option<PathBuf>,
     /// Where the name is written, as in the error an undefined one raises
     /// without the opt-in. Counted from 0.
     pub span: Span,
@@ -1190,20 +1190,13 @@ impl IncludeResolver {
             .collect()
     }
 
-    /// The file `span` is in, for an error to name: `None` in an in-memory
-    /// root, which has none.
+    /// The file `span` is in, for an error or a report of a miss to name:
+    /// `None` in an in-memory root, which has none.
     fn source_file(&self, span: Span) -> Option<PathBuf> {
         if span.file_id == ROOT_FILE_ID && !self.root_is_a_file {
             return None;
         }
         self.file_map.get(span.file_id as usize).cloned()
-    }
-
-    fn resolve_path_from_span(&self, span: Span) -> PathBuf {
-        self.file_map
-            .get(span.file_id as usize)
-            .cloned()
-            .unwrap_or_else(|| self.base_dir().to_path_buf())
     }
 
     /// The base directory as the caller gave it, or an empty path without one,

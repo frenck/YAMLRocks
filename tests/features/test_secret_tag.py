@@ -13,6 +13,8 @@ guarantees around ``secrets.yaml``.
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 import yamlrocks
@@ -258,6 +260,31 @@ def test_on_missing_secret_receives_the_requesting_file(tmp_path):
     assert len(seen) == 1
     name, file, line = seen[0]
     assert name == "x" and line == 1 and file.endswith("configuration.yaml")
+
+
+@pytest.mark.parametrize("mode", [0, yamlrocks.OPT_ANNOTATED, yamlrocks.OPT_ROUND_TRIP])
+def test_a_missing_secret_in_a_string_names_no_file(tmp_path, caplog, mode):
+    """A string has no path to report. A file it includes does."""
+    sub = tmp_path / "sub.yaml"
+    sub.write_bytes(b"b: !secret y\n")
+    seen = []
+    with caplog.at_level("WARNING", logger="yamlrocks"):
+        yamlrocks.loads(
+            b"a: !secret x\nsub: !include sub.yaml\n",
+            option=SECRETS
+            | yamlrocks.OPT_INCLUDES
+            | yamlrocks.OPT_SECRET_NOT_FOUND_WARN
+            | mode,
+            include_dir=str(tmp_path),
+            on_missing_secret=lambda *miss: seen.append(miss),
+        )
+
+    included = os.path.realpath(sub)
+    assert seen == [("x", None, 1), ("y", included, 1)]
+    assert [record.message for record in caplog.records] == [
+        "secret 'x' is not defined in any secrets.yaml at line 1",
+        f"secret 'y' is not defined in any secrets.yaml at {included}:1",
+    ]
 
 
 def test_secret_not_found_warn_flag_logs_and_continues(tmp_path, caplog):

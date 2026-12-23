@@ -1520,10 +1520,17 @@ impl Comparison {
 
         // Equality is transitive, so taking the first free pair that is equal
         // never leaves a later one of `wanted` without its match.
+        //
+        // The hashes go first here too. A key that is a collection can repeat
+        // with another value each time, and without them every pair that has
+        // it would be walked through before its value turned it down.
         if pairs.len() < HASHED_PAIRS {
+            let hashes: Vec<u64> = pairs.iter().map(|pair| self.pair(pair)).collect();
             let mut taken = vec![false; pairs.len()];
             return wanted.iter().all(|wanted| {
-                let free = (0..pairs.len()).find(|&at| !taken[at] && is_pair(&pairs[at], wanted));
+                let hash = self.pair(wanted);
+                let free = (0..pairs.len())
+                    .find(|&at| !taken[at] && hashes[at] == hash && is_pair(&pairs[at], wanted));
                 free.is_some_and(|at| {
                     taken[at] = true;
                     true

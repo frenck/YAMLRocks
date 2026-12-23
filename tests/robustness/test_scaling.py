@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import functools
 import gc
+import math
 import os
 import time
 from collections.abc import Callable
@@ -213,6 +214,24 @@ def two_items_nested_through_values(depth: int) -> bytes:
 def two_items_nested_through_keys(depth: int) -> bytes:
     """Two equal items of large mappings nested through their keys."""
     return _nested_mappings(depth, through_keys=True)
+
+
+def two_keys_of_small_mappings_repeating_keys(count: int) -> bytes:
+    """Two equal keys: small mappings that repeat one key, nested through it.
+
+    Each level writes its key eight times, the second item in the opposite
+    order, so the document grows eightfold with each level. ``count`` is the
+    number of innermost keys.
+    """
+    first = second = "[1, 2, 3]"
+    for _ in range(round(math.log(count, 8))):
+        first = "{" + ", ".join(f"? {first} : {value}" for value in range(8)) + "}"
+        second = (
+            "{"
+            + ", ".join(f"? {second} : {value}" for value in reversed(range(8)))
+            + "}"
+        )
+    return f"- ? {first}\n  : x\n- ? {second}\n  : x\n".encode()
 
 
 def multi_line_plain_scalar(count: int) -> bytes:
@@ -709,6 +728,12 @@ LINEAR_CASES = [
         unique_items_rejection,
         60,
         id="schema-unique-items-nested-keys",
+    ),
+    pytest.param(
+        two_keys_of_small_mappings_repeating_keys,
+        unique_items_rejection,
+        8**4,
+        id="schema-unique-items-repeated-key-small-mappings",
     ),
     pytest.param(
         large_integer_triples,

@@ -987,18 +987,25 @@ impl Splicer<'_> {
             return Some(());
         };
         if self.copied > end {
-            return Some(());
+            return self.no_deeper_comments_below_blank_lines(self.copied, column);
         }
         let comments_start = end + blank_lines_at(self.source, end);
         let comments = self.deeper_comment_lines(comments_start, column);
 
-        // More of them below a blank line would stay where they are, and read
-        // as comments that end the new collection. The rebuild moves them all.
-        let next_start = comments.end + blank_lines_at(self.source, comments.end);
-        if next_start > comments.end && !self.deeper_comment_lines(next_start, column).is_empty() {
-            return None;
-        }
+        self.no_deeper_comments_below_blank_lines(comments.end, column)?;
         self.write_comment_lines_at(comments, column)
+    }
+
+    /// `None` when more comment lines further in than `column` follow the run
+    /// that ends at `run_end`, below blank lines. Only that run is moved out:
+    /// the others would stay where they are, and read as comments that end the
+    /// new collection. The rebuild moves them all.
+    fn no_deeper_comments_below_blank_lines(&self, run_end: usize, column: usize) -> Option<()> {
+        let next_start = run_end + blank_lines_at(self.source, run_end);
+        let more_follow =
+            next_start > run_end && !self.deeper_comment_lines(next_start, column).is_empty();
+
+        (!more_follow).then_some(())
     }
 
     /// Write the item `entry` an edit added to a sequence in front of all of

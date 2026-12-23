@@ -4217,3 +4217,20 @@ def test_cleared_foot_comment_leaves_one_run_of_blank_lines(source, expected):
     doc.node["k"].comment_after = None
 
     assert reemit.emit_both_ways(doc) == expected
+
+
+def test_appended_collection_ending_in_a_block_scalar_moves_every_comment_out():
+    """Comments below an appended collection stay its parent's, also below a blank line."""
+    source = b"k:\n  a: 1\n    # c\n\n    # d\nz: 1\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc["k"]["b"] = {"n": "x\ny\n"}
+
+    output = reemit.emit_both_ways(doc)
+    assert (
+        output
+        == b"k:\n  a: 1\n  b:\n    n: |\n      x\n      y\n  # c\n\n  # d\nz: 1\n"
+    )
+    reloaded = yamlrocks.loads(output, option=RT)
+    assert reloaded.node["k"].comment_after == "c\nd"
+    assert reloaded.node["k"]["b"].comment_after is None

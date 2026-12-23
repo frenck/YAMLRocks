@@ -5396,3 +5396,23 @@ def test_a_directive_replaced_by_value_goes_by_the_file_it_is_written_in(tmp_pat
     assert _read_files(tmp_path, files)["root.yaml"] == (
         '%YAML 1.1\n---\nm:\n  yes: 1\n  "yes": 2\n'
     )
+
+
+@pytest.mark.parametrize("value", [{}, []], ids=["mapping", "sequence"])
+def test_an_empty_collection_replacing_a_commented_directive_keeps_the_comment(
+    tmp_path, value
+):
+    """A directive below comment lines, replaced by an empty collection, leaves them in place."""
+    _write_files(
+        tmp_path,
+        {
+            "root.yaml": "a:\n  # below\n  !include leaf.yaml\nb: 1\n",
+            "leaf.yaml": "k: 1\n",
+        },
+    )
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=RT_INC)
+
+    doc["a"] = value
+
+    flow = "{}" if value == {} else "[]"
+    assert reemit.emit_both_ways(doc).decode() == f"a:\n  # below\n  {flow}\nb: 1\n"

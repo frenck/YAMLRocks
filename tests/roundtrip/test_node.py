@@ -3213,3 +3213,54 @@ def test_blank_lines_above_an_include_directive_stay_on_a_rebuild(tmp_path, sour
 
     assert reemit.emit_from_tree(doc) == source
     assert list(reemit.emit_includes_from_tree(doc).values()) == [included]
+
+
+@pytest.mark.parametrize("value", [{}, []], ids=["mapping", "sequence"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"k:\n  # note\n  a: 1\nz: 1\n",
+        b"k:\n  # note\n  - 1\nz: 1\n",
+        b"k:\n  # note\n  7\nz: 1\n",
+        b"k:\n\n  # note\n  # more\n  a: 1\nz: 1\n",
+        b"top:\n  k:\n    # note\n    a: 1\nz: 1\n",
+    ],
+)
+def test_empty_collection_set_below_comment_lines_keeps_them(source, value):
+    """An empty collection that replaces a value below comment lines stays below them."""
+    doc = yamlrocks.loads(source, option=RT)
+    holder = doc["top"] if source.startswith(b"top") else doc
+
+    holder["k"] = value
+
+    output = reemit.emit_both_ways(doc)
+    assert output.count(b"# note") == 1
+    assert yamlrocks.loads(output) == {
+        **yamlrocks.loads(source),
+        **_with_k(source, value),
+    }
+    reloaded = yamlrocks.loads(output, option=RT)
+    assert reemit.emit_from_tree(reloaded) == output
+
+
+def _with_k(source, value):
+    """The data of `source` with its `k` set to `value`, as the part that changes."""
+    if source.startswith(b"top"):
+        return {"top": {"k": value}}
+    return {"k": value}
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"k:\n  # note\n  a: 1\nz: 1\n", b"k:\n  # note\n  {}\nz: 1\n"),
+        (b"k: # note\n  a: 1\nz: 1\n", b"k: # note\n  {}\nz: 1\n"),
+    ],
+)
+def test_emptied_mapping_keeps_the_comment_lines_above_it(source, expected):
+    """A mapping that loses its last entry keeps the comment written between it and its key."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    del doc["k"]["a"]
+
+    assert reemit.emit_both_ways(doc) == expected

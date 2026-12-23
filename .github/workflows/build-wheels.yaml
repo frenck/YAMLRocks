@@ -9,6 +9,11 @@ name: Build wheels
 # It never publishes and holds no PyPI permissions; publishing lives only in
 # release.yaml.
 #
+# Every job uploads its wheels the moment they are built, before the suite runs.
+# The suite and what it installs then have no way to change what a release
+# publishes; a failed suite still fails the job, and release.yaml publishes only
+# when every job passed.
+#
 # Native legs (Linux x86_64, Windows, macOS) build the wheel with maturin and
 # then install that exact wheel and run the suite against it, split by CPython
 # version so each job's interpreter matches the wheel it tests. The other Linux
@@ -89,6 +94,11 @@ jobs:
           target: x86_64
           args: --release --locked --out dist --interpreter ${{ matrix.python }}
           manylinux: auto
+      - name: ⬆️ Upload the wheels before anything is run against them
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-linux-x86_64-cp${{ matrix.python }}
+          path: dist
       - name: 🧪 Test the built wheel
         shell: bash
         env:
@@ -98,10 +108,6 @@ jobs:
           # (emulated, musl, instrumented, free-threaded) they skip.
           YAMLROCKS_SCALING_GUARDS: ${{ matrix.python == '3.14' && '1' || '' }}
         run: bash .github/scripts/test_wheel.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-linux-x86_64-cp${{ matrix.python }}
-          path: dist
 
   windows:
     name: Windows ${{ matrix.platform.target }} cp${{ matrix.python }}
@@ -150,13 +156,14 @@ jobs:
         with:
           target: ${{ matrix.platform.target }}
           args: --release --locked --out dist --interpreter ${{ matrix.python }}
-      - name: 🧪 Test the built wheel
-        shell: bash
-        run: bash .github/scripts/test_wheel.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: ⬆️ Upload the wheels before anything is run against them
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-windows-${{ matrix.platform.target }}-cp${{ matrix.python }}
           path: dist
+      - name: 🧪 Test the built wheel
+        shell: bash
+        run: bash .github/scripts/test_wheel.sh
 
   macos:
     name: macOS ${{ matrix.platform.target }} cp${{ matrix.python }}
@@ -203,13 +210,14 @@ jobs:
         with:
           target: ${{ matrix.platform.target }}
           args: --release --locked --out dist --interpreter ${{ matrix.python }}
-      - name: 🧪 Test the built wheel
-        shell: bash
-        run: bash .github/scripts/test_wheel.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: ⬆️ Upload the wheels before anything is run against them
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheels-macos-${{ matrix.platform.target }}-cp${{ matrix.python }}
           path: dist
+      - name: 🧪 Test the built wheel
+        shell: bash
+        run: bash .github/scripts/test_wheel.sh
 
   # The other Linux arches. Only runs on the full matrix. Every wheel is tested:
   # aarch64 natively on an Arm runner, armv7/ppc64le by installing the built
@@ -267,6 +275,11 @@ jobs:
           # free-threaded runtime behaviour is already exercised on x86_64.
           args: "--release --locked --out dist --interpreter '3.12 3.13 3.14 3.15${{ matrix.target == 'aarch64' && ' 3.14t 3.15t' || '' }}'"
           manylinux: auto
+      - name: ⬆️ Upload the wheels before anything is run against them
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-linux-${{ matrix.target }}
+          path: dist
       - name: 🧪 Test the built wheel (aarch64, native)
         # The Arm runner imports the wheel directly, so this is the same test
         # the native legs run, against the cp314 wheel for the job's CPython.
@@ -285,12 +298,12 @@ jobs:
         # by the native legs above. Installing all three interpreters under QEMU
         # would multiply already-slow emulated runs for no arch-specific gain.
         #
-        # Test deps are installed unpinned rather than from the pinned
-        # [dependency-groups]: the distro pip predates `pip install --group`, and
-        # uv ships no reliable armv7/ppc64le binary, so the pinned path is not
-        # available in-container. The suite does not import these at collection
-        # time, so latest is fine for an arch smoke. (The old tests-arch.yaml did
-        # the same.)
+        # The test deps come from a hash-pinned requirements file, with
+        # --no-deps so pip installs those exact files and resolves nothing.
+        # PyYAML is left out of that file and comes from the distro
+        # (python3-yaml, which the venv sees through --system-site-packages):
+        # PyPI has no armv7 wheel of it, and building it from source would pull
+        # build dependencies that no hash covers.
         if: matrix.target == 'armv7' || matrix.target == 'ppc64le'
         uses: uraimo/run-on-arch-action@9893a0f995e5148dcc313ba661820f3992cffcc1 # v3.3
         with:
@@ -300,11 +313,12 @@ jobs:
           install: |
             apt-get update -q -y
             apt-get install -q -y --no-install-recommends \
-              python3 python3-pip python3-venv
+              python3 python3-pip python3-venv python3-yaml
           run: |
-            python3 -m venv /tmp/venv
+            python3 -m venv --system-site-packages /tmp/venv
             . /tmp/venv/bin/activate
-            pip install pytest pytest-asyncio pyyaml
+            pip install --require-hashes --no-deps \
+              -r .github/scripts/test-requirements-no-pyyaml.txt
             pip install --no-index --no-deps --find-links dist yamlrocks
             pytest -q
       - name: 🧪 Test the built wheel (i686, native 32-bit)
@@ -327,10 +341,6 @@ jobs:
               pip install --quiet --no-deps dist/*cp315-cp315-*.whl
               pytest -q
             '
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-linux-${{ matrix.target }}
-          path: dist
 
   # musllinux (Alpine) wheels. Only on the full matrix. Importing a musl wheel
   # needs a musl runtime, so every shipped musl wheel is installed and the suite
@@ -377,6 +387,11 @@ jobs:
           # free-threaded runtime behaviour is exercised natively on x86_64.
           args: "--release --locked --out dist --interpreter '3.12 3.13 3.14 3.15${{ (matrix.target == 'x86_64' || matrix.target == 'aarch64') && ' 3.14t 3.15t' || '' }}'"
           manylinux: musllinux_1_2
+      - name: ⬆️ Upload the wheels before anything is run against them
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-musllinux-${{ matrix.target }}
+          path: dist
       - name: 🧪 Test the built wheel on Alpine (musl, native)
         # Native musl runtime, no emulation; the image is multi-arch, so the
         # aarch64 job on the Arm runner pulls its arm64 variant. Tests the
@@ -403,9 +418,11 @@ jobs:
       - name: 🧪 Test the built wheel on Alpine (musl, emulated)
         # armv7 musl wheels run the suite in an emulated Alpine container.
         # pyyaml comes from Alpine's py3-yaml (a prebuilt musl package) so nothing
-        # has to compile under QEMU; pytest is pure Python via pip. Installs into
-        # the system interpreter (--break-system-packages) since Alpine marks it
-        # externally managed.
+        # has to compile under QEMU. The other test deps are pure Python and come
+        # from the hash-pinned requirements file that leaves PyYAML out, with
+        # --no-deps so pip installs those exact files and resolves nothing.
+        # Installs into the system interpreter (--break-system-packages) since
+        # Alpine marks it externally managed.
         #
         # `alpine_latest` is intentionally not pinned to a specific Alpine
         # release: run-on-arch only ships that one Alpine preset (and it is what
@@ -426,14 +443,11 @@ jobs:
           install: |
             apk add --no-cache python3 py3-pip py3-yaml
           run: |
-            pip install --break-system-packages --quiet pytest pytest-asyncio
+            pip install --break-system-packages --quiet --require-hashes --no-deps \
+              -r .github/scripts/test-requirements-no-pyyaml.txt
             pip install --break-system-packages --quiet \
               --no-index --no-deps --find-links dist yamlrocks
             pytest -q
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheels-musllinux-${{ matrix.target }}
-          path: dist
 
   sdist:
     name: sdist

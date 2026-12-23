@@ -69,13 +69,14 @@ jobs:
             --jq '.[] | .filename, (.previous_filename // empty)')
 
           # pyproject.toml carries the maturin build configuration, and
-          # test-requirements.txt is installed only by the i686 and musl legs.
+          # the test-requirements files are installed only by the i686, musl
+          # and emulated legs.
           # The real-world corpus and its tests live under tests/ but do not run
           # in the wheel matrix (it does not check out the corpus submodules), so
           # the monthly corpus bumps stay native-only.
           relevant=$(printf '%s\n' "${files}" \
             | grep -vE '^tests/(data/)?realworld/' \
-            | grep -E '^(src/|pysrc/|tests/|Cargo\.(toml|lock)$|pyproject\.toml$|\.github/scripts/test-requirements\.txt$|\.github/workflows/(tests|build-wheels)\.yaml$)' \
+            | grep -E '^(src/|pysrc/|tests/|Cargo\.(toml|lock)$|pyproject\.toml$|\.github/scripts/test-requirements[a-z-]*\.txt$|\.github/workflows/(tests|build-wheels)\.yaml$)' \
             | sort -u \
             || true)
 

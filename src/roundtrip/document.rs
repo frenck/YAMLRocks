@@ -11,6 +11,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -218,8 +219,9 @@ pub struct YAMLRocksDocument {
     /// had no include base.
     include_base: Option<PathBuf>,
     /// The path this document was loaded from, enabling `save()` with no
-    /// argument to write back to the same file.
-    pub origin_path: Option<String>,
+    /// argument to write back to the same file. Kept as the system spells it:
+    /// a file name need not be UTF-8, and another spelling is another file.
+    origin_path: Option<PathBuf>,
     /// Whether `origin_path` was inside the include base when the document was
     /// loaded. Such a root is held to the base on write-back like an included
     /// file; one the caller keeps outside the base is not.
@@ -582,11 +584,12 @@ impl YAMLRocksDocument {
     }
 
     /// Record the path this document was loaded from (used by `save`).
-    fn set_origin(&mut self, path: String) {
+    fn set_origin(&mut self, path: OsString) {
+        let path = PathBuf::from(path);
         // Only a root that is definitely outside the base is left unchecked
         // on a save. One whose place cannot be told is held to the base.
         let outside = matches!(
-            self.confine_write_back([&PathBuf::from(&path)]),
+            self.confine_write_back([&path]),
             Err(WriteBackError::Outside(_))
         );
         self.origin_inside_base = self.include_base.is_some() && !outside;
@@ -595,8 +598,8 @@ impl YAMLRocksDocument {
 
     /// The path this document was loaded from, if any.
     #[getter]
-    fn origin(&self) -> Option<String> {
-        self.origin_path.clone()
+    fn origin(&self) -> Option<&OsStr> {
+        self.origin_path.as_deref().map(Path::as_os_str)
     }
 
     /// Write the document back to disk, saving **only the changed files**.
@@ -617,8 +620,8 @@ impl YAMLRocksDocument {
     /// With no `path`, the document must have been loaded from disk (so it knows
     /// its origin). Returns the list of paths that were written.
     #[pyo3(signature = (path=None))]
-    fn save(&mut self, py: Python<'_>, path: Option<String>) -> PyResult<Py<PyAny>> {
-        let mut written: Vec<String> = Vec::new();
+    fn save(&mut self, py: Python<'_>, path: Option<OsString>) -> PyResult<Py<PyAny>> {
+        let mut written: Vec<OsString> = Vec::new();
 
         // The root file is written when an explicit path is given, or when
         // root-level content (outside any include) changed. A directive edit,
@@ -629,18 +632,21 @@ impl YAMLRocksDocument {
         let saved_root = self
             .origin_path
             .as_ref()
-            .is_some_and(|origin| self.saved_files.contains(Path::new(origin)));
+            .is_some_and(|origin| self.saved_files.contains(origin));
         let root_changed = explicit
             || saved_root
             || self.directive_edited
             || self.nodes.iter().any(emit::place_modified);
         let root_target = if root_changed {
-            let target = path.or_else(|| self.origin_path.clone()).ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(
-                    "save() needs a path: this document was not loaded from a file",
-                )
-            })?;
-            Some(PathBuf::from(target))
+            let target = path
+                .map(PathBuf::from)
+                .or_else(|| self.origin_path.clone())
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(
+                        "save() needs a path: this document was not loaded from a file",
+                    )
+                })?;
+            Some(target)
         } else {
             None
         };
@@ -705,14 +711,14 @@ impl YAMLRocksDocument {
         };
         for (target, bytes) in targets {
             write_file(&target, &bytes)?;
-            written.push(target.to_string_lossy().into_owned());
+            written.push(target.clone().into_os_string());
             self.saved_files.insert(target);
         }
 
         // 2. The root file.
         if let Some((target, bytes)) = root {
             write_file(&target, &bytes)?;
-            written.push(target.to_string_lossy().into_owned());
+            written.push(target.clone().into_os_string());
             self.saved_files.insert(target);
         }
 

@@ -242,6 +242,64 @@ def test_save_as_to_explicit_path(tmp_path):
     assert out.read_bytes() == src.read_bytes()
 
 
+@pytest.fixture
+def odd_directory(tmp_path):
+    """A directory with a name that is not UTF-8."""
+    directory = os.path.join(tmp_path, os.fsdecode(b"\xff"))
+    try:
+        os.mkdir(directory)
+    except OSError:
+        pytest.skip("the file system takes UTF-8 names only")
+    return directory
+
+
+def read(path):
+    """The bytes of the file at ``path``."""
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+not_on_windows = pytest.mark.skipif(
+    os.name == "nt", reason="file names are text on Windows"
+)
+
+
+@not_on_windows
+@pytest.mark.parametrize("spelled", [os.fsdecode, os.fsencode])
+def test_a_file_name_that_is_not_utf8_is_saved_to(odd_directory, spelled):
+    """save() writes to the file that was loaded, whatever its name."""
+    path = os.path.join(odd_directory, os.fsdecode(b"\xe9.yaml"))
+    with open(path, "wb") as handle:
+        handle.write(b"a: 1  # note\n")
+    doc = yamlrocks.load(spelled(path), option=yamlrocks.OPT_ROUND_TRIP)
+    assert doc.origin == path
+
+    doc["a"] = 2
+    assert doc.save() == [path]
+    assert read(path) == b"a: 2  # note\n"
+    assert os.listdir(odd_directory) == [os.path.basename(path)]
+
+    copy = os.path.join(odd_directory, os.fsdecode(b"\xe8.yaml"))
+    assert doc.save(copy) == [copy]
+    assert read(copy) == b"a: 2  # note\n"
+
+
+@not_on_windows
+def test_an_included_file_in_a_directory_that_is_not_utf8_is_reported(odd_directory):
+    """The paths save() returns open the files it wrote."""
+    root = os.path.join(odd_directory, "root.yaml")
+    with open(root, "wb") as handle:
+        handle.write(b"sub: !include sub.yaml\n")
+    with open(os.path.join(odd_directory, "sub.yaml"), "wb") as handle:
+        handle.write(b"port: 1\n")
+
+    doc = yamlrocks.load(root, option=RT_INC)
+    doc["sub"]["port"] = 2
+    (written,) = doc.save()
+    assert read(written) == b"port: 2\n"
+    assert read(root) == b"sub: !include sub.yaml\n"
+
+
 def test_save_without_origin_raises(tmp_path):
     """save() raises when the YAMLRocksDocument was not loaded from a file."""
     doc = yamlrocks.loads(b"a: 1\n", option=yamlrocks.OPT_ROUND_TRIP)

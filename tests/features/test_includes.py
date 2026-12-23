@@ -3090,6 +3090,15 @@ COMMENTED_DIRECTIVES = {
         "# above\n- # note\n  # below\n  !include leaf.yaml\n- 1\n",
         (1,),
     ),
+    "comment below a bare dash": (
+        "# above\n-\n  # below\n  !include leaf.yaml\n- 1\n",
+        (1,),
+    ),
+    "comment below a bare dash and one behind": (
+        "-\n  # below\n  !include leaf.yaml  # note\n- 1\n",
+        (1,),
+    ),
+    "secret below a bare dash": ("-\n  # below\n  !secret pw  # note\n- 1\n", (1,)),
 }
 
 

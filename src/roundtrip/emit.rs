@@ -1259,14 +1259,21 @@ impl RoundTripEmitter {
     /// (see [`emit_value_below_introducer`](Self::emit_value_below_introducer)).
     fn emit_directive_value(&mut self, node: &YamlNode, source: &IncludeSource, indent: usize) {
         let comments = written_comments(node);
-        if comments.inline_before_value {
-            self.emit_inline_comment(comments);
+        if comments.opens_below_introducer() {
+            // Below a bare dash the inline comment is the directive's own.
+            let comment_on_introducer = comments.inline_before_value;
+            if comment_on_introducer {
+                self.emit_inline_comment(comments);
+            }
             self.buf.push(b'\n');
             for comment in comments.head_below_introducer() {
                 self.emit_comment_line(comment, indent);
             }
             self.write_indent(indent);
             self.emit_directive(node, source);
+            if !comment_on_introducer {
+                self.emit_inline_comment(comments);
+            }
         } else {
             self.buf.push(b' ');
             self.emit_directive(node, source);

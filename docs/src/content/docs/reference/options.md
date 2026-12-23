@@ -276,6 +276,10 @@ yamlrocks.loads(source, option=yamlrocks.OPT_DUPLICATE_KEYS_WARN)
 # logs WARNING "duplicate mapping key 'a' ...", returns {'a': 2}
 ```
 
+The message says where the repeated key is. When you load from a path, it names
+the file too: `in "/config/lights.yaml", line 3, column 1`. For a key in an
+included file, that is the included file.
+
 When moving a YAML 1.1 codebase to 1.2, `OPT_YAML_1_1_WARN` (alongside
 `OPT_YAML_1_1` or `OPT_UPGRADE_1_1`) logs every scalar that the two schemas type
 differently, so you can find each `yes`/`no` boolean, `0777` octal, or

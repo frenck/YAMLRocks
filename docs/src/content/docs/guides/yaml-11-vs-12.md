@@ -373,8 +373,9 @@ yamlrocks.yaml_version(b"x: 1\n")  # None
 To audit _where_ a configuration leans on the old schema, add
 `OPT_YAML_1_1_WARN` to either `OPT_YAML_1_1` or `OPT_UPGRADE_1_1`. It logs a
 message (on the `yamlrocks` logger) for every scalar that the two schemas type
-differently, with its line and column, so the diagnostics flow through your
-existing logging setup rather than an exception you have to catch:
+differently, with its line and column, and its file when you load from a path, so
+the diagnostics flow through your existing logging setup rather than an exception
+you have to catch:
 
 ```python
 import yamlrocks

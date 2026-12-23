@@ -426,9 +426,7 @@ pub fn loads(
             )
         })
         .map_err(|e| errors::decode_error(py, &e, &[]))?;
-    for warning in &warnings {
-        errors::log_warning(py, warning);
-    }
+    errors::log_load_warnings(py, &warnings, source.root_path.as_deref(), &[]);
 
     if documents.is_empty() {
         return Ok(py.None());
@@ -464,6 +462,35 @@ pub fn loads_all(
     tag_handler: Option<Py<PyAny>>,
     tags: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
+    load_documents(py, data, None, option, tag_handler, tags)
+}
+
+/// Private hook for `load_all`: `loads_all(data)` for the content of the file
+/// at `path`, which a logged warning then names. An error gets the name from
+/// `load_all` itself. Not part of the public API.
+#[pyfunction]
+#[pyo3(name = "_loads_all_from", signature = (data, path, /, *, option=None, tag_handler=None, tags=None))]
+pub fn loads_all_from(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    path: Option<PathBuf>,
+    option: Option<OptionBits>,
+    tag_handler: Option<Py<PyAny>>,
+    tags: Option<Py<PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    load_documents(py, data, path.as_deref(), option, tag_handler, tags)
+}
+
+/// Every document of `data`, for `loads_all`. `path` is the file it was read
+/// from, when known.
+fn load_documents(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    path: Option<&Path>,
+    option: Option<OptionBits>,
+    tag_handler: Option<Py<PyAny>>,
+    tags: Option<Py<PyAny>>,
+) -> PyResult<Py<PyAny>> {
     let given = LoadArguments::default()
         .with(LoadArguments::TAGS, tags.is_some())
         .with(LoadArguments::TAG_HANDLER, tag_handler.is_some());
@@ -491,7 +518,7 @@ pub fn loads_all(
         for (node, source, source_start) in documents {
             let document_schema = node.document_schema(options_schema);
             let mut nodes = vec![node];
-            prepare_roundtrip_nodes(py, &mut nodes, &options, &[])?;
+            prepare_roundtrip_nodes(py, &mut nodes, &options, path, &[])?;
             if options.upgrade && parse_options.lenient_flow_indent {
                 crate::roundtrip::upgrade::mark_lenient_only_files_modified(
                     &mut nodes,
@@ -539,21 +566,19 @@ pub fn loads_all(
             )
             .map_err(|e| errors::duplicate_key_error(py, &e, &[]))?,
             DuplicateKeys::Warn => {
-                for warning in composer::collect_duplicate_keys(
+                let warnings = composer::collect_duplicate_keys(
                     &nodes,
                     options_schema,
                     options.resolve_timestamps,
                     handled,
-                ) {
-                    errors::log_warning(py, &warning);
-                }
+                );
+                errors::log_load_warnings(py, &warnings, path, &[]);
             }
             DuplicateKeys::Allow => {}
         }
         if options.yaml_11_warn {
-            for warning in composer::collect_yaml_11_divergences(&nodes, options_schema) {
-                errors::log_warning(py, &warning);
-            }
+            let warnings = composer::collect_yaml_11_divergences(&nodes, options_schema);
+            errors::log_load_warnings(py, &warnings, path, &[]);
         }
         let list = PyList::empty(py);
         for node in &nodes {
@@ -593,9 +618,7 @@ pub fn loads_all(
             )
         })
         .map_err(|e| errors::decode_error(py, &e, &[]))?;
-    for warning in &warnings {
-        errors::log_warning(py, warning);
-    }
+    errors::log_load_warnings(py, &warnings, path, &[]);
 
     let result = value_to_python_stream(py, &documents, tag_policy).and_then(|objects| {
         let list = PyList::empty(py);
@@ -1233,18 +1256,19 @@ fn bind_registry<'py>(
 /// `%YAML 1.2` is never read as 1.1.
 ///
 /// `files` are the paths of the files the load read, by `file_id`, to name the
-/// one an error is in.
+/// one an error or a warning is in. `root_path` is the root document's, when it
+/// was read from a file.
 fn prepare_roundtrip_nodes(
     py: Python<'_>,
     nodes: &mut [YamlNode],
     options: &LoadOptions,
+    root_path: Option<&Path>,
     files: &[PathBuf],
 ) -> PyResult<()> {
     let options_schema = options.schema;
     if options.yaml_11_warn {
-        for warning in composer::collect_yaml_11_divergences(nodes, options_schema) {
-            errors::log_warning(py, &warning);
-        }
+        let warnings = composer::collect_yaml_11_divergences(nodes, options_schema);
+        errors::log_load_warnings(py, &warnings, root_path, files);
     }
 
     // A round-trip document runs no tag handler, so every custom tag is
@@ -1257,11 +1281,13 @@ fn prepare_roundtrip_nodes(
                 .map_err(|e| errors::duplicate_key_error(py, &e, files))?;
         }
         DuplicateKeys::Warn => {
-            for warning in
-                composer::collect_duplicate_keys(nodes, options_schema, resolve_timestamps, handled)
-            {
-                errors::log_warning(py, &warning);
-            }
+            let warnings = composer::collect_duplicate_keys(
+                nodes,
+                options_schema,
+                resolve_timestamps,
+                handled,
+            );
+            errors::log_load_warnings(py, &warnings, root_path, files);
         }
         DuplicateKeys::Allow => {}
     }
@@ -1321,7 +1347,7 @@ fn loads_roundtrip(
             parse_options,
         );
         let nodes = resolver
-            .load_str(input, source.root_path)
+            .load_str(input, source.root_path.clone())
             .map_err(|e| errors::include_error(py, &e))?;
         // Surface any non-fatal diagnostics gathered during resolution.
         for warning in resolver.take_warnings() {
@@ -1363,7 +1389,13 @@ fn loads_roundtrip(
     // comment-only input: the fast and annotated paths drop to `None` because
     // there is no value, but round-trip must keep the source and comments so it
     // can re-emit them byte-for-byte.
-    prepare_roundtrip_nodes(py, &mut nodes, options, &file_map)?;
+    prepare_roundtrip_nodes(
+        py,
+        &mut nodes,
+        options,
+        source.root_path.as_deref(),
+        &file_map,
+    )?;
     // Upgrading promises output the strict reader loads; under compat, rewrite
     // any file (root or include) whose layout only the lenient reader accepts.
     if upgrade && parse_options.lenient_flow_indent {
@@ -1486,9 +1518,9 @@ fn loads_via_ast(
             Some(rules) => {
                 let roots = composer::compose_data(input, parse_options, rules)
                     .map_err(|e| errors::decode_error(py, &e, &[]))?;
-                resolver.load_composed(input, root_path, roots)
+                resolver.load_composed(input, root_path.clone(), roots)
             }
-            None => resolver.load_str(input, root_path),
+            None => resolver.load_str(input, root_path.clone()),
         };
         let nodes = resolved.map_err(|e| errors::include_error(py, &e))?;
         // Surface any non-fatal diagnostics gathered during resolution.
@@ -1510,8 +1542,8 @@ fn loads_via_ast(
         // `!include` resolution. The composer stamps root nodes with file_id 0,
         // which lines up with index 0 of the file map. The source is unused here
         // (only includes, skipped below, read it), so keep it `None`.
-        match root_path {
-            Some(path) => (nodes, vec![path], vec![None]),
+        match &root_path {
+            Some(path) => (nodes, vec![path.clone()], vec![None]),
             None => (nodes, Vec::new(), Vec::new()),
         }
     };
@@ -1560,21 +1592,19 @@ fn loads_via_ast(
                 .map_err(|e| errors::duplicate_key_error(py, &e, &file_map))?;
         }
         DuplicateKeys::Warn => {
-            for warning in composer::collect_duplicate_keys(
+            let warnings = composer::collect_duplicate_keys(
                 &nodes,
                 options_schema,
                 resolve_timestamps,
                 handled,
-            ) {
-                errors::log_warning(py, &warning);
-            }
+            );
+            errors::log_load_warnings(py, &warnings, root_path.as_deref(), &file_map);
         }
         DuplicateKeys::Allow => {}
     }
     if options.yaml_11_warn {
-        for warning in composer::collect_yaml_11_divergences(&nodes, options_schema) {
-            errors::log_warning(py, &warning);
-        }
+        let warnings = composer::collect_yaml_11_divergences(&nodes, options_schema);
+        errors::log_load_warnings(py, &warnings, root_path.as_deref(), &file_map);
     }
 
     let root = first_document(&nodes);

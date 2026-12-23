@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::ffi;
@@ -11,6 +12,7 @@ use crate::ffi::errors;
 use crate::ffi::types::YAMLRocksTag;
 use crate::merge_plan::Merge;
 use crate::resolver::timestamp::Timestamp;
+use crate::scanner::Span;
 
 use super::merge::{merge_size, DictTree};
 use super::TagPolicy;
@@ -59,12 +61,20 @@ pub(crate) fn timestamp_to_py(py: Python<'_>, ts: &Timestamp) -> PyResult<Py<PyA
 }
 
 // -- Value -> Python (fast path) --
+
+/// What the load's tag handlers make of `inner`, the object of a node under
+/// `tag`. An error one raises is placed at `start`, where the node starts, in
+/// one of `files` (see [`errors::place_handler_error`]).
 pub(crate) fn resolve_tagged(
     py: Python<'_>,
     tag: &str,
     inner: Py<PyAny>,
     tags: TagPolicy<'_, '_>,
+    start: Option<Span>,
+    files: &[PathBuf],
 ) -> PyResult<Py<PyAny>> {
+    let place = |error| errors::place_handler_error(py, error, start, files);
+
     // Canonicalize a verbatim `!<uri>` to its bare URI for a registry lookup and
     // the handler callback, so both see the resolved tag (`tag:example.com,2020:foo`),
     // matching `%TAG`-shorthand expansion. A passthrough `YAMLRocksTag` keeps the
@@ -73,11 +83,11 @@ pub(crate) fn resolve_tagged(
     let canonical = crate::decode::canonical_tag(tag);
     if let Some(registry) = tags.registry {
         if let Some(func) = registry.get_item(canonical)? {
-            return Ok(func.call1((inner,))?.unbind());
+            return Ok(func.call1((inner,)).map_err(place)?.unbind());
         }
     }
     if let Some(handler) = tags.handler {
-        return Ok(handler.call1((canonical, inner))?.unbind());
+        return Ok(handler.call1((canonical, inner)).map_err(place)?.unbind());
     }
     if tags.passthrough {
         return Ok(YAMLRocksTag {
@@ -274,7 +284,7 @@ fn value_to_python_inner<'tree>(
             Some(pairs) => merged_mapping(py, pairs, tags, scratch, depth)?,
             None => {
                 let inner_py = value_to_python_cached(py, inner, tags, scratch, depth + 1)?;
-                resolve_tagged(py, tag.as_str(), inner_py, tags)?
+                resolve_tagged(py, tag.as_str(), inner_py, tags, inner.start, &[])?
             }
         },
         Value::Shared(_) => unreachable!("resolved above"),

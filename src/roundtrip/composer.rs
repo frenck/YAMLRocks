@@ -2561,7 +2561,12 @@ impl<'input> Composer<'input> {
 
         let (anchor, tag) = match properties {
             Some(properties) => {
-                let Properties { anchor, tag, .. } = *properties;
+                let Properties {
+                    anchor, tag, span, ..
+                } = *properties;
+                if tag.is_some() {
+                    node.set_tagged_at(span);
+                }
                 (anchor, tag)
             }
             None => (None, None),

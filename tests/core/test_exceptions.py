@@ -198,6 +198,24 @@ def _location(exc, base):
     return name(exc.file), exc.line, exc.column, stack
 
 
+# Each way to hand a load a handler for `!j`, which gets the tag's value.
+HANDLERS = {
+    "tag_handler": lambda handle: {"tag_handler": lambda tag, value: handle(value)},
+    "tags": lambda handle: {"tags": {"!j": handle}},
+}
+each_handler = pytest.mark.parametrize(
+    "handler", [pytest.param(given, id=name) for name, given in HANDLERS.items()]
+)
+each_data_result = pytest.mark.parametrize(
+    "result",
+    [pytest.param(RESULTS[name], id=name) for name in ("data", "annotated")],
+)
+
+# A `!j` whose value is broken YAML, at line 2 and column 4.
+BROKEN_TEXT = "a: 1\nk: !j '[1'\n"
+BROKEN_TEXT_MESSAGE = "unclosed flow collection at end of input at line 1, column 3"
+
+
 # Each way to include `d/inc.yaml`, whose content is a mapping.
 INCLUDES = {
     "!include": "!include d/inc.yaml",
@@ -533,6 +551,151 @@ def test_str_without_a_file_keeps_the_position():
     with pytest.raises(ex.YAMLRocksSchemaError) as info:
         yamlrocks.loads("a: x", schema=_A_IS_AN_INTEGER)
     assert str(info.value).endswith("found string at $.a (line 1, column 4)")
+
+
+@each_data_result
+@each_handler
+@each_include
+def test_a_handler_error_names_the_included_file(
+    directive, handler, result, config, tmp_path
+):
+    """An error from parsing a tag's text is placed at the tag, in its own file."""
+    exc = config(
+        {"main.yaml": f"a: 1\nk: {directive}\n", "d/inc.yaml": BROKEN_TEXT},
+        option=INC | result,
+        **handler(yamlrocks.loads),
+    )
+    assert type(exc) is ex.YAMLRocksParseError
+    assert _location(exc, tmp_path) == ("d/inc.yaml", 2, 4, [])
+    assert exc.message == BROKEN_TEXT_MESSAGE
+    assert str(exc) == f'{BROKEN_TEXT_MESSAGE} in "{exc.file}", line 2, column 4'
+
+
+@each_data_result
+@each_handler
+def test_a_handler_error_is_placed_at_its_tag(handler, result, tmp_path):
+    """The main file is named when there is one, and a string has only the position."""
+    path = tmp_path / "main.yaml"
+    path.write_text(BROKEN_TEXT)
+    options = {"option": result, **handler(yamlrocks.loads)}
+    place = f'in "{path}", line 2, column 4'
+    for load, source, end in [
+        (yamlrocks.load, path, place),
+        (yamlrocks.load_all, path, place),
+        (yamlrocks.loads, BROKEN_TEXT, "at line 2, column 4"),
+        (yamlrocks.loads_all, BROKEN_TEXT, "at line 2, column 4"),
+    ]:
+        with pytest.raises(ex.YAMLRocksParseError) as info:
+            load(source, **options)
+        assert str(info.value) == f"{BROKEN_TEXT_MESSAGE} {end}"
+
+
+@each_data_result
+@pytest.mark.parametrize(
+    ("source", "line", "column"),
+    [
+        ("a: 1\nk: !j\n  b: 1\n", 2, 4),
+        ("k: !j\n- 1\n", 1, 4),
+        ("k: &x !j {b: 1}\n", 1, 4),
+        ("k:\n  !j\n  - 1\n", 2, 3),
+        ("k: !j\n", 1, 4),
+        ("!j b: 1\n", 1, 1),
+        ("? !j [1]\n: 1\n", 1, 3),
+        ("b: &x !j 1\nc: *x\n", 1, 4),
+        ("b: [1, !o [!j 2]]\n", 1, 12),
+        ("b:\n  <<: !j {c: 1}\n", 2, 7),
+    ],
+    ids=[
+        "mapping",
+        "sequence",
+        "behind an anchor",
+        "below its key",
+        "empty",
+        "key",
+        "collection key",
+        "aliased",
+        "inside another tag",
+        "merge source",
+    ],
+)
+def test_a_handler_error_points_at_the_tag(source, line, column, result):
+    """An error a handler raises itself gets the place of the tag, not of its content."""
+
+    def refuse(value):
+        raise ex.YAMLRocksDecodeError("no good")
+
+    with pytest.raises(ex.YAMLRocksDecodeError) as info:
+        yamlrocks.loads(source, option=result, tags={"!j": refuse, "!o": list})
+    assert (info.value.line, info.value.column) == (line, column)
+    assert str(info.value) == f"no good at line {line}, column {column}"
+
+
+@each_data_result
+@pytest.mark.parametrize(
+    ("secrets", "line", "column"),
+    [
+        ("# note\ns: !j x\n", 2, 4),
+        ("s:\n  k: !j x\n", 2, 6),
+        ("b: &b 1\ns: !j\n  k: *b\n", 2, 4),
+        ("b: &b 1\ns: {k: !j [*b]}\n", 2, 8),
+        ("b: &b !j [1]\ns: [*b]\n", 1, 4),
+    ],
+    ids=["value", "inside", "mapping with an alias", "sequence with one", "aliased"],
+)
+def test_a_handler_error_names_the_secrets_file(
+    secrets, line, column, result, config, tmp_path
+):
+    """A tag in a secret is placed in its secrets.yaml, not at the `!secret`."""
+
+    def refuse(value):
+        raise ex.YAMLRocksDecodeError("no good")
+
+    exc = config(
+        {"main.yaml": "x: 1\ny: 2\nk: !secret s\n", "secrets.yaml": secrets},
+        option=yamlrocks.OPT_SECRETS | result,
+        tags={"!j": refuse},
+    )
+    assert _location(exc, tmp_path) == ("secrets.yaml", line, column, [])
+
+
+@each_data_result
+def test_a_handler_error_moves_its_include_directives_to_the_message(result):
+    """Directives in the text a handler reads do not lead to the tag."""
+
+    def refuse(value):
+        raise ex.YAMLRocksDecodeError("no good", include_stack=[(None, 7)])
+
+    with pytest.raises(ex.YAMLRocksDecodeError) as info:
+        yamlrocks.loads("a: 1\nk: !j 1\n", option=result, tags={"!j": refuse})
+    assert info.value.include_stack == []
+    assert info.value.message == "no good\n  included from line 7"
+    assert str(info.value) == f"{info.value.message} at line 2, column 4"
+
+
+@each_data_result
+def test_a_handler_error_that_names_a_file_keeps_it(result, config, tmp_path):
+    """A handler that loads a file of its own raises an error about that file."""
+    exc = config(
+        {"main.yaml": "k: !j other.yaml\n", "other.yaml": "a: 1\nb: 'x\n"},
+        option=result,
+        tags={"!j": lambda name: yamlrocks.load(tmp_path / name)},
+    )
+    assert _location(exc, tmp_path) == ("other.yaml", 2, 4, [])
+    assert exc.message == "unterminated single-quoted scalar"
+
+
+@each_data_result
+def test_a_handler_error_of_another_kind_is_left_alone(result):
+    """An error that is not one of YAMLRocks reaches the caller as it was raised."""
+    error = ValueError("mine")
+
+    def refuse(value):
+        raise error
+
+    with pytest.raises(ValueError, match=r"^mine$") as info:
+        yamlrocks.loads("k: !j 1\n", option=result, tags={"!j": refuse})
+    assert info.value is error
+    assert vars(error) == {}
 
 
 WARN = yamlrocks.OPT_DUPLICATE_KEYS_WARN | yamlrocks.OPT_YAML_1_1_WARN

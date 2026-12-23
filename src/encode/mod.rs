@@ -191,7 +191,7 @@ impl<'a> Emitter<'a> {
             // alone (see `emit_value_after_colon`).
             Value::Tagged(tag, inner) => {
                 self.buf.extend_from_slice(tag.as_bytes());
-                match inner.as_ref() {
+                match &inner.value {
                     Value::Null => self.buf.push(b'\n'),
                     _ => self.emit_value_after_colon(inner, 0),
                 }
@@ -244,7 +244,7 @@ impl<'a> Emitter<'a> {
             self.buf.splice(key_start..key_start, *b"? ");
             // A tagged null key ends in the space that separates its tag from
             // the `:`; on a line of its own that space would only trail.
-            if matches!(key, Value::Tagged(_, inner) if matches!(**inner, Value::Null)) {
+            if matches!(key, Value::Tagged(_, inner) if matches!(inner.value, Value::Null)) {
                 self.buf.pop();
             }
             self.buf.push(b'\n');
@@ -303,7 +303,7 @@ impl<'a> Emitter<'a> {
             Value::Tagged(tag, inner) => {
                 self.buf.push(b' ');
                 self.buf.extend_from_slice(tag.as_bytes());
-                match inner.as_ref() {
+                match &inner.value {
                     // A tagged null is the empty node under its tag (`key: !tag`)
                     // in every null style: under a tag, `null` and `~` are no
                     // longer the null keyword, and would read back as strings.
@@ -385,7 +385,7 @@ impl<'a> Emitter<'a> {
                 Value::Tagged(tag, inner) => {
                     self.buf.push(b' ');
                     self.buf.extend_from_slice(tag.as_bytes());
-                    match inner.as_ref() {
+                    match &inner.value {
                         // The tag alone, as after a key's colon.
                         Value::Null => self.buf.push(b'\n'),
                         // A tagged block sequence must indent under the dash, even
@@ -455,7 +455,7 @@ impl<'a> Emitter<'a> {
                 // A tagged null is the tag alone, as in block context. The
                 // space after it stays: it keeps the `,`, `]`, `}` or `:` that
                 // follows out of the tag (`[!tag , 1]`, `!tag : 1`).
-                if !matches!(inner.as_ref(), Value::Null) {
+                if !matches!(&inner.value, Value::Null) {
                     self.emit_inline(inner, in_flow);
                 }
             }
@@ -1341,10 +1341,7 @@ mod tests {
         // therefore emits indented, and the document round-trips.
         let v = Value::Mapping(vec![(
             s("k"),
-            Value::Tagged(
-                "!t".to_owned(),
-                Box::new(Value::Sequence(vec![s("a"), s("b")])),
-            ),
+            Value::tagged("!t".to_owned(), Value::Sequence(vec![s("a"), s("b")])),
         )]);
         let opts = EmitOptions {
             indentless_sequences: true,
@@ -1364,10 +1361,7 @@ mod tests {
         // the nesting on reload.
         let v = Value::Sequence(vec![
             Value::Null,
-            Value::Tagged(
-                "!t".to_owned(),
-                Box::new(Value::Sequence(vec![Value::Null])),
-            ),
+            Value::tagged("!t".to_owned(), Value::Sequence(vec![Value::Null])),
             Value::Null,
         ]);
         let opts = EmitOptions {

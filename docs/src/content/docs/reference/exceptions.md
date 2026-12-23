@@ -139,6 +139,38 @@ for an error found while includes, secrets, and environment variables resolve. I
 is empty for one found afterwards (a duplicate key, a rejected complex key, a
 schema failure), though `file` and `line` still point into the included file.
 
+### Errors from a tag handler
+
+A YAMLRocks error that a [tag handler](/guides/tags/) raises points at the tag:
+`file`, `line` and `column` are where the tagged value starts, also in an
+included file. A handler can raise `YAMLRocksDecodeError("...")` for a value it
+refuses, and the location is filled in.
+
+When the handler parses the text it is given, the position in that text goes
+into the message:
+
+<!-- verify: raises YAMLRocksParseError -->
+
+```python
+import yamlrocks
+
+source = """
+name: demo
+data: !yaml "[1"
+"""
+
+try:
+    yamlrocks.loads(source, tags={"!yaml": yamlrocks.loads})
+except yamlrocks.YAMLRocksParseError as exc:
+    print(exc.line, exc.column)  # 3 7
+    print(exc.message)  # unclosed flow collection at end of input at line 1, column 3
+    raise
+```
+
+An error that already names a file, such as one from a handler that loads
+another file, stays as it is, and so does an exception that is not one of
+YAMLRocks.
+
 ## Writing errors
 
 `YAMLRocksEncodeError` (a `TypeError`) is raised by `dumps`/`dump` when a value has

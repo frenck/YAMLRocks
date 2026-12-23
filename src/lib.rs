@@ -1228,9 +1228,9 @@ mod tests {
         use crate::decode::Value;
         use std::borrow::Cow;
 
-        let custom = Value::Tagged(
+        let custom = Value::tagged(
             "tag:example.com,2000:int".to_owned(),
-            Box::new(Value::String(Cow::Borrowed("5"))),
+            Value::String(Cow::Borrowed("5")),
         );
         for (input, expected) in [
             ("%TAG !! tag:example.com,2000:\n--- !!int 5\n", custom),

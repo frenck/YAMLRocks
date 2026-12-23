@@ -17,6 +17,7 @@
 //! (`crate::ffi::convert::decode`), for speed.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyList, PyString, PyTuple};
@@ -375,7 +376,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
         };
 
         let obj = match self.tags {
-            Some(tags) => apply_tag_policy(py, node, obj, tags)?,
+            Some(tags) => apply_tag_policy(py, node, obj, tags, self.anchors.files())?,
             None => obj,
         };
         // Record this anchor's object so a later alias yields the same instance.
@@ -676,12 +677,14 @@ pub(crate) fn node_to_python_entry_key(
 }
 
 /// Hand a custom-tagged node's object to the load's tag handlers (see
-/// [`TagPolicy`]). Any other node keeps its object.
+/// [`TagPolicy`]). Any other node keeps its object. `files` are the paths of
+/// the files the load read, by `file_id`, to name the one `node` is in.
 fn apply_tag_policy(
     py: Python<'_>,
     node: &YamlNode,
     obj: Py<PyAny>,
     tags: TagPolicy<'_, '_>,
+    files: &[PathBuf],
 ) -> PyResult<Py<PyAny>> {
     let Some(tag) = node
         .resolved_tag()
@@ -690,7 +693,7 @@ fn apply_tag_policy(
         return Ok(obj);
     };
 
-    resolve_tagged(py, tag, obj, tags)
+    resolve_tagged(py, tag, obj, tags, node.tagged_start(), files)
 }
 
 /// Whether `node` carries a custom tag the load's `tags` handle. No tag is

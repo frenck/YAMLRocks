@@ -434,14 +434,43 @@ pub enum Value<'input> {
     Timestamp(crate::resolver::timestamp::Timestamp),
     Sequence(Vec<Value<'input>>),
     Mapping(Vec<(Value<'input>, Value<'input>)>),
-    Tagged(String, Box<Value<'input>>),
+    Tagged(String, Box<TaggedNode<'input>>),
     /// An anchored node, and every alias to it, in a decoded tree (see
     /// [`Shared`]). Only the decoder makes one: a tree built from Python
     /// objects never holds one.
     Shared(Arc<Shared<'input>>),
 }
 
+/// The node a custom tag is on.
+#[derive(Debug, Clone)]
+pub struct TaggedNode<'input> {
+    /// The node itself, without its tag.
+    pub value: Value<'input>,
+    /// Where the node starts, at its anchor or tag, to place an error its tag
+    /// handler raises. `None` for one that was not read from a document.
+    pub start: Option<Span>,
+}
+
+impl<'input> std::ops::Deref for TaggedNode<'input> {
+    type Target = Value<'input>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl std::ops::DerefMut for TaggedNode<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
 impl<'input> Value<'input> {
+    /// `value` under the custom tag `tag`, with no place in a document.
+    pub fn tagged(tag: String, value: Self) -> Self {
+        Self::Tagged(tag, Box::new(TaggedNode { value, start: None }))
+    }
+
     /// The node this value stands for: the node a [`Value::Shared`] shares,
     /// and any other value itself. Code that reads a decoded tree looks
     /// through a shared node with this before it matches on the value.
@@ -478,7 +507,9 @@ impl PartialEq for Value<'_> {
             (Value::Timestamp(a), Value::Timestamp(b)) => a == b,
             (Value::Sequence(a), Value::Sequence(b)) => a == b,
             (Value::Mapping(a), Value::Mapping(b)) => a == b,
-            (Value::Tagged(tag_a, a), Value::Tagged(tag_b, b)) => tag_a == tag_b && a == b,
+            (Value::Tagged(tag_a, a), Value::Tagged(tag_b, b)) => {
+                tag_a == tag_b && a.value == b.value
+            }
             _ => false,
         }
     }
@@ -681,7 +712,7 @@ fn resolve_scalar<'input>(
 /// to do), so the value stays bare.
 fn with_custom_tag<'input>(tag: Option<&str>, value: Value<'input>) -> Value<'input> {
     match tag {
-        Some(tag) if is_custom_tag(tag) => Value::Tagged(tag.to_owned(), Box::new(value)),
+        Some(tag) if is_custom_tag(tag) => Value::tagged(tag.to_owned(), value),
         _ => value,
     }
 }
@@ -873,12 +904,8 @@ mod tests {
         // A custom tag before a sequence written at its key's own column
         // (CloudFormation style `!Sub` over a list) must wrap the sequence,
         // exactly like the indented spelling does.
-        let tagged = |tag: &str| {
-            Value::Tagged(
-                tag.to_owned(),
-                Box::new(Value::Sequence(vec![s("a"), s("b")])),
-            )
-        };
+        let tagged =
+            |tag: &str| Value::tagged(tag.to_owned(), Value::Sequence(vec![s("a"), s("b")]));
         for (indentless, indented) in [
             ("k: !t\n- a\n- b\n", "k: !t\n  - a\n  - b\n"),
             ("k: !t &x\n- a\n- b\n", "k: !t &x\n  - a\n  - b\n"),

@@ -29,7 +29,7 @@ pub(super) const MERGE_TAG: &str = "tag:yaml.org,2002:merge";
 /// The `Value` a real (plain) `<<` merge key decodes to: the tagged marker, not a
 /// bare `String("<<")` (which a quoted `"<<"` also produces).
 pub(crate) fn merge_key_marker() -> Value<'static> {
-    Value::Tagged(MERGE_TAG.to_owned(), Box::new(literal_merge_key()))
+    Value::tagged(MERGE_TAG.to_owned(), literal_merge_key())
 }
 
 /// The literal string a `<<` key falls back to when it is not consumed as a merge
@@ -130,7 +130,7 @@ impl<'i> MergeTree for ValueTree<'i, '_> {
         loop {
             value = match value {
                 Value::Shared(shared) => Shared::into_value(shared),
-                Value::Tagged(tag, inner) if self.handled.is_transparent(&tag) => *inner,
+                Value::Tagged(tag, inner) if self.handled.is_transparent(&tag) => inner.value,
                 Value::Mapping(pairs) => {
                     self.entries.start_source(pairs.len());
                     return Ok(MergeSource::Mapping(pairs.into_iter()));
@@ -327,7 +327,7 @@ impl<'i> MergePass<'i, '_> {
                         .any(|(k, v)| is_merge_key(k) && waits_for_handlers(v, self.handled));
                 if waits {
                     let waiting = Value::Mapping(std::mem::take(pairs));
-                    *value = Value::Tagged(WAITING_MERGE_TAG.to_owned(), Box::new(waiting));
+                    *value = Value::tagged(WAITING_MERGE_TAG.to_owned(), waiting);
                     return;
                 }
 
@@ -494,7 +494,7 @@ mod tests {
         // never be rewritten into a preserved-merge sequence: the explicit data
         // wins and the (unmergeable) merge is dropped, whichever order they
         // appear in, so the literal value is never corrupted.
-        let tagged = || Value::Tagged("!t".to_owned(), Box::new(s("x")));
+        let tagged = || Value::tagged("!t".to_owned(), s("x"));
         // Explicit first, then a deferred merge.
         let mut doc = Value::Mapping(vec![(s("<<"), Value::Int(1)), (merge_key(), tagged())]);
         apply_merge_keys(&mut doc, HandledTags::None);
@@ -556,7 +556,7 @@ mod tests {
         // once its handler ran, as written.
         let source = || {
             let base = Value::Mapping(vec![(s("a"), Value::Int(1))]);
-            Value::Tagged("!t".to_owned(), Box::new(base))
+            Value::tagged("!t".to_owned(), base)
         };
         let handled_tags = HashSet::from(["!t".to_owned()]);
 
@@ -583,7 +583,7 @@ mod tests {
     fn a_source_passthrough_only_wraps_stays_under_the_merge_key() {
         // Passthrough makes the source a `YAMLRocksTag`, which never merges,
         // so nothing waits: the source is kept under `<<` as it is.
-        let tagged = Value::Tagged("!t".to_owned(), Box::new(s("foo")));
+        let tagged = Value::tagged("!t".to_owned(), s("foo"));
         let mut doc = Value::Mapping(vec![(s("existing"), s("value")), (merge_key(), tagged)]);
         apply_merge_keys(&mut doc, HandledTags::Passthrough { resolved: None });
         assert_eq!(get(&doc, "existing"), Some(&s("value")));
@@ -597,7 +597,7 @@ mod tests {
     fn a_handled_source_anywhere_in_a_merge_list_makes_the_mapping_wait() {
         // An earlier source wins over a later one, so a later mapping cannot
         // merge before the handled source ahead of it is a value.
-        let handled = Value::Tagged("!t".to_owned(), Box::new(s("x")));
+        let handled = Value::tagged("!t".to_owned(), s("x"));
         let base = Value::Mapping(vec![(s("a"), Value::Int(1))]);
         let list = Value::Sequence(vec![Value::Sequence(vec![handled]), base]);
         let mut doc = Value::Mapping(vec![(merge_key(), list), (s("b"), Value::Int(2))]);
@@ -612,7 +612,7 @@ mod tests {
     fn a_mapping_merging_a_waiting_mapping_waits_too() {
         // `{<<: {<<: !t x}}`: the inner mapping is only known once the handler
         // ran, so the outer one cannot merge it any sooner.
-        let handled = Value::Tagged("!t".to_owned(), Box::new(s("x")));
+        let handled = Value::tagged("!t".to_owned(), s("x"));
         let inner = Value::Mapping(vec![(merge_key(), handled)]);
         let mut doc = Value::Mapping(vec![(merge_key(), inner), (s("b"), Value::Int(2))]);
         apply_merge_keys(&mut doc, HandledTags::All);
@@ -625,7 +625,7 @@ mod tests {
     fn an_explicit_key_under_a_transparent_tag_wins_over_a_merged_one() {
         // `!t a: 2` is the key `a` once the tag is dropped, so it wins over the
         // `a` a later merge brings in, as an untagged `a` does.
-        let tagged_key = Value::Tagged("!t".to_owned(), Box::new(s("a")));
+        let tagged_key = Value::tagged("!t".to_owned(), s("a"));
         let base = Value::Mapping(vec![(s("a"), Value::Int(1)), (s("b"), Value::Int(2))]);
         let mut doc = Value::Mapping(vec![(tagged_key, Value::Int(2)), (merge_key(), base)]);
         apply_merge_keys(&mut doc, HandledTags::None);
@@ -698,7 +698,7 @@ mod tests {
         // A merge nested inside a tagged value must still be resolved.
         let base = Value::Mapping(vec![(s("a"), Value::Int(1))]);
         let inner = Value::Mapping(vec![(merge_key(), base)]);
-        let mut doc = Value::Tagged("!custom".to_owned(), Box::new(inner));
+        let mut doc = Value::tagged("!custom".to_owned(), inner);
         apply_merge_keys(&mut doc, HandledTags::None);
         match &doc {
             Value::Tagged(_, inner) => {

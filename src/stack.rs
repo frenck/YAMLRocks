@@ -146,7 +146,7 @@ fn musl_growable_stack() -> Option<(usize, usize)> {
 
 use std::sync::Arc;
 
-use crate::decode::Value;
+use crate::decode::{TaggedNode, Value};
 
 /// Drop a [`Value`] tree iteratively, never recursing.
 ///
@@ -183,7 +183,7 @@ pub(crate) fn drop_value_tree(value: Value<'_>) {
                     work.push(val);
                 }
             }
-            Value::Tagged(_, inner) => work.push(*inner),
+            Value::Tagged(_, inner) => work.push(inner.value),
             Value::Shared(shared) => {
                 if let Ok(shared) = Arc::try_unwrap(shared) {
                     work.push(shared.into_inner());
@@ -246,11 +246,22 @@ pub(crate) fn clone_value_tree<'input>(value: &Value<'input>) -> Value<'input> {
                     .collect(),
             )
         }),
-        Value::Tagged(tag, inner) => {
-            guard(|| Value::Tagged(tag.clone(), Box::new(clone_value_tree(inner))))
-        }
+        Value::Tagged(tag, inner) => guard(|| copy_tagged(tag, inner, clone_value_tree)),
         leaf => leaf.clone(),
     }
+}
+
+/// Copy a tagged node with `copy`, which copies the tree under its tag.
+fn copy_tagged<'input>(
+    tag: &str,
+    node: &TaggedNode<'input>,
+    copy: fn(&Value<'input>) -> Value<'input>,
+) -> Value<'input> {
+    let node = TaggedNode {
+        value: copy(&node.value),
+        start: node.start,
+    };
+    Value::Tagged(tag.to_owned(), Box::new(node))
 }
 
 /// Deep-copy a [`Value`] tree like [`clone_value_tree`], but with each shared
@@ -272,9 +283,7 @@ pub(crate) fn expand_value_tree<'input>(value: &Value<'input>) -> Value<'input> 
                     .collect(),
             )
         }),
-        Value::Tagged(tag, inner) => {
-            guard(|| Value::Tagged(tag.clone(), Box::new(expand_value_tree(inner))))
-        }
+        Value::Tagged(tag, inner) => guard(|| copy_tagged(tag, inner, expand_value_tree)),
         leaf => leaf.clone(),
     }
 }

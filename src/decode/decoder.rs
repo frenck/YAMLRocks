@@ -315,7 +315,7 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
     fn decode_node_inner(&mut self, event: Event<'input>) -> Result<Node<'input>, DecodeError> {
         let span = event.span;
         let merge_markers = self.merge_markers;
-        let (mut node, anchor) = match event.kind {
+        let (mut node, anchor, start) = match event.kind {
             EventKind::Scalar {
                 value,
                 style,
@@ -332,7 +332,7 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
                     .tag
                     .map(|tag| expand_tag(&tag, &self.tag_handles));
                 let value = self.scalar(value, style, tag.as_deref(), span);
-                (self.signing.node(value), properties.anchor)
+                (self.signing.node(value), properties.anchor, properties.span)
             }
 
             EventKind::MappingStart {
@@ -340,6 +340,9 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
                 single_pair,
                 ..
             } => {
+                let start = properties
+                    .as_ref()
+                    .map_or(span, |properties| properties.span);
                 let (anchor, tag) = self.properties(properties);
                 // A single pair (`[a: b]`) can only hold one key, so there is
                 // nothing to repeat. Its key is checked where the pair starts.
@@ -347,21 +350,32 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
                 let outer = self.signing.start_tagged(tag.as_deref());
                 let mapping = self.decode_mapping(single_pair_key);
                 self.signing.end_tagged(outer);
-                (self.signing.tagged(tag.as_deref(), mapping?), anchor)
+                (self.signing.tagged(tag.as_deref(), mapping?), anchor, start)
             }
 
             EventKind::SequenceStart { properties, .. } => {
+                let start = properties
+                    .as_ref()
+                    .map_or(span, |properties| properties.span);
                 let (anchor, tag) = self.properties(properties);
                 let outer = self.signing.start_tagged(tag.as_deref());
                 let sequence = self.decode_sequence();
                 self.signing.end_tagged(outer);
-                (self.signing.tagged(tag.as_deref(), sequence?), anchor)
+                (
+                    self.signing.tagged(tag.as_deref(), sequence?),
+                    anchor,
+                    start,
+                )
             }
 
             EventKind::Alias { name, .. } => return self.alias(&name, span),
 
             other => unreachable!("a {other:?} event where a node starts"),
         };
+
+        if let Value::Tagged(_, tagged) = &mut node.value {
+            tagged.start = Some(start);
+        }
 
         // An anchor binds once its node is complete, so a collection cannot
         // hold an alias to itself. The node moves into a shared node, which

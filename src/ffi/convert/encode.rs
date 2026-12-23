@@ -339,7 +339,7 @@ fn attach_tag(tag: String, inner: Value<'_>) -> PyResult<Value<'_>> {
         crate::stack::drop_value_tree(inner);
         return Err(nested_tag_error());
     }
-    Ok(Value::Tagged(tag, Box::new(inner)))
+    Ok(Value::tagged(tag, inner))
 }
 
 /// Convert a Python `int` to a [`Value`], falling back to a big integer (its

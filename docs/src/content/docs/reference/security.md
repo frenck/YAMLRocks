@@ -140,7 +140,10 @@ The main thread on Windows has 1 MB, which can be too little for a handler at
 the deepest nesting YAMLRocks reads (1,000 levels).
 
 If you see this error, give the thread a larger stack before you start it, with
-`threading.stack_size(2 * 1024 * 1024)`.
+`threading.stack_size(2 * 1024 * 1024)`. That call only sizes threads started
+after it, and the main thread is already running. So when the error comes from
+the main thread, do the load or dump on a new thread that you start after the
+call.
 
 This covers the calls YAMLRocks makes itself. A method that Python calls on its
 own while YAMLRocks handles an object, like the `__iter__` of a `list` subclass

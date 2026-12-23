@@ -1647,6 +1647,29 @@ def test_copy_of_an_item_below_a_bare_dash_keeps_its_comment_under_a_key(value, 
 
 
 @pytest.mark.parametrize(
+    ("value", "copy"),
+    [
+        (b"&a 7", b"? k\n# note\n: 7\n"),
+        (b"&a [1]", b"? k\n# note\n: [1]\n"),
+        (b"&a\n    b: 1", b"? k\n:\n  # note\n  b: 1\n"),
+    ],
+    ids=["scalar", "flow", "mapping"],
+)
+def test_copy_of_an_item_below_a_bare_dash_keeps_its_comment_under_an_explicit_key(
+    value, copy
+):
+    """An item with a comment below its bare dash keeps that comment when copied in below an explicit key."""
+    doc = yamlrocks.loads(
+        b"l:\n  -\n    # note\n    " + value + b"\n? k\n: *a\n", option=RT
+    )
+    doc.node["k"].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(copy)
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
+@pytest.mark.parametrize(
     "source",
     [b"- 1\n-\n  # note\n  7\n- 2\n", b"- 1\n-\n  # note\n  b: 1\n- 2\n"],
     ids=["scalar", "mapping"],

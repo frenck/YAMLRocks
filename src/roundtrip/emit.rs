@@ -1126,7 +1126,12 @@ impl RoundTripEmitter {
         // Only a block collection writes its head itself, above its first entry.
         let comments = written_comments(val);
         if val.source().is_some() || !val.is_filled_block_collection() {
-            for comment in comments.head.iter().filter(|c| !c.below_introducer) {
+            // Those below a commented `:` follow it. A copied sequence item
+            // has lines marked as below its bare dash, which is no place here.
+            let below_colon = |comment: &super::ast::HeadComment| {
+                comments.inline_before_value && comment.below_introducer
+            };
+            for comment in comments.head.iter().filter(|c| !below_colon(c)) {
                 self.emit_comment_line(&comment.text, indent);
             }
         }

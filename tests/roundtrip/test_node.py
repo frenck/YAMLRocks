@@ -1428,6 +1428,189 @@ def test_detached_mapping_writes_the_header_comment_of_its_key_once():
     assert yamlrocks.loads(output)["copy"] == {"word\n": "value"}
 
 
+@pytest.mark.parametrize(
+    ("scalar", "key"),
+    [
+        (b"|\n    word\n", b"? | # intro\n    word\n"),
+        (b">\n    word\n    more\n", b"? > # intro\n    word\n    more\n"),
+        (b"|+\n    word\n\n", b"? |+ # intro\n    word\n\n"),
+    ],
+    ids=["literal", "folded", "keep"],
+)
+def test_detached_mapping_keeps_the_introducer_comment_of_its_block_scalar_key(
+    scalar, key
+):
+    """A block scalar copied in as a key keeps the comment its introducer had, behind its header."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  " + scalar + b"box: &m\n  ? *a\n  : value\ncopy: *m\n",
+        option=RT,
+    )
+    doc.node["copy"].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(b"copy:\n  " + key + b"  : value\n")
+
+    reloaded = yamlrocks.loads(output)
+    assert reloaded["copy"] == {reloaded["base"]: "value"}
+
+
+def test_detached_item_keeps_both_comments_of_its_block_scalar_key():
+    """A mapping copied in as a sequence item keeps both comments of a block scalar that is its first key."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  | # header\n    word\n"
+        b"box: &m\n  ? *a\n  : value\ncopy:\n  - *m\n",
+        option=RT,
+    )
+    doc.node["copy"][0].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(
+        b"copy:\n  -\n    # header\n    ? | # intro\n      word\n    : value\n"
+    )
+    assert yamlrocks.loads(output)["copy"] == [{"word\n": "value"}]
+
+
+def test_detached_mapping_keeps_the_layout_of_a_folded_key_with_two_comments():
+    """A folded scalar copied in as a key keeps its lines when its header comment is written above it."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  > # header\n    word\n    more\n"
+        b"box: &m\n  ? *a\n  : value\ncopy: *m\n",
+        option=RT,
+    )
+    doc.node["copy"].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(
+        b"copy:\n  # header\n  ? > # intro\n    word\n    more\n  : value\n"
+    )
+    assert yamlrocks.loads(output)["copy"] == {"word more\n": "value"}
+
+
+def test_detached_item_keeps_the_layout_of_a_folded_key_with_two_comments():
+    """A folded scalar copied in as the first key of a sequence item keeps its lines where they still fit."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  > # header\n      word\n      more\n"
+        b"box: &m\n  ? *a\n  : value\ncopy:\n  - *m\n",
+        option=RT,
+    )
+    doc.node["copy"][0].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(
+        b"copy:\n  -\n    # header\n    ? > # intro\n"
+        b"      word\n      more\n    : value\n"
+    )
+    assert yamlrocks.loads(output)["copy"] == [{"word more\n": "value"}]
+
+
+def test_detached_item_keeps_the_comment_line_above_its_block_scalar_key():
+    """A mapping copied in as a sequence item keeps the comment line its first key brings along."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  # line\n  |\n    word\n"
+        b"box: &m\n  ? *a\n  : value\ncopy:\n  - *m\n",
+        option=RT,
+    )
+    doc.node["copy"][0].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(
+        b"copy:\n  -\n    # line\n    ? | # intro\n      word\n    : value\n"
+    )
+
+
+def test_detached_item_of_a_nested_sequence_keeps_its_comment_through_a_reload():
+    """The comment a copied key brings into a nested sequence item survives a reload and a rebuild."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  | # header\n    word\n"
+        b"box: &m\n  ? *a\n  : value\ncopy:\n  - - *m\n",
+        option=RT,
+    )
+    doc.node["copy"][0][0].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(
+        b"copy:\n  - -\n      # header\n      ? | # intro\n        word\n      : value\n"
+    )
+
+    rebuilt = reemit.emit_from_tree(yamlrocks.loads(output, option=RT))
+    assert rebuilt.endswith(
+        b"copy:\n  # header\n  - - ? | # intro\n        word\n      : value\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"- -\n    # note\n    a: 1\n", b"# note\n- - a: 1\n"),
+        (b"- - -\n      # note\n      - 1\n", b"# note\n- - -\n      - 1\n"),
+        (
+            b"k:\n  - -\n      # note\n      a: 1\n  - 2\n",
+            b"k:\n  # note\n  - - a: 1\n  - 2\n",
+        ),
+    ],
+    ids=["mapping item", "sequence item", "under a key"],
+)
+def test_comment_below_the_dashes_of_a_nested_sequence_survives_a_rebuild(
+    source, expected
+):
+    """A comment below the dashes of a compact nested sequence is kept by a rebuild, above those dashes."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    rebuilt = reemit.emit_from_tree(doc)
+    assert rebuilt == expected
+    assert reemit.emit_from_tree(yamlrocks.loads(rebuilt, option=RT)) == expected
+
+
+@pytest.mark.parametrize(
+    ("scalar", "key"),
+    [(b"|\n    word\n", b'"word\\n"'), (b"1 # intro\n", b"1")],
+    ids=["block scalar", "plain scalar"],
+)
+def test_detached_flow_item_keeps_the_comment_of_its_key(scalar, key):
+    """A mapping copied into a flow sequence keeps the comment its key brings along, above the entry."""
+    introducer = b"base: &a # intro\n  " if scalar.startswith(b"|") else b"base: &a "
+    doc = yamlrocks.loads(
+        introducer + scalar + b"box: &m\n  ? *a\n  : value\ncopy: [*m]\n",
+        option=RT,
+    )
+    doc.node["copy"][0].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(b"copy: [{\n    # intro\n    " + key + b": value\n  }]\n")
+
+    reloaded = yamlrocks.loads(output)
+    assert reloaded["copy"] == [{reloaded["base"]: "value"}]
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
+def test_detached_flow_item_keeps_the_comments_of_its_key_in_order():
+    """The comments a block scalar key brings into a flow sequence stay in the order they were written."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  # line\n  | # header\n    word\n"
+        b"box: &m\n  ? *a\n  : value\ncopy: [*m]\n",
+        option=RT,
+    )
+    doc.node["copy"][0].detach()
+
+    assert reemit.emit_both_ways(doc).endswith(
+        b'copy: [{\n    # intro\n    # line\n    # header\n    "word\\n": value\n  }]\n'
+    )
+
+
+def test_detached_flow_key_keeps_the_comments_around_its_dash_in_order():
+    """A sequence item copied into a flow mapping as a key keeps the comment above its dash first."""
+    doc = yamlrocks.loads(
+        b"base:\n  - first\n  # above\n  - &a # intro\n    # below\n    word\n"
+        b"copy: {*a : value}\n",
+        option=RT,
+    )
+    doc.anchors["a"][0].aliases[0].detach()
+
+    assert reemit.emit_both_ways(doc).endswith(
+        b"copy: {\n    # above\n    # intro\n    # below\n    word: value\n  }\n"
+    )
+
+
 # -- Anchors: an edit never moves an alias to another definition --------------
 # An alias means the nearest `&name` before it. Removing or renaming that
 # definition does not only orphan the alias: with an earlier `&name` around, the

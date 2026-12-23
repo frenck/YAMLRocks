@@ -698,6 +698,107 @@ def test_a_handler_error_of_another_kind_is_left_alone(result):
     assert vars(error) == {}
 
 
+def _refuse(*_):
+    """A callback that refuses what it is called for."""
+    raise ex.YAMLRocksDecodeError("no good")
+
+
+# One load for each step that can fail on the main file, with its options.
+ROOT_ERRORS = {
+    "syntax": ("a: [1\n", {}),
+    "utf-8": (b"a: \xff\n", {}),
+    "utf-16": (b"\xff\xfea", {}),
+    "duplicate key": ("a: 1\na: 2\n", {"option": yamlrocks.OPT_DUPLICATE_KEYS_ERROR}),
+    "schema": ("a: x\n", {"schema": {"required": ["b"]}}),
+    "schema resolver": (
+        "# yaml-language-server: $schema=x\na: 1\n",
+        {"schema": "auto", "schema_resolver": _refuse},
+    ),
+    "tag handler": ("a: !j 1\n", {"tags": {"!j": _refuse}}),
+}
+
+
+@pytest.mark.parametrize("extra", [0, INC], ids=["plain", "with includes"])
+@pytest.mark.parametrize("result", [0, yamlrocks.OPT_ANNOTATED], ids=["data", "ann"])
+@pytest.mark.parametrize(("source", "options"), ROOT_ERRORS.values(), ids=ROOT_ERRORS)
+def test_root_path_names_every_error_in_the_text(
+    source, options, result, extra, tmp_path
+):
+    """`loads(root_path=...)` raises the error `load()` raises for that file."""
+    path = tmp_path / "main.yaml"
+    path.write_bytes(source if isinstance(source, bytes) else source.encode())
+    option = options.get("option", 0) | result | extra
+    options = {
+        **options,
+        "option": option,
+        **({"include_dir": tmp_path} if extra else {}),
+    }
+
+    with pytest.raises(ex.YAMLRocksDecodeError) as loaded:
+        yamlrocks.load(path, **options)
+    with pytest.raises(ex.YAMLRocksDecodeError) as info:
+        yamlrocks.loads(source, root_path=path, **options)
+    assert info.value.file == str(path)
+    assert str(info.value) == str(loaded.value)
+
+
+def test_root_path_leaves_other_errors_alone(tmp_path):
+    """An error that names a file, or is not one of YAMLRocks, is not touched."""
+    named = ex.YAMLRocksDecodeError("no", file="other.yaml")
+    foreign = ValueError("no")
+    for error in (named, foreign):
+
+        def refuse(value, error=error):
+            raise error
+
+        with pytest.raises(ValueError, match="no") as info:
+            yamlrocks.loads("!j 1", root_path="main.yaml", tags={"!j": refuse})
+        assert info.value is error
+    assert named.file == "other.yaml"
+    assert vars(foreign) == {}
+
+
+def test_root_path_does_not_read_the_attributes_of_other_errors():
+    """Looking at an error that is not one of YAMLRocks could run its code."""
+    reads = []
+
+    class Foreign(Exception):
+        @property
+        def file(self):
+            reads.append("file")
+
+    def refuse(value):
+        raise Foreign
+
+    with pytest.raises(Foreign):
+        yamlrocks.loads("!j 1", root_path="main.yaml", tags={"!j": refuse})
+    assert reads == []
+
+
+def test_root_path_does_not_blame_the_file_for_the_options():
+    """A mistake in the call is not one in the file, so its error names none."""
+    option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_REJECT_COMPLEX_KEYS
+    with pytest.raises(ex.YAMLRocksOptionError) as info:
+        yamlrocks.loads("a: 1", root_path="main.yaml", option=option)
+    assert "main.yaml" not in str(info.value)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="file names are text on Windows")
+@pytest.mark.parametrize("load", [yamlrocks.load, yamlrocks.load_all])
+def test_a_file_name_that_is_not_utf8_is_kept(load, tmp_path):
+    """The name on the error opens the file, also when it has no UTF-8 spelling."""
+    path = os.path.join(tmp_path, os.fsdecode(b"\xff.yaml"))
+    try:
+        with open(path, "w") as handle:
+            handle.write("a: [1\n")
+    except OSError:
+        pytest.skip("the file system takes UTF-8 names only")
+
+    with pytest.raises(ex.YAMLRocksParseError) as info:
+        load(path)
+    assert info.value.file == path
+
+
 class _Unhashable:
     """What a handler can make of a key that no `dict` takes."""
 

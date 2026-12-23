@@ -446,7 +446,7 @@ def test_empty_single_pair_value_owns_its_comment(key: bytes) -> None:
     assert pair[yamlrocks.loads(key)].comment == "note"
 
     doc["q"][1] = "c"
-    assert b": # note" in reemit.emit_from_tree(doc)
+    assert key + b": , # note" in reemit.emit_from_tree(doc)
 
 
 @pytest.mark.parametrize(
@@ -750,7 +750,7 @@ def _rebuilt(source: bytes) -> bytes:
         ),
         pytest.param(b"- # n\n  1 # c\n", b"- # n\n  # c\n  1\n", id="item"),
         pytest.param(b"a: # n\n  'q' # c\n", b"a: # n\n  # c\n  'q'\n", id="quoted"),
-        pytest.param(b"a: # n\n  !t 1 # c\n", b"a: !t # n\n  # c\n  1\n", id="tagged"),
+        pytest.param(b"a: # n\n  !t 1 # c\n", b"a: # n\n  # c\n  !t 1\n", id="tagged"),
         pytest.param(b"a: # n\n  [1] # c\n", b"a: # n\n  # c\n  [1]\n", id="flow"),
         pytest.param(
             b"k: &x 1\na: # n\n  *x # c\n",
@@ -917,7 +917,7 @@ def test_replacing_a_flow_collection_takes_the_comments_inside_it() -> None:
         ),
         pytest.param(
             b"a: [x: 1, y # two\n  ]\n",
-            b"a: [\n    {x: 1},\n    y # two\n  ]\n",
+            b"a: [\n    x: 1,\n    y # two\n  ]\n",
             id="behind-a-single-pair",
         ),
         pytest.param(
@@ -1007,3 +1007,394 @@ def test_setting_a_value_takes_the_comment_above_a_closing_bracket() -> None:
     doc.node["a"].comment_after = note
     assert doc.node["a"].comment_after == "note"
     assert yamlrocks.loads(doc.to_yaml()) == {"a": [9], "b": 2}
+
+
+# -- An anchor or a tag below a commented introducer ---------------------------
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"a: # n\n  !t 1\n", id="tag-below"),
+        pytest.param(b"a: # n\n  &x 1\nb: *x\n", id="anchor-below"),
+        pytest.param(b"a: # n\n  !t &x [1]\n", id="both-below"),
+        pytest.param(b"- # n\n  !t 1\n", id="item-below"),
+        pytest.param(b"a: !t # n\n  1\n", id="tag-on-the-line"),
+        pytest.param(b"- &x # n\n  1\n", id="item-on-the-line"),
+    ],
+)
+def test_an_anchor_or_tag_stays_on_the_line_it_was_written(source: bytes) -> None:
+    """Below a commented `key:` or `-`, an anchor or tag stays with the value, or on that line."""
+    assert _rebuilt(source) == source
+
+
+# -- A pair without braces in a flow sequence ----------------------------------
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"[a: v]\n", id="one"),
+        pytest.param(b"[a: v, b, c: d]\n", id="among-items"),
+        pytest.param(b"k: [a: [1], {b: 2}]\n", id="next-to-braces"),
+        pytest.param(b"[? a: v]\n", id="explicit-key"),
+        pytest.param(b"[[a, b]: v]\n", id="sequence-key"),
+        pytest.param(b"[{a: 1}: v]\n", id="mapping-key"),
+        pytest.param(b"['a': v, \"b\": w]\n", id="quoted-keys"),
+        pytest.param(b"[&c c: d, !t e: f]\n", id="key-properties"),
+        pytest.param(b"- [a: v]\n- {a: v}\n", id="in-a-block-sequence"),
+    ],
+)
+def test_a_flow_pair_without_braces_stays_without(source: bytes) -> None:
+    """A `key: value` item of a flow sequence is rebuilt as it was written, without braces."""
+    assert _rebuilt(source) == source
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"[? [a, # c\n  b]: v]\n",
+            b"[? [\n    a, # c\n    b\n  ]: v]\n",
+            id="commented-key",
+        ),
+        pytest.param(
+            b"k: [a: v, # c\n  b]\n",
+            b"k: [\n    a: v, # c\n    b\n  ]\n",
+            id="commented-value",
+        ),
+        pytest.param(
+            b"k: [\n  # above\n  a: v]\n",
+            b"k: [\n    # above\n    a: v\n  ]\n",
+            id="comment-above",
+        ),
+    ],
+)
+def test_a_flow_pair_with_comments_stays_without_braces(
+    source: bytes, expected: bytes
+) -> None:
+    """Comments give a pair a line of its own, and still no braces."""
+    assert _rebuilt(source) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(b"[: v]\n", b"[{: v}]\n", id="empty-key"),
+        pytest.param(b"[? ]\n", b"[{? : }]\n", id="explicit-empty-key"),
+    ],
+)
+def test_a_flow_pair_with_an_empty_key_gets_braces(
+    source: bytes, expected: bytes
+) -> None:
+    """Without braces an empty key does not read back next to other items."""
+    assert _rebuilt(source) == expected
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        pytest.param(
+            lambda doc: doc[0].__setitem__("a", 5), b"[a: 5, b]\n", id="value"
+        ),
+        pytest.param(
+            lambda doc: doc[0].__setitem__("z", 5),
+            b"[{a: v, z: 5}, b]\n",
+            id="key-added",
+        ),
+        pytest.param(
+            lambda doc: setattr(doc.node[0], "anchor", "x"),
+            b"[&x {a: v}, b]\n",
+            id="anchored",
+        ),
+        pytest.param(
+            lambda doc: doc.__setitem__(0, {"q": 1}), b"[{q: 1}, b]\n", id="replaced"
+        ),
+    ],
+)
+def test_an_edited_flow_pair_gets_braces_once_it_needs_them(edit, expected) -> None:
+    """A pair stays without braces while it is one pair with nothing of its own to hold."""
+    doc = yamlrocks.loads(b"[a: v, b]\n", option=RT)
+    edit(doc)
+    assert reemit.emit_both_ways(doc) == expected
+
+
+# -- Comments that end a block collection in the middle of a document ----------
+
+
+@pytest.mark.parametrize(
+    ("source", "path"),
+    [
+        pytest.param(b"a:\n  b: 1\n  # foot\nc: 2\n", ["a"], id="mapping"),
+        pytest.param(b"a:\n  - 1\n  # foot\nc: 2\n", ["a"], id="sequence"),
+        pytest.param(
+            b"a:\n  b:\n    x: 1\n    # foot\n  c: 2\nz: 1\n", ["a", "b"], id="nested"
+        ),
+        pytest.param(
+            b"a:\n  b:\n    x: 1\n    # foot\nz: 1\n", ["a", "b"], id="ends-two-levels"
+        ),
+        pytest.param(b"- a: 1\n  # foot\n- b: 2\n", [0], id="item"),
+        pytest.param(b"- - 1\n  # foot\n- 2\n", [0], id="nested-item"),
+        pytest.param(b"a:\n  b: |\n    x\n  # foot\nz: 1\n", ["a"], id="block-scalar"),
+    ],
+)
+def test_a_comment_indented_into_a_block_ends_that_block(source: bytes, path) -> None:
+    """A comment below a block collection, indented into it, is its `comment_after`."""
+    doc = yamlrocks.loads(source, option=RT)
+    node = doc.node
+    for step in path:
+        node = node[step]
+
+    assert node.comment_after == "foot"
+    assert _rebuilt(source) == source
+
+
+@pytest.mark.parametrize(
+    ("source", "owner"),
+    [
+        pytest.param(b"a:\n  b: 1\n# note\nc: 2\n", "c", id="at-the-next-key"),
+        pytest.param(b"a:\n  b: 1\n\n  # note\nc: 2\n", "c", id="below-a-blank-line"),
+        pytest.param(b"a: 1\n  # note\nc: 2\n", "c", id="below-a-scalar"),
+        pytest.param(b"a:\n  b: 1\n\t# note\nc: 2\n", "c", id="tab"),
+    ],
+)
+def test_a_comment_that_does_not_end_a_block_stays_above_the_next_entry(
+    source: bytes, owner: str
+) -> None:
+    """A comment at the next entry's column, below a blank line or a scalar, is that entry's."""
+    doc = yamlrocks.loads(source, option=RT)
+    assert doc.node["a"].comment_after is None
+    assert doc.node[owner].comment_before == "note"
+    _rebuilt(source)
+
+
+def test_a_replaced_block_leaves_the_comment_that_ends_it_as_written() -> None:
+    """A comment written without a blank behind its `#` stays as it is below a new value."""
+    doc = yamlrocks.loads(b"a:\n  b: 1\n  #x: 2\nc: 3\n", option=RT)
+    doc["a"] = {"q": 1}
+    assert doc.to_yaml() == b"a:\n  q: 1\n  #x: 2\nc: 3\n"
+    assert doc.node["a"].comment_after == "x: 2"
+
+
+def test_a_comment_below_the_dash_of_the_next_item_is_inside_it() -> None:
+    """A comment below a lone `-` belongs to that item, not to the block above it."""
+    doc = yamlrocks.loads(b"- a:\n    x: 1\n-\n  # note\n  b: 2\n", option=RT)
+    assert doc.node[0].comment_after is None
+    assert doc.node[0]["a"].comment_after is None
+
+
+SERVICE = b"""\
+app:
+  env:
+    - A=1
+    # - B=2
+  restart: always
+  ports:
+    - 1
+"""
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        pytest.param(
+            lambda doc: doc["app"].__setitem__("env", ["Q=1"]),
+            b"app:\n  env:\n    - Q=1\n    # - B=2\n  restart: always\n  ports:\n    - 1\n",
+            id="replaced-by-a-list",
+        ),
+        pytest.param(
+            lambda doc: doc["app"].__setitem__("env", 7),
+            b"app:\n  env: 7\n  # - B=2\n  restart: always\n  ports:\n    - 1\n",
+            id="replaced-by-a-scalar",
+        ),
+        pytest.param(
+            lambda doc: doc["app"].__delitem__("env"),
+            b"app:\n  restart: always\n  ports:\n    - 1\n",
+            id="deleted",
+        ),
+        pytest.param(
+            lambda doc: doc["app"].__delitem__("restart"),
+            b"app:\n  env:\n    - A=1\n    # - B=2\n  ports:\n    - 1\n",
+            id="next-entry-deleted",
+        ),
+        pytest.param(
+            lambda doc: doc["app"]["env"].append("C=3"),
+            b"app:\n  env:\n    - A=1\n    - C=3\n    # - B=2\n  restart: always\n  ports:\n    - 1\n",
+            id="item-added",
+        ),
+        pytest.param(
+            lambda doc: doc["app"].insert("zz", 1, before="restart"),
+            b"app:\n  env:\n    - A=1\n    # - B=2\n  zz: 1\n  restart: always\n  ports:\n    - 1\n",
+            id="entry-added-below",
+        ),
+        pytest.param(
+            lambda doc: setattr(doc.node["app"]["restart"], "comment_before", "new"),
+            b"app:\n  env:\n    - A=1\n    # - B=2\n  # new\n  restart: always\n  ports:\n    - 1\n",
+            id="comment-above-the-next-entry",
+        ),
+        pytest.param(
+            lambda doc: setattr(doc.node["app"]["env"], "comment_after", "new"),
+            b"app:\n  env:\n    - A=1\n    # new\n  restart: always\n  ports:\n    - 1\n",
+            id="set",
+        ),
+    ],
+)
+def test_edits_around_a_comment_that_ends_a_block(edit, expected: bytes) -> None:
+    """The comment that ends a block stays with it through edits, in both ways of writing."""
+    doc = yamlrocks.loads(SERVICE, option=RT)
+    edit(doc)
+    assert reemit.emit_both_ways(doc) == expected
+
+
+def test_a_replaced_value_keeps_its_tag_below_the_introducer() -> None:
+    """A new value keeps the tag of the old one on the line it was written."""
+    doc = yamlrocks.loads(b"a: # n\n  !t 1\n", option=RT)
+    doc["a"] = 2
+    assert reemit.emit_both_ways(doc) == b"a: # n\n  !t 2\n"
+
+
+def test_a_comment_below_a_replaced_scalar_stays_with_the_next_entry() -> None:
+    """A block that replaces a scalar does not take the comment below it."""
+    doc = yamlrocks.loads(b"a: 1\n  # note\nb: 2\n", option=RT)
+    doc["a"] = {"x": 3}
+    doc.insert("z", 1, before="b")
+
+    output = doc.to_yaml()
+    assert output == b"a:\n  x: 3\nz: 1\n  # note\nb: 2\n"
+    assert yamlrocks.loads(output, option=RT).node["b"].comment_before == "note"
+
+
+def test_the_comment_that_ends_a_block_goes_with_its_anchored_key() -> None:
+    """An anchor in front of the key does not hide the comment that ends its value."""
+    doc = yamlrocks.loads(b"&anchor a:\n  b: 1\n  # foot\nc: 2\n", option=RT)
+    del doc["a"]
+    assert reemit.emit_both_ways(doc) == b"c: 2\n"
+
+
+def test_setting_the_comment_that_ends_a_block_leaves_the_one_further_in() -> None:
+    """Two blocks ending in the same words each keep their own comment."""
+    doc = yamlrocks.loads(
+        b"a:\n  b:\n    x: 1\n    # foot\n  # foot\nc: 2\n", option=RT
+    )
+    doc.node["a"].comment_after = "new"
+    assert reemit.emit_both_ways(doc) == (
+        b"a:\n  b:\n    x: 1\n    # foot\n  # new\nc: 2\n"
+    )
+
+
+def test_replacing_a_block_takes_the_comments_that_end_what_is_in_it() -> None:
+    """A comment that ended a block inside the old value goes with the old value."""
+    doc = yamlrocks.loads(b"a:\n  b:\n    x: 1\n    # inner\nz: 2\n", option=RT)
+    doc["a"] = {"q": 1}
+    assert reemit.emit_both_ways(doc) == b"a:\n  q: 1\nz: 2\n"
+
+
+def test_a_scalar_below_comment_lines_keeps_the_comment_that_ended_the_block() -> None:
+    """A scalar that replaces a block below comment lines keeps what ended it."""
+    doc = yamlrocks.loads(b"a:\n  # head\n  b: 1\n  # foot\nc: 2\n", option=RT)
+    doc["a"] = 7
+    assert reemit.emit_both_ways(doc) == b"a:\n  # head\n  7\n# foot\nc: 2\n"
+
+
+def test_an_emptied_value_below_comment_lines_keeps_the_comment_that_ended_it() -> None:
+    """An empty value that replaces a block below comment lines keeps what ended it."""
+    doc = yamlrocks.loads(b"a:\n  # head\n  b: 1\n  # foot\nc: 2\n", option=RT)
+    doc["a"] = None
+    assert reemit.emit_both_ways(doc) == b"a:\n  # head\n# foot\nc: 2\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "delete", "expected", "owner"),
+    [
+        (
+            b"a:\n  x: 1\nb: 2\n  # note\nc: 3\n",
+            lambda doc: doc.__delitem__("b"),
+            b"a:\n  x: 1\n# note\nc: 3\n",
+            "c",
+        ),
+        (
+            b"- - 1\n- 2\n  # note\n- 3\n",
+            lambda doc: doc.pop(1),
+            b"- - 1\n# note\n- 3\n",
+            1,
+        ),
+    ],
+    ids=["mapping", "sequence"],
+)
+def test_a_delete_keeps_an_indented_comment_with_the_entry_below_it(
+    source: bytes, delete, expected: bytes, owner: str | int
+) -> None:
+    """A comment above an entry is not left to end the block above a deleted one."""
+    doc = yamlrocks.loads(source, option=RT)
+    delete(doc)
+
+    output = reemit.emit_both_ways(doc)
+    assert output == expected
+    assert yamlrocks.loads(output, option=RT).node[owner].comment_before == "note"
+
+
+def test_a_comment_below_a_list_at_its_keys_column_stays_with_the_next_entry() -> None:
+    """A list written at its key's column does not take the comment below it."""
+    doc = yamlrocks.loads(b"a:\n- 1\n  # note\nb: 2\n", option=RT)
+    assert doc.node["a"].comment_after is None
+    assert doc.node["b"].comment_before == "note"
+
+    rebuilt = yamlrocks.loads(reemit.emit_from_tree(doc), option=RT)
+    assert rebuilt.node["b"].comment_before == "note"
+
+
+def test_a_comment_below_a_question_mark_is_inside_that_entry() -> None:
+    """A comment between a `?` and its key does not end the block above them."""
+    doc = yamlrocks.loads(b"a:\n  b: 1\n?\n  # note\n  c\n: 2\n", option=RT)
+    assert doc.node["a"].comment_after is None
+
+    del doc["a"]
+    assert b"# note" in doc.to_yaml()
+
+
+def test_a_comment_above_a_question_mark_ends_the_block_above_it() -> None:
+    """A comment indented into a block still ends it in front of a `?` entry."""
+    doc = yamlrocks.loads(b"a:\n  b: 1\n  # foot\n?\n  c\n: 2\n", option=RT)
+    assert doc.node["a"].comment_after == "foot"
+
+
+def test_a_new_comment_that_ends_a_block_goes_below_the_one_further_in() -> None:
+    """A block given a closing comment keeps the one that ends its last entry above it."""
+    doc = yamlrocks.loads(b"a:\n  b:\n    x: 1\n    # inner\nz: 2\n", option=RT)
+    doc.node["a"].comment_after = "outer"
+
+    output = reemit.emit_both_ways(doc)
+    assert output == b"a:\n  b:\n    x: 1\n    # inner\n  # outer\nz: 2\n"
+    assert yamlrocks.loads(output, option=RT).node["a"]["b"].comment_after == "inner"
+
+
+@pytest.mark.parametrize("value", [1, {"q": 1}], ids=["scalar", "block"])
+def test_deleting_a_replaced_block_takes_the_comments_further_in(value: object) -> None:
+    """A comment that ended a block inside a replaced value goes when that value does."""
+    doc = yamlrocks.loads(b"a:\n  b:\n    x: 1\n    # inner\nc: 2\n", option=RT)
+    doc["a"] = value
+    del doc["a"]
+    assert reemit.emit_both_ways(doc) == b"c: 2\n"
+
+
+def test_a_pair_added_below_a_list_at_its_keys_column_leaves_the_comment() -> None:
+    """A pair added above a commented entry goes above that entry's comment."""
+    doc = yamlrocks.loads(b"a:\n- 1\n  # note\nb: 2\n", option=RT)
+    doc.insert("z", 1, before="b")
+
+    output = doc.to_yaml()
+    assert output == b"a:\n- 1\nz: 1\n  # note\nb: 2\n"
+    assert yamlrocks.loads(output, option=RT).node["b"].comment_before == "note"
+
+
+def test_a_new_comment_that_ends_a_block_goes_above_a_blank_line() -> None:
+    """A comment below a blank line stays with the entry under it."""
+    doc = yamlrocks.loads(b"a:\n  b:\n    x: 1\n\n    # note\nc: 2\n", option=RT)
+    doc.node["a"].comment_after = "outer"
+
+    output = doc.to_yaml()
+    assert output == b"a:\n  b:\n    x: 1\n  # outer\n\n    # note\nc: 2\n"
+
+    reloaded = yamlrocks.loads(output, option=RT)
+    assert reloaded.node["a"].comment_after == "outer"
+    assert reloaded.node["c"].comment_before == "note"

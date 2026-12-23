@@ -5859,6 +5859,9 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     // is as new as it was.
     let added = target.is_added();
     let replaced = target.replaced_text();
+    // The anchor and tag stay on the line they were written, as they stay
+    // with the position.
+    let properties_below = target.properties_below_introducer();
 
     // A value an include directive resolved to carries the comments of the
     // file it was read from. The position's own are the directive's: those
@@ -5868,6 +5871,7 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
         None => target.take_comments(),
     };
     new_val.adopt_position_from(position_comments);
+    new_val.set_properties_below_introducer(properties_below);
 
     // Its anchor is the directive's, so it is the position's too: an alias in
     // this file keeps naming the value there. Its tag is the content's, from

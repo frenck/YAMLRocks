@@ -63,6 +63,9 @@ pub struct YamlNode {
     /// For a block sequence that is itself a sequence item: whether it was
     /// written compactly on its parent's dash line (`- - 1`) rather than broken
     /// to the next line. Preserved so the compact layout survives a re-emit.
+    ///
+    /// For a flow mapping that is a flow sequence item: whether it was written
+    /// as a pair without braces (`[a: 1]`).
     pub compact: bool,
     /// Whether the node's inline comment was written on the line that
     /// *introduces* this value (after a mapping key's `:` or a sequence `-`)
@@ -105,6 +108,8 @@ struct NodeExtras {
     inline_comment: Option<Box<str>>,
     /// Number of spaces between the value and the `#` of the inline comment.
     inline_spaces: u32,
+    /// See [`YamlNode::properties_below_introducer`].
+    properties_below_introducer: bool,
     /// The verbatim source of a scalar whose layout its value cannot rebuild.
     raw: Option<Box<str>>,
     /// Comments on their own line(s) that end this node. See
@@ -429,6 +434,25 @@ impl YamlNode {
     pub fn set_inline_spaces(&mut self, spaces: u32) {
         if let Some(extras) = self.extras_for(spaces != 0) {
             extras.inline_spaces = spaces;
+        }
+    }
+
+    /// Whether the node's anchor and tag were written below the line that
+    /// introduces it, in front of the value (`key: # note`, then `!tag
+    /// value`), not on that line (`key: !tag # note`). The emitter keeps them
+    /// there. Only meaningful next to
+    /// [`inline_before_value`](Self::inline_before_value).
+    pub fn properties_below_introducer(&self) -> bool {
+        self.extras
+            .as_ref()
+            .is_some_and(|extras| extras.properties_below_introducer)
+    }
+
+    /// Record where the anchor and tag were written. See
+    /// [`properties_below_introducer`](Self::properties_below_introducer).
+    pub fn set_properties_below_introducer(&mut self, below: bool) {
+        if let Some(extras) = self.extras_for(below) {
+            extras.properties_below_introducer = below;
         }
     }
 
@@ -1314,6 +1338,9 @@ pub struct Comments {
     /// For a block sequence that is itself a sequence item: whether it was
     /// written compactly on its parent's dash line (`- - 1`) rather than broken
     /// to the next line. Preserved so the compact layout survives a re-emit.
+    ///
+    /// For a flow mapping that is a flow sequence item: whether it was written
+    /// as a pair without braces (`[a: 1]`).
     pub compact: bool,
     /// The verbatim source of a scalar whose layout its value cannot rebuild: a
     /// block scalar (`|`/`>`), from the indicator through its last content line,

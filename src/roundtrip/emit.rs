@@ -993,6 +993,7 @@ impl RoundTripEmitter {
 
         if has_comment_lines_above(val) {
             self.emit_value_below_comment_lines(val, indent);
+            self.emit_foot_left_behind(val, indent);
             return;
         }
         self.emit_value_after_colon(val, indent);
@@ -1131,7 +1132,18 @@ impl RoundTripEmitter {
         // Grow the native stack on demand so emitting a deeply nested document
         // cannot overflow a small thread stack; this is one of the per-level
         // descent gateways. See [`crate::stack`].
-        crate::stack::guard(|| self.emit_value_after_colon_inner(val, indent))
+        crate::stack::guard(|| self.emit_value_after_colon_inner(val, indent));
+        self.emit_foot_left_behind(val, indent);
+    }
+
+    /// Emit the comments below `node`, an entry at `indent`, when it is not
+    /// the block collection that would write them below its own last entry.
+    /// They are the ones of a block collection it replaced, and stay below the
+    /// entry, at its column: read again, they are comments above what follows.
+    fn emit_foot_left_behind(&mut self, node: &YamlNode, indent: usize) {
+        if node.source().is_none() && !node.is_filled_block_collection() {
+            self.emit_foot(node.comments(), indent);
+        }
     }
 
     fn emit_value_after_colon_inner(&mut self, val: &YamlNode, indent: usize) {
@@ -1260,11 +1272,13 @@ impl RoundTripEmitter {
     /// just past that introducer; the comment closes the line, any standalone
     /// comments between the two follow, then the value at `indent`.
     fn emit_value_below_introducer(&mut self, val: &YamlNode, indent: usize) {
-        // An anchor or tag stays on the introducer line, ahead of the comment,
-        // where the author wrote it (`key: &a # note`). It binds to the value
-        // either way, but moving it onto the value's line is a reflow this path
-        // exists to avoid.
-        self.emit_anchor_tag_compact(val);
+        // An anchor or tag stays where the author wrote it: on the introducer
+        // line, ahead of the comment (`key: &a # note`), or below it, in front
+        // of the value. It binds to the value either way, but moving it to the
+        // other line is a reflow this path exists to avoid.
+        if !val.properties_below_introducer() {
+            self.emit_anchor_tag_compact(val);
+        }
         self.emit_inline_comment(val.comments());
         self.buf.push(b'\n');
         // Only the comments written below the introducer: a sequence item's own
@@ -1274,6 +1288,9 @@ impl RoundTripEmitter {
             self.emit_comment_line(comment, indent);
         }
         self.write_indent(indent);
+        if val.properties_below_introducer() {
+            self.emit_anchor_tag(val);
+        }
         self.emit_inline_content(val, indent);
         self.end_line();
     }
@@ -1379,7 +1396,8 @@ impl RoundTripEmitter {
         // A per-level descent gateway for block sequence items; grow the stack on
         // demand so deep nesting cannot overflow a small thread stack. See
         // [`crate::stack`].
-        crate::stack::guard(|| self.emit_sequence_item_body_inner(item, indent))
+        crate::stack::guard(|| self.emit_sequence_item_body_inner(item, indent));
+        self.emit_foot_left_behind(item, indent);
     }
 
     fn emit_sequence_item_body_inner(&mut self, item: &YamlNode, indent: usize) {
@@ -1844,7 +1862,12 @@ impl RoundTripEmitter {
     }
 
     fn emit_flow_sequence(&mut self, items: &[YamlNode], foot: &[FootComment], indent: usize) {
-        if holds_closing_comment(foot) || items.iter().any(node_has_comments) {
+        let item_has_comments = |item: &YamlNode| {
+            node_has_comments(item)
+                || bare_pair(item)
+                    .is_some_and(|(key, value)| node_has_comments(key) || node_has_comments(value))
+        };
+        if holds_closing_comment(foot) || items.iter().any(item_has_comments) {
             self.emit_commented_flow_sequence(items, foot, indent);
             return;
         }
@@ -1854,7 +1877,14 @@ impl RoundTripEmitter {
             if i > 0 {
                 self.emit_flow_separator(indent);
             }
-            self.emit_flow_node(item, indent);
+            match bare_pair(item) {
+                Some((key, value)) => {
+                    self.emit_flow_key(key, indent);
+                    self.buf.push(b' ');
+                    self.emit_flow_value(value, indent);
+                }
+                None => self.emit_flow_node(item, indent),
+            }
         }
         self.flow_depth -= 1;
         self.buf.push(b']');
@@ -1947,10 +1977,16 @@ impl RoundTripEmitter {
         self.flow_depth += 1;
         let child_indent = indent + self.step();
         for (index, item) in items.iter().enumerate() {
+            let ends_bare = index + 1 == items.len() && !holds_closing_comment(foot);
             self.emit_head(written_comments(item), child_indent);
+            if let Some((key, value)) = bare_pair(item) {
+                self.emit_commented_flow_entry(key, value, ends_bare, child_indent);
+                continue;
+            }
+
             self.write_indent(child_indent);
             self.emit_flow_node(item, child_indent);
-            if index + 1 < items.len() || holds_closing_comment(foot) {
+            if !ends_bare {
                 self.buf.push(b',');
             }
             self.emit_inline_comment(written_comments(item));
@@ -1975,29 +2011,43 @@ impl RoundTripEmitter {
         self.flow_depth += 1;
         let child_indent = indent + self.step();
         for (index, (key, value)) in pairs.iter().enumerate() {
-            self.emit_head(key.comments(), child_indent);
-            self.emit_head(written_comments(value), child_indent);
-            self.write_indent(child_indent);
-            self.emit_flow_key(key, child_indent);
-
-            // A last value left out writes nothing, so its comment's padding
-            // follows the `:` directly (`a: # note`); otherwise a space
-            // separates the `:` from the value or the `,` (`a: , # note`).
             let ends_bare = index + 1 == pairs.len() && !holds_closing_comment(foot);
-            if !(ends_bare && value.source().is_none() && is_loaded_empty(value)) {
-                self.buf.push(b' ');
-            }
-            self.emit_flow_value(value, child_indent);
-            if !ends_bare {
-                self.buf.push(b',');
-            }
-            self.emit_inline_comment(written_comments(value));
-            self.buf.push(b'\n');
+            self.emit_commented_flow_entry(key, value, ends_bare, child_indent);
         }
         self.emit_closing_comments(foot, child_indent);
         self.flow_depth -= 1;
         self.write_indent(indent);
         self.buf.push(b'}');
+    }
+
+    /// One `key: value` entry of a flow collection that holds comments, on a
+    /// line of its own at `indent`: the comments above it, the entry, and the
+    /// comment behind its value. `ends_bare` says nothing follows it before
+    /// the closing bracket, so it takes no `,`.
+    fn emit_commented_flow_entry(
+        &mut self,
+        key: &YamlNode,
+        value: &YamlNode,
+        ends_bare: bool,
+        indent: usize,
+    ) {
+        self.emit_head(key.comments(), indent);
+        self.emit_head(written_comments(value), indent);
+        self.write_indent(indent);
+        self.emit_flow_key(key, indent);
+
+        // A last value left out writes nothing, so its comment's padding
+        // follows the `:` directly (`a: # note`); otherwise a space
+        // separates the `:` from the value or the `,` (`a: , # note`).
+        if !(ends_bare && value.source().is_none() && is_loaded_empty(value)) {
+            self.buf.push(b' ');
+        }
+        self.emit_flow_value(value, indent);
+        if !ends_bare {
+            self.buf.push(b',');
+        }
+        self.emit_inline_comment(written_comments(value));
+        self.buf.push(b'\n');
     }
 
     /// Emit the comments of `foot` that stand above a flow collection's closing
@@ -3076,6 +3126,32 @@ fn key_needs_explicit(key: &YamlNode, is_first: bool) -> bool {
 /// bracket.
 fn holds_closing_comment(foot: &[FootComment]) -> bool {
     foot.iter().any(|comment| comment.in_brackets)
+}
+
+/// The key and value of `item` when a flow sequence writes it as a pair
+/// without braces (`[a: 1]`): a mapping the source wrote that way, which still
+/// holds that one pair. Braces are what would hold an anchor, a tag, or a
+/// comment of the mapping itself, so with one of those it gets them. So does
+/// a pair with an empty key (`[: v]`, `[? ]`): next to other items that form
+/// does not read back everywhere, here included (`[? : , a]`).
+fn bare_pair(item: &YamlNode) -> Option<(&YamlNode, &YamlNode)> {
+    let YamlNodeKind::Mapping(pairs) = &item.kind else {
+        return None;
+    };
+    let [(key, value)] = pairs.as_slice() else {
+        return None;
+    };
+
+    let comments = item.comments();
+    let bare = item.compact
+        && !matches!(key.kind, YamlNodeKind::Null)
+        && item.style == NodeStyle::Flow
+        && item.source().is_none()
+        && item.anchor().is_none()
+        && item.tag().is_none()
+        && comments.inline.is_none()
+        && comments.foot.is_empty();
+    bare.then_some((key, value))
 }
 
 /// Whether a flow collection, at any depth, holds a comment inside its

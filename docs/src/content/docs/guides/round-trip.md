@@ -766,6 +766,25 @@ doc.node["servers"][0].comment  # None
 
 The same holds for a sequence item written under its own dash (`- # note`).
 
+A comment below a block mapping or sequence belongs to it while it is indented
+into it. That makes it the `comment_after` of that collection, not the
+`comment_before` of the entry that follows:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"env:\n  - A=1\n  # - B=2\n# restart policy\nrestart: always\n",
+    option=yamlrocks.OPT_ROUND_TRIP,
+)
+
+doc.node["env"].comment_after  # '- B=2'
+doc.node["restart"].comment_before  # 'restart policy'
+```
+
+A comment at the column of the next entry, or below a blank line, is written
+above that entry and reads as its `comment_before`.
+
 ### Writing metadata
 
 `value`, `comment`, `comment_before`, and `comment_after` are writable, and the

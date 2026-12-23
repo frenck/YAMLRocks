@@ -5,17 +5,12 @@
 # byte-for-byte. This is a burn-down list: test_reemits_from_tree fails for a
 # file on it that becomes byte-identical (remove it) and for a file not on it
 # that differs. One ecosystem/repo/path per line, sorted.
-ansible/dev-sec-hardening/.github/workflows/mysql_hardening.yml
-ansible/dev-sec-hardening/.github/workflows/nginx_hardening.yml
-ansible/dev-sec-hardening/molecule/mysql_hardening/molecule.yml
-ansible/dev-sec-hardening/molecule/nginx_hardening/molecule.yml
 ansible/dev-sec-hardening/molecule/os_hardening/converge.yml
 ansible/dev-sec-hardening/molecule/os_hardening/verify.yml
 ansible/dev-sec-hardening/molecule/os_hardening_vm/verify.yml
 ansible/dev-sec-hardening/roles/apache_hardening/.travis.yml
 ansible/dev-sec-hardening/roles/os_hardening/defaults/main.yml
 ansible/dev-sec-hardening/roles/os_hardening/tasks/minimize_access.yml
-ansible/dev-sec-hardening/roles/os_hardening/tasks/user_accounts.yml
 ansible/dev-sec-hardening/roles/os_hardening/vars/Ubuntu.yml
 ansible/dev-sec-hardening/roles/os_hardening/vars/main.yml
 ansible/dev-sec-hardening/roles/ssh_hardening/defaults/main.yml
@@ -70,12 +65,10 @@ ansible/prometheus-community/roles/node_exporter/defaults/main.yml
 ansible/prometheus-community/roles/prometheus/defaults/main.yml
 argo-workflows/argo-cd/.codecov.yml
 argo-workflows/argo-cd/.github/no-response.yml
-argo-workflows/argo-cd/.github/workflows/bump-major-version.yaml
 argo-workflows/argo-cd/.github/workflows/cherry-pick-single.yml
 argo-workflows/argo-cd/.github/workflows/ci-build.yaml
 argo-workflows/argo-cd/.github/workflows/codeql.yml
 argo-workflows/argo-cd/.github/workflows/image-reuse.yaml
-argo-workflows/argo-cd/.github/workflows/init-release.yaml
 argo-workflows/argo-cd/.github/workflows/issue-triage.lock.yml
 argo-workflows/argo-cd/.github/workflows/release.yaml
 argo-workflows/argo-cd/.github/workflows/renovate.yaml
@@ -891,7 +884,6 @@ argo-workflows/argo-workflows/examples/fun-with-gifs.yaml
 argo-workflows/argo-workflows/examples/gc-ttl.yaml
 argo-workflows/argo-workflows/examples/hdfs-artifact.yaml
 argo-workflows/argo-workflows/examples/http-hello-world.yaml
-argo-workflows/argo-workflows/examples/input-artifact-azure.yaml
 argo-workflows/argo-workflows/examples/input-artifact-git.yaml
 argo-workflows/argo-workflows/examples/intermediate-parameters.yaml
 argo-workflows/argo-workflows/examples/key-only-artifact.yaml
@@ -910,8 +902,6 @@ argo-workflows/argo-workflows/examples/pod-metadata-wf-field.yaml
 argo-workflows/argo-workflows/examples/retry-conditional.yaml
 argo-workflows/argo-workflows/examples/suspend-template-outputs.yaml
 argo-workflows/argo-workflows/examples/suspend-template.yaml
-argo-workflows/argo-workflows/examples/synchronization-mutex-tmpl-level.yaml
-argo-workflows/argo-workflows/examples/synchronization-mutex-wf-level.yaml
 argo-workflows/argo-workflows/examples/synchronization-tmpl-level.yaml
 argo-workflows/argo-workflows/examples/synchronization-wf-level.yaml
 argo-workflows/argo-workflows/examples/template-on-exit.yaml
@@ -1517,7 +1507,6 @@ cloudfoundry/bosh-deployment/softlayer/cpi-dynamic.yml
 cloudfoundry/bosh-deployment/softlayer/cpi-legacy-dynamic.yml
 cloudfoundry/bosh-deployment/softlayer/cpi.yml
 cloudfoundry/bosh-deployment/tests/cred-test.yml
-cloudfoundry/bosh-deployment/vsphere/cloud-config.yml
 cloudfoundry/cf-deployment/.overcommit.yml
 cloudfoundry/cf-deployment/cf-deployment.yml
 cloudfoundry/cf-deployment/ci/input/inputs.yml
@@ -1546,7 +1535,6 @@ cloudfoundry/cf-deployment/operations/experimental/add-ipv6-security-group.yml
 cloudfoundry/cf-deployment/operations/experimental/disable-cf-credhub.yml
 cloudfoundry/cf-deployment/operations/experimental/enable-direct-io-grootfs.yml
 cloudfoundry/cf-deployment/operations/experimental/enable-shadow-user-creation-by-org-managers.yml
-cloudfoundry/cf-deployment/operations/experimental/example-vars-files/vars-override-otel-collector-exporters.yml
 cloudfoundry/cf-deployment/operations/experimental/use-native-garden-runc-runner.yml
 cloudfoundry/cf-deployment/operations/experimental/use-spot-instances.yml
 cloudfoundry/cf-deployment/operations/scale-to-one-az.yml
@@ -1574,7 +1562,6 @@ concourse/concourse/fly/integration/fixtures/team_config_with_github_auth.yml
 concourse/concourse/fly/integration/fixtures/team_config_with_ldap_auth.yml
 concourse/concourse/fly/integration/fixtures/team_config_with_local_auth.yml
 concourse/concourse/fly/integration/fixtures/vars-pipeline-params-types.yml
-concourse/concourse/hack/oidc/config.yml
 concourse/concourse/hack/overrides/ldap.yml
 concourse/concourse/hack/overrides/mutual-tls.yml
 concourse/concourse/hack/overrides/oauth.yml
@@ -1642,14 +1629,12 @@ crossplane/crossplane/test/e2e/manifests/apiextensions/composition/circuit-break
 crossplane/crossplane/test/e2e/manifests/apiextensions/composition/circuit-breaker/setup/definition.yaml
 crossplane/crossplane/test/e2e/manifests/apiextensions/composition/circuit-breaker/setup/functions.yaml
 crossplane/crossplane/test/e2e/manifests/apiextensions/composition/circuit-breaker/xr.yaml
-crossplane/crossplane/test/e2e/manifests/apiextensions/composition/composition-selection/claim-update.yaml
 crossplane/crossplane/test/e2e/manifests/apiextensions/composition/composition-selection/setup/definition.yaml
 crossplane/crossplane/test/e2e/manifests/apiextensions/composition/lack-of-rights-namespaced/setup/composition.yaml
 crossplane/crossplane/test/e2e/manifests/apiextensions/composition/lack-of-rights-namespaced/setup/definition.yaml
 crossplane/crossplane/test/e2e/manifests/apiextensions/composition/lack-of-rights-namespaced/setup/rbac.yaml
 crossplane/crossplane/test/e2e/manifests/apiextensions/composition/legacy-bind-existing-xr/setup/composition.yaml
 crossplane/crossplane/test/e2e/manifests/apiextensions/composition/legacy-bind-existing-xr/setup/definition.yaml
-crossplane/crossplane/test/e2e/manifests/apiextensions/composition/legacy-propagate-field-removals/claim-update.yaml
 crossplane/crossplane/test/e2e/manifests/apiextensions/composition/legacy-propagate-field-removals/setup/composition.yaml
 crossplane/crossplane/test/e2e/manifests/apiextensions/composition/legacy-propagate-field-removals/setup/definition.yaml
 crossplane/crossplane/test/e2e/manifests/apiextensions/composition/legacy/setup/composition-nested.yaml
@@ -2203,12 +2188,9 @@ esphome/esphome-core/tests/component_tests/mipi_dsi/fixtures/mipi_dsi.yaml
 esphome/esphome-core/tests/components/bmi270/common.yaml
 esphome/esphome-core/tests/components/camera/common.yaml
 esphome/esphome-core/tests/components/emontx/validate.esp32-idf.yaml
-esphome/esphome-core/tests/components/esp32_ble_tracker/common.yaml
 esphome/esphome-core/tests/components/esp32_camera/common.yaml
-esphome/esphome-core/tests/components/esp32_can/test.esp32-c6-idf.yaml
 esphome/esphome-core/tests/components/font/common.yaml
 esphome/esphome-core/tests/components/font/test.host.yaml
-esphome/esphome-core/tests/components/globals/common.yaml
 esphome/esphome-core/tests/components/lsm6ds/common.yaml
 esphome/esphome-core/tests/components/lvgl/lvgl-package.yaml
 esphome/esphome-core/tests/components/mdns/test-comprehensive.esp8266-ard.yaml
@@ -2217,14 +2199,11 @@ esphome/esphome-core/tests/components/modbus_client/common.yaml
 esphome/esphome-core/tests/components/ota/test.host.yaml
 esphome/esphome-core/tests/components/qmi8658/common.yaml
 esphome/esphome-core/tests/components/remote_transmitter/common-buttons.yaml
-esphome/esphome-core/tests/components/remote_transmitter/test.bk72xx-ard.yaml
-esphome/esphome-core/tests/components/remote_transmitter/test.rtl87xx-ard.yaml
 esphome/esphome-core/tests/components/web_server/test_no_ota.esp32-idf.yaml
 esphome/esphome-core/tests/integration/fixtures/api_list_entities_backpressure.yaml
 esphome/esphome-core/tests/integration/fixtures/api_message_size_batching.yaml
 esphome/esphome-core/tests/integration/fixtures/duplicate_entities_on_different_devices.yaml
 esphome/esphome-core/tests/integration/fixtures/multi_device_preferences.yaml
-esphome/esphome-core/tests/integration/fixtures/object_id_no_friendly_name_no_mac_suffix.yaml
 esphome/esphome-core/tests/integration/fixtures/scheduler_pool.yaml
 esphome/esphome-core/tests/integration/fixtures/scheduler_removed_item_race.yaml
 esphome/esphome-core/tests/integration/fixtures/uart_mock_ld2410.yaml
@@ -2399,19 +2378,14 @@ esphome/esphome-core/tests/unit_tests/fixtures/substitutions/06-remote_packages.
 esphome/esphome-core/tests/unit_tests/fixtures/substitutions/10-dynamic_packages.input.yaml
 esphome/esphome-core/tests/unit_tests/fixtures/substitutions/display.yaml
 esphome/firmware/esp-web-tools/esp32c6.yaml
-esphome/jesserockz/.github/workflows/ci.yaml
-esphome/jesserockz/devices/displays/desk-display.yaml
 esphome/jesserockz/devices/lights/light-bar.yaml
-esphome/jesserockz/devices/network/bt-proxy-garage.yaml
 esphome/jesserockz/devices/network/bt-proxy-lounge.yaml
 esphome/jesserockz/devices/other/alarm.yaml
 esphome/jesserockz/devices/sensors/sdm230.yaml
 esphome/jesserockz/templates/athom/athom-sw03-bathroom-switch.yaml
 esphome/jesserockz/templates/garage-panel/home-page.yaml
-esphome/jesserockz/templates/other/iglo_light/effects.yaml
 esphome/jesserockz/templates/other/iglo_light/remote.yaml
 esphome/jesserockz/templates/smartape/smart-ape-power-strip.yaml
-esphome/jesserockz/templates/sonoff/sonoff-rf-bridge.yaml
 esphome/jesserockz/templates/zemismart/3gang.yaml
 esphome/landonr/.github/FUNDING.yml
 esphome/landonr/.github/workflows/main.yml
@@ -2595,7 +2569,6 @@ github-actions/starter-workflows/deployments/octopusdeploy.yml
 github-actions/starter-workflows/deployments/openshift.yml
 github-actions/starter-workflows/deployments/tencent.yml
 github-actions/starter-workflows/deployments/terraform.yml
-github-actions/starter-workflows/pages/astro.yml
 github-actions/starter-workflows/pages/gatsby.yml
 github-actions/starter-workflows/pages/jekyll.yml
 github-actions/toolkit/.github/dependabot.yml
@@ -2607,10 +2580,6 @@ github-actions/toolkit/.github/workflows/releases.yml
 github-actions/toolkit/.github/workflows/unit-tests.yml
 github-actions/toolkit/.github/workflows/update-github.yaml
 github-actions/toolkit/packages/cache/__tests__/__fixtures__/action.yml
-gitops/argocd-example-apps/applicationset/appset-any-ns-team-backend.yaml
-gitops/argocd-example-apps/applicationset/appset-any-ns-team-frontend.yaml
-gitops/argocd-example-apps/applicationset/appset-any-ns-team-platform.yaml
-gitops/argocd-example-apps/applicationset/progressive-sync.yaml
 gitops/argocd-example-apps/blue-green/values.yaml
 gitops/argocd-example-apps/helm-dependency/Chart.yaml
 gitops/argocd-example-apps/helm-dependency/values-nomaria.yaml
@@ -2773,7 +2742,6 @@ goss/goss/docs/myapp_gossfile.yaml
 goss/goss/docs/schema.yaml
 goss/goss/integration-tests/goss/darwin/tests/addr.goss.yaml
 goss/goss/integration-tests/goss/windows/tests/interface.goss.yaml
-goss/goss/testdata/matching_basic.yaml
 goss/goss/testdata/matching_basic_failing.yaml
 helm/grafana/.github/workflows/linter.yml
 helm/grafana/charts/agent-operator/values.yaml
@@ -3328,9 +3296,6 @@ home-assistant/dubhad/automation/living_room/hotter_outside_livingroom.yaml
 home-assistant/dubhad/automation/living_room/lights/living_room_christmas_tree_off.yaml
 home-assistant/dubhad/automation/living_room/lights/living_room_christmas_tree_on.yaml
 home-assistant/dubhad/automation/living_room/lights/living_room_lights_bedtime.yaml
-home-assistant/dubhad/automation/living_room/lights/living_room_lights_day_on.yaml
-home-assistant/dubhad/automation/living_room/lights/living_room_lights_night_on.yaml
-home-assistant/dubhad/automation/living_room/lights/living_room_lights_off.yaml
 home-assistant/dubhad/automation/living_room/lights/living_room_lights_on_when_off.yaml
 home-assistant/dubhad/automation/living_room/living_room_dark_no_motion.yaml
 home-assistant/dubhad/automation/living_room/modes/living_room_arrival.yaml
@@ -3444,7 +3409,6 @@ home-assistant/dubhad/automation/people/tasker_hook.yaml
 home-assistant/dubhad/automation/people/train-status.yaml
 home-assistant/dubhad/automation/places/person2_at_work_airport_returning.yaml
 home-assistant/dubhad/automation/platform/bt-front-dead.yaml
-home-assistant/dubhad/automation/platform/bt-front-offline.yaml
 home-assistant/dubhad/automation/platform/ha_automations_reloaded.yaml
 home-assistant/dubhad/automation/platform/internet_outage.yaml
 home-assistant/dubhad/automation/platform/last_motion.yaml
@@ -3855,12 +3819,7 @@ kubernetes/examples/databases/mysql-cinder-pd/mysql-service.yaml
 kubernetes/examples/databases/mysql-cinder-pd/mysql.yaml
 kubernetes/examples/web/guestbook-go/redis-master-controller.yaml
 kubernetes/examples/web/guestbook/all-in-one/frontend.yaml
-kubernetes/examples/web/guestbook/all-in-one/guestbook-all-in-one.yaml
-kubernetes/examples/web/guestbook/all-in-one/redis-replica.yaml
 kubernetes/examples/web/guestbook/frontend-deployment.yaml
-kubernetes/examples/web/guestbook/legacy/frontend-controller.yaml
-kubernetes/examples/web/guestbook/legacy/redis-replica-controller.yaml
-kubernetes/examples/web/guestbook/redis-replica-deployment.yaml
 kubernetes/kubespray/contrib/azurerm/roles/generate-inventory/tasks/main.yml
 kubernetes/kubespray/contrib/azurerm/roles/generate-inventory_2/tasks/main.yml
 kubernetes/kubespray/contrib/os-services/os-services.yml
@@ -3906,8 +3865,6 @@ kubernetes/kubespray/roles/bootstrap_os/tasks/fedora-coreos.yml
 kubernetes/kubespray/roles/bootstrap_os/tasks/fedora.yml
 kubernetes/kubespray/roles/bootstrap_os/tasks/flatcar.yml
 kubernetes/kubespray/roles/container-engine/containerd/defaults/main.yml
-kubernetes/kubespray/roles/container-engine/containerd/tasks/main.yml
-kubernetes/kubespray/roles/container-engine/cri-dockerd/tasks/main.yml
 kubernetes/kubespray/roles/container-engine/cri-o/defaults/main.yml
 kubernetes/kubespray/roles/container-engine/cri-o/tasks/main.yaml
 kubernetes/kubespray/roles/container-engine/docker/defaults/main.yml
@@ -3920,9 +3877,7 @@ kubernetes/kubespray/roles/container-engine/gvisor/tasks/main.yml
 kubernetes/kubespray/roles/container-engine/runc/defaults/main.yml
 kubernetes/kubespray/roles/container-engine/tasks/main.yml
 kubernetes/kubespray/roles/container-engine/youki/defaults/main.yml
-kubernetes/kubespray/roles/etcd/handlers/main.yml
 kubernetes/kubespray/roles/etcd/tasks/clean_v2_store.yml
-kubernetes/kubespray/roles/etcd/tasks/configure.yml
 kubernetes/kubespray/roles/etcd/tasks/gen_nodes_certs_script.yml
 kubernetes/kubespray/roles/etcd_defaults/defaults/main.yml
 kubernetes/kubespray/roles/kubernetes-apps/ansible/defaults/main.yml
@@ -3954,11 +3909,9 @@ kubernetes/kubespray/roles/kubernetes/control-plane/defaults/main/etcd.yml
 kubernetes/kubespray/roles/kubernetes/control-plane/defaults/main/kube-proxy.yml
 kubernetes/kubespray/roles/kubernetes/control-plane/defaults/main/main.yml
 kubernetes/kubespray/roles/kubernetes/control-plane/tasks/kubeadm-setup.yml
-kubernetes/kubespray/roles/kubernetes/control-plane/tasks/main.yml
 kubernetes/kubespray/roles/kubernetes/kubeadm_common/defaults/main.yml
 kubernetes/kubespray/roles/kubernetes/node-label/tasks/main.yml
 kubernetes/kubespray/roles/kubernetes/node/defaults/main.yml
-kubernetes/kubespray/roles/kubernetes/node/tasks/kubelet.yml
 kubernetes/kubespray/roles/kubernetes/preinstall/defaults/main.yml
 kubernetes/kubespray/roles/kubernetes/preinstall/tasks/0020-set_facts.yml
 kubernetes/kubespray/roles/kubernetes/preinstall/tasks/0060-resolvconf.yml
@@ -3980,7 +3933,6 @@ kubernetes/kubespray/roles/network_plugin/kube-ovn/defaults/main.yml
 kubernetes/kubespray/roles/network_plugin/kube-router/defaults/main.yml
 kubernetes/kubespray/roles/network_plugin/macvlan/tasks/main.yml
 kubernetes/kubespray/roles/network_plugin/multus/tasks/main.yml
-kubernetes/kubespray/roles/remove-node/remove-etcd-node/tasks/main.yml
 kubernetes/kubespray/roles/reset/tasks/main.yml
 kubernetes/kubespray/roles/win_nodes/kubernetes_patch/defaults/main.yml
 kubernetes/kubespray/roles/win_nodes/kubernetes_patch/tasks/main.yml
@@ -4327,10 +4279,6 @@ opentelemetry/collector-contrib/.chloggen/sqlserver-remove-server-attrs-top-quer
 opentelemetry/collector-contrib/.chloggen/sqlserver-server-resource-attributes.yaml
 opentelemetry/collector-contrib/.chloggen/tp-remove-deprecated-funcs.yaml
 opentelemetry/collector-contrib/.chloggen/vcenter-empty-vsan-sampleinfo.yaml
-opentelemetry/collector-contrib/.github/ISSUE_TEMPLATE/beta_stability.yaml
-opentelemetry/collector-contrib/.github/ISSUE_TEMPLATE/bug_report.yaml
-opentelemetry/collector-contrib/.github/ISSUE_TEMPLATE/feature_request.yaml
-opentelemetry/collector-contrib/.github/ISSUE_TEMPLATE/other.yaml
 opentelemetry/collector-contrib/.github/ISSUE_TEMPLATE/unmaintained.yaml
 opentelemetry/collector-contrib/.github/workflows/build-and-test-darwin.yaml
 opentelemetry/collector-contrib/.github/workflows/build-and-test-windows.yml
@@ -4347,11 +4295,7 @@ opentelemetry/collector-contrib/.github/workflows/ping-codeowners-issues.yml
 opentelemetry/collector-contrib/.github/workflows/ping-codeowners-on-new-issue.yml
 opentelemetry/collector-contrib/.github/workflows/survey-on-merged-pr.yml
 opentelemetry/collector-contrib/cmd/opampsupervisor/examples/supervisor.yaml
-opentelemetry/collector-contrib/cmd/opampsupervisor/examples/supervisor_darwin.yaml
-opentelemetry/collector-contrib/cmd/opampsupervisor/examples/supervisor_docker.yaml
 opentelemetry/collector-contrib/cmd/opampsupervisor/examples/supervisor_fallback.yaml
-opentelemetry/collector-contrib/cmd/opampsupervisor/examples/supervisor_linux.yaml
-opentelemetry/collector-contrib/cmd/opampsupervisor/examples/supervisor_windows.yaml
 opentelemetry/collector-contrib/cmd/opampsupervisor/supervisor/testdata/local_config1.yaml
 opentelemetry/collector-contrib/cmd/opampsupervisor/supervisor/testdata/local_config2.yaml
 opentelemetry/collector-contrib/cmd/opampsupervisor/testdata/collector/effective_config.yaml
@@ -4677,7 +4621,6 @@ opentelemetry/collector-contrib/receiver/dnscheckreceiver/internal/metadata/test
 opentelemetry/collector-contrib/receiver/dockerstatsreceiver/internal/metadata/testdata/config.yaml
 opentelemetry/collector-contrib/receiver/dockerstatsreceiver/metadata.yaml
 opentelemetry/collector-contrib/receiver/elasticsearchreceiver/internal/metadata/testdata/config.yaml
-opentelemetry/collector-contrib/receiver/elasticsearchreceiver/metadata.yaml
 opentelemetry/collector-contrib/receiver/elasticsearchreceiver/testdata/config.yaml
 opentelemetry/collector-contrib/receiver/faroreceiver/metadata.yaml
 opentelemetry/collector-contrib/receiver/faroreceiver/testdata/config.yaml
@@ -4852,9 +4795,6 @@ opentelemetry/collector/.chloggen/pdata-json-int.yaml
 opentelemetry/collector/.chloggen/pprofile-inline-attribute-keys.yaml
 opentelemetry/collector/.chloggen/pprofileotlp-dictionary-references.yaml
 opentelemetry/collector/.chloggen/schemagen-null-component-body.yaml
-opentelemetry/collector/.github/ISSUE_TEMPLATE/bug_report.yaml
-opentelemetry/collector/.github/ISSUE_TEMPLATE/feature_request.yaml
-opentelemetry/collector/.github/ISSUE_TEMPLATE/other.yaml
 opentelemetry/collector/.github/actionlint.yaml
 opentelemetry/collector/.github/workflows/build-and-test.yml
 opentelemetry/collector/.github/workflows/builder-snapshot.yaml
@@ -4911,7 +4851,6 @@ opentelemetry/collector/config/confighttp/testdata/middlewares.yaml
 opentelemetry/collector/config/configretry/metadata.yaml
 opentelemetry/collector/config/configtls/metadata.yaml
 opentelemetry/collector/confmap/internal/e2e/testdata/issue-10787-main.yaml
-opentelemetry/collector/confmap/internal/e2e/testdata/types_complex.yaml
 opentelemetry/collector/confmap/internal/testdata/config.yaml
 opentelemetry/collector/confmap/internal/testdata/config2.yaml
 opentelemetry/collector/confmap/testdata/config.yaml
@@ -5122,10 +5061,8 @@ serverless/examples/aws-golang-googlemap/serverless.yml
 serverless/examples/aws-golang-rest-api-with-dynamodb/serverless.yml
 serverless/examples/aws-node-auth0-cognito-custom-authorizers-api/serverless.yml
 serverless/examples/aws-node-auth0-custom-authorizers-api/serverless.yml
-serverless/examples/aws-node-express-api/serverless.yml
 serverless/examples/aws-node-http-api-dynamodb-local/serverless.yml
 serverless/examples/aws-node-http-api-typescript-dynamodb/serverless.yml
-serverless/examples/aws-node-http-api/serverless.yml
 serverless/examples/aws-node-recursive-function/serverless.yml
 serverless/examples/aws-node-rekognition-analysis-s3-image/serverless.yml
 serverless/examples/aws-node-rest-api-with-dynamodb-and-offline/serverless.yml
@@ -5136,10 +5073,8 @@ serverless/examples/aws-node-single-page-app-via-cloudfront/serverless.yml
 serverless/examples/aws-node-typescript-kinesis/serverless.yml
 serverless/examples/aws-node-typescript-rest-api-with-dynamodb/serverless.yml
 serverless/examples/aws-node-typescript-sqs-standard/serverless.yml
-serverless/examples/aws-python-flask-api/serverless.yml
 serverless/examples/aws-python-http-api-with-dynamodb/serverless.yml
 serverless/examples/aws-python-http-api-with-pynamodb/serverless.yml
-serverless/examples/aws-python-http-api/serverless.yml
 serverless/examples/aws-python-pynamodb-s3-sigurl/serverless.yml
 serverless/examples/aws-python-rest-api-with-dynamodb/serverless.yml
 serverless/examples/aws-python-rest-api-with-pynamodb/serverless.yml
@@ -5181,7 +5116,6 @@ serverless/serverless-patterns/api-sqs-lambda-python/template.yml
 serverless/serverless-patterns/apigw-api-key/template.yaml
 serverless/serverless-patterns/apigw-appsync-dynamodb-sam/template.yaml
 serverless/serverless-patterns/apigw-cache-invalidation-eventbridge/api.yaml
-serverless/serverless-patterns/apigw-caching-sam/template.yaml
 serverless/serverless-patterns/apigw-client-certificate/template.yaml
 serverless/serverless-patterns/apigw-cloudwatch/template.yaml
 serverless/serverless-patterns/apigw-cognito-certificate-bound-access-token/template.yaml
@@ -5920,7 +5854,6 @@ tekton/catalog/task/rhacs-deployment-check/4.0/samples/with-api-token/pipeline.y
 tekton/catalog/task/rhacs-deployment-check/4.0/samples/with-m2m-token/pipeline.yaml
 tekton/catalog/task/rhacs-image-check/3.71/rhacs-image-check.yaml
 tekton/catalog/task/rhacs-image-check/3.71/samples/pipeline.yaml
-tekton/catalog/task/rhacs-image-check/3.71/samples/rox-secrets.yaml
 tekton/catalog/task/rhacs-image-check/4.0/samples/with-api-token/pipeline.yaml
 tekton/catalog/task/rhacs-image-check/4.0/samples/with-m2m-token/pipeline.yaml
 tekton/catalog/task/rhacs-image-scan/3.71/samples/pipeline.yaml
@@ -5958,8 +5891,6 @@ tekton/catalog/task/skopeo-copy/0.2/samples/serviceaccount.yaml
 tekton/catalog/task/skopeo-copy/0.2/tests/run.yaml
 tekton/catalog/task/sonarqube-scanner/0.1/sonarqube-scanner.yaml
 tekton/catalog/task/sonarqube-scanner/0.2/sonarqube-scanner.yaml
-tekton/catalog/task/stackrox-image-check/0.1/samples/rox-secrets.yaml
-tekton/catalog/task/stackrox-image-scan/0.1/samples/rox-secrets.yaml
 tekton/catalog/task/tekton-catalog-publish/0.1/samples/run-with-workspace-secret.yaml
 tekton/catalog/task/tekton-catalog-publish/0.1/samples/run-without-workspace-secret.yaml
 tekton/catalog/task/tekton-catalog-publish/0.2/samples/run-with-workspace-secret.yaml
@@ -6044,7 +5975,6 @@ tekton/pipeline/examples/v1/pipelineruns/beta/http-resolver-credentials.yaml
 tekton/pipeline/examples/v1/pipelineruns/ignore-step-error.yaml
 tekton/pipeline/examples/v1/pipelineruns/no-ci/git-resolver.yaml
 tekton/pipeline/examples/v1/pipelineruns/no-ci/hub-resolver.yaml
-tekton/pipeline/examples/v1/pipelineruns/pipelinerun-with-extra-params.yaml
 tekton/pipeline/examples/v1/pipelineruns/pipelinerun-with-final-tasks.yaml
 tekton/pipeline/examples/v1/pipelineruns/pipelinerun-with-parallel-tasks-using-pvc.yaml
 tekton/pipeline/examples/v1/pipelineruns/pipelinerun-with-pipelinespec-and-taskspec.yaml
@@ -6136,7 +6066,6 @@ tekton/pipeline/vendor/github.com/hashicorp/go-retryablehttp/.golangci.yml
 tekton/pipeline/vendor/github.com/json-iterator/go/.codecov.yml
 tekton/pipeline/vendor/github.com/klauspost/compress/.goreleaser.yml
 tekton/pipeline/vendor/github.com/pkg/errors/appveyor.yml
-tekton/pipeline/vendor/github.com/spf13/cast/.golangci.yaml
 tekton/pipeline/vendor/github.com/spf13/cobra/.golangci.yml
 tekton/pipeline/vendor/github.com/spf13/pflag/.golangci.yaml
 tekton/pipeline/vendor/github.com/x448/float16/.travis.yml

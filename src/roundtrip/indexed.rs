@@ -88,6 +88,9 @@ struct Indexes {
 /// An index, or how often it was asked for so far.
 enum Slot<T> {
     Asked(u32),
+    /// One lookup is building the index right now. The others scan meanwhile,
+    /// so that threads reading at once do not each build a copy of it.
+    Building,
     Ready(Arc<T>),
     /// What there is to index is so little that scanning it is as good.
     TooSmall,
@@ -110,12 +113,15 @@ impl<T> Slot<T> {
     fn ask(&mut self) -> Plan<T> {
         match self {
             Self::Ready(index) => Plan::Use(Arc::clone(index)),
-            Self::TooSmall => Plan::Scan,
+            Self::TooSmall | Self::Building => Plan::Scan,
             Self::Asked(times) if *times < SCANS_BEFORE_INDEX => {
                 *times += 1;
                 Plan::Scan
             }
-            Self::Asked(_) => Plan::Build,
+            Self::Asked(_) => {
+                *self = Self::Building;
+                Plan::Build
+            }
         }
     }
 }
@@ -403,7 +409,9 @@ impl DocumentTree {
             Plan::Use(keys) => keys,
             Plan::Build => {
                 let entries = entries();
-                if entries.len() < MIN_INDEXED_KEYS {
+                // A large mapping keeps even a small index: without one, each
+                // key it does not have costs a walk over all of its own.
+                if entries.len() < MIN_INDEXED_KEYS && pairs.len() < MIN_INDEXED_KEYS {
                     self.lock()
                         .get_or_insert_default()
                         .merged

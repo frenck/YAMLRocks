@@ -383,6 +383,49 @@ def test_included_content_is_looked_up_after_edits(tmp_path):
     assert yamlrocks.loads(included.read_text()) == expected
 
 
+def test_a_handle_stays_on_its_copy_of_a_secret_merged_twice(tmp_path):
+    """Two copies of one secret mapping merged side by side keep handles apart."""
+    (tmp_path / "secrets.yaml").write_text("shared:\n  a: 1\n  b: 2\n")
+    (tmp_path / "parts").mkdir()
+    (tmp_path / "parts" / "one.yaml").write_text("!secret shared\n")
+    (tmp_path / "parts" / "two.yaml").write_text("!secret shared\n")
+    (tmp_path / "main.yaml").write_text("top: !include_dir_merge_named parts\n")
+    document = yamlrocks.load(
+        tmp_path / "main.yaml",
+        option=yamlrocks.OPT_ROUND_TRIP
+        | yamlrocks.OPT_INCLUDES
+        | yamlrocks.OPT_SECRETS,
+    )
+    view, cursor = document["top"], document.node["top"]
+    handle = cursor["a"]
+
+    # The entry of each copy moves one place, which puts the handle's last
+    # known position right between the two.
+    view.insert("first", 0, before="a")
+    view["a"] = 5
+
+    assert handle.value == cursor["a"].value == view["a"] == 5
+
+
+@pytest.mark.parametrize("merged", [1, 3])
+def test_a_large_mapping_with_a_small_merge_is_looked_into_right(merged):
+    """A large mapping with a few merged keys gives own, merged and missing keys."""
+    base = ", ".join(f"m{index}: {-index}" for index in range(merged))
+    document = load(f"base: &base {{{base}}}\nmain:\n  <<: *base\n{flat(200, '  ')}")
+    view, cursor = document["main"], document.node["main"]
+
+    for _ in range(3):
+        warm(view, cursor)
+        for index in range(merged):
+            assert view[f"m{index}"] == cursor[f"m{index}"].value == -index
+        assert view["k150"] == cursor["k150"].value == 150
+        assert "m9" not in view
+        # An own key now hides a merged one, and the index has to notice.
+        view["m0"] = 7
+        assert view["m0"] == cursor["m0"].value == 7
+        del view["m0"]
+
+
 def test_lookups_leave_the_text_alone():
     """A document looked into, however often, still emits byte for byte."""
     source = "# head\n" + flat(200) + "b: &b {q: 1}\nm: {<<: *b} # tail\n"

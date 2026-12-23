@@ -329,6 +329,12 @@ def merged_mapping(count: int) -> object:
     return round_trip_load(b"base: &base\n" + base + b"m:\n  <<: *base\n")["m"]
 
 
+def mapping_with_small_merge(count: int) -> object:
+    """The view of a long mapping that has two more keys through a merge."""
+    own = b"".join(b"  k%d: %d\n" % (index, index) for index in range(count))
+    return round_trip_load(b"base: &base {x: 1, y: 2}\nm:\n  <<: *base\n" + own)["m"]
+
+
 def handles_of_shrunk_mapping(count: int) -> object:
     """Cursors on all entries of a long mapping, taken before its first few were deleted."""
     document = round_trip_mapping(count + 5)
@@ -432,6 +438,11 @@ def load_and_look_up_every_key(data: bytes) -> object:
 def load_and_look_up_merged_keys(data: bytes) -> object:
     """Look every merged key up in a document nothing was looked up in before."""
     return look_up_every_key(round_trip_load(data)["m"])
+
+
+def look_up_one_merged_key(container: Any) -> object:
+    """Read a key a merge brings in, as often as the mapping has keys."""
+    return [container["x"] for _ in range(len(container))]
 
 
 def read_through_cursors(container: Any) -> object:
@@ -565,6 +576,18 @@ LINEAR_CASES = [
     ),
     pytest.param(
         merged_mapping, read_through_cursors, 1000, id="round-trip-cursors-merged-keys"
+    ),
+    pytest.param(
+        mapping_with_small_merge,
+        look_up_missing_keys,
+        2500,
+        id="round-trip-look-up-missing-keys-small-merge",
+    ),
+    pytest.param(
+        mapping_with_small_merge,
+        look_up_one_merged_key,
+        2500,
+        id="round-trip-look-up-merged-key-small-merge",
     ),
     pytest.param(
         handles_of_shrunk_mapping,

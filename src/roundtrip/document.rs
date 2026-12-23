@@ -2199,6 +2199,7 @@ impl YAMLRocksNode {
             text: text.into_boxed_str(),
             below_introducer: scope == HeadScope::BelowDash,
             behind_header: false,
+            header_spaces: 0,
         });
         // Source order: everything above the dash, then everything below it.
         let head: Vec<HeadComment> = if scope == HeadScope::BelowDash {

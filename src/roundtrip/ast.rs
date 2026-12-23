@@ -1378,6 +1378,8 @@ pub struct HeadComment {
     /// whose introducer carries a comment too, so the node's one inline
     /// comment is taken. It is written back there, not on a line of its own.
     pub behind_header: bool,
+    /// For a comment behind a header, the number of blanks in front of its `#`.
+    pub header_spaces: u32,
 }
 
 impl HeadComment {
@@ -1388,6 +1390,7 @@ impl HeadComment {
             text: text.into(),
             below_introducer: false,
             behind_header: false,
+            header_spaces: 0,
         }
     }
 
@@ -1398,6 +1401,7 @@ impl HeadComment {
             text: text.into(),
             below_introducer: true,
             behind_header: false,
+            header_spaces: 0,
         }
     }
 }
@@ -1586,11 +1590,12 @@ impl<'a> CommentsView<'a> {
 
     /// The comments written behind the header of this block scalar, where its
     /// introducer has the inline comment (see [`HeadComment::behind_header`]).
-    pub fn head_behind_header(self) -> impl Iterator<Item = &'a str> {
+    /// Each comes with the number of blanks in front of its `#`.
+    pub fn head_behind_header(self) -> impl Iterator<Item = (&'a str, u32)> {
         self.head
             .iter()
             .filter(|comment| comment.behind_header)
-            .map(|comment| &*comment.text)
+            .map(|comment| (&*comment.text, comment.header_spaces))
     }
 
     /// Which comments these are, by where they are stored: the same for two

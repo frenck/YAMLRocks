@@ -1355,6 +1355,7 @@ fn attach_comment_above(
         text: comment.text.as_str().into(),
         below_introducer,
         behind_header: false,
+        header_spaces: 0,
     });
 }
 
@@ -1511,6 +1512,7 @@ fn visit_for_comments_inner(
                 text: text.into(),
                 below_introducer: true,
                 behind_header: true,
+                header_spaces: spaces,
             });
         }
     }
@@ -1547,6 +1549,7 @@ fn visit_for_comments_inner(
                             text: comment.text.as_str().into(),
                             below_introducer: introduced,
                             behind_header: false,
+                            header_spaces: 0,
                         });
                     } else {
                         node.set_inline_spaces(blanks_before(comment, context.input));
@@ -3399,7 +3402,7 @@ mod tests {
     fn a_block_scalar_keeps_the_comment_of_its_introducer() {
         // A node holds one comment behind it. The one behind the header is
         // kept with those below the introducer, marked as written there.
-        let r = root("k: # intro\n  # line\n  | # header\n  x\n");
+        let r = root("k: # intro\n  # line\n  |   # header\n  x\n");
         let comments = get(&r, "k").comments();
         assert_eq!(comments.inline, Some("intro"));
         assert!(comments.inline_before_value);
@@ -3410,7 +3413,7 @@ mod tests {
         );
         assert_eq!(
             comments.head_behind_header().collect::<Vec<_>>(),
-            ["header"]
+            [("header", 3)]
         );
     }
 
@@ -4175,7 +4178,7 @@ seq 0:0@0..5:3@28 Block | start false directives [] bom false None
   seq 1:2@4..1:5@7 Block Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     "a" Plain 1:4@6..1:5@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
   "b" Plain 2:4@12..2:5@13 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 3, compact: false, raw: None, foot: [], modified: false }
-  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", below_introducer: false, behind_header: false }], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false }
+  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", below_introducer: false, behind_header: false, header_spaces: 0 }], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false }
 emits "-\n- - a\n-   b\n# note\n- c\n""#,
             ),
             (

@@ -125,6 +125,8 @@ pub fn emit_inline_value(
     }
 
     emitter.flow_depth = usize::from(in_flow);
+    // Only the value: the comments on its line are the caller's to write.
+    emitter.header_comments_settled = Some(node.comments().identity());
     if opens_line {
         emitter.emit_inline_content(node, 0);
         return emitter.finish();
@@ -643,6 +645,11 @@ struct RoundTripEmitter {
     /// the comment is written once, by whichever comes first. Compared by
     /// address; nodes do not move while emitting.
     inline_comment_written: Option<*const ()>,
+    /// The comments whose comment behind a block scalar header is written, or
+    /// is not this emitter's to write, by the same identity. Such a comment
+    /// is a line above a node written with all of its comment lines (a key),
+    /// and stays out of a value written without its line.
+    header_comments_settled: Option<*const ()>,
     /// Where a replayed block scalar ended without a line break of its own. That
     /// only happens at the very end of the input, and the emitter still closes
     /// the line after it. If nothing else follows in the output either, that
@@ -687,6 +694,7 @@ impl RoundTripEmitter {
             emitting_key: false,
             key_before_colon: None,
             inline_comment_written: None,
+            header_comments_settled: None,
             unterminated_raw_end: None,
             unterminated_raw_keeps: false,
             earlier_keep_followed: false,
@@ -1304,6 +1312,10 @@ impl RoundTripEmitter {
         self.emit_inline_comment(node.comments());
         self.buf.push(b'\n');
         for comment in node.comments().head_below_introducer() {
+            self.emit_comment_line(comment, indent);
+        }
+        // An empty value has no header left to write these behind.
+        for (comment, _) in node.comments().head_behind_header() {
             self.emit_comment_line(comment, indent);
         }
     }
@@ -2069,6 +2081,11 @@ impl RoundTripEmitter {
     fn emit_head(&mut self, comments: CommentsView<'_>, indent: usize) {
         for comment in comments.head {
             self.emit_comment_line(&comment.text, indent);
+
+            // Written as a line here, so not behind the header again.
+            if comment.behind_header {
+                self.header_comments_settled = Some(comments.identity());
+            }
         }
     }
 
@@ -2093,8 +2110,14 @@ impl RoundTripEmitter {
     /// Write the comment `node` had behind its block scalar header while its
     /// introducer holds its inline comment (`key: # note` above `| # this`).
     fn emit_comments_behind_header(&mut self, node: &YamlNode) {
-        for comment in node.comments().head_behind_header() {
-            self.push_inline_comment(comment, 1);
+        let this = node.comments().identity();
+        if self.header_comments_settled == Some(this) {
+            return;
+        }
+
+        for (comment, spaces) in node.comments().head_behind_header() {
+            self.push_inline_comment(comment, spaces);
+            self.header_comments_settled = Some(this);
         }
     }
 

@@ -1368,6 +1368,52 @@ def test_block_scalar_header_comment_stays_when_its_introducers_comment_changes(
     assert reemit.emit_both_ways(doc) == expected
 
 
+@pytest.mark.parametrize("properties", [b"&a ", b"!t "], ids=["anchor", "tag"])
+def test_value_replacing_an_anchored_block_scalar_writes_its_header_comment_once(
+    properties,
+):
+    """The comment behind a block scalar's header is written once when a value replaces the scalar behind its anchor or tag."""
+    source = b"k: # intro\n  " + properties + b"| # note\n  text\nz: 1\n"
+    doc = yamlrocks.loads(source, option=RT)
+    doc["k"] = 5
+    assert reemit.emit_both_ways(doc) == (
+        b"k: # intro\n  " + properties + b"5 # note\nz: 1\n"
+    )
+
+
+def test_block_scalar_header_comment_keeps_the_blanks_in_front_of_it():
+    """A rebuilt block scalar keeps the padding in front of the comment behind its header."""
+    doc = yamlrocks.loads(
+        b"k: # intro\n  # line\n  |   # note\n  text\nz: 1\n", option=RT
+    )
+    doc["k"] = "new"
+    assert reemit.emit_both_ways(doc) == (
+        b"k: # intro\n  # line\n  |-   # note\n  new\nz: 1\n"
+    )
+
+
+def test_block_scalar_header_comment_stays_when_the_scalar_becomes_a_null():
+    """A block scalar restyled to a null keeps the comment its header had, on a line below its key."""
+    doc = yamlrocks.loads(b"k: !!str # intro\n  |- # note\nz: 1\n", option=RT)
+    doc.node["k"].style = "null"
+    assert reemit.emit_both_ways(doc) == b"k: !!str # intro\n  # note\nz: 1\n"
+
+
+def test_detached_key_writes_the_header_comment_of_its_block_scalar_once():
+    """An alias key detached into a copy of a block scalar writes the scalar's header comment once, above the key."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  | # header\n  word\n? *a\n: value\n", option=RT
+    )
+    doc.anchors["a"][0].aliases[0].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output == (
+        b"base: &a # intro\n  | # header\n  word\n"
+        b"# header\n? | # intro\n  word\n: value\n"
+    )
+    assert yamlrocks.loads(output) == {"base": "word\n", "word\n": "value"}
+
+
 # -- Anchors: an edit never moves an alias to another definition --------------
 # An alias means the nearest `&name` before it. Removing or renaming that
 # definition does not only orphan the alias: with an earlier `&name` around, the

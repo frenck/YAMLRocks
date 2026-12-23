@@ -89,6 +89,7 @@ pub struct EmitOptions {
     /// as non-strings (bare `y`/`n` booleans, sexagesimal `1:30`), so the output
     /// re-reads identically under 1.1. The default (`Yaml12`) and the
     /// PyYAML-compat 1.1 variant keep the conservative cross-schema quoting.
+    /// Both 1.1 variants also quote a bare `=`, which PyYAML refuses to load.
     pub schema: Schema,
 }
 
@@ -822,6 +823,14 @@ pub(crate) fn needs_quoting(value: &str, schema: Schema) -> bool {
     // common, legitimate config use), so they are quoted only when the output
     // targets strict 1.1, where leaving them bare would flip a string to a bool.
     if schema == Schema::Yaml11 && matches!(value, "y" | "Y" | "n" | "N") {
+        return true;
+    }
+
+    // YAML 1.1 gives a bare `=` its own type, the default-value indicator.
+    // yamlrocks reads it as the string it is, but PyYAML has no safe
+    // constructor for it and refuses the whole document. The 1.2 core schema
+    // has no such type, so the default output leaves it bare.
+    if schema.is_yaml_11() && value == "=" {
         return true;
     }
 
@@ -1578,6 +1587,25 @@ mod tests {
             },
         );
         assert_eq!(pyyaml, "a: y\nb: N\nc: \"10:20:30\"\n");
+    }
+
+    #[test]
+    fn yaml_11_dump_quotes_the_default_value_indicator() {
+        // PyYAML refuses a document holding a bare `=`, so both 1.1 variants
+        // quote it, as a value and as a key. A longer string holding one is an
+        // ordinary string everywhere, and so is `=` itself under 1.2.
+        let v = Value::Mapping(vec![(s("="), s("=")), (s("a"), s("=="))]);
+        for (schema, expected) in [
+            (Schema::Yaml12, "=: =\na: ==\n"),
+            (Schema::Yaml11, "\"=\": \"=\"\na: ==\n"),
+            (Schema::Yaml11PyYaml, "\"=\": \"=\"\na: ==\n"),
+        ] {
+            let options = EmitOptions {
+                schema,
+                ..EmitOptions::default()
+            };
+            assert_eq!(emit(&v, &options), expected, "{schema:?}");
+        }
     }
 
     #[test]

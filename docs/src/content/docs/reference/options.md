@@ -196,6 +196,10 @@ yamlrocks.dumps(
 )  # b'elapsed: "10:20:30"\n'
 ```
 
+Both `OPT_YAML_1_1` and `OPT_PYYAML_COMPAT` also quote a string that is just `=`.
+YAMLRocks reads a bare `=` as a string, but PyYAML refuses to load a document that
+has one as a value.
+
 ### Timestamps
 
 YAML 1.2's core schema has no timestamp type, so a date or datetime scalar is a

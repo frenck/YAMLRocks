@@ -67,7 +67,7 @@ class _Writable(Protocol):
 
     def write(self, data: Any, /) -> Any: ...
 
-_Source = str | os.PathLike[str] | _Readable
+_Source = str | bytes | os.PathLike[str] | os.PathLike[bytes] | _Readable
 
 # Schema and YAML version. On reading, selects how scalars resolve; on dumping,
 # OPT_YAML_1_1 quotes the scalars only strict 1.1 reads as non-strings (bare

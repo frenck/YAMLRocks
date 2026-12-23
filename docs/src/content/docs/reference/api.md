@@ -155,7 +155,7 @@ docs[1].to_yaml()
 
 ```python
 def load(
-    source: str | os.PathLike[str] | Any,
+    source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | Any,
     /,
     *,
     option: int | None = None,
@@ -169,9 +169,10 @@ def load(
 ) -> Any: ...
 ```
 
-The file-oriented counterpart to [`loads`](#loads). `source` is a path (`str` or
-any `os.PathLike`) or an already-open file object. The keyword arguments behave
-identically (there is no `root_path`: the source file's path supplies it).
+The file-oriented counterpart to [`loads`](#loads). `source` is a path (`str`,
+`bytes` or any `os.PathLike`) or an already-open file object. A `bytes` source is
+the path of a file, not YAML content. The keyword arguments behave identically
+(there is no `root_path`: the source file's path supplies it).
 
 With `OPT_INCLUDES` or `OPT_SECRETS` and no `include_dir`, a path uses the
 source file's own directory: includes and the `secrets.yaml` search resolve
@@ -196,7 +197,7 @@ yamlrocks.load("config.yaml")
 
 ```python
 def load_all(
-    source: str | os.PathLike[str] | Any,
+    source: str | bytes | os.PathLike[str] | os.PathLike[bytes] | Any,
     /,
     *,
     option: int | None = None,

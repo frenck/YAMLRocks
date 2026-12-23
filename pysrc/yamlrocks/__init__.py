@@ -459,6 +459,11 @@ def _read_source(source: Any) -> bytes | str:
         return handle.read()
 
 
+def _source_path(source: Any) -> str | None:
+    """Return the path of a source as text, or ``None`` for a file-like object."""
+    return None if hasattr(source, "read") else os.fsdecode(source)
+
+
 def _given(**arguments: Any) -> list[str]:
     """Return the names of the optional arguments a call gave, not ``None``."""
     return [name for name, value in arguments.items() if value is not None]
@@ -487,7 +492,7 @@ def load(
     """
     # The checked int is what goes on, so an int-like is asked its value once.
     option = _check_option(option)
-    origin = None if hasattr(source, "read") else os.fspath(source)
+    origin = _source_path(source)
     if include_dir is None and origin is not None and (option or 0) & _NEEDS_BASE:
         include_dir = os.path.dirname(os.path.abspath(origin))
 
@@ -524,8 +529,8 @@ def load(
     )
     # Remember where a round-trip YAMLRocksDocument came from, so ``doc.save()`` (and
     # ``dump(doc)`` with no target) can write back to the same file(s).
-    if isinstance(result, YAMLRocksDocument) and not hasattr(source, "read"):
-        result.set_origin(os.fspath(source))
+    if isinstance(result, YAMLRocksDocument) and origin is not None:
+        result.set_origin(origin)
     return result
 
 
@@ -547,10 +552,9 @@ def load_all(
     )
 
     data = _read_source(source)
-    origin = None if hasattr(source, "read") else os.fspath(source)
     return _loads_all_from(
         data,
-        None if origin is None else os.fsdecode(origin),
+        _source_path(source),
         option=option,
         tag_handler=tag_handler,
         tags=tags,

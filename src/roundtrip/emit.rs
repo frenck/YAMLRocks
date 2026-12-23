@@ -253,7 +253,7 @@ pub fn emit_pair(
     indent: usize,
 ) -> Vec<u8> {
     run_emitter(null_style, DumpConfig::with_layout(layout), |emitter| {
-        emitter.emit_head(key.comments(), indent);
+        emitter.emit_comments_above_key(key, comment_behind_key(key), indent);
         emitter.write_indent(indent);
         emitter.emit_block_pair(key, value, indent, false);
     })
@@ -955,7 +955,7 @@ impl RoundTripEmitter {
     fn emit_block_mapping(&mut self, pairs: &[(YamlNode, YamlNode)], indent: usize) {
         for (i, (key, val)) in pairs.iter().enumerate() {
             self.emit_blank_before(key.comments());
-            self.emit_head(key.comments(), indent);
+            self.emit_comments_above_key(key, comment_behind_key(key), indent);
             self.write_indent(indent);
             self.emit_block_pair(key, val, indent, i == 0);
         }
@@ -970,7 +970,7 @@ impl RoundTripEmitter {
             // open their own line.
             if i > 0 {
                 self.emit_blank_before(key.comments());
-                self.emit_head(key.comments(), indent);
+                self.emit_comments_above_key(key, comment_behind_key(key), indent);
                 self.write_indent(indent);
             }
             self.emit_block_pair(key, val, indent, i == 0);
@@ -1505,12 +1505,15 @@ impl RoundTripEmitter {
                     self.buf.push(b'\n');
                     self.emit_head_below_dash(item, child);
                     self.emit_block_mapping(m, child);
-                } else if !m[0].0.comments().head.is_empty() {
+                } else if !m[0].0.comments().head.is_empty()
+                    || comment_behind_key(&m[0].0).is_some()
+                {
                     // The comment lines of the first key go above it, which
                     // they only can below the dash. A key copied in from
                     // elsewhere has them: a block scalar brings the comments
                     // below its introducer, and the one behind its header
-                    // when that line holds the introducer's.
+                    // when that line holds the introducer's. Any other key
+                    // brings the comment it had behind it.
                     self.buf.push(b'\n');
                     self.emit_block_mapping(m, child);
                 } else {
@@ -2132,6 +2135,35 @@ impl RoundTripEmitter {
         self.buf.push(b'}');
     }
 
+    /// Emit the comments of `key` as lines above its entry, at `indent`.
+    ///
+    /// A comment behind the key would hide its `:`, so it goes above the
+    /// entry, as one read there does. A key copied in from elsewhere has one:
+    /// a value's own, or the one its introducer had (`- # note`), which was
+    /// written between the comment lines above that introducer and those
+    /// below it. `behind_key` is that comment, where the key cannot hold it
+    /// itself: a block scalar in a block mapping does, behind its header.
+    fn emit_comments_above_key(&mut self, key: &YamlNode, behind_key: Option<&str>, indent: usize) {
+        let comments = key.comments();
+        let Some(inline) = behind_key else {
+            self.emit_head(comments, indent);
+            return;
+        };
+
+        let (above, below): (Vec<_>, Vec<_>) = comments
+            .head
+            .iter()
+            .partition(|comment| !(key.inline_before_value && comment.below_introducer));
+
+        for comment in above {
+            self.emit_comment_line(&comment.text, indent);
+        }
+        self.emit_comment_line(inline, indent);
+        for comment in below {
+            self.emit_comment_line(&comment.text, indent);
+        }
+    }
+
     /// One `key: value` entry of a flow collection that holds comments, on a
     /// line of its own at `indent`: the comments above it, the entry, and the
     /// comment behind its value. `ends_bare` says nothing follows it before
@@ -2143,26 +2175,8 @@ impl RoundTripEmitter {
         ends_bare: bool,
         indent: usize,
     ) {
-        // A comment behind the key would hide its `:`, so it goes above the
-        // entry, as one read there does. A key copied in from elsewhere has
-        // one: a value's own, or the one its introducer had (`- # note`),
-        // which was written between the comment lines above that introducer
-        // and those below it.
-        let key_comments = key.comments();
-        let (above, below): (Vec<_>, Vec<_>) = key_comments
-            .head
-            .iter()
-            .partition(|comment| !(key.inline_before_value && comment.below_introducer));
-
-        for comment in above {
-            self.emit_comment_line(&comment.text, indent);
-        }
-        if let Some(comment) = key_comments.inline {
-            self.emit_comment_line(comment, indent);
-        }
-        for comment in below {
-            self.emit_comment_line(&comment.text, indent);
-        }
+        // In a flow collection a block scalar is written quoted, on one line.
+        self.emit_comments_above_key(key, key.comments().inline, indent);
         self.emit_head(written_comments(value), indent);
         self.write_indent(indent);
         self.emit_flow_key(key, indent);
@@ -3306,6 +3320,21 @@ fn key_needs_explicit(key: &YamlNode, is_first: bool) -> bool {
     }
 
     !is_first && key.synthetic && (key.tag().is_some() || key.anchor().is_some())
+}
+
+/// The comment `key`, of a block mapping, holds as its inline one, which has
+/// no place behind a key: its `:` follows. Only a block scalar has one there,
+/// behind its header (`? | # note`), and writes it itself.
+fn comment_behind_key(key: &YamlNode) -> Option<&str> {
+    let is_block_scalar = matches!(
+        key.kind,
+        YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded)
+    );
+    if is_block_scalar {
+        return None;
+    }
+
+    key.comments().inline
 }
 
 /// Whether `foot`, of a flow collection, holds a comment above its closing

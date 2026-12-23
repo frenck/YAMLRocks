@@ -1646,6 +1646,24 @@ def test_copy_of_an_item_below_a_bare_dash_keeps_its_comment_under_a_key(value, 
     assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
 
 
+@pytest.mark.parametrize(
+    "source",
+    [b"- 1\n-\n  # note\n  7\n- 2\n", b"- 1\n-\n  # note\n  b: 1\n- 2\n"],
+    ids=["scalar", "mapping"],
+)
+def test_item_below_a_bare_dash_replaced_by_nothing_keeps_its_comment(source):
+    """An item emptied below its bare dash gets its comment above the dash, where a reload leaves it."""
+    doc = yamlrocks.loads(source, option=RT)
+    doc[1] = None
+
+    output = reemit.emit_both_ways(doc)
+    assert output == b"- 1\n# note\n-\n- 2\n"
+
+    reloaded = yamlrocks.loads(output, option=RT)
+    assert reloaded.node[1].comment_before == "note"
+    assert reemit.emit_from_tree(reloaded) == output
+
+
 def test_comment_below_a_bare_dash_reads_and_writes_in_place():
     """The item reads the comment below its bare dash, and a new text lands in the same place."""
     doc = yamlrocks.loads(b"-\n  # note\n  7\n- 2\n", option=RT)

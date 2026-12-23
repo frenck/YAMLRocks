@@ -1325,8 +1325,11 @@ impl RoundTripEmitter {
         self.emit_anchor_tag_compact(node);
         self.emit_inline_comment(node.comments());
         self.buf.push(b'\n');
-        for comment in node.comments().head_below_introducer() {
-            self.emit_comment_line(comment, indent);
+        // Those below a bare dash went above it, see `emit_head_above_dash`.
+        if node.inline_before_value {
+            for comment in node.comments().head_below_introducer() {
+                self.emit_comment_line(comment, indent);
+            }
         }
         // An empty value has no header left to write these behind.
         for (comment, _) in node.comments().head_behind_header() {
@@ -1388,7 +1391,13 @@ impl RoundTripEmitter {
         let mut on_this_line = Some(item);
         while let Some(node) = on_this_line {
             let comments = written_comments(node);
-            if comments.opens_below_introducer() {
+            // An empty item has nothing below its dash to hold comment lines
+            // there: read back, they would be the next entry's. Without a
+            // comment on the dash they go above it, with the rest.
+            let nothing_below_dash = !comments.inline_before_value
+                && node.source().is_none()
+                && self.is_empty_entry(node);
+            if comments.opens_below_introducer() && !nothing_below_dash {
                 for comment in comments.head_above_introducer() {
                     self.emit_comment_line(comment, indent);
                 }

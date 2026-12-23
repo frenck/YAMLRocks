@@ -2934,3 +2934,76 @@ def test_edit_inside_a_collection_keeps_its_anchor_line():
     doc["a"]["k"] = 2
 
     assert reemit.emit_both_ways(doc) == b"a: # note\n  &x\n  k: 2\nb: *x\n"
+
+
+@pytest.mark.parametrize(
+    ("base", "key"),
+    [
+        (b"&a 7 # tail", b"7"),
+        (b"&a 'x y' # tail", b"'x y'"),
+        (b"&a [1, 2] # tail", b"[1, 2]"),
+        (b"&a {x: 1} # tail", b"{x: 1}"),
+    ],
+    ids=["plain scalar", "quoted scalar", "flow sequence", "flow mapping"],
+)
+def test_value_copied_in_as_a_key_keeps_its_trailing_comment(base, key):
+    """The comment behind a value stays, as a line above the entry, when that value is copied in as a key."""
+    doc = yamlrocks.loads(
+        b"base: " + base + b"\nbox: &m\n  ? *a\n  : value\ncopy: *m\n", option=RT
+    )
+    doc.node["copy"].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(b"copy:\n  # tail\n  " + key + b": value\n")
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
+def test_key_copied_into_a_sequence_item_keeps_its_trailing_comment():
+    """A first key with a comment of its own opens below the dash, with the comment above it."""
+    doc = yamlrocks.loads(
+        b"base: &a 7 # tail\nbox: &m\n  *a : value\ncopy:\n  - *m\n", option=RT
+    )
+    doc.node["copy"][0].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(b"copy:\n  -\n    # tail\n    7: value\n")
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
+def test_key_copied_in_keeps_the_comments_around_its_introducer_in_order():
+    """Comment lines of a copied key follow the order they had around its introducer."""
+    doc = yamlrocks.loads(
+        b"base: # intro\n  # below\n  &a 7\nbox: &m\n  z: 0\n  *a : value\ncopy: *m\n",
+        option=RT,
+    )
+    doc.node["copy"].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(b"copy:\n  z: 0\n  # intro\n  # below\n  7: value\n")
+
+
+def test_comment_set_on_a_block_mapping_key_is_written_above_it():
+    """A comment set on a key node, which has no room behind its key, becomes a line above the entry."""
+    doc = yamlrocks.loads(b"a: 1\n&k key: v\n", option=RT)
+    doc.anchors["k"][0].comment = "note"
+
+    output = reemit.emit_both_ways(doc)
+    assert output == b"a: 1\n# note\n&k key: v\n"
+    assert yamlrocks.loads(output, option=RT).anchors["k"][0].comment_before == "note"
+
+
+def test_long_copied_key_writes_its_header_comment_once():
+    """A restyled block scalar copied in as a key too long to be implicit keeps one copy of each comment."""
+    word = b"w" * 1100
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  | # header\n    "
+        + word
+        + b"\nbox: &m\n  ? *a\n  : value\ncopy: *m\n",
+        option=RT,
+    )
+    doc.node["base"].style = "double"
+    doc.node["copy"].detach()
+
+    output = reemit.emit_both_ways(doc)
+    copy = output[output.index(b"copy:") :]
+    assert copy == b'copy:\n  # intro\n  # header\n  ? "' + word + b'\\n"\n  : value\n'

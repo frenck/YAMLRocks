@@ -24,7 +24,7 @@ use crate::roundtrip::ast::{
 use crate::roundtrip::key::KeyStep;
 use crate::scanner::Span;
 
-use super::document::{child_ref, resolve_path, ItemStep, PathSeg};
+use super::document::{child_ref, resolve_path, set_blank_above_first_entry, ItemStep, PathSeg};
 use super::indexed::DocumentTree;
 
 /// The path of the definition the alias at `path` refers to: the nearest
@@ -433,10 +433,12 @@ fn detached_clone_budgeted_inner(
             pairs
                 .iter()
                 .map(|(k, v)| {
-                    Some((
-                        detached_clone_budgeted(k, refs, nodes_left)?,
-                        detached_clone_budgeted(v, refs, nodes_left)?,
-                    ))
+                    let mut key = detached_clone_budgeted(k, refs, nodes_left)?;
+                    // A collection copied in as a key starts at its `?`. The
+                    // blank lines above its first entry stood below a key or
+                    // a dash.
+                    set_blank_above_first_entry(&mut key, 0);
+                    Some((key, detached_clone_budgeted(v, refs, nodes_left)?))
                 })
                 .collect::<Option<_>>()?,
         ),
@@ -451,6 +453,7 @@ fn detached_clone_budgeted_inner(
     let mut out = YamlNode::new(kind, node.span).with_tag_of(node);
     out.style = node.style;
     out.set_comments(node.to_comments());
+    out.set_blank_below_introducer(node.blank_below_introducer());
     // The copy is moved into the alias's file, so keys an edit created (all
     // at the default span) and keys merged from several included files (each
     // at its own file's offsets) can end up with the same span. A serial of

@@ -21,6 +21,7 @@ use super::ast::{
     Comments, CommentsView, FootComment, HeadComment, NodeStyle, NodeTag, RemovedEntry,
     ReplacedText, SourcePlace, YamlNode, YamlNodeKind,
 };
+use super::document::set_blank_above_first_entry;
 use super::emit::{self, local_modified, place_modified};
 use super::layout::Layout;
 use crate::encode::NullStyle;
@@ -2903,6 +2904,7 @@ impl Splicer<'_> {
             // Properties on a line of their own are among the lines that stay,
             // so the text has them on the line of the key, which is cut off.
             entry.set_properties_below_introducer(false);
+            drop_blank_lines_above_value(&mut entry);
             let text = emit::emit_mapping_value(&entry, self.null_style, self.layout(), column);
             let key_line_end = text.iter().position(|&byte| byte == b'\n')?;
             let first_entry = old.range.start - blanks_before(source, old.range.start);
@@ -2918,6 +2920,7 @@ impl Splicer<'_> {
             entry.set_anchor(None);
             entry.set_tag(None);
             entry.set_head_comments(Vec::new());
+            drop_blank_lines_above_value(&mut entry);
             if entry.inline_before_value {
                 entry.set_inline_comment(None);
                 entry.inline_before_value = false;
@@ -3850,6 +3853,13 @@ fn is_left_out(key: &YamlNode) -> bool {
 fn first_line_before(source: &str, offset: usize) -> &str {
     let before = &source[..offset];
     &before[before.rfind(['\n', '\r']).map_or(0, |at| at + 1)..]
+}
+
+/// Take the blank lines between the key or dash of `entry` and its value off
+/// it: they stay in the source, so its text goes without them.
+fn drop_blank_lines_above_value(entry: &mut YamlNode) {
+    entry.set_blank_below_introducer(0);
+    set_blank_above_first_entry(entry, 0);
 }
 
 /// How long the run of blank lines at `offset` is, through the line break of

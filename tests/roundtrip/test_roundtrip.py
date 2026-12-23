@@ -165,10 +165,10 @@ def test_blank_line_above_a_commented_dash_survives():
 
 
 def test_a_commented_dash_does_not_invent_a_leading_blank_line():
-    """A blank line *inside* the entry is not re-emitted above its dash."""
+    """A blank line *inside* the entry stays below its dash, not above it."""
     doc = yamlrocks.loads(b"- # note\n\n  two\n- x\n", option=RT)
     doc.node[1].value = "X"
-    assert reemit.emit_from_tree(doc) == b"- # note\n  two\n- X\n"
+    assert reemit.emit_both_ways(doc) == b"- # note\n\n  two\n- X\n"
 
 
 def test_clearing_a_dash_line_comment_keeps_the_comments_below_it():

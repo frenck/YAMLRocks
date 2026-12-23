@@ -5475,6 +5475,24 @@ fn first_entry(kind: &mut YamlNodeKind) -> Option<&mut YamlNode> {
     }
 }
 
+/// The number of blank lines above the first entry of the collection `node`,
+/// or `None` for a node without entries.
+fn blank_above_first_entry(node: &mut YamlNode) -> Option<u32> {
+    first_entry(&mut node.kind).map(|entry| emit::written_comments(entry).blank_before)
+}
+
+/// Set the number of blank lines above the first entry of the collection
+/// `node`. Any other node has no such place, so nothing changes.
+pub(super) fn set_blank_above_first_entry(node: &mut YamlNode, blank_lines: u32) {
+    let Some(entry) = first_entry(&mut node.kind) else {
+        return;
+    };
+
+    if emit::written_comments(entry).blank_before != blank_lines {
+        change_place_comments(entry, |comments| comments.blank_before = blank_lines);
+    }
+}
+
 /// Change the comments that hold `node`'s place in the file being edited:
 /// its blank lines and the comments around it. For a value an include
 /// directive resolved to, those are the directive's; its own belong to the
@@ -5942,6 +5960,7 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     // The anchor and tag stay on the line they were written, as they stay
     // with the position.
     let properties_below = target.properties_below_introducer();
+    let blank_below = target.blank_below_introducer();
 
     // A value an include directive resolved to carries the comments of the
     // file it was read from. The position's own are the directive's: those
@@ -5952,6 +5971,18 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     };
     new_val.adopt_position_from(position_comments);
     new_val.set_properties_below_introducer(properties_below);
+    new_val.set_blank_below_introducer(blank_below);
+
+    // One block collection for another: the blank lines between the comments
+    // or properties and the first entry stay as well. The entries of an
+    // include directive's value are in another file, with their blank lines.
+    if target.source().is_none()
+        && target.is_filled_block_collection()
+        && new_val.is_filled_block_collection()
+    {
+        let blank_lines = blank_above_first_entry(target).unwrap_or(0);
+        set_blank_above_first_entry(&mut new_val, blank_lines);
+    }
 
     // Its anchor is the directive's, so it is the position's too: an alias in
     // this file keeps naming the value there. Its tag is the content's, from
@@ -6335,8 +6366,7 @@ fn remove_entries(
     let snapshot =
         document_has_aliases(std::slice::from_ref(document_root)).then(|| document_root.clone());
     let node = descend_mut(document_root, inner).ok_or_else(stale)?;
-    let leading_blank_lines = first_entry(&mut node.kind)
-        .map(|entry| change_place_comments(entry, |comments| comments.blank_before));
+    let leading_blank_lines = blank_above_first_entry(node);
     let removes_first = match &removal {
         Removal::Pairs(positions) => positions.first() == Some(&0),
         Removal::Item(index) => *index == 0,
@@ -6388,9 +6418,8 @@ fn remove_entries(
     // gone; kept, they would open the container (or the document) with a blank
     // line the author never wrote there.
     if removes_first {
-        if let (Some(blank_lines), Some(entry)) = (leading_blank_lines, first_entry(&mut node.kind))
-        {
-            change_place_comments(entry, |comments| comments.blank_before = blank_lines);
+        if let Some(blank_lines) = leading_blank_lines {
+            set_blank_above_first_entry(node, blank_lines);
         }
     }
 

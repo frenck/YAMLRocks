@@ -1216,6 +1216,14 @@ fn blanks_between(
         .count() as u32
 }
 
+/// Count the run of blank source lines directly below `line`, above
+/// `end_line`.
+fn blank_run_below(blank_lines: &std::collections::HashSet<u32>, line: u32, end_line: u32) -> u32 {
+    ((line + 1)..end_line)
+        .take_while(|below| blank_lines.contains(below))
+        .count() as u32
+}
+
 /// The read-only source facts the comment walk consults at every node, bundled
 /// into one reference. The walk recurses once per level of nesting, so passing
 /// three separate references would put their width on the stack a thousand times
@@ -1305,18 +1313,18 @@ fn only_introducer_before(intro: Intro, comment: &Comment, input: &str) -> bool 
         })
 }
 
-/// The line of the dash `comment` stands below as a standalone line, when
-/// that dash is the one of the item it belongs to (`-`, then `# note`, then
-/// the item).
+/// The line of the bare dash of the item the walk is at, when that dash
+/// stands above `line`. That is the line of a comment of the item (`-`, then
+/// `# note`, then the item), or the line the item itself starts on.
 ///
 /// `previous_line` is the last line the walk has passed. A recorded dash from
 /// there on is this item's own: only a dash whose item starts further down is
 /// recorded, so an earlier item's dash lies above its content, and with that
 /// above `previous_line`. The line itself counts, because a sequence starts on
 /// the line of its first dash.
-fn below_own_dash(
+fn own_dash_above(
     intro: Intro,
-    comment: &Comment,
+    line: u32,
     previous_line: Option<u32>,
     context: &CommentContext<'_>,
 ) -> Option<u32> {
@@ -1328,7 +1336,86 @@ fn below_own_dash(
     }
 
     let first_line = previous_line.unwrap_or(0);
-    (first_line..comment.span.line).find(|&line| context.dash_positions.contains(&(line, column)))
+    (first_line..line).find(|&above| context.dash_positions.contains(&(above, column)))
+}
+
+/// Record the blank lines around the introducer of `node`, which starts on
+/// `line`: those above its entry, and those right below its `key:` or bare
+/// `-`. Returns the line of that introducer when the node starts below it.
+///
+/// The entry starts at the first comment above the node (its introducer's own
+/// comment, or a standalone one), at its introducer, or at the node's own
+/// line. Called before any of those comments is claimed, which advances the
+/// walk past the introducer's line: the blank lines above a commented `-`
+/// still belong to this entry.
+fn record_blank_lines(
+    node: &mut YamlNode,
+    line: u32,
+    intro: Intro,
+    context: &CommentContext<'_>,
+    state: &WalkState,
+) -> Option<u32> {
+    let introducer_line = match intro {
+        Intro::None => None,
+        Intro::AfterKey(key_line, _) => (key_line < line).then_some(key_line),
+        Intro::AfterDash(_) => own_dash_above(intro, line, state.prev_line, context),
+    };
+
+    if let Some(prev) = state.prev_line {
+        let first_comment_line = context
+            .comments
+            .get(state.cursor)
+            .map_or(line, |comment| comment.span.line);
+        let entry_start = line
+            .min(first_comment_line)
+            .min(introducer_line.unwrap_or(line));
+        node.blank_before = blanks_between(context.blank_lines, prev, entry_start);
+    }
+
+    if let Some(introducer_line) = introducer_line {
+        let blank_lines = blank_run_below(context.blank_lines, introducer_line, line);
+        node.set_blank_below_introducer(blank_lines);
+    }
+    introducer_line
+}
+
+/// The line the walk has passed once it reaches the content of `node` on
+/// `line`. That is `line` itself, unless blank lines stand between the first
+/// entry of a block collection and the comments or properties above it, below
+/// the introducer on `introducer_line`:
+///
+/// ```yaml
+/// key:
+///   # note
+///
+///   first: 1
+/// ```
+///
+/// Then it is the last line above those blanks, so the first entry counts
+/// them as its own. Blank lines that start right below the introducer are the
+/// node's already (see [`record_blank_lines`]).
+fn passed_line(
+    node: &YamlNode,
+    line: u32,
+    introducer_line: Option<u32>,
+    context: &CommentContext<'_>,
+) -> u32 {
+    let Some(introducer_line) = introducer_line else {
+        return line;
+    };
+    if !is_block_collection(node) {
+        return line;
+    }
+
+    let last_written = (introducer_line..line)
+        .rev()
+        .find(|above| !context.blank_lines.contains(above))
+        .unwrap_or(introducer_line);
+    if last_written == introducer_line {
+        line
+    } else {
+        last_written
+    }
 }
 
 /// Whether the line above `comment`, blank lines aside, holds a dash and
@@ -1412,22 +1499,12 @@ fn attach_comment_above(
         .last()
         .is_some_and(|previous| previous.below_introducer);
     // Only a bare dash is looked for: below a commented one the flag says it.
-    let dash_line = if follows_one_below || node.inline_before_value {
-        None
+    let first_below_dash = if follows_one_below || node.inline_before_value {
+        false
     } else {
-        below_own_dash(intro, comment, previous_line, context)
+        own_dash_above(intro, comment.span.line, previous_line, context).is_some()
     };
-    let first_below_dash = dash_line.is_some();
     let below_introducer = node.inline_before_value || follows_one_below || first_below_dash;
-
-    // The entry starts at its dash when no comment stands above that, so the
-    // blank lines above the entry are the ones above the dash. Those between
-    // the dash and this comment are not kept, as below a commented dash.
-    if let (Some(dash_line), Some(previous_line)) = (dash_line, previous_line) {
-        if node.comments().head.is_empty() {
-            node.blank_before = blanks_between(context.blank_lines, previous_line, dash_line);
-        }
-    }
 
     // An anchor or a tag written below these lines, with the value, stays
     // there: on the dash line it would be the only thing to move.
@@ -1480,19 +1557,7 @@ fn visit_for_comments_inner(
     let (line, column) = empty_at.unwrap_or((node.span.line, node.span.column));
     let style = node.style;
 
-    // This node's leading block starts at the first comment above it (its
-    // introducer's own comment, or a standalone one) or at the node's own line.
-    // Blank source lines between the previous content and that start are
-    // preserved so section spacing survives. Measured before the claim below,
-    // which advances past the introducer's line: the blank lines above a
-    // commented `-` still belong to this entry.
-    let block_start = match context.comments.get(state.cursor) {
-        Some(comment) if comment.span.line < line => comment.span.line,
-        _ => line,
-    };
-    if let Some(prev) = state.prev_line {
-        node.blank_before = blanks_between(context.blank_lines, prev, block_start);
-    }
+    let introducer_line = record_blank_lines(node, line, intro, context, state);
 
     // The comments above this node's own line: the one written on the line that
     // introduced it trails this entry, the rest are standalone lines above it.
@@ -1504,7 +1569,7 @@ fn visit_for_comments_inner(
         state.bump(comment.span.line);
         state.cursor += 1;
     }
-    state.bump(line);
+    state.bump(passed_line(node, line, introducer_line, context));
 
     // Recurse into children in document order.
     match &mut node.kind {

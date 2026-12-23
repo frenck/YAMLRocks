@@ -1608,12 +1608,11 @@ def test_item_below_a_bare_dash_keeps_its_own_comment_and_properties(source, com
 
 
 def test_blank_line_below_a_bare_dash_does_not_move_above_it():
-    """A blank line between a bare dash and its comment is dropped, and a rebuild is stable."""
-    doc = yamlrocks.loads(b"- 1\n\n-\n\n  # note\n  7\n", option=RT)
+    """A blank line between a bare dash and its comment stays below that dash."""
+    source = b"- 1\n\n-\n\n  # note\n  7\n"
+    doc = yamlrocks.loads(source, option=RT)
 
-    rebuilt = reemit.emit_from_tree(doc)
-    assert rebuilt == b"- 1\n\n-\n  # note\n  7\n"
-    assert reemit.emit_from_tree(yamlrocks.loads(rebuilt, option=RT)) == rebuilt
+    assert reemit.emit_from_tree(doc) == source
 
 
 def test_blank_line_above_a_commented_dash_with_lines_below_is_kept():
@@ -3007,3 +3006,210 @@ def test_long_copied_key_writes_its_header_comment_once():
     output = reemit.emit_both_ways(doc)
     copy = output[output.index(b"copy:") :]
     assert copy == b'copy:\n  # intro\n  # header\n  ? "' + word + b'\\n"\n  : value\n'
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"k:\n\n- 7\n- 8\n",
+        b"k:\n\n  - 7\n  - 8\n",
+        b"k:\n\n\n  a: 1\n  b: 2\n",
+        b"k: # c\n\n  a: 1\n",
+        b"k:\n\n  # c\n  a: 1\n",
+        b"k:\n  # c\n\n  a: 1\n",
+        b"k:\n  # c\n\n  - 1\n",
+        b"k:\n\n  # c\n\n  a: 1\n",
+        b"k: &x\n\n  a: 1\n",
+        b"k: !t\n\n  a: 1\n",
+        b"k:\n\n  &x\n  a: 1\n",
+        b"k:\n  &x\n\n  a: 1\n",
+        b"k:\n\n  &x\nb: 1\n",
+        b"k: # c\n\n  7\n",
+        b"k:\n\n  # c\n  7\n",
+        b"k:\n\n  ? a\n  : b\n",
+        b"top:\n  k:\n\n    - 7\nz: 1\n",
+        b"- 1\n\n-\n\n\n  a: 1\n- 2\n",
+        b"-\n\n  - 1\n",
+        b"- # c\n\n  a: 1\n",
+        b"-\n\n  # c\n  a: 1\n",
+        b"-\n  # c\n\n  a: 1\n",
+        b"- 1\n\n# up\n-\n\n  # c\n  a: 1\n",
+        b"- !t\n\n  a: 1\n",
+        b"-\n\n  &x\n  - 1\n",
+        b"-\n\n  &x\n- 1\n",
+        b"- # c\n\n  7\n",
+        b"- -\n\n    a: 1\n",
+        b"- |+\n  x\n\n-\n\n  a: 1\n",
+        b"k:\r\n\r\n  a: 1\r\nl:\r\n  # c\r\n\r\n  -\r\n\r\n    - 1\r\n",
+    ],
+    ids=[
+        "sequence in the column of its key",
+        "indented sequence",
+        "two blank lines above a mapping",
+        "below a commented key",
+        "above a comment line",
+        "between a comment line and a mapping",
+        "between a comment line and a sequence",
+        "on both sides of a comment line",
+        "below an anchored key",
+        "below a tagged key",
+        "above an anchor line",
+        "between an anchor line and a mapping",
+        "above the anchor of an empty value",
+        "scalar below a commented key",
+        "scalar below a comment line",
+        "above an explicit key",
+        "nested key",
+        "mapping below a bare dash",
+        "sequence below a bare dash",
+        "below a commented dash",
+        "comment line below a bare dash",
+        "between a comment line below a dash and a mapping",
+        "comments on both sides of a dash",
+        "below a tagged dash",
+        "anchor line below a bare dash",
+        "above the anchor of an empty item",
+        "scalar below a commented dash",
+        "below a nested dash",
+        "after a scalar that keeps its line breaks",
+        "carriage return line breaks",
+    ],
+)
+def test_blank_lines_below_a_key_or_dash_stay_there_on_a_rebuild(source):
+    """Blank lines between a key or dash and what is written below it are kept in place."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    ("source", "value", "expected"),
+    [
+        (b"k:\n\n  a: 1\nz: 1\n", 7, b"k: 7\nz: 1\n"),
+        (b"k:\n\n  a: 1\nz: 1\n", None, b"k:\nz: 1\n"),
+        (b"k:\n\n  a: 1\nz: 1\n", {"n": 1}, b"k:\n\n  n: 1\nz: 1\n"),
+        (b"k:\n\n  a: 1\nz: 1\n", [3], b"k:\n\n- 3\nz: 1\n"),
+        (b"k: # c\n\n  a: 1\nz: 1\n", 7, b"k: # c\n\n  7\nz: 1\n"),
+        (b"k:\n  # c\n\n  a: 1\nz: 1\n", {"n": 1}, b"k:\n  # c\n\n  n: 1\nz: 1\n"),
+        (b"k:\n\n  # c\n  7\nz: 1\n", {"n": 1}, b"k:\n\n  # c\n  n: 1\nz: 1\n"),
+        (b"k:\r\n\r\n  a: 1\r\n", {"n": 1}, b"k:\r\n\r\n  n: 1\r\n"),
+    ],
+    ids=[
+        "scalar",
+        "empty value",
+        "mapping",
+        "sequence",
+        "scalar below a commented key",
+        "mapping below a comment line",
+        "mapping for a scalar below a comment line",
+        "carriage return line breaks",
+    ],
+)
+def test_replaced_value_keeps_the_blank_lines_below_its_key(source, value, expected):
+    """A new value written below its key keeps the blank lines there once, and one on its line has none."""
+    doc = yamlrocks.loads(source, option=RT)
+    doc["k"] = value
+
+    output = reemit.emit_both_ways(doc)
+    assert output == expected
+    assert yamlrocks.loads(output)["k"] == value
+
+
+@pytest.mark.parametrize(
+    ("source", "value", "expected"),
+    [
+        (b"-\n\n  a: 1\n- z\n", 7, b"- 7\n- z\n"),
+        (b"-\n\n  a: 1\n- z\n", None, b"-\n- z\n"),
+        (b"-\n\n  a: 1\n- z\n", {"n": 1}, b"-\n\n  n: 1\n- z\n"),
+        (b"-\n\n  a: 1\n- z\n", [3], b"-\n\n  - 3\n- z\n"),
+        (b"-\n\n  # c\n  a: 1\n- z\n", {"n": 1}, b"-\n\n  # c\n  n: 1\n- z\n"),
+        (b"-\n  # c\n\n  a: 1\n- z\n", {"n": 1}, b"-\n  # c\n\n  n: 1\n- z\n"),
+    ],
+    ids=[
+        "scalar",
+        "empty item",
+        "mapping",
+        "sequence",
+        "mapping below a comment line",
+        "mapping below a comment and a blank line",
+    ],
+)
+def test_replaced_item_keeps_the_blank_lines_below_its_dash(source, value, expected):
+    """A new item written below its dash keeps the blank lines there once, and one on its line has none."""
+    doc = yamlrocks.loads(source, option=RT)
+    doc[0] = value
+
+    output = reemit.emit_both_ways(doc)
+    assert output == expected
+    assert yamlrocks.loads(output)[0] == value
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"k:\n\n  a: 1\n  b: 2\n", b"k:\n\n  b: 2\n"),
+        (b"k:\n  # c\n\n  a: 1\n  b: 2\n", b"k:\n  # c\n\n  b: 2\n"),
+        (b"k:\n  -\n\n    a: 1\n    b: 2\n", b"k:\n  -\n\n    b: 2\n"),
+    ],
+    ids=["below a key", "below a comment line", "below a dash"],
+)
+def test_deleted_first_entry_leaves_the_blank_lines_above_it(source, expected):
+    """The entry that moves up to first place stands below the same blank lines."""
+    doc = yamlrocks.loads(source, option=RT)
+    collection = doc["k"] if "a" in doc["k"] else doc["k"][0]
+    del collection["a"]
+
+    assert reemit.emit_both_ways(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("place", "steps", "expected"),
+    [
+        (b"c: *x\n", ["c"], b"c:\n\n  a: 1\n"),
+        (b"c:\n  - *x\n", ["c", 0], b"c:\n  -\n\n    a: 1\n"),
+        (b"c: [*x]\n", ["c", 0], b"c: [{a: 1}]\n"),
+        (b"m: &m\n  ? *x\n  : v\nc: *m\n", ["c"], b"c:\n  ?\n    a: 1\n  : v\n"),
+    ],
+    ids=["value", "sequence item", "flow sequence item", "key"],
+)
+def test_detached_copy_keeps_the_blank_lines_below_a_key_or_dash(
+    place, steps, expected
+):
+    """A copy written below a key or dash has the blank lines of the original, and any other has none."""
+    doc = yamlrocks.loads(b"base: &x\n\n  a: 1\n" + place, option=RT)
+    node = doc.node
+    for step in steps:
+        node = node[step]
+    node.detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(expected)
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
+def test_copied_key_drops_the_blank_line_above_its_first_entry():
+    """A collection copied in as a key does not bring a blank line from below a comment into it."""
+    doc = yamlrocks.loads(
+        b"base: &x\n  # c\n\n  a: 1\nm: &m\n  ? *x\n  : v\nc: *m\n", option=RT
+    )
+    doc.node["c"].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(b"c:\n  # c\n  ?\n    a: 1\n  : v\n")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [b"k: # c\n\n  !include x.yaml\n", b"-\n\n  # c\n  !include x.yaml\n- 1\n"],
+    ids=["below a commented key", "below a bare dash"],
+)
+def test_blank_lines_above_an_include_directive_stay_on_a_rebuild(tmp_path, source):
+    """Blank lines above a directive stay in its file, and those of the included file in that one."""
+    included = b"a:\n\n  b: 1\n"
+    (tmp_path / "x.yaml").write_bytes(included)
+    root = tmp_path / "root.yaml"
+    root.write_bytes(source)
+    doc = yamlrocks.load(root, option=RT | yamlrocks.OPT_INCLUDES)
+
+    assert reemit.emit_from_tree(doc) == source
+    assert list(reemit.emit_includes_from_tree(doc).values()) == [included]

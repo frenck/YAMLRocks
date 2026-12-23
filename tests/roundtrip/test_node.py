@@ -1470,6 +1470,80 @@ def test_detached_item_keeps_both_comments_of_its_block_scalar_key():
     assert yamlrocks.loads(output)["copy"] == [{"word\n": "value"}]
 
 
+def test_detached_mapping_keeps_the_layout_of_a_folded_key_with_two_comments():
+    """A folded scalar copied in as a key keeps its lines when its header comment is written above it."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  > # header\n    word\n    more\n"
+        b"box: &m\n  ? *a\n  : value\ncopy: *m\n",
+        option=RT,
+    )
+    doc.node["copy"].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(
+        b"copy:\n  # header\n  ? > # intro\n    word\n    more\n  : value\n"
+    )
+    assert yamlrocks.loads(output)["copy"] == {"word more\n": "value"}
+
+
+def test_detached_item_keeps_the_comment_line_above_its_block_scalar_key():
+    """A mapping copied in as a sequence item keeps the comment line its first key brings along."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  # line\n  |\n    word\n"
+        b"box: &m\n  ? *a\n  : value\ncopy:\n  - *m\n",
+        option=RT,
+    )
+    doc.node["copy"][0].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(
+        b"copy:\n  -\n    # line\n    ? | # intro\n      word\n    : value\n"
+    )
+
+
+def test_detached_item_of_a_nested_sequence_keeps_its_comment_through_a_reload():
+    """The comment a copied key brings into a nested sequence item survives a reload and a rebuild."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  | # header\n    word\n"
+        b"box: &m\n  ? *a\n  : value\ncopy:\n  - - *m\n",
+        option=RT,
+    )
+    doc.node["copy"][0][0].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(
+        b"copy:\n  - -\n      # header\n      ? | # intro\n        word\n      : value\n"
+    )
+
+    rebuilt = reemit.emit_from_tree(yamlrocks.loads(output, option=RT))
+    assert rebuilt.endswith(
+        b"copy:\n  # header\n  - - ? | # intro\n        word\n      : value\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"- -\n    # note\n    a: 1\n", b"# note\n- - a: 1\n"),
+        (b"- - -\n      # note\n      - 1\n", b"# note\n- - -\n      - 1\n"),
+        (
+            b"k:\n  - -\n      # note\n      a: 1\n  - 2\n",
+            b"k:\n  # note\n  - - a: 1\n  - 2\n",
+        ),
+    ],
+    ids=["mapping item", "sequence item", "under a key"],
+)
+def test_comment_below_the_dashes_of_a_nested_sequence_survives_a_rebuild(
+    source, expected
+):
+    """A comment below the dashes of a compact nested sequence is kept by a rebuild, above those dashes."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    rebuilt = reemit.emit_from_tree(doc)
+    assert rebuilt == expected
+    assert reemit.emit_from_tree(yamlrocks.loads(rebuilt, option=RT)) == expected
+
+
 # -- Anchors: an edit never moves an alias to another definition --------------
 # An alias means the nearest `&name` before it. Removing or renaming that
 # definition does not only orphan the alias: with an earlier `&name` around, the

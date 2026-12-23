@@ -1366,14 +1366,22 @@ impl RoundTripEmitter {
     /// whose dash line ends in a comment (`- # note`) holds its head comments
     /// *below* that dash instead, where the author wrote them, so they are left
     /// to [`emit_head_below_dash`](Self::emit_head_below_dash).
+    ///
+    /// The first item of a compact nested sequence (`- - 1`) has its dash on
+    /// this item's line, so the comments above that dash go above this one
+    /// too. Read again, they are this item's.
     fn emit_head_above_dash(&mut self, item: &YamlNode, indent: usize) {
-        let comments = written_comments(item);
-        if comments.inline_before_value {
-            for comment in comments.head_above_introducer() {
-                self.emit_comment_line(comment, indent);
+        let mut on_this_line = Some(item);
+        while let Some(node) = on_this_line {
+            let comments = written_comments(node);
+            if comments.inline_before_value {
+                for comment in comments.head_above_introducer() {
+                    self.emit_comment_line(comment, indent);
+                }
+            } else {
+                self.emit_head(comments, indent);
             }
-        } else {
-            self.emit_head(comments, indent);
+            on_this_line = compact_first_item(node);
         }
     }
 
@@ -1456,11 +1464,12 @@ impl RoundTripEmitter {
                     self.buf.push(b'\n');
                     self.emit_head_below_dash(item, child);
                     self.emit_block_mapping(m, child);
-                } else if m[0].0.comments().head_behind_header().next().is_some() {
-                    // A first key that is a block scalar with a comment behind
-                    // its header and one from its introducer has room for one
-                    // of them on its header line. The other is a line above
-                    // it, which it only has below the dash.
+                } else if !m[0].0.comments().head.is_empty() {
+                    // The comment lines of the first key go above it, which
+                    // they only can below the dash. A key copied in from
+                    // elsewhere has them: a block scalar brings the comments
+                    // below its introducer, and the one behind its header
+                    // when that line holds the introducer's.
                     self.buf.push(b'\n');
                     self.emit_block_mapping(m, child);
                 } else {
@@ -1547,14 +1556,7 @@ impl RoundTripEmitter {
                 // scalar the author spread over several lines. Either only as
                 // long as those lines still hold it where it is written.
                 if let Some(raw) = node.comments().raw {
-                    // Its source holds the comment behind its header, which
-                    // is a line above it already when it is written as a key.
-                    let header_comment_written =
-                        self.header_comments_settled == Some(node.comments().identity());
-                    if !node.modified
-                        && !header_comment_written
-                        && self.raw_replay_fits(raw, value, *style)
-                    {
+                    if !node.modified && self.raw_replay_fits(raw, value, *style) {
                         // Only a block scalar's source ends in its own line
                         // break; a flow scalar's always stops at its last
                         // character, and the line break after it is the
@@ -1607,22 +1609,37 @@ impl RoundTripEmitter {
         }
     }
 
-    /// Write the block scalar `node` as its source `raw`, with its inline
-    /// comment behind its header.
+    /// Write the block scalar `node` as its source `raw`, with the comments
+    /// that go behind its header.
     ///
     /// The source holds the comment its header had. A scalar that took the
     /// comment of its introducer has none there (`key: # note` above `|`), and
     /// that one is written on the introducer's line. Where it has no such
     /// line, as a key (`? |`), the comment goes behind the header instead.
+    ///
+    /// With a comment from both, the header's is the one in the source. As a
+    /// key it is a line above the scalar already, so the header is written
+    /// without it, which leaves the place to the introducer's.
     fn replay_block_scalar(&mut self, node: &YamlNode, raw: &str) {
         let header_end = raw.find(['\n', '\r']).unwrap_or(raw.len());
         let (header, body) = raw.split_at(header_end);
 
-        self.buf.extend_from_slice(header.as_bytes());
-        if header.contains('#') {
-            self.inline_comment_written = Some(node.comments().identity());
-        } else {
-            self.emit_inline_comment(node.comments());
+        let comments = node.comments();
+        let written_above = self.header_comments_settled == Some(comments.identity());
+        match header.find('#') {
+            Some(comment_start) if written_above => {
+                let indicators = header[..comment_start].trim_end_matches([' ', '\t']);
+                self.buf.extend_from_slice(indicators.as_bytes());
+                self.emit_inline_comment(comments);
+            }
+            Some(_) => {
+                self.buf.extend_from_slice(header.as_bytes());
+                self.inline_comment_written = Some(comments.identity());
+            }
+            None => {
+                self.buf.extend_from_slice(header.as_bytes());
+                self.emit_inline_comment(comments);
+            }
         }
         self.buf.extend_from_slice(body.as_bytes());
     }
@@ -3154,6 +3171,25 @@ fn starts_like_directive_or_marker(text: &str, before_colon: bool) -> bool {
     match rest.chars().next() {
         None => !before_colon,
         Some(next) => matches!(next, ' ' | '\t' | '\n' | '\r'),
+    }
+}
+
+/// The first item of `item` when that is a nested sequence written in the
+/// compact form (`- - 1`), with its first dash on the line of `item`'s own.
+/// The conditions are those `emit_sequence_item_body_inner` writes it under.
+fn compact_first_item(item: &YamlNode) -> Option<&YamlNode> {
+    let YamlNodeKind::Sequence(items) = &item.kind else {
+        return None;
+    };
+    let on_the_dash_line = item.style == NodeStyle::Block
+        && item.compact
+        && item.source().is_none()
+        && item.anchor().is_none()
+        && item.tag().is_none();
+    if on_the_dash_line {
+        items.first()
+    } else {
+        None
     }
 }
 

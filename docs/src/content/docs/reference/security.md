@@ -101,6 +101,7 @@ in any native extension, when the allocation that fails is one of these:
 - A small one.
 - The copy of an anchored node that an alias makes when it holds a merge key.
 - The copy of the objects that `dumps` and `to_json` make first.
+- The tree that `dumps` builds from that copy when you pass `represent`.
 - The scratch space for sorting keys.
 
 When it is a Python object, it can raise a `PanicException`, which

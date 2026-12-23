@@ -93,7 +93,7 @@ pub(crate) fn invalid_utf8_error(error: &FromUtf8Error, file_id: u32) -> ScanErr
 
 /// The position right behind `text`, which is the start of file `file_id`. A
 /// byte order mark takes no column, as it takes none in a [`Reader`].
-fn span_after(text: &str, file_id: u32) -> Span {
+pub(crate) fn span_after(text: &str, file_id: u32) -> Span {
     let mut line = 0u32;
     let mut column = 0u32;
     let mut prev_cr = false;

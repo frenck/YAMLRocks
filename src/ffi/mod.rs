@@ -71,18 +71,23 @@ struct LoadSource<'py> {
 
 /// Report each gathered miss: invoke the callback (if any) and log a WARNING (if
 /// the flag is set), in resolution order, with 1-based locations. `warn_message`
-/// builds the log text for the specific tag kind from `(name, file, line)`.
+/// builds the log text for the specific tag kind from `(name, file, line)`. An
+/// error the callback raises is placed at the reference, in one of `files` (see
+/// [`errors::place_callback_error`]).
 fn dispatch_missing(
     py: Python<'_>,
     misses: Vec<crate::include::MissingReference>,
     policy: &MissingRefPolicy<'_>,
+    files: &[PathBuf],
     warn_message: impl Fn(&str, &str, u32) -> String,
 ) -> PyResult<()> {
     for miss in misses {
         let file = miss.file.to_string_lossy();
-        let line = miss.line + 1;
+        let line = miss.span.line + 1;
         if let Some(callback) = &policy.callback {
-            callback.call1((&miss.name, file.as_ref(), line))?;
+            callback
+                .call1((&miss.name, file.as_ref(), line))
+                .map_err(|error| errors::place_callback_error(py, error, Some(miss.span), files))?;
         }
         if policy.warn {
             errors::log_warning(py, &warn_message(&miss.name, &file, line));
@@ -98,20 +103,16 @@ fn report_missing_refs(
     resolver: &mut IncludeResolver,
     missing: &MissingPolicies<'_>,
 ) -> PyResult<()> {
-    dispatch_missing(
-        py,
-        resolver.take_missing_secrets(),
-        &missing.secret,
-        |name, file, line| {
-            format!("secret '{name}' is not defined in any secrets.yaml at {file}:{line}")
-        },
-    )?;
-    dispatch_missing(
-        py,
-        resolver.take_missing_env_vars(),
-        &missing.env_var,
-        |name, file, line| format!("environment variable '{name}' is not defined at {file}:{line}"),
-    )
+    let secrets = resolver.take_missing_secrets();
+    let env_vars = resolver.take_missing_env_vars();
+    let files = resolver.files();
+
+    dispatch_missing(py, secrets, &missing.secret, files, |name, file, line| {
+        format!("secret '{name}' is not defined in any secrets.yaml at {file}:{line}")
+    })?;
+    dispatch_missing(py, env_vars, &missing.env_var, files, |name, file, line| {
+        format!("environment variable '{name}' is not defined at {file}:{line}")
+    })
 }
 
 // Option flags for `loads`/`dumps`, in sections by concern. The values form a
@@ -642,8 +643,8 @@ pub fn schema_ref(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>
     // Pure, I/O-free detection of the in-file schema directive. The scan reads
     // only the leading comment block and never touches the network.
     let input = extract_input(data)?;
-    match crate::schema::schema_ref(&input) {
-        Some(reference) => Ok(PyString::new(py, &reference).into_any().unbind()),
+    match crate::schema::find_schema_ref(&input) {
+        Some((reference, _)) => Ok(PyString::new(py, reference).into_any().unbind()),
         None => Ok(py.None()),
     }
 }
@@ -1086,7 +1087,8 @@ fn decode_utf32(bytes: &[u8], big_endian: bool) -> PyResult<String> {
 ///   `# yaml-language-server: $schema=...` directive is read from `input` and,
 ///   if present, passed to `schema_resolver` (a caller-supplied callable
 ///   `ref -> dict | None`). Validation is skipped when there is no directive or
-///   the resolver returns `None`.
+///   the resolver returns `None`. An error the resolver raises is placed at the
+///   reference (see [`errors::place_callback_error`]).
 ///
 /// YAMLRocks never fetches the reference itself; resolution (including any
 /// network or filesystem access) is entirely the caller's responsibility. This
@@ -1122,11 +1124,14 @@ fn resolve_schema_arg(
         ));
     };
 
-    let Some(reference) = crate::schema::schema_ref(input) else {
+    let Some((reference, span)) = crate::schema::find_schema_ref(input) else {
         return Ok(None);
     };
 
-    let resolved = resolver.bind(py).call1((reference,))?;
+    let resolved = resolver
+        .bind(py)
+        .call1((reference,))
+        .map_err(|error| errors::place_callback_error(py, error, Some(span), &[]))?;
     if resolved.is_none() {
         return Ok(None);
     }

@@ -23,7 +23,7 @@ mod check;
 mod directive;
 
 pub use check::{CheckedSchema, MalformedSchema};
-pub use directive::schema_ref;
+pub use directive::find_schema_ref;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};

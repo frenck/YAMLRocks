@@ -698,6 +698,75 @@ def test_a_handler_error_of_another_kind_is_left_alone(result):
     assert vars(error) == {}
 
 
+# Each callback for an undefined reference, with the directive that calls it.
+MISSING = {
+    "on_missing_secret": ("!secret nope", yamlrocks.OPT_SECRETS, 12),
+    "on_missing_env_var": ("!env_var YR_NOPE", yamlrocks.OPT_ENV_VAR, 13),
+}
+
+
+@each_result
+@pytest.mark.parametrize("callback", MISSING)
+def test_a_missing_reference_callback_error_is_placed(
+    callback, result, config, tmp_path, monkeypatch
+):
+    """The error points at the undefined name, as the one it stands in for does."""
+    monkeypatch.delenv("YR_NOPE", raising=False)
+    directive, flag, column = MISSING[callback]
+    option = INC | flag | result
+
+    def refuse(name, file, line):
+        raise ex.YAMLRocksDecodeError(f"no {name}")
+
+    files = {"main.yaml": "x: 1\ny: !include inc.yaml\n"}
+    files["inc.yaml"] = f"a: 1\nb: 2\nk: {directive}\n"
+    exc = config(files, option=option, **{callback: refuse})
+    assert _location(exc, tmp_path) == ("inc.yaml", 3, column, [])
+    raised = config(files, option=option)
+    assert (exc.file, exc.line, exc.column) == (raised.file, raised.line, raised.column)
+
+    exc = config({"main.yaml": files["inc.yaml"]}, option=option, **{callback: refuse})
+    assert _location(exc, tmp_path) == ("main.yaml", 3, column, [])
+
+    with pytest.raises(ex.YAMLRocksDecodeError) as info:
+        yamlrocks.loads(
+            files["inc.yaml"],
+            option=option,
+            include_dir=tmp_path,
+            **{callback: refuse},
+        )
+    assert _location(info.value, tmp_path) == (None, 3, column, [])
+
+
+def test_a_schema_resolver_error_points_at_the_reference(config, tmp_path):
+    """An error from parsing the schema is placed at the reference to it."""
+    source = "# note\n# yaml-language-server: $schema=s.yaml\na: 1\n"
+    options = {"schema": "auto", "schema_resolver": lambda ref: yamlrocks.loads("[1")}
+    message = "unclosed flow collection at end of input at line 1, column 3"
+
+    exc = config({"main.yaml": source}, **options)
+    assert type(exc) is ex.YAMLRocksParseError
+    assert _location(exc, tmp_path) == ("main.yaml", 2, 33, [])
+    assert exc.message == message
+
+    with pytest.raises(ex.YAMLRocksParseError) as info:
+        yamlrocks.loads(source, **options)
+    assert str(info.value) == f"{message} at line 2, column 33"
+
+
+def test_a_schema_resolver_error_that_names_a_file_keeps_it(config, tmp_path):
+    """A schema file that does not parse is the file to fix."""
+    exc = config(
+        {
+            "main.yaml": "# yaml-language-server: $schema=s.yaml\na: 1\n",
+            "s.yaml": "type: object\nx: 'y\n",
+        },
+        schema="auto",
+        schema_resolver=lambda ref: yamlrocks.load(tmp_path / ref),
+    )
+    assert _location(exc, tmp_path) == ("s.yaml", 2, 4, [])
+
+
 WARN = yamlrocks.OPT_DUPLICATE_KEYS_WARN | yamlrocks.OPT_YAML_1_1_WARN
 
 

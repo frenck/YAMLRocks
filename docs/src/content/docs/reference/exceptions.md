@@ -171,6 +171,11 @@ An error that already names a file, such as one from a handler that loads
 another file, stays as it is, and so does an exception that is not one of
 YAMLRocks.
 
+The same goes for the other callbacks of a load. An error from
+[`on_missing_secret` or `on_missing_env_var`](/guides/tags/#handling-a-missing-secret)
+points at the undefined name, and one from a
+[`schema_resolver`](/guides/schema-validation/) at the `$schema=` reference.
+
 ## Writing errors
 
 `YAMLRocksEncodeError` (a `TypeError`) is raised by `dumps`/`dump` when a value has

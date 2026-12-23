@@ -33,9 +33,10 @@ pub(crate) use char_traits::is_anchor_char;
 // Re-exported for text that is emitted verbatim (a comment, an anchor name, a
 // tag), which is checked against the scan a load runs over the whole document.
 pub(crate) use reader::first_non_printable;
-// Re-exported for the include resolver, which reads files as bytes.
-pub(crate) use reader::invalid_utf8_error;
 use reader::Reader;
+// Re-exported for the include resolver, which reads files as bytes, and for the
+// schema directive, which is found without a scan.
+pub(crate) use reader::{invalid_utf8_error, span_after};
 
 /// Diagnostic for flow-collection content at or below the indentation of the
 /// block the collection opened in (test-suite case `9C9N`). Shared so the

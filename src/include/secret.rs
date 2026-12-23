@@ -94,7 +94,7 @@ impl IncludeResolver {
             self.missing_secrets.push(super::MissingReference {
                 name,
                 file: requester,
-                line: node.span.line,
+                span: node.span,
             });
             return Ok(YamlNode::new(YamlNodeKind::Null, node.span));
         }

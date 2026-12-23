@@ -448,9 +448,8 @@ fn detached_clone_budgeted_inner(
         ),
         other => other.clone(),
     };
-    let mut out = YamlNode::new(kind, node.span);
+    let mut out = YamlNode::new(kind, node.span).with_tag_of(node);
     out.style = node.style;
-    out.set_tag(node.tag().cloned());
     out.set_comments(node.to_comments());
     // The copy is moved into the alias's file, so keys an edit created (all
     // at the default span) and keys merged from several included files (each

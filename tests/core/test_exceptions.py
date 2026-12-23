@@ -659,6 +659,20 @@ def test_a_handler_error_names_the_secrets_file(
 
 
 @each_data_result
+def test_a_handler_error_moves_its_include_directives_to_the_message(result):
+    """Directives in the text a handler reads do not lead to the tag."""
+
+    def refuse(value):
+        raise ex.YAMLRocksDecodeError("no good", include_stack=[(None, 7)])
+
+    with pytest.raises(ex.YAMLRocksDecodeError) as info:
+        yamlrocks.loads("a: 1\nk: !j 1\n", option=result, tags={"!j": refuse})
+    assert info.value.include_stack == []
+    assert info.value.message == "no good\n  included from line 7"
+    assert str(info.value) == f"{info.value.message} at line 2, column 4"
+
+
+@each_data_result
 def test_a_handler_error_that_names_a_file_keeps_it(result, config, tmp_path):
     """A handler that loads a file of its own raises an error about that file."""
     exc = config(

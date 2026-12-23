@@ -444,6 +444,7 @@ pub enum Value<'input> {
 /// The node a custom tag is on.
 #[derive(Debug, Clone)]
 pub struct TaggedNode<'input> {
+    /// The node itself, without its tag.
     pub value: Value<'input>,
     /// Where the node starts, at its anchor or tag, to place an error its tag
     /// handler raises. `None` for one that was not read from a document.

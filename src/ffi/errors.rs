@@ -99,8 +99,9 @@ fn locate(py: Python<'_>, err: PyErr, span: Span, files: &[PathBuf]) -> PyErr {
 ///
 /// Only a YAMLRocks error that names no file is placed. A handler that loads
 /// another file raises one that does. One that parses the text it is given
-/// raises an error with a position in that text, which moves to the message:
-/// the line of an error is always one of its file.
+/// raises an error with a position in that text, or with the include
+/// directives in it that lead to the error. Those move to the message: the
+/// line of an error is always one of its file.
 pub fn place_handler_error(
     py: Python<'_>,
     err: PyErr,
@@ -116,11 +117,13 @@ pub fn place_handler_error(
         return err;
     }
 
-    if is_known("line") {
+    let has_directives = value
+        .getattr("include_stack")
+        .is_ok_and(|stack| stack.is_truthy().unwrap_or(false));
+    if is_known("line") || has_directives {
         if let Ok(text) = value.str() {
             let _ = value.setattr("message", text);
-            // The text holds the directives that lead to that position too.
-            if is_known("include_stack") {
+            if has_directives {
                 let _ = value.setattr("include_stack", PyList::empty(py));
             }
         }

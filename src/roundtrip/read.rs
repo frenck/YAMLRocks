@@ -23,7 +23,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyList, PyString, PyTuple};
 
 use crate::ffi::convert::merge::{merge_size, DictTree};
-use crate::ffi::convert::{resolve_tagged, unhashable_key_error, TagPolicy};
+use crate::ffi::convert::{dict_key_error, fails_to_hash, resolve_tagged, TagPolicy};
 use crate::key_text::Reading;
 use crate::merge_plan::Merge;
 use crate::resolver::timestamp::Timestamp;
@@ -406,8 +406,9 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             } else {
                 for (key, value) in pairs {
                     let value = self.read(value)?;
-                    dict.set_item(self.key(key)?, value)
-                        .map_err(|error| unhashable_key_error(py, error))?;
+                    let py_key = self.key(key)?.into_bound(py);
+                    dict.set_item(&py_key, value)
+                        .map_err(|error| self.key_error(error, key, &py_key))?;
                 }
             }
             return Ok(dict.into_any().unbind());
@@ -437,15 +438,75 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
         let mut merge = Merge::new(&mut tree);
         for (key, value) in pairs {
             let py_value = self.read(value)?.into_bound(py);
-            let merged = if is_ast_merge_key(key, anchors) {
+            if is_ast_merge_key(key, anchors) {
                 self.charge_merge(value, &py_value)?;
-                merge.merge(py_value, || Ok(self.key(key)?.into_bound(py)))
+                merge
+                    .merge(py_value, || Ok(self.key(key)?.into_bound(py)))
+                    .map_err(|error| {
+                        dict_key_error(py, error, || Ok(Some(key.span)), anchors.files())
+                    })?;
             } else {
-                merge.write(self.key(key)?.into_bound(py), py_value)
-            };
-            merged.map_err(|error| unhashable_key_error(py, error))?;
+                let py_key = self.key(key)?.into_bound(py);
+                merge
+                    .write(py_key.clone(), py_value)
+                    .map_err(|error| self.key_error(error, key, &py_key))?;
+            }
         }
         Ok(tree.0.into_any().unbind())
+    }
+
+    /// The error to raise for `original`, raised putting `key`, read as
+    /// `object`, into a `dict` (see [`dict_key_error`]). It names the tag at
+    /// fault, or the key itself when no part of it is.
+    fn key_error(&self, original: PyErr, key: &YamlNode, object: &Bound<'py, PyAny>) -> PyErr {
+        let start = || {
+            let tag = self.tag_at_fault(key, object, false)?;
+            Ok(Some(tag.unwrap_or(key.span)))
+        };
+        dict_key_error(self.py, original, start, self.anchors.files())
+    }
+
+    /// Where the tag starts that keeps `key`, read as `object`, out of a
+    /// `dict`, as the fast path finds it.
+    fn tag_at_fault(
+        &self,
+        key: &YamlNode,
+        object: &Bound<'py, PyAny>,
+        is_part: bool,
+    ) -> PyResult<Option<Span>> {
+        if has_handled_tag(key, self.tags)? {
+            let is_at_fault = !is_part || fails_to_hash(object)?;
+            return Ok(key.tagged_start().filter(|_| is_at_fault));
+        }
+
+        crate::stack::guard(|| {
+            match &key.kind {
+                YamlNodeKind::Alias(_) => {
+                    if let Some(target) = self.anchors.definition(key) {
+                        return self.tag_at_fault(target, object, is_part);
+                    }
+                }
+                YamlNodeKind::Sequence(items) => {
+                    for (item, part) in items.iter().zip(object.cast::<PyTuple>()?) {
+                        if let Some(start) = self.tag_at_fault(item, &part, true)? {
+                            return Ok(Some(start));
+                        }
+                    }
+                }
+                YamlNodeKind::Mapping(pairs) => {
+                    for ((key, value), entry) in pairs.iter().zip(object.cast::<PyTuple>()?) {
+                        for (index, node) in [key, value].into_iter().enumerate() {
+                            let part = entry.get_item(index)?;
+                            if let Some(start) = self.tag_at_fault(node, &part, true)? {
+                                return Ok(Some(start));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(None)
+        })
     }
 
     /// Charge merging the `<<` value `at`, read as `value`, to the read's copy

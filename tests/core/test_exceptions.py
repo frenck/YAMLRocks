@@ -698,6 +698,145 @@ def test_a_handler_error_of_another_kind_is_left_alone(result):
     assert vars(error) == {}
 
 
+class _Unhashable:
+    """What a handler can make of a key that no `dict` takes."""
+
+    __hash__ = None
+
+
+UNHASHABLE_TAGS = {"!u": lambda value: _Unhashable(), "!ok": str, "!t": tuple}
+
+
+@each_data_result
+@each_include
+def test_an_unhashable_key_names_the_included_file(directive, result, config, tmp_path):
+    """The error is placed at the tag of the key, in the file the key is in."""
+    exc = config(
+        {
+            "main.yaml": f"a: 1\nk: {directive}\n",
+            "d/inc.yaml": "a: 1\n\n!u b: 1\n",
+        },
+        option=INC | result,
+        tags=UNHASHABLE_TAGS,
+    )
+    assert _location(exc, tmp_path) == ("d/inc.yaml", 3, 1, [])
+    assert exc.message == "mapping key is not hashable in Python"
+    assert isinstance(exc.__cause__, TypeError)
+
+
+@each_data_result
+@pytest.mark.parametrize(
+    ("source", "line", "column"),
+    [
+        ("a: 1\n!u b: 1\n", 2, 1),
+        ("? !u [1]\n: 1\n", 1, 3),
+        ("? [!ok 1, !u 2]\n: 1\n", 1, 11),
+        ("? {!ok a: [1, !u b]}\n: 1\n", 1, 15),
+        ("? !plain [1, !u 2]\n: 1\n", 1, 14),
+        ("? !t [1, !u 2]\n: 1\n", 1, 3),
+        ("a: &x !u b\n*x : 1\n", 1, 4),
+        ("a: &x [!u b]\n? [1, *x]\n: 1\n", 1, 8),
+        ("<<: !ok x\n!u b: 1\n", 2, 1),
+        ("a:\n  <<: {!u b: 1}\n", 2, 8),
+    ],
+    ids=[
+        "scalar",
+        "sequence",
+        "inside a sequence",
+        "inside a mapping",
+        "under a tag without a handler",
+        "under a tag with one",
+        "alias",
+        "alias inside",
+        "next to a merge",
+        "merged",
+    ],
+)
+def test_an_unhashable_key_points_at_the_tag(source, line, column, result):
+    """Of the tags in a key, the one whose handler made it unhashable is named."""
+    with pytest.raises(ex.YAMLRocksDecodeError, match="not hashable") as info:
+        yamlrocks.loads(source, option=result, tags=UNHASHABLE_TAGS)
+    assert (info.value.line, info.value.column) == (line, column)
+
+
+@each_data_result
+def test_an_error_from_hashing_a_key_is_placed(result, config, tmp_path):
+    """A YAMLRocks error a key raises itself is placed at its tag as well."""
+
+    class Refusing:
+        def __hash__(self):
+            raise ex.YAMLRocksDecodeError("no good")
+
+    exc = config(
+        {"main.yaml": "k: !include inc.yaml\n", "inc.yaml": "a: 1\n!r b: 1\n"},
+        option=INC | result,
+        tags={"!r": lambda value: Refusing()},
+    )
+    assert _location(exc, tmp_path) == ("inc.yaml", 2, 1, [])
+    assert exc.message == "no good"
+
+
+class _HashRaises:
+    """A key whose hash raises each of `errors` once, and then works."""
+
+    def __init__(self, *errors):
+        self.errors = list(errors)
+
+    def __hash__(self):
+        if self.errors:
+            raise self.errors.pop(0)
+        return 1
+
+
+@each_data_result
+@pytest.mark.parametrize("error", [TypeError("no"), ex.YAMLRocksDecodeError("no")])
+def test_a_key_that_fails_to_hash_only_once_is_placed(error, result):
+    """The tag of a whole key is known without hashing the key again."""
+    key = _HashRaises(error)
+    with pytest.raises(ex.YAMLRocksDecodeError) as info:
+        yamlrocks.loads("a: 1\n!r b: 1\n", option=result, tags={"!r": lambda _: key})
+    assert (info.value.line, info.value.column) == (2, 1)
+
+
+@each_data_result
+def test_a_key_that_fails_to_compare_is_placed(result):
+    """A `TypeError` from comparing a key a handler made is placed at its tag."""
+
+    class Incomparable:
+        def __hash__(self):
+            return hash("a")
+
+        def __eq__(self, other):
+            raise TypeError("no")
+
+    tags = {"!r": lambda _: Incomparable()}
+    with pytest.raises(ex.YAMLRocksDecodeError) as info:
+        yamlrocks.loads("a: 1\n!r b: 1\n", option=result, tags=tags)
+    assert (info.value.line, info.value.column) == (2, 1)
+
+
+@each_data_result
+def test_an_interrupt_while_locating_a_key_is_raised(result):
+    """Hashing the parts of a failed key again does not swallow an interrupt."""
+    key = _HashRaises(TypeError("no"), KeyboardInterrupt("stop"))
+    with pytest.raises(KeyboardInterrupt, match="stop"):
+        yamlrocks.loads("? [!r b]\n: 1\n", option=result, tags={"!r": lambda _: key})
+
+
+@each_data_result
+def test_a_failed_search_for_a_key_keeps_its_error(result):
+    """A handler that drops itself from the registry leaves nothing to find."""
+    tags = {}
+
+    def drop(value):
+        tags.clear()
+        return _Unhashable()
+
+    tags["!d"] = drop
+    with pytest.raises(ex.YAMLRocksDecodeError, match="not hashable"):
+        yamlrocks.loads("? !d [1]\n: 1\n", option=result, tags=tags)
+
+
 # Each callback for an undefined reference, with the directive that calls it.
 MISSING = {
     "on_missing_secret": ("!secret nope", yamlrocks.OPT_SECRETS, 12),

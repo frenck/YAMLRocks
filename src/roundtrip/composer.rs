@@ -1479,10 +1479,15 @@ fn attach_comment_above(
             node.set_inline_spaces(blanks_before(comment, context.input));
         }
         node.inline_before_value = true;
-        let has_properties = node.anchor().is_some() || node.tag().is_some();
-        node.set_properties_below_introducer(
-            has_properties && only_introducer_before(intro, comment, context.input),
-        );
+        // Without an anchor or a tag there is nothing to place: the node keeps
+        // what its own line said about one it gets later.
+        if node.anchor().is_some() || node.tag().is_some() {
+            node.set_properties_below_introducer(only_introducer_before(
+                intro,
+                comment,
+                context.input,
+            ));
+        }
         return;
     }
 
@@ -3580,8 +3585,8 @@ mod tests {
             ("k:\t# n\n  &x 1\n", true),
             ("k: !t # n\n  1\n", false),
             ("k: &x # n\n  1\n", false),
-            // Nothing to place.
-            ("k: # n\n  1\n", false),
+            // Nothing to place yet: one set later goes in front of the value.
+            ("k: # n\n  1\n", true),
         ] {
             let r = root(source);
             let value = get(&r, "k");

@@ -3529,3 +3529,23 @@ def test_copied_entry_with_an_explicit_key_writes_its_value_once():
     output = reemit.emit_both_ways(doc)
     assert output.endswith(b"c:\n  ?\n    a: 1\n  # note\n  : 7\n")
     assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"k: # note\n  7\nz: 1\n", b"k: # note\n  &a 7\nz: 1\n"),
+        (b"k: # note\n  # more\n  7\nz: 1\n", b"k: # note\n  # more\n  &a 7\nz: 1\n"),
+        (b"k: # note\n  [1, 2]\nz: 1\n", b"k: # note\n  &a [1, 2]\nz: 1\n"),
+        (b"k: # note\n  a: 1\nz: 1\n", b"k: &a # note\n  a: 1\nz: 1\n"),
+        (b"k: # note\nz: 1\n", b"k: &a # note\nz: 1\n"),
+    ],
+    ids=["scalar", "comment lines", "flow sequence", "block mapping", "empty"],
+)
+def test_anchor_set_below_a_commented_key_goes_in_front_of_the_value(source, expected):
+    """An anchor set on a value below a commented key goes in front of it, or behind the key of a block."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc.node["k"].anchor = "a"
+
+    assert reemit.emit_both_ways(doc) == expected

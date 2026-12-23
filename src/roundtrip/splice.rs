@@ -730,11 +730,11 @@ impl Splicer<'_> {
         let source = self.source;
         let mut text = Vec::new();
         for entry in entries.iter().filter(|entry| !entry.removed) {
+            let item = self.flow_item_text(*entry, false)?;
+            self.room_for(&mut text, layout.separator.len() + item.len())?;
             if !text.is_empty() {
                 text.extend_from_slice(layout.separator.as_bytes());
             }
-            let item = self.flow_item_text(*entry, false)?;
-            self.room_for(&mut text, item.len())?;
             text.extend_from_slice(&item);
         }
 
@@ -749,6 +749,7 @@ impl Splicer<'_> {
                 let lead = &source[inner.start..first.start];
                 let trail = &source[last.comma.map_or(last.end, |comma| comma + 1)..inner.end];
                 if padding(lead) && padding(trail) {
+                    self.room_for(&mut text, lead.len() + trail.len())?;
                     text.splice(0..0, lead.bytes());
                     text.extend_from_slice(trail.as_bytes());
                 }

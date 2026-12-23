@@ -23,7 +23,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyList, PyString, PyTuple};
 
 use crate::ffi::convert::merge::{merge_size, DictTree};
-use crate::ffi::convert::{dict_key_error, resolve_tagged, TagPolicy};
+use crate::ffi::convert::{dict_key_error, fails_to_hash, resolve_tagged, TagPolicy};
 use crate::key_text::Reading;
 use crate::merge_plan::Merge;
 use crate::resolver::timestamp::Timestamp;
@@ -443,7 +443,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
                 merge
                     .merge(py_value, || Ok(self.key(key)?.into_bound(py)))
                     .map_err(|error| {
-                        dict_key_error(py, error, || Some(key.span), anchors.files())
+                        dict_key_error(py, error, || Ok(Some(key.span)), anchors.files())
                     })?;
             } else {
                 let py_key = self.key(key)?.into_bound(py);
@@ -460,37 +460,52 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
     /// fault, or the key itself when no part of it is.
     fn key_error(&self, original: PyErr, key: &YamlNode, object: &Bound<'py, PyAny>) -> PyErr {
         let start = || {
-            let start = self.unhashable_tag(key, object);
-            Some(start.unwrap_or_else(|| key.tagged_start().unwrap_or(key.span)))
+            let tag = self.tag_at_fault(key, object, false)?;
+            Ok(Some(tag.unwrap_or(key.span)))
         };
         dict_key_error(self.py, original, start, self.anchors.files())
     }
 
-    /// Where the tag starts that makes `key`, read as `object`, unhashable, as
-    /// the fast path finds it.
-    fn unhashable_tag(&self, key: &YamlNode, object: &Bound<'py, PyAny>) -> Option<Span> {
-        if has_handled_tag(key, self.tags).unwrap_or(false) {
-            return object.hash().is_err().then(|| key.tagged_start())?;
+    /// Where the tag starts that keeps `key`, read as `object`, out of a
+    /// `dict`, as the fast path finds it.
+    fn tag_at_fault(
+        &self,
+        key: &YamlNode,
+        object: &Bound<'py, PyAny>,
+        is_part: bool,
+    ) -> PyResult<Option<Span>> {
+        if has_handled_tag(key, self.tags)? {
+            let is_at_fault = !is_part || fails_to_hash(object)?;
+            return Ok(key.tagged_start().filter(|_| is_at_fault));
         }
 
-        crate::stack::guard(|| match &key.kind {
-            YamlNodeKind::Alias(_) => self.unhashable_tag(self.anchors.definition(key)?, object),
-            YamlNodeKind::Sequence(items) => {
-                let parts = object.cast::<PyTuple>().ok()?;
-                items
-                    .iter()
-                    .zip(parts)
-                    .find_map(|(item, part)| self.unhashable_tag(item, &part))
+        crate::stack::guard(|| {
+            match &key.kind {
+                YamlNodeKind::Alias(_) => {
+                    if let Some(target) = self.anchors.definition(key) {
+                        return self.tag_at_fault(target, object, is_part);
+                    }
+                }
+                YamlNodeKind::Sequence(items) => {
+                    for (item, part) in items.iter().zip(object.cast::<PyTuple>()?) {
+                        if let Some(start) = self.tag_at_fault(item, &part, true)? {
+                            return Ok(Some(start));
+                        }
+                    }
+                }
+                YamlNodeKind::Mapping(pairs) => {
+                    for ((key, value), entry) in pairs.iter().zip(object.cast::<PyTuple>()?) {
+                        for (index, node) in [key, value].into_iter().enumerate() {
+                            let part = entry.get_item(index)?;
+                            if let Some(start) = self.tag_at_fault(node, &part, true)? {
+                                return Ok(Some(start));
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
-            YamlNodeKind::Mapping(pairs) => {
-                let entries = object.cast::<PyTuple>().ok()?;
-                pairs.iter().zip(entries).find_map(|((key, value), entry)| {
-                    let entry = entry.cast_into::<PyTuple>().ok()?;
-                    self.unhashable_tag(key, &entry.get_item(0).ok()?)
-                        .or_else(|| self.unhashable_tag(value, &entry.get_item(1).ok()?))
-                })
-            }
-            _ => None,
+            Ok(None)
         })
     }
 

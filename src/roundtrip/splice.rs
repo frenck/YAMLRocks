@@ -105,6 +105,13 @@ enum Place<'a> {
     },
 }
 
+impl Place<'_> {
+    /// Whether this is the value of a key written as `? key`.
+    fn has_explicit_key(self) -> bool {
+        matches!(self, Place::Value { key, .. } if key.explicit_key)
+    }
+}
+
 struct Splicer<'a> {
     /// The documents written.
     roots: &'a [YamlNode],
@@ -2529,7 +2536,13 @@ impl Splicer<'_> {
 
         let text = match place {
             Place::Item { .. } => emit::emit_item(node, self.null_style, self.layout(), column),
-            _ => emit::emit_mapping_value(node, self.null_style, self.layout(), column),
+            _ => emit::emit_mapping_value(
+                node,
+                place.has_explicit_key(),
+                self.null_style,
+                self.layout(),
+                column,
+            ),
         };
         let Ok(text) = std::str::from_utf8(&text) else {
             return false;
@@ -2855,6 +2868,7 @@ impl Splicer<'_> {
         place: Place<'_>,
     ) -> Option<()> {
         let source = self.source;
+        let explicit_key = place.has_explicit_key();
         let (start, column) = match place {
             Place::Root => return None,
             Place::Value { key, column } => {
@@ -2905,7 +2919,13 @@ impl Splicer<'_> {
             // so the text has them on the line of the key, which is cut off.
             entry.set_properties_below_introducer(false);
             drop_blank_lines_above_value(&mut entry);
-            let text = emit::emit_mapping_value(&entry, self.null_style, self.layout(), column);
+            let text = emit::emit_mapping_value(
+                &entry,
+                explicit_key,
+                self.null_style,
+                self.layout(),
+                column,
+            );
             let key_line_end = text.iter().position(|&byte| byte == b'\n')?;
             let first_entry = old.range.start - blanks_before(source, old.range.start);
             return self.write_over_lines(&text[key_line_end + 1..], first_entry, old.range.end);
@@ -2920,6 +2940,7 @@ impl Splicer<'_> {
             entry.set_anchor(None);
             entry.set_tag(None);
             entry.set_head_comments(Vec::new());
+            entry.set_starts_below_introducer(false);
             drop_blank_lines_above_value(&mut entry);
             if entry.inline_before_value {
                 entry.set_inline_comment(None);
@@ -2948,13 +2969,20 @@ impl Splicer<'_> {
                 layout.step.unwrap_or(2)
             };
             let value_column = line_column.saturating_sub(step).max(column);
-            let mut text = emit::emit_mapping_value(&entry, self.null_style, layout, value_column);
+            let mut text = emit::emit_mapping_value(
+                &entry,
+                explicit_key,
+                self.null_style,
+                layout,
+                value_column,
+            );
             let mut header = text.iter().position(|&byte| byte != b' ')?;
 
             // An indentation indicator counts from the column of the key or
             // the dash, which the text has to keep to then.
             if value_column != column && has_indentation_indicator(&text[header..]) {
-                text = emit::emit_mapping_value(&entry, self.null_style, layout, column);
+                text =
+                    emit::emit_mapping_value(&entry, explicit_key, self.null_style, layout, column);
                 header = text.iter().position(|&byte| byte != b' ')?;
             }
             let text = &text[header..];
@@ -3005,7 +3033,13 @@ impl Splicer<'_> {
 
         let text = match place {
             Place::Item { .. } => emit::emit_item(&entry, self.null_style, self.layout(), column),
-            _ => emit::emit_mapping_value(&entry, self.null_style, self.layout(), column),
+            _ => emit::emit_mapping_value(
+                &entry,
+                explicit_key,
+                self.null_style,
+                self.layout(),
+                column,
+            ),
         };
 
         self.write_over_lines(&text, start, old.range.end)

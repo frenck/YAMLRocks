@@ -387,8 +387,13 @@ impl IncludeResolver {
             // value had where it was read from is not this file's.
             resolved.set_anchor(node.take_anchor());
 
-            // The blank lines between the key or dash and the directive are
-            // this file's too.
+            // So is the line the directive was written on: that of the key or
+            // dash, or one below it, with the blank lines in between. One with
+            // only its argument below (`a: !include`, then the name) is
+            // written on one line, where its tag is.
+            let below = node.properties_below_introducer();
+            resolved.set_starts_below_introducer(node.starts_below_introducer() && below);
+            resolved.set_properties_below_introducer(below);
             resolved.set_blank_below_introducer(node.blank_below_introducer());
             *node = resolved;
             return Ok(());

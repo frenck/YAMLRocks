@@ -112,6 +112,8 @@ struct NodeExtras {
     inline_spaces: u32,
     /// See [`YamlNode::properties_below_introducer`].
     properties_below_introducer: bool,
+    /// See [`YamlNode::starts_below_introducer`].
+    starts_below_introducer: bool,
     /// See [`YamlNode::blank_below_introducer`].
     blank_below_introducer: u32,
     /// The verbatim source of a scalar whose layout its value cannot rebuild.
@@ -466,8 +468,10 @@ impl YamlNode {
     /// Whether the node's anchor and tag were written below the line that
     /// introduces it, in front of the value (`key: # note`, then `!tag
     /// value`), not on that line (`key: !tag # note`). The emitter keeps them
-    /// there. Only meaningful next to
-    /// [`inline_before_value`](Self::inline_before_value).
+    /// there. Only meaningful for a node that itself goes on below that line.
+    ///
+    /// A value on a line of its own without an anchor or a tag has this set
+    /// too, so one it gets later goes in front of it.
     pub fn properties_below_introducer(&self) -> bool {
         self.extras
             .as_ref()
@@ -479,6 +483,39 @@ impl YamlNode {
     pub fn set_properties_below_introducer(&mut self, below: bool) {
         if let Some(extras) = self.extras_for(below) {
             extras.properties_below_introducer = below;
+        }
+    }
+
+    /// Whether the node was written on a line below its `key:` or bare `-`, not
+    /// on that line. The emitter keeps a scalar, a flow collection, an alias
+    /// or an include directive there. A block collection always starts below,
+    /// so it does not record it.
+    ///
+    /// Only an implicit key or a dash introduces a node this way: as a key,
+    /// inside a flow collection or behind the `:` of an explicit key it has no
+    /// effect.
+    pub fn starts_below_introducer(&self) -> bool {
+        self.extras
+            .as_ref()
+            .is_some_and(|extras| extras.starts_below_introducer)
+    }
+
+    /// Record whether the node starts below its introducer. See
+    /// [`starts_below_introducer`](Self::starts_below_introducer).
+    pub fn set_starts_below_introducer(&mut self, below: bool) {
+        if let Some(extras) = self.extras_for(below) {
+            extras.starts_below_introducer = below;
+        }
+    }
+
+    /// Start where the alias `alias` does, which this copy of its target takes
+    /// the place of: on the line of the introducer, or on one below it.
+    pub fn start_in_place_of(&mut self, alias: &YamlNode) {
+        let below = alias.starts_below_introducer();
+        self.set_starts_below_introducer(below);
+        self.set_properties_below_introducer(below);
+        if below {
+            self.set_blank_below_introducer(alias.blank_below_introducer());
         }
     }
 

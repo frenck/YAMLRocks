@@ -3121,6 +3121,17 @@ COMMENTED_DIRECTIVES = {
         "a:\n  # below\n  !env_var YAMLROCKS_DIRECTIVE_COMMENT\nb: 1\n",
         ("b",),
     ),
+    "directly below a bare key": ("a:\n  !include leaf.yaml\nb: 1\n", ("b",)),
+    "directly below a bare key with a comment behind": (
+        "a:\n\n  &x !include leaf.yaml  # note\nb: 1\n",
+        ("b",),
+    ),
+    "directly below a bare dash": ("-\n  !include leaf.yaml\n- 1\n", (1,)),
+    "directly below a nested bare dash": (
+        "- -\n    !include_dir_named d  # note\n- 1\n",
+        (1,),
+    ),
+    "secret directly below a bare key": ("a:\n  !secret pw  # note\nb: 1\n", ("b",)),
 }
 
 
@@ -3144,6 +3155,25 @@ def test_a_directive_keeps_its_own_comment_on_an_edit(tmp_path, monkeypatch, sha
     assert reemit.emit_both_ways(doc).decode() == edited
     assert _saved(doc) == ["root.yaml"]
     assert _read_files(tmp_path, files) == {**files, "root.yaml": edited}
+
+
+@pytest.mark.parametrize(
+    ("root", "value", "expected"),
+    [
+        ("a:\n  !include leaf.yaml\nb: 1\n", 7, b"a:\n  7\nb: 1\n"),
+        ("a:\n  &x !include leaf.yaml\nb: 1\n", 7, b"a:\n  &x 7\nb: 1\n"),
+        ("a:\n  !include leaf.yaml\nb: 1\n", {"n": 1}, b"a:\n  n: 1\nb: 1\n"),
+        ("a: !include\n  leaf.yaml\nb: 1\n", 7, b"a: 7\nb: 1\n"),
+    ],
+    ids=["scalar", "anchored", "mapping", "tag on the line of the key"],
+)
+def test_a_value_for_a_directive_takes_its_line(tmp_path, root, value, expected):
+    """A value that replaces a directive starts on the line that one was written on."""
+    _write_files(tmp_path, {"root.yaml": root, **COMMENTED_TARGETS})
+    doc = yamlrocks.load(tmp_path / "root.yaml", option=DIRECTIVE_COMMENT_OPTION)
+    doc["a"] = value
+
+    assert reemit.emit_both_ways(doc) == expected
 
 
 def test_a_root_directive_keeps_its_own_comment(tmp_path):

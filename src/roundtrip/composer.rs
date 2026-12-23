@@ -1341,7 +1341,8 @@ fn own_dash_above(
 
 /// Record the blank lines around the introducer of `node`, which starts on
 /// `line`: those above its entry, and those right below its `key:` or bare
-/// `-`. Returns the line of that introducer when the node starts below it.
+/// `-`. Returns the line of that introducer when the node starts below it,
+/// which is recorded on the node too, unless it is a block collection.
 ///
 /// The entry starts at the first comment above the node (its introducer's own
 /// comment, or a standalone one), at its introducer, or at the node's own
@@ -1375,6 +1376,14 @@ fn record_blank_lines(
     if let Some(introducer_line) = introducer_line {
         let blank_lines = blank_run_below(context.blank_lines, introducer_line, line);
         node.set_blank_below_introducer(blank_lines);
+
+        if !is_block_collection(node) {
+            node.set_starts_below_introducer(true);
+            // An anchor or a tag it gets later goes in front of it.
+            if node.anchor().is_none() && node.tag().is_none() {
+                node.set_properties_below_introducer(true);
+            }
+        }
     }
     introducer_line
 }
@@ -1432,23 +1441,11 @@ fn directly_below_bare_dash(comment: &Comment, input: &str) -> bool {
         .is_none_or(char::is_whitespace)
 }
 
-/// Whether the properties starting at `properties_start` stand on a line of
-/// their own, above the block collection or the empty value `node` they
-/// belong to (`key:`, then `&anchor`, then the entries).
-///
-/// Behind a `key:` or a `-` they start further in on its line, and a scalar or
-/// a flow collection has them in front of it on its own line: for those the
-/// comment walk decides, where the introducer has a comment.
-fn on_a_line_of_their_own(node: &YamlNode, properties_start: usize, input: &str) -> bool {
-    let below_content = match &node.kind {
-        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) => node.style == NodeStyle::Block,
-        YamlNodeKind::Null => true,
-        YamlNodeKind::Scalar(..) | YamlNodeKind::Alias(_) => false,
-    };
-    if !below_content {
-        return false;
-    }
-
+/// Whether the properties starting at `properties_start` are the first thing
+/// on their line: above a block collection or for an empty value (`key:`, then
+/// `&anchor`, then the entries), or in front of a value (`key:`, then `&anchor
+/// value`). Behind a `key:` or a `-` they start further in on its line.
+fn open_their_line(properties_start: usize, input: &str) -> bool {
     // Only the blanks in front of the properties are looked at, not the whole
     // line: a long line of anchored empty entries would cost its length each.
     let before = input[..properties_start].trim_end_matches([' ', '\t']);
@@ -2655,8 +2652,7 @@ impl<'input> Composer<'input> {
                 if tag.is_some() {
                     node.set_tagged_at(span);
                 }
-                node.set_properties_below_introducer(on_a_line_of_their_own(
-                    &node,
+                node.set_properties_below_introducer(open_their_line(
                     span.offset,
                     self.state.input,
                 ));

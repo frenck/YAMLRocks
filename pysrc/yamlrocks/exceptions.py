@@ -78,8 +78,8 @@ class YAMLRocksError(Exception):
     def __str__(self) -> str:
         return self.message + self._location()
 
-    # Rendered on demand rather than put in the message, because `load()` only
-    # fills in the root file's name once the core has raised.
+    # Rendered on demand rather than put in the message, because the core
+    # fills in the root file's name last, once the error is made.
     def _location(self) -> str:
         """The location as it follows the message, or nothing when unknown."""
         position = _position(self.line, self.column)

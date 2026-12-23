@@ -83,13 +83,29 @@ fn set_location(py: Python<'_>, err: &PyErr, file: Option<&Path>, span: Option<S
 /// read, by `file_id`, so the file named is the one the position is in: a
 /// caller passes them all, never the name of one file.
 ///
-/// The root document is left unnamed. A `load(path)` names it on the way out,
-/// and a string has no name.
+/// The root document is left unnamed. [`name_root_file`] names it on the way
+/// out, and a string has no name.
 fn locate(py: Python<'_>, err: PyErr, span: Span, files: &[PathBuf]) -> PyErr {
     let file = (span.file_id != ROOT_FILE_ID)
         .then(|| files.get(span.file_id as usize))
         .flatten();
     set_location(py, &err, file.map(PathBuf::as_path), Some(span));
+    err
+}
+
+/// Name `root`, the file a load read its text from, on an error that names no
+/// file: every other file is named where the error is made. Without a `root`,
+/// and for an error that is not one of YAMLRocks, `err` stays as it is.
+pub fn name_root_file(py: Python<'_>, err: PyErr, root: Option<&Path>) -> PyErr {
+    let Some(root) = root else {
+        return err;
+    };
+    let value = err.value(py);
+    let names_a_file = value.getattr("file").is_ok_and(|file| !file.is_none());
+    if err.is_instance_of::<YAMLRocksError>(py) && !names_a_file {
+        // As an `OsStr`, so a name that is not UTF-8 reaches Python unchanged.
+        let _ = value.setattr("file", root.as_os_str());
+    }
     err
 }
 

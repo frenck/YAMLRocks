@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import os
-from collections.abc import Callable, Generator
+from collections.abc import Callable
 from typing import Any, Protocol
 
 from yamlrocks._yamlrocks import (
@@ -465,21 +464,6 @@ def _given(**arguments: Any) -> list[str]:
     return [name for name, value in arguments.items() if value is not None]
 
 
-@contextlib.contextmanager
-def _origin(path: str | None) -> Generator[None]:
-    """Tag any raised ``YAMLRocksError`` with the source file when it has none.
-
-    The Rust core only sees bytes, so it cannot know the path a file was read
-    from; the file-oriented entry points fill in ``.file`` here on the way out.
-    """
-    try:
-        yield
-    except YAMLRocksError as exc:
-        if path is not None and getattr(exc, "file", None) is None:
-            exc.file = path
-        raise
-
-
 def load(
     source: Any,
     /,
@@ -523,21 +507,21 @@ def load(
     )
 
     data = _read_source(source)
-    with _origin(origin):
-        result = loads(
-            data,
-            option=option,
-            include_dir=include_dir,
-            schema=schema,
-            schema_resolver=schema_resolver,
-            tag_handler=tag_handler,
-            tags=tags,
-            # Tell the core the real source path so annotated/round-trip nodes
-            # from the top-level file report it (not a synthetic placeholder).
-            root_path=origin,
-            on_missing_secret=on_missing_secret,
-            on_missing_env_var=on_missing_env_var,
-        )
+    result = loads(
+        data,
+        option=option,
+        include_dir=include_dir,
+        schema=schema,
+        schema_resolver=schema_resolver,
+        tag_handler=tag_handler,
+        tags=tags,
+        # Tell the core the real source path, so an error in the top-level file
+        # and its annotated/round-trip nodes report it (not a synthetic
+        # placeholder).
+        root_path=origin,
+        on_missing_secret=on_missing_secret,
+        on_missing_env_var=on_missing_env_var,
+    )
     # Remember where a round-trip YAMLRocksDocument came from, so ``doc.save()`` (and
     # ``dump(doc)`` with no target) can write back to the same file(s).
     if isinstance(result, YAMLRocksDocument) and not hasattr(source, "read"):
@@ -564,14 +548,13 @@ def load_all(
 
     data = _read_source(source)
     origin = None if hasattr(source, "read") else os.fspath(source)
-    with _origin(origin):
-        return _loads_all_from(
-            data,
-            None if origin is None else os.fsdecode(origin),
-            option=option,
-            tag_handler=tag_handler,
-            tags=tags,
-        )
+    return _loads_all_from(
+        data,
+        None if origin is None else os.fsdecode(origin),
+        option=option,
+        tag_handler=tag_handler,
+        tags=tags,
+    )
 
 
 def upgrade(

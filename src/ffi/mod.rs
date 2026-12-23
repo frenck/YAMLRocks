@@ -327,7 +327,8 @@ pub fn loads(
     tags: Option<Py<PyAny>>,
     // The on-disk path the content was read from, when known (`load(path)`
     // passes it). Root nodes report it as their source file in annotated and
-    // round-trip modes; `None` for genuinely in-memory input.
+    // round-trip modes, and so does an error; `None` for genuinely in-memory
+    // input.
     root_path: Option<PathBuf>,
     // Called once per undefined `!secret` as `on_missing_secret(name, file, line)`
     // instead of raising, so the caller can gather every miss in one pass. The
@@ -337,10 +338,6 @@ pub fn loads(
     // `on_missing_env_var(name, file, line)` instead of raising.
     on_missing_env_var: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    // `schema` is reserved for JSON Schema validation (see `validate_schema`,
-    // applied below when provided). It is either a schema `dict` or the string
-    // `"auto"`, in which case the in-file `# yaml-language-server: $schema=...`
-    // directive is detected and resolved via `schema_resolver`.
     // The flag and argument rules run before the input is read, so a rejected
     // option never costs a parse (or a file read).
     let given = LoadArguments::default()
@@ -356,6 +353,46 @@ pub fn loads(
             on_missing_env_var.is_some(),
         );
     let options = LoadOptions::from_option(option, given, Entry::Loads)?;
+
+    // A rejected option is about the call, not about the file, so only what
+    // comes after names it.
+    let root = root_path.clone();
+    load_document(
+        py,
+        data,
+        &options,
+        include_dir,
+        schema,
+        schema_resolver,
+        tag_handler,
+        tags,
+        root_path,
+        on_missing_secret,
+        on_missing_env_var,
+    )
+    .map_err(|error| errors::name_root_file(py, error, root.as_deref()))
+}
+
+/// The one document of `data`, for [`loads`], which documents the arguments and
+/// checked the `options`.
+#[allow(clippy::too_many_arguments)]
+fn load_document(
+    py: Python<'_>,
+    data: &Bound<'_, PyAny>,
+    options: &LoadOptions,
+    include_dir: Option<PathBuf>,
+    schema: Option<Py<PyAny>>,
+    schema_resolver: Option<Py<PyAny>>,
+    tag_handler: Option<Py<PyAny>>,
+    tags: Option<Py<PyAny>>,
+    root_path: Option<PathBuf>,
+    on_missing_secret: Option<Py<PyAny>>,
+    on_missing_env_var: Option<Py<PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    // `schema` is reserved for JSON Schema validation (see `validate_schema`,
+    // applied below when provided). It is either a schema `dict` or the string
+    // `"auto"`, in which case the in-file `# yaml-language-server: $schema=...`
+    // directive is detected and resolved via `schema_resolver`.
     let input = extract_input(data)?;
     let schema = resolve_schema_arg(py, &input, schema.as_ref(), schema_resolver.as_ref())?;
     // Checked here, once for every path below, so a malformed schema raises
@@ -383,7 +420,7 @@ pub fn loads(
     };
 
     if options.round_trip {
-        return loads_roundtrip(py, &input, &options, source, schema.as_ref());
+        return loads_roundtrip(py, &input, options, source, schema.as_ref());
     }
 
     // Annotated mode and any application-tag resolution need source spans, so
@@ -395,7 +432,7 @@ pub fn loads(
             handler,
             passthrough: options.passthrough_tags,
         };
-        return loads_via_ast(py, &input, &options, tag_policy, source, schema.as_ref());
+        return loads_via_ast(py, &input, options, tag_policy, source, schema.as_ref());
     }
 
     let handler = tag_handler.as_ref().map(|h| h.bind(py));
@@ -467,8 +504,8 @@ pub fn loads_all(
 }
 
 /// Private hook for `load_all`: `loads_all(data)` for the content of the file
-/// at `path`, which a logged warning then names. An error gets the name from
-/// `load_all` itself. Not part of the public API.
+/// at `path`, which an error or a logged warning then names. Not part of the
+/// public API.
 #[pyfunction]
 #[pyo3(name = "_loads_all_from", signature = (data, path, /, *, option=None, tag_handler=None, tags=None))]
 pub fn loads_all_from(
@@ -480,6 +517,7 @@ pub fn loads_all_from(
     tags: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     load_documents(py, data, path.as_deref(), option, tag_handler, tags)
+        .map_err(|error| errors::name_root_file(py, error, path.as_deref()))
 }
 
 /// Every document of `data`, for `loads_all`. `path` is the file it was read

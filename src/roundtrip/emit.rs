@@ -1548,15 +1548,15 @@ impl RoundTripEmitter {
                         && !header_comment_written
                         && self.raw_replay_fits(raw, value, *style)
                     {
-                        self.buf.extend_from_slice(raw.as_bytes());
                         // Only a block scalar's source ends in its own line
                         // break; a flow scalar's always stops at its last
                         // character, and the line break after it is the
                         // emitter's to write.
                         let block = matches!(style, ScalarStyle::Literal | ScalarStyle::Folded);
                         if block {
-                            // The comment behind its header is in that source.
-                            self.inline_comment_written = Some(node.comments().identity());
+                            self.replay_block_scalar(node, raw);
+                        } else {
+                            self.buf.extend_from_slice(raw.as_bytes());
                         }
                         if block && block_header_keeps(raw) {
                             self.keep_chomped_end = Some(self.buf.len());
@@ -1598,6 +1598,26 @@ impl RoundTripEmitter {
                 self.emit_flow_mapping(pairs, node.comments().foot, indent);
             }
         }
+    }
+
+    /// Write the block scalar `node` as its source `raw`, with its inline
+    /// comment behind its header.
+    ///
+    /// The source holds the comment its header had. A scalar that took the
+    /// comment of its introducer has none there (`key: # note` above `|`), and
+    /// that one is written on the introducer's line. Where it has no such
+    /// line, as a key (`? |`), the comment goes behind the header instead.
+    fn replay_block_scalar(&mut self, node: &YamlNode, raw: &str) {
+        let header_end = raw.find(['\n', '\r']).unwrap_or(raw.len());
+        let (header, body) = raw.split_at(header_end);
+
+        self.buf.extend_from_slice(header.as_bytes());
+        if header.contains('#') {
+            self.inline_comment_written = Some(node.comments().identity());
+        } else {
+            self.emit_inline_comment(node.comments());
+        }
+        self.buf.extend_from_slice(body.as_bytes());
     }
 
     /// Whether a scalar's verbatim source can be replayed at the current output

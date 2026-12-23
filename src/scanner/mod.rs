@@ -1157,7 +1157,7 @@ impl<'input> Scanner<'input> {
         while !self.reader.is_eof() && !is_break(self.reader.peek()) {
             self.reader.advance();
         }
-        let text = self.reader.slice(start, self.reader.offset()).to_owned();
+        let text = fallible::copy_text(self.reader.slice(start, self.reader.offset()))?;
         self.simple_key_allowed = false;
         self.tokens
             .push_back(Token::new(TokenKind::Directive(text), span));
@@ -1501,7 +1501,7 @@ impl<'input> Scanner<'input> {
         if self.reader.offset() == start {
             return Err(ScanError::new("expected anchor name", span));
         }
-        let name = self.reader.slice(start, self.reader.offset()).to_owned();
+        let name = fallible::copy_text(self.reader.slice(start, self.reader.offset()))?;
         self.simple_key_allowed = false;
         if self.flow_level == 0 {
             self.property_line = span.line;
@@ -1525,7 +1525,7 @@ impl<'input> Scanner<'input> {
         if self.reader.offset() == start {
             return Err(ScanError::new("expected alias name", span));
         }
-        let name = self.reader.slice(start, self.reader.offset()).to_owned();
+        let name = fallible::copy_text(self.reader.slice(start, self.reader.offset()))?;
         self.simple_key_allowed = false;
         // An alias is a complete node; a following node needs a separator.
         if self.flow_level > 0 {
@@ -1583,10 +1583,7 @@ impl<'input> Scanner<'input> {
                     span,
                 ));
             }
-            let tag = self
-                .reader
-                .slice(inner_start, self.reader.offset())
-                .to_owned();
+            let tag = fallible::copy_text(self.reader.slice(inner_start, self.reader.offset()))?;
             self.reader.advance(); // skip '>'
             if tag.is_empty() {
                 return Err(ScanError::new("a verbatim tag must not be empty", span));

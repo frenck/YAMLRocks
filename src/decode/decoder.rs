@@ -30,7 +30,7 @@ use crate::parser::{
     expand_tag, node_start, Event, EventKind, NodeProperties, ParseOptions, Parser, TagHandles,
 };
 use crate::resolver::Schema;
-use crate::scanner::{ScalarStyle, Span};
+use crate::scanner::{ScalarStyle, ScanErrorKind, Span};
 use crate::version::declared_version;
 
 use super::key_signature::{KeySigning, MappingBuilder, Node, SequenceBuilder};
@@ -231,6 +231,10 @@ impl<'input, 'tags> Decoder<'input, 'tags> {
         let Some(scan_error) = self.parser.later_scan_error() else {
             return error;
         };
+        // That too says nothing about the input, so no other error wins over it.
+        if scan_error.kind == ScanErrorKind::OutOfMemory {
+            return scan_error.into();
+        }
 
         if self.rules.single_document {
             if let Some(error) = extra_document_check(input, self.options_schema) {

@@ -941,13 +941,22 @@ impl RoundTripEmitter {
     /// Not right after a keep-chomped block scalar (`|+`): there they would be
     /// read back as its trailing empty lines. In the source such lines belong
     /// to the scalar; a node can still record some when its own line is not
-    /// where its entry starts (`- !t`, the blank lines, then its content).
+    /// where its entry starts (`? !t`, the blank lines, then the key).
     fn emit_blank_before(&mut self, comments: CommentsView<'_>) {
         if self.follows_keep_chomped_scalar() {
             return;
         }
 
         for _ in 0..comments.blank_before {
+            self.buf.push(b'\n');
+        }
+    }
+
+    /// End the line of the `key:` or `-` that introduces `node`, which goes
+    /// on below it, with the blank lines the author left there.
+    fn end_introducer_line(&mut self, node: &YamlNode) {
+        self.buf.push(b'\n');
+        for _ in 0..node.blank_below_introducer() {
             self.buf.push(b'\n');
         }
     }
@@ -1019,7 +1028,7 @@ impl RoundTripEmitter {
         if empty {
             self.emit_inline_comment(val.comments());
         }
-        self.buf.push(b'\n');
+        self.end_introducer_line(val);
         for comment in val.comments().head_below_key() {
             self.emit_comment_line(comment, child);
         }
@@ -1179,7 +1188,7 @@ impl RoundTripEmitter {
                 };
                 self.emit_properties_on_introducer(val);
                 self.emit_inline_comment(val.comments());
-                self.buf.push(b'\n');
+                self.end_introducer_line(val);
                 self.emit_head(val.comments(), child);
                 self.emit_properties_below_introducer(val, child);
                 self.emit_block_mapping(m, child);
@@ -1190,7 +1199,7 @@ impl RoundTripEmitter {
             YamlNodeKind::Sequence(s) if val.style == NodeStyle::Block && !s.is_empty() => {
                 self.emit_properties_on_introducer(val);
                 self.emit_inline_comment(val.comments());
-                self.buf.push(b'\n');
+                self.end_introducer_line(val);
                 // Preserve the source's block-sequence indentation. YAML allows a
                 // sequence under a key to sit at the key's own column (the
                 // "compact" style, ubiquitous in Home Assistant configs) or
@@ -1279,7 +1288,7 @@ impl RoundTripEmitter {
             if comment_on_introducer {
                 self.emit_inline_comment(comments);
             }
-            self.buf.push(b'\n');
+            self.end_introducer_line(node);
             for comment in comments.head_below_introducer() {
                 self.emit_comment_line(comment, indent);
             }
@@ -1313,7 +1322,7 @@ impl RoundTripEmitter {
         if comment_on_introducer {
             self.emit_inline_comment(val.comments());
         }
-        self.buf.push(b'\n');
+        self.end_introducer_line(val);
         // Only the comments written below the introducer: a sequence item's own
         // caller has already emitted the ones above its `-`, and a mapping value
         // has none there (they belong to the key, which was walked first).
@@ -1338,7 +1347,9 @@ impl RoundTripEmitter {
     fn emit_empty_entry(&mut self, node: &YamlNode, indent: usize) {
         self.emit_properties_on_introducer(node);
         self.emit_inline_comment(node.comments());
-        self.buf.push(b'\n');
+        self.end_introducer_line(node);
+        let below_introducer = self.buf.len();
+
         // Those below a bare dash went above it, see `emit_head_above_dash`.
         if node.inline_before_value {
             for comment in node.comments().head_below_introducer() {
@@ -1350,6 +1361,13 @@ impl RoundTripEmitter {
             self.emit_comment_line(comment, indent);
         }
         self.emit_properties_below_introducer(node, indent);
+
+        // With nothing written below them, the blank lines would be the next
+        // entry's.
+        if self.buf.len() == below_introducer {
+            self.buf
+                .truncate(below_introducer - node.blank_below_introducer() as usize);
+        }
     }
 
     /// Ensure the buffer ends with exactly one newline (block scalars emit
@@ -1489,20 +1507,22 @@ impl RoundTripEmitter {
                     // the compact inline form below.
                     self.emit_properties_on_introducer(item);
                     self.emit_inline_comment(item.comments());
-                    self.buf.push(b'\n');
+                    self.end_introducer_line(item);
                     self.emit_head_below_dash(item, indent + self.step());
                     self.emit_properties_below_introducer(item, indent + self.step());
                     self.emit_block_mapping(m, indent + self.step());
                 } else if item.comments().inline.is_some()
                     || item.comments().opens_below_introducer()
+                    || item.blank_below_introducer() > 0
                 {
                     // A comment closing the dash line (`- # note`) keeps the
                     // first key off it, so the mapping opens on the next line at
                     // the item indent instead of sharing the dash. The placement
                     // flag holds this open after the comment itself is cleared,
-                    // so the head comments below the dash keep their home.
+                    // so the head comments below the dash keep their home. Blank
+                    // lines below a bare dash hold it open as well.
                     self.emit_inline_comment(item.comments());
-                    self.buf.push(b'\n');
+                    self.end_introducer_line(item);
                     self.emit_head_below_dash(item, child);
                     self.emit_block_mapping(m, child);
                 } else if !m[0].0.comments().head.is_empty()
@@ -1532,7 +1552,7 @@ impl RoundTripEmitter {
                     // fast path's fixed offset), unlike a mapping item above.
                     self.emit_properties_on_introducer(item);
                     self.emit_inline_comment(item.comments());
-                    self.buf.push(b'\n');
+                    self.end_introducer_line(item);
                     self.emit_head_below_dash(item, child);
                     self.emit_properties_below_introducer(item, child);
                     self.emit_block_sequence(s, child);
@@ -1545,7 +1565,7 @@ impl RoundTripEmitter {
                     // As for a mapping item, a comment closing the dash line
                     // stays there and the nested items open below it.
                     self.emit_inline_comment(item.comments());
-                    self.buf.push(b'\n');
+                    self.end_introducer_line(item);
                     self.emit_head_below_dash(item, child);
                     self.emit_block_sequence(s, child);
                 }

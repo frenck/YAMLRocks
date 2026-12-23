@@ -112,6 +112,8 @@ struct NodeExtras {
     inline_spaces: u32,
     /// See [`YamlNode::properties_below_introducer`].
     properties_below_introducer: bool,
+    /// See [`YamlNode::blank_below_introducer`].
+    blank_below_introducer: u32,
     /// The verbatim source of a scalar whose layout its value cannot rebuild.
     raw: Option<Box<str>>,
     /// Comments on their own line(s) that end this node. See
@@ -477,6 +479,28 @@ impl YamlNode {
     pub fn set_properties_below_introducer(&mut self, below: bool) {
         if let Some(extras) = self.extras_for(below) {
             extras.properties_below_introducer = below;
+        }
+    }
+
+    /// Number of blank source lines directly below the line that introduces
+    /// this node (its key's `:`, or its bare `-`), above whatever is written
+    /// there: a comment line, its anchor and tag, or the value itself. `0` for
+    /// a node that starts on that line. The blank lines above the entry are
+    /// [`blank_before`](Self::blank_before).
+    ///
+    /// For a value an include directive resolved to, these are the ones above
+    /// the directive.
+    pub fn blank_below_introducer(&self) -> u32 {
+        self.extras
+            .as_ref()
+            .map_or(0, |extras| extras.blank_below_introducer)
+    }
+
+    /// Record the blank lines below the introducer. See
+    /// [`blank_below_introducer`](Self::blank_below_introducer).
+    pub fn set_blank_below_introducer(&mut self, blank_lines: u32) {
+        if let Some(extras) = self.extras_for(blank_lines != 0) {
+            extras.blank_below_introducer = blank_lines;
         }
     }
 

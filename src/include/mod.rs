@@ -386,6 +386,10 @@ impl IncludeResolver {
             // directive: `*a` there means that value. Whatever anchor the
             // value had where it was read from is not this file's.
             resolved.set_anchor(node.take_anchor());
+
+            // The blank lines between the key or dash and the directive are
+            // this file's too.
+            resolved.set_blank_below_introducer(node.blank_below_introducer());
             *node = resolved;
             return Ok(());
         }

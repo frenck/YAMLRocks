@@ -13,6 +13,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use crate::key_text::Reading;
 use crate::limits::MAX_ALIAS_NODES;
@@ -1165,6 +1166,9 @@ impl<'a> AnchorIndex<'a> {
 pub struct AnchorMap<'a> {
     /// The document roots the anchors are looked up in.
     roots: &'a [YamlNode],
+    /// The paths of the files the roots were read from, by `file_id`, to name
+    /// the one an error of this read is in.
+    files: &'a [PathBuf],
     /// The index of `roots`, built on first use.
     indexed: OnceCell<AnchorIndex<'a>>,
     /// The definitions a conversion is inside of right now. A definition
@@ -1225,6 +1229,16 @@ impl<'a> AnchorMap<'a> {
     /// A map with no anchors, for converting a node outside any document.
     pub fn empty() -> Self {
         Self::default()
+    }
+
+    /// This map, for nodes read from `files`, the paths by `file_id`.
+    pub(crate) fn with_files(self, files: &'a [PathBuf]) -> Self {
+        Self { files, ..self }
+    }
+
+    /// The paths of the files the nodes were read from, by `file_id`.
+    pub(crate) fn files(&self) -> &'a [PathBuf] {
+        self.files
     }
 
     /// The index, built the first time it is needed.

@@ -6,14 +6,12 @@
 //! as Home Assistant and ESPHome, not specific to any one of them; the behavior
 //! matches home-assistant-libs/annotatedyaml, the de facto reference.
 
-use std::path::PathBuf;
-
 use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
 use crate::scanner::ScalarStyle;
 
 use super::{
     directive_comments, directive_tag, scalar_text, target_style, IncludeError, IncludeErrorKind,
-    IncludeResolver,
+    IncludeResolver, Inclusion,
 };
 
 impl IncludeResolver {
@@ -23,7 +21,7 @@ impl IncludeResolver {
     pub(super) fn resolve_env_var(
         &mut self,
         node: &YamlNode,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<YamlNode, IncludeError> {
         let text = scalar_text(node).unwrap_or_default();
         let args: Vec<&str> = text.split_whitespace().collect();
@@ -45,13 +43,13 @@ impl IncludeResolver {
                     return Ok(YamlNode::new(YamlNodeKind::Null, node.span));
                 }
                 Err(_) => {
-                    return Err(IncludeError {
-                        kind: IncludeErrorKind::EnvVarUndefined,
-                        message: format!("environment variable {name} is not defined"),
-                        path: self.resolve_path_from_span(node.span),
-                        include_stack: stack.to_vec(),
-                        span: Some(node.span),
-                    })
+                    let message = format!("environment variable {name} is not defined");
+                    return Err(self.error_at(
+                        IncludeErrorKind::EnvVarUndefined,
+                        message,
+                        node.span,
+                        stack,
+                    ));
                 }
             }
         } else {

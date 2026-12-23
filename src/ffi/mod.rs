@@ -425,7 +425,7 @@ pub fn loads(
                 handled_tags,
             )
         })
-        .map_err(|e| errors::decode_error(py, &e, None))?;
+        .map_err(|e| errors::decode_error(py, &e, &[]))?;
     for warning in &warnings {
         errors::log_warning(py, warning);
     }
@@ -486,12 +486,12 @@ pub fn loads_all(
     if options.round_trip {
         let parse_options = ParseOptions::for_schema(options_schema);
         let documents = composer::compose_all_with_source(&input, parse_options)
-            .map_err(|e| errors::parse_error(py, &e, None))?;
+            .map_err(|e| errors::parse_error(py, &e, &[]))?;
         let list = PyList::empty(py);
         for (node, source, source_start) in documents {
             let document_schema = node.document_schema(options_schema);
             let mut nodes = vec![node];
-            prepare_roundtrip_nodes(py, &mut nodes, &options)?;
+            prepare_roundtrip_nodes(py, &mut nodes, &options, &[])?;
             if options.upgrade && parse_options.lenient_flow_indent {
                 crate::roundtrip::upgrade::mark_lenient_only_files_modified(
                     &mut nodes,
@@ -527,7 +527,7 @@ pub fn loads_all(
         };
         let nodes =
             composer::compose_all_data(&input, ParseOptions::for_schema(options_schema), rules)
-                .map_err(|e| errors::decode_error(py, &e, None))?;
+                .map_err(|e| errors::decode_error(py, &e, &[]))?;
         let registry_lookup = tag_policy.registry_lookup();
         let handled = tag_policy.handled_tags(registry_lookup.as_ref());
         match options.duplicate_keys {
@@ -537,7 +537,7 @@ pub fn loads_all(
                 options.resolve_timestamps,
                 handled,
             )
-            .map_err(|e| errors::duplicate_key_error(py, &e, None))?,
+            .map_err(|e| errors::duplicate_key_error(py, &e, &[]))?,
             DuplicateKeys::Warn => {
                 for warning in composer::collect_duplicate_keys(
                     &nodes,
@@ -592,7 +592,7 @@ pub fn loads_all(
                 handled_tags,
             )
         })
-        .map_err(|e| errors::decode_error(py, &e, None))?;
+        .map_err(|e| errors::decode_error(py, &e, &[]))?;
     for warning in &warnings {
         errors::log_warning(py, warning);
     }
@@ -1127,7 +1127,7 @@ fn validate_schema(
     handled: decode::HandledTags<'_>,
 ) -> PyResult<()> {
     let nodes = composer::compose_with(input, ParseOptions::for_schema(options.schema))
-        .map_err(|e| errors::parse_error(py, &e, None))?;
+        .map_err(|e| errors::parse_error(py, &e, &[]))?;
     validate_schema_root(
         py,
         first_document(&nodes),
@@ -1185,30 +1185,9 @@ fn validate_schema_node(
     files: &[PathBuf],
 ) -> PyResult<()> {
     let validated = crate::schema::validate(root, schema, reading, handled);
-    // An alias bomb can sit in an included file, and is then reported in it.
-    // The root document is left unnamed: a `load(path)` names it on the way
-    // out, and a string has no name.
-    let schema_errors = validated.map_err(|e| {
-        let file = (e.span.file_id != crate::include::ROOT_FILE_ID)
-            .then(|| files.get(e.span.file_id as usize))
-            .flatten()
-            .map(|path| path.to_string_lossy());
-        errors::decode_error(py, &e, file.as_deref())
-    })?;
+    let schema_errors = validated.map_err(|e| errors::decode_error(py, &e, files))?;
     if let Some(e) = schema_errors.first() {
-        return Err(errors::schema_error(
-            py,
-            format!(
-                "schema validation failed: {} at {} (line {}, column {})",
-                e.message,
-                e.path,
-                e.span.line + 1,
-                e.span.column + 1,
-            ),
-            &e.path,
-            e.span.line,
-            e.span.column,
-        ));
+        return Err(errors::schema_error(py, e, files));
     }
     Ok(())
 }
@@ -1248,10 +1227,14 @@ fn bind_registry<'py>(
 /// `nodes` with a `%YAML` directive of its own is checked and upgraded under
 /// the schema that directive picks instead, so a document already declared
 /// `%YAML 1.2` is never read as 1.1.
+///
+/// `files` are the paths of the files the load read, by `file_id`, to name the
+/// one an error is in.
 fn prepare_roundtrip_nodes(
     py: Python<'_>,
     nodes: &mut [YamlNode],
     options: &LoadOptions,
+    files: &[PathBuf],
 ) -> PyResult<()> {
     let options_schema = options.schema;
     if options.yaml_11_warn {
@@ -1267,7 +1250,7 @@ fn prepare_roundtrip_nodes(
     match options.duplicate_keys {
         DuplicateKeys::Error => {
             composer::check_duplicate_keys(nodes, options_schema, resolve_timestamps, handled)
-                .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
+                .map_err(|e| errors::duplicate_key_error(py, &e, files))?;
         }
         DuplicateKeys::Warn => {
             for warning in
@@ -1346,7 +1329,7 @@ fn loads_roundtrip(
         (nodes, file_map, file_sources, include_base)
     } else {
         let nodes = composer::compose_with(input, parse_options)
-            .map_err(|e| errors::parse_error(py, &e, None))?;
+            .map_err(|e| errors::parse_error(py, &e, &[]))?;
         (nodes, Vec::new(), Vec::new(), None)
     };
 
@@ -1367,7 +1350,7 @@ fn loads_roundtrip(
     // once more costs next to nothing, and a stream with a root never pays.
     let rootless = if nodes.is_empty() {
         composer::compose_stream_with(input, parse_options)
-            .map_err(|e| errors::parse_error(py, &e, None))?
+            .map_err(|e| errors::parse_error(py, &e, &[]))?
     } else {
         composer::ComposedStream::default()
     };
@@ -1376,7 +1359,7 @@ fn loads_roundtrip(
     // comment-only input: the fast and annotated paths drop to `None` because
     // there is no value, but round-trip must keep the source and comments so it
     // can re-emit them byte-for-byte.
-    prepare_roundtrip_nodes(py, &mut nodes, options)?;
+    prepare_roundtrip_nodes(py, &mut nodes, options, &file_map)?;
     // Upgrading promises output the strict reader loads; under compat, rewrite
     // any file (root or include) whose layout only the lenient reader accepts.
     if upgrade && parse_options.lenient_flow_indent {
@@ -1478,7 +1461,7 @@ fn loads_via_ast(
         });
         if let Err(error) = checked {
             if error.kind == decode::DecodeErrorKind::ExtraDocument {
-                return Err(errors::decode_error(py, &error, None));
+                return Err(errors::decode_error(py, &error, &[]));
             }
         }
     }
@@ -1498,7 +1481,7 @@ fn loads_via_ast(
             // the decoder's, reported like `loads` reports it (no `.file`).
             Some(rules) => {
                 let roots = composer::compose_data(input, parse_options, rules)
-                    .map_err(|e| errors::decode_error(py, &e, None))?;
+                    .map_err(|e| errors::decode_error(py, &e, &[]))?;
                 resolver.load_composed(input, root_path, roots)
             }
             None => resolver.load_str(input, root_path),
@@ -1514,9 +1497,9 @@ fn loads_via_ast(
     } else {
         let nodes = match data_rules {
             Some(rules) => composer::compose_data(input, parse_options, rules)
-                .map_err(|e| errors::decode_error(py, &e, None))?,
+                .map_err(|e| errors::decode_error(py, &e, &[]))?,
             None => composer::compose_with(input, parse_options)
-                .map_err(|e| errors::parse_error(py, &e, None))?,
+                .map_err(|e| errors::parse_error(py, &e, &[]))?,
         };
         // Register the root document's path (from `load(path)`, passed as
         // `root_path`) so annotated nodes report `__file__` even without
@@ -1536,7 +1519,7 @@ fn loads_via_ast(
     // document, with `.file` set to that file, and only after any resolution
     // error. Index 0 is the root, already checked; skip it.
     if data_rules.is_some() {
-        for (path, source) in file_map.iter().zip(&file_sources).skip(1) {
+        for (file_id, source) in file_sources.iter().enumerate().skip(1) {
             if let Some(content) = source {
                 let (documents, _) = decode::decode_collecting(
                     content,
@@ -1548,7 +1531,11 @@ fn loads_via_ast(
                     decode::WarnOptions::default(),
                     decode::HandledTags::None,
                 )
-                .map_err(|e| errors::decode_error(py, &e, Some(&path.to_string_lossy())))?;
+                .map_err(|mut e| {
+                    // The decoder reads one text and knows no other.
+                    e.span.file_id = file_id as u32;
+                    errors::decode_error(py, &e, &file_map)
+                })?;
                 // Only the check matters. The decoded documents nest as deep
                 // as the file does, so free them without recursing.
                 documents
@@ -1566,7 +1553,7 @@ fn loads_via_ast(
     match options.duplicate_keys {
         DuplicateKeys::Error => {
             composer::check_duplicate_keys(&nodes, options_schema, resolve_timestamps, handled)
-                .map_err(|e| errors::duplicate_key_error(py, &e, None))?;
+                .map_err(|e| errors::duplicate_key_error(py, &e, &file_map))?;
         }
         DuplicateKeys::Warn => {
             for warning in composer::collect_duplicate_keys(
@@ -1604,7 +1591,7 @@ fn loads_via_ast(
         schema: root.document_schema(options_schema),
         resolve_timestamps,
     };
-    let anchors = crate::roundtrip::anchors::build_anchor_map(&nodes);
+    let anchors = crate::roundtrip::anchors::build_anchor_map(&nodes).with_files(&file_map);
     if annotated {
         annotate_node(
             py,

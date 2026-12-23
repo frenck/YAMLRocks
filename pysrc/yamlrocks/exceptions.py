@@ -48,7 +48,12 @@ class YAMLRocksError(Exception):
 
     Carries the human-readable ``message`` and, when known, the source location
     the error points at: ``file`` (path or ``None`` for in-memory input),
-    ``line`` and ``column`` (1-based, or ``None`` when not applicable).
+    ``line`` and ``column`` (1-based, or ``None`` when not applicable). A line
+    is always one of ``file``, never of another file.
+
+    ``message`` is the text alone. ``str()`` adds the location to it: ``in
+    "<file>", line N, column M`` as PyYAML writes it, or ``at line N, column M``
+    when no file is known.
     """
 
     message: str
@@ -70,6 +75,26 @@ class YAMLRocksError(Exception):
         self.line = line
         self.column = column
 
+    def __str__(self) -> str:
+        return self.message + self._location()
+
+    # Rendered on demand rather than put in the message, because `load()` only
+    # fills in the root file's name once the core has raised.
+    def _location(self) -> str:
+        """The location as it follows the message, or nothing when unknown."""
+        position = _position(self.line, self.column)
+        if self.file is None:
+            return f" at {position}" if position else ""
+
+        return f' in "{self.file}"' + (f", {position}" if position else "")
+
+
+def _position(line: int | None, column: int | None) -> str:
+    """Render a line and column the way both forms of the location do."""
+    if line is None:
+        return ""
+    return f"line {line}" if column is None else f"line {line}, column {column}"
+
 
 # -- Reading YAML ------------------------------------------------------------
 
@@ -78,7 +103,45 @@ class YAMLRocksDecodeError(YAMLRocksError, ValueError):
     """Raised when YAML cannot be read: parsed, resolved, or validated.
 
     Also a :class:`ValueError`, so ``except ValueError`` keeps catching it.
+
+    ``include_stack`` holds the include directives that lead to ``file``, as
+    ``(file, line)`` pairs, outermost first. Each pair is where a directive is
+    written, so the file is ``None`` for one in in-memory input. It is filled
+    in for an error found while includes, secrets and environment variables
+    resolve, and empty for any other, also when ``file`` is an included one.
+
+    An error about ``file`` as a whole (it is missing, or includes itself) has
+    no ``line``. The place to fix is then the last pair of ``include_stack``.
     """
+
+    include_stack: list[tuple[str | None, int]]
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        file: str | None = None,
+        line: int | None = None,
+        column: int | None = None,
+        include_stack: list[tuple[str | None, int]] | None = None,
+    ) -> None:
+        super().__init__(message, file=file, line=line, column=column)
+        self.include_stack = include_stack if include_stack is not None else []
+
+    def _location(self) -> str:
+        """The location, followed by the include directives that lead to it."""
+        directives = [
+            f"\n  included from {_position(line, None)}"
+            if file is None
+            else f'\n  included from "{file}", {_position(line, None)}'
+            for file, line in reversed(self.include_stack)
+        ]
+
+        # The message names a target that is wrong as a whole. The directive
+        # that asks for it is the place to look, not the target.
+        is_about_target = self.line is None and bool(directives)
+        location = "" if is_about_target else super()._location()
+        return location + "".join(directives)
 
 
 class YAMLRocksParseError(YAMLRocksDecodeError):
@@ -117,36 +180,38 @@ class YAMLRocksSchemaError(YAMLRocksDecodeError):
         file: str | None = None,
         line: int | None = None,
         column: int | None = None,
+        include_stack: list[tuple[str | None, int]] | None = None,
         schema_path: str | None = None,
     ) -> None:
-        super().__init__(message, file=file, line=line, column=column)
+        super().__init__(
+            message, file=file, line=line, column=column, include_stack=include_stack
+        )
         self.schema_path = schema_path
+
+    def _location(self) -> str:
+        """The location, set apart from the path that ends the message."""
+        position = _position(self.line, self.column)
+        if self.file is None and position:
+            return f" ({position})"
+        return super()._location()
 
 
 class YAMLRocksIncludeError(YAMLRocksDecodeError):
     """Base for failures resolving the ``!include`` family.
 
-    ``include_stack`` is the chain of ``(file, line)`` pairs that led to the
-    failing include, outermost first.
+    A bad directive (no argument, a target outside the include directory) is
+    located like any other error. An error about what a directive leads to
+    carries that target as ``file``, without a ``line``: the directive is the
+    last pair of ``include_stack``.
     """
-
-    include_stack: list[tuple[str, int]]
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        file: str | None = None,
-        line: int | None = None,
-        column: int | None = None,
-        include_stack: list[tuple[str, int]] | None = None,
-    ) -> None:
-        super().__init__(message, file=file, line=line, column=column)
-        self.include_stack = include_stack if include_stack is not None else []
 
 
 class YAMLRocksIncludeNotFoundError(YAMLRocksIncludeError):
-    """An included file or directory does not exist or cannot be read."""
+    """An included file or directory does not exist or cannot be read.
+
+    ``file`` is the one that is missing. The directive that asks for it is the
+    last pair of ``include_stack``.
+    """
 
 
 class YAMLRocksCircularIncludeError(YAMLRocksIncludeError):

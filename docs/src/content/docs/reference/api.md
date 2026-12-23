@@ -1020,10 +1020,11 @@ A registered tag is resolved before a `tag_handler` catch-all. See the
 | `YAMLRocksEncodeError` | `TypeError`  | A value is not serializable and no `default` handled it. |
 | `YAMLRocksOptionError` | `ValueError` | An `option` value is no combination of `OPT_*` flags.    |
 
-`YAMLRocksDecodeError` carries the source location both in its message string (for
-example `... at line 3, column 1`) and as structured `line`, `column`, and `file`
-attributes (1-based; `file` is `None` for in-memory input), plus a `message` with
-the text alone. See the [exceptions reference](/reference/exceptions/) for the full
+`YAMLRocksDecodeError` carries the source location both in its `str()` (for
+example `... at line 3, column 1`, or `... in "config.yaml", line 3, column 1`
+when the file is known) and as structured `line`, `column`, and `file` attributes
+(1-based; `file` is `None` for in-memory input), plus a `message` with the text
+alone. See the [exceptions reference](/reference/exceptions/) for the full
 set. The concrete class is a subclass such as `YAMLRocksParseError`.
 
 <!-- verify: raises YAMLRocksDecodeError -->

@@ -71,9 +71,13 @@ pub(crate) fn mapping_has_merge_key(
 
 /// The error for a read that would copy more than its budget allows of what
 /// aliases repeat, raised where the copy starts: the one `loads()` raises for
-/// an alias bomb.
-pub(crate) fn alias_bomb_error(py: Python<'_>, span: crate::scanner::Span) -> PyErr {
-    crate::ffi::errors::decode_error(py, &crate::decode::too_many_nodes(span), None)
+/// an alias bomb. `files` are the paths of the files read, by `file_id`.
+pub(crate) fn alias_bomb_error(
+    py: Python<'_>,
+    span: crate::scanner::Span,
+    files: &[std::path::PathBuf],
+) -> PyErr {
+    crate::ffi::errors::decode_error(py, &crate::decode::too_many_nodes(span), files)
 }
 
 /// How a document reads its scalars, and so how a freshly assigned scalar must

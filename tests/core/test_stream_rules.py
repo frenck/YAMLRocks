@@ -198,9 +198,8 @@ def test_a_broken_stream_rule_is_rejected_on_every_path(case, path, tmp_path):
     with pytest.raises(yamlrocks.YAMLRocksParseError) as composed:
         COMPOSER_PATHS[path](source, tmp_path)
 
-    expected = f"{message} at line {line}, column {column}"
-    assert str(fast.value) == expected
-    assert str(composed.value) == expected
+    assert str(fast.value) == f"{message} at line {line}, column {column}"
+    assert composed.value.message == fast.value.message == message
     assert (composed.value.line, composed.value.column) == (line, column)
 
 

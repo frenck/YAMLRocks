@@ -110,6 +110,10 @@ load got to that file. An error about a file _as a whole_, such as one that is
 missing, has none: `file` is the missing file, and the directive to fix is the
 last pair of the stack.
 
+An included file that is not valid UTF-8 raises a plain `YAMLRocksDecodeError`,
+the class it raises when you load it by itself. Its `line` and `column` are those
+of the first bad byte.
+
 ```python
 import os
 import tempfile

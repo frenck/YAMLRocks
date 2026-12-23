@@ -146,7 +146,8 @@ raises `YAMLRocksIncludeNotFoundError` too. It is not skipped. The search for a
 secret moves on to the directory above when a directory has no `secrets.yaml`,
 or has one that was read and does not define the name. It never moves on past a
 file it could not read, so a value from further up does not stand in for one
-the nearer file may have been meant to give.
+the nearer file may have been meant to give. One that is not valid UTF-8 or not
+valid YAML stops the load as well, with a `YAMLRocksIncludeError`.
 
 A directory include lists its directory by path. A process that swaps the
 directory at that moment can influence which files are listed, and the name of a

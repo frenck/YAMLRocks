@@ -129,6 +129,7 @@ pub fn include_error(py: Python<'_>, e: &IncludeError) -> PyErr {
         // behind an include, so it is the class the same content raises as a
         // root.
         IncludeErrorKind::Parse => YAMLRocksParseError::new_err(message),
+        IncludeErrorKind::Encoding => YAMLRocksDecodeError::new_err(message),
         IncludeErrorKind::NotFound => YAMLRocksIncludeNotFoundError::new_err(message),
         IncludeErrorKind::Circular => YAMLRocksCircularIncludeError::new_err(message),
         IncludeErrorKind::Depth => YAMLRocksIncludeDepthError::new_err(message),

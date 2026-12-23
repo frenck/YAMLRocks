@@ -2900,6 +2900,9 @@ impl Splicer<'_> {
             // The line of its key stays too, with the anchor and tag on it.
             self.schedule_property_edits(node, replaced, place, false)?;
             entry.set_head_comments(Vec::new());
+            // Properties on a line of their own are among the lines that stay,
+            // so the text has them on the line of the key, which is cut off.
+            entry.set_properties_below_introducer(false);
             let text = emit::emit_mapping_value(&entry, self.null_style, self.layout(), column);
             let key_line_end = text.iter().position(|&byte| byte == b'\n')?;
             let first_entry = old.range.start - blanks_before(source, old.range.start);

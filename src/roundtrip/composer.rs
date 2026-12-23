@@ -1345,6 +1345,29 @@ fn directly_below_bare_dash(comment: &Comment, input: &str) -> bool {
         .is_none_or(char::is_whitespace)
 }
 
+/// Whether the properties starting at `properties_start` stand on a line of
+/// their own, above the block collection or the empty value `node` they
+/// belong to (`key:`, then `&anchor`, then the entries).
+///
+/// Behind a `key:` or a `-` they start further in on its line, and a scalar or
+/// a flow collection has them in front of it on its own line: for those the
+/// comment walk decides, where the introducer has a comment.
+fn on_a_line_of_their_own(node: &YamlNode, properties_start: usize, input: &str) -> bool {
+    let below_content = match &node.kind {
+        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) => node.style == NodeStyle::Block,
+        YamlNodeKind::Null => true,
+        YamlNodeKind::Scalar(..) | YamlNodeKind::Alias(_) => false,
+    };
+    if !below_content {
+        return false;
+    }
+
+    // Only the blanks in front of the properties are looked at, not the whole
+    // line: a long line of anchored empty entries would cost its length each.
+    let before = input[..properties_start].trim_end_matches([' ', '\t']);
+    before.is_empty() || before.ends_with(['\n', '\r'])
+}
+
 /// Attach one comment written above `node`.
 ///
 /// A comment on the line that *introduces* the node (`key: # note`, `- # note`)
@@ -2567,6 +2590,11 @@ impl<'input> Composer<'input> {
                 if tag.is_some() {
                     node.set_tagged_at(span);
                 }
+                node.set_properties_below_introducer(on_a_line_of_their_own(
+                    &node,
+                    span.offset,
+                    self.state.input,
+                ));
                 (anchor, tag)
             }
             None => (None, None),

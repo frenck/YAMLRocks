@@ -86,8 +86,8 @@ why 1.2 is the safer default.
 
 ## `load`: parse a file
 
-`load` is the file-oriented counterpart to `loads`. Pass it a path (a `str` or
-any `os.PathLike`) or an open file object:
+`load` is the file-oriented counterpart to `loads`. Pass it a path (a `str`,
+`bytes` or any `os.PathLike`) or an open file object:
 
 ```python
 import yamlrocks

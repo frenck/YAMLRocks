@@ -1486,6 +1486,23 @@ def test_detached_mapping_keeps_the_layout_of_a_folded_key_with_two_comments():
     assert yamlrocks.loads(output)["copy"] == {"word more\n": "value"}
 
 
+def test_detached_item_keeps_the_layout_of_a_folded_key_with_two_comments():
+    """A folded scalar copied in as the first key of a sequence item keeps its lines where they still fit."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  > # header\n      word\n      more\n"
+        b"box: &m\n  ? *a\n  : value\ncopy:\n  - *m\n",
+        option=RT,
+    )
+    doc.node["copy"][0].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(
+        b"copy:\n  -\n    # header\n    ? > # intro\n"
+        b"      word\n      more\n    : value\n"
+    )
+    assert yamlrocks.loads(output)["copy"] == [{"word more\n": "value"}]
+
+
 def test_detached_item_keeps_the_comment_line_above_its_block_scalar_key():
     """A mapping copied in as a sequence item keeps the comment line its first key brings along."""
     doc = yamlrocks.loads(

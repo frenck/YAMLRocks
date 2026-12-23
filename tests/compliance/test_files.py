@@ -74,6 +74,21 @@ def test_a_document_loaded_by_a_bytes_path_saves_to_it(tmp_path):
     assert path.read_bytes() == b"name: other\n"
 
 
+@pytest.mark.parametrize("load", [yamlrocks.load, yamlrocks.load_all])
+def test_a_path_object_is_asked_for_its_path_once(tmp_path, load):
+    """The file that is read is the one reported, and the one saved to."""
+    for name in ("first.yaml", "second.yaml"):
+        (tmp_path / name).write_bytes(b"name: app\n")
+    answers = [tmp_path / "first.yaml", tmp_path / "second.yaml"]
+
+    class ChangingPath:
+        def __fspath__(self):
+            return str(answers.pop(0))
+
+    load(ChangingPath(), option=yamlrocks.OPT_ROUND_TRIP)
+    assert answers == [tmp_path / "second.yaml"]
+
+
 def test_load_from_file_object(tmp_path):
     """load() reads YAML from an open binary file object."""
     p = tmp_path / "config.yaml"

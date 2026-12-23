@@ -451,17 +451,21 @@ __all__ = [
 _NEEDS_BASE = OPT_INCLUDES | OPT_SECRETS
 
 
-def _read_source(source: Any) -> bytes | str:
-    """Return the content of a path or file-like object."""
-    if hasattr(source, "read"):
-        return source.read()
-    with open(os.fspath(source), "rb") as handle:
-        return handle.read()
-
-
 def _source_path(source: Any) -> str | None:
     """Return the path of a source as text, or ``None`` for a file-like object."""
     return None if hasattr(source, "read") else os.fsdecode(source)
+
+
+def _read_source(source: Any, path: str | None) -> bytes | str:
+    """Return the content of a source, given its path from :func:`_source_path`.
+
+    A path object may give another path each time it is asked. Asking it once
+    keeps the file that is read the one that is reported and saved to.
+    """
+    if path is None:
+        return source.read()
+    with open(path, "rb") as handle:
+        return handle.read()
 
 
 def _given(**arguments: Any) -> list[str]:
@@ -511,7 +515,7 @@ def load(
         ),
     )
 
-    data = _read_source(source)
+    data = _read_source(source, origin)
     result = loads(
         data,
         option=option,
@@ -551,10 +555,10 @@ def load_all(
         option, "loads_all", _given(tags=tags, tag_handler=tag_handler)
     )
 
-    data = _read_source(source)
+    origin = _source_path(source)
     return _loads_all_from(
-        data,
-        _source_path(source),
+        _read_source(source, origin),
+        origin,
         option=option,
         tag_handler=tag_handler,
         tags=tags,

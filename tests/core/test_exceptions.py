@@ -758,6 +758,23 @@ def test_root_path_leaves_other_errors_alone(tmp_path):
     assert vars(foreign) == {}
 
 
+def test_root_path_does_not_read_the_attributes_of_other_errors():
+    """Looking at an error that is not one of YAMLRocks could run its code."""
+    reads = []
+
+    class Foreign(Exception):
+        @property
+        def file(self):
+            reads.append("file")
+
+    def refuse(value):
+        raise Foreign
+
+    with pytest.raises(Foreign):
+        yamlrocks.loads("!j 1", root_path="main.yaml", tags={"!j": refuse})
+    assert reads == []
+
+
 def test_root_path_does_not_blame_the_file_for_the_options():
     """A mistake in the call is not one in the file, so its error names none."""
     option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_REJECT_COMPLEX_KEYS

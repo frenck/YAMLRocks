@@ -100,9 +100,14 @@ pub fn name_root_file(py: Python<'_>, err: PyErr, root: Option<&Path>) -> PyErr 
     let Some(root) = root else {
         return err;
     };
+    // Checked first: reading `file` can run code of a foreign exception.
+    if !err.is_instance_of::<YAMLRocksError>(py) {
+        return err;
+    }
+
     let value = err.value(py);
     let names_a_file = value.getattr("file").is_ok_and(|file| !file.is_none());
-    if err.is_instance_of::<YAMLRocksError>(py) && !names_a_file {
+    if !names_a_file {
         // As an `OsStr`, so a name that is not UTF-8 reaches Python unchanged.
         let _ = value.setattr("file", root.as_os_str());
     }

@@ -2648,7 +2648,7 @@ impl Splicer<'_> {
         } else {
             ""
         };
-        let in_source: Vec<_> = in_source.lines().map(placed).collect();
+        let in_source: Vec<_> = lines_of(in_source).map(placed).collect();
 
         let own = below_foot_comments(node).count();
         let comments_in_source = in_source
@@ -2678,7 +2678,7 @@ impl Splicer<'_> {
         let Ok(text) = std::str::from_utf8(&text) else {
             return false;
         };
-        let written: Vec<_> = text.lines().map(placed).collect();
+        let written: Vec<_> = lines_of(text).map(placed).collect();
         written.ends_with(&in_source)
     }
 
@@ -3794,6 +3794,22 @@ fn lines_with_offsets(text: &str, offset: usize) -> impl Iterator<Item = (usize,
             _ => 1,
         };
         Some((offset + line_start, line))
+    })
+}
+
+/// The lines of `text`, each without its line break, which can be a lone
+/// carriage return: `str::lines` does not end a line at one.
+fn lines_of(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let line = first_line(rest);
+        let line_break = line_break_at(rest, line.len());
+        rest = &rest[line.len() + line_break.len()..];
+
+        Some(line)
     })
 }
 

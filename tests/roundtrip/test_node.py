@@ -4234,3 +4234,16 @@ def test_appended_collection_ending_in_a_block_scalar_moves_every_comment_out():
     reloaded = yamlrocks.loads(output, option=RT)
     assert reloaded.node["k"].comment_after == "c\nd"
     assert reloaded.node["k"]["b"].comment_after is None
+
+
+@pytest.mark.parametrize(
+    "line_break", [b"\n", b"\r", b"\r\n"], ids=["lf", "cr", "crlf"]
+)
+def test_replaced_collection_takes_its_comments_along_for_any_line_break(line_break):
+    """Comments that ended a replaced collection go with it, below a blank line too."""
+    source = b"k:\n  a:\n    q: 1\n\n      # c\n\n    # d\n".replace(b"\n", line_break)
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc["k"] = {"n": 1}
+
+    assert reemit.emit_both_ways(doc) == b"k:\n  n: 1\n".replace(b"\n", line_break)

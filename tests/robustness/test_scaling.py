@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import functools
 import gc
+import math
 import os
 import time
 from collections.abc import Callable
@@ -141,6 +142,104 @@ def records(count: int) -> bytes:
 def block_sequence(count: int) -> bytes:
     """A long block sequence of plain scalars, one per line."""
     return b"".join(b"- item number %d\n" % index for index in range(count))
+
+
+def nan_sequence(count: int) -> bytes:
+    """A long block sequence of NaNs, which all differ from each other."""
+    return b"- .nan\n" * count
+
+
+def number_sequence(count: int) -> bytes:
+    """A long block sequence of distinct integers and floats."""
+    return b"".join(b"- %d\n- %d.5\n" % (index, index) for index in range(count // 2))
+
+
+def large_integer_triples(count: int) -> bytes:
+    """Sequences of integers so large that many of them round to one float."""
+    base = 2**62
+    return b"".join(
+        b"- [%d, %d, %d]\n" % (base + index % 1000, base + index // 1000, base)
+        for index in range(count)
+    )
+
+
+def nested_sequence(count: int) -> bytes:
+    """A long block sequence of small collections that all differ."""
+    return b"".join(
+        b"- {id: %d, tags: [a, %d]}\n" % (index, index) for index in range(count)
+    )
+
+
+def two_mappings_in_opposite_order(count: int) -> bytes:
+    """A sequence of two long mappings with the same pairs, in opposite order."""
+    first = b"".join(b"  k%d: %d\n" % (index, index) for index in range(count))
+    second = b"".join(
+        b"  k%d: %d\n" % (index, index) for index in reversed(range(count))
+    )
+    return b"-\n" + first + b"-\n" + second
+
+
+def two_keys_repeating_one_pair(count: int) -> bytes:
+    """Two items whose key is a mapping that repeats one pair over and over."""
+    key = b"? {" + b", ".join([b"a: 1"] * count) + b"}\n  : x\n"
+    return b"- " + key + b"- " + key
+
+
+def two_keys_repeating_one_key(count: int) -> bytes:
+    """Two items whose key is a mapping of one key with many values, in opposite order."""
+    values = [b"a: %d" % index for index in range(count)]
+    first = b"? {" + b", ".join(values) + b"}\n  : x\n"
+    second = b"? {" + b", ".join(reversed(values)) + b"}\n  : x\n"
+    return b"- " + first + b"- " + second
+
+
+def _nested_mappings(depth: int, through_keys: bool) -> bytes:
+    """Two equal items: mappings of 16 pairs, nested ``depth`` deep."""
+    siblings = ", ".join(f"k{index}: {index}" for index in range(15))
+    nested = "[1, 2, 3]"
+    for _ in range(depth):
+        nested = (
+            f"{{{siblings}, ? {nested} : 0}}"
+            if through_keys
+            else f"{{{siblings}, deeper: {nested}}}"
+        )
+    return f"- {nested}\n- {nested}\n".encode()
+
+
+def two_items_nested_through_values(depth: int) -> bytes:
+    """Two equal items of large mappings nested through their values."""
+    return _nested_mappings(depth, through_keys=False)
+
+
+def two_items_nested_through_keys(depth: int) -> bytes:
+    """Two equal items of large mappings nested through their keys."""
+    return _nested_mappings(depth, through_keys=True)
+
+
+def two_keys_of_small_mappings_repeating_keys(count: int) -> bytes:
+    """Two equal keys: small mappings that repeat one key, nested through it.
+
+    Each level writes its key eight times, the second item in the opposite
+    order, so the document grows eightfold with each level. ``count`` is the
+    number of innermost keys.
+    """
+    first = second = "[1, 2, 3]"
+    for _ in range(round(math.log(count, 8))):
+        first = "{" + ", ".join(f"? {first} : {value}" for value in range(8)) + "}"
+        second = (
+            "{"
+            + ", ".join(f"? {second} : {value}" for value in reversed(range(8)))
+            + "}"
+        )
+    return f"- ? {first}\n  : x\n- ? {second}\n  : x\n".encode()
+
+
+def enum_of_lists_and_a_long_list(count: int) -> tuple[bytes, dict[str, Any]]:
+    """A list that holds a long one, and an enum of as many short lists it is not."""
+    document = (
+        b"- -1\n- [" + b", ".join(b"%d" % index for index in range(count)) + b"]\n"
+    )
+    return document, {"enum": [[index, None] for index in range(count)]}
 
 
 def multi_line_plain_scalar(count: int) -> bytes:
@@ -457,6 +556,21 @@ def read_lines(handles: Any) -> object:
     return [handle.line for handle in handles]
 
 
+def unique_items_rejection(data: bytes) -> object:
+    """Validate a document whose items are not unique, which has to be refused."""
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="not unique"):
+        unique_items_validation(data)
+    return None
+
+
+def schema_rejection(case: tuple[bytes, dict[str, Any]]) -> object:
+    """Validate a document against the schema it comes with, which refuses it."""
+    document, schema = case
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError):
+        yamlrocks.loads(document, schema=schema)
+    return None
+
+
 def unique_items_validation(data: bytes) -> object:
     """Load while validating a schema that demands unique array items."""
     return yamlrocks.loads(data, schema={"type": "array", "uniqueItems": True})
@@ -595,6 +709,66 @@ LINEAR_CASES = [
         5000,
         id="round-trip-cursors-after-deletes",
     ),
+    pytest.param(
+        block_sequence, unique_items_validation, 5000, id="schema-unique-items"
+    ),
+    pytest.param(
+        nan_sequence, unique_items_validation, 5000, id="schema-unique-items-nan"
+    ),
+    pytest.param(
+        number_sequence, unique_items_validation, 5000, id="schema-unique-items-numbers"
+    ),
+    pytest.param(
+        nested_sequence, unique_items_validation, 2500, id="schema-unique-items-nested"
+    ),
+    pytest.param(
+        two_keys_repeating_one_pair,
+        unique_items_rejection,
+        2500,
+        id="schema-unique-items-repeated-pair",
+    ),
+    pytest.param(
+        two_keys_repeating_one_key,
+        unique_items_rejection,
+        2500,
+        id="schema-unique-items-repeated-key",
+    ),
+    pytest.param(
+        two_items_nested_through_values,
+        unique_items_rejection,
+        60,
+        id="schema-unique-items-nested-values",
+    ),
+    pytest.param(
+        two_items_nested_through_keys,
+        unique_items_rejection,
+        60,
+        id="schema-unique-items-nested-keys",
+    ),
+    pytest.param(
+        two_keys_of_small_mappings_repeating_keys,
+        unique_items_rejection,
+        8**4,
+        id="schema-unique-items-repeated-key-small-mappings",
+    ),
+    pytest.param(
+        enum_of_lists_and_a_long_list,
+        schema_rejection,
+        2500,
+        id="schema-enum-many-options",
+    ),
+    pytest.param(
+        large_integer_triples,
+        unique_items_validation,
+        2500,
+        id="schema-unique-items-large-integers",
+    ),
+    pytest.param(
+        two_mappings_in_opposite_order,
+        unique_items_rejection,
+        2500,
+        id="schema-unique-items-large-mappings",
+    ),
     pytest.param(records, annotated_load, 500, id="annotated-records"),
     pytest.param(merge_keys, annotated_load, 1000, id="annotated-merge-keys"),
     pytest.param(
@@ -652,20 +826,9 @@ def _known_quadratic(reason: str) -> pytest.MarkDecorator:
     return pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)
 
 
-# Quadratic work grows 64x here, so these sizes are kept small: the large run
-# stays around a tenth of a second.
-QUADRATIC_CASES = [
-    pytest.param(
-        block_sequence,
-        unique_items_validation,
-        250,
-        id="schema-unique-items",
-        marks=_known_quadratic(
-            "the uniqueItems check in check_array (src/schema/mod.rs) compares "
-            "every pair of items"
-        ),
-    ),
-]
+# Quadratic work grows 64x here, so sizes are kept small: the large run should
+# stay around a tenth of a second. None is known right now.
+QUADRATIC_CASES: list[Any] = []
 
 
 @pytest.mark.parametrize(("build", "operation", "size"), QUADRATIC_CASES)

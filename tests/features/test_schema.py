@@ -678,6 +678,67 @@ def test_tuple_form_items_additional_items_false_forbids_extras():
         yamlrocks.loads(b"[1, 2]\n", schema=schema)
 
 
+@pytest.mark.parametrize("size", [3, 15, 16, 17, 200])
+def test_unique_items_compares_mappings_of_any_size_in_any_order(size):
+    """Two mappings with the same pairs are equal items however they are ordered."""
+    forward = ", ".join(f"k{index}: {index}" for index in range(size))
+    backward = ", ".join(f"k{index}: {index}.0" for index in reversed(range(size)))
+    other_value = backward.replace("k0: 0.0", "k0: 1")
+    other_key = backward.replace("k0: 0.0", "j0: 0")
+    schema = {"uniqueItems": True}
+
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="not unique"):
+        yamlrocks.loads(f"[{{{forward}}}, {{{backward}}}]", schema=schema)
+    for different in (other_value, other_key):
+        yamlrocks.loads(f"[{{{forward}}}, {{{different}}}]", schema=schema)
+
+
+@pytest.mark.parametrize("padding", [0, 20])
+def test_unique_items_counts_a_pair_a_mapping_key_repeats(padding):
+    """A mapping in a key keeps a repeated pair, and equals one that repeats it too."""
+    more = "".join(f", k{index}: {index}" for index in range(padding))
+    twice_a = f"? {{a: 1, a: 1, b: 2{more}}}\n  : x\n"
+    twice_b = f"? {{a: 1, b: 2, b: 2{more}}}\n  : x\n"
+    reordered = f"? {{b: 2, a: 1, a: 1{more}}}\n  : x\n"
+    schema = {"uniqueItems": True}
+
+    yamlrocks.loads(f"- {twice_a}- {twice_b}", schema=schema)
+    yamlrocks.loads(f"- {twice_b}- {twice_a}", schema=schema)
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="not unique"):
+        yamlrocks.loads(f"- {twice_a}- {reordered}", schema=schema)
+
+
+def test_unique_items_finds_a_key_that_repeats_a_pair_in_a_large_mapping():
+    """A large mapping finds a key that is a mapping with a repeated pair by its pairs."""
+    others = "".join(f"  k{index}: {index}\n" for index in range(20))
+    twice_a = "{a: 1, a: 1, b: 2}"
+    schema = {"uniqueItems": True}
+
+    def items(first_key: str, second_key: str) -> str:
+        return (
+            f"-\n{others}  ? {first_key}\n  : x\n-\n  ? {second_key}\n  : x\n{others}"
+        )
+
+    for different in ("{a: 1, b: 2, b: 2}", "{a: 1, b: 2}", "{a: 1, a: 1, a: 1, b: 2}"):
+        yamlrocks.loads(items(twice_a, different), schema=schema)
+        yamlrocks.loads(items(different, twice_a), schema=schema)
+    for same in (twice_a, "{b: 2, a: 1, a: 1}", "{a: 1, b: 2, a: 1.0}"):
+        with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="not unique"):
+            yamlrocks.loads(items(twice_a, same), schema=schema)
+
+
+def test_unique_items_finds_a_repeat_among_many_items():
+    """A repeat is found wherever it is in a long sequence, and only a repeat."""
+    items = [f"- item {index}\n" for index in range(3000)]
+    schema = {"uniqueItems": True}
+
+    yamlrocks.loads("".join(items), schema=schema)
+    for position in (0, 1500, 2999):
+        repeated = [*items, items[position]]
+        with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="not unique"):
+            yamlrocks.loads("".join(repeated), schema=schema)
+
+
 @pytest.mark.parametrize(
     ("doc", "schema", "valid"),
     [
@@ -689,6 +750,44 @@ def test_tuple_form_items_additional_items_false_forbids_extras():
         # order-independently, so these are duplicates.
         (b"[1, 1.0]", {"uniqueItems": True}, False),
         (b"[{a: 1, b: 2}, {b: 2, a: 1}]", {"uniqueItems": True}, False),
+        (b"[{a: 1, b: 2}, {b: 2, a: 3}]", {"uniqueItems": True}, True),
+        (b"[0, -0.0]", {"uniqueItems": True}, False),
+        (b"[.nan, .nan]", {"uniqueItems": True}, True),
+        (b"[[.nan], [.nan]]", {"uniqueItems": True}, True),
+        (b"[[1, 2], [1.0, 2.0]]", {"uniqueItems": True}, False),
+        (b"[[1, 2], [2, 1]]", {"uniqueItems": True}, True),
+        (b'[1, "1", true, null, [1], {1: 1}]', {"uniqueItems": True}, True),
+        (b"[18446744073709551616, 0x10000000000000000]", {"uniqueItems": True}, False),
+        (b"[18446744073709551616, 18446744073709551617]", {"uniqueItems": True}, True),
+        # An integer equals a float only when they are the same number, also
+        # where a float cannot hold every integer any more.
+        (b"[9007199254740992, 9007199254740992.0]", {"uniqueItems": True}, False),
+        (b"[9007199254740993, 9007199254740992.0]", {"uniqueItems": True}, True),
+        (b"[9223372036854775807, 9223372036854775808.0]", {"uniqueItems": True}, True),
+        (
+            b"[-4611686018427387904, -4611686018427387904.0]",
+            {"uniqueItems": True},
+            False,
+        ),
+        (
+            b"[-4611686018427387905, -4611686018427387904.0]",
+            {"uniqueItems": True},
+            True,
+        ),
+        # The lowest 64-bit integer is read as a big integer.
+        (
+            b"[-9223372036854775808, -9223372036854775808.0]",
+            {"uniqueItems": True},
+            False,
+        ),
+        (
+            b"[-9223372036854775809, -9223372036854775808.0]",
+            {"uniqueItems": True},
+            True,
+        ),
+        (b"9007199254740993", {"const": 9007199254740992.0}, False),
+        (b"9007199254740992", {"const": 9007199254740992.0}, True),
+        (b"9007199254740993", {"enum": [9007199254740992.0, 1]}, False),
         (b'[1, "x"]', {"type": "array", "contains": {"type": "string"}}, True),
         (b"[1, 2]", {"type": "array", "contains": {"type": "string"}}, False),
         (b"{a: 1, b: 2}", {"minProperties": 2, "maxProperties": 2}, True),

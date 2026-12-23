@@ -688,7 +688,10 @@ fn validate_node_inner<'d>(
     // overflow a small thread stack and kill the interpreter.
     if let Some(Value::Sequence(options)) = get(schema, "enum") {
         let value = resolve_deep(node, ctx);
-        if !options.iter().any(|opt| value_eq(opt, &value)) {
+        // One comparison for all options, so the value is hashed once and not
+        // once for each option it is held against.
+        let comparison = Comparison::default();
+        if !options.iter().any(|opt| comparison.equal(opt, &value)) {
             errors.push(err(
                 node,
                 path,
@@ -1160,13 +1163,12 @@ fn check_array<'d>(
     // reference): `1` equals `1.0`, and objects compare order-independently, so
     // `[1, 1.0]` and `[{a: 1, b: 2}, {b: 2, a: 1}]` are flagged as duplicates. The
     // resolved values are dropped iteratively to keep a deep tree from
-    // overflowing the stack on teardown.
+    // overflowing the stack on teardown. An untrusted document decides how many
+    // items there are, so they are not compared pair by pair (see
+    // [`has_equal_values`]).
     if matches!(get(schema, "uniqueItems"), Some(Value::Bool(true))) {
         let resolved: Vec<Value> = items.iter().map(|item| resolve_deep(item, ctx)).collect();
-        let duplicate = resolved
-            .iter()
-            .enumerate()
-            .any(|(i, a)| resolved[i + 1..].iter().any(|b| value_eq(a, b)));
+        let duplicate = has_equal_values(&resolved);
         for value in resolved {
             crate::stack::drop_value_tree(value);
         }
@@ -1403,36 +1405,239 @@ fn as_count_bound(value: &Value) -> Option<i64> {
     }
 }
 
+/// Whether `a` and `b` are equal as `enum`, `const` and `uniqueItems` see it.
 fn value_eq(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Int(i), Value::Float(f)) | (Value::Float(f), Value::Int(i)) => *i as f64 == *f,
-        // A big integer keeps the radix it was written in, so two spellings of
-        // one value (`18446744073709551616`, `0x10000000000000000`) differ as
-        // text and are compared by value.
-        (Value::BigInt(x), Value::BigInt(y)) => {
-            crate::resolver::bigint::identity(x) == crate::resolver::bigint::identity(y)
+    Comparison::default().equal(a, b)
+}
+
+/// Whether two of `values` are equal, by [`value_eq`].
+///
+/// Only values with the same hash are compared, so this takes time in line
+/// with how much there is to look at, not with the number of pairs of values.
+fn has_equal_values(values: &[Value]) -> bool {
+    let comparison = Comparison::default();
+    let mut seen: HashMap<u64, Vec<&Value>, ahash::RandomState> = HashMap::default();
+    for value in values {
+        let same_hash = seen.entry(comparison.hash(value)).or_default();
+        if same_hash
+            .iter()
+            .any(|earlier| comparison.equal(earlier, value))
+        {
+            return true;
         }
-        (Value::Int(i), Value::BigInt(big)) | (Value::BigInt(big), Value::Int(i)) => {
-            crate::resolver::bigint::to_i64(big) == Some(*i)
+        same_hash.push(value);
+    }
+
+    false
+}
+
+/// The integer the float `number` is exactly, if it is one an `i64` holds.
+///
+/// An integer equals a float only when they are the same number. Above 2^53 a
+/// float cannot hold every integer, so converting the integer to a float
+/// instead would make `9007199254740993` equal `9007199254740992.0`, and equal
+/// to every other integer that rounds to that float.
+fn integer_of(number: f64) -> Option<i64> {
+    // Both bounds are exact as floats: -2^63 is an `i64`, 2^63 is one past
+    // the last.
+    const FIRST: f64 = i64::MIN as f64;
+    const PAST_LAST: f64 = -FIRST;
+
+    let is_integer = number.fract() == 0.0 && (FIRST..PAST_LAST).contains(&number);
+    is_integer.then_some(number as i64)
+}
+
+/// The fewest pairs of a mapping that are found by their hash. Below it,
+/// comparing them all is cheaper than hashing them.
+const HASHED_PAIRS: usize = 16;
+
+/// One comparison of values, of two or of all items of an array.
+///
+/// It hashes values so that two that are equal have the same hash, seeded at
+/// random, so a document cannot be written to make its values collide. Two
+/// collections are only compared piece by piece when their hashes agree.
+///
+/// The hash of a collection is kept, by the address of the value. A document
+/// nests as deep as it likes, and without that each level would hash
+/// everything below it again. So the values compared must stay where they are
+/// for as long as this lives.
+#[derive(Default)]
+struct Comparison {
+    state: ahash::RandomState,
+    /// How many NaNs were hashed. A NaN equals nothing, itself included, and
+    /// neither does anything that holds one. Each gets a hash of its own, or
+    /// a sequence of them would all be compared with each other for nothing.
+    nans: std::cell::Cell<u64>,
+    /// The hash of each collection hashed so far, by its address.
+    collections: RefCell<HashMap<usize, u64, ahash::RandomState>>,
+}
+
+impl Comparison {
+    fn equal(&self, a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Int(i), Value::Float(f)) | (Value::Float(f), Value::Int(i)) => {
+                integer_of(*f) == Some(*i)
+            }
+            // A big integer keeps the radix it was written in, so two spellings
+            // of one value (`18446744073709551616`, `0x10000000000000000`)
+            // differ as text and are compared by value.
+            (Value::BigInt(x), Value::BigInt(y)) => {
+                crate::resolver::bigint::identity(x) == crate::resolver::bigint::identity(y)
+            }
+            (Value::Int(i), Value::BigInt(big)) | (Value::BigInt(big), Value::Int(i)) => {
+                crate::resolver::bigint::to_i64(big) == Some(*i)
+            }
+            // The lowest `i64` is read as a big integer, and equals the float
+            // it is like any other integer does.
+            (Value::Float(f), Value::BigInt(big)) | (Value::BigInt(big), Value::Float(f)) => {
+                let integer = crate::resolver::bigint::to_i64(big);
+                integer.is_some() && integer == integer_of(*f)
+            }
+            // Arrays are equal element-wise, in order. Both sides can be
+            // document values (`uniqueItems` compares two items), as deep as
+            // the input nests, so each collection level grows the stack on
+            // demand. See [`crate::stack`].
+            (Value::Sequence(xs), Value::Sequence(ys)) => crate::stack::guard(|| {
+                xs.len() == ys.len()
+                    && self.hash(a) == self.hash(b)
+                    && xs.iter().zip(ys).all(|(x, y)| self.equal(x, y))
+            }),
+            // Objects are equal when they hold the same pairs: order does not
+            // matter, and each pair on one side has an equal pair of its own
+            // on the other. A mapping inside a key keeps a pair it repeats, so
+            // `{a: 1, a: 1, b: 2}` is not `{a: 1, b: 2, b: 2}`.
+            (Value::Mapping(xs), Value::Mapping(ys)) => crate::stack::guard(|| {
+                xs.len() == ys.len() && self.hash(a) == self.hash(b) && self.has_every_pair(ys, xs)
+            }),
+            _ => a == b,
         }
-        // Arrays are equal element-wise, in order. Both sides can be document
-        // values (`uniqueItems` compares two items), as deep as the input
-        // nests, so each collection level grows the stack on demand. See
-        // [`crate::stack`].
-        (Value::Sequence(xs), Value::Sequence(ys)) => crate::stack::guard(|| {
-            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| value_eq(x, y))
-        }),
-        // Objects are equal as sets of pairs: order does not matter, but every
-        // pair on one side must have an equal pair on the other (sizes match, and
-        // a loaded mapping has no duplicate keys, so this is true set equality).
-        (Value::Mapping(xs), Value::Mapping(ys)) => crate::stack::guard(|| {
-            xs.len() == ys.len()
-                && xs.iter().all(|(xk, xv)| {
-                    ys.iter()
-                        .any(|(yk, yv)| value_eq(xk, yk) && value_eq(xv, yv))
+    }
+
+    /// Whether the mapping `pairs` has a pair of its own for each one of
+    /// `wanted`, equal to it. No pair of `pairs` counts for two of `wanted`.
+    fn has_every_pair(&self, pairs: &[(Value, Value)], wanted: &[(Value, Value)]) -> bool {
+        let is_pair = |(key, value): &(Value, Value),
+                       (wanted_key, wanted_value): &(Value, Value)| {
+            self.equal(key, wanted_key) && self.equal(value, wanted_value)
+        };
+
+        // Equality is transitive, so taking the first free pair that is equal
+        // never leaves a later one of `wanted` without its match.
+        //
+        // The hashes go first here too. A key that is a collection can repeat
+        // with another value each time, and without them every pair that has
+        // it would be walked through before its value turned it down.
+        if pairs.len() < HASHED_PAIRS {
+            let hashes: Vec<u64> = pairs.iter().map(|pair| self.pair(pair)).collect();
+            let mut taken = vec![false; pairs.len()];
+            return wanted.iter().all(|wanted| {
+                let hash = self.pair(wanted);
+                let free = (0..pairs.len())
+                    .find(|&at| !taken[at] && hashes[at] == hash && is_pair(&pairs[at], wanted));
+                free.is_some_and(|at| {
+                    taken[at] = true;
+                    true
                 })
-        }),
-        _ => a == b,
+            });
+        }
+
+        // Two large mappings can be written in any order, so each pair is
+        // found by its hash instead of by going over all of the other mapping.
+        // By the hash of the whole pair, and a pair leaves once it is taken: a
+        // mapping inside a key can repeat one key, or one pair, any number of
+        // times, and neither may make a lookup go over the repeats.
+        let mut free: HashMap<u64, Vec<&(Value, Value)>, ahash::RandomState> = HashMap::default();
+        for pair in pairs {
+            free.entry(self.pair(pair)).or_default().push(pair);
+        }
+
+        wanted.iter().all(|wanted| {
+            let Some(same_hash) = free.get_mut(&self.pair(wanted)) else {
+                return false;
+            };
+            let equal = same_hash.iter().position(|pair| is_pair(pair, wanted));
+            equal.is_some_and(|at| {
+                same_hash.swap_remove(at);
+                true
+            })
+        })
+    }
+
+    /// A hash of `value` that every value equal to it has too.
+    fn hash(&self, value: &Value) -> u64 {
+        let value = value.resolved();
+        match value {
+            Value::Null => self.state.hash_one(0u8),
+            Value::Bool(flag) => self.state.hash_one((1u8, flag)),
+            // `1` equals `1.0`, so a float that is an integer is hashed as it.
+            Value::Int(number) => self.integer(*number),
+            Value::Float(number) => match integer_of(*number) {
+                Some(integer) => self.integer(integer),
+                None => self.float(*number),
+            },
+            // A big integer equals an `i64` of its value, and another spelling
+            // of itself.
+            Value::BigInt(literal) => match crate::resolver::bigint::to_i64(literal) {
+                Some(number) => self.integer(number),
+                None => self
+                    .state
+                    .hash_one((3u8, crate::resolver::bigint::identity(literal))),
+            },
+            Value::String(text) => self.state.hash_one((4u8, text.as_ref())),
+            Value::Timestamp(timestamp) => self.state.hash_one((5u8, format!("{timestamp:?}"))),
+            Value::Sequence(items) => self.collection(value, || {
+                items
+                    .iter()
+                    .fold(self.state.hash_one((6u8, items.len())), |hash, item| {
+                        self.state.hash_one((hash, self.hash(item)))
+                    })
+            }),
+            // Added up, as the pairs of two equal mappings can come in any order.
+            Value::Mapping(pairs) => self.collection(value, || {
+                pairs
+                    .iter()
+                    .fold(self.state.hash_one((7u8, pairs.len())), |hash, pair| {
+                        hash.wrapping_add(self.pair(pair))
+                    })
+            }),
+            Value::Tagged(tag, tagged) => self.state.hash_one((8u8, tag, self.hash(tagged))),
+            // `resolved()` never gives a shared node.
+            Value::Shared(_) => self.state.hash_one(9u8),
+        }
+    }
+
+    /// The hash of the collection `value`, which `compute` works out the first
+    /// time it is asked for.
+    fn collection(&self, value: &Value, compute: impl FnOnce() -> u64) -> u64 {
+        let address = std::ptr::from_ref(value).addr();
+        if let Some(&hash) = self.collections.borrow().get(&address) {
+            return hash;
+        }
+
+        // As deep as the document nests, so the stack grows on demand, as it
+        // does in `equal`.
+        let hash = crate::stack::guard(compute);
+        self.collections.borrow_mut().insert(address, hash);
+        hash
+    }
+
+    /// The hash of a pair of a mapping.
+    fn pair(&self, (key, value): &(Value, Value)) -> u64 {
+        self.state.hash_one((self.hash(key), self.hash(value)))
+    }
+
+    fn integer(&self, number: i64) -> u64 {
+        self.state.hash_one((2u8, number))
+    }
+
+    /// The hash of a float that is no integer an `i64` holds.
+    fn float(&self, number: f64) -> u64 {
+        if number.is_nan() {
+            self.nans.set(self.nans.get() + 1);
+            return self.state.hash_one((10u8, self.nans.get()));
+        }
+
+        self.state.hash_one((11u8, number.to_bits()))
     }
 }
 

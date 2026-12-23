@@ -3837,3 +3837,22 @@ def test_comment_set_back_above_a_dash_has_its_blank_lines_again():
     doc.node[1].comment_before = "up1\nup2"
 
     assert reemit.emit_both_ways(doc) == source.replace(b"# below", b"# changed")
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"- 0\n# up\n-\n  # down\n\n\n  7\n", b"- 0\n# x\n-\n  7\n"),
+        (b"- 0\n# up\n\n-\n  # down\n\n\n  7\n", b"- 0\n# x\n\n-\n  7\n"),
+    ],
+    ids=["none above the dash", "one above the dash"],
+)
+def test_comment_replacing_both_sides_of_a_dash_keeps_the_blank_lines_above_it(
+    source, expected
+):
+    """A comment set for the lines around a bare dash stands above it, over the blank lines that were there."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc.node[1].comment_before = "x"
+
+    assert reemit.emit_both_ways(doc) == expected

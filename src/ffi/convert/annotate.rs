@@ -307,11 +307,13 @@ impl<'n> Location<'n> {
     /// file path is cloned only by the two container classes, which store an
     /// owned `String`; scalars share one Python string per file instead (see
     /// [`Annotated::file_name`]).
-    fn of(node: &'n YamlNode, paths: &'n [String]) -> Self {
+    fn of(node: &'n YamlNode, paths: &'n [Option<String>]) -> Self {
         Self {
             line: node.span.line + 1,
             column: node.span.column + 1,
-            config_file: paths.get(node.span.file_id as usize).map(String::as_str),
+            config_file: paths
+                .get(node.span.file_id as usize)
+                .and_then(Option::as_deref),
             end_line: node.end_line + 1,
             end_column: node.end_column + 1,
             offset: node.span.offset,
@@ -330,8 +332,9 @@ impl<'n> Location<'n> {
 /// and with `annotate_numbers` (`OPT_ANNOTATE_NUMBERS`) ints and floats
 /// `YAMLRocksAnnotatedInt`/`Float`. Booleans and nulls stay plain.
 struct Annotated<'p> {
-    /// The files of the load, by file id.
-    paths: &'p [String],
+    /// The files of the load, by file id. `None` for text that came from no
+    /// file.
+    paths: &'p [Option<String>],
     /// The Python string for each file of the load, by file id, made the
     /// first time a scalar from that file needs it. Every scalar of a file
     /// then shares one `__file__` object instead of carrying a copy.
@@ -346,10 +349,10 @@ struct Annotated<'p> {
 
 impl Annotated<'_> {
     /// The shared `__file__` string of the file `node` was read from, or
-    /// `None` when the load names no file.
+    /// `None` when it came from none.
     fn file_name<'py>(&self, py: Python<'py>, node: &YamlNode) -> Option<Bound<'py, PyString>> {
         let file_id = node.span.file_id as usize;
-        let path = self.paths.get(file_id)?;
+        let path = self.paths.get(file_id)?.as_deref()?;
         let mut file_names = self.file_names.borrow_mut();
         if file_names.len() <= file_id {
             file_names.resize(file_id + 1, None);
@@ -500,7 +503,7 @@ impl Sink for Annotated<'_> {
 pub fn annotate_node(
     py: Python<'_>,
     node: &YamlNode,
-    paths: &[String],
+    paths: &[Option<String>],
     reading: Reading,
     tags: TagPolicy<'_, '_>,
     anchors: &AnchorMap<'_>,

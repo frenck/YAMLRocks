@@ -688,7 +688,10 @@ fn validate_node_inner<'d>(
     // overflow a small thread stack and kill the interpreter.
     if let Some(Value::Sequence(options)) = get(schema, "enum") {
         let value = resolve_deep(node, ctx);
-        if !options.iter().any(|opt| value_eq(opt, &value)) {
+        // One comparison for all options, so the value is hashed once and not
+        // once for each option it is held against.
+        let comparison = Comparison::default();
+        if !options.iter().any(|opt| comparison.equal(opt, &value)) {
             errors.push(err(
                 node,
                 path,

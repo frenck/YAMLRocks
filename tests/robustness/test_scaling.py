@@ -234,6 +234,14 @@ def two_keys_of_small_mappings_repeating_keys(count: int) -> bytes:
     return f"- ? {first}\n  : x\n- ? {second}\n  : x\n".encode()
 
 
+def enum_of_lists_and_a_long_list(count: int) -> tuple[bytes, dict[str, Any]]:
+    """A list that holds a long one, and an enum of as many short lists it is not."""
+    document = (
+        b"- -1\n- [" + b", ".join(b"%d" % index for index in range(count)) + b"]\n"
+    )
+    return document, {"enum": [[index, None] for index in range(count)]}
+
+
 def multi_line_plain_scalar(count: int) -> bytes:
     """One plain scalar folded over many lines."""
     return b"text: first\n" + b"".join(
@@ -555,6 +563,14 @@ def unique_items_rejection(data: bytes) -> object:
     return None
 
 
+def schema_rejection(case: tuple[bytes, dict[str, Any]]) -> object:
+    """Validate a document against the schema it comes with, which refuses it."""
+    document, schema = case
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError):
+        yamlrocks.loads(document, schema=schema)
+    return None
+
+
 def unique_items_validation(data: bytes) -> object:
     """Load while validating a schema that demands unique array items."""
     return yamlrocks.loads(data, schema={"type": "array", "uniqueItems": True})
@@ -734,6 +750,12 @@ LINEAR_CASES = [
         unique_items_rejection,
         8**4,
         id="schema-unique-items-repeated-key-small-mappings",
+    ),
+    pytest.param(
+        enum_of_lists_and_a_long_list,
+        schema_rejection,
+        2500,
+        id="schema-enum-many-options",
     ),
     pytest.param(
         large_integer_triples,

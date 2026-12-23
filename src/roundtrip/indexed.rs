@@ -477,7 +477,9 @@ impl Indexes {
 
         let added = keys.entries.len();
         if self.merged_entries + added > MAX_MERGED_ENTRIES {
-            self.merged.clear();
+            // An index being built stays reserved, or a second lookup would
+            // start building the same one.
+            self.merged.retain(|_, slot| matches!(slot, Slot::Building));
             self.merged_entries = 0;
         }
 

@@ -36,8 +36,8 @@ use super::key_signature::{KeySigning, MappingBuilder, Node, SequenceBuilder};
 use super::merge::apply_merge_keys;
 use super::{
     extra_document, resolve_scalar, tagged_empty_node, too_many_nodes, unknown_alias,
-    yaml_11_warning, Anchors, DecodeError, DecodeErrorKind, HandledTags, KeyRules, Value,
-    WarnOptions,
+    yaml_11_warning, Anchors, DecodeError, DecodeErrorKind, HandledTags, KeyRules, LoadWarning,
+    Value, WarnOptions,
 };
 
 /// Decode YAML input into one value tree per document, with the non-fatal
@@ -72,7 +72,7 @@ pub(crate) fn decode_collecting<'input>(
     single_document: bool,
     warn: WarnOptions,
     handled_tags: HandledTags<'_>,
-) -> Result<(Vec<Value<'input>>, Vec<String>), DecodeError> {
+) -> Result<(Vec<Value<'input>>, Vec<LoadWarning>), DecodeError> {
     let rules = Rules {
         schema,
         keys: KeyRules {
@@ -177,7 +177,7 @@ struct Decoder<'input, 'tags> {
     /// Signs the keys the duplicate-key check compares, as they are decoded.
     signing: KeySigning<'tags, 'input>,
     /// Non-fatal diagnostics, for the caller to log.
-    warnings: Vec<String>,
+    warnings: Vec<LoadWarning>,
     /// How many merge key markers turned up, made from a `<<` or brought in
     /// by an alias, so the merge post-pass has work to do when there are
     /// any, and an anchor can tell whether its node holds one.

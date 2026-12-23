@@ -9,7 +9,7 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::import_exception;
 use pyo3::prelude::*;
 
-use crate::decode::{DecodeError, DecodeErrorKind};
+use crate::decode::{DecodeError, DecodeErrorKind, LoadWarning};
 use crate::include::{IncludeError, IncludeErrorKind, ROOT_FILE_ID};
 use crate::scanner::{invalid_utf8_error, ScanError, Span};
 use crate::schema::{MalformedSchema, SchemaError};
@@ -46,6 +46,24 @@ pub fn log_warning(py: Python<'_>, message: &str) {
         logger.call_method1("warning", (message,))?;
         Ok(())
     })();
+}
+
+/// Log each of the `warnings` of a load, naming the file its position is in.
+/// `files` are the load's, see [`locate`]. The root document is `root`, or goes
+/// unnamed without one: nothing names a warning's file afterwards.
+pub fn log_load_warnings(
+    py: Python<'_>,
+    warnings: &[LoadWarning],
+    root: Option<&Path>,
+    files: &[PathBuf],
+) {
+    for warning in warnings {
+        let file = match warning.span.file_id {
+            ROOT_FILE_ID => root,
+            file_id => files.get(file_id as usize).map(PathBuf::as_path),
+        };
+        log_warning(py, &warning.text(file));
+    }
 }
 
 /// Put `file` and the position of `span`, which is in it, on a fresh error. The

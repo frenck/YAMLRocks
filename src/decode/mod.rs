@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 mod decoder;
@@ -56,6 +57,52 @@ pub struct WarnOptions {
     /// Report each plain scalar whose type differs between YAML 1.1 and 1.2
     /// (the 1.1-only constructs a migration to 1.2 needs to find).
     pub yaml_1_1: bool,
+}
+
+/// A non-fatal diagnostic about something at `span`, for the caller to log.
+#[derive(Debug)]
+pub struct LoadWarning {
+    /// What is there, as it reads before the location.
+    subject: String,
+    pub span: Span,
+    /// What the load does about it, as it reads after the location.
+    outcome: &'static str,
+}
+
+impl LoadWarning {
+    /// The mapping key `name` repeats an earlier one.
+    pub fn duplicate_key(name: &str, span: Span) -> Self {
+        Self {
+            subject: format!("duplicate mapping key '{name}'"),
+            span,
+            outcome: "; keeping the last value",
+        }
+    }
+
+    /// The scalar `text` is of type `t11` in YAML 1.1 and `t12` in 1.2.
+    pub fn yaml_11(text: &str, t11: &str, t12: &str, span: Span) -> Self {
+        Self {
+            subject: format!("YAML 1.1 syntax '{text}' resolves as {t11} in 1.1 but {t12} in 1.2"),
+            span,
+            outcome: "",
+        }
+    }
+
+    /// The whole message. `file` is the one the position is in, and the
+    /// location reads as it does in an exception (`YAMLRocksError.__str__`).
+    pub fn text(&self, file: Option<&Path>) -> String {
+        let place = match file {
+            Some(file) => format!("in \"{}\",", file.display()),
+            None => "at".to_owned(),
+        };
+        format!(
+            "{} {place} line {}, column {}{}",
+            self.subject,
+            self.span.line + 1,
+            self.span.column + 1,
+            self.outcome
+        )
+    }
 }
 
 /// Whether a tag is an application-defined (custom) tag rather than one of the
@@ -578,14 +625,9 @@ fn yaml_11_warning(
     style: ScalarStyle,
     tag: Option<&str>,
     span: Span,
-) -> Option<String> {
+) -> Option<LoadWarning> {
     let (t11, t12) = crate::resolver::yaml_11_divergence(schema, text, style, tag)?;
-    Some(format!(
-        "YAML 1.1 syntax '{text}' resolves as {t11} in 1.1 but {t12} in 1.2 \
-         at line {}, column {}",
-        span.line + 1,
-        span.column + 1
-    ))
+    Some(LoadWarning::yaml_11(text, t11, t12, span))
 }
 
 /// Resolve a scalar's text, written in `style` under the expanded `tag`, to
@@ -681,7 +723,7 @@ impl KeyRules {
         key: &Value<'_>,
         signature: KeySignature,
         span: Span,
-        warnings: &mut Vec<String>,
+        warnings: &mut Vec<LoadWarning>,
     ) -> Result<(), DecodeError> {
         if is_merge_key(key) {
             return Ok(());
@@ -701,11 +743,7 @@ impl KeyRules {
             });
         }
         // Warn mode: keep last-wins but record a diagnostic for the caller to log.
-        warnings.push(format!(
-            "duplicate mapping key '{name}' at line {}, column {}; keeping the last value",
-            span.line + 1,
-            span.column + 1
-        ));
+        warnings.push(LoadWarning::duplicate_key(&name, span));
         Ok(())
     }
 
@@ -896,7 +934,7 @@ mod tests {
         );
         assert_eq!(warnings.len(), 1);
         assert!(
-            warnings[0].contains("duplicate mapping key 'a'"),
+            warnings[0].text(None).contains("duplicate mapping key 'a'"),
             "{warnings:?}"
         );
     }
@@ -1024,8 +1062,9 @@ mod tests {
         );
         // Only `yes` and `0777` diverge from 1.2; `42` and `hello` agree.
         assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(warnings[0].contains("'yes'") && warnings[0].contains("bool in 1.1"));
-        assert!(warnings[1].contains("'0777'") && warnings[1].contains("int in 1.1"));
+        let texts: Vec<_> = warnings.iter().map(|warning| warning.text(None)).collect();
+        assert!(texts[0].contains("'yes'") && texts[0].contains("bool in 1.1"));
+        assert!(texts[1].contains("'0777'") && texts[1].contains("int in 1.1"));
     }
 
     #[test]
@@ -1481,8 +1520,9 @@ mod tests {
             super::HandledTags::None,
         )
         .expect("warn mode loads it");
+        let texts: Vec<_> = warnings.iter().map(|warning| warning.text(None)).collect();
         assert_eq!(
-            warnings,
+            texts,
             [
                 "duplicate mapping key '[1.0, {a: true}]' at line 3, column 1; \
                  keeping the last value"

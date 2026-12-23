@@ -27,7 +27,7 @@ const EVERYTHING: Options = Options {
     },
 };
 
-/// Decode `input` under `options`.
+/// Decode `input` under `options`, with each warning as its message.
 fn decode(input: &str, options: Options) -> Result<(Vec<Value<'_>>, Vec<String>), DecodeError> {
     super::decode_collecting(
         input,
@@ -39,6 +39,10 @@ fn decode(input: &str, options: Options) -> Result<(Vec<Value<'_>>, Vec<String>)
         options.warn,
         super::HandledTags::None,
     )
+    .map(|(documents, warnings)| {
+        let messages = warnings.iter().map(|warning| warning.text(None)).collect();
+        (documents, messages)
+    })
 }
 
 /// The error the decoder reports for `input` under `options`: kind, message,

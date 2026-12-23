@@ -54,6 +54,7 @@ from yamlrocks._yamlrocks import (
     YAMLRocksTreeNode,
     _check_document_save,
     _check_option,
+    _loads_all_from,
     dump_includes,
     dump_includes_map,
     dumps,
@@ -564,7 +565,13 @@ def load_all(
     data = _read_source(source)
     origin = None if hasattr(source, "read") else os.fspath(source)
     with _origin(origin):
-        return loads_all(data, option=option, tag_handler=tag_handler, tags=tags)
+        return _loads_all_from(
+            data,
+            None if origin is None else os.fsdecode(origin),
+            option=option,
+            tag_handler=tag_handler,
+            tags=tags,
+        )
 
 
 def upgrade(

@@ -1308,6 +1308,8 @@ fn _yamlrocks(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Private test hook that reaches the check of an opened include file,
     // which a load only gets to when a directory is swapped under it.
     m.add_function(wrap_pyfunction!(ffi::read_when_inside, m)?)?;
+    // Private hook through which `load_all` passes the path it read.
+    m.add_function(wrap_pyfunction!(ffi::loads_all_from, m)?)?;
 
     // Every `OPT_*` constant, from the one list the known-bits mask is built
     // from as well.

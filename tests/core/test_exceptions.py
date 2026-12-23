@@ -535,6 +535,65 @@ def test_str_without_a_file_keeps_the_position():
     assert str(info.value).endswith("found string at $.a (line 1, column 4)")
 
 
+WARN = yamlrocks.OPT_DUPLICATE_KEYS_WARN | yamlrocks.OPT_YAML_1_1_WARN
+
+
+def _warnings(caplog, load, *args, **options):
+    """The messages a load logs, warning about duplicate keys and YAML 1.1 syntax."""
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="yamlrocks"):
+        load(*args, **options)
+    return [record.message for record in caplog.records]
+
+
+@each_result
+@each_include
+def test_a_warning_names_the_included_file(directive, result, caplog, tmp_path):
+    """A logged warning names the file its position is in, as an error does."""
+    (tmp_path / "main.yaml").write_text(f"k: {directive}\n")
+    (tmp_path / "d").mkdir()
+    included = tmp_path / "d" / "inc.yaml"
+    included.write_text("a: 1\nb: 0777\na: 2\n")
+
+    option = INC | WARN | yamlrocks.OPT_YAML_1_1 | result
+    messages = _warnings(caplog, yamlrocks.load, tmp_path / "main.yaml", option=option)
+    assert sorted(messages) == [
+        "YAML 1.1 syntax '0777' resolves as int in 1.1 but str in 1.2 "
+        f'in "{included}", line 2, column 4',
+        f"duplicate mapping key 'a' in \"{included}\", line 3, column 1; "
+        "keeping the last value",
+    ]
+
+
+@each_result
+@pytest.mark.parametrize("extra", [0, INC], ids=["plain", "with includes"])
+def test_a_warning_names_the_main_file(extra, result, caplog, tmp_path):
+    """`load()` and `load_all()` name the file they read, and a string has no name."""
+    path = tmp_path / "main.yaml"
+    path.write_text("a: 1\na: 2\n")
+    option = WARN | result
+    named = [
+        f"duplicate mapping key 'a' in \"{path}\", line 2, column 1; "
+        "keeping the last value"
+    ]
+    unnamed = ["duplicate mapping key 'a' at line 2, column 1; keeping the last value"]
+
+    assert _warnings(caplog, yamlrocks.load, path, option=option | extra) == named
+    base = {"include_dir": tmp_path} if extra else {}
+    text = path.read_text()
+    assert _warnings(caplog, yamlrocks.loads, text, option=option | extra, **base) == (
+        unnamed
+    )
+
+    assert _warnings(caplog, yamlrocks.load_all, path, option=option) == named
+    assert _warnings(caplog, yamlrocks.load_all, os.fsencode(path), option=option) == (
+        named
+    )
+    with path.open("rb") as stream:
+        assert _warnings(caplog, yamlrocks.load_all, stream, option=option) == unnamed
+    assert _warnings(caplog, yamlrocks.loads_all, text, option=option) == unnamed
+
+
 def test_load_all_names_the_file_in_str(tmp_path):
     """`load_all` names the file too, which the core never sees."""
     path = tmp_path / "stream.yaml"

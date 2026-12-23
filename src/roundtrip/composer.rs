@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::decode::key_signature::{Collection, KeySignature, KeySignatures, SeenKeys};
-use crate::decode::{DecodeError, HandledTags};
+use crate::decode::{DecodeError, HandledTags, LoadWarning};
 use crate::parser::{
     node_start, Directives, Event, EventKind, Indicators, ParseOptions, Parser, Properties,
     TagHandles,
@@ -495,8 +495,8 @@ fn check_node_duplicate_keys_inner<'tree>(
 
 /// Collect a non-fatal diagnostic for every repeated mapping key, the warn-mode
 /// counterpart to [`check_duplicate_keys`]: it walks the whole tree rather than
-/// stopping at the first duplicate, and never errors. Each message names the key
-/// and its 1-based line/column, for the caller to emit through Python logging.
+/// stopping at the first duplicate, and never errors. The caller emits them
+/// through Python logging.
 /// Each document root reads its keys under its own schema, and custom tags
 /// in `handled` stay part of a key, as there.
 pub fn collect_duplicate_keys(
@@ -504,7 +504,7 @@ pub fn collect_duplicate_keys(
     schema: Schema,
     resolve_timestamps: bool,
     handled: HandledTags<'_>,
-) -> Vec<String> {
+) -> Vec<LoadWarning> {
     let mut signer = KeySigner::new(schema, resolve_timestamps, handled);
     let mut out = Vec::new();
     for node in nodes {
@@ -517,7 +517,7 @@ pub fn collect_duplicate_keys(
 fn collect_node_duplicate_keys<'tree>(
     node: &'tree YamlNode,
     signer: &mut KeySigner<'tree>,
-    out: &mut Vec<String>,
+    out: &mut Vec<LoadWarning>,
 ) {
     // Grow the native stack on demand (see `check_node_duplicate_keys`); this
     // recurses over attacker-controlled AST depth.
@@ -527,7 +527,7 @@ fn collect_node_duplicate_keys<'tree>(
 fn collect_node_duplicate_keys_inner<'tree>(
     node: &'tree YamlNode,
     signer: &mut KeySigner<'tree>,
-    out: &mut Vec<String>,
+    out: &mut Vec<LoadWarning>,
 ) {
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
@@ -538,12 +538,7 @@ fn collect_node_duplicate_keys_inner<'tree>(
             for (key, val) in pairs {
                 let signature = signer.signature(key);
                 if !signer.is_merge_directive(key) && !seen.insert(signature) {
-                    out.push(format!(
-                        "duplicate mapping key '{}' at line {}, column {}; keeping the last value",
-                        signer.key_text(key),
-                        key.span.line + 1,
-                        key.span.column + 1
-                    ));
+                    out.push(LoadWarning::duplicate_key(&signer.key_text(key), key.span));
                 }
                 collect_node_duplicate_keys(key, signer, out);
                 collect_node_duplicate_keys(val, signer, out);
@@ -566,7 +561,7 @@ fn collect_node_duplicate_keys_inner<'tree>(
 /// `schema` is the one the load's options select. Only the documents that
 /// read under a 1.1 schema, by those options or by their own `%YAML`
 /// directive, have anything to report.
-pub fn collect_yaml_11_divergences(nodes: &[YamlNode], schema: Schema) -> Vec<String> {
+pub fn collect_yaml_11_divergences(nodes: &[YamlNode], schema: Schema) -> Vec<LoadWarning> {
     let mut out = Vec::new();
     for node in nodes {
         let document_schema = node.document_schema(schema);
@@ -577,18 +572,13 @@ pub fn collect_yaml_11_divergences(nodes: &[YamlNode], schema: Schema) -> Vec<St
     out
 }
 
-fn collect_node_divergences(node: &YamlNode, schema: Schema, out: &mut Vec<String>) {
+fn collect_node_divergences(node: &YamlNode, schema: Schema, out: &mut Vec<LoadWarning>) {
     match &node.kind {
         YamlNodeKind::Scalar(text, style) => {
             if let Some((t11, t12)) =
                 crate::resolver::yaml_11_divergence(schema, text, *style, node.resolved_tag())
             {
-                out.push(format!(
-                    "YAML 1.1 syntax '{text}' resolves as {t11} in 1.1 but {t12} in 1.2 \
-                     at line {}, column {}",
-                    node.span.line + 1,
-                    node.span.column + 1
-                ));
+                out.push(LoadWarning::yaml_11(text, t11, t12, node.span));
             }
         }
         // Grow the native stack on demand: a collection recurses once per
@@ -3864,8 +3854,9 @@ mod tests {
 
         let warnings =
             super::collect_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None);
+        let texts: Vec<_> = warnings.iter().map(|warning| warning.text(None)).collect();
         assert_eq!(
-            warnings,
+            texts,
             ["duplicate mapping key '[1.0, {a: true}]' at line 3, column 3; keeping the last value"]
         );
     }
@@ -3882,8 +3873,9 @@ mod tests {
 
         let warnings =
             super::collect_duplicate_keys(&nodes, Schema::Yaml12, false, HandledTags::None);
+        let texts: Vec<_> = warnings.iter().map(|warning| warning.text(None)).collect();
         assert_eq!(
-            warnings,
+            texts,
             ["duplicate mapping key '[a]' at line 3, column 1; keeping the last value"]
         );
     }

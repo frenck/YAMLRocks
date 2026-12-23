@@ -21,7 +21,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 
-use super::{DecodeError, HandledTags, KeyRules, Value};
+use super::{DecodeError, HandledTags, KeyRules, LoadWarning, Value};
 use crate::scalar_key::{KeyEquality, ScalarKey};
 use crate::scanner::Span;
 
@@ -479,7 +479,7 @@ impl<'input> MappingBuilder<'input> {
         mut key: Node<'input>,
         mut value: Node<'input>,
         span: Span,
-        warnings: &mut Vec<String>,
+        warnings: &mut Vec<LoadWarning>,
     ) -> Result<(), DecodeError> {
         // Outside a key the checked key is signed for the check alone.
         if signing.in_key() {
@@ -656,7 +656,10 @@ mod tests {
                 } else {
                     let (_, warnings) = result.expect("a repeat only warns");
                     assert_eq!(warnings.len(), 1, "{input}: {warnings:?}");
-                    assert!(warnings[0].contains("duplicate"), "{input}: {warnings:?}");
+                    assert!(
+                        warnings[0].text(None).contains("duplicate"),
+                        "{input}: {warnings:?}"
+                    );
                 }
             });
         }

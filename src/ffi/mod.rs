@@ -14,7 +14,7 @@ use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString};
 
 use crate::decode;
 use crate::encode;
-use crate::include::{IncludeResolver, WriteBackError};
+use crate::include::{IncludeResolver, WriteBackError, ROOT_FILE_ID};
 use crate::key_text::Reading;
 use crate::parser::ParseOptions;
 use crate::resolver::Schema;
@@ -1661,10 +1661,17 @@ fn loads_via_ast(
         return Ok(py.None());
     };
 
-    let paths: Vec<String> = file_map
+    // Text that came from no file has a placeholder for a path in the file map,
+    // which is not one to show.
+    let mut paths: Vec<Option<String>> = file_map
         .iter()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|path| Some(path.to_string_lossy().into_owned()))
         .collect();
+    if root_path.is_none() {
+        if let Some(root) = paths.get_mut(ROOT_FILE_ID as usize) {
+            *root = None;
+        }
+    }
 
     // It is read under its own directive, as the checks above read it.
     let reading = Reading {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import pickle
 
 import pytest
@@ -53,6 +54,39 @@ def test_config_file_is_none_for_in_memory_bytes():
     root_path have nowhere to point."""
     data = yamlrocks.loads(b"a: 1\n", option=ANN)
     assert data.__file__ is None
+
+
+@pytest.mark.parametrize(
+    "option", [yamlrocks.OPT_INCLUDES, yamlrocks.OPT_SECRETS, yamlrocks.OPT_ENV_VAR]
+)
+def test_file_is_none_for_in_memory_bytes_with_config_tags(tmp_path, option):
+    """Resolving tags needs a directory, but gives the bytes no path."""
+    reads_files = option != yamlrocks.OPT_ENV_VAR
+    data = yamlrocks.loads(
+        b"a: b\nnumber: 1\nitems: [c]\n",
+        option=ANN | yamlrocks.OPT_ANNOTATE_NUMBERS | option,
+        include_dir=str(tmp_path) if reads_files else None,
+    )
+    for value in (data, next(iter(data)), *data.values(), data["items"][0]):
+        assert value.__file__ is None
+        assert value.__config_file__ is None
+
+
+def test_what_in_memory_bytes_include_keeps_its_file(tmp_path):
+    """Only the bytes have no path: a file they include still names itself."""
+    sub = tmp_path / "sub.yaml"
+    sub.write_bytes(b"- c\n")
+    (tmp_path / "secrets.yaml").write_bytes(b"password: hush\n")
+    data = yamlrocks.loads(
+        b"sub: !include sub.yaml\nsecret: !secret password\n",
+        option=ANN | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS,
+        include_dir=str(tmp_path),
+    )
+    assert data["sub"].__file__ == data["sub"][0].__file__ == os.path.realpath(sub)
+
+    # A secret is located at its directive, which is in the bytes.
+    assert data["secret"] == "hush"
+    assert data["secret"].__file__ is None
 
 
 def test_string_scalars_are_annotated():

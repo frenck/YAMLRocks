@@ -696,6 +696,13 @@ impl YAMLRocksDocument {
             WriteBackError::Outside(error) => crate::ffi::errors::include_error(py, &error),
             WriteBackError::Unresolvable { path, error } => cannot_write(&path, &error),
         })?;
+
+        //    The root is rendered before the first write as well: without the
+        //    memory for it, no included file is written either.
+        let root = match root_target {
+            Some(target) => Some((target, self.root_bytes()?)),
+            None => None,
+        };
         for (target, bytes) in targets {
             write_file(&target, &bytes)?;
             written.push(target.to_string_lossy().into_owned());
@@ -703,8 +710,8 @@ impl YAMLRocksDocument {
         }
 
         // 2. The root file.
-        if let Some(target) = root_target {
-            write_file(&target, &self.root_bytes()?)?;
+        if let Some((target, bytes)) = root {
+            write_file(&target, &bytes)?;
             written.push(target.to_string_lossy().into_owned());
             self.saved_files.insert(target);
         }

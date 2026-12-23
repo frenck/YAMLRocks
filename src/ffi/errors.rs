@@ -2,14 +2,16 @@
 //! the core's internal error types, populating the structured `file`/`line`/
 //! `column` attributes (and `include_stack`/`schema_path` where relevant).
 
+use std::path::{Path, PathBuf};
+
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::import_exception;
 use pyo3::prelude::*;
 
 use crate::decode::{DecodeError, DecodeErrorKind};
-use crate::include::{IncludeError, IncludeErrorKind};
-use crate::scanner::ScanError;
-use crate::schema::MalformedSchema;
+use crate::include::{IncludeError, IncludeErrorKind, ROOT_FILE_ID};
+use crate::scanner::{ScanError, Span};
+use crate::schema::{MalformedSchema, SchemaError};
 
 import_exception!(yamlrocks.exceptions, YAMLRocksDecodeError);
 import_exception!(yamlrocks.exceptions, YAMLRocksParseError);
@@ -45,37 +47,43 @@ pub fn log_warning(py: Python<'_>, message: &str) {
     })();
 }
 
-/// Stamp `file`/`line`/`column` onto a freshly created error. `line`/`column`
-/// are passed 0-based (as the scanner tracks them) and stored 1-based to match
-/// the human-readable message text and editor conventions.
-fn set_location(
-    py: Python<'_>,
-    err: &PyErr,
-    file: Option<&str>,
-    line: Option<u32>,
-    column: Option<u32>,
-) {
+/// Put `file` and the position of `span`, which is in it, on a fresh error. The
+/// scanner counts from 0 and the attributes from 1, as editors do. The error
+/// renders its location itself, in `YAMLRocksError.__str__`, so no message
+/// spells it out.
+fn set_location(py: Python<'_>, err: &PyErr, file: Option<&Path>, span: Option<Span>) {
     let value = err.value(py);
-    let _ = value.setattr("file", file);
-    let _ = value.setattr("line", line.map(|l| l + 1));
-    let _ = value.setattr("column", column.map(|c| c + 1));
+    let _ = value.setattr("file", file.map(Path::to_string_lossy));
+    let _ = value.setattr("line", span.map(|span| span.line + 1));
+    let _ = value.setattr("column", span.map(|span| span.column + 1));
 }
 
-fn located_message(message: &str, line: u32, column: u32) -> String {
-    format!("{message} at line {}, column {}", line + 1, column + 1)
+/// Locate a fresh error at `span`. `files` are the paths of the files the load
+/// read, by `file_id`, so the file named is the one the position is in: a
+/// caller passes them all, never the name of one file.
+///
+/// The root document is left unnamed. A `load(path)` names it on the way out,
+/// and a string has no name.
+fn locate(py: Python<'_>, err: PyErr, span: Span, files: &[PathBuf]) -> PyErr {
+    let file = (span.file_id != ROOT_FILE_ID)
+        .then(|| files.get(span.file_id as usize))
+        .flatten();
+    set_location(py, &err, file.map(PathBuf::as_path), Some(span));
+    err
 }
 
 /// A malformed-YAML error from the composer/parser (round-trip and AST paths).
-pub fn parse_error(py: Python<'_>, e: &ScanError, file: Option<&str>) -> PyErr {
-    let err = YAMLRocksParseError::new_err(located_message(&e.message, e.span.line, e.span.column));
-    set_location(py, &err, file, Some(e.span.line), Some(e.span.column));
-    err
+/// `files` are the load's, see [`locate`].
+pub fn parse_error(py: Python<'_>, e: &ScanError, files: &[PathBuf]) -> PyErr {
+    let err = YAMLRocksParseError::new_err(e.message.clone());
+    locate(py, err, e.span, files)
 }
 
 /// A malformed-YAML error from the fast decode path. Duplicate keys surface here
 /// too; route them to their own class so callers can catch them specifically.
-pub fn decode_error(py: Python<'_>, e: &DecodeError, file: Option<&str>) -> PyErr {
-    let message = located_message(&e.message, e.span.line, e.span.column);
+/// `files` are the load's, see [`locate`].
+pub fn decode_error(py: Python<'_>, e: &DecodeError, files: &[PathBuf]) -> PyErr {
+    let message = e.message.clone();
     let err = match e.kind {
         DecodeErrorKind::DuplicateKey => YAMLRocksDuplicateKeyError::new_err(message),
         DecodeErrorKind::ComplexKey => YAMLRocksComplexKeyError::new_err(message),
@@ -83,35 +91,23 @@ pub fn decode_error(py: Python<'_>, e: &DecodeError, file: Option<&str>) -> PyEr
             YAMLRocksParseError::new_err(message)
         }
     };
-    set_location(py, &err, file, Some(e.span.line), Some(e.span.column));
-    err
+    locate(py, err, e.span, files)
 }
 
 /// A duplicate mapping key reported by the dedicated round-trip check.
-pub fn duplicate_key_error(py: Python<'_>, e: &ScanError, file: Option<&str>) -> PyErr {
-    let err = YAMLRocksDuplicateKeyError::new_err(located_message(
-        &e.message,
-        e.span.line,
-        e.span.column,
-    ));
-    set_location(py, &err, file, Some(e.span.line), Some(e.span.column));
-    err
+/// `files` are the load's, see [`locate`].
+pub fn duplicate_key_error(py: Python<'_>, e: &ScanError, files: &[PathBuf]) -> PyErr {
+    let err = YAMLRocksDuplicateKeyError::new_err(e.message.clone());
+    locate(py, err, e.span, files)
 }
 
 /// A JSON Schema validation failure. `schema_path` is the JSON-path of the node.
-pub fn schema_error(
-    py: Python<'_>,
-    message: String,
-    schema_path: &str,
-    line: u32,
-    column: u32,
-) -> PyErr {
+/// `files` are the load's, see [`locate`].
+pub fn schema_error(py: Python<'_>, e: &SchemaError, files: &[PathBuf]) -> PyErr {
+    let message = format!("schema validation failed: {} at {}", e.message, e.path);
     let err = YAMLRocksSchemaError::new_err(message);
-    let value = err.value(py);
-    let _ = value.setattr("schema_path", schema_path);
-    let _ = value.setattr("line", line + 1);
-    let _ = value.setattr("column", column + 1);
-    err
+    let _ = err.value(py).setattr("schema_path", &e.path);
+    locate(py, err, e.span, files)
 }
 
 /// A `schema` argument the validator cannot use. The caller got the schema
@@ -125,62 +121,30 @@ pub fn malformed_schema(e: MalformedSchema) -> PyErr {
 }
 
 /// An `!include`/`!secret`/`!env_var` resolution failure, mapped to the precise
-/// subclass and carrying the file plus (for include errors) the include chain.
+/// subclass and carrying the file plus the include chain.
 pub fn include_error(py: Python<'_>, e: &IncludeError) -> PyErr {
-    let file = e.path.to_string_lossy().into_owned();
+    let message = e.message.clone();
+    let err = match e.kind {
+        // A malformed included file is a parse error that happens to live
+        // behind an include, so it is the class the same content raises as a
+        // root.
+        IncludeErrorKind::Parse => YAMLRocksParseError::new_err(message),
+        IncludeErrorKind::NotFound => YAMLRocksIncludeNotFoundError::new_err(message),
+        IncludeErrorKind::Circular => YAMLRocksCircularIncludeError::new_err(message),
+        IncludeErrorKind::Depth => YAMLRocksIncludeDepthError::new_err(message),
+        IncludeErrorKind::Confinement => YAMLRocksIncludeConfinementError::new_err(message),
+        IncludeErrorKind::SecretNotFound => YAMLRocksSecretNotFoundError::new_err(message),
+        IncludeErrorKind::EnvVarUndefined => YAMLRocksEnvVarError::new_err(message),
+        IncludeErrorKind::Invalid => YAMLRocksIncludeError::new_err(message),
+    };
+    set_location(py, &err, e.path.as_deref(), e.span);
 
-    // A malformed included file is a parse error that happens to live behind an
-    // include. Surface it exactly like the same content errors as a root: a
-    // located `YAMLRocksParseError` pointing at the included file, not an opaque
-    // `YAMLRocksIncludeError`. The include chain is still attached for context.
-    if e.kind == IncludeErrorKind::Parse {
-        let span = e.span.unwrap_or_default();
-        let err = YAMLRocksParseError::new_err(located_message(&e.message, span.line, span.column));
-        let value = err.value(py);
-        let _ = value.setattr("file", Some(file));
-        let _ = value.setattr("line", Some(span.line + 1));
-        let _ = value.setattr("column", Some(span.column + 1));
-        let stack: Vec<(String, u32)> = e
-            .include_stack
-            .iter()
-            .map(|(path, line)| (path.to_string_lossy().into_owned(), line + 1))
-            .collect();
-        let _ = value.setattr("include_stack", stack);
-        return err;
-    }
-
-    let message = format!("{e}");
-    let stack: Vec<(String, u32)> = e
+    let stack: Vec<_> = e
         .include_stack
         .iter()
-        .map(|(path, line)| (path.to_string_lossy().into_owned(), line + 1))
+        .map(|(file, line)| (file.as_deref().map(Path::to_string_lossy), line + 1))
         .collect();
-
-    let (err, is_include) = match e.kind {
-        IncludeErrorKind::NotFound => (YAMLRocksIncludeNotFoundError::new_err(message), true),
-        IncludeErrorKind::Circular => (YAMLRocksCircularIncludeError::new_err(message), true),
-        IncludeErrorKind::Depth => (YAMLRocksIncludeDepthError::new_err(message), true),
-        IncludeErrorKind::Confinement => (YAMLRocksIncludeConfinementError::new_err(message), true),
-        IncludeErrorKind::SecretNotFound => (YAMLRocksSecretNotFoundError::new_err(message), false),
-        IncludeErrorKind::EnvVarUndefined => (YAMLRocksEnvVarError::new_err(message), false),
-        IncludeErrorKind::Invalid => (YAMLRocksIncludeError::new_err(message), true),
-        // Handled by the early return above (a located YAMLRocksParseError).
-        IncludeErrorKind::Parse => unreachable!("Parse is handled before this match"),
-    };
-
-    let value = err.value(py);
-    let _ = value.setattr("file", Some(file));
-    // Carry the offending directive's location when known (e.g. an undefined
-    // `!secret`/`!env_var`), so the default raise reports `.line`/`.column` too,
-    // not just `.file`. Stored 1-based, matching the other located errors.
-    if let Some(span) = e.span {
-        let _ = value.setattr("line", Some(span.line + 1));
-        let _ = value.setattr("column", Some(span.column + 1));
-    }
-    // include_stack lives only on the include subtree, not on secret/env errors.
-    if is_include {
-        let _ = value.setattr("include_stack", stack);
-    }
+    let _ = err.value(py).setattr("include_stack", stack);
     err
 }
 

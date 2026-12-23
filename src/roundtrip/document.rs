@@ -377,7 +377,8 @@ impl YAMLRocksDocument {
             .enumerate()
             .map(|(index, node)| {
                 // Anchors do not cross document boundaries.
-                let anchors = build_anchor_map(std::slice::from_ref(node));
+                let anchors =
+                    build_anchor_map(std::slice::from_ref(node)).with_files(&this.file_map);
                 wrap_node(
                     py,
                     slf,
@@ -791,7 +792,7 @@ impl YAMLRocksDocument {
     /// Return the document as plain Python objects (a resolved snapshot).
     fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         if self.nodes.len() == 1 {
-            let anchors = build_anchor_map(&self.nodes);
+            let anchors = build_anchor_map(&self.nodes).with_files(&self.file_map);
             node_to_python_with(
                 py,
                 &self.nodes[0],
@@ -806,7 +807,8 @@ impl YAMLRocksDocument {
                 // Each document resolves its aliases against its own anchors,
                 // and all of them draw one alias budget, as `loads_all()` has
                 // it.
-                let anchors = build_anchor_map(std::slice::from_ref(node));
+                let anchors =
+                    build_anchor_map(std::slice::from_ref(node)).with_files(&self.file_map);
                 if let Some(earlier) = &earlier {
                     anchors.continue_budget_of(earlier);
                 }
@@ -843,7 +845,7 @@ impl YAMLRocksDocument {
     fn walk(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let leaves = PyList::empty(py);
         if let Some(root) = self.nodes.first() {
-            let anchors = build_anchor_map(std::slice::from_ref(root));
+            let anchors = build_anchor_map(std::slice::from_ref(root)).with_files(&self.file_map);
             let schema = self.root_schema(root);
             let mut cache = ObjectCache::new();
             let mut reader =
@@ -1980,7 +1982,7 @@ impl YAMLRocksNode {
         let doc = read_document(self.root.bind(py))?;
         let (document, node) =
             resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        let anchors = build_anchor_map(document);
+        let anchors = build_anchor_map(document).with_files(&doc.file_map);
         node_to_python_with(
             py,
             node,
@@ -2849,8 +2851,8 @@ impl YAMLRocksNode {
         })?;
         // A copy is written out node by node, so one that aliases repeat past
         // the budget is refused, as `loads()` refuses an alias bomb.
-        let mut clone =
-            detached_clone(target, &refs).ok_or_else(|| alias_bomb_error(py, node.span))?;
+        let mut clone = detached_clone(target, &refs)
+            .ok_or_else(|| alias_bomb_error(py, node.span, &doc.file_map))?;
         // The copy nests inside every collection around the alias in the
         // file it is written in, and aliases in it can nest it deeper than
         // anything written. Refuse what the parser would refuse to read back
@@ -2859,15 +2861,10 @@ impl YAMLRocksNode {
         let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
         let enclosing = holders_in_file(&split.document[0], split.inner, file_id);
         if enclosing + nesting_depth(&clone) > crate::limits::MAX_DEPTH {
-            // The root file is named by the caller that read it, if any.
-            let file = (file_id != ROOT_FILE_ID)
-                .then(|| doc.file_map.get(file_id as usize))
-                .flatten()
-                .map(|path| path.to_string_lossy());
             return Err(crate::ffi::errors::parse_error(
                 py,
                 &crate::parser::nesting_too_deep(node.span),
-                file.as_deref(),
+                &doc.file_map,
             ));
         }
         // The copy is written where the alias is, whichever file the
@@ -4756,7 +4753,7 @@ fn slot_position(
     let YamlNodeKind::Mapping(pairs) = &split.node().ok_or_else(stale)?.kind else {
         return Err(stale());
     };
-    let anchors = build_anchor_map(split.document);
+    let anchors = build_anchor_map(split.document).with_files(&doc.file_map);
     Ok(match slot {
         PlannedSlot::Known(known, _) => known.last_in(pairs, reading, &anchors),
         // Python `==` found no pair for the key, but its own `__eq__` can
@@ -4818,7 +4815,7 @@ fn refuse_key_the_file_has(
     let YamlNodeKind::Mapping(pairs) = &split.node().ok_or_else(stale)?.kind else {
         return Err(stale());
     };
-    let anchors = build_anchor_map(split.document);
+    let anchors = build_anchor_map(split.document).with_files(&doc.file_map);
     let file_reading = Reading {
         schema: file_schema,
         ..reading
@@ -6158,7 +6155,7 @@ fn settle_own_pairs(
     let YamlNodeKind::Mapping(pairs) = &split.node().ok_or_else(stale)?.kind else {
         return Err(stale());
     };
-    let anchors = build_anchor_map(split.document);
+    let anchors = build_anchor_map(split.document).with_files(&doc.file_map);
     let positions = match (&known, purpose) {
         (KnownKey::Text("<<"), PairsFor::Insert) => {
             MergeString::of(pairs, reading, &anchors).neighbours(pairs, reading, &anchors)
@@ -6458,7 +6455,7 @@ impl<'a> Kept<'a, YamlNode> {
     ) -> PyResult<Py<PyAny>> {
         if !anchors.spend_on_copies(self.items_built(anchors, &mut HashMap::new())) {
             let span = self.first_node().map(|node| node.span).unwrap_or_default();
-            return Err(alias_bomb_error(py, span));
+            return Err(alias_bomb_error(py, span, anchors.files()));
         }
 
         KeptReader {
@@ -6581,7 +6578,7 @@ impl<'a> KeptReader<'_, 'a, '_> {
                     let paid_before = self.paid;
                     if !self.paid && matches!(node.kind, YamlNodeKind::Alias(_)) {
                         if !self.anchors.charge_alias(node) {
-                            return Err(alias_bomb_error(self.py, node.span));
+                            return Err(alias_bomb_error(self.py, node.span, self.anchors.files()));
                         }
                         self.paid = true;
                     }
@@ -6626,7 +6623,7 @@ impl<'a> KeptReader<'_, 'a, '_> {
                     .anchors
                     .charge_expansion(self.anchors.expanded_size(node))
             {
-                return Err(alias_bomb_error(self.py, node.span));
+                return Err(alias_bomb_error(self.py, node.span, self.anchors.files()));
             }
 
             return Ok(object.clone_ref(self.py));
@@ -6846,7 +6843,7 @@ impl<'d> Contents<'d> {
             path: split.prefix.to_vec(),
             prefix: split.prefix.len(),
             document: split.document,
-            anchors: build_anchor_map(split.document),
+            anchors: build_anchor_map(split.document).with_files(&doc.file_map),
             reading: doc.reading_at(path),
             node: split.document.first().ok_or_else(stale)?,
             shared: None,
@@ -7468,7 +7465,7 @@ fn lookup_item(
         .ok_or_else(|| LookupFailure::Missing(index_out_of_range()))?;
     // Anchors do not cross document boundaries, so a document's
     // aliases resolve against its own anchors only.
-    let anchors = build_anchor_map(std::slice::from_ref(node));
+    let anchors = build_anchor_map(std::slice::from_ref(node)).with_files(&this.file_map);
     Ok(wrap_node(
         py,
         slf,

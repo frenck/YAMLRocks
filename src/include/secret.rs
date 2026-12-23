@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::limits::MAX_ALIAS_NODES;
 use crate::roundtrip::anchors::{expand_aliases, AnchorIndex};
@@ -18,7 +18,7 @@ use crate::scanner::Span;
 
 use super::{
     directive_comments, directive_tag, read_inside, scalar_text, target_style, IncludeError,
-    IncludeErrorKind, IncludeResolver, ReadError,
+    IncludeErrorKind, IncludeResolver, Inclusion, ReadError,
 };
 
 impl IncludeResolver {
@@ -27,7 +27,7 @@ impl IncludeResolver {
     pub(super) fn resolve_secret(
         &mut self,
         node: &YamlNode,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<YamlNode, IncludeError> {
         let name = scalar_text(node).unwrap_or_default();
         let requester = self.resolve_path_from_span(node.span);
@@ -99,13 +99,8 @@ impl IncludeResolver {
             return Ok(YamlNode::new(YamlNodeKind::Null, node.span));
         }
 
-        Err(IncludeError {
-            kind: IncludeErrorKind::SecretNotFound,
-            message: format!("secret '{name}' is not defined in any secrets.yaml"),
-            path: requester,
-            include_stack: stack.to_vec(),
-            span: Some(node.span),
-        })
+        let message = format!("secret '{name}' is not defined in any secrets.yaml");
+        Err(self.error_at(IncludeErrorKind::SecretNotFound, message, node.span, stack))
     }
 
     /// Load and cache a `secrets.yaml` file (see [`SecretsFile`]). A missing
@@ -148,30 +143,26 @@ impl IncludeResolver {
                 let file_id = self.register_file(path.to_path_buf(), Some(content.clone()));
                 let nodes =
                     compose_with_file_id(&content, file_id, self.parse_options).map_err(|e| {
-                        IncludeError {
-                            kind: IncludeErrorKind::Invalid,
-                            message: format!("invalid secrets.yaml: {}", e.message),
-                            path: path.to_path_buf(),
-                            include_stack: Vec::new(),
-                            span: None,
-                        }
+                        invalid_secrets(
+                            path,
+                            format!("invalid secrets.yaml: {}", e.message),
+                            e.span,
+                        )
                     })?;
-                match nodes.first().map(|n| &n.kind) {
+                match nodes.first().map(|root| (&root.kind, root.span)) {
                     // An empty secrets.yaml (no document) is an empty secrets set.
-                    None | Some(YamlNodeKind::Null) => {}
-                    Some(YamlNodeKind::Mapping(pairs)) => {
+                    None | Some((YamlNodeKind::Null, _)) => {}
+                    Some((YamlNodeKind::Mapping(pairs), _)) => {
                         for (index, (key, val)) in pairs.iter().enumerate() {
                             // `secrets.yaml` is plain data: a `!secret` nested
                             // inside it is rejected at load time, not honored, so
                             // secrets cannot reference other secrets.
-                            if contains_secret_tag(val) {
-                                return Err(IncludeError {
-                                    kind: IncludeErrorKind::Invalid,
-                                    message: "secrets not supported in a secrets.yaml file".into(),
-                                    path: path.to_path_buf(),
-                                    include_stack: Vec::new(),
-                                    span: None,
-                                });
+                            if let Some(secret) = first_secret_tag(val) {
+                                return Err(invalid_secrets(
+                                    path,
+                                    "secrets not supported in a secrets.yaml file",
+                                    secret.span,
+                                ));
                             }
                             if let Some(key_name) = scalar_text(key) {
                                 // `logger` is reserved (it controls the secret
@@ -199,14 +190,12 @@ impl IncludeResolver {
                     }
                     // A non-mapping secrets.yaml (e.g. a list) is a configuration
                     // error, not an empty secrets set.
-                    Some(_) => {
-                        return Err(IncludeError {
-                            kind: IncludeErrorKind::Invalid,
-                            message: "secrets.yaml does not contain a dictionary".into(),
-                            path: path.to_path_buf(),
-                            include_stack: Vec::new(),
-                            span: None,
-                        });
+                    Some((_, root)) => {
+                        return Err(invalid_secrets(
+                            path,
+                            "secrets.yaml does not contain a dictionary",
+                            root,
+                        ));
                     }
                 }
                 roots = nodes;
@@ -431,7 +420,7 @@ fn secrets_outside_the_base(path: &Path) -> IncludeError {
     IncludeError {
         kind: IncludeErrorKind::Confinement,
         message: "'secrets.yaml' resolves outside the configured include directory".into(),
-        path: path.to_path_buf(),
+        path: Some(path.to_path_buf()),
         include_stack: Vec::new(),
         span: None,
     }
@@ -442,9 +431,21 @@ fn secrets_unreadable(path: &Path, error: &std::io::Error) -> IncludeError {
     IncludeError {
         kind: IncludeErrorKind::NotFound,
         message: format!("cannot read 'secrets.yaml': {error}"),
-        path: path.to_path_buf(),
+        path: Some(path.to_path_buf()),
         include_stack: Vec::new(),
         span: None,
+    }
+}
+
+/// The error for a `secrets.yaml` at `path` that is no valid set of secrets,
+/// because of what it holds at `span`.
+fn invalid_secrets(path: &Path, message: impl Into<String>, span: Span) -> IncludeError {
+    IncludeError {
+        kind: IncludeErrorKind::Invalid,
+        message: message.into(),
+        path: Some(path.to_path_buf()),
+        include_stack: Vec::new(),
+        span: Some(span),
     }
 }
 
@@ -455,18 +456,18 @@ fn alias_bomb(path: &Path, span: Span) -> IncludeError {
     IncludeError {
         kind: IncludeErrorKind::Parse,
         message: crate::decode::too_many_nodes(span).message,
-        path: path.to_path_buf(),
+        path: Some(path.to_path_buf()),
         include_stack: Vec::new(),
         span: Some(span),
     }
 }
 
-/// Whether `node` (or anything nested within it) carries a `!secret` tag. Used
-/// to reject a `!secret` appearing inside a `secrets.yaml` file, where secrets
-/// are plain data and must not reference one another.
-fn contains_secret_tag(node: &YamlNode) -> bool {
+/// The first node with a `!secret` tag, `node` itself or one nested within it.
+/// Used to reject a `!secret` appearing inside a `secrets.yaml` file, where
+/// secrets are plain data and must not reference one another.
+fn first_secret_tag(node: &YamlNode) -> Option<&YamlNode> {
     if node.resolved_tag() == Some("!secret") {
-        return true;
+        return Some(node);
     }
     // Grow the native stack on demand: a secrets file nests as deep as its
     // author wrote it. See [`crate::stack`].
@@ -474,18 +475,18 @@ fn contains_secret_tag(node: &YamlNode) -> bool {
         YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
             pairs
                 .iter()
-                .any(|(k, v)| contains_secret_tag(k) || contains_secret_tag(v))
+                .find_map(|(k, v)| first_secret_tag(k).or_else(|| first_secret_tag(v)))
         }),
         YamlNodeKind::Sequence(items) => {
-            crate::stack::guard(|| items.iter().any(contains_secret_tag))
+            crate::stack::guard(|| items.iter().find_map(first_secret_tag))
         }
-        _ => false,
+        _ => None,
     }
 }
 
 /// Whether `node` is or holds an alias.
 fn contains_alias(node: &YamlNode) -> bool {
-    // Grow the native stack on demand, as in `contains_secret_tag`.
+    // Grow the native stack on demand, as in `first_secret_tag`.
     match &node.kind {
         YamlNodeKind::Alias(_) => true,
         YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {

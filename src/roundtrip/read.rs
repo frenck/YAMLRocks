@@ -250,7 +250,7 @@ impl<'r, 'a, 'py> NodeReader<'r, 'a, 'py, Plain> {
             return Ok(());
         }
 
-        Err(alias_bomb_error(self.py, at.span))
+        Err(alias_bomb_error(self.py, at.span, self.anchors.files()))
     }
 }
 
@@ -303,7 +303,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             // Every use of an alias is charged, shared object or not: what the
             // read hands out repeats the definition once more for each.
             if !self.paid && !anchors.charge_alias(node) {
-                return Err(alias_bomb_error(py, node.span));
+                return Err(alias_bomb_error(py, node.span, anchors.files()));
             }
 
             let slot = (definition, self.in_key && is_collection(target));
@@ -314,7 +314,8 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             let outer = std::mem::replace(&mut self.paid, true);
             let obj = anchors.converting(definition, || self.read(target));
             self.paid = outer;
-            let obj = obj.unwrap_or_else(|| Err(alias_bomb_error(py, node.span)))?;
+            let obj =
+                obj.unwrap_or_else(|| Err(alias_bomb_error(py, node.span, anchors.files())))?;
             // Not every definition records itself (see `Scalar::Unshared`),
             // so record it here as well, or every alias of it would make an
             // object of its own.
@@ -333,7 +334,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             // decoder does for a definition where it is written, so charge
             // them now: the data holds the definition once more.
             if !self.paid && !anchors.charge_expansion(aliased_size(node, anchors)) {
-                return Err(alias_bomb_error(py, node.span));
+                return Err(alias_bomb_error(py, node.span, anchors.files()));
             }
 
             return Ok(obj.clone_ref(py));
@@ -468,7 +469,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             return Ok(());
         }
 
-        Err(alias_bomb_error(self.py, at.span))
+        Err(alias_bomb_error(self.py, at.span, self.anchors.files()))
     }
 
     /// Convert a mapping-key node to a Python object that can actually index a
@@ -508,7 +509,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
 
         let copied = aliased_size(node, self.anchors);
         if !self.anchors.spend_on_copies(copied) {
-            return Err(alias_bomb_error(self.py, node.span));
+            return Err(alias_bomb_error(self.py, node.span, self.anchors.files()));
         }
 
         // What the key's aliases expand to counts toward the read's alias
@@ -517,7 +518,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
         // Unless the key lies in a definition an alias paid for.
         if !self.paid {
             if let Some(alias) = first_key_alias_past_budget(node, self.anchors) {
-                return Err(alias_bomb_error(self.py, alias));
+                return Err(alias_bomb_error(self.py, alias, self.anchors.files()));
             }
         }
 
@@ -525,7 +526,7 @@ impl<'r, 'a, 'py, S: Sink> NodeReader<'r, 'a, 'py, S> {
             return Err(crate::ffi::errors::parse_error(
                 self.py,
                 &crate::parser::nesting_too_deep(node.span),
-                None,
+                self.anchors.files(),
             ));
         }
 

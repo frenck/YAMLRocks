@@ -5,6 +5,7 @@ attributes."""
 from __future__ import annotations
 
 import os
+import pickle
 
 import pytest
 
@@ -144,3 +145,362 @@ def test_load_enriches_file_attribute(tmp_path):
     with pytest.raises(ex.YAMLRocksParseError) as info:
         yamlrocks.load(str(bad))
     assert info.value.file == os.fspath(bad)
+
+
+# -- Where an error points -----------------------------------------------------
+
+INC = yamlrocks.OPT_INCLUDES
+RESULTS = {
+    "data": 0,
+    "annotated": yamlrocks.OPT_ANNOTATED,
+    "round-trip": yamlrocks.OPT_ROUND_TRIP,
+}
+each_result = pytest.mark.parametrize(
+    "result", [pytest.param(flags, id=name) for name, flags in RESULTS.items()]
+)
+
+
+@pytest.fixture
+def config(tmp_path):
+    """Write files to a directory and load its main.yaml, returning the error."""
+
+    def failing_load(files, **options):
+        for name, text in files.items():
+            path = tmp_path / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(text)
+        with pytest.raises(yamlrocks.YAMLRocksDecodeError) as info:
+            yamlrocks.load(str(tmp_path / "main.yaml"), **options)
+        return info.value
+
+    return failing_load
+
+
+def _location(exc, base):
+    """The location attributes of an error, with files relative to ``base``."""
+
+    def name(file):
+        return None if file is None else os.path.relpath(file, base).replace("\\", "/")
+
+    stack = [(name(file), line) for file, line in exc.include_stack]
+    return name(exc.file), exc.line, exc.column, stack
+
+
+# Each way to include `d/inc.yaml`, whose content is a mapping.
+INCLUDES = {
+    "!include": "!include d/inc.yaml",
+    "!include_dir_named": "!include_dir_named d",
+    "!include_dir_list": "!include_dir_list d",
+    "!include_dir_merge_named": "!include_dir_merge_named d",
+    "!include_dir_merge_list": "!include_dir_merge_list d",
+}
+each_include = pytest.mark.parametrize(
+    "directive",
+    [pytest.param(text, id=name) for name, text in INCLUDES.items()],
+)
+
+
+@each_result
+@each_include
+def test_a_duplicate_key_names_the_included_file(directive, result, config, tmp_path):
+    """A duplicate key in an included file carries that file with its line."""
+    exc = config(
+        {"main.yaml": f"k: {directive}\n", "d/inc.yaml": "\na: 1\nb: 2\na: 3\n"},
+        option=INC | result | yamlrocks.OPT_DUPLICATE_KEYS_ERROR,
+    )
+    assert type(exc) is ex.YAMLRocksDuplicateKeyError
+    assert _location(exc, tmp_path) == ("d/inc.yaml", 4, 1, [])
+
+
+@each_result
+def test_a_duplicate_key_across_merged_files_names_the_second(result, config, tmp_path):
+    """A key two merged files both hold is reported in the file that repeats it."""
+    exc = config(
+        {
+            "main.yaml": "k: !include_dir_merge_named d\n",
+            "d/one.yaml": "a: 1\n",
+            "d/two.yaml": "b: 1\na: 2\n",
+        },
+        option=INC | result | yamlrocks.OPT_DUPLICATE_KEYS_ERROR,
+    )
+    assert _location(exc, tmp_path) == ("d/two.yaml", 2, 1, [])
+
+
+@each_result
+@each_include
+def test_a_schema_error_names_the_included_file(directive, result, config, tmp_path):
+    """A schema failure in an included file carries that file with its line."""
+    exc = config(
+        {"main.yaml": f"k: {directive}\n", "d/inc.yaml": "# c\na: 1\nbad: text\n"},
+        option=INC | result,
+        schema={"$ref": "#/$defs/bad", "$defs": {"bad": _BAD_IS_AN_INTEGER}},
+    )
+    assert type(exc) is ex.YAMLRocksSchemaError
+    assert _location(exc, tmp_path) == ("d/inc.yaml", 3, 6, [])
+    assert exc.schema_path.endswith(".bad")
+
+
+# `bad` is an integer, however deep the include form puts it.
+_BAD_IS_AN_INTEGER = {
+    "properties": {"bad": {"type": "integer"}},
+    "additionalProperties": {"$ref": "#/$defs/bad"},
+    "items": {"$ref": "#/$defs/bad"},
+}
+
+
+@each_result
+@each_include
+def test_a_parse_error_names_the_included_file(directive, result, config, tmp_path):
+    """Malformed YAML in an included file carries it, and what included it."""
+    exc = config(
+        {"main.yaml": f"a: 1\nk: {directive}\n", "d/inc.yaml": "a: 1\nb: 'x\n"},
+        option=INC | result,
+    )
+    assert type(exc) is ex.YAMLRocksParseError
+    assert _location(exc, tmp_path) == ("d/inc.yaml", 2, 4, [("main.yaml", 2)])
+
+
+@pytest.mark.parametrize("result", [0, yamlrocks.OPT_ANNOTATED])
+def test_a_complex_key_names_the_included_file(result, config, tmp_path):
+    """A rejected complex key in an included file carries that file."""
+    exc = config(
+        {"main.yaml": "k: !include inc.yaml\n", "inc.yaml": "a: 1\ns: {{ x }}\n"},
+        option=INC | result | yamlrocks.OPT_REJECT_COMPLEX_KEYS,
+    )
+    assert type(exc) is ex.YAMLRocksComplexKeyError
+    assert _location(exc, tmp_path) == ("inc.yaml", 2, 5, [])
+
+
+@pytest.mark.parametrize("result", [0, yamlrocks.OPT_ANNOTATED])
+def test_an_alias_bomb_names_the_included_file(result, config, tmp_path):
+    """An alias bomb in an included file is reported in it by a load."""
+    exc = config(
+        {"main.yaml": "k: !include inc.yaml\n", "inc.yaml": _BOMB}, option=INC | result
+    )
+    assert _location(exc, tmp_path)[0] == "inc.yaml"
+    assert exc.line is not None
+
+
+def test_an_alias_bomb_read_from_a_document_names_the_included_file(tmp_path):
+    """So is one that only surfaces when a round-trip document is read."""
+    (tmp_path / "main.yaml").write_text("\n\nk: !include inc.yaml\n")
+    (tmp_path / "inc.yaml").write_text(_BOMB)
+    doc = yamlrocks.load(tmp_path / "main.yaml", option=INC | yamlrocks.OPT_ROUND_TRIP)
+    for read in (doc.to_dict, doc.walk, lambda: doc["k"].to_dict()):
+        with pytest.raises(ex.YAMLRocksParseError, match="alias bomb") as info:
+            read()
+        assert info.value.file == str(tmp_path / "inc.yaml")
+
+
+# Each level lists the one before ten times over.
+_BOMB = "l0: &l0 [x]\n" + "".join(
+    f"l{n}: &l{n} [{', '.join([f'*l{n - 1}'] * 10)}]\n" for n in range(1, 10)
+)
+
+
+@each_result
+def test_a_missing_include_in_the_main_file_names_its_directive(
+    result, config, tmp_path
+):
+    """The directive that asks for a missing file is on the include stack."""
+    exc = config({"main.yaml": "x: 1\nk: !include no.yaml\n"}, option=INC | result)
+    assert type(exc) is ex.YAMLRocksIncludeNotFoundError
+    assert _location(exc, tmp_path) == ("no.yaml", None, None, [("main.yaml", 2)])
+
+
+@each_result
+def test_the_include_stack_pairs_each_file_with_its_own_line(result, config, tmp_path):
+    """Three files deep, every pair is a file and the line in that same file."""
+    files = {
+        "main.yaml": "#\n" * 4 + "k: !include b.yaml\n",
+        "b.yaml": "#\nk: !include c.yaml\n",
+        "c.yaml": "#\n" * 8 + "k: !include missing.yaml\n",
+    }
+    exc = config(files, option=INC | result)
+    stack = [("main.yaml", 5), ("b.yaml", 2), ("c.yaml", 9)]
+    assert _location(exc, tmp_path) == ("missing.yaml", None, None, stack)
+    assert str(exc).splitlines()[1:] == [
+        f'  included from "{tmp_path / file}", line {line}'
+        for file, line in reversed(stack)
+    ]
+
+    # An error with a position of its own is below the last directive.
+    files["c.yaml"] = "#\n" * 8 + "k: ]\n"
+    exc = config(files, option=INC | result)
+    assert _location(exc, tmp_path) == ("c.yaml", 9, 4, stack[:2])
+
+
+def test_a_missing_include_in_a_directory_member(config, tmp_path):
+    """A file from a directory include is on the stack like any other."""
+    exc = config(
+        {
+            "main.yaml": "k: !include_dir_list d\n",
+            "d/one.yaml": "a: 1\n",
+            "d/two.yaml": "\nz: !include no.yaml\n",
+        },
+        option=INC,
+    )
+    stack = [("main.yaml", 1), ("d/two.yaml", 2)]
+    assert _location(exc, tmp_path) == ("d/no.yaml", None, None, stack)
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="needs permission bits that stop a read",
+)
+def test_an_unreadable_directory_below_an_include_is_named(config, tmp_path):
+    """The text names the directory that failed, not only the directive above it."""
+    locked = tmp_path / "d" / "locked"
+    locked.mkdir(parents=True)
+    locked.chmod(0)
+    try:
+        exc = config(
+            {"main.yaml": "k: !include_dir_list d\n"},
+            option=INC | yamlrocks.OPT_INCLUDE_DIR_RECURSIVE,
+        )
+    finally:
+        locked.chmod(0o700)
+    assert _location(exc, tmp_path) == ("d/locked", None, None, [("main.yaml", 1)])
+    assert str(exc).startswith(f"cannot read directory '{locked}': ")
+
+
+def test_a_circular_include_lists_every_directive_of_the_loop(tmp_path, config):
+    """The stack shows how a circular include came back to where it was."""
+    exc = config(
+        {
+            "main.yaml": "x: 1\nk: !include a.yaml\n",
+            "a.yaml": "\n\nk: !include b.yaml\n",
+            "b.yaml": "\nk: !include a.yaml\n",
+        },
+        option=INC,
+    )
+    stack = [("main.yaml", 2), ("a.yaml", 3), ("b.yaml", 2)]
+    assert _location(exc, tmp_path) == ("a.yaml", None, None, stack)
+
+
+@pytest.mark.parametrize(
+    ("directive", "error", "column"),
+    [
+        ("!include ../no.yaml", ex.YAMLRocksIncludeConfinementError, 13),
+        ("!include", ex.YAMLRocksIncludeError, 12),
+        ("!secret no", ex.YAMLRocksSecretNotFoundError, 12),
+        ("!env_var YAMLROCKS_UNSET_XYZ", ex.YAMLRocksEnvVarError, 13),
+    ],
+)
+def test_a_bad_directive_is_located_where_it_is_written(
+    directive, error, column, config, tmp_path
+):
+    """An error in a directive itself carries its own file, line and column."""
+    option = INC | yamlrocks.OPT_SECRETS | yamlrocks.OPT_ENV_VAR
+    exc = config({"main.yaml": f"x: 1\nk: {directive}\n"}, option=option)
+    assert type(exc) is error
+    assert _location(exc, tmp_path) == ("main.yaml", 2, column, [])
+
+    exc = config(
+        {"main.yaml": "k: !include inc.yaml\n", "inc.yaml": f"\n\nk: {directive}\n"},
+        option=option,
+    )
+    assert type(exc) is error
+    assert _location(exc, tmp_path) == ("inc.yaml", 3, column, [("main.yaml", 1)])
+
+
+def test_a_too_deep_include_is_located_where_it_is_written(config, tmp_path):
+    """The include past the depth limit carries its own file and line."""
+    files = {f"f{n}.yaml": f"\nv: !include f{n + 1}.yaml\n" for n in range(60)}
+    exc = config({"main.yaml": "v: !include f0.yaml\n", **files}, option=INC)
+    assert type(exc) is ex.YAMLRocksIncludeDepthError
+    stack = [("main.yaml", 1), *((f"f{n}.yaml", 2) for n in range(49))]
+    assert _location(exc, tmp_path) == ("f49.yaml", 2, 13, stack)
+
+
+@pytest.mark.parametrize(
+    ("secrets", "line", "column"),
+    [
+        ("a: 1\ns: 'x\n", 2, 4),
+        ("# c\n- 1\n", 2, 1),
+        ("s: 1\nt: [1, !secret s]\n", 2, 16),
+    ],
+    ids=["malformed", "a list", "nested secret"],
+)
+def test_a_broken_secrets_file_is_located(secrets, line, column, config, tmp_path):
+    """An error in a secrets.yaml carries that file and the line in it."""
+    exc = config(
+        {"main.yaml": "x: 1\nk: !secret s\n", "secrets.yaml": secrets},
+        option=yamlrocks.OPT_SECRETS,
+    )
+    assert _location(exc, tmp_path) == ("secrets.yaml", line, column, [])
+
+
+@each_result
+def test_a_string_without_a_path_gets_no_file_name(result, tmp_path):
+    """`loads()` on a string invents no name for it, on the include stack either."""
+    option = INC | yamlrocks.OPT_ENV_VAR | result
+    with pytest.raises(ex.YAMLRocksIncludeNotFoundError) as missing:
+        yamlrocks.loads("\nk: !include no.yaml\n", option=option, include_dir=tmp_path)
+    assert missing.value.file == str(tmp_path / "no.yaml")
+    assert missing.value.include_stack == [(None, 2)]
+    assert str(missing.value).endswith("\n  included from line 2")
+
+    with pytest.raises(ex.YAMLRocksEnvVarError) as undefined:
+        yamlrocks.loads(
+            "k: !env_var YAMLROCKS_UNSET_XYZ\n", option=option, include_dir=tmp_path
+        )
+    assert (undefined.value.file, undefined.value.line) == (None, 1)
+    assert str(undefined.value).endswith("is not defined at line 1, column 13")
+
+
+@each_result
+def test_str_names_the_file_as_pyyaml_does(result, config, tmp_path):
+    """With a file known, `str()` has a mark in PyYAML's form, once, on its line."""
+    option = INC | result | yamlrocks.OPT_DUPLICATE_KEYS_ERROR
+    exc = config({"main.yaml": "a: 1\na: 2\n"}, option=option)
+    main = tmp_path / "main.yaml"
+    assert str(exc) == f'duplicate mapping key: a in "{main}", line 2, column 1'
+    assert exc.message == "duplicate mapping key: a"
+
+    exc = config({"main.yaml": "a: x\n"}, option=option, schema=_A_IS_AN_INTEGER)
+    assert str(exc) == (
+        "schema validation failed: expected type integer, found string at $.a "
+        f'in "{main}", line 1, column 4'
+    )
+
+    exc = config(
+        {"main.yaml": "\na: !include inc.yaml\n", "inc.yaml": "b: 'x\n"}, option=option
+    )
+    assert str(exc) == (
+        f'unterminated single-quoted scalar in "{tmp_path / "inc.yaml"}", '
+        f'line 1, column 4\n  included from "{main}", line 2'
+    )
+
+
+_A_IS_AN_INTEGER = {"properties": {"a": {"type": "integer"}}}
+
+
+def test_str_without_a_file_keeps_the_position():
+    """Without a file, `str()` says at which line, and a schema error in brackets."""
+    with pytest.raises(ex.YAMLRocksParseError) as info:
+        yamlrocks.loads("a: 'x")
+    assert str(info.value) == "unterminated single-quoted scalar at line 1, column 4"
+
+    with pytest.raises(ex.YAMLRocksSchemaError) as info:
+        yamlrocks.loads("a: x", schema=_A_IS_AN_INTEGER)
+    assert str(info.value).endswith("found string at $.a (line 1, column 4)")
+
+
+def test_load_all_names_the_file_in_str(tmp_path):
+    """`load_all` names the file too, which the core never sees."""
+    path = tmp_path / "stream.yaml"
+    path.write_text("a: 1\n---\nb: 'x\n")
+    with pytest.raises(ex.YAMLRocksParseError) as info:
+        yamlrocks.load_all(path)
+    assert str(info.value).endswith(f'in "{path}", line 3, column 4')
+
+
+def test_a_located_error_survives_pickling(config):
+    """An error sent between processes keeps its location."""
+    exc = config(
+        {"main.yaml": "a: !include inc.yaml\n", "inc.yaml": "b: 'x\n"}, option=INC
+    )
+    copy = pickle.loads(pickle.dumps(exc))
+    assert str(copy) == str(exc)
+    assert vars(copy) == vars(exc)

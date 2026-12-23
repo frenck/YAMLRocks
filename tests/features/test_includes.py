@@ -1059,7 +1059,7 @@ def test_invalid_root_and_included_raise_identical_error(tmp_path):
         yamlrocks.load(str(tmp_path / "configuration.yaml"), option=opt)
 
     # Same message and location; the included case points at the included file.
-    assert str(root.value) == str(via_include.value)
+    assert root.value.message == via_include.value.message
     assert (root.value.line, root.value.column) == (
         via_include.value.line,
         via_include.value.column,

@@ -221,15 +221,15 @@ def test_missing_secret_raises_by_default(tmp_path):
 
 
 def test_missing_secret_error_carries_location(tmp_path):
-    """The default raise points at the offending !secret (line/column/file), not
-    just the file, so every consumer's default error is located."""
+    """The default raise points at the offending !secret (line/column), and names
+    no file for one in a string, so every consumer's default error is located."""
     with pytest.raises(yamlrocks.YAMLRocksSecretNotFoundError) as err:
         yamlrocks.loads(
             b"a: 1\nb: !secret missing\n", option=SECRETS, include_dir=str(tmp_path)
         )
     assert err.value.line == 2
     assert err.value.column is not None
-    assert err.value.file is not None
+    assert err.value.file is None
 
 
 def test_on_missing_secret_callback_collects_every_miss(tmp_path):

@@ -5,8 +5,9 @@ description: The YAMLRocks error hierarchy, the metadata each error carries, and
 
 Every error YAMLRocks raises derives from a single base, `YAMLRocksError`, which
 carries a human-readable `message` plus the source location (`file`, `line`,
-`column`) whenever it is known. Below the base sit three categories, each of
-which also subclasses a familiar builtin so existing handlers keep working:
+`column`) whenever it is known. `str()` puts the two together. Below the base sit
+three categories, each of which also subclasses a familiar builtin so existing
+handlers keep working:
 
 - **`YAMLRocksDecodeError`** (also a `ValueError`) for anything that goes wrong
   while _reading_ YAML, with a fine-grained subtree for parsing, schema
@@ -18,12 +19,12 @@ which also subclasses a familiar builtin so existing handlers keep working:
 
 ```text
 YAMLRocksError                          .message, .file, .line, .column
-├── YAMLRocksDecodeError                (also ValueError)
+├── YAMLRocksDecodeError                (also ValueError), .include_stack
 │   ├── YAMLRocksParseError             malformed YAML syntax
 │   ├── YAMLRocksDuplicateKeyError      duplicate key (OPT_DUPLICATE_KEYS_ERROR)
 │   ├── YAMLRocksComplexKeyError        collection used as a key (OPT_REJECT_COMPLEX_KEYS)
 │   ├── YAMLRocksSchemaError            schema validation failed (.schema_path)
-│   ├── YAMLRocksIncludeError           !include family (.include_stack)
+│   ├── YAMLRocksIncludeError           !include family
 │   │   ├── YAMLRocksIncludeNotFoundError
 │   │   ├── YAMLRocksCircularIncludeError
 │   │   ├── YAMLRocksIncludeDepthError
@@ -43,8 +44,9 @@ on the top-level `yamlrocks` package.
 
 ## Structured location
 
-The location is available as attributes, not just in the message text. `line` and
-`column` are 1-based; `file` is the source path, or `None` for in-memory input:
+The location is available as attributes, not just in the text. `line` and
+`column` are 1-based; `file` is the source path, or `None` for in-memory input.
+The line is always a line of `file`, also when that is an included file:
 
 <!-- verify: raises YAMLRocksParseError -->
 
@@ -56,12 +58,21 @@ try:
 except yamlrocks.YAMLRocksParseError as exc:
     print(exc.line, exc.column)  # 1 6
     print(exc.file)  # None (loaded from bytes)
+    print(exc.message)  # unterminated double-quoted scalar
     print(str(exc))  # unterminated double-quoted scalar at line 1, column 6
     raise
 ```
 
 `load` (and `load_all`) fill in `file` with the path they read from, so an error
-points at the file on disk. Because `YAMLRocksParseError` is a `YAMLRocksDecodeError`
+points at the file on disk. `str()` then names the file as well, the way PyYAML
+writes it, and lists what included it:
+
+```text
+unterminated single-quoted scalar in "/config/lights.yaml", line 3, column 9
+  included from "/config/main.yaml", line 12
+```
+
+Because `YAMLRocksParseError` is a `YAMLRocksDecodeError`
 is a `ValueError`, any of those `except` clauses catches it.
 
 ## Reading errors
@@ -88,8 +99,16 @@ plain `ValueError` or `TypeError`, see
 `YAMLRocksSchemaError` is a `ValueError` too, so catch it first to tell the two
 apart.
 
-Include errors also carry `include_stack`, the chain of `(file, line)` pairs that
-led to the failure:
+### Errors behind an include
+
+Every reading error also carries `include_stack`: the include directives that
+lead to `file`, as `(file, line)` pairs, outermost first. Each pair is the place
+a directive is written, so its line is a line of the file next to it.
+
+An error _in_ a file has its own `line` and `column`, and the stack says how the
+load got to that file. An error about a file _as a whole_, such as one that is
+missing, has none: `file` is the missing file, and the directive to fix is the
+last pair of the stack.
 
 ```python
 import os
@@ -98,14 +117,22 @@ import yamlrocks
 
 config = tempfile.mkdtemp()
 with open(os.path.join(config, "main.yaml"), "w") as handle:
-    handle.write("data: !include missing.yaml\n")
+    handle.write("name: demo\ndata: !include part.yaml\n")
+with open(os.path.join(config, "part.yaml"), "w") as handle:
+    handle.write("inner: !include missing.yaml\n")
 
 try:
     yamlrocks.load(os.path.join(config, "main.yaml"), option=yamlrocks.OPT_INCLUDES)
 except yamlrocks.YAMLRocksIncludeNotFoundError as exc:
-    print(exc.file is not None)  # True
-    print(isinstance(exc.include_stack, list))  # True
+    print(os.path.basename(exc.file), exc.line)  # missing.yaml None
+    print([(os.path.basename(file), line) for file, line in exc.include_stack])
+    # [('main.yaml', 2), ('part.yaml', 1)]
 ```
+
+A directive in in-memory input has `None` for its file. The stack is filled in
+for an error found while includes, secrets, and environment variables resolve. It
+is empty for one found afterwards (a duplicate key, a rejected complex key, a
+schema failure), though `file` and `line` still point into the included file.
 
 ## Writing errors
 

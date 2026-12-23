@@ -67,6 +67,17 @@ impl ResolveTags {
     }
 }
 
+/// A file being resolved because a directive included it.
+///
+/// A load carries the files it is inside of as a stack of these, outermost
+/// first. The directive is a whole span, which knows the file it is in: a bare
+/// line would read as a line of `path`, the file it leads to.
+#[derive(Debug, Clone)]
+struct Inclusion {
+    path: PathBuf,
+    directive: Span,
+}
+
 /// The directory includes and secrets resolve against, which is also the
 /// boundary: nothing outside it is ever read.
 struct Base {
@@ -89,6 +100,9 @@ pub struct IncludeResolver {
     /// absolute boundary.
     base: Option<Base>,
     file_map: Vec<PathBuf>,
+    /// Whether the root document has a path of its own. An in-memory one is
+    /// registered under a placeholder, which no error may pass off as a file.
+    root_is_a_file: bool,
     /// Original source text of each registered file, indexed by `file_id`
     /// (parallel to `file_map`). Lets the writable-include path re-emit an
     /// unmodified included file byte-for-byte instead of from the AST.
@@ -168,6 +182,7 @@ impl IncludeResolver {
         Self {
             base,
             file_map: Vec::new(),
+            root_is_a_file: false,
             file_sources: Vec::new(),
             secrets_cache: HashMap::new(),
             tags,
@@ -258,17 +273,9 @@ impl IncludeResolver {
         content: &str,
         root_path: Option<PathBuf>,
     ) -> Result<Vec<YamlNode>, IncludeError> {
-        let root = self.register_root(content, root_path);
-        let nodes =
-            compose_with_file_id(content, ROOT_FILE_ID, self.parse_options).map_err(|e| {
-                IncludeError {
-                    kind: IncludeErrorKind::Parse,
-                    message: e.message,
-                    path: root,
-                    include_stack: Vec::new(),
-                    span: Some(e.span),
-                }
-            })?;
+        self.register_root(content, root_path);
+        let nodes = compose_with_file_id(content, ROOT_FILE_ID, self.parse_options)
+            .map_err(|e| self.error_at(IncludeErrorKind::Parse, e.message, e.span, &[]))?;
 
         self.resolve_roots(nodes)
     }
@@ -292,14 +299,14 @@ impl IncludeResolver {
     /// includes in the root resolve relative to its own directory. When there is
     /// no path (in-memory `loads(bytes)`), fall back to a placeholder *inside*
     /// the base directory so includes still resolve relative to the base.
-    fn register_root(&mut self, content: &str, root_path: Option<PathBuf>) -> PathBuf {
+    fn register_root(&mut self, content: &str, root_path: Option<PathBuf>) {
+        self.root_is_a_file = root_path.is_some();
         let root = root_path.unwrap_or_else(|| self.base_dir().join("<root>"));
-        let file_id = self.register_file(root.clone(), Some(content.to_owned()));
+        let file_id = self.register_file(root, Some(content.to_owned()));
         debug_assert_eq!(
             file_id, ROOT_FILE_ID,
             "the root is the first file a load registers"
         );
-        root
     }
 
     /// Resolve the tags of the root document's composed `nodes`.
@@ -337,7 +344,7 @@ impl IncludeResolver {
     fn resolve_node(
         &mut self,
         mut node: YamlNode,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<YamlNode, IncludeError> {
         self.refuse_directive_keys(&node, stack)?;
         self.resolve_in_place(&mut node, stack)?;
@@ -350,7 +357,7 @@ impl IncludeResolver {
     fn resolve_in_place(
         &mut self,
         node: &mut YamlNode,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<(), IncludeError> {
         // Grow the native stack on demand so resolving tags/includes over a
         // deeply nested document cannot overflow a small thread stack. See
@@ -361,7 +368,7 @@ impl IncludeResolver {
     fn resolve_in_place_inner(
         &mut self,
         node: &mut YamlNode,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<(), IncludeError> {
         if let Some(resolved) = self.resolve_directive(node, stack) {
             let mut resolved = resolved?;
@@ -407,7 +414,7 @@ impl IncludeResolver {
     fn resolve_directive(
         &mut self,
         node: &YamlNode,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Option<Result<YamlNode, IncludeError>> {
         let tag = node.resolved_tag().filter(|tag| self.expands(tag))?;
         let resolved = match tag {
@@ -439,7 +446,7 @@ impl IncludeResolver {
     fn refuse_directive_keys(
         &self,
         root: &YamlNode,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<(), IncludeError> {
         let mut anchors = HashMap::new();
         let Err(in_key) = self.first_directive(root, &mut anchors) else {
@@ -453,13 +460,7 @@ impl IncludeResolver {
             }
             _ => format!("{tag} cannot be used in a mapping key"),
         };
-        Err(IncludeError {
-            kind: IncludeErrorKind::Invalid,
-            message,
-            path: self.resolve_path_from_span(at.span),
-            include_stack: stack.to_vec(),
-            span: Some(at.span),
-        })
+        Err(self.error_at(IncludeErrorKind::Invalid, message, at.span, stack))
     }
 
     /// The first directive this load expands that `node`'s tree reaches, in
@@ -519,7 +520,7 @@ impl IncludeResolver {
     fn resolve_include(
         &mut self,
         node: &YamlNode,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<YamlNode, IncludeError> {
         let filename = self.scalar_arg(node, "!include", stack)?;
 
@@ -527,14 +528,14 @@ impl IncludeResolver {
         let include_path = self.resolve_path(&filename, node.span, stack)?;
 
         // Detect include cycles (a.yaml -> b.yaml -> a.yaml) before recursing.
-        if stack.iter().any(|(path, _)| path == &include_path) {
-            return Err(IncludeError {
-                kind: IncludeErrorKind::Circular,
-                message: format!("circular include detected: '{filename}'"),
-                path: include_path,
-                include_stack: stack.to_vec(),
-                span: None,
-            });
+        if stack.iter().any(|inclusion| inclusion.path == include_path) {
+            return Err(self.error_about(
+                IncludeErrorKind::Circular,
+                format!("circular include detected: '{filename}'"),
+                &include_path,
+                node.span,
+                stack,
+            ));
         }
 
         let IncludedFile {
@@ -544,7 +545,10 @@ impl IncludeResolver {
         } = self.read_and_compose(&include_path, &filename, node.span, stack)?;
 
         let mut new_stack = stack.to_vec();
-        new_stack.push((include_path, node.span.line));
+        new_stack.push(Inclusion {
+            path: include_path,
+            directive: node.span,
+        });
 
         // The file's empty documents, directives and `---` belong to the
         // file's own stream. They move to the include source, so the resolved
@@ -594,7 +598,7 @@ impl IncludeResolver {
     fn resolve_include_dir_named(
         &mut self,
         node: &YamlNode,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<YamlNode, IncludeError> {
         let (directory, files) = self.read_directory(node, DirectoryForm::Named, stack)?;
         let mut pairs = Vec::new();
@@ -638,7 +642,7 @@ impl IncludeResolver {
     fn resolve_include_dir_list(
         &mut self,
         node: &YamlNode,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<YamlNode, IncludeError> {
         let (directory, files) = self.read_directory(node, DirectoryForm::List, stack)?;
         let mut items = Vec::new();
@@ -676,7 +680,7 @@ impl IncludeResolver {
         &mut self,
         node: &YamlNode,
         form: DirectoryForm,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<(DirectoryTarget, Vec<DirectoryFile>), IncludeError> {
         let dirname = self.scalar_arg(node, form.directive(), stack)?;
 
@@ -700,7 +704,10 @@ impl IncludeResolver {
                 )?;
 
                 let mut new_stack = stack.to_vec();
-                new_stack.push((file_path.clone(), node.span.line));
+                new_stack.push(Inclusion {
+                    path: file_path,
+                    directive: node.span,
+                });
 
                 let mut roots = nodes.into_iter();
                 let mut documents = Vec::new();
@@ -758,19 +765,12 @@ impl IncludeResolver {
         &mut self,
         dir: &Path,
         span: Span,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<Vec<(String, PathBuf)>, IncludeError> {
         // At most `limit` entries are collected, so a directory far beyond
         // the budget is not read to its end first.
-        let read = |path: &Path, limit: usize| -> Result<Vec<std::fs::DirEntry>, IncludeError> {
-            let mut entries: Vec<_> = std::fs::read_dir(path)
-                .map_err(|e| IncludeError {
-                    kind: IncludeErrorKind::NotFound,
-                    message: format!("cannot read directory: {e}"),
-                    path: path.to_path_buf(),
-                    include_stack: stack.to_vec(),
-                    span: None,
-                })?
+        let read = |path: &Path, limit: usize| -> io::Result<Vec<std::fs::DirEntry>> {
+            let mut entries: Vec<_> = std::fs::read_dir(path)?
                 .filter_map(Result::ok)
                 .take(limit)
                 .collect();
@@ -796,22 +796,26 @@ impl IncludeResolver {
             chain.push(current.clone());
 
             self.listed_directories += 1;
-            self.check_walk_budget(out.len() + dirs.len(), &current, stack)?;
+            self.check_walk_budget(out.len() + dirs.len(), &current, span, stack)?;
 
             // One more than is left, so that going over shows.
             let entries_left = MAX_INCLUDE_DIR_ENTRIES - self.listed_entries;
-            let entries = read(&current, entries_left + 1)?;
+            let entries = read(&current, entries_left + 1).map_err(|e| {
+                let message = format!("cannot read directory '{}': {e}", current.display());
+                self.error_about(IncludeErrorKind::NotFound, message, &current, span, stack)
+            })?;
             if entries.len() > entries_left {
-                return Err(IncludeError {
-                    kind: IncludeErrorKind::Depth,
-                    message: format!(
+                return Err(self.error_about(
+                    IncludeErrorKind::Depth,
+                    format!(
                         "directory includes listed more than the maximum of \
-                         {MAX_INCLUDE_DIR_ENTRIES} directory entries"
+                         {MAX_INCLUDE_DIR_ENTRIES} directory entries, at '{}'",
+                        current.display()
                     ),
-                    path: current,
-                    include_stack: stack.to_vec(),
-                    span: None,
-                });
+                    &current,
+                    span,
+                    stack,
+                ));
             }
             self.listed_entries += entries.len();
 
@@ -840,7 +844,7 @@ impl IncludeResolver {
                             subdirs.push(subdir);
 
                             let waiting = out.len() + dirs.len() + subdirs.len();
-                            self.check_walk_budget(waiting, &current, stack)?;
+                            self.check_walk_budget(waiting, &current, span, stack)?;
                         }
                     }
                     continue;
@@ -874,7 +878,7 @@ impl IncludeResolver {
                 out.push((stem, confined));
 
                 let waiting = out.len() + dirs.len() + subdirs.len();
-                self.check_walk_budget(waiting, &current, stack)?;
+                self.check_walk_budget(waiting, &current, span, stack)?;
             }
             // Push subdirectories in reverse so the `pop()` above visits them in
             // ascending (sorted) order, immediately after the current directory.
@@ -896,28 +900,30 @@ impl IncludeResolver {
         &self,
         waiting: usize,
         directory: &Path,
-        stack: &[(PathBuf, u32)],
+        span: Span,
+        stack: &[Inclusion],
     ) -> Result<(), IncludeError> {
         if self.expansions + self.listed_directories + waiting <= MAX_INCLUDE_EXPANSIONS {
             return Ok(());
         }
 
-        Err(IncludeError {
-            kind: IncludeErrorKind::Depth,
-            message: format!(
+        Err(self.error_about(
+            IncludeErrorKind::Depth,
+            format!(
                 "include expansion exceeded the maximum of {MAX_INCLUDE_EXPANSIONS} \
-                 files and directories (symlinked directories that lead to each other?)"
+                 files and directories, at '{}' (symlinked directories that lead to each other?)",
+                directory.display()
             ),
-            path: directory.to_path_buf(),
-            include_stack: stack.to_vec(),
-            span: None,
-        })
+            directory,
+            span,
+            stack,
+        ))
     }
 
     fn resolve_include_dir_merge_named(
         &mut self,
         node: &YamlNode,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<YamlNode, IncludeError> {
         let (directory, files) = self.read_directory(node, DirectoryForm::MergeNamed, stack)?;
         let mut pairs = Vec::new();
@@ -951,7 +957,7 @@ impl IncludeResolver {
     fn resolve_include_dir_merge_list(
         &mut self,
         node: &YamlNode,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<YamlNode, IncludeError> {
         let (directory, files) = self.read_directory(node, DirectoryForm::MergeList, stack)?;
         let mut items = Vec::new();
@@ -988,19 +994,10 @@ impl IncludeResolver {
 
     /// Reject an include chain that has grown past [`MAX_INCLUDE_DEPTH`], even if
     /// it is acyclic. Bounds stack/memory use against a long linear chain.
-    fn check_include_depth(
-        &self,
-        span: Span,
-        stack: &[(PathBuf, u32)],
-    ) -> Result<(), IncludeError> {
+    fn check_include_depth(&self, span: Span, stack: &[Inclusion]) -> Result<(), IncludeError> {
         if stack.len() >= MAX_INCLUDE_DEPTH {
-            return Err(IncludeError {
-                kind: IncludeErrorKind::Depth,
-                message: format!("include chain exceeds the maximum depth of {MAX_INCLUDE_DEPTH}"),
-                path: self.resolve_path_from_span(span),
-                include_stack: stack.to_vec(),
-                span: None,
-            });
+            let message = format!("include chain exceeds the maximum depth of {MAX_INCLUDE_DEPTH}");
+            return Err(self.error_at(IncludeErrorKind::Depth, message, span, stack));
         }
         Ok(())
     }
@@ -1012,7 +1009,7 @@ impl IncludeResolver {
         &self,
         filename: &str,
         span: Span,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<PathBuf, IncludeError> {
         let file_dir = self
             .file_map
@@ -1044,7 +1041,7 @@ impl IncludeResolver {
         candidate: PathBuf,
         filename: &str,
         span: Span,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<PathBuf, IncludeError> {
         let confinement = || self.outside_error(filename, span, stack);
         let Some(base) = &self.base else {
@@ -1092,13 +1089,13 @@ impl IncludeResolver {
                     .map(|m| m.file_type().is_symlink())
                     .unwrap_or(false);
                 if is_symlink {
-                    return Err(IncludeError {
-                        kind: IncludeErrorKind::NotFound,
-                        message: format!("cannot read included file '{filename}': not found"),
-                        path: self.resolve_path_from_span(span),
-                        include_stack: stack.to_vec(),
-                        span: None,
-                    });
+                    return Err(self.error_about(
+                        IncludeErrorKind::NotFound,
+                        format!("cannot read included file '{filename}': not found"),
+                        &lexical,
+                        span,
+                        stack,
+                    ));
                 }
                 // A genuinely-missing, non-symlink path: safe to return. Opening
                 // it as a file fails cleanly (not-found); a directory include
@@ -1110,14 +1107,67 @@ impl IncludeResolver {
 
     /// The error for the target `filename` of the directive at `span`, which
     /// resolves outside the base directory.
-    fn outside_error(&self, filename: &str, span: Span, stack: &[(PathBuf, u32)]) -> IncludeError {
+    fn outside_error(&self, filename: &str, span: Span, stack: &[Inclusion]) -> IncludeError {
+        let message = format!("'{filename}' resolves outside the configured include directory");
+        self.error_at(IncludeErrorKind::Confinement, message, span, stack)
+    }
+
+    /// An error at `span`, in the file that holds it.
+    fn error_at(
+        &self,
+        kind: IncludeErrorKind,
+        message: impl Into<String>,
+        span: Span,
+        stack: &[Inclusion],
+    ) -> IncludeError {
         IncludeError {
-            kind: IncludeErrorKind::Confinement,
-            message: format!("'{filename}' resolves outside the configured include directory"),
-            path: self.resolve_path_from_span(span),
-            include_stack: stack.to_vec(),
+            kind,
+            message: message.into(),
+            path: self.source_file(span),
+            include_stack: self.directives(stack),
+            span: Some(span),
+        }
+    }
+
+    /// An error about `path`, the file or directory the directive at
+    /// `directive` leads to. The position to look at is the directive's, which
+    /// is not in `path`, so it goes last on the include stack. The rendered
+    /// error leaves `path` out, so `message` has to name it.
+    fn error_about(
+        &self,
+        kind: IncludeErrorKind,
+        message: impl Into<String>,
+        path: &Path,
+        directive: Span,
+        stack: &[Inclusion],
+    ) -> IncludeError {
+        let mut include_stack = self.directives(stack);
+        include_stack.push((self.source_file(directive), directive.line));
+
+        IncludeError {
+            kind,
+            message: message.into(),
+            path: Some(path.to_path_buf()),
+            include_stack,
             span: None,
         }
+    }
+
+    /// Where each directive that led into `stack` is written.
+    fn directives(&self, stack: &[Inclusion]) -> Vec<(Option<PathBuf>, u32)> {
+        stack
+            .iter()
+            .map(|Inclusion { directive, .. }| (self.source_file(*directive), directive.line))
+            .collect()
+    }
+
+    /// The file `span` is in, for an error to name: `None` in an in-memory
+    /// root, which has none.
+    fn source_file(&self, span: Span) -> Option<PathBuf> {
+        if span.file_id == ROOT_FILE_ID && !self.root_is_a_file {
+            return None;
+        }
+        self.file_map.get(span.file_id as usize).cloned()
     }
 
     fn resolve_path_from_span(&self, span: Span) -> PathBuf {
@@ -1150,7 +1200,7 @@ impl IncludeResolver {
         path: &Path,
         display: &str,
         span: Span,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<IncludedFile, IncludeError> {
         // Bound the total number of file expansions, not just the chain depth: a
         // diamond lattice re-expands a shared subtree once per route and would
@@ -1161,16 +1211,17 @@ impl IncludeResolver {
         // `check_walk_budget`).
         self.expansions += 1;
         if self.expansions + self.listed_directories > MAX_INCLUDE_EXPANSIONS {
-            return Err(IncludeError {
-                kind: IncludeErrorKind::Depth,
-                message: format!(
-                    "include expansion exceeded the maximum of {MAX_INCLUDE_EXPANSIONS} files \
-                     (a fan-out of nested includes)"
+            return Err(self.error_about(
+                IncludeErrorKind::Depth,
+                format!(
+                    "include expansion exceeded the maximum of {MAX_INCLUDE_EXPANSIONS} files, \
+                     at '{}' (a fan-out of nested includes)",
+                    path.display()
                 ),
-                path: path.to_path_buf(),
-                include_stack: stack.to_vec(),
-                span: None,
-            });
+                path,
+                span,
+                stack,
+            ));
         }
 
         let content = self
@@ -1179,23 +1230,17 @@ impl IncludeResolver {
             .and_then(|base| read_inside(path, base))
             .map_err(|error| match error {
                 ReadError::Outside => self.outside_error(display, span, stack),
-                ReadError::Io(e) => IncludeError {
-                    kind: IncludeErrorKind::NotFound,
-                    message: format!("cannot read included file '{display}': {e}"),
-                    path: path.to_path_buf(),
-                    include_stack: stack.to_vec(),
-                    span: None,
-                },
+                ReadError::Io(e) => {
+                    let message = format!("cannot read included file '{display}': {e}");
+                    self.error_about(IncludeErrorKind::NotFound, message, path, span, stack)
+                }
             })?;
         let file_id = self.register_file(path.to_path_buf(), Some(content.clone()));
         let nodes = compose_with_file_id(&content, file_id, self.parse_options).map_err(|e| {
-            IncludeError {
-                kind: IncludeErrorKind::Parse,
-                message: e.message,
-                path: path.to_path_buf(),
-                include_stack: stack.to_vec(),
-                span: Some(e.span),
-            }
+            // In the file, so on top of the directive that includes it.
+            let mut error = self.error_about(IncludeErrorKind::Parse, e.message, path, span, stack);
+            error.span = Some(e.span);
+            error
         })?;
         // A file without a root has nothing of its own in the tree, so its
         // text is kept whole to write new content after.
@@ -1215,17 +1260,14 @@ impl IncludeResolver {
         &self,
         node: &YamlNode,
         tag: &str,
-        stack: &[(PathBuf, u32)],
+        stack: &[Inclusion],
     ) -> Result<String, IncludeError> {
         match &node.kind {
             YamlNodeKind::Scalar(s, _) if !s.trim().is_empty() => Ok(s.clone()),
-            _ => Err(IncludeError {
-                kind: IncludeErrorKind::Invalid,
-                message: format!("{tag} needs an argument"),
-                path: self.resolve_path_from_span(node.span),
-                include_stack: stack.to_vec(),
-                span: None,
-            }),
+            _ => {
+                let message = format!("{tag} needs an argument");
+                Err(self.error_at(IncludeErrorKind::Invalid, message, node.span, stack))
+            }
         }
     }
 }
@@ -1321,7 +1363,7 @@ fn outside_the_base(target: &Path) -> IncludeError {
              refusing to write it back",
             target.display()
         ),
-        path: target.to_path_buf(),
+        path: Some(target.to_path_buf()),
         include_stack: Vec::new(),
         span: None,
     }
@@ -1579,7 +1621,7 @@ fn conflicting_edits(path: &Path) -> IncludeError {
              write-back cannot store two different versions of one file",
             path.display()
         ),
-        path: path.to_path_buf(),
+        path: Some(path.to_path_buf()),
         include_stack: Vec::new(),
         span: None,
     }
@@ -1624,7 +1666,7 @@ fn unstorable_edit(edit: &UnstorableEdit) -> IncludeError {
             edit.path.display(),
             edit.form.directive(),
         ),
-        path: edit.path.clone(),
+        path: Some(edit.path.clone()),
         include_stack: Vec::new(),
         span: None,
     }
@@ -1743,25 +1785,17 @@ struct DirectoryFile {
 pub struct IncludeError {
     pub kind: IncludeErrorKind,
     pub message: String,
-    pub path: PathBuf,
-    pub include_stack: Vec<(PathBuf, u32)>,
-    /// The source span of the offending directive, when known, so the Python
-    /// error can carry `.line`/`.column` (not just `.file`). Populated for the
-    /// `!secret`/`!env_var` failures that point at a specific requesting node.
+    /// The file the error is in, or the file or directory it is about. `None`
+    /// for one in an in-memory root.
+    pub path: Option<PathBuf>,
+    /// The include directives that lead to `path`, outermost first, each as
+    /// the file it is written in (`None` for an in-memory root) and its line.
+    pub include_stack: Vec<(Option<PathBuf>, u32)>,
+    /// Where in `path` the error is. `None` when it is about `path` as a
+    /// whole, such as a file that is missing: the directive to look at is then
+    /// the last of `include_stack`.
     pub span: Option<Span>,
 }
-
-impl std::fmt::Display for IncludeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} in {}", self.message, self.path.display())?;
-        for (path, line) in &self.include_stack {
-            write!(f, "\n  included from {}, line {}", path.display(), line + 1)?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for IncludeError {}
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -1992,7 +2026,7 @@ mod tests {
                 panic!("{} was not refused: {refused:?}", target.display());
             };
             assert_eq!(error.kind, IncludeErrorKind::Confinement);
-            assert_eq!(error.path, target);
+            assert_eq!(error.path, Some(target));
         }
         fs::remove_dir_all(&dir).ok();
     }

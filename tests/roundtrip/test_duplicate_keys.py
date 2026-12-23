@@ -291,15 +291,15 @@ def test_alias_key_resolves_in_its_own_document(option):
 def test_alias_key_repeats_inside_an_included_file(option, tmp_path):
     """An alias key in an included file repeats its anchor's key there too."""
     (tmp_path / "part.yaml").write_text("&k [a]: 1\n*k : 2\n")
-    with pytest.raises(
-        yamlrocks.YAMLRocksDuplicateKeyError,
-        match=r"^duplicate mapping key: \[a\] at line 2, column 1$",
-    ):
+    with pytest.raises(yamlrocks.YAMLRocksDuplicateKeyError) as error:
         yamlrocks.loads(
             "x: !include part.yaml\n",
             option=option | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_DUPLICATE_KEYS_ERROR,
             include_dir=str(tmp_path),
         )
+    assert str(error.value) == (
+        f'duplicate mapping key: [a] in "{tmp_path / "part.yaml"}", line 2, column 1'
+    )
 
 
 @pytest.mark.parametrize(

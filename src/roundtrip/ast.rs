@@ -1374,6 +1374,12 @@ pub struct HeadComment {
     /// rather than above the introducer itself. Always `false` for a node whose
     /// introducer carries no comment, where there is no dividing line.
     pub below_introducer: bool,
+    /// Whether it was written behind the header of a block scalar (`| # note`)
+    /// whose introducer carries a comment too, so the node's one inline
+    /// comment is taken. It is written back there, not on a line of its own.
+    pub behind_header: bool,
+    /// For a comment behind a header, the number of blanks in front of its `#`.
+    pub header_spaces: u32,
 }
 
 impl HeadComment {
@@ -1383,6 +1389,19 @@ impl HeadComment {
         Self {
             text: text.into(),
             below_introducer: false,
+            behind_header: false,
+            header_spaces: 0,
+        }
+    }
+
+    /// A comment on a line of its own below the comment on the node's
+    /// introducer.
+    pub fn below(text: impl Into<Box<str>>) -> Self {
+        Self {
+            text: text.into(),
+            below_introducer: true,
+            behind_header: false,
+            header_spaces: 0,
         }
     }
 }
@@ -1565,8 +1584,18 @@ impl<'a> CommentsView<'a> {
     pub fn head_below_introducer(self) -> impl Iterator<Item = &'a str> {
         self.head
             .iter()
-            .filter(|comment| comment.below_introducer)
+            .filter(|comment| comment.below_introducer && !comment.behind_header)
             .map(|comment| &*comment.text)
+    }
+
+    /// The comments written behind the header of this block scalar, where its
+    /// introducer has the inline comment (see [`HeadComment::behind_header`]).
+    /// Each comes with the number of blanks in front of its `#`.
+    pub fn head_behind_header(self) -> impl Iterator<Item = (&'a str, u32)> {
+        self.head
+            .iter()
+            .filter(|comment| comment.behind_header)
+            .map(|comment| (&*comment.text, comment.header_spaces))
     }
 
     /// Which comments these are, by where they are stored: the same for two
@@ -2248,14 +2277,8 @@ mod tests {
         let comments = Comments {
             head: vec![
                 HeadComment::above("above"),
-                HeadComment {
-                    text: "below".into(),
-                    below_introducer: true,
-                },
-                HeadComment {
-                    text: "further".into(),
-                    below_introducer: true,
-                },
+                HeadComment::below("below"),
+                HeadComment::below("further"),
             ],
             ..Default::default()
         };

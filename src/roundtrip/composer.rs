@@ -1354,6 +1354,8 @@ fn attach_comment_above(
     node.head_comments_mut().push(HeadComment {
         text: comment.text.as_str().into(),
         below_introducer,
+        behind_header: false,
+        header_spaces: 0,
     });
 }
 
@@ -1498,12 +1500,20 @@ fn visit_for_comments_inner(
     // The scanner reads past the comment behind a block scalar's header
     // (`| # note`), so it is in none of the comments walked here, only in the
     // source the scalar keeps. Take it from there, or a rebuilt scalar loses
-    // it. A comment the scalar's introducer already gave it (`key: # note`
-    // above the header) stays the one it holds.
-    if node.comments().inline.is_none() {
-        if let Some((spaces, text)) = block_scalar_header_comment(node) {
+    // it. A node holds one inline comment: where the scalar's introducer
+    // already gave it one (`key: # note` above the header), this one is kept
+    // with the comments below that, marked as written behind the header.
+    if let Some((spaces, text)) = block_scalar_header_comment(node) {
+        if node.comments().inline.is_none() {
             node.set_inline_spaces(spaces);
             node.set_inline_comment(Some(text));
+        } else {
+            node.head_comments_mut().push(HeadComment {
+                text: text.into(),
+                below_introducer: true,
+                behind_header: true,
+                header_spaces: spaces,
+            });
         }
     }
 
@@ -1538,6 +1548,8 @@ fn visit_for_comments_inner(
                         node.head_comments_mut().push(HeadComment {
                             text: comment.text.as_str().into(),
                             below_introducer: introduced,
+                            behind_header: false,
+                            header_spaces: 0,
                         });
                     } else {
                         node.set_inline_spaces(blanks_before(comment, context.input));
@@ -1589,10 +1601,8 @@ fn visit_for_comments_inner(
                     // `[1] # this one` below it), or the one behind an opening
                     // bracket. A node holds one of those, so this one goes on
                     // the line below the introducer.
-                    node.head_comments_mut().push(HeadComment {
-                        text: comment.text.as_str().into(),
-                        below_introducer: true,
-                    });
+                    node.head_comments_mut()
+                        .push(HeadComment::below(comment.text.as_str()));
                 } else {
                     // Preserve the gap in front of the `#` so alignment padding
                     // survives a re-emit. It is the blanks right there: a `,`
@@ -3390,12 +3400,21 @@ mod tests {
 
     #[test]
     fn a_block_scalar_keeps_the_comment_of_its_introducer() {
-        // A node holds one comment behind it. The one behind the header stays
-        // in the scalar's source.
-        let r = root("k: # intro\n  | # header\n  x\n");
+        // A node holds one comment behind it. The one behind the header is
+        // kept with those below the introducer, marked as written there.
+        let r = root("k: # intro\n  # line\n  |   # header\n  x\n");
         let comments = get(&r, "k").comments();
         assert_eq!(comments.inline, Some("intro"));
         assert!(comments.inline_before_value);
+
+        assert_eq!(
+            comments.head_below_introducer().collect::<Vec<_>>(),
+            ["line"]
+        );
+        assert_eq!(
+            comments.head_behind_header().collect::<Vec<_>>(),
+            [("header", 3)]
+        );
     }
 
     #[test]
@@ -4159,7 +4178,7 @@ seq 0:0@0..5:3@28 Block | start false directives [] bom false None
   seq 1:2@4..1:5@7 Block Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
     "a" Plain 1:4@6..1:5@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
   "b" Plain 2:4@12..2:5@13 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 3, compact: false, raw: None, foot: [], modified: false }
-  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", below_introducer: false }], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false }
+  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", below_introducer: false, behind_header: false, header_spaces: 0 }], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false }
 emits "-\n- - a\n-   b\n# note\n- c\n""#,
             ),
             (

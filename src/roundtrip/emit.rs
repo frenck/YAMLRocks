@@ -986,18 +986,30 @@ impl RoundTripEmitter {
             return false;
         };
 
-        // Only a scalar with a foot comment gets here, and one that fits in the
-        // output twice is far from the size that runs out first.
-        let mut followed = written.to_owned();
-        followed.push('#');
-        if !first_foot.text.is_empty() {
-            followed.push(' ');
-            followed.push_str(&first_foot.text);
-        }
-        followed.push('\n');
+        let joins = || {
+            let mut followed = fallible::copy_text(written)?;
+            fallible::push_char(&mut followed, '#')?;
+            if !first_foot.text.is_empty() {
+                fallible::push_char(&mut followed, ' ')?;
+                fallible::push_text(&mut followed, &first_foot.text)?;
+            }
+            fallible::push_char(&mut followed, '\n')?;
 
-        let alone = crate::scanner::reread_block_scalar(written, -1);
-        alone.is_some() && alone != crate::scanner::reread_block_scalar(&followed, -1)
+            let alone = crate::scanner::reread_block_scalar(written, -1)?;
+            let with_foot = crate::scanner::reread_block_scalar(&followed, -1)?;
+            Ok(alone.is_some() && alone != with_foot)
+        };
+        self.answered(joins())
+    }
+
+    /// The answer to a question about what to write. Without the memory to
+    /// work it out, the output fails: what is written may not depend on how
+    /// much memory there was.
+    fn answered(&self, answer: Result<bool, OutOfMemory>) -> bool {
+        answer.unwrap_or_else(|OutOfMemory| {
+            self.buf.fail();
+            false
+        })
     }
 
     // -- Block mapping --
@@ -1872,8 +1884,10 @@ impl RoundTripEmitter {
             }
             ScalarStyle::Literal | ScalarStyle::Folded => match detected_block_indent(raw) {
                 Some(column) => column >= self.continuation_floor,
-                None => crate::scanner::reread_block_scalar(raw, self.parent_indent())
-                    .is_some_and(|reread| reread == value),
+                None => self.answered(
+                    crate::scanner::reread_block_scalar(raw, self.parent_indent())
+                        .map(|reread| reread.is_some_and(|reread| reread == value)),
+                ),
             },
             _ if self.emitting_key => false,
             ScalarStyle::Plain if value.starts_with('\u{feff}') => false,

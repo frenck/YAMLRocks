@@ -256,22 +256,28 @@ impl FlowState {
 /// had the indentation `parent_indent` (-1 at the document root). `source`
 /// starts at the `|` or `>` header and ends after the scalar's last line, as
 /// the round-trip composer keeps it. Returns `None` when that text is not a
-/// block scalar at that indentation.
+/// block scalar at that indentation, and an error when there was no memory to
+/// read it.
 ///
 /// The round-trip emitter uses this to decide whether replaying the source
 /// where the scalar is written now still yields its value: the block's
 /// indentation, and so what its lines mean, depends on where it sits.
-pub(crate) fn reread_block_scalar(source: &str, parent_indent: i32) -> Option<String> {
-    let literal = match source.as_bytes().first()? {
-        b'|' => true,
-        b'>' => false,
-        _ => return None,
+pub(crate) fn reread_block_scalar(
+    source: &str,
+    parent_indent: i32,
+) -> Result<Option<String>, OutOfMemory> {
+    let literal = match source.as_bytes().first() {
+        Some(b'|') => true,
+        Some(b'>') => false,
+        _ => return Ok(None),
     };
 
     let mut reader = Reader::new(source);
-    scalar::scan_block(&mut reader, literal, parent_indent)
-        .ok()
-        .map(Cow::into_owned)
+    match scalar::scan_block(&mut reader, literal, parent_indent) {
+        Ok(value) => Ok(Some(fallible::into_owned(value)?)),
+        Err(error) if error.kind == ScanErrorKind::OutOfMemory => Err(OutOfMemory),
+        Err(_) => Ok(None),
+    }
 }
 
 /// YAML scanner: converts a byte stream into a sequence of tokens.

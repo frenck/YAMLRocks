@@ -13,6 +13,7 @@
 //! panics when Python has no memory for an object.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, TryReserveError};
 use std::hash::{BuildHasher, Hash};
 use std::ops::Deref;
@@ -154,7 +155,7 @@ pub(crate) fn insert_item<T: Eq + Hash, S: BuildHasher>(
 #[derive(Debug, Default)]
 pub(crate) struct Output {
     bytes: Vec<u8>,
-    failed: bool,
+    failed: Cell<bool>,
 }
 
 impl Output {
@@ -166,7 +167,7 @@ impl Output {
 
     /// The text, or the error when part of it did not fit.
     pub(crate) fn into_bytes(self) -> Result<Vec<u8>, OutOfMemory> {
-        if self.failed {
+        if self.failed.get() {
             return Err(OutOfMemory);
         }
         Ok(self.bytes)
@@ -183,15 +184,16 @@ impl Output {
     fn grow(&mut self, additional: usize) -> bool {
         // Asked for only until it fails: the emitters write on, and a failing
         // request for every character of a long text takes minutes.
-        if !self.failed && grow(&mut self.bytes, additional).is_err() {
+        if !self.failed.get() && grow(&mut self.bytes, additional).is_err() {
             self.fail();
         }
-        !self.failed
+        !self.failed.get()
     }
 
-    /// Record a write that got lost, for one a caller had no room to make.
-    pub(crate) fn fail(&mut self) {
-        self.failed = true;
+    /// Record a write that got lost, for one a caller had no room to make, or
+    /// a question about the text it had no memory to answer.
+    pub(crate) fn fail(&self) {
+        self.failed.set(true);
     }
 
     #[inline]

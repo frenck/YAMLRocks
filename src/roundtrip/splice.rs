@@ -272,6 +272,16 @@ impl Splicer<'_> {
         text.ok()
     }
 
+    /// Make room in `text` for `additional` more bytes. Without memory for it
+    /// the splicer stops, and remembers that this is why.
+    fn room_for(&self, text: &mut Vec<u8>, additional: usize) -> Option<()> {
+        if text.try_reserve(additional).is_err() {
+            self.out_of_memory.set(true);
+            return None;
+        }
+        Some(())
+    }
+
     /// Write the changes in `node` and below it, in source order.
     fn visit(&mut self, node: &YamlNode, place: Place<'_>, in_flow: bool) -> Option<()> {
         // The content of a directive is in the file it reads, which is
@@ -723,7 +733,9 @@ impl Splicer<'_> {
             if !text.is_empty() {
                 text.extend_from_slice(layout.separator.as_bytes());
             }
-            text.extend_from_slice(&self.flow_item_text(*entry, false)?);
+            let item = self.flow_item_text(*entry, false)?;
+            self.room_for(&mut text, item.len())?;
+            text.extend_from_slice(&item);
         }
 
         // The spaces inside the brackets stay around the new items, as long
@@ -977,6 +989,7 @@ impl Splicer<'_> {
             if !pair.ends_with(b"\n") && !pair.ends_with(b"\r") {
                 return None;
             }
+            self.room_for(&mut text, pair.len())?;
             text.extend(pair);
         }
 

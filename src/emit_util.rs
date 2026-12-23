@@ -560,7 +560,7 @@ mod tests {
                     let mut buf = Output::default();
                     push_block_scalar(&mut buf, value, marker, parent_column, parent_column + step);
                     let text = String::from_utf8(buf.into_bytes().unwrap()).unwrap();
-                    let reread = crate::scanner::reread_block_scalar(&text, parent);
+                    let reread = crate::scanner::reread_block_scalar(&text, parent).unwrap();
                     assert_eq!(
                         reread.as_deref(),
                         Some(value),

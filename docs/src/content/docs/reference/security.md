@@ -96,8 +96,9 @@ Running out of memory raises `MemoryError` where the limit makes an allocation
 fail, as `ulimit -v` and `RLIMIT_AS` do. That covers the large blocks that grow
 with the input: long texts, the lists that hold a parsed tree, the tables of keys,
 and the output. It does not cover everything. When the allocation that fails is a
-small one, or the copy of the objects that `dumps` and `to_json` make first, the
-process still aborts, as in any native extension. When it is a Python object, it
+small one, the copy of the objects that `dumps` and `to_json` make first, or the
+scratch space for sorting keys, the process still aborts, as in any native
+extension. When it is a Python object, it
 can raise a `PanicException`, which `except Exception` does not catch. So treat
 the `MemoryError` as a help, not as a guarantee. Many container limits never make
 an allocation fail at all: the kernel kills the process instead, and no library

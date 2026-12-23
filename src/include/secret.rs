@@ -406,20 +406,30 @@ impl TargetWalk<'_, '_> {
     }
 }
 
-/// Give each item of `value`, a secret that reads as a sequence, an identity
-/// of its own.
+/// Give each item of `value`, a secret that reads as a sequence, and each key
+/// of one that reads as a mapping, an identity of its own.
 ///
 /// Every use of a secret is a copy of the same nodes, at the same positions in
 /// the secrets file. A directory include that merges lists puts the items of
-/// two such copies side by side, where only a serial tells them apart (see
-/// [`YamlNode::item_id`]). A secret's content is never written back, so the
+/// two such copies side by side, and one that merges mappings their keys, where
+/// only a serial tells them apart (see [`YamlNode::item_id`] and
+/// [`YamlNode::origin`]). A secret's content is never written back, so the
 /// emitter does not see these serials.
 fn renew_item_identities(value: &mut YamlNode) {
-    if let YamlNodeKind::Sequence(items) = &mut value.kind {
-        *items = std::mem::take(items)
-            .into_iter()
-            .map(YamlNode::with_fresh_serial)
-            .collect();
+    match &mut value.kind {
+        YamlNodeKind::Sequence(items) => {
+            *items = std::mem::take(items)
+                .into_iter()
+                .map(YamlNode::with_fresh_serial)
+                .collect();
+        }
+        YamlNodeKind::Mapping(pairs) => {
+            *pairs = std::mem::take(pairs)
+                .into_iter()
+                .map(|(key, value)| (key.with_fresh_serial(), value))
+                .collect();
+        }
+        _ => {}
     }
 }
 

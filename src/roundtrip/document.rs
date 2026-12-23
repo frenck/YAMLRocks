@@ -9,9 +9,11 @@
 //! to the root [`YAMLRocksDocument`] plus the path to a nested node. Every read or write
 //! re-navigates from the root, so views never hold stale references.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -32,7 +34,8 @@ use super::emit::{
     emit_changed_documents_in_place, emit_rootless_stream, emit_roundtrip_all_with,
     emit_roundtrip_with, line_break_of, with_line_break,
 };
-use super::key::{is_collection, reads_as_str, KeyId, KeyStep, StepKey};
+use super::indexed::{DocumentTree, Indexed, MergedEntry, OwnKeys};
+use super::key::{is_collection, reads_as_str, KeyId, KeyIdentity, KeyStep, StepKey};
 use super::read::{
     key_is_collection, node_to_python_cached, node_to_python_entry_key, node_to_python_key,
     node_to_python_with, Entry, NodeReader, ObjectCache, Plain,
@@ -189,7 +192,7 @@ fn index_of<'py>(key: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyInt>>>
 #[pyclass(name = "YAMLRocksDocument")]
 #[derive(Debug, Clone)]
 pub struct YAMLRocksDocument {
-    pub nodes: Vec<YamlNode>,
+    pub nodes: DocumentTree,
     pub source: Option<String>,
     /// Where [`source`](Self::source) starts in the text the nodes count their
     /// offsets from: a document of `loads_all` holds its part of the stream.
@@ -803,7 +806,7 @@ impl YAMLRocksDocument {
         } else {
             let list = PyList::empty(py);
             let mut earlier: Option<AnchorMap<'_>> = None;
-            for node in &self.nodes {
+            for node in self.nodes.iter() {
                 // Each document resolves its aliases against its own anchors,
                 // and all of them draw one alias budget, as `loads_all()` has
                 // it.
@@ -909,39 +912,40 @@ impl YAMLRocksDocument {
                 contents = contents.descend(child).followed();
             }
 
-            let matched = match &contents.node.kind {
+            let child = match &contents.node.kind {
                 YamlNodeKind::Mapping(pairs) => {
                     // Two of its identities can each match a key, a hex and
                     // a long decimal spelling of one value: the later key
                     // wins, as it does for `[]`. A merged key is only looked
                     // for when the mapping has none of them itself.
                     let known: Vec<KnownKey<'_>> = want.keys.iter().map(KnownKey::of).collect();
-                    if let [merge_string @ KnownKey::Text("<<")] = known.as_slice() {
-                        contents.known_match(merge_string, pairs)
+                    if let [key] = known.as_slice() {
+                        contents.known_child(key, pairs)
                     } else {
                         let own = known
                             .iter()
-                            .filter_map(|key| {
-                                key.last_in(pairs, contents.reading, &contents.anchors)
-                            })
+                            .filter_map(|key| contents.own_position(key, pairs))
                             .max();
-                        own.map(Match::Own).or_else(|| {
-                            merged_entry(pairs, contents.reading, &contents.anchors, |key_node| {
-                                known.iter().any(|key| {
-                                    key.matches_entry(key_node, contents.reading, &contents.anchors)
+                        own.map(Match::Own)
+                            .or_else(|| {
+                                let (reading, anchors) = (contents.reading, &contents.anchors);
+                                merged_entry(pairs, reading, anchors, |key_node| {
+                                    known
+                                        .iter()
+                                        .any(|key| key.matches_entry(key_node, reading, anchors))
                                 })
+                                .map(|entry| Match::Merged(entry.rank))
                             })
-                            .map(|entry| Match::Merged(entry.rank))
-                        })
+                            .and_then(|matched| contents.child(&matched))
                     }
                 }
                 YamlNodeKind::Sequence(items) => want
                     .index
                     .and_then(|index| position_of(index, items.len()))
-                    .map(Match::Own),
+                    .and_then(|index| contents.child(&Match::Own(index))),
                 _ => None,
             };
-            let Some(child) = matched.and_then(|matched| contents.child(&matched)) else {
+            let Some(child) = child else {
                 return Ok(None);
             };
             // A `<<` value no single node holds has no location.
@@ -1059,7 +1063,7 @@ fn huge_int_key_ids(number: &Bound<'_, PyInt>) -> Vec<KeyId> {
 impl YAMLRocksDocument {
     pub fn new(nodes: Vec<YamlNode>) -> Self {
         Self {
-            nodes,
+            nodes: nodes.into(),
             source: None,
             source_start: 0,
             line_break: None,
@@ -1091,7 +1095,7 @@ impl YAMLRocksDocument {
         file_sources: Vec<Option<String>>,
     ) -> Self {
         Self {
-            nodes,
+            nodes: nodes.into(),
             source: None,
             source_start: 0,
             line_break: None,
@@ -1980,9 +1984,9 @@ impl YAMLRocksNode {
     #[getter]
     fn value(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let doc = read_document(self.root.bind(py))?;
-        let (document, node) =
-            resolve_in_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
-        let anchors = build_anchor_map(document).with_files(&doc.file_map);
+        let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
+        let node = split.node().ok_or_else(stale_node)?;
+        let anchors = split.anchors().with_files(&doc.file_map);
         node_to_python_with(
             py,
             node,
@@ -2880,7 +2884,7 @@ impl YAMLRocksNode {
         let mut path = self.path.clone();
         if let Some(PathSeg::KeyNode(step)) = path.last_mut() {
             if let Some(copy) = KeyStep::of(&clone, step.reading) {
-                *step = copy;
+                *step = copy.at(step.last_seen);
             }
         }
 
@@ -3134,7 +3138,10 @@ pub(crate) enum HeadScope {
 /// Returning both together is deliberate: deciding the scope separately means a
 /// second copy of this walk, and the two then disagree about which node a path
 /// reached.
-fn resolve_head<'a>(roots: &'a [YamlNode], path: &[PathSeg]) -> Option<(&'a YamlNode, HeadScope)> {
+fn resolve_head<'a>(
+    roots: impl Into<Roots<'a>>,
+    path: &[PathSeg],
+) -> Option<(&'a YamlNode, HeadScope)> {
     let split = split_document(roots, path)?;
     let root = split.document.first()?;
     match split.inner.split_last() {
@@ -3275,8 +3282,51 @@ fn document_prefix(documents: usize, index: usize) -> Vec<PathSeg> {
     }
 }
 
+/// The document roots a path is followed in, and the tree that keeps an index
+/// of their anchors when they are a round-trip document's own.
+#[derive(Clone, Copy)]
+pub(crate) struct Roots<'a> {
+    nodes: &'a [YamlNode],
+    tree: Option<&'a DocumentTree>,
+}
+
+impl<'a> Roots<'a> {
+    /// The anchors of the document at `document`.
+    fn anchors(&self, document: usize) -> AnchorMap<'a> {
+        match self.tree {
+            Some(tree) => AnchorMap::of_document(tree, document),
+            None => build_anchor_map(&self.nodes[document..=document]),
+        }
+    }
+}
+
+impl<'a> From<&'a DocumentTree> for Roots<'a> {
+    fn from(tree: &'a DocumentTree) -> Self {
+        Self {
+            nodes: tree,
+            tree: Some(tree),
+        }
+    }
+}
+
+impl<'a> From<&'a [YamlNode]> for Roots<'a> {
+    fn from(nodes: &'a [YamlNode]) -> Self {
+        Self { nodes, tree: None }
+    }
+}
+
+impl<'a> From<&'a Vec<YamlNode>> for Roots<'a> {
+    fn from(nodes: &'a Vec<YamlNode>) -> Self {
+        Self::from(nodes.as_slice())
+    }
+}
+
 /// A path split at the document it addresses.
 struct DocumentPath<'a, 'p> {
+    /// The roots the path was split in.
+    roots: Roots<'a>,
+    /// The position among them of the addressed document.
+    index: usize,
     /// The addressed document's root, as the one-root slice that the anchor
     /// helpers take: anchors and aliases never cross a document boundary.
     document: &'a [YamlNode],
@@ -3292,6 +3342,11 @@ impl<'a> DocumentPath<'a, '_> {
         let mut path = self.prefix.to_vec();
         path.extend(inner);
         path
+    }
+
+    /// The anchors of the addressed document.
+    fn anchors(&self) -> AnchorMap<'a> {
+        self.roots.anchors(self.index)
     }
 
     /// The node this path addresses, if it still exists.
@@ -3337,17 +3392,20 @@ fn included_yaml_11_schema(source: &IncludeSource, options_schema: Schema) -> Op
 
 /// Split `path` at the document of `roots` it addresses (see [`document_index`]).
 fn split_document<'a, 'p>(
-    roots: &'a [YamlNode],
+    roots: impl Into<Roots<'a>>,
     path: &'p [PathSeg],
 ) -> Option<DocumentPath<'a, 'p>> {
-    let (index, selecting) = document_index(roots.len(), path)?;
+    let roots = roots.into();
+    let (index, selecting) = document_index(roots.nodes.len(), path)?;
     let (prefix, inner) = path.split_at(selecting);
-    let root = roots.get(index)?;
-    if !alias_keys_hold(root, inner) {
+    let root = roots.nodes.get(index)?;
+    if !alias_keys_hold(root, inner, || roots.anchors(index)) {
         return None;
     }
 
     Some(DocumentPath {
+        roots,
+        index,
         document: std::slice::from_ref(root),
         prefix,
         inner,
@@ -3362,7 +3420,8 @@ fn split_document_mut<'a, 'p>(
 ) -> Option<(&'a mut YamlNode, &'p [PathSeg])> {
     let (index, selecting) = document_index(roots.len(), path)?;
     let (root, inner) = (roots.get_mut(index)?, &path[selecting..]);
-    alias_keys_hold(root, inner).then_some((root, inner))
+    let holds = alias_keys_hold(root, inner, || build_anchor_map(std::slice::from_ref(root)));
+    holds.then_some((root, inner))
 }
 
 /// Whether each step of `steps` below the document root `root` made from an
@@ -3375,14 +3434,21 @@ fn split_document_mut<'a, 'p>(
 /// A path that does not lead anywhere is left to the walk that follows it to
 /// fail, and so is a view's path past an alias or a merge, which only
 /// [`Contents`] follows, checking the same thing as it goes.
-fn alias_keys_hold(root: &YamlNode, steps: &[PathSeg]) -> bool {
+///
+/// `anchors` gives the document's anchors, only asked for when there is such a
+/// step.
+fn alias_keys_hold<'a>(
+    root: &'a YamlNode,
+    steps: &[PathSeg],
+    anchors: impl FnOnce() -> AnchorMap<'a>,
+) -> bool {
     let is_alias_key =
         |step: &PathSeg| matches!(step, PathSeg::Key(key) | PathSeg::KeyNode(key) if key.alias_key);
     if !steps.iter().any(is_alias_key) {
         return true;
     }
 
-    let anchors = build_anchor_map(std::slice::from_ref(root));
+    let anchors = anchors();
     let mut node = root;
     for step in steps {
         if let (YamlNodeKind::Mapping(pairs), PathSeg::Key(key) | PathSeg::KeyNode(key)) =
@@ -3417,14 +3483,17 @@ fn alias_key_holds(step: &KeyStep, key_node: &YamlNode, anchors: &AnchorMap<'_>)
 /// The node a path addresses, together with the one-root slice of the document
 /// it sits in (for the anchor map that resolves its aliases).
 fn resolve_in_document<'a>(
-    roots: &'a [YamlNode],
+    roots: impl Into<Roots<'a>>,
     path: &[PathSeg],
 ) -> Option<(&'a [YamlNode], &'a YamlNode)> {
     let split = split_document(roots, path)?;
     Some((split.document, split.node()?))
 }
 
-pub(crate) fn resolve_path<'a>(roots: &'a [YamlNode], path: &[PathSeg]) -> Option<&'a YamlNode> {
+pub(crate) fn resolve_path<'a>(
+    roots: impl Into<Roots<'a>>,
+    path: &[PathSeg],
+) -> Option<&'a YamlNode> {
     resolve_in_document(roots, path).map(|(_, node)| node)
 }
 
@@ -3801,6 +3870,14 @@ impl<'k> KnownKey<'k> {
         }
     }
 
+    /// The identity a mapping key has when it is this key.
+    fn identity(&self) -> KeyIdentity<'_> {
+        match self {
+            Self::Text(text) => KeyIdentity::Scalar(ScalarKey::Str(Cow::Borrowed(text))),
+            Self::Id(id) => id.clone(),
+        }
+    }
+
     /// Whether the mapping key `key_node` is this key in a document read
     /// under `reading`.
     fn matches(&self, key_node: &YamlNode, reading: Reading) -> bool {
@@ -3831,8 +3908,9 @@ impl<'k> KnownKey<'k> {
     /// [`MergeString`] says, and to no pair of the mapping's own when that is
     /// an entry a merge brings in.
     ///
-    /// This is the hot loop of every lookup: a key spelled differently is
-    /// ruled out on its text alone, and only an alias key costs more.
+    /// This is the hot loop of a lookup in a mapping without an index (see
+    /// [`Contents::own_position`]): a key spelled differently is ruled out on
+    /// its text alone, and only an alias key costs more.
     fn last_in<'a>(
         &self,
         pairs: &'a [(YamlNode, YamlNode)],
@@ -4309,7 +4387,7 @@ fn look_up<R>(
         let found = match &contents.node.kind {
             YamlNodeKind::Mapping(pairs) => {
                 match KeyLookup::new(py, key, pairs, contents.reading, &contents.anchors)? {
-                    KeyLookup::Known(known) => Ok(contents.known_match(&known, pairs)),
+                    KeyLookup::Known(known) => Ok(contents.known_child(&known, pairs)),
                     KeyLookup::Object(keys) => Err(Pending::Compare(keys)),
                 }
             }
@@ -4317,7 +4395,7 @@ fn look_up<R>(
                 if converts_without_python(key) {
                     Ok(index_from_key(key)?
                         .and_then(|index| position_of(index, items.len()))
-                        .map(Match::Own))
+                        .and_then(|index| contents.child(&Match::Own(index))))
                 } else {
                     Err(Pending::Index(items.len()))
                 }
@@ -4326,10 +4404,7 @@ fn look_up<R>(
         };
 
         match found {
-            Ok(matched) => {
-                let child = matched.and_then(|matched| contents.child(&matched));
-                return Ok(finish(&doc, &contents, child)?);
-            }
+            Ok(child) => return Ok(finish(&doc, &contents, child)?),
             Err(pending) => pending,
         }
     };
@@ -6784,8 +6859,10 @@ struct Contents<'d> {
     path: Vec<PathSeg>,
     /// How many leading steps of `path` select the document.
     prefix: usize,
-    /// The one-root slice of the document the node is in.
-    document: &'d [YamlNode],
+    /// The tree the document is in, which keeps the indexes lookups use.
+    tree: &'d DocumentTree,
+    /// The position in it of the document the node is in.
+    document: usize,
     /// The anchors of that document.
     anchors: AnchorMap<'d>,
     /// How that document reads scalars, and so keys.
@@ -6842,8 +6919,9 @@ impl<'d> Contents<'d> {
         let mut contents = Self {
             path: split.prefix.to_vec(),
             prefix: split.prefix.len(),
-            document: split.document,
-            anchors: build_anchor_map(split.document).with_files(&doc.file_map),
+            tree: &doc.nodes,
+            document: split.index,
+            anchors: split.anchors().with_files(&doc.file_map),
             reading: doc.reading_at(path),
             node: split.document.first().ok_or_else(stale)?,
             shared: None,
@@ -6889,16 +6967,23 @@ impl<'d> Contents<'d> {
     fn step(&self, py: Python<'_>, step: &PathSeg) -> PyResult<Option<Child<'d>>> {
         let node = self.node;
         let (value, merged) = match (&node.kind, step) {
-            (YamlNodeKind::Mapping(pairs), PathSeg::Key(key)) => match key.position(pairs) {
-                Some(position) => {
-                    let (key_node, value) = &pairs[position];
-                    let holds = alias_key_holds(key, key_node, &self.anchors);
-                    (holds.then_some(value), false)
+            // An entry or item an edit moved is stepped to where it is now, so
+            // a cursor made from here finds it at once.
+            (YamlNodeKind::Mapping(pairs), PathSeg::Key(key)) => {
+                match self.step_position(key, pairs) {
+                    Some(position) => {
+                        let (key_node, value) = &pairs[position];
+                        let holds = alias_key_holds(key, key_node, &self.anchors);
+                        return Ok(holds.then(|| Child {
+                            node: value,
+                            step: PathSeg::Key(key.clone().at(position)),
+                            merged: false,
+                            kept: None,
+                        }));
+                    }
+                    None => (self.merged_value(py, pairs, key)?, true),
                 }
-                None => (self.merged_value(py, pairs, key)?, true),
-            },
-            // An item an earlier delete moved is stepped to where it is now,
-            // so a cursor made from here finds it at once.
+            }
             (YamlNodeKind::Sequence(items), PathSeg::Index(item)) => {
                 return Ok(item.position(items).map(|position| Child {
                     node: &items[position],
@@ -6937,24 +7022,24 @@ impl<'d> Contents<'d> {
         // kept under a merge directive of the mapping merged in. A key of the
         // mapping's own overrides every merged one.
         let known = KnownKey::of(id);
-        let is_key =
-            |key_node: &YamlNode| known.matches_entry(key_node, self.reading, &self.anchors);
         let entry = if let KnownKey::Text("<<") = known {
             match MergeString::of(pairs, self.reading, &self.anchors) {
-                MergeString::Entry(entry) if entry.merged && entry.kept.is_none() => Some(entry),
+                MergeString::Entry(entry) if entry.merged && entry.kept.is_none() => {
+                    Some((entry.key, entry.value))
+                }
                 _ => None,
             }
-        } else if pairs.iter().any(|(key_node, _)| is_key(key_node)) {
+        } else if self.own_position(&known, pairs).is_some() {
             None
         } else {
-            merged_entry(pairs, self.reading, &self.anchors, is_key)
+            self.merged_entry(&known, pairs)
         };
 
         // The step was taken to one entry. Once another one wins, the value
         // the step leads to is no longer the one `to_dict()` reads.
         Ok(entry
-            .filter(|entry| made_from(key, entry.key))
-            .map(|entry| entry.value))
+            .filter(|(key_node, _)| made_from(key, key_node))
+            .map(|(_, value)| value))
     }
 
     /// [`merged_value`](Self::merged_value) for a collection key: the value of
@@ -7019,7 +7104,7 @@ impl<'d> Contents<'d> {
                 let (key_node, value) = pairs.get(*position)?;
                 Some(Child {
                     node: value,
-                    step: self.key_step(key_node)?,
+                    step: self.key_step(*position, key_node)?,
                     merged: false,
                     kept: None,
                 })
@@ -7080,41 +7165,138 @@ impl<'d> Contents<'d> {
         )
     }
 
-    /// Where `key`, a key of this mapping or of one merged into it, matches
-    /// in the mapping `pairs`: the last pair of its own with that key, else
-    /// the first entry a merge brings in, the one `to_dict()` reads.
-    fn known_match(
+    /// The child under the key `known` of this node's mapping `pairs`: the last
+    /// pair of its own with that key, else the first entry a merge brings in,
+    /// the one `to_dict()` reads.
+    fn known_child(
         &self,
         known: &KnownKey<'_>,
         pairs: &'d [(YamlNode, YamlNode)],
-    ) -> Option<Match> {
+    ) -> Option<Child<'d>> {
         if let KnownKey::Text("<<") = known {
-            // Where that leads, if anywhere, is for `child` to find.
-            return Some(Match::MergeString);
+            return self.child(&Match::MergeString);
+        }
+        if let Some(position) = self.own_position(known, pairs) {
+            return self.child(&Match::Own(position));
         }
 
-        known
-            .last_in(pairs, self.reading, &self.anchors)
-            .map(Match::Own)
-            .or_else(|| {
-                merged_entry(pairs, self.reading, &self.anchors, |key_node| {
-                    known.matches_entry(key_node, self.reading, &self.anchors)
-                })
-                .map(|entry| Match::Merged(entry.rank))
-            })
+        let (key_node, value) = self.merged_entry(known, pairs)?;
+        Some(Child {
+            node: value,
+            // The mapping has no pair of its own there, so no position either.
+            step: self.key_step(0, key_node)?,
+            merged: true,
+            kept: None,
+        })
     }
 
-    /// The step to the value of the pair keyed by `key_node`. An alias key
-    /// (`*k : v`) is stepped to by the definition it reads as. `None` when
-    /// that alias refers to nothing.
-    fn key_step(&self, key_node: &YamlNode) -> Option<PathSeg> {
+    /// The index of the keys of the mapping `pairs`, once it is worth one (see
+    /// [`DocumentTree::own_keys`]).
+    fn own_keys(&self, pairs: &'d [(YamlNode, YamlNode)]) -> Option<Arc<OwnKeys>> {
+        self.tree.own_keys(pairs, self.reading, &self.anchors)
+    }
+
+    /// The position of the last pair of the mapping `pairs` itself with the key
+    /// `known`, which is not `"<<"` (see [`MergeString`]).
+    fn own_position(
+        &self,
+        known: &KnownKey<'_>,
+        pairs: &'d [(YamlNode, YamlNode)],
+    ) -> Option<usize> {
+        if let Some(keys) = self.own_keys(pairs) {
+            let matches =
+                |key_node: &YamlNode| known.matches_entry(key_node, self.reading, &self.anchors);
+            match keys.find(&known.identity(), pairs, matches) {
+                Indexed::Found(position) => return Some(position),
+                Indexed::Absent => return None,
+                Indexed::Unsure => {}
+            }
+        }
+        known.last_in(pairs, self.reading, &self.anchors)
+    }
+
+    /// The key and value the mapping `pairs` has through its merge keys for the
+    /// key `known`, which is not `"<<"` and no key of its own (see the function
+    /// [`merged_entry`]).
+    fn merged_entry(
+        &self,
+        known: &KnownKey<'_>,
+        pairs: &'d [(YamlNode, YamlNode)],
+    ) -> Option<MergedEntry<'d>> {
+        let merges = match self.own_keys(pairs) {
+            Some(keys) => keys.has_merge_key,
+            None => mapping_has_merge_key(pairs, &self.anchors),
+        };
+        if !merges {
+            return None;
+        }
+
+        let matches =
+            |key_node: &YamlNode| known.matches_entry(key_node, self.reading, &self.anchors);
+        let all_merged = || {
+            merge_walk(pairs, self.reading, &self.anchors, |entry| {
+                entry.merged && !entry.leftover
+            })
+            .by_rank()
+            .into_iter()
+            .map(|entry| (entry.key, entry.value))
+            .collect()
+        };
+        // SAFETY: `pairs` is a mapping of `self.tree`, and a merge walk from
+        // there only follows children and aliases, whose definitions are in the
+        // same document.
+        let index = unsafe {
+            self.tree
+                .merged_keys(pairs, self.reading, &self.anchors, all_merged)
+        };
+        if let Some(keys) = index {
+            match keys.find(&known.identity(), matches) {
+                Indexed::Found(entry) => return Some(entry),
+                Indexed::Absent => return None,
+                Indexed::Unsure => {}
+            }
+        }
+        merged_entry(pairs, self.reading, &self.anchors, matches)
+            .map(|entry| (entry.key, entry.value))
+    }
+
+    /// Where the path step `step` leads in the mapping `pairs` itself:
+    /// [`KeyStep::position`], without searching all of a large mapping for an
+    /// entry that is not there, as a merge brings it in.
+    fn step_position(&self, step: &KeyStep, pairs: &'d [(YamlNode, YamlNode)]) -> Option<usize> {
+        let id = match &step.key {
+            // An alias key is found by its origin alone, whatever it reads as.
+            StepKey::Id(id) if !step.alias_key && !step.is_in_place(pairs) => id,
+            _ => return step.position(pairs),
+        };
+
+        if let Some(keys) = self
+            .own_keys(pairs)
+            .filter(|_| step.reading == self.reading)
+        {
+            match keys.find(id, pairs, |key_node| id.matches(key_node, self.reading)) {
+                Indexed::Absent => return None,
+                // Another repeat of the key can be the last one.
+                Indexed::Found(position) if step.origin == Some(pairs[position].0.origin()) => {
+                    return Some(position)
+                }
+                _ => {}
+            }
+        }
+        step.position(pairs)
+    }
+
+    /// The step to the value of the pair at `position` of its mapping, keyed by
+    /// `key_node`. An alias key (`*k : v`) is stepped to by the definition it
+    /// reads as. `None` when that alias refers to nothing.
+    fn key_step(&self, position: usize, key_node: &YamlNode) -> Option<PathSeg> {
         let step = match key_node.kind {
             YamlNodeKind::Alias(_) => {
                 KeyStep::of_alias_key(key_node, self.anchors.definition(key_node)?, self.reading)
             }
             _ => KeyStep::of(key_node, self.reading),
         };
-        step.map(PathSeg::Key)
+        step.map(|step| PathSeg::Key(step.at(position)))
     }
 
     /// The step to the value of `entry`, an entry of this mapping. What a merge
@@ -7124,7 +7306,7 @@ impl<'d> Contents<'d> {
         if entry.merged && entry.leftover {
             return Some(PathSeg::Key(KeyStep::merge_string(entry.key, self.reading)));
         }
-        self.key_step(entry.key)
+        self.key_step(entry.position, entry.key)
     }
 
     /// The path one `step` below this node.
@@ -7205,18 +7387,46 @@ impl<'d> Contents<'d> {
     }
 
     /// The path to where `node` is written, for a node a path through an
-    /// alias or a merge reached. Walks the document, as only a cursor needs.
+    /// alias or a merge reached. Only a cursor needs it. Searches the document,
+    /// until cursors asked often enough for an index of it.
     fn path_of(&self, node: &YamlNode) -> PyResult<Vec<PathSeg>> {
-        let inner = node_path(&self.document[0], node, self.reading).ok_or_else(|| {
-            pyo3::exceptions::PyValueError::new_err(
-                "this node is inside a collection used as a mapping key, where no \
-                 cursor can reach it",
-            )
-        })?;
+        let root = &self.tree[self.document];
+        let inner = self
+            .indexed_path_of(node)
+            .or_else(|| node_path(root, node, self.reading))
+            .ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "this node is inside a collection used as a mapping key, where no \
+                     cursor can reach it",
+                )
+            })?;
 
         let mut path = self.path[..self.prefix].to_vec();
         path.extend(inner);
         Ok(path)
+    }
+
+    /// The path [`node_path`] finds for `node`, by the index of where each node
+    /// hangs. `None` without an index, or when no path is found.
+    fn indexed_path_of(&self, node: &YamlNode) -> Option<Vec<PathSeg>> {
+        let positions = self.tree.parents(self.document)?.positions_to(node)?;
+        let mut path = Vec::with_capacity(positions.len());
+        let mut at = &self.tree[self.document];
+        for position in positions {
+            match &at.kind {
+                YamlNodeKind::Mapping(pairs) => {
+                    let (key_node, value) = pairs.get(position)?;
+                    path.push(self.key_step(position, key_node)?);
+                    at = value;
+                }
+                YamlNodeKind::Sequence(items) => {
+                    at = items.get(position)?;
+                    path.push(PathSeg::Index(ItemStep::of(position, at)));
+                }
+                _ => return None,
+            }
+        }
+        Some(path)
     }
 }
 
@@ -7778,6 +7988,7 @@ mod tests {
             reading: Reading::default(),
             origin: None,
             alias_key: false,
+            last_seen: 0,
         })
     }
 

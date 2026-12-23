@@ -14,6 +14,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::key_text::Reading;
 use crate::limits::MAX_ALIAS_NODES;
@@ -24,6 +25,7 @@ use crate::roundtrip::key::KeyStep;
 use crate::scanner::Span;
 
 use super::document::{child_ref, resolve_path, ItemStep, PathSeg};
+use super::indexed::DocumentTree;
 
 /// The path of the definition the alias at `path` refers to: the nearest
 /// `&name` before it in document order. `None` when `path` is not an alias,
@@ -87,8 +89,8 @@ impl<'a> NodePathWalk<'a> {
 
             match &node.kind {
                 YamlNodeKind::Mapping(pairs) => {
-                    for (key, value) in pairs {
-                        let Some(step) = self.steps.key_step(key) else {
+                    for (position, (key, value)) in pairs.iter().enumerate() {
+                        let Some(step) = self.steps.key_step(position, key) else {
                             continue;
                         };
 
@@ -138,17 +140,18 @@ impl<'a> EntrySteps<'a> {
         }
     }
 
-    /// The step to the entry keyed by `key`, an alias key (`*k : v`) by the
-    /// definition it reads as. `None` for an alias that refers to nothing.
-    pub(crate) fn key_step(&self, key: &YamlNode) -> Option<KeyStep> {
+    /// The step to the entry at `position` of its mapping, keyed by `key`, an
+    /// alias key (`*k : v`) by the definition it reads as. `None` for an alias
+    /// that refers to nothing.
+    pub(crate) fn key_step(&self, position: usize, key: &YamlNode) -> Option<KeyStep> {
         if !matches!(key.kind, YamlNodeKind::Alias(_)) {
-            return KeyStep::of(key, self.reading);
+            return Some(KeyStep::of(key, self.reading)?.at(position));
         }
 
         let anchors = self
             .anchors
             .get_or_init(|| AnchorIndex::build(std::slice::from_ref(self.root)));
-        KeyStep::of_alias_key(key, anchors.target(key)?, self.reading)
+        Some(KeyStep::of_alias_key(key, anchors.target(key)?, self.reading)?.at(position))
     }
 }
 
@@ -366,8 +369,8 @@ pub(crate) fn for_each_child(
 ) {
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
-            for (key, val) in pairs {
-                let Some(step) = steps.key_step(key) else {
+            for (position, (key, val)) in pairs.iter().enumerate() {
+                let Some(step) = steps.key_step(position, key) else {
                     continue;
                 };
 
@@ -935,8 +938,8 @@ fn directory_reads_documents_sharing_a_file(directory: &IncludedDirectory) -> bo
 /// walked: the order [`walk_anchor_events`] reports definitions in.
 ///
 /// This is the whole cost of an [`AnchorIndex`] for a document that defines
-/// every name once, and it runs on every `doc[key]`. So it is a plain walk of
-/// its own, without the event callback the ordering walk needs, and it is
+/// every name once, and it runs again for the first read after every edit. So
+/// it is a plain walk of its own, without the event callback the ordering walk needs, and it is
 /// inlined so that a scalar, which is most nodes, costs no call.
 #[inline]
 fn collect_definitions<'a>(node: &'a YamlNode, definitions: &mut Definitions<'a>, depth: usize) {
@@ -1025,10 +1028,11 @@ pub(crate) struct AnchorIndex<'a> {
     /// defined on an include directive, and all of them when an included file
     /// holds more than one document.
     redefined: HashSet<&'a str>,
-    /// Each alias of a redefined name, to the definition it refers to.
-    alias_targets: HashMap<*const YamlNode, DefinitionId>,
-    /// Each node defining a redefined name, to its own definition.
-    redefinitions: HashMap<*const YamlNode, DefinitionId>,
+    /// Each alias of a redefined name, by address, to the definition it refers
+    /// to.
+    alias_targets: HashMap<usize, DefinitionId>,
+    /// Each node defining a redefined name, by address, to its own definition.
+    redefinitions: HashMap<usize, DefinitionId>,
 }
 
 impl<'a> AnchorIndex<'a> {
@@ -1083,14 +1087,15 @@ impl<'a> AnchorIndex<'a> {
                 &mut |event| match event {
                     AnchorEvent::Defined(node, name, scope) => {
                         if self.redefined.contains(name) {
-                            self.redefinitions.insert(node_address(node), next_id);
+                            self.redefinitions
+                                .insert(node_address(node).addr(), next_id);
                             in_effect.insert((scope, name), next_id);
                         }
                         next_id += 1;
                     }
                     AnchorEvent::Alias(node, name, scope) => {
                         if let Some(&id) = in_effect.get(&(scope, name)) {
-                            self.alias_targets.insert(node_address(node), id);
+                            self.alias_targets.insert(node_address(node).addr(), id);
                         }
                     }
                 },
@@ -1110,7 +1115,7 @@ impl<'a> AnchorIndex<'a> {
             // as good as none: anchors are scoped to the file.
             return (alias.span.file_id == file_id).then_some(id);
         }
-        self.alias_targets.get(&node_address(alias)).copied()
+        self.alias_targets.get(&node_address(alias).addr()).copied()
     }
 
     /// The definition `node` itself is, when it carries an anchor. A clone of
@@ -1121,7 +1126,7 @@ impl<'a> AnchorIndex<'a> {
         if let Some(&(id, _)) = self.unique.get(name) {
             return Some(id);
         }
-        self.redefinitions.get(&node_address(node)).copied()
+        self.redefinitions.get(&node_address(node).addr()).copied()
     }
 
     /// The defining node the alias node `alias` refers to.
@@ -1144,7 +1149,8 @@ impl<'a> AnchorIndex<'a> {
 ///
 /// A map lives for one read (one `doc[key]`, one `to_dict`, one `.value`).
 /// Most reads never meet an anchor or an alias, so the [`AnchorIndex`] is
-/// built the first time one turns up.
+/// built the first time one turns up. A read of a [`DocumentTree`] shares the
+/// index with the reads after it, until the next edit.
 ///
 /// An alias is never expanded into a copy of its definition. A conversion
 /// converts the definition as it is written, once, and every alias of it
@@ -1169,8 +1175,11 @@ pub struct AnchorMap<'a> {
     /// The paths of the files the roots were read from, by `file_id`, to name
     /// the one an error of this read is in.
     files: &'a [PathBuf],
+    /// The tree that keeps the index of `roots`, and which of its documents
+    /// `roots` is. `None` for roots outside one, which this map indexes itself.
+    kept_by: Option<(&'a DocumentTree, usize)>,
     /// The index of `roots`, built on first use.
-    indexed: OnceCell<AnchorIndex<'a>>,
+    indexed: OnceCell<Arc<AnchorIndex<'a>>>,
     /// The definitions a conversion is inside of right now. A definition
     /// that holds an alias of itself would be converted forever; the
     /// composer and `make_alias` refuse one, and this makes sure.
@@ -1241,9 +1250,22 @@ impl<'a> AnchorMap<'a> {
         self.files
     }
 
+    /// The anchors of the document at `document` of `tree`, with the index the
+    /// tree keeps of them.
+    pub(crate) fn of_document(tree: &'a DocumentTree, document: usize) -> Self {
+        Self {
+            roots: &tree[document..=document],
+            kept_by: Some((tree, document)),
+            ..Self::default()
+        }
+    }
+
     /// The index, built the first time it is needed.
     fn index(&self) -> &AnchorIndex<'a> {
-        self.indexed.get_or_init(|| AnchorIndex::build(self.roots))
+        self.indexed.get_or_init(|| match self.kept_by {
+            Some((tree, document)) => tree.anchor_index(document),
+            None => Arc::new(AnchorIndex::build(self.roots)),
+        })
     }
 
     /// The definition the alias node `alias` refers to.
@@ -1513,6 +1535,7 @@ mod tests {
             reading: reading(),
             origin: None,
             alias_key: false,
+            last_seen: 0,
         }
     }
     fn key(name: &str) -> PathSeg {

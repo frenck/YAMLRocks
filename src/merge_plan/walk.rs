@@ -46,6 +46,8 @@ pub(crate) struct RankedEntry<'a, N> {
     pub(crate) key: &'a N,
     /// The value, as written.
     pub(crate) value: &'a N,
+    /// Where the entry is in the mapping it is written in.
+    pub(crate) position: usize,
     /// What the merged mapping holds instead of `value`: only a part of it, or
     /// a list that gathers what several merge values left over.
     pub(crate) kept: Option<Kept<'a, N>>,
@@ -161,6 +163,7 @@ where
             let mut entry = RankedEntry {
                 key,
                 value,
+                position: index,
                 kept: None,
                 leftover: false,
                 merged,

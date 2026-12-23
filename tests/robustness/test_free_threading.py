@@ -278,3 +278,56 @@ def test_a_shared_annotated_dict_only_raises_ordinary_exceptions():
         run(work)
         """
     )
+
+
+def test_threads_looking_into_one_document_while_it_changes_read_whole_entries():
+    """Lookups that build and share an index give a value their key had, or raise."""
+    _run_scenario(
+        """
+        SIZE = 200
+        base = "".join(f"  k{n}: {n}\\n" for n in range(SIZE))
+        document = yamlrocks.loads(
+            f"base: &b\\n{base}m:\\n  <<: *b\\n  alias: *b\\n",
+            option=yamlrocks.OPT_ROUND_TRIP,
+        )
+        own, merged, cursor = document["base"], document["m"], document.node["m"]
+        mismatches, reads = [], []
+
+        def read(index):
+            key = f"k{index}"
+            found = (own[key], merged[key], cursor[key].value, f"no{index}" in merged)
+            if found != (index, index, index, False):
+                mismatches.append((key, found))
+            reads.append(key)
+
+        def shift():
+            # An entry above all others comes and goes, so every key moves one
+            # place and an index that outlived the edit would point one off.
+            if "shift" in own:
+                del own["shift"]
+            else:
+                own.insert("shift", -1, before="k0")
+
+        # On one thread first: enough lookups for the indexes to exist, then
+        # an edit that moves every entry, then the same lookups again.
+        for _ in range(3):
+            for index in range(SIZE):
+                read(index)
+            shift()
+        assert not mismatches, mismatches[:3]
+
+        def work(number, round_number):
+            # One thread now and then writes, so indexes come and go. Each value
+            # stays the number of its key, whichever edit a lookup sees.
+            if number == 0 and round_number % 100 == 0:
+                shift()
+            read((number * 50 + round_number) % SIZE)
+
+        before = len(reads)
+        run(work, allowed=(RuntimeError,))
+        assert not mismatches, mismatches[:3]
+        # A write is refused while a reader holds the document, so on a build
+        # without the GIL none may get through. The reads must.
+        assert len(reads) > before
+        """
+    )

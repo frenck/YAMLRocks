@@ -923,17 +923,17 @@ fn extract_input(data: &Bound<'_, PyAny>) -> PyResult<String> {
         return Ok(s.to_str()?.to_owned());
     }
     if let Ok(b) = data.cast::<PyBytes>() {
-        return bytes_to_string(b.as_bytes());
+        return bytes_to_string(data.py(), b.as_bytes());
     }
     if let Ok(ba) = data.cast::<PyByteArray>() {
         // `to_vec` copies under the bytearray's critical section, so on a
         // free-threaded build another thread cannot resize or free the buffer
         // mid-copy (the GIL alone protects that only on a regular build).
-        return owned_bytes_to_string(ba.to_vec());
+        return owned_bytes_to_string(data.py(), ba.to_vec());
     }
     // memoryview and other buffer-protocol objects.
     if let Ok(buffer) = PyBuffer::<u8>::get(data) {
-        return owned_bytes_to_string(buffer.to_vec(data.py())?);
+        return owned_bytes_to_string(data.py(), buffer.to_vec(data.py())?);
     }
     Err(PyTypeError::new_err(
         "loads() requires str, bytes, bytearray, or a buffer (e.g. memoryview)",
@@ -985,10 +985,11 @@ fn detect_encoding(b: &[u8]) -> Encoding {
 /// (inside the library's exception hierarchy, so `except YAMLRocksError` catches
 /// it) rather than a bare `ValueError` leaking from Rust, or, worse, silently
 /// mis-parsing UTF-16 as Latin-1.
-fn bytes_to_string(bytes: &[u8]) -> PyResult<String> {
+fn bytes_to_string(py: Python<'_>, bytes: &[u8]) -> PyResult<String> {
     match detect_encoding(bytes) {
-        Encoding::Utf8 => String::from_utf8(bytes.to_vec())
-            .map_err(|e| errors::decode_message(format!("invalid UTF-8: {e}"))),
+        Encoding::Utf8 => {
+            String::from_utf8(bytes.to_vec()).map_err(|e| errors::invalid_utf8(py, &e))
+        }
         Encoding::Utf16Le => decode_utf16(bytes, false),
         Encoding::Utf16Be => decode_utf16(bytes, true),
         Encoding::Utf32Le => decode_utf32(bytes, false),
@@ -999,11 +1000,10 @@ fn bytes_to_string(bytes: &[u8]) -> PyResult<String> {
 /// Like [`bytes_to_string`], but for a buffer that was already copied out of a
 /// Python object: UTF-8 input (the common case) reuses the allocation instead of
 /// copying the bytes a second time.
-fn owned_bytes_to_string(bytes: Vec<u8>) -> PyResult<String> {
+fn owned_bytes_to_string(py: Python<'_>, bytes: Vec<u8>) -> PyResult<String> {
     match detect_encoding(&bytes) {
-        Encoding::Utf8 => String::from_utf8(bytes)
-            .map_err(|e| errors::decode_message(format!("invalid UTF-8: {e}"))),
-        _ => bytes_to_string(&bytes),
+        Encoding::Utf8 => String::from_utf8(bytes).map_err(|e| errors::invalid_utf8(py, &e)),
+        _ => bytes_to_string(py, &bytes),
     }
 }
 

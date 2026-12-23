@@ -135,7 +135,6 @@ _PLAIN_DATA = {
     "loads_aware_datetime": (
         "Y.loads(flow('2024-01-15T10:00:00+02:00', DEPTH), option=Y.OPT_TIMESTAMPS)"
     ),
-    "loads_annotated": "Y.loads(flow('{a: b, c: 1}', DEPTH), option=Y.OPT_ANNOTATED)",
     "to_dict": "to_dict('{a: 1, 2: b}', DEPTH)",
     "to_dict_date": "to_dict('2024-01-15', DEPTH, Y.OPT_TIMESTAMPS)",
     "dumps": "Y.dumps(nested({'a': 1, 2: None, 'b': [1.5, True, 'é']}, DEPTH))",

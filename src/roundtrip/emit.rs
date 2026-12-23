@@ -1020,7 +1020,7 @@ impl RoundTripEmitter {
             self.emit_inline_comment(val.comments());
         }
         self.buf.push(b'\n');
-        for comment in val.comments().head_above_introducer() {
+        for comment in val.comments().head_below_key() {
             self.emit_comment_line(comment, child);
         }
         if empty {
@@ -3051,7 +3051,7 @@ fn has_comment_lines_above(val: &YamlNode) -> bool {
     inline
         && val.source().is_none()
         && !val.inline_before_value
-        && val.comments().head_above_introducer().next().is_some()
+        && val.comments().head_below_key().next().is_some()
 }
 
 /// Whether `node` is a null written as its properties alone (`key: !t`,

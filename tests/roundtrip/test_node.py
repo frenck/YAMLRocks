@@ -1625,6 +1625,27 @@ def test_cleared_comment_below_a_bare_dash_closes_the_item_up():
     assert output == b"- 7\n- 2\n"
 
 
+@pytest.mark.parametrize(
+    ("value", "copy"),
+    [
+        (b"&a 7", b"k:\n  # note\n  7\n"),
+        (b"&a [1]", b"k:\n  # note\n  [1]\n"),
+        (b"&a\n    b: 1", b"k:\n  # note\n  b: 1\n"),
+    ],
+    ids=["scalar", "flow", "mapping"],
+)
+def test_copy_of_an_item_below_a_bare_dash_keeps_its_comment_under_a_key(value, copy):
+    """An item with a comment below its bare dash keeps that comment when copied in as a mapping value."""
+    doc = yamlrocks.loads(
+        b"l:\n  -\n    # note\n    " + value + b"\nk: *a\n", option=RT
+    )
+    doc.node["k"].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(copy)
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
 def test_comment_below_a_bare_dash_reads_and_writes_in_place():
     """The item reads the comment below its bare dash, and a new text lands in the same place."""
     doc = yamlrocks.loads(b"-\n  # note\n  7\n- 2\n", option=RT)

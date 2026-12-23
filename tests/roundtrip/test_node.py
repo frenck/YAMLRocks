@@ -3585,3 +3585,243 @@ def test_anchor_set_below_a_commented_key_goes_in_front_of_the_value(source, exp
     doc.node["k"].anchor = "a"
 
     assert reemit.emit_both_ways(doc) == expected
+
+
+#: Comment lines with blank lines between them, and between the last one and
+#: what follows it, in every place a node in block layout has them.
+SPACED_COMMENTS = {
+    "top of the document": b"# c\n\na: 1\n",
+    "top of the document, two comments": b"# c\n\n\n# d\n\na: 1\n",
+    "top of a sequence": b"# c\n\n- 1\n",
+    "top of a scalar": b"# c\n\n7\n",
+    "top of an anchored mapping": b"# c\n\n&x\na: 1\n",
+    "below a document marker": b"---\n# c\n\na: 1\n",
+    "top of a later document": b"a: 1\n---\n# c\n\n# d\n\nb: 2\n",
+    "between comments above a key": b"a: 1\n# c\n\n# d\nb: 2\n",
+    "above a key": b"a: 1\n# c\n\nb: 2\n",
+    "all around the comments above a key": b"a: 1\n\n# c\n\n\n# d\n\nb: 2\n",
+    "above a key below a kept line break": b"a: |+\n  x\n\n# c\n\nb: 2\n",
+    "above a dash": b"- 1\n\n# c\n\n# d\n\n- 2\n",
+    "above a nested dash": b"- 1\n# c\n\n- - 2\n",
+    "above a bare dash and below it": b"- 1\n\n# up\n\n-\n\n  # c\n\n  a: 1\n",
+    "above a commented dash and below it": b"- 1\n# up\n\n- # n\n  # c\n\n  # d\n\n  7\n",
+    "below a dash, above a sequence": b"-\n  # c\n\n  # d\n\n  - 1\n- 2\n",
+    "below an anchored dash": b"- &x\n  # c\n\n  # d\n\n  a: 1\n- 2\n",
+    "below a key, above a mapping": b"k:\n  # c\n\n  # d\n\n  a: 1\n",
+    "below a key, above a sequence": b"k:\n# c\n\n# d\n\n- 1\n",
+    "below a key, above a scalar": b"k:\n  # c\n\n  # d\n\n  7\nz: 1\n",
+    "below a key, above a flow sequence": b"k:\n  # c\n\n  [1, 2]\nz: 1\n",
+    "below a key, above a block scalar": b"k:\n  # c\n\n  |\n  x\nz: 1\n",
+    "below a commented key": b"k: # n\n\n  # c\n\n  # d\n\n  7\nz: 1\n",
+    "below a commented key, above a mapping": b"k: # n\n  # c\n\n  # d\n\n  a: 1\n",
+    "above an anchor": b"k:\n  # c\n\n  &x\n  a: 1\n",
+    "around an anchor": b"k:\n  # c\n\n  &x\n\n  a: 1\n",
+    "above an anchor without a value": b"k:\n  # c\n\n  &x\nz: 1\n",
+    "above the colon of an explicit key": b"? a\n# c\n\n# d\n\n: 1\n",
+    "below the colon of an explicit key": b"? a\n:\n  # c\n\n  # d\n\n  b: 1\n",
+}
+
+
+@pytest.mark.parametrize("line_break", [b"\n", b"\r\n"], ids=["LF", "CRLF"])
+@pytest.mark.parametrize("source", SPACED_COMMENTS.values(), ids=SPACED_COMMENTS)
+def test_blank_lines_around_comment_lines_survive_a_rebuild(source, line_break):
+    """The blank lines between and below comment lines are written where they were."""
+    source = source.replace(b"\n", line_break)
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source
+
+
+SPACED_ENTRY = b"a: 1\n\n# c\n\n# d\n\nb: 2\nz: 3\n"
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        (lambda doc: doc.__setitem__("z", 4), b"a: 1\n\n# c\n\n# d\n\nb: 2\nz: 4\n"),
+        (lambda doc: doc.__setitem__("b", 5), b"a: 1\n\n# c\n\n# d\n\nb: 5\nz: 3\n"),
+        (
+            lambda doc: doc.__setitem__("b", {"n": 1}),
+            b"a: 1\n\n# c\n\n# d\n\nb:\n  n: 1\nz: 3\n",
+        ),
+        (
+            lambda doc: doc.__setitem__("b", [1]),
+            b"a: 1\n\n# c\n\n# d\n\nb:\n- 1\nz: 3\n",
+        ),
+        (lambda doc: doc.__setitem__("b", None), b"a: 1\n\n# c\n\n# d\n\nb:\nz: 3\n"),
+        (lambda doc: doc.__delitem__("a"), b"# c\n\n# d\n\nb: 2\nz: 3\n"),
+        (lambda doc: doc.__delitem__("b"), b"a: 1\nz: 3\n"),
+        (lambda doc: doc.__delitem__("z"), b"a: 1\n\n# c\n\n# d\n\nb: 2\n"),
+        (
+            lambda doc: doc.insert("n", 0, before="b"),
+            b"a: 1\nn: 0\n\n# c\n\n# d\n\nb: 2\nz: 3\n",
+        ),
+        (
+            lambda doc: doc.__setitem__("a", "x\n\n"),
+            b"a: |+\n  x\n\n# c\n\n# d\n\nb: 2\nz: 3\n",
+        ),
+        (
+            lambda doc: setattr(doc.node["b"], "comment", "new"),
+            b"a: 1\n\n# c\n\n# d\n\nb: 2 # new\nz: 3\n",
+        ),
+    ],
+    ids=[
+        "unrelated value",
+        "scalar",
+        "mapping",
+        "sequence",
+        "empty value",
+        "delete the entry before",
+        "delete the entry",
+        "delete the entry after",
+        "insert before",
+        "kept line break in the value above",
+        "inline comment",
+    ],
+)
+def test_edits_keep_the_blank_lines_around_comment_lines(edit, expected):
+    """An edit around spaced comment lines writes the same in place as from the tree."""
+    doc = yamlrocks.loads(SPACED_ENTRY, option=RT)
+
+    edit(doc)
+
+    output = reemit.emit_both_ways(doc)
+    assert output == expected
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
+@pytest.mark.parametrize(
+    ("source", "values", "expected"),
+    [
+        (SPACED_ENTRY, ["x"], b"a: 1\n\n# x\n\nb: 2\nz: 3\n"),
+        (SPACED_ENTRY, ["x\ny"], b"a: 1\n\n# x\n# y\n\nb: 2\nz: 3\n"),
+        (SPACED_ENTRY, [None], b"a: 1\n\nb: 2\nz: 3\n"),
+        (SPACED_ENTRY, [None, "x"], b"a: 1\n\n# x\n\nb: 2\nz: 3\n"),
+        (SPACED_ENTRY, ["x", "c\nd"], SPACED_ENTRY),
+        (SPACED_ENTRY, [None, "c\nd"], SPACED_ENTRY),
+        (b"a: 1\n\nb: 2\n", ["x"], b"a: 1\n\n# x\nb: 2\n"),
+        (b"a: 1\n# c\n\nb: 2\n", [None], b"a: 1\nb: 2\n"),
+    ],
+    ids=[
+        "other text",
+        "more text",
+        "cleared",
+        "cleared and set",
+        "set back",
+        "cleared and set back",
+        "set where there was none",
+        "cleared without a blank line above",
+    ],
+)
+def test_comment_before_edits_and_the_blank_lines_around_it(source, values, expected):
+    """New comment lines stand above the blank lines the old ones did, which go with the last of them."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    for value in values:
+        doc.node["b"].comment_before = value
+
+    assert doc.node["b"].comment_before == values[-1]
+    assert reemit.emit_both_ways(doc) == expected
+
+
+def test_comment_before_reads_without_the_blank_lines():
+    """The text of comment lines with blank lines between them has none of those."""
+    doc = yamlrocks.loads(SPACED_ENTRY, option=RT)
+
+    assert doc.node["b"].comment_before == "c\nd"
+
+
+def test_comment_above_a_dash_leaves_the_blank_lines_below_it_alone():
+    """Setting the comment above a dash keeps the spacing of the lines below that dash."""
+    source = b"- 1\n# up\n\n- # n\n  # c\n\n  a: 1\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc.node[1].comment_before = "x"
+
+    assert reemit.emit_both_ways(doc) == source.replace(b"# up", b"# x")
+
+
+def test_clearing_the_comment_below_a_dash_leaves_the_blank_line_above_it_alone():
+    """The blank line between a comment and its dash outlives the lines below that dash."""
+    doc = yamlrocks.loads(b"- 1\n# up\n\n- # n\n  # c\n  a: 1\n", option=RT)
+
+    doc.node[1]["a"].comment_before = None
+
+    assert reemit.emit_both_ways(doc) == b"- 1\n# up\n\n- # n\n  a: 1\n"
+
+
+def test_deleting_from_a_flow_sequence_leaves_the_comment_above_it_alone():
+    """Blank lines inside the brackets do not move up to the comment lines above them."""
+    doc = yamlrocks.loads(b"k:\n  # c\n  [\n\n   1, 2]\n", option=RT)
+
+    del doc["k"][0]
+
+    assert reemit.emit_from_tree(doc) == b"k:\n  # c\n  [2]\n"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (8, b"  8\n"),
+        ({"n": 1}, b"  n: 1\n"),
+        ({}, b"  {}\n"),
+        (None, b""),
+    ],
+    ids=["scalar", "mapping", "empty mapping", "empty value"],
+)
+@pytest.mark.parametrize("old", [b"  7\n", b"  a: 1\n"], ids=["scalar", "mapping"])
+def test_new_value_below_spaced_comment_lines_leaves_them_alone(old, value, expected):
+    """A value replaced below its comment lines keeps the blank lines between them and it."""
+    above = b"k:\n  # c\n\n  # d\n\n"
+    doc = yamlrocks.loads(above + old + b"z: 1\n", option=RT)
+
+    doc["k"] = value
+
+    output = reemit.emit_both_ways(doc)
+    assert output == above + expected + b"z: 1\n"
+    assert yamlrocks.loads(output) == {"k": value, "z": 1}
+
+
+def test_emptied_mapping_filled_again_keeps_the_blank_line_above_it():
+    """A mapping emptied and filled again stays below the blank line of its comment."""
+    doc = yamlrocks.loads(b"k:\n  # c\n\n  a: 1\nz: 1\n", option=RT)
+
+    del doc["k"]["a"]
+    assert reemit.emit_both_ways(doc) == b"k:\n  # c\n\n  {}\nz: 1\n"
+
+    doc["k"]["b"] = 2
+    assert reemit.emit_both_ways(doc) == b"k:\n  # c\n\n  b: 2\nz: 1\n"
+
+
+@pytest.mark.parametrize(
+    ("place", "steps", "expected"),
+    [
+        (b"c: *x\n", ["c"], b"c:\n  # c\n\n  # d\n\n  7\n"),
+        (b"m: &m\n  *x : v\nc: *m\n", ["c"], b"c:\n  # c\n\n  # d\n\n  7: v\n"),
+        (b"c:\n  - *x\n", ["c", 0], b"c:\n  # c\n\n  # d\n\n  - 7\n"),
+        (b"c: [*x]\n", ["c", 0], b"c: [\n    # c\n    # d\n    7\n  ]\n"),
+        (b"c: {k: *x}\n", ["c", "k"], b"c: {\n    # c\n    # d\n    k: 7\n  }\n"),
+        (b"n: |+\n  t\n\nc: *x\n", ["c"], b"c:\n  # c\n\n  # d\n\n  7\n"),
+    ],
+    ids=[
+        "value",
+        "key",
+        "sequence item",
+        "flow sequence item",
+        "flow mapping value",
+        "below a kept line break",
+    ],
+)
+def test_detached_copy_with_spaced_comment_lines(place, steps, expected):
+    """A copy keeps the blank lines around its comments, but not in a flow collection."""
+    source = b"b: &x\n  # c\n\n  # d\n\n  7\n" + place
+    doc = yamlrocks.loads(source, option=RT)
+    node = doc.node
+    for step in steps:
+        node = node[step]
+    node.detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(expected)
+    assert reemit.data_of(output) == reemit.data_of(source)
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output

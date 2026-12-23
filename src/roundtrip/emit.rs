@@ -11,8 +11,8 @@ use std::path::PathBuf;
 
 use super::ast::{
     Comments, CommentsView, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout,
-    DocumentText, EmptyDocument, FootComment, IncludeSource, IncludedDirectory, IncludedStream,
-    MemberDocument, NodeStyle, YamlNode, YamlNodeKind,
+    DocumentText, EmptyDocument, FootComment, HeadComment, IncludeSource, IncludedDirectory,
+    IncludedStream, MemberDocument, NodeStyle, YamlNode, YamlNodeKind,
 };
 use super::composer::ComposedStream;
 use super::layout::Layout;
@@ -953,7 +953,12 @@ impl RoundTripEmitter {
             return;
         }
 
-        for _ in 0..comments.blank_before {
+        self.emit_blank_lines(comments.blank_before);
+    }
+
+    /// Write `count` blank lines. The cursor sits at the start of a line.
+    fn emit_blank_lines(&mut self, count: u32) {
+        for _ in 0..count {
             self.buf.push(b'\n');
         }
     }
@@ -962,9 +967,7 @@ impl RoundTripEmitter {
     /// on below it, with the blank lines the author left there.
     fn end_introducer_line(&mut self, node: &YamlNode) {
         self.buf.push(b'\n');
-        for _ in 0..node.blank_below_introducer() {
-            self.buf.push(b'\n');
-        }
+        self.emit_blank_lines(node.blank_below_introducer());
     }
 
     fn emit_block_mapping(&mut self, pairs: &[(YamlNode, YamlNode)], indent: usize) {
@@ -1065,7 +1068,7 @@ impl RoundTripEmitter {
         }
         self.end_introducer_line(val);
         for comment in val.comments().head_below_key() {
-            self.emit_comment_line(comment, child);
+            self.emit_head_comment(comment, child);
         }
         if empty {
             self.emit_properties_below_introducer(val, child);
@@ -1176,11 +1179,10 @@ impl RoundTripEmitter {
         if val.source().is_some() || !val.is_filled_block_collection() {
             // Those below a commented `:` follow it. A copied sequence item
             // has lines marked as below its bare dash, which is no place here.
-            let below_colon = |comment: &super::ast::HeadComment| {
-                comments.inline_before_value && comment.below_introducer
-            };
+            let below_colon =
+                |comment: &HeadComment| comments.inline_before_value && comment.below_introducer;
             for comment in comments.head.iter().filter(|c| !below_colon(c)) {
-                self.emit_comment_line(&comment.text, indent);
+                self.emit_head_comment(comment, indent);
             }
         }
         self.write_indent(indent);
@@ -1327,7 +1329,7 @@ impl RoundTripEmitter {
         head: DirectiveHead,
     ) {
         let comments = written_comments(node);
-        let lines_below: Vec<&str> = match head {
+        let lines_below: Vec<&HeadComment> = match head {
             DirectiveHead::AllBelowKey => comments.head_below_key().collect(),
             DirectiveHead::MarkedBelow => comments.head_below_introducer().collect(),
         };
@@ -1343,7 +1345,7 @@ impl RoundTripEmitter {
             }
             self.end_introducer_line(node);
             for comment in lines_below {
-                self.emit_comment_line(comment, indent);
+                self.emit_head_comment(comment, indent);
             }
             self.write_indent(indent);
             self.emit_directive(node, source);
@@ -1380,7 +1382,7 @@ impl RoundTripEmitter {
         // caller has already emitted the ones above its `-`, and a mapping value
         // has none there (they belong to the key, which was walked first).
         for comment in val.comments().head_below_introducer() {
-            self.emit_comment_line(comment, indent);
+            self.emit_head_comment(comment, indent);
         }
         self.write_indent(indent);
         if val.properties_below_introducer() {
@@ -1406,7 +1408,7 @@ impl RoundTripEmitter {
         // Those below a bare dash went above it, see `emit_head_above_dash`.
         if node.inline_before_value {
             for comment in node.comments().head_below_introducer() {
-                self.emit_comment_line(comment, indent);
+                self.emit_head_comment(comment, indent);
             }
         }
         // An empty value has no header left to write these behind.
@@ -1485,7 +1487,7 @@ impl RoundTripEmitter {
                 && self.is_empty_entry(node);
             if comments.opens_below_introducer() && !nothing_below_dash {
                 for comment in comments.head_above_introducer() {
-                    self.emit_comment_line(comment, indent);
+                    self.emit_head_comment(comment, indent);
                 }
             } else {
                 self.emit_head(comments, indent);
@@ -1499,7 +1501,7 @@ impl RoundTripEmitter {
     fn emit_head_below_dash(&mut self, item: &YamlNode, indent: usize) {
         if item.comments().opens_below_introducer() {
             for comment in item.comments().head_below_introducer() {
-                self.emit_comment_line(comment, indent);
+                self.emit_head_comment(comment, indent);
             }
         }
     }
@@ -2229,11 +2231,11 @@ impl RoundTripEmitter {
             .partition(|comment| !(key.inline_before_value && comment.below_introducer));
 
         for comment in above {
-            self.emit_comment_line(&comment.text, indent);
+            self.emit_head_comment(comment, indent);
         }
         self.emit_comment_line(inline, indent);
         for comment in below {
-            self.emit_comment_line(&comment.text, indent);
+            self.emit_head_comment(comment, indent);
         }
 
         // Written as lines here, so not behind the header again, as in
@@ -2286,7 +2288,7 @@ impl RoundTripEmitter {
 
     fn emit_head(&mut self, comments: CommentsView<'_>, indent: usize) {
         for comment in comments.head {
-            self.emit_comment_line(&comment.text, indent);
+            self.emit_head_comment(comment, indent);
 
             // Written as a line here, so not behind the header again.
             if comment.behind_header {
@@ -2300,6 +2302,17 @@ impl RoundTripEmitter {
     fn emit_foot(&mut self, comments: CommentsView<'_>, indent: usize) {
         for comment in comments.foot.iter().filter(|comment| !comment.in_brackets) {
             self.emit_comment_line(&comment.text, indent);
+        }
+    }
+
+    /// Emit one comment line above a node, with the blank lines below it. A
+    /// flow collection does not keep those. After a comment line they are
+    /// never read as the end of a block scalar (compare
+    /// [`emit_blank_before`](Self::emit_blank_before)).
+    fn emit_head_comment(&mut self, comment: &HeadComment, indent: usize) {
+        self.emit_comment_line(&comment.text, indent);
+        if self.flow_depth == 0 {
+            self.emit_blank_lines(comment.blank_after);
         }
     }
 

@@ -1540,7 +1540,14 @@ impl RoundTripEmitter {
                 // scalar the author spread over several lines. Either only as
                 // long as those lines still hold it where it is written.
                 if let Some(raw) = node.comments().raw {
-                    if !node.modified && self.raw_replay_fits(raw, value, *style) {
+                    // Its source holds the comment behind its header, which
+                    // is a line above it already when it is written as a key.
+                    let header_comment_written =
+                        self.header_comments_settled == Some(node.comments().identity());
+                    if !node.modified
+                        && !header_comment_written
+                        && self.raw_replay_fits(raw, value, *style)
+                    {
                         self.buf.extend_from_slice(raw.as_bytes());
                         // Only a block scalar's source ends in its own line
                         // break; a flow scalar's always stops at its last

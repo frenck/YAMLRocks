@@ -1414,6 +1414,20 @@ def test_detached_key_writes_the_header_comment_of_its_block_scalar_once():
     assert yamlrocks.loads(output) == {"base": "word\n", "word\n": "value"}
 
 
+def test_detached_mapping_writes_the_header_comment_of_its_key_once():
+    """A detached copy of a mapping whose key is a commented block scalar writes the header comment once."""
+    doc = yamlrocks.loads(
+        b"base: &a # intro\n  | # header\n    word\n"
+        b"box: &m\n  ? *a\n  : value\ncopy: *m\n",
+        option=RT,
+    )
+    doc.node["copy"].detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(b"copy:\n  # header\n  ? | # intro\n    word\n  : value\n")
+    assert yamlrocks.loads(output)["copy"] == {"word\n": "value"}
+
+
 # -- Anchors: an edit never moves an alias to another definition --------------
 # An alias means the nearest `&name` before it. Removing or renaming that
 # definition does not only orphan the alias: with an earlier `&name` around, the

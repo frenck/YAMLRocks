@@ -344,6 +344,26 @@ def test_a_missing_include_in_a_directory_member(config, tmp_path):
     assert _location(exc, tmp_path) == ("d/no.yaml", None, None, stack)
 
 
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="needs permission bits that stop a read",
+)
+def test_an_unreadable_directory_below_an_include_is_named(config, tmp_path):
+    """The text names the directory that failed, not only the directive above it."""
+    locked = tmp_path / "d" / "locked"
+    locked.mkdir(parents=True)
+    locked.chmod(0)
+    try:
+        exc = config(
+            {"main.yaml": "k: !include_dir_list d\n"},
+            option=INC | yamlrocks.OPT_INCLUDE_DIR_RECURSIVE,
+        )
+    finally:
+        locked.chmod(0o700)
+    assert _location(exc, tmp_path) == ("d/locked", None, None, [("main.yaml", 1)])
+    assert str(exc).startswith(f"cannot read directory '{locked}': ")
+
+
 def test_a_circular_include_lists_every_directive_of_the_loop(tmp_path, config):
     """The stack shows how a circular include came back to where it was."""
     exc = config(

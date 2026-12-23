@@ -801,7 +801,7 @@ impl IncludeResolver {
             // One more than is left, so that going over shows.
             let entries_left = MAX_INCLUDE_DIR_ENTRIES - self.listed_entries;
             let entries = read(&current, entries_left + 1).map_err(|e| {
-                let message = format!("cannot read directory: {e}");
+                let message = format!("cannot read directory '{}': {e}", current.display());
                 self.error_about(IncludeErrorKind::NotFound, message, &current, span, stack)
             })?;
             if entries.len() > entries_left {
@@ -809,7 +809,8 @@ impl IncludeResolver {
                     IncludeErrorKind::Depth,
                     format!(
                         "directory includes listed more than the maximum of \
-                         {MAX_INCLUDE_DIR_ENTRIES} directory entries"
+                         {MAX_INCLUDE_DIR_ENTRIES} directory entries, at '{}'",
+                        current.display()
                     ),
                     &current,
                     span,
@@ -910,7 +911,8 @@ impl IncludeResolver {
             IncludeErrorKind::Depth,
             format!(
                 "include expansion exceeded the maximum of {MAX_INCLUDE_EXPANSIONS} \
-                 files and directories (symlinked directories that lead to each other?)"
+                 files and directories, at '{}' (symlinked directories that lead to each other?)",
+                directory.display()
             ),
             directory,
             span,
@@ -1129,7 +1131,8 @@ impl IncludeResolver {
 
     /// An error about `path`, the file or directory the directive at
     /// `directive` leads to. The position to look at is the directive's, which
-    /// is not in `path`, so it goes last on the include stack.
+    /// is not in `path`, so it goes last on the include stack. The rendered
+    /// error leaves `path` out, so `message` has to name it.
     fn error_about(
         &self,
         kind: IncludeErrorKind,
@@ -1211,8 +1214,9 @@ impl IncludeResolver {
             return Err(self.error_about(
                 IncludeErrorKind::Depth,
                 format!(
-                    "include expansion exceeded the maximum of {MAX_INCLUDE_EXPANSIONS} files \
-                     (a fan-out of nested includes)"
+                    "include expansion exceeded the maximum of {MAX_INCLUDE_EXPANSIONS} files, \
+                     at '{}' (a fan-out of nested includes)",
+                    path.display()
                 ),
                 path,
                 span,

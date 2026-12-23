@@ -3175,7 +3175,8 @@ fn directive_has_comment_lines_above(val: &YamlNode) -> bool {
 fn has_comment_lines_above(val: &YamlNode) -> bool {
     let inline = match &val.kind {
         YamlNodeKind::Scalar(..) | YamlNodeKind::Null => true,
-        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) => val.style == NodeStyle::Flow,
+        // An empty one is written in flow form (`{}`), whatever its style.
+        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) => !val.is_filled_block_collection(),
         YamlNodeKind::Alias(_) => false,
     };
     inline

@@ -128,6 +128,48 @@ def test_a_rebuilt_included_file_ends_the_way_it_was_loaded(tmp_path, included):
     assert list(reemit.emit_includes_from_tree(doc).values()) == [included]
 
 
+@pytest.mark.parametrize(
+    ("included", "written"),
+    [
+        # The blank line is the block scalar's own, so it is written once.
+        (b"v: |+\n  t\n\n", b"v: |+\n  t\n\nw: 2\n"),
+        # A file without a root keeps its text, and its end is not the key's.
+        (b"# header\n\n", b"# header\n\nw: 2\n"),
+        (b"# header", b"# header\nw: 2"),
+        (b"v: 1\n\n\n", b"v: 1\nw: 2\n\n\n"),
+    ],
+)
+def test_a_key_added_to_an_included_file_keeps_its_end(tmp_path, included, written):
+    """A key added to an included file leaves the blank lines at its end as they are."""
+    (tmp_path / "one.yaml").write_bytes(included)
+    doc = yamlrocks.loads(
+        b"a: !include one.yaml\n", option=RT_INC, include_dir=str(tmp_path)
+    )
+
+    doc["a"]["w"] = 2
+
+    assert list(yamlrocks.dump_includes_map(doc).values()) == [written]
+    assert list(reemit.emit_includes_from_tree(doc).values()) == [written]
+
+
+def test_a_key_added_to_a_directory_member_keeps_its_end(tmp_path):
+    """A key added to a file of an included directory leaves its end as it is."""
+    members = tmp_path / "members"
+    members.mkdir()
+    (members / "one.yaml").write_bytes(b"v: |+\n  t\n\n")
+    (members / "two.yaml").write_bytes(b"v: 1\n\n\n")
+    doc = yamlrocks.loads(
+        b"a: !include_dir_named members\n", option=RT_INC, include_dir=str(tmp_path)
+    )
+
+    doc["a"]["one"]["w"] = 2
+    doc["a"]["two"]["w"] = 2
+
+    written = yamlrocks.dump_includes_map(doc)
+    assert written[str(members / "one.yaml")] == b"v: |+\n  t\n\nw: 2\n"
+    assert written[str(members / "two.yaml")] == b"v: 1\nw: 2\n\n\n"
+
+
 def test_same_file_included_twice_with_divergent_edits_is_rejected(tmp_path):
     """A file included twice cannot be written back with two different versions.
 

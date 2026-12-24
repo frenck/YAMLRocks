@@ -14,7 +14,7 @@ use super::ast::{
     DocumentText, EmptyDocument, FootComment, HeadComment, IncludeSource, IncludedDirectory,
     IncludedStream, MemberDocument, NodeStyle, YamlNode, YamlNodeKind,
 };
-use super::composer::ComposedStream;
+use super::composer::{compose, ComposedStream};
 use super::layout::Layout;
 use super::splice::{below_foot_comments, keeps_line_breaks_at_end, replace_in_source};
 use crate::encode::NullStyle;
@@ -2930,19 +2930,34 @@ fn rewritten(stream: Option<&IncludedStream>) -> bool {
 /// does: without a line break, or with the blank lines it has at its end. See
 /// [`with_ending`].
 ///
-/// The tree the file was loaded as is not at hand here, so the end is read
-/// off the source text alone and laid against the roots as they are now.
+/// Whose the blank lines at the end are is for the tree the file was loaded
+/// as to say (see [`ending_of`]), and that one is not at hand here: `roots`
+/// can hold an edit. So a source that ends in anything but one line break is
+/// read once more. That is rare, and only a file that changed gets here.
+///
+/// A file with no root has nothing its end belongs to, and one that does not
+/// read back has no tree to ask. Both only lose a line break added to them.
 fn with_ending_of(
     bytes: Vec<u8>,
     source: Option<&str>,
     roots: &[YamlNode],
 ) -> Result<Vec<u8>, OutOfMemory> {
-    let ending = source
-        .and_then(split_ending)
-        .map(|(_, ending)| ending)
-        .filter(|ending| !matches!(*ending, "\n" | "\r\n" | "\r"));
+    let Some(source) = source else {
+        return Ok(bytes);
+    };
 
-    match ending {
+    let ends_in_one_line_break =
+        split_ending(source).is_some_and(|(_, ending)| matches!(ending, "\n" | "\r\n" | "\r"));
+    if ends_in_one_line_break {
+        return Ok(bytes);
+    }
+
+    let loaded = compose(source).unwrap_or_default();
+    if loaded.is_empty() {
+        return Ok(without_added_line_break(bytes, source, roots));
+    }
+
+    match ending_of(source, &loaded) {
         Some(ending) => with_ending(bytes, roots, ending),
         None => Ok(bytes),
     }

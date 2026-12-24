@@ -203,6 +203,20 @@ has one as a value.
 Inside `[]` and `{}`, both also quote a string with a `?` in it, such as
 `["http://x/?a=1"]`. PyYAML's default loader refuses a bare one there.
 
+With both, a Python `date` or `datetime` is written plain, and a string that looks
+like one is quoted. PyYAML then reads the first as a date, and the second as a
+string:
+
+```python
+import datetime
+import yamlrocks
+
+yamlrocks.dumps(
+    {"day": datetime.date(2024, 1, 15), "text": "2024-01-15"},
+    option=yamlrocks.OPT_PYYAML_COMPAT,
+)  # b'day: 2024-01-15\ntext: "2024-01-15"\n'
+```
+
 ### Timestamps
 
 YAML 1.2's core schema has no timestamp type, so a date or datetime scalar is a

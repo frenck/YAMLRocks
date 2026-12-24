@@ -73,7 +73,8 @@ _Source = str | bytes | os.PathLike[str] | os.PathLike[bytes] | _Readable
 # OPT_YAML_1_1 quotes the scalars only strict 1.1 reads as non-strings (bare
 # `y`/`n`, sexagesimal) so the output re-reads identically under YAML 1.1.
 # Both 1.1 flags also quote a bare `=`, and a string with a `?` in flow style,
-# which PyYAML refuses to load.
+# which PyYAML refuses to load. They write a `date` or `datetime` plain, and
+# quote a string that looks like one.
 OPT_YAML_1_1: int
 OPT_PYYAML_COMPAT: int
 OPT_UPGRADE_1_1: int

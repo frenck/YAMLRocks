@@ -442,8 +442,10 @@ impl<'a> Emitter<'a> {
             Value::BigInt(s) => self.buf.extend_from_slice(s.as_bytes()),
             Value::Float(f) => crate::emit_util::push_canonical_float(&mut self.buf, *f),
             Value::String(s) => self.emit_string_inline(s, in_flow),
+            // It has the shape of a timestamp, so nothing in it ends a plain scalar.
+            Value::PlainTimestamp(text) => self.buf.extend_from_slice(text.as_bytes()),
             // A resolved timestamp emits as its ISO scalar. The fast dump path
-            // builds a string from a Python date/datetime, so this is only
+            // builds a text from a Python date/datetime, so this is only
             // reached for a decoded `Value` tree carrying a timestamp.
             Value::Timestamp(ts) => self.emit_string_inline(&ts.to_iso(), in_flow),
             Value::Sequence(items) => self.emit_flow_sequence(items),
@@ -686,7 +688,7 @@ fn compare_keys(a: &Value, b: &Value) -> std::cmp::Ordering {
             Value::Null => 0,
             Value::Bool(_) => 1,
             Value::Int(_) | Value::BigInt(_) | Value::Float(_) => 2,
-            Value::String(_) | Value::Timestamp(_) => 3,
+            Value::String(_) | Value::PlainTimestamp(_) | Value::Timestamp(_) => 3,
             // All complex keys share a rank so the stable sort leaves them in
             // input order (there is no meaningful cross-type ordering for them).
             Value::Sequence(_) | Value::Mapping(_) | Value::Tagged(..) => 4,
@@ -710,7 +712,10 @@ fn compare_keys(a: &Value, b: &Value) -> std::cmp::Ordering {
     rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
-        (Value::String(x), Value::String(y)) => x.as_ref().cmp(y.as_ref()),
+        (
+            Value::String(x) | Value::PlainTimestamp(x),
+            Value::String(y) | Value::PlainTimestamp(y),
+        ) => x.as_ref().cmp(y.as_ref()),
         _ if rank(a) == 2 => num(a).total_cmp(&num(b)),
         // Null, or two complex keys: keep the stable sort's input order.
         _ => Ordering::Equal,

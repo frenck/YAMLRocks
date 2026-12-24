@@ -354,7 +354,7 @@ lists the built-in mapping:
 | `bool`               | `true` / `false`    |                                                         |
 | `None`               | `null`              |                                                         |
 | `datetime`           | ISO 8601 timestamp  | see datetime options below                              |
-| `date`               | `'YYYY-MM-DD'`      |                                                         |
+| `date`               | `YYYY-MM-DD`        |                                                         |
 | `time`               | `HH:MM:SS[.ffffff]` |                                                         |
 | `uuid.UUID`          | scalar string       | unquoted; a UUID is not a YAML number                   |
 | `decimal.Decimal`    | scalar              | exact, no float rounding                                |

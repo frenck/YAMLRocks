@@ -100,7 +100,7 @@ fn notation(value: &Value<'_>) -> String {
         Value::Int(int) => int.to_string(),
         Value::BigInt(digits) => format!("{digits}n"),
         Value::Float(float) => format!("f{float:?}"),
-        Value::String(text) => format!("{text:?}"),
+        Value::String(text) | Value::PlainTimestamp(text) => format!("{text:?}"),
         Value::Timestamp(timestamp) => format!("{timestamp:?}"),
         Value::Sequence(items) => {
             let items: Vec<_> = items.iter().map(notation).collect();

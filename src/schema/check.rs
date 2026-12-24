@@ -459,7 +459,7 @@ fn describe(value: &Value) -> String {
         Value::Float(number) => format!("the number {number}"),
         // As long as the caller made it, so it is not written out.
         Value::BigInt(_) => "a number beyond 64 bits".to_owned(),
-        Value::String(_) | Value::Timestamp(_) => "a string".to_owned(),
+        Value::String(_) | Value::PlainTimestamp(_) | Value::Timestamp(_) => "a string".to_owned(),
         Value::Sequence(_) => "a list".to_owned(),
         Value::Mapping(_) => "a mapping".to_owned(),
         Value::Tagged(..) => "a tagged value".to_owned(),

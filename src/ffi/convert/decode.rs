@@ -245,7 +245,7 @@ fn value_to_python_inner<'tree>(
         Value::Int(i) => i.into_pyobject(py)?.into_any().unbind(),
         Value::BigInt(s) => super::py_int_from_literal(py, s)?,
         Value::Float(f) => PyFloat::new(py, *f).into_any().unbind(),
-        Value::String(s) => PyString::new(py, s).into_any().unbind(),
+        Value::String(s) | Value::PlainTimestamp(s) => PyString::new(py, s).into_any().unbind(),
         Value::Timestamp(ts) => timestamp_to_py(py, ts)?,
         // Most sequences hold only plain scalars, which are converted straight
         // into the list's slots. Anything else (a nested collection, a tag) may

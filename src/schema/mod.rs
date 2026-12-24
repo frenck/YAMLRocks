@@ -810,7 +810,7 @@ fn type_name(value: &Value) -> &'static str {
         Value::Bool(_) => "boolean",
         Value::Int(_) | Value::BigInt(_) => "integer",
         Value::Float(_) => "number",
-        Value::String(_) => "string",
+        Value::String(_) | Value::PlainTimestamp(_) => "string",
         // A resolved timestamp has no JSON Schema type of its own; treat it as a
         // string (its ISO form), the JSON projection of a date/datetime.
         Value::Timestamp(_) => "string",
@@ -1617,7 +1617,9 @@ impl Comparison {
                     .state
                     .hash_one((3u8, crate::resolver::bigint::identity(literal))),
             },
-            Value::String(text) => self.state.hash_one((4u8, text.as_ref())),
+            Value::String(text) | Value::PlainTimestamp(text) => {
+                self.state.hash_one((4u8, text.as_ref()))
+            }
             Value::Timestamp(timestamp) => self.state.hash_one((5u8, format!("{timestamp:?}"))),
             Value::Sequence(items) => self.collection(value, || {
                 items

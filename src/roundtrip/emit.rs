@@ -3486,7 +3486,7 @@ fn is_property_only_null(node: &YamlNode) -> bool {
 
 /// Whether `node` is a loaded null without properties: an entry the author
 /// left empty (`key:`, `-`, `{a: , b: 1}`), with at most a comment.
-fn is_loaded_empty(node: &YamlNode) -> bool {
+pub(super) fn is_loaded_empty(node: &YamlNode) -> bool {
     matches!(node.kind, YamlNodeKind::Null)
         && !node.synthetic
         && node.tag().is_none()

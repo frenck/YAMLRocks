@@ -468,8 +468,11 @@ fn quoted_as_new_string(node: &YamlNode, schema: Schema, context: StyleContext<'
         return false;
     };
 
-    node.resolved_tag().is_none()
-        && crate::encode::needs_quoting(text, schema)
+    let quoted = crate::encode::needs_quoting(text, schema)
+        || (context.in_flow && crate::encode::needs_quoting_in_flow(text, schema));
+
+    quoted
+        && node.resolved_tag().is_none()
         && style_refusal(node, ScalarStyle::DoubleQuoted, context).is_none()
 }
 

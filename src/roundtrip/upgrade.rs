@@ -749,7 +749,7 @@ fn upgrade_value(node: &mut YamlNode, schema: Schema, options: Schema) {
                 // quoted. Left plain, the upgrade would change the value, and
                 // could make two different keys one.
                 None if own_tag.is_none() => {
-                    *style = assigned_string_style(text, true, Schema::Yaml12);
+                    *style = assigned_string_style(text, true, Schema::Yaml12, false);
                 }
                 // A core tag whose content does not fit it under 1.1 is that
                 // content as a string: `!!int 0o17` is the string "0o17",

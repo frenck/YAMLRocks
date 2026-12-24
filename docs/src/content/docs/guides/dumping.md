@@ -322,9 +322,6 @@ list item, inside `[]` or `{}`, and as a key. A key has a limit: the pasted text
 quotes and escapes included, can be at most 1024 characters. Leave out
 `OPT_YAML_1_1` when only YAML 1.2 parsers read the file.
 
-PyYAML is stricter inside `[]` and `{}`: it can refuse a plain string with a `?`
-in it there, such as `[a?]`. In block style it reads the same text fine.
-
 ### Long keys
 
 The YAML spec limits an implicit `key: value` key to 1024 characters (see

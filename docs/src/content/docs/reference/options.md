@@ -200,6 +200,9 @@ Both `OPT_YAML_1_1` and `OPT_PYYAML_COMPAT` also quote a string that is just `=`
 YAMLRocks reads a bare `=` as a string, but PyYAML refuses to load a document that
 has one as a value.
 
+Inside `[]` and `{}`, both also quote a string with a `?` in it, such as
+`["http://x/?a=1"]`. PyYAML's default loader refuses a bare one there.
+
 ### Timestamps
 
 YAML 1.2's core schema has no timestamp type, so a date or datetime scalar is a

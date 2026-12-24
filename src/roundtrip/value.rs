@@ -413,7 +413,6 @@ fn value_object_node(
             &scalar.comment_before,
             &scalar.comment_after,
         )?;
-        let inline = place.in_flow || place.in_key;
         let mut node = match (scalar.style, &scalar.tag) {
             // Untagged and unstyled, it is the string it holds.
             (None, None) => assigned_string(scalar.value.clone(), target, place),
@@ -427,7 +426,8 @@ fn value_object_node(
                     tag.clone(),
                     target.double_quotes,
                     target.schema,
-                    inline,
+                    place.in_flow,
+                    place.in_key,
                 )?
                 .with_fresh_serial();
                 node.synthetic = false;
@@ -646,23 +646,34 @@ pub(crate) fn assigned_scalar(value: ResolvedValue, target: &ScalarTarget) -> Ya
         ResolvedValue::BigInt(digits) => (digits, ScalarStyle::Plain),
         ResolvedValue::Float(f) => (crate::emit_util::canonical_float(f), ScalarStyle::Plain),
         ResolvedValue::String(s) => {
-            let style = assigned_string_style(&s, target.double_quotes, target.schema);
-            // The quoting rules are the fast encoder's, which know the schema but
-            // not whether this document reads timestamps. Under `OPT_TIMESTAMPS`
-            // a plain date-shaped string would read back as a `date`.
-            let reads_as_date = style == ScalarStyle::Plain
-                && target.resolve_timestamps
-                && crate::resolver::timestamp::parse(&s).is_some();
-            let style = if !reads_as_date {
-                style
-            } else if crate::emit_util::single_quotable(&s, target.double_quotes) {
-                ScalarStyle::SingleQuoted
-            } else {
-                ScalarStyle::DoubleQuoted
-            };
+            let style = one_line_string_style(&s, target, target.in_flow);
             (s, style)
         }
     };
+    fresh_scalar(text, style)
+}
+
+/// The style of a freshly assigned string that is no block scalar, written
+/// inside a flow collection when `in_flow`.
+fn one_line_string_style(text: &str, target: &ScalarTarget, in_flow: bool) -> ScalarStyle {
+    let style = assigned_string_style(text, target.double_quotes, target.schema, in_flow);
+
+    // The quoting rules are the fast encoder's, which know the schema but
+    // not whether this document reads timestamps. Under `OPT_TIMESTAMPS`
+    // a plain date-shaped string would read back as a `date`.
+    let reads_as_date = style == ScalarStyle::Plain
+        && target.resolve_timestamps
+        && crate::resolver::timestamp::parse(text).is_some();
+    if !reads_as_date {
+        style
+    } else if crate::emit_util::single_quotable(text, target.double_quotes) {
+        ScalarStyle::SingleQuoted
+    } else {
+        ScalarStyle::DoubleQuoted
+    }
+}
+
+fn fresh_scalar(text: String, style: ScalarStyle) -> YamlNode {
     YamlNode::new(
         YamlNodeKind::Scalar(text, style),
         crate::scanner::Span::default(),
@@ -699,26 +710,27 @@ pub(crate) fn own_style(obj: &Bound<'_, PyAny>, target: &ScalarTarget) -> Option
 /// A freshly assigned string at `place`: a literal block scalar (`|`) for a
 /// text over more lines, where `dumps` writes one, and where a block scalar
 /// can stand, so not inside a flow collection nor as a key. Any other string
-/// is written as [`assigned_scalar`] writes it.
+/// is plain or quoted, as [`one_line_string_style`] says.
 fn assigned_string(text: String, target: &ScalarTarget, place: Place) -> YamlNode {
     let literal = !place.in_flow && !place.in_key && crate::emit_util::use_literal_block(&text);
-    let mut node = assigned_scalar(ResolvedValue::String(text), target);
-    if literal {
-        if let YamlNodeKind::Scalar(_, style) = &mut node.kind {
-            *style = ScalarStyle::Literal;
-        }
-    }
-    node
+    let style = if literal {
+        ScalarStyle::Literal
+    } else {
+        one_line_string_style(&text, target, place.in_flow)
+    };
+    fresh_scalar(text, style)
 }
 
 /// Choose the scalar style for a freshly assigned string. Unquoted when it can be
 /// plain; otherwise the document's quote preference (double by default). A
 /// single-quoted scalar cannot hold a line break or a literal quote, so those
 /// fall back to double even in single-quote mode, mirroring the fast encoder.
+/// `in_flow` is whether it is written inside a flow collection.
 pub(crate) fn assigned_string_style(
     value: &str,
     double_quotes: bool,
     schema: Schema,
+    in_flow: bool,
 ) -> ScalarStyle {
     // Use the fast encoder's quoting rules verbatim rather than a second,
     // weaker check: a divergent copy let edited values (newlines, `...`, number
@@ -726,7 +738,9 @@ pub(crate) fn assigned_string_style(
     // as a different value or as broken YAML, defeating round-trip fidelity. The
     // document's schema governs, so an edit to a 1.1 document quotes a `y`/`1:30`
     // that only 1.1 would re-read as a non-string.
-    if !crate::encode::needs_quoting(value, schema) {
+    let quoted = crate::encode::needs_quoting(value, schema)
+        || (in_flow && crate::encode::needs_quoting_in_flow(value, schema));
+    if !quoted {
         ScalarStyle::Plain
     } else if crate::emit_util::single_quotable(value, double_quotes) {
         ScalarStyle::SingleQuoted

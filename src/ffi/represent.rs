@@ -655,7 +655,7 @@ impl<'py> Lower<'py, '_, '_> {
             || obj.is_instance_of::<PyBytes>()
         {
             let value = python_to_value(self.py, self.rebind(obj), &self.arena, self.encode)?;
-            return Ok(self.value_to_node(value, in_flow || in_key));
+            return Ok(self.value_to_node(value, in_flow, in_key));
         }
         if let Ok(dict) = obj.cast::<PyDict>() {
             // Snapshot before recursing: `represent` runs arbitrary Python that
@@ -701,7 +701,7 @@ impl<'py> Lower<'py, '_, '_> {
         // Enum/dataclass/`default` handling exactly as the fast path does). The
         // datetime itself owns the scalar (a rendering, not a delegation).
         if let Some(value) = crate::ffi::convert::datetime_to_value(obj, self.encode)? {
-            return Ok(self.value_to_node(value, in_flow || in_key));
+            return Ok(self.value_to_node(value, in_flow, in_key));
         }
         // Enum: its value, re-dispatched — a delegation, so the member never
         // claims the value's node. Through `lower` (not `render`) so the depth
@@ -742,7 +742,7 @@ impl<'py> Lower<'py, '_, '_> {
             ..self.encode
         };
         match python_to_value(self.py, self.rebind(obj), &self.arena, no_default) {
-            Ok(value) => Ok(self.value_to_node(value, in_flow || in_key)),
+            Ok(value) => Ok(self.value_to_node(value, in_flow, in_key)),
             // Only an *unrecognized type* falls back to `default`, matching the
             // fast path; a genuine encode error (non-UTF-8 bytes, a lone
             // surrogate) is propagated unchanged rather than masked by `default`.
@@ -798,7 +798,8 @@ impl<'py> Lower<'py, '_, '_> {
                 scalar.tag.clone(),
                 self.double_quotes,
                 self.schema,
-                in_flow || in_key,
+                in_flow,
+                in_key,
             )?;
             return with_comments(
                 node,
@@ -1042,17 +1043,20 @@ impl<'py> Lower<'py, '_, '_> {
 
     /// Bridge a fast-path [`Value`] (from the deferred scalar-leaf pipeline) into a
     /// synthetic node, choosing the same styles the fast encoder would so the
-    /// round-trip emitter reproduces its bytes. `in_flow` forces a block scalar
-    /// (`literal`/`folded`) to a quoted style, since a block scalar is invalid
-    /// inside a flow collection.
-    fn value_to_node(&self, value: Value<'_>, in_flow: bool) -> YamlNode {
+    /// round-trip emitter reproduces its bytes. `in_flow` and `in_key` force a
+    /// block scalar (`literal`/`folded`) to a quoted style, since it is invalid
+    /// inside a flow collection and as a key.
+    fn value_to_node(&self, value: Value<'_>, in_flow: bool, in_key: bool) -> YamlNode {
         // Grow the native stack on demand: the `Value` tree is bounded by the
         // encoder's depth guard, but the walk still recurses per level.
-        crate::stack::guard(|| self.value_to_node_inner(value, in_flow))
+        crate::stack::guard(|| self.value_to_node_inner(value, in_flow, in_key))
     }
 
-    fn value_to_node_inner(&self, value: Value<'_>, in_flow: bool) -> YamlNode {
+    fn value_to_node_inner(&self, value: Value<'_>, in_flow: bool, in_key: bool) -> YamlNode {
         use crate::decode::Value as V;
+
+        // A collection as a key is written in flow style.
+        let children_in_flow = in_flow || in_key;
         match value {
             V::Null => synthetic(YamlNodeKind::Null, NodeStyle::Block, None),
             V::Bool(b) => scalar_plain(if b { "true" } else { "false" }),
@@ -1061,8 +1065,8 @@ impl<'py> Lower<'py, '_, '_> {
             V::Float(f) => scalar_plain(crate::emit_util::canonical_float(f)),
             V::String(s) => {
                 let style = flow_safe_style(
-                    auto_string_style(&s, self.double_quotes, self.schema),
-                    in_flow,
+                    auto_string_style(&s, self.double_quotes, self.schema, in_flow),
+                    in_flow || in_key,
                 );
                 synthetic(
                     YamlNodeKind::Scalar(s.into_owned(), style),
@@ -1074,7 +1078,7 @@ impl<'py> Lower<'py, '_, '_> {
             V::Sequence(items) => {
                 let items = items
                     .into_iter()
-                    .map(|v| self.value_to_node(v, in_flow))
+                    .map(|v| self.value_to_node(v, children_in_flow, false))
                     .collect();
                 synthetic(YamlNodeKind::Sequence(items), NodeStyle::Block, None)
             }
@@ -1083,15 +1087,15 @@ impl<'py> Lower<'py, '_, '_> {
                     .into_iter()
                     .map(|(k, v)| {
                         (
-                            self.value_to_node(k, in_flow),
-                            self.value_to_node(v, in_flow),
+                            self.value_to_node(k, children_in_flow, true),
+                            self.value_to_node(v, children_in_flow, false),
                         )
                     })
                     .collect();
                 synthetic(YamlNodeKind::Mapping(pairs), NodeStyle::Block, None)
             }
             V::Tagged(tag, inner) => {
-                let mut node = self.value_to_node(inner.value, in_flow);
+                let mut node = self.value_to_node(inner.value, in_flow, in_key);
                 node.set_tag(Some(tag.into()));
                 node
             }
@@ -1503,16 +1507,18 @@ fn flow_safe_style(style: ScalarStyle, inline: bool) -> ScalarStyle {
 ///   tag. This is why `!extend my_id` emits as `!extend 'my_id'`.
 ///
 /// A block scalar style inside a flow collection, or on a mapping key, is
-/// downgraded to a quoted style (`inline`), since block scalars are invalid in
-/// those positions.
+/// downgraded to a quoted style, since block scalars are invalid in those
+/// positions.
 pub(crate) fn scalar_node(
     value: String,
     style: Option<ScalarStyle>,
     tag: Option<String>,
     double_quotes: bool,
     schema: Schema,
-    inline: bool,
+    in_flow: bool,
+    in_key: bool,
 ) -> PyResult<YamlNode> {
+    let inline = in_flow || in_key;
     let tag = descriptor_tag(tag)?;
     if let Some(style) = style {
         let style = flow_safe_style(style, inline);
@@ -1535,7 +1541,10 @@ pub(crate) fn scalar_node(
         ));
     }
     let Some(tag) = tag else {
-        let style = flow_safe_style(auto_string_style(&value, double_quotes, schema), inline);
+        let style = flow_safe_style(
+            auto_string_style(&value, double_quotes, schema, in_flow),
+            inline,
+        );
         return Ok(synthetic(
             YamlNodeKind::Scalar(value, style),
             NodeStyle::Block,
@@ -1550,7 +1559,10 @@ pub(crate) fn scalar_node(
         // inherently plain-safe (`true`, `1.0e17`), so emit it plain.
         Some(std) if kind_matches(plain_kind, std) => {
             let style = if matches!(std, StdKind::Str) {
-                flow_safe_style(auto_string_style(&value, double_quotes, schema), inline)
+                flow_safe_style(
+                    auto_string_style(&value, double_quotes, schema, in_flow),
+                    inline,
+                )
             } else {
                 ScalarStyle::Plain
             };
@@ -1652,10 +1664,15 @@ fn forced_quote_style(value: &str) -> ScalarStyle {
 /// The style for an untagged string under `auto`: a `|` literal block for
 /// multi-line content it can represent (matching the fast encoder), otherwise the
 /// shared quoting rule. Keeps a deferred multi-line string from double-quoting.
-fn auto_string_style(value: &str, double_quotes: bool, schema: Schema) -> ScalarStyle {
+fn auto_string_style(
+    value: &str,
+    double_quotes: bool,
+    schema: Schema,
+    in_flow: bool,
+) -> ScalarStyle {
     if crate::emit_util::use_literal_block(value) {
         ScalarStyle::Literal
     } else {
-        assigned_string_style(value, double_quotes, schema)
+        assigned_string_style(value, double_quotes, schema, in_flow)
     }
 }

@@ -295,6 +295,36 @@ yamlrocks.dumps({"flag": "yes"}, option=yamlrocks.OPT_SINGLE_QUOTES)
 # b"flag: 'yes'\n"
 ```
 
+### One string at a time
+
+A tool that edits YAML as text sometimes needs a single string, ready to paste
+into a line: plain where that is safe, quoted where it is not. Dump it as the
+only item of a flow sequence, and take off the brackets:
+
+```python
+import yamlrocks
+
+
+def yaml_scalar(value: str) -> str:
+    """Return a string the way it can be pasted into a line of YAML."""
+    option = yamlrocks.OPT_YAML_1_1 | yamlrocks.OPT_FLOW_STYLE
+    return yamlrocks.dumps([value], option=option).decode()[1:-2]
+
+
+yaml_scalar("hello")  # 'hello'
+yaml_scalar("on")  # '"on"'
+yaml_scalar("a, b")  # '"a, b"'
+yaml_scalar("line 1\nline 2")  # '"line 1\\nline 2"'
+```
+
+The result is always one line. It reads back as the same string as a value, as a
+list item, inside `[]` or `{}`, and as a key. A key has a limit: the pasted text,
+quotes and escapes included, can be at most 1024 characters. Leave out
+`OPT_YAML_1_1` when only YAML 1.2 parsers read the file.
+
+PyYAML is stricter inside `[]` and `{}`: it can refuse a plain string with a `?`
+in it there, such as `[a?]`. In block style it reads the same text fine.
+
 ### Long keys
 
 The YAML spec limits an implicit `key: value` key to 1024 characters (see

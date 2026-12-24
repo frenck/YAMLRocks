@@ -9,10 +9,15 @@ documents, and every scalar style - and assert yamlrocks reproduces them
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 import pytest
 
 import reemit
 import yamlrocks
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 RT = yamlrocks.OPT_ROUND_TRIP
 
@@ -400,3 +405,204 @@ def test_edit_into_flow_collection_quotes_indicators(value):
     out = reemit.emit_both_ways(doc)
     reloaded = yamlrocks.loads(out)
     assert reloaded == {"seq": [value, 2], "map": {"x": value}}
+
+
+# -- A file without a line break at its end ----------------------------------
+
+
+LINE_BREAKS = [
+    pytest.param("\n", id="lf"),
+    pytest.param("\r\n", id="crlf"),
+    pytest.param("\r", id="cr"),
+]
+
+
+@pytest.mark.parametrize("line_break", LINE_BREAKS)
+@pytest.mark.parametrize(
+    "src",
+    [
+        pytest.param("a: 1\nb: 2", id="mapping"),
+        pytest.param("- 1\n- 2", id="sequence"),
+        pytest.param("a: 1\nb: {x: 1, y: [2]}", id="flow"),
+        pytest.param("a: 1\nb:\n  x: 1", id="nested"),
+        pytest.param("a: 1\nb:", id="empty-value"),
+        pytest.param("a: 1\nb: 2\n# end", id="comment-line"),
+        pytest.param("a: 1\nb: 2  # end", id="inline-comment"),
+        pytest.param("a: |\n  t\n# end", id="comment-below-a-block-scalar"),
+        pytest.param("a: 1\nb: |\n  t\n  u", id="literal-clip"),
+        pytest.param("a: 1\nb: |-\n  t\n  u", id="literal-strip"),
+        pytest.param("a: 1\nb: |+\n  t\n  u", id="literal-keep"),
+        pytest.param("a: 1\nb: >\n  t\n  u", id="folded"),
+        pytest.param("a: 1\n---\nb: 2", id="two-documents"),
+        pytest.param("a: 1\n---\n# end", id="empty-document-last"),
+    ],
+)
+def test_a_rebuild_keeps_a_missing_last_line_break(src: str, line_break: str) -> None:
+    """A stream that ends without a line break is rebuilt without one."""
+    source = src.replace("\n", line_break).encode()
+    doc = yamlrocks.loads(source, option=RT)
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize("line_break", LINE_BREAKS)
+@pytest.mark.parametrize(
+    ("src", "edit", "expected"),
+    [
+        pytest.param(
+            "a: 1\nb: 2",
+            lambda doc: doc.__setitem__("b", 3),
+            "a: 1\nb: 3",
+            id="change-the-last-value",
+        ),
+        pytest.param(
+            "a: 1\nb: 2",
+            lambda doc: doc.__setitem__("c", 3),
+            "a: 1\nb: 2\nc: 3",
+            id="add-a-key",
+        ),
+        pytest.param(
+            "- 1\n- 2",
+            lambda doc: doc.append(3),
+            "- 1\n- 2\n- 3",
+            id="append-an-item",
+        ),
+        pytest.param(
+            "a: 1\nb: 2",
+            lambda doc: doc.__delitem__("b"),
+            "a: 1",
+            id="delete-the-last-key",
+        ),
+        pytest.param(
+            "a: 1\n\nb: 2",
+            lambda doc: doc.__delitem__("b"),
+            "a: 1",
+            id="delete-the-last-key-below-a-blank-line",
+        ),
+        pytest.param(
+            "- 1\n- 2", lambda doc: doc.pop(), "- 1", id="delete-the-last-item"
+        ),
+        pytest.param(
+            "a: 1\nb: 2",
+            lambda doc: doc.__setitem__("b", {"x": 1}),
+            "a: 1\nb:\n  x: 1",
+            id="replace-with-a-mapping",
+        ),
+        pytest.param(
+            "a: 1\nb: 2",
+            lambda doc: doc.__setitem__("b", "x\ny"),
+            "a: 1\nb: |-\n  x\n  y",
+            id="replace-with-a-stripped-block",
+        ),
+        pytest.param(
+            "a: 1\nb: 2",
+            lambda doc: setattr(doc.node["a"], "comment", "n"),
+            "a: 1 # n\nb: 2",
+            id="comment-an-earlier-value",
+        ),
+        pytest.param(
+            "a: 1\nb: 2",
+            lambda doc: setattr(doc.node["b"], "comment", "n"),
+            "a: 1\nb: 2 # n",
+            id="comment-the-last-value",
+        ),
+        pytest.param(
+            "a: 1\nb: |\n  t",
+            lambda doc: setattr(doc.node["b"], "comment", "n"),
+            "a: 1\nb: | # n\n  t",
+            id="comment-the-last-block",
+        ),
+        pytest.param(
+            "a: 1\n---\nb: 2",
+            lambda doc: doc[1].__setitem__("b", 3),
+            "a: 1\n---\nb: 3",
+            id="edit-the-last-document",
+        ),
+        pytest.param(
+            "a: 1\n---\nb: 2",
+            lambda doc: doc.__delitem__(1),
+            "a: 1",
+            id="delete-the-last-document",
+        ),
+    ],
+)
+def test_an_edit_keeps_a_missing_last_line_break(
+    src: str, edit: Callable[[Any], Any], expected: str, line_break: str
+) -> None:
+    """An edited stream that ended without a line break still does, however it is written."""
+    # A first comment, so each source has a line break to follow.
+    source = f"# top\n{src}".replace("\n", line_break).encode()
+    doc = yamlrocks.loads(source, option=RT)
+    edit(doc)
+
+    output = reemit.emit_both_ways(doc)
+    assert output == f"# top\n{expected}".replace("\n", line_break).encode()
+    assert yamlrocks.loads(output, option=RT).to_dict() == doc.to_dict()
+
+
+@pytest.mark.parametrize("line_break", LINE_BREAKS)
+@pytest.mark.parametrize(
+    ("src", "edit", "expected"),
+    [
+        pytest.param(
+            "a: 1\nb: 2",
+            lambda doc: doc.__setitem__("b", "x\ny\n"),
+            "a: 1\nb: |\n  x\n  y\n",
+            id="new-clipped-block",
+        ),
+        pytest.param(
+            "a: 1\nb: 2",
+            lambda doc: doc.__setitem__("b", "x\n\n"),
+            "a: 1\nb: |+\n  x\n\n",
+            id="new-kept-block",
+        ),
+        pytest.param(
+            "a: 1\nb: 2",
+            lambda doc: doc.__setitem__("b", {"x": "x\ny\n"}),
+            "a: 1\nb:\n  x: |\n    x\n    y\n",
+            id="new-block-in-a-mapping",
+        ),
+        pytest.param(
+            "a: |\n  t\nb: 2",
+            lambda doc: doc.__delitem__("b"),
+            "a: |\n  t\n",
+            id="clipped-block-now-last",
+        ),
+        pytest.param(
+            "a: |+\n  t\n\nb: 2",
+            lambda doc: doc.__delitem__("b"),
+            "a: |+\n  t\n\n",
+            id="kept-block-now-last",
+        ),
+    ],
+)
+def test_a_block_scalar_keeps_its_own_last_line_break(
+    src: str, edit: Callable[[Any], Any], expected: str, line_break: str
+) -> None:
+    """A last line break that is part of a block scalar's value is never dropped."""
+    doc = yamlrocks.loads(src.replace("\n", line_break).encode(), option=RT)
+    edit(doc)
+
+    output = reemit.emit_both_ways(doc)
+    assert output == expected.replace("\n", line_break).encode()
+    assert yamlrocks.loads(output) == doc.to_dict()
+
+
+def test_a_block_scalar_key_keeps_its_last_line_break() -> None:
+    """A key that ends the output in place, its `:` left out, keeps the line break of its text."""
+    doc = yamlrocks.loads(b"a:\n  ? |\n    t\nb: 2", option=RT)
+    del doc["b"]
+    assert doc.to_yaml() == b"a:\n  ? |\n    t\n"
+    # A rebuild writes the `:`, which ends in none.
+    assert reemit.emit_from_tree(doc) == b"a:\n  ? |\n    t\n  :"
+
+
+def test_a_document_of_load_all_ends_like_its_part_of_the_stream() -> None:
+    """Only the last document of a stream can end without a line break."""
+    first, last = yamlrocks.loads_all(b"a: 1\n---\nb: 2", option=RT)
+    assert reemit.emit_from_tree(first) == b"a: 1\n"
+    assert reemit.emit_from_tree(last) == b"---\nb: 2"
+
+    first["c"] = 3
+    last["c"] = 3
+    assert reemit.emit_both_ways(first) == b"a: 1\nc: 3\n"
+    assert reemit.emit_both_ways(last) == b"---\nb: 2\nc: 3"

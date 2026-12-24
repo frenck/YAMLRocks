@@ -220,6 +220,14 @@ def only_entry_removed(source: bytes, output: bytes, entry: Entry) -> bool:
     gone = len(before) - len(after)
     line = line_of(source, entry)
 
+    # A source that ends without a line break is written without one. When its
+    # last line goes, the line that is last now gives up its own.
+    ends_without_break = not LINE_BREAK.search(before[-1])[0]
+    if ends_without_break and after and gone > 0 and after[-1] != before[-1]:
+        was = before[len(after) - 1]
+        if was != after[-1] and was.rstrip(b"\r\n") == after[-1]:
+            after[-1] = was
+
     # The lines that went are next to each other, the entry's among them.
     for first in range(max(0, line - gone + 1), line + 1):
         if after == before[:first] + before[first + gone :]:

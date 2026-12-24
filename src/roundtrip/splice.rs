@@ -3671,7 +3671,7 @@ fn comment_lines_above(source: &str, line_start: usize) -> Vec<(Range<usize>, &s
 }
 
 /// The comments below `node` that are not inside a flow collection's brackets.
-fn below_foot_comments(node: &YamlNode) -> impl Iterator<Item = &FootComment> {
+pub(super) fn below_foot_comments(node: &YamlNode) -> impl Iterator<Item = &FootComment> {
     node.comments()
         .foot
         .iter()

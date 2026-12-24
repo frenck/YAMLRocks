@@ -1231,7 +1231,8 @@ Round-trip mode keeps the parts of a document that carry human intent:
 - Line endings: a rebuilt document writes the one its source uses throughout,
   `\n`, `\r\n` or a lone `\r`. A stream that mixes them is written in `\n`,
   except in text it keeps as written, like a block scalar or an empty
-  document.
+  document. A file that ends without a line break stays that way, unless its
+  last line is block scalar text (`|` or `>`) that has one in its value.
 - Blank lines and indentation
 - Anchors (`&name`), aliases (`*name`), and merge keys (`<<`)
 - Custom tags and `!include` directives (see [includes](/guides/includes/)).

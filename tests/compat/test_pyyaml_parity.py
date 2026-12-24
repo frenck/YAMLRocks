@@ -7,6 +7,8 @@ booleans, sexagesimal numbers, octal literals, etc.).
 
 from __future__ import annotations
 
+import datetime
+
 import pytest
 
 import yamlrocks
@@ -328,6 +330,72 @@ def test_a_question_mark_in_the_source_stays_bare(option):
 def test_a_question_mark_stays_bare_in_flow_without_a_yaml_11_flag():
     """The default YAML 1.2 output leaves a `?` inside a flow string bare."""
     assert yamlrocks.dumps(["a?"], option=yamlrocks.OPT_FLOW_STYLE) == b"[a?]\n"
+
+
+# -- Dates: PyYAML reads a plain one as a `date`, a quoted one as a string ------
+
+_ZONE = datetime.timezone(datetime.timedelta(hours=-3, minutes=-30))
+_DATES = [
+    datetime.date(2024, 1, 15),
+    datetime.date(1, 1, 1),
+    datetime.datetime(2024, 1, 15),
+    datetime.datetime(2024, 1, 15, 3, 4, 5, 60),
+    datetime.datetime(2024, 1, 15, 3, 4, 5, tzinfo=datetime.UTC),
+    datetime.datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=_ZONE),
+]
+
+
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+@pytest.mark.parametrize("style", [0, yamlrocks.OPT_FLOW_STYLE], ids=["block", "flow"])
+@pytest.mark.parametrize("zone", [0, yamlrocks.OPT_UTC_Z], ids=["offset", "z"])
+@pytest.mark.parametrize(
+    "represent", [None, lambda _value: None], ids=["fast", "represent"]
+)
+@pytest.mark.parametrize("value", _DATES, ids=str)
+def test_dumps_writes_a_date_pyyaml_reads_back(value, represent, zone, style, option):
+    """A date is plain and its text as a string is quoted, so PyYAML tells the two apart."""
+    data = {"k": value, value: [value, value.isoformat()], "s": value.isoformat()}
+    dumped = yamlrocks.dumps(data, option=option | style | zone, represent=represent)
+
+    loaded = yaml.safe_load(dumped)
+    assert loaded == data
+    assert type(loaded["k"]) is type(value)
+    assert yamlrocks.loads(dumped, option=yamlrocks.OPT_PYYAML_COMPAT) == data
+
+
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+@pytest.mark.parametrize(
+    "represent", [None, lambda _value: None], ids=["fast", "represent"]
+)
+def test_dumps_keeps_a_time_a_string(represent, option):
+    """YAML has no type for a `time`, so it stays quoted where 1.1 reads a number."""
+    data = {"k": datetime.time(13, 4, 5)}
+    dumped = yamlrocks.dumps(data, option=option, represent=represent)
+    assert dumped == b'k: "13:04:05"\n'
+    assert yaml.safe_load(dumped) == {"k": "13:04:05"}
+
+
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+def test_a_date_from_a_hook_is_plain(option):
+    """A date that `default` or a tag serializer returns is written as any other."""
+    day = datetime.date(2024, 1, 15)
+    data = {"k": 1j}
+    assert (
+        yamlrocks.dumps(data, option=option, default=lambda _value: day)
+        == b"k: 2024-01-15\n"
+    )
+    tagged = yamlrocks.YAMLRocksTag("!day", day)
+    assert yamlrocks.dumps({"k": tagged}, option=option) == b"k: !day 2024-01-15\n"
+
+
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+def test_sort_keys_orders_dates_with_strings(option):
+    """`OPT_SORT_KEYS` orders date keys by their text, among the string keys."""
+    data = {"b": 1, datetime.date(2024, 2, 1): 2, "2024-01-15": 3, "a": 4}
+    assert (
+        yamlrocks.dumps(data, option=option | yamlrocks.OPT_SORT_KEYS)
+        == b'"2024-01-15": 3\n2024-02-01: 2\na: 4\nb: 1\n'
+    )
 
 
 # -- Alias identity parity: an alias is the same object as its anchor ----------

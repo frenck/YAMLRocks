@@ -198,6 +198,9 @@ pub struct EncodeCtx<'a> {
     pub naive_utc: bool,
     /// Render a UTC offset as `Z` rather than `+00:00`.
     pub utc_z: bool,
+    /// Write a `date`/`datetime` plain where a string of the same text is quoted,
+    /// so that a YAML 1.1 reader reads the first as a date and the second not.
+    pub plain_timestamps: bool,
     /// Do not auto-serialize `datetime`/`date`/`time`; route them to `default`.
     pub passthrough_datetime: bool,
     /// Do not auto-serialize dataclass instances; route them to `default`.

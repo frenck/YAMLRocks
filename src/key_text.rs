@@ -340,7 +340,9 @@ fn write_value(text: &mut KeyText, value: &Value<'_>) {
         Value::Int(int) => text.push_int(*int),
         Value::BigInt(digits) => text.push(digits),
         Value::Float(float) => text.push_float(*float),
-        Value::String(string) => text.push_nested_string(string),
+        Value::String(string) | Value::PlainTimestamp(string) => {
+            text.push_nested_string(string);
+        }
         Value::Timestamp(timestamp) => text.push(&timestamp.to_iso()),
 
         // The cap bounds the depth (see the module docs), and the guard keeps

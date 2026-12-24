@@ -446,8 +446,9 @@ fn dict_to_pairs<'a, 'py>(
 }
 
 /// Convert a `datetime`/`date`/`time` to an ISO 8601 string, applying the
-/// datetime formatting options. Returns `None` when `obj` is not datetime-like
-/// or when datetimes are being passed through to `default`.
+/// datetime formatting options. YAML 1.1 has a type for the first two but not
+/// for a `time`, which stays a string there. Returns `None` when `obj` is not
+/// datetime-like or when datetimes are being passed through to `default`.
 pub(crate) fn datetime_to_value(
     obj: &Bound<'_, PyAny>,
     ctx: EncodeCtx<'_>,
@@ -463,7 +464,12 @@ pub(crate) fn datetime_to_value(
     let Ok(s) = iso_method.call0()?.extract::<String>() else {
         return Ok(None);
     };
-    Ok(Some(Value::String(format_datetime(&s, ctx).into())))
+
+    let text = format_datetime(&s, ctx);
+    if ctx.plain_timestamps && crate::resolver::timestamp::parse(&text).is_some() {
+        return Ok(Some(Value::PlainTimestamp(text.into())));
+    }
+    Ok(Some(Value::String(text.into())))
 }
 
 /// Apply `OPT_OMIT_MICROSECONDS` / `OPT_NAIVE_UTC` / `OPT_UTC_Z` to an ISO 8601

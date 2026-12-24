@@ -1074,6 +1074,7 @@ impl<'py> Lower<'py, '_, '_> {
                     None,
                 )
             }
+            V::PlainTimestamp(text) => scalar_plain(text.into_owned()),
             V::Timestamp(ts) => scalar_plain(ts.to_iso()),
             V::Sequence(items) => {
                 let items = items

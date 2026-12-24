@@ -946,6 +946,7 @@ impl DumpOptions {
             omit_microseconds: self.omit_microseconds,
             naive_utc: self.naive_utc,
             utc_z: self.utc_z,
+            plain_timestamps: self.schema.is_yaml_11(),
             passthrough_datetime: self.passthrough_datetime,
             passthrough_dataclass: self.passthrough_dataclass,
             tags,

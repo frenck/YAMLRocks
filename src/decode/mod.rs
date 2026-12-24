@@ -445,6 +445,11 @@ pub enum Value<'input> {
     /// A PyYAML-style date/datetime, produced only on the fast path when
     /// timestamp resolution is enabled (`OPT_TIMESTAMPS` or `OPT_PYYAML_COMPAT`).
     Timestamp(crate::resolver::timestamp::Timestamp),
+    /// The finished text of a Python `date`/`datetime`, for a `dumps` whose
+    /// readers tell a plain one from a string. It is written plain, where a
+    /// [`Value::String`] of the same text is quoted. Only `dumps` makes one;
+    /// anywhere else it counts as that string.
+    PlainTimestamp(Cow<'input, str>),
     Sequence(Vec<Value<'input>>),
     Mapping(Vec<(Value<'input>, Value<'input>)>),
     Tagged(String, Box<TaggedNode<'input>>),
@@ -518,6 +523,7 @@ impl PartialEq for Value<'_> {
             (Value::Float(a), Value::Float(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Timestamp(a), Value::Timestamp(b)) => a == b,
+            (Value::PlainTimestamp(a), Value::PlainTimestamp(b)) => a == b,
             (Value::Sequence(a), Value::Sequence(b)) => a == b,
             (Value::Mapping(a), Value::Mapping(b)) => a == b,
             (Value::Tagged(tag_a, a), Value::Tagged(tag_b, b)) => {

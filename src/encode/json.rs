@@ -76,7 +76,7 @@ fn write_value_inner(
         }
         Value::BigInt(s) => out.push_str(json_integer(s)?),
         Value::Float(f) => write_float(out, *f),
-        Value::String(s) => write_string(out, s),
+        Value::String(s) | Value::PlainTimestamp(s) => write_string(out, s),
         // A date/datetime has no JSON type; emit its ISO string.
         Value::Timestamp(ts) => write_string(out, &ts.to_iso()),
         Value::Sequence(items) => write_array(out, items, options, depth)?,
@@ -177,7 +177,7 @@ fn key_string<'a>(key: &'a Value<'_>) -> Result<Cow<'a, str>, JsonError> {
         Value::BigInt(s) => Ok(json_integer(s)?.into()),
         Value::Float(f) if !f.is_finite() => Ok(NON_FINITE.into()),
         Value::Float(f) => Ok(crate::emit_util::canonical_float(*f).into()),
-        Value::String(s) => Ok(s.as_ref().into()),
+        Value::String(s) | Value::PlainTimestamp(s) => Ok(s.as_ref().into()),
         Value::Timestamp(ts) => Ok(ts.to_iso().into()),
         Value::Tagged(_, inner) => key_string(inner),
         Value::Shared(shared) => key_string(shared.value()),

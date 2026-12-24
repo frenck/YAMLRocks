@@ -5188,6 +5188,7 @@ fn keep_directives(
         py,
         reading: doc.reading_at(path),
         anchors: split.anchors(),
+        repeated_anchors: repeated_anchors(node),
     };
     if keeper.is_restated(node, new_val) {
         return true;
@@ -5223,6 +5224,10 @@ struct DirectiveKeeper<'py, 'a> {
     /// How the document assigned into reads.
     reading: Reading,
     anchors: AnchorMap<'a>,
+    /// The anchor names the replaced node defines more than once. An alias
+    /// further down means the last of them, and would mean another one when
+    /// only some of them stay.
+    repeated_anchors: HashSet<&'a str>,
 }
 
 impl DirectiveKeeper<'_, '_> {
@@ -5249,7 +5254,10 @@ impl DirectiveKeeper<'_, '_> {
                     // its anchor, so it is not copied. Neither is a key that
                     // would take a tag off the one assigned.
                     let is_alias = matches!(key.kind, YamlNodeKind::Alias(_));
-                    if !is_alias && custom_tag(key) == custom_tag(new_key) {
+                    if !is_alias
+                        && !self.repeats_an_anchor(key)
+                        && custom_tag(key) == custom_tag(new_key)
+                    {
                         *new_key = key.clone();
                     }
                 }
@@ -5261,6 +5269,13 @@ impl DirectiveKeeper<'_, '_> {
             }
             _ => {}
         });
+    }
+
+    /// Whether the anchor on `node` is one the replaced node defines again
+    /// elsewhere.
+    fn repeats_an_anchor(&self, node: &YamlNode) -> bool {
+        node.anchor()
+            .is_some_and(|anchor| self.repeated_anchors.contains(anchor))
     }
 
     /// What a key reads as. `1`, `1.0` and `True` are one key to a `dict`,
@@ -5319,7 +5334,7 @@ impl DirectiveKeeper<'_, '_> {
     /// Put `old` in place of `new` when `new` restates it, or else keep what
     /// `new` restates inside it. Whether `old` as a whole was kept.
     fn keep(&self, old: &YamlNode, new: &mut YamlNode) -> bool {
-        let restated = self.is_restated(old, new);
+        let restated = self.is_restated(old, new) && !self.repeats_an_anchor(old);
         if restated {
             *new = old.clone();
         } else {
@@ -5363,6 +5378,41 @@ impl DirectiveKeeper<'_, '_> {
             _ => false,
         }
     }
+}
+
+/// The anchor names that `node` and the nodes in it define more than once, in
+/// the same file.
+fn repeated_anchors(node: &YamlNode) -> HashSet<&str> {
+    fn collect<'a>(node: &'a YamlNode, seen: &mut HashSet<&'a str>, again: &mut HashSet<&'a str>) {
+        if let Some(anchor) = node.anchor() {
+            if !seen.insert(anchor) {
+                again.insert(anchor);
+            }
+        }
+        // What a directive read has anchors of its own file.
+        if node.source().is_some() {
+            return;
+        }
+        // Grow the native stack on demand. See [`crate::stack`].
+        crate::stack::guard(|| match &node.kind {
+            YamlNodeKind::Mapping(pairs) => {
+                for (key, value) in pairs {
+                    collect(key, seen, again);
+                    collect(value, seen, again);
+                }
+            }
+            YamlNodeKind::Sequence(items) => {
+                for item in items {
+                    collect(item, seen, again);
+                }
+            }
+            _ => {}
+        });
+    }
+
+    let mut again = HashSet::new();
+    collect(node, &mut HashSet::new(), &mut again);
+    again
 }
 
 /// The custom tag on `node` itself, if it has one.
@@ -5410,9 +5460,11 @@ fn same_value(one: &Bound<'_, PyAny>, other: &Bound<'_, PyAny>) -> PyResult<bool
             if one.len() != other.len() || others.len() != other.len() {
                 return Ok(false);
             }
+            // Each entry is taken out as it is found, so that such a pair on
+            // this side does not find one entry twice.
             for (key, value) in one {
-                match others.get(&key.repr()?.to_string()) {
-                    Some(found) if same_value(&value, found)? => {}
+                match others.remove(&key.repr()?.to_string()) {
+                    Some(found) if same_value(&value, &found)? => {}
                     _ => return Ok(false),
                 }
             }

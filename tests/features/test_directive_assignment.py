@@ -31,6 +31,7 @@ nested: {hosts: [{name: a, up: true}, {name: b, up: false}]}
 upgraded: yes
 upgraded_map: {mode: 010, flags: [no]}
 nan_key: {.nan: hunter2}
+nan_keys: {.nan: hunter2, .NaN: hunter2}
 colors: [!color red, red]
 paints: {first: !color red, second: !paint red}
 """
@@ -512,3 +513,18 @@ def test_a_tag_on_an_assigned_key_is_written(load):
     doc = load(b"map:\n  password: !secret password\n")
     doc["map"] = {yamlrocks.YAMLRocksScalar("password", tag="!field"): "hunter2"}
     assert doc.to_yaml() == b"map:\n  !field 'password': !secret password\n"
+
+
+def test_two_nan_keys_do_not_find_one_entry_twice(load):
+    """A mapping with another key in place of the second ``nan`` is another one."""
+    doc = load(b"key: !secret nan_keys\n")
+    doc["key"] = {float("nan"): "hunter2", "new": "changed"}
+    assert doc.to_yaml() == b"key:\n  .nan: hunter2\n  new: changed\n"
+
+
+def test_an_anchor_defined_twice_does_not_keep_its_directive(load):
+    """An alias means the last anchor of its name, so one of two cannot stay."""
+    doc = load(b"map: {a: &x !secret password, b: &x !secret text}\nref: *x\n")
+    with pytest.raises(ValueError, match="would remove anchor '&x'"):
+        doc["map"] = {"a": "hunter2"}
+    assert doc["ref"] == "1"

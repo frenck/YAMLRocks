@@ -33,8 +33,7 @@ use super::ast::{
 use super::emit;
 use super::emit::{
     emit_changed_documents_in_place, emit_rootless_stream, emit_roundtrip_all_with,
-    emit_roundtrip_with, ends_without_line_break, line_break_of, with_line_break,
-    without_last_line_break,
+    emit_roundtrip_with, ending_of, line_break_of, with_ending, with_line_break,
 };
 use super::indexed::{DocumentTree, Indexed, MergedEntry, OwnKeys};
 use super::key::{is_collection, reads_as_str, KeyId, KeyIdentity, KeyStep, StepKey};
@@ -206,10 +205,12 @@ pub struct YAMLRocksDocument {
     /// which deleting a document drops. `None` for a source that mixes them,
     /// and for a document without a source, whose lines end in `\n`.
     line_break: Option<&'static str>,
-    /// Whether the last line of the source has no line break, which the
-    /// document is then written without as well. Kept apart from the source
-    /// for the same reason. A document without a source ends in one.
-    ends_without_line_break: bool,
+    /// What the source ends in below its last line that holds something: the
+    /// line break of that line and the blank lines below it, or nothing. The
+    /// document is written with the same end. Kept apart from the source for
+    /// the same reason. `None` for a source that ends in one line break, as a
+    /// document without a source does, and for one that holds no such line.
+    source_ending: Option<String>,
     /// Source files indexed by `file_id`; empty when includes are not used.
     pub file_map: Vec<PathBuf>,
     /// Whether the root was read from a file. The path `file_map` has for one
@@ -1095,7 +1096,7 @@ impl YAMLRocksDocument {
             source: None,
             source_start: 0,
             line_break: None,
-            ends_without_line_break: false,
+            source_ending: None,
             file_map: Vec::new(),
             root_is_a_file: false,
             file_sources: Vec::new(),
@@ -1129,7 +1130,7 @@ impl YAMLRocksDocument {
             source: None,
             source_start: 0,
             line_break: None,
-            ends_without_line_break: false,
+            source_ending: None,
             file_map,
             root_is_a_file: false,
             file_sources,
@@ -1153,12 +1154,17 @@ impl YAMLRocksDocument {
 
     /// Keep the text the document was read from, which starts at `start` in
     /// the text its nodes count their offsets from.
-    pub fn with_source(mut self, source: String, start: usize) -> Self {
+    ///
+    /// What the source ends in is copied, and that can be most of a text that
+    /// is mainly blank lines: the error is for a copy that does not fit.
+    pub fn with_source(mut self, source: String, start: usize) -> Result<Self, OutOfMemory> {
         self.line_break = line_break_of(&source);
-        self.ends_without_line_break = ends_without_line_break(&source);
+        self.source_ending = ending_of(&source, &self.nodes)
+            .map(fallible::copy_text)
+            .transpose()?;
         self.source = Some(source);
         self.source_start = start;
-        self
+        Ok(self)
     }
 
     /// Keep the empty documents of a stream that has no root, and whether it
@@ -1330,18 +1336,17 @@ impl YAMLRocksDocument {
     }
 
     /// `bytes`, the document as written after an edit or from the tree, in the
-    /// line break of the source, and ending in one only where the source does.
-    /// See [`Self::line_break`] and [`Self::ends_without_line_break`].
+    /// line break of the source, and ending the way the source does. See
+    /// [`Self::line_break`] and [`Self::source_ending`].
     fn laid_out_like_source(&self, bytes: Vec<u8>) -> Result<Vec<u8>, OutOfMemory> {
         let bytes = match self.line_break {
             Some(line_break) => with_line_break(bytes, line_break)?,
             None => bytes,
         };
 
-        if self.ends_without_line_break {
-            Ok(without_last_line_break(bytes, &self.nodes))
-        } else {
-            Ok(bytes)
+        match &self.source_ending {
+            Some(ending) => with_ending(bytes, &self.nodes, ending),
+            None => Ok(bytes),
         }
     }
 
@@ -8482,6 +8487,7 @@ mod tests {
 
         YAMLRocksDocument::new(stream.roots)
             .with_source(input.to_owned(), 0)
+            .unwrap()
             .with_rootless_stream(stream.empty_documents, stream.leading_bom)
             .with_upgraded(upgraded)
     }

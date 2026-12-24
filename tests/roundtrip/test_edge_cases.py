@@ -661,3 +661,101 @@ def test_a_commented_colon_below_a_block_key_ends_a_file_without_a_line_break() 
     doc = yamlrocks.loads(source, option=RT)
 
     assert reemit.emit_from_tree(doc) == source
+
+
+# -- Blank lines at the end of a file ----------------------------------------
+
+
+@pytest.mark.parametrize("line_break", LINE_BREAKS)
+@pytest.mark.parametrize(
+    "src",
+    [
+        pytest.param("a: 1\n\n", id="one-blank-line"),
+        pytest.param("a: 1\n\n\n\n", id="three-blank-lines"),
+        pytest.param("a: 1\n  \n", id="blanks-on-the-line"),
+        pytest.param("a: 1\n\t\n\n", id="tab-on-the-line"),
+        pytest.param("a: 1\n\n  ", id="blanks-without-a-line-break"),
+        pytest.param("a: 1\n# end\n\n", id="below-a-comment"),
+        pytest.param("a: 1 # end\n\n", id="below-an-inline-comment"),
+        pytest.param("a:\n  - 1\n\n\n", id="below-a-nested-list"),
+        pytest.param("[1, 2]\n\n", id="below-a-flow-list"),
+        pytest.param("a:\n\n", id="below-an-empty-value"),
+        pytest.param("a: 1\n---\nb: 2\n\n", id="below-the-last-document"),
+        pytest.param("a: |\n  t\n\n", id="below-a-clipped-block"),
+        pytest.param("a: |-\n  t\n\n\n", id="below-a-stripped-block"),
+        pytest.param("a: |+\n  t\n\n", id="in-a-kept-block"),
+    ],
+)
+def test_a_rebuild_keeps_the_blank_lines_at_the_end(src: str, line_break: str) -> None:
+    """The blank lines a stream ends in are rebuilt as they were written."""
+    source = src.replace("\n", line_break).encode()
+    doc = yamlrocks.loads(source, option=RT)
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize("line_break", LINE_BREAKS)
+@pytest.mark.parametrize("ending", ["\n\n\n", "\n  \n", "\n# end\n\n"])
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        pytest.param(
+            lambda doc: doc.__setitem__("b", 3), "a: 1\nb: 3", id="change-the-last"
+        ),
+        pytest.param(
+            lambda doc: doc.__setitem__("c", 3), "a: 1\nb: 2\nc: 3", id="add-a-key"
+        ),
+        pytest.param(lambda doc: doc.__delitem__("b"), "a: 1", id="delete-the-last"),
+        pytest.param(
+            lambda doc: doc.__setitem__("b", {"x": 1}),
+            "a: 1\nb:\n  x: 1",
+            id="replace-with-a-mapping",
+        ),
+        pytest.param(
+            lambda doc: setattr(doc.node["a"], "comment", "n"),
+            "a: 1 # n\nb: 2",
+            id="comment-an-earlier-value",
+        ),
+    ],
+)
+def test_an_edit_keeps_the_blank_lines_at_the_end(
+    edit: Callable[[Any], None], expected: str, ending: str, line_break: str
+) -> None:
+    """An edit leaves the blank lines at the end of the file, on both output paths."""
+    source = ("a: 1\nb: 2" + ending).replace("\n", line_break).encode()
+    doc = yamlrocks.loads(source, option=RT)
+
+    edit(doc)
+
+    wanted = (expected + ending).replace("\n", line_break).encode()
+    assert reemit.emit_both_ways(doc) == wanted
+
+
+@pytest.mark.parametrize(
+    ("src", "value"),
+    [
+        pytest.param("a: 1\n\n\n", "x\ny\n", id="clipped-block-below-blank-lines"),
+        pytest.param("a: 1\n\n\n", "x\n\n", id="kept-block-below-blank-lines"),
+        pytest.param("a: 1\n\n  ", "x\ny", id="stripped-block-below-a-line-of-blanks"),
+        pytest.param("a: 1\n  \n", "x\ny", id="stripped-block-below-blanks"),
+    ],
+)
+def test_blank_lines_at_the_end_never_join_a_new_block_scalar(
+    src: str, value: str
+) -> None:
+    """A block scalar added at the end reads back as it was set, on both output paths."""
+    doc = yamlrocks.loads(src.encode(), option=RT)
+
+    doc["z"] = value
+
+    assert yamlrocks.loads(doc.to_yaml()) == {"a": 1, "z": value}
+    assert yamlrocks.loads(reemit.emit_from_tree(doc)) == {"a": 1, "z": value}
+
+
+def test_blank_lines_below_a_block_scalar_at_the_end_are_written_once() -> None:
+    """A key added below a block scalar that ends the file leaves its blank lines as they are."""
+    source = b"k:\n  a: |\n    t\n  \n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc["k"]["z"] = 3
+
+    assert reemit.emit_both_ways(doc) == b"k:\n  a: |\n    t\n  \n  z: 3\n"

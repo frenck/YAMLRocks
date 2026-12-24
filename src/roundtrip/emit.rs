@@ -14,12 +14,13 @@ use super::ast::{
     DocumentText, EmptyDocument, FootComment, HeadComment, IncludeSource, IncludedDirectory,
     IncludedStream, MemberDocument, NodeStyle, YamlNode, YamlNodeKind,
 };
-use super::composer::ComposedStream;
+use super::composer::{compose_with, ComposedStream};
 use super::layout::Layout;
 use super::splice::{below_foot_comments, keeps_line_breaks_at_end, replace_in_source};
 use crate::encode::NullStyle;
 use crate::fallible::{self, OutOfMemory, Output};
-use crate::scanner::{ScalarStyle, Span};
+use crate::parser::ParseOptions;
+use crate::scanner::{ScalarStyle, ScanErrorKind, Span};
 
 /// Indentation step (spaces per nesting level) for emitted block structures.
 const STEP: usize = 2;
@@ -238,56 +239,126 @@ pub fn in_line_break_of(bytes: Vec<u8>, source: Option<&str>) -> Result<Vec<u8>,
     }
 }
 
-/// Whether `source` ends in a line that no line break ends. Empty text, or
-/// only a byte order mark, has no line to end.
-pub fn ends_without_line_break(source: &str) -> bool {
-    let text = source.strip_prefix('\u{feff}').unwrap_or(source);
-    !text.is_empty() && !text.ends_with(['\n', '\r'])
+/// What `source`, read as `roots`, ends in below the last line that holds
+/// something: the line break of that line and the blank lines below it, as
+/// they are written. Empty where that line has no line break. Blanks at the
+/// end of that line are no part of it.
+///
+/// Below the text of a block scalar the blank lines are the scalar's own, kept
+/// in its source text. Only a missing last line break counts there.
+///
+/// `None` for a source that ends in one line break, as every stream written
+/// does, and for one that holds no such line.
+pub fn ending_of<'a>(source: &'a str, roots: &[YamlNode]) -> Option<&'a str> {
+    let (content, ending) = split_ending(source)?;
+    if matches!(ending, "\n" | "\r\n" | "\r") {
+        return None;
+    }
+
+    if block_scalar_at_end(roots, content.as_bytes()).is_some() {
+        return (!ending.ends_with(['\n', '\r'])).then_some("");
+    }
+    Some(ending)
 }
 
-/// `bytes`, the stream `roots` written for a source that ends without a line
-/// break (see [`ends_without_line_break`]), ending without one as well.
+/// `source` in two parts: up to the end of its last line that holds something,
+/// and the line break of that line with the blank lines below it. Blanks at
+/// the end of that line are in neither. `None` when it has no such line.
+fn split_ending(source: &str) -> Option<(&str, &str)> {
+    let text = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let content = text.trim_end_matches([' ', '\t', '\n', '\r']);
+    if content.is_empty() {
+        return None;
+    }
+
+    let ending = text[content.len()..].trim_start_matches([' ', '\t']);
+    Some((content, ending))
+}
+
+/// `bytes`, the stream `roots` written for a source that ends in `ending`
+/// (see [`ending_of`]), ending the same way: without a line break, or with
+/// the blank lines the source has at its end.
 ///
-/// Blank lines at the end go along, as they end in one too. The line break
-/// stays where it is part of a value: see [`ends_in_line_break_of_value`].
-pub fn without_last_line_break(mut bytes: Vec<u8>, roots: &[YamlNode]) -> Vec<u8> {
-    let line_breaks = bytes
+/// Below the text of a block scalar less changes, as a line there can be part
+/// of its value: see [`block_scalar_at_end`].
+pub fn with_ending(
+    mut bytes: Vec<u8>,
+    roots: &[YamlNode],
+    ending: &str,
+) -> Result<Vec<u8>, OutOfMemory> {
+    if roots.is_empty() {
+        return Ok(bytes);
+    }
+
+    // The blank lines written at the end go, down to the last line that holds
+    // something. The blanks that line ends in are its own.
+    let is_blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+    let is_line_break = |byte: &u8| matches!(byte, b'\n' | b'\r');
+    let blank_lines = bytes
         .iter()
         .rev()
-        .take_while(|&&byte| matches!(byte, b'\n' | b'\r'))
+        .take_while(|byte| is_blank(byte) || is_line_break(byte))
         .count();
-    let content_end = bytes.len() - line_breaks;
+    let last_line_end = bytes.len() - blank_lines;
+    let blanks = bytes[last_line_end..]
+        .iter()
+        .take_while(|byte| is_blank(byte))
+        .count();
+    let content_end = last_line_end + blanks;
 
-    if !ends_in_line_break_of_value(roots, &bytes[..content_end]) {
-        bytes.truncate(content_end);
+    match block_scalar_at_end(roots, &bytes[..last_line_end]) {
+        // Its last line break is part of its value.
+        Some(BlockScalarEnd::LineBreak) => return Ok(bytes),
+        // A blank line below it can be a line of its text, so none is taken
+        // off or added. Only the line break at its end goes, for a source
+        // that ends without one.
+        Some(BlockScalarEnd::Text) => {
+            if !ending.ends_with(['\n', '\r']) {
+                while bytes.last().is_some_and(is_line_break) {
+                    bytes.pop();
+                }
+            }
+            return Ok(bytes);
+        }
+        None => {}
     }
-    bytes
+
+    bytes.truncate(content_end);
+    bytes.try_reserve(ending.len())?;
+    bytes.extend_from_slice(ending.as_bytes());
+
+    Ok(bytes)
 }
 
-/// Whether the last thing written for `roots` is the text of a block scalar
-/// whose value ends in a line break. That line break is the last one written.
-/// `written` is all of it up to the line breaks at its end.
+/// What the text of a block scalar ends in, where it is the last thing written.
+enum BlockScalarEnd {
+    /// A line break that is part of its value.
+    LineBreak,
+    /// Its last line of text, with no line break in its value below it.
+    Text,
+}
+
+/// How the block scalar ends that is the last thing written for `roots`, if
+/// one is. `written` is all of it up to the blank lines at its end.
 ///
 /// Read back here, a clipped text (`|`) has its line break without it too, but
 /// other readers go by what is there. So only a text that has no line break at
 /// its end (`|-`), or is empty, can do without. So can one that ended its source
 /// without a line break, as it reads the way it did there.
-fn ends_in_line_break_of_value(roots: &[YamlNode], written: &[u8]) -> bool {
-    let Some(mut last) = roots.last() else {
-        return false;
-    };
+fn block_scalar_at_end(roots: &[YamlNode], written: &[u8]) -> Option<BlockScalarEnd> {
+    let mut last = roots.last()?;
     if last
         .empty_documents()
         .is_some_and(|empty| !empty.after.is_empty())
     {
-        return false;
+        return None;
     }
 
     loop {
         // An included value ends in its directive, and a comment below a node
         // comes after all of its text.
         if last.source().is_some() || below_foot_comments(last).next().is_some() {
-            return false;
+            return None;
         }
 
         last = match &last.kind {
@@ -316,11 +387,18 @@ fn ends_in_line_break_of_value(roots: &[YamlNode], written: &[u8]) -> bool {
                         && !raw.trim_end_matches([' ', '\t']).ends_with(['\n', '\r'])
                 });
 
-                return text.ends_with('\n')
-                    && !ended_source
-                    && fits_block_scalar(text, keeps_raw_yaml_11_breaks(last));
+                // A text a block scalar cannot hold is quoted.
+                if !fits_block_scalar(text, keeps_raw_yaml_11_breaks(last)) {
+                    return None;
+                }
+
+                return Some(if text.ends_with('\n') && !ended_source {
+                    BlockScalarEnd::LineBreak
+                } else {
+                    BlockScalarEnd::Text
+                });
             }
-            _ => return false,
+            _ => return None,
         };
     }
 }
@@ -2788,7 +2866,7 @@ impl IncludedFile<'_> {
                 let in_source = match source {
                     Some(source) if whole_document && !rewritten(*stream) => {
                         replace_in_source(&roots, source, 0, NullStyle::Null)?
-                            .map(|bytes| with_ending_of(bytes, Some(source), &roots))
+                            .map(|bytes| without_added_line_break(bytes, source, &roots))
                     }
                     _ => None,
                 };
@@ -2849,14 +2927,87 @@ fn rewritten(stream: Option<&IncludedStream>) -> bool {
     stream.is_some_and(|stream| stream.rewrite)
 }
 
-/// `bytes`, the file `source` written as `roots`, ending in a line break only
-/// where the source does. See [`without_last_line_break`].
-fn with_ending_of(bytes: Vec<u8>, source: Option<&str>, roots: &[YamlNode]) -> Vec<u8> {
-    if source.is_some_and(ends_without_line_break) {
-        without_last_line_break(bytes, roots)
+/// `bytes`, the file `source` rebuilt from `roots`, ending the way the source
+/// does: without a line break, or with the blank lines it has at its end. See
+/// [`with_ending`].
+///
+/// Whose the blank lines at the end are is for the tree the file was loaded
+/// as to say (see [`ending_of`]), and that one is not at hand here: `roots`
+/// can hold an edit. So a source that ends in anything but one line break is
+/// read once more. That is rare, and only a file that changed gets here.
+///
+/// A file with no root has nothing its end belongs to, and one that does not
+/// read back has no tree to ask. Both only lose a line break added to them.
+fn with_ending_of(
+    bytes: Vec<u8>,
+    source: Option<&str>,
+    roots: &[YamlNode],
+) -> Result<Vec<u8>, OutOfMemory> {
+    let Some(source) = source else {
+        return Ok(bytes);
+    };
+
+    let ends_in_one_line_break =
+        split_ending(source).is_some_and(|(_, ending)| matches!(ending, "\n" | "\r\n" | "\r"));
+    if ends_in_one_line_break {
+        return Ok(bytes);
+    }
+
+    // Whether the file was loaded with the lenient reader is not known here.
+    // That one reads every text the strict one does, and the same way.
+    let lenient = ParseOptions {
+        lenient_flow_indent: true,
+    };
+    let loaded = match compose_with(source, lenient) {
+        Ok(loaded) => loaded,
+        Err(error) if error.kind == ScanErrorKind::OutOfMemory => return Err(OutOfMemory),
+        Err(_) => Vec::new(),
+    };
+    if loaded.is_empty() {
+        return Ok(without_added_line_break(bytes, source, roots));
+    }
+
+    match ending_of(source, &loaded) {
+        Some(ending) => with_ending(bytes, roots, ending),
+        None => Ok(bytes),
+    }
+}
+
+/// `bytes`, the file `source` edited in place as `roots`, ending in a line
+/// break only where the source does.
+///
+/// An edit in place leaves the end of the file as it is, blank lines and all.
+/// Only a line break it wrote below a new last line goes.
+fn without_added_line_break(bytes: Vec<u8>, source: &str, roots: &[YamlNode]) -> Vec<u8> {
+    let text = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let ends_without_line_break = !text.is_empty() && !text.ends_with(['\n', '\r']);
+
+    if ends_without_line_break {
+        without_last_line_breaks(bytes, roots)
     } else {
         bytes
     }
+}
+
+/// `bytes`, the stream `roots` written, without the line breaks at its end.
+/// They stay where the last of them is part of a value: see
+/// [`block_scalar_at_end`].
+fn without_last_line_breaks(mut bytes: Vec<u8>, roots: &[YamlNode]) -> Vec<u8> {
+    let line_breaks = bytes
+        .iter()
+        .rev()
+        .take_while(|&&byte| matches!(byte, b'\n' | b'\r'))
+        .count();
+    let content_end = bytes.len() - line_breaks;
+
+    let ends_in_value = matches!(
+        block_scalar_at_end(roots, &bytes[..content_end]),
+        Some(BlockScalarEnd::LineBreak)
+    );
+    if !ends_in_value {
+        bytes.truncate(content_end);
+    }
+    bytes
 }
 
 /// The text of a file written from `roots`, after the text of a file that
@@ -2877,7 +3028,7 @@ fn emit_file(
                 write_stream(emitter, &roots, rebuild);
             },
         )?;
-        Ok(with_ending_of(bytes, source, &roots))
+        with_ending_of(bytes, source, &roots)
     })
 }
 
@@ -3125,7 +3276,7 @@ impl<'a> MemberFile<'a> {
                 return emit_rootless_stream(&carried, false);
             }
             let bytes = emit_changed_documents_with(&roots, NullStyle::Null)?;
-            Ok(with_ending_of(bytes, source, &roots))
+            with_ending_of(bytes, source, &roots)
         })
     }
 
@@ -3264,6 +3415,29 @@ pub fn collect_include_changes(
                 _ => file.emit(cached.map(String::as_str)),
             };
             out.push((file_id, written));
+        })?;
+    }
+    Ok(out)
+}
+
+/// Like [`collect_include_changes`], but every file is rendered from the
+/// tree, also one that is unmodified or could keep its text. Each still ends
+/// its lines and its text the way its cached source does, as a file rebuilt
+/// for an edit that does not fit its text would.
+pub fn collect_include_renderings(
+    nodes: &[YamlNode],
+    file_sources: &[Option<String>],
+) -> Result<Vec<RenderedFile>, UnstorableEdit> {
+    let mut out = Vec::new();
+    for node in nodes {
+        walk_boundaries(node, &mut |file, file_id| {
+            let source = file_sources
+                .get(file_id as usize)
+                .and_then(Option::as_deref);
+            let rendered = file
+                .emit(source)
+                .and_then(|written| WrittenFile::from_tree(written.from_tree));
+            out.push((file_id, rendered));
         })?;
     }
     Ok(out)

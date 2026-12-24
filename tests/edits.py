@@ -221,9 +221,10 @@ def only_entry_removed(source: bytes, output: bytes, entry: Entry) -> bool:
     line = line_of(source, entry)
 
     # A source that ends without a line break is written without one. When its
-    # last line goes, the line that is last now gives up its own.
+    # last line goes, the line that is last now gives up its own. The line of
+    # the entry says whether it did: the text of the lines can be the same.
     ends_without_break = not LINE_BREAK.search(before[-1])[0]
-    if ends_without_break and after and gone > 0 and after[-1] != before[-1]:
+    if ends_without_break and after and line >= len(after):
         was = before[len(after) - 1]
         if was != after[-1] and was.rstrip(b"\r\n") == after[-1]:
             after[-1] = was

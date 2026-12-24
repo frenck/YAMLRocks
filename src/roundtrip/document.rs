@@ -210,7 +210,7 @@ pub struct YAMLRocksDocument {
     /// document is written with the same end. Kept apart from the source for
     /// the same reason. `None` for a source that ends in one line break, as a
     /// document without a source does, and for one that holds no such line.
-    source_ending: Option<Box<str>>,
+    source_ending: Option<String>,
     /// Source files indexed by `file_id`; empty when includes are not used.
     pub file_map: Vec<PathBuf>,
     /// Whether the root was read from a file. The path `file_map` has for one
@@ -1150,12 +1150,17 @@ impl YAMLRocksDocument {
 
     /// Keep the text the document was read from, which starts at `start` in
     /// the text its nodes count their offsets from.
-    pub fn with_source(mut self, source: String, start: usize) -> Self {
+    ///
+    /// What the source ends in is copied, and that can be most of a text that
+    /// is mainly blank lines: the error is for a copy that does not fit.
+    pub fn with_source(mut self, source: String, start: usize) -> Result<Self, OutOfMemory> {
         self.line_break = line_break_of(&source);
-        self.source_ending = ending_of(&source, &self.nodes).map(Box::from);
+        self.source_ending = ending_of(&source, &self.nodes)
+            .map(fallible::copy_text)
+            .transpose()?;
         self.source = Some(source);
         self.source_start = start;
-        self
+        Ok(self)
     }
 
     /// Keep the empty documents of a stream that has no root, and whether it
@@ -8112,6 +8117,7 @@ mod tests {
 
         YAMLRocksDocument::new(stream.roots)
             .with_source(input.to_owned(), 0)
+            .unwrap()
             .with_rootless_stream(stream.empty_documents, stream.leading_bom)
             .with_upgraded(upgraded)
     }

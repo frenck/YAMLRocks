@@ -102,6 +102,32 @@ def test_write_back_keeps_a_missing_last_line_break(
     assert list(yamlrocks.dump_includes_map(doc).values()) == [expected]
 
 
+def test_write_back_keeps_a_line_of_blanks_that_ends_the_file(tmp_path):
+    """An edit in place leaves the blank lines at the end of an included file."""
+    (tmp_path / "one.yaml").write_bytes(b"v: 1\n\n  ")
+    doc = yamlrocks.loads(
+        b"a: !include one.yaml\n", option=RT_INC, include_dir=str(tmp_path)
+    )
+
+    doc["a"]["v"] = 2
+
+    assert list(yamlrocks.dump_includes_map(doc).values()) == [b"v: 2\n\n  "]
+
+
+@pytest.mark.parametrize(
+    "included",
+    [b"v: 1\n\n", b"v: 1\n\n\n", b"v: 1\n  \n", b"v: 1", b"v: 1\r\n\r\n"],
+)
+def test_a_rebuilt_included_file_ends_the_way_it_was_loaded(tmp_path, included):
+    """An included file rebuilt from the tree keeps the blank lines at its end."""
+    (tmp_path / "one.yaml").write_bytes(included)
+    doc = yamlrocks.loads(
+        b"a: !include one.yaml\n", option=RT_INC, include_dir=str(tmp_path)
+    )
+
+    assert list(reemit.emit_includes_from_tree(doc).values()) == [included]
+
+
 def test_same_file_included_twice_with_divergent_edits_is_rejected(tmp_path):
     """A file included twice cannot be written back with two different versions.
 

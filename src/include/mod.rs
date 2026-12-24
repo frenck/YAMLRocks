@@ -13,7 +13,7 @@ use crate::roundtrip::ast::{
     YamlNodeKind,
 };
 use crate::roundtrip::composer::compose_with_file_id;
-use crate::roundtrip::emit::{UnstorableEdit, WrittenFile};
+use crate::roundtrip::emit::{RenderedFile, UnstorableEdit, WrittenFile};
 use crate::scanner::{invalid_utf8_error, ScalarStyle, ScanError, ScanErrorKind, Span};
 
 // `!env_var` and `!secret` are two distinct, independently gated tag features;
@@ -1485,7 +1485,23 @@ pub fn compute_include_changes(
     file_map: &[PathBuf],
     file_sources: &[Option<String>],
 ) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
-    compute_file_contents(nodes, file_map, file_sources, |_| true)
+    let collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
+        .map_err(|edit| unstorable_edit(&edit))?;
+    one_version_of_each(collected, file_map, |_| true)
+}
+
+/// Every included file rendered from the tree, whether it changed or not.
+///
+/// What [`compute_include_changes`] gives for a file that has to be rebuilt,
+/// for all of them: the check that a rebuild writes a file back as it was.
+pub fn compute_include_renderings(
+    nodes: &[YamlNode],
+    file_map: &[PathBuf],
+    file_sources: &[Option<String>],
+) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
+    let collected = crate::roundtrip::emit::collect_include_renderings(nodes, file_sources)
+        .map_err(|edit| unstorable_edit(&edit))?;
+    one_version_of_each(collected, file_map, |_| true)
 }
 
 /// The contents of the included files at `paths` only, as
@@ -1500,20 +1516,18 @@ pub fn compute_include_contents(
     file_sources: &[Option<String>],
     paths: &[&PathBuf],
 ) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
-    compute_file_contents(nodes, file_map, file_sources, |path| paths.contains(&path))
+    let collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
+        .map_err(|edit| unstorable_edit(&edit))?;
+    one_version_of_each(collected, file_map, |path| paths.contains(&path))
 }
 
 /// The contents of every included file `wanted` takes, each from all its
-/// occurrences.
-fn compute_file_contents(
-    nodes: &[YamlNode],
+/// occurrences in `collected`.
+fn one_version_of_each(
+    collected: Vec<RenderedFile>,
     file_map: &[PathBuf],
-    file_sources: &[Option<String>],
     wanted: impl Fn(&PathBuf) -> bool,
 ) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
-    let collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
-        .map_err(|edit| unstorable_edit(&edit))?;
-
     let mut occurrences: HashMap<PathBuf, Vec<WrittenFile>> = HashMap::new();
     for (file_id, written) in collected {
         if let Some(path) = file_map.get(file_id as usize).filter(|path| wanted(path)) {

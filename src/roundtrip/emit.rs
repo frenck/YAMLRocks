@@ -2865,8 +2865,7 @@ impl IncludedFile<'_> {
                 let in_source = match source {
                     Some(source) if whole_document && !rewritten(*stream) => {
                         replace_in_source(&roots, source, 0, NullStyle::Null)?
-                            .map(|bytes| with_ending_of(bytes, Some(source), &roots))
-                            .transpose()?
+                            .map(|bytes| without_added_line_break(bytes, source, &roots))
                     }
                     _ => None,
                 };
@@ -2927,25 +2926,63 @@ fn rewritten(stream: Option<&IncludedStream>) -> bool {
     stream.is_some_and(|stream| stream.rewrite)
 }
 
-/// `bytes`, the file `source` written as `roots`, ending in a line break only
-/// where the source does. See [`with_ending`].
+/// `bytes`, the file `source` rebuilt from `roots`, ending the way the source
+/// does: without a line break, or with the blank lines it has at its end. See
+/// [`with_ending`].
 ///
-/// The blank lines at the end of an included file are not written back: the
-/// tree it was loaded as, which says whose they are, is not at hand here.
+/// The tree the file was loaded as is not at hand here, so the end is read
+/// off the source text alone and laid against the roots as they are now.
 fn with_ending_of(
     bytes: Vec<u8>,
     source: Option<&str>,
     roots: &[YamlNode],
 ) -> Result<Vec<u8>, OutOfMemory> {
-    let ends_without_line_break = source
+    let ending = source
         .and_then(split_ending)
-        .is_some_and(|(_, ending)| !ending.ends_with(['\n', '\r']));
+        .map(|(_, ending)| ending)
+        .filter(|ending| !matches!(*ending, "\n" | "\r\n" | "\r"));
+
+    match ending {
+        Some(ending) => with_ending(bytes, roots, ending),
+        None => Ok(bytes),
+    }
+}
+
+/// `bytes`, the file `source` edited in place as `roots`, ending in a line
+/// break only where the source does.
+///
+/// An edit in place leaves the end of the file as it is, blank lines and all.
+/// Only a line break it wrote below a new last line goes.
+fn without_added_line_break(bytes: Vec<u8>, source: &str, roots: &[YamlNode]) -> Vec<u8> {
+    let text = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let ends_without_line_break = !text.is_empty() && !text.ends_with(['\n', '\r']);
 
     if ends_without_line_break {
-        with_ending(bytes, roots, "")
+        without_last_line_breaks(bytes, roots)
     } else {
-        Ok(bytes)
+        bytes
     }
+}
+
+/// `bytes`, the stream `roots` written, without the line breaks at its end.
+/// They stay where the last of them is part of a value: see
+/// [`block_scalar_at_end`].
+fn without_last_line_breaks(mut bytes: Vec<u8>, roots: &[YamlNode]) -> Vec<u8> {
+    let line_breaks = bytes
+        .iter()
+        .rev()
+        .take_while(|&&byte| matches!(byte, b'\n' | b'\r'))
+        .count();
+    let content_end = bytes.len() - line_breaks;
+
+    let ends_in_value = matches!(
+        block_scalar_at_end(roots, &bytes[..content_end]),
+        Some(BlockScalarEnd::LineBreak)
+    );
+    if !ends_in_value {
+        bytes.truncate(content_end);
+    }
+    bytes
 }
 
 /// The text of a file written from `roots`, after the text of a file that
@@ -3353,6 +3390,29 @@ pub fn collect_include_changes(
                 _ => file.emit(cached.map(String::as_str)),
             };
             out.push((file_id, written));
+        })?;
+    }
+    Ok(out)
+}
+
+/// Like [`collect_include_changes`], but every file is rendered from the
+/// tree, also one that is unmodified or could keep its text. Each still ends
+/// its lines and its text the way its cached source does, as a file rebuilt
+/// for an edit that does not fit its text would.
+pub fn collect_include_renderings(
+    nodes: &[YamlNode],
+    file_sources: &[Option<String>],
+) -> Result<Vec<RenderedFile>, UnstorableEdit> {
+    let mut out = Vec::new();
+    for node in nodes {
+        walk_boundaries(node, &mut |file, file_id| {
+            let source = file_sources
+                .get(file_id as usize)
+                .and_then(Option::as_deref);
+            let rendered = file
+                .emit(source)
+                .and_then(|written| WrittenFile::from_tree(written.from_tree));
+            out.push((file_id, rendered));
         })?;
     }
     Ok(out)

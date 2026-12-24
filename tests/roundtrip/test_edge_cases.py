@@ -606,3 +606,43 @@ def test_a_document_of_load_all_ends_like_its_part_of_the_stream() -> None:
     last["c"] = 3
     assert reemit.emit_both_ways(first) == b"a: 1\nc: 3\n"
     assert reemit.emit_both_ways(last) == b"---\nb: 2\nc: 3"
+
+
+@pytest.mark.parametrize(
+    ("src", "edit"),
+    [
+        pytest.param(
+            b'a: "x\n  y\\n\\n"',
+            lambda doc: setattr(doc.node["a"], "style", "literal"),
+            id="quoted-text-restyled-to-a-block",
+        ),
+        pytest.param(
+            b"a:\n ? |+\n  :\nb: 2",
+            lambda doc: doc.__delitem__("b"),
+            id="block-key-whose-text-is-a-colon",
+        ),
+        pytest.param(
+            b"? |\n  : x\n:\nb: 2",
+            lambda doc: doc.__delitem__("b"),
+            id="block-key-whose-text-starts-with-a-colon",
+        ),
+    ],
+)
+def test_a_missing_last_line_break_never_costs_a_value_its_own(
+    src: bytes, edit: Callable[[Any], None]
+) -> None:
+    """A line break that is part of the last value stays, on both output paths."""
+    doc = yamlrocks.loads(src, option=RT)
+    edit(doc)
+    expected = doc.to_dict()
+
+    assert yamlrocks.loads(doc.to_yaml()) == expected
+    assert yamlrocks.loads(reemit.emit_from_tree(doc)) == expected
+
+
+def test_a_commented_colon_below_a_block_key_ends_a_file_without_a_line_break() -> None:
+    """The `:` of an explicit key with a comment behind it is no text of the key."""
+    source = b"? |\n  text\n: # end"
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source

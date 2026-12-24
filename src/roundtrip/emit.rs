@@ -295,8 +295,9 @@ fn ends_in_line_break_of_value(roots: &[YamlNode], written: &[u8]) -> bool {
                 let (key, value) = &pairs[pairs.len() - 1];
                 // The source can leave out the `:` of an empty value, and then
                 // the key ends it (`? |`).
-                let ends_in_key =
-                    key.explicit_key && is_loaded_empty(value) && !ends_in_lone_colon(written);
+                let ends_in_key = key.explicit_key
+                    && is_loaded_empty(value)
+                    && !ends_in_value_indicator(written, key);
                 if ends_in_key {
                     key
                 } else {
@@ -307,12 +308,13 @@ fn ends_in_line_break_of_value(roots: &[YamlNode], written: &[u8]) -> bool {
                 &items[items.len() - 1]
             }
             YamlNodeKind::Scalar(text, ScalarStyle::Literal | ScalarStyle::Folded) => {
-                // A value set in its place has no source text of its own. One
-                // that ends in only blanks has a line break above those.
-                let ended_source = last
-                    .comments()
-                    .raw
-                    .is_some_and(|raw| !raw.trim_end_matches([' ', '\t']).ends_with(['\n', '\r']));
+                // A value set in its place has no source text of its own, and
+                // one restyled into a block has that of a quoted or plain text.
+                // One that ends in only blanks has a line break above those.
+                let ended_source = last.comments().raw.is_some_and(|raw| {
+                    raw.starts_with(['|', '>'])
+                        && !raw.trim_end_matches([' ', '\t']).ends_with(['\n', '\r'])
+                });
 
                 return text.ends_with('\n')
                     && !ended_source
@@ -323,15 +325,28 @@ fn ends_in_line_break_of_value(roots: &[YamlNode], written: &[u8]) -> bool {
     }
 }
 
-/// Whether the last line of `written` is only the `:` of an explicit key.
-fn ends_in_lone_colon(written: &[u8]) -> bool {
-    written.strip_suffix(b":").is_some_and(|before| {
-        before
-            .iter()
-            .rev()
-            .find(|&&byte| byte != b' ')
-            .is_none_or(|&byte| matches!(byte, b'\n' | b'\r'))
-    })
+/// Whether the last line of `written` is the `:` of the explicit key `key`,
+/// alone or with a comment behind it, and not a line of the key's own text.
+///
+/// The text of a block scalar key can end in such a line too (`? |` above an
+/// indented `:`). Nothing in the line tells the two apart, so that one counts
+/// as text, which keeps its line break.
+fn ends_in_value_indicator(written: &[u8], key: &YamlNode) -> bool {
+    let is_indicator = |line: &[u8]| {
+        let line = line.trim_ascii_start();
+        matches!(line, [b':'] | [b':', b' ' | b'\t', ..])
+    };
+
+    let last_line = written
+        .rsplit(|byte| matches!(byte, b'\n' | b'\r'))
+        .next()
+        .unwrap_or(written);
+    let last_line_of_key = match &key.kind {
+        YamlNodeKind::Scalar(text, _) => text.trim_end_matches('\n').rsplit('\n').next(),
+        _ => None,
+    };
+
+    is_indicator(last_line) && !last_line_of_key.is_some_and(|line| is_indicator(line.as_bytes()))
 }
 
 /// Whether a block scalar can hold `value`. One that it cannot is quoted.

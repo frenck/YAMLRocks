@@ -331,7 +331,8 @@ fn ends_in_line_break_of_value(roots: &[YamlNode], written: &[u8]) -> bool {
 /// The text of a block scalar key can hold such a line too (`? |` above an
 /// indented `:`), and a folded one breaks its lines at any blank. Nothing in
 /// the line tells the two apart. So a key with a `:` that stands by itself
-/// anywhere in its text counts as text, which keeps its line break.
+/// anywhere in its text counts as text, which keeps its line break. A key
+/// that is a collection can end in such a text at any depth, and always does.
 fn ends_in_value_indicator(written: &[u8], key: &YamlNode) -> bool {
     let last_line = written
         .rsplit(|byte| matches!(byte, b'\n' | b'\r'))
@@ -344,6 +345,7 @@ fn ends_in_value_indicator(written: &[u8], key: &YamlNode) -> bool {
 
     let key_can_end_in_one = match &key.kind {
         YamlNodeKind::Scalar(text, _) => text.split_whitespace().any(|word| word == ":"),
+        YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_) => true,
         _ => false,
     };
 

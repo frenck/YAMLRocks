@@ -631,6 +631,16 @@ def test_a_document_of_load_all_ends_like_its_part_of_the_stream() -> None:
             lambda doc: doc.__delitem__("b"),
             id="folded-block-key-with-a-colon-on-its-last-line",
         ),
+        pytest.param(
+            b"a:\n ? - |+\n    :\nb: 2",
+            lambda doc: doc.__delitem__("b"),
+            id="list-key-that-ends-in-a-block-with-a-colon",
+        ),
+        pytest.param(
+            b"a:\n ? k: |+\n     :\nb: 2",
+            lambda doc: doc.__delitem__("b"),
+            id="mapping-key-that-ends-in-a-block-with-a-colon",
+        ),
     ],
 )
 def test_a_missing_last_line_break_never_costs_a_value_its_own(

@@ -318,7 +318,8 @@ yaml_scalar("line 1\nline 2")  # '"line 1\\nline 2"'
 ```
 
 The result is always one line. It reads back as the same string as a value, as a
-list item, inside `[]` or `{}`, and as a key of up to 1024 characters. Leave out
+list item, inside `[]` or `{}`, and as a key. A key has a limit: the pasted text,
+quotes and escapes included, can be at most 1024 characters. Leave out
 `OPT_YAML_1_1` when only YAML 1.2 parsers read the file.
 
 PyYAML is stricter inside `[]` and `{}`: it can refuse a plain string with a `?`

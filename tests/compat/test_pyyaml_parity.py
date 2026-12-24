@@ -200,6 +200,136 @@ def test_a_bare_equals_stays_bare_without_a_yaml_11_flag():
     assert yamlrocks.dumps({"k": "=", "=": 1}) == b"k: =\n=: 1\n"
 
 
+# -- A `?` in flow style: PyYAML's Python loader ends a plain scalar there ------
+
+
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+@pytest.mark.parametrize(
+    "represent", [None, lambda _value: None], ids=["fast", "represent"]
+)
+@pytest.mark.parametrize("text", ["a?", "a?b", "http://x/?a=1", "0:?", "a ? b"])
+def test_dumps_quotes_a_question_mark_in_flow_for_pyyaml(text, represent, option):
+    """A string with a `?` is quoted in flow style under the 1.1 flags, and only there."""
+    data = {"k": [text], text: {text: 1}}
+
+    flow = yamlrocks.dumps(
+        data, option=option | yamlrocks.OPT_FLOW_STYLE, represent=represent
+    ).decode()
+    assert flow == f'{{k: ["{text}"], "{text}": {{"{text}": 1}}}}\n'
+    assert yaml.safe_load(flow) == data
+    assert yamlrocks.loads(flow, option=option) == data
+
+    block = yamlrocks.dumps(data, option=option, represent=represent).decode()
+    assert block == f"k:\n  - {text}\n{text}:\n  {text}: 1\n"
+    assert yaml.safe_load(block) == data
+
+
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+@pytest.mark.parametrize(
+    "represent", [None, lambda _value: None], ids=["fast", "represent"]
+)
+def test_a_collection_key_quotes_a_question_mark(represent, option):
+    """A collection as a key is written in flow style, so a `?` in it is quoted."""
+    dumped = yamlrocks.dumps({("a?", "b"): 1}, option=option, represent=represent)
+    assert dumped == b'["a?", b]: 1\n'
+    # PyYAML reads the key as a list, which no `dict` can hold, so only parse it.
+    assert yaml.compose(dumped).value[0][0].value[0].value == "a?"
+
+
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+@pytest.mark.parametrize(
+    ("source", "edit", "expected"),
+    [
+        ("k: a\n", _assign(["k"], "a?"), "k: a?\n"),
+        ("k: a\n", _assign(["a?"], 1), "k: a\na?: 1\n"),
+        ("{k: a}\n", _assign(["k"], "a?"), '{k: "a?"}\n'),
+        ("{k: a}\n", _assign(["a?"], 1), '{k: a, "a?": 1}\n'),
+        ("k: [a, b]\n", _assign(["k", 1], "a?"), 'k: [a, "a?"]\n'),
+        ("[a]\n", lambda document: document.append("a?"), '[a, "a?"]\n'),
+        (
+            "k: [a]\n",
+            _assign(["k", 0], {"a?": ["b?"]}),
+            'k: [{"a?": ["b?"]}]\n',
+        ),
+        (
+            "k: a\n",
+            _assign(["k"], yamlrocks.YAMLRocksSequence(["a?"], flow=True)),
+            'k: ["a?"]\n',
+        ),
+        (
+            "k: [a]\n",
+            _assign(["k", 0], yamlrocks.YAMLRocksScalar("a?")),
+            'k: ["a?"]\n',
+        ),
+    ],
+)
+def test_an_edit_quotes_a_question_mark_in_flow(source, edit, expected, option):
+    """A string with a `?` assigned into a flow collection of a 1.1 document is quoted."""
+    document = yamlrocks.loads(source, option=option | yamlrocks.OPT_ROUND_TRIP)
+    edit(document)
+
+    dumped = yamlrocks.dumps(document).decode()
+    assert dumped == expected
+    assert yaml.safe_load(dumped) == document.to_dict()
+
+
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+def test_auto_style_quotes_a_question_mark_in_flow(option):
+    """`node.style = "auto"` keeps the quotes on a `?` in flow style, and drops them in block."""
+    source = 'k: "a?"\nl: ["a?"]\n'
+    document = yamlrocks.loads(source, option=option | yamlrocks.OPT_ROUND_TRIP)
+    document.node["k"].style = "auto"
+    document.node["l"][0].style = "auto"
+    assert yamlrocks.dumps(document) == b'k: a?\nl: ["a?"]\n'
+
+
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+@pytest.mark.parametrize("source", ['k: [!!str "a?"]\n', "k: [!!str a?]\n"])
+def test_auto_style_quotes_a_tagged_question_mark_in_flow(source, option):
+    """A tag does not help PyYAML past a `?` in flow style, so `auto` quotes it too."""
+    document = yamlrocks.loads(source, option=option | yamlrocks.OPT_ROUND_TRIP)
+    document.node["k"][0].style = "auto"
+
+    dumped = yamlrocks.dumps(document)
+    assert dumped == b'k: [!!str "a?"]\n'
+    assert yaml.safe_load(dumped) == {"k": ["a?"]}
+
+
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+def test_an_auto_styled_scalar_quotes_a_question_mark_in_flow(option):
+    """A represent callback's `?` without a style of its own is quoted in flow only."""
+
+    def represent(value):
+        return yamlrocks.YAMLRocksScalar("a?") if isinstance(value, complex) else None
+
+    flow = option | yamlrocks.OPT_FLOW_STYLE
+    assert yamlrocks.dumps([1j], option=flow, represent=represent) == b'["a?"]\n'
+    assert yamlrocks.dumps([1j], option=option, represent=represent) == b"- a?\n"
+
+
+@pytest.mark.parametrize(
+    "option", [0, yamlrocks.OPT_YAML_1_1, yamlrocks.OPT_PYYAML_COMPAT]
+)
+def test_a_question_mark_in_the_source_stays_bare(option):
+    """A plain `?` a flow collection already holds stays, also next to an edit."""
+    source = "k: [a?, b]\nm: {c?: http://x/?a=1, d: e}\n"
+    document = yamlrocks.loads(source, option=option | yamlrocks.OPT_ROUND_TRIP)
+    assert yamlrocks.dumps(document).decode() == source
+
+    document["k"][1] = "x"
+    document["m"]["d"] = "v"
+    document["k"].append("z")
+    assert (
+        yamlrocks.dumps(document).decode()
+        == "k: [a?, x, z]\nm: {c?: http://x/?a=1, d: v}\n"
+    )
+
+
+def test_a_question_mark_stays_bare_in_flow_without_a_yaml_11_flag():
+    """The default YAML 1.2 output leaves a `?` inside a flow string bare."""
+    assert yamlrocks.dumps(["a?"], option=yamlrocks.OPT_FLOW_STYLE) == b"[a?]\n"
+
+
 # -- Alias identity parity: an alias is the same object as its anchor ----------
 
 

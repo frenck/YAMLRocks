@@ -89,7 +89,8 @@ pub struct EmitOptions {
     /// as non-strings (bare `y`/`n` booleans, sexagesimal `1:30`), so the output
     /// re-reads identically under 1.1. The default (`Yaml12`) and the
     /// PyYAML-compat 1.1 variant keep the conservative cross-schema quoting.
-    /// Both 1.1 variants also quote a bare `=`, which PyYAML refuses to load.
+    /// Both 1.1 variants also quote a bare `=`, and a string with a `?` in a flow
+    /// collection, which PyYAML refuses to load.
     pub schema: Schema,
 }
 
@@ -484,7 +485,7 @@ impl<'a> Emitter<'a> {
             };
             self.buf.extend_from_slice(empty);
         } else if needs_quoting(value, self.options.schema)
-            || (in_flow && has_flow_indicator(value))
+            || (in_flow && needs_quoting_in_flow(value, self.options.schema))
         {
             // Inside a flow collection, a `,`/`[`/`]`/`{`/`}` anywhere in the
             // scalar would end the entry or collection early; quoting keeps it a
@@ -725,6 +726,14 @@ pub(crate) fn has_flow_indicator(value: &str) -> bool {
     value
         .bytes()
         .any(|b| matches!(b, b',' | b'[' | b']' | b'{' | b'}'))
+}
+
+/// Whether a string that can be plain in a block context must be quoted inside a
+/// flow collection. A flow indicator would end it there. Under a YAML 1.1 schema
+/// a `?` counts too: PyYAML ends a plain scalar at any `?` in a flow collection,
+/// as in `[http://x/?a=1]`, and refuses the document.
+pub(crate) fn needs_quoting_in_flow(value: &str, schema: Schema) -> bool {
+    has_flow_indicator(value) || (schema.is_yaml_11() && value.contains('?'))
 }
 
 /// Whether `value` contains a space flanked by non-spaces: the only place a fold

@@ -461,16 +461,19 @@ pub(crate) fn auto_style(
         .find(|&style| style_refusal(node, style, context).is_none())
 }
 
-/// Whether `node` is an untagged string that `dumps` quotes under `schema`. A
-/// scalar that double quotes would change, like a plain `5`, is no string.
+/// Whether `node` is a string that `dumps` quotes under `schema`. A tag settles
+/// what a plain text reads as, so a tagged one is only quoted where a flow
+/// collection asks for it. A scalar that double quotes would change, like a
+/// plain `5`, is no string.
 fn quoted_as_new_string(node: &YamlNode, schema: Schema, context: StyleContext<'_>) -> bool {
     let YamlNodeKind::Scalar(text, _) = &node.kind else {
         return false;
     };
 
-    node.resolved_tag().is_none()
-        && crate::encode::needs_quoting(text, schema)
-        && style_refusal(node, ScalarStyle::DoubleQuoted, context).is_none()
+    let untagged = node.resolved_tag().is_none();
+    let quoted = (untagged && crate::encode::needs_quoting(text, schema))
+        || (context.in_flow && crate::encode::needs_quoting_in_flow(text, schema));
+    quoted && style_refusal(node, ScalarStyle::DoubleQuoted, context).is_none()
 }
 
 /// What a scalar reads as: a timestamp, where the document reads plain ones,

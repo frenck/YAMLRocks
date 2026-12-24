@@ -152,6 +152,21 @@ def test_a_key_added_to_an_included_file_keeps_its_end(tmp_path, included, writt
     assert list(reemit.emit_includes_from_tree(doc).values()) == [written]
 
 
+def test_a_rebuilt_included_file_of_the_lenient_reader_keeps_its_end(tmp_path):
+    """An included file only OPT_PYYAML_COMPAT reads keeps the blank line at its end."""
+    (tmp_path / "one.yaml").write_bytes(b"a: [\nx,\ny\n]\nv: 1\n\n")
+    doc = yamlrocks.loads(
+        b"a: !include one.yaml\n",
+        option=RT_INC | yamlrocks.OPT_PYYAML_COMPAT,
+        include_dir=str(tmp_path),
+    )
+
+    doc["a"]["v"] = [1]
+
+    written = reemit.emit_includes_from_tree(doc)
+    assert list(written.values()) == [b"a: [x, y]\nv:\n- 1\n\n"]
+
+
 def test_a_key_added_to_a_directory_member_keeps_its_end(tmp_path):
     """A key added to a file of an included directory leaves its end as it is."""
     members = tmp_path / "members"

@@ -14,12 +14,13 @@ use super::ast::{
     DocumentText, EmptyDocument, FootComment, HeadComment, IncludeSource, IncludedDirectory,
     IncludedStream, MemberDocument, NodeStyle, YamlNode, YamlNodeKind,
 };
-use super::composer::{compose, ComposedStream};
+use super::composer::{compose_with, ComposedStream};
 use super::layout::Layout;
 use super::splice::{below_foot_comments, keeps_line_breaks_at_end, replace_in_source};
 use crate::encode::NullStyle;
 use crate::fallible::{self, OutOfMemory, Output};
-use crate::scanner::{ScalarStyle, Span};
+use crate::parser::ParseOptions;
+use crate::scanner::{ScalarStyle, ScanErrorKind, Span};
 
 /// Indentation step (spaces per nesting level) for emitted block structures.
 const STEP: usize = 2;
@@ -2952,7 +2953,16 @@ fn with_ending_of(
         return Ok(bytes);
     }
 
-    let loaded = compose(source).unwrap_or_default();
+    // Whether the file was loaded with the lenient reader is not known here.
+    // That one reads every text the strict one does, and the same way.
+    let lenient = ParseOptions {
+        lenient_flow_indent: true,
+    };
+    let loaded = match compose_with(source, lenient) {
+        Ok(loaded) => loaded,
+        Err(error) if error.kind == ScanErrorKind::OutOfMemory => return Err(OutOfMemory),
+        Err(_) => Vec::new(),
+    };
     if loaded.is_empty() {
         return Ok(without_added_line_break(bytes, source, roots));
     }

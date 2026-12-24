@@ -5454,7 +5454,7 @@ fn same_value(one: &Bound<'_, PyAny>, other: &Bound<'_, PyAny>) -> PyResult<bool
             // finds the last.
             let mut others = HashMap::with_capacity(other.len());
             for (key, value) in other {
-                others.insert(key.repr()?.to_string(), value);
+                others.insert(key_spelling(&key)?, value);
             }
             // Two keys spelled the same (`nan` twice) cannot be told apart.
             if one.len() != other.len() || others.len() != other.len() {
@@ -5463,7 +5463,7 @@ fn same_value(one: &Bound<'_, PyAny>, other: &Bound<'_, PyAny>) -> PyResult<bool
             // Each entry is taken out as it is found, so that such a pair on
             // this side does not find one entry twice.
             for (key, value) in one {
-                match others.remove(&key.repr()?.to_string()) {
+                match others.remove(&key_spelling(&key)?) {
                     Some(found) if same_value(&value, &found)? => {}
                     _ => return Ok(false),
                 }
@@ -5489,6 +5489,18 @@ fn same_value(one: &Bound<'_, PyAny>, other: &Bound<'_, PyAny>) -> PyResult<bool
         }
         one.eq(other)
     })
+}
+
+/// How a key of a mapping read from a document is spelled, which tells `1`,
+/// `1.0` and `True` apart where `==` does not.
+fn key_spelling(key: &Bound<'_, PyAny>) -> PyResult<String> {
+    // Python refuses to write a very long integer in decimal. In hex it
+    // writes any, and nothing else is spelled with this prefix.
+    if key.is_exact_instance_of::<PyInt>() {
+        let hex = key.call_method1("__format__", ("x",))?;
+        return Ok(format!("int:{hex}"));
+    }
+    Ok(key.repr()?.to_string())
 }
 
 /// Insert `values` into the sequence at `path` of `root`, the first in front

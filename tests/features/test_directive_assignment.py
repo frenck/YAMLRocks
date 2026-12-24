@@ -31,10 +31,13 @@ nested: {hosts: [{name: a, up: true}, {name: b, up: false}]}
 upgraded: yes
 upgraded_map: {mode: 010, flags: [no]}
 nan_key: {.nan: hunter2}
+huge_key:
+  ? 0x{huge}
+  : hunter2
 nan_keys: {.nan: hunter2, .NaN: hunter2}
 colors: [!color red, red]
 paints: {first: !color red, second: !paint red}
-"""
+""".replace("{huge}", "f" * 4000)
 
 OPTIONS = (
     yamlrocks.OPT_ROUND_TRIP
@@ -528,3 +531,11 @@ def test_an_anchor_defined_twice_does_not_keep_its_directive(load):
     with pytest.raises(ValueError, match="would remove anchor '&x'"):
         doc["map"] = {"a": "hunter2"}
     assert doc["ref"] == "1"
+
+
+def test_an_integer_key_too_long_to_print_is_the_key_it_was(load):
+    """Python refuses to write such a key in decimal, and it is found anyway."""
+    source = b"key: !secret huge_key\n"
+    doc = load(source)
+    doc["key"] = doc["key"].to_dict()
+    assert_untouched(doc, source)

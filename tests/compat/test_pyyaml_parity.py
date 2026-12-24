@@ -283,6 +283,30 @@ def test_auto_style_quotes_a_question_mark_in_flow(option):
     assert yamlrocks.dumps(document) == b'k: a?\nl: ["a?"]\n'
 
 
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+@pytest.mark.parametrize("source", ['k: [!!str "a?"]\n', "k: [!!str a?]\n"])
+def test_auto_style_quotes_a_tagged_question_mark_in_flow(source, option):
+    """A tag does not help PyYAML past a `?` in flow style, so `auto` quotes it too."""
+    document = yamlrocks.loads(source, option=option | yamlrocks.OPT_ROUND_TRIP)
+    document.node["k"][0].style = "auto"
+
+    dumped = yamlrocks.dumps(document)
+    assert dumped == b'k: [!!str "a?"]\n'
+    assert yaml.safe_load(dumped) == {"k": ["a?"]}
+
+
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+def test_an_auto_styled_scalar_quotes_a_question_mark_in_flow(option):
+    """A represent callback's `?` without a style of its own is quoted in flow only."""
+
+    def represent(value):
+        return yamlrocks.YAMLRocksScalar("a?") if isinstance(value, complex) else None
+
+    flow = option | yamlrocks.OPT_FLOW_STYLE
+    assert yamlrocks.dumps([1j], option=flow, represent=represent) == b'["a?"]\n'
+    assert yamlrocks.dumps([1j], option=option, represent=represent) == b"- a?\n"
+
+
 @pytest.mark.parametrize(
     "option", [0, yamlrocks.OPT_YAML_1_1, yamlrocks.OPT_PYYAML_COMPAT]
 )

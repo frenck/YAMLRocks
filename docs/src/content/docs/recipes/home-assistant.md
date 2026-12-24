@@ -256,11 +256,10 @@ comes back as the bytes read at load time, not as what is on disk now.
 same write as `save()` when you want to target an explicit directory.
 :::
 
-## Secrets are never leaked back
+## Secrets stay directives
 
 In round-trip mode, `!secret`, `!env_var`, and `!include` keep their directive
-form when the document is re-emitted, so resolved secret values never end up
-written back into a file:
+form when the document is re-emitted:
 
 ```python
 rt = yamlrocks.load(
@@ -271,6 +270,13 @@ rt.to_yaml()
 # the homeassistant.latitude line is still `!secret home_latitude`,
 # not the resolved 52.3676
 ```
+
+A form that writes every field back, changed or not, is fine too: assigning a
+`!secret` or `!env_var` the value it already has keeps the directive. A whole
+section works as well, unless it is an `!include`: replacing that writes the
+secrets in it plain, so assign the fields inside it instead. See
+[secrets and environment variables](/guides/round-trip/#secrets-and-environment-variables)
+for what is and is not kept.
 
 ## Migrating an annotatedyaml-based tool
 

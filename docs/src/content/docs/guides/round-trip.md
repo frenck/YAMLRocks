@@ -317,6 +317,80 @@ time. Guard a document that threads share and write to with a lock, or give
 each thread its own.
 :::
 
+### Secrets and environment variables
+
+A value that a [`!secret` or `!env_var`](/guides/tags/#config-tags-includes-secrets-and-environment-variables)
+resolved to reads as plain data, and the document keeps the directive.
+Assigning the value it already has changes nothing, so code that writes every
+field back does not put a secret in the file. A different value replaces the
+directive:
+
+```python
+import os
+import yamlrocks
+
+os.environ["DB_PASSWORD"] = "hunter2"
+os.environ["DB_USER"] = "admin"
+
+doc = yamlrocks.loads(
+    b"user: !env_var DB_USER\npassword: !env_var DB_PASSWORD\n",
+    option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_ENV_VAR,
+)
+
+doc["user"] = "deploy"
+doc["password"] = doc["password"]  # still the directive
+
+doc.to_yaml()
+# b'user: deploy\npassword: !env_var DB_PASSWORD\n'
+```
+
+Only an equal value of the same type counts as the value it has: `1`, `1.0`,
+`True` and `"1"` are four different ones. A mapping or list is compared all the
+way down, and the order of the keys does not matter.
+
+A mapping or list that has directives inside it can be assigned as a whole. A
+directive stays, at any depth, where the same key or the same index gets the
+value it already has. Everything else is written as you assign it:
+
+```python
+doc = yamlrocks.loads(
+    b"database:\n  user: !env_var DB_USER\n  password: !env_var DB_PASSWORD\n",
+    option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_ENV_VAR,
+)
+
+database = doc["database"].to_dict()
+database["user"] = "deploy"
+doc["database"] = database
+
+print(doc.to_yaml().decode())
+# database:
+#   user: deploy
+#   password: !env_var DB_PASSWORD
+```
+
+:::caution[A value you assign somewhere else is written plain]
+The value you read does not remember the secret it came from. It is written as
+plain text when you assign it to anything but the directive it came from:
+
+- Another key: `doc["copy"] = doc["password"]`.
+- Another place in a list. Taking an item out and adding it again moves it, and
+  a list you assign with a new item in front shifts every item behind it.
+  Items that keep their index keep their directive.
+- An alias of the secret (`*name`), or a key that a merge key (`<<`) brings in.
+  That includes the ones inside a mapping or list you assign as a whole.
+- In place of an `!include`, or of a mapping or list that has the `!include`
+  inside it: the secrets in the included file are written plain. Assign inside
+  the included content instead.
+
+A mapping or list `!secret` you edited inside is written plain too when you
+assign it back, as the value is no longer the one the secret has.
+
+:::
+
+A `!secret` can hold a mapping or a list. An edit inside that content is not
+saved: the document keeps the directive, and `secrets.yaml` is never written.
+Edit `secrets.yaml` itself, or assign a whole new value to replace the directive.
+
 ### A text over more lines
 
 A string with a line break in it goes in as a literal block (`|`) wherever one

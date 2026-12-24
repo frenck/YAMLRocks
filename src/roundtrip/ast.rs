@@ -2029,6 +2029,12 @@ impl IncludeSource {
         }
         source
     }
+
+    /// Whether the content is the value of a `!secret` or an `!env_var`. An
+    /// include of a file that is only such a directive ends in one as well.
+    pub fn is_secret_or_env_var(&self) -> bool {
+        matches!(self.content_source().tag.resolved(), "!secret" | "!env_var")
+    }
 }
 
 /// The parts of an included file's stream that sit around its root: the empty

@@ -162,9 +162,22 @@ document access to your secrets store or environment. Turn on only what a given
 input is trusted to reach, and scope `include_dir` to the directory you intend.
 Include cycles (file A includes B includes A) are detected and rejected rather
 than followed forever. A symlink that leads a recursive directory include back
-to a directory it is already inside is skipped. In round-trip mode, `!secret` and
-`!env_var` directives are preserved on output, so a resolved secret value is never
-written back into a file on disk.
+to a directory it is already inside is skipped.
+
+In round-trip mode, a `!secret` or `!env_var` is written back as the directive,
+not as the value it resolved to, unless you assign a different value over it.
+Assigning the value it already resolved to changes nothing, also inside a
+mapping or list you assign as a whole, as long as the key or index is the same.
+The value you read is plain data, and it is written plain where you assign it to
+anything else: another key, another place in a list, an alias of the secret, a
+key that a merge key brings in, or in place of an `!include` whose file has the
+directive.
+
+A `!secret` can hold a mapping or a list. An edit inside that content is not
+saved: not in the document, and not in `secrets.yaml`. Assign the edited content
+back, and it is written plain in place of the directive. The
+[round-trip guide](/guides/round-trip/#secrets-and-environment-variables) has
+examples.
 
 Every path the include resolver touches is confined to `include_dir`, and that
 boundary is never guessed. `load()` with a file path uses the file's own

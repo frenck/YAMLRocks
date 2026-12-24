@@ -1235,7 +1235,9 @@ impl YamlNode {
                 return false;
             }
             last = match &last.kind {
-                YamlNodeKind::Mapping(pairs) if !pairs.is_empty() => &pairs[pairs.len() - 1].1,
+                YamlNodeKind::Mapping(pairs) if !pairs.is_empty() => {
+                    pair_end(&pairs[pairs.len() - 1])
+                }
                 YamlNodeKind::Sequence(items) if !items.is_empty() => &items[items.len() - 1],
                 YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) => {
                     let raw = last.comments().raw;
@@ -1603,6 +1605,17 @@ impl FootComment {
             in_brackets: true,
             blank_before: 0,
         }
+    }
+}
+
+/// The node the text of the pair `(key, value)` ends in: its value, or its
+/// key where the value is left empty. An explicit key can go without its `:`
+/// (`? |` and its text), and then nothing stands below the key.
+pub(super) fn pair_end((key, value): &(YamlNode, YamlNode)) -> &YamlNode {
+    if key.explicit_key && super::emit::is_loaded_empty(value) {
+        key
+    } else {
+        value
     }
 }
 

@@ -18,9 +18,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::ast::{
-    blank_above_foot, same_foot_lines, same_head_lines, Comments, CommentsView, FootComment,
-    HeadComment, NodeStyle, NodeTag, RemovedEntry, ReplacedText, SourcePlace, YamlNode,
-    YamlNodeKind,
+    blank_above_foot, pair_end, same_foot_lines, same_head_lines, Comments, CommentsView,
+    FootComment, HeadComment, NodeStyle, NodeTag, RemovedEntry, ReplacedText, SourcePlace,
+    YamlNode, YamlNodeKind,
 };
 use super::document::set_blank_above_first_entry;
 use super::emit::{self, local_modified, place_modified};
@@ -3446,7 +3446,7 @@ fn reads_on_behind_it(node: &YamlNode) -> bool {
     let mut last = node;
     loop {
         last = match &last.kind {
-            YamlNodeKind::Mapping(pairs) if !pairs.is_empty() => &pairs[pairs.len() - 1].1,
+            YamlNodeKind::Mapping(pairs) if !pairs.is_empty() => pair_end(&pairs[pairs.len() - 1]),
             YamlNodeKind::Sequence(items) if !items.is_empty() => &items[items.len() - 1],
             YamlNodeKind::Scalar(text, ScalarStyle::Literal | ScalarStyle::Folded) => {
                 return text.is_empty() || text.ends_with('\n');
@@ -3489,7 +3489,7 @@ fn last_block_scalar_text(node: &YamlNode) -> Option<&str> {
     let mut last = node;
     loop {
         last = match &last.kind {
-            YamlNodeKind::Mapping(pairs) => &pairs.last()?.1,
+            YamlNodeKind::Mapping(pairs) => pair_end(pairs.last()?),
             YamlNodeKind::Sequence(items) => items.last()?,
             YamlNodeKind::Scalar(text, ScalarStyle::Literal | ScalarStyle::Folded) => {
                 return Some(text);
@@ -3510,7 +3510,7 @@ fn ends_in_added_block_scalar(node: &YamlNode) -> bool {
     loop {
         let (marked, next) = match &last.kind {
             YamlNodeKind::Mapping(pairs) => match pairs.last() {
-                Some((key, value)) => (key.is_added(), value),
+                Some(pair) => (pair.0.is_added(), pair_end(pair)),
                 None => return false,
             },
             YamlNodeKind::Sequence(items) => match items.last() {
@@ -3887,7 +3887,7 @@ fn may_end_in_block_scalar(node: &YamlNode) -> bool {
             return true;
         }
         last = match &last.kind {
-            YamlNodeKind::Mapping(pairs) if !pairs.is_empty() => &pairs[pairs.len() - 1].1,
+            YamlNodeKind::Mapping(pairs) if !pairs.is_empty() => pair_end(&pairs[pairs.len() - 1]),
             YamlNodeKind::Sequence(items) if !items.is_empty() => &items[items.len() - 1],
             YamlNodeKind::Scalar(_, style) => {
                 return matches!(style, ScalarStyle::Literal | ScalarStyle::Folded);

@@ -242,3 +242,35 @@ def test_detached_copy_of_an_unterminated_keep_scalar_keeps_both_values():
     doc.node["b"].detach()
 
     assert yamlrocks.loads(doc.to_yaml()) == {"a": {"k": "x"}, "b": {"k": "x"}}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"k:\n  a: 1\n  ? |+\n    k\n  \n", id="blanks-on-the-line-below"),
+        pytest.param(b"k:\n  a: 1\n  ? |+\n    k\n  ", id="blanks-end-the-file"),
+        pytest.param(b"k:\n  a: 1\n  ? |+\n    k", id="text-ends-the-file"),
+        pytest.param(b"k:\n  a: 1\n  ? |+\n    k\n\n", id="blank-line-below"),
+        pytest.param(b"k:\n  - a: 1\n    ? |\n      k\n    \n", id="in-a-list-item"),
+    ],
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(3, id="plain"),
+        pytest.param("x\ny\n", id="block"),
+        pytest.param("x\n\n", id="keep-block"),
+        pytest.param({"q": "x\ny\n"}, id="mapping"),
+    ],
+)
+def test_block_key_without_a_value_keeps_its_text_when_a_key_follows(
+    source: bytes, value: object
+) -> None:
+    """A key added below a mapping that ends in a block scalar key leaves that key as it was."""
+    doc = yamlrocks.loads(source, option=RT)
+    before = doc.to_dict()["k"]
+
+    doc["z"] = value
+
+    reloaded = yamlrocks.loads(doc.to_yaml(), option=RT).to_dict()
+    assert reloaded == {"k": before, "z": value}

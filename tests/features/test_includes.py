@@ -78,6 +78,30 @@ def test_write_back_targets_included_file(config_dir):
     assert b"# turn on" in automations
 
 
+@pytest.mark.parametrize(
+    "directive", ["!include parts/one.yaml", "!include_dir_list parts"]
+)
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(3, b"v: 1\nw: 2\nx: 3", id="plain"),
+        pytest.param("a\nb\n", b"v: 1\nw: 2\nx: |\n  a\n  b\n", id="block-scalar"),
+    ],
+)
+def test_write_back_keeps_a_missing_last_line_break(
+    tmp_path, directive, value, expected
+):
+    """An included file that ends without a line break is written back without one."""
+    (tmp_path / "parts").mkdir()
+    (tmp_path / "parts" / "one.yaml").write_bytes(b"v: 1\nw: 2")
+    root = f"a: {directive}\n".encode()
+    doc = yamlrocks.loads(root, option=RT_INC, include_dir=str(tmp_path))
+
+    part = doc["a"] if "dir" not in directive else doc["a"][0]
+    part["x"] = value
+    assert list(yamlrocks.dump_includes_map(doc).values()) == [expected]
+
+
 def test_same_file_included_twice_with_divergent_edits_is_rejected(tmp_path):
     """A file included twice cannot be written back with two different versions.
 

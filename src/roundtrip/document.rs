@@ -33,7 +33,8 @@ use super::ast::{
 use super::emit;
 use super::emit::{
     emit_changed_documents_in_place, emit_rootless_stream, emit_roundtrip_all_with,
-    emit_roundtrip_with, line_break_of, with_line_break,
+    emit_roundtrip_with, ends_without_line_break, line_break_of, with_line_break,
+    without_last_line_break,
 };
 use super::indexed::{DocumentTree, Indexed, MergedEntry, OwnKeys};
 use super::key::{is_collection, reads_as_str, KeyId, KeyIdentity, KeyStep, StepKey};
@@ -205,6 +206,10 @@ pub struct YAMLRocksDocument {
     /// which deleting a document drops. `None` for a source that mixes them,
     /// and for a document without a source, whose lines end in `\n`.
     line_break: Option<&'static str>,
+    /// Whether the last line of the source has no line break, which the
+    /// document is then written without as well. Kept apart from the source
+    /// for the same reason. A document without a source ends in one.
+    ends_without_line_break: bool,
     /// Source files indexed by `file_id`; empty when includes are not used.
     pub file_map: Vec<PathBuf>,
     /// Whether the root was read from a file. The path `file_map` has for one
@@ -1086,6 +1091,7 @@ impl YAMLRocksDocument {
             source: None,
             source_start: 0,
             line_break: None,
+            ends_without_line_break: false,
             file_map: Vec::new(),
             root_is_a_file: false,
             file_sources: Vec::new(),
@@ -1119,6 +1125,7 @@ impl YAMLRocksDocument {
             source: None,
             source_start: 0,
             line_break: None,
+            ends_without_line_break: false,
             file_map,
             root_is_a_file: false,
             file_sources,
@@ -1144,6 +1151,7 @@ impl YAMLRocksDocument {
     /// the text its nodes count their offsets from.
     pub fn with_source(mut self, source: String, start: usize) -> Self {
         self.line_break = line_break_of(&source);
+        self.ends_without_line_break = ends_without_line_break(&source);
         self.source = Some(source);
         self.source_start = start;
         self
@@ -1290,9 +1298,9 @@ impl YAMLRocksDocument {
                     Some(written) => written,
                     None => emit_changed_documents_in_place(&self.nodes, self.null_style)?,
                 };
-                self.in_own_line_break(written)?
+                self.laid_out_like_source(written)?
             }
-            _ => self.in_own_line_break(self.emit_nodes()?)?,
+            _ => self.laid_out_like_source(self.emit_nodes()?)?,
         };
         self.stamped(bytes)
     }
@@ -1314,14 +1322,22 @@ impl YAMLRocksDocument {
     /// that `to_yaml` would answer from the cache, so a fidelity regression in
     /// the composer or the emitter cannot hide behind it.
     pub fn root_bytes_from_tree(&self) -> Result<Vec<u8>, OutOfMemory> {
-        self.stamped(self.in_own_line_break(self.emit_nodes()?)?)
+        self.stamped(self.laid_out_like_source(self.emit_nodes()?)?)
     }
 
-    /// `bytes` in the line break of the source, see [`Self::line_break`].
-    fn in_own_line_break(&self, bytes: Vec<u8>) -> Result<Vec<u8>, OutOfMemory> {
-        match self.line_break {
-            Some(line_break) => with_line_break(bytes, line_break),
-            None => Ok(bytes),
+    /// `bytes`, the document as written after an edit or from the tree, in the
+    /// line break of the source, and ending in one only where the source does.
+    /// See [`Self::line_break`] and [`Self::ends_without_line_break`].
+    fn laid_out_like_source(&self, bytes: Vec<u8>) -> Result<Vec<u8>, OutOfMemory> {
+        let bytes = match self.line_break {
+            Some(line_break) => with_line_break(bytes, line_break)?,
+            None => bytes,
+        };
+
+        if self.ends_without_line_break {
+            Ok(without_last_line_break(bytes, &self.nodes))
+        } else {
+            Ok(bytes)
         }
     }
 

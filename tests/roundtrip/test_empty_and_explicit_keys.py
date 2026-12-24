@@ -108,12 +108,12 @@ REWRITTEN = [
     ),
     pytest.param(
         "a: 2\n? |+\n x",
-        "a: 2\n? |-\n  x\n:\n",
+        "a: 2\n? |-\n  x\n:",
         id="explicit-keep-block-key-at-end",
     ),
     pytest.param(
         "a: 2\n? !t |+\n x",
-        "a: 2\n? !t |-\n  x\n:\n",
+        "a: 2\n? !t |-\n  x\n:",
         id="explicit-tagged-keep-block-key-at-end",
     ),
 ]
@@ -213,7 +213,7 @@ def test_keep_block_scalar_at_end_survives_a_key_added_after_it() -> None:
     doc["b"] = 3
     out = doc.to_yaml()
 
-    assert out == b"a: 1\nk: |-\n  x\nb: 3\n"
+    assert out == b"a: 1\nk: |-\n  x\nb: 3"
     assert yamlrocks.loads(out) == {"a": 1, "k": "x", "b": 3}
 
 

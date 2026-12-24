@@ -18,8 +18,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::ast::{
-    same_head_lines, Comments, CommentsView, FootComment, HeadComment, NodeStyle, NodeTag,
-    RemovedEntry, ReplacedText, SourcePlace, YamlNode, YamlNodeKind,
+    blank_above_foot, same_foot_lines, same_head_lines, Comments, CommentsView, FootComment,
+    HeadComment, NodeStyle, NodeTag, RemovedEntry, ReplacedText, SourcePlace, YamlNode,
+    YamlNodeKind,
 };
 use super::document::set_blank_above_first_entry;
 use super::emit::{self, local_modified, place_modified};
@@ -339,6 +340,7 @@ impl Splicer<'_> {
                 }
 
                 let mut before = pairs[..leading].last().map(pair_entry);
+                let mut last_loaded = None;
                 for pair in &pairs[leading..] {
                     let (key, value) = pair;
                     let entry = pair_entry(pair);
@@ -347,18 +349,26 @@ impl Splicer<'_> {
                             return None;
                         }
                         self.write_added(before?, before, entry, column)?;
-                    } else if local_modified(key) {
-                        self.write_modified_key(key, in_flow)?;
-                        self.visit(value, Place::Value { key, column }, in_flow)?;
                     } else {
+                        if !in_flow {
+                            self.move_out_comments_below(before, last_loaded, column)?;
+                        }
+                        if local_modified(key) {
+                            self.write_modified_key(key, in_flow)?;
+                        }
                         self.visit(value, Place::Value { key, column }, in_flow)?;
+                        last_loaded = Some(entry);
                     }
                     before = Some(entry);
                 }
-                Some(())
+                if in_flow {
+                    return Some(());
+                }
+                self.move_out_comments_below(before, last_loaded, column)
             }),
             YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
                 let mut before = None;
+                let mut last_loaded = None;
                 for (position, item) in items.iter().enumerate() {
                     let entry = Entry {
                         key: None,
@@ -385,11 +395,18 @@ impl Splicer<'_> {
                             }
                         }
                     } else {
+                        if !in_flow {
+                            self.move_out_comments_below(before, last_loaded, column)?;
+                        }
                         self.visit(item, Place::Item { column }, in_flow)?;
+                        last_loaded = Some(entry);
                     }
                     before = Some(entry);
                 }
-                Some(())
+                if in_flow {
+                    return Some(());
+                }
+                self.move_out_comments_below(before, last_loaded, column)
             }),
             _ => Some(()),
         }
@@ -429,6 +446,7 @@ impl Splicer<'_> {
 
         let mut before: Option<Entry<'_>> = None;
         let mut kept_before: Option<Entry<'_>> = None;
+        let mut last_loaded: Option<Entry<'_>> = None;
         // New pairs in front of the first pair are written together.
         let mut written_up_to = 0;
         for (position, &entry) in entries.iter().enumerate() {
@@ -449,6 +467,7 @@ impl Splicer<'_> {
                 }
                 self.holds_only_comments_of(lines.clone(), entry)?;
                 self.skip(lines)?;
+                last_loaded = Some(entry);
             } else if is_added_entry(entry) {
                 if kept_before.is_some() {
                     self.write_added(before?, kept_before, entry, column)?;
@@ -479,6 +498,7 @@ impl Splicer<'_> {
                 }
                 kept_before = Some(entry);
             } else {
+                self.move_out_comments_below(kept_before, last_loaded, column)?;
                 let place = match entry.key {
                     Some(key) => {
                         if local_modified(key) {
@@ -490,10 +510,11 @@ impl Splicer<'_> {
                 };
                 self.visit(entry.node, place, false)?;
                 kept_before = Some(entry);
+                last_loaded = Some(entry);
             }
             before = Some(entry);
         }
-        Some(())
+        self.move_out_comments_below(kept_before, last_loaded, column)
     }
 
     /// Write the flow sequence `node` as its source, without the items in
@@ -936,6 +957,55 @@ impl Splicer<'_> {
         };
         self.push_lines(&text, last_line_break);
         self.write_comment_lines_at(comments, column)
+    }
+
+    /// Move the comment lines below `last`, the entry written last, out to
+    /// `column`, that of the entries, when they would read as comments that end
+    /// it. That is so for lines further in than the entries, below a new block
+    /// collection where none was: they are above the entry that follows, or
+    /// end the collection the entries are in. `last_loaded` is the last entry
+    /// up to there that the source holds.
+    fn move_out_comments_below(
+        &mut self,
+        last: Option<Entry<'_>>,
+        last_loaded: Option<Entry<'_>>,
+        column: usize,
+    ) -> Option<()> {
+        let (Some(last), Some(last_loaded)) = (last, last_loaded) else {
+            return Some(());
+        };
+        let is_new = match last.node.source_place() {
+            Some(SourcePlace::Replacing(text)) => !text.is_block_collection,
+            _ => is_added_entry(last),
+        };
+        if !is_new || !last.node.is_filled_block_collection() {
+            return Some(());
+        }
+
+        // A block scalar at its end has moved them out already.
+        let Some(end) = self.entry_end(last_loaded, column) else {
+            return Some(());
+        };
+        if self.copied > end {
+            return self.no_deeper_comments_below_blank_lines(self.copied, column);
+        }
+        let comments_start = end + blank_lines_at(self.source, end);
+        let comments = self.deeper_comment_lines(comments_start, column);
+
+        self.no_deeper_comments_below_blank_lines(comments.end, column)?;
+        self.write_comment_lines_at(comments, column)
+    }
+
+    /// `None` when more comment lines further in than `column` follow the run
+    /// that ends at `run_end`, below blank lines. Only that run is moved out:
+    /// the others would stay where they are, and read as comments that end the
+    /// new collection. The rebuild moves them all.
+    fn no_deeper_comments_below_blank_lines(&self, run_end: usize, column: usize) -> Option<()> {
+        let next_start = run_end + blank_lines_at(self.source, run_end);
+        let more_follow =
+            next_start > run_end && !self.deeper_comment_lines(next_start, column).is_empty();
+
+        (!more_follow).then_some(())
     }
 
     /// Write the item `entry` an edit added to a sequence in front of all of
@@ -1384,8 +1454,8 @@ impl Splicer<'_> {
     /// `entry` ends, that are indented into the block collection it holds.
     /// The composer reads those as comments that end that collection, or one
     /// that ends in it (see `claim_foot_comments`): they follow its last
-    /// entry with no blank line in between, at its column or further in, and
-    /// further in than the entries around it, at `column`.
+    /// entry, at its column or further in, and further in than the entries
+    /// around it, at `column`. The blank lines above them are theirs too.
     ///
     /// A value that replaced another has no column to go by. It took over the
     /// comments that ended the old one, which stand below it as the emitter
@@ -1466,7 +1536,7 @@ impl Splicer<'_> {
         let comments = node.comments();
         let head_changed = !same_head_lines(comments.head, &loaded.head);
         let inline_changed = comments.inline != loaded.inline.as_deref();
-        let foot_changed = comments.foot != loaded.foot;
+        let foot_changed = !same_foot_lines(comments.foot, &loaded.foot);
 
         // A comment above a closing bracket spreads the collection over
         // lines, which it may not be written on.
@@ -1620,7 +1690,7 @@ impl Splicer<'_> {
         let comments = key.comments();
         if in_flow
             || comments.inline != loaded.inline.as_deref()
-            || comments.foot != loaded.foot
+            || !same_foot_lines(comments.foot, &loaded.foot)
             || key.anchor() != text.anchor.as_deref()
             || key.tag() != text.tag.as_ref()
         {
@@ -1752,18 +1822,6 @@ impl Splicer<'_> {
         let mut lines = comment_lines_below(source, end);
         let mut own_start = end;
         if !place_is_root(place) {
-            // A comment below a blank line is one above the next entry.
-            let mut next_start = end;
-            let adjoining = lines
-                .iter()
-                .take_while(|(line, _)| {
-                    let adjoins = line.start == next_start;
-                    next_start = line.end;
-                    adjoins
-                })
-                .count();
-            lines.truncate(adjoining);
-
             if let Some(inner) = last_block_entry(node) {
                 // Where an edit left that block is not known.
                 if inner.source_place().is_some() {
@@ -1825,7 +1883,18 @@ impl Splicer<'_> {
             .iter()
             .map(|comment| &*comment.text)
             .collect();
+        // Without the comments, the blank lines above them go as well, but for
+        // those the source of a block scalar ends in.
+        let blank_lines_go = texts.is_empty() && blank_above_foot(&loaded.foot) > 0;
+
+        // Those stay here, above the blank lines of whatever follows, where
+        // the rebuild writes only the latter. So that writes this one.
+        let ends_in_scalar_blanks = blank_lines_at(source, own_start) > 0 && !blank_lines_go;
+        if texts.is_empty() && ends_in_scalar_blanks {
+            return None;
+        }
         let written = match (lines.first(), lines.last()) {
+            (_, Some((last, _))) if blank_lines_go => own_start..last.end,
             (Some((first, _)), Some((last, _))) => first.start..last.end,
             _ => own_start..own_start,
         };
@@ -2558,11 +2627,15 @@ impl Splicer<'_> {
         let source = self.source;
 
         // A comment is in place by its column and its text: the source can
-        // write it without the blank behind its `#`.
-        let placed = |line: &str| {
-            let comment = line.trim_start_matches(' ');
-            let text = comment.strip_prefix('#')?.trim().to_owned();
-            Some((line.len() - comment.len(), text))
+        // write it without the blank behind its `#`. So is a blank line, by
+        // where it stands between them.
+        let placed = |line| {
+            let content = comment_text(line);
+            let column = match content {
+                Some(Some(_)) => blanks_at(line, 0),
+                _ => 0,
+            };
+            (column, content)
         };
 
         let after = self.line_after(old);
@@ -2575,11 +2648,18 @@ impl Splicer<'_> {
         } else {
             ""
         };
-        let in_source: Vec<_> = in_source.lines().map(placed).collect();
+        let in_source: Vec<_> = lines_of(in_source).map(placed).collect();
 
         let own = below_foot_comments(node).count();
+        let comments_in_source = in_source
+            .iter()
+            .filter(|(_, content)| matches!(content, Some(Some(_))))
+            .count();
+        if own != comments_in_source {
+            return false;
+        }
         if own == 0 {
-            return in_source.is_empty();
+            return true;
         }
 
         let text = match place {
@@ -2598,8 +2678,8 @@ impl Splicer<'_> {
         let Ok(text) = std::str::from_utf8(&text) else {
             return false;
         };
-        let written: Vec<_> = text.lines().map(placed).collect();
-        written[written.len().saturating_sub(own)..] == in_source[..]
+        let written: Vec<_> = lines_of(text).map(placed).collect();
+        written.ends_with(&in_source)
     }
 
     /// The column of the entry at `place`: its key's, its dash's, or 0.
@@ -3609,22 +3689,22 @@ fn last_block_entry(node: &YamlNode) -> Option<&YamlNode> {
     (node.style == NodeStyle::Block && last.is_filled_block_collection()).then_some(last)
 }
 
-/// The length of the lines from `start` on, at most `limit` of them, that
-/// hold only a comment indented by `floor` spaces or more.
+/// The length of the lines from `start` on through the last comment line, of
+/// at most `limit`, that is indented by `floor` spaces or more. Every other
+/// line up to there is one as well, or blank.
 fn indented_comment_lines(source: &str, start: usize, floor: usize, limit: usize) -> usize {
-    let mut at = start;
-    let mut lines = 0;
-    while at < source.len() && lines < limit {
+    let mut end = start;
+    for _ in 0..limit {
+        let at = end + blank_lines_at(source, end);
         let line = first_line(&source[at..]);
         let indentation = blanks_at(source, at);
         let spaces_only = !line[..indentation].contains('\t');
         if !(line[indentation..].starts_with('#') && spaces_only && indentation >= floor) {
             break;
         }
-        at += line.len() + line_break_at(source, at + line.len()).len();
-        lines += 1;
+        end = at + line.len() + line_break_at(source, at + line.len()).len();
     }
-    at - start
+    end - start
 }
 
 /// The lines from `offset` on that hold only a comment, up to the first
@@ -3714,6 +3794,22 @@ fn lines_with_offsets(text: &str, offset: usize) -> impl Iterator<Item = (usize,
             _ => 1,
         };
         Some((offset + line_start, line))
+    })
+}
+
+/// The lines of `text`, each without its line break, which can be a lone
+/// carriage return: `str::lines` does not end a line at one.
+fn lines_of(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let line = first_line(rest);
+        let line_break = line_break_at(rest, line.len());
+        rest = &rest[line.len() + line_break.len()..];
+
+        Some(line)
     })
 }
 

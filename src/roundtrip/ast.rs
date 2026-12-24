@@ -1043,6 +1043,7 @@ impl YamlNode {
         };
         if let Some(loaded) = &loaded_comments {
             self.space_head_as_loaded(&loaded.head);
+            self.space_foot_as_loaded(&loaded.foot);
         }
 
         // The upgrade leaves out the style of a text it changed, which then
@@ -1112,6 +1113,24 @@ impl YamlNode {
             if let (Some(last), Some(last_loaded)) = (side.last_mut(), loaded_side.last()) {
                 last.blank_after = last_loaded.blank_after;
             }
+        }
+    }
+
+    /// Take the blank lines above the foot comments from `loaded`, as
+    /// [`space_head_as_loaded`](Self::space_head_as_loaded) does for the ones
+    /// below the head: lines set back to those loaded have all of them, and
+    /// any others stand below the blank lines above the first.
+    fn space_foot_as_loaded(&mut self, loaded: &[FootComment]) {
+        if self.comments().foot.is_empty() {
+            return;
+        }
+
+        let set_back = same_foot_lines(self.comments().foot, loaded);
+        let foot = self.foot_comments_mut();
+        if set_back {
+            foot.clone_from_slice(loaded);
+        } else if let Some(first) = foot.iter_mut().find(|comment| !comment.in_brackets) {
+            first.blank_before = blank_above_foot(loaded);
         }
     }
 
@@ -1557,6 +1576,13 @@ pub struct FootComment {
     /// Whether it was written above the closing bracket of a flow collection,
     /// so that it is part of that collection's text.
     pub in_brackets: bool,
+    /// Number of blank source lines right above this line, below the last
+    /// entry or the comment line before it. Kept per line, so a count goes
+    /// when its line does. The blank lines below the last line belong to what
+    /// follows it: they are the next entry's [`Comments::blank_before`].
+    ///
+    /// Always `0` inside a flow collection, whose blank lines are not kept.
+    pub blank_before: u32,
 }
 
 impl FootComment {
@@ -1565,6 +1591,7 @@ impl FootComment {
         Self {
             text: text.into(),
             in_brackets: false,
+            blank_before: 0,
         }
     }
 
@@ -1574,6 +1601,7 @@ impl FootComment {
         Self {
             text: text.into(),
             in_brackets: true,
+            blank_before: 0,
         }
     }
 }
@@ -1585,6 +1613,24 @@ pub(super) fn same_head_lines(a: &[HeadComment], b: &[HeadComment]) -> bool {
         && a.iter()
             .zip(b)
             .all(|(a, b)| a.text == b.text && a.below_introducer == b.below_introducer)
+}
+
+/// Whether `a` and `b` hold the same comment lines, on the same side of a
+/// closing bracket. The blank lines above them do not count.
+pub(super) fn same_foot_lines(a: &[FootComment], b: &[FootComment]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| a.text == b.text && a.in_brackets == b.in_brackets)
+}
+
+/// The blank lines above the first of `comments` that stands below the node,
+/// not inside its brackets. Lines that take the place of these go below them.
+pub(super) fn blank_above_foot(comments: &[FootComment]) -> u32 {
+    comments
+        .iter()
+        .find(|comment| !comment.in_brackets)
+        .map_or(0, |comment| comment.blank_before)
 }
 
 impl Comments {
@@ -1712,7 +1758,7 @@ impl<'a> CommentsView<'a> {
     pub fn written_alike(self, other: CommentsView<'_>) -> bool {
         same_head_lines(self.head, other.head)
             && self.inline == other.inline
-            && self.foot == other.foot
+            && same_foot_lines(self.foot, other.foot)
     }
 
     /// The head comments written above this node's introducer (a sequence `-`).

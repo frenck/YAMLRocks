@@ -3856,3 +3856,394 @@ def test_comment_replacing_both_sides_of_a_dash_keeps_the_blank_lines_above_it(
     doc.node[1].comment_before = "x"
 
     assert reemit.emit_both_ways(doc) == expected
+
+
+#: Blank lines above and between the comment lines that end a collection or a
+#: document.
+SPACED_FEET = {
+    "end of a mapping": b"a: 1\n\n# f\n",
+    "end of a mapping, between two": b"a: 1\n# f\n\n# g\n",
+    "end of a mapping, all around": b"a: 1\n\n\n# f\n\n# g\n",
+    "end of a sequence": b"- 1\n\n# f\n\n# g\n",
+    "end of a scalar": b"7\n\n# f\n",
+    "end of a flow sequence": b"[1, 2]\n\n# f\n",
+    "end of a later document": b"a: 1\n---\nb: 2\n\n# f\n",
+    "below a list at the column of its key": b"a:\n- 1\n\n# f\n",
+    "below a block scalar": b"a: |\n  t\n\n# f\n",
+    "below a kept line break": b"a: |+\n  t\n\n# f\n\n# g\n",
+    "nested mapping": b"k:\n  a: 1\n\n  # f\nz: 1\n",
+    "nested mapping, between two": b"k:\n  a: 1\n  # f\n\n  # g\nz: 1\n",
+    "nested mapping, all around": b"k:\n  a: 1\n\n  # f\n\n  # g\n\nz: 1\n",
+    "nested sequence": b"k:\n  - 1\n\n  # f\nz: 1\n",
+    "sequence item": b"- a: 1\n\n  # f\n- 2\n",
+    "nested sequence item": b"- - 1\n\n  # f\n- 2\n",
+    "two levels": b"top:\n  k:\n    a: 1\n\n    # f\n\n  # g\n\nz: 1\n",
+    "nested, ending the document": b"k:\n  a: 1\n\n  # f\n\n# g\n",
+    "above a comment of the next entry": b"k:\n  a: 1\n\n  # f\n\n# h\n\nz: 1\n",
+    "nested, below a kept line break": b"k:\n  a: |+\n    t\n\n  # f\n\n  # g\nz: 1\n",
+}
+
+
+@pytest.mark.parametrize("line_break", [b"\n", b"\r\n"], ids=["LF", "CRLF"])
+@pytest.mark.parametrize("source", SPACED_FEET.values(), ids=SPACED_FEET)
+def test_blank_lines_around_comments_that_end_a_block_survive_a_rebuild(
+    source, line_break
+):
+    """The blank lines above and between closing comment lines are written where they were."""
+    source = source.replace(b"\n", line_break)
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source
+
+
+SPACED_FOOT = b"k:\n  a: 1\n  b: 2\n\n  # f\n\n  # g\n\nz: 1\n"
+
+
+def test_spaced_comment_indented_into_a_block_is_its_comment_after():
+    """A comment indented into a collection ends it, also below a blank line."""
+    doc = yamlrocks.loads(SPACED_FOOT, option=RT)
+
+    assert doc.node["k"].comment_after == "f\ng"
+    assert doc.node["z"].comment_before is None
+
+
+def test_spaced_comment_at_the_next_key_is_its_comment_before():
+    """A comment at the column of the next entry stays above that entry."""
+    doc = yamlrocks.loads(b"k:\n  a: 1\n\n  # f\n\n# h\n  # i\nz: 1\n", option=RT)
+
+    assert doc.node["k"].comment_after == "f"
+    assert doc.node["z"].comment_before == "h\ni"
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected", "after", "before"),
+    [
+        pytest.param(
+            lambda doc: doc.__setitem__("z", 9),
+            SPACED_FOOT.replace(b"z: 1", b"z: 9"),
+            "f\ng",
+            None,
+            id="unrelated value",
+        ),
+        pytest.param(
+            lambda doc: doc["k"].__setitem__("n", 3),
+            SPACED_FOOT.replace(b"b: 2\n", b"b: 2\n  n: 3\n"),
+            "f\ng",
+            None,
+            id="append",
+        ),
+        pytest.param(
+            lambda doc: doc["k"].insert("n", 3, before="b"),
+            SPACED_FOOT.replace(b"  b: 2\n", b"  n: 3\n  b: 2\n"),
+            "f\ng",
+            None,
+            id="insert",
+        ),
+        pytest.param(
+            lambda doc: doc.insert("n", 3, before="z"),
+            SPACED_FOOT.replace(b"# g\n", b"# g\nn: 3\n"),
+            "f\ng",
+            None,
+            id="insert below",
+        ),
+        pytest.param(
+            lambda doc: doc["k"].__delitem__("b"),
+            SPACED_FOOT.replace(b"  b: 2\n", b""),
+            "f\ng",
+            None,
+            id="delete the last entry",
+        ),
+        pytest.param(
+            lambda doc: doc.__setitem__("k", {"n": 1}),
+            b"k:\n  n: 1\n\n  # f\n\n  # g\n\nz: 1\n",
+            "f\ng",
+            None,
+            id="other mapping",
+        ),
+        pytest.param(
+            lambda doc: doc["k"].__setitem__("b", "x\n\n"),
+            b"k:\n  a: 1\n  b: |+\n    x\n\n  # f\n\n  # g\n\nz: 1\n",
+            "f\ng",
+            None,
+            id="kept line break in the last value",
+        ),
+        pytest.param(
+            lambda doc: setattr(doc.node["z"], "comment_before", "h"),
+            SPACED_FOOT.replace(b"z: 1", b"# h\nz: 1"),
+            "f\ng",
+            "h",
+            id="comment above the next entry",
+        ),
+    ],
+)
+def test_edits_keep_the_blank_lines_around_closing_comments(
+    edit, expected, after, before
+):
+    """An edit around closing comments writes the same in place as from the tree, for the same owners."""
+    doc = yamlrocks.loads(SPACED_FOOT, option=RT)
+
+    edit(doc)
+
+    output = reemit.emit_both_ways(doc)
+    assert output == expected
+
+    reloaded = yamlrocks.loads(output, option=RT)
+    assert reemit.emit_from_tree(reloaded) == output
+    for read in (doc, reloaded):
+        assert read.node["k"].comment_after == after
+        assert read.node["z"].comment_before == before
+
+
+def test_deleting_around_closing_comments_takes_or_leaves_them():
+    """Closing comments go with their collection, and stay when the entry below goes."""
+    doc = yamlrocks.loads(SPACED_FOOT, option=RT)
+    del doc["z"]
+    assert reemit.emit_both_ways(doc) == b"k:\n  a: 1\n  b: 2\n\n  # f\n\n  # g\n"
+
+    doc = yamlrocks.loads(SPACED_FOOT, option=RT)
+    del doc["k"]
+    assert reemit.emit_both_ways(doc) == b"z: 1\n"
+
+
+@pytest.mark.parametrize(
+    ("value", "written"),
+    [
+        (5, b"k: 5\n"),
+        (None, b"k:\n"),
+        ({}, b"k: {}\n"),
+        ([1], b"k:\n- 1\n"),
+        ("x\ny\n", b"k: |\n  x\n  y\n"),
+    ],
+    ids=["scalar", "empty value", "empty mapping", "flush list", "block scalar"],
+)
+def test_closing_comments_left_behind_keep_their_blank_lines(value, written):
+    """Comments that no longer end a block move to its key's column with their spacing."""
+    doc = yamlrocks.loads(SPACED_FOOT, option=RT)
+
+    doc["k"] = value
+
+    output = reemit.emit_both_ways(doc)
+    assert output == written + b"\n# f\n\n# g\n\nz: 1\n"
+    assert yamlrocks.loads(output) == {"k": value, "z": 1}
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output
+
+
+def test_emptied_collection_filled_again_keeps_its_closing_comments():
+    """A collection emptied and filled again has its closing comments and their spacing."""
+    doc = yamlrocks.loads(SPACED_FOOT, option=RT)
+
+    del doc["k"]["a"]
+    del doc["k"]["b"]
+    assert reemit.emit_both_ways(doc) == b"k: {}\n\n# f\n\n# g\n\nz: 1\n"
+
+    doc["k"]["c"] = 3
+    assert reemit.emit_both_ways(doc) == b"k:\n  c: 3\n\n  # f\n\n  # g\n\nz: 1\n"
+
+
+@pytest.mark.parametrize("line_break", [b"\n", b"\r\n"], ids=["LF", "CRLF"])
+@pytest.mark.parametrize(
+    ("source", "path", "values", "expected"),
+    [
+        (SPACED_FOOT, ["k"], ["x"], b"k:\n  a: 1\n  b: 2\n\n  # x\n\nz: 1\n"),
+        (
+            SPACED_FOOT,
+            ["k"],
+            ["x\ny\nw"],
+            b"k:\n  a: 1\n  b: 2\n\n  # x\n  # y\n  # w\n\nz: 1\n",
+        ),
+        (SPACED_FOOT, ["k"], [None], b"k:\n  a: 1\n  b: 2\n\nz: 1\n"),
+        (SPACED_FOOT, ["k"], [None, "x"], b"k:\n  a: 1\n  b: 2\n\n  # x\n\nz: 1\n"),
+        (SPACED_FOOT, ["k"], ["x", "f\ng"], SPACED_FOOT),
+        (SPACED_FOOT, ["k"], [None, "f\ng"], SPACED_FOOT),
+        (b"k:\n  a: 1\n\nz: 1\n", ["k"], ["x"], b"k:\n  a: 1\n  # x\n\nz: 1\n"),
+        (b"k:\n  a: 1\n\n  # f\nz: 1\n", ["k"], [None], b"k:\n  a: 1\nz: 1\n"),
+        (b"a: 1\n\n# f\n\n# g\n", [], ["x"], b"a: 1\n\n# x\n"),
+        (b"a: 1\n\n# f\n\n# g\n", [], [None], b"a: 1\n"),
+        (b"a: 1\n\n# f\n\n# g\n", [], [None, "f\ng"], b"a: 1\n\n# f\n\n# g\n"),
+    ],
+    ids=[
+        "other text",
+        "more text",
+        "cleared",
+        "cleared and set",
+        "set back",
+        "cleared and set back",
+        "set where there was none",
+        "cleared without a blank line below",
+        "root, other text",
+        "root, cleared",
+        "root, cleared and set back",
+    ],
+)
+def test_comment_after_edits_and_the_blank_lines_around_it(
+    source, path, values, expected, line_break
+):
+    """New closing comments stand below the blank lines the old ones did, which go with the last of them."""
+    doc = yamlrocks.loads(source.replace(b"\n", line_break), option=RT)
+    node = doc.node
+    for step in path:
+        node = node[step]
+
+    for value in values:
+        node.comment_after = value
+
+    assert node.comment_after == values[-1]
+    assert reemit.emit_both_ways(doc) == expected.replace(b"\n", line_break)
+
+
+@pytest.mark.parametrize("blank", [b"", b"\n"], ids=["adjoining", "spaced"])
+@pytest.mark.parametrize(
+    ("edit", "written"),
+    [
+        (lambda doc: doc.__setitem__("a", {"n": 1}), b"a:\n  n: 1\n"),
+        (
+            lambda doc: doc.insert("b", {"n": 1}, before="z"),
+            b"a: 1\nb:\n  n: 1\n",
+        ),
+    ],
+    ids=["replace", "insert"],
+)
+def test_new_block_does_not_take_the_comment_below_it(blank, edit, written):
+    """An indented comment above the next entry moves out when a new block would take it."""
+    doc = yamlrocks.loads(b"a: 1\n" + blank + b"  # c\nz: [1,2]\n", option=RT)
+
+    edit(doc)
+
+    output = doc.to_yaml()
+    assert output == written + blank + b"# c\nz: [1,2]\n"
+    assert yamlrocks.loads(output, option=RT).node["z"].comment_before == "c"
+
+
+def test_replaced_block_takes_the_spaced_comment_further_in_along():
+    """A closing comment further in goes with a replaced value, also below a blank line."""
+    doc = yamlrocks.loads(b"k:\n  m:\n    a: 1\n\n    # f\nz: 1\n", option=RT)
+
+    doc["k"] = 5
+
+    assert reemit.emit_both_ways(doc) == b"k: 5\nz: 1\n"
+
+
+@pytest.mark.parametrize(
+    "line_break", [b"\n", b"\r\n", b"\r"], ids=["LF", "CRLF", "CR"]
+)
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"a: |\n  t\n\nb: 1\n\n# f\n", b"a: |\n  t\n\n# f\n"),
+        (b"a: |\n  t\n\n\nb: 1\n\nc: 2\n", b"a: |\n  t\n\nc: 2\n"),
+    ],
+    ids=["closing comment", "entry"],
+)
+def test_blank_lines_below_a_block_scalar_are_not_written_twice(
+    source, expected, line_break
+):
+    """Deleting the entry below a block scalar leaves only the blank lines below that entry."""
+    doc = yamlrocks.loads(source.replace(b"\n", line_break), option=RT)
+
+    del doc["b"]
+
+    assert reemit.emit_both_ways(doc) == expected.replace(b"\n", line_break)
+
+
+@pytest.mark.parametrize(
+    ("place", "steps", "expected"),
+    [
+        (b"c: *x\nz: 1\n", ["c"], b"c:\n  a: 1\n\n  # f\n\n  # g\nz: 1\n"),
+        (b"c:\n  - *x\n  - 2\n", ["c", 0], b"  - a: 1\n\n    # f\n\n    # g\n  - 2\n"),
+        (b"m: &m\n  *x : v\nc: *m\n", ["c"], b"c:\n  ?\n    a: 1\n  : v\n"),
+        (b"c: [*x]\n", ["c", 0], b"c: [\n    {a: 1}\n  ]\n"),
+    ],
+    ids=["value", "sequence item", "key", "flow sequence item"],
+)
+def test_detached_copy_with_spaced_closing_comments(place, steps, expected):
+    """A copy keeps the blank lines around its closing comments where it has a place for those."""
+    source = b"b: &x\n  a: 1\n\n  # f\n\n  # g\n" + place
+    doc = yamlrocks.loads(source, option=RT)
+    node = doc.node
+    for step in steps:
+        node = node[step]
+    node.detach()
+
+    output = reemit.emit_both_ways(doc)
+    assert output.endswith(expected)
+    assert reemit.data_of(output) == reemit.data_of(source)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            b"k:\n  a: 1\n    # c\n\n    # d\nz: 1\n",
+            b"k:\n  a:\n    n: 1\n  # c\n\n  # d\nz: 1\n",
+        ),
+        (
+            b"k:\n  a: 1\n    # c\n\n    # d\n\n    # e\nz: 1\n",
+            b"k:\n  a:\n    n: 1\n  # c\n\n  # d\n\n  # e\nz: 1\n",
+        ),
+    ],
+    ids=["two runs", "three runs"],
+)
+def test_new_collection_moves_every_comment_below_it_out(source, expected):
+    """Comments below a value that becomes a collection stay its parent's, also below a blank line."""
+    doc = yamlrocks.loads(source, option=RT)
+    before = doc.node["k"].comment_after
+
+    doc["k"]["a"] = {"n": 1}
+
+    output = reemit.emit_both_ways(doc)
+    assert output == expected
+    reloaded = yamlrocks.loads(output, option=RT)
+    assert reloaded.node["k"].comment_after == before
+    assert reloaded.node["k"]["a"].comment_after is None
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"k:\n  a: |\n    t\n\n  # f\n\n# g\n", b"k:\n  a: |\n    t\n\n# g\n"),
+        (b"k:\n  a: |\n    t\n\n  # f\nz: 1\n", b"k:\n  a: |\n    t\n\nz: 1\n"),
+        (b"k:\n  a: 1\n\n  # f\n\n# g\n", b"k:\n  a: 1\n\n# g\n"),
+    ],
+    ids=[
+        "below a block scalar",
+        "block scalar and a next entry",
+        "below a plain scalar",
+    ],
+)
+def test_cleared_foot_comment_leaves_one_run_of_blank_lines(source, expected):
+    """Clearing the comment that ends a collection leaves the blank lines of what follows, once."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc.node["k"].comment_after = None
+
+    assert reemit.emit_both_ways(doc) == expected
+
+
+def test_appended_collection_ending_in_a_block_scalar_moves_every_comment_out():
+    """Comments below an appended collection stay its parent's, also below a blank line."""
+    source = b"k:\n  a: 1\n    # c\n\n    # d\nz: 1\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc["k"]["b"] = {"n": "x\ny\n"}
+
+    output = reemit.emit_both_ways(doc)
+    assert (
+        output
+        == b"k:\n  a: 1\n  b:\n    n: |\n      x\n      y\n  # c\n\n  # d\nz: 1\n"
+    )
+    reloaded = yamlrocks.loads(output, option=RT)
+    assert reloaded.node["k"].comment_after == "c\nd"
+    assert reloaded.node["k"]["b"].comment_after is None
+
+
+@pytest.mark.parametrize(
+    "line_break", [b"\n", b"\r", b"\r\n"], ids=["lf", "cr", "crlf"]
+)
+def test_replaced_collection_takes_its_comments_along_for_any_line_break(line_break):
+    """Comments that ended a replaced collection go with it, below a blank line too."""
+    source = b"k:\n  a:\n    q: 1\n\n      # c\n\n    # d\n".replace(b"\n", line_break)
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc["k"] = {"n": 1}
+
+    assert reemit.emit_both_ways(doc) == b"k:\n  n: 1\n".replace(b"\n", line_break)

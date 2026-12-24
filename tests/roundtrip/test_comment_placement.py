@@ -1136,6 +1136,7 @@ def test_an_edited_flow_pair_gets_braces_once_it_needs_them(edit, expected) -> N
         pytest.param(b"- a: 1\n  # foot\n- b: 2\n", [0], id="item"),
         pytest.param(b"- - 1\n  # foot\n- 2\n", [0], id="nested-item"),
         pytest.param(b"a:\n  b: |\n    x\n  # foot\nz: 1\n", ["a"], id="block-scalar"),
+        pytest.param(b"a:\n  b: 1\n\n  # foot\nz: 1\n", ["a"], id="below-a-blank-line"),
     ],
 )
 def test_a_comment_indented_into_a_block_ends_that_block(source: bytes, path) -> None:
@@ -1153,7 +1154,6 @@ def test_a_comment_indented_into_a_block_ends_that_block(source: bytes, path) ->
     ("source", "owner"),
     [
         pytest.param(b"a:\n  b: 1\n# note\nc: 2\n", "c", id="at-the-next-key"),
-        pytest.param(b"a:\n  b: 1\n\n  # note\nc: 2\n", "c", id="below-a-blank-line"),
         pytest.param(b"a: 1\n  # note\nc: 2\n", "c", id="below-a-scalar"),
         pytest.param(b"a:\n  b: 1\n\t# note\nc: 2\n", "c", id="tab"),
     ],
@@ -1161,7 +1161,7 @@ def test_a_comment_indented_into_a_block_ends_that_block(source: bytes, path) ->
 def test_a_comment_that_does_not_end_a_block_stays_above_the_next_entry(
     source: bytes, owner: str
 ) -> None:
-    """A comment at the next entry's column, below a blank line or a scalar, is that entry's."""
+    """A comment at the next entry's column, or below a scalar, is that entry's."""
     doc = yamlrocks.loads(source, option=RT)
     assert doc.node["a"].comment_after is None
     assert doc.node[owner].comment_before == "note"
@@ -1387,14 +1387,14 @@ def test_a_pair_added_below_a_list_at_its_keys_column_leaves_the_comment() -> No
     assert yamlrocks.loads(output, option=RT).node["b"].comment_before == "note"
 
 
-def test_a_new_comment_that_ends_a_block_goes_above_a_blank_line() -> None:
-    """A comment below a blank line stays with the entry under it."""
+def test_a_new_comment_that_ends_a_block_goes_below_a_spaced_one_further_in() -> None:
+    """A comment below a blank line still ends the block it is indented into."""
     doc = yamlrocks.loads(b"a:\n  b:\n    x: 1\n\n    # note\nc: 2\n", option=RT)
     doc.node["a"].comment_after = "outer"
 
-    output = doc.to_yaml()
-    assert output == b"a:\n  b:\n    x: 1\n  # outer\n\n    # note\nc: 2\n"
+    output = reemit.emit_both_ways(doc)
+    assert output == b"a:\n  b:\n    x: 1\n\n    # note\n  # outer\nc: 2\n"
 
     reloaded = yamlrocks.loads(output, option=RT)
     assert reloaded.node["a"].comment_after == "outer"
-    assert reloaded.node["c"].comment_before == "note"
+    assert reloaded.node["a"]["b"].comment_after == "note"

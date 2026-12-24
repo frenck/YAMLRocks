@@ -782,8 +782,10 @@ doc.node["env"].comment_after  # '- B=2'
 doc.node["restart"].comment_before  # 'restart policy'
 ```
 
-A comment at the column of the next entry, or below a blank line, is written
-above that entry and reads as its `comment_before`.
+A comment at the column of the next entry is written above that entry and
+reads as its `comment_before`. The indentation decides, not the spacing: a
+blank line above an indented comment leaves it with the collection it is
+indented into.
 
 ### Writing metadata
 

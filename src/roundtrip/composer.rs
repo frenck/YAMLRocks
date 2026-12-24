@@ -961,22 +961,39 @@ fn attach_comments(
     if let Some(last) = claimed.last_mut() {
         last.end = comments.len();
     }
-    if state.cursor < comments.len() {
-        if let Some(last) = nodes.last_mut() {
-            for comment in &comments[state.cursor..] {
-                // Route each trailing comment to the deepest block it is indented
-                // into, so a comment at the end of a nested final block is owned
-                // by that block and re-emits at its indent instead of flattening
-                // to column 0 once the document is edited. A comment at the
-                // document's own indent stays on the outermost node.
-                let target = foot_target(&mut *last, comment.span.column);
-                target
-                    .foot_comments_mut()
-                    .push(FootComment::below(comment.text.as_str()));
-            }
+    if let Some(last) = nodes.last_mut() {
+        while let Some(comment) = comments.get(state.cursor) {
+            // Route each trailing comment to the deepest block it is indented
+            // into, so a comment at the end of a nested final block is owned
+            // by that block and re-emits at its indent instead of flattening
+            // to column 0 once the document is edited. A comment at the
+            // document's own indent stays on the outermost node.
+            let target = foot_target(&mut *last, comment.span.column);
+            attach_comment_below(target, comment, &context, &mut state);
         }
     }
     Ok(claimed)
+}
+
+/// Attach `comment`, the next one of the walk, to `node` as a foot comment,
+/// with the blank lines between it and the last line the walk has passed.
+fn attach_comment_below(
+    node: &mut YamlNode,
+    comment: &Comment,
+    context: &CommentContext<'_>,
+    state: &mut WalkState,
+) {
+    let line = comment.span.line;
+    let blank_before = state
+        .prev_line
+        .map_or(0, |prev| blanks_between(context.blank_lines, prev, line));
+
+    node.foot_comments_mut().push(FootComment {
+        blank_before,
+        ..FootComment::below(comment.text.as_str())
+    });
+    state.bump(line);
+    state.cursor += 1;
 }
 
 /// Give the comments below the block collection `previous` that are indented
@@ -986,15 +1003,16 @@ fn attach_comments(
 /// ```yaml
 /// a:
 ///   b: 1
+///
 ///   # indented into the value of `a`, so its foot comment
 /// c: 2
 /// ```
 ///
 /// A comment at the column of the next entry, or left of it, is written
 /// above that entry and stays its head comment, and so does every comment
-/// below such a one, or below a blank line. Only a comment on a line of its
-/// own counts: one behind the `-` that opens the next entry (`- # note`)
-/// trails that entry, and what stands below that dash is inside the entry.
+/// below such a one. Only a comment on a line of its own counts: one behind
+/// the `-` that opens the next entry (`- # note`) trails that entry, and what
+/// stands below that dash is inside the entry.
 fn claim_foot_comments(
     previous: &mut YamlNode,
     entry: (u32, u32),
@@ -1015,15 +1033,6 @@ fn claim_foot_comments(
             return;
         }
 
-        // A foot comment has no blank line above it to keep, so one that
-        // follows a blank line stays above the next entry, which has.
-        let follows_blank_line = state
-            .prev_line
-            .is_some_and(|prev| blanks_between(context.blank_lines, prev, comment.span.line) > 0);
-        if follows_blank_line {
-            return;
-        }
-
         // The next entry's dash, when its item starts further down, opens
         // that entry at or above this comment.
         let below_dash = (state.prev_line.map_or(0, |line| line + 1)..=comment.span.line)
@@ -1040,11 +1049,7 @@ fn claim_foot_comments(
             return;
         }
 
-        target
-            .foot_comments_mut()
-            .push(FootComment::below(comment.text.as_str()));
-        state.bump(comment.span.line);
-        state.cursor += 1;
+        attach_comment_below(target, comment, context, state);
     }
 }
 
@@ -3643,7 +3648,7 @@ mod tests {
     #[test]
     fn a_comment_indented_into_a_block_is_its_foot_comment() {
         // Up to the first one that is not: a comment at the next entry's
-        // column, or below a blank line, is written above that entry.
+        // column is written above that entry.
         let r = root("a:\n  b: 1\n  # one\n  # two\n# three\n  # four\nc: 2\n");
         let foot: Vec<&str> = get(&r, "a")
             .comments()
@@ -3653,8 +3658,20 @@ mod tests {
             .collect();
         assert_eq!(foot, ["one", "two"]);
 
-        let r = root("a:\n  b: 1\n\n  # one\nc: 2\n");
-        assert!(get(&r, "a").comments().foot.is_empty());
+        // Blank lines above it do not change that, and are counted once.
+        let r = root("a:\n  b: 1\n\n  # one\n\n\n  # two\n\nc: 2\n");
+        let foot: Vec<(&str, u32)> = get(&r, "a")
+            .comments()
+            .foot
+            .iter()
+            .map(|comment| (&*comment.text, comment.blank_before))
+            .collect();
+        assert_eq!(foot, [("one", 1), ("two", 2)]);
+        let YamlNodeKind::Mapping(pairs) = &r.kind else {
+            panic!("expected a mapping");
+        };
+        assert_eq!(pairs[1].0.blank_before, 1);
+        assert!(pairs[1].0.comments().head.is_empty());
     }
 
     #[test]

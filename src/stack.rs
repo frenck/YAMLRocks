@@ -5,14 +5,26 @@
 //! how deep that goes, but the cap alone assumes a generous (~8 MB) stack: a
 //! thread with a smaller stack (a thread-pool worker, or musl's ~128 KB default)
 //! can overflow *before* the cap fires. A stack overflow is not a panic: it
-//! kills the whole interpreter process (SIGSEGV or SIGABRT) whatever the panic
-//! strategy, so it can never surface as a catchable error.
+//! kills the whole interpreter process (SIGSEGV or SIGABRT), so it can never
+//! surface as a catchable error.
 //!
 //! [`guard`] wraps a recursive step so that, whenever the remaining stack runs
 //! low, a fresh segment is allocated and the recursion continues on it. The depth
 //! cap still bounds total work; this only removes the dependency on the initial
 //! stack size, so deeply nested untrusted input fails with a clean
 //! "maximum nesting depth" error on every thread instead of crashing on some.
+//!
+//! Only Rust code and plain C API calls may run on such a segment. Python code
+//! must not: CPython guards its C stack by the bounds of the thread's own one.
+//! CPython 3.14.0 takes a grown segment for a fatal overflow and aborts. Later
+//! releases do not check there at all, so a callback that recurses in C (the
+//! `repr` of a deeply nested list) crashes instead of raising `RecursionError`.
+//! So a descent asks [`on_grown_segment`] right before it runs a callback or
+//! converts an object by a method of its own, and raises a clean depth error
+//! there instead. Python code behind a plain C API call, such as the `__hash__`
+//! of a key, is not looked for.
+
+use std::cell::Cell;
 
 /// Stack headroom below which [`guard`] allocates a new segment. Kept small so
 /// shallow work on a small-stack worker thread (a thread-pool or musl thread)
@@ -35,17 +47,66 @@ const STACK_SIZE: usize = 32 * 1024 * 1024;
 /// remains (the common, shallow case) this is a single cheap pointer comparison.
 #[inline]
 pub(crate) fn guard<R>(f: impl FnOnce() -> R) -> R {
-    stacker::maybe_grow(RED_ZONE, STACK_SIZE, f)
+    match remaining_stack() {
+        Some(remaining) if remaining >= RED_ZONE => f(),
+        remaining => grow(remaining, f),
+    }
+}
+
+/// Run `f` on a new segment, as the thread's stack has only `remaining` bytes
+/// left.
+///
+/// An unknown size (no platform stack bounds) grows too, but does not count as
+/// leaving the thread's stack: there it says nothing about how deep the
+/// descent is, and every callback would be refused.
+#[cold]
+#[inline(never)]
+fn grow<R>(remaining: Option<usize>, f: impl FnOnce() -> R) -> R {
+    let _on_segment = remaining.map(|_| OnGrownSegment::enter());
+    stacker::grow(STACK_SIZE, f)
+}
+
+thread_local! {
+    /// Whether this thread runs on a segment [`guard`] grew.
+    static ON_GROWN_SEGMENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks this thread as running on a grown segment until it drops, also when a
+/// panic unwinds past it.
+struct OnGrownSegment {
+    /// Whether it was on one already: a segment can run low too.
+    before: bool,
+}
+
+impl OnGrownSegment {
+    fn enter() -> Self {
+        Self {
+            before: ON_GROWN_SEGMENT.replace(true),
+        }
+    }
+}
+
+impl Drop for OnGrownSegment {
+    fn drop(&mut self) {
+        ON_GROWN_SEGMENT.set(self.before);
+    }
+}
+
+/// Whether the caller runs on a segment [`guard`] grew, where no Python code
+/// may run (see the [module documentation](self)). Ask right before the call:
+/// [`guard`] itself does not, to stay a single comparison.
+#[inline]
+pub(crate) fn on_grown_segment() -> bool {
+    ON_GROWN_SEGMENT.get()
 }
 
 /// Whether enough native stack remains to recurse one more level of a descent
 /// that re-enters Python (the `represent` lowering, where every level may call
 /// the callback, `default`, or a serializer).
 ///
-/// Such a descent must *not* grow onto a new segment the way [`guard`] does:
-/// CPython validates its C stack against the thread's original stack bounds,
-/// and Python code running on a detached segment trips a fatal "Unrecoverable
-/// stack overflow" abort instead of raising. The caller checks headroom per
+/// Such a descent must *not* grow onto a new segment the way [`guard`] does, as
+/// Python code must not run there (see the [module documentation](self)), and it
+/// could not get past the first level that did. The caller checks headroom per
 /// level and raises a clean depth error when it runs low. An unknown remaining
 /// size (no platform stack bounds) counts as headroom, so the descent runs
 /// unchecked there; every tier-one platform reports bounds.
@@ -66,7 +127,8 @@ fn remaining_stack() -> Option<usize> {
 /// touched so far, not the `RLIMIT_STACK` the kernel lets it grow to, and
 /// `stacker` caches that bound on first use. A later, deeper call then sees
 /// almost no headroom and the `represent` lowering refuses even a shallow
-/// document. A thread running on the kernel's grow-down `[stack]` mapping
+/// document, and [`guard`] leaves the thread's stack for one, where no callback
+/// can run. A thread running on the kernel's grow-down `[stack]` mapping
 /// therefore measures against the real rlimit bound; every other thread (and a
 /// grown segment) keeps `stacker`'s answer, which musl reports correctly there.
 ///
@@ -395,7 +457,7 @@ pub(crate) fn expand_value_tree<'input>(value: &Value<'input>) -> Value<'input> 
 
 #[cfg(test)]
 mod tests {
-    use super::{drop_in_little_memory, drop_value_tree};
+    use super::{drop_in_little_memory, drop_value_tree, guard, on_grown_segment, RED_ZONE};
     use crate::decode::Value;
 
     /// A tree `depth` levels deep that goes down through a sequence item, a
@@ -435,5 +497,56 @@ mod tests {
     #[test]
     fn a_deep_tree_drops_without_recursing_in_little_memory() {
         releases_without_recursing(drop_in_little_memory);
+    }
+
+    /// Recurse through [`guard`] until it grows the stack, then run `bottom`.
+    fn on_first_grown_segment(bottom: &mut dyn FnMut()) {
+        guard(|| {
+            if on_grown_segment() {
+                return bottom();
+            }
+
+            // A frame the compiler cannot drop, so the stack does run low.
+            let frame = std::hint::black_box([0u8; RED_ZONE / 10]);
+            on_first_grown_segment(bottom);
+            std::hint::black_box(&frame);
+        });
+    }
+
+    #[test]
+    fn a_shallow_guard_stays_on_the_thread_stack() {
+        assert!(!guard(on_grown_segment));
+    }
+
+    #[test]
+    fn a_grown_segment_is_known_until_it_is_left() {
+        let mut reached = false;
+        on_first_grown_segment(&mut || {
+            reached = true;
+
+            // A guard with room to spare stays on the segment, and leaving a
+            // segment grown from this one leads back to it.
+            assert!(guard(on_grown_segment));
+            super::grow(Some(0), || assert!(on_grown_segment()));
+            assert!(on_grown_segment());
+        });
+
+        assert!(reached);
+        assert!(!on_grown_segment());
+    }
+
+    #[test]
+    fn a_panic_on_a_grown_segment_leaves_it() {
+        let outcome = std::panic::catch_unwind(|| {
+            on_first_grown_segment(&mut || panic!("on the segment"));
+        });
+
+        assert!(outcome.is_err());
+        assert!(!on_grown_segment());
+    }
+
+    #[test]
+    fn a_segment_grown_without_stack_bounds_is_not_marked() {
+        assert!(!super::grow(None, on_grown_segment));
     }
 }

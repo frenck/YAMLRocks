@@ -5234,27 +5234,22 @@ impl DirectiveKeeper<'_, '_> {
         }
         crate::stack::guard(|| match (&old.kind, &mut new.kind) {
             (YamlNodeKind::Mapping(old), YamlNodeKind::Mapping(new)) => {
-                // `1`, `1.0` and `True` are one key to a `dict`, but written
-                // differently, so they are kept apart. A repeated key reads
-                // as its last entry.
-                let key_of = |key: &YamlNode| {
-                    let key = self.anchors.definition(key).unwrap_or(key);
-                    KeyIdentity::read_as(key, self.reading, KeyEquality::SameType)
-                        .map(KeyIdentity::into_owned)
-                };
-                let entries: HashMap<_, _> = old
-                    .iter()
-                    .filter_map(|(key, value)| Some((key_of(key)?, (key, value))))
-                    .collect();
+                let entries = self.entries_by_key(old);
                 for (new_key, new_value) in new {
-                    let entry = key_of(new_key).and_then(|key| entries.get(&key).copied());
-                    let Some((key, value)) = entry else {
+                    let entry = self.key_of(new_key).and_then(|key| entries.get(&key));
+                    let Some(&(key, value)) = entry else {
                         continue;
                     };
-                    // The comment above a value in a mapping is on its key.
-                    // An alias has to stay behind its anchor, so it is not
-                    // copied.
-                    if self.keep(value, new_value) && !matches!(key.kind, YamlNodeKind::Alias(_)) {
+                    if !self.keep(value, new_value) {
+                        continue;
+                    }
+
+                    // The comment above a value in a mapping is on its key,
+                    // so the key stays as well. An alias has to stay behind
+                    // its anchor, so it is not copied. Neither is a key that
+                    // would take a tag off the one assigned.
+                    let is_alias = matches!(key.kind, YamlNodeKind::Alias(_));
+                    if !is_alias && custom_tag(key) == custom_tag(new_key) {
                         *new_key = key.clone();
                     }
                 }
@@ -5266,6 +5261,59 @@ impl DirectiveKeeper<'_, '_> {
             }
             _ => {}
         });
+    }
+
+    /// What a key reads as. `1`, `1.0` and `True` are one key to a `dict`,
+    /// but written differently, so they are kept apart.
+    fn key_of(&self, key: &YamlNode) -> Option<KeyId> {
+        let key = self.anchors.definition(key).unwrap_or(key);
+        KeyIdentity::read_as(key, self.reading, KeyEquality::SameType).map(KeyIdentity::into_owned)
+    }
+
+    /// The entries of a mapping by what their keys read as. A repeated key
+    /// reads as its last entry.
+    fn entries_by_key<'n>(
+        &self,
+        pairs: &'n [(YamlNode, YamlNode)],
+    ) -> HashMap<KeyId, (&'n YamlNode, &'n YamlNode)> {
+        pairs
+            .iter()
+            .filter_map(|(key, value)| Some((self.key_of(key)?, (key, value))))
+            .collect()
+    }
+
+    /// Whether every custom tag in `new` is on the node of `old` in the same
+    /// place already: under the same key, at the same index. A tag does not
+    /// show in what a node reads as, so one that moved is an edit.
+    fn has_the_tags_of(&self, old: &YamlNode, new: &YamlNode) -> bool {
+        if custom_tag(new).is_some_and(|tag| custom_tag(old) != Some(tag)) {
+            return false;
+        }
+
+        // Grow the native stack on demand. See [`crate::stack`].
+        crate::stack::guard(|| match (&old.kind, &new.kind) {
+            (YamlNodeKind::Mapping(old), YamlNodeKind::Mapping(new)) => {
+                let entries = self.entries_by_key(old);
+                new.iter().all(|(new_key, new_value)| {
+                    let entry = self.key_of(new_key).and_then(|key| entries.get(&key));
+                    entry.is_some_and(|(key, value)| {
+                        self.has_the_tags_of(key, new_key) && self.has_the_tags_of(value, new_value)
+                    })
+                })
+            }
+            (YamlNodeKind::Sequence(old), YamlNodeKind::Sequence(new)) => {
+                old.len() == new.len()
+                    && old
+                        .iter()
+                        .zip(new)
+                        .all(|(old, new)| self.has_the_tags_of(old, new))
+            }
+            // Nothing in `old` to hold a tag from inside `new`.
+            _ => !matches!(
+                new.kind,
+                YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
+            ),
+        })
     }
 
     /// Put `old` in place of `new` when `new` restates it, or else keep what
@@ -5293,14 +5341,9 @@ impl DirectiveKeeper<'_, '_> {
             return false;
         }
 
-        let mut new_tags = Vec::new();
-        collect_custom_tags(new_val, &mut new_tags);
-        if !new_tags.is_empty() {
-            let mut tags = Vec::new();
-            collect_custom_tags(node, &mut tags);
-            if tags != new_tags {
-                return false;
-            }
+        // Most values bring no tag along, whatever the node is made of.
+        if holds_custom_tag(new_val) && !self.has_the_tags_of(node, new_val) {
+            return false;
         }
 
         // A value that cannot be read is not one the caller read here before.
@@ -5322,28 +5365,26 @@ impl DirectiveKeeper<'_, '_> {
     }
 }
 
-/// Add the custom tags in `node`, in document order, to `tags`.
-fn collect_custom_tags<'a>(node: &'a YamlNode, tags: &mut Vec<&'a str>) {
-    tags.extend(
-        node.resolved_tag()
-            .filter(|tag| crate::decode::is_custom_tag(tag)),
-    );
+/// The custom tag on `node` itself, if it has one.
+fn custom_tag(node: &YamlNode) -> Option<&str> {
+    node.resolved_tag()
+        .filter(|tag| crate::decode::is_custom_tag(tag))
+}
+
+/// Whether `node` or anything in it has a custom tag.
+fn holds_custom_tag(node: &YamlNode) -> bool {
+    if custom_tag(node).is_some() {
+        return true;
+    }
     // Grow the native stack on demand, as the other walks here do. See
     // [`crate::stack`].
-    match &node.kind {
-        YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
-            for (key, value) in pairs {
-                collect_custom_tags(key, tags);
-                collect_custom_tags(value, tags);
-            }
-        }),
-        YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
-            for item in items {
-                collect_custom_tags(item, tags);
-            }
-        }),
-        _ => {}
-    }
+    crate::stack::guard(|| match &node.kind {
+        YamlNodeKind::Mapping(pairs) => pairs
+            .iter()
+            .any(|(key, value)| holds_custom_tag(key) || holds_custom_tag(value)),
+        YamlNodeKind::Sequence(items) => items.iter().any(holds_custom_tag),
+        _ => false,
+    })
 }
 
 /// Whether two values read from a document are the same: of one type, with
@@ -5357,20 +5398,21 @@ fn same_value(one: &Bound<'_, PyAny>, other: &Bound<'_, PyAny>) -> PyResult<bool
 
     crate::stack::guard(|| {
         if let (Ok(one), Ok(other)) = (one.cast::<PyDict>(), other.cast::<PyDict>()) {
-            // A key is found by `==`, so `1` finds `True`: the keys themselves
-            // are compared by how they are spelled, which tells those apart.
-            let keys = |dict: &Bound<'_, PyDict>| -> PyResult<HashSet<String>> {
-                dict.keys()
-                    .iter()
-                    .map(|key| Ok(key.repr()?.to_string()))
-                    .collect()
-            };
-            if one.len() != other.len() || keys(one)? != keys(other)? {
+            // A `dict` finds a key by `==`, so `1` finds `True` and `nan`
+            // finds nothing, not even itself. The keys are matched by how
+            // they are spelled instead, which tells the first two apart and
+            // finds the last.
+            let mut others = HashMap::with_capacity(other.len());
+            for (key, value) in other {
+                others.insert(key.repr()?.to_string(), value);
+            }
+            // Two keys spelled the same (`nan` twice) cannot be told apart.
+            if one.len() != other.len() || others.len() != other.len() {
                 return Ok(false);
             }
             for (key, value) in one {
-                match other.get_item(key)? {
-                    Some(found) if same_value(&value, &found)? => {}
+                match others.get(&key.repr()?.to_string()) {
+                    Some(found) if same_value(&value, found)? => {}
                     _ => return Ok(false),
                 }
             }

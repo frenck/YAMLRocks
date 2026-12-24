@@ -30,6 +30,9 @@ ports: [80, 443]
 nested: {hosts: [{name: a, up: true}, {name: b, up: false}]}
 upgraded: yes
 upgraded_map: {mode: 010, flags: [no]}
+nan_key: {.nan: hunter2}
+colors: [!color red, red]
+paints: {first: !color red, second: !paint red}
 """
 
 OPTIONS = (
@@ -476,3 +479,36 @@ def test_replacing_an_include_writes_its_secrets_plain(load, tmp_path):
     assert doc.to_yaml() == (
         b"wifi:\n  key: hunter2\nmap:\n  wifi:\n    key: hunter2\n"
     )
+
+
+def test_a_nan_key_is_the_key_it_was(load):
+    """``nan`` equals nothing, itself included, but is the same key spelled again."""
+    source = b"key: !secret nan_key\n"
+    doc = load(source)
+    doc["key"] = doc["key"].to_dict()
+    assert_untouched(doc, source)
+
+
+def test_a_tag_that_moved_replaces_the_directive(load):
+    """The same tags on other items are an edit, though the items read the same."""
+    doc = load(b"key: !secret colors\n")
+    doc["key"] = ["red", yamlrocks.YAMLRocksTag("!color", "red")]
+    assert doc.to_yaml() == b"key:\n- red\n- !color red\n"
+
+
+def test_tags_are_matched_by_key_not_by_order(load):
+    """A mapping with its tagged values in another order is still the same one."""
+    source = b"key: !secret paints\n"
+    doc = load(source)
+    doc["key"] = {
+        "second": yamlrocks.YAMLRocksTag("!paint", "red"),
+        "first": yamlrocks.YAMLRocksTag("!color", "red"),
+    }
+    assert_untouched(doc, source)
+
+
+def test_a_tag_on_an_assigned_key_is_written(load):
+    """The directive stays under a key that gets a tag, and so does the tag."""
+    doc = load(b"map:\n  password: !secret password\n")
+    doc["map"] = {yamlrocks.YAMLRocksScalar("password", tag="!field"): "hunter2"}
+    assert doc.to_yaml() == b"map:\n  !field 'password': !secret password\n"

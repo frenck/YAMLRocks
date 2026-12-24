@@ -790,8 +790,8 @@ their option on), on an alias, on a mapping key, and on a directive.
 Setting `style` to `plain`, `single`, `double`, `literal`, or `folded` rewrites
 the scalar in that style; `auto` picks the style the value gets as a new
 value, whatever style is there now: a literal block for a text over more lines
-where one can stand, else plain where that reads back as the same value, else
-quoted. `null` writes an
+where one can stand, else plain where `dumps` writes it plain, else quoted.
+`null` writes an
 empty text as no text at all, the way `key: !!str` is written, which is how an
 empty value reads; an empty value is in that style already. It raises
 `ValueError` when the text would not read back as the same value in that style

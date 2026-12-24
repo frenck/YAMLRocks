@@ -105,6 +105,101 @@ def test_pyyaml_compat_keys_match_pyyaml():
     assert rust_keys == pyyaml_keys  # ['x', 'y', 'n', True, False]
 
 
+# -- A bare `=`: PyYAML types it as `value` and has no safe constructor for it --
+
+_YAML_11_OPTIONS = [
+    pytest.param(yamlrocks.OPT_YAML_1_1, id="yaml_1_1"),
+    pytest.param(yamlrocks.OPT_PYYAML_COMPAT, id="pyyaml_compat"),
+]
+
+
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+@pytest.mark.parametrize("style", [0, yamlrocks.OPT_FLOW_STYLE], ids=["block", "flow"])
+@pytest.mark.parametrize(
+    "quotes", [0, yamlrocks.OPT_SINGLE_QUOTES], ids=["double", "single"]
+)
+@pytest.mark.parametrize(
+    "represent", [None, lambda _value: None], ids=["fast", "represent"]
+)
+@pytest.mark.parametrize(
+    "data", ["=", {"k": "="}, ["="], {"=": 1}, {"k": [{"=": "="}]}]
+)
+def test_dumps_quotes_a_bare_equals_for_pyyaml(data, represent, quotes, style, option):
+    """A dumped `=` is quoted under the 1.1 flags, so PyYAML can load it."""
+    dumped = yamlrocks.dumps(data, option=option | style | quotes, represent=represent)
+
+    quoted = b"'='" if quotes else b'"="'
+    assert dumped.count(quoted) == dumped.count(b"=")
+    assert yaml.safe_load(dumped) == data
+    assert yamlrocks.loads(dumped, option=option) == data
+
+
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+def test_an_auto_styled_scalar_quotes_a_bare_equals(option):
+    """A represent callback's `=` without a style of its own is quoted too."""
+
+    def represent(value):
+        return yamlrocks.YAMLRocksScalar("=") if isinstance(value, complex) else None
+
+    dumped = yamlrocks.dumps({"k": 1j}, option=option, represent=represent)
+    assert yaml.safe_load(dumped) == {"k": "="}
+
+
+def _assign(path, value):
+    """An edit that sets ``value`` at ``path`` in a document."""
+
+    def edit(document):
+        target = document
+        for step in path[:-1]:
+            target = target[step]
+        target[path[-1]] = value
+
+    return edit
+
+
+@pytest.mark.parametrize("option", _YAML_11_OPTIONS)
+@pytest.mark.parametrize(
+    ("source", "edit", "expected"),
+    [
+        ("k: a\n", _assign(["k"], "="), 'k: "="\n'),
+        ("k: a\n", _assign(["="], 1), 'k: a\n"=": 1\n'),
+        ("k: a\n", _assign(["k"], {"=": ["="]}), 'k:\n  "=":\n  - "="\n'),
+        ("- a\n- b\n", _assign([0], "="), '- "="\n- b\n'),
+        ("- a\n", lambda document: document.append("="), '- a\n- "="\n'),
+        ("{k: a}\n", _assign(["k"], "="), '{k: "="}\n'),
+        ("{k: a}\n", _assign(["="], 1), '{k: a, "=": 1}\n'),
+        ("k: [a, b]\n", _assign(["k", 1], "="), 'k: [a, "="]\n'),
+    ],
+)
+def test_an_edit_quotes_a_bare_equals_for_pyyaml(source, edit, expected, option):
+    """A `=` assigned in a 1.1 document is quoted, so PyYAML can load it."""
+    document = yamlrocks.loads(source, option=option | yamlrocks.OPT_ROUND_TRIP)
+    edit(document)
+
+    dumped = yamlrocks.dumps(document).decode()
+    assert dumped == expected
+    assert yaml.safe_load(dumped) == document.to_dict()
+
+
+@pytest.mark.parametrize(
+    "option", [0, yamlrocks.OPT_YAML_1_1, yamlrocks.OPT_PYYAML_COMPAT]
+)
+def test_a_bare_equals_in_the_source_stays_bare(option):
+    """A document that already holds a bare `=` loads, and keeps it on an edit elsewhere."""
+    source = "k: =\nl: [=, a]\nm:\n  - =\n=: 1\n"
+    document = yamlrocks.loads(source, option=option | yamlrocks.OPT_ROUND_TRIP)
+    assert document.to_dict() == {"k": "=", "l": ["=", "a"], "m": ["="], "=": 1}
+    assert yamlrocks.dumps(document).decode() == source
+
+    document["new"] = "x"
+    assert yamlrocks.dumps(document).decode() == source + "new: x\n"
+
+
+def test_a_bare_equals_stays_bare_without_a_yaml_11_flag():
+    """The default YAML 1.2 output leaves `=` bare: 1.2 reads it as a string."""
+    assert yamlrocks.dumps({"k": "=", "=": 1}) == b"k: =\n=: 1\n"
+
+
 # -- Alias identity parity: an alias is the same object as its anchor ----------
 
 

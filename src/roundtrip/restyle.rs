@@ -426,12 +426,17 @@ pub(crate) fn keep_block_style(
 /// value, whatever style it has now (an assignment over a block scalar keeps
 /// that, see [`keep_block_style`]). A literal block for a text over more
 /// lines that `dumps` writes so, where a block scalar can stand; else plain
-/// where it reads back as the same value, else in quotes, single ones where
+/// where `dumps` writes it plain, else in quotes, single ones where
 /// the document prefers them (`double_quotes` off) and they can hold it.
 /// `None` when no style holds it.
+///
+/// `write_schema` is the schema a new value there is quoted for. An untagged
+/// string `dumps` quotes under it is quoted here too, also where a plain one
+/// reads back as the same string: PyYAML refuses a bare `=`, for one.
 pub(crate) fn auto_style(
     node: &YamlNode,
     double_quotes: bool,
+    write_schema: Schema,
     context: StyleContext<'_>,
 ) -> Option<ScalarStyle> {
     // A text over more lines is written `|` where `dumps` writes it so, as a
@@ -444,7 +449,9 @@ pub(crate) fn auto_style(
     if literal {
         candidates.push(ScalarStyle::Literal);
     }
-    candidates.push(ScalarStyle::Plain);
+    if !quoted_as_new_string(node, write_schema, context) {
+        candidates.push(ScalarStyle::Plain);
+    }
     if !double_quotes {
         candidates.push(ScalarStyle::SingleQuoted);
     }
@@ -452,6 +459,18 @@ pub(crate) fn auto_style(
     candidates
         .into_iter()
         .find(|&style| style_refusal(node, style, context).is_none())
+}
+
+/// Whether `node` is an untagged string that `dumps` quotes under `schema`. A
+/// scalar that double quotes would change, like a plain `5`, is no string.
+fn quoted_as_new_string(node: &YamlNode, schema: Schema, context: StyleContext<'_>) -> bool {
+    let YamlNodeKind::Scalar(text, _) = &node.kind else {
+        return false;
+    };
+
+    node.resolved_tag().is_none()
+        && crate::encode::needs_quoting(text, schema)
+        && style_refusal(node, ScalarStyle::DoubleQuoted, context).is_none()
 }
 
 /// What a scalar reads as: a timestamp, where the document reads plain ones,

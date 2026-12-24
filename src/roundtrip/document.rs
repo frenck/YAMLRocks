@@ -2697,7 +2697,7 @@ impl YAMLRocksNode {
     /// `"double"`, `"literal"`, `"folded"`, or `"auto"` (the style the value
     /// gets as a new value, whatever style is there now: `"literal"` for a
     /// text over more lines where a block scalar can stand, else plain where
-    /// that reads back as the same value, else quoted). `"null"` writes an empty
+    /// `dumps` writes it plain, else quoted). `"null"` writes an empty
     /// text as no text at all, the way `key: !!str` is written: only where
     /// that reads as the same value, so not for an untagged `''`, which would
     /// read as `None`. Its value stays the same, so a style that would read
@@ -2770,11 +2770,16 @@ impl YAMLRocksNode {
             Some(style) => style,
             // An empty value has no text to write in a style of its own.
             None if current.is_none() => return Ok(()),
-            None => restyle::auto_style(node, doc.double_quotes, context).ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(
-                    "no style can write this scalar so that it reads back as the same value",
-                )
-            })?,
+            None => {
+                let write_schema = doc.write_schema_at(&self.path);
+                restyle::auto_style(node, doc.double_quotes, write_schema, context).ok_or_else(
+                    || {
+                        pyo3::exceptions::PyValueError::new_err(
+                            "no style can write this scalar so that it reads back as the same value",
+                        )
+                    },
+                )?
+            }
         };
         if current == Some(style) {
             return Ok(());

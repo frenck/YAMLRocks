@@ -4174,6 +4174,41 @@ def test_auto_style_is_the_style_of_a_new_value(
     assert node.style == added.style
 
 
+@pytest.mark.parametrize(
+    "option", [0, yamlrocks.OPT_YAML_1_1, yamlrocks.OPT_PYYAML_COMPAT]
+)
+@pytest.mark.parametrize("source", ["k: x\n", "k: [x]\n"], ids=["block", "flow"])
+@pytest.mark.parametrize(
+    "text", ["=", "==", "on", "y", "?x", "-x", "1_", "5", "12:30", "a,b", "a b"]
+)
+def test_auto_style_quotes_what_a_new_value_quotes(
+    text: str, source: str, option: int
+) -> None:
+    """`node.style = "auto"` quotes a string exactly where an assignment does."""
+    fresh = yamlrocks.loads(source, option=option | yamlrocks.OPT_ROUND_TRIP)
+    styled = yamlrocks.loads(
+        source.replace("x", f'"{text}"'), option=option | yamlrocks.OPT_ROUND_TRIP
+    )
+
+    if "[" in source:
+        fresh["k"][0] = text
+        styled.node["k"][0].style = "auto"
+    else:
+        fresh["k"] = text
+        styled.node["k"].style = "auto"
+    assert yamlrocks.dumps(styled) == yamlrocks.dumps(fresh)
+
+
+@pytest.mark.parametrize("source", [b"a: 5\n", b"a: on\n", b"a: !!str 5\n"])
+def test_auto_style_keeps_a_plain_non_string_or_tagged_scalar(source: bytes) -> None:
+    """`node.style = "auto"` leaves a number, a 1.1 boolean, and a tagged text plain."""
+    doc = yamlrocks.loads(
+        source, option=yamlrocks.OPT_YAML_1_1 | yamlrocks.OPT_ROUND_TRIP
+    )
+    doc.node["a"].style = "auto"
+    assert yamlrocks.dumps(doc) == source
+
+
 def test_a_literal_block_assigned_into_an_include_lands_in_its_file(tmp_path) -> None:
     """The block is written into the included file, the root file stays as it was."""
     (tmp_path / "part.yaml").write_text("# part\nq: 1\nr: 2\n")

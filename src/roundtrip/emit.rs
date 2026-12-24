@@ -328,25 +328,26 @@ fn ends_in_line_break_of_value(roots: &[YamlNode], written: &[u8]) -> bool {
 /// Whether the last line of `written` is the `:` of the explicit key `key`,
 /// alone or with a comment behind it, and not a line of the key's own text.
 ///
-/// The text of a block scalar key can end in such a line too (`? |` above an
-/// indented `:`). Nothing in the line tells the two apart, so that one counts
-/// as text, which keeps its line break.
+/// The text of a block scalar key can hold such a line too (`? |` above an
+/// indented `:`), and a folded one breaks its lines at any blank. Nothing in
+/// the line tells the two apart. So a key with a `:` that stands by itself
+/// anywhere in its text counts as text, which keeps its line break.
 fn ends_in_value_indicator(written: &[u8], key: &YamlNode) -> bool {
-    let is_indicator = |line: &[u8]| {
-        let line = line.trim_ascii_start();
-        matches!(line, [b':'] | [b':', b' ' | b'\t', ..])
-    };
-
     let last_line = written
         .rsplit(|byte| matches!(byte, b'\n' | b'\r'))
         .next()
         .unwrap_or(written);
-    let last_line_of_key = match &key.kind {
-        YamlNodeKind::Scalar(text, _) => text.trim_end_matches('\n').rsplit('\n').next(),
-        _ => None,
+    let is_indicator = matches!(
+        last_line.trim_ascii_start(),
+        [b':'] | [b':', b' ' | b'\t', ..]
+    );
+
+    let key_can_end_in_one = match &key.kind {
+        YamlNodeKind::Scalar(text, _) => text.split_whitespace().any(|word| word == ":"),
+        _ => false,
     };
 
-    is_indicator(last_line) && !last_line_of_key.is_some_and(|line| is_indicator(line.as_bytes()))
+    is_indicator && !key_can_end_in_one
 }
 
 /// Whether a block scalar can hold `value`. One that it cannot is quoted.

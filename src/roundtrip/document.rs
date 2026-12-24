@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use super::anchors::{
     alias_bindings, alias_bindings_and_use_of, alias_paths_of, alias_resolves, alias_target_path,
@@ -437,6 +437,10 @@ impl YAMLRocksDocument {
         let own = own_style(value, &target);
 
         let mut this = write_unchanged(slf, revision)?;
+        let path = document_prefix(documents, idx);
+        if keep_directives(py, &this, &path, None, &mut new_root) {
+            return Ok(());
+        }
         let node = this.nodes.get_mut(idx).ok_or_else(index_out_of_range)?;
         if let (Some(own), YamlNodeKind::Scalar(_, old_style)) = (own, &node.kind) {
             let context = restyle::StyleContext {
@@ -2064,7 +2068,7 @@ impl YAMLRocksNode {
         // scalar, and keeps none.
         let is_key = matches!(self.path.last(), Some(PathSeg::KeyNode(_)));
         let own = own_style(value, &target);
-        let new_val = if is_key && own.is_some() {
+        let mut new_val = if is_key && own.is_some() {
             python_to_key_node(py, value, &target)?
         } else {
             python_to_node(py, value, &target)?
@@ -2072,6 +2076,9 @@ impl YAMLRocksNode {
         let own = own.filter(|_| !is_key);
 
         let mut guard = write_unchanged(root, revision)?;
+        if keep_directives(py, &guard, &self.path, None, &mut new_val) {
+            return Ok(());
+        }
         replace_node_at(&mut guard, &self.path, new_val, own)
     }
 
@@ -5073,13 +5080,16 @@ fn set_child(
             let mut guard = write_unchanged(root, revision)?;
             let doc = &mut *guard;
             let slot = settle_slot(doc, path, slot, reading, stale)?;
-
-            let (document_root, steps) =
-                split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
             let position = match &slot {
                 MappingSlot::Replace(position) => *position,
                 MappingSlot::Add(_) => usize::MAX,
             };
+            if keep_directives(py, doc, path, Some(position), &mut new_val) {
+                return Ok(());
+            }
+
+            let (document_root, steps) =
+                split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
             refuse_too_deep(document_root, steps, position, &new_val).ok_or_else(stale)??;
             let container = descend_mut(document_root, steps).ok_or_else(stale)?;
             let YamlNodeKind::Mapping(pairs) = &mut container.kind else {
@@ -5117,6 +5127,10 @@ fn set_child(
 
             let mut guard = write_unchanged(root, revision)?;
             let doc = &mut *guard;
+            if keep_directives(py, doc, path, Some(index), &mut new_val) {
+                return Ok(());
+            }
+
             let (document_root, steps) =
                 split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
             refuse_too_deep(document_root, steps, index, &new_val).ok_or_else(stale)??;
@@ -5135,6 +5149,252 @@ fn set_child(
         }
         Container::Leaf => Err(not_a_container()),
     }
+}
+
+/// Keep the `!secret` and `!env_var` directives that `new_val` only states the
+/// value of, where it is about to replace a node of `doc`: the entry at
+/// `entry` of the collection at `path`, or without one the node at `path`
+/// itself. Whether that node as a whole is such a directive, so there is
+/// nothing to replace.
+///
+/// Writing `new_val` as it is would put the value of a secret in the document
+/// in place of the directive, for an assignment that does not change it
+/// (`doc["pw"] = doc["pw"]`). In a collection, the directives are looked for
+/// under the same keys and indexes, and moved into `new_val`.
+fn keep_directives(
+    py: Python<'_>,
+    doc: &YAMLRocksDocument,
+    path: &[PathSeg],
+    entry: Option<usize>,
+    new_val: &mut YamlNode,
+) -> bool {
+    let Some(split) = split_document(&doc.nodes, path) else {
+        return false;
+    };
+    let node = match (split.node(), entry) {
+        (Some(container), Some(position)) => match &container.kind {
+            YamlNodeKind::Mapping(pairs) => pairs.get(position).map(|(_, value)| value),
+            YamlNodeKind::Sequence(items) => items.get(position),
+            _ => None,
+        },
+        (node, _) => node,
+    };
+    // Most values replace no directive, and need no comparing.
+    let Some(node) = node.filter(|node| holds_directive(node)) else {
+        return false;
+    };
+
+    let keeper = DirectiveKeeper {
+        py,
+        reading: doc.reading_at(path),
+        anchors: split.anchors(),
+    };
+    if keeper.is_restated(node, new_val) {
+        return true;
+    }
+    keeper.keep_inside(node, new_val);
+    false
+}
+
+/// Whether `node` is what a `!secret` or an `!env_var` resolved to.
+fn is_directive_value(node: &YamlNode) -> bool {
+    node.source()
+        .is_some_and(IncludeSource::is_secret_or_env_var)
+}
+
+/// Whether a `!secret` or an `!env_var` is written at `node` or inside it, in
+/// the same file: an include holds its directives in a file of its own.
+fn holds_directive(node: &YamlNode) -> bool {
+    if node.source().is_some() {
+        return is_directive_value(node);
+    }
+    // Grow the native stack on demand. See [`crate::stack`].
+    crate::stack::guard(|| match &node.kind {
+        YamlNodeKind::Mapping(pairs) => pairs.iter().any(|(_, value)| holds_directive(value)),
+        YamlNodeKind::Sequence(items) => items.iter().any(holds_directive),
+        _ => false,
+    })
+}
+
+/// Finds the directives an assigned value states the value of again, see
+/// [`keep_directives`].
+struct DirectiveKeeper<'py, 'a> {
+    py: Python<'py>,
+    /// How the document assigned into reads.
+    reading: Reading,
+    anchors: AnchorMap<'a>,
+}
+
+impl DirectiveKeeper<'_, '_> {
+    /// Put the directives inside the collection `old` in place of the values
+    /// in `new` that restate them.
+    fn keep_inside(&self, old: &YamlNode, new: &mut YamlNode) {
+        if old.source().is_some() {
+            return;
+        }
+        crate::stack::guard(|| match (&old.kind, &mut new.kind) {
+            (YamlNodeKind::Mapping(old), YamlNodeKind::Mapping(new)) => {
+                // `1`, `1.0` and `True` are one key to a `dict`, but written
+                // differently, so they are kept apart. A repeated key reads
+                // as its last entry.
+                let key_of = |key: &YamlNode| {
+                    let key = self.anchors.definition(key).unwrap_or(key);
+                    KeyIdentity::read_as(key, self.reading, KeyEquality::SameType)
+                        .map(KeyIdentity::into_owned)
+                };
+                let entries: HashMap<_, _> = old
+                    .iter()
+                    .filter_map(|(key, value)| Some((key_of(key)?, (key, value))))
+                    .collect();
+                for (new_key, new_value) in new {
+                    let entry = key_of(new_key).and_then(|key| entries.get(&key).copied());
+                    let Some((key, value)) = entry else {
+                        continue;
+                    };
+                    // The comment above a value in a mapping is on its key.
+                    // An alias has to stay behind its anchor, so it is not
+                    // copied.
+                    if self.keep(value, new_value) && !matches!(key.kind, YamlNodeKind::Alias(_)) {
+                        *new_key = key.clone();
+                    }
+                }
+            }
+            (YamlNodeKind::Sequence(old), YamlNodeKind::Sequence(new)) => {
+                for (old, new) in old.iter().zip(new) {
+                    self.keep(old, new);
+                }
+            }
+            _ => {}
+        });
+    }
+
+    /// Put `old` in place of `new` when `new` restates it, or else keep what
+    /// `new` restates inside it. Whether `old` as a whole was kept.
+    fn keep(&self, old: &YamlNode, new: &mut YamlNode) -> bool {
+        let restated = self.is_restated(old, new);
+        if restated {
+            *new = old.clone();
+        } else {
+            self.keep_inside(old, new);
+        }
+        restated
+    }
+
+    /// Whether `node` is a directive and `new_val` what it resolved to.
+    ///
+    /// Both sides are compared as they read, and exactly: `1`, `1.0`, `True`
+    /// and `"1"` are four values. A custom tag does not show in what a node
+    /// reads as, so one that `new_val` brings along has to be there already.
+    fn is_restated(&self, node: &YamlNode, new_val: &YamlNode) -> bool {
+        // The directive did not resolve to what an edit inside its value made
+        // of it. That edit is not saved on its own, so keeping the directive
+        // here would lose it.
+        if !is_directive_value(node) || node_modified(node) {
+            return false;
+        }
+
+        let mut new_tags = Vec::new();
+        collect_custom_tags(new_val, &mut new_tags);
+        if !new_tags.is_empty() {
+            let mut tags = Vec::new();
+            collect_custom_tags(node, &mut tags);
+            if tags != new_tags {
+                return false;
+            }
+        }
+
+        // A value that cannot be read is not one the caller read here before.
+        let Reading {
+            schema,
+            resolve_timestamps,
+        } = self.reading;
+        let read = |node: &YamlNode, anchors: &AnchorMap<'_>| {
+            node_to_python_with(self.py, node, schema, resolve_timestamps, anchors)
+        };
+        let resolved = read(node, &self.anchors);
+        let assigned = read(new_val, &build_anchor_map(std::slice::from_ref(new_val)));
+        match (resolved, assigned) {
+            (Ok(resolved), Ok(assigned)) => {
+                same_value(resolved.bind(self.py), assigned.bind(self.py)).unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Add the custom tags in `node`, in document order, to `tags`.
+fn collect_custom_tags<'a>(node: &'a YamlNode, tags: &mut Vec<&'a str>) {
+    tags.extend(
+        node.resolved_tag()
+            .filter(|tag| crate::decode::is_custom_tag(tag)),
+    );
+    // Grow the native stack on demand, as the other walks here do. See
+    // [`crate::stack`].
+    match &node.kind {
+        YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
+            for (key, value) in pairs {
+                collect_custom_tags(key, tags);
+                collect_custom_tags(value, tags);
+            }
+        }),
+        YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
+            for item in items {
+                collect_custom_tags(item, tags);
+            }
+        }),
+        _ => {}
+    }
+}
+
+/// Whether two values read from a document are the same: of one type, with
+/// the same content all the way down. Python's `==` alone takes `1`, `1.0`
+/// and `True` for one value. The order of a mapping's keys does not count, as
+/// it does not to a `dict`.
+fn same_value(one: &Bound<'_, PyAny>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if !one.get_type().is(other.get_type()) {
+        return Ok(false);
+    }
+
+    crate::stack::guard(|| {
+        if let (Ok(one), Ok(other)) = (one.cast::<PyDict>(), other.cast::<PyDict>()) {
+            // A key is found by `==`, so `1` finds `True`: the keys themselves
+            // are compared by how they are spelled, which tells those apart.
+            let keys = |dict: &Bound<'_, PyDict>| -> PyResult<HashSet<String>> {
+                dict.keys()
+                    .iter()
+                    .map(|key| Ok(key.repr()?.to_string()))
+                    .collect()
+            };
+            if one.len() != other.len() || keys(one)? != keys(other)? {
+                return Ok(false);
+            }
+            for (key, value) in one {
+                match other.get_item(key)? {
+                    Some(found) if same_value(&value, &found)? => {}
+                    _ => return Ok(false),
+                }
+            }
+            return Ok(true);
+        }
+        if let (Ok(one), Ok(other)) = (one.cast::<PyList>(), other.cast::<PyList>()) {
+            if one.len() != other.len() {
+                return Ok(false);
+            }
+            for (item, found) in one.iter().zip(other) {
+                if !same_value(&item, &found)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+
+        // `==` takes `0.0` for `-0.0`, two times in different zones for one,
+        // and `nan` for nothing at all, not even itself.
+        if one.is_instance_of::<PyFloat>() || one.is_instance_of::<PyDateTime>() {
+            return Ok(one.repr()?.to_string() == other.repr()?.to_string());
+        }
+        one.eq(other)
+    })
 }
 
 /// Insert `values` into the sequence at `path` of `root`, the first in front
@@ -5968,6 +6228,10 @@ fn place_in_file(value: &mut YamlNode, file_id: u32) {
     // it was built from. See [`crate::stack`].
     crate::stack::guard(|| {
         value.span.file_id = file_id;
+        // The content of a directive kept in the value is in its own file.
+        if value.source().is_some() {
+            return;
+        }
         match &mut value.kind {
             YamlNodeKind::Mapping(pairs) => {
                 for (key, entry) in pairs {

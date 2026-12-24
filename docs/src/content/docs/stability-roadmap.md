@@ -27,8 +27,10 @@ These behaviors are treated as core. Regressions here are bugs.
   corpus parse and round-trip without loss.
 - **Structured errors**: YAMLRocks errors carry machine-readable location
   details when a location is known.
-- **No silent secret write-back**: resolved `!secret` and `!env_var` values are
-  not written back into configuration files in round-trip mode.
+- **Secrets stay directives**: in round-trip mode, a `!secret` or `!env_var` is
+  written back as the directive unless you assign a different value over it.
+  A resolved value you assign somewhere else is
+  [written plain](/guides/round-trip/#secrets-and-environment-variables).
 - **Typed Python package**: the public Python API ships with type stubs.
 
 ## Stable enough for early adopters

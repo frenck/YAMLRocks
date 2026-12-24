@@ -710,6 +710,35 @@ fn upgrade_node(node: &mut YamlNode, schema: Schema, options: Schema) {
     }
 
     upgrade_value(node, schema, options);
+
+    // What a `!secret` or an `!env_var` resolved to is not written anywhere,
+    // so its new spelling is not an edit to it.
+    if node
+        .source()
+        .is_some_and(IncludeSource::is_secret_or_env_var)
+    {
+        unmark_upgraded(node);
+    }
+}
+
+/// Take the marks an upgrade left on `node` and everything in it off again.
+fn unmark_upgraded(node: &mut YamlNode) {
+    node.modified = false;
+    node.set_source_place(None);
+
+    // Recurses once per nesting level over attacker-controlled depth.
+    match &mut node.kind {
+        YamlNodeKind::Mapping(pairs) => crate::stack::guard(|| {
+            for (key, value) in pairs {
+                unmark_upgraded(key);
+                unmark_upgraded(value);
+            }
+        }),
+        YamlNodeKind::Sequence(items) => crate::stack::guard(|| {
+            items.iter_mut().for_each(unmark_upgraded);
+        }),
+        _ => {}
+    }
 }
 
 /// Upgrade `node`'s own value under `schema`, see [`upgrade_node`].

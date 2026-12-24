@@ -762,6 +762,10 @@ file stay there. A directive is a single line, so it takes a `comment_after` onl
 as the root of a document in its own file: the root file, or a file an
 `!include_dir_*` directive reads.
 
+Assigning a `!secret` or `!env_var` the `value` it already resolved to keeps the
+directive. A different value replaces it. See
+[secrets and environment variables](/guides/round-trip/#secrets-and-environment-variables).
+
 ```python
 import yamlrocks
 

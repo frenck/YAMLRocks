@@ -133,9 +133,12 @@ class YAMLRocksDocumentView:
     write through an alias, or into a value a merge key brings in, raises
     ``ValueError``: it would change the shared definition. Assigning a key a
     mapping only has through a merge key adds an override to that mapping;
-    deleting one raises ``ValueError``. Iterating a mapping view yields its
-    keys, a sequence view its items, and a negative index counts from the
-    end, as for a ``list``.
+    deleting one raises ``ValueError``. Assigning a ``!secret`` or ``!env_var``
+    the value it already resolved to keeps the directive, also under the same
+    key or index of a mapping or list assigned as a whole; a different value
+    replaces it. An edit inside the content of a ``!secret`` is not saved.
+    Iterating a mapping view yields its keys, a sequence view its items, and a
+    negative index counts from the end, as for a ``list``.
     """
 
     def __len__(self) -> int: ...

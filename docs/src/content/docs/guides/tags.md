@@ -367,6 +367,10 @@ yamlrocks.loads(
 See the [Home Assistant recipes](/recipes/home-assistant/) for a fuller example
 that wires secrets, environment variables, and includes together.
 
+With `OPT_ROUND_TRIP`, a `!secret` or `!env_var` is written back as the directive.
+What an edit does to it is in
+[secrets and environment variables](/guides/round-trip/#secrets-and-environment-variables).
+
 ### Handling a missing secret
 
 By default a `!secret` that names something no `secrets.yaml` defines is a hard

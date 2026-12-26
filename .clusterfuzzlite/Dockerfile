@@ -1,7 +1,7 @@
 # Build environment for ClusterFuzzLite. base-builder-rust provides the Rust
 # toolchain, cargo-fuzz, and the sanitizer setup that OSS-Fuzz uses. Pinned by
 # digest for a reproducible, supply-chain-safe build; Renovate keeps it current.
-FROM gcr.io/oss-fuzz-base/base-builder-rust:latest@sha256:433319ea1a6bbea6c1db1915a5d385021908cc62026d9f0efda2270ef6060de3
+FROM gcr.io/oss-fuzz-base/base-builder-rust:latest@sha256:8a0bf96cbd755ae274d9841aa27c7d2f6fa18e5362e50c9cf304e9d6bc0ca92c
 
 # The fuzz targets link the yamlrocks library, which includes the PyO3 extension
 # code. Compiling the annotated list/dict pyclasses needs CPython >= 3.12 (PyO3

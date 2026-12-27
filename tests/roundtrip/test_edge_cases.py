@@ -1334,6 +1334,111 @@ def test_an_edit_and_the_blanks_in_a_flow_collection(
     assert yamlrocks.loads(output, option=RT).to_dict() == doc.to_dict()
 
 
+@pytest.mark.parametrize(
+    "src",
+    [
+        pytest.param("{a}\n", id="one-key"),
+        pytest.param("{a, b: 1, c}\n", id="next-to-a-pair"),
+        pytest.param("{ a , b\t,c }\n", id="blanks-around-it"),
+        pytest.param("name: {{ .Name }}\n", id="template-placeholder"),
+        pytest.param("- {{ branch }}\n- { {{ a }}, b }\n", id="placeholders-in-a-list"),
+        pytest.param("{'a', \"b\", [c], {d}}\n", id="quoted-and-collection-keys"),
+        pytest.param("{&x a, !t b, !t, &y}\n", id="properties"),
+        pytest.param("a: &x 1\nb: {*x, c}\n", id="alias"),
+        pytest.param("{? a, ? b: 1}\n", id="explicit-key"),
+        pytest.param("[? a, b]\n", id="explicit-key-in-a-list"),
+        pytest.param("{a} # n\n", id="in-front-of-a-comment"),
+    ],
+)
+def test_a_rebuild_keeps_a_flow_key_without_its_colon(src: str) -> None:
+    """A flow mapping key written without a `:` is rebuilt without one."""
+    source = src.encode()
+    doc = yamlrocks.loads(source, option=RT)
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    ("src", "edit", "expected"),
+    [
+        pytest.param(
+            "{ a , b }\n",
+            lambda doc: doc.__setitem__("a", 1),
+            "{ a: 1 , b }\n",
+            id="value-set",
+        ),
+        pytest.param(
+            "{a, b}\n",
+            lambda doc: doc.__setitem__("b", None),
+            "{a, b: null}\n",
+            id="value-set-to-none",
+        ),
+        pytest.param(
+            "a: &x 1\nb: {*x}\n",
+            lambda doc: doc["b"].__setitem__(1, 2),
+            "a: &x 1\nb: {*x : 2}\n",
+            id="value-set-behind-an-alias",
+        ),
+        pytest.param(
+            "{a, b}\n",
+            lambda doc: setattr(doc.node["a"], "tag", "!t"),
+            "{a: !t , b}\n",
+            id="tag-set-on-the-value",
+        ),
+        pytest.param(
+            "{a, b}\n",
+            lambda doc: setattr(doc.node["b"], "anchor", "n"),
+            "{a, b: &n }\n",
+            id="anchor-set-on-the-value",
+        ),
+        pytest.param(
+            "{a, b, c}\n",
+            lambda doc: doc.__delitem__("b"),
+            "{a, c}\n",
+            id="key-removed",
+        ),
+        pytest.param(
+            "{a, b}\n",
+            lambda doc: doc.__setitem__("c", 1),
+            "{a, b, c: 1}\n",
+            id="pair-added",
+        ),
+        pytest.param(
+            "{a, b}\n",
+            lambda doc: setattr(doc.node["a"], "comment", "n"),
+            "{\n    a, # n\n    b\n  }\n",
+            id="comment-set",
+        ),
+        pytest.param(
+            "k: {{ name }}\n",
+            lambda doc: doc.__setitem__("other", 1),
+            "k: {{ name }}\nother: 1\n",
+            id="key-added-next-to-a-placeholder",
+        ),
+    ],
+)
+def test_an_edit_and_a_flow_key_without_its_colon(
+    src: str, edit: Callable[[Any], None], expected: str
+) -> None:
+    """Only the key that gets a value gets a `:`, on both output paths."""
+    doc = yamlrocks.loads(src.encode(), option=RT)
+
+    edit(doc)
+
+    output = reemit.emit_both_ways(doc)
+    assert output == expected.encode()
+    assert yamlrocks.loads(output, option=RT).to_dict() == doc.to_dict()
+
+
+def test_a_key_set_to_what_needs_its_colon_gets_one() -> None:
+    """A plain `-` reads as a key only with its `:` right behind it."""
+    doc = yamlrocks.loads(b"{&k a, b}\n", option=RT)
+
+    doc.anchors["k"][0].value = "-"
+
+    output = reemit.emit_from_tree(doc)
+    assert yamlrocks.loads(output) == {"-": None, "b": None}
+
+
 def test_a_key_set_to_a_lone_dash_touches_its_colon() -> None:
     """A blank in front of its `:` would make a plain `-` an indicator."""
     doc = yamlrocks.loads(b"{&k a : 1}\n", option=RT)

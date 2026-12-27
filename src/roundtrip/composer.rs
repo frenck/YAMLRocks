@@ -3352,7 +3352,17 @@ impl<'a> FlowBlankReader<'a> {
             if is_mark_alone {
                 self.at += before.len();
             }
-            self.at = self.at.max(value.end_offset);
+
+            // Left out with its `:`, a value has no place of its own: what
+            // follows the key is read as what follows the entry.
+            let key_end = self.at;
+            if is_bare_empty(value) && !self.skip_past(':') {
+                value.set_colon_left_out(true);
+                self.at = key_end;
+                return Ok(());
+            }
+
+            self.at = key_end.max(value.end_offset);
             return Ok(());
         }
 
@@ -3379,16 +3389,19 @@ impl<'a> FlowBlankReader<'a> {
     /// and the `,` behind it, and go past that. Without a `,` the reader stays
     /// at the end of `node`.
     fn record_before_comma(&mut self, node: &mut YamlNode) -> Result<(), OutOfMemory> {
-        self.at = self.at.max(node.end_offset);
+        if !node.colon_left_out() {
+            self.at = self.at.max(node.end_offset);
+        }
 
         let blanks = self.blanks();
         let end = self.at;
         self.behind_comma = self.skip_past(',');
         if !self.behind_comma {
             self.at = end;
-        } else if matches!(node.kind, YamlNodeKind::Null) {
+        } else if matches!(node.kind, YamlNodeKind::Null) && !node.colon_left_out() {
             // What parts an anchor or a tag alone from the `,` (`[!t , a]`) is
-            // written with that.
+            // written with that. A value left out with its `:` stands in for
+            // its key here (`{a , b}`).
         } else if !blanks.is_empty() && self.at == end + blanks.len() + 1 {
             node.set_blanks_before_indicator(fallible::copy_text(blanks)?.into_boxed_str());
         }
@@ -4837,7 +4850,7 @@ map 0:0@0..0:13@13 Flow | start false directives [] bom false None
   null 0:6@6..0:6@6
   null 0:9@9..0:9@9
   "c" Plain 0:11@11..0:12@12
-emits "{a: , b: , : c}\n""#,
+emits "{a, b: , : c}\n""#,
             ),
             (
                 "[a: , : b, ? c]\n",
@@ -4852,7 +4865,7 @@ seq 0:0@0..0:15@15 Flow | start false directives [] bom false None
   map 0:11@11..0:14@14 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
     "c" Plain 0:13@13..0:14@14 explicit-key
     null 0:14@14..0:14@14
-emits "[a: , {: b}, ? c: ]\n""#,
+emits "[a: , {: b}, ? c]\n""#,
             ),
             (
                 "[[a]: b, {c: d}: , [e]]\n",

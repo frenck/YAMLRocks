@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::decode::LoadWarning;
+use crate::display::shown;
 use crate::fallible::OutOfMemory;
 use crate::limits::MAX_ALIAS_NODES;
 use crate::roundtrip::anchors::{expand_aliases, AnchorIndex};
@@ -105,7 +106,10 @@ impl IncludeResolver {
             return Ok(YamlNode::new(YamlNodeKind::Null, node.span));
         }
 
-        let message = format!("secret '{name}' is not defined in any secrets.yaml");
+        let message = format!(
+            "secret '{}' is not defined in any secrets.yaml",
+            shown(&name)
+        );
         Err(self.error_at(IncludeErrorKind::SecretNotFound, message, node.span, stack))
     }
 

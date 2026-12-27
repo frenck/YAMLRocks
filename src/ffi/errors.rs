@@ -12,6 +12,7 @@ use pyo3::types::PyList;
 use pyo3::PyErrArguments;
 
 use crate::decode::{DecodeError, DecodeErrorKind, LoadWarning};
+use crate::display::shown_path;
 use crate::fallible::OutOfMemory;
 use crate::include::{IncludeError, IncludeErrorKind, ROOT_FILE_ID};
 use crate::scanner::{invalid_utf8_error, ScanError, ScanErrorKind, Span};
@@ -230,7 +231,12 @@ pub fn duplicate_key_error(py: Python<'_>, e: &ScanError, files: &[PathBuf]) -> 
 /// A JSON Schema validation failure. `schema_path` is the JSON-path of the node.
 /// `files` are the load's, see [`locate`].
 pub fn schema_error(py: Python<'_>, e: &SchemaError, files: &[PathBuf]) -> PyErr {
-    let message = format!("schema validation failed: {} at {}", e.message, e.path);
+    // `schema_path` keeps the path as it is, for a program to use.
+    let message = format!(
+        "schema validation failed: {} at {}",
+        e.message,
+        shown_path(&e.path)
+    );
     let err = YAMLRocksSchemaError::new_err(message);
     let _ = err.value(py).setattr("schema_path", &e.path);
     locate(py, err, e.span, files)

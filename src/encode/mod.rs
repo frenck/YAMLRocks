@@ -19,6 +19,7 @@ pub mod json;
 use smallvec::SmallVec;
 
 use crate::decode::Value;
+use crate::display::shown;
 use crate::fallible::{OutOfMemory, Output};
 use crate::resolver::{ScalarKind, Schema};
 use crate::scanner::{first_non_printable, ScalarStyle};
@@ -1079,19 +1080,21 @@ fn resolves_to_number(value: &str, schema: Schema) -> bool {
 /// differential fuzz targets use it to skip values the fast emitter never
 /// promised to round-trip.
 pub(crate) fn emittable_tag(tag: &str) -> Result<(), String> {
+    let invalid = |reason: &str| format!("invalid tag \"{}\": {reason}", shown(tag));
+
     if tag.is_empty() || !tag.starts_with('!') {
-        return Err(format!("invalid tag {tag:?}: a tag must start with '!'"));
+        return Err(invalid("a tag must start with '!'"));
     }
     if let Some(bad) = first_non_printable(tag) {
-        return Err(format!(
-            "invalid tag {tag:?}: a tag cannot contain the non-printable character U+{:04X}",
+        return Err(invalid(&format!(
+            "a tag cannot contain the non-printable character U+{:04X}",
             bad as u32
-        ));
+        )));
     }
     if let Some(bad) = tag.chars().find(|c| c.is_whitespace()) {
-        return Err(format!(
-            "invalid tag {tag:?}: a tag cannot contain whitespace (found {bad:?})"
-        ));
+        return Err(invalid(&format!(
+            "a tag cannot contain whitespace (found {bad:?})"
+        )));
     }
     if let Some(verbatim) = tag.strip_prefix("!<") {
         // A verbatim tag is `!<` + non-empty URI + `>`; the scanner rejects an
@@ -1101,9 +1104,9 @@ pub(crate) fn emittable_tag(tag: &str) -> Result<(), String> {
         // reloads as the tag `!<tag:a>` on a value that starts with `b>`.
         let uri = verbatim.strip_suffix('>').unwrap_or_default();
         if uri.is_empty() || uri.contains('>') {
-            return Err(format!(
-                "invalid tag {tag:?}: a verbatim tag must be '!<...>' with non-empty content \
-                 and no interior '>'"
+            return Err(invalid(
+                "a verbatim tag must be '!<...>' with non-empty content \
+                 and no interior '>'",
             ));
         }
     } else {
@@ -1115,16 +1118,16 @@ pub(crate) fn emittable_tag(tag: &str) -> Result<(), String> {
         // as `%21` per the spec).
         let suffix_start = if tag.starts_with("!!") { 2 } else { 1 };
         if tag[suffix_start..].contains('!') {
-            return Err(format!(
-                "invalid tag {tag:?}: a named tag handle (!name!suffix) needs a %TAG directive, \
+            return Err(invalid(
+                "a named tag handle (!name!suffix) needs a %TAG directive, \
                  which dumps does not emit; use a primary (!suffix), secondary (!!suffix), or \
-                 verbatim (!<uri>) tag"
+                 verbatim (!<uri>) tag",
             ));
         }
         if let Some(bad) = tag.chars().find(|c| matches!(c, ',' | ']' | '}')) {
-            return Err(format!(
-                "invalid tag {tag:?}: a shorthand tag cannot contain a flow indicator (found {bad:?})"
-            ));
+            return Err(invalid(&format!(
+                "a shorthand tag cannot contain a flow indicator (found {bad:?})"
+            )));
         }
     }
     Ok(())

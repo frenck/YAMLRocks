@@ -1,4 +1,5 @@
 mod decode;
+mod display;
 mod emit_util;
 mod encode;
 mod fallible;

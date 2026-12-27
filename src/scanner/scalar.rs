@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use super::char_traits::{is_blank_byte, is_flow_indicator, is_whitespace_or_break};
 use super::reader::Reader;
 use super::ScanError;
+use crate::display::shown;
 use crate::fallible::{self, OutOfMemory};
 
 /// Whether the reader sits at the start of a line that is a `---` or `...`
@@ -374,7 +375,10 @@ pub fn scan_double_quoted<'input>(
                     }
                     other => {
                         return Err(ScanError::new(
-                            format!("unknown escape character: '\\{other}'"),
+                            format!(
+                                "unknown escape character: '\\{}'",
+                                shown(&other.to_string())
+                            ),
                             reader.span(),
                         ));
                     }
@@ -428,7 +432,10 @@ fn scan_unicode_escape(
             'A'..='F' => ch as u32 - 'A' as u32 + 10,
             _ => {
                 return Err(ScanError::new(
-                    format!("invalid hex digit in unicode escape: '{ch}'"),
+                    format!(
+                        "invalid hex digit in unicode escape: '{}'",
+                        shown(&ch.to_string())
+                    ),
                     reader.span(),
                 ))
             }

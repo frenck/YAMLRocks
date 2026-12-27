@@ -12,6 +12,7 @@
 //! them, see [`super::Parser`]. Where a directive may stand (at the start of
 //! the stream or after `...`) is the scanner's rule.
 
+use crate::display::shown;
 use crate::limits::MAX_DEPTH;
 use crate::scanner::{ScanError, Span};
 
@@ -58,7 +59,7 @@ pub(crate) fn check_tag_handle(
 ) -> Result<(), ScanError> {
     match named_tag_handle(tag) {
         Some(handle) if !handles.contains_key(handle) => Err(ScanError::new(
-            format!("undefined tag handle: {handle}"),
+            format!("undefined tag handle: {}", shown(handle)),
             span,
         )),
         _ => Ok(()),

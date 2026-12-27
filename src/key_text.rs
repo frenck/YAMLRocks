@@ -14,7 +14,8 @@
 //! (`,[]{}`), or is quoted by `dumps` anyway (it looks like a number, a bool,
 //! or null under the document's schema, or holds `: `, ` #`, a control
 //! character, or edge whitespace). A bare string key is never quoted: that is
-//! the long-standing message, and nothing around it can make it ambiguous.
+//! the long-standing message, and nothing around it can make it ambiguous. What
+//! is not safe to show in it is escaped (see [`crate::display`]).
 //!
 //! A key can be huge (a long string, or a collection nested as deep as the
 //! depth cap allows), and a message only needs enough of it to find it again.
@@ -27,6 +28,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::decode::{is_custom_tag, Value};
+use crate::display::{push_shown, MAX_CHARS};
 use crate::emit_util::{canonical_float, double_quoted_body};
 use crate::encode::{has_flow_indicator, needs_quoting};
 use crate::resolver::timestamp::Timestamp;
@@ -35,9 +37,6 @@ use crate::roundtrip::anchors::AnchorIndex;
 use crate::roundtrip::read::plain_timestamp;
 use crate::roundtrip::{YamlNode, YamlNodeKind};
 use crate::scanner::ScalarStyle;
-
-/// How many characters of a key a message shows before it cuts it off.
-pub(crate) const MAX_CHARS: usize = 100;
 
 /// A decoded mapping key as message text, its strings quoted the way they
 /// read back under `schema`.
@@ -221,24 +220,18 @@ impl KeyText {
         }
     }
 
-    /// Append `piece`, or as much of it as still fits.
+    /// Append `piece`, or as much of it as still fits, with what is not safe to
+    /// show escaped (see [`crate::display`]).
     fn push(&mut self, piece: &str) {
         if self.full {
             return;
         }
 
-        // Look at most one character past the room left: enough to know
-        // whether the piece fits, without scanning a huge one to its end.
-        let room = MAX_CHARS - self.chars;
-        match piece.char_indices().nth(room) {
-            Some((cut, _)) => {
-                self.text.push_str(&piece[..cut]);
+        match push_shown(&mut self.text, piece, MAX_CHARS - self.chars) {
+            Some(room) => self.chars = MAX_CHARS - room,
+            None => {
                 self.chars = MAX_CHARS;
                 self.full = true;
-            }
-            None => {
-                self.text.push_str(piece);
-                self.chars += piece.chars().count();
             }
         }
     }

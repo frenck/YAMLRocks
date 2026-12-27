@@ -152,6 +152,19 @@ or the `__hash__` of a custom key, still runs at any depth.
 CPython 3.14.0 itself can still abort in rare corners on a thread with a small
 stack, inside its own C code. Python 3.14.1 and newer do not.
 
+## Safe error messages
+
+An error or a warning often names something from the document: a key, an anchor,
+a file to include. A quoted scalar can hold any character through an escape
+(`"\e[31m"`), so shown as it is, such a name could control your terminal or fake a
+line in your log. Messages escape control characters, line breaks, and the
+characters that change text direction, and cut a long name off with `...`, after
+100 characters for a name and 1,000 for a path.
+
+This covers the text YAMLRocks writes: `str()` of an error, and what it logs. The
+attributes `file`, `include_stack`, and `schema_path`, and the names your callbacks get,
+hold the text as it is in the input. Escape those yourself before you print them.
+
 ## Includes and secrets
 
 `!include`, `!secret`, and `!env_var` read the filesystem and environment, so

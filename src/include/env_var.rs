@@ -6,6 +6,7 @@
 //! as Home Assistant and ESPHome, not specific to any one of them; the behavior
 //! matches home-assistant-libs/annotatedyaml, the de facto reference.
 
+use crate::display::shown;
 use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
 use crate::scanner::ScalarStyle;
 
@@ -43,7 +44,7 @@ impl IncludeResolver {
                     return Ok(YamlNode::new(YamlNodeKind::Null, node.span));
                 }
                 Err(_) => {
-                    let message = format!("environment variable {name} is not defined");
+                    let message = format!("environment variable {} is not defined", shown(name));
                     return Err(self.error_at(
                         IncludeErrorKind::EnvVarUndefined,
                         message,

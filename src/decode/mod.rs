@@ -19,6 +19,7 @@ pub(crate) mod merge;
 
 pub(crate) use decoder::decode_collecting;
 
+use crate::display::{shown, shown_path};
 use crate::fallible::{self, OutOfMemory};
 use crate::resolver::{ScalarKind, Schema};
 use crate::scanner::{ScalarStyle, ScanError, ScanErrorKind, Span};
@@ -83,7 +84,10 @@ impl LoadWarning {
     /// The scalar `text` is of type `t11` in YAML 1.1 and `t12` in 1.2.
     pub fn yaml_11(text: &str, t11: &str, t12: &str, span: Span) -> Self {
         Self {
-            subject: format!("YAML 1.1 syntax '{text}' resolves as {t11} in 1.1 but {t12} in 1.2"),
+            subject: format!(
+                "YAML 1.1 syntax '{}' resolves as {t11} in 1.1 but {t12} in 1.2",
+                shown(text)
+            ),
             span,
             outcome: "",
         }
@@ -105,7 +109,7 @@ impl LoadWarning {
     /// location reads as it does in an exception (`YAMLRocksError.__str__`).
     pub fn text(&self, file: Option<&Path>) -> String {
         let place = match file {
-            Some(file) => format!("in \"{}\",", file.display()),
+            Some(file) => format!("in \"{}\",", shown_path(file)),
             None => "at".to_owned(),
         };
         format!(
@@ -642,7 +646,7 @@ pub(crate) fn complex_key(collection: &str, span: Span) -> DecodeError {
 fn unknown_alias(name: &str, span: Span) -> DecodeError {
     DecodeError {
         kind: DecodeErrorKind::Parse,
-        message: format!("unknown alias: *{name}"),
+        message: format!("unknown alias: *{}", shown(name)),
         span,
     }
 }

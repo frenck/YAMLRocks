@@ -13,6 +13,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString};
 
 use crate::decode;
+use crate::display::{shown, shown_path};
 use crate::encode::{self, json::JsonError};
 use crate::fallible::{self, OutOfMemory};
 use crate::include::{IncludeResolver, SecretEdits, WriteBackError, ROOT_FILE_ID};
@@ -95,10 +96,10 @@ fn dispatch_missing(
         }
         if policy.warn {
             let place = match &file {
-                Some(file) => format!("{file}:{line}"),
+                Some(file) => format!("{}:{line}", shown_path(file.as_ref())),
                 None => format!("line {line}"),
             };
-            errors::log_warning(py, &format!("{} at {place}", undefined(&miss.name)));
+            errors::log_warning(py, &format!("{} at {place}", undefined(&shown(&miss.name))));
         }
     }
     Ok(())
@@ -867,7 +868,7 @@ pub fn dump_includes(
     let (mut changes, secrets) = get_include_changes(py, &doc, &doc.file_sources)?;
     changes.retain(|path, content| !doc.is_written_secrets(path, content));
     let cannot_write = |path: &Path, error: &std::io::Error| {
-        PyValueError::new_err(format!("cannot write {}: {error}", path.display()))
+        PyValueError::new_err(format!("cannot write {}: {error}", shown_path(path)))
     };
 
     // Every file is checked before the first write, so one that would land

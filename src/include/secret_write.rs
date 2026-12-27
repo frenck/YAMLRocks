@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::display::{shown, shown_path};
 use crate::encode::NullStyle;
 use crate::fallible::OutOfMemory;
 use crate::roundtrip::anchors::{alias_bindings, first_rebound_alias};
@@ -106,9 +107,10 @@ pub fn secret_edits(
             return Err(refusal(
                 path,
                 format!(
-                    "the secret '{name}' in '{}' is written with an alias or a merge key; \
+                    "the secret '{}' in '{}' is written with an alias or a merge key; \
                      write-back cannot tell which part of the file an edit to it belongs to",
-                    path.display()
+                    shown(&name),
+                    shown_path(path)
                 ),
             ));
         }
@@ -133,9 +135,10 @@ pub fn secret_edits(
                 return Err(refusal(
                     path,
                     format!(
-                        "the secret '{name}' in '{}' is used more than once with conflicting \
+                        "the secret '{}' in '{}' is used more than once with conflicting \
                          edits; write-back cannot store two different versions of one secret",
-                        path.display()
+                        shown(&name),
+                        shown_path(path)
                     ),
                 ));
             }
@@ -210,7 +213,7 @@ impl SecretEdits {
                     format!(
                         "'{}' changed since it was loaded, or can no longer be read; \
                          load the document again to edit its secrets",
-                        path.display()
+                        shown_path(path)
                     ),
                 ));
             }
@@ -263,7 +266,7 @@ impl EditedSecrets {
                 path,
                 format!(
                     "'{}' would no longer load with the edits to its secrets: {}",
-                    path.display(),
+                    shown_path(path),
                     error.message
                 ),
             )
@@ -383,9 +386,11 @@ fn replace_secret(
         return Err(refusal(
             path,
             format!(
-                "the alias '*{alias}' inside the secret '{name}' in '{}' refers to an anchor \
+                "the alias '*{}' inside the secret '{}' in '{}' refers to an anchor \
                  outside that secret; write-back cannot store it",
-                path.display()
+                shown(alias),
+                shown(&name),
+                shown_path(path)
             ),
         ));
     }
@@ -395,9 +400,11 @@ fn replace_secret(
         refusal(
             path,
             format!(
-                "the edit to the secret '{name}' in '{}' changes what the alias '*{alias}' on \
+                "the edit to the secret '{}' in '{}' changes what the alias '*{}' on \
                  line {} refers to; write-back cannot store it",
-                path.display(),
+                shown(&name),
+                shown_path(path),
+                shown(alias),
                 line + 1
             ),
         )

@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 
 use crate::decode::LoadWarning;
+use crate::display::{shown, shown_path};
 use crate::fallible::{self, OutOfMemory};
 use crate::limits::{MAX_INCLUDE_DEPTH, MAX_INCLUDE_DIR_ENTRIES, MAX_INCLUDE_EXPANSIONS};
 use crate::parser::ParseOptions;
@@ -482,7 +483,10 @@ impl IncludeResolver {
         let ReachedDirective { tag, at } = in_key;
         let message = match &at.kind {
             YamlNodeKind::Alias(name) => {
-                format!("the alias *{name} stands for {tag}, which cannot be used in a mapping key")
+                format!(
+                    "the alias *{} stands for {tag}, which cannot be used in a mapping key",
+                    shown(name)
+                )
             }
             _ => format!("{tag} cannot be used in a mapping key"),
         };
@@ -557,7 +561,7 @@ impl IncludeResolver {
         if stack.iter().any(|inclusion| inclusion.path == include_path) {
             return Err(self.error_about(
                 IncludeErrorKind::Circular,
-                format!("circular include detected: '{filename}'"),
+                format!("circular include detected: '{}'", shown_path(&filename)),
                 &include_path,
                 node.span,
                 stack,
@@ -827,7 +831,7 @@ impl IncludeResolver {
             // One more than is left, so that going over shows.
             let entries_left = MAX_INCLUDE_DIR_ENTRIES - self.listed_entries;
             let entries = read(&current, entries_left + 1).map_err(|e| {
-                let message = format!("cannot read directory '{}': {e}", current.display());
+                let message = format!("cannot read directory '{}': {e}", shown_path(&current));
                 self.error_about(IncludeErrorKind::NotFound, message, &current, span, stack)
             })?;
             if entries.len() > entries_left {
@@ -836,7 +840,7 @@ impl IncludeResolver {
                     format!(
                         "directory includes listed more than the maximum of \
                          {MAX_INCLUDE_DIR_ENTRIES} directory entries, at '{}'",
-                        current.display()
+                        shown_path(&current)
                     ),
                     &current,
                     span,
@@ -938,7 +942,7 @@ impl IncludeResolver {
             format!(
                 "include expansion exceeded the maximum of {MAX_INCLUDE_EXPANSIONS} \
                  files and directories, at '{}' (symlinked directories that lead to each other?)",
-                directory.display()
+                shown_path(directory)
             ),
             directory,
             span,
@@ -1117,7 +1121,10 @@ impl IncludeResolver {
                 if is_symlink {
                     return Err(self.error_about(
                         IncludeErrorKind::NotFound,
-                        format!("cannot read included file '{filename}': not found"),
+                        format!(
+                            "cannot read included file '{}': not found",
+                            shown_path(filename)
+                        ),
                         &lexical,
                         span,
                         stack,
@@ -1134,7 +1141,10 @@ impl IncludeResolver {
     /// The error for the target `filename` of the directive at `span`, which
     /// resolves outside the base directory.
     fn outside_error(&self, filename: &str, span: Span, stack: &[Inclusion]) -> IncludeError {
-        let message = format!("'{filename}' resolves outside the configured include directory");
+        let message = format!(
+            "'{}' resolves outside the configured include directory",
+            shown_path(filename)
+        );
         self.error_at(IncludeErrorKind::Confinement, message, span, stack)
     }
 
@@ -1252,7 +1262,7 @@ impl IncludeResolver {
                 format!(
                     "include expansion exceeded the maximum of {MAX_INCLUDE_EXPANSIONS} files, \
                      at '{}' (a fan-out of nested includes)",
-                    path.display()
+                    shown_path(path)
                 ),
                 path,
                 span,
@@ -1267,7 +1277,8 @@ impl IncludeResolver {
             .map_err(|error| match error {
                 ReadError::Outside => self.outside_error(display, span, stack),
                 ReadError::Io(e) => {
-                    let message = format!("cannot read included file '{display}': {e}");
+                    let message =
+                        format!("cannot read included file '{}': {e}", shown_path(display));
                     self.error_about(IncludeErrorKind::NotFound, message, path, span, stack)
                 }
                 ReadError::NotUtf8(e) => {
@@ -1399,7 +1410,7 @@ fn outside_the_base(target: &Path) -> IncludeError {
         message: format!(
             "'{}' now resolves outside the configured include directory; \
              refusing to write it back",
-            target.display()
+            shown_path(target)
         ),
         path: Some(target.to_path_buf()),
         include_stack: Vec::new(),
@@ -1713,7 +1724,7 @@ fn conflicting_edits(path: &Path) -> IncludeError {
         message: format!(
             "'{}' is included more than once with conflicting edits; \
              write-back cannot store two different versions of one file",
-            path.display()
+            shown_path(path)
         ),
         path: Some(path.to_path_buf()),
         include_stack: Vec::new(),
@@ -1757,7 +1768,7 @@ fn unstorable_edit(edit: &UnstorableEdit) -> IncludeError {
         kind: IncludeErrorKind::Invalid,
         message: format!(
             "the directory '{}' ({}) {what}; write-back {consequence}",
-            edit.path.display(),
+            shown_path(&edit.path),
             edit.form.directive(),
         ),
         path: Some(edit.path.clone()),

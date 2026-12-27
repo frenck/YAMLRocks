@@ -31,6 +31,7 @@ use std::rc::Rc;
 
 use crate::decode::key_signature::{KeySignature, SeenKeys};
 use crate::decode::{DecodeError, HandledTags, Value};
+use crate::display::shown;
 use crate::fallible::{self, OutOfMemory};
 use crate::key_text::Reading;
 use crate::limits::{MAX_REF_DEPTH, MAX_REF_FOLLOWS};
@@ -1037,7 +1038,7 @@ fn check_object<'d>(
                 Some(Value::Bool(false)) => errors.push(err(
                     val,
                     &child_path,
-                    &format!("additional property '{key_name}' is not allowed"),
+                    &format!("additional property '{}' is not allowed", shown(&key_name)),
                 )),
                 Some(sub @ Value::Mapping(_)) => {
                     validate_node(val, sub, &child_path, ctx.child(), errors)

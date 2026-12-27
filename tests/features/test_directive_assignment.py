@@ -579,6 +579,36 @@ def test_aliases_of_one_nan_are_one_key(load, entries, expected):
     assert doc.to_yaml() == b"n: &n .nan\nmap:\n" + expected
 
 
+@pytest.mark.parametrize(
+    ("entries", "expected"),
+    [
+        (
+            b"<<: *base, .nan: !secret password",
+            b"  .nan: 1\n  .nan: 2\n  .nan: !secret password\n",
+        ),
+        (
+            b".nan: !secret password, <<: *base",
+            b"  .nan: !secret password\n  .nan: 1\n  .nan: 2\n",
+        ),
+        (
+            b"<<: *base, *n : !secret password, .nan: !secret ports",
+            b"  .nan: !secret password\n  .nan: 2\n  .nan: !secret ports\n",
+        ),
+        (
+            b"<<: *base, .nan: {pw: !secret password, x: 1}",
+            b"  .nan: 1\n  .nan: 2\n  .nan:\n    pw: !secret password\n    x: 1\n",
+        ),
+    ],
+    ids=["merge-first", "merge-last", "merged-key-overridden", "directive-inside"],
+)
+def test_nan_keys_a_merge_brings_in_shift_no_directive(load, entries, expected):
+    """The ``nan`` keys of a merge are in the ``dict`` too, and are counted."""
+    head = b"n: &n .nan\nbase: &base {*n : 1, .nan: 2}\n"
+    doc = load(head + b"map: {" + entries + b"}\n")
+    doc["map"] = doc["map"].to_dict()
+    assert doc.to_yaml() == head + b"map:\n" + expected
+
+
 def test_another_value_under_one_of_two_nan_keys(load):
     """Only the ``nan`` key with a new value loses its directive."""
     doc = load(b"map:\n  .nan: !secret password\n  .NaN: !secret integer\n")

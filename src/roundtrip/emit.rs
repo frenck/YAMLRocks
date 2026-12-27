@@ -1111,12 +1111,18 @@ impl RoundTripEmitter {
             self.buf.push(b'\n');
         }
         if node.explicit_start {
-            self.buf.extend_from_slice(b"---\n");
+            self.buf.extend_from_slice(b"---");
+            // A value an include directive resolved to has those of its file.
+            if node.source().is_none() {
+                let blanks = node.blanks_behind_start_marker();
+                self.buf.extend_from_slice(blanks.as_bytes());
+            }
+            self.buf.push(b'\n');
         }
         self.emit_head(written_comments(node), 0);
         if let Some(source) = node.source() {
             self.emit_directive(node, source);
-            self.emit_inline_comment(written_comments(node));
+            self.emit_behind_value(written_comments(node));
             self.buf.push(b'\n');
             self.emit_foot(written_comments(node), 0);
             return StreamEnd::OpenDocument;
@@ -1152,6 +1158,10 @@ impl RoundTripEmitter {
             // renders in its null style via the inline arm below.
             YamlNodeKind::Null if is_property_only_null(node) => {
                 self.emit_properties(node);
+                if node.comments().inline.is_none() {
+                    let blanks = node.blanks_behind_properties();
+                    self.buf.extend_from_slice(blanks.as_bytes());
+                }
                 self.emit_inline_comment(node.comments());
                 self.buf.push(b'\n');
             }
@@ -1162,7 +1172,7 @@ impl RoundTripEmitter {
                 // A root block scalar's body sits one step in, matching the fast
                 // encoder's `emit_literal_block(s, step())`.
                 self.emit_inline_content(node, self.step());
-                self.emit_inline_comment(node.comments());
+                self.emit_behind_value(node.comments());
                 self.end_line();
 
                 if self.foot_joins_root_block_scalar(node, content_start) {
@@ -1272,8 +1282,17 @@ impl RoundTripEmitter {
     }
 
     /// End the line of the `key:` or `-` that introduces `node`, which goes
-    /// on below it, with the blank lines the author left there.
+    /// on below it, with the blanks behind it and the blank lines the author
+    /// left there. A comment written on the line has its own blanks.
     fn end_introducer_line(&mut self, node: &YamlNode) {
+        let comment_on_line =
+            self.inline_comment_written == Some(written_comments(node).identity());
+        let replaced_by_properties =
+            matches!(node.kind, YamlNodeKind::Null) && node.gained_properties();
+        if !comment_on_line && !replaced_by_properties {
+            let blanks = node.blanks_behind_introducer();
+            self.buf.extend_from_slice(blanks.as_bytes());
+        }
         self.buf.push(b'\n');
         self.emit_blank_lines(node.blank_below_introducer());
     }
@@ -1388,7 +1407,7 @@ impl RoundTripEmitter {
         }
         self.continuation_floor = indent + 1;
         self.emit_inline_content(val, child);
-        self.emit_inline_comment(val.comments());
+        self.emit_behind_value(val.comments());
         self.end_line();
     }
 
@@ -1479,6 +1498,7 @@ impl RoundTripEmitter {
                 self.emit_anchor_tag(key);
                 self.continuation_floor = indent + 1;
                 self.emit_key(key, indent + self.step());
+                self.emit_blanks_behind_value(key.comments());
                 self.end_line();
             }
         }
@@ -1614,7 +1634,7 @@ impl RoundTripEmitter {
                 // A block-scalar value's body sits one step past the key, matching
                 // the fast encoder (`emit_literal_block(s, indent + step())`).
                 self.emit_inline_content(val, indent + self.step());
-                self.emit_inline_comment(val.comments());
+                self.emit_behind_value(val.comments());
                 // Block scalars already end with their own newline(s).
                 self.end_line();
             }
@@ -1659,13 +1679,15 @@ impl RoundTripEmitter {
             }
             self.write_indent(indent);
             self.emit_directive(node, source);
-            if !comment_on_introducer {
-                self.emit_inline_comment(comments);
+            if comment_on_introducer {
+                self.emit_blanks_behind_value(comments);
+            } else {
+                self.emit_behind_value(comments);
             }
         } else {
             self.buf.push(b' ');
             self.emit_directive(node, source);
-            self.emit_inline_comment(comments);
+            self.emit_behind_value(comments);
         }
         self.buf.push(b'\n');
     }
@@ -1699,8 +1721,10 @@ impl RoundTripEmitter {
             self.emit_anchor_tag(val);
         }
         self.emit_inline_content(val, indent);
-        if !comment_on_introducer {
-            self.emit_inline_comment(val.comments());
+        if comment_on_introducer {
+            self.emit_blanks_behind_value(val.comments());
+        } else {
+            self.emit_behind_value(val.comments());
         }
         self.end_line();
     }
@@ -1722,8 +1746,8 @@ impl RoundTripEmitter {
             }
         }
         // An empty value has no header left to write these behind.
-        for (comment, _) in node.comments().head_behind_header() {
-            self.emit_comment_line(comment, indent);
+        for comment in node.comments().head_behind_header() {
+            self.emit_comment_line(&comment.text, &comment.line_end_blanks, indent);
         }
         self.emit_properties_below_introducer(node, indent);
 
@@ -1883,13 +1907,15 @@ impl RoundTripEmitter {
                 } else if item.comments().inline.is_some()
                     || item.comments().opens_below_introducer()
                     || item.blank_below_introducer() > 0
+                    || (item.serial() == 0 && !item.blanks_behind_introducer().is_empty())
                 {
                     // A comment closing the dash line (`- # note`) keeps the
                     // first key off it, so the mapping opens on the next line at
                     // the item indent instead of sharing the dash. The placement
                     // flag holds this open after the comment itself is cleared,
                     // so the head comments below the dash keep their home. Blank
-                    // lines below a bare dash hold it open as well.
+                    // lines below a bare dash hold it open as well, and for a
+                    // mapping that was loaded there, blanks behind the dash.
                     self.emit_inline_comment(item.comments());
                     self.end_introducer_line(item);
                     self.emit_head_below_dash(item, child);
@@ -1957,7 +1983,7 @@ impl RoundTripEmitter {
                 self.emit_anchor_tag(item);
                 self.continuation_floor = indent + 1;
                 self.emit_inline_content(item, child);
-                self.emit_inline_comment(item.comments());
+                self.emit_behind_value(item.comments());
                 self.end_line();
             }
         }
@@ -2543,7 +2569,7 @@ impl RoundTripEmitter {
         for comment in above {
             self.emit_head_comment(comment, indent);
         }
-        self.emit_comment_line(inline, indent);
+        self.emit_comment_line(inline, comments.blanks_behind_inline, indent);
         for comment in below {
             self.emit_head_comment(comment, indent);
         }
@@ -2590,7 +2616,7 @@ impl RoundTripEmitter {
     /// bracket, each on its own line at the entries' `indent`.
     fn emit_closing_comments(&mut self, foot: &[FootComment], indent: usize) {
         for comment in foot.iter().filter(|comment| comment.in_brackets) {
-            self.emit_comment_line(&comment.text, indent);
+            self.emit_comment_line(&comment.text, &comment.line_end_blanks, indent);
         }
     }
 
@@ -2613,7 +2639,7 @@ impl RoundTripEmitter {
     fn emit_foot(&mut self, comments: CommentsView<'_>, indent: usize) {
         for comment in comments.foot.iter().filter(|comment| !comment.in_brackets) {
             self.emit_blank_before(comment.blank_before);
-            self.emit_comment_line(&comment.text, indent);
+            self.emit_comment_line(&comment.text, &comment.line_end_blanks, indent);
         }
     }
 
@@ -2622,20 +2648,27 @@ impl RoundTripEmitter {
     /// never read as the end of a block scalar (compare
     /// [`emit_blank_before`](Self::emit_blank_before)).
     fn emit_head_comment(&mut self, comment: &HeadComment, indent: usize) {
-        self.emit_comment_line(&comment.text, indent);
+        self.emit_comment_line(&comment.text, &comment.line_end_blanks, indent);
         if self.flow_depth == 0 {
             self.emit_blank_lines(comment.blank_after);
         }
     }
 
-    fn emit_comment_line(&mut self, comment: &str, indent: usize) {
+    /// Write a comment on a line of its own, `blanks` at the end of it.
+    fn emit_comment_line(&mut self, comment: &str, blanks: &str, indent: usize) {
         self.write_indent(indent);
+        self.push_comment(comment, blanks);
+        self.buf.push(b'\n');
+    }
+
+    /// Write `# comment`, or a lone `#`, and the `blanks` behind it.
+    fn push_comment(&mut self, comment: &str, blanks: &str) {
         self.buf.push(b'#');
         if !comment.is_empty() {
             self.buf.push(b' ');
             self.buf.extend_from_slice(comment.as_bytes());
         }
-        self.buf.push(b'\n');
+        self.buf.extend_from_slice(blanks.as_bytes());
     }
 
     /// Write the comment `node` had behind its block scalar header while its
@@ -2646,8 +2679,12 @@ impl RoundTripEmitter {
             return;
         }
 
-        for (comment, spaces) in node.comments().head_behind_header() {
-            self.push_inline_comment(comment, spaces);
+        for comment in node.comments().head_behind_header() {
+            self.push_inline_comment(
+                &comment.text,
+                &comment.line_end_blanks,
+                comment.header_spaces,
+            );
             self.header_comments_settled = Some(this);
         }
     }
@@ -2662,21 +2699,41 @@ impl RoundTripEmitter {
             return;
         }
 
-        self.push_inline_comment(comment, comments.inline_spaces);
+        self.push_inline_comment(
+            comment,
+            comments.blanks_behind_inline,
+            comments.inline_spaces,
+        );
         self.inline_comment_written = Some(this);
+    }
+
+    /// Finish the line of a value: with its inline comment, or without one,
+    /// the blanks behind the value.
+    fn emit_behind_value(&mut self, comments: CommentsView<'_>) {
+        if comments.inline.is_some() {
+            self.emit_inline_comment(comments);
+        } else {
+            self.emit_blanks_behind_value(comments);
+        }
+    }
+
+    /// Write the blanks behind a value at the end of its line. A scalar that
+    /// became a block scalar has ended its last line already, and blanks below
+    /// it could be read as its text.
+    fn emit_blanks_behind_value(&mut self, comments: CommentsView<'_>) {
+        if !self.at_line_start() {
+            self.buf
+                .extend_from_slice(comments.blanks_behind_value.as_bytes());
+        }
     }
 
     /// Write ` # comment`, restoring the original padding before the `#`
     /// (alignment) or a single space for a synthetic comment (`spaces` 0).
-    fn push_inline_comment(&mut self, comment: &str, spaces: u32) {
+    fn push_inline_comment(&mut self, comment: &str, blanks: &str, spaces: u32) {
         for _ in 0..spaces.max(1) {
             self.buf.push(b' ');
         }
-        self.buf.push(b'#');
-        if !comment.is_empty() {
-            self.buf.push(b' ');
-            self.buf.extend_from_slice(comment.as_bytes());
-        }
+        self.push_comment(comment, blanks);
     }
 
     // -- Anchors & tags --
@@ -2732,6 +2789,8 @@ impl RoundTripEmitter {
         }
         self.write_indent(indent);
         self.emit_properties(node);
+        self.buf
+            .extend_from_slice(node.blanks_behind_properties().as_bytes());
         self.buf.push(b'\n');
     }
 
@@ -4834,7 +4893,7 @@ mod tests {
     fn plain_text_at_column_0_is_quoted_where_it_would_change_meaning() {
         for (input, expected) in [
             (" %x\n", "\"%x\"\n"),
-            ("\t%\t\n", "\"%\"\n"),
+            ("\t%\t\n", "\"%\"\t\n"),
             ("\t...\tx\n", "\"...\\tx\"\n"),
             (" --- a\n", "\"--- a\"\n"),
             (" ---\nb\n", "\"--- b\"\n"),

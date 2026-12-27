@@ -962,6 +962,7 @@ impl<'input> Scanner<'input> {
     fn scan_comment(&mut self) -> Result<(), ScanError> {
         let span = self.reader.span();
         self.reader.advance(); // skip '#'
+        let behind_sign = self.reader.offset();
 
         // Skip a single optional space after '#'; the rest is the comment text.
         if self.reader.peek() == ' ' {
@@ -974,10 +975,21 @@ impl<'input> Scanner<'input> {
         if !self.record_comments {
             return Ok(());
         }
-        // Trim trailing whitespace so emitted comments stay tidy.
-        let text = self.reader.slice(start, self.reader.offset()).trim_end();
-        let text = fallible::copy_text(text)?;
-        fallible::push(&mut self.comments, Comment { text, span })?;
+        // The white space at the end is no part of the text. It is kept apart,
+        // so a rebuilt line ends the way it was written.
+        let end = self.reader.offset();
+        let text = self.reader.slice(start, end).trim_end();
+        let text_end = if text.is_empty() {
+            behind_sign
+        } else {
+            start + text.len()
+        };
+        let comment = Comment {
+            text: fallible::copy_text(text)?,
+            line_end_blanks: fallible::copy_text(self.reader.slice(text_end, end))?,
+            span,
+        };
+        fallible::push(&mut self.comments, comment)?;
         Ok(())
     }
 

@@ -17,6 +17,7 @@ import reemit
 import yamlrocks
 
 if TYPE_CHECKING:
+    import pathlib
     from collections.abc import Callable
 
 RT = yamlrocks.OPT_ROUND_TRIP
@@ -759,3 +760,249 @@ def test_blank_lines_below_a_block_scalar_at_the_end_are_written_once() -> None:
     doc["k"]["z"] = 3
 
     assert reemit.emit_both_ways(doc) == b"k:\n  a: |\n    t\n  \n  z: 3\n"
+
+
+# -- Blanks at the end of a line ---------------------------------------------
+
+
+@pytest.mark.parametrize("line_break", LINE_BREAKS)
+@pytest.mark.parametrize(
+    "src",
+    [
+        # Behind a value.
+        pytest.param("a: 1   \nb: 2\n", id="plain-value"),
+        pytest.param("a: 1\t\nb: 2\n", id="tab"),
+        pytest.param("a: 1 \t \nb: 2\n", id="spaces-and-tab"),
+        pytest.param("a: 1  ", id="without-a-last-line-break"),
+        pytest.param("a: 1  \n\nb: 2  \n\n\n", id="above-blank-lines"),
+        pytest.param("a: 'x'  \nb: \"y\"\t\n", id="quoted-values"),
+        pytest.param("a: ''  \nb: 2\n", id="empty-text"),
+        pytest.param("a: one\n  two  \nb: 2\n", id="plain-over-lines"),
+        pytest.param("a: 'one\n  two'  \nb: 2\n", id="single-quoted-over-lines"),
+        pytest.param('a: "one\n  two"  \nb: 2\n', id="double-quoted-over-lines"),
+        pytest.param("a: &x 1  \nb: *x  \n", id="anchored-value-and-alias"),
+        pytest.param("a: [1, 2]  \nb: {c: 3}\t\n", id="flow-collections"),
+        pytest.param("a:\n  1  \nb: 2\n", id="value-below-its-key"),
+        pytest.param("- 1  \n- 'x'\t\n- [y]  \n", id="items"),
+        pytest.param("- - 1  \n  - 2  \n- 3\n", id="items-of-a-compact-list"),
+        pytest.param("- a: 1  \n  b: 2  \n", id="mapping-on-a-dash"),
+        pytest.param("? a  \n: 1  \n", id="explicit-key"),
+        pytest.param("1  \n", id="plain-root"),
+        pytest.param("'x'\t\n", id="quoted-root"),
+        pytest.param("[1, 2]  \n", id="flow-root"),
+        # Behind an introducer.
+        pytest.param("a:  \n  b: 1\nc: 2\n", id="key-of-a-mapping"),
+        pytest.param("a:\t\n  - 1\nc: 2\n", id="tab-behind-a-key"),
+        pytest.param("a:  \n- 1\nc: 2\n", id="key-of-a-flush-list"),
+        pytest.param("a:  \n\n  b: 1\n", id="key-above-a-blank-line"),
+        pytest.param("a:  \n  # n\n  b: 1\n", id="key-above-a-comment"),
+        pytest.param("a:  \n  1  \nb: 2\n", id="key-of-a-scalar-below"),
+        pytest.param("a:  \nb:  \n", id="keys-without-a-value"),
+        pytest.param("-  \n  a: 1\n-  \n  - 2\n-  \n  3\n", id="bare-dashes"),
+        pytest.param("- 1\n-  \n", id="dash-without-an-item"),
+        pytest.param("a: &x  \n  b: 1\nc: !t  \n  - 2\n", id="properties"),
+        pytest.param("a: !t &x  \n  b: 1\n", id="tag-and-anchor"),
+        pytest.param("a: !t  \nb: &x  \n", id="properties-without-a-value"),
+        pytest.param("- !t  \n  a: 1\n- &x  \n  - 2\n", id="properties-on-a-dash"),
+        pytest.param("a:  \n  !t  \n  b: 1\n", id="properties-on-their-own-line"),
+        pytest.param("!t  \na: 1\n", id="properties-above-a-root"),
+        pytest.param("? a\n:  \n  - 1\n", id="value-of-an-explicit-key"),
+        # Behind a comment.
+        pytest.param("# h  \n# i\t\na: 1\n", id="comments-above"),
+        pytest.param("#  \n# \n#\na: 1\n", id="comments-without-text"),
+        pytest.param("a: 1 # n  \nb: 2\n", id="inline-comment"),
+        pytest.param("a: 1 #  \nb: 2\n", id="inline-comment-without-text"),
+        pytest.param("a: # n  \n  b: 1\n", id="comment-behind-a-key"),
+        pytest.param("a: # n  \n  1  \nb: 2\n", id="comment-behind-a-key-and-value"),
+        pytest.param("a: |  # n  \n  t\nb: 1\n", id="comment-behind-a-block-header"),
+        pytest.param("a:\n  b: 1\n  # f  \nc: 2\n# g  \n", id="comments-below"),
+        # Behind a document marker.
+        pytest.param("---  \na: 1\n---\t\nb: 2\n", id="document-markers"),
+    ],
+)
+def test_a_rebuild_keeps_the_blanks_at_line_ends(src: str, line_break: str) -> None:
+    """The spaces and tabs a line ends in are rebuilt as they were written."""
+    source = src.replace("\n", line_break).encode()
+    doc = yamlrocks.loads(source, option=RT)
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize("line_break", LINE_BREAKS)
+@pytest.mark.parametrize(
+    ("src", "edit", "expected"),
+    [
+        pytest.param(
+            "a: 1  \nb: 2  \n",
+            lambda doc: doc.__setitem__("a", 3),
+            "a: 3  \nb: 2  \n",
+            id="replace-a-value",
+        ),
+        pytest.param(
+            "a: 1  \nb: 2  \n",
+            lambda doc: doc.__setitem__("a", {"x": 1}),
+            "a:\n  x: 1\nb: 2  \n",
+            id="replace-a-value-with-a-mapping",
+        ),
+        pytest.param(
+            "a: 1  \nb: 2  \n",
+            lambda doc: doc.__setitem__("a", None),
+            "a:\nb: 2  \n",
+            id="replace-a-value-with-nothing",
+        ),
+        pytest.param(
+            "a: 1  \nb: 2  \n",
+            lambda doc: doc.__setitem__("c", 3),
+            "a: 1  \nb: 2  \nc: 3\n",
+            id="add-a-key",
+        ),
+        pytest.param(
+            "a: 1  \nb: 2  \n",
+            lambda doc: doc.__delitem__("a"),
+            "b: 2  \n",
+            id="delete-an-entry",
+        ),
+        pytest.param(
+            "a: 1  \nb: 2  \n",
+            lambda doc: setattr(doc.node["a"], "comment", "n"),
+            "a: 1 # n\nb: 2  \n",
+            id="set-a-comment",
+        ),
+        pytest.param(
+            "a: 1  \nb: 2  \n",
+            lambda doc: setattr(doc.node["a"], "anchor", "x"),
+            "a: &x 1  \nb: 2  \n",
+            id="set-an-anchor",
+        ),
+        pytest.param(
+            "a: x  \nb: 2\n",
+            lambda doc: setattr(doc.node["a"], "style", "double"),
+            'a: "x"  \nb: 2\n',
+            id="restyle-a-value",
+        ),
+        pytest.param(
+            "a: x  \nb: 2\n",
+            lambda doc: setattr(doc.node["a"], "style", "literal"),
+            "a: |-\n  x\nb: 2\n",
+            id="restyle-a-value-as-a-block",
+        ),
+        pytest.param(
+            "a: 1 # n  \nb: 2\n",
+            lambda doc: doc.__setitem__("a", 3),
+            "a: 3 # n  \nb: 2\n",
+            id="replace-a-commented-value",
+        ),
+        pytest.param(
+            "a: 1 # n  \nb: 2\n",
+            lambda doc: setattr(doc.node["a"], "comment", "m"),
+            "a: 1 # m\nb: 2\n",
+            id="change-a-comment",
+        ),
+        pytest.param(
+            "a: 1 # n  \nb: 2\n",
+            lambda doc: setattr(doc.node["a"], "comment", None),
+            "a: 1\nb: 2\n",
+            id="remove-a-comment",
+        ),
+        pytest.param(
+            "# h  \na: 1\nb: 2\n",
+            lambda doc: setattr(doc.node["a"], "comment_before", "i"),
+            "# i\na: 1\nb: 2\n",
+            id="change-a-comment-above",
+        ),
+        pytest.param(
+            "a:  \n  x: 1\nb: 2\n",
+            lambda doc: doc.__setitem__("a", {"y": 2}),
+            "a:  \n  y: 2\nb: 2\n",
+            id="replace-a-mapping",
+        ),
+        pytest.param(
+            "a:  \n  x: 1\nb: 2\n",
+            lambda doc: doc.__setitem__("a", 3),
+            "a: 3\nb: 2\n",
+            id="replace-a-mapping-with-a-value",
+        ),
+        pytest.param(
+            "a:  \n  x: 1\nb: 2\n",
+            lambda doc: setattr(doc.node["a"], "comment", "n"),
+            "a: # n\n  x: 1\nb: 2\n",
+            id="set-a-comment-behind-a-key",
+        ),
+        pytest.param(
+            "a: !t  \n  x: 1\nb: 2\n",
+            lambda doc: setattr(doc.node["a"], "tag", None),
+            "a:  \n  x: 1\nb: 2\n",
+            id="remove-a-tag",
+        ),
+        pytest.param(
+            "a:  \nb: 2\n",
+            lambda doc: setattr(doc.node["a"], "tag", "!t"),
+            "a: !t\nb: 2\n",
+            id="set-a-tag-on-an-empty-value",
+        ),
+        pytest.param(
+            "a:  \nb: 2\n",
+            lambda doc: doc.__setitem__("a", 3),
+            "a: 3\nb: 2\n",
+            id="fill-an-empty-value",
+        ),
+        pytest.param(
+            "-  \n- [1]  \n",
+            lambda doc: doc.__setitem__(0, {"x": 1}),
+            "- x: 1\n- [1]  \n",
+            id="fill-an-empty-item",
+        ),
+        pytest.param(
+            "a: [1]  \nb: 2\n",
+            lambda doc: doc["a"].append(2),
+            "a: [1, 2]  \nb: 2\n",
+            id="append-to-a-flow-list",
+        ),
+    ],
+)
+def test_an_edit_and_the_blanks_at_line_ends(
+    src: str, edit: Callable[[Any], None], expected: str, line_break: str
+) -> None:
+    """The blanks behind a value go with it, and all others stay, on both output paths."""
+    doc = yamlrocks.loads(src.replace("\n", line_break).encode(), option=RT)
+
+    edit(doc)
+
+    wanted = expected.replace("\n", line_break).encode()
+    assert reemit.emit_both_ways(doc) == wanted
+
+
+def test_a_comment_set_back_gets_its_blanks_back() -> None:
+    """Setting a changed comment back to its loaded text restores the whole line."""
+    source = b"# h  \na: 1 # n  \n"
+    doc = yamlrocks.loads(source, option=RT)
+    node = doc.node["a"]
+
+    node.comment = "m"
+    node.comment = "n"
+    node.comment_before = "i"
+    node.comment_before = "h"
+
+    assert reemit.emit_both_ways(doc) == source
+
+
+def test_a_comment_set_with_blanks_at_its_end_keeps_them() -> None:
+    """The blanks at the end of a comment a caller sets are part of its text."""
+    doc = yamlrocks.loads(b"a: 1\n", option=RT)
+
+    doc.node["a"].comment = "n  "
+
+    assert doc.node["a"].comment == "n  "
+    assert reemit.emit_both_ways(doc) == b"a: 1 # n  \n"
+
+
+def test_includes_keep_the_blanks_at_line_ends(tmp_path: pathlib.Path) -> None:
+    """A directive's line and the lines of the file it reads each keep their own blanks."""
+    child = b"---  \nk: 1  \nl:  \n  - 2  \n"
+    (tmp_path / "x.yaml").write_bytes(child)
+    source = b"a: !include x.yaml   \nb:  \n  !include x.yaml\t\n"
+    doc = yamlrocks.loads(
+        source, option=RT | yamlrocks.OPT_INCLUDES, include_dir=str(tmp_path)
+    )
+
+    assert reemit.emit_from_tree(doc) == source
+    assert list(reemit.emit_includes_from_tree(doc).values()) == [child]

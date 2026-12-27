@@ -9,6 +9,9 @@ pub struct Comment {
     /// The comment text, with the leading `#` and one optional space removed and
     /// any trailing whitespace trimmed.
     pub text: String,
+    /// The trimmed white space the line ends in. For a comment without text it
+    /// is all there is behind the `#`, the optional space included.
+    pub line_end_blanks: String,
     /// Source location of the `#`.
     pub span: Span,
 }

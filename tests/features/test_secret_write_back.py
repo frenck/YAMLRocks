@@ -819,3 +819,14 @@ def test_an_anchor_left_on_a_key_that_reads_the_same_is_refused(load, secrets_fi
     with pytest.raises(yamlrocks.YAMLRocksIncludeError, match=r"alias '\*x'"):
         doc.save()
     assert secrets_file.read_text() == secrets
+
+
+def test_an_anchor_left_on_a_key_with_another_tag_is_refused(load, secrets_file):
+    """A key of the file is known by where it is, not by how it reads."""
+    secrets = "login: {!!int 1: &x 1, !!str 1: &x 2}\nother: *x\n"
+    doc = load(secrets, b"key: !secret login\n")
+    doc["key"][1] = 3
+    del doc["key"]["1"]
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match=r"alias '\*x'"):
+        doc.save()
+    assert secrets_file.read_text() == secrets

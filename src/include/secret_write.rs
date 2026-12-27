@@ -26,7 +26,7 @@ use crate::roundtrip::emit::{
 use crate::roundtrip::splice::{
     first_line_break, has_marker_line, line_start_of, lines_with_offsets, replace_in_source,
 };
-use crate::scanner::{ScalarStyle, ScanError, ScanErrorKind};
+use crate::scanner::{ScanError, ScanErrorKind};
 
 use super::{kind_of, read_inside, unstorable_edit, IncludeError, IncludeErrorKind};
 
@@ -429,10 +429,13 @@ impl AnchoredNode {
 /// The node the last definition of each anchor name inside `value` is on.
 /// The anchor on `value` itself stays on its position, so it is left out.
 fn last_definitions(value: &YamlNode) -> BTreeMap<String, AnchoredNode> {
+    /// How a child is told from the others in its collection.
+    type Step<'a> = (&'static str, Option<&'a str>, usize);
+
     fn collect(node: &YamlNode, place: u64, found: &mut BTreeMap<String, AnchoredNode>) {
         // Grow the native stack on demand. See [`crate::stack`].
         crate::stack::guard(|| {
-            let mut visit = |step: (&str, Option<(&str, bool, bool)>, usize), child: &YamlNode| {
+            let mut visit = |step: (&str, Step), child: &YamlNode| {
                 let mut hasher = DefaultHasher::new();
                 (place, step).hash(&mut hasher);
                 let place = hasher.finish();
@@ -448,26 +451,22 @@ fn last_definitions(value: &YamlNode) -> BTreeMap<String, AnchoredNode> {
             match &node.kind {
                 YamlNodeKind::Mapping(pairs) => {
                     for (index, (key, value)) in pairs.iter().enumerate() {
-                        // By its text, so that removing another key does not
-                        // move this one. A key that is no scalar has none.
-                        // Plain or not and tagged or not are part of it: `1`
-                        // and `"1"` are two keys.
-                        let name = match &key.kind {
-                            YamlNodeKind::Scalar(text, style) => Some((
-                                text.as_str(),
-                                *style == ScalarStyle::Plain,
-                                key.tag().is_some(),
-                            )),
-                            _ => None,
+                        // A key of the file is known by where it starts, so
+                        // that removing another key does not move this one
+                        // and `1` is not `"1"`. A new key has its text, or
+                        // its position when it is no scalar.
+                        let step = match (&key.kind, key.span.offset) {
+                            (_, offset) if offset != 0 => ("at", None, offset),
+                            (YamlNodeKind::Scalar(text, _), _) => ("named", Some(text.as_str()), 0),
+                            _ => ("numbered", None, index),
                         };
-                        let index = if name.is_some() { 0 } else { index };
-                        visit(("key", name, index), key);
-                        visit(("value", name, index), value);
+                        visit(("key", step), key);
+                        visit(("value", step), value);
                     }
                 }
                 YamlNodeKind::Sequence(items) => {
                     for (index, item) in items.iter().enumerate() {
-                        visit(("item", None, index), item);
+                        visit(("item", ("numbered", None, index)), item);
                     }
                 }
                 _ => {}

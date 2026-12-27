@@ -572,7 +572,7 @@ fn load_documents(
                 );
             }
             let doc = YAMLRocksDocument::new(nodes)
-                .with_source(source, source_start)
+                .with_source(source, source_start)?
                 .with_null_style(options.null_style)
                 .with_double_quotes(options.double_quotes)
                 .with_upgraded(options.upgrade)
@@ -966,9 +966,16 @@ pub fn read_when_inside(path: PathBuf, base: PathBuf) -> PyResult<Option<String>
 #[pyfunction]
 #[pyo3(name = "_dump_includes_map_from_tree", signature = (doc, /))]
 pub fn dump_includes_map_from_tree(py: Python<'_>, doc: &YAMLRocksDocument) -> PyResult<Py<PyAny>> {
-    // With no cached sources to fall back on, every file is emitted.
-    let changes = get_include_changes(py, doc, &[])?;
-    include_changes_to_dict(py, changes)
+    if doc.file_map.is_empty() {
+        return Err(PyValueError::new_err(
+            "document was not loaded with OPT_INCLUDES; nothing to write back",
+        ));
+    }
+
+    let renderings =
+        crate::include::compute_include_renderings(&doc.nodes, &doc.file_map, &doc.file_sources)
+            .map_err(|e| errors::include_error(py, &e))?;
+    include_changes_to_dict(py, renderings)
 }
 
 /// What a dump wrote, as `bytes`. `PyBytes::new` panics when Python has no
@@ -1494,7 +1501,7 @@ fn loads_roundtrip(
     let doc = YAMLRocksDocument::with_file_map(nodes, file_map, file_sources)
         .with_root_is_a_file(source.root_path.is_some())
         .with_include_base(include_base)
-        .with_source(input.to_owned(), 0)
+        .with_source(input.to_owned(), 0)?
         .with_rootless_stream(rootless.empty_documents, rootless.leading_bom)
         .with_null_style(null_style)
         .with_double_quotes(options.double_quotes)

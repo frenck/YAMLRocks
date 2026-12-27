@@ -297,8 +297,8 @@ fn is_plain_data(obj: &Bound<'_, PyAny>) -> bool {
 }
 
 /// Whether `obj` is a scalar of a built-in type itself, not of a subclass. Two
-/// of these that Python tells apart are two keys to YAML as well. Any other
-/// object compares by rules of its own.
+/// of these that Python tells apart are two keys to YAML as well, or two NaNs,
+/// which hide nothing. Any other object compares by rules of its own.
 fn is_builtin_scalar(obj: &Bound<'_, PyAny>) -> bool {
     obj.is_exact_instance_of::<PyString>()
         || obj.is_exact_instance_of::<PyInt>()
@@ -346,10 +346,6 @@ fn refuse_duplicate_keys(pairs: &[(YamlNode, YamlNode)], target: &ScalarTarget) 
             let Some(identity) = KeyIdentity::read_as(key, reading, KeyEquality::Python) else {
                 continue;
             };
-            // Python keeps every NaN key apart, also when it reads them back.
-            if matches!(&identity, KeyIdentity::Scalar(key) if key.is_nan()) {
-                continue;
-            }
             if seen.insert(identity) {
                 continue;
             }

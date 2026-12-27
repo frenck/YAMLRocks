@@ -236,14 +236,13 @@ def test_the_keys_of_annotated_data_go_in():
     assert doc.to_yaml() == b"k:\n  a: 1\n  b: 2\n"
 
 
-def test_two_nan_keys_stay_two_keys():
-    """A NaN equals nothing, so a second one hides no other, whatever keys are
-    next to them."""
-    entries = {float("nan"): 1, Decimal("nan"): 2, Decimal("0.1"): 3}
+def test_a_repeated_nan_counts_as_a_repeat_next_to_another_type():
+    """Where the keys are checked, a second NaN is a repeat, as it is on a load
+    under ``OPT_DUPLICATE_KEYS_ERROR``."""
     doc = load("k: a\n")
-    doc["k"] = entries
-    assert doc.to_yaml() == b"k:\n  .nan: 1\n  .nan: 2\n  0.1: 3\n"
-    assert list(doc.to_dict()["k"].values()) == [1, 2, 3]
+    with pytest.raises(ValueError, match="read as the same key"):
+        doc["k"] = {float("nan"): 1, Decimal("nan"): 2}
+    assert doc.to_yaml() == b"k: a\n"
 
 
 def test_a_nan_key_is_never_found():

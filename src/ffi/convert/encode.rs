@@ -37,11 +37,20 @@ use super::EncodeCtx;
 pub(crate) struct ObjectArena<'py> {
     objects: OnceCell<Arena<Bound<'py, PyAny>>>,
     entries: OnceCell<Arena<(Bound<'py, PyAny>, Bound<'py, PyAny>)>>,
-    /// Refuse a mapping with two keys that are written as the same key, as the
-    /// output reads under this. `None` leaves the keys unchecked.
+    /// Refuse a mapping with two keys that are written as the same key. `None`
+    /// leaves the keys unchecked.
     ///
     /// Kept here and not in the [`EncodeCtx`], which every level copies.
-    unique_keys: Option<Reading>,
+    unique_keys: Option<UniqueKeys>,
+}
+
+/// What decides whether two keys are written as the same key.
+#[derive(Clone, Copy)]
+struct UniqueKeys {
+    /// How the output reads.
+    reading: Reading,
+    /// Whether a mapping inside a key is written sorted.
+    sort_keys: bool,
 }
 
 impl<'py> ObjectArena<'py> {
@@ -57,10 +66,11 @@ impl<'py> ObjectArena<'py> {
     }
 
     /// An empty arena for a tree whose mappings may not have two keys that are
-    /// written as the same key, as the output reads under `reading`.
-    pub(crate) fn with_unique_keys(reading: Reading) -> Self {
+    /// written as the same key, as the output reads under `reading`. With
+    /// `sort_keys`, that output has the keys of every mapping sorted.
+    pub(crate) fn with_unique_keys(reading: Reading, sort_keys: bool) -> Self {
         Self {
-            unique_keys: Some(reading),
+            unique_keys: Some(UniqueKeys { reading, sort_keys }),
             ..Self::new()
         }
     }
@@ -462,7 +472,7 @@ fn dict_to_pairs<'a, 'py>(
     }
 
     match arena.unique_keys {
-        Some(reading) if can_repeat_a_key(snapshot) => refuse_repeated_keys(pairs, reading),
+        Some(unique) if can_repeat_a_key(snapshot) => refuse_repeated_keys(pairs, unique),
         _ => Ok(pairs),
     }
 }
@@ -491,13 +501,14 @@ fn can_repeat_a_key(entries: &[(Bound<'_, PyAny>, Bound<'_, PyAny>)]) -> bool {
 #[inline(never)]
 fn refuse_repeated_keys<'a>(
     pairs: Vec<(Value<'a>, Value<'a>)>,
-    reading: Reading,
+    unique: UniqueKeys,
 ) -> PyResult<Vec<(Value<'a>, Value<'a>)>> {
+    let UniqueKeys { reading, sort_keys } = unique;
     let mut keys = fallible::with_capacity(pairs.len())?;
     keys.extend(
         pairs
             .iter()
-            .map(|(key, _)| written_key(key, reading.schema)),
+            .map(|(key, _)| written_key(key, reading.schema, sort_keys)),
     );
 
     match repeated_written_key(&keys, reading)? {

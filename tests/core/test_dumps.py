@@ -722,6 +722,49 @@ def test_dumps_keeps_a_merge_key_next_to_its_text(represent):
     assert yamlrocks.loads(out) == {"<<": "text", "a": 1}
 
 
+class Wrapped:
+    """A hashable stand-in for the value `default` writes it as."""
+
+    def __init__(self, value: object) -> None:
+        self.value = value
+
+
+@pytest.mark.parametrize("represent", [None, deferred], ids=["plain", "represent"])
+@pytest.mark.parametrize(
+    "wrap", [lambda key: key, lambda key: (key,)], ids=["key", "in-tuple"]
+)
+def test_dumps_compares_mapping_keys_in_the_order_they_are_written(wrap, represent):
+    """Mappings as keys that differ only in order are one key once sorted."""
+    obj = {
+        wrap(Wrapped({"b": 2, "a": 1})): 1,
+        wrap(Wrapped({"a": 1, "b": 2})): 2,
+    }
+
+    def dump(option):
+        return yamlrocks.dumps(
+            obj, default=lambda key: key.value, option=option, represent=represent
+        )
+
+    assert list(yamlrocks.loads(dump(0)).values()) == [1, 2]
+    with pytest.raises(yamlrocks.YAMLRocksEncodeError, match="written as the same key"):
+        dump(yamlrocks.OPT_SORT_KEYS)
+
+
+@pytest.mark.parametrize("represent", [None, deferred], ids=["plain", "represent"])
+def test_dumps_keeps_a_sorted_mapping_key_next_to_its_unsorted_pairs(represent):
+    """Sorting can set a mapping key apart from a tuple of the same pairs."""
+    obj = {Wrapped({"b": 2, "a": 1}): 1, (("b", 2), ("a", 1)): 2}
+
+    def dump(option):
+        return yamlrocks.dumps(
+            obj, default=lambda key: key.value, option=option, represent=represent
+        )
+
+    with pytest.raises(yamlrocks.YAMLRocksEncodeError, match="written as the same key"):
+        dump(0)
+    assert list(yamlrocks.loads(dump(yamlrocks.OPT_SORT_KEYS)).values()) == [1, 2]
+
+
 def test_dumps_refuses_keys_a_default_callback_makes_the_same():
     """What `default` returns for a key counts as that key."""
 

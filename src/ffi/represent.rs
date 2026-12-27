@@ -29,6 +29,7 @@ use pyo3::types::{
 };
 
 use crate::decode::Value;
+use crate::encode::compare_keys;
 use crate::ffi::convert::{
     bad_serializer_result, dict_entries, is_enum, nested_tag_error, numpy_child, python_to_value,
     repeated_key_error, validate_tag, EncodeCtx, ObjectArena,
@@ -1052,11 +1053,12 @@ impl<'py> Lower<'py, '_, '_> {
     /// A fast-path [`Value`] as a node: [`value_to_node`] in the styles of this
     /// dump.
     fn value_to_node(&self, value: Value<'_>, in_flow: bool, in_key: bool) -> YamlNode {
-        let strings = StringStyles {
+        let written = WrittenAs {
             double_quotes: self.double_quotes,
             schema: self.schema,
+            sort_keys: self.sort_keys,
         };
-        value_to_node(value, strings, in_flow, in_key)
+        value_to_node(value, written, in_flow, in_key)
     }
 }
 
@@ -1066,21 +1068,24 @@ fn written_tag(tag: String) -> NodeTag {
     NodeTag::resolving(tag, &TagHandles::default())
 }
 
-/// What the style of a string depends on besides its text and place.
+/// The settings of a dump that decide how a [`Value`] is written.
 #[derive(Clone, Copy)]
-struct StringStyles {
+struct WrittenAs {
     double_quotes: bool,
     schema: Schema,
+    sort_keys: bool,
 }
 
-/// The mapping key `key` as the node it is written as under `schema`.
-pub(crate) fn written_key(key: &Value<'_>, schema: Schema) -> YamlNode {
-    // Which quotes a string gets makes no difference to what it reads as.
-    let strings = StringStyles {
+/// The mapping key `key` as the node it is written as under `schema`, with the
+/// keys of a mapping inside it sorted when `sort_keys` is set.
+pub(crate) fn written_key(key: &Value<'_>, schema: Schema, sort_keys: bool) -> YamlNode {
+    let written = WrittenAs {
+        // Which quotes a string gets makes no difference to what it reads as.
         double_quotes: true,
         schema,
+        sort_keys,
     };
-    value_to_node(crate::stack::clone_value_tree(key), strings, false, true)
+    value_to_node(crate::stack::clone_value_tree(key), written, false, true)
 }
 
 /// Bridge a fast-path [`Value`] (from the deferred scalar-leaf pipeline) into a
@@ -1088,15 +1093,15 @@ pub(crate) fn written_key(key: &Value<'_>, schema: Schema) -> YamlNode {
 /// round-trip emitter reproduces its bytes. `in_flow` and `in_key` force a
 /// block scalar (`literal`/`folded`) to a quoted style, since it is invalid
 /// inside a flow collection and as a key.
-fn value_to_node(value: Value<'_>, strings: StringStyles, in_flow: bool, in_key: bool) -> YamlNode {
+fn value_to_node(value: Value<'_>, written: WrittenAs, in_flow: bool, in_key: bool) -> YamlNode {
     // Grow the native stack on demand: the `Value` tree is bounded by the
     // encoder's depth guard, but the walk still recurses per level.
-    crate::stack::guard(|| value_to_node_inner(value, strings, in_flow, in_key))
+    crate::stack::guard(|| value_to_node_inner(value, written, in_flow, in_key))
 }
 
 fn value_to_node_inner(
     value: Value<'_>,
-    strings: StringStyles,
+    written: WrittenAs,
     in_flow: bool,
     in_key: bool,
 ) -> YamlNode {
@@ -1112,7 +1117,7 @@ fn value_to_node_inner(
         V::Float(f) => scalar_plain(crate::emit_util::canonical_float(f)),
         V::String(s) => {
             let style = flow_safe_style(
-                auto_string_style(&s, strings.double_quotes, strings.schema, in_flow),
+                auto_string_style(&s, written.double_quotes, written.schema, in_flow),
                 in_flow || in_key,
             );
             synthetic(
@@ -1126,24 +1131,27 @@ fn value_to_node_inner(
         V::Sequence(items) => {
             let items = items
                 .into_iter()
-                .map(|v| value_to_node(v, strings, children_in_flow, false))
+                .map(|v| value_to_node(v, written, children_in_flow, false))
                 .collect();
             synthetic(YamlNodeKind::Sequence(items), NodeStyle::Block, None)
         }
-        V::Mapping(pairs) => {
+        V::Mapping(mut pairs) => {
+            if written.sort_keys {
+                pairs.sort_by(|(a, _), (b, _)| compare_keys(a, b));
+            }
             let pairs = pairs
                 .into_iter()
                 .map(|(k, v)| {
                     (
-                        value_to_node(k, strings, children_in_flow, true),
-                        value_to_node(v, strings, children_in_flow, false),
+                        value_to_node(k, written, children_in_flow, true),
+                        value_to_node(v, written, children_in_flow, false),
                     )
                 })
                 .collect();
             synthetic(YamlNodeKind::Mapping(pairs), NodeStyle::Block, None)
         }
         V::Tagged(tag, inner) => {
-            let mut node = value_to_node(inner.value, strings, in_flow, in_key);
+            let mut node = value_to_node(inner.value, written, in_flow, in_key);
             node.set_tag(Some(written_tag(tag)));
             node
         }

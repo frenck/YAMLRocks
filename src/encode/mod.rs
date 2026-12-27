@@ -681,7 +681,7 @@ impl<'a> Emitter<'a> {
 /// rank, so complex keys keep their relative input order via the stable sort. A
 /// mapping with only string keys, the common case, sorts as a plain string sort
 /// would.
-fn compare_keys(a: &Value, b: &Value) -> std::cmp::Ordering {
+pub(crate) fn compare_keys(a: &Value, b: &Value) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
     fn rank(v: &Value) -> u8 {

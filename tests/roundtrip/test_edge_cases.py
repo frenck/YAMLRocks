@@ -1075,6 +1075,7 @@ def test_a_replaced_root_include_leaves_the_blanks_of_its_file_there(
         pytest.param("{ ? a : 1 }\n", id="explicit-key"),
         pytest.param("a: [ &x 1 , *x ,!t 2 ]\n", id="properties"),
         pytest.param("a: [ !t , 1 ]\n", id="tag-alone"),
+        pytest.param("{?  : a}\n", id="blanks-behind-a-key-mark-alone"),
         # Where the collection is.
         pytest.param("a: [ [ 1 ], { b: [ 2,3 ] } ]\n", id="nested"),
         pytest.param("[ 1,2 ]\n", id="root-list"),
@@ -1284,6 +1285,24 @@ def test_a_rebuild_lays_out_a_gap_with_a_line_break_itself(
             lambda doc: setattr(doc.anchors["k"][0], "value", "b"),
             "{&k b: 1}\n",
             id="plain-key-in-the-place-of-a-quoted-one",
+        ),
+        pytest.param(
+            "a: [1,2,3]\n",
+            lambda doc: (doc["a"].insert(0, 0), doc["a"].__delitem__(1)),
+            "a: [0,2,3]\n",
+            id="first-item-removed-behind-a-new-one",
+        ),
+        pytest.param(
+            "a: [1,  2,3, 4]\n",
+            lambda doc: (doc["a"].__delitem__(1), doc["a"].__delitem__(1)),
+            "a: [1,  4]\n",
+            id="two-items-removed-one-by-one",
+        ),
+        pytest.param(
+            "[ &x:  ]\n",
+            lambda doc: doc.__setitem__(0, 5),
+            "[ &x: 5  ]\n",
+            id="item-behind-an-anchor-that-ends-in-a-colon",
         ),
     ],
 )

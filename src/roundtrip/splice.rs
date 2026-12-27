@@ -2879,6 +2879,23 @@ impl Splicer<'_> {
         true
     }
 
+    /// Whether the value at `start` has nothing in front of it but the `:` of
+    /// its key and blanks: no anchor and no tag, either of which can end in a
+    /// `:` itself (`[ &x:  ]`).
+    fn is_right_behind_colon(&self, start: usize, place: Place<'_>) -> bool {
+        let Place::Value { key, .. } = place else {
+            return false;
+        };
+
+        let behind_key = self
+            .in_source(key.end_offset)
+            .and_then(|key_end| self.source.get(key_end..start));
+        match behind_key {
+            Some(between) => between.trim_matches([' ', '\t']) == ":",
+            None => self.source[..start].ends_with(':'),
+        }
+    }
+
     /// Write `node` on the line of the old value, around which nothing
     /// changes.
     fn write_inline(
@@ -2927,7 +2944,7 @@ impl Splicer<'_> {
                 let behind = &self.source[start + blanks..];
                 let pads_bracket = in_flow
                     && behind.starts_with([']', '}'])
-                    && !self.source[..start].ends_with(':');
+                    && !self.is_right_behind_colon(start, place);
                 if !behind.starts_with('#') && !pads_bracket {
                     self.copied += blanks;
                 }

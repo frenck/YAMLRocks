@@ -1293,6 +1293,26 @@ impl YamlNode {
     /// The one behind the opening bracket has none of its own. An entry an
     /// edit added has none either: it is written next to those that have.
     fn hand_over_flow_blanks(&mut self, removed: &mut [RemovedEntry]) {
+        let count = self.flow_entry_count();
+        let is_loaded = |collection: &Self, index: usize| {
+            collection
+                .flow_entry_start(index)
+                .is_some_and(|entry| !entry.is_added())
+        };
+
+        // The first loaded entry left moves up to the opening bracket, or
+        // behind entries an edit added, which have no gap of their own to
+        // leave it. So it keeps the gap it had.
+        let Some(first_loaded) = (0..count).find(|&index| is_loaded(self, index)) else {
+            return;
+        };
+
+        // The loaded entry behind the removed one, kept from one removed entry
+        // to the one before it: the entries in between are read once, however
+        // many an edit removed or added.
+        let mut searched_from = count;
+        let mut next_loaded = None;
+
         // From the back, so that of a run the blanks of the first one stay.
         for (earlier, gone) in removed.iter_mut().enumerate().rev() {
             if gone.position == 0 || gone.is_added() {
@@ -1300,18 +1320,20 @@ impl YamlNode {
             }
 
             let from = gone.position - earlier;
-            let next = match &mut self.kind {
-                YamlNodeKind::Mapping(pairs) => pairs
-                    .iter_mut()
-                    .skip(from)
-                    .map(|(key, _)| key)
-                    .find(|key| !key.is_added()),
-                YamlNodeKind::Sequence(items) => {
-                    items.iter_mut().skip(from).find(|item| !item.is_added())
-                }
-                _ => None,
-            };
-            let Some(next) = next else {
+            if from <= first_loaded {
+                continue;
+            }
+
+            if from > searched_from {
+                searched_from = count;
+                next_loaded = None;
+            }
+            if let Some(found) = (from..searched_from).find(|&index| is_loaded(self, index)) {
+                next_loaded = Some(found);
+            }
+            searched_from = from;
+
+            let Some(next) = next_loaded.and_then(|index| self.flow_entry_start_mut(index)) else {
                 continue;
             };
 
@@ -1319,6 +1341,34 @@ impl YamlNode {
             let own = gone.blanks_behind_indicator().map(Box::from);
             gone.set_blanks_behind_indicator(next.blanks_behind_indicator().map(Box::from));
             next.set_blanks_behind_indicator(own);
+        }
+    }
+
+    /// The number of entries of this collection: pairs or items.
+    fn flow_entry_count(&self) -> usize {
+        match &self.kind {
+            YamlNodeKind::Mapping(pairs) => pairs.len(),
+            YamlNodeKind::Sequence(items) => items.len(),
+            _ => 0,
+        }
+    }
+
+    /// The node the entry at `index` of this collection starts with: the key
+    /// of a pair, or the item.
+    fn flow_entry_start(&self, index: usize) -> Option<&Self> {
+        match &self.kind {
+            YamlNodeKind::Mapping(pairs) => pairs.get(index).map(|(key, _)| key),
+            YamlNodeKind::Sequence(items) => items.get(index),
+            _ => None,
+        }
+    }
+
+    /// As [`flow_entry_start`](Self::flow_entry_start), to change it.
+    fn flow_entry_start_mut(&mut self, index: usize) -> Option<&mut Self> {
+        match &mut self.kind {
+            YamlNodeKind::Mapping(pairs) => pairs.get_mut(index).map(|(key, _)| key),
+            YamlNodeKind::Sequence(items) => items.get_mut(index),
+            _ => None,
         }
     }
 

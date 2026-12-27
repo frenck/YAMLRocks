@@ -2558,7 +2558,15 @@ impl RoundTripEmitter {
     fn emit_flow_key(&mut self, key: &YamlNode, before_colon: &str, indent: usize) {
         let explicit = key.explicit_key || flow_holds_comments(key);
         if explicit {
-            self.buf.extend_from_slice(b"? ");
+            self.buf.push(b'?');
+
+            // With nothing written for the key, the blanks in front of its `:`
+            // are all that parts that from the `?` (`{?  : a}`).
+            let writes_nothing =
+                is_loaded_empty_key(key) && key.anchor().is_none() && key.tag().is_none();
+            if !writes_nothing || before_colon.is_empty() {
+                self.buf.push(b' ');
+            }
         }
 
         let key_start = self.buf.len();

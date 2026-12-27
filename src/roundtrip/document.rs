@@ -5296,6 +5296,11 @@ fn holds_directive(node: &YamlNode) -> bool {
     })
 }
 
+/// The place of each NaN key of a mapping, by the node that spells it. The
+/// aliases of one anchor all read as one object, which a `dict` finds again,
+/// so they share a place.
+type NanPlaces = HashMap<*const YamlNode, usize>;
+
 /// Finds the directives an assigned value states the value of again, see
 /// [`keep_directives`].
 struct DirectiveKeeper<'py, 'a> {
@@ -5319,7 +5324,7 @@ impl DirectiveKeeper<'_, '_> {
         crate::stack::guard(|| match (&old.kind, &mut new.kind) {
             (YamlNodeKind::Mapping(old), YamlNodeKind::Mapping(new)) => {
                 let entries = self.entries_by_key(old);
-                let mut nans = 0;
+                let mut nans = NanPlaces::new();
                 for (new_key, new_value) in new {
                     let entry = self
                         .key_of(new_key, &mut nans)
@@ -5363,9 +5368,9 @@ impl DirectiveKeeper<'_, '_> {
     /// What a key reads as, and its place among the NaN keys of its mapping.
     /// `1`, `1.0` and `True` are one key to a `dict`, but written differently,
     /// so they are kept apart. A `dict` can hold several NaN keys, which only
-    /// their order tells apart: `nans` counts the ones before this key. The
-    /// place of any other key is 0.
-    fn key_of(&self, key: &YamlNode, nans: &mut usize) -> Option<(KeyId, usize)> {
+    /// their order tells apart: `nans` has the ones before this key. The place
+    /// of any other key is 0.
+    fn key_of(&self, key: &YamlNode, nans: &mut NanPlaces) -> Option<(KeyId, usize)> {
         let key = self.anchors.definition(key).unwrap_or(key);
         let identity = KeyIdentity::read_as(key, self.reading, KeyEquality::SameType)?.into_owned();
         let is_nan = matches!(&identity, KeyIdentity::Scalar(key) if key.is_nan());
@@ -5373,8 +5378,8 @@ impl DirectiveKeeper<'_, '_> {
             return Some((identity, 0));
         }
 
-        let place = *nans;
-        *nans += 1;
+        let next = nans.len();
+        let place = *nans.entry(std::ptr::from_ref(key)).or_insert(next);
         Some((identity, place))
     }
 
@@ -5384,7 +5389,7 @@ impl DirectiveKeeper<'_, '_> {
         &self,
         pairs: &'n [(YamlNode, YamlNode)],
     ) -> HashMap<(KeyId, usize), (&'n YamlNode, &'n YamlNode)> {
-        let mut nans = 0;
+        let mut nans = NanPlaces::new();
         pairs
             .iter()
             .filter_map(|(key, value)| Some((self.key_of(key, &mut nans)?, (key, value))))
@@ -5403,7 +5408,7 @@ impl DirectiveKeeper<'_, '_> {
         crate::stack::guard(|| match (&old.kind, &new.kind) {
             (YamlNodeKind::Mapping(old), YamlNodeKind::Mapping(new)) => {
                 let entries = self.entries_by_key(old);
-                let mut nans = 0;
+                let mut nans = NanPlaces::new();
                 new.iter().all(|(new_key, new_value)| {
                     let entry = self
                         .key_of(new_key, &mut nans)

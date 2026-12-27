@@ -554,6 +554,31 @@ def test_each_nan_key_keeps_a_directive_of_its_own(load):
     assert doc.to_yaml() == source
 
 
+@pytest.mark.parametrize(
+    ("entries", "expected"),
+    [
+        (
+            b"*n : !secret integer, *n : !secret password",
+            b"  .nan: !secret password\n",
+        ),
+        (
+            b"*n : !secret integer, .nan: !secret ports, *n : !secret password",
+            b"  .nan: !secret password\n  .nan: !secret ports\n",
+        ),
+        (
+            b"&m .nan: !secret integer, *m : !secret password, *n : !secret ports",
+            b"  .nan: !secret password\n  .nan: !secret ports\n",
+        ),
+    ],
+    ids=["alias-twice", "another-between", "anchor-and-alias"],
+)
+def test_aliases_of_one_nan_are_one_key(load, entries, expected):
+    """A ``dict`` finds the ``nan`` an alias repeats, and its last value counts."""
+    doc = load(b"n: &n .nan\nmap: {" + entries + b"}\n")
+    doc["map"] = doc["map"].to_dict()
+    assert doc.to_yaml() == b"n: &n .nan\nmap:\n" + expected
+
+
 def test_another_value_under_one_of_two_nan_keys(load):
     """Only the ``nan`` key with a new value loses its directive."""
     doc = load(b"map:\n  .nan: !secret password\n  .NaN: !secret integer\n")

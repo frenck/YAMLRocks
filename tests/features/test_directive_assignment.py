@@ -36,6 +36,8 @@ huge_key:
   ? 0x{huge}
   : hunter2
 nan_keys: {.nan: hunter2, .NaN: hunter2}
+nan_paints: {.nan: !color red, .NaN: !paint red}
+nan_logins: {.nan: {user: a, .nan: 1}, .NaN: hunter3, user: !color red}
 colors: [!color red, red]
 paints: {first: !color red, second: !paint red}
 """.replace("{huge}", "f" * 4000)
@@ -517,6 +519,109 @@ def test_a_tag_on_an_assigned_key_is_written(load):
     doc = load(b"map:\n  password: !secret password\n")
     doc["map"] = {yamlrocks.YAMLRocksScalar("password", tag="!field"): "hunter2"}
     assert doc.to_yaml() == b"map:\n  !field 'password': !secret password\n"
+
+
+@pytest.mark.parametrize("name", ["nan_keys", "nan_logins"])
+def test_several_nan_keys_are_the_keys_they_were(load, name):
+    """A mapping secret with more than one ``nan`` key keeps its directive too."""
+    source = f"key: !secret {name}\n".encode()
+    doc = load(source)
+    doc["key"] = doc["key"].to_dict()
+    assert_untouched(doc, source)
+
+
+def test_tags_under_several_nan_keys_are_matched_in_order(load):
+    """Each ``nan`` key finds the tag of the one in its own place."""
+    source = b"key: !secret nan_paints\n"
+    color = yamlrocks.YAMLRocksTag("!color", "red")
+    paint = yamlrocks.YAMLRocksTag("!paint", "red")
+
+    doc = load(source)
+    doc["key"] = {float("nan"): color, float("NaN"): paint}
+    assert_untouched(doc, source)
+
+    doc["key"] = {float("nan"): paint, float("NaN"): color}
+    assert doc.to_yaml() == b"key:\n  .nan: !paint red\n  .nan: !color red\n"
+
+
+def test_each_nan_key_keeps_a_directive_of_its_own(load):
+    """Two directives under ``nan`` keys stay apart, also when they read the same."""
+    source = (
+        b"map:\n  .nan: !secret password\n  .NaN: !env_var YAMLROCKS_UNSET hunter2\n"
+    )
+    doc = load(source)
+    doc["map"] = doc["map"].to_dict()
+    assert doc.to_yaml() == source
+
+
+@pytest.mark.parametrize(
+    ("entries", "expected"),
+    [
+        (
+            b"*n : !secret integer, *n : !secret password",
+            b"  .nan: !secret password\n",
+        ),
+        (
+            b"*n : !secret integer, .nan: !secret ports, *n : !secret password",
+            b"  .nan: !secret password\n  .nan: !secret ports\n",
+        ),
+        (
+            b"&m .nan: !secret integer, *m : !secret password, *n : !secret ports",
+            b"  .nan: !secret password\n  .nan: !secret ports\n",
+        ),
+    ],
+    ids=["alias-twice", "another-between", "anchor-and-alias"],
+)
+def test_aliases_of_one_nan_are_one_key(load, entries, expected):
+    """A ``dict`` finds the ``nan`` an alias repeats, and its last value counts."""
+    doc = load(b"n: &n .nan\nmap: {" + entries + b"}\n")
+    doc["map"] = doc["map"].to_dict()
+    assert doc.to_yaml() == b"n: &n .nan\nmap:\n" + expected
+
+
+@pytest.mark.parametrize(
+    ("entries", "expected"),
+    [
+        (
+            b"<<: *base, .nan: !secret password",
+            b"  .nan: 1\n  .nan: 2\n  .nan: !secret password\n",
+        ),
+        (
+            b".nan: !secret password, <<: *base",
+            b"  .nan: !secret password\n  .nan: 1\n  .nan: 2\n",
+        ),
+        (
+            b"<<: *base, *n : !secret password, .nan: !secret ports",
+            b"  .nan: !secret password\n  .nan: 2\n  .nan: !secret ports\n",
+        ),
+        (
+            b"<<: *base, .nan: {pw: !secret password, x: 1}",
+            b"  .nan: 1\n  .nan: 2\n  .nan:\n    pw: !secret password\n    x: 1\n",
+        ),
+    ],
+    ids=["merge-first", "merge-last", "merged-key-overridden", "directive-inside"],
+)
+def test_nan_keys_a_merge_brings_in_shift_no_directive(load, entries, expected):
+    """The ``nan`` keys of a merge are in the ``dict`` too, and are counted."""
+    head = b"n: &n .nan\nbase: &base {*n : 1, .nan: 2}\n"
+    doc = load(head + b"map: {" + entries + b"}\n")
+    doc["map"] = doc["map"].to_dict()
+    assert doc.to_yaml() == head + b"map:\n" + expected
+
+
+def test_another_value_under_one_of_two_nan_keys(load):
+    """Only the ``nan`` key with a new value loses its directive."""
+    doc = load(b"map:\n  .nan: !secret password\n  .NaN: !secret integer\n")
+    doc["map"] = {float("nan"): "hunter2", float("NaN"): 2}
+    assert doc.to_yaml() == b"map:\n  .nan: !secret password\n  .nan: 2\n"
+
+
+def test_nan_keys_in_another_order_are_an_edit(load):
+    """Only their order tells ``nan`` keys apart, so a swap is a change."""
+    doc = load(b"key: !secret nan_logins\n")
+    first, second, user = doc["key"].to_dict().values()
+    doc["key"] = {float("nan"): second, float("NaN"): first, "user": user}
+    assert b"!secret" not in doc.to_yaml()
 
 
 def test_two_nan_keys_do_not_find_one_entry_twice(load):

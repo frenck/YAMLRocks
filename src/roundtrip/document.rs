@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use smallvec::SmallVec;
 
 use super::anchors::{
     alias_bindings, alias_bindings_and_use_of, alias_paths_of, alias_resolves, alias_target_path,
@@ -5295,6 +5296,34 @@ fn holds_directive(node: &YamlNode) -> bool {
     })
 }
 
+/// The key and the value node of an entry of a mapping.
+type WrittenEntry<'n> = (&'n YamlNode, &'n YamlNode);
+
+/// The entries written in a mapping, to find by the keys of the `dict` it
+/// reads as.
+struct EntriesByKey<'n> {
+    /// The entries by what their keys read as, without the NaN keys.
+    by_key: HashMap<KeyId, WrittenEntry<'n>>,
+    /// The entries under a NaN key, in the order of the `dict`: nothing else
+    /// tells them apart. `None` is one a merge key brings in.
+    nans: std::vec::IntoIter<Option<WrittenEntry<'n>>>,
+}
+
+impl<'n> EntriesByKey<'n> {
+    /// The entry for the next key of the `dict`, which reads as `key`.
+    fn next(&mut self, key: &KeyId) -> Option<WrittenEntry<'n>> {
+        if is_nan_key(key) {
+            return self.nans.next().flatten();
+        }
+        self.by_key.get(key).copied()
+    }
+}
+
+/// Whether `key` is a NaN, which equals no key in Python, itself included.
+fn is_nan_key(key: &KeyId) -> bool {
+    matches!(key, KeyIdentity::Scalar(key) if key.is_nan())
+}
+
 /// Finds the directives an assigned value states the value of again, see
 /// [`keep_directives`].
 struct DirectiveKeeper<'py, 'a> {
@@ -5308,19 +5337,19 @@ struct DirectiveKeeper<'py, 'a> {
     repeated_anchors: HashSet<&'a str>,
 }
 
-impl DirectiveKeeper<'_, '_> {
+impl<'a> DirectiveKeeper<'_, 'a> {
     /// Put the directives inside the collection `old` in place of the values
     /// in `new` that restate them.
-    fn keep_inside(&self, old: &YamlNode, new: &mut YamlNode) {
+    fn keep_inside(&self, old: &'a YamlNode, new: &mut YamlNode) {
         if old.source().is_some() {
             return;
         }
         crate::stack::guard(|| match (&old.kind, &mut new.kind) {
             (YamlNodeKind::Mapping(old), YamlNodeKind::Mapping(new)) => {
-                let entries = self.entries_by_key(old);
+                let mut entries = self.entries_by_key(old);
                 for (new_key, new_value) in new {
-                    let entry = self.key_of(new_key).and_then(|key| entries.get(&key));
-                    let Some(&(key, value)) = entry else {
+                    let entry = self.key_of(new_key).and_then(|key| entries.next(&key));
+                    let Some((key, value)) = entry else {
                         continue;
                     };
                     if !self.keep(value, new_value) {
@@ -5365,20 +5394,51 @@ impl DirectiveKeeper<'_, '_> {
 
     /// The entries of a mapping by what their keys read as. A repeated key
     /// reads as its last entry.
-    fn entries_by_key<'n>(
-        &self,
-        pairs: &'n [(YamlNode, YamlNode)],
-    ) -> HashMap<KeyId, (&'n YamlNode, &'n YamlNode)> {
-        pairs
+    fn entries_by_key(&self, pairs: &'a [(YamlNode, YamlNode)]) -> EntriesByKey<'a> {
+        let mut by_key: HashMap<KeyId, WrittenEntry<'a>> = pairs
             .iter()
             .filter_map(|(key, value)| Some((self.key_of(key)?, (key, value))))
+            .collect();
+
+        let entries_before = by_key.len();
+        by_key.retain(|key, _| !is_nan_key(key));
+        let has_nans = by_key.len() < entries_before;
+        let nans = if has_nans {
+            self.nan_entries(pairs)
+        } else {
+            Vec::new()
+        };
+        EntriesByKey {
+            by_key,
+            nans: nans.into_iter(),
+        }
+    }
+
+    /// The entries under the NaN keys of the `dict` that `pairs` reads as, in
+    /// its order, `None` for one a merge key brings in.
+    fn nan_entries(&self, pairs: &'a [(YamlNode, YamlNode)]) -> Vec<Option<WrittenEntry<'a>>> {
+        // The aliases of one anchor read as one object, which a `dict` does
+        // find again, so a key is its definition here.
+        let mut places: HashMap<*const YamlNode, usize> = HashMap::new();
+        let place = |key: &'a YamlNode, next: usize| {
+            let definition = std::ptr::from_ref(resolved(key, &self.anchors));
+            Ok::<_, std::convert::Infallible>(*places.entry(definition).or_insert(next))
+        };
+        let Ok(entries) = merge_walk(pairs, self.reading, &self.anchors, |entry| {
+            self.key_of(entry.key).is_some_and(|key| is_nan_key(&key))
+        })
+        .merged(place);
+
+        entries
+            .into_iter()
+            .map(|entry| (!entry.merged).then_some((entry.key, entry.value)))
             .collect()
     }
 
     /// Whether every custom tag in `new` is on the node of `old` in the same
     /// place already: under the same key, at the same index. A tag does not
     /// show in what a node reads as, so one that moved is an edit.
-    fn has_the_tags_of(&self, old: &YamlNode, new: &YamlNode) -> bool {
+    fn has_the_tags_of(&self, old: &'a YamlNode, new: &YamlNode) -> bool {
         if custom_tag(new).is_some_and(|tag| custom_tag(old) != Some(tag)) {
             return false;
         }
@@ -5386,9 +5446,9 @@ impl DirectiveKeeper<'_, '_> {
         // Grow the native stack on demand. See [`crate::stack`].
         crate::stack::guard(|| match (&old.kind, &new.kind) {
             (YamlNodeKind::Mapping(old), YamlNodeKind::Mapping(new)) => {
-                let entries = self.entries_by_key(old);
+                let mut entries = self.entries_by_key(old);
                 new.iter().all(|(new_key, new_value)| {
-                    let entry = self.key_of(new_key).and_then(|key| entries.get(&key));
+                    let entry = self.key_of(new_key).and_then(|key| entries.next(&key));
                     entry.is_some_and(|(key, value)| {
                         self.has_the_tags_of(key, new_key) && self.has_the_tags_of(value, new_value)
                     })
@@ -5411,7 +5471,7 @@ impl DirectiveKeeper<'_, '_> {
 
     /// Put `old` in place of `new` when `new` restates it, or else keep what
     /// `new` restates inside it. Whether `old` as a whole was kept.
-    fn keep(&self, old: &YamlNode, new: &mut YamlNode) -> bool {
+    fn keep(&self, old: &'a YamlNode, new: &mut YamlNode) -> bool {
         let restated = self.is_restated(old, new) && !self.repeats_an_anchor(old);
         if restated {
             *new = old.clone();
@@ -5426,7 +5486,7 @@ impl DirectiveKeeper<'_, '_> {
     /// Both sides are compared as they read, and exactly: `1`, `1.0`, `True`
     /// and `"1"` are four values. A custom tag does not show in what a node
     /// reads as, so one that `new_val` brings along has to be there already.
-    fn is_restated(&self, node: &YamlNode, new_val: &YamlNode) -> bool {
+    fn is_restated(&self, node: &'a YamlNode, new_val: &YamlNode) -> bool {
         if !is_directive_value(node) {
             return false;
         }
@@ -5515,7 +5575,8 @@ fn holds_custom_tag(node: &YamlNode) -> bool {
 /// Whether two values read from a document are the same: of one type, with
 /// the same content all the way down. Python's `==` alone takes `1`, `1.0`
 /// and `True` for one value. The order of a mapping's keys does not count, as
-/// it does not to a `dict`.
+/// it does not to a `dict`, except among NaN keys, which nothing else tells
+/// apart.
 fn same_value(one: &Bound<'_, PyAny>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
     if !one.get_type().is(other.get_type()) {
         return Ok(false);
@@ -5527,18 +5588,21 @@ fn same_value(one: &Bound<'_, PyAny>, other: &Bound<'_, PyAny>) -> PyResult<bool
             // finds nothing, not even itself. The keys are matched by how
             // they are spelled instead, which tells the first two apart and
             // finds the last.
-            let mut others = HashMap::with_capacity(other.len());
-            for (key, value) in other {
-                others.insert(key_spelling(&key)?, value);
-            }
-            // Two keys spelled the same (`nan` twice) cannot be told apart.
-            if one.len() != other.len() || others.len() != other.len() {
+            if one.len() != other.len() {
                 return Ok(false);
             }
-            // Each entry is taken out as it is found, so that such a pair on
-            // this side does not find one entry twice.
-            for (key, value) in one {
-                match others.remove(&key_spelling(&key)?) {
+            let mut others: HashMap<String, SmallVec<[Bound<'_, PyAny>; 1]>> =
+                HashMap::with_capacity(other.len());
+            for (key, value) in other {
+                others.entry(key_spelling(&key)?).or_default().push(value);
+            }
+            // Keys spelled the same (`nan` twice) are matched in order, the
+            // last one first. Each entry is taken out as it is found, so that
+            // no two keys find the same one.
+            let entries: Vec<_> = one.iter().collect();
+            for (key, value) in entries.into_iter().rev() {
+                let found = others.get_mut(&key_spelling(&key)?).and_then(SmallVec::pop);
+                match found {
                     Some(found) if same_value(&value, &found)? => {}
                     _ => return Ok(false),
                 }

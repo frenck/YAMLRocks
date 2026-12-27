@@ -116,6 +116,8 @@ struct NodeExtras {
     starts_below_introducer: bool,
     /// See [`YamlNode::blank_below_introducer`].
     blank_below_introducer: u32,
+    /// The blanks its lines end in. `None` until one of them has any.
+    line_end_blanks: Option<Box<LineEndBlanks>>,
     /// The verbatim source of a scalar whose layout its value cannot rebuild.
     raw: Option<Box<str>>,
     /// Comments on their own line(s) that end this node. See
@@ -127,6 +129,23 @@ struct NodeExtras {
     document_text: Option<Box<DocumentText>>,
     serial: u64,
     source_place: Option<Box<SourcePlace>>,
+}
+
+/// The spaces and tabs a node's lines end in, as written: each empty where the
+/// line ends right behind what it holds. The ones behind a comment line are
+/// with that comment.
+#[derive(Debug, Clone, Default)]
+struct LineEndBlanks {
+    /// See [`YamlNode::blanks_behind_start_marker`].
+    start_marker: Box<str>,
+    /// See [`YamlNode::blanks_behind_introducer`].
+    introducer: Box<str>,
+    /// See [`YamlNode::blanks_behind_properties`].
+    properties: Box<str>,
+    /// See [`Comments::blanks_behind_value`].
+    value: Box<str>,
+    /// See [`Comments::blanks_behind_inline`].
+    inline_comment: Box<str>,
 }
 
 /// The place in the source of a node that an edit changed.
@@ -425,6 +444,10 @@ impl YamlNode {
             view.inline_spaces = extras.inline_spaces;
             view.raw = extras.raw.as_deref();
             view.foot = &extras.foot_comments;
+            if let Some(blanks) = &extras.line_end_blanks {
+                view.blanks_behind_value = &blanks.value;
+                view.blanks_behind_inline = &blanks.inline_comment;
+            }
             view.storage = std::ptr::from_ref::<NodeExtras>(extras).cast();
         }
         view
@@ -509,11 +532,18 @@ impl YamlNode {
     }
 
     /// Start where the alias `alias` does, which this copy of its target takes
-    /// the place of: on the line of the introducer, or on one below it.
+    /// the place of: on the line of the introducer, or on one below it. The
+    /// blanks that end the alias's line are the ones of this place, not those
+    /// behind the target where it is defined.
     pub fn start_in_place_of(&mut self, alias: &YamlNode) {
+        self.set_blanks_behind_value(alias.comments().blanks_behind_value.into());
+
         let below = alias.starts_below_introducer();
         self.set_starts_below_introducer(below);
         self.set_properties_below_introducer(below);
+        // An alias on the line of its introducer has none behind it, and the
+        // ones of the target's own introducer do not come along.
+        self.set_blanks_behind_introducer(alias.blanks_behind_introducer().into());
         if below {
             self.set_blank_below_introducer(alias.blank_below_introducer());
         }
@@ -538,6 +568,100 @@ impl YamlNode {
     pub fn set_blank_below_introducer(&mut self, blank_lines: u32) {
         if let Some(extras) = self.extras_for(blank_lines != 0) {
             extras.blank_below_introducer = blank_lines;
+        }
+    }
+
+    /// The blanks at the ends of this node's lines, for a write that stores
+    /// `needed` something. `None` for a write of no blanks to a node without
+    /// any, as for [`extras_for`](Self::extras_for).
+    fn line_end_blanks_for(&mut self, needed: bool) -> Option<&mut LineEndBlanks> {
+        let blanks = &mut self.extras_for(needed)?.line_end_blanks;
+        if needed {
+            Some(blanks.get_or_insert_with(Box::default))
+        } else {
+            blanks.as_deref_mut()
+        }
+    }
+
+    /// The blanks at the ends of this node's lines, if any line has them.
+    fn line_end_blanks(&self) -> Option<&LineEndBlanks> {
+        self.extras.as_ref()?.line_end_blanks.as_deref()
+    }
+
+    /// The spaces and tabs the `---` of this document's own line ends in. Only
+    /// a document root has any.
+    pub fn blanks_behind_start_marker(&self) -> &str {
+        self.line_end_blanks()
+            .map_or("", |blanks| &blanks.start_marker)
+    }
+
+    /// Record the blanks behind the `---`. See
+    /// [`blanks_behind_start_marker`](Self::blanks_behind_start_marker).
+    pub fn set_blanks_behind_start_marker(&mut self, blanks: Box<str>) {
+        if let Some(line_ends) = self.line_end_blanks_for(!blanks.is_empty()) {
+            line_ends.start_marker = blanks;
+        }
+    }
+
+    /// The spaces and tabs that end the line introducing this node (its key's
+    /// `:`, or its bare `-`), behind the anchor and tag on it. Empty where the
+    /// node or a comment follows on that line.
+    ///
+    /// They stay with the entry: a new value that starts below the line keeps
+    /// them. For a value an include directive resolved to, these are the ones
+    /// above the directive.
+    pub fn blanks_behind_introducer(&self) -> &str {
+        self.line_end_blanks()
+            .map_or("", |blanks| &blanks.introducer)
+    }
+
+    /// Whether an edit gave this node, loaded without any, an anchor or a tag.
+    /// For an empty value (`key:`), those take the place of the blanks behind
+    /// the introducer.
+    pub fn gained_properties(&self) -> bool {
+        let Some(SourcePlace::Retouched { text, .. }) = self.source_place() else {
+            return false;
+        };
+        let loaded_bare = text.anchor.is_none() && text.tag.is_none();
+        loaded_bare && (self.anchor().is_some() || self.tag().is_some())
+    }
+
+    /// Record the blanks that end the introducer's line. See
+    /// [`blanks_behind_introducer`](Self::blanks_behind_introducer).
+    pub fn set_blanks_behind_introducer(&mut self, blanks: Box<str>) {
+        if let Some(line_ends) = self.line_end_blanks_for(!blanks.is_empty()) {
+            line_ends.introducer = blanks;
+        }
+    }
+
+    /// The spaces and tabs behind an anchor and tag that have a line of their
+    /// own, below the introducer or above the content of a document.
+    pub fn blanks_behind_properties(&self) -> &str {
+        self.line_end_blanks()
+            .map_or("", |blanks| &blanks.properties)
+    }
+
+    /// Record the blanks behind an anchor and tag on their own line. See
+    /// [`blanks_behind_properties`](Self::blanks_behind_properties).
+    pub fn set_blanks_behind_properties(&mut self, blanks: Box<str>) {
+        if let Some(line_ends) = self.line_end_blanks_for(!blanks.is_empty()) {
+            line_ends.properties = blanks;
+        }
+    }
+
+    /// Record the blanks this value's line ends in. See
+    /// [`Comments::blanks_behind_value`].
+    pub fn set_blanks_behind_value(&mut self, blanks: Box<str>) {
+        if let Some(line_ends) = self.line_end_blanks_for(!blanks.is_empty()) {
+            line_ends.value = blanks;
+        }
+    }
+
+    /// Record the blanks the inline comment ends in. See
+    /// [`Comments::blanks_behind_inline`].
+    pub fn set_blanks_behind_inline(&mut self, blanks: Box<str>) {
+        if let Some(line_ends) = self.line_end_blanks_for(!blanks.is_empty()) {
+            line_ends.inline_comment = blanks;
         }
     }
 
@@ -589,6 +713,8 @@ impl YamlNode {
             raw,
             foot,
             modified,
+            blanks_behind_value,
+            blanks_behind_inline,
         } = comments;
 
         self.blank_before = blank_before;
@@ -602,6 +728,8 @@ impl YamlNode {
         self.set_inline_spaces(inline_spaces);
         self.set_raw(raw);
         self.set_foot_comments(foot);
+        self.set_blanks_behind_value(blanks_behind_value);
+        self.set_blanks_behind_inline(blanks_behind_inline);
     }
 
     /// Take this node's comments and spacing out, leaving it with none, as a
@@ -621,6 +749,10 @@ impl YamlNode {
             comments.inline_spaces = std::mem::take(&mut extras.inline_spaces);
             comments.raw = extras.raw.take().map(String::from);
             comments.foot = std::mem::take(&mut extras.foot_comments);
+            if let Some(blanks) = &mut extras.line_end_blanks {
+                comments.blanks_behind_value = std::mem::take(&mut blanks.value);
+                comments.blanks_behind_inline = std::mem::take(&mut blanks.inline_comment);
+            }
         }
         comments
     }
@@ -1044,6 +1176,9 @@ impl YamlNode {
         if let Some(loaded) = &loaded_comments {
             self.space_head_as_loaded(&loaded.head);
             self.space_foot_as_loaded(&loaded.foot);
+            if self.comments().inline == loaded.inline.as_deref() {
+                self.set_blanks_behind_inline(loaded.blanks_behind_inline.clone());
+            }
         }
 
         // The upgrade leaves out the style of a text it changed, which then
@@ -1080,7 +1215,8 @@ impl YamlNode {
 
     /// Take the blank lines below the head comments from `loaded`, the ones the
     /// source holds there: an edit written in the source leaves them where they
-    /// are. Lines set back to those loaded have all of them. Any others stand
+    /// are. Lines set back to those loaded have all of them, and the blanks at
+    /// the ends of the lines. Any others stand
     /// in the place of the loaded ones, above the blank lines below the last.
     ///
     /// The lines above an introducer and those below it are told apart: an
@@ -1106,6 +1242,7 @@ impl YamlNode {
             if set_back {
                 for (comment, loaded) in side.iter_mut().zip(&loaded_side) {
                     comment.blank_after = loaded.blank_after;
+                    comment.line_end_blanks.clone_from(&loaded.line_end_blanks);
                 }
                 continue;
             }
@@ -1502,6 +1639,13 @@ pub struct Comments {
     pub foot: Vec<FootComment>,
     /// Whether this node was modified since loading (for diff-based emission).
     pub modified: bool,
+    /// The spaces and tabs behind the value at the end of its line, as written.
+    /// Empty where a comment follows them, for a block collection, and for a
+    /// block scalar, whose [`raw`](Self::raw) holds its own.
+    pub blanks_behind_value: Box<str>,
+    /// The spaces and tabs [`inline`](Self::inline) ends in, which are no part
+    /// of its text.
+    pub blanks_behind_inline: Box<str>,
 }
 
 /// A standalone comment line above a node, and which side of the node's
@@ -1539,6 +1683,8 @@ pub struct HeadComment {
     ///
     /// Not written inside a flow collection, whose blank lines are not kept.
     pub blank_after: u32,
+    /// The spaces and tabs the line ends in, which are no part of its text.
+    pub line_end_blanks: Box<str>,
 }
 
 impl HeadComment {
@@ -1551,6 +1697,7 @@ impl HeadComment {
             behind_header: false,
             header_spaces: 0,
             blank_after: 0,
+            line_end_blanks: Box::default(),
         }
     }
 
@@ -1563,6 +1710,7 @@ impl HeadComment {
             behind_header: false,
             header_spaces: 0,
             blank_after: 0,
+            line_end_blanks: Box::default(),
         }
     }
 }
@@ -1585,6 +1733,8 @@ pub struct FootComment {
     ///
     /// Always `0` inside a flow collection, whose blank lines are not kept.
     pub blank_before: u32,
+    /// The spaces and tabs the line ends in, which are no part of its text.
+    pub line_end_blanks: Box<str>,
 }
 
 impl FootComment {
@@ -1594,6 +1744,7 @@ impl FootComment {
             text: text.into(),
             in_brackets: false,
             blank_before: 0,
+            line_end_blanks: Box::default(),
         }
     }
 
@@ -1604,6 +1755,7 @@ impl FootComment {
             text: text.into(),
             in_brackets: true,
             blank_before: 0,
+            line_end_blanks: Box::default(),
         }
     }
 }
@@ -1656,14 +1808,15 @@ impl Comments {
     ///
     /// - The surroundings of the slot are inherited: the blank lines above it,
     ///   its comments before, inline and after, the run of spaces before that
-    ///   inline comment (so its column stays put), whether that comment sits on
-    ///   the introducer line (`key: # note`), and the gap between the `:` or `-`
-    ///   and the value. None of these is part of the value's own text.
+    ///   inline comment (so its column stays put), the blanks behind it, whether
+    ///   that comment sits on the introducer line (`key: # note`), the gap
+    ///   between the `:` or `-` and the value, and the blanks that end the
+    ///   value's line. None of these is part of the value's own text.
     /// - What describes the old value's own text is not: its verbatim source
     ///   (`raw`), which would replay the old value, the compact `- - 1`
     ///   layout of an old nested sequence, and the comments inside the brackets
-    ///   of an old flow collection. The new value is laid out as any value
-    ///   added by an edit is.
+    ///   of an old flow collection. The new value is laid out as any value added
+    ///   by an edit is.
     /// - The modified flag is the caller's to set.
     pub fn adopt_position_from(&mut self, replaced: Comments) {
         let Comments {
@@ -1677,6 +1830,8 @@ impl Comments {
             raw: _,
             foot,
             modified: _,
+            blanks_behind_value,
+            blanks_behind_inline,
         } = replaced;
 
         self.blank_before = blank_before;
@@ -1687,6 +1842,8 @@ impl Comments {
         self.value_pad = value_pad;
         self.foot = foot;
         self.foot.retain(|comment| !comment.in_brackets);
+        self.blanks_behind_value = blanks_behind_value;
+        self.blanks_behind_inline = blanks_behind_inline;
     }
 
     /// A read view of these comments, the shape a node's own read as (see
@@ -1703,6 +1860,8 @@ impl Comments {
             raw: self.raw.as_deref(),
             foot: &self.foot,
             modified: self.modified,
+            blanks_behind_value: &self.blanks_behind_value,
+            blanks_behind_inline: &self.blanks_behind_inline,
             storage: std::ptr::from_ref(self).cast(),
         }
     }
@@ -1744,6 +1903,12 @@ pub struct CommentsView<'a> {
     pub foot: &'a [FootComment],
     /// Whether the node was modified since loading.
     pub modified: bool,
+    /// The blanks behind the value at the end of its line. See
+    /// [`Comments::blanks_behind_value`].
+    pub blanks_behind_value: &'a str,
+    /// The blanks [`inline`](Self::inline) ends in. See
+    /// [`Comments::blanks_behind_inline`].
+    pub blanks_behind_inline: &'a str,
     /// Where the comment lines are stored: a node's extras, or a directive's
     /// [`Comments`]. Tells the comments of two nodes apart by address, as
     /// long as nothing moves (see [`identity`](Self::identity)).
@@ -1763,6 +1928,8 @@ impl<'a> CommentsView<'a> {
         raw: None,
         foot: &[],
         modified: false,
+        blanks_behind_value: "",
+        blanks_behind_inline: "",
         storage: std::ptr::null(),
     };
 
@@ -1804,12 +1971,8 @@ impl<'a> CommentsView<'a> {
 
     /// The comments written behind the header of this block scalar, where its
     /// introducer has the inline comment (see [`HeadComment::behind_header`]).
-    /// Each comes with the number of blanks in front of its `#`.
-    pub fn head_behind_header(self) -> impl Iterator<Item = (&'a str, u32)> {
-        self.head
-            .iter()
-            .filter(|comment| comment.behind_header)
-            .map(|comment| (&*comment.text, comment.header_spaces))
+    pub fn head_behind_header(self) -> impl Iterator<Item = &'a HeadComment> {
+        self.head.iter().filter(|comment| comment.behind_header)
     }
 
     /// Which comments these are, by where they are stored: the same for two
@@ -1832,6 +1995,8 @@ impl<'a> CommentsView<'a> {
             raw: self.raw.map(str::to_owned),
             foot: self.foot.to_vec(),
             modified: self.modified,
+            blanks_behind_value: self.blanks_behind_value.into(),
+            blanks_behind_inline: self.blanks_behind_inline.into(),
         }
     }
 }
@@ -2536,6 +2701,8 @@ mod tests {
                 FootComment::below("after"),
             ],
             modified: false,
+            blanks_behind_value: "  ".into(),
+            blanks_behind_inline: "\t".into(),
         };
         let mut replacement = Comments {
             raw: Some("new".to_owned()),
@@ -2552,6 +2719,8 @@ mod tests {
         assert!(replacement.inline_before_value);
         assert_eq!(replacement.value_pad, 3);
         assert_eq!(replacement.foot, [FootComment::below("after")]);
+        assert_eq!(&*replacement.blanks_behind_inline, "\t");
+        assert_eq!(&*replacement.blanks_behind_value, "  ");
 
         // The old value's own text does not (a comment inside its brackets
         // is part of that), and the replacement keeps its own.

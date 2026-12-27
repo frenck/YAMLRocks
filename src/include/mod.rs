@@ -401,6 +401,7 @@ impl IncludeResolver {
             resolved.set_starts_below_introducer(node.starts_below_introducer() && below);
             resolved.set_properties_below_introducer(below);
             resolved.set_blank_below_introducer(node.blank_below_introducer());
+            resolved.set_blanks_behind_introducer(node.blanks_behind_introducer().into());
             *node = resolved;
             return Ok(());
         }
@@ -1452,14 +1453,16 @@ fn target_style(node: &YamlNode) -> ScalarStyle {
 /// that records it. The resolved node carries the comments of its content,
 /// so these would be lost with the directive's own node. Only the trivia of
 /// the directive's place is kept, the same that an edit replacing a value
-/// keeps; `None` when there is none of it.
+/// keeps, and the blanks its line ends in; `None` when there is none of it.
 fn directive_comments(node: &YamlNode) -> Option<Box<Comments>> {
     let mut comments = Comments::default();
     comments.adopt_position_from(node.to_comments());
+    comments.blanks_behind_value = node.comments().blanks_behind_value.into();
 
     let has_any = comments.blank_before > 0
         || !comments.head.is_empty()
         || comments.inline.is_some()
+        || !comments.blanks_behind_value.is_empty()
         || !comments.foot.is_empty();
     has_any.then(|| Box::new(comments))
 }

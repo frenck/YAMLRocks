@@ -1309,6 +1309,8 @@ Round-trip mode keeps the parts of a document that carry human intent:
   the blank lines it has at its end. Below block scalar text (`|` or `>`) the
   end is left as written, since a line there can be part of the value.
 - Blank lines and indentation
+- Spaces and tabs at the end of a line. They stay behind a value that is
+  replaced, and go with a value or comment that is removed.
 - Anchors (`&name`), aliases (`*name`), and merge keys (`<<`)
 - Custom tags and `!include` directives (see [includes](/guides/includes/)).
   A custom tag stays as written, so a round-trip load takes no `tags` or

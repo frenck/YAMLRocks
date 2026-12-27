@@ -2308,14 +2308,14 @@ impl Splicer<'_> {
                 if !(after.is_empty() || after.starts_with(['\n', '\r'])) {
                     return None;
                 }
-                // Into the blanks that end the line, if it has them and the
-                // value stays empty. A new value is written in front of them.
-                let (at, separator) = match blanks {
-                    0 => (introducer_end, " "),
-                    _ if rewritten => (introducer_end, " "),
-                    _ => (introducer_end + blanks, ""),
+                // They take the place of the blanks that end the line, if the
+                // value stays empty. A new value is written in front of those.
+                let end = if rewritten {
+                    introducer_end
+                } else {
+                    introducer_end + blanks
                 };
-                return Some((at..at, format!("{separator}{properties}")));
+                return Some((introducer_end..end, format!(" {properties}")));
             }
 
             // A pair in a flow sequence (`[k: v]`, `[[k]: v]`) has no brace
@@ -2927,6 +2927,13 @@ impl Splicer<'_> {
             }
         }
         self.copied = end;
+
+        // The blanks that end the line stay behind a new value, as they do
+        // on a rebuild. An empty one leaves nothing for them to be behind.
+        let blanks = blanks_at(self.source, end);
+        if text.is_empty() && !in_flow && line_ends_at(self.source, end + blanks) {
+            self.copied += blanks;
+        }
         Some(())
     }
 
@@ -3054,7 +3061,7 @@ impl Splicer<'_> {
             // Properties on a line of their own are among the lines that stay,
             // so the text has them on the line of the key, which is cut off.
             entry.set_properties_below_introducer(false);
-            drop_blank_lines_above_value(&mut entry);
+            drop_blanks_above_value(&mut entry);
             let text = self.emitted(emit::emit_mapping_value(
                 &entry,
                 explicit_key,
@@ -3077,7 +3084,7 @@ impl Splicer<'_> {
             entry.set_tag(None);
             entry.set_head_comments(Vec::new());
             entry.set_starts_below_introducer(false);
-            drop_blank_lines_above_value(&mut entry);
+            drop_blanks_above_value(&mut entry);
             if entry.inline_before_value {
                 entry.set_inline_comment(None);
                 entry.inline_before_value = false;
@@ -3390,12 +3397,20 @@ fn keep_comment_of(line: &str, node: &mut YamlNode) -> Option<()> {
     };
     let (before, comment) = (&line[..at], &line[at + 1..]);
 
-    let comment = comment.strip_prefix(' ').unwrap_or(comment).trim_end();
+    let behind_sign = comment;
+    let text = comment.strip_prefix(' ').unwrap_or(comment);
+    let comment = text.trim_end();
     if let Some(kept) = node.comments().inline {
         return (kept == comment).then_some(());
     }
+    let blanks = if comment.is_empty() {
+        behind_sign
+    } else {
+        &text[comment.len()..]
+    };
     node.set_inline_spaces((before.len() - before.trim_end_matches(' ').len()) as u32);
     node.set_inline_comment(Some(comment.to_owned()));
+    node.set_blanks_behind_inline(blanks.into());
     Some(())
 }
 
@@ -4032,16 +4047,22 @@ fn is_left_out(key: &YamlNode) -> bool {
     matches!(key.kind, YamlNodeKind::Null) && key.span.offset == key.end_offset && !key.is_added()
 }
 
+/// Whether the line of `source` that `offset` is on ends there.
+fn line_ends_at(source: &str, offset: usize) -> bool {
+    source[offset..].is_empty() || source[offset..].starts_with(['\n', '\r'])
+}
+
 /// The part of the line `offset` is on in front of it.
 fn first_line_before(source: &str, offset: usize) -> &str {
     let before = &source[..offset];
     &before[before.rfind(['\n', '\r']).map_or(0, |at| at + 1)..]
 }
 
-/// Take the blank lines between the key or dash of `entry` and its value off
-/// it: they stay in the source, so its text goes without them.
-fn drop_blank_lines_above_value(entry: &mut YamlNode) {
+/// Take the blanks and blank lines between the key or dash of `entry` and its
+/// value off it: they stay in the source, so its text goes without them.
+fn drop_blanks_above_value(entry: &mut YamlNode) {
     entry.set_blank_below_introducer(0);
+    entry.set_blanks_behind_introducer(Box::default());
     set_blank_above_first_entry(entry, 0);
 }
 

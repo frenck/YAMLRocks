@@ -944,17 +944,20 @@ fn attach_comments(
     let context = CommentContext {
         comments,
         input,
+        line_starts,
         blank_lines: &blank_lines,
         dash_positions,
     };
     let mut state = WalkState {
         cursor: 0,
         prev_line: None,
+        out_of_memory: false,
     };
     let mut claimed = fallible::with_capacity(nodes.len())?;
     for node in nodes.iter_mut() {
         let first = state.cursor;
         visit_for_comments(node, &context, &mut state, true, Intro::None);
+        record_blanks_behind_value(node, Intro::None, &context, &mut state);
         claimed.push(first..state.cursor);
     }
     // The comments after the last root are its own, as its foot.
@@ -971,6 +974,9 @@ fn attach_comments(
             let target = foot_target(&mut *last, comment.span.column);
             attach_comment_below(target, comment, &context, &mut state);
         }
+    }
+    if state.out_of_memory {
+        return Err(OutOfMemory);
     }
     Ok(claimed)
 }
@@ -990,6 +996,7 @@ fn attach_comment_below(
 
     node.foot_comments_mut().push(FootComment {
         blank_before,
+        line_end_blanks: state.copy_blanks(&comment.line_end_blanks),
         ..FootComment::below(comment.text.as_str())
     });
     state.bump(line);
@@ -1165,9 +1172,24 @@ struct WalkState {
     /// The last source line seen, or `None` before the first node, so the blank
     /// gap before a node can be measured.
     prev_line: Option<u32>,
+    /// Whether a text did not fit in memory. The walk goes on without it, and
+    /// its caller reports the error, so the recursion does not carry one.
+    out_of_memory: bool,
 }
 
 impl WalkState {
+    /// A copy of `blanks`, the white space a line ends in. That can be most of
+    /// the input, so running out of memory for it is noted, not fatal.
+    fn copy_blanks(&mut self, blanks: &str) -> Box<str> {
+        match fallible::copy_text(blanks) {
+            Ok(copy) => copy.into_boxed_str(),
+            Err(OutOfMemory) => {
+                self.out_of_memory = true;
+                Box::default()
+            }
+        }
+    }
+
     /// Raise the running "last source line seen" to at least `line`.
     fn bump(&mut self, line: u32) {
         self.prev_line = Some(self.prev_line.map_or(line, |prev| prev.max(line)));
@@ -1242,6 +1264,8 @@ struct CommentContext<'a> {
     comments: &'a [Comment],
     /// The source text, for the blanks in front of a comment.
     input: &'a str,
+    /// The byte offset each source line starts at.
+    line_starts: &'a [usize],
     /// The source lines that hold no content, for measuring section spacing.
     blank_lines: &'a std::collections::HashSet<u32>,
     /// See [`ComposeState::dash_positions`].
@@ -1363,7 +1387,7 @@ fn record_blank_lines(
     line: u32,
     intro: Intro,
     context: &CommentContext<'_>,
-    state: &WalkState,
+    state: &mut WalkState,
 ) -> Option<u32> {
     let introducer_line = match intro {
         Intro::None => None,
@@ -1385,6 +1409,10 @@ fn record_blank_lines(
     if let Some(introducer_line) = introducer_line {
         let blank_lines = blank_run_below(context.blank_lines, introducer_line, line);
         node.set_blank_below_introducer(blank_lines);
+        if !has_comment_on(introducer_line, context, state) {
+            let blanks = state.copy_blanks(blanks_ending(introducer_line, context));
+            node.set_blanks_behind_introducer(blanks);
+        }
 
         if !is_block_collection(node) {
             node.set_starts_below_introducer(true);
@@ -1395,6 +1423,129 @@ fn record_blank_lines(
         }
     }
     introducer_line
+}
+
+/// Whether the line the walk is at, `line`, ends in a comment. The comments up
+/// to there are claimed in order, so it is the next one, or the last claimed.
+fn has_comment_on(line: u32, context: &CommentContext<'_>, state: &WalkState) -> bool {
+    let next = context.comments.get(state.cursor);
+    let last = context.comments.get(state.cursor.wrapping_sub(1));
+    [next, last]
+        .into_iter()
+        .flatten()
+        .any(|comment| comment.span.line == line)
+}
+
+/// The spaces and tabs the source line `line` ends in.
+fn blanks_ending<'a>(line: u32, context: &CommentContext<'a>) -> &'a str {
+    let line = line as usize;
+    let Some(&start) = context.line_starts.get(line) else {
+        return "";
+    };
+    let end = context
+        .line_starts
+        .get(line + 1)
+        .copied()
+        .unwrap_or(context.input.len());
+
+    let text = context.input[start..end].trim_end_matches(['\n', '\r']);
+    &text[text.trim_end_matches([' ', '\t']).len()..]
+}
+
+/// The spaces and tabs at `offset`, where nothing but them follows on its
+/// line. Empty in front of anything else, a comment included.
+fn blanks_through_line_end(offset: usize, input: &str) -> &str {
+    let behind = &input[offset..];
+    let rest = behind.trim_start_matches([' ', '\t']);
+    if rest.is_empty() || rest.starts_with(['\n', '\r']) {
+        &behind[..behind.len() - rest.len()]
+    } else {
+        ""
+    }
+}
+
+/// Record the blanks behind `node`, a value outside any flow collection, where
+/// it ends its line. An empty value (`key:`, `- !t`) ends the line of its
+/// introducer, so they are that line's.
+///
+/// A block collection ends with its last entry, which has them, and a block
+/// scalar has all of its lines in the source text it keeps.
+fn record_blanks_behind_value(
+    node: &mut YamlNode,
+    intro: Intro,
+    context: &CommentContext<'_>,
+    state: &mut WalkState,
+) {
+    let is_block_scalar = matches!(
+        node.kind,
+        YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded)
+    );
+    if is_block_scalar || node.is_filled_block_collection() {
+        return;
+    }
+
+    if !matches!(node.kind, YamlNodeKind::Null) {
+        let blanks = blanks_through_line_end(node.end_offset, context.input);
+        let blanks = state.copy_blanks(blanks);
+        node.set_blanks_behind_value(blanks);
+        return;
+    }
+
+    // Properties on a line of their own have their blanks from the composer.
+    let end = match intro {
+        Intro::AfterDash(_) if is_bare_empty(node) => node.span.offset + 1,
+        // A key can go without its `:` (`? key`), and its value is placed at
+        // the end of the key then, whose blanks these are.
+        _ if is_bare_empty(node) && !context.input[..node.end_offset].ends_with(':') => return,
+        _ if node.properties_below_introducer() => return,
+        _ => node.end_offset,
+    };
+    let blanks = state.copy_blanks(blanks_through_line_end(end, context.input));
+    if !blanks.is_empty() {
+        node.set_blanks_behind_introducer(blanks);
+    }
+}
+
+/// Record the blanks that end the line of the `:` of an explicit key, which
+/// ends at `key_end`, where its value `node` goes on below that line. No
+/// [`Intro`] tells where that `:` is.
+fn record_blanks_behind_explicit_value_indicator(
+    node: &mut YamlNode,
+    key_end: usize,
+    context: &CommentContext<'_>,
+    state: &mut WalkState,
+) {
+    // Only a value written out has a `:` that is sure to be there.
+    let value_start = node.span.offset;
+    if matches!(node.kind, YamlNodeKind::Null) || value_start <= key_end {
+        return;
+    }
+
+    let mut between = &context.input[key_end..value_start];
+    let behind_colon = loop {
+        between = between.trim_start_matches([' ', '\t', '\n', '\r']);
+        if let Some(behind) = between.strip_prefix(':') {
+            break behind;
+        }
+        let comment_end = between.find(['\n', '\r']);
+        let (true, Some(comment_end)) = (between.starts_with('#'), comment_end) else {
+            return;
+        };
+        between = &between[comment_end..];
+    };
+
+    let Some(line_end) = behind_colon.find(['\n', '\r']) else {
+        return;
+    };
+    let line = &behind_colon[..line_end];
+    let content = line.trim_end_matches([' ', '\t']);
+    // A comment has its own blanks. Its `#` opens the line or follows a
+    // blank: one inside a tag (`!<tag:x#y>`) is part of that tag.
+    let has_comment = content.starts_with('#') || content.contains(" #") || content.contains("\t#");
+    if !has_comment {
+        let blanks = state.copy_blanks(&line[content.len()..]);
+        node.set_blanks_behind_introducer(blanks);
+    }
 }
 
 /// The line the walk has passed once it reaches the content of `node` on
@@ -1474,7 +1625,26 @@ fn open_their_line(properties_start: usize, input: &str) -> bool {
     // Only the blanks in front of the properties are looked at, not the whole
     // line: a long line of anchored empty entries would cost its length each.
     let before = input[..properties_start].trim_end_matches([' ', '\t']);
+    // A byte order mark in front of them is no content of that line.
+    let before = before.strip_prefix('\u{feff}').unwrap_or(before);
     before.is_empty() || before.ends_with(['\n', '\r'])
+}
+
+/// The blanks that end the line the properties at `properties_start` open.
+/// Empty where anything but properties is on that line.
+fn blanks_behind_properties(properties_start: usize, input: &str) -> &str {
+    let behind = &input[properties_start..];
+    let line = &behind[..behind.find(['\n', '\r']).unwrap_or(behind.len())];
+    let properties = line.trim_end_matches([' ', '\t']);
+
+    let only_properties = properties
+        .split([' ', '\t'])
+        .all(|token| token.is_empty() || token.starts_with(['&', '!']));
+    if only_properties {
+        &line[properties.len()..]
+    } else {
+        ""
+    }
 }
 
 /// Attach one comment written above `node`.
@@ -1494,11 +1664,13 @@ fn attach_comment_above(
     comment: &Comment,
     blank_after: u32,
     intro: Intro,
-    previous_line: Option<u32>,
     context: &CommentContext<'_>,
+    state: &mut WalkState,
 ) {
+    let previous_line = state.prev_line;
     if node.comments().inline.is_none() && on_introducer_line(intro, comment, context) {
         node.set_inline_comment(Some(comment.text.clone()));
+        node.set_blanks_behind_inline(state.copy_blanks(&comment.line_end_blanks));
         // Alignment padding: the blanks in front of the `#`, which follow the
         // `:`/`-` however far the key's end is from its `:` (`a :`). An anchor
         // or tag is emitted in that gap (`key: &a # note`), and its own padding
@@ -1549,6 +1721,7 @@ fn attach_comment_above(
         behind_header: false,
         header_spaces: 0,
         blank_after,
+        line_end_blanks: state.copy_blanks(&comment.line_end_blanks),
     });
 }
 
@@ -1599,7 +1772,7 @@ fn visit_for_comments_inner(
             break;
         }
         let blank_after = blank_lines_after(comment, line, content_line, context);
-        attach_comment_above(node, comment, blank_after, intro, state.prev_line, context);
+        attach_comment_above(node, comment, blank_after, intro, context, state);
         state.bump(comment.span.line);
         state.cursor += 1;
     }
@@ -1650,6 +1823,16 @@ fn visit_for_comments_inner(
                     Intro::None
                 };
                 visit_for_comments(val, context, state, true, intro);
+                if style == NodeStyle::Block {
+                    record_blanks_behind_value(val, intro, context, state);
+                    // A key left empty (`?` alone) has no place of its own in
+                    // the source, so nothing says where its `:` is to be found.
+                    if key.explicit_key && !is_bare_empty(key) {
+                        record_blanks_behind_value(key, Intro::None, context, state);
+                        let key_end = key.end_offset;
+                        record_blanks_behind_explicit_value_indicator(val, key_end, context, state);
+                    }
+                }
             }
         }
         YamlNodeKind::Sequence(items) => {
@@ -1661,7 +1844,11 @@ fn visit_for_comments_inner(
                 }
 
                 let item = &mut items[index];
-                visit_for_comments(item, context, state, true, Intro::AfterDash(column));
+                let intro = Intro::AfterDash(column);
+                visit_for_comments(item, context, state, true, intro);
+                if style == NodeStyle::Block {
+                    record_blanks_behind_value(item, intro, context, state);
+                }
             }
         }
         _ => {}
@@ -1686,10 +1873,14 @@ fn visit_for_comments_inner(
     // it. A node holds one inline comment: where the scalar's introducer
     // already gave it one (`key: # note` above the header), this one is kept
     // with the comments below that, marked as written behind the header.
-    if let Some((spaces, text)) = block_scalar_header_comment(node) {
+    // The blanks can be most of the input, so their copy is one that can fail.
+    let header_comment = block_scalar_header_comment(node)
+        .map(|(spaces, text, blanks)| (spaces, text.to_owned(), state.copy_blanks(blanks)));
+    if let Some((spaces, text, line_end_blanks)) = header_comment {
         if node.comments().inline.is_none() {
             node.set_inline_spaces(spaces);
             node.set_inline_comment(Some(text));
+            node.set_blanks_behind_inline(line_end_blanks);
         } else {
             node.head_comments_mut().push(HeadComment {
                 text: text.into(),
@@ -1697,6 +1888,7 @@ fn visit_for_comments_inner(
                 behind_header: true,
                 header_spaces: spaces,
                 blank_after: 0,
+                line_end_blanks,
             });
         }
     }
@@ -1735,10 +1927,12 @@ fn visit_for_comments_inner(
                             behind_header: false,
                             header_spaces: 0,
                             blank_after: 0,
+                            line_end_blanks: state.copy_blanks(&comment.line_end_blanks),
                         });
                     } else {
                         node.set_inline_spaces(blanks_before(comment, context.input));
                         node.set_inline_comment(Some(comment.text.clone()));
+                        node.set_blanks_behind_inline(state.copy_blanks(&comment.line_end_blanks));
                     }
                     state.cursor += 1;
                 }
@@ -1753,8 +1947,11 @@ fn visit_for_comments_inner(
             if comment.span.offset >= node.end_offset {
                 break;
             }
-            node.foot_comments_mut()
-                .push(FootComment::in_brackets(comment.text.as_str()));
+            let line_end_blanks = state.copy_blanks(&comment.line_end_blanks);
+            node.foot_comments_mut().push(FootComment {
+                line_end_blanks,
+                ..FootComment::in_brackets(comment.text.as_str())
+            });
             state.cursor += 1;
         }
     }
@@ -1780,14 +1977,17 @@ fn visit_for_comments_inner(
                 && comment.span.column >= own_column
                 && (empty_at.is_some() || !content_before(node, comment, context.input))
             {
+                let line_end_blanks = state.copy_blanks(&comment.line_end_blanks);
                 if node.comments().inline.is_some() {
                     // Another comment already trails this entry: the
                     // introducer's own (`key: # note`, then `1 # this one` or
                     // `[1] # this one` below it), or the one behind an opening
                     // bracket. A node holds one of those, so this one goes on
                     // the line below the introducer.
-                    node.head_comments_mut()
-                        .push(HeadComment::below(comment.text.as_str()));
+                    node.head_comments_mut().push(HeadComment {
+                        line_end_blanks,
+                        ..HeadComment::below(comment.text.as_str())
+                    });
                 } else {
                     // Preserve the gap in front of the `#` so alignment padding
                     // survives a re-emit. It is the blanks right there: a `,`
@@ -1795,6 +1995,7 @@ fn visit_for_comments_inner(
                     // is written on its own.
                     node.set_inline_spaces(blanks_before(comment, context.input));
                     node.set_inline_comment(Some(comment.text.clone()));
+                    node.set_blanks_behind_inline(line_end_blanks);
                 }
                 state.cursor += 1;
             }
@@ -1803,11 +2004,10 @@ fn visit_for_comments_inner(
 }
 
 /// The comment behind the header of the block scalar `node` (`| # note`), with
-/// the number of blanks in front of its `#`. Its text is what the scanner
-/// records for any other comment: without the `#`, the one space after it, and
-/// white space at its end. `None` for any other node, and for a header without
-/// a comment.
-fn block_scalar_header_comment(node: &YamlNode) -> Option<(u32, String)> {
+/// the number of blanks in front of its `#`, and the white space at its end.
+/// Both texts are what the scanner records for any other comment (see
+/// [`Comment`]). `None` for any other node, and for a header without a comment.
+fn block_scalar_header_comment(node: &YamlNode) -> Option<(u32, &str, &str)> {
     let YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) = &node.kind else {
         return None;
     };
@@ -1822,9 +2022,15 @@ fn block_scalar_header_comment(node: &YamlNode) -> Option<(u32, String)> {
     let comment = behind_indicators.trim_start_matches([' ', '\t']);
     let spaces = behind_indicators.len() - comment.len();
 
-    let text = comment.strip_prefix('#')?;
-    let text = text.strip_prefix(' ').unwrap_or(text);
-    Some((spaces as u32, text.trim_end().to_owned()))
+    let behind_sign = comment.strip_prefix('#')?;
+    let text = behind_sign.strip_prefix(' ').unwrap_or(behind_sign);
+    let trimmed = text.trim_end();
+    let blanks = if trimmed.is_empty() {
+        behind_sign
+    } else {
+        &text[trimmed.len()..]
+    };
+    Some((spaces as u32, trimmed, blanks))
 }
 
 /// Whether something other than its own entry stands between the end of `node`
@@ -2570,8 +2776,14 @@ impl<'input> Composer<'input> {
 
             match root {
                 Some(mut node) => {
-                    // Record the `---` so the marker is preserved on re-emission.
+                    // Record the `---` so the marker is preserved on re-emission,
+                    // with the blanks its line ends in.
                     node.explicit_start = true;
+                    let behind_marker = marker_span.offset + "---".len();
+                    let blanks = blanks_through_line_end(behind_marker, self.state.input);
+                    node.set_blanks_behind_start_marker(
+                        fallible::copy_text(blanks)?.into_boxed_str(),
+                    );
                     node.set_directives(directive_texts.into_boxed_slice());
                     self.state.push_document_extent(
                         &documents,
@@ -2694,10 +2906,13 @@ impl<'input> Composer<'input> {
                 if tag.is_some() {
                     node.set_tagged_at(span);
                 }
-                node.set_properties_below_introducer(open_their_line(
-                    span.offset,
-                    self.state.input,
-                ));
+                let on_own_line = open_their_line(span.offset, self.state.input);
+                node.set_properties_below_introducer(on_own_line);
+                if on_own_line && (empty || node.is_filled_block_collection()) {
+                    let blanks = blanks_behind_properties(span.offset, self.state.input);
+                    let blanks = fallible::copy_text(blanks)?;
+                    node.set_blanks_behind_properties(blanks.into_boxed_str());
+                }
                 (anchor, tag)
             }
             None => (None, None),
@@ -3615,7 +3830,10 @@ mod tests {
             ["line"]
         );
         assert_eq!(
-            comments.head_behind_header().collect::<Vec<_>>(),
+            comments
+                .head_behind_header()
+                .map(|comment| (&*comment.text, comment.header_spaces))
+                .collect::<Vec<_>>(),
             [("header", 3)]
         );
     }
@@ -4286,7 +4504,7 @@ map 0:0@0..1:4@7 Block | start false directives [] bom false None
   "a" Plain 0:0@0..0:1@1
   null 0:2@2..0:2@2
   "b" Plain 1:0@3..1:1@4
-  "1" Plain 1:3@6..1:4@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+  "1" Plain 1:3@6..1:4@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
 emits "a:\nb: 1\n""#,
             ),
             (
@@ -4329,13 +4547,13 @@ emits "{a: , b: , : c}\n""#,
                 "[a: , : b, ? c]\n",
                 r#"
 seq 0:0@0..0:15@15 Flow | start false directives [] bom false None
-  map 0:1@1..0:3@3 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
+  map 0:1@1..0:3@3 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
     "a" Plain 0:1@1..0:2@2
     null 0:3@3..0:3@3
-  map 0:6@6..0:9@9 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
+  map 0:6@6..0:9@9 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
     null 0:6@6..0:6@6
     "b" Plain 0:8@8..0:9@9
-  map 0:11@11..0:14@14 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
+  map 0:11@11..0:14@14 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
     "c" Plain 0:13@13..0:14@14 explicit-key
     null 0:14@14..0:14@14
 emits "[a: , {: b}, ? c: ]\n""#,
@@ -4344,14 +4562,14 @@ emits "[a: , {: b}, ? c: ]\n""#,
                 "[[a]: b, {c: d}: , [e]]\n",
                 r#"
 seq 0:0@0..0:23@23 Flow | start false directives [] bom false None
-  map 0:1@1..0:7@7 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
+  map 0:1@1..0:7@7 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
     seq 0:1@1..0:4@4 Flow
       "a" Plain 0:2@2..0:3@3
     "b" Plain 0:6@6..0:7@7
-  map 0:9@9..0:16@16 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
+  map 0:9@9..0:16@16 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
     map 0:9@9..0:15@15 Flow
       "c" Plain 0:10@10..0:11@11
-      "d" Plain 0:13@13..0:14@14 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+      "d" Plain 0:13@13..0:14@14 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
     null 0:16@16..0:16@16
   seq 0:19@19..0:22@22 Flow
     "e" Plain 0:20@20..0:21@21
@@ -4361,25 +4579,25 @@ emits "[[a]: b, {c: d}: , [e]]\n""#,
                 "[&c c: d, !t e: f]\n",
                 r#"
 seq 0:0@0..0:18@18 Flow | start false directives [] bom false None
-  map 0:4@4..0:8@8 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
+  map 0:4@4..0:8@8 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
     "c" Plain 0:4@4..0:5@5 &c
-    "d" Plain 0:7@7..0:8@8 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
-  map 0:13@13..0:17@17 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
+    "d" Plain 0:7@7..0:8@8 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
+  map 0:13@13..0:17@17 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
     "e" Plain 0:13@13..0:14@14 "!t"
-    "f" Plain 0:16@16..0:17@17 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+    "f" Plain 0:16@16..0:17@17 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
 emits "[&c c: d, !t e: f]\n""#,
             ),
             (
                 "[!t : x, &a\r: y, ? !t : z]\n",
                 r#"
 seq 0:0@0..1:14@26 Flow | start false directives [] bom false None
-  map 0:3@3..0:7@7 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
+  map 0:3@3..0:7@7 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
     null 0:3@3..0:3@3 "!t"
     "x" Plain 0:6@6..0:7@7
-  map 0:11@11..1:3@15 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
+  map 0:11@11..1:3@15 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
     null 0:11@11..0:11@11 &a
     "y" Plain 1:2@14..1:3@15
-  map 1:5@17..1:13@25 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
+  map 1:5@17..1:13@25 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
     null 1:9@21..1:9@21 "!t" explicit-key
     "z" Plain 1:12@24..1:13@25
 emits "[{!t : x}, {&a : y}, {? !t : z}]\n""#,
@@ -4388,7 +4606,7 @@ emits "[{!t : x}, {&a : y}, {? !t : z}]\n""#,
                 "[!:\r:]\n",
                 r#"
 seq 0:0@0..1:2@6 Flow | start false directives [] bom false None
-  map 0:3@3..1:1@5 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
+  map 0:3@3..1:1@5 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
     null 0:3@3..0:3@3 "!:"
     null 1:1@5..1:1@5
 emits "[{!: : }]\n""#,
@@ -4398,10 +4616,10 @@ emits "[{!: : }]\n""#,
                 r#"
 seq 0:0@0..5:3@28 Block | start false directives [] bom false None
   null 0:0@0..0:0@0
-  seq 1:2@4..1:5@7 Block Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false }
-    "a" Plain 1:4@6..1:5@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
-  "b" Plain 2:4@12..2:5@13 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 3, compact: false, raw: None, foot: [], modified: false }
-  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", below_introducer: true, behind_header: false, header_spaces: 0, blank_after: 0 }], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false }
+  seq 1:2@4..1:5@7 Block Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
+    "a" Plain 1:4@6..1:5@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
+  "b" Plain 2:4@12..2:5@13 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 3, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
+  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", below_introducer: true, behind_header: false, header_spaces: 0, blank_after: 0, line_end_blanks: "" }], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
 emits "-\n- - a\n-   b\n-\n  # note\n  c\n""#,
             ),
             (
@@ -4411,7 +4629,7 @@ map 0:0@0..3:2@11 Block | start false directives [] bom false None
   "k" Plain 0:0@0..0:1@1
   seq 1:0@3..2:3@8 Block
     null 1:0@3..1:0@3
-    "x" Plain 2:2@7..2:3@8 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+    "x" Plain 2:2@7..2:3@8 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
   "q" Plain 3:0@9..3:1@10
   null 3:2@11..3:2@11
 emits "k:\n-\n- x\nq:\n""#,
@@ -4425,7 +4643,7 @@ map 0:0@0..2:5@17 Block | start false directives [] bom false None
   "b" Plain 1:0@6..1:1@7
   null 1:5@11..1:5@11 "!t"
   "c" Plain 2:0@12..2:1@13
-  *x 2:3@15..2:5@17 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+  *x 2:3@15..2:5@17 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
 emits "a: &x\nb: !t\nc: *x\n""#,
             ),
             (
@@ -4433,7 +4651,7 @@ emits "a: &x\nb: !t\nc: *x\n""#,
                 r#"
 map 4:0@28..4:4@32 Block | start true directives ["YAML 1.2"] bom false Some(EmptyDocuments { before: [EmptyDocument { text: "--- # one\n...\n", has_directives: false, explicit_end: true }], after: [EmptyDocument { text: "---\n...\n# end\n", has_directives: false, explicit_end: true }] })
   "a" Plain 4:0@28..4:1@29
-  "1" Plain 4:3@31..4:4@32 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+  "1" Plain 4:3@31..4:4@32 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
 emits "--- # one\n...\n%YAML 1.2\n---\na: 1\n---\n...\n# end\n""#,
             ),
             (
@@ -4453,11 +4671,11 @@ emits "%TAG !e! tag:example.com,2000:\n---\n!e!x v\n""#,
                 r#"
 map 0:0@0..8:5@40 Block | start false directives [] bom false None
   "a" Plain 0:0@0..0:1@1
-  "x\n\ny\n" Literal 0:3@3..4:0@14 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: Some("|\n  x\n\n  y\n"), foot: [], modified: false }
+  "x\n\ny\n" Literal 0:3@3..4:0@14 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: Some("|\n  x\n\n  y\n"), foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
   "b" Plain 4:0@14..4:1@15
-  "z w" Folded 4:3@17..7:0@28 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: Some(">-\n  z\n  w\n"), foot: [], modified: false }
+  "z w" Folded 4:3@17..7:0@28 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: Some(">-\n  z\n  w\n"), foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
   "c" Plain 7:0@28..7:1@29
-  "one two" Plain 7:3@31..8:5@40 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: Some("one\n  two"), foot: [], modified: false }
+  "one two" Plain 7:3@31..8:5@40 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: Some("one\n  two"), foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
 emits "a: |\n  x\n\n  y\nb: >-\n  z\n  w\nc: one\n  two\n""#,
             ),
             (
@@ -4466,7 +4684,7 @@ emits "a: |\n  x\n\n  y\nb: >-\n  z\n  w\nc: one\n  two\n""#,
 map 0:0@0..0:9@9 Block | start false directives [] bom false None
   map 0:0@0..0:6@6 Flow
     "a" Plain 0:1@1..0:2@2
-    "1" Plain 0:4@4..0:5@5 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+    "1" Plain 0:4@4..0:5@5 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
   "b" Plain 0:8@8..0:9@9
 emits "{a: 1}: b\n""#,
             ),
@@ -4486,7 +4704,7 @@ map 0:0@3..2:8@24 Block | start false directives [] bom true None
   "x" Plain 0:0@3..0:1@4
   map 1:2@9..2:8@24 Block
     "é" Plain 1:2@9..1:3@11
-    "1" Plain 1:5@13..1:6@14 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false }
+    "1" Plain 1:5@13..1:6@14 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "" }
     seq 2:2@18..2:5@21 Flow
       "a" Plain 2:3@19..2:4@20
     "b" Plain 2:7@23..2:8@24

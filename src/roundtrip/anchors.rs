@@ -460,6 +460,8 @@ fn detached_clone_budgeted_inner(
     out.set_starts_below_introducer(node.starts_below_introducer());
     out.set_properties_below_introducer(node.properties_below_introducer());
     out.set_blank_below_introducer(node.blank_below_introducer());
+    out.set_blanks_behind_introducer(node.blanks_behind_introducer().into());
+    out.set_blanks_behind_properties(node.blanks_behind_properties().into());
     // The copy is moved into the alias's file, so keys an edit created (all
     // at the default span) and keys merged from several included files (each
     // at its own file's offsets) can end up with the same span. A serial of

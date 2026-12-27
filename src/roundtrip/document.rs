@@ -2201,6 +2201,7 @@ impl YAMLRocksNode {
             // whatever alignment padding the previous comment on this node
             // happened to have.
             comments.inline_spaces = 0;
+            comments.blanks_behind_inline = Box::default();
         });
         if mark_comment_modified(node, loaded) && in_root {
             doc.directive_edited = true;
@@ -2291,6 +2292,7 @@ impl YAMLRocksNode {
                 behind_header: false,
                 header_spaces: 0,
                 blank_after: if position == last { blank_below } else { 0 },
+                line_end_blanks: Box::default(),
             });
         // Source order: everything above the dash, then everything below it.
         let head: Vec<HeadComment> = if scope == HeadScope::BelowDash {
@@ -3188,6 +3190,7 @@ pub(crate) fn foot_comments(
             text: line.into(),
             in_brackets,
             blank_before: 0,
+            line_end_blanks: Box::default(),
         })
         .collect()
 }
@@ -6448,6 +6451,8 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     let properties_below = target.properties_below_introducer()
         && (has_properties || !new_val.is_filled_block_collection());
     let blank_below = target.blank_below_introducer();
+    let blanks_behind_introducer = target.blanks_behind_introducer().into();
+    let blanks_behind_properties = target.blanks_behind_properties().into();
 
     // A value an include directive resolved to carries the comments of the
     // file it was read from. The position's own are the directive's: those
@@ -6460,6 +6465,8 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     new_val.set_starts_below_introducer(starts_below);
     new_val.set_properties_below_introducer(properties_below);
     new_val.set_blank_below_introducer(blank_below);
+    new_val.set_blanks_behind_introducer(blanks_behind_introducer);
+    new_val.set_blanks_behind_properties(blanks_behind_properties);
 
     // The blank lines between the comments or properties and the first entry
     // of a block collection stay as well. The entries of an include
@@ -6531,6 +6538,12 @@ fn keep_document_header(target: &mut YamlNode, replacement: &mut YamlNode) {
     replacement.set_empty_documents(target.take_empty_documents());
     replacement.set_directives(target.take_directives());
     replacement.explicit_start = target.explicit_start;
+
+    // A value an include directive resolved to has the blanks of its own
+    // file's `---`, which are not the ones behind this document's.
+    if target.source().is_none() {
+        replacement.set_blanks_behind_start_marker(target.blanks_behind_start_marker().into());
+    }
 }
 
 /// Note on the directory include that read `container`, if one did, that

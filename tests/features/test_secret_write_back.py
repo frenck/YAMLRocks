@@ -794,3 +794,28 @@ def test_an_alias_above_the_secret_is_not_in_the_way(load, secrets_file):
     del doc["key"]["b"]
     doc.save()
     assert secrets_file.read_text() == secrets.replace(", b: &x 2", "")
+
+
+def test_one_of_two_saved_uses_set_back_is_a_conflict(load, secrets_file):
+    """A use a save wrote from still has a say once its edit is set back."""
+    doc = load(BLOCK, b"key: !secret login\nother: !secret login\n")
+    doc.node["key"]["port"].comment = "note"
+    doc.node["other"]["port"].comment = "note"
+    doc.save()
+    saved = secrets_file.read_text()
+
+    doc.node["key"]["port"].comment = None
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match="conflicting"):
+        doc.save()
+    assert secrets_file.read_text() == saved
+
+
+def test_an_anchor_left_on_a_key_that_reads_the_same_is_refused(load, secrets_file):
+    """The keys ``1`` and ``"1"`` are two places for an anchor to be on."""
+    secrets = 'login: {1: &x 1, "1": &x 2}\nother: *x\n'
+    doc = load(secrets, b"key: !secret login\n")
+    doc["key"][1] = 3
+    del doc["key"]["1"]
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match=r"alias '\*x'"):
+        doc.save()
+    assert secrets_file.read_text() == secrets

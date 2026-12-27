@@ -21,12 +21,12 @@ use crate::roundtrip::document::edited_below;
 use crate::roundtrip::emit::{
     collect_secret_uses, emit_changed_documents_in_place, emit_changed_documents_with,
     emit_roundtrip_all_with, in_line_break_of, with_ending_of, without_added_line_break,
-    RenderedFile, WrittenFile,
+    RenderedFile, SecretUse, WrittenFile,
 };
 use crate::roundtrip::splice::{
     first_line_break, has_marker_line, line_start_of, lines_with_offsets, replace_in_source,
 };
-use crate::scanner::{ScanError, ScanErrorKind};
+use crate::scanner::{ScalarStyle, ScanError, ScanErrorKind};
 
 use super::{kind_of, read_inside, unstorable_edit, IncludeError, IncludeErrorKind};
 
@@ -64,24 +64,28 @@ pub fn secret_edits(
     // the edit was set back. So does a use that is edited now. Any other
     // one still holds the value from the load, which is not what that save
     // wrote.
-    for secret in &uses {
+    let says_the_value = |secret: &SecretUse| {
         let origin = secret.origin;
-        let Some(edited) = edits.0.get_mut(&origin.file.file_id) else {
-            continue;
-        };
-        let saved_from_it = edited
-            .edited_at
-            .get(&origin.entry)
-            .is_some_and(|places| places.contains(&secret.place()));
-        if secret.modified() || saved_from_it {
+        let saved_from_it = saved.0.get(&origin.file.file_id).is_some_and(|edited| {
+            edited
+                .edited_at
+                .get(&origin.entry)
+                .is_some_and(|places| places.contains(&secret.place()))
+        });
+        secret.modified() || saved_from_it
+    };
+    for secret in uses.iter().filter(|secret| says_the_value(secret)) {
+        let origin = secret.origin;
+        if let Some(edited) = edits.0.get_mut(&origin.file.file_id) {
             edited.values.remove(&origin.entry);
             edited.edited_at.remove(&origin.entry);
         }
     }
 
-    // Each file as it was read, composed once for all the edits in it.
+    // Each file as it was read, composed once for all the edits in it. A use
+    // that was set back takes part too: it has to agree with the edited ones.
     let mut files: BTreeMap<u32, Vec<YamlNode>> = BTreeMap::new();
-    for secret in uses.iter().filter(|secret| secret.modified()) {
+    for secret in uses.iter().filter(|secret| says_the_value(secret)) {
         let SecretOrigin {
             file,
             entry,
@@ -428,7 +432,7 @@ fn last_definitions(value: &YamlNode) -> BTreeMap<String, AnchoredNode> {
     fn collect(node: &YamlNode, place: u64, found: &mut BTreeMap<String, AnchoredNode>) {
         // Grow the native stack on demand. See [`crate::stack`].
         crate::stack::guard(|| {
-            let mut visit = |step: (&str, Option<&str>, usize), child: &YamlNode| {
+            let mut visit = |step: (&str, Option<(&str, bool, bool)>, usize), child: &YamlNode| {
                 let mut hasher = DefaultHasher::new();
                 (place, step).hash(&mut hasher);
                 let place = hasher.finish();
@@ -446,8 +450,14 @@ fn last_definitions(value: &YamlNode) -> BTreeMap<String, AnchoredNode> {
                     for (index, (key, value)) in pairs.iter().enumerate() {
                         // By its text, so that removing another key does not
                         // move this one. A key that is no scalar has none.
+                        // Plain or not and tagged or not are part of it: `1`
+                        // and `"1"` are two keys.
                         let name = match &key.kind {
-                            YamlNodeKind::Scalar(text, _) => Some(text.as_str()),
+                            YamlNodeKind::Scalar(text, style) => Some((
+                                text.as_str(),
+                                *style == ScalarStyle::Plain,
+                                key.tag().is_some(),
+                            )),
                             _ => None,
                         };
                         let index = if name.is_some() { 0 } else { index };

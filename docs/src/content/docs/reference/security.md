@@ -164,6 +164,8 @@ characters that change text direction, and cut a long name off with `...`, after
 This covers the text YAMLRocks writes: `str()` of an error, and what it logs. The
 attributes `file`, `include_stack`, and `schema_path`, and the names your callbacks get,
 hold the text as it is in the input. Escape those yourself before you print them.
+So does text a message takes from your own schema or options, such as a property
+name in `required`: that is yours, not the document's.
 
 ## Includes and secrets
 

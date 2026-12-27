@@ -186,6 +186,30 @@ def test_long_paths_are_cut_off(tmp_path):
     assert len(str(yamlrocks.YAMLRocksDecodeError("m", file="d" * 5000))) < 1100
 
 
+def test_a_path_of_escapes_is_cut_by_what_is_shown():
+    """The room of a path counts the characters shown, not the ones it holds."""
+    error = yamlrocks.YAMLRocksDecodeError("m", file="\u202e" * 1000)
+    assert len(str(error)) < 1100
+    assert str(error).endswith('\\u202e..."')
+
+    exact = "d" * 999
+    assert str(yamlrocks.YAMLRocksDecodeError("m", file=f"{exact}\n")) == (
+        f'm in "{exact}..."'
+    )
+    assert str(yamlrocks.YAMLRocksDecodeError("m", file=f"{exact}d")) == (
+        f'm in "{exact}d"'
+    )
+
+
+def test_a_file_name_that_is_not_utf8_is_escaped():
+    """The bytes Python keeps as lone surrogates never reach a stream raw."""
+    # What `os.fsdecode(b"\x9b31m.yaml")` gives where file names are bytes.
+    name = "\udc9b31m.yaml"
+    error = yamlrocks.YAMLRocksDecodeError("m", file=name)
+    assert str(error) == 'm in "\\udc9b31m.yaml"'
+    assert str(error).isprintable()
+
+
 # -- Clean text --------------------------------------------------------------
 
 

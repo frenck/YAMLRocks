@@ -108,6 +108,9 @@ _UNSAFE = [
     *range(0x2066, 0x206A),
     0xFFFE,
     0xFFFF,
+    # A file name that is not UTF-8 holds its odd bytes as lone surrogates,
+    # which a stream can write back as those bytes. Rust never sees one.
+    *range(0xD800, 0xE000),
 ]
 _ESCAPES = {
     code: f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}" for code in _UNSAFE
@@ -120,8 +123,20 @@ def _shown_path(path: str) -> str:
     """Escape what is not safe to show in ``path``, and cut a huge one off."""
     # `file` is a plain attribute, so a caller may have put a `Path` there.
     text = str(path)
-    shown = text[:_MAX_PATH_CHARS].translate(_ESCAPES)
-    return shown if len(text) <= _MAX_PATH_CHARS else f"{shown}..."
+
+    # The room is counted in the characters shown, as the core does, so a
+    # path of escapes alone stays as short. An escape is never cut in half.
+    shown: list[str] = []
+    room = _MAX_PATH_CHARS
+    for char in text[: _MAX_PATH_CHARS + 1]:
+        piece = _ESCAPES.get(ord(char), char)
+        if len(piece) > room:
+            return "".join(shown) + "..."
+
+        room -= len(piece)
+        shown.append(piece)
+
+    return "".join(shown)
 
 
 # -- Reading YAML ------------------------------------------------------------

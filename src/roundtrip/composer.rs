@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::decode::key_signature::{Collection, KeySignature, KeySignatures, SeenKeys};
 use crate::decode::{DecodeError, DecodeErrorKind, HandledTags, LoadWarning};
+use crate::display::shown;
 use crate::fallible::{self, OutOfMemory};
 use crate::parser::{
     node_start, Directives, Event, EventKind, Indicators, ParseOptions, Parser, Properties,
@@ -2472,7 +2473,7 @@ impl<'input> ComposeState<'input> {
     /// an error, not a silent null), as the fast decoder and PyYAML require.
     fn read_alias(&mut self, name: &str, span: Span) -> Result<(), DecodeError> {
         if !self.anchors_seen.contains(name) {
-            return Err(ScanError::new(format!("unknown alias: *{name}"), span).into());
+            return Err(ScanError::new(format!("unknown alias: *{}", shown(name)), span).into());
         }
         if let Some(data) = &mut self.data {
             data.read_alias(name, span)?;
@@ -3306,7 +3307,7 @@ mod tests {
         let before = crate::key_text::alias_targets_written();
         let text = signer.key_text(&pairs[pairs.len() - 1].0);
 
-        let cap = crate::key_text::MAX_CHARS;
+        let cap = crate::display::MAX_CHARS;
         assert!(crate::key_text::alias_targets_written() - before <= cap);
         assert_eq!(text, format!("{}...", "[".repeat(cap)));
     }

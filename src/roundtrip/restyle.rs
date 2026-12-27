@@ -8,6 +8,7 @@
 //! is taken when the node's text, written in it, reads back as the very same
 //! value. Both are refused, with the reason, before anything changes.
 
+use crate::display::shown;
 use crate::include::ResolveTags;
 use crate::parser::{named_tag_handle, tag_directive_handle, TagHandles};
 use crate::resolver::timestamp::Timestamp;
@@ -70,18 +71,20 @@ pub(crate) fn node_tag(tag: String, handles: &TagHandles) -> Result<NodeTag, Str
             let suffix = &tag[handle.len()..];
             if suffix.contains('!') {
                 return Err(format!(
-                    "invalid tag {tag:?}: a '!' in the suffix of a tag is written as '%21'"
+                    "invalid tag \"{}\": a '!' in the suffix of a tag is written as '%21'",
+                    shown(&tag)
                 ));
             }
             let secondary = format!("!!{suffix}");
-            crate::encode::emittable_tag(&secondary).map_err(|message| {
-                message.replacen(&format!("{secondary:?}"), &format!("{tag:?}"), 1)
-            })?;
+            crate::encode::emittable_tag(&secondary)
+                .map_err(|message| message.replacen(&*shown(&secondary), &shown(&tag), 1))?;
         }
         Some(handle) => {
             return Err(format!(
-                "invalid tag {tag:?}: the document has no %TAG directive for the handle \
-                 '{handle}'"
+                "invalid tag \"{}\": the document has no %TAG directive for the handle \
+                 '{}'",
+                shown(&tag),
+                shown(handle)
             ));
         }
         None => crate::encode::emittable_tag(&tag)?,
@@ -201,7 +204,7 @@ pub(crate) fn tag_refusal(
                 TagKind::Mapping => "a mapping",
                 TagKind::Sequence => "a sequence",
             };
-            return Some(format!("{} is not a tag for {what}", tag.written()));
+            return Some(format!("{} is not a tag for {what}", shown(tag.written())));
         }
     }
 
@@ -213,10 +216,11 @@ pub(crate) fn tag_refusal(
     if let Some((text, style)) = text {
         for schema in schemas {
             if !reads_as_its_tag(schema.classify(text, style, Some(resolved)), resolved) {
+                let text = shown(text);
                 return Some(format!(
-                    "the text {text:?} does not read as {}: it would only be the string \
-                     {text:?}",
-                    tag.written()
+                    "the text \"{text}\" does not read as {}: it would only be the string \
+                     \"{text}\"",
+                    shown(tag.written())
                 ));
             }
         }
@@ -260,8 +264,9 @@ fn untagged_refusal(node: &YamlNode, schemas: &[Schema]) -> Option<String> {
         return None;
     }
     Some(format!(
-        "without a tag, the text {text:?} reads as another value in the file it is written in \
-         than in the document, which reads under another YAML version"
+        "without a tag, the text \"{}\" reads as another value in the file it is written in \
+         than in the document, which reads under another YAML version",
+        shown(text)
     ))
 }
 
@@ -330,7 +335,7 @@ pub(crate) fn style_refusal(
         };
         let then = Reading::of(text, style, tag, schema, context.resolve_timestamps);
         if !now.same_as(&then) {
-            return Some(format!("{text:?} would read as another value"));
+            return Some(format!("\"{}\" would read as another value", shown(text)));
         }
     }
     None
@@ -345,7 +350,8 @@ pub(crate) fn empty_refusal(node: &YamlNode, context: StyleContext<'_>) -> Optio
     };
     if !text.is_empty() {
         return Some(format!(
-            "only an empty text can be left out, and this one is {text:?}"
+            "only an empty text can be left out, and this one is \"{}\"",
+            shown(text)
         ));
     }
 

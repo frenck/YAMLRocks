@@ -47,6 +47,7 @@ use super::value::{
     alias_bomb_error, assigned_scalar, is_ast_merge_key, mapping_has_merge_key, own_style,
     python_to_key_node, python_to_node, OwnStyle, ScalarTarget,
 };
+use crate::display::{shown, shown_path};
 use crate::encode::NullStyle;
 use crate::fallible::{self, OutOfMemory};
 use crate::ffi::output_bytes;
@@ -1745,11 +1746,14 @@ impl Shared {
     /// The error for a write through a view into a node reached this way.
     fn refusal(&self) -> PyErr {
         let message = match self {
-            Self::Alias(name) => format!(
-                "cannot write through the alias *{name}: the change would land in the \
-                 anchored definition &{name} and show up at every alias of it. Edit \
-                 &{name} itself, or detach() the alias first to give it its own copy"
-            ),
+            Self::Alias(name) => {
+                let name = shown(name);
+                format!(
+                    "cannot write through the alias *{name}: the change would land in the \
+                     anchored definition &{name} and show up at every alias of it. Edit \
+                     &{name} itself, or detach() the alias first to give it its own copy"
+                )
+            }
             Self::Merge => "cannot write into a value a merge key (<<) brings in: it is \
                  written in the mapping the merge reads from, so the change would land \
                  there. Edit the merged mapping itself, or assign the whole key on \
@@ -2496,9 +2500,11 @@ impl YAMLRocksNode {
         // the anchor an alias never has is harmless, so only setting one fails.
         if let (Some(name), YamlNodeKind::Alias(target)) = (&name, &node.kind) {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "cannot set anchor '&{name}' on an alias ('*{target}'): an alias stands for \
+                "cannot set anchor '&{}' on an alias ('*{}'): an alias stands for \
                  the node it refers to and cannot carry an anchor of its own. Set the anchor \
-                 on that node (the alias's `target`), or detach() the alias first."
+                 on that node (the alias's `target`), or detach() the alias first.",
+                shown(name),
+                shown(target)
             )));
         }
         if node.anchor() == name.as_deref() {
@@ -2542,7 +2548,8 @@ impl YAMLRocksNode {
             {
                 if existing != split.inner {
                     return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                        "anchor name '{name}' is already used by another node"
+                        "anchor name '{}' is already used by another node",
+                        shown(name)
                     )));
                 }
             }
@@ -2576,10 +2583,12 @@ impl YAMLRocksNode {
         if let Some(rebound) = rebound {
             let action = match (&old_anchor, &name) {
                 (Some(_), Some(new_name)) => {
-                    format!("renaming this node's anchor to '&{new_name}'")
+                    format!("renaming this node's anchor to '&{}'", shown(new_name))
                 }
                 (Some(_), None) => "clearing this node's anchor".to_owned(),
-                (None, Some(new_name)) => format!("setting anchor '&{new_name}' on this node"),
+                (None, Some(new_name)) => {
+                    format!("setting anchor '&{}' on this node", shown(new_name))
+                }
                 // Unreachable: setting no anchor on a node without one
                 // returned early above.
                 (None, None) => "changing this node's anchor".to_owned(),
@@ -2631,7 +2640,8 @@ impl YAMLRocksNode {
         let anchor_path = find_anchor_path(split.document, &name, doc.reading_at(&self.path))
             .ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err(format!(
-                    "no anchor '&{name}' is defined in this document"
+                    "no anchor '&{}' is defined in this document",
+                    shown(&name)
                 ))
             })?;
         // `path_precedes` treats an ancestor as preceding its descendant, so an
@@ -2642,7 +2652,8 @@ impl YAMLRocksNode {
             && !path_precedes(split.document, &anchor_path, split.inner)
         {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "anchor '&{name}' must be defined before the alias that references it"
+                "anchor '&{}' must be defined before the alias that references it",
+                shown(&name)
             )));
         }
 
@@ -2688,13 +2699,15 @@ impl YAMLRocksNode {
             // that container forever.
             if anchored_ancestor(document_root, steps, &name) {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "anchor '&{name}' contains the alias that would reference it, which is a \
-                     cycle"
+                    "anchor '&{}' contains the alias that would reference it, which is a \
+                     cycle",
+                    shown(&name)
                 )));
             }
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "no anchor '&{name}' is defined before this node in the document and file it \
-                 is written in"
+                "no anchor '&{}' is defined before this node in the document and file it \
+                 is written in",
+                shown(&name)
             )));
         }
 
@@ -2745,9 +2758,10 @@ impl YAMLRocksNode {
                 return Ok(());
             }
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "cannot set a tag on an alias ('*{name}'): an alias stands for the node it \
+                "cannot set a tag on an alias ('*{}'): an alias stands for the node it \
                  refers to. Set the tag on that node (the alias's `target`), or detach() the \
-                 alias first."
+                 alias first.",
+                shown(name)
             )));
         }
         if let Some(source) = node.source() {
@@ -6682,7 +6696,7 @@ pub(crate) fn edited_below(node: &YamlNode) -> std::collections::HashSet<*const 
 /// node: a root that is only `!include child.yaml` carries `child.yaml`'s
 /// `file_id`, and an alias there must still name `child.yaml`.
 fn rebound_alias_error(action: &str, rebound: &ReboundAlias, files: &[PathBuf]) -> PyErr {
-    let name = &rebound.name;
+    let name = shown(&rebound.name);
     let line = rebound.span.line + 1;
     let column = rebound.span.column + 1;
     let file_id = rebound.span.file_id;
@@ -6690,7 +6704,7 @@ fn rebound_alias_error(action: &str, rebound: &ReboundAlias, files: &[PathBuf]) 
         format!("at line {line}, column {column}")
     } else {
         match files.get(file_id as usize) {
-            Some(path) => format!("at line {line}, column {column} of {}", path.display()),
+            Some(path) => format!("at line {line}, column {column} of {}", shown_path(path)),
             None => format!("at line {line}, column {column} of an included file"),
         }
     };
@@ -8296,7 +8310,7 @@ fn write_file(path: &std::path::Path, bytes: &[u8]) -> PyResult<()> {
 
 /// The `OSError` for a file `save` cannot write.
 fn cannot_write(path: &Path, error: &std::io::Error) -> PyErr {
-    pyo3::exceptions::PyOSError::new_err(format!("cannot write {}: {error}", path.display()))
+    pyo3::exceptions::PyOSError::new_err(format!("cannot write {}: {error}", shown_path(path)))
 }
 
 /// The 1-based `(start_line, start_column, end_line, end_column)` source range

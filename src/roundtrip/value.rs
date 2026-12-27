@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString};
 
+use crate::display::shown;
 use crate::ffi::errors::too_deep_to_assign;
 use crate::ffi::{YAMLRocksMapping, YAMLRocksScalar, YAMLRocksSequence, YAMLRocksTag};
 use crate::include::ResolveTags;
@@ -587,7 +588,7 @@ fn settle_tag(node: &mut YamlNode, target: &ScalarTarget) -> PyResult<()> {
     ) {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
             "cannot write tag {} on this value: {reason}",
-            tag.written()
+            shown(tag.written())
         )));
     }
 

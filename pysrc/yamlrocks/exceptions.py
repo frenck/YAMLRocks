@@ -86,7 +86,7 @@ class YAMLRocksError(Exception):
         if self.file is None:
             return f" at {position}" if position else ""
 
-        return f' in "{self.file}"' + (f", {position}" if position else "")
+        return f' in "{_shown_path(self.file)}"' + (f", {position}" if position else "")
 
 
 def _position(line: int | None, column: int | None) -> str:
@@ -94,6 +94,49 @@ def _position(line: int | None, column: int | None) -> str:
     if line is None:
         return ""
     return f"line {line}" if column is None else f"line {line}, column {column}"
+
+
+# What the core escapes in the text of a message (see `src/display.rs`). The
+# file is rendered here, and the YAML can name it, so the same goes for its path.
+_UNSAFE = [
+    *range(0x20),
+    *range(0x7F, 0xA0),
+    0x61C,
+    0x200E,
+    0x200F,
+    *range(0x2028, 0x202F),
+    *range(0x2066, 0x206A),
+    0xFFFE,
+    0xFFFF,
+    # A file name that is not UTF-8 holds its odd bytes as lone surrogates,
+    # which a stream can write back as those bytes. Rust never sees one.
+    *range(0xD800, 0xE000),
+]
+_ESCAPES = {
+    code: f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}" for code in _UNSAFE
+}
+_ESCAPES |= {0: r"\0", 9: r"\t", 10: r"\n", 13: r"\r", 0x1B: r"\e"}
+_MAX_PATH_CHARS = 1000
+
+
+def _shown_path(path: str) -> str:
+    """Escape what is not safe to show in ``path``, and cut a huge one off."""
+    # `file` is a plain attribute, so a caller may have put a `Path` there.
+    text = str(path)
+
+    # The room is counted in the characters shown, as the core does, so a
+    # path of escapes alone stays as short. An escape is never cut in half.
+    shown: list[str] = []
+    room = _MAX_PATH_CHARS
+    for char in text[: _MAX_PATH_CHARS + 1]:
+        piece = _ESCAPES.get(ord(char), char)
+        if len(piece) > room:
+            return "".join(shown) + "..."
+
+        room -= len(piece)
+        shown.append(piece)
+
+    return "".join(shown)
 
 
 # -- Reading YAML ------------------------------------------------------------
@@ -133,7 +176,7 @@ class YAMLRocksDecodeError(YAMLRocksError, ValueError):
         directives = [
             f"\n  included from {_position(line, None)}"
             if file is None
-            else f'\n  included from "{file}", {_position(line, None)}'
+            else f'\n  included from "{_shown_path(file)}", {_position(line, None)}'
             for file, line in reversed(self.include_stack)
         ]
 

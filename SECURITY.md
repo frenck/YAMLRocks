@@ -83,7 +83,7 @@ safe variants.
 
 YAMLRocks is designed to parse untrusted YAML safely. The historical YAML parser
 vulnerability classes are addressed as follows, with regression tests in
-`tests/robustness/test_security.py`:
+`tests/robustness/` (most of them in `test_security.py`):
 
 | Threat                                                                                                              | Status                                                                                                  |
 | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
@@ -94,6 +94,7 @@ vulnerability classes are addressed as follows, with regression tests in
 | Endless directory include through a symlink loop                                                                    | Detected: a symlink back into the walk is skipped.                                                      |
 | Load that waits forever on a named pipe or device given as an include or `secrets.yaml`                             | Refused: only regular files are read, and opening one never waits.                                      |
 | Path traversal or symlink escape through `!include`/`!secret`                                                       | Confined: every file read must be inside `include_dir`, and paths are checked before a write-back.      |
+| Terminal escape sequences or fake log lines through a name in an error message                                      | Escaped: messages escape control characters from the input and cut long names off.                      |
 | Invalid UTF-8 / malformed input                                                                                     | Rejected with a clean `YAMLRocksDecodeError` (a `ValueError`); never crashes the interpreter.           |
 
 The full YAML test suite (300+ cases) plus the property and coverage-guided fuzz

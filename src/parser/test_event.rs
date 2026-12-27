@@ -16,6 +16,7 @@
 
 use std::collections::HashSet;
 
+use crate::display::shown;
 use crate::scanner::{ScalarStyle, ScanError};
 
 use super::{
@@ -235,7 +236,7 @@ impl EventReader {
                 self.check_node_position(&indicators);
                 if !self.anchors.contains(&name) {
                     return Err(ScanError::new(
-                        format!("unknown alias: *{name}"),
+                        format!("unknown alias: *{}", shown(&name)),
                         event.span,
                     ));
                 }

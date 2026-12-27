@@ -77,6 +77,7 @@ use std::borrow::Cow;
 
 use smallvec::SmallVec;
 
+use crate::display::shown;
 use crate::limits::MAX_DEPTH;
 use crate::resolver::Schema;
 use crate::scanner::{
@@ -786,7 +787,7 @@ impl<'input> Parser<'input> {
             } else if let Some((handle, prefix)) = tag_directive_handle(&text) {
                 if tag_handles.contains_key(&handle) {
                     return Err(ScanError::new(
-                        format!("duplicate %TAG directive for handle '{handle}'"),
+                        format!("duplicate %TAG directive for handle '{}'", shown(&handle)),
                         token.span,
                     ));
                 }

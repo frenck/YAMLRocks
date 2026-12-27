@@ -772,6 +772,15 @@ impl YamlNode {
         self.extras.as_ref()?.source.as_deref()
     }
 
+    /// The `file_id` of the file this node's content is written in. That is the
+    /// file of its span, except for a secret: its span is that of the
+    /// `!secret`, where the value stands.
+    pub fn content_file_id(&self) -> u32 {
+        self.source()
+            .and_then(|source| source.content_source().secret())
+            .map_or(self.span.file_id, |origin| origin.file.file_id)
+    }
+
     /// The include source of this node, to change in place.
     pub fn source_mut(&mut self) -> Option<&mut IncludeSource> {
         self.extras.as_mut()?.source.as_deref_mut()
@@ -2154,7 +2163,7 @@ impl IncludeSource {
     pub fn file_stream(&self) -> Option<&IncludedStream> {
         match self.included.as_deref()? {
             Included::File(stream) => Some(stream),
-            Included::Directory(_) => None,
+            Included::Directory(_) | Included::Secret(_) => None,
         }
     }
 
@@ -2162,7 +2171,26 @@ impl IncludeSource {
     pub fn directory(&self) -> Option<&IncludedDirectory> {
         match self.included.as_deref()? {
             Included::Directory(directory) => Some(directory),
-            Included::File(_) => None,
+            Included::File(_) | Included::Secret(_) => None,
+        }
+    }
+
+    /// Where in its `secrets.yaml` the node's content is, when this source is
+    /// a `!secret`.
+    pub fn secret(&self) -> Option<&SecretOrigin> {
+        match self.included.as_deref()? {
+            Included::Secret(origin) => Some(origin),
+            Included::File(_) | Included::Directory(_) => None,
+        }
+    }
+
+    /// The `%YAML` and `%TAG` directives of the one file this source read, or
+    /// none for a directory, whose files each have their own.
+    pub fn file_directives(&self) -> &[String] {
+        match self.included.as_deref() {
+            Some(Included::File(stream)) => &stream.directives,
+            Some(Included::Secret(origin)) => &origin.file.directives,
+            Some(Included::Directory(_)) | None => &[],
         }
     }
 
@@ -2174,6 +2202,7 @@ impl IncludeSource {
         match self.included.as_deref_mut()? {
             Included::Directory(directory) => Some(directory),
             Included::File(stream) => stream.root_directive.as_mut()?.content_directory_mut(),
+            Included::Secret(_) => None,
         }
     }
 
@@ -2301,6 +2330,8 @@ pub enum Included {
     File(IncludedStream),
     /// The files an `!include_dir_*` directive read.
     Directory(IncludedDirectory),
+    /// The place in a `secrets.yaml` a `!secret` read.
+    Secret(SecretOrigin),
 }
 
 impl Included {
@@ -2312,6 +2343,33 @@ impl Included {
         }
         Some(Box::new(Self::File(stream)))
     }
+}
+
+/// Where a `!secret` read the node's content, so an edit inside it can be
+/// written back there.
+#[derive(Debug, Clone)]
+pub struct SecretOrigin {
+    /// The file, shared by every secret read from it.
+    pub file: std::sync::Arc<SecretsText>,
+    /// The position of the secret among the entries of the file's root.
+    pub entry: usize,
+    /// Whether the file writes the value with an alias in it, a merge key's
+    /// (`<<: *base`) included. The content then holds copies of what other
+    /// parts of the file define, so an edit has no one place to go.
+    pub has_alias: bool,
+}
+
+/// A `secrets.yaml` as it was read, which write-back composes again to put
+/// edited secrets in.
+#[derive(Debug)]
+pub struct SecretsText {
+    /// The `file_id` the file is registered under.
+    pub file_id: u32,
+    pub text: String,
+    /// How the load read the file.
+    pub options: crate::parser::ParseOptions,
+    /// The directives of its first document, the one secrets are read from.
+    pub directives: Box<[String]>,
 }
 
 /// The four `!include_dir_*` directives, which differ in how the documents of

@@ -97,7 +97,7 @@ fn upgrade_include_streams(source: &mut IncludeSource, parent: Schema, options: 
                 }
             }
         }
-        None => {}
+        Some(Included::Secret(_)) | None => {}
     }
 }
 
@@ -570,7 +570,7 @@ fn visit_source_streams(
                 }
             }
         }
-        None => {}
+        Some(Included::Secret(_)) | None => {}
     }
 }
 
@@ -711,8 +711,9 @@ fn upgrade_node(node: &mut YamlNode, schema: Schema, options: Schema) {
 
     upgrade_value(node, schema, options);
 
-    // What a `!secret` or an `!env_var` resolved to is not written anywhere,
-    // so its new spelling is not an edit to it.
+    // The upgrade rewrites no `secrets.yaml`, as other documents read it too,
+    // and an `!env_var` has no file. So a new spelling is no edit to what they
+    // resolved to, which is written back.
     if node
         .source()
         .is_some_and(IncludeSource::is_secret_or_env_var)

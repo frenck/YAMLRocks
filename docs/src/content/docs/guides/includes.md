@@ -310,8 +310,11 @@ before anything is written. `dump_includes_map()` writes nothing and does not
 check: it reports the paths the files were read from. See
 [security](/reference/security/) for what the check covers.
 
-A `secrets.yaml` is not an included file: none of the three write to it. An edit
-inside the content of a mapping or list `!secret` is not saved. See
+A `secrets.yaml` is written the same way when you edit inside the content of a
+mapping or list `!secret`: the edit goes to the file the secret came from, and
+the directive stays. `dump_includes_map()` lists a `secrets.yaml` only when a
+secret in it was edited, unless the document also reads that file with
+`!include`. See
 [secrets and environment variables](/guides/round-trip/#secrets-and-environment-variables).
 
 ### Directory includes

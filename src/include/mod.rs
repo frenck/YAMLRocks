@@ -21,6 +21,7 @@ use crate::scanner::{invalid_utf8_error, ScalarStyle, ScanError, ScanErrorKind, 
 // `IncludeResolver` with `pub(super)` methods that the dispatch below calls.
 mod env_var;
 mod secret;
+mod secret_write;
 
 // Every file an include or a secret is read from goes through `confined_read`,
 // which checks the file it opened and not only the path.
@@ -28,6 +29,7 @@ mod confined_read;
 mod real_path;
 
 use confined_read::{read_inside, ReadError};
+pub use secret_write::{secret_edits, SecretEdits};
 
 /// The text of the file at `path` when the file that opens there is inside the
 /// directory `base`, and `None` when it is outside.
@@ -1482,14 +1484,19 @@ fn scalar_text(node: &YamlNode) -> Option<String> {
 /// with the edits in it where that holds them, with any nested includes
 /// restored to their `!include` directive form. The root file is intentionally
 /// omitted: callers retain the original root document, and only modified
-/// includes need to be written.
+/// includes need to be written. So is a `secrets.yaml`, unless `secrets`, the
+/// edits to write into those, has any for it: nothing else in a load hands
+/// its text out.
 pub fn compute_include_changes(
     nodes: &[YamlNode],
     file_map: &[PathBuf],
     file_sources: &[Option<String>],
+    secrets: &SecretEdits,
 ) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
-    let collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
+    let mut collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
         .map_err(|edit| unstorable_edit(&edit))?;
+    yield_to_secret_edits(&mut collected, file_map, secrets);
+    collected.extend(secrets.written(file_map)?);
     one_version_of_each(collected, file_map, |_| true)
 }
 
@@ -1517,11 +1524,38 @@ pub fn compute_include_contents(
     nodes: &[YamlNode],
     file_map: &[PathBuf],
     file_sources: &[Option<String>],
+    secrets: &SecretEdits,
     paths: &[&PathBuf],
 ) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
-    let collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
+    let mut collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
         .map_err(|edit| unstorable_edit(&edit))?;
+    yield_to_secret_edits(&mut collected, file_map, secrets);
+    collected.extend(secrets.written(file_map)?);
     one_version_of_each(collected, file_map, |path| paths.contains(&path))
+}
+
+/// Drop the files in `collected` that are a `secrets.yaml` with a secret edit
+/// in `secrets`, where the include that read them left them as they were. A
+/// file read both by an `!include` and by a `!secret` is in the tree twice,
+/// and only an edit through the include is one to hold against the secret's.
+fn yield_to_secret_edits(
+    collected: &mut Vec<RenderedFile>,
+    file_map: &[PathBuf],
+    secrets: &SecretEdits,
+) {
+    collected.retain(|(file_id, written)| {
+        // The include registered the file on its own, so the two meet in
+        // its path.
+        let path = file_map.get(*file_id as usize);
+        if !path.is_some_and(|path| secrets.has_file(path, file_map)) {
+            return true;
+        }
+        // An edit that was set back gives the text of the load too, and
+        // still says what the file has to hold. So does one a save wrote
+        // that leaves no trace once it is set back, like a comment.
+        written.as_ref().map_or(true, |written| written.edited)
+            || path.is_some_and(|path| secrets.heard_an_include(path, file_map))
+    });
 }
 
 /// The contents of every included file `wanted` takes, each from all its
@@ -1634,14 +1668,21 @@ pub fn compute_changed_include_changes(
     nodes: &[YamlNode],
     file_map: &[PathBuf],
     file_sources: &[Option<String>],
+    secrets: &SecretEdits,
 ) -> Result<Vec<(PathBuf, Vec<u8>)>, IncludeError> {
     let mut changes: Vec<(PathBuf, Vec<WrittenFile>)> = Vec::new();
     // Where each path sits in `changes`, so a document with many changed
     // files looks an occurrence up without scanning them all.
     let mut position: HashMap<&Path, usize> = HashMap::new();
 
-    let collected = crate::roundtrip::emit::collect_changed_include_changes(nodes, file_sources)
+    let mut collected =
+        crate::roundtrip::emit::collect_changed_include_changes(nodes, file_sources, |file_id| {
+            let path = file_map.get(file_id as usize);
+            path.is_some_and(|path| secrets.heard_an_include(path, file_map))
+        })
         .map_err(|edit| unstorable_edit(&edit))?;
+    yield_to_secret_edits(&mut collected, file_map, secrets);
+    collected.extend(secrets.written(file_map)?);
     for (file_id, written) in collected {
         let Some(path) = file_map.get(file_id as usize) else {
             continue;
@@ -2149,6 +2190,7 @@ mod tests {
         WrittenFile {
             bytes: bytes.into(),
             from_tree: from_tree.into(),
+            edited: true,
         }
     }
 

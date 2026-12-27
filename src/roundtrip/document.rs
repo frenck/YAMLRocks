@@ -50,7 +50,7 @@ use super::value::{
 use crate::encode::NullStyle;
 use crate::fallible::{self, OutOfMemory};
 use crate::ffi::output_bytes;
-use crate::include::{ResolveTags, WriteBackError, ROOT_FILE_ID};
+use crate::include::{IncludeError, ResolveTags, SecretEdits, WriteBackError, ROOT_FILE_ID};
 use crate::key_text::Reading;
 use crate::merge_plan::{
     ranked_entries, Kept, MergeSource, RankedEntries, RankedEntry, WalkSource, WalkTree,
@@ -236,6 +236,13 @@ pub struct YAMLRocksDocument {
     /// an edit set back reads as unedited again, while the file holds what
     /// the earlier save wrote.
     saved_files: HashSet<PathBuf>,
+    /// The edited secrets a `save()` wrote. An edit whose `!secret` has left
+    /// the document since is still in the file, so a later save of that file
+    /// has to write it again.
+    pub saved_secrets: SecretEdits,
+    /// The content of each `secrets.yaml` a write-back wrote, which is what
+    /// the next one expects to find there. See [`Self::refuse_stale_secrets`].
+    written_secrets: HashMap<PathBuf, Vec<u8>>,
     /// How a synthetic (edited-in) null is rendered on re-emission. Captured from
     /// the load-time option flags; loaded nulls are unaffected.
     pub null_style: NullStyle,
@@ -615,7 +622,8 @@ impl YAMLRocksDocument {
     /// Write the document back to disk, saving **only the changed files**.
     ///
     /// * Included files whose content was modified are rewritten in place;
-    ///   untouched includes are left exactly as they were.
+    ///   untouched includes are left exactly as they were. So is a
+    ///   `secrets.yaml` when an edit went into the value of a `!secret`.
     /// * The root file is rewritten only if root-level content changed, or when
     ///   an explicit `path` is given (a save-as).
     /// * A file an earlier save wrote is written by every later save too, so
@@ -626,6 +634,8 @@ impl YAMLRocksDocument {
     /// above it became a symlink, is refused before any write. That goes for an
     /// included file, and for the root when it was loaded from inside the base
     /// and is saved back to its own path.
+    ///
+    /// So is a `secrets.yaml` that another program changed since the load.
     ///
     /// With no `path`, the document must have been loaded from disk (so it knows
     /// its origin). Returns the list of paths that were written.
@@ -663,10 +673,14 @@ impl YAMLRocksDocument {
 
         // 1. Included files whose own content changed.
         //    Conflicting edits to one file are refused before any write.
+        let secrets =
+            crate::include::secret_edits(&self.nodes, &self.file_map, &self.saved_secrets)
+                .map_err(|error| crate::ffi::errors::include_error(py, &error))?;
         let changed = crate::include::compute_changed_include_changes(
             &self.nodes,
             &self.file_map,
             &self.file_sources,
+            &secrets,
         )
         .map_err(|error| crate::ffi::errors::include_error(py, &error))?;
         //    An earlier save wrote some of them, so what is unedited there
@@ -688,11 +702,15 @@ impl YAMLRocksDocument {
                 &self.nodes,
                 &self.file_map,
                 &self.file_sources,
+                &secrets,
                 &saved,
             )
             .map_err(|error| crate::ffi::errors::include_error(py, &error))?;
             targets.extend(contents);
         }
+        //    A `secrets.yaml` that an earlier save wrote and no edit changed
+        //    since is left alone: other documents read it as well.
+        targets.retain(|(target, bytes)| !self.is_written_secrets(target, bytes));
 
         //    Checked together before the first write, so a file that would land
         //    outside the include base leaves the others unwritten too. The root
@@ -719,11 +737,16 @@ impl YAMLRocksDocument {
             Some(target) => Some((target, self.root_bytes()?)),
             None => None,
         };
+        self.refuse_stale_secrets(&secrets, targets.iter().map(|(target, _)| target))
+            .map_err(|error| crate::ffi::errors::include_error(py, &error))?;
+
         for (target, bytes) in targets {
             write_file(&target, &bytes)?;
             written.push(target.clone().into_os_string());
+            self.note_written_secrets(&secrets, &target, bytes);
             self.saved_files.insert(target);
         }
+        self.saved_secrets = secrets;
 
         // 2. The root file.
         if let Some((target, bytes)) = root {
@@ -1104,6 +1127,8 @@ impl YAMLRocksDocument {
             origin_path: None,
             origin_inside_base: false,
             saved_files: HashSet::new(),
+            saved_secrets: SecretEdits::default(),
+            written_secrets: HashMap::new(),
             null_style: NullStyle::Empty,
             double_quotes: true,
             upgraded: false,
@@ -1138,6 +1163,8 @@ impl YAMLRocksDocument {
             origin_path: None,
             origin_inside_base: false,
             saved_files: HashSet::new(),
+            saved_secrets: SecretEdits::default(),
+            written_secrets: HashMap::new(),
             null_style: NullStyle::Empty,
             double_quotes: true,
             upgraded: false,
@@ -1259,6 +1286,37 @@ impl YAMLRocksDocument {
         targets: impl IntoIterator<Item = &'a PathBuf>,
     ) -> Result<(), WriteBackError> {
         crate::include::confine_write_back(self.include_base.as_deref(), targets)
+    }
+
+    /// Whether `bytes` is what a write-back last wrote to the `secrets.yaml`
+    /// at `path`, so there is nothing new to write.
+    pub fn is_written_secrets(&self, path: &Path, bytes: &Vec<u8>) -> bool {
+        self.written_secrets.get(path) == Some(bytes)
+    }
+
+    /// Refuse a write-back when another program changed a `secrets.yaml`
+    /// among `targets`. Called before the first write, so none is made then.
+    pub fn refuse_stale_secrets<'a>(
+        &self,
+        secrets: &SecretEdits,
+        targets: impl IntoIterator<Item = &'a PathBuf>,
+    ) -> Result<(), IncludeError> {
+        secrets.refuse_stale(
+            &self.file_map,
+            self.include_base.as_deref(),
+            &self.written_secrets,
+            targets,
+        )
+    }
+
+    /// Keep `bytes`, just written to `path`, when that is a `secrets.yaml`.
+    /// Its edits are saved from then on, whatever happens to a later write.
+    pub fn note_written_secrets(&mut self, secrets: &SecretEdits, path: &Path, bytes: Vec<u8>) {
+        if secrets.has_file(path, &self.file_map) {
+            self.written_secrets.insert(path.to_path_buf(), bytes);
+            self.saved_secrets
+                .keep_written(secrets, path, &self.file_map);
+        }
     }
 
     /// Set the tags the load options resolve, so a tag edit leaves them alone.
@@ -3490,6 +3548,7 @@ fn included_yaml_11_schema(source: &IncludeSource, options_schema: Schema) -> Op
                     _ => None,
                 })
             }),
+        Some(Included::Secret(origin)) => own(&origin.file.directives),
         // A plain include keeps nothing of its file's stream: no directive.
         None if source.target_file_id.is_some() => own(&[]),
         None => None,
@@ -3669,9 +3728,7 @@ fn written_context<'a>(
                     in_flow = member_in_flow;
                     member_directives
                 }
-                None => content
-                    .file_stream()
-                    .map_or(&[], |stream| &stream.directives),
+                None => content.file_directives(),
             };
         }
         if holder.style == NodeStyle::Flow && is_collection(holder) {
@@ -3723,8 +3780,7 @@ fn member_context(mut document: &MemberDocument, mut within: usize) -> (&[String
 
         let content = source.content_source();
         let Some(directory) = content.directory() else {
-            let stream = content.file_stream();
-            return (stream.map_or(&[], |stream| &stream.directives), in_flow);
+            return (content.file_directives(), in_flow);
         };
         let Some((nested, position)) = directory.document_holding(within) else {
             return (&[], in_flow);
@@ -5357,10 +5413,7 @@ impl DirectiveKeeper<'_, '_> {
     /// and `"1"` are four values. A custom tag does not show in what a node
     /// reads as, so one that `new_val` brings along has to be there already.
     fn is_restated(&self, node: &YamlNode, new_val: &YamlNode) -> bool {
-        // The directive did not resolve to what an edit inside its value made
-        // of it. That edit is not saved on its own, so keeping the directive
-        // here would lose it.
-        if !is_directive_value(node) || node_modified(node) {
+        if !is_directive_value(node) {
             return false;
         }
 
@@ -5565,7 +5618,7 @@ fn insert_items(
     }
     let container = descend_mut(document_root, steps).ok_or_else(stale)?;
     // A new item is written in the file its sequence is.
-    let file_id = container.span.file_id;
+    let file_id = container.content_file_id();
     let count = nodes.len();
     for (offset, mut node) in nodes.into_iter().enumerate() {
         let position = at + offset;
@@ -5724,7 +5777,7 @@ fn insert_pair(
     refuse_too_deep(document_root, steps, usize::MAX, &new_val).ok_or_else(stale)??;
     let container = descend_mut(document_root, steps).ok_or_else(stale)?;
     // A new pair is written in the file its mapping is.
-    let file_id = container.span.file_id;
+    let file_id = container.content_file_id();
     let mut new_key = added_key(new_key);
     let mut new_val = marked_modified(new_val);
     place_in_file(&mut new_key, file_id);
@@ -6199,7 +6252,7 @@ fn refuse_too_deep(
             .and_then(|source| source.content_source().directory())
             .is_some_and(|directory| directory.form == DirectoryForm::MergeList)
         && is_member_document(container, position);
-    let held = file_id == container.span.file_id
+    let held = file_id == container.content_file_id()
         || entry.is_some_and(|entry| merged_member_of(container, entry) == Some(file_id));
     let enclosing =
         holders_in_file(document_root, steps, file_id) + usize::from(held) + usize::from(wrapped);
@@ -6223,7 +6276,7 @@ fn holders_in_file(document_root: &YamlNode, steps: &[PathSeg], file_id: u32) ->
     let mut holder = document_root;
     let mut holders = 0;
     for step in steps {
-        if holder.span.file_id == file_id {
+        if holder.content_file_id() == file_id {
             holders += 1;
         }
         let Some(child) = child_ref(holder, step) else {
@@ -6612,7 +6665,7 @@ fn edited_nodes(node: &YamlNode) -> std::collections::HashSet<*const YamlNode> {
 
 /// What replacing the value of `node` touches: [`edited_nodes`], except the
 /// anchor on `node` itself, which stays on the position.
-fn edited_below(node: &YamlNode) -> std::collections::HashSet<*const YamlNode> {
+pub(crate) fn edited_below(node: &YamlNode) -> std::collections::HashSet<*const YamlNode> {
     let mut nodes = edited_nodes(node);
     if node.anchor().is_some() {
         nodes.remove(&std::ptr::from_ref(node));

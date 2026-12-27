@@ -9,12 +9,15 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::decode::LoadWarning;
 use crate::fallible::OutOfMemory;
 use crate::limits::MAX_ALIAS_NODES;
 use crate::roundtrip::anchors::{expand_aliases, AnchorIndex};
-use crate::roundtrip::ast::{IncludeSource, YamlNode, YamlNodeKind};
+use crate::roundtrip::ast::{
+    IncludeSource, Included, SecretOrigin, SecretsText, YamlNode, YamlNodeKind,
+};
 use crate::roundtrip::composer::compose_with_file_id;
 use crate::scanner::{invalid_utf8_error, ScanErrorKind, Span};
 
@@ -62,7 +65,7 @@ impl IncludeResolver {
                     .get_mut(&secrets_path)
                     .and_then(|file| file.secret(&name, &secrets_path));
                 if let Some(value) = found {
-                    let mut resolved = value?;
+                    let (mut resolved, origin) = value?;
                     // The value stands where its directive is, and that position
                     // is what tells it apart from another item of its sequence:
                     // two directives to one aliased secret share its expanded
@@ -75,7 +78,7 @@ impl IncludeResolver {
                         target: name.into_boxed_str(),
                         target_style: target_style(node),
                         target_file_id: None,
-                        included: None,
+                        included: Some(Box::new(Included::Secret(origin))),
                         comments: directive_comments(node),
                     })));
                     return Ok(resolved);
@@ -114,6 +117,7 @@ impl IncludeResolver {
         }
         let mut names = HashMap::new();
         let mut roots = Vec::new();
+        let mut file = None;
         // Only read a secrets.yaml that canonicalizes inside the base tree. A
         // missing file is absent, so the upward search continues. A path that
         // is there and does not resolve, like a symlink to itself, is not
@@ -205,12 +209,23 @@ impl IncludeResolver {
                         ));
                     }
                 }
+                file = Some(Arc::new(SecretsText {
+                    file_id,
+                    text: content,
+                    options: self.parse_options,
+                    directives: nodes
+                        .first()
+                        .map(YamlNode::directives)
+                        .unwrap_or(&[])
+                        .into(),
+                }));
                 roots = nodes;
             }
         }
         self.secrets_cache.insert(
             path.to_path_buf(),
             SecretsFile {
+                file,
                 roots,
                 names,
                 ..SecretsFile::default()
@@ -223,6 +238,8 @@ impl IncludeResolver {
 /// A loaded `secrets.yaml`: its document, and where each secret is in it.
 #[derive(Default)]
 pub(super) struct SecretsFile {
+    /// The text of the file, for write-back. `None` when there is no file.
+    file: Option<Arc<SecretsText>>,
     /// The file's documents, kept as composed, so a secret that is an alias
     /// (`two: *pw`) resolves against the anchors of the file.
     roots: Vec<YamlNode>,
@@ -238,8 +255,8 @@ pub(super) struct SecretsFile {
 }
 
 impl SecretsFile {
-    /// The secret `name` of this file at `path`, or `None` when the file
-    /// does not define it.
+    /// The secret `name` of this file at `path` and where in the file it is,
+    /// or `None` when the file does not define it.
     ///
     /// A secret is handed out on its own, away from the anchors it names, so
     /// its aliases are expanded when it is first asked for, against a budget
@@ -247,15 +264,24 @@ impl SecretsFile {
     /// one that is never asked for costs nothing: it cannot keep the others
     /// from being read. The file's aliases are resolved once, however many
     /// secrets are asked for, and each secret is expanded once, however often.
-    fn secret(&mut self, name: &str, path: &Path) -> Option<Result<YamlNode, IncludeError>> {
+    fn secret(
+        &mut self,
+        name: &str,
+        path: &Path,
+    ) -> Option<Result<(YamlNode, SecretOrigin), IncludeError>> {
         let index = *self.names.get(name)?;
         let root = self.roots.first()?;
         let YamlNodeKind::Mapping(pairs) = &root.kind else {
             return None;
         };
         let value = &pairs.get(index)?.1;
-        if !contains_alias(value) {
-            return Some(Ok(value.clone()));
+        let origin = SecretOrigin {
+            file: Arc::clone(self.file.as_ref()?),
+            entry: index,
+            has_alias: contains_alias(value),
+        };
+        if !origin.has_alias {
+            return Some(Ok((value.clone(), origin)));
         }
 
         let expanded = self.expanded.entry(index).or_insert_with(|| {
@@ -263,7 +289,8 @@ impl SecretsFile {
                 .get_or_insert_with(|| AliasTargets::of(root))
                 .expand(root, value)
         });
-        Some(expanded.clone().ok_or_else(|| alias_bomb(path, value.span)))
+        let expanded = expanded.clone().map(|value| (value, origin));
+        Some(expanded.ok_or_else(|| alias_bomb(path, value.span)))
     }
 }
 
@@ -411,8 +438,8 @@ impl TargetWalk<'_, '_> {
 /// the secrets file. A directory include that merges lists puts the items of
 /// two such copies side by side, and one that merges mappings their keys, where
 /// only a serial tells them apart (see [`YamlNode::item_id`] and
-/// [`YamlNode::origin`]). A secret's content is never written back, so the
-/// emitter does not see these serials.
+/// [`YamlNode::origin`]). Write-back takes these serials off again (see
+/// [`SecretUse::in_place_of`](crate::roundtrip::emit::SecretUse::in_place_of)).
 fn renew_item_identities(value: &mut YamlNode) {
     match &mut value.kind {
         YamlNodeKind::Sequence(items) => {

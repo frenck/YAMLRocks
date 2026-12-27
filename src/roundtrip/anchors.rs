@@ -805,10 +805,10 @@ pub(crate) fn entry_file(container: &YamlNode, position: usize) -> u32 {
     let entries = match &container.kind {
         YamlNodeKind::Mapping(pairs) => pairs.len(),
         YamlNodeKind::Sequence(items) => items.len(),
-        _ => return container.span.file_id,
+        _ => return container.content_file_id(),
     };
     if position >= entries {
-        return container.span.file_id;
+        return container.content_file_id();
     }
     EntryScopes::of(container, entries, AnchorScope::root(container))
         .get(position)
@@ -835,7 +835,7 @@ impl EntryScopes {
     /// content's own span says. So does an entry an edit added to the
     /// content: the entries the files hold keep their own scopes around it.
     fn of(node: &YamlNode, entries: usize, written_in: AnchorScope) -> Self {
-        let around_scope = AnchorScope::of_file(node.span.file_id, written_in);
+        let around_scope = AnchorScope::of_file(node.content_file_id(), written_in);
         let around = Self::One(around_scope);
         let directory = node
             .source()

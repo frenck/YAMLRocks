@@ -29,7 +29,8 @@ These behaviors are treated as core. Regressions here are bugs.
   details when a location is known.
 - **Secrets stay directives**: in round-trip mode, a `!secret` or `!env_var` is
   written back as the directive unless you assign a different value over it.
-  A resolved value you assign somewhere else is
+  An edit inside a mapping or list secret goes to its `secrets.yaml`. A resolved
+  value you assign somewhere else is
   [written plain](/guides/round-trip/#secrets-and-environment-variables).
 - **Typed Python package**: the public Python API ships with type stubs.
 

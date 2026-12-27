@@ -5,7 +5,8 @@ the directive stays and the plain value does not end up in the file. Any other
 value replaces the directive, as it does any value. In a mapping or a list
 assigned as a whole, that goes for each directive under the same key or index.
 
-See ``test_secret_tag`` and ``test_env_var_tag`` for how the two resolve.
+See ``test_secret_write_back`` for an edit inside the content of a ``!secret``,
+and ``test_secret_tag`` and ``test_env_var_tag`` for how the two resolve.
 """
 
 from __future__ import annotations
@@ -262,25 +263,27 @@ def test_a_different_custom_tag_replaces_the_directive(load):
     assert doc.to_yaml() == b"key: !paint red\n"
 
 
-def test_a_value_edited_inside_replaces_the_directive_when_assigned(load):
-    """An inner edit is not saved, so assigning its result has to write it."""
+def test_a_value_other_than_the_edited_one_replaces_the_directive(load):
+    """After an inner edit, the value from the load is a new value."""
     source = b"key: !secret login\n"
     doc = load(source)
+    loaded = doc["key"].to_dict()
     doc["key"]["port"] = 2
-    assert_untouched(doc, source)
-
     doc["key"] = doc["key"].to_dict()
-    assert doc.to_yaml() == b"key:\n  user: frenck\n  port: 2\n"
+    assert doc.to_yaml() == source
+
+    doc["key"] = loaded
+    assert doc.to_yaml() == b"key:\n  user: frenck\n  port: 1\n"
 
 
-def test_an_inner_edit_after_an_upgrade_is_written_when_assigned(load):
-    """The upgrade runs at load, so it cannot hide a later edit inside a secret."""
+def test_an_inner_edit_after_an_upgrade_keeps_the_directive(load):
+    """The upgraded content is compared as edited, in the document's version."""
     doc = load(
         b"%YAML 1.1\n---\nkey: !secret upgraded_map\n", yamlrocks.OPT_UPGRADE_1_1
     )
     doc["key"]["mode"] = 9
     doc["key"] = doc["key"].to_dict()
-    assert doc.to_yaml() == (b"%YAML 1.2\n---\nkey:\n  mode: 9\n  flags:\n  - false\n")
+    assert doc.to_yaml() == b"%YAML 1.2\n---\nkey: !secret upgraded_map\n"
 
 
 # -- Directives inside an assigned mapping or list ----------------------------
@@ -395,7 +398,7 @@ def test_a_key_written_as_an_alias_keeps_its_directive(load):
     assert doc.to_yaml() == b"name: &n key\nmap:\n  key: !secret password\n"
 
 
-def test_tags_and_inner_edits_count_inside_a_collection(load):
+def test_tags_and_inner_edits_inside_a_collection(load):
     """Each kept directive follows the rules of a direct assignment."""
     source = b"map:\n  color: !secret tagged\n  login: !secret login\n"
     doc = load(source)
@@ -404,9 +407,7 @@ def test_tags_and_inner_edits_count_inside_a_collection(load):
         "color": yamlrocks.YAMLRocksTag("!paint", "red"),
         "login": doc["map"]["login"].to_dict(),
     }
-    assert doc.to_yaml() == (
-        b"map:\n  color: !paint red\n  login:\n    user: frenck\n    port: 2\n"
-    )
+    assert doc.to_yaml() == (b"map:\n  color: !paint red\n  login: !secret login\n")
 
 
 def test_a_cursor_on_a_kept_directive_stays_valid(load):

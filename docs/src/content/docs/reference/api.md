@@ -509,16 +509,18 @@ def dump_includes(
 ) -> None: ...
 ```
 
-Write modified included files back to disk, each to the source path it was
-loaded from (tracked on the document when it was read), not to a new location.
-Only files whose content actually changed are written; the root document is left
-untouched. `include_dir` is optional and ignored; it is accepted only for
-call-site symmetry with `load`, and passing a different directory does **not**
-rebase the writes.
+Write modified included files, and each `secrets.yaml` with an edit inside one of
+its secrets, back to disk. Each goes to the source path it was loaded from
+(tracked on the document when it was read), not to a new location. Only files
+whose content actually changed are written; the root document is left untouched.
+`include_dir` is optional and ignored; it is accepted only for call-site symmetry
+with `load`, and passing a different directory does **not** rebase the writes.
 
-Raises `YAMLRocksIncludeConfinementError`, before anything is written, when an
-included file would now land outside the include directory the document was
-loaded with. `save()` does the same. See [security](/reference/security/).
+Raises `YAMLRocksIncludeConfinementError`, before anything is written, when one
+of these files would now land outside the include directory the document was
+loaded with. Raises `YAMLRocksIncludeError`, also before anything is written, when
+another program changed a `secrets.yaml` that has an edit to write. `save()` does
+the same. See [security](/reference/security/).
 
 ### `dump_includes_map`
 
@@ -528,7 +530,9 @@ def dump_includes_map(doc: YAMLRocksDocument, /) -> dict[str, bytes]: ...
 
 Return a mapping of `{source-file path: new contents}` without writing anything.
 Useful for previewing a change, staging it in a buffer, or routing the bytes
-somewhere other than the filesystem.
+somewhere other than the filesystem. A `secrets.yaml` is in it when a secret in
+it was edited, or when the document also reads that file with `!include`, and
+then with all of its content.
 
 ## Types
 

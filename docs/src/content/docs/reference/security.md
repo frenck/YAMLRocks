@@ -173,11 +173,25 @@ anything else: another key, another place in a list, an alias of the secret, a
 key that a merge key brings in, or in place of an `!include` whose file has the
 directive.
 
-A `!secret` can hold a mapping or a list. An edit inside that content is not
-saved: not in the document, and not in `secrets.yaml`. Assign the edited content
-back, and it is written plain in place of the directive. The
-[round-trip guide](/guides/round-trip/#secrets-and-environment-variables) has
-examples.
+A `!secret` can hold a mapping or a list. When you edit inside that content,
+`save()` and `dump_includes()` write the edit to the `secrets.yaml` it was read
+from. The document keeps the directive, so the content does not end up there. A
+`secrets.yaml` you did not edit a secret of is not written for its secrets, and
+the write is held to `include_dir` like that of an included file, as described
+below. A `secrets.yaml` that a document also reads with `!include` is an
+included file there, and written and listed like any other.
+
+Right before writing, YAMLRocks reads the file again and compares it with what
+it loaded, or wrote itself since. If another program changed or removed it, the
+call raises `YAMLRocksIncludeError` and writes nothing, so a secret added
+before the call is not lost. The file is not locked. A program that writes it
+between that check and the write still loses its change, so programs that write
+the same `secrets.yaml` have to take turns. An included file has no such check.
+
+`dump_includes_map()` does not look at the disk. It returns the full text of an
+edited `secrets.yaml`, every other secret in it included, so do not log what it
+returns. The [round-trip
+guide](/guides/round-trip/#secrets-and-environment-variables) has examples.
 
 Every path the include resolver touches is confined to `include_dir`, and that
 boundary is never guessed. `load()` with a file path uses the file's own
@@ -220,10 +234,10 @@ A directory include lists its directory by path. A process that swaps the
 directory at that moment can influence which files are listed, and the name of a
 file outside the base can end up in the error message. Its content cannot.
 
-Writing included files back holds the same boundary. The document remembers the
+Writing included files and `secrets.yaml` back holds the same boundary. The document remembers the
 real location of the `include_dir` it was loaded with, and `save()` and
-`dump_includes()` resolve the directory of every included file they are about to
-write. If one now leads outside, for example because a directory in the tree was
+`dump_includes()` resolve the directory of every included file and `secrets.yaml`
+they are about to write. If one now leads outside, for example because a directory in the tree was
 replaced by a symlink after the load, they raise
 `YAMLRocksIncludeConfinementError` and write nothing. A symlink at the file's own
 path is replaced, not written through. The file that replaces it gets the

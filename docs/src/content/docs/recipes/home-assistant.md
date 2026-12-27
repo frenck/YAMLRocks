@@ -254,6 +254,9 @@ as long as nothing else wrote to those files since the load: an unedited file
 comes back as the bytes read at load time, not as what is on disk now.
 `yamlrocks.dump_includes(doc, include_dir=workdir)` performs the
 same write as `save()` when you want to target an explicit directory.
+
+A `secrets.yaml` is in the dict when a secret in it was edited (or when the
+document also includes that file), and then with all of its secrets. Keep that out of logs and diffs you share.
 :::
 
 ## Secrets stay directives
@@ -274,7 +277,10 @@ rt.to_yaml()
 A form that writes every field back, changed or not, is fine too: assigning a
 `!secret` or `!env_var` the value it already has keeps the directive. A whole
 section works as well, unless it is an `!include`: replacing that writes the
-secrets in it plain, so assign the fields inside it instead. See
+secrets in it plain, so assign the fields inside it instead.
+
+A `!secret` that holds a mapping or a list can be edited inside. The directive
+stays, and `save()` writes the edit to the `secrets.yaml` it came from. See
 [secrets and environment variables](/guides/round-trip/#secrets-and-environment-variables)
 for what is and is not kept.
 

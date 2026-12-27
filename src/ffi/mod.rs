@@ -15,12 +15,14 @@ use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString};
 use crate::decode;
 use crate::encode::{self, json::JsonError};
 use crate::fallible::{self, OutOfMemory};
-use crate::include::{IncludeResolver, WriteBackError, ROOT_FILE_ID};
+use crate::include::{IncludeResolver, SecretEdits, WriteBackError, ROOT_FILE_ID};
 use crate::key_text::Reading;
 use crate::parser::ParseOptions;
 use crate::resolver::Schema;
 use crate::roundtrip::data_rules::DataRules;
-use crate::roundtrip::document::{read_document, YAMLRocksDocument, YAMLRocksDocumentView};
+use crate::roundtrip::document::{
+    read_document, write_document, YAMLRocksDocument, YAMLRocksDocumentView,
+};
 use crate::roundtrip::{composer, YamlNode};
 use crate::schema::CheckedSchema;
 
@@ -854,14 +856,16 @@ pub fn to_json(
 #[pyo3(signature = (doc, /, *, include_dir = None))]
 pub fn dump_includes(
     py: Python<'_>,
-    doc: &YAMLRocksDocument,
+    doc: &Bound<'_, YAMLRocksDocument>,
     include_dir: Option<PathBuf>,
 ) -> PyResult<()> {
     // Write-back always targets the document's tracked source paths (recorded
     // when it was loaded). `include_dir` is optional and ignored (it does not
     // rebase writes), so it is accepted only for call-site symmetry with `load`.
     let _ = include_dir;
-    let changes = get_include_changes(py, doc, &doc.file_sources)?;
+    let mut doc = write_document(doc)?;
+    let (mut changes, secrets) = get_include_changes(py, &doc, &doc.file_sources)?;
+    changes.retain(|path, content| !doc.is_written_secrets(path, content));
     let cannot_write = |path: &Path, error: &std::io::Error| {
         PyValueError::new_err(format!("cannot write {}: {error}", path.display()))
     };
@@ -873,20 +877,24 @@ pub fn dump_includes(
             WriteBackError::Outside(error) => errors::include_error(py, &error),
             WriteBackError::Unresolvable { path, error } => cannot_write(&path, &error),
         })?;
+    doc.refuse_stale_secrets(&secrets, changes.keys())
+        .map_err(|error| errors::include_error(py, &error))?;
 
     for (path, content) in changes {
         // Replaces a tracked file that was swapped for a symlink since the
         // load, instead of writing through the link.
         crate::safe_io::atomic_write(&path, &content)
             .map_err(|error| cannot_write(&path, &error))?;
+        doc.note_written_secrets(&secrets, &path, content);
     }
+    doc.saved_secrets = secrets;
     Ok(())
 }
 
 #[pyfunction]
 #[pyo3(signature = (doc, /))]
 pub fn dump_includes_map(py: Python<'_>, doc: &YAMLRocksDocument) -> PyResult<Py<PyAny>> {
-    let changes = get_include_changes(py, doc, &doc.file_sources)?;
+    let (changes, _) = get_include_changes(py, doc, &doc.file_sources)?;
     include_changes_to_dict(py, changes)
 }
 
@@ -1724,18 +1732,28 @@ fn loads_via_ast(
 
 /// Re-emit each source file touched by an include-aware document, returning the
 /// new bytes keyed by path. An unmodified file with a cached source in
-/// `file_sources` comes back as that source. Errors if the document was not
+/// `file_sources` comes back as that source. A `secrets.yaml` is only among
+/// them when an edit changed a secret in it; those edits come along. Errors if the document was not
 /// loaded with `OPT_INCLUDES`, since there is then no file map to write back to.
 fn get_include_changes(
     py: Python<'_>,
     doc: &YAMLRocksDocument,
     file_sources: &[Option<String>],
-) -> PyResult<HashMap<PathBuf, Vec<u8>>> {
+) -> PyResult<(HashMap<PathBuf, Vec<u8>>, SecretEdits)> {
     if doc.file_map.is_empty() {
         return Err(PyValueError::new_err(
             "document was not loaded with OPT_INCLUDES; nothing to write back",
         ));
     }
-    crate::include::compute_include_changes(&doc.nodes, &doc.file_map, file_sources)
+    crate::include::secret_edits(&doc.nodes, &doc.file_map, &doc.saved_secrets)
+        .and_then(|secrets| {
+            crate::include::compute_include_changes(
+                &doc.nodes,
+                &doc.file_map,
+                file_sources,
+                &secrets,
+            )
+            .map(|changes| (changes, secrets))
+        })
         .map_err(|e| errors::include_error(py, &e))
 }

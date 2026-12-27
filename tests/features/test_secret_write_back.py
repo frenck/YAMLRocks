@@ -711,3 +711,30 @@ def test_a_flow_mapping_rebuilt_after_an_upgrade_reads_the_same(load, secrets_fi
     for option in (yamlrocks.OPT_YAML_1_1, 0):
         read = yamlrocks.loads(secrets_file.read_bytes(), option=option)
         assert read["login"] == {"mode": 8, True: True, "new": "no"}
+
+
+def test_a_saved_edit_stays_when_its_directive_goes(load, secrets_file):
+    """Another use of the secret, still as loaded, does not undo what was saved."""
+    doc = load(FLOW, b"a: !secret login\nb: !secret login\nz: 1\n")
+    doc["a"]["port"] = 2
+    doc.save()
+    written = secrets_file.read_bytes()
+
+    del doc["a"]
+    doc["z"] = 2
+    doc.save()
+    assert secrets_file.read_bytes() == written
+
+
+@pytest.mark.parametrize("edit", ["delete", "move"])
+def test_an_anchor_that_moves_inside_a_secret_is_refused(load, secrets_file, edit):
+    """An alias elsewhere in the file would mean another value without a word."""
+    secrets = "login: {a: &x 1, b: &x 2}\nother: *x\n"
+    doc = load(secrets, b"key: !secret login\n")
+    if edit == "delete":
+        del doc["key"]["b"]
+    else:
+        doc.node["key"]["b"].anchor = None
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match=r"alias '\*x'"):
+        doc.save()
+    assert secrets_file.read_text() == secrets

@@ -55,8 +55,10 @@ pub fn secret_edits(
     let uses = collect_secret_uses(nodes).map_err(|edit| unstorable_edit(&edit))?;
     let mut edits = saved.clone();
 
-    // Every secret still in the document says itself what it holds now.
-    for SecretUse { origin, .. } in &uses {
+    // Every edited secret still in the document says itself what it holds
+    // now. One that was not edited holds the value from the load, which is
+    // not what an earlier save of another use of it wrote.
+    for SecretUse { origin, .. } in uses.iter().filter(|secret| secret.modified()) {
         if let Some(edited) = edits.0.get_mut(&origin.file.file_id) {
             edited.values.remove(&origin.entry);
         }
@@ -315,6 +317,7 @@ fn replace_secret(
         return Ok(());
     };
     let replaced = edited_below(loaded);
+    let defined = last_definitions(loaded);
     let before = alias_bindings(&roots[0], &replaced);
 
     let Some((_, slot)) = entry_of(roots, entry) else {
@@ -322,20 +325,117 @@ fn replace_secret(
     };
     *slot = value.clone();
     let replacing = edited_below(slot);
-
-    match first_rebound_alias(&roots[0], &replacing, &before) {
-        None => Ok(()),
-        Some(rebound) => Err(refusal(
+    let rebound = |alias: &str, line: u32| {
+        refusal(
             path,
             format!(
-                "the edit to the secret '{name}' in '{}' changes what the alias '*{}' on line {} \
-                 refers to; write-back cannot store it",
+                "the edit to the secret '{name}' in '{}' changes what the alias '*{alias}' on \
+                 line {} refers to; write-back cannot store it",
                 path.display(),
-                rebound.name,
-                rebound.span.line + 1
+                line + 1
             ),
-        )),
+        )
+    };
+
+    if let Some(alias) = first_rebound_alias(&roots[0], &replacing, &before) {
+        return Err(rebound(&alias.name, alias.span.line));
     }
+
+    // The check above takes every anchor inside the secret for the same one
+    // before and after. An alias further down means the last of its name, so
+    // where that one sits in the secret has to stay as well.
+    let moved: Vec<_> = last_definitions(roots_entry(roots, entry))
+        .into_iter()
+        .filter(|(anchor, place)| defined.get(anchor).is_some_and(|before| before != place))
+        .map(|(anchor, _)| anchor)
+        .collect();
+    match first_alias_outside(&roots[0], entry, &moved) {
+        None => Ok(()),
+        Some(alias) => Err(rebound(alias.0, alias.1)),
+    }
+}
+
+/// The value of the secret at `entry`, which the caller knows is there.
+fn roots_entry(roots: &[YamlNode], entry: usize) -> &YamlNode {
+    match &roots[0].kind {
+        YamlNodeKind::Mapping(pairs) => &pairs[entry].1,
+        _ => &roots[0],
+    }
+}
+
+/// Where the last definition of each anchor name inside `value` sits: the
+/// keys and indexes that lead to it. The anchor on `value` itself stays on
+/// its position, so it is left out.
+fn last_definitions(value: &YamlNode) -> BTreeMap<String, Vec<String>> {
+    fn collect(
+        node: &YamlNode,
+        place: &mut Vec<String>,
+        found: &mut BTreeMap<String, Vec<String>>,
+    ) {
+        // Grow the native stack on demand. See [`crate::stack`].
+        crate::stack::guard(|| {
+            let mut visit = |step: String, child: &YamlNode| {
+                place.push(step);
+                if let Some(anchor) = child.anchor() {
+                    found.insert(anchor.to_owned(), place.clone());
+                }
+                collect(child, place, found);
+                place.pop();
+            };
+            match &node.kind {
+                YamlNodeKind::Mapping(pairs) => {
+                    for (index, (key, value)) in pairs.iter().enumerate() {
+                        let name = super::scalar_text(key).unwrap_or_else(|| index.to_string());
+                        visit(format!("key {name}"), key);
+                        visit(format!("value {name}"), value);
+                    }
+                }
+                YamlNodeKind::Sequence(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        visit(index.to_string(), item);
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+
+    let mut found = BTreeMap::new();
+    collect(value, &mut Vec::new(), &mut found);
+    found
+}
+
+/// The name and line of the first alias of one of `anchors` in the file read
+/// as `root`, outside the secret at `entry`.
+fn first_alias_outside<'a>(
+    root: &'a YamlNode,
+    entry: usize,
+    anchors: &[String],
+) -> Option<(&'a str, u32)> {
+    fn find<'a>(node: &'a YamlNode, anchors: &[String]) -> Option<(&'a str, u32)> {
+        // Grow the native stack on demand. See [`crate::stack`].
+        crate::stack::guard(|| match &node.kind {
+            YamlNodeKind::Alias(name) => anchors
+                .contains(name)
+                .then_some((name.as_str(), node.span.line)),
+            YamlNodeKind::Mapping(pairs) => pairs
+                .iter()
+                .find_map(|(key, value)| find(key, anchors).or_else(|| find(value, anchors))),
+            YamlNodeKind::Sequence(items) => items.iter().find_map(|item| find(item, anchors)),
+            _ => None,
+        })
+    }
+
+    if anchors.is_empty() {
+        return None;
+    }
+    let YamlNodeKind::Mapping(pairs) = &root.kind else {
+        return None;
+    };
+    pairs.iter().enumerate().find_map(|(index, (key, value))| {
+        let value = (index != entry).then_some(value);
+        find(key, anchors).or_else(|| value.and_then(|value| find(value, anchors)))
+    })
 }
 
 /// The name and the value of the secret at `entry` of a file read as `roots`.

@@ -830,3 +830,23 @@ def test_an_anchor_left_on_a_key_with_another_tag_is_refused(load, secrets_file)
     with pytest.raises(yamlrocks.YAMLRocksIncludeError, match=r"alias '\*x'"):
         doc.save()
     assert secrets_file.read_text() == secrets
+
+
+def test_an_anchor_left_on_an_item_that_moved_is_refused(load, secrets_file):
+    """An item an edit made is not known by its index once items come and go."""
+    secrets = "login: [&x 1, &x 2]\nother: *x\n"
+    doc = load(secrets, b"key: !secret login\n")
+    doc["key"][0] = 3
+    del doc["key"][1]
+    doc["key"].insert(0, 0)
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match=r"alias '\*x'"):
+        doc.save()
+    assert secrets_file.read_text() == secrets
+
+
+def test_an_anchored_item_given_a_new_value_keeps_its_alias(load, secrets_file):
+    """A new value behind the same neighbour is the item the alias meant."""
+    doc = load("login: [&x 1, &x 2]\nother: *x\n", b"key: !secret login\n")
+    doc["key"][1] = 3
+    doc.save()
+    assert secrets_file.read_text() == "login: [&x 1, &x 3]\nother: *x\n"

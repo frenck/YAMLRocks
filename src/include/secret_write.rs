@@ -408,7 +408,7 @@ fn roots_entry(roots: &[YamlNode], entry: usize) -> &YamlNode {
 struct AnchoredNode {
     /// Where the node starts in the file, or `0` for one an edit made.
     offset: usize,
-    /// A hash of the keys and indexes that lead to the node. A file can hold
+    /// A hash of the keys and items that lead to the node. A file can hold
     /// an anchor on every node, so the way to each is not kept.
     place: u64,
 }
@@ -435,16 +435,21 @@ fn last_definitions(value: &YamlNode) -> BTreeMap<String, AnchoredNode> {
     fn collect(node: &YamlNode, place: u64, found: &mut BTreeMap<String, AnchoredNode>) {
         // Grow the native stack on demand. See [`crate::stack`].
         crate::stack::guard(|| {
-            let mut visit = |step: (&str, Step), child: &YamlNode| {
+            let below = |step: (&str, Step)| {
                 let mut hasher = DefaultHasher::new();
                 (place, step).hash(&mut hasher);
-                let place = hasher.finish();
+                hasher.finish()
+            };
 
+            // `own` tells the child from the others, `inner` leads on to what
+            // is inside it. They differ for the item of a list only.
+            let mut visit = |own: (&str, Step), inner: (&str, Step), child: &YamlNode| {
                 // An anchor names its node once the node is complete, so the
                 // one on a collection comes after those inside it.
-                collect(child, place, found);
+                collect(child, below(inner), found);
                 if let Some(anchor) = child.anchor() {
                     let offset = child.span.offset;
+                    let place = below(own);
                     found.insert(anchor.to_owned(), AnchoredNode { offset, place });
                 }
             };
@@ -460,13 +465,28 @@ fn last_definitions(value: &YamlNode) -> BTreeMap<String, AnchoredNode> {
                             (YamlNodeKind::Scalar(text, _), _) => ("named", Some(text.as_str()), 0),
                             _ => ("numbered", None, index),
                         };
-                        visit(("key", step), key);
-                        visit(("value", step), value);
+                        visit(("key", step), ("key", step), key);
+                        visit(("value", step), ("value", step), value);
                     }
                 }
                 YamlNodeKind::Sequence(items) => {
                     for (index, item) in items.iter().enumerate() {
-                        visit(("item", ("numbered", None, index)), item);
+                        // An index says little once items come and go. An
+                        // item of the file is known by where it starts. A
+                        // new one took the place of the item of the file
+                        // that came behind the same neighbour, when that
+                        // neighbour is of the file itself.
+                        let before = index.checked_sub(1).map(|index| items[index].span.offset);
+                        let own = match before {
+                            None => ("first", None, 0),
+                            Some(0) => ("numbered", None, index),
+                            Some(offset) => ("behind", None, offset),
+                        };
+                        let inner = match item.span.offset {
+                            0 => ("numbered", None, index),
+                            offset => ("at", None, offset),
+                        };
+                        visit(("item", own), ("item", inner), item);
                     }
                 }
                 _ => {}

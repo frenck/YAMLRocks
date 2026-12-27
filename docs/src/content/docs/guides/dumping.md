@@ -352,13 +352,15 @@ the two, so `dumps` raises `YAMLRocksEncodeError` instead:
 import yamlrocks
 from pathlib import Path
 
-yamlrocks.dumps({Path("/config"): 1, "/config": 2})
-# yamlrocks.YAMLRocksEncodeError: two keys of a mapping are written as the same key: /config
+yamlrocks.dumps({Path("config"): 1, "config": 2})
+# yamlrocks.YAMLRocksEncodeError: two keys of a mapping are written as the same key: config
 ```
 
 The same goes for keys a `represent` callback makes the same. Several NaN keys
 are fine: Python keeps each of them apart, also after reading them back. Under
 `OPT_YAML_1_1` a `date` and its text are two keys, as the text is quoted there.
+Load that output with `OPT_TIMESTAMPS` to get both back: without it every date
+reads as a string.
 
 ## Supported types
 

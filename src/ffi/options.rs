@@ -951,7 +951,15 @@ impl DumpOptions {
             passthrough_dataclass: self.passthrough_dataclass,
             tags,
             depth: 0,
-            unique_keys: None,
+        }
+    }
+
+    /// How the output reads: under the schema it is written for, with a plain
+    /// timestamp as a date where that schema has one.
+    pub(crate) fn written_reading(&self) -> Reading {
+        Reading {
+            schema: self.schema,
+            resolve_timestamps: self.schema.is_yaml_11(),
         }
     }
 

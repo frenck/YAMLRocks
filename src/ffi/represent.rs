@@ -469,12 +469,10 @@ pub(crate) fn represent_to_node(
 
     // Checked on the finished tree: a key can be an alias, and a descriptor can
     // write one as anything.
-    if let Some(reading) = encode.unique_keys {
-        if let Some(key) = repeated_key_in_tree(&root, reading)? {
-            return Err(repeated_key_error(&key));
-        }
+    match repeated_key_in_tree(&root, options.written_reading())? {
+        Some(key) => Err(repeated_key_error(&key)),
+        None => Ok(root),
     }
-    Ok(root)
 }
 
 /// Carries the lowering invariants plus the shared-object tracking. `seen` holds
@@ -1082,7 +1080,7 @@ pub(crate) fn written_key(key: &Value<'_>, schema: Schema) -> YamlNode {
         double_quotes: true,
         schema,
     };
-    value_to_node(key.clone(), strings, false, true)
+    value_to_node(crate::stack::clone_value_tree(key), strings, false, true)
 }
 
 /// Bridge a fast-path [`Value`] (from the deferred scalar-leaf pipeline) into a

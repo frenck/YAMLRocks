@@ -37,6 +37,11 @@ use super::EncodeCtx;
 pub(crate) struct ObjectArena<'py> {
     objects: OnceCell<Arena<Bound<'py, PyAny>>>,
     entries: OnceCell<Arena<(Bound<'py, PyAny>, Bound<'py, PyAny>)>>,
+    /// Refuse a mapping with two keys that are written as the same key, as the
+    /// output reads under this. `None` leaves the keys unchecked.
+    ///
+    /// Kept here and not in the [`EncodeCtx`], which every level copies.
+    unique_keys: Option<Reading>,
 }
 
 impl<'py> ObjectArena<'py> {
@@ -47,6 +52,16 @@ impl<'py> ObjectArena<'py> {
         Self {
             objects: OnceCell::new(),
             entries: OnceCell::new(),
+            unique_keys: None,
+        }
+    }
+
+    /// An empty arena for a tree whose mappings may not have two keys that are
+    /// written as the same key, as the output reads under `reading`.
+    pub(crate) fn with_unique_keys(reading: Reading) -> Self {
+        Self {
+            unique_keys: Some(reading),
+            ..Self::new()
         }
     }
 
@@ -446,12 +461,10 @@ fn dict_to_pairs<'a, 'py>(
         pairs.push((key, python_to_value(py, val, arena, ctx)?));
     }
 
-    if let Some(reading) = ctx.unique_keys {
-        if can_repeat_a_key(snapshot) {
-            refuse_repeated_keys(&pairs, reading)?;
-        }
+    match arena.unique_keys {
+        Some(reading) if can_repeat_a_key(snapshot) => refuse_repeated_keys(pairs, reading),
+        _ => Ok(pairs),
     }
-    Ok(pairs)
 }
 
 /// Whether two keys of a `dict` with these `entries` can be written as the same
@@ -468,15 +481,18 @@ fn can_repeat_a_key(entries: &[(Bound<'_, PyAny>, Bound<'_, PyAny>)]) -> bool {
         })
 }
 
-/// Fail when two keys of `pairs` are written as the same key: the second would
-/// hide the first when the output is read.
+/// The `pairs`, or an error when two of their keys are written as the same key:
+/// the second would hide the first when the output is read.
 ///
 /// The keys are compared as the nodes the represent lowering makes of them, so
 /// both ways to dump refuse the same mappings. Out of line, to keep the
 /// recursive frame of [`dict_to_pairs`] small.
 #[cold]
 #[inline(never)]
-fn refuse_repeated_keys(pairs: &[(Value<'_>, Value<'_>)], reading: Reading) -> PyResult<()> {
+fn refuse_repeated_keys<'a>(
+    pairs: Vec<(Value<'a>, Value<'a>)>,
+    reading: Reading,
+) -> PyResult<Vec<(Value<'a>, Value<'a>)>> {
     let mut keys = fallible::with_capacity(pairs.len())?;
     keys.extend(
         pairs
@@ -485,8 +501,11 @@ fn refuse_repeated_keys(pairs: &[(Value<'_>, Value<'_>)], reading: Reading) -> P
     );
 
     match repeated_written_key(&keys, reading)? {
-        Some(key) => Err(repeated_key_error(&key)),
-        None => Ok(()),
+        Some(key) => {
+            crate::stack::drop_value_tree(Value::Mapping(pairs));
+            Err(repeated_key_error(&key))
+        }
+        None => Ok(pairs),
     }
 }
 

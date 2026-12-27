@@ -19,7 +19,6 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
 use crate::decode::{HandledTags, TagLookup};
-use crate::key_text::Reading;
 
 mod annotate;
 mod decode;
@@ -214,7 +213,4 @@ pub struct EncodeCtx<'a> {
     /// Current recursion depth, bounding nesting so a deeply nested or cyclic
     /// object raises instead of overflowing the native stack. Starts at 0.
     pub depth: u32,
-    /// Refuse a mapping with two keys that are written as the same key, as the
-    /// output reads under this. `None` leaves the keys unchecked.
-    pub(crate) unique_keys: Option<Reading>,
 }

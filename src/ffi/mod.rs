@@ -758,13 +758,7 @@ pub fn dumps(
     // well, so a new encode option is wired in one place and cannot be silently
     // missed by one path (which would break the deferred byte-for-byte parity
     // between the represent branch and the plain path).
-    let ctx = EncodeCtx {
-        unique_keys: Some(Reading {
-            schema: options.schema,
-            resolve_timestamps: options.schema.is_yaml_11(),
-        }),
-        ..options.encode_ctx(default.as_ref(), serializers.as_ref())
-    };
+    let ctx = options.encode_ctx(default.as_ref(), serializers.as_ref());
 
     // A `represent` callback shapes how the host's own objects emit, including
     // builtins, with per-value style and tags. Lower the object into a synthetic
@@ -789,7 +783,7 @@ pub fn dumps(
 
     // Best-effort line wrapping; 0 (the default) leaves lines unwrapped.
     let emit_options = options.emit_options(width.unwrap_or(0));
-    let arena = ObjectArena::new();
+    let arena = ObjectArena::with_unique_keys(options.written_reading());
     let value = python_to_value(py, obj, &arena, ctx)?;
     // Emission is pure Rust over the value tree, so release the GIL for it; this
     // is what makes `async_dumps` non-blocking on the event loop. The tree's

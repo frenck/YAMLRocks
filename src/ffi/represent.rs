@@ -31,13 +31,14 @@ use pyo3::types::{
 use crate::decode::Value;
 use crate::ffi::convert::{
     bad_serializer_result, dict_entries, is_enum, nested_tag_error, numpy_child, python_to_value,
-    validate_tag, EncodeCtx, ObjectArena,
+    repeated_key_error, validate_tag, EncodeCtx, ObjectArena,
 };
 use crate::ffi::options::DumpOptions;
 use crate::ffi::YAMLRocksTag;
 use crate::limits::MAX_OBJECT_DEPTH;
 use crate::resolver::{ScalarKind, Schema};
 use crate::roundtrip::ast::{HeadComment, NodeStyle, NodeTag, YamlNode, YamlNodeKind};
+use crate::roundtrip::composer::repeated_written_key;
 use crate::roundtrip::document::{
     foot_comments, inline_comment_text, renders_foot, split_comment_lines,
 };
@@ -464,6 +465,14 @@ pub(crate) fn represent_to_node(
     // Turn the raw `id()` markers left on shared nodes into real anchor names,
     // dropping them from nodes that were never aliased.
     name_anchors(&mut root, &ctx.aliased, &mut HashMap::new(), &mut 0);
+
+    // Checked on the finished tree: a key can be an alias, and a descriptor can
+    // write one as anything.
+    if let Some(reading) = encode.unique_keys {
+        if let Some(key) = repeated_written_key(&root, reading)? {
+            return Err(repeated_key_error(&key));
+        }
+    }
     Ok(root)
 }
 

@@ -1467,3 +1467,89 @@ def test_deferred_output_matches_plain_dumps(option_name):
                 )
                 continue
             assert deferred == plain, f"{base!r} in {doc!r} [{option_name}]"
+
+
+# -- Keys that are written as the same key ----------------------------------------
+
+
+def test_a_described_key_cannot_repeat_another():
+    """A callback that writes one key as its neighbor raises."""
+
+    def represent(value):
+        return yamlrocks.YAMLRocksScalar("b") if value == "a" else None
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksEncodeError, match=r"written as the same key: b$"
+    ):
+        yamlrocks.dumps({"a": 1, "b": 2}, represent=represent)
+
+
+def test_the_pairs_of_a_descriptor_cannot_repeat_a_key():
+    """Pairs from a callback can repeat a key, which raises as well."""
+
+    def represent(value):
+        return (
+            yamlrocks.YAMLRocksMapping([("b", 0), ("b", 1)])
+            if value == "root"
+            else None
+        )
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksEncodeError, match=r"written as the same key: b$"
+    ):
+        yamlrocks.dumps("root", represent=represent)
+
+
+def test_a_forced_plain_key_is_the_key_it_reads_as():
+    """`"1"` forced plain reads as the number, so it repeats the key `1`."""
+
+    def represent(value):
+        if value == "1":
+            return yamlrocks.YAMLRocksScalar(value, style="plain")
+        return None
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksEncodeError, match=r"written as the same key: 1$"
+    ):
+        yamlrocks.dumps({1: "a", "1": "b"}, represent=represent)
+
+
+def test_a_descriptor_can_repeat_a_merge_key():
+    """`<<` can stand in a mapping more than once: every one of them merges."""
+    merge = yamlrocks.YAMLRocksScalar("<<", style="plain")
+    pairs = [("<<", {"a": 1}), ("<<", {"b": 2})]
+
+    def represent(value):
+        if value == "<<":
+            return merge
+        return yamlrocks.YAMLRocksMapping(pairs) if value == "root" else None
+
+    out = yamlrocks.dumps("root", represent=represent)
+    assert yamlrocks.loads(out) == {"a": 1, "b": 2}
+
+
+def test_an_aliased_key_repeats_the_key_it_stands_for():
+    """A shared key object is written as an alias, which is still that key."""
+    shared = (1, 2)
+    doc = [shared, {shared: "a", frozenset([1, 2]): "b"}]
+    with pytest.raises(
+        yamlrocks.YAMLRocksEncodeError, match=r"written as the same key: \[1, 2\]$"
+    ):
+        yamlrocks.dumps(doc, represent=lambda _: None)
+
+
+def test_a_key_that_holds_itself_is_written():
+    """A key can hold itself through a descriptor; comparing it ends."""
+
+    class Loop:
+        """A key described as a sequence of itself."""
+
+    loop = Loop()
+
+    def represent(value):
+        return (
+            yamlrocks.YAMLRocksSequence([loop, float("nan")]) if value is loop else None
+        )
+
+    out = yamlrocks.dumps([{loop: 1, "b": 2}, {loop: 3, "b": 4}], represent=represent)
+    assert out == (b"- &id001 [*id001, .nan]: 1\n  b: 2\n- *id001 : 3\n  b: 4\n")

@@ -758,7 +758,13 @@ pub fn dumps(
     // well, so a new encode option is wired in one place and cannot be silently
     // missed by one path (which would break the deferred byte-for-byte parity
     // between the represent branch and the plain path).
-    let ctx = options.encode_ctx(default.as_ref(), serializers.as_ref());
+    let ctx = EncodeCtx {
+        unique_keys: Some(Reading {
+            schema: options.schema,
+            resolve_timestamps: options.schema.is_yaml_11(),
+        }),
+        ..options.encode_ctx(default.as_ref(), serializers.as_ref())
+    };
 
     // A `represent` callback shapes how the host's own objects emit, including
     // builtins, with per-value style and tags. Lower the object into a synthetic

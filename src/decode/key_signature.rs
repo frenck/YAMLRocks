@@ -23,6 +23,7 @@ use std::num::NonZeroUsize;
 
 use super::{DecodeError, HandledTags, KeyRules, LoadWarning, Value};
 use crate::fallible::{self, OutOfMemory};
+use crate::resolver::timestamp;
 use crate::scalar_key::{KeyEquality, ScalarKey};
 use crate::scanner::Span;
 
@@ -159,7 +160,13 @@ impl<'k> KeySignatures<'k> {
             Value::Int(value) => self.scalar(ScalarKey::Int(*value)),
             Value::BigInt(literal) => self.scalar(ScalarKey::big_int(literal)),
             Value::Float(value) => self.scalar(ScalarKey::float(*value, equality)),
-            Value::String(text) | Value::PlainTimestamp(text) => self.string(text),
+            Value::String(text) => self.string(text),
+            // Written plain so that it reads as a timestamp, and a string of
+            // the same text is quoted: they are two keys.
+            Value::PlainTimestamp(text) => match timestamp::parse(text) {
+                Some(timestamp) => self.scalar(ScalarKey::timestamp(&timestamp, equality)),
+                None => self.string(text),
+            },
             Value::Timestamp(timestamp) => self.scalar(ScalarKey::timestamp(timestamp, equality)),
             // An alias is the key it names. A complex key, and an alias's copy
             // of one, can be as deep as the document, so grow the native stack

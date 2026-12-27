@@ -19,6 +19,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString};
 
 use crate::decode::{HandledTags, TagLookup};
+use crate::key_text::Reading;
 
 mod annotate;
 mod decode;
@@ -31,7 +32,7 @@ pub use decode::{value_to_python_stream, value_to_python_with};
 pub use encode::python_to_value;
 pub(crate) use encode::{
     bad_serializer_result, datetime_to_value, dict_entries, is_enum, nested_tag_error, numpy_child,
-    validate_tag, ObjectArena,
+    repeated_key_error, validate_tag, ObjectArena,
 };
 
 /// Build a Python `int` from a big integer literal (see
@@ -213,4 +214,7 @@ pub struct EncodeCtx<'a> {
     /// Current recursion depth, bounding nesting so a deeply nested or cyclic
     /// object raises instead of overflowing the native stack. Starts at 0.
     pub depth: u32,
+    /// Refuse a mapping with two keys that are written as the same key, as the
+    /// output reads under this. `None` leaves the keys unchecked.
+    pub(crate) unique_keys: Option<Reading>,
 }

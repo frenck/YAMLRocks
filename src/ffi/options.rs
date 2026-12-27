@@ -951,6 +951,7 @@ impl DumpOptions {
             passthrough_dataclass: self.passthrough_dataclass,
             tags,
             depth: 0,
+            unique_keys: None,
         }
     }
 

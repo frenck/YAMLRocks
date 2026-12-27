@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+import enum
+import re
+import uuid
+from datetime import date
+from decimal import Decimal
+from pathlib import PurePosixPath
+
 import pytest
 
 import yamlrocks
@@ -560,3 +567,142 @@ def test_dumps_default_is_unchanged_by_the_1_1_dump_work():
     """The 1.2 default output is untouched: a 1.1-only ambiguity stays bare."""
     assert yamlrocks.dumps({"mac": "01:02:03"}) == b"mac: 01:02:03\n"
     assert yamlrocks.dumps({"k": "_5"}) == b"k: _5\n"
+
+
+# -- Keys that are written as the same key --------------------------------------
+
+
+class Color(enum.Enum):
+    """An enum that is written as the string it holds."""
+
+    RED = "red"
+
+
+class IdentityStr(str):
+    """A string that equals only itself, so a dict holds it next to its text."""
+
+    __slots__ = ()
+    __hash__ = object.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+
+class Folded(str):
+    """A string with only a hash of its own, so it lands next to its text."""
+
+    __slots__ = ()
+
+    def __hash__(self) -> int:
+        return hash(self.lower())
+
+
+SOME_UUID = uuid.UUID(int=1)
+NAN = float("nan")
+
+# Dicts with two keys that are written as the same key, and that key.
+REPEATED_KEYS = [
+    pytest.param({Decimal("0.1"): 1, 0.1: 2}, "0.1", id="decimal"),
+    pytest.param({0.1: 1, "x": 0, Decimal("0.1"): 2}, "0.1", id="decimal-last"),
+    pytest.param({PurePosixPath("a"): 1, "a": 2}, "a", id="path"),
+    pytest.param({SOME_UUID: 1, str(SOME_UUID): 2}, str(SOME_UUID), id="uuid"),
+    pytest.param({Color.RED: 1, "red": 2}, "red", id="enum"),
+    pytest.param({b"a": 1, "a": 2}, "a", id="bytes"),
+    pytest.param({IdentityStr("a"): 1, "a": 2}, "a", id="str-subclass"),
+    pytest.param({Folded("A"): 1, "A": 2}, "A", id="str-subclass-hash"),
+    pytest.param({date(2024, 1, 1): 1, "2024-01-01": 2}, "2024-01-01", id="date"),
+    pytest.param({(1, Decimal("0.1")): 1, (1, 0.1): 2}, "[1, 0.1]", id="tuple"),
+    pytest.param({(): 1, frozenset(): 2}, "[]", id="empty-collections"),
+    pytest.param(
+        {yamlrocks.YAMLRocksTag("!!str", 1): 1, "1": 2}, "1", id="standard-tag"
+    ),
+    pytest.param(
+        {
+            yamlrocks.YAMLRocksTag("!a", Decimal("0.1")): 1,
+            yamlrocks.YAMLRocksTag("!a", 0.1): 2,
+        },
+        "!a",
+        id="same-tag",
+    ),
+]
+
+# Dicts whose keys look alike, but are written and read back as different keys.
+DISTINCT_KEYS = [
+    pytest.param({Decimal("0.1"): 1, "0.1": 2}, id="decimal-and-its-text"),
+    pytest.param({Decimal("0.1"): 1, 0.2: 2, "x": 3}, id="other-decimal"),
+    pytest.param({(1,): 1, 1: 2, "[1]": 3}, id="tuple-and-its-item"),
+    pytest.param({PurePosixPath("1"): 1, 1: 2}, id="path-and-number"),
+]
+
+
+def deferred(value: object) -> None:
+    """Leave every value to the normal rendering."""
+
+
+@pytest.mark.parametrize("represent", [None, deferred], ids=["plain", "represent"])
+@pytest.mark.parametrize(
+    "wrap", [lambda obj: obj, lambda obj: {"a": [obj]}], ids=["root", "nested"]
+)
+@pytest.mark.parametrize(("obj", "key"), REPEATED_KEYS)
+def test_dumps_refuses_keys_written_as_the_same_key(obj, key, wrap, represent):
+    """Two keys that are written as one raise, as the second would hide the first."""
+    message = re.escape(f"two keys of a mapping are written as the same key: {key}")
+    with pytest.raises(yamlrocks.YAMLRocksEncodeError, match=message):
+        yamlrocks.dumps(wrap(obj), represent=represent)
+
+
+@pytest.mark.parametrize("represent", [None, deferred], ids=["plain", "represent"])
+@pytest.mark.parametrize("obj", DISTINCT_KEYS)
+def test_dumps_keeps_keys_that_only_look_alike(obj, represent):
+    """Keys that read back as different keys are all written."""
+    loaded = yamlrocks.loads(yamlrocks.dumps(obj, represent=represent))
+    assert list(loaded.values()) == list(obj.values())
+
+
+@pytest.mark.parametrize("represent", [None, deferred], ids=["plain", "represent"])
+@pytest.mark.parametrize(
+    "obj",
+    [
+        {NAN: 1, float("nan"): 2},
+        {NAN: 1, Decimal("NaN"): 2, Decimal("0.5"): 3},
+        {(NAN,): 1, (float("nan"),): 2},
+    ],
+    ids=["floats", "decimal", "in-tuples"],
+)
+def test_dumps_keeps_several_nan_keys(obj, represent):
+    """Python keeps every NaN key apart, so a repeated one hides nothing."""
+    loaded = yamlrocks.loads(yamlrocks.dumps(obj, represent=represent))
+    assert list(loaded.values()) == list(obj.values())
+
+
+@pytest.mark.parametrize("represent", [None, deferred], ids=["plain", "represent"])
+def test_dumps_1_1_keeps_a_date_key_next_to_its_text(represent):
+    """Under YAML 1.1 a date is written plain and its text quoted, so both stay."""
+    obj = {date(2024, 1, 1): 1, "2024-01-01": 2}
+    out = yamlrocks.dumps(obj, option=yamlrocks.OPT_YAML_1_1, represent=represent)
+    assert out == b'2024-01-01: 1\n"2024-01-01": 2\n'
+    assert (
+        yamlrocks.loads(out, option=yamlrocks.OPT_YAML_1_1 | yamlrocks.OPT_TIMESTAMPS)
+        == obj
+    )
+
+
+@pytest.mark.parametrize("represent", [None, deferred], ids=["plain", "represent"])
+def test_dumps_keeps_a_tagged_key_next_to_its_value(represent):
+    """A custom tag is part of the key, so a load that kept the tags dumps again."""
+    source = b"!a x: 1\n!b x: 2\nx: 3\n"
+    obj = yamlrocks.loads(source, option=yamlrocks.OPT_PASSTHROUGH_TAG)
+    loaded = yamlrocks.loads(
+        yamlrocks.dumps(obj, represent=represent), option=yamlrocks.OPT_PASSTHROUGH_TAG
+    )
+    assert list(loaded.values()) == [1, 2, 3]
+
+
+def test_dumps_refuses_keys_a_default_callback_makes_the_same():
+    """What `default` returns for a key counts as that key."""
+
+    class Name:
+        """A type only `default` can write."""
+
+    with pytest.raises(yamlrocks.YAMLRocksEncodeError, match=r"same key: a$"):
+        yamlrocks.dumps({Name(): 1, "a": 2}, default=lambda _: "a")

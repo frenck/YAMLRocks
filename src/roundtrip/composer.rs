@@ -448,51 +448,86 @@ pub fn check_duplicate_keys(
     let mut signer = KeySigner::new(schema, resolve_timestamps, handled);
     for node in nodes {
         signer.start_document(node);
-        check_node_duplicate_keys(node, &mut signer)?;
+        if let Some(key) = first_repeated_key(node, &mut signer, NanKeys::Repeat)? {
+            return Err(ScanError::new(
+                format!("duplicate mapping key: {}", signer.key_text(key)),
+                key.span,
+            ));
+        }
     }
     Ok(())
 }
 
-fn check_node_duplicate_keys<'tree>(
+/// The text of the first key in the tree `dumps` is about to write that is
+/// written as an earlier key of its mapping, read back the way `reading` says.
+///
+/// Every custom tag is part of the key, so `!a 1` and `1` are two. A NaN is
+/// never a repeat: Python keeps each apart, so none hides another.
+pub(crate) fn repeated_written_key(
+    root: &YamlNode,
+    reading: Reading,
+) -> Result<Option<String>, OutOfMemory> {
+    let mut signer = KeySigner::new(reading.schema, reading.resolve_timestamps, HandledTags::All);
+    signer.start_document(root);
+    let key = first_repeated_key(root, &mut signer, NanKeys::Distinct)?;
+    Ok(key.map(|key| signer.key_text(key)))
+}
+
+/// Whether a second NaN key repeats the first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NanKeys {
+    Repeat,
+    Distinct,
+}
+
+/// The first key under `node` that repeats an earlier key of its mapping.
+fn first_repeated_key<'tree>(
     node: &'tree YamlNode,
     signer: &mut KeySigner<'tree>,
-) -> Result<(), ScanError> {
+    nan_keys: NanKeys,
+) -> Result<Option<&'tree YamlNode>, OutOfMemory> {
     // Grow the native stack on demand: this recurses once per nesting level over
     // attacker-controlled AST depth (bounded by the parser's MAX_DEPTH), so a
     // small thread stack could otherwise overflow. See [`crate::stack`].
-    crate::stack::guard(|| check_node_duplicate_keys_inner(node, signer))
+    crate::stack::guard(|| first_repeated_key_inner(node, signer, nan_keys))
 }
 
-fn check_node_duplicate_keys_inner<'tree>(
+fn first_repeated_key_inner<'tree>(
     node: &'tree YamlNode,
     signer: &mut KeySigner<'tree>,
-) -> Result<(), ScanError> {
+    nan_keys: NanKeys,
+) -> Result<Option<&'tree YamlNode>, OutOfMemory> {
     match &node.kind {
         YamlNodeKind::Mapping(pairs) => {
             // A `HashSet` of key signatures gives O(1) membership; a linear scan
             // made a large mapping quadratic. `<<` is exempt and never recorded.
             let mut seen = SeenKeys::default();
-            seen.try_reserve(pairs.len()).map_err(OutOfMemory::from)?;
+            seen.try_reserve(pairs.len())?;
             for (key, val) in pairs {
                 let signature = signer.signature(key)?;
-                if !signer.is_merge_directive(key) && !seen.insert(signature) {
-                    return Err(ScanError::new(
-                        format!("duplicate mapping key: {}", signer.key_text(key)),
-                        key.span,
-                    ));
+                if !signer.is_merge_directive(key)
+                    && !seen.insert(signature)
+                    && (nan_keys == NanKeys::Repeat || !signer.key_traits(key).nan)
+                {
+                    return Ok(Some(key));
                 }
-                check_node_duplicate_keys(key, signer)?;
-                check_node_duplicate_keys(val, signer)?;
+                for node in [key, val] {
+                    if let Some(repeat) = first_repeated_key(node, signer, nan_keys)? {
+                        return Ok(Some(repeat));
+                    }
+                }
             }
-            Ok(())
+            Ok(None)
         }
         YamlNodeKind::Sequence(items) => {
             for item in items {
-                check_node_duplicate_keys(item, signer)?;
+                if let Some(repeat) = first_repeated_key(item, signer, nan_keys)? {
+                    return Ok(Some(repeat));
+                }
             }
-            Ok(())
+            Ok(None)
         }
-        _ => Ok(()),
+        _ => Ok(None),
     }
 }
 
@@ -522,7 +557,7 @@ fn collect_node_duplicate_keys<'tree>(
     signer: &mut KeySigner<'tree>,
     out: &mut Vec<LoadWarning>,
 ) -> Result<(), OutOfMemory> {
-    // Grow the native stack on demand (see `check_node_duplicate_keys`); this
+    // Grow the native stack on demand (see `first_repeated_key`); this
     // recurses over attacker-controlled AST depth.
     crate::stack::guard(|| collect_node_duplicate_keys_inner(node, signer, out))
 }
@@ -661,6 +696,9 @@ pub(crate) struct KeySigner<'tree> {
     /// alias led to, by its address and how it compares: a mapping inside a
     /// key under a handled tag checks its own keys the way its `dict` does.
     signed: HashMap<(*const YamlNode, KeyEquality), KeySignature>,
+    /// The alias targets being signed right now, to end at one that holds
+    /// itself.
+    signing: HashSet<(*const YamlNode, KeyEquality)>,
     /// The traits of every node asked about so far (see
     /// [`KeySigner::key_traits`]).
     traits: HashMap<*const YamlNode, KeyTraits, ahash::RandomState>,
@@ -691,6 +729,7 @@ impl<'tree> KeySigner<'tree> {
             signatures: KeySignatures::default(),
             equality: KeyEquality::Python,
             signed: HashMap::new(),
+            signing: HashSet::new(),
             traits: HashMap::default(),
             document: None,
             anchors: None,
@@ -755,6 +794,21 @@ impl<'tree> KeySigner<'tree> {
             return Ok(signature);
         }
 
+        let signature = self.sign(node)?;
+
+        // The rest are cheap to sign again, and most keys are scalars, so only
+        // collections are remembered.
+        if matches!(
+            node.kind,
+            YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_)
+        ) {
+            fallible::insert(&mut self.signed, memo, signature)?;
+        }
+        Ok(signature)
+    }
+
+    /// Work out the signature of `node`, whether it is remembered or not.
+    fn sign(&mut self, node: &'tree YamlNode) -> Result<KeySignature, OutOfMemory> {
         // A custom tag nothing handles is dropped from the value, so it is not
         // part of the key: `!t a` repeats `a`. A handled one is, since the
         // handler decides what the key becomes: `!a 5` and `!b 5` are two
@@ -770,14 +824,6 @@ impl<'tree> KeySigner<'tree> {
             None => self.untagged_signature(node)?,
         };
 
-        // The rest are cheap to sign again, and most keys are scalars, so only
-        // collections are remembered.
-        if matches!(
-            node.kind,
-            YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_)
-        ) {
-            fallible::insert(&mut self.signed, memo, signature)?;
-        }
         Ok(signature)
     }
 
@@ -839,7 +885,16 @@ impl<'tree> KeySigner<'tree> {
             return Ok(signature);
         }
 
-        let signature = self.signature(target)?;
+        // An object `dumps` writes can hold itself (`&a [*a]`), which no parsed
+        // document can. The walk ends at the alias inside it.
+        self.signing.try_reserve(1)?;
+        if !self.signing.insert(memo) {
+            return self.signatures.collection(Collection::Alias(String::new()));
+        }
+
+        let signature = self.sign(target);
+        self.signing.remove(&memo);
+        let signature = signature?;
         fallible::insert(&mut self.signed, memo, signature)?;
         Ok(signature)
     }
@@ -861,6 +916,9 @@ impl<'tree> KeySigner<'tree> {
         if let Some(&traits) = self.traits.get(&address) {
             return traits;
         }
+
+        // For a node that holds itself (see [`KeySigner::target_signature`]).
+        self.traits.insert(address, KeyTraits::default());
 
         // A key can be as deep as the document. See [`crate::stack`].
         let mut traits = crate::stack::guard(|| match &node.kind {

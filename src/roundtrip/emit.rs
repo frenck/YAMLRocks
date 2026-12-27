@@ -3473,9 +3473,14 @@ pub fn collect_include_renderings(
 /// Like [`collect_include_changes`], but only emits include files whose own
 /// content was modified (ignoring changes that belong to deeper includes).
 /// Used by `YAMLRocksDocument.save` to write back just the changed files.
+///
+/// A file that is not modified is given as it was loaded when `has_a_say`
+/// wants it: one whose edit an earlier save wrote, and that was set back
+/// since.
 pub fn collect_changed_include_changes(
     nodes: &[YamlNode],
     file_sources: &[Option<String>],
+    has_a_say: impl Fn(u32) -> bool,
 ) -> Result<Vec<RenderedFile>, UnstorableEdit> {
     let mut out = Vec::new();
     for node in nodes {
@@ -3483,15 +3488,38 @@ pub fn collect_changed_include_changes(
             let Boundary::File(file, file_id) = boundary else {
                 return;
             };
+            let source = file_sources
+                .get(file_id as usize)
+                .and_then(Option::as_deref);
             if file.modified() {
-                let source = file_sources
-                    .get(file_id as usize)
-                    .and_then(Option::as_deref);
                 out.push((file_id, file.emit(source)));
+            } else if let Some(source) = source.filter(|_| has_a_say(file_id)) {
+                let loaded = fallible::copy_bytes(source.as_bytes())
+                    .and_then(WrittenFile::from_tree)
+                    .map(WrittenFile::left_as_loaded);
+                out.push((file_id, loaded));
             }
         })?;
     }
     Ok(out)
+}
+
+/// The `file_id` of every included file in `nodes` whose own content was
+/// modified.
+///
+/// Fails as [`collect_include_changes`] does.
+pub fn edited_include_files(nodes: &[YamlNode]) -> Result<Vec<u32>, UnstorableEdit> {
+    let mut edited = Vec::new();
+    for node in nodes {
+        walk_boundaries(node, &mut |boundary| {
+            if let Boundary::File(file, file_id) = boundary {
+                if file.modified() {
+                    edited.push(file_id);
+                }
+            }
+        })?;
+    }
+    Ok(edited)
 }
 
 /// Every use of a secret in `nodes`, in document order. See [`SecretUse`].

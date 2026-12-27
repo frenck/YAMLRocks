@@ -18,9 +18,9 @@ use crate::roundtrip::ast::{NodeStyle, SecretOrigin, SecretsText, YamlNode, Yaml
 use crate::roundtrip::composer::compose_with_file_id;
 use crate::roundtrip::document::edited_below;
 use crate::roundtrip::emit::{
-    collect_secret_uses, emit_changed_documents_in_place, emit_changed_documents_with,
-    emit_roundtrip_all_with, in_line_break_of, with_ending_of, without_added_line_break,
-    RenderedFile, SecretUse, WrittenFile,
+    collect_secret_uses, edited_include_files, emit_changed_documents_in_place,
+    emit_changed_documents_with, emit_roundtrip_all_with, in_line_break_of, with_ending_of,
+    without_added_line_break, RenderedFile, SecretUse, WrittenFile,
 };
 use crate::roundtrip::splice::{
     first_line_break, has_marker_line, line_start_of, lines_with_offsets, replace_in_source,
@@ -43,6 +43,10 @@ struct EditedSecrets {
     /// The uses each of those values was taken from, by
     /// [`SecretUse::place`].
     edited_at: BTreeMap<usize, Vec<(u32, usize)>>,
+    /// Whether an `!include` of this file was edited as well, now or when
+    /// an earlier save wrote it. That include has a say in what the file
+    /// holds from then on, also once its edit is set back.
+    included: bool,
 }
 
 /// The secrets edits to `nodes` changed, on top of the ones in `saved`, which
@@ -117,6 +121,7 @@ pub fn secret_edits(
                 file: Arc::clone(file),
                 values: BTreeMap::new(),
                 edited_at: BTreeMap::new(),
+                included: false,
             });
         edited
             .edited_at
@@ -138,6 +143,14 @@ pub fn secret_edits(
         }
         edited.values.insert(*entry, value);
     }
+
+    let included = edited_include_files(nodes).map_err(|edit| unstorable_edit(&edit))?;
+    for edited in edits.0.values_mut() {
+        let path = path_of(&edited.file, file_map);
+        let is_this_file =
+            |file_id: &u32| file_map.get(*file_id as usize).is_some_and(|at| at == path);
+        edited.included |= included.iter().any(is_this_file);
+    }
     Ok(edits)
 }
 
@@ -147,6 +160,14 @@ impl SecretEdits {
         self.0
             .values()
             .any(|edited| path_of(&edited.file, file_map) == path)
+    }
+
+    /// Whether an `!include` of the `secrets.yaml` at `path` has a say in
+    /// what it holds: one that is edited, or was when a save wrote the file.
+    pub fn heard_an_include(&self, path: &Path, file_map: &[PathBuf]) -> bool {
+        self.0
+            .values()
+            .any(|edited| edited.included && path_of(&edited.file, file_map) == path)
     }
 
     /// Take over what `written` holds for the `secrets.yaml` at `path`, which

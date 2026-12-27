@@ -1548,8 +1548,10 @@ fn yield_to_secret_edits(
             return true;
         }
         // An edit that was set back gives the text of the load too, and
-        // still says what the file has to hold.
+        // still says what the file has to hold. So does one a save wrote
+        // that leaves no trace once it is set back, like a comment.
         written.as_ref().map_or(true, |written| written.edited)
+            || path.is_some_and(|path| secrets.heard_an_include(path, file_map))
     });
 }
 
@@ -1671,8 +1673,11 @@ pub fn compute_changed_include_changes(
     let mut position: HashMap<&Path, usize> = HashMap::new();
 
     let mut collected =
-        crate::roundtrip::emit::collect_changed_include_changes(nodes, file_sources)
-            .map_err(|edit| unstorable_edit(&edit))?;
+        crate::roundtrip::emit::collect_changed_include_changes(nodes, file_sources, |file_id| {
+            let path = file_map.get(file_id as usize);
+            path.is_some_and(|path| secrets.heard_an_include(path, file_map))
+        })
+        .map_err(|edit| unstorable_edit(&edit))?;
     yield_to_secret_edits(&mut collected, file_map, secrets);
     collected.extend(secrets.written(file_map)?);
     for (file_id, written) in collected {

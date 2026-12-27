@@ -920,3 +920,18 @@ def test_an_include_edit_set_back_is_held_against_the_secret(load, secrets_file)
     with pytest.raises(yamlrocks.YAMLRocksIncludeError):
         doc.save()
     assert secrets_file.read_text() == saved
+
+
+def test_an_include_comment_set_back_is_held_against_the_secret(load, secrets_file):
+    """An include a save wrote from has its say, also with no edit left on it."""
+    doc = load(BLOCK, b"all: !include secrets.yaml\nkey: !secret login\n")
+    doc.node["all"]["login"]["port"].comment = "note"
+    doc.node["key"]["port"].comment = "note"
+    doc.save()
+    saved = secrets_file.read_text()
+    assert "# note" in saved
+
+    doc.node["all"]["login"]["port"].comment = None
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError):
+        doc.save()
+    assert secrets_file.read_text() == saved

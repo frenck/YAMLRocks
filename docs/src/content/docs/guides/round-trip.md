@@ -434,6 +434,14 @@ spacing in all of it.
   entry. Saving raises
   `YAMLRocksIncludeError`. So does an edit that breaks an alias somewhere else
   in `secrets.yaml`. Nothing is written then.
+- An anchor inside the secret that an alias further down in `secrets.yaml`
+  uses has to stay on its node. Editing inside that node is fine. Replacing
+  the node, or moving the anchor to another one, raises
+  `YAMLRocksIncludeError`.
+- An alias you add inside a secret has to name an anchor inside that same
+  secret, above it. One that names an anchor elsewhere raises
+  `YAMLRocksIncludeError`: the file and the document order the secrets in
+  their own way, so it could mean something else in the file.
 - When another program changed or removed `secrets.yaml` since the load, saving
   raises `YAMLRocksIncludeError` and writes no file at all. Load the document
   again and repeat the edit. The file is not locked: a program that writes it

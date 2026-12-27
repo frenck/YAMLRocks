@@ -8,7 +8,6 @@
 
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::collections::HashMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -359,6 +358,16 @@ fn replace_secret(
     let Some((_, slot)) = entry_of(roots, entry) else {
         return Ok(());
     };
+    if let Some(alias) = first_alias_of_an_anchor_outside(value) {
+        return Err(refusal(
+            path,
+            format!(
+                "the alias '*{alias}' inside the secret '{name}' in '{}' refers to an anchor \
+                 outside that secret; write-back cannot store it",
+                path.display()
+            ),
+        ));
+    }
     *slot = value.clone();
     let replacing = edited_below(slot);
     let rebound = |alias: &str, line: u32| {
@@ -379,14 +388,11 @@ fn replace_secret(
 
     // The check above takes every anchor inside the secret for the same one
     // before and after. An alias further down means the last of its name, so
-    // that has to be the same node as before.
+    // that has to be on the same node of the file as before. A node an edit
+    // made is never taken for one: nothing tells which it came in place of.
     let moved: Vec<_> = last_definitions(roots_entry(roots, entry))
         .into_iter()
-        .filter(|(anchor, node)| {
-            defined
-                .get(anchor)
-                .is_some_and(|before| !node.is_the_same_as(before))
-        })
+        .filter(|(anchor, offset)| *offset == 0 || defined.get(anchor) != Some(offset))
         .map(|(anchor, _)| anchor)
         .collect();
     match first_alias_outside(&roots[0], entry, &moved) {
@@ -403,100 +409,63 @@ fn roots_entry(roots: &[YamlNode], entry: usize) -> &YamlNode {
     }
 }
 
-/// Which node an anchor inside a secret is on.
-#[derive(Clone, Copy)]
-struct AnchoredNode {
-    /// Where the node starts in the file, or `0` for one an edit made.
-    offset: usize,
-    /// A hash of the keys and items that lead to the node. A file can hold
-    /// an anchor on every node, so the way to each is not kept.
-    place: u64,
-}
-
-impl AnchoredNode {
-    /// Whether this node, after an edit, is `before`, a node of the file. A
-    /// node the file had is known by where it starts, wherever the edit left
-    /// it. One the edit made is the same when it sits where `before` did.
-    fn is_the_same_as(&self, before: &Self) -> bool {
-        if self.offset == 0 {
-            self.place == before.place
-        } else {
-            self.offset == before.offset
-        }
-    }
-}
-
-/// The node the last definition of each anchor name inside `value` is on.
-/// The anchor on `value` itself stays on its position, so it is left out.
-fn last_definitions(value: &YamlNode) -> BTreeMap<String, AnchoredNode> {
-    /// How a child is told from the others in its collection.
-    type Step<'a> = (&'static str, Option<&'a str>, usize);
-
-    fn collect(node: &YamlNode, place: u64, found: &mut BTreeMap<String, AnchoredNode>) {
+/// Where the node that the last definition of each anchor name inside
+/// `value` is on starts in the file, or `0` for a node an edit made. The
+/// anchor on `value` itself stays on its position, so it is left out.
+fn last_definitions(value: &YamlNode) -> BTreeMap<String, usize> {
+    fn collect(node: &YamlNode, found: &mut BTreeMap<String, usize>) {
         // Grow the native stack on demand. See [`crate::stack`].
         crate::stack::guard(|| {
-            let below = |step: (&str, Step)| {
-                let mut hasher = DefaultHasher::new();
-                (place, step).hash(&mut hasher);
-                hasher.finish()
-            };
-
-            // `own` tells the child from the others, `inner` leads on to what
-            // is inside it. They differ for the item of a list only.
-            let mut visit = |own: (&str, Step), inner: (&str, Step), child: &YamlNode| {
-                // An anchor names its node once the node is complete, so the
-                // one on a collection comes after those inside it.
-                collect(child, below(inner), found);
+            // An anchor names its node once the node is complete, so the one
+            // on a collection comes after those inside it.
+            let mut visit = |child: &YamlNode| {
+                collect(child, found);
                 if let Some(anchor) = child.anchor() {
-                    let offset = child.span.offset;
-                    let place = below(own);
-                    found.insert(anchor.to_owned(), AnchoredNode { offset, place });
+                    found.insert(anchor.to_owned(), child.span.offset);
                 }
             };
             match &node.kind {
                 YamlNodeKind::Mapping(pairs) => {
-                    for (index, (key, value)) in pairs.iter().enumerate() {
-                        // A key of the file is known by where it starts, so
-                        // that removing another key does not move this one
-                        // and `1` is not `"1"`. A new key has its text, or
-                        // its position when it is no scalar.
-                        let step = match (&key.kind, key.span.offset) {
-                            (_, offset) if offset != 0 => ("at", None, offset),
-                            (YamlNodeKind::Scalar(text, _), _) => ("named", Some(text.as_str()), 0),
-                            _ => ("numbered", None, index),
-                        };
-                        visit(("key", step), ("key", step), key);
-                        visit(("value", step), ("value", step), value);
+                    for (key, value) in pairs {
+                        visit(key);
+                        visit(value);
                     }
                 }
-                YamlNodeKind::Sequence(items) => {
-                    for (index, item) in items.iter().enumerate() {
-                        // An index says little once items come and go. An
-                        // item of the file is known by where it starts. A
-                        // new one took the place of the item of the file
-                        // that came behind the same neighbour, when that
-                        // neighbour is of the file itself.
-                        let before = index.checked_sub(1).map(|index| items[index].span.offset);
-                        let own = match before {
-                            None => ("first", None, 0),
-                            Some(0) => ("numbered", None, index),
-                            Some(offset) => ("behind", None, offset),
-                        };
-                        let inner = match item.span.offset {
-                            0 => ("numbered", None, index),
-                            offset => ("at", None, offset),
-                        };
-                        visit(("item", own), ("item", inner), item);
-                    }
-                }
+                YamlNodeKind::Sequence(items) => items.iter().for_each(visit),
                 _ => {}
             }
         });
     }
 
     let mut found = BTreeMap::new();
-    collect(value, 0, &mut found);
+    collect(value, &mut found);
     found
+}
+
+/// The name of the first alias inside `value` that does not mean an anchor
+/// written inside it. The file reads such an alias as the last anchor of
+/// that name above it, and the document as the last one in its own order.
+/// The two put the secrets in a different order, so they can disagree.
+fn first_alias_of_an_anchor_outside(value: &YamlNode) -> Option<&str> {
+    fn find<'a>(node: &'a YamlNode, defined: &mut Vec<&'a str>) -> Option<&'a str> {
+        // Grow the native stack on demand. See [`crate::stack`].
+        crate::stack::guard(|| {
+            let outside = match &node.kind {
+                YamlNodeKind::Alias(name) => {
+                    (!defined.contains(&name.as_str())).then_some(name.as_str())
+                }
+                YamlNodeKind::Mapping(pairs) => pairs
+                    .iter()
+                    .find_map(|(key, value)| find(key, defined).or_else(|| find(value, defined))),
+                YamlNodeKind::Sequence(items) => items.iter().find_map(|item| find(item, defined)),
+                _ => None,
+            };
+            defined.extend(node.anchor());
+            outside
+        })
+    }
+
+    find(value, &mut Vec::new())
 }
 
 /// The name and line of the first alias of one of `anchors` in the file read

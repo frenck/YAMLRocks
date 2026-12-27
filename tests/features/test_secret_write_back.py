@@ -552,13 +552,13 @@ def test_removing_an_anchor_in_use_is_refused(load, secrets_file):
     assert_refused(doc, secrets_file, r"alias '\*user' on line 2")
 
 
-def test_a_file_that_would_not_load_is_refused(load, secrets_file):
-    """An alias to an anchor that comes later in the file is not written."""
+def test_an_alias_of_an_anchor_further_down_is_refused(load, secrets_file):
+    """An alias to an anchor in another secret is not written."""
     doc = load(
         "first: {n: 1}\nsecond: {n: &x 1}\n", b"b: !secret second\na: !secret first\n"
     )
     doc.node["a"]["n"].make_alias("x")
-    assert_refused(doc, secrets_file, "would no longer load .* unknown alias")
+    assert_refused(doc, secrets_file, r"alias '\*x' .* outside that secret")
 
 
 def test_an_env_var_has_no_content_to_edit(load, secrets_file, monkeypatch):
@@ -844,9 +844,54 @@ def test_an_anchor_left_on_an_item_that_moved_is_refused(load, secrets_file):
     assert secrets_file.read_text() == secrets
 
 
-def test_an_anchored_item_given_a_new_value_keeps_its_alias(load, secrets_file):
-    """A new value behind the same neighbour is the item the alias meant."""
-    doc = load("login: [&x 1, &x 2]\nother: *x\n", b"key: !secret login\n")
+def test_a_new_value_on_an_anchor_an_alias_below_means_is_refused(load, secrets_file):
+    """A node an edit made is never taken for the one the alias meant."""
+    secrets = "login: [&x 1, &x 2]\nother: *x\n"
+    doc = load(secrets, b"key: !secret login\n")
     doc["key"][1] = 3
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match=r"alias '\*x'"):
+        doc.save()
+    assert secrets_file.read_text() == secrets
+
+
+def test_an_anchor_set_on_a_new_item_is_refused(load, secrets_file):
+    """Also when it sits where the anchored item was."""
+    secrets = "login: [0, &x 1, 2]\nother: *x\n"
+    doc = load(secrets, b"key: !secret login\n")
+    del doc["key"][1]
+    doc["key"][1] = 3
+    doc.node["key"][1].anchor = "x"
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match=r"alias '\*x'"):
+        doc.save()
+    assert secrets_file.read_text() == secrets
+
+
+def test_an_alias_of_an_anchor_in_another_secret_is_refused(load, secrets_file):
+    """The file and the document order the secrets their own way."""
+    secrets = "first: {n: &x 1}\nsecond: {n: &x 2}\nthird: {n: 0}\n"
+    doc = load(secrets, b"a: !secret second\nb: !secret first\nc: !secret third\n")
+    doc.node["c"]["n"].make_alias("x")
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match="outside that secret"):
+        doc.save()
+    assert secrets_file.read_text() == secrets
+
+
+def test_an_alias_of_an_anchor_in_the_same_secret_is_written(load, secrets_file):
+    """Both read it as the anchor written above it in that secret."""
+    doc = load("login: {a: &x 1, b: 0}\n", b"key: !secret login\n")
+    doc.node["key"]["b"].make_alias("x")
     doc.save()
-    assert secrets_file.read_text() == "login: [&x 1, &x 3]\nother: *x\n"
+    assert secrets_file.read_text() == "login: {a: &x 1, b: *x}\n"
+
+
+def test_a_secret_in_a_merged_directory_keeps_its_yaml_version(load, secrets_file):
+    """A tag is checked under the directives of the secrets file it is in."""
+    members = secrets_file.parent / "members"
+    members.mkdir()
+    (members / "a.yaml").write_bytes(b"!secret items\n")
+    secrets = "%YAML 1.1\n---\nitems: [!!str yes]\n"
+    doc = load(secrets, b"key: !include_dir_merge_list members\n")
+    with pytest.raises(ValueError, match="reads as another value"):
+        doc.node["key"][0].tag = None
+    assert doc.save() == []
+    assert secrets_file.read_text() == secrets

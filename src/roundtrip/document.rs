@@ -3777,8 +3777,7 @@ fn member_context(mut document: &MemberDocument, mut within: usize) -> (&[String
 
         let content = source.content_source();
         let Some(directory) = content.directory() else {
-            let stream = content.file_stream();
-            return (stream.map_or(&[], |stream| &stream.directives), in_flow);
+            return (content.file_directives(), in_flow);
         };
         let Some((nested, position)) = directory.document_holding(within) else {
             return (&[], in_flow);

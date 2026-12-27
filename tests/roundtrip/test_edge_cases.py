@@ -1348,6 +1348,7 @@ def test_an_edit_and_the_blanks_in_a_flow_collection(
         pytest.param("{? a, ? b: 1}\n", id="explicit-key"),
         pytest.param("[? a, b]\n", id="explicit-key-in-a-list"),
         pytest.param("{a} # n\n", id="in-front-of-a-comment"),
+        pytest.param("{" + "n" * 1100 + "}\n", id="longer-than-an-implicit-key"),
     ],
 )
 def test_a_rebuild_keeps_a_flow_key_without_its_colon(src: str) -> None:
@@ -1427,6 +1428,17 @@ def test_an_edit_and_a_flow_key_without_its_colon(
     output = reemit.emit_both_ways(doc)
     assert output == expected.encode()
     assert yamlrocks.loads(output, option=RT).to_dict() == doc.to_dict()
+
+
+def test_a_replaced_key_of_a_pair_without_braces_stays_a_pair() -> None:
+    """Without its `?` and without a `:`, the key would read back as an item."""
+    doc = yamlrocks.loads(b"[? &k a, b]\n", option=RT)
+
+    doc.anchors["k"][0].value = "c"
+
+    output = reemit.emit_from_tree(doc)
+    assert output == b"[&k c: , b]\n"
+    assert yamlrocks.loads(output) == [{"c": None}, "b"]
 
 
 def test_a_key_set_to_what_needs_its_colon_gets_one() -> None:

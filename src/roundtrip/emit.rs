@@ -2464,7 +2464,7 @@ impl RoundTripEmitter {
                 self.emit_flow_separator(node, Entries::Items(items), i, &mut for_added, indent);
             }
             match bare_pair(item) {
-                Some((key, value)) => self.emit_flow_pair(key, value, indent),
+                Some((key, value)) => self.emit_flow_pair(key, value, Braces::LeftOut, indent),
                 None => self.emit_flow_node(item, indent),
             }
         }
@@ -2500,7 +2500,7 @@ impl RoundTripEmitter {
             if i > 0 {
                 self.emit_flow_separator(node, Entries::Pairs(pairs), i, &mut for_added, indent);
             }
-            self.emit_flow_pair(key, val, indent);
+            self.emit_flow_pair(key, val, Braces::Written, indent);
         }
         self.flow_depth -= 1;
         if !pairs.is_empty() {
@@ -2511,8 +2511,8 @@ impl RoundTripEmitter {
 
     /// Write `key: value` in a flow collection, with the blanks its source had
     /// around the `:`.
-    fn emit_flow_pair(&mut self, key: &YamlNode, value: &YamlNode, indent: usize) {
-        if goes_without_colon(key, value) {
+    fn emit_flow_pair(&mut self, key: &YamlNode, value: &YamlNode, braces: Braces, indent: usize) {
+        if goes_without_colon(key, value, braces) {
             self.emit_flow_key(key, None, indent);
             return;
         }
@@ -2592,7 +2592,8 @@ impl RoundTripEmitter {
                 }
             }
         }
-        if !explicit && self.key_too_long(key_start) {
+        // Only a key with a `:` behind it has a length limit.
+        if !explicit && before_colon.is_some() && self.key_too_long(key_start) {
             self.buf.insert(key_start, b"? ");
         }
     }
@@ -2615,7 +2616,13 @@ impl RoundTripEmitter {
             let ends_bare = index + 1 == items.len() && !holds_closing_comment(foot);
             self.emit_head(written_comments(item), child_indent);
             if let Some((key, value)) = bare_pair(item) {
-                self.emit_commented_flow_entry(key, value, ends_bare, child_indent);
+                self.emit_commented_flow_entry(
+                    key,
+                    value,
+                    Braces::LeftOut,
+                    ends_bare,
+                    child_indent,
+                );
                 continue;
             }
 
@@ -2647,7 +2654,7 @@ impl RoundTripEmitter {
         let child_indent = indent + self.step();
         for (index, (key, value)) in pairs.iter().enumerate() {
             let ends_bare = index + 1 == pairs.len() && !holds_closing_comment(foot);
-            self.emit_commented_flow_entry(key, value, ends_bare, child_indent);
+            self.emit_commented_flow_entry(key, value, Braces::Written, ends_bare, child_indent);
         }
         self.emit_closing_comments(foot, child_indent);
         self.flow_depth -= 1;
@@ -2703,6 +2710,7 @@ impl RoundTripEmitter {
         &mut self,
         key: &YamlNode,
         value: &YamlNode,
+        braces: Braces,
         ends_bare: bool,
         indent: usize,
     ) {
@@ -2710,7 +2718,7 @@ impl RoundTripEmitter {
         self.emit_comments_above_key(key, key.comments().inline_written(), indent);
         self.emit_head(written_comments(value), indent);
         self.write_indent(indent);
-        if goes_without_colon(key, value) {
+        if goes_without_colon(key, value, braces) {
             self.emit_flow_key(key, None, indent);
         } else {
             self.emit_flow_key(key, Some(""), indent);
@@ -4266,13 +4274,25 @@ fn can_touch_colon(key: &YamlNode, value: &YamlNode) -> bool {
     value.source().is_none() && (opens_with_bracket || is_loaded_empty(value))
 }
 
+/// Whether a flow mapping entry stands between braces of its own, or is a
+/// pair without them in a flow sequence (`[a: 1]`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Braces {
+    Written,
+    LeftOut,
+}
+
 /// Whether the flow mapping entry of `key` and `value` is written as its key
 /// alone, as its source had it (`{a, b}`). The value has to be the one left
 /// out there still, and the key one that reads as itself without a `:`.
-fn goes_without_colon(key: &YamlNode, value: &YamlNode) -> bool {
+///
+/// A pair without braces (`[? a]`) is a pair by its `?` alone then, so its
+/// key has to be one that still gets it: a key that was replaced is a new
+/// node, which would read back as a plain item (`[a]`).
+fn goes_without_colon(key: &YamlNode, value: &YamlNode, braces: Braces) -> bool {
     let value_left_out =
         value.colon_left_out() && value.source().is_none() && is_loaded_empty(value);
-    if !value_left_out {
+    if !value_left_out || (braces == Braces::LeftOut && !key.explicit_key) {
         return false;
     }
 

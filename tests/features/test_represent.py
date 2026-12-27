@@ -1484,6 +1484,26 @@ def test_a_described_key_cannot_repeat_another():
         yamlrocks.dumps({"a": 1, "b": 2}, represent=represent)
 
 
+@pytest.mark.parametrize(
+    "tag", ["!!str", "tag:yaml.org,2002:str", "!<tag:yaml.org,2002:str>"]
+)
+@pytest.mark.parametrize("style", ["auto", "plain", "double"])
+def test_a_described_key_with_a_standard_tag_is_the_key_it_reads_as(tag, style):
+    """Every spelling of a standard tag on a descriptor counts as that tag."""
+
+    def represent(value):
+        return (
+            yamlrocks.YAMLRocksScalar("1", tag=tag, style=style)
+            if value == "a"
+            else None
+        )
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksEncodeError, match=r"written as the same key: 1$"
+    ):
+        yamlrocks.dumps({"a": 1, "1": 2}, represent=represent)
+
+
 def test_the_pairs_of_a_descriptor_cannot_repeat_a_key():
     """Pairs from a callback can repeat a key, which raises as well."""
 

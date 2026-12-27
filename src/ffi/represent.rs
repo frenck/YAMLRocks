@@ -1364,7 +1364,7 @@ fn synthetic(kind: YamlNodeKind, style: NodeStyle, tag: Option<String>) -> YamlN
     let mut node = YamlNode::new(kind, Span::default());
     node.synthetic = true;
     node.style = style;
-    node.set_tag(tag.map(NodeTag::from));
+    node.set_tag(tag.map(written_tag));
     node
 }
 

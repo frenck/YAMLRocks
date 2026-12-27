@@ -1355,3 +1355,237 @@ def test_includes_keep_the_blanks_in_a_flow_collection(tmp_path: pathlib.Path) -
 
     assert reemit.emit_from_tree(doc) == source
     assert list(reemit.emit_includes_from_tree(doc).values()) == [child]
+
+
+# -- The space behind the `#` of a comment -----------------------------------
+
+
+@pytest.mark.parametrize("line_break", LINE_BREAKS)
+@pytest.mark.parametrize(
+    "src",
+    [
+        # What can stand right behind the `#`.
+        pytest.param("#note\na: 1\n", id="text"),
+        pytest.param("###\na: 1\n", id="signs"),
+        pytest.param("#\ta\na: 1 #\tb\n", id="tab"),
+        pytest.param("#!shebang\na: 1\n", id="shebang"),
+        pytest.param("#a  \na: 1 #b\t\n#c \n", id="blanks-at-the-end"),
+        pytest.param("# a\n#b\n#   c\n#\n# \n##\na: 1\n", id="mixed-lines"),
+        pytest.param("a: 1 #n # m\nb: 2 # n #m\n", id="more-signs-in-the-text"),
+        # Where the comment is.
+        pytest.param("a: 1\n\n#x\n\n#y\nb: 2\n", id="above-a-key"),
+        pytest.param("#x\n- 1\n# y\n#z\n- 2\n", id="above-an-item"),
+        pytest.param("a: 1 #x\nb: 'c'   #y\nc: [d] #z\n", id="behind-a-value"),
+        pytest.param("- 1 #x\n- #y\n- 3\n", id="behind-an-item"),
+        pytest.param("a: #x\n  b: 1\n", id="behind-the-key-of-a-mapping"),
+        pytest.param("a: #x\n  #y\n  1\n", id="behind-and-below-a-key"),
+        pytest.param("- #x\n  #y\n  a: 1\n-\n  #z\n  - 2\n", id="around-a-dash"),
+        pytest.param("a: &x #y\n  b: 1\n", id="behind-an-anchor"),
+        pytest.param("a:\n  b: 1\n  #x\n  # y\nc: 2\n", id="below-the-last-entry"),
+        pytest.param("a: 1\n#x\n\n#y\n", id="at-the-end"),
+        pytest.param("a: 1\n#x", id="at-the-end-without-a-line-break"),
+        pytest.param("a: [\n    1, #x\n    #y\n    2, #z\n    #v\n  ] #w\n", id="list"),
+        pytest.param(
+            "a: {\n    #x\n    b: 1, #y\n    c: 2,\n    #z\n  }\n", id="flow-map"
+        ),
+        pytest.param("a: | #x\n  t\nb: >-  #y\n  t\n", id="behind-a-block-header"),
+        pytest.param("a: #x\n  | #y\n  t\nb: 1\n", id="behind-a-key-and-a-header"),
+        pytest.param("#x\n? a\n#y\n: 1 #z\n", id="around-an-explicit-key"),
+        pytest.param("#x\n1 #y\n#z\n", id="around-a-scalar-root"),
+        # Around documents.
+        pytest.param("---\n#x\na: 1\n---\n#y\n# z\nb: 2\n#v\n", id="between-documents"),
+        pytest.param("#x\n---\n#y\n...\n---\na: 1\n", id="in-an-empty-document"),
+    ],
+)
+def test_a_rebuild_keeps_the_space_behind_a_sign_as_written(
+    src: str, line_break: str
+) -> None:
+    """A comment is rebuilt right behind its `#`, or a space behind it, as it was written."""
+    source = src.replace("\n", line_break).encode()
+    doc = yamlrocks.loads(source, option=RT)
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize("line_break", LINE_BREAKS)
+def test_a_comment_above_the_first_marker_keeps_its_sign(line_break: str) -> None:
+    """A comment above the first `---` goes below it on a rebuild, written the same."""
+    source = "#a\n# b\n---\nk: 1\n".replace("\n", line_break).encode()
+    doc = yamlrocks.loads(source, option=RT)
+
+    expected = "---\n#a\n# b\nk: 1\n".replace("\n", line_break).encode()
+    assert reemit.emit_from_tree(doc) == expected
+
+
+def test_a_comment_reads_the_same_with_and_without_the_space() -> None:
+    """The text of a comment does not tell whether a space is behind the `#`."""
+    for source in (b"#h\na: 1 #n\n#f\n", b"# h\na: 1 # n\n# f\n"):
+        doc = yamlrocks.loads(source, option=RT)
+        node = doc.node["a"]
+
+        assert (node.comment_before, node.comment) == ("h", "n")
+        assert doc.node.comment_after == "f"
+
+
+@pytest.mark.parametrize("line_break", LINE_BREAKS)
+@pytest.mark.parametrize(
+    ("src", "edit", "expected"),
+    [
+        # Comments the edit does not touch.
+        pytest.param(
+            "#h\na: 1 #n\nb: 2 #m\n#f\n",
+            lambda doc: doc.__setitem__("a", 3),
+            "#h\na: 3 #n\nb: 2 #m\n#f\n",
+            id="replace-a-value",
+        ),
+        pytest.param(
+            "#h\na: 1 #n\nb: 2 #m\n",
+            lambda doc: doc.__setitem__("a", {"x": 1}),
+            "#h\na: #n\n  x: 1\nb: 2 #m\n",
+            id="replace-a-value-with-a-mapping",
+        ),
+        pytest.param(
+            "a: | #n\n  t\nb: 2\n",
+            lambda doc: doc.__setitem__("a", 3),
+            "a: 3 #n\nb: 2\n",
+            id="replace-a-block-scalar",
+        ),
+        pytest.param(
+            "a: 1 #n\n#h\nb: 2 #m\n",
+            lambda doc: doc.__delitem__("a"),
+            "#h\nb: 2 #m\n",
+            id="delete-an-entry",
+        ),
+        pytest.param(
+            "a: 1 #n\n#f\n",
+            lambda doc: doc.__setitem__("b", 2),
+            "a: 1 #n\nb: 2\n#f\n",
+            id="add-a-key",
+        ),
+        pytest.param(
+            "#h\n- 1 #n\n#i\n- 2 #m\n",
+            lambda doc: doc.insert(1, 5),
+            "#h\n- 1 #n\n- 5\n#i\n- 2 #m\n",
+            id="insert-an-item",
+        ),
+        pytest.param(
+            "#h\n- 1 #n\n",
+            lambda doc: doc.append(5),
+            "#h\n- 1 #n\n- 5\n",
+            id="append-an-item",
+        ),
+        pytest.param(
+            "#h\na: 1 #n\n",
+            lambda doc: setattr(doc.node["a"], "anchor", "x"),
+            "#h\na: &x 1 #n\n",
+            id="set-an-anchor",
+        ),
+        pytest.param(
+            "#h\na: 1 #n\n",
+            lambda doc: setattr(doc.node["a"], "tag", "!t"),
+            "#h\na: !t 1 #n\n",
+            id="set-a-tag",
+        ),
+        # Comments it does.
+        pytest.param(
+            "#h\na: 1 #n\n#f\n",
+            lambda doc: setattr(doc.node["a"], "comment", "m"),
+            "#h\na: 1 # m\n#f\n",
+            id="change-a-comment",
+        ),
+        pytest.param(
+            "#h\na: 1 #n\n#f\n",
+            lambda doc: setattr(doc.node["a"], "comment", None),
+            "#h\na: 1\n#f\n",
+            id="remove-a-comment",
+        ),
+        pytest.param(
+            "#h\na: 1 #n\n#f\n",
+            lambda doc: setattr(doc.node["a"], "comment", ""),
+            "#h\na: 1 #\n#f\n",
+            id="set-a-comment-without-text",
+        ),
+        pytest.param(
+            "#h\na: 1 #\tn\n",
+            lambda doc: setattr(doc.node["a"], "comment", "\tm"),
+            "#h\na: 1 # \tm\n",
+            id="set-a-comment-that-starts-with-a-tab",
+        ),
+        pytest.param(
+            "#h\na: 1 #n\n#f\n",
+            lambda doc: setattr(doc.node["a"], "comment_before", "i"),
+            "# i\na: 1 #n\n#f\n",
+            id="change-a-comment-above",
+        ),
+        pytest.param(
+            "#h\n#i\na: 1 #n\n",
+            lambda doc: setattr(doc.node["a"], "comment_before", "h\nj"),
+            "# h\n# j\na: 1 #n\n",
+            id="change-one-of-the-lines-above",
+        ),
+        pytest.param(
+            "#h\na: 1 #n\n#f\n",
+            lambda doc: setattr(doc.node, "comment_after", "g"),
+            "#h\na: 1 #n\n# g\n",
+            id="change-the-comment-at-the-end",
+        ),
+        pytest.param(
+            "- 1\n#a\n- #n\n  #b\n  k: 1\n",
+            lambda doc: setattr(doc.node[1], "comment_before", "c"),
+            "- 1\n# c\n- #n\n  #b\n  k: 1\n",
+            id="change-the-lines-above-a-dash",
+        ),
+    ],
+)
+def test_an_edit_and_the_space_behind_a_sign(
+    src: str, edit: Callable[[Any], None], expected: str, line_break: str
+) -> None:
+    """Only a comment that is set anew gets the usual space, on both output paths."""
+    doc = yamlrocks.loads(src.replace("\n", line_break).encode(), option=RT)
+
+    edit(doc)
+
+    wanted = expected.replace("\n", line_break).encode()
+    assert reemit.emit_both_ways(doc) == wanted
+
+
+def test_a_comment_set_back_goes_right_behind_its_sign_again() -> None:
+    """Setting changed comments back to their loaded text restores how they were written."""
+    source = b"#h\n# i\na: 1 #n\n#f\n"
+    doc = yamlrocks.loads(source, option=RT)
+    node = doc.node["a"]
+
+    node.comment = "m"
+    node.comment = "n"
+    node.comment_before = "j"
+    node.comment_before = "h\ni"
+    doc.node.comment_after = "g"
+    doc.node.comment_after = "f"
+    # An edit that stays, so the lines above are not simply the source again.
+    node.anchor = "x"
+
+    assert reemit.emit_both_ways(doc) == b"#h\n# i\na: &x 1 #n\n#f\n"
+
+
+def test_a_detached_copy_keeps_the_signs_of_its_comments() -> None:
+    """Comments that come along with a copy of an anchored block are written the same there."""
+    doc = yamlrocks.loads(b"a: &x #n\n  #h\n  k: 1 #m\nb: *x\n", option=RT)
+
+    doc.node["b"].detach()
+
+    expected = b"a: &x #n\n  #h\n  k: 1 #m\nb: #n\n  #h\n  k: 1 #m\n"
+    assert reemit.emit_both_ways(doc) == expected
+
+
+def test_includes_keep_the_space_behind_a_sign(tmp_path: pathlib.Path) -> None:
+    """The comments around a directive and those in the file it reads keep their form."""
+    child = b"#f\nk: 1 #g\n#e\n"
+    (tmp_path / "x.yaml").write_bytes(child)
+    source = b"#h\na: !include x.yaml #n\n#i\nb: #m\n  !include x.yaml\n"
+    option = RT | yamlrocks.OPT_INCLUDES
+    doc = yamlrocks.loads(source, option=option, include_dir=str(tmp_path))
+
+    assert reemit.emit_from_tree(doc) == source
+    assert list(reemit.emit_includes_from_tree(doc).values()) == [child]
+
+    doc["a"] = 5
+    assert reemit.emit_both_ways(doc) == source.replace(b"!include x.yaml #n", b"5 #n")

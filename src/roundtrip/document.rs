@@ -2264,6 +2264,7 @@ impl YAMLRocksNode {
             // whatever alignment padding the previous comment on this node
             // happened to have.
             comments.inline_spaces = 0;
+            comments.inline_unspaced = false;
             comments.blanks_behind_inline = Box::default();
         });
         if mark_comment_modified(node, loaded) && in_root {
@@ -2351,6 +2352,7 @@ impl YAMLRocksNode {
             .enumerate()
             .map(|(position, text)| HeadComment {
                 text: text.into_boxed_str(),
+                unspaced: false,
                 below_introducer,
                 behind_header: false,
                 header_spaces: 0,
@@ -3261,6 +3263,7 @@ pub(crate) fn foot_comments(
         .into_iter()
         .map(|line| FootComment {
             text: line.into(),
+            unspaced: false,
             in_brackets,
             blank_before: 0,
             line_end_blanks: Box::default(),

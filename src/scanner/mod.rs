@@ -24,7 +24,7 @@ use crate::limits::{MAX_DEPTH, MAX_IMPLICIT_KEY_CHARS};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
-pub use comment::Comment;
+pub use comment::{Comment, CommentText};
 pub use token::{Span, Token, TokenKind};
 
 use char_traits::{is_break, is_flow_indicator, is_whitespace_or_break, is_whitespace_or_flow};
@@ -962,12 +962,6 @@ impl<'input> Scanner<'input> {
     fn scan_comment(&mut self) -> Result<(), ScanError> {
         let span = self.reader.span();
         self.reader.advance(); // skip '#'
-        let behind_sign = self.reader.offset();
-
-        // Skip a single optional space after '#'; the rest is the comment text.
-        if self.reader.peek() == ' ' {
-            self.reader.advance();
-        }
         let start = self.reader.offset();
         while !self.reader.is_eof() && !is_break(self.reader.peek()) {
             self.reader.advance();
@@ -975,18 +969,15 @@ impl<'input> Scanner<'input> {
         if !self.record_comments {
             return Ok(());
         }
-        // The white space at the end is no part of the text. It is kept apart,
-        // so a rebuilt line ends the way it was written.
-        let end = self.reader.offset();
-        let text = self.reader.slice(start, end).trim_end();
-        let text_end = if text.is_empty() {
-            behind_sign
-        } else {
-            start + text.len()
-        };
+
+        // The white space at the end is no part of the text, and neither is one
+        // space in front of it. Both are kept apart, so a rebuilt line is the
+        // way it was written.
+        let written = CommentText::split(self.reader.slice(start, self.reader.offset()));
         let comment = Comment {
-            text: fallible::copy_text(text)?,
-            line_end_blanks: fallible::copy_text(self.reader.slice(text_end, end))?,
+            text: fallible::copy_text(written.text)?,
+            unspaced: written.unspaced,
+            line_end_blanks: fallible::copy_text(written.line_end_blanks)?,
             span,
         };
         fallible::push(&mut self.comments, comment)?;

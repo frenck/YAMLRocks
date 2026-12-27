@@ -28,13 +28,19 @@ pub(super) struct NodeCount {
 }
 
 impl NodeCount {
-    /// What the document `root` holds, its includes resolved.
-    fn of(root: &YamlNode) -> Self {
+    /// What the document `root` holds, its includes resolved. A document that
+    /// is only `kept` for writing the file back is no data: no read comes by
+    /// to charge its aliases, so they stay in what is written.
+    fn of(root: &YamlNode, kept: bool) -> Self {
         let anchors = build_anchor_map(std::slice::from_ref(root));
         let expanded = anchors.expanded_size(root);
+        let aliased = match kept {
+            true => 0,
+            false => aliased_size(root, &anchors),
+        };
         Self {
             expanded,
-            written: expanded.saturating_sub(aliased_size(root, &anchors)),
+            written: expanded.saturating_sub(aliased),
         }
     }
 
@@ -42,13 +48,6 @@ impl NodeCount {
         Self {
             expanded: self.expanded.saturating_add(other.expanded),
             written: self.written.saturating_add(other.written),
-        }
-    }
-
-    fn at_least(self, other: Self) -> Self {
-        Self {
-            expanded: self.expanded.max(other.expanded),
-            written: self.written.max(other.written),
         }
     }
 }
@@ -59,9 +58,8 @@ pub(super) type FileCounts = [Option<NodeCount>; 2];
 
 /// One expansion of a file, from before it is read until it is resolved.
 pub(super) struct FileExpansion {
-    /// What was charged before a repeat started, or `None` for the first
-    /// expansion of the file, which is free.
-    charged_before: Option<NodeCount>,
+    /// Whether the load expanded the file before. The first time is free.
+    repeat: bool,
     /// Whether every document of the file is resolved, not only the first.
     every_document: bool,
 }
@@ -80,7 +78,7 @@ impl IncludeResolver {
             self.expanded_files
                 .insert(path.to_path_buf(), FileCounts::default());
             return Ok(FileExpansion {
-                charged_before: None,
+                repeat: false,
                 every_document,
             });
         };
@@ -88,38 +86,41 @@ impl IncludeResolver {
         let known = counts[usize::from(every_document)].unwrap_or_default();
         self.check_node_budget(self.repeated.plus(known), path, span, stack)?;
         Ok(FileExpansion {
-            charged_before: Some(self.repeated),
+            repeat: true,
             every_document,
         })
     }
 
     /// Charge `expansion` of the file at `path`, now that `documents`, the
-    /// documents of the file, are resolved.
+    /// documents of the file, are resolved. Each comes with whether it is
+    /// only kept for writing the file back (see [`NodeCount::of`]).
     pub(super) fn finish_expansion<'a>(
         &mut self,
         expansion: &FileExpansion,
-        documents: impl Iterator<Item = &'a YamlNode>,
+        documents: impl Iterator<Item = (&'a YamlNode, bool)>,
         path: &Path,
         span: Span,
         stack: &[Inclusion],
     ) -> Result<(), IncludeError> {
-        let Some(before) = expansion.charged_before else {
+        if !expansion.repeat {
             return Ok(());
-        };
+        }
 
         // Counted at the first repeat and kept for the next ones, so a file
         // included once never pays for a count.
         let counts = self.expanded_files.entry(path.to_path_buf()).or_default();
         let count = counts[usize::from(expansion.every_document)].get_or_insert_with(|| {
             documents
-                .map(NodeCount::of)
+                .map(|(root, kept)| NodeCount::of(root, kept))
                 .fold(NodeCount::default(), NodeCount::plus)
         });
 
-        // The count covers the files included inside this one, and those have
-        // charged themselves already. So it replaces their charges instead of
-        // adding to them.
-        self.repeated = before.plus(*count).at_least(self.repeated);
+        // A file included inside this one charged itself already, and most of
+        // it is in this count again. It is charged twice on purpose: what it
+        // keeps next to its root, and what a directory drops of it, is not in
+        // this count, and taking the overlap out exactly is easy to get wrong
+        // in the direction that lets a load through.
+        self.repeated = self.repeated.plus(*count);
         self.check_node_budget(self.repeated, path, span, stack)
     }
 
@@ -221,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_inside_a_repeat_is_charged_once() {
+    fn a_file_inside_a_repeat_is_charged_on_top() {
         // The outer file is a mapping, its key, and the four nodes of the
         // inner one, which is a repeat of its own there.
         let files = [
@@ -229,8 +230,9 @@ mod tests {
             ("four.yaml", "[1, 2, 3]\n"),
         ];
 
+        // The inner file charges its four, and the outer one its six on top.
         let twice = "- !include outer.yaml\n- !include outer.yaml\n";
-        assert_eq!(charged("nested", &files, twice), plain(6));
+        assert_eq!(charged("nested", &files, twice), plain(10));
 
         let another_route = "- !include outer.yaml\n- !include four.yaml\n";
         assert_eq!(charged("route", &files, another_route), plain(4));
@@ -242,6 +244,16 @@ mod tests {
 
         let both = "- !include dir/four.yaml\n- !include_dir_merge_list dir\n";
         assert_eq!(charged("directory", &files, both), plain(4));
+    }
+
+    #[test]
+    fn an_alias_in_a_document_that_is_only_kept_stays_charged() {
+        // One node, and a later document of nine with its alias written out.
+        // No read comes by that document, so nothing is left for one to charge.
+        let files = [("kept.yaml", "1\n---\n- &a [1, 2, 3]\n- *a\n")];
+        let twice = "- !include kept.yaml\n- !include kept.yaml\n";
+
+        assert_eq!(charged("kept", &files, twice), plain(10));
     }
 
     #[test]
@@ -257,7 +269,8 @@ mod tests {
         let as_file = "- !include dir/two.yaml\n- !include dir/two.yaml\n";
         assert_eq!(charged("later", &files, as_file), plain(4));
 
+        // The file in it has charged its own four by then.
         let as_directory = "- !include_dir_list dir\n- !include_dir_list dir\n";
-        assert_eq!(charged("documents", &files, as_directory), plain(6));
+        assert_eq!(charged("documents", &files, as_directory), plain(10));
     }
 }

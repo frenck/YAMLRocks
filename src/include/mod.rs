@@ -613,7 +613,8 @@ impl IncludeResolver {
         // writing the file back does not lose them.
         file_stream.later_documents = roots.collect();
 
-        let documents = std::iter::once(&resolved).chain(&file_stream.later_documents);
+        let kept = file_stream.later_documents.iter().map(|root| (root, true));
+        let documents = std::iter::once((&resolved, false)).chain(kept);
         self.finish_expansion(&expansion, documents, &include_path, node.span, stack)?;
 
         // A file whose root is a directive of its own (`!include leaf.yaml`)
@@ -770,7 +771,8 @@ impl IncludeResolver {
                 }
 
                 let resolved = documents.iter().flat_map(|(root, stream)| {
-                    std::iter::once(root).chain(&stream.later_documents)
+                    let kept = stream.later_documents.iter().map(|root| (root, true));
+                    std::iter::once((root, false)).chain(kept)
                 });
                 self.finish_expansion(&expansion, resolved, &file_path, node.span, stack)?;
 

@@ -33,7 +33,7 @@ mod confined_read;
 mod real_path;
 
 use confined_read::{read_inside, ReadError};
-use repeats::{FileCounts, FileExpansion, NodeCount};
+use repeats::{FileCounts, FileExpansion};
 pub use secret_write::{secret_edits, SecretEdits};
 
 /// The text of the file at `path` when the file that opens there is inside the
@@ -140,7 +140,7 @@ pub struct IncludeResolver {
     /// repeat of it expands to.
     expanded_files: HashMap<PathBuf, FileCounts>,
     /// What the repeats of those files have charged so far (see [`repeats`]).
-    repeated: NodeCount,
+    repeated: usize,
     /// Non-fatal diagnostics gathered during resolution (e.g. a non-`debug`
     /// `logger:` value in a `secrets.yaml`), surfaced to the caller to emit
     /// through Python logging.
@@ -208,7 +208,7 @@ impl IncludeResolver {
             listed_directories: 0,
             listed_entries: 0,
             expanded_files: HashMap::new(),
-            repeated: NodeCount::default(),
+            repeated: 0,
             warnings: Vec::new(),
             collect_missing_secrets: false,
             missing_secrets: Vec::new(),
@@ -613,8 +613,7 @@ impl IncludeResolver {
         // writing the file back does not lose them.
         file_stream.later_documents = roots.collect();
 
-        let kept = file_stream.later_documents.iter().map(|root| (root, true));
-        let documents = std::iter::once((&resolved, false)).chain(kept);
+        let documents = std::iter::once(&resolved).chain(&file_stream.later_documents);
         self.finish_expansion(&expansion, documents, &include_path, node.span, stack)?;
 
         // A file whose root is a directive of its own (`!include leaf.yaml`)
@@ -771,8 +770,7 @@ impl IncludeResolver {
                 }
 
                 let resolved = documents.iter().flat_map(|(root, stream)| {
-                    let kept = stream.later_documents.iter().map(|root| (root, true));
-                    std::iter::once((root, false)).chain(kept)
+                    std::iter::once(root).chain(&stream.later_documents)
                 });
                 self.finish_expansion(&expansion, resolved, &file_path, node.span, stack)?;
 

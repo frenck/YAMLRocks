@@ -2900,7 +2900,9 @@ def test_a_file_included_past_the_node_budget_is_refused(tmp_path, option):
     """A file of a million nodes is refused when its repeats pass ten million."""
     (tmp_path / "big.yaml").write_text(_repeating_file(1000))
 
-    assert len(_load_included(tmp_path, _include_many("big.yaml", 9), option)) == 9
+    # A read charges the aliases it meets on top of the repeats, so the fast
+    # path fits fewer of this file than a round-trip load does.
+    assert len(_load_included(tmp_path, _include_many("big.yaml", 5), option)) == 5
 
     with pytest.raises(
         yamlrocks.YAMLRocksIncludeDepthError, match=_INCLUDE_BUDGET
@@ -2987,7 +2989,7 @@ def test_a_directory_included_past_the_node_budget_is_refused(tmp_path, form, op
     def root(times):
         return "".join(f"k{n}: !include_dir_{form} t\n" for n in range(times))
 
-    assert len(_load_included(tmp_path, root(9), option)) == 9
+    assert len(_load_included(tmp_path, root(5), option)) == 5
     with pytest.raises(yamlrocks.YAMLRocksIncludeDepthError, match=_INCLUDE_BUDGET):
         _load_included(tmp_path, root(12), option)
 

@@ -10,6 +10,9 @@ cursor, ``locate`` and the anchors all agree on that.
 
 from __future__ import annotations
 
+from decimal import Decimal
+from fractions import Fraction
+
 import pytest
 
 import yamlrocks
@@ -141,6 +144,105 @@ def test_true_is_the_key_one():
     doc = load("1: a\n")
     assert True in doc
     assert doc[True] == "a"
+
+
+class AsIndex:
+    """An object that is an integer to the document, and only itself to Python."""
+
+    def __init__(self, number: int) -> None:
+        """Hold the `number` it converts to."""
+        self.number = number
+
+    def __index__(self) -> int:
+        """The integer it is written as."""
+        return self.number
+
+
+class AsFloat:
+    """An object that is a float to the document, and only itself to Python."""
+
+    def __init__(self, number: float) -> None:
+        """Hold the `number` it converts to."""
+        self.number = number
+
+    def __float__(self) -> float:
+        """The float it is written as."""
+        return self.number
+
+
+class Name(str):
+    """A string that equals nothing but itself."""
+
+    __slots__ = ()
+    __hash__ = object.__hash__
+
+    def __eq__(self, other: object) -> bool:
+        """Whether `other` is this very string."""
+        return self is other
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["mapping", "nested"])
+@pytest.mark.parametrize(
+    "entries",
+    [
+        {Decimal("0.1"): 1, 0.1: 2},
+        {0.1: 1, Decimal("0.1"): 2},
+        {Decimal("0.1"): 1, Decimal("0.10000000000000000001"): 2},
+        {AsIndex(1): 1, 1: 2},
+        {AsIndex(1): 1, AsIndex(1): 2},
+        {AsIndex(1): 1, 1.0: 2},
+        {AsIndex(1): 1, True: 2},
+        {AsFloat(1.5): 1, 1.5: 2},
+        {Fraction(1, 3): 1, 1 / 3: 2},
+        {Name("a"): 1, "a": 2},
+    ],
+    ids=[
+        "decimal",
+        "decimal-last",
+        "two-decimals",
+        "index",
+        "two-indexes",
+        "index-and-float",
+        "index-and-bool",
+        "float",
+        "fraction",
+        "str-subclass",
+    ],
+)
+def test_two_keys_that_are_written_the_same_are_refused(entries, nested):
+    """Python tells these keys apart and the document does not: writing both
+    would lose the first, so neither goes in."""
+    assert len(entries) == 2
+    doc = load("k: a\n")
+    with pytest.raises(ValueError, match="read as the same key"):
+        doc["k"] = [entries] if nested else entries
+    assert doc.to_yaml() == b"k: a\n"
+
+
+def test_keys_that_are_written_apart_all_go_in():
+    """Objects with a value of their own are fine next to any other key."""
+    entries = {Decimal("0.1"): 1, 0.2: 2, AsIndex(3): 3, "3": 4, None: 5, True: 6}
+    doc = load("k: a\n")
+    doc["k"] = entries
+    assert doc.to_dict() == {"k": {0.1: 1, 0.2: 2, 3: 3, "3": 4, None: 5, True: 6}}
+
+
+def test_the_keys_of_annotated_data_go_in():
+    """The keys of annotated data are of a `str` subclass, and still the same
+    strings."""
+    data = yamlrocks.loads("a: 1\nb: 2\n", option=yamlrocks.OPT_ANNOTATED)
+    doc = load("k: x\n")
+    doc["k"] = data
+    assert doc.to_yaml() == b"k:\n  a: 1\n  b: 2\n"
+
+
+def test_a_repeated_nan_counts_as_a_repeat_next_to_another_type():
+    """Where the keys are checked, a second NaN is a repeat, as it is on a load
+    under ``OPT_DUPLICATE_KEYS_ERROR``."""
+    doc = load("k: a\n")
+    with pytest.raises(ValueError, match="read as the same key"):
+        doc["k"] = {float("nan"): 1, Decimal("nan"): 2}
+    assert doc.to_yaml() == b"k: a\n"
 
 
 def test_a_nan_key_is_never_found():

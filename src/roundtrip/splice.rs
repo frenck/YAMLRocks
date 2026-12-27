@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::ast::{
-    blank_above_foot, pair_end, same_foot_lines, same_head_lines, Comments, CommentsView,
+    blank_above_foot, pair_end, same_foot_lines, same_head_lines, Comments, CommentsView, FlowGap,
     FootComment, HeadComment, NodeStyle, NodeTag, RemovedEntry, ReplacedText, SourcePlace,
     YamlNode, YamlNodeKind,
 };
@@ -194,6 +194,29 @@ impl<'a> FlowLayout<'a> {
             trailing_comma: items.last().is_some_and(|last| last.comma.is_some()),
             indentation: an_item_to_a_line(source, items, close),
         }
+    }
+}
+
+/// The gap a new entry of the flow collection `node` gets, read from the blanks
+/// the tree recorded: what [`FlowLayout::of`] reads from the source. The gap
+/// between every two entries it was loaded with, the ones an edit removed
+/// among them, or the default when there are none, or they differ.
+pub(super) fn flow_gap_for_added(node: &YamlNode) -> FlowGap<'_> {
+    let removed = match node.source_place() {
+        Some(SourcePlace::WithoutEntries { removed, .. }) => removed.as_slice(),
+        _ => &[],
+    };
+    let Some(mut entries) = entries_in_source_order(node, removed) else {
+        return FlowGap::DEFAULT;
+    };
+    entries.retain(|entry| !is_added_entry(*entry));
+
+    let mut gaps = entries
+        .windows(2)
+        .map(|pair| FlowGap::between(pair[0].node, pair[1].key.unwrap_or(pair[1].node)));
+    match gaps.next() {
+        Some(first) if gaps.all(|gap| gap == first) => first,
+        _ => FlowGap::DEFAULT,
     }
 }
 
@@ -760,20 +783,29 @@ impl Splicer<'_> {
         }
 
         // The spaces inside the brackets stay around the new items, as long
-        // as the list had them on one line (`[ a ]`).
-        if !text.is_empty() {
-            if layout.trailing_comma {
-                text.push(b',');
+        // as the list had them on one line (`[ a ]`). An empty list has the
+        // same ones on both sides of a new item (`[ ]`), and one that is
+        // emptied keeps those behind its opening bracket.
+        let (lead, trail) = match (items.first(), items.last()) {
+            (Some(first), Some(last)) => {
+                let last_end = last.comma.map_or(last.end, |comma| comma + 1);
+                (inner.start..first.start, last_end..inner.end)
             }
-            let padding = |text: &str| text.bytes().all(|byte| byte == b' ');
-            if let (Some(first), Some(last)) = (items.first(), items.last()) {
-                let lead = &source[inner.start..first.start];
-                let trail = &source[last.comma.map_or(last.end, |comma| comma + 1)..inner.end];
-                if padding(lead) && padding(trail) {
-                    self.room_for(&mut text, lead.len() + trail.len())?;
-                    text.splice(0..0, lead.bytes());
-                    text.extend_from_slice(trail.as_bytes());
-                }
+            _ => (inner.clone(), inner.clone()),
+        };
+        let (lead, trail) = (&source[lead], &source[trail]);
+        let is_padding = |text: &str| text.bytes().all(|byte| matches!(byte, b' ' | b'\t'));
+        let is_padded = replaces_inner && is_padding(lead) && is_padding(trail);
+
+        let is_emptied = text.is_empty();
+        if !is_emptied && layout.trailing_comma {
+            text.push(b',');
+        }
+        if is_padded {
+            self.room_for(&mut text, lead.len() + trail.len())?;
+            text.splice(0..0, lead.bytes());
+            if !is_emptied {
+                text.extend_from_slice(trail.as_bytes());
             }
         }
 
@@ -2889,9 +2921,14 @@ impl Splicer<'_> {
                 self.output.extend_from_slice(&text);
 
                 // Blanks that separated the empty value from what follows it
-                // are only still needed ahead of a comment.
+                // are only still needed ahead of a comment. Behind an anchor or
+                // a tag, those in front of a closing bracket pad that bracket.
                 let blanks = blanks_at(self.source, start);
-                if !self.source[start + blanks..].starts_with('#') {
+                let behind = &self.source[start + blanks..];
+                let pads_bracket = in_flow
+                    && behind.starts_with([']', '}'])
+                    && !self.source[..start].ends_with(':');
+                if !behind.starts_with('#') && !pads_bracket {
                     self.copied += blanks;
                 }
                 return Some(());
@@ -3233,7 +3270,7 @@ impl Splicer<'_> {
     /// Whether a scalar at `start` needs a blank in front of it to stay apart
     /// from its key. A collection can follow a plain key without one
     /// (`{a:[]}`), where `{a:5}` is the key `a:5`. After a quoted key or a
-    /// collection, the `:` ends the key by itself (`{"a":5}`).
+    /// collection, the `:` ends the key by itself (`{"a":5}`, `{"a" :5}`).
     fn needs_blank(&self, start: usize, place: Place<'_>) -> bool {
         let Place::Value { key, .. } = place else {
             return false;
@@ -3249,7 +3286,12 @@ impl Splicer<'_> {
             YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_) => true,
             YamlNodeKind::Alias(_) | YamlNodeKind::Null => false,
         };
-        !ends_at_colon || self.in_source(key.end_offset) != Some(start - 1)
+        let before_colon = self
+            .in_source(key.end_offset)
+            .and_then(|key_end| self.source.get(key_end..start - 1));
+        let is_its_colon =
+            before_colon.is_some_and(|between| between.trim_matches([' ', '\t']).is_empty());
+        !ends_at_colon || !is_its_colon
     }
 
     /// Drop the blanks written last, ahead of a value that is written as

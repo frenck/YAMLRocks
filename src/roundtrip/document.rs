@@ -6520,6 +6520,12 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     new_val.set_blank_below_introducer(blank_below);
     new_val.set_blanks_behind_introducer(blanks_behind_introducer);
     new_val.set_blanks_behind_properties(blanks_behind_properties);
+    new_val.take_flow_place_of(target);
+    // The blanks behind the `:` of a value left out (`{a:, b: 1}`) part that
+    // `:` from what follows, so they say nothing about a value written there.
+    if emit::is_loaded_empty(target) {
+        new_val.set_blanks_behind_indicator(None);
+    }
 
     // The blank lines between the comments or properties and the first entry
     // of a block collection stay as well. The entries of an include

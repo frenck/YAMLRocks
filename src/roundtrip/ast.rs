@@ -79,10 +79,11 @@ pub struct YamlNode {
     /// re-emission (after an edit, or when writing an included file) keeps the
     /// marker instead of silently dropping it.
     pub explicit_start: bool,
-    /// Whether the stream began with a UTF-8 byte order mark. Only meaningful on
-    /// the first document root; `false` otherwise. Preserved so re-emission keeps
-    /// the mark and a round-trip stays byte-for-byte.
-    pub leading_bom: bool,
+    /// Whether this node stands right behind the `,` or `:` in front of it in
+    /// a flow collection (`[1,2]`, `{"a":1}`). Kept here and not with the
+    /// other blanks in the extras: a minified document has it on most of its
+    /// nodes. See [`blanks_behind_indicator`](Self::blanks_behind_indicator).
+    touches_indicator: bool,
     /// The fields few nodes use. `None` until one of them is set.
     extras: Option<Box<NodeExtras>>,
 }
@@ -116,8 +117,13 @@ struct NodeExtras {
     starts_below_introducer: bool,
     /// See [`YamlNode::blank_below_introducer`].
     blank_below_introducer: u32,
+    /// See [`YamlNode::leading_bom`].
+    leading_bom: bool,
     /// The blanks its lines end in. `None` until one of them has any.
     line_end_blanks: Option<Box<LineEndBlanks>>,
+    /// The blanks around it in a flow collection, and inside its brackets.
+    /// `None` until one of them differs from what the emitter writes itself.
+    flow_blanks: Option<Box<FlowBlanks>>,
     /// The verbatim source of a scalar whose layout its value cannot rebuild.
     raw: Option<Box<str>>,
     /// Comments on their own line(s) that end this node. See
@@ -147,6 +153,51 @@ struct LineEndBlanks {
     /// See [`Comments::blanks_behind_inline`].
     inline_comment: Box<str>,
 }
+
+/// The spaces and tabs around a node on a line of a flow collection, as
+/// written. Only written back inside a flow collection.
+///
+/// A place that holds a line break or a comment has nothing recorded: it is
+/// written the way the emitter lays it out.
+#[derive(Debug, Clone, Default)]
+struct FlowBlanks {
+    /// See [`YamlNode::blanks_behind_opener`].
+    behind_opener: Box<str>,
+    /// See [`YamlNode::blanks_before_closer`].
+    before_closer: Box<str>,
+    /// See [`YamlNode::blanks_before_indicator`].
+    before_indicator: Box<str>,
+    /// See [`YamlNode::blanks_behind_indicator`].
+    behind_indicator: Option<Box<str>>,
+}
+
+/// The blanks on both sides of a `,` between two entries of a flow collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlowGap<'a> {
+    pub before_comma: &'a str,
+    pub behind_comma: &'a str,
+}
+
+impl<'a> FlowGap<'a> {
+    /// The gap the emitter writes when the source does not say: `, `.
+    pub const DEFAULT: FlowGap<'static> = FlowGap {
+        before_comma: "",
+        behind_comma: FLOW_SPACE,
+    };
+
+    /// The gap in front of an entry that starts with `next` (its key, or the
+    /// item), behind one that ends with `previous` (its value, or the item).
+    pub fn between(previous: &'a YamlNode, next: &'a YamlNode) -> Self {
+        Self {
+            before_comma: previous.blanks_before_indicator(),
+            behind_comma: next.blanks_behind_indicator().unwrap_or(FLOW_SPACE),
+        }
+    }
+}
+
+/// What the emitter writes behind a `,` or `:` of a flow collection when the
+/// source does not say.
+pub const FLOW_SPACE: &str = " ";
 
 /// The place in the source of a node that an edit changed.
 #[derive(Debug, Clone)]
@@ -348,7 +399,7 @@ impl YamlNode {
             compact: false,
             inline_before_value: false,
             explicit_start: false,
-            leading_bom: false,
+            touches_indicator: false,
             extras: None,
         }
     }
@@ -547,6 +598,7 @@ impl YamlNode {
         if below {
             self.set_blank_below_introducer(alias.blank_below_introducer());
         }
+        self.take_flow_place_of(alias);
     }
 
     /// Number of blank source lines directly below the line that introduces
@@ -561,6 +613,23 @@ impl YamlNode {
         self.extras
             .as_ref()
             .map_or(0, |extras| extras.blank_below_introducer)
+    }
+
+    /// Whether the stream began with a UTF-8 byte order mark. Only the first
+    /// document root has one. Preserved so re-emission keeps the mark and a
+    /// round-trip stays byte-for-byte.
+    pub fn leading_bom(&self) -> bool {
+        self.extras
+            .as_ref()
+            .is_some_and(|extras| extras.leading_bom)
+    }
+
+    /// Record that the stream began with a byte order mark. See
+    /// [`leading_bom`](Self::leading_bom).
+    pub fn set_leading_bom(&mut self, leading_bom: bool) {
+        if let Some(extras) = self.extras_for(leading_bom) {
+            extras.leading_bom = leading_bom;
+        }
     }
 
     /// Record the blank lines below the introducer. See
@@ -663,6 +732,98 @@ impl YamlNode {
         if let Some(line_ends) = self.line_end_blanks_for(!blanks.is_empty()) {
             line_ends.inline_comment = blanks;
         }
+    }
+
+    /// The blanks around this node in a flow collection, for a write that
+    /// stores `needed` something, as for
+    /// [`line_end_blanks_for`](Self::line_end_blanks_for).
+    fn flow_blanks_for(&mut self, needed: bool) -> Option<&mut FlowBlanks> {
+        let blanks = &mut self.extras_for(needed)?.flow_blanks;
+        if needed {
+            Some(blanks.get_or_insert_with(Box::default))
+        } else {
+            blanks.as_deref_mut()
+        }
+    }
+
+    /// The blanks around this node in a flow collection, if any are recorded.
+    fn flow_blanks(&self) -> Option<&FlowBlanks> {
+        self.extras.as_ref()?.flow_blanks.as_deref()
+    }
+
+    /// The blanks behind the opening bracket of this flow collection (`[ 1]`).
+    /// An empty one (`[ ]`) is written with these alone. It has its blanks in
+    /// front of its closing bracket as well, so a first entry gets them on
+    /// both sides.
+    pub fn blanks_behind_opener(&self) -> &str {
+        self.flow_blanks()
+            .map_or("", |blanks| &blanks.behind_opener)
+    }
+
+    /// The blanks in front of the closing bracket of this flow collection
+    /// (`[1 ]`).
+    pub fn blanks_before_closer(&self) -> &str {
+        self.flow_blanks()
+            .map_or("", |blanks| &blanks.before_closer)
+    }
+
+    /// Record the blanks inside the brackets of this flow collection. See
+    /// [`blanks_behind_opener`](Self::blanks_behind_opener) and
+    /// [`blanks_before_closer`](Self::blanks_before_closer).
+    pub fn set_blanks_inside_brackets(&mut self, behind_opener: Box<str>, before_closer: Box<str>) {
+        let needed = !behind_opener.is_empty() || !before_closer.is_empty();
+        if let Some(blanks) = self.flow_blanks_for(needed) {
+            blanks.behind_opener = behind_opener;
+            blanks.before_closer = before_closer;
+        }
+    }
+
+    /// The blanks between this node and the `,` or `:` behind it in a flow
+    /// collection (`[1 , 2]`, `{a : 1}`).
+    pub fn blanks_before_indicator(&self) -> &str {
+        self.flow_blanks()
+            .map_or("", |blanks| &blanks.before_indicator)
+    }
+
+    /// Record the blanks in front of the `,` or `:` behind this node. See
+    /// [`blanks_before_indicator`](Self::blanks_before_indicator).
+    pub fn set_blanks_before_indicator(&mut self, before: Box<str>) {
+        if let Some(blanks) = self.flow_blanks_for(!before.is_empty()) {
+            blanks.before_indicator = before;
+        }
+    }
+
+    /// The blanks between this node and the `,` or `:` in front of it in a
+    /// flow collection (`[1,2]`, `{a:  1}`). `None` for what the emitter
+    /// writes itself, one space. For a value left out (`{a:, b: 1}`) these are
+    /// all the blanks behind its `:`.
+    pub fn blanks_behind_indicator(&self) -> Option<&str> {
+        if self.touches_indicator {
+            return Some("");
+        }
+
+        self.flow_blanks()?.behind_indicator.as_deref()
+    }
+
+    /// Record the blanks behind the `,` or `:` in front of this node. See
+    /// [`blanks_behind_indicator`](Self::blanks_behind_indicator).
+    pub fn set_blanks_behind_indicator(&mut self, behind: Option<Box<str>>) {
+        self.touches_indicator = behind.as_deref() == Some("");
+
+        // No blanks at all is the flag alone.
+        let stored = behind.filter(|blanks| !blanks.is_empty());
+        if let Some(blanks) = self.flow_blanks_for(stored.is_some()) {
+            blanks.behind_indicator = stored;
+        }
+    }
+
+    /// Take the place of `replaced` in its flow collection: the blanks in front
+    /// of it and behind it are those of the place. The ones inside a flow
+    /// collection's own brackets are part of its text, so this node keeps its
+    /// own.
+    pub fn take_flow_place_of(&mut self, replaced: &Self) {
+        self.set_blanks_before_indicator(replaced.blanks_before_indicator().into());
+        self.set_blanks_behind_indicator(replaced.blanks_behind_indicator().map(Box::from));
     }
 
     /// Set the verbatim source of this scalar, which the emitter replays while
@@ -1052,6 +1213,10 @@ impl YamlNode {
         unedited: Option<ReplacedText>,
         mut removed: Vec<RemovedEntry>,
     ) {
+        if self.style == NodeStyle::Flow {
+            self.hand_over_flow_blanks(&mut removed);
+        }
+
         // An entry an edit added was never in the source: without it, the
         // collection is what it was before it came.
         if !removed.is_empty() && removed.iter().all(RemovedEntry::is_added) {
@@ -1116,6 +1281,43 @@ impl YamlNode {
         }
         earlier.append(&mut removed);
         earlier.sort_by_key(|entry| entry.position);
+    }
+
+    /// Leave the blanks in front of each of the entries `removed` from this
+    /// flow collection to the loaded entry that moves up into its place, which
+    /// is what cutting it out of the source does. The removed one gets the
+    /// others in return, so the source's layout can still be read from both.
+    ///
+    /// The one behind the opening bracket has none of its own. An entry an
+    /// edit added has none either: it is written next to those that have.
+    fn hand_over_flow_blanks(&mut self, removed: &mut [RemovedEntry]) {
+        // From the back, so that of a run the blanks of the first one stay.
+        for (earlier, gone) in removed.iter_mut().enumerate().rev() {
+            if gone.position == 0 || gone.is_added() {
+                continue;
+            }
+
+            let from = gone.position - earlier;
+            let next = match &mut self.kind {
+                YamlNodeKind::Mapping(pairs) => pairs
+                    .iter_mut()
+                    .skip(from)
+                    .map(|(key, _)| key)
+                    .find(|key| !key.is_added()),
+                YamlNodeKind::Sequence(items) => {
+                    items.iter_mut().skip(from).find(|item| !item.is_added())
+                }
+                _ => None,
+            };
+            let Some(next) = next else {
+                continue;
+            };
+
+            let gone = gone.key.as_mut().unwrap_or(&mut gone.node);
+            let own = gone.blanks_behind_indicator().map(Box::from);
+            gone.set_blanks_behind_indicator(next.blanks_behind_indicator().map(Box::from));
+            next.set_blanks_behind_indicator(own);
+        }
     }
 
     /// Count an entry an edit inserted at `index` among the entries this

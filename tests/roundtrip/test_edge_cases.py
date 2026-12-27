@@ -1046,3 +1046,278 @@ def test_a_replaced_root_include_leaves_the_blanks_of_its_file_there(
     doc.node.value = "new"
 
     assert reemit.emit_both_ways(doc) == b"---\nnew\n"
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        # Inside the brackets.
+        pytest.param("a: [ 1, 2 ]\n", id="padded-list"),
+        pytest.param("a: { b: 1, c: 2 }\n", id="padded-mapping"),
+        pytest.param("a: [ 1, 2]\nb: [1, 2  ]\n", id="padded-on-one-side"),
+        pytest.param("a: [\t1\t]\n", id="padded-with-tabs"),
+        pytest.param("a: [ ]\nb: { }\nc: [  ]\n", id="empty"),
+        # Around a comma.
+        pytest.param("a: [1,2]\nb: {c: 1,d: 2}\n", id="nothing-behind-a-comma"),
+        pytest.param("a: [1,  2,\t3]\n", id="several-behind-a-comma"),
+        pytest.param("a: [1 , 2\t,3]\nb: {c: 1 , d: 2}\n", id="before-a-comma"),
+        # Around a colon.
+        pytest.param("a: {b : 1, 'c'\t: 2}\n", id="before-a-colon"),
+        pytest.param("a: {b:  1, c:\t2}\n", id="several-behind-a-colon"),
+        pytest.param("a: {\"b\":1,'c':x,[d]:2}\n", id="nothing-behind-a-colon"),
+        pytest.param("a: {b:[1], c:{d: 2}}\n", id="bracket-behind-a-colon"),
+        pytest.param("a: {b:, c:  , d: }\n", id="values-left-out"),
+        pytest.param("a: &x 1\nb: {*x : 1, *x  : 2}\n", id="alias-before-a-colon"),
+        pytest.param("a: {!t b  : 1, : 2}\n", id="tagged-key-and-empty-key"),
+        # Pairs without braces, explicit keys and properties.
+        pytest.param("a: [ b: 1 ]\n", id="pair"),
+        pytest.param('a: [b : 1 ,c:  2, "d":3]\n', id="pairs"),
+        pytest.param("{ ? a : 1 }\n", id="explicit-key"),
+        pytest.param("a: [ &x 1 , *x ,!t 2 ]\n", id="properties"),
+        pytest.param("a: [ !t , 1 ]\n", id="tag-alone"),
+        # Where the collection is.
+        pytest.param("a: [ [ 1 ], { b: [ 2,3 ] } ]\n", id="nested"),
+        pytest.param("[ 1,2 ]\n", id="root-list"),
+        pytest.param("{ a: 1,b: 2 }\n", id="root-mapping"),
+        pytest.param("- [ 1 ]\n- { a : 1 }\n", id="items"),
+        pytest.param("[ 1, 2 ]: x\n{ a: 1 }: y\n", id="keys"),
+        pytest.param("? [ 1, 2 ]\n: { a: 1 }\n", id="explicit-key-in-a-block"),
+        pytest.param("a: [ 1 ] # n\n", id="in-front-of-a-comment"),
+    ],
+)
+def test_a_rebuild_keeps_the_blanks_in_a_flow_collection(src: str) -> None:
+    """The spaces and tabs between the brackets of a line are rebuilt as written."""
+    source = src.encode()
+    doc = yamlrocks.loads(source, option=RT)
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    ("src", "expected"),
+    [
+        pytest.param("a: [ 1,\n  2 ]\n", "a: [ 1, 2 ]\n", id="behind-a-comma"),
+        pytest.param("a: [\n  1 ,2\n  ]\n", "a: [1 ,2]\n", id="inside-the-brackets"),
+        pytest.param("a: {b :\n  1}\n", "a: {b : 1}\n", id="behind-a-colon"),
+        pytest.param("a: [ 1, 2, ]\n", "a: [ 1, 2 ]\n", id="padded-trailing-comma"),
+        pytest.param("a: [1, 2, ]\n", "a: [1, 2]\n", id="trailing-comma"),
+        pytest.param(
+            "a: [ 1 ,2 # n\n  ,3 ]\n",
+            "a: [\n    1,\n    2, # n\n    3\n  ]\n",
+            id="commented",
+        ),
+    ],
+)
+def test_a_rebuild_lays_out_a_gap_with_a_line_break_itself(
+    src: str, expected: str
+) -> None:
+    """Only blanks within a line are kept, and a list with comments has a line per item."""
+    doc = yamlrocks.loads(src.encode(), option=RT)
+    rebuilt = reemit.emit_from_tree(doc)
+    assert rebuilt == expected.encode()
+    assert reemit.data_of(rebuilt) == reemit.data_of(src.encode())
+
+
+@pytest.mark.parametrize(
+    ("src", "edit", "expected"),
+    [
+        # A replaced value keeps the blanks of its place.
+        pytest.param(
+            "a: [ 1 ,2 ]\n",
+            lambda doc: doc["a"].__setitem__(0, 9),
+            "a: [ 9 ,2 ]\n",
+            id="replace-an-item",
+        ),
+        pytest.param(
+            "a: {b :  1 ,c: 2}\n",
+            lambda doc: doc["a"].__setitem__("b", 9),
+            "a: {b :  9 ,c: 2}\n",
+            id="replace-a-value",
+        ),
+        pytest.param(
+            "a: [ [ 1 ] ,2 ]\n",
+            lambda doc: doc["a"].__setitem__(0, [3, 4]),
+            "a: [ [3, 4] ,2 ]\n",
+            id="replace-a-list-with-a-new-one",
+        ),
+        pytest.param(
+            "a: [ !t ]\n",
+            lambda doc: doc["a"].__setitem__(0, 5),
+            "a: [ !t 5 ]\n",
+            id="fill-a-tag-alone",
+        ),
+        # A new entry is parted from the others the way they are.
+        pytest.param(
+            "a: [1,2]\n", lambda doc: doc["a"].append(3), "a: [1,2,3]\n", id="append"
+        ),
+        pytest.param(
+            "a: [ 1, 2 ]\n",
+            lambda doc: doc["a"].append(3),
+            "a: [ 1, 2, 3 ]\n",
+            id="append-to-a-padded-list",
+        ),
+        pytest.param(
+            "a: [ 1, 2 ]\n",
+            lambda doc: doc["a"].insert(0, 0),
+            "a: [ 0, 1, 2 ]\n",
+            id="insert-in-front",
+        ),
+        pytest.param(
+            "a: [1 , 2 , 3]\n",
+            lambda doc: doc["a"].insert(1, 9),
+            "a: [1 , 9 , 2 , 3]\n",
+            id="insert-between",
+        ),
+        pytest.param(
+            "a: [1,2,  3]\n",
+            lambda doc: doc["a"].insert(2, 9),
+            "a: [1,2,  9, 3]\n",
+            id="insert-between-uneven-items",
+        ),
+        pytest.param(
+            "a: [1,2]\n",
+            lambda doc: (doc["a"].pop(), doc["a"].pop(), doc["a"].extend([3, 4])),
+            "a: [3,4]\n",
+            id="empty-and-fill",
+        ),
+        pytest.param(
+            "a: { b: 1,c: 2 }\n",
+            lambda doc: doc["a"].__setitem__("d", 3),
+            "a: { b: 1,c: 2,d: 3 }\n",
+            id="add-a-key",
+        ),
+        # A removed entry goes with the blanks on one side of it.
+        pytest.param(
+            "a: [ 1, 2 ]\n",
+            lambda doc: doc["a"].__delitem__(0),
+            "a: [ 2 ]\n",
+            id="delete-the-first-item",
+        ),
+        pytest.param(
+            "a: [ 1 , 2 ]\n",
+            lambda doc: doc["a"].__delitem__(1),
+            "a: [ 1 ]\n",
+            id="delete-the-last-item",
+        ),
+        pytest.param(
+            "a: [1,  2, 3,4]\n",
+            lambda doc: (doc["a"].__delitem__(2), doc["a"].__delitem__(1)),
+            "a: [1,  4]\n",
+            id="delete-items-between",
+        ),
+        pytest.param(
+            "a: { b: 1, c: 2 }\n",
+            lambda doc: doc["a"].__delitem__("b"),
+            "a: { c: 2 }\n",
+            id="delete-the-first-key",
+        ),
+        pytest.param(
+            "a: { b: 1, c: 2 }\n",
+            lambda doc: doc["a"].__delitem__("c"),
+            "a: { b: 1 }\n",
+            id="delete-the-last-key",
+        ),
+        # An empty collection has the blanks of its brackets.
+        pytest.param(
+            "a: [ ]\n", lambda doc: doc["a"].append(1), "a: [ 1 ]\n", id="fill-a-list"
+        ),
+        pytest.param(
+            "a: { }\n",
+            lambda doc: doc["a"].__setitem__("b", 1),
+            "a: { b: 1 }\n",
+            id="fill-a-mapping",
+        ),
+        pytest.param(
+            "a: [ 1 ]\n", lambda doc: doc["a"].pop(), "a: [ ]\n", id="empty-a-list"
+        ),
+        pytest.param(
+            "a: { b: 1 }\n",
+            lambda doc: doc["a"].__delitem__("b"),
+            "a: { }\n",
+            id="empty-a-mapping",
+        ),
+        # A copy keeps the blanks between its brackets, in the place it gets.
+        pytest.param(
+            "a: &x [ 1,2 ]\nb: [*x , 3]\n",
+            lambda doc: doc.node["b"][0].detach(),
+            "a: &x [ 1,2 ]\nb: [[ 1,2 ] , 3]\n",
+            id="detach-an-alias",
+        ),
+        pytest.param(
+            "a: [1 , &x 2 ,  3]\nb: *x\n",
+            lambda doc: doc.node["b"].detach(),
+            "a: [1 , &x 2 ,  3]\nb: 2\n",
+            id="detach-an-alias-in-a-block",
+        ),
+        # Only a key that ends by itself can have its value touch the colon.
+        pytest.param(
+            'a: {"b":1}\n',
+            lambda doc: doc["a"].__setitem__("b", 9),
+            'a: {"b":9}\n',
+            id="value-behind-a-quoted-key",
+        ),
+        pytest.param(
+            'a: {"b" :1}\n',
+            lambda doc: doc["a"].__setitem__("b", 9),
+            'a: {"b" :9}\n',
+            id="value-behind-a-quoted-key-and-a-blank",
+        ),
+        pytest.param(
+            'a: {"b":1}\n',
+            lambda doc: doc["a"].__setitem__("c", 2),
+            'a: {"b":1, c: 2}\n',
+            id="new-key-next-to-a-quoted-one",
+        ),
+        pytest.param(
+            "a: {b:[1]}\n",
+            lambda doc: doc["a"].__setitem__("b", 9),
+            "a: {b: 9}\n",
+            id="value-in-the-place-of-a-bracket",
+        ),
+        pytest.param(
+            "a: {b:, c: 1}\n",
+            lambda doc: doc["a"].__setitem__("b", 9),
+            "a: {b: 9, c: 1}\n",
+            id="value-in-the-place-of-none",
+        ),
+        pytest.param(
+            '{&k "a":1}\n',
+            lambda doc: setattr(doc.anchors["k"][0], "value", "b"),
+            "{&k b: 1}\n",
+            id="plain-key-in-the-place-of-a-quoted-one",
+        ),
+    ],
+)
+def test_an_edit_and_the_blanks_in_a_flow_collection(
+    src: str, edit: Callable[[Any], None], expected: str
+) -> None:
+    """Blanks stay with the place they are in, on both output paths, and never change data."""
+    doc = yamlrocks.loads(src.encode(), option=RT)
+
+    edit(doc)
+
+    output = reemit.emit_both_ways(doc)
+    assert output == expected.encode()
+    assert yamlrocks.loads(output, option=RT).to_dict() == doc.to_dict()
+
+
+def test_a_key_set_to_a_lone_dash_touches_its_colon() -> None:
+    """A blank in front of its `:` would make a plain `-` an indicator."""
+    doc = yamlrocks.loads(b"{&k a : 1}\n", option=RT)
+
+    doc.anchors["k"][0].value = "-"
+
+    output = reemit.emit_from_tree(doc)
+    assert yamlrocks.loads(output) == {"-": 1}
+
+
+def test_includes_keep_the_blanks_in_a_flow_collection(tmp_path: pathlib.Path) -> None:
+    """A directive keeps the blanks around it, and the file it reads those inside."""
+    child = b"[ 1 ,2 ]\n"
+    (tmp_path / "x.yaml").write_bytes(child)
+    source = b"a: [ 0 ,  !include x.yaml , 3 ]\n"
+    doc = yamlrocks.loads(
+        source, option=RT | yamlrocks.OPT_INCLUDES, include_dir=str(tmp_path)
+    )
+
+    assert reemit.emit_from_tree(doc) == source
+    assert list(reemit.emit_includes_from_tree(doc).values()) == [child]

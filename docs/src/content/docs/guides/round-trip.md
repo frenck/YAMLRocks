@@ -637,7 +637,8 @@ spaces inside its brackets. Where its items differ in that, a new one gets `, `.
 A flow list laid out an item to a line gets a new item on a line of its own, in
 the column of the others, with the comma after it that the list's items have. A
 removed item takes the separator next to it along, or its own lines, and taking
-out the last one leaves `[]`. The comments behind and inside the list stay:
+out the last one leaves `[]`, or `[ ]` where the brackets had spaces inside. The
+comments behind and inside the list stay:
 
 ```python
 import yamlrocks
@@ -1359,7 +1360,7 @@ Round-trip mode keeps the parts of a document that carry human intent:
   an `!include_dir_*` directory include reads. A file a plain `!include` reads
   takes your edit into its own text the same way. Rebuilding keeps all of the
   above, but normalizes
-  the finer layout, like the spacing inside `[1,2]`.
+  the finer layout, like the line breaks inside a flow collection.
 - The documents of a stream you did not edit keep their source text: only the
   ones you changed are rebuilt. Deleting a document rebuilds the whole stream.
   So does a change that rebuilds a document in a stream that mixes line
@@ -1374,6 +1375,11 @@ Round-trip mode keeps the parts of a document that carry human intent:
 - Blank lines and indentation
 - Spaces and tabs at the end of a line. They stay behind a value that is
   replaced, and go with a value or comment that is removed.
+- Spaces and tabs within a line of a flow collection: inside the brackets
+  (`[ a ]`) and around every `,` and `:` (`[a,b]`, `{"a":1}`). They stay around a
+  value that is replaced. A new entry gets the separator the others have between
+  them, or `, ` where those differ. A value that would run on into its key
+  without a space gets one.
 - Anchors (`&name`), aliases (`*name`), and merge keys (`<<`)
 - Custom tags and `!include` directives (see [includes](/guides/includes/)).
   A custom tag stays as written, so a round-trip load takes no `tags` or

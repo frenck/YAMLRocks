@@ -250,6 +250,31 @@ def test_a_time_around_a_daylight_saving_change_is_written(moment, fold, expecte
     assert doc["k"].isoformat() == expected
 
 
+def test_two_keys_for_one_moment_are_refused():
+    """In a repeated hour Python tells a moment in a named zone from the same one
+    with an offset. YAML writes both the same, and would lose the first."""
+    named = dt.datetime(2024, 10, 27, 2, 30, tzinfo=Amsterdam())
+    offset = dt.datetime.fromisoformat(named.isoformat())
+    entries = {named: 1, offset: 2}
+    assert len(entries) == 2
+
+    doc = yamlrocks.loads("k: a\n", option=RT | TS)
+    with pytest.raises(ValueError, match="read as the same key"):
+        doc["k"] = entries
+    assert doc.to_yaml() == b"k: a\n"
+
+
+def test_dates_that_differ_are_keys_of_their_own():
+    """A day, its midnight, and that midnight in UTC are three keys, in Python
+    and in the document."""
+    midnight = dt.datetime(2024, 1, 15)
+    entries = {DAY: 1, midnight: 2, midnight.replace(tzinfo=dt.UTC): 3}
+    doc = yamlrocks.loads("k: a\n", option=RT | TS)
+    doc["k"] = entries
+    assert doc.to_dict() == {"k": entries}
+    assert yamlrocks.loads(doc.to_yaml(), option=TS) == {"k": entries}
+
+
 def test_a_datetime_yaml_cannot_hold_is_refused():
     """A YAML timestamp has no seconds in its offset: one that needs them would
     read back as a string."""

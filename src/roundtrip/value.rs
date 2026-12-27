@@ -257,11 +257,13 @@ fn python_to_node_depth_inner(
         // and if that mutates the dict, iterating it live panics ("dictionary
         // changed size during iteration"). Mirrors the fast path's `dict_to_pairs`.
         let snapshot = crate::ffi::convert::dict_entries(dict);
-        // Two keys of a `dict` never read as one, unless a value object
-        // spells one of them: `YAMLRocksScalar("x")` and `"x"` are two keys
-        // to Python, and the same one to YAML.
-        let spelled = snapshot.iter().any(|(key, _)| is_value_object(key));
-        let pairs = mapping_pairs(py, &snapshot, target, place, place.in_flow, spelled)?;
+        // Two keys Python tells apart can be the same one to YAML:
+        // `YAMLRocksScalar("x")` and `"x"`, or one moment in the hour a
+        // daylight saving change repeats, with a named zone and with its offset.
+        let check_keys = snapshot
+            .iter()
+            .any(|(key, _)| is_value_object(key) || key.is_instance_of::<PyDate>());
+        let pairs = mapping_pairs(py, &snapshot, target, place, place.in_flow, check_keys)?;
         return Ok(YamlNode::new(YamlNodeKind::Mapping(pairs), span).with_fresh_serial());
     }
     if let Some(node) = value_object_node(py, obj, target, place)? {
@@ -296,7 +298,7 @@ fn is_plain_data(obj: &Bound<'_, PyAny>) -> bool {
 
 /// Convert the entries of a mapping, the keys on one line, and inside a flow
 /// collection when `in_flow`. With `check_keys`, refuse two keys that read as
-/// one, which only a value object can spell.
+/// one, which a value object or a `datetime` can spell.
 fn mapping_pairs(
     py: Python<'_>,
     entries: &[(Bound<'_, PyAny>, Bound<'_, PyAny>)],

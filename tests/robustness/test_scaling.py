@@ -266,6 +266,11 @@ def comments(count: int) -> bytes:
     )
 
 
+def empty_explicit_keys_below_comments(count: int) -> bytes:
+    """Comment lines, then as many entries whose explicit key is left empty."""
+    return b"# note\n" * count + b"- ?\n  : value\n" * count
+
+
 def anchors_and_aliases(count: int) -> bytes:
     """Many anchors, each referenced by an alias right after it."""
     return b"".join(
@@ -627,6 +632,12 @@ LINEAR_CASES = [
         id="round-trip-multi-line-plain",
     ),
     pytest.param(comments, round_trip_load, 2500, id="round-trip-comments"),
+    pytest.param(
+        empty_explicit_keys_below_comments,
+        round_trip_load,
+        2500,
+        id="round-trip-empty-explicit-keys-below-comments",
+    ),
     pytest.param(anchors_and_aliases, round_trip_load, 1000, id="round-trip-anchors"),
     pytest.param(deep_flow_nesting, round_trip_load, 120, id="round-trip-deep-flow"),
     pytest.param(

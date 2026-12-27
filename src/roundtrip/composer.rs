@@ -1539,8 +1539,10 @@ fn record_blanks_behind_explicit_value_indicator(
     };
     let line = &behind_colon[..line_end];
     let content = line.trim_end_matches([' ', '\t']);
-    // A `#` opens a comment, or is in a tag: then the blanks go.
-    if !content.contains('#') {
+    // A comment has its own blanks. Its `#` opens the line or follows a
+    // blank: one inside a tag (`!<tag:x#y>`) is part of that tag.
+    let has_comment = content.starts_with('#') || content.contains(" #") || content.contains("\t#");
+    if !has_comment {
         let blanks = state.copy_blanks(&line[content.len()..]);
         node.set_blanks_behind_introducer(blanks);
     }
@@ -1821,7 +1823,9 @@ fn visit_for_comments_inner(
                 visit_for_comments(val, context, state, true, intro);
                 if style == NodeStyle::Block {
                     record_blanks_behind_value(val, intro, context, state);
-                    if key.explicit_key {
+                    // A key left empty (`?` alone) has no place of its own in
+                    // the source, so nothing says where its `:` is to be found.
+                    if key.explicit_key && !is_bare_empty(key) {
                         record_blanks_behind_value(key, Intro::None, context, state);
                         let key_end = key.end_offset;
                         record_blanks_behind_explicit_value_indicator(val, key_end, context, state);
@@ -1867,8 +1871,10 @@ fn visit_for_comments_inner(
     // it. A node holds one inline comment: where the scalar's introducer
     // already gave it one (`key: # note` above the header), this one is kept
     // with the comments below that, marked as written behind the header.
-    if let Some((spaces, text, blanks)) = block_scalar_header_comment(node) {
-        let line_end_blanks = state.copy_blanks(&blanks);
+    // The blanks can be most of the input, so their copy is one that can fail.
+    let header_comment = block_scalar_header_comment(node)
+        .map(|(spaces, text, blanks)| (spaces, text.to_owned(), state.copy_blanks(blanks)));
+    if let Some((spaces, text, line_end_blanks)) = header_comment {
         if node.comments().inline.is_none() {
             node.set_inline_spaces(spaces);
             node.set_inline_comment(Some(text));
@@ -1999,7 +2005,7 @@ fn visit_for_comments_inner(
 /// the number of blanks in front of its `#`, and the white space at its end.
 /// Both texts are what the scanner records for any other comment (see
 /// [`Comment`]). `None` for any other node, and for a header without a comment.
-fn block_scalar_header_comment(node: &YamlNode) -> Option<(u32, String, String)> {
+fn block_scalar_header_comment(node: &YamlNode) -> Option<(u32, &str, &str)> {
     let YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) = &node.kind else {
         return None;
     };
@@ -2022,7 +2028,7 @@ fn block_scalar_header_comment(node: &YamlNode) -> Option<(u32, String, String)>
     } else {
         &text[trimmed.len()..]
     };
-    Some((spaces as u32, trimmed.to_owned(), blanks.to_owned()))
+    Some((spaces as u32, trimmed, blanks))
 }
 
 /// Whether something other than its own entry stands between the end of `node`

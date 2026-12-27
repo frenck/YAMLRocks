@@ -6538,7 +6538,12 @@ fn keep_document_header(target: &mut YamlNode, replacement: &mut YamlNode) {
     replacement.set_empty_documents(target.take_empty_documents());
     replacement.set_directives(target.take_directives());
     replacement.explicit_start = target.explicit_start;
-    replacement.set_blanks_behind_start_marker(target.blanks_behind_start_marker().into());
+
+    // A value an include directive resolved to has the blanks of its own
+    // file's `---`, which are not the ones behind this document's.
+    if target.source().is_none() {
+        replacement.set_blanks_behind_start_marker(target.blanks_behind_start_marker().into());
+    }
 }
 
 /// Note on the directory include that read `container`, if one did, that

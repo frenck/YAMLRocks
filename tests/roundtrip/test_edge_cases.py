@@ -807,6 +807,10 @@ def test_blank_lines_below_a_block_scalar_at_the_end_are_written_once() -> None:
         pytest.param("a:  \n  !t  \n  b: 1\n", id="properties-on-their-own-line"),
         pytest.param("!t  \na: 1\n", id="properties-above-a-root"),
         pytest.param("? a\n:  \n  - 1\n", id="value-of-an-explicit-key"),
+        pytest.param(
+            "? a\n: !<tag:example.com,2000:x#y>  \n  - 1\n",
+            id="tag-with-a-hash-on-an-explicit-key",
+        ),
         # Behind a comment.
         pytest.param("# h  \n# i\t\na: 1\n", id="comments-above"),
         pytest.param("#  \n# \n#\na: 1\n", id="comments-without-text"),
@@ -971,6 +975,15 @@ def test_an_edit_and_the_blanks_at_line_ends(
     assert reemit.emit_both_ways(doc) == wanted
 
 
+def test_a_detached_alias_keeps_the_blanks_of_its_own_line() -> None:
+    """A copy that takes the place of an alias ends its line as the alias did."""
+    doc = yamlrocks.loads(b"a: &x 1  \nb: *x\t\n", option=RT)
+
+    doc.node["b"].detach()
+
+    assert reemit.emit_both_ways(doc) == b"a: &x 1  \nb: 1\t\n"
+
+
 def test_a_comment_set_back_gets_its_blanks_back() -> None:
     """Setting a changed comment back to its loaded text restores the whole line."""
     source = b"# h  \na: 1 # n  \n"
@@ -1006,3 +1019,19 @@ def test_includes_keep_the_blanks_at_line_ends(tmp_path: pathlib.Path) -> None:
 
     assert reemit.emit_from_tree(doc) == source
     assert list(reemit.emit_includes_from_tree(doc).values()) == [child]
+
+
+def test_a_replaced_root_include_leaves_the_blanks_of_its_file_there(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The blanks behind the `---` of an included file do not move to the document that includes it."""
+    (tmp_path / "x.yaml").write_bytes(b"---\t\na: 1\n")
+    doc = yamlrocks.loads(
+        b"---\n!include x.yaml\n",
+        option=RT | yamlrocks.OPT_INCLUDES,
+        include_dir=str(tmp_path),
+    )
+
+    doc.node.value = "new"
+
+    assert reemit.emit_both_ways(doc) == b"---\nnew\n"

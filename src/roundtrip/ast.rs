@@ -532,8 +532,12 @@ impl YamlNode {
     }
 
     /// Start where the alias `alias` does, which this copy of its target takes
-    /// the place of: on the line of the introducer, or on one below it.
+    /// the place of: on the line of the introducer, or on one below it. The
+    /// blanks that end the alias's line are the ones of this place, not those
+    /// behind the target where it is defined.
     pub fn start_in_place_of(&mut self, alias: &YamlNode) {
+        self.set_blanks_behind_value(alias.comments().blanks_behind_value.into());
+
         let below = alias.starts_below_introducer();
         self.set_starts_below_introducer(below);
         self.set_properties_below_introducer(below);

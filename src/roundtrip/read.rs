@@ -787,7 +787,7 @@ fn is_collection(node: &YamlNode) -> bool {
 /// The nodes the aliases in `node` bring in, as written out: what reading
 /// `node` where it is written charges. What is written is no larger than the
 /// input, so only the aliases are charged.
-fn aliased_size(node: &YamlNode, anchors: &AnchorMap<'_>) -> usize {
+pub(crate) fn aliased_size(node: &YamlNode, anchors: &AnchorMap<'_>) -> usize {
     // A collection key nests as deep as the input does.
     crate::stack::guard(|| match &node.kind {
         YamlNodeKind::Alias(_) => anchors.expanded_size(node),

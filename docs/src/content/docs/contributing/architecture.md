@@ -427,7 +427,9 @@ Untrusted input is bounded at several points (see
   each include the next one twice (`src/include/mod.rs`). A directory listed
   for an `!include_dir_*` counts toward that same number, and one load looks at
   no more than `MAX_INCLUDE_DIR_ENTRIES = 1_000_000` directory entries, which
-  stops a walk through directories that link to each other.
+  stops a walk through directories that link to each other. Every expansion of a
+  file after its first is charged the nodes it adds, to the same `MAX_NODES`
+  budget as the aliases (`src/include/repeats.rs`).
 - **Schema references**: a chain of `$ref` stops after `MAX_REF_DEPTH = 128`
   hops, and one validation follows at most `MAX_REF_FOLLOWS = 100_000`
   (`src/schema/mod.rs`).

@@ -191,6 +191,11 @@ for one load, over all its includes together. A load also looks at no more than 
 million directory entries, of any kind. Beyond either, the load raises
 `YAMLRocksIncludeDepthError`.
 
+You can include the same file as often as you like, up to a point: every time after
+the first counts against the load's
+[node budget](/reference/security/#denial-of-service-protections), ten million nodes
+in all. Going over it raises the same error.
+
 ## Merging an included file with `<<`
 
 A [merge key](/guides/loading/#anchors-aliases-and-merge-keys) can take an

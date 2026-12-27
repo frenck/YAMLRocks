@@ -1589,6 +1589,7 @@ fn loads_via_ast(
     let parse_options = ParseOptions::for_schema(options_schema);
     let tags = options.resolve_tags;
     let root_path = source.root_path;
+    let mut repeated_nodes = 0;
     let (nodes, file_map, file_sources) = if tags.any() {
         let mut resolver = include_resolver(
             options,
@@ -1611,6 +1612,7 @@ fn loads_via_ast(
         let warnings = resolver.take_warnings();
         errors::log_load_warnings(py, &warnings, root_path.as_deref(), resolver.files());
         report_missing_refs(py, &mut resolver, &source.missing)?;
+        repeated_nodes = resolver.repeated_nodes();
         let (file_map, file_sources) = resolver.into_parts();
         (nodes, file_map, file_sources)
     } else {
@@ -1715,7 +1717,11 @@ fn loads_via_ast(
         schema: root.document_schema(options_schema),
         resolve_timestamps,
     };
-    let anchors = crate::roundtrip::anchors::build_anchor_map(&nodes).with_files(&file_map);
+    // The aliases this read meets and the files the load repeated share one
+    // budget.
+    let anchors = crate::roundtrip::anchors::build_anchor_map(&nodes)
+        .with_files(&file_map)
+        .with_expanded(repeated_nodes);
     if annotated {
         annotate_node(
             py,

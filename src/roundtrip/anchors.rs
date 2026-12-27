@@ -1255,6 +1255,13 @@ impl<'a> AnchorMap<'a> {
         Self { files, ..self }
     }
 
+    /// This map, for a read of a tree where repeated includes already used
+    /// `nodes` of the budget the aliases are charged to.
+    pub(crate) fn with_expanded(self, nodes: usize) -> Self {
+        self.aliases_expanded.set(nodes);
+        self
+    }
+
     /// The paths of the files the nodes were read from, by `file_id`.
     pub(crate) fn files(&self) -> &'a [PathBuf] {
         self.files

@@ -262,7 +262,7 @@ class YAMLRocksCircularIncludeError(YAMLRocksIncludeError):
 
 
 class YAMLRocksIncludeDepthError(YAMLRocksIncludeError):
-    """The include chain grew past the maximum allowed depth."""
+    """An include chain is too deep, or a load expands too many files or nodes."""
 
 
 class YAMLRocksIncludeConfinementError(YAMLRocksIncludeError):

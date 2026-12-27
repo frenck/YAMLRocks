@@ -2857,6 +2857,154 @@ def test_include_fanout_terminates_within_time_budget():
     assert proc.stdout.strip() == b"OK"
 
 
+# -- Files included more than once --------------------------------------------
+
+# Aliases stand in for size below: the budget of ten million nodes is crossed
+# with a few thousand nodes in memory.
+_INCLUDE_BUDGET = "include expansion exceeded the maximum of 10000000 nodes"
+_ALIAS_BUDGET = "document expands to too many nodes"
+
+_REPEAT_LOADS = pytest.mark.parametrize(
+    "option",
+    [0, yamlrocks.OPT_ANNOTATED, yamlrocks.OPT_ROUND_TRIP],
+    ids=["fast", "annotated", "round-trip"],
+)
+
+
+def _repeating_file(aliases: int) -> str:
+    """A file of `1005 + 1001 * aliases` nodes with its aliases written out."""
+    ones = ", ".join(["1"] * 1000)
+    repeats = ", ".join(["*a"] * aliases)
+    return f"a: &a [{ones}]\nb: [{repeats}]\n"
+
+
+def _plain_file(nodes: int) -> str:
+    """A file of `nodes` nodes: a sequence and its items."""
+    return "- 1\n" * (nodes - 1)
+
+
+def _include_many(target: str, times: int, name: str = "k") -> str:
+    """Block mapping entries that include `target` `times` times."""
+    return "".join(f"{name}{n}: !include {target}\n" for n in range(times))
+
+
+def _load_included(base, document: str, option: int = 0):
+    """Load `document` with its includes resolved against `base`."""
+    return yamlrocks.loads(
+        document, option=option | yamlrocks.OPT_INCLUDES, include_dir=base
+    )
+
+
+@_REPEAT_LOADS
+def test_a_file_included_past_the_node_budget_is_refused(tmp_path, option):
+    """A file of a million nodes is refused when its repeats pass ten million."""
+    (tmp_path / "big.yaml").write_text(_repeating_file(1000))
+
+    assert len(_load_included(tmp_path, _include_many("big.yaml", 9), option)) == 9
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeDepthError, match=_INCLUDE_BUDGET
+    ) as error:
+        _load_included(tmp_path, _include_many("big.yaml", 12), option)
+    assert "big.yaml" in str(error.value)
+    assert error.value.file == str((tmp_path / "big.yaml").resolve())
+
+
+def test_plain_nodes_of_a_repeat_count_on_a_round_trip_load(tmp_path):
+    """Nodes written out are charged to the same budget as what aliases repeat."""
+    # Ten times leaves 17,992 nodes of the budget.
+    (tmp_path / "big.yaml").write_text(_repeating_file(1107))
+    (tmp_path / "small.yaml").write_text(_plain_file(1000))
+    used = _include_many("big.yaml", 10)
+    option = yamlrocks.OPT_ROUND_TRIP
+
+    # The first one is free, so these are 17 repeats.
+    within = used + _include_many("small.yaml", 18, "s")
+    assert _load_included(tmp_path, within, option).to_yaml().decode() == within
+
+    beyond = used + _include_many("small.yaml", 19, "s")
+    with pytest.raises(yamlrocks.YAMLRocksIncludeDepthError, match=_INCLUDE_BUDGET):
+        _load_included(tmp_path, beyond, option)
+
+
+@pytest.mark.parametrize("option", [0, yamlrocks.OPT_ANNOTATED])
+def test_repeated_files_and_aliases_share_one_budget(tmp_path, option):
+    """What the root's aliases expand to and what included files repeat add up."""
+    # The aliases leave 19,021 nodes of the budget.
+    ones = ", ".join(["1"] * 1000)
+    used = (
+        f"a: &a [{ones}]\n"
+        f"b: &b [{', '.join(['*a'] * 999)}]\n"
+        f"c: [{', '.join(['*b'] * 8)}]\n"
+        f"d: [{', '.join(['*a'] * 980)}]\n"
+    )
+    (tmp_path / "small.yaml").write_text(_plain_file(1000))
+    (tmp_path / "large.yaml").write_text(_plain_file(20_000))
+
+    within = _load_included(tmp_path, used + _include_many("small.yaml", 20), option)
+    assert within["k19"] == [1] * 999
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match=_ALIAS_BUDGET):
+        _load_included(tmp_path, used + _include_many("small.yaml", 21), option)
+
+    # A file larger than what is left is real input the first time.
+    once = _load_included(tmp_path, used + _include_many("large.yaml", 1), option)
+    assert len(once["k0"]) == 19_999
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match=_ALIAS_BUDGET):
+        _load_included(tmp_path, used + _include_many("large.yaml", 2), option)
+
+
+@_REPEAT_LOADS
+def test_a_small_file_included_many_times_loads(tmp_path, option):
+    """Hundreds of repeats of an ordinary file load, each with its content."""
+    (tmp_path / "small.yaml").write_text("x: 1\ny: [2, 3]\n")
+
+    loaded = _load_included(tmp_path, _include_many("small.yaml", 500), option)
+
+    if option == yamlrocks.OPT_ROUND_TRIP:
+        loaded = loaded.to_dict()
+    assert loaded == {f"k{n}": {"x": 1, "y": [2, 3]} for n in range(500)}
+
+
+@_REPEAT_LOADS
+def test_a_repeat_reached_through_other_files_is_charged(tmp_path, option):
+    """Files that are each included once still repeat the one they all include."""
+    (tmp_path / "big.yaml").write_text(_repeating_file(1000))
+    for number in range(12):
+        (tmp_path / f"via{number}.yaml").write_text("x: !include big.yaml\n")
+    root = "".join(f"k{n}: !include via{n}.yaml\n" for n in range(12))
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeDepthError, match=_INCLUDE_BUDGET):
+        _load_included(tmp_path, root, option)
+
+
+@_REPEAT_LOADS
+@pytest.mark.parametrize("form", ["named", "list", "merge_named", "merge_list"])
+def test_a_directory_included_past_the_node_budget_is_refused(tmp_path, form, option):
+    """A directory directive that reads the same file again repeats that file."""
+    (tmp_path / "t").mkdir()
+    (tmp_path / "t" / "big.yaml").write_text(_repeating_file(1000))
+
+    def root(times):
+        return "".join(f"k{n}: !include_dir_{form} t\n" for n in range(times))
+
+    assert len(_load_included(tmp_path, root(9), option)) == 9
+    with pytest.raises(yamlrocks.YAMLRocksIncludeDepthError, match=_INCLUDE_BUDGET):
+        _load_included(tmp_path, root(12), option)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+@_REPEAT_LOADS
+def test_symlinks_to_one_file_in_a_directory_are_repeats(tmp_path, option):
+    """Links to one file are the same file, whatever they are called."""
+    (tmp_path / "big.yaml").write_text(_repeating_file(1000))
+    (tmp_path / "t").mkdir()
+    for number in range(12):
+        (tmp_path / "t" / f"link{number}.yaml").symlink_to("../big.yaml")
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeDepthError, match=_INCLUDE_BUDGET):
+        _load_included(tmp_path, "k: !include_dir_named t", option)
+
+
 def test_schema_validation_resolves_aliases():
     """The schema validator still sees an alias as its referent, not null."""
     src = b"defaults: &d {port: 80}\nserver: *d\n"

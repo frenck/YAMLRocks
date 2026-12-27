@@ -806,6 +806,8 @@ def test_blank_lines_below_a_block_scalar_at_the_end_are_written_once() -> None:
         pytest.param("- !t  \n  a: 1\n- &x  \n  - 2\n", id="properties-on-a-dash"),
         pytest.param("a:  \n  !t  \n  b: 1\n", id="properties-on-their-own-line"),
         pytest.param("!t  \na: 1\n", id="properties-above-a-root"),
+        pytest.param("\ufeff!t  \na: 1\n", id="properties-above-a-root-with-a-bom"),
+        pytest.param("? !t  \n: 1\n? &x\t\n: 2\n", id="properties-as-explicit-keys"),
         pytest.param("? a\n:  \n  - 1\n", id="value-of-an-explicit-key"),
         pytest.param(
             "? a\n: !<tag:example.com,2000:x#y>  \n  - 1\n",

@@ -1488,6 +1488,9 @@ impl RoundTripEmitter {
             // So does a tagged null built in code, which has no other form.
             _ if is_loaded_empty_key(key) || is_property_only_null(key) => {
                 self.emit_anchor_tag_compact(key);
+                // The blanks behind its properties end the line of the `?`.
+                let blanks = key.blanks_behind_introducer();
+                self.buf.extend_from_slice(blanks.as_bytes());
                 self.buf.push(b'\n');
             }
             // A block scalar (literal/folded) key, plus any other inline content

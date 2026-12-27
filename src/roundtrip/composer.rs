@@ -1625,6 +1625,8 @@ fn open_their_line(properties_start: usize, input: &str) -> bool {
     // Only the blanks in front of the properties are looked at, not the whole
     // line: a long line of anchored empty entries would cost its length each.
     let before = input[..properties_start].trim_end_matches([' ', '\t']);
+    // A byte order mark in front of them is no content of that line.
+    let before = before.strip_prefix('\u{feff}').unwrap_or(before);
     before.is_empty() || before.ends_with(['\n', '\r'])
 }
 

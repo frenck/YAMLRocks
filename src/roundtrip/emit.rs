@@ -2823,8 +2823,11 @@ impl IncludedFile<'_> {
     fn emit(&self, source: Option<&str>) -> Result<WrittenFile, OutOfMemory> {
         // A file is written back in the line break it ends its lines with,
         // also where it is rebuilt.
-        let WrittenFile { bytes, from_tree } = self.emit_in_line_feeds(source)?;
+        let WrittenFile {
+            bytes, from_tree, ..
+        } = self.emit_in_line_feeds(source)?;
         Ok(WrittenFile {
+            edited: true,
             bytes: in_line_break_of(bytes, source)?,
             from_tree: in_line_break_of(from_tree, source)?,
         })
@@ -2880,7 +2883,11 @@ impl IncludedFile<'_> {
                     Some(bytes) => bytes,
                     None => emit_file(roots, *stream, source, Rebuild::ChangedInPlace)?,
                 };
-                Ok(WrittenFile { bytes, from_tree })
+                Ok(WrittenFile {
+                    bytes,
+                    from_tree,
+                    edited: true,
+                })
             }
             Self::Member(file) => WrittenFile::from_tree(file.emit(source)?),
         }
@@ -2895,6 +2902,9 @@ pub struct WrittenFile {
     /// The file rendered from the tree. Two places that read one file hold
     /// the same content when these agree, however each writes it.
     pub from_tree: Vec<u8>,
+    /// Whether the place was edited. An edit that was set back since leaves
+    /// the text of the load, and still is one.
+    pub edited: bool,
 }
 
 /// A changed file, by its `file_id`, or that there was no memory to render it.
@@ -2906,7 +2916,14 @@ impl WrittenFile {
         Ok(Self {
             from_tree: fallible::copy_bytes(&bytes)?,
             bytes,
+            edited: true,
         })
+    }
+
+    /// The file as a place that was not edited gives it.
+    fn left_as_loaded(mut self) -> Self {
+        self.edited = false;
+        self
     }
 
     /// Whether its text was kept, with the edits written into it.
@@ -3412,9 +3429,9 @@ pub fn collect_include_changes(
             };
             let cached = file_sources.get(file_id as usize).and_then(Option::as_ref);
             let written = match cached {
-                Some(src) if !file.modified() => {
-                    fallible::copy_bytes(src.as_bytes()).and_then(WrittenFile::from_tree)
-                }
+                Some(src) if !file.modified() => fallible::copy_bytes(src.as_bytes())
+                    .and_then(WrittenFile::from_tree)
+                    .map(WrittenFile::left_as_loaded),
                 _ => file.emit(cached.map(String::as_str)),
             };
             out.push((file_id, written));
@@ -3442,7 +3459,11 @@ pub fn collect_include_renderings(
                 .and_then(Option::as_deref);
             let rendered = file
                 .emit(source)
-                .and_then(|written| WrittenFile::from_tree(written.from_tree));
+                .and_then(|written| WrittenFile::from_tree(written.from_tree))
+                .map(|written| match file.modified() {
+                    true => written,
+                    false => written.left_as_loaded(),
+                });
             out.push((file_id, rendered));
         })?;
     }
@@ -3541,15 +3562,15 @@ impl SecretUse<'_> {
 
         // Its entries got a serial to tell two uses of it apart, which the
         // emitter reads as entries an edit made. Those have no position.
-        let was_loaded = |node: &YamlNode| node.span.offset != 0;
+        let wleft_as_loaded = |node: &YamlNode| node.span.offset != 0;
         match &mut value.kind {
             YamlNodeKind::Mapping(pairs) => {
-                for (key, _) in pairs.iter_mut().filter(|(key, _)| was_loaded(key)) {
+                for (key, _) in pairs.iter_mut().filter(|(key, _)| wleft_as_loaded(key)) {
                     key.set_serial(0);
                 }
             }
             YamlNodeKind::Sequence(items) => {
-                for item in items.iter_mut().filter(|item| was_loaded(item)) {
+                for item in items.iter_mut().filter(|item| wleft_as_loaded(item)) {
                     item.set_serial(0);
                 }
             }

@@ -469,38 +469,46 @@ fn first_alias_of_an_anchor_outside(value: &YamlNode) -> Option<&str> {
 }
 
 /// The name and line of the first alias of one of `anchors` in the file read
-/// as `root`, below the secret at `entry`.
+/// as `root`, below the secret at `entry`. An anchor of that name written in
+/// between takes the alias over, so the name is done with from there on.
 fn first_alias_outside<'a>(
     root: &'a YamlNode,
     entry: usize,
     anchors: &[String],
 ) -> Option<(&'a str, u32)> {
-    fn find<'a>(node: &'a YamlNode, anchors: &[String]) -> Option<(&'a str, u32)> {
+    fn find<'a>(node: &'a YamlNode, anchors: &mut Vec<&str>) -> Option<(&'a str, u32)> {
         // Grow the native stack on demand. See [`crate::stack`].
-        crate::stack::guard(|| match &node.kind {
-            YamlNodeKind::Alias(name) => anchors
-                .contains(name)
-                .then_some((name.as_str(), node.span.line)),
-            YamlNodeKind::Mapping(pairs) => pairs
-                .iter()
-                .find_map(|(key, value)| find(key, anchors).or_else(|| find(value, anchors))),
-            YamlNodeKind::Sequence(items) => items.iter().find_map(|item| find(item, anchors)),
-            _ => None,
+        crate::stack::guard(|| {
+            let found = match &node.kind {
+                YamlNodeKind::Alias(name) => anchors
+                    .contains(&name.as_str())
+                    .then_some((name.as_str(), node.span.line)),
+                YamlNodeKind::Mapping(pairs) => pairs
+                    .iter()
+                    .find_map(|(key, value)| find(key, anchors).or_else(|| find(value, anchors))),
+                YamlNodeKind::Sequence(items) => items.iter().find_map(|item| find(item, anchors)),
+                _ => None,
+            };
+
+            // An anchor names its node once the node is complete.
+            if let Some(anchor) = node.anchor() {
+                anchors.retain(|name| *name != anchor);
+            }
+            found
         })
     }
 
-    if anchors.is_empty() {
-        return None;
-    }
     let YamlNodeKind::Mapping(pairs) = &root.kind else {
         return None;
     };
+    let mut anchors: Vec<&str> = anchors.iter().map(String::as_str).collect();
+
     // An alias means an anchor written before it, so one above the secret
     // never meant an anchor in it.
     pairs
         .iter()
         .skip(entry + 1)
-        .find_map(|(key, value)| find(key, anchors).or_else(|| find(value, anchors)))
+        .find_map(|(key, value)| find(key, &mut anchors).or_else(|| find(value, &mut anchors)))
 }
 
 /// The name and the value of the secret at `entry` of a file read as `roots`.

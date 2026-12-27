@@ -1492,7 +1492,7 @@ pub fn compute_include_changes(
 ) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
     let mut collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
         .map_err(|edit| unstorable_edit(&edit))?;
-    yield_to_secret_edits(&mut collected, file_map, file_sources, secrets);
+    yield_to_secret_edits(&mut collected, file_map, secrets);
     collected.extend(secrets.written(file_map)?);
     one_version_of_each(collected, file_map, |_| true)
 }
@@ -1526,7 +1526,7 @@ pub fn compute_include_contents(
 ) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
     let mut collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
         .map_err(|edit| unstorable_edit(&edit))?;
-    yield_to_secret_edits(&mut collected, file_map, file_sources, secrets);
+    yield_to_secret_edits(&mut collected, file_map, secrets);
     collected.extend(secrets.written(file_map)?);
     one_version_of_each(collected, file_map, |path| paths.contains(&path))
 }
@@ -1538,7 +1538,6 @@ pub fn compute_include_contents(
 fn yield_to_secret_edits(
     collected: &mut Vec<RenderedFile>,
     file_map: &[PathBuf],
-    file_sources: &[Option<String>],
     secrets: &SecretEdits,
 ) {
     collected.retain(|(file_id, written)| {
@@ -1548,13 +1547,9 @@ fn yield_to_secret_edits(
         if !path.is_some_and(|path| secrets.has_file(path, file_map)) {
             return true;
         }
-        let source = file_sources
-            .get(*file_id as usize)
-            .and_then(Option::as_deref);
-        match (written, source) {
-            (Ok(written), Some(source)) => written.bytes != source.as_bytes(),
-            _ => true,
-        }
+        // An edit that was set back gives the text of the load too, and
+        // still says what the file has to hold.
+        written.as_ref().map_or(true, |written| written.edited)
     });
 }
 
@@ -1678,7 +1673,7 @@ pub fn compute_changed_include_changes(
     let mut collected =
         crate::roundtrip::emit::collect_changed_include_changes(nodes, file_sources)
             .map_err(|edit| unstorable_edit(&edit))?;
-    yield_to_secret_edits(&mut collected, file_map, file_sources, secrets);
+    yield_to_secret_edits(&mut collected, file_map, secrets);
     collected.extend(secrets.written(file_map)?);
     for (file_id, written) in collected {
         let Some(path) = file_map.get(file_id as usize) else {
@@ -2187,6 +2182,7 @@ mod tests {
         WrittenFile {
             bytes: bytes.into(),
             from_tree: from_tree.into(),
+            edited: true,
         }
     }
 

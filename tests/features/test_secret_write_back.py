@@ -895,3 +895,28 @@ def test_a_secret_in_a_merged_directory_keeps_its_yaml_version(load, secrets_fil
         doc.node["key"][0].tag = None
     assert doc.save() == []
     assert secrets_file.read_text() == secrets
+
+
+def test_an_anchor_written_in_between_takes_the_alias_over(load, secrets_file):
+    """The alias never meant the anchor in the secret, so that one may go."""
+    secrets = "login: {a: &x 1, b: &x 2}\nshadow: &x 3\nother: *x\n"
+    doc = load(secrets, b"key: !secret login\n")
+    del doc["key"]["b"]
+    doc.save()
+    assert secrets_file.read_text() == secrets.replace(", b: &x 2", "")
+
+
+def test_an_include_edit_set_back_is_held_against_the_secret(load, secrets_file):
+    """An edit through the include that is set back still has its say."""
+    secrets = "login: {port: 1}\n"
+    doc = load(secrets, b"all: !include secrets.yaml\nkey: !secret login\n")
+    doc["all"]["login"]["port"] = 2
+    doc["key"]["port"] = 2
+    doc.save()
+    saved = secrets_file.read_text()
+    assert saved == "login: {port: 2}\n"
+
+    doc["all"]["login"]["port"] = 1
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError):
+        doc.save()
+    assert secrets_file.read_text() == saved

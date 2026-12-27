@@ -215,6 +215,41 @@ def test_a_document_that_reads_no_dates_takes_none(assign, option):
     assert doc.to_yaml() == b"k: a\n"
 
 
+class Amsterdam(dt.tzinfo):
+    """The clock of Amsterdam around the changes of 2024: summer time from
+    March 31, 02:00 up to October 27, 03:00, when the hour before repeats."""
+
+    def utcoffset(self, moment):
+        """Two hours in summer; ``fold`` picks a side in the odd hours."""
+        wall = moment.replace(tzinfo=None, fold=0)
+        starts = dt.datetime(2024, 3, 31, 3 if moment.fold == 0 else 2)
+        ends = dt.datetime(2024, 10, 27, 3 if moment.fold == 0 else 2)
+        return dt.timedelta(hours=2 if starts <= wall < ends else 1)
+
+    def dst(self, moment):
+        """What summer time adds."""
+        return self.utcoffset(moment) - dt.timedelta(hours=1)
+
+
+@pytest.mark.parametrize(
+    ("moment", "fold", "expected"),
+    [
+        (dt.datetime(2024, 10, 27, 2, 30), 0, "2024-10-27T02:30:00+02:00"),
+        (dt.datetime(2024, 10, 27, 2, 30), 1, "2024-10-27T02:30:00+01:00"),
+        (dt.datetime(2024, 3, 31, 2, 30), 0, "2024-03-31T02:30:00+01:00"),
+        (dt.datetime(2024, 3, 31, 2, 30), 1, "2024-03-31T02:30:00+02:00"),
+    ],
+    ids=["repeated-first", "repeated-second", "skipped", "skipped-fold"],
+)
+def test_a_time_around_a_daylight_saving_change_is_written(moment, fold, expected):
+    """Python never calls such a time equal to one in another time zone, but its
+    offset says which one it is, so it goes in like any other."""
+    doc = yamlrocks.loads("k: a\n", option=RT | TS)
+    doc["k"] = moment.replace(tzinfo=Amsterdam(), fold=fold)
+    assert doc.to_yaml().decode() == f"k: {expected}\n"
+    assert doc["k"].isoformat() == expected
+
+
 def test_a_datetime_yaml_cannot_hold_is_refused():
     """A YAML timestamp has no seconds in its offset: one that needs them would
     read back as a string."""

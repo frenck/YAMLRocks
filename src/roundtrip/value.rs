@@ -620,10 +620,13 @@ fn timestamp_node(
     }
 
     let text: String = obj.call_method0("isoformat")?.extract()?;
+    // The texts are compared, not the values: a time in the hour a daylight
+    // saving change repeats or skips never equals one in another time zone.
     let reads_back = match crate::resolver::timestamp::parse(&text) {
         Some(timestamp) => crate::ffi::convert::timestamp_to_py(py, &timestamp)?
             .bind(py)
-            .eq(obj)?,
+            .call_method0("isoformat")?
+            .eq(&text)?,
         None => false,
     };
     if !reads_back {

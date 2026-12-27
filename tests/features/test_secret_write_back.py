@@ -300,7 +300,8 @@ def test_a_second_save_writes_nothing(load, secrets_file):
     assert doc.save() == []
     assert secrets_file.read_text() == "sentinel"
 
-    secrets_file.write_text(BLOCK.replace("1", "2"))
+    # In bytes, as Windows would write other line breaks than the save did.
+    secrets_file.write_bytes(BLOCK.replace("1", "2").encode())
     doc["key"]["user"] = "other"
     assert doc.save() == [str(secrets_file)]
     assert secrets_file.read_text() == BLOCK.replace("1", "2").replace("guest", "other")

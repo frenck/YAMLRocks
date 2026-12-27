@@ -200,6 +200,10 @@ def test_a_path_of_escapes_is_cut_by_what_is_shown():
         f'm in "{exact}d"'
     )
 
+    # A file in the include stack is shown the same way.
+    stacked = yamlrocks.YAMLRocksDecodeError("m", include_stack=[(f"{exact}\n", 2)])
+    assert str(stacked) == f'm\n  included from "{exact}...", line 2'
+
 
 def test_a_file_name_that_is_not_utf8_is_escaped():
     """The bytes Python keeps as lone surrogates never reach a stream raw."""

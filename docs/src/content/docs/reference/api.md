@@ -637,6 +637,10 @@ as a string, so there it raises `TypeError`. A `datetime` no YAML timestamp can
 hold, with seconds in its offset, raises `ValueError`. See
 [assigning a date](/guides/round-trip/#assigning-a-date).
 
+A `dict` with two keys that would be written as the same key, like
+`Decimal("0.1")` next to `0.1`, raises `ValueError`: the second would hide the
+first when the document is read back.
+
 When the stream holds several documents with content, the object behaves as a
 list of them: `len()` counts the documents, iterating yields them, `doc[n]` reads
 the nth one (empty documents are not counted, and `doc[-1]` is the last),

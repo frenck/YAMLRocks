@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDate, PyDict, PyFloat, PyInt, PyList, PyString};
+use pyo3::types::{PyBool, PyDate, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use crate::display::shown;
 use crate::ffi::errors::too_deep_to_assign;
@@ -259,11 +259,10 @@ fn python_to_node_depth_inner(
         // changed size during iteration"). Mirrors the fast path's `dict_to_pairs`.
         let snapshot = crate::ffi::convert::dict_entries(dict);
         // Two keys Python tells apart can be the same one to YAML:
-        // `YAMLRocksScalar("x")` and `"x"`, or one moment in the hour a
-        // daylight saving change repeats, with a named zone and with its offset.
-        let check_keys = snapshot
-            .iter()
-            .any(|(key, _)| is_value_object(key) || key.is_instance_of::<PyDate>());
+        // `YAMLRocksScalar("x")` and `"x"`, `Decimal("0.1")` and `0.1`, or one
+        // moment in the hour a daylight saving change repeats, with a named
+        // zone and with its offset.
+        let check_keys = !snapshot.iter().all(|(key, _)| is_builtin_scalar(key));
         let pairs = mapping_pairs(py, &snapshot, target, place, place.in_flow, check_keys)?;
         return Ok(YamlNode::new(YamlNodeKind::Mapping(pairs), span).with_fresh_serial());
     }
@@ -297,9 +296,20 @@ fn is_plain_data(obj: &Bound<'_, PyAny>) -> bool {
         || obj.is_exact_instance_of::<PyDict>()
 }
 
+/// Whether `obj` is a scalar of a built-in type itself, not of a subclass. Two
+/// of these that Python tells apart are two keys to YAML as well. Any other
+/// object compares by rules of its own.
+fn is_builtin_scalar(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_exact_instance_of::<PyString>()
+        || obj.is_exact_instance_of::<PyInt>()
+        || obj.is_exact_instance_of::<PyFloat>()
+        || obj.is_exact_instance_of::<PyBool>()
+        || obj.is_none()
+}
+
 /// Convert the entries of a mapping, the keys on one line, and inside a flow
 /// collection when `in_flow`. With `check_keys`, refuse two keys that read as
-/// one, which a value object or a `datetime` can spell.
+/// one: pass it unless every key [`is_builtin_scalar`].
 fn mapping_pairs(
     py: Python<'_>,
     entries: &[(Bound<'_, PyAny>, Bound<'_, PyAny>)],
@@ -336,6 +346,10 @@ fn refuse_duplicate_keys(pairs: &[(YamlNode, YamlNode)], target: &ScalarTarget) 
             let Some(identity) = KeyIdentity::read_as(key, reading, KeyEquality::Python) else {
                 continue;
             };
+            // Python keeps every NaN key apart, also when it reads them back.
+            if matches!(&identity, KeyIdentity::Scalar(key) if key.is_nan()) {
+                continue;
+            }
             if seen.insert(identity) {
                 continue;
             }

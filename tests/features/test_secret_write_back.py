@@ -755,3 +755,42 @@ def test_a_merge_key_without_an_alias_is_written(load, secrets_file):
     doc["key"]["port"] = 2
     doc.save()
     assert secrets_file.read_text() == "login: {<<: {user: guest}, port: 2}\n"
+
+
+def test_a_comment_set_back_after_a_save_is_saved(load, secrets_file):
+    """A use a save wrote from says what the secret holds, edited or not."""
+    doc = load(BLOCK, b"key: !secret login\nother: !secret login\n")
+    doc.node["key"]["port"].comment = "note"
+    doc.save()
+    assert "# note" in secrets_file.read_text()
+
+    doc.node["key"]["port"].comment = None
+    assert doc.save() == [str(secrets_file)]
+    assert secrets_file.read_text() == BLOCK
+
+
+def test_an_anchor_taken_off_around_another_is_refused(load, secrets_file):
+    """The anchor on a collection comes after the ones inside it."""
+    secrets = "login: {group: &x {child: &x 1}}\nother: *x\n"
+    doc = load(secrets, b"key: !secret login\n")
+    doc.node["key"]["group"].anchor = None
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match=r"alias '\*x'"):
+        doc.save()
+    assert secrets_file.read_text() == secrets
+
+
+def test_an_anchored_item_that_shifts_is_still_itself(load, secrets_file):
+    """Removing the item in front of it does not change what an alias means."""
+    doc = load("login: [1, &x 2]\nother: *x\n", b"key: !secret login\n")
+    del doc["key"][0]
+    doc.save()
+    assert secrets_file.read_text() == "login: [&x 2]\nother: *x\n"
+
+
+def test_an_alias_above_the_secret_is_not_in_the_way(load, secrets_file):
+    """It means an anchor above it, whatever the secret below does to its own."""
+    secrets = "base: &x 0\nother: *x\nlogin: {a: &x 1, b: &x 2}\n"
+    doc = load(secrets, b"key: !secret login\n")
+    del doc["key"]["b"]
+    doc.save()
+    assert secrets_file.read_text() == secrets.replace(", b: &x 2", "")

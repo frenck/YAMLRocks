@@ -21,7 +21,7 @@ use crate::roundtrip::document::edited_below;
 use crate::roundtrip::emit::{
     collect_secret_uses, emit_changed_documents_in_place, emit_changed_documents_with,
     emit_roundtrip_all_with, in_line_break_of, with_ending_of, without_added_line_break,
-    RenderedFile, SecretUse, WrittenFile,
+    RenderedFile, WrittenFile,
 };
 use crate::roundtrip::splice::{
     first_line_break, has_marker_line, line_start_of, lines_with_offsets, replace_in_source,
@@ -41,6 +41,9 @@ struct EditedSecrets {
     /// The new value of each edited secret, by its position among the entries
     /// of the file. Empty when every edit an earlier save wrote was set back.
     values: BTreeMap<usize, YamlNode>,
+    /// The uses each of those values was taken from, by
+    /// [`SecretUse::place`].
+    edited_at: BTreeMap<usize, Vec<(u32, usize)>>,
 }
 
 /// The secrets edits to `nodes` changed, on top of the ones in `saved`, which
@@ -56,12 +59,23 @@ pub fn secret_edits(
     let uses = collect_secret_uses(nodes).map_err(|edit| unstorable_edit(&edit))?;
     let mut edits = saved.clone();
 
-    // Every edited secret still in the document says itself what it holds
-    // now. One that was not edited holds the value from the load, which is
-    // not what an earlier save of another use of it wrote.
-    for SecretUse { origin, .. } in uses.iter().filter(|secret| secret.modified()) {
-        if let Some(edited) = edits.0.get_mut(&origin.file.file_id) {
+    // A use that an earlier save took a value from says itself what the
+    // secret holds now: its edit, or the value from the load once more when
+    // the edit was set back. So does a use that is edited now. Any other
+    // one still holds the value from the load, which is not what that save
+    // wrote.
+    for secret in &uses {
+        let origin = secret.origin;
+        let Some(edited) = edits.0.get_mut(&origin.file.file_id) else {
+            continue;
+        };
+        let saved_from_it = edited
+            .edited_at
+            .get(&origin.entry)
+            .is_some_and(|places| places.contains(&secret.place()));
+        if secret.modified() || saved_from_it {
             edited.values.remove(&origin.entry);
+            edited.edited_at.remove(&origin.entry);
         }
     }
 
@@ -99,7 +113,13 @@ pub fn secret_edits(
             .or_insert_with(|| EditedSecrets {
                 file: Arc::clone(file),
                 values: BTreeMap::new(),
+                edited_at: BTreeMap::new(),
             });
+        edited
+            .edited_at
+            .entry(*entry)
+            .or_default()
+            .push(secret.place());
         if let Some(earlier) = edited.values.get(entry) {
             if rendered(earlier)? != rendered(&value)? {
                 return Err(refusal(
@@ -355,10 +375,14 @@ fn replace_secret(
 
     // The check above takes every anchor inside the secret for the same one
     // before and after. An alias further down means the last of its name, so
-    // where that one sits in the secret has to stay as well.
+    // that has to be the same node as before.
     let moved: Vec<_> = last_definitions(roots_entry(roots, entry))
         .into_iter()
-        .filter(|(anchor, place)| defined.get(anchor).is_some_and(|before| before != place))
+        .filter(|(anchor, node)| {
+            defined
+                .get(anchor)
+                .is_some_and(|before| !node.is_the_same_as(before))
+        })
         .map(|(anchor, _)| anchor)
         .collect();
     match first_alias_outside(&roots[0], entry, &moved) {
@@ -375,12 +399,33 @@ fn roots_entry(roots: &[YamlNode], entry: usize) -> &YamlNode {
     }
 }
 
-/// Where the last definition of each anchor name inside `value` sits, as a
-/// hash of the keys and indexes that lead to it: a file can hold an anchor on
-/// every node, so the way to each is not kept. The anchor on `value` itself
-/// stays on its position, so it is left out.
-fn last_definitions(value: &YamlNode) -> BTreeMap<String, u64> {
-    fn collect(node: &YamlNode, place: u64, found: &mut BTreeMap<String, u64>) {
+/// Which node an anchor inside a secret is on.
+#[derive(Clone, Copy)]
+struct AnchoredNode {
+    /// Where the node starts in the file, or `0` for one an edit made.
+    offset: usize,
+    /// A hash of the keys and indexes that lead to the node. A file can hold
+    /// an anchor on every node, so the way to each is not kept.
+    place: u64,
+}
+
+impl AnchoredNode {
+    /// Whether this node, after an edit, is `before`, a node of the file. A
+    /// node the file had is known by where it starts, wherever the edit left
+    /// it. One the edit made is the same when it sits where `before` did.
+    fn is_the_same_as(&self, before: &Self) -> bool {
+        if self.offset == 0 {
+            self.place == before.place
+        } else {
+            self.offset == before.offset
+        }
+    }
+}
+
+/// The node the last definition of each anchor name inside `value` is on.
+/// The anchor on `value` itself stays on its position, so it is left out.
+fn last_definitions(value: &YamlNode) -> BTreeMap<String, AnchoredNode> {
+    fn collect(node: &YamlNode, place: u64, found: &mut BTreeMap<String, AnchoredNode>) {
         // Grow the native stack on demand. See [`crate::stack`].
         crate::stack::guard(|| {
             let mut visit = |step: (&str, Option<&str>, usize), child: &YamlNode| {
@@ -388,10 +433,13 @@ fn last_definitions(value: &YamlNode) -> BTreeMap<String, u64> {
                 (place, step).hash(&mut hasher);
                 let place = hasher.finish();
 
-                if let Some(anchor) = child.anchor() {
-                    found.insert(anchor.to_owned(), place);
-                }
+                // An anchor names its node once the node is complete, so the
+                // one on a collection comes after those inside it.
                 collect(child, place, found);
+                if let Some(anchor) = child.anchor() {
+                    let offset = child.span.offset;
+                    found.insert(anchor.to_owned(), AnchoredNode { offset, place });
+                }
             };
             match &node.kind {
                 YamlNodeKind::Mapping(pairs) => {
@@ -423,7 +471,7 @@ fn last_definitions(value: &YamlNode) -> BTreeMap<String, u64> {
 }
 
 /// The name and line of the first alias of one of `anchors` in the file read
-/// as `root`, outside the secret at `entry`.
+/// as `root`, below the secret at `entry`.
 fn first_alias_outside<'a>(
     root: &'a YamlNode,
     entry: usize,
@@ -449,10 +497,12 @@ fn first_alias_outside<'a>(
     let YamlNodeKind::Mapping(pairs) = &root.kind else {
         return None;
     };
-    pairs.iter().enumerate().find_map(|(index, (key, value))| {
-        let value = (index != entry).then_some(value);
-        find(key, anchors).or_else(|| value.and_then(|value| find(value, anchors)))
-    })
+    // An alias means an anchor written before it, so one above the secret
+    // never meant an anchor in it.
+    pairs
+        .iter()
+        .skip(entry + 1)
+        .find_map(|(key, value)| find(key, anchors).or_else(|| find(value, anchors)))
 }
 
 /// The name and the value of the secret at `entry` of a file read as `roots`.

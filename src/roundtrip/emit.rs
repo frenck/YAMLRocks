@@ -3503,6 +3503,16 @@ pub struct SecretUse<'a> {
 }
 
 impl SecretUse<'_> {
+    /// The file and the offset of the `!secret` the content stands at, which
+    /// tells this use from every other one of its secret.
+    pub fn place(&self) -> (u32, usize) {
+        let span = match self.content {
+            FileContent::Node(node) => node.span,
+            FileContent::Merged { shell, .. } => shell.span,
+        };
+        (span.file_id, span.offset)
+    }
+
     /// Whether an edit changed the content.
     pub fn modified(&self) -> bool {
         self.content.modified()

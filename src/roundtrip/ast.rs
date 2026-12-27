@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::resolver::Schema;
-use crate::scanner::{ScalarStyle, Span};
+use crate::scanner::{CommentText, ScalarStyle, Span};
 
 /// A rich YAML node that preserves all structural information for round-tripping.
 ///
@@ -111,6 +111,8 @@ struct NodeExtras {
     inline_comment: Option<Box<str>>,
     /// Number of spaces between the value and the `#` of the inline comment.
     inline_spaces: u32,
+    /// See [`Comments::inline_unspaced`].
+    inline_unspaced: bool,
     /// See [`YamlNode::properties_below_introducer`].
     properties_below_introducer: bool,
     /// See [`YamlNode::starts_below_introducer`].
@@ -495,6 +497,7 @@ impl YamlNode {
             view.head = &extras.head_comments;
             view.inline = extras.inline_comment.as_deref();
             view.inline_spaces = extras.inline_spaces;
+            view.inline_unspaced = extras.inline_unspaced;
             view.raw = extras.raw.as_deref();
             view.foot = &extras.foot_comments;
             if let Some(blanks) = &extras.line_end_blanks {
@@ -538,6 +541,14 @@ impl YamlNode {
     pub fn set_inline_spaces(&mut self, spaces: u32) {
         if let Some(extras) = self.extras_for(spaces != 0) {
             extras.inline_spaces = spaces;
+        }
+    }
+
+    /// Set whether the inline comment stands right behind its `#`. See
+    /// [`Comments::inline_unspaced`].
+    pub fn set_inline_unspaced(&mut self, unspaced: bool) {
+        if let Some(extras) = self.extras_for(unspaced) {
+            extras.inline_unspaced = unspaced;
         }
     }
 
@@ -870,6 +881,7 @@ impl YamlNode {
             head,
             inline,
             inline_spaces,
+            inline_unspaced,
             inline_before_value,
             value_pad,
             compact,
@@ -889,6 +901,7 @@ impl YamlNode {
         self.set_head_comments(head);
         self.set_inline_comment(inline);
         self.set_inline_spaces(inline_spaces);
+        self.set_inline_unspaced(inline_unspaced);
         self.set_raw(raw);
         self.set_foot_comments(foot);
         self.set_blanks_behind_value(blanks_behind_value);
@@ -910,6 +923,7 @@ impl YamlNode {
             comments.head = std::mem::take(&mut extras.head_comments);
             comments.inline = extras.inline_comment.take().map(String::from);
             comments.inline_spaces = std::mem::take(&mut extras.inline_spaces);
+            comments.inline_unspaced = std::mem::take(&mut extras.inline_unspaced);
             comments.raw = extras.raw.take().map(String::from);
             comments.foot = std::mem::take(&mut extras.foot_comments);
             if let Some(blanks) = &mut extras.line_end_blanks {
@@ -1441,6 +1455,7 @@ impl YamlNode {
             self.space_foot_as_loaded(&loaded.foot);
             if self.comments().inline == loaded.inline.as_deref() {
                 self.set_blanks_behind_inline(loaded.blanks_behind_inline.clone());
+                self.set_inline_unspaced(loaded.inline_unspaced);
             }
         }
 
@@ -1478,9 +1493,9 @@ impl YamlNode {
 
     /// Take the blank lines below the head comments from `loaded`, the ones the
     /// source holds there: an edit written in the source leaves them where they
-    /// are. Lines set back to those loaded have all of them, and the blanks at
-    /// the ends of the lines. Any others stand
-    /// in the place of the loaded ones, above the blank lines below the last.
+    /// are. Lines set back to those loaded have all of them, the blanks at the
+    /// ends of the lines, and the form of their `#`. Any others stand in the
+    /// place of the loaded ones, above the blank lines below the last.
     ///
     /// The lines above an introducer and those below it are told apart: an
     /// edit changes one side at a time, and the other keeps what it had.
@@ -1506,6 +1521,7 @@ impl YamlNode {
                 for (comment, loaded) in side.iter_mut().zip(&loaded_side) {
                     comment.blank_after = loaded.blank_after;
                     comment.line_end_blanks.clone_from(&loaded.line_end_blanks);
+                    comment.unspaced = loaded.unspaced;
                 }
                 continue;
             }
@@ -1870,6 +1886,9 @@ pub struct Comments {
     /// preserving alignment padding (`x: 1      # note`) across a re-emit. `0`
     /// means "not captured" (a synthetic comment), which emits as a single space.
     pub inline_spaces: u32,
+    /// Whether [`inline`](Self::inline) stands right behind its `#` (`#note`),
+    /// without the usual space.
+    pub inline_unspaced: bool,
     /// Whether [`inline`](Self::inline) was written on the line that *introduces*
     /// this value (after a mapping key's `:` or a sequence `-`) while the value
     /// itself begins on a later line, as in `key: # note`. The emitter keeps such
@@ -1923,6 +1942,9 @@ pub struct HeadComment {
     /// `String`: the text never grows after attachment, so there is no spare
     /// capacity to record.
     pub text: Box<str>,
+    /// Whether the text stands right behind the `#` (`#note`), without the
+    /// usual space.
+    pub unspaced: bool,
     /// Whether it was written *below* the comment on the node's introducer,
     /// rather than above the introducer itself. Always `false` for a node whose
     /// introducer carries no comment, where there is no dividing line.
@@ -1956,6 +1978,7 @@ impl HeadComment {
     pub fn above(text: impl Into<Box<str>>) -> Self {
         Self {
             text: text.into(),
+            unspaced: false,
             below_introducer: false,
             behind_header: false,
             header_spaces: 0,
@@ -1969,11 +1992,21 @@ impl HeadComment {
     pub fn below(text: impl Into<Box<str>>) -> Self {
         Self {
             text: text.into(),
+            unspaced: false,
             below_introducer: true,
             behind_header: false,
             header_spaces: 0,
             blank_after: 0,
             line_end_blanks: Box::default(),
+        }
+    }
+
+    /// This line as it is written, from its `#` on.
+    pub fn written(&self) -> CommentText<'_> {
+        CommentText {
+            text: &self.text,
+            unspaced: self.unspaced,
+            line_end_blanks: &self.line_end_blanks,
         }
     }
 }
@@ -1986,6 +2019,9 @@ impl HeadComment {
 pub struct FootComment {
     /// The comment text, without the leading `#`.
     pub text: Box<str>,
+    /// Whether the text stands right behind the `#` (`#note`), without the
+    /// usual space.
+    pub unspaced: bool,
     /// Whether it was written above the closing bracket of a flow collection,
     /// so that it is part of that collection's text.
     pub in_brackets: bool,
@@ -2005,6 +2041,7 @@ impl FootComment {
     pub fn below(text: impl Into<Box<str>>) -> Self {
         Self {
             text: text.into(),
+            unspaced: false,
             in_brackets: false,
             blank_before: 0,
             line_end_blanks: Box::default(),
@@ -2016,9 +2053,19 @@ impl FootComment {
     pub fn in_brackets(text: impl Into<Box<str>>) -> Self {
         Self {
             text: text.into(),
+            unspaced: false,
             in_brackets: true,
             blank_before: 0,
             line_end_blanks: Box::default(),
+        }
+    }
+
+    /// This line as it is written, from its `#` on.
+    pub fn written(&self) -> CommentText<'_> {
+        CommentText {
+            text: &self.text,
+            unspaced: self.unspaced,
+            line_end_blanks: &self.line_end_blanks,
         }
     }
 }
@@ -2071,10 +2118,11 @@ impl Comments {
     ///
     /// - The surroundings of the slot are inherited: the blank lines above it,
     ///   its comments before, inline and after, the run of spaces before that
-    ///   inline comment (so its column stays put), the blanks behind it, whether
-    ///   that comment sits on the introducer line (`key: # note`), the gap
-    ///   between the `:` or `-` and the value, and the blanks that end the
-    ///   value's line. None of these is part of the value's own text.
+    ///   inline comment (so its column stays put), whether it has a space behind
+    ///   its `#`, the blanks behind it, whether that comment sits on the
+    ///   introducer line (`key: # note`), the gap between the `:` or `-` and the
+    ///   value, and the blanks that end the value's line. None of these is part
+    ///   of the value's own text.
     /// - What describes the old value's own text is not: its verbatim source
     ///   (`raw`), which would replay the old value, the compact `- - 1`
     ///   layout of an old nested sequence, and the comments inside the brackets
@@ -2087,6 +2135,7 @@ impl Comments {
             head,
             inline,
             inline_spaces,
+            inline_unspaced,
             inline_before_value,
             value_pad,
             compact: _,
@@ -2101,6 +2150,7 @@ impl Comments {
         self.head = head;
         self.inline = inline;
         self.inline_spaces = inline_spaces;
+        self.inline_unspaced = inline_unspaced;
         self.inline_before_value = inline_before_value;
         self.value_pad = value_pad;
         self.foot = foot;
@@ -2117,6 +2167,7 @@ impl Comments {
             head: &self.head,
             inline: self.inline.as_deref(),
             inline_spaces: self.inline_spaces,
+            inline_unspaced: self.inline_unspaced,
             inline_before_value: self.inline_before_value,
             value_pad: self.value_pad,
             compact: self.compact,
@@ -2149,6 +2200,9 @@ pub struct CommentsView<'a> {
     /// Spaces between the value and the `#` of [`inline`](Self::inline). See
     /// [`Comments::inline_spaces`].
     pub inline_spaces: u32,
+    /// Whether [`inline`](Self::inline) stands right behind its `#`. See
+    /// [`Comments::inline_unspaced`].
+    pub inline_unspaced: bool,
     /// Whether [`inline`](Self::inline) sits on the line that introduces the
     /// value (`key: # note`). See [`Comments::inline_before_value`].
     pub inline_before_value: bool,
@@ -2185,6 +2239,7 @@ impl<'a> CommentsView<'a> {
         head: &[],
         inline: None,
         inline_spaces: 0,
+        inline_unspaced: false,
         inline_before_value: false,
         value_pad: 0,
         compact: false,
@@ -2195,6 +2250,15 @@ impl<'a> CommentsView<'a> {
         blanks_behind_inline: "",
         storage: std::ptr::null(),
     };
+
+    /// The comment behind the value as it is written, from its `#` on.
+    pub fn inline_written(self) -> Option<CommentText<'a>> {
+        self.inline.map(|text| CommentText {
+            text,
+            unspaced: self.inline_unspaced,
+            line_end_blanks: self.blanks_behind_inline,
+        })
+    }
 
     /// Whether these comments are written as `other` are: the same lines
     /// above the node, the same comment behind it, and the same below it.
@@ -2252,6 +2316,7 @@ impl<'a> CommentsView<'a> {
             head: self.head.to_vec(),
             inline: self.inline.map(str::to_owned),
             inline_spaces: self.inline_spaces,
+            inline_unspaced: self.inline_unspaced,
             inline_before_value: self.inline_before_value,
             value_pad: self.value_pad,
             compact: self.compact,
@@ -3004,6 +3069,7 @@ mod tests {
             head: vec![HeadComment::above("section")],
             inline: Some("note".to_owned()),
             inline_spaces: 4,
+            inline_unspaced: true,
             inline_before_value: true,
             value_pad: 3,
             compact: true,
@@ -3028,6 +3094,7 @@ mod tests {
         assert_eq!(replacement.head[0].text.as_ref(), "section");
         assert_eq!(replacement.inline.as_deref(), Some("note"));
         assert_eq!(replacement.inline_spaces, 4);
+        assert!(replacement.inline_unspaced);
         assert!(replacement.inline_before_value);
         assert_eq!(replacement.value_pad, 3);
         assert_eq!(replacement.foot, [FootComment::below("after")]);

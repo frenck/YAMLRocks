@@ -1399,6 +1399,9 @@ Round-trip mode keeps the parts of a document that carry human intent:
 - Blank lines and indentation
 - Spaces and tabs at the end of a line. They stay behind a value that is
   replaced, and go with a value or comment that is removed.
+- The space behind the `#` of a comment, or the lack of it: `#note`, `###` and
+  `#!shebang` stay as they are. Both `#note` and `# note` read as `note`. A
+  comment you set is written with the space.
 - Spaces and tabs within a line of a flow collection: inside the brackets
   (`[ a ]`) and around every `,` and `:` (`[a,b]`, `{"a":1}`). They stay around a
   value that is replaced. A new entry gets the separator the others have between
@@ -1429,8 +1432,8 @@ doc.to_yaml()
 
 There is one honest exception, and it applies only to a comment you write
 yourself: a comment **set** through the [`comment`](#yamlrocksnode) API uses a
-single space before the `#`, because a freshly written comment has no original
-spacing to keep.
+single space before the `#` and one behind it, because a freshly written comment
+has no original spacing to keep.
 
 ## Upgrading 1.1 spellings in place
 

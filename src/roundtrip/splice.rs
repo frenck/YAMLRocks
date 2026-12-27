@@ -28,7 +28,7 @@ use super::layout::Layout;
 use crate::encode::NullStyle;
 use crate::fallible::{OutOfMemory, Output};
 use crate::limits::MAX_IMPLICIT_KEY_CHARS;
-use crate::scanner::ScalarStyle;
+use crate::scanner::{CommentText, ScalarStyle};
 
 /// Not a character of the first line: columns are counted without it.
 const BYTE_ORDER_MARK: char = '\u{feff}';
@@ -1817,7 +1817,7 @@ impl Splicer<'_> {
         }
 
         let indentation = self.indentation_at(line_start)?;
-        let texts: Vec<&str> = new.iter().map(|comment| &*comment.text).collect();
+        let comments: Vec<_> = new.iter().map(HeadComment::written).collect();
         let written = match (lines.first(), lines.last()) {
             (Some((first, _)), Some((last, _))) => first.start..last.end,
             _ => line_start..line_start,
@@ -1828,7 +1828,7 @@ impl Splicer<'_> {
             return None;
         }
         self.copy_up_to(written.start)?;
-        self.push_comment_lines(&texts, indentation, self.line_break);
+        self.push_comment_lines(&comments, indentation, self.line_break);
         self.copied = written.end;
         Some(())
     }
@@ -1909,20 +1909,20 @@ impl Splicer<'_> {
             Place::Root => 0,
             Place::Value { .. } | Place::Item { .. } => node.span.column as usize,
         };
-        let texts: Vec<&str> = node
+        let comments: Vec<_> = node
             .comments()
             .foot
             .iter()
-            .map(|comment| &*comment.text)
+            .map(FootComment::written)
             .collect();
         // Without the comments, the blank lines above them go as well, but for
         // those the source of a block scalar ends in.
-        let blank_lines_go = texts.is_empty() && blank_above_foot(&loaded.foot) > 0;
+        let blank_lines_go = comments.is_empty() && blank_above_foot(&loaded.foot) > 0;
 
         // Those stay here, above the blank lines of whatever follows, where
         // the rebuild writes only the latter. So that writes this one.
         let ends_in_scalar_blanks = blank_lines_at(source, own_start) > 0 && !blank_lines_go;
-        if texts.is_empty() && ends_in_scalar_blanks {
+        if comments.is_empty() && ends_in_scalar_blanks {
             return None;
         }
         let written = match (lines.first(), lines.last()) {
@@ -1936,17 +1936,17 @@ impl Splicer<'_> {
         // line of its own, which ends the file the same way.
         let ends_without_break = written.end == source.len() && !source.ends_with(['\n', '\r']);
         if !ends_without_break {
-            self.push_comment_lines(&texts, indentation, self.line_break);
+            self.push_comment_lines(&comments, indentation, self.line_break);
         } else if lines.is_empty() {
-            if !texts.is_empty() {
+            if !comments.is_empty() {
                 self.output.extend_from_slice(self.line_break.as_bytes());
-                self.push_comment_lines(&texts, indentation, "");
+                self.push_comment_lines(&comments, indentation, "");
             }
-        } else if texts.is_empty() {
+        } else if comments.is_empty() {
             // The line break above the comment would end the file then.
             return None;
         } else {
-            self.push_comment_lines(&texts, indentation, "");
+            self.push_comment_lines(&comments, indentation, "");
         }
         self.copied = written.end;
         Some(())
@@ -2005,7 +2005,7 @@ impl Splicer<'_> {
 
         let comment_at = introducer_end + properties.trim_end_matches([' ', '\t']).len();
         self.copy_up_to(comment_at)?;
-        self.push_comment_behind(node.comments().inline);
+        self.push_comment_behind(node.comments().inline_written());
         self.copied = line_end;
         Some(())
     }
@@ -2453,7 +2453,7 @@ impl Splicer<'_> {
         }
 
         self.copy_up_to(comment_at)?;
-        self.push_comment_behind(node.comments().inline);
+        self.push_comment_behind(node.comments().inline_written());
         self.copied = comment_at + rest.len();
         Some(())
     }
@@ -2501,29 +2501,26 @@ impl Splicer<'_> {
     }
 
     /// Write ` # comment` as the emitter does, or nothing for no comment.
-    fn push_comment_behind(&mut self, comment: Option<&str>) {
+    fn push_comment_behind(&mut self, comment: Option<CommentText<'_>>) {
         let Some(comment) = comment else {
             return;
         };
-        self.output.extend_from_slice(b" #");
-        if !comment.is_empty() {
-            self.output.push(b' ');
-            self.output.extend_from_slice(comment.as_bytes());
-        }
+        self.output.push(b' ');
+        emit::push_comment(&mut self.output, comment);
     }
 
-    /// Write each of `texts` as a comment line indented by `indentation`
-    /// spaces, each but the last ending in a line break, the last in
-    /// `last_break`.
-    fn push_comment_lines(&mut self, texts: &[&str], indentation: usize, last_break: &str) {
-        for (position, text) in texts.iter().enumerate() {
+    /// Write each of `comments` as a line indented by `indentation` spaces,
+    /// each but the last ending in a line break, the last in `last_break`.
+    fn push_comment_lines(
+        &mut self,
+        comments: &[CommentText<'_>],
+        indentation: usize,
+        last_break: &str,
+    ) {
+        for (position, comment) in comments.iter().enumerate() {
             self.output.push_spaces(indentation);
-            self.output.push(b'#');
-            if !text.is_empty() {
-                self.output.push(b' ');
-                self.output.extend_from_slice(text.as_bytes());
-            }
-            let line_break = if position + 1 == texts.len() {
+            emit::push_comment(&mut self.output, *comment);
+            let line_break = if position + 1 == comments.len() {
                 last_break
             } else {
                 self.line_break
@@ -3456,20 +3453,14 @@ fn keep_comment_of(line: &str, node: &mut YamlNode) -> Option<()> {
     };
     let (before, comment) = (&line[..at], &line[at + 1..]);
 
-    let behind_sign = comment;
-    let text = comment.strip_prefix(' ').unwrap_or(comment);
-    let comment = text.trim_end();
+    let comment = CommentText::split(comment);
     if let Some(kept) = node.comments().inline {
-        return (kept == comment).then_some(());
+        return (kept == comment.text).then_some(());
     }
-    let blanks = if comment.is_empty() {
-        behind_sign
-    } else {
-        &text[comment.len()..]
-    };
     node.set_inline_spaces((before.len() - before.trim_end_matches(' ').len()) as u32);
-    node.set_inline_comment(Some(comment.to_owned()));
-    node.set_blanks_behind_inline(blanks.into());
+    node.set_inline_comment(Some(comment.text.to_owned()));
+    node.set_inline_unspaced(comment.unspaced);
+    node.set_blanks_behind_inline(comment.line_end_blanks.into());
     Some(())
 }
 

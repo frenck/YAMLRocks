@@ -23,7 +23,7 @@ use super::splice::{
 use crate::encode::NullStyle;
 use crate::fallible::{self, OutOfMemory, Output};
 use crate::parser::ParseOptions;
-use crate::scanner::{ScalarStyle, ScanErrorKind, Span};
+use crate::scanner::{CommentText, ScalarStyle, ScanErrorKind, Span};
 
 /// Indentation step (spaces per nesting level) for emitted block structures.
 const STEP: usize = 2;
@@ -1208,11 +1208,8 @@ impl RoundTripEmitter {
 
         let joins = || {
             let mut followed = fallible::copy_text(written)?;
-            fallible::push_char(&mut followed, '#')?;
-            if !first_foot.text.is_empty() {
-                fallible::push_char(&mut followed, ' ')?;
-                fallible::push_text(&mut followed, &first_foot.text)?;
-            }
+            fallible::push_text(&mut followed, first_foot.written().sign())?;
+            fallible::push_text(&mut followed, &first_foot.text)?;
             fallible::push_char(&mut followed, '\n')?;
 
             let alone = crate::scanner::reread_block_scalar(written, -1)?;
@@ -1758,7 +1755,7 @@ impl RoundTripEmitter {
         }
         // An empty value has no header left to write these behind.
         for comment in node.comments().head_behind_header() {
-            self.emit_comment_line(&comment.text, &comment.line_end_blanks, indent);
+            self.emit_comment_line(comment.written(), indent);
         }
         self.emit_properties_below_introducer(node, indent);
 
@@ -2642,7 +2639,12 @@ impl RoundTripEmitter {
     /// written between the comment lines above that introducer and those
     /// below it. `behind_key` is that comment, where the key cannot hold it
     /// itself: a block scalar in a block mapping does, behind its header.
-    fn emit_comments_above_key(&mut self, key: &YamlNode, behind_key: Option<&str>, indent: usize) {
+    fn emit_comments_above_key(
+        &mut self,
+        key: &YamlNode,
+        behind_key: Option<CommentText<'_>>,
+        indent: usize,
+    ) {
         let comments = key.comments();
         let Some(inline) = behind_key else {
             self.emit_head(comments, indent);
@@ -2657,7 +2659,7 @@ impl RoundTripEmitter {
         for comment in above {
             self.emit_head_comment(comment, indent);
         }
-        self.emit_comment_line(inline, comments.blanks_behind_inline, indent);
+        self.emit_comment_line(inline, indent);
         for comment in below {
             self.emit_head_comment(comment, indent);
         }
@@ -2681,7 +2683,7 @@ impl RoundTripEmitter {
         indent: usize,
     ) {
         // In a flow collection a block scalar is written quoted, on one line.
-        self.emit_comments_above_key(key, key.comments().inline, indent);
+        self.emit_comments_above_key(key, key.comments().inline_written(), indent);
         self.emit_head(written_comments(value), indent);
         self.write_indent(indent);
         self.emit_flow_key(key, "", indent);
@@ -2704,7 +2706,7 @@ impl RoundTripEmitter {
     /// bracket, each on its own line at the entries' `indent`.
     fn emit_closing_comments(&mut self, foot: &[FootComment], indent: usize) {
         for comment in foot.iter().filter(|comment| comment.in_brackets) {
-            self.emit_comment_line(&comment.text, &comment.line_end_blanks, indent);
+            self.emit_comment_line(comment.written(), indent);
         }
     }
 
@@ -2727,7 +2729,7 @@ impl RoundTripEmitter {
     fn emit_foot(&mut self, comments: CommentsView<'_>, indent: usize) {
         for comment in comments.foot.iter().filter(|comment| !comment.in_brackets) {
             self.emit_blank_before(comment.blank_before);
-            self.emit_comment_line(&comment.text, &comment.line_end_blanks, indent);
+            self.emit_comment_line(comment.written(), indent);
         }
     }
 
@@ -2736,27 +2738,17 @@ impl RoundTripEmitter {
     /// never read as the end of a block scalar (compare
     /// [`emit_blank_before`](Self::emit_blank_before)).
     fn emit_head_comment(&mut self, comment: &HeadComment, indent: usize) {
-        self.emit_comment_line(&comment.text, &comment.line_end_blanks, indent);
+        self.emit_comment_line(comment.written(), indent);
         if self.flow_depth == 0 {
             self.emit_blank_lines(comment.blank_after);
         }
     }
 
-    /// Write a comment on a line of its own, `blanks` at the end of it.
-    fn emit_comment_line(&mut self, comment: &str, blanks: &str, indent: usize) {
+    /// Write a comment on a line of its own.
+    fn emit_comment_line(&mut self, comment: CommentText<'_>, indent: usize) {
         self.write_indent(indent);
-        self.push_comment(comment, blanks);
+        push_comment(&mut self.buf, comment);
         self.buf.push(b'\n');
-    }
-
-    /// Write `# comment`, or a lone `#`, and the `blanks` behind it.
-    fn push_comment(&mut self, comment: &str, blanks: &str) {
-        self.buf.push(b'#');
-        if !comment.is_empty() {
-            self.buf.push(b' ');
-            self.buf.extend_from_slice(comment.as_bytes());
-        }
-        self.buf.extend_from_slice(blanks.as_bytes());
     }
 
     /// Write the comment `node` had behind its block scalar header while its
@@ -2768,17 +2760,13 @@ impl RoundTripEmitter {
         }
 
         for comment in node.comments().head_behind_header() {
-            self.push_inline_comment(
-                &comment.text,
-                &comment.line_end_blanks,
-                comment.header_spaces,
-            );
+            self.push_inline_comment(comment.written(), comment.header_spaces);
             self.header_comments_settled = Some(this);
         }
     }
 
     fn emit_inline_comment(&mut self, comments: CommentsView<'_>) {
-        let Some(comment) = comments.inline else {
+        let Some(comment) = comments.inline_written() else {
             return;
         };
         // Already written for this node, on its `key:` line or its header line.
@@ -2787,11 +2775,7 @@ impl RoundTripEmitter {
             return;
         }
 
-        self.push_inline_comment(
-            comment,
-            comments.blanks_behind_inline,
-            comments.inline_spaces,
-        );
+        self.push_inline_comment(comment, comments.inline_spaces);
         self.inline_comment_written = Some(this);
     }
 
@@ -2817,11 +2801,11 @@ impl RoundTripEmitter {
 
     /// Write ` # comment`, restoring the original padding before the `#`
     /// (alignment) or a single space for a synthetic comment (`spaces` 0).
-    fn push_inline_comment(&mut self, comment: &str, blanks: &str, spaces: u32) {
+    fn push_inline_comment(&mut self, comment: CommentText<'_>, spaces: u32) {
         for _ in 0..spaces.max(1) {
             self.buf.push(b' ');
         }
-        self.push_comment(comment, blanks);
+        push_comment(&mut self.buf, comment);
     }
 
     // -- Anchors & tags --
@@ -4170,10 +4154,17 @@ fn key_needs_explicit(key: &YamlNode, is_first: bool) -> bool {
     !is_first && key.synthetic && (key.tag().is_some() || key.anchor().is_some())
 }
 
+/// Write `comment` from its `#` through the blanks its line ends in.
+pub(super) fn push_comment(output: &mut Output, comment: CommentText<'_>) {
+    output.extend_from_slice(comment.sign().as_bytes());
+    output.extend_from_slice(comment.text.as_bytes());
+    output.extend_from_slice(comment.line_end_blanks.as_bytes());
+}
+
 /// The comment `key`, of a block mapping, holds as its inline one, which has
 /// no place behind a key: its `:` follows. Only a block scalar has one there,
 /// behind its header (`? | # note`), and writes it itself.
-fn comment_behind_key(key: &YamlNode) -> Option<&str> {
+fn comment_behind_key(key: &YamlNode) -> Option<CommentText<'_>> {
     let is_block_scalar = matches!(
         key.kind,
         YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded)
@@ -4182,7 +4173,7 @@ fn comment_behind_key(key: &YamlNode) -> Option<&str> {
         return None;
     }
 
-    key.comments().inline
+    key.comments().inline_written()
 }
 
 /// Whether `foot`, of a flow collection, holds a comment above its closing

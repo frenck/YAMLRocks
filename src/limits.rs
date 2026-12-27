@@ -38,6 +38,11 @@ pub(crate) const MAX_IMPLICIT_KEY_CHARS: usize = 1024;
 /// million nodes is far more than any real document yet caps memory at a few
 /// hundred megabytes. The composer holds a document it reads as data to the
 /// same budget (see `roundtrip::data_rules`).
+///
+/// A file included more than once repeats its nodes the same way, so every
+/// expansion of it after the first is charged to this budget as well (see
+/// `include::repeats`). Unlike an alias, a repeat is built in full, so a load
+/// that uses up the budget this way holds a gigabyte or more.
 pub(crate) const MAX_NODES: usize = 10_000_000;
 
 /// Total nodes a copy that expands aliases may hold: a detached alias, or a
@@ -71,7 +76,7 @@ pub(crate) const MAX_INCLUDE_DEPTH: usize = 50;
 /// that depth alone cannot catch. This total-work budget caps the whole expansion
 /// regardless of shape; 10,000 is far above any real configuration (the real-world
 /// corpus expands a few hundred) yet trips the doubling attack in well under a
-/// second.
+/// second. What the files that are read again hold is charged to [`MAX_NODES`].
 pub(crate) const MAX_INCLUDE_EXPANSIONS: usize = 10_000;
 
 /// Maximum number of directory entries a single load may look at across all

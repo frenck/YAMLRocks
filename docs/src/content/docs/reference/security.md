@@ -18,6 +18,7 @@ exhaustion), or crashing the interpreter. The mitigations below cover each.
 | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | Arbitrary object construction (`!!python/object/apply:os.system`) | No constructor exists; tags never instantiate Python objects.                               |
 | "Billion laughs" alias bomb                                       | Alias expansion is charged against a node budget and rejected before the copy is allocated. |
+| A large file included many times                                  | Every `!include` of a file after the first is charged to that budget.                       |
 | Merge key (`<<`) chains between anchors                           | Aliases a merge reads are charged to that budget; each anchor is merged only once.          |
 | Deeply nested input (`[[[[...`)                                   | A maximum nesting depth is enforced in both decode paths.                                   |
 | Circular `!include` files                                         | Include cycles are detected and rejected with a clear error.                                |
@@ -80,6 +81,19 @@ the same bomb still loads and writes back byte for byte. Reading it as data is
 held to the same budget: `to_dict()`, a view, `.value`, `walk()`, `to_json()`,
 and `dumps()` of a view raise the same error, instead of handing back something
 no encoder can write out.
+
+A file that is included more than once repeats its content just like an alias
+does, so it counts against the same budget of ten million nodes. The first
+`!include` of a file is free, because that is real input. Every time after that
+adds all the nodes the file expands to, including what its own includes and aliases
+bring in. It does not matter how the file is reached: through another included
+file, an `!include_dir_*`, or a symlink. Past the budget, the load raises
+`YAMLRocksIncludeDepthError`, or the alias error above when an alias is what goes
+over it. This holds for a round-trip load too.
+
+The budget counts nodes, not bytes. A repeated file that holds one very long string
+is only a few nodes, so cap the size of your input files as well when you do not
+trust them.
 
 Deeply nested input hits the depth cap instead of overflowing the stack:
 

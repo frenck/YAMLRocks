@@ -24,12 +24,16 @@ mod env_var;
 mod secret;
 mod secret_write;
 
+// The budget for files that are included more than once.
+mod repeats;
+
 // Every file an include or a secret is read from goes through `confined_read`,
 // which checks the file it opened and not only the path.
 mod confined_read;
 mod real_path;
 
 use confined_read::{read_inside, ReadError};
+use repeats::{FileCounts, FileExpansion};
 pub use secret_write::{secret_edits, SecretEdits};
 
 /// The text of the file at `path` when the file that opens there is inside the
@@ -132,6 +136,11 @@ pub struct IncludeResolver {
     /// Running count of the entries found in those directories, bounded by
     /// [`MAX_INCLUDE_DIR_ENTRIES`].
     listed_entries: usize,
+    /// Every file this load has expanded, by its canonical path, with what a
+    /// repeat of it expands to.
+    expanded_files: HashMap<PathBuf, FileCounts>,
+    /// What the repeats of those files have charged so far (see [`repeats`]).
+    repeated: usize,
     /// Non-fatal diagnostics gathered during resolution (e.g. a non-`debug`
     /// `logger:` value in a `secrets.yaml`), surfaced to the caller to emit
     /// through Python logging.
@@ -198,6 +207,8 @@ impl IncludeResolver {
             expansions: 0,
             listed_directories: 0,
             listed_entries: 0,
+            expanded_files: HashMap::new(),
+            repeated: 0,
             warnings: Vec::new(),
             collect_missing_secrets: false,
             missing_secrets: Vec::new(),
@@ -573,11 +584,12 @@ impl IncludeResolver {
             file_id,
             nodes,
             rootless_text,
-        } = self.read_and_compose(&include_path, &filename, node.span, stack)?;
+            expansion,
+        } = self.read_and_compose(&include_path, &filename, false, node.span, stack)?;
 
         let mut new_stack = stack.to_vec();
         new_stack.push(Inclusion {
-            path: include_path,
+            path: include_path.clone(),
             directive: node.span,
         });
 
@@ -601,6 +613,9 @@ impl IncludeResolver {
         // Only the first document is read. The rest are kept as written, so
         // writing the file back does not lose them.
         file_stream.later_documents = roots.collect();
+
+        let documents = std::iter::once(&resolved).chain(&file_stream.later_documents);
+        self.finish_expansion(&expansion, documents, &include_path, node.span, stack)?;
 
         // A file whose root is a directive of its own (`!include leaf.yaml`)
         // resolved to a node that already carries that directive. It belongs
@@ -727,16 +742,18 @@ impl IncludeResolver {
                     file_id,
                     nodes,
                     rootless_text,
+                    expansion,
                 } = self.read_and_compose(
                     &file_path,
                     &file_path.to_string_lossy(),
+                    every_document,
                     node.span,
                     stack,
                 )?;
 
                 let mut new_stack = stack.to_vec();
                 new_stack.push(Inclusion {
-                    path: file_path,
+                    path: file_path.clone(),
                     directive: node.span,
                 });
 
@@ -752,6 +769,11 @@ impl IncludeResolver {
                     }
                     documents.push((self.resolve_node(root, &new_stack)?, stream));
                 }
+
+                let resolved = documents.iter().flat_map(|(root, stream)| {
+                    std::iter::once(root).chain(&stream.later_documents)
+                });
+                self.finish_expansion(&expansion, resolved, &file_path, node.span, stack)?;
 
                 files.push(DirectoryFile {
                     stem,
@@ -1240,12 +1262,15 @@ impl IncludeResolver {
 
     /// Read a confined file, register it for write-back, and compose it to AST
     /// nodes. These three steps always occur together at an include boundary;
-    /// `display` names the file in the read error, and `span` is the directive
-    /// that includes it.
+    /// `display` names the file in the read error, `every_document` says whether
+    /// the caller resolves more than the first document, and `span` is the
+    /// directive that includes it. The caller hands the expansion to
+    /// [`finish_expansion`](Self::finish_expansion) once the file is resolved.
     fn read_and_compose(
         &mut self,
         path: &Path,
         display: &str,
+        every_document: bool,
         span: Span,
         stack: &[Inclusion],
     ) -> Result<IncludedFile, IncludeError> {
@@ -1270,6 +1295,7 @@ impl IncludeResolver {
                 stack,
             ));
         }
+        let expansion = self.start_expansion(path, every_document, span, stack)?;
 
         let content = self
             .canonical_base()
@@ -1299,6 +1325,7 @@ impl IncludeResolver {
             file_id,
             nodes,
             rootless_text,
+            expansion,
         })
     }
 
@@ -1786,7 +1813,8 @@ pub enum IncludeErrorKind {
     NotFound,
     /// An include refers back to a file already in the chain.
     Circular,
-    /// The include chain grew past [`MAX_INCLUDE_DEPTH`].
+    /// The include chain grew past [`MAX_INCLUDE_DEPTH`], or the load expands
+    /// to more files or nodes than it may.
     Depth,
     /// A target resolves outside the configured base directory.
     Confinement,
@@ -1843,6 +1871,8 @@ struct IncludedFile {
     /// The file's text, when it holds no document root. See
     /// [`IncludedStream::rootless_text`].
     rootless_text: Option<String>,
+    /// What to charge the file by, once it is resolved.
+    expansion: FileExpansion,
 }
 
 /// A directive a node reaches: written on it, or through an alias it is.

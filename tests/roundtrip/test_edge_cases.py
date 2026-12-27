@@ -1287,6 +1287,21 @@ def test_a_rebuild_lays_out_a_gap_with_a_line_break_itself(
             id="plain-key-in-the-place-of-a-quoted-one",
         ),
         pytest.param(
+            '{"a":1, b:[2]}\n',
+            lambda doc: (
+                setattr(doc.node["a"], "anchor", "x"),
+                setattr(doc.node["b"], "anchor", "y"),
+            ),
+            '{"a": &x 1, b: &y [2]}\n',
+            id="anchor-set-on-a-value-that-touches-its-colon",
+        ),
+        pytest.param(
+            '{"a":&x 1}\n',
+            lambda doc: setattr(doc.node["a"], "anchor", "y"),
+            '{"a":&y 1}\n',
+            id="another-anchor-on-a-value-that-touches-its-colon",
+        ),
+        pytest.param(
             "a: [1,2,3]\n",
             lambda doc: (doc["a"].insert(0, 0), doc["a"].__delitem__(1)),
             "a: [0,2,3]\n",

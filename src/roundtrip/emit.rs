@@ -4223,6 +4223,10 @@ fn bare_pair(item: &YamlNode) -> Option<(&YamlNode, &YamlNode)> {
 /// collection as key it does in front of anything (`{"a":1}`). Any other key
 /// would run on into the value: `{a:1}` holds the one key `a:1`.
 fn can_touch_colon(key: &YamlNode, value: &YamlNode) -> bool {
+    if gained_properties(value) {
+        return false;
+    }
+
     let is_collection = |node: &YamlNode| {
         matches!(
             node.kind,
@@ -4241,6 +4245,18 @@ fn can_touch_colon(key: &YamlNode, value: &YamlNode) -> bool {
     let opens_with_bracket =
         is_collection(value) && value.anchor().is_none() && value.tag().is_none();
     value.source().is_none() && (opens_with_bracket || is_loaded_empty(value))
+}
+
+/// Whether `value` was loaded without an anchor and without a tag, and an edit
+/// set one on it. Written into the source, that one gets a blank in front of it
+/// behind any `:` (`{"a":1}` to `{"a": &x 1}`), so a rebuild writes it as well.
+fn gained_properties(value: &YamlNode) -> bool {
+    let Some(SourcePlace::Retouched { text, .. }) = value.source_place() else {
+        return false;
+    };
+
+    let had_none = text.anchor.is_none() && text.tag.is_none();
+    had_none && (value.anchor().is_some() || value.tag().is_some())
 }
 
 /// Whether the plain key `key` only reads as itself with its `:` right behind

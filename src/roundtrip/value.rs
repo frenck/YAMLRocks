@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString};
+use pyo3::types::{PyDate, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use crate::display::shown;
 use crate::ffi::errors::too_deep_to_assign;
@@ -258,15 +258,20 @@ fn python_to_node_depth_inner(
         // and if that mutates the dict, iterating it live panics ("dictionary
         // changed size during iteration"). Mirrors the fast path's `dict_to_pairs`.
         let snapshot = crate::ffi::convert::dict_entries(dict);
-        // Two keys of a `dict` never read as one, unless a value object
-        // spells one of them: `YAMLRocksScalar("x")` and `"x"` are two keys
-        // to Python, and the same one to YAML.
-        let spelled = snapshot.iter().any(|(key, _)| is_value_object(key));
-        let pairs = mapping_pairs(py, &snapshot, target, place, place.in_flow, spelled)?;
+        // Two keys Python tells apart can be the same one to YAML:
+        // `YAMLRocksScalar("x")` and `"x"`, or one moment in the hour a
+        // daylight saving change repeats, with a named zone and with its offset.
+        let check_keys = snapshot
+            .iter()
+            .any(|(key, _)| is_value_object(key) || key.is_instance_of::<PyDate>());
+        let pairs = mapping_pairs(py, &snapshot, target, place, place.in_flow, check_keys)?;
         return Ok(YamlNode::new(YamlNodeKind::Mapping(pairs), span).with_fresh_serial());
     }
     if let Some(node) = value_object_node(py, obj, target, place)? {
         return Ok(node);
+    }
+    if obj.is_instance_of::<PyDate>() {
+        return timestamp_node(py, obj, target);
     }
     if let Some(error) = round_trip_object_error(obj) {
         return Err(error);
@@ -294,7 +299,7 @@ fn is_plain_data(obj: &Bound<'_, PyAny>) -> bool {
 
 /// Convert the entries of a mapping, the keys on one line, and inside a flow
 /// collection when `in_flow`. With `check_keys`, refuse two keys that read as
-/// one, which only a value object can spell.
+/// one, which a value object or a `datetime` can spell.
 fn mapping_pairs(
     py: Python<'_>,
     entries: &[(Bound<'_, PyAny>, Bound<'_, PyAny>)],
@@ -597,6 +602,44 @@ fn settle_tag(node: &mut YamlNode, target: &ScalarTarget) -> PyResult<()> {
         node.synthetic = false;
     }
     Ok(())
+}
+
+/// The node for `obj`, a `date` or `datetime`: its ISO text, plain, as `dumps`
+/// writes it. Fails where the document would not read that text back as `obj`:
+/// one that reads no timestamps gives a string, and an offset with seconds in
+/// it is no YAML timestamp.
+#[inline(never)]
+fn timestamp_node(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    target: &ScalarTarget,
+) -> PyResult<YamlNode> {
+    if !target.resolve_timestamps {
+        let repr = obj.repr()?;
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "cannot assign {repr}: this document reads a date as a string; \
+             load it with OPT_TIMESTAMPS, or assign its isoformat()"
+        )));
+    }
+
+    let text: String = obj.call_method0("isoformat")?.extract()?;
+    // The texts are compared, not the values: a time in the hour a daylight
+    // saving change repeats or skips never equals one in another time zone.
+    let reads_back = match crate::resolver::timestamp::parse(&text) {
+        Some(timestamp) => crate::ffi::convert::timestamp_to_py(py, &timestamp)?
+            .bind(py)
+            .call_method0("isoformat")?
+            .eq(&text)?,
+        None => false,
+    };
+    if !reads_back {
+        let repr = obj.repr()?;
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "cannot assign {repr}: YAML has no timestamp that reads back as the same value"
+        )));
+    }
+
+    Ok(fresh_scalar(text, ScalarStyle::Plain))
 }
 
 /// The error for assigning a round-trip object, or `None` for anything else.

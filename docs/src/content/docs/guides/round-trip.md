@@ -305,6 +305,30 @@ print(doc.to_yaml().decode())
 #   - 80
 ```
 
+### Assigning a date
+
+A document loaded with [`OPT_TIMESTAMPS`](/reference/options/#timestamps) (or
+`OPT_PYYAML_COMPAT`) reads a plain date as a `date` or `datetime`, and takes one
+back:
+
+```python
+import datetime
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"released: 2024-01-15  # first stable\n",
+    option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_TIMESTAMPS,
+)
+
+doc["released"] = datetime.date(2024, 2, 1)
+
+print(doc.to_yaml().decode())
+# released: 2024-02-01  # first stable
+```
+
+Without the option the document reads a date as a string, so assigning a `date`
+raises `TypeError`. Assign its `isoformat()` if a string is what you want.
+
 :::caution[One document, one writer at a time]
 A round-trip document is not locked for concurrent use. Python code that runs
 while a key or value is converted (its `__eq__`, `__index__`, or `__float__`)

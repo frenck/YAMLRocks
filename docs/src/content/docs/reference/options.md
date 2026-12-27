@@ -245,8 +245,10 @@ the other 1.1 footguns. It applies on every load, also in files that `!include`
 brings in and to the values of a `secrets.yaml`. An `!env_var` value is always a
 string. In round-trip mode `to_dict()`, indexing, `walk()`, and `keys()` on a
 `YAMLRocksDocument` all resolve timestamps too (the source still re-emits
-byte-for-byte). In [annotated mode](/guides/annotated/) a timestamp is a plain
-`date`/`datetime`, which carries no source location.
+byte-for-byte), and you can
+[assign a date](/guides/round-trip/#assigning-a-date). In
+[annotated mode](/guides/annotated/) a timestamp is a plain `date`/`datetime`,
+which carries no source location.
 
 `OPT_DUPLICATE_KEYS_ERROR` rejects a repeated key with the offending location in
 the message:

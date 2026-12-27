@@ -631,6 +631,12 @@ or PS), it is double-quoted; an empty string is `""`. A
 [`YAMLRocksScalar`](#yamlrocksscalar) with a style of its own keeps that style.
 See [a text over more lines](/guides/round-trip/#a-text-over-more-lines).
 
+A `date` or `datetime` is written plain, in ISO 8601, in a document loaded with
+`OPT_TIMESTAMPS` or `OPT_PYYAML_COMPAT`. Any other document would read it back
+as a string, so there it raises `TypeError`. A `datetime` no YAML timestamp can
+hold, with seconds in its offset, raises `ValueError`. See
+[assigning a date](/guides/round-trip/#assigning-a-date).
+
 When the stream holds several documents with content, the object behaves as a
 list of them: `len()` counts the documents, iterating yields them, `doc[n]` reads
 the nth one (empty documents are not counted, and `doc[-1]` is the last),

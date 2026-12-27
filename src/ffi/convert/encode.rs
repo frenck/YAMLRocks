@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::cell::OnceCell;
 
 use pyo3::exceptions::PyMemoryError;
@@ -9,16 +8,14 @@ use pyo3::types::{
 };
 use typed_arena::Arena;
 
-use crate::decode::key_signature::{Collection, KeySignature, KeySignatures, SeenKeys};
-use crate::decode::{is_custom_tag, HandledTags, Value};
-use crate::emit_util::canonical_float;
-use crate::fallible::{self, OutOfMemory};
+use crate::decode::Value;
+use crate::fallible;
 use crate::ffi::errors;
+use crate::ffi::represent::written_key;
 use crate::ffi::types::YAMLRocksTag;
-use crate::key_text::{value_key_text, Reading};
+use crate::key_text::Reading;
 use crate::limits::MAX_OBJECT_DEPTH;
-use crate::scalar_key::{KeyEquality, ScalarKey};
-use crate::scanner::ScalarStyle;
+use crate::roundtrip::composer::repeated_written_key;
 use crate::typeref;
 
 use super::EncodeCtx;
@@ -443,123 +440,54 @@ fn dict_to_pairs<'a, 'py>(
     ctx: EncodeCtx<'_>,
 ) -> PyResult<Vec<(Value<'a>, Value<'a>)>> {
     let snapshot = arena.dict(obj.cast::<PyDict>()?);
-    let mut written_keys = WrittenKeys::for_dict(snapshot, ctx);
     let mut pairs = fallible::with_capacity(snapshot.len())?;
     for (key, val) in snapshot.iter() {
         let key = python_to_value(py, key, arena, ctx)?;
-        if let Some(written_keys) = &mut written_keys {
-            written_keys.add(&key)?;
-        }
         pairs.push((key, python_to_value(py, val, arena, ctx)?));
+    }
+
+    if let Some(reading) = ctx.unique_keys {
+        if can_repeat_a_key(snapshot) {
+            refuse_repeated_keys(&pairs, reading)?;
+        }
     }
     Ok(pairs)
 }
 
-/// The keys of one mapping as they are written, to refuse a second one that is
-/// written as an earlier one: it would hide that one when the output is read.
-struct WrittenKeys<'a> {
-    reading: Reading,
-    signatures: KeySignatures<'a>,
-    seen: SeenKeys,
+/// Whether two keys of a `dict` with these `entries` can be written as the same
+/// key, which is rare: a plain `str` or number that differs from another is
+/// written differently too.
+///
+/// Any other key can be written as its neighbor is: `Decimal("0.1")` as `0.1`,
+/// a `Path`, a `UUID` or an `Enum` as the string it holds.
+#[inline]
+fn can_repeat_a_key(entries: &[(Bound<'_, PyAny>, Bound<'_, PyAny>)]) -> bool {
+    entries.len() > 1
+        && !entries.iter().all(|(key, _)| {
+            typeref::is_exact_scalar(key) || typeref::is_str_that_compares_by_text(key)
+        })
 }
 
-impl<'a> WrittenKeys<'a> {
-    /// The check for a `dict` with these `entries`, or `None` when it cannot
-    /// have two such keys, which is nearly always: a plain `str` or number
-    /// that differs from another is written differently too.
-    ///
-    /// Any other key can be written as its neighbor is: `Decimal("0.1")` as
-    /// `0.1`, a `Path`, a `UUID` or an `Enum` as the string it holds.
-    fn for_dict(
-        entries: &[(Bound<'_, PyAny>, Bound<'_, PyAny>)],
-        ctx: EncodeCtx<'_>,
-    ) -> Option<Box<Self>> {
-        let reading = ctx.unique_keys?;
-        if entries.len() < 2
-            || entries
-                .iter()
-                .all(|(key, _)| typeref::is_builtin_scalar(key))
-        {
-            return None;
-        }
-
-        // Boxed to keep the recursive frame of `dict_to_pairs` small.
-        Some(Box::new(Self {
-            reading,
-            signatures: KeySignatures::default(),
-            seen: SeenKeys::default(),
-        }))
-    }
-
-    /// Add `key`, or fail when it is written as a key already there.
-    fn add(&mut self, key: &Value<'a>) -> PyResult<()> {
-        let signature = self.signature(key)?;
-        self.seen.try_reserve(1).map_err(OutOfMemory::from)?;
-        // A NaN equals no other, so a repeated one hides nothing.
-        if self.seen.insert(signature) || holds_nan(key) {
-            return Ok(());
-        }
-
-        Err(repeated_key_error(&value_key_text(key, self.reading)))
-    }
-
-    /// The signature of `key`, as it reads back once written.
-    ///
-    /// A custom tag is part of what is written, so `!a 1` is not `1`. A tag
-    /// also decides what the scalar under it reads as: under a custom one that
-    /// is its text, so `!a 1` is `!a "1"`.
-    fn signature(&mut self, key: &Value<'a>) -> Result<KeySignature, OutOfMemory> {
-        if let Value::Tagged(tag, inner) = key {
-            if let Some((text, style)) = written_scalar(&inner.value) {
-                let read = self.reading.schema.resolve(&text, style, Some(tag));
-                let scalar = self
-                    .signatures
-                    .scalar(ScalarKey::of_resolved(read, KeyEquality::Python))?;
-                if !is_custom_tag(tag) {
-                    return Ok(scalar);
-                }
-                return self
-                    .signatures
-                    .collection(Collection::Tagged(tag.clone(), scalar));
-            }
-            // A standard tag changes nothing about a collection.
-            if !is_custom_tag(tag) {
-                return self.signature(&inner.value);
-            }
-        }
-
-        self.signatures
-            .value(key, HandledTags::All, KeyEquality::Python)
-    }
-}
-
-/// The text a tagged scalar is written with, and whether that is quoted. `None`
-/// for a collection.
-fn written_scalar<'v>(value: &'v Value<'_>) -> Option<(Cow<'v, str>, ScalarStyle)> {
-    let text = match value {
-        // Only the tag is written.
-        Value::Null => Cow::Borrowed(""),
-        Value::Bool(value) => Cow::Borrowed(if *value { "true" } else { "false" }),
-        Value::Int(value) => Cow::Owned(value.to_string()),
-        Value::BigInt(text) | Value::PlainTimestamp(text) => Cow::Borrowed(text.as_ref()),
-        Value::Float(value) => Cow::Owned(canonical_float(*value)),
-        Value::String(text) => return Some((Cow::Borrowed(text), ScalarStyle::DoubleQuoted)),
-        _ => return None,
-    };
-    Some((text, ScalarStyle::Plain))
-}
-
-/// Whether `value` is a NaN, or a collection or tagged value that holds one.
-fn holds_nan(value: &Value<'_>) -> bool {
-    crate::stack::guard(|| match value {
-        Value::Float(number) => number.is_nan(),
-        Value::Tagged(_, inner) => holds_nan(inner),
-        Value::Sequence(items) => items.iter().any(holds_nan),
-        Value::Mapping(pairs) => pairs
+/// Fail when two keys of `pairs` are written as the same key: the second would
+/// hide the first when the output is read.
+///
+/// The keys are compared as the nodes the represent lowering makes of them, so
+/// both ways to dump refuse the same mappings. Out of line, to keep the
+/// recursive frame of [`dict_to_pairs`] small.
+#[cold]
+#[inline(never)]
+fn refuse_repeated_keys(pairs: &[(Value<'_>, Value<'_>)], reading: Reading) -> PyResult<()> {
+    let mut keys = fallible::with_capacity(pairs.len())?;
+    keys.extend(
+        pairs
             .iter()
-            .any(|(key, value)| holds_nan(key) || holds_nan(value)),
-        _ => false,
-    })
+            .map(|(key, _)| written_key(key, reading.schema)),
+    );
+
+    match repeated_written_key(&keys, reading)? {
+        Some(key) => Err(repeated_key_error(&key)),
+        None => Ok(()),
+    }
 }
 
 /// The error for a mapping with two keys that are written as `key`. One

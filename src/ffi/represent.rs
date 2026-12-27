@@ -36,9 +36,10 @@ use crate::ffi::convert::{
 use crate::ffi::options::DumpOptions;
 use crate::ffi::YAMLRocksTag;
 use crate::limits::MAX_OBJECT_DEPTH;
+use crate::parser::TagHandles;
 use crate::resolver::{ScalarKind, Schema};
 use crate::roundtrip::ast::{HeadComment, NodeStyle, NodeTag, YamlNode, YamlNodeKind};
-use crate::roundtrip::composer::repeated_written_key;
+use crate::roundtrip::composer::repeated_key_in_tree;
 use crate::roundtrip::document::{
     foot_comments, inline_comment_text, renders_foot, split_comment_lines,
 };
@@ -469,7 +470,7 @@ pub(crate) fn represent_to_node(
     // Checked on the finished tree: a key can be an alias, and a descriptor can
     // write one as anything.
     if let Some(reading) = encode.unique_keys {
-        if let Some(key) = repeated_written_key(&root, reading)? {
+        if let Some(key) = repeated_key_in_tree(&root, reading)? {
             return Err(repeated_key_error(&key));
         }
     }
@@ -969,7 +970,7 @@ impl<'py> Lower<'py, '_, '_> {
                 self.seen.remove(&id);
             }
         }
-        node.set_tag(Some(tag.into()));
+        node.set_tag(Some(written_tag(tag)));
         Ok(node)
     }
 
@@ -1050,68 +1051,106 @@ impl<'py> Lower<'py, '_, '_> {
         obj.as_unbound().bind(self.py)
     }
 
-    /// Bridge a fast-path [`Value`] (from the deferred scalar-leaf pipeline) into a
-    /// synthetic node, choosing the same styles the fast encoder would so the
-    /// round-trip emitter reproduces its bytes. `in_flow` and `in_key` force a
-    /// block scalar (`literal`/`folded`) to a quoted style, since it is invalid
-    /// inside a flow collection and as a key.
+    /// A fast-path [`Value`] as a node: [`value_to_node`] in the styles of this
+    /// dump.
     fn value_to_node(&self, value: Value<'_>, in_flow: bool, in_key: bool) -> YamlNode {
-        // Grow the native stack on demand: the `Value` tree is bounded by the
-        // encoder's depth guard, but the walk still recurses per level.
-        crate::stack::guard(|| self.value_to_node_inner(value, in_flow, in_key))
+        let strings = StringStyles {
+            double_quotes: self.double_quotes,
+            schema: self.schema,
+        };
+        value_to_node(value, strings, in_flow, in_key)
     }
+}
 
-    fn value_to_node_inner(&self, value: Value<'_>, in_flow: bool, in_key: bool) -> YamlNode {
-        use crate::decode::Value as V;
+/// The tag of a written node, read the way it loads: a verbatim standard tag
+/// (`!<tag:yaml.org,2002:str>`) is the tag it names.
+fn written_tag(tag: String) -> NodeTag {
+    NodeTag::resolving(tag, &TagHandles::default())
+}
 
-        // A collection as a key is written in flow style.
-        let children_in_flow = in_flow || in_key;
-        match value {
-            V::Null => synthetic(YamlNodeKind::Null, NodeStyle::Block, None),
-            V::Bool(b) => scalar_plain(if b { "true" } else { "false" }),
-            V::Int(i) => scalar_plain(i.to_string()),
-            V::BigInt(s) => scalar_plain(s.into_owned()),
-            V::Float(f) => scalar_plain(crate::emit_util::canonical_float(f)),
-            V::String(s) => {
-                let style = flow_safe_style(
-                    auto_string_style(&s, self.double_quotes, self.schema, in_flow),
-                    in_flow || in_key,
-                );
-                synthetic(
-                    YamlNodeKind::Scalar(s.into_owned(), style),
-                    NodeStyle::Block,
-                    None,
-                )
-            }
-            V::PlainTimestamp(text) => scalar_plain(text.into_owned()),
-            V::Timestamp(ts) => scalar_plain(ts.to_iso()),
-            V::Sequence(items) => {
-                let items = items
-                    .into_iter()
-                    .map(|v| self.value_to_node(v, children_in_flow, false))
-                    .collect();
-                synthetic(YamlNodeKind::Sequence(items), NodeStyle::Block, None)
-            }
-            V::Mapping(pairs) => {
-                let pairs = pairs
-                    .into_iter()
-                    .map(|(k, v)| {
-                        (
-                            self.value_to_node(k, children_in_flow, true),
-                            self.value_to_node(v, children_in_flow, false),
-                        )
-                    })
-                    .collect();
-                synthetic(YamlNodeKind::Mapping(pairs), NodeStyle::Block, None)
-            }
-            V::Tagged(tag, inner) => {
-                let mut node = self.value_to_node(inner.value, in_flow, in_key);
-                node.set_tag(Some(tag.into()));
-                node
-            }
-            // The value comes from Python objects, which never make one.
-            V::Shared(_) => unreachable!("a shared node outside a decoded tree"),
+/// What the style of a string depends on besides its text and place.
+#[derive(Clone, Copy)]
+struct StringStyles {
+    double_quotes: bool,
+    schema: Schema,
+}
+
+/// The mapping key `key` as the node it is written as under `schema`.
+pub(crate) fn written_key(key: &Value<'_>, schema: Schema) -> YamlNode {
+    // Which quotes a string gets makes no difference to what it reads as.
+    let strings = StringStyles {
+        double_quotes: true,
+        schema,
+    };
+    value_to_node(key.clone(), strings, false, true)
+}
+
+/// Bridge a fast-path [`Value`] (from the deferred scalar-leaf pipeline) into a
+/// synthetic node, choosing the same styles the fast encoder would so the
+/// round-trip emitter reproduces its bytes. `in_flow` and `in_key` force a
+/// block scalar (`literal`/`folded`) to a quoted style, since it is invalid
+/// inside a flow collection and as a key.
+fn value_to_node(value: Value<'_>, strings: StringStyles, in_flow: bool, in_key: bool) -> YamlNode {
+    // Grow the native stack on demand: the `Value` tree is bounded by the
+    // encoder's depth guard, but the walk still recurses per level.
+    crate::stack::guard(|| value_to_node_inner(value, strings, in_flow, in_key))
+}
+
+fn value_to_node_inner(
+    value: Value<'_>,
+    strings: StringStyles,
+    in_flow: bool,
+    in_key: bool,
+) -> YamlNode {
+    use crate::decode::Value as V;
+
+    // A collection as a key is written in flow style.
+    let children_in_flow = in_flow || in_key;
+    match value {
+        V::Null => synthetic(YamlNodeKind::Null, NodeStyle::Block, None),
+        V::Bool(b) => scalar_plain(if b { "true" } else { "false" }),
+        V::Int(i) => scalar_plain(i.to_string()),
+        V::BigInt(s) => scalar_plain(s.into_owned()),
+        V::Float(f) => scalar_plain(crate::emit_util::canonical_float(f)),
+        V::String(s) => {
+            let style = flow_safe_style(
+                auto_string_style(&s, strings.double_quotes, strings.schema, in_flow),
+                in_flow || in_key,
+            );
+            synthetic(
+                YamlNodeKind::Scalar(s.into_owned(), style),
+                NodeStyle::Block,
+                None,
+            )
         }
+        V::PlainTimestamp(text) => scalar_plain(text.into_owned()),
+        V::Timestamp(ts) => scalar_plain(ts.to_iso()),
+        V::Sequence(items) => {
+            let items = items
+                .into_iter()
+                .map(|v| value_to_node(v, strings, children_in_flow, false))
+                .collect();
+            synthetic(YamlNodeKind::Sequence(items), NodeStyle::Block, None)
+        }
+        V::Mapping(pairs) => {
+            let pairs = pairs
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        value_to_node(k, strings, children_in_flow, true),
+                        value_to_node(v, strings, children_in_flow, false),
+                    )
+                })
+                .collect();
+            synthetic(YamlNodeKind::Mapping(pairs), NodeStyle::Block, None)
+        }
+        V::Tagged(tag, inner) => {
+            let mut node = value_to_node(inner.value, strings, in_flow, in_key);
+            node.set_tag(Some(written_tag(tag)));
+            node
+        }
+        // The value comes from Python objects, which never make one.
+        V::Shared(_) => unreachable!("a shared node outside a decoded tree"),
     }
 }
 

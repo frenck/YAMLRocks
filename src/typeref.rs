@@ -47,13 +47,25 @@ exact_type!(is_exact_str, PyUnicode_Type);
 exact_type!(is_exact_list, PyList_Type);
 exact_type!(is_exact_dict, PyDict_Type);
 
-/// Whether `obj` is a `str` that hashes and compares by its text alone: an
-/// exact one, or one of a subclass that overrides neither.
+/// Whether `obj` is a scalar of a built-in type itself, not of a subclass. Two
+/// of these that Python tells apart are two keys to YAML as well, or two NaNs,
+/// which hide nothing. Any other object compares by rules of its own.
 #[inline]
-fn compares_as_str(obj: &Bound<'_, PyAny>) -> bool {
-    if is_exact_str(obj) {
-        return true;
-    }
+pub fn is_exact_scalar(obj: &Bound<'_, PyAny>) -> bool {
+    is_exact_str(obj)
+        || is_exact_int(obj)
+        || is_exact_float(obj)
+        || is_exact_bool(obj)
+        || obj.is_none()
+}
+
+/// Whether `obj` is a `str` of a subclass that overrides neither the hash nor
+/// the comparison, as the keys of an annotated load are.
+///
+/// It can still define `__index__` or `__float__`, so this only tells how it is
+/// written where a `str` is written as its text before anything else is tried.
+#[inline]
+pub fn is_str_that_compares_by_text(obj: &Bound<'_, PyAny>) -> bool {
     if !obj.is_instance_of::<PyString>() {
         return false;
     }
@@ -68,19 +80,4 @@ fn compares_as_str(obj: &Bound<'_, PyAny>) -> bool {
             == base.tp_richcompare.map(|slot| slot as usize)
             && own.tp_hash.map(|slot| slot as usize) == base.tp_hash.map(|slot| slot as usize)
     }
-}
-
-/// Whether `obj` is a scalar that compares as the built-in types do. Two of
-/// these that Python tells apart are two keys to YAML as well, or two NaNs,
-/// which hide nothing. Any other object compares by rules of its own.
-///
-/// That is a scalar of a built-in type itself, or a `str` of a subclass that
-/// left the comparison alone, as the keys of an annotated load are.
-#[inline]
-pub fn is_builtin_scalar(obj: &Bound<'_, PyAny>) -> bool {
-    compares_as_str(obj)
-        || is_exact_int(obj)
-        || is_exact_float(obj)
-        || is_exact_bool(obj)
-        || obj.is_none()
 }

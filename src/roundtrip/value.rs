@@ -265,7 +265,7 @@ fn python_to_node_depth_inner(
         // zone and with its offset.
         let check_keys = !snapshot
             .iter()
-            .all(|(key, _)| typeref::is_builtin_scalar(key));
+            .all(|(key, _)| typeref::is_exact_scalar(key));
         let pairs = mapping_pairs(py, &snapshot, target, place, place.in_flow, check_keys)?;
         return Ok(YamlNode::new(YamlNodeKind::Mapping(pairs), span).with_fresh_serial());
     }
@@ -301,7 +301,7 @@ fn is_plain_data(obj: &Bound<'_, PyAny>) -> bool {
 
 /// Convert the entries of a mapping, the keys on one line, and inside a flow
 /// collection when `in_flow`. With `check_keys`, refuse two keys that read as
-/// one: pass it unless every key is a [`typeref::is_builtin_scalar`].
+/// one: pass it unless every key is a [`typeref::is_exact_scalar`].
 fn mapping_pairs(
     py: Python<'_>,
     entries: &[(Bound<'_, PyAny>, Bound<'_, PyAny>)],

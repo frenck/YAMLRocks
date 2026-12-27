@@ -463,7 +463,7 @@ pub fn check_duplicate_keys(
 ///
 /// Every custom tag is part of the key, so `!a 1` and `1` are two. A NaN is
 /// never a repeat: Python keeps each apart, so none hides another.
-pub(crate) fn repeated_written_key(
+pub(crate) fn repeated_key_in_tree(
     root: &YamlNode,
     reading: Reading,
 ) -> Result<Option<String>, OutOfMemory> {
@@ -471,6 +471,24 @@ pub(crate) fn repeated_written_key(
     signer.start_document(root);
     let key = first_repeated_key(root, &mut signer, NanKeys::Distinct)?;
     Ok(key.map(|key| signer.key_text(key)))
+}
+
+/// The text of the first of `keys`, those of one mapping `dumps` is about to
+/// write, that is written as an earlier one: [`repeated_key_in_tree`] for keys
+/// that hold no alias.
+pub(crate) fn repeated_written_key(
+    keys: &[YamlNode],
+    reading: Reading,
+) -> Result<Option<String>, OutOfMemory> {
+    let mut signer = KeySigner::new(reading.schema, reading.resolve_timestamps, HandledTags::All);
+    let mut seen = SeenKeys::default();
+    seen.try_reserve(keys.len())?;
+    for key in keys {
+        if signer.repeats(key, &mut seen, NanKeys::Distinct)? {
+            return Ok(Some(signer.key_text(key)));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether a second NaN key repeats the first.
@@ -504,11 +522,7 @@ fn first_repeated_key_inner<'tree>(
             let mut seen = SeenKeys::default();
             seen.try_reserve(pairs.len())?;
             for (key, val) in pairs {
-                let signature = signer.signature(key)?;
-                if !signer.is_merge_directive(key)
-                    && !seen.insert(signature)
-                    && (nan_keys == NanKeys::Repeat || !signer.key_traits(key).nan)
-                {
+                if signer.repeats(key, &mut seen, nan_keys)? {
                     return Ok(Some(key));
                 }
                 for node in [key, val] {
@@ -765,6 +779,22 @@ impl<'tree> KeySigner<'tree> {
         }
 
         is_written_merge_key(key)
+    }
+
+    /// Whether `key` repeats one of the keys of its mapping `seen` so far. It is
+    /// added to them, unless it is a merge directive.
+    fn repeats(
+        &mut self,
+        key: &'tree YamlNode,
+        seen: &mut SeenKeys,
+        nan_keys: NanKeys,
+    ) -> Result<bool, OutOfMemory> {
+        let signature = self.signature(key)?;
+        if self.is_merge_directive(key) || seen.insert(signature) {
+            return Ok(false);
+        }
+
+        Ok(nan_keys == NanKeys::Repeat || !self.key_traits(key).nan)
     }
 
     /// A repeated `key` as message text, read the way it was signed: an alias

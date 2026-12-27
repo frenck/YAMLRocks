@@ -614,6 +614,19 @@ REPEATED_KEYS = [
     pytest.param({(1, Decimal("0.1")): 1, (1, 0.1): 2}, "[1, 0.1]", id="tuple"),
     pytest.param({(): 1, frozenset(): 2}, "[]", id="empty-collections"),
     pytest.param(
+        {yamlrocks.YAMLRocksTag("!<tag:yaml.org,2002:str>", 1): 1, "1": 2},
+        "1",
+        id="verbatim-standard-tag",
+    ),
+    pytest.param(
+        {(yamlrocks.YAMLRocksTag("!!str", 1),): 1, ("1",): 2}, "[", id="tag-in-a-tuple"
+    ),
+    pytest.param(
+        {".nan": 1, yamlrocks.YAMLRocksTag("!!str", NAN): 2},
+        ".nan",
+        id="nan-as-a-string",
+    ),
+    pytest.param(
         {yamlrocks.YAMLRocksTag("!!str", 1): 1, "1": 2}, "1", id="standard-tag"
     ),
     pytest.param(
@@ -632,6 +645,9 @@ DISTINCT_KEYS = [
     pytest.param({Decimal("0.1"): 1, 0.2: 2, "x": 3}, id="other-decimal"),
     pytest.param({(1,): 1, 1: 2, "[1]": 3}, id="tuple-and-its-item"),
     pytest.param({PurePosixPath("1"): 1, 1: 2}, id="path-and-number"),
+    pytest.param(
+        {(yamlrocks.YAMLRocksTag("!a", "x"),): 1, ("y",): 2}, id="tag-in-a-tuple"
+    ),
 ]
 
 
@@ -696,6 +712,14 @@ def test_dumps_keeps_a_tagged_key_next_to_its_value(represent):
         yamlrocks.dumps(obj, represent=represent), option=yamlrocks.OPT_PASSTHROUGH_TAG
     )
     assert list(loaded.values()) == [1, 2, 3]
+
+
+@pytest.mark.parametrize("represent", [None, deferred], ids=["plain", "represent"])
+def test_dumps_keeps_a_merge_key_next_to_its_text(represent):
+    """A key tagged `!!merge` merges, so it is not the key `"<<"`."""
+    obj = {yamlrocks.YAMLRocksTag("!!merge", "<<"): {"a": 1}, "<<": "text"}
+    out = yamlrocks.dumps(obj, represent=represent)
+    assert yamlrocks.loads(out) == {"<<": "text", "a": 1}
 
 
 def test_dumps_refuses_keys_a_default_callback_makes_the_same():

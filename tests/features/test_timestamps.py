@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime as dt
 
 import pytest
+import yaml
 
 import yamlrocks
 
@@ -124,6 +125,104 @@ def test_round_trip_with_standalone_flag_resolves():
     assert doc["d"] == dt.date(2024, 1, 15)
     assert doc.walk()[0] == (("d",), dt.date(2024, 1, 15))
     assert doc.to_yaml() == src
+
+
+DAY = dt.date(2024, 1, 15)
+MOMENT = dt.datetime(
+    2024, 1, 15, 3, 4, 5, 60, tzinfo=dt.timezone(-dt.timedelta(hours=3, minutes=30))
+)
+
+#: Every way to write a value into a document, with ``{}`` where it lands.
+WRITES = {
+    "value": ("k: a # note\n", lambda d, v: d.__setitem__("k", v), "k: {} # note\n"),
+    "node": (
+        "k: a # note\n",
+        lambda d, v: setattr(d.node["k"], "value", v),
+        "k: {} # note\n",
+    ),
+    "quoted": ('k: "a"\n', lambda d, v: d.__setitem__("k", v), "k: {}\n"),
+    "block": ("k: |\n  a\n  b\n", lambda d, v: d.__setitem__("k", v), "k: {}\n"),
+    "anchored": (
+        "k: &x a\nl: *x\n",
+        lambda d, v: d.__setitem__("k", v),
+        "k: &x {}\nl: *x\n",
+    ),
+    "flow": ("[a, b]\n", lambda d, v: d.insert(1, v), "[a, {}, b]\n"),
+    "append": ("- a\n", lambda d, v: d.append(v), "- a\n- {}\n"),
+    "extend": ("- a\n", lambda d, v: d.extend([v]), "- a\n- {}\n"),
+    "nested": (
+        "k: a\n",
+        lambda d, v: d.__setitem__("k", {"day": [v]}),
+        "k:\n  day:\n  - {}\n",
+    ),
+    "key": ("k: a\n", lambda d, v: d.__setitem__(v, 1), "k: a\n{}: 1\n"),
+    "inserted key": (
+        "k: a\n",
+        lambda d, v: d.insert(v, 1, before="k"),
+        "{}: 1\nk: a\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("option", [TS, V11 | TS, CO], ids=["1.2", "1.1", "compat"])
+@pytest.mark.parametrize("value", [DAY, MOMENT], ids=["date", "datetime"])
+@pytest.mark.parametrize("write", WRITES.values(), ids=WRITES.keys())
+def test_an_assigned_date_is_written_plain(write, value, option):
+    """Every way of writing a value takes a date, writes it plain, and gives it
+    back: from the document itself, on a reload, and in PyYAML."""
+    source, assign, expected = write
+    doc = yamlrocks.loads(source, option=RT | option)
+    assign(doc, value)
+
+    written = doc.to_yaml()
+    assert written.decode() == expected.replace("{}", value.isoformat())
+    assert doc.to_dict() == yamlrocks.loads(written, option=option)
+    assert doc.to_dict() == yaml.safe_load(written)
+    assert repr(value) in repr(doc.to_dict())
+
+
+def test_an_assigned_date_finds_the_key_it_equals():
+    """A date names the entry that is already there, it does not add a second."""
+    doc = yamlrocks.loads("2024-01-15: a # note\nk: b\n", option=RT | TS)
+    doc[DAY] = "c"
+    assert doc.to_yaml() == b"2024-01-15: c # note\nk: b\n"
+
+
+def test_a_copied_section_keeps_its_dates():
+    """The plain data of a view goes back in, dates and all."""
+    doc = yamlrocks.loads("a:\n  day: 2024-01-15\n", option=RT | TS)
+    doc["b"] = doc["a"].to_dict()
+    assert doc.to_yaml() == b"a:\n  day: 2024-01-15\nb:\n  day: 2024-01-15\n"
+
+
+@pytest.mark.parametrize("option", [0, V11], ids=["1.2", "1.1"])
+@pytest.mark.parametrize(
+    "assign",
+    [
+        lambda d: d.__setitem__("k", DAY),
+        lambda d: d.__setitem__("k", {"day": [MOMENT]}),
+        lambda d: d.__setitem__(DAY, 1),
+        lambda d: setattr(d.node["k"], "value", DAY),
+    ],
+    ids=["value", "nested", "key", "node"],
+)
+def test_a_document_that_reads_no_dates_takes_none(assign, option):
+    """Without timestamps on, the date would read back as a string, so it is
+    refused, with the way out in the message, and nothing changes."""
+    doc = yamlrocks.loads("k: a\n", option=RT | option)
+    with pytest.raises(TypeError, match=r"load it with OPT_TIMESTAMPS.*isoformat\(\)"):
+        assign(doc)
+    assert doc.to_yaml() == b"k: a\n"
+
+
+def test_a_datetime_yaml_cannot_hold_is_refused():
+    """A YAML timestamp has no seconds in its offset: one that needs them would
+    read back as a string."""
+    zone = dt.timezone(dt.timedelta(hours=1, seconds=30))
+    doc = yamlrocks.loads("k: a\n", option=RT | TS)
+    with pytest.raises(ValueError, match="reads back as the same value"):
+        doc["k"] = dt.datetime(2024, 1, 15, tzinfo=zone)
+    assert doc.to_yaml() == b"k: a\n"
 
 
 @pytest.mark.parametrize("option", [TS, CO], ids=["timestamps", "compat"])

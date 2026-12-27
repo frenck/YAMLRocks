@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString};
+use pyo3::types::{PyDate, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use crate::ffi::errors::too_deep_to_assign;
 use crate::ffi::{YAMLRocksMapping, YAMLRocksScalar, YAMLRocksSequence, YAMLRocksTag};
@@ -266,6 +266,9 @@ fn python_to_node_depth_inner(
     }
     if let Some(node) = value_object_node(py, obj, target, place)? {
         return Ok(node);
+    }
+    if obj.is_instance_of::<PyDate>() {
+        return timestamp_node(py, obj, target);
     }
     if let Some(error) = round_trip_object_error(obj) {
         return Err(error);
@@ -596,6 +599,41 @@ fn settle_tag(node: &mut YamlNode, target: &ScalarTarget) -> PyResult<()> {
         node.synthetic = false;
     }
     Ok(())
+}
+
+/// The node for `obj`, a `date` or `datetime`: its ISO text, plain, as `dumps`
+/// writes it. Fails where the document would not read that text back as `obj`:
+/// one that reads no timestamps gives a string, and an offset with seconds in
+/// it is no YAML timestamp.
+#[inline(never)]
+fn timestamp_node(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    target: &ScalarTarget,
+) -> PyResult<YamlNode> {
+    if !target.resolve_timestamps {
+        let repr = obj.repr()?;
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "cannot assign {repr}: this document reads a date as a string; \
+             load it with OPT_TIMESTAMPS, or assign its isoformat()"
+        )));
+    }
+
+    let text: String = obj.call_method0("isoformat")?.extract()?;
+    let reads_back = match crate::resolver::timestamp::parse(&text) {
+        Some(timestamp) => crate::ffi::convert::timestamp_to_py(py, &timestamp)?
+            .bind(py)
+            .eq(obj)?,
+        None => false,
+    };
+    if !reads_back {
+        let repr = obj.repr()?;
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "cannot assign {repr}: YAML has no timestamp that reads back as the same value"
+        )));
+    }
+
+    Ok(fresh_scalar(text, ScalarStyle::Plain))
 }
 
 /// The error for assigning a round-trip object, or `None` for anything else.

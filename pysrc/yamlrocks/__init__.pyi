@@ -119,8 +119,9 @@ OPT_TIMESTAMPS: int
 
 #: A key ``insert`` can add, converted as an assignment converts it: anything
 #: with ``__index__`` is an integer, anything with ``__float__`` a float. A
-#: collection key is never new: a ``tuple`` cannot be inserted.
-type _NewKey = str | SupportsIndex | SupportsFloat | None
+#: ``date`` needs a document loaded under ``OPT_TIMESTAMPS``. A collection key
+#: is never new: a ``tuple`` cannot be inserted.
+type _NewKey = str | SupportsIndex | SupportsFloat | date | None
 #: A key as a mapping reads it, to name one of its entries by: a ``tuple`` for
 #: a collection key, a ``date`` for a timestamp under ``OPT_TIMESTAMPS``.
 type _Key = str | int | float | tuple[Any, ...] | date | None

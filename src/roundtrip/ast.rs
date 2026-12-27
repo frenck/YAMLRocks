@@ -174,7 +174,9 @@ struct FlowBlanks {
 /// The blanks on both sides of a `,` between two entries of a flow collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlowGap<'a> {
+    /// The blanks between the entry in front of the `,` and the `,` itself.
     pub before_comma: &'a str,
+    /// The blanks between the `,` and the entry behind it.
     pub behind_comma: &'a str,
 }
 

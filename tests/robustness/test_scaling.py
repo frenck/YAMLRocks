@@ -271,6 +271,11 @@ def empty_explicit_keys_below_comments(count: int) -> bytes:
     return b"# note\n" * count + b"- ?\n  : value\n" * count
 
 
+def flow_entries_between_blanks(count: int) -> bytes:
+    """A long run of blanks in a flow mapping, then many explicit keys left empty."""
+    return b"{" + b" " * (count * 20) + b"? : a , " * count + b"}\n"
+
+
 def anchors_and_aliases(count: int) -> bytes:
     """Many anchors, each referenced by an alias right after it."""
     return b"".join(
@@ -637,6 +642,12 @@ LINEAR_CASES = [
         round_trip_load,
         2500,
         id="round-trip-empty-explicit-keys-below-comments",
+    ),
+    pytest.param(
+        flow_entries_between_blanks,
+        round_trip_load,
+        2500,
+        id="round-trip-flow-entries-between-blanks",
     ),
     pytest.param(anchors_and_aliases, round_trip_load, 1000, id="round-trip-anchors"),
     pytest.param(deep_flow_nesting, round_trip_load, 120, id="round-trip-deep-flow"),

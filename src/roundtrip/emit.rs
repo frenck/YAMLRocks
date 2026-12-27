@@ -11,12 +11,15 @@ use std::path::PathBuf;
 
 use super::ast::{
     Comments, CommentsView, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout,
-    DocumentText, EmptyDocument, FootComment, HeadComment, IncludeSource, IncludedDirectory,
-    IncludedStream, MemberDocument, NodeStyle, SecretOrigin, SourcePlace, YamlNode, YamlNodeKind,
+    DocumentText, EmptyDocument, FlowGap, FootComment, HeadComment, IncludeSource,
+    IncludedDirectory, IncludedStream, MemberDocument, NodeStyle, SecretOrigin, SourcePlace,
+    YamlNode, YamlNodeKind, FLOW_SPACE,
 };
 use super::composer::{compose_with, ComposedStream};
 use super::layout::Layout;
-use super::splice::{below_foot_comments, keeps_line_breaks_at_end, replace_in_source};
+use super::splice::{
+    below_foot_comments, flow_gap_for_added, keeps_line_breaks_at_end, replace_in_source,
+};
 use crate::encode::NullStyle;
 use crate::fallible::{self, OutOfMemory, Output};
 use crate::parser::ParseOptions;
@@ -34,7 +37,7 @@ const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 pub fn emit_roundtrip_with(node: &YamlNode, null_style: NullStyle) -> Result<Vec<u8>, OutOfMemory> {
     let dump = DumpConfig::laid_out_like(std::slice::from_ref(node));
     run_emitter(null_style, dump, |emitter| {
-        if node.leading_bom {
+        if node.leading_bom() {
             emitter.buf.extend_from_slice(BOM);
         }
         emitter.emit_document(node);
@@ -578,7 +581,7 @@ enum Rebuild {
 
 /// Write `nodes` as a stream of documents, with the empty documents they carry.
 fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Rebuild) {
-    if nodes.first().is_some_and(|n| n.leading_bom) {
+    if nodes.first().is_some_and(YamlNode::leading_bom) {
         emitter.buf.extend_from_slice(BOM);
     }
 
@@ -873,7 +876,7 @@ pub fn emit_roundtrip_dump(
     dump: DumpConfig,
 ) -> Result<Vec<u8>, OutOfMemory> {
     run_emitter(null_style, dump, |emitter| {
-        if node.leading_bom {
+        if node.leading_bom() {
             emitter.buf.extend_from_slice(BOM);
         }
         let stream_end = emitter.emit_document(node);
@@ -1337,7 +1340,7 @@ impl RoundTripEmitter {
         }
 
         let key_start = self.buf.len();
-        self.emit_inline_key(key, indent);
+        self.emit_inline_key(key, "", indent);
         if self.key_too_long(key_start) {
             self.buf.truncate(key_start);
             self.emit_explicit_key_pair(key, val, indent);
@@ -1430,7 +1433,10 @@ impl RoundTripEmitter {
     /// contain `:` (the scanner is spec-strict here, per the YAML test suite's
     /// W5VH), so a glued `*id001:` would scan as the alias "id001:" and the
     /// document could not reload.
-    fn emit_inline_key(&mut self, key: &YamlNode, indent: usize) {
+    ///
+    /// `before_colon` are the blanks a flow collection has in front of the `:`
+    /// (`{a : 1}`), empty in a block mapping.
+    fn emit_inline_key(&mut self, key: &YamlNode, before_colon: &str, indent: usize) {
         self.emit_anchor_tag(key);
         if !is_loaded_empty_key(key) {
             let outer = self.key_before_colon.replace(key as *const YamlNode);
@@ -1438,8 +1444,10 @@ impl RoundTripEmitter {
             self.key_before_colon = outer;
         }
 
-        if matches!(key.kind, YamlNodeKind::Alias(_)) {
+        if before_colon.is_empty() && matches!(key.kind, YamlNodeKind::Alias(_)) {
             self.buf.push(b' ');
+        } else if !reads_only_before_colon(key) {
+            self.emit_flow_blanks(before_colon);
         }
         self.buf.push(b':');
     }
@@ -2067,10 +2075,10 @@ impl RoundTripEmitter {
                 self.buf.extend_from_slice(name.as_bytes());
             }
             YamlNodeKind::Sequence(items) => {
-                self.emit_flow_sequence(items, node.comments().foot, indent);
+                self.emit_flow_sequence(node, items, indent);
             }
             YamlNodeKind::Mapping(pairs) => {
-                self.emit_flow_mapping(pairs, node.comments().foot, indent);
+                self.emit_flow_mapping(node, pairs, indent);
             }
         }
     }
@@ -2312,7 +2320,39 @@ impl RoundTripEmitter {
         }
     }
 
-    fn emit_flow_separator(&mut self, indent: usize) {
+    /// Write the `,` in front of the entry at `index` of the flow collection
+    /// `node`, with the blanks on both sides of it. `for_added` keeps the gap
+    /// new entries get, once one needed it.
+    ///
+    /// An entry an edit added has no blanks of its own. As written into the
+    /// source, it goes right in front of the loaded entry after it, whose gap
+    /// it takes, and that entry gets the one for new entries. Behind the last
+    /// loaded entry every new one gets that gap.
+    ///
+    /// Kept out of line, as the frame of its caller is on the stack once per
+    /// level of nesting.
+    #[inline(never)]
+    fn emit_flow_separator<'a>(
+        &mut self,
+        node: &'a YamlNode,
+        entries: Entries<'a>,
+        index: usize,
+        for_added: &mut Option<FlowGap<'a>>,
+        indent: usize,
+    ) {
+        let next_loaded = if entries.start_of(index - 1).is_added() {
+            None
+        } else {
+            (index..entries.len())
+                .map(|index| entries.start_of(index))
+                .find(|entry| !entry.is_added())
+        };
+        let gap = match next_loaded {
+            Some(next) => FlowGap::between(entries.end_of(index - 1), next),
+            None => *for_added.get_or_insert_with(|| flow_gap_for_added(node)),
+        };
+
+        self.emit_flow_blanks(gap.before_comma);
         self.buf.push(b',');
         if self.dump.width > 0
             && !self.emitting_key
@@ -2321,7 +2361,16 @@ impl RoundTripEmitter {
             self.buf.push(b'\n');
             self.write_indent(indent.max(1));
         } else {
-            self.buf.push(b' ');
+            self.buf.extend_from_slice(gap.behind_comma.as_bytes());
+        }
+    }
+
+    /// Write `blanks`, which stand in front of a `,`, a `:` or a closing
+    /// bracket of a flow collection. A value or key written as nothing, or as
+    /// its anchor or tag alone, already has a blank behind it.
+    fn emit_flow_blanks(&mut self, blanks: &str) {
+        if !self.buf.ends_with(b" ") && !self.buf.ends_with(b"\t") {
+            self.buf.extend_from_slice(blanks.as_bytes());
         }
     }
 
@@ -2390,7 +2439,10 @@ impl RoundTripEmitter {
         self.continuation_floor as i32 - 1
     }
 
-    fn emit_flow_sequence(&mut self, items: &[YamlNode], foot: &[FootComment], indent: usize) {
+    /// Write the flow sequence `node`, which holds `items`, with the blanks its
+    /// source had inside its brackets and around its commas and colons.
+    fn emit_flow_sequence(&mut self, node: &YamlNode, items: &[YamlNode], indent: usize) {
+        let foot = node.comments().foot;
         let item_has_comments = |item: &YamlNode| {
             node_has_comments(item)
                 || bare_pair(item)
@@ -2401,30 +2453,35 @@ impl RoundTripEmitter {
             return;
         }
         self.buf.push(b'[');
+        self.buf
+            .extend_from_slice(node.blanks_behind_opener().as_bytes());
         self.flow_depth += 1;
+        let mut for_added = None;
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
-                self.emit_flow_separator(indent);
+                self.emit_flow_separator(node, Entries::Items(items), i, &mut for_added, indent);
             }
             match bare_pair(item) {
-                Some((key, value)) => {
-                    self.emit_flow_key(key, indent);
-                    self.buf.push(b' ');
-                    self.emit_flow_value(value, indent);
-                }
+                Some((key, value)) => self.emit_flow_pair(key, value, indent),
                 None => self.emit_flow_node(item, indent),
             }
         }
         self.flow_depth -= 1;
+        if !items.is_empty() {
+            self.emit_flow_blanks(node.blanks_before_closer());
+        }
         self.buf.push(b']');
     }
 
+    /// Write the flow mapping `node`, which holds `pairs`, as
+    /// [`emit_flow_sequence`](Self::emit_flow_sequence) writes a sequence.
     fn emit_flow_mapping(
         &mut self,
+        node: &YamlNode,
         pairs: &[(YamlNode, YamlNode)],
-        foot: &[FootComment],
         indent: usize,
     ) {
+        let foot = node.comments().foot;
         let entry_has_comments = |(key, value): &(YamlNode, YamlNode)| {
             node_has_comments(key) || node_has_comments(value)
         };
@@ -2433,17 +2490,35 @@ impl RoundTripEmitter {
             return;
         }
         self.buf.push(b'{');
+        self.buf
+            .extend_from_slice(node.blanks_behind_opener().as_bytes());
         self.flow_depth += 1;
+        let mut for_added = None;
         for (i, (key, val)) in pairs.iter().enumerate() {
             if i > 0 {
-                self.emit_flow_separator(indent);
+                self.emit_flow_separator(node, Entries::Pairs(pairs), i, &mut for_added, indent);
             }
-            self.emit_flow_key(key, indent);
-            self.buf.push(b' ');
-            self.emit_flow_value(val, indent);
+            self.emit_flow_pair(key, val, indent);
         }
         self.flow_depth -= 1;
+        if !pairs.is_empty() {
+            self.emit_flow_blanks(node.blanks_before_closer());
+        }
         self.buf.push(b'}');
+    }
+
+    /// Write `key: value` in a flow collection, with the blanks its source had
+    /// around the `:`.
+    fn emit_flow_pair(&mut self, key: &YamlNode, value: &YamlNode, indent: usize) {
+        self.emit_flow_key(key, key.blanks_before_indicator(), indent);
+
+        let behind_colon = match value.blanks_behind_indicator() {
+            Some("") if !can_touch_colon(key, value) => FLOW_SPACE,
+            Some(blanks) => blanks,
+            None => FLOW_SPACE,
+        };
+        self.buf.extend_from_slice(behind_colon.as_bytes());
+        self.emit_flow_value(value, indent);
     }
 
     /// Write a flow sequence item or flow mapping value with its properties.
@@ -2478,14 +2553,24 @@ impl RoundTripEmitter {
     /// length limit (`{? long-key: value}`). So does a flow collection key
     /// that holds comments: those spread it over lines, and other parsers
     /// take an implicit key on one line only.
-    fn emit_flow_key(&mut self, key: &YamlNode, indent: usize) {
+    ///
+    /// `before_colon` are the blanks to write in front of the `:`.
+    fn emit_flow_key(&mut self, key: &YamlNode, before_colon: &str, indent: usize) {
         let explicit = key.explicit_key || flow_holds_comments(key);
         if explicit {
-            self.buf.extend_from_slice(b"? ");
+            self.buf.push(b'?');
+
+            // With nothing written for the key, the blanks in front of its `:`
+            // are all that parts that from the `?` (`{?  : a}`).
+            let writes_nothing =
+                is_loaded_empty_key(key) && key.anchor().is_none() && key.tag().is_none();
+            if !writes_nothing || before_colon.is_empty() {
+                self.buf.push(b' ');
+            }
         }
 
         let key_start = self.buf.len();
-        self.emit_inline_key(key, indent);
+        self.emit_inline_key(key, before_colon, indent);
         if !explicit && self.key_too_long(key_start) {
             self.buf.insert(key_start, b"? ");
         }
@@ -2599,7 +2684,7 @@ impl RoundTripEmitter {
         self.emit_comments_above_key(key, key.comments().inline, indent);
         self.emit_head(written_comments(value), indent);
         self.write_indent(indent);
-        self.emit_flow_key(key, indent);
+        self.emit_flow_key(key, "", indent);
 
         // A last value left out writes nothing, so its comment's padding
         // follows the `:` directly (`a: # note`); otherwise a space
@@ -3218,6 +3303,22 @@ impl<'a> Entries<'a> {
         }
     }
 
+    /// The node the entry at `index` starts with: a pair's key, or the item.
+    fn start_of(self, index: usize) -> &'a YamlNode {
+        match self {
+            Self::Pairs(pairs) => &pairs[index].0,
+            Self::Items(items) => &items[index],
+        }
+    }
+
+    /// The node the entry at `index` ends with: a pair's value, or the item.
+    fn end_of(self, index: usize) -> &'a YamlNode {
+        match self {
+            Self::Pairs(pairs) => &pairs[index].1,
+            Self::Items(items) => &items[index],
+        }
+    }
+
     /// The first `count` entries, and the ones after them.
     fn split_at(self, count: usize) -> (Self, Self) {
         match self {
@@ -3640,6 +3741,7 @@ impl SecretUse<'_> {
         value.set_starts_below_introducer(loaded.starts_below_introducer());
         value.set_properties_below_introducer(loaded.properties_below_introducer());
         value.set_blank_below_introducer(loaded.blank_below_introducer());
+        value.take_flow_place_of(loaded);
         apply_stream(&mut value, None);
         value.set_document_text(None);
 
@@ -4115,6 +4217,59 @@ fn bare_pair(item: &YamlNode) -> Option<(&YamlNode, &YamlNode)> {
     bare.then_some((key, value))
 }
 
+/// Whether a flow collection can have `value` right behind the `:` of `key`,
+/// with no blank in between. The `:` ends any key in front of a bracket or a
+/// value left out (`{a:[1]}`, `{a:, b: 1}`), and behind a quoted key or a flow
+/// collection as key it does in front of anything (`{"a":1}`). Any other key
+/// would run on into the value: `{a:1}` holds the one key `a:1`.
+fn can_touch_colon(key: &YamlNode, value: &YamlNode) -> bool {
+    if gained_properties(value) {
+        return false;
+    }
+
+    let is_collection = |node: &YamlNode| {
+        matches!(
+            node.kind,
+            YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
+        )
+    };
+    let closes_itself = is_collection(key)
+        || matches!(
+            key.kind,
+            YamlNodeKind::Scalar(_, ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted)
+        );
+    if closes_itself {
+        return true;
+    }
+
+    let opens_with_bracket =
+        is_collection(value) && value.anchor().is_none() && value.tag().is_none();
+    value.source().is_none() && (opens_with_bracket || is_loaded_empty(value))
+}
+
+/// Whether `value` was loaded without an anchor and without a tag, and an edit
+/// set one on it. Written into the source, that one gets a blank in front of it
+/// behind any `:` (`{"a":1}` to `{"a": &x 1}`), so a rebuild writes it as well.
+fn gained_properties(value: &YamlNode) -> bool {
+    let Some(SourcePlace::Retouched { text, .. }) = value.source_place() else {
+        return false;
+    };
+
+    let had_none = text.anchor.is_none() && text.tag.is_none();
+    had_none && (value.anchor().is_some() || value.tag().is_some())
+}
+
+/// Whether the plain key `key` only reads as itself with its `:` right behind
+/// it: a lone `-`, or one that ends in a `:` (see [`plain_reads_back`]).
+fn reads_only_before_colon(key: &YamlNode) -> bool {
+    match &key.kind {
+        YamlNodeKind::Scalar(text, ScalarStyle::Plain) => {
+            plain_reads_back(text, true, false) && !plain_reads_back(text, false, false)
+        }
+        _ => false,
+    }
+}
+
 /// Whether a flow collection, at any depth, holds a comment inside its
 /// brackets. The emitter gives each commented entry a line of its own, so such
 /// a collection is written over several lines.
@@ -4325,6 +4480,45 @@ mod tests {
         match (da, db) {
             (Ok(va), Ok(vb)) => va == vb,
             _ => false,
+        }
+    }
+
+    /// The blanks in a flow collection are written as recorded, but not where a
+    /// line is broken behind a comma.
+    #[test]
+    fn a_line_broken_at_its_width_goes_without_the_blanks_behind_the_comma() {
+        let input = "[ 1 ,  2 ,  3 ]\n";
+        let roots = crate::roundtrip::composer::compose(input).unwrap();
+        let with_width = |width| {
+            let dump = super::DumpConfig {
+                width,
+                ..Default::default()
+            };
+            let out = super::emit_roundtrip_dump(&roots[0], NullStyle::Null, dump).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+
+        assert_eq!(with_width(0), input);
+        assert_eq!(with_width(8), "[ 1 ,  2 ,\n  3 ]\n");
+    }
+
+    /// Only a key that ends by itself, or a value that opens with a bracket or
+    /// is left out, goes without a blank behind the `:`.
+    #[test]
+    fn a_value_that_would_run_on_into_its_key_gets_a_blank() {
+        for (input, expected) in [
+            ("{\"a\":1}", "{\"a\":new}\n"),
+            ("{[a]:1}", "{[a]:new}\n"),
+            ("{a:[1]}", "{a: new}\n"),
+            ("{a:}", "{a: new}\n"),
+        ] {
+            let mut roots = crate::roundtrip::composer::compose(input).unwrap();
+            let YamlNodeKind::Mapping(pairs) = &mut roots[0].kind else {
+                panic!("a mapping: {input}");
+            };
+            pairs[0].1.kind = YamlNodeKind::Scalar("new".to_owned(), ScalarStyle::Plain);
+            let out = super::emit_roundtrip_with(&roots[0], NullStyle::Null).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), expected, "{input}");
         }
     }
 

@@ -2345,7 +2345,7 @@ FLOW_LINES = b"s: [\n    a,   # one\n\n    # about b\n    b\n  ]   # behind\nk :
             b"s: [ a ]\nk :  1\n",
             ("s",),
             lambda seq: seq.pop(),
-            b"s: []\nk :  1\n",
+            b"s: [ ]\nk :  1\n",
             id="only-item-popped",
         ),
         pytest.param(
@@ -2964,7 +2964,7 @@ def test_only_anchor_of_a_value_behind_a_key_that_holds_one() -> None:
         pytest.param(b'{&k "a":1}', '"b"', b'{&k "\\"b\\"":1}', id="quoted"),
         pytest.param(b'{&k "a":1}', "b", b"{&k b: 1}", id="touching"),
         pytest.param(b"{&k 'a':1}", "x'", b"{&k x': 1}", id="ends-in-a-quote"),
-        pytest.param(b'{&k "a" :1}', "b", b"{&k b: 1}", id="blank-before-colon"),
+        pytest.param(b'{&k "a" :1}', "b", b"{&k b : 1}", id="blank-before-colon"),
         pytest.param(b"? &k |\n  a\n: 1\n", "b", b"&k b: 1\n", id="block-scalar"),
     ],
 )

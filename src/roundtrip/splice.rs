@@ -3780,7 +3780,7 @@ fn comment_start_in(rest: &str) -> Option<usize> {
 
 /// The lines of `text`, which starts at `offset` of the source, each with
 /// the offset it starts at and without its line break.
-fn lines_with_offsets(text: &str, offset: usize) -> impl Iterator<Item = (usize, &str)> {
+pub(crate) fn lines_with_offsets(text: &str, offset: usize) -> impl Iterator<Item = (usize, &str)> {
     let mut start = 0;
     std::iter::from_fn(move || {
         if start > text.len() {
@@ -3999,7 +3999,7 @@ fn has_indicator_at_an_edge(text: &[u8]) -> bool {
 /// Whether a line of `text`, the text of a flow sequence item, opens with
 /// `---` or `...` as a word of its own: a document marker, were that line to
 /// start in column 0 with nothing behind the word.
-fn has_marker_line(text: &[u8]) -> bool {
+pub(crate) fn has_marker_line(text: &[u8]) -> bool {
     text.split(|byte| matches!(byte, b'\n' | b'\r'))
         .any(|line| {
             let line = line.trim_ascii_start();
@@ -4022,7 +4022,7 @@ fn skip_flow_blanks(source: &str, mut offset: usize) -> usize {
 }
 
 /// Where the line `offset` is on starts.
-fn line_start_of(source: &str, offset: usize) -> usize {
+pub(crate) fn line_start_of(source: &str, offset: usize) -> usize {
     offset - first_line_before(source, offset).len()
 }
 
@@ -4075,7 +4075,7 @@ fn line_break_at(source: &str, offset: usize) -> &'static str {
         .unwrap_or("")
 }
 
-fn first_line_break(source: &str) -> &'static str {
+pub(crate) fn first_line_break(source: &str) -> &'static str {
     match source.find(['\n', '\r']) {
         Some(offset) => line_break_at(source, offset),
         None => "\n",

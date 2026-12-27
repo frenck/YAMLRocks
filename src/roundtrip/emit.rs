@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use super::ast::{
     Comments, CommentsView, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout,
     DocumentText, EmptyDocument, FootComment, HeadComment, IncludeSource, IncludedDirectory,
-    IncludedStream, MemberDocument, NodeStyle, YamlNode, YamlNodeKind,
+    IncludedStream, MemberDocument, NodeStyle, SecretOrigin, SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::composer::{compose_with, ComposedStream};
 use super::layout::Layout;
@@ -2902,7 +2902,7 @@ pub type RenderedFile = (u32, Result<WrittenFile, OutOfMemory>);
 
 impl WrittenFile {
     /// A file written as it renders from the tree.
-    fn from_tree(bytes: Vec<u8>) -> Result<Self, OutOfMemory> {
+    pub fn from_tree(bytes: Vec<u8>) -> Result<Self, OutOfMemory> {
         Ok(Self {
             from_tree: fallible::copy_bytes(&bytes)?,
             bytes,
@@ -2938,7 +2938,7 @@ fn rewritten(stream: Option<&IncludedStream>) -> bool {
 ///
 /// A file with no root has nothing its end belongs to, and one that does not
 /// read back has no tree to ask. Both only lose a line break added to them.
-fn with_ending_of(
+pub fn with_ending_of(
     bytes: Vec<u8>,
     source: Option<&str>,
     roots: &[YamlNode],
@@ -2978,7 +2978,7 @@ fn with_ending_of(
 ///
 /// An edit in place leaves the end of the file as it is, blank lines and all.
 /// Only a line break it wrote below a new last line goes.
-fn without_added_line_break(bytes: Vec<u8>, source: &str, roots: &[YamlNode]) -> Vec<u8> {
+pub fn without_added_line_break(bytes: Vec<u8>, source: &str, roots: &[YamlNode]) -> Vec<u8> {
     let text = source.strip_prefix('\u{feff}').unwrap_or(source);
     let ends_without_line_break = !text.is_empty() && !text.ends_with(['\n', '\r']);
 
@@ -3406,7 +3406,10 @@ pub fn collect_include_changes(
 ) -> Result<Vec<RenderedFile>, UnstorableEdit> {
     let mut out = Vec::new();
     for node in nodes {
-        walk_boundaries(node, &mut |file, file_id| {
+        walk_boundaries(node, &mut |boundary| {
+            let Boundary::File(file, file_id) = boundary else {
+                return;
+            };
             let cached = file_sources.get(file_id as usize).and_then(Option::as_ref);
             let written = match cached {
                 Some(src) if !file.modified() => {
@@ -3430,7 +3433,10 @@ pub fn collect_include_renderings(
 ) -> Result<Vec<RenderedFile>, UnstorableEdit> {
     let mut out = Vec::new();
     for node in nodes {
-        walk_boundaries(node, &mut |file, file_id| {
+        walk_boundaries(node, &mut |boundary| {
+            let Boundary::File(file, file_id) = boundary else {
+                return;
+            };
             let source = file_sources
                 .get(file_id as usize)
                 .and_then(Option::as_deref);
@@ -3452,7 +3458,10 @@ pub fn collect_changed_include_changes(
 ) -> Result<Vec<RenderedFile>, UnstorableEdit> {
     let mut out = Vec::new();
     for node in nodes {
-        walk_boundaries(node, &mut |file, file_id| {
+        walk_boundaries(node, &mut |boundary| {
+            let Boundary::File(file, file_id) = boundary else {
+                return;
+            };
             if file.modified() {
                 let source = file_sources
                     .get(file_id as usize)
@@ -3464,22 +3473,97 @@ pub fn collect_changed_include_changes(
     Ok(out)
 }
 
-/// Walk the AST in document order and invoke `visit` for every file an include
-/// boundary (a node whose source targets another file) writes back, passing
-/// the file and its `file_id`. Shared by the two write-back collectors above,
-/// which differ only in what they do at each file.
-fn walk_boundaries(
-    node: &YamlNode,
-    visit: &mut impl FnMut(IncludedFile<'_>, u32),
+/// Every use of a secret in `nodes`, in document order. See [`SecretUse`].
+///
+/// Fails as [`collect_include_changes`] does.
+pub fn collect_secret_uses(nodes: &[YamlNode]) -> Result<Vec<SecretUse<'_>>, UnstorableEdit> {
+    let mut uses = Vec::new();
+    for node in nodes {
+        walk_boundaries(node, &mut |boundary| {
+            if let Boundary::Secret(secret) = boundary {
+                uses.push(secret);
+            }
+        })?;
+    }
+    Ok(uses)
+}
+
+/// What another file holds of the tree.
+enum Boundary<'a> {
+    /// An included file and its `file_id`, written from the tree as a whole.
+    File(IncludedFile<'a>, u32),
+    /// A secret, one entry of a `secrets.yaml`.
+    Secret(SecretUse<'a>),
+}
+
+/// One `!secret` in the tree, with the content it resolved to.
+pub struct SecretUse<'a> {
+    pub origin: &'a SecretOrigin,
+    content: FileContent<'a>,
+}
+
+impl SecretUse<'_> {
+    /// Whether an edit changed the content.
+    pub fn modified(&self) -> bool {
+        self.content.modified()
+    }
+
+    /// The content as a node of the `secrets.yaml`, in the place of `loaded`,
+    /// the value the file has there. What the content took over from the
+    /// place of its `!secret` is that of `loaded` again.
+    pub fn in_place_of(&self, loaded: &YamlNode) -> YamlNode {
+        let mut value = self.content.to_root();
+        value.span = loaded.span;
+        value.set_serial(0);
+        value.set_anchor(loaded.anchor().map(str::to_owned));
+        value.set_starts_below_introducer(loaded.starts_below_introducer());
+        value.set_properties_below_introducer(loaded.properties_below_introducer());
+        value.set_blank_below_introducer(loaded.blank_below_introducer());
+        apply_stream(&mut value, None);
+        value.set_document_text(None);
+
+        // The text it lost entries of was measured from the `!secret`.
+        if let Some(SourcePlace::WithoutEntries { text, .. }) = value.source_place_mut() {
+            if let Some(loaded) = loaded.loaded_text() {
+                *text = loaded;
+            }
+        }
+
+        // Its entries got a serial to tell two uses of it apart, which the
+        // emitter reads as entries an edit made. Those have no position.
+        let was_loaded = |node: &YamlNode| node.span.offset != 0;
+        match &mut value.kind {
+            YamlNodeKind::Mapping(pairs) => {
+                for (key, _) in pairs.iter_mut().filter(|(key, _)| was_loaded(key)) {
+                    key.set_serial(0);
+                }
+            }
+            YamlNodeKind::Sequence(items) => {
+                for item in items.iter_mut().filter(|item| was_loaded(item)) {
+                    item.set_serial(0);
+                }
+            }
+            _ => {}
+        }
+        value
+    }
+}
+
+/// Walk the AST in document order and invoke `visit` for everything a boundary
+/// (a node a directive resolved to) keeps in another file. Shared by the
+/// write-back collectors above, which differ only in what they do at each.
+fn walk_boundaries<'a>(
+    node: &'a YamlNode,
+    visit: &mut impl FnMut(Boundary<'a>),
 ) -> Result<(), UnstorableEdit> {
     // Grow the native stack on demand: this recurses once per nesting level over
     // attacker-controlled AST depth. See [`crate::stack`].
     crate::stack::guard(|| walk_boundaries_inner(node, visit))
 }
 
-fn walk_boundaries_inner(
-    node: &YamlNode,
-    visit: &mut impl FnMut(IncludedFile<'_>, u32),
+fn walk_boundaries_inner<'a>(
+    node: &'a YamlNode,
+    visit: &mut impl FnMut(Boundary<'a>),
 ) -> Result<(), UnstorableEdit> {
     if let Some(source) = node.source() {
         visit_include_chain(FileContent::Node(node), source, visit)?;
@@ -3504,28 +3588,34 @@ fn walk_boundaries_inner(
 /// Visit each file along the include chain that starts at `source`, from the
 /// file the parent includes down to the one that holds `content`. A chain
 /// that ends at a directory include goes on to every file the directory read.
-/// One that ends at a `!secret` or an `!env_var` has no file to write its
-/// content into.
+/// One that ends at a `!secret` ends in an entry of a `secrets.yaml`, and one
+/// that ends at an `!env_var` in no file. Nothing changes the content of
+/// that: it is a string, which only an assignment replaces, directive and all.
 fn visit_include_chain<'a>(
     content: FileContent<'a>,
     mut source: &'a IncludeSource,
-    visit: &mut impl FnMut(IncludedFile<'a>, u32),
+    visit: &mut impl FnMut(Boundary<'a>),
 ) -> Result<(), UnstorableEdit> {
     loop {
         let Some(file_id) = source.target_file() else {
             if let Some(directory) = source.directory() {
                 visit_directory(content.entries(), directory, visit)?;
             }
+            if let Some(origin) = source.secret() {
+                visit(Boundary::Secret(SecretUse { origin, content }));
+            }
             return Ok(());
         };
 
         let stream = source.file_stream();
         let Some(inner) = source.root_directive() else {
-            visit(IncludedFile::Content { content, stream }, file_id);
+            let file = IncludedFile::Content { content, stream };
+            visit(Boundary::File(file, file_id));
             return Ok(());
         };
 
-        visit(IncludedFile::Directive { stream, inner }, file_id);
+        let file = IncludedFile::Directive { stream, inner };
+        visit(Boundary::File(file, file_id));
         source = inner;
     }
 }
@@ -3540,7 +3630,7 @@ fn visit_include_chain<'a>(
 fn visit_directory<'a>(
     entries: Option<Entries<'a>>,
     directory: &'a IncludedDirectory,
-    visit: &mut impl FnMut(IncludedFile<'a>, u32),
+    visit: &mut impl FnMut(Boundary<'a>),
 ) -> Result<(), UnstorableEdit> {
     let unstorable = |change| UnstorableEdit {
         form: directory.form,
@@ -3563,7 +3653,7 @@ fn visit_directory<'a>(
             member,
             entries: own,
         };
-        visit(IncludedFile::Member(file), member.file_id);
+        visit(Boundary::File(IncludedFile::Member(file), member.file_id));
 
         // A document whose root is a directive holds none of the entries
         // itself: they are the content of the file at the end of its chain.

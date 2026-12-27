@@ -382,14 +382,67 @@ plain text when you assign it to anything but the directive it came from:
   inside it: the secrets in the included file are written plain. Assign inside
   the included content instead.
 
-A mapping or list `!secret` you edited inside is written plain too when you
-assign it back, as the value is no longer the one the secret has.
-
 :::
 
-A `!secret` can hold a mapping or a list. An edit inside that content is not
-saved: the document keeps the directive, and `secrets.yaml` is never written.
-Edit `secrets.yaml` itself, or assign a whole new value to replace the directive.
+A `!secret` can hold a mapping or a list, and you can edit inside that content.
+The document keeps the directive, and `to_yaml()` never shows the content. The
+edit goes to the `secrets.yaml` the value came from when you call `save()` or
+`dump_includes()`:
+
+```python
+import os
+import tempfile
+
+config = tempfile.mkdtemp()
+main_path = os.path.join(config, "configuration.yaml")
+secrets_path = os.path.join(config, "secrets.yaml")
+
+with open(main_path, "wb") as handle:
+    handle.write(b"database: !secret database\n")
+with open(secrets_path, "wb") as handle:
+    handle.write(
+        b"# Shared\napi_key: abc\ndatabase:\n  user: admin # local\n  port: 5432\n"
+    )
+
+doc = yamlrocks.load(main_path, option=yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_SECRETS)
+doc["database"]["port"] = 5433
+
+written = doc.save()
+assert [os.path.basename(path) for path in written] == ["secrets.yaml"]
+
+print(doc.to_yaml().decode())
+# database: !secret database
+
+print(open(secrets_path).read())
+# # Shared
+# api_key: abc
+# database:
+#   user: admin # local
+#   port: 5433
+```
+
+Only the entry you edited changes. The other entries, the comments and the
+layout of `secrets.yaml` stay as they are. A file written as one flow mapping
+(`{a: 1, b: 2}`) is a single value, so adding or removing a key can change the
+spacing in all of it.
+
+- A secret used in several places is written once. Places you did not edit do
+  not matter, and read the old value until you load again. Two places with
+  different edits raise `YAMLRocksIncludeError`.
+- A secret written with an alias (`*name`) or a merge key (`<<`) cannot be
+  edited inside: what you edit may belong to another entry. Saving raises
+  `YAMLRocksIncludeError`. So does an edit that breaks an alias somewhere else
+  in `secrets.yaml`. Nothing is written then.
+- When another program changed or removed `secrets.yaml` since the load, saving
+  raises `YAMLRocksIncludeError` and writes no file at all. Load the document
+  again and repeat the edit.
+- Assigning a whole new value to the key replaces the directive in the document,
+  and leaves `secrets.yaml` alone.
+- With `OPT_UPGRADE_1_1`, a `secrets.yaml` you did not edit is not rewritten,
+  as other documents may read it too.
+
+An `!env_var` is always a string and has no file, so there is nothing to edit
+inside it.
 
 ### A text over more lines
 

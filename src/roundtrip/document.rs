@@ -1310,9 +1310,12 @@ impl YAMLRocksDocument {
     }
 
     /// Keep `bytes`, just written to `path`, when that is a `secrets.yaml`.
+    /// Its edits are saved from then on, whatever happens to a later write.
     pub fn note_written_secrets(&mut self, secrets: &SecretEdits, path: &Path, bytes: Vec<u8>) {
         if secrets.has_file(path, &self.file_map) {
             self.written_secrets.insert(path.to_path_buf(), bytes);
+            self.saved_secrets
+                .keep_written(secrets, path, &self.file_map);
         }
     }
 

@@ -255,8 +255,8 @@ comes back as the bytes read at load time, not as what is on disk now.
 `yamlrocks.dump_includes(doc, include_dir=workdir)` performs the
 same write as `save()` when you want to target an explicit directory.
 
-A `secrets.yaml` is in the dict only when a secret in it was edited, and then
-with all of its secrets. Keep that out of logs and diffs you share.
+A `secrets.yaml` is in the dict when a secret in it was edited (or when the
+document also includes that file), and then with all of its secrets. Keep that out of logs and diffs you share.
 :::
 
 ## Secrets stay directives

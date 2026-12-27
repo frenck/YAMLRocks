@@ -429,13 +429,15 @@ spacing in all of it.
 - A secret used in several places is written once. Places you did not edit do
   not matter, and read the old value until you load again. Two places with
   different edits raise `YAMLRocksIncludeError`.
-- A secret written with an alias (`*name`) or a merge key (`<<`) cannot be
-  edited inside: what you edit may belong to another entry. Saving raises
+- A secret written with an alias (`*name`), also one a merge key takes
+  (`<<: *base`), cannot be edited inside: what you edit may belong to another
+  entry. Saving raises
   `YAMLRocksIncludeError`. So does an edit that breaks an alias somewhere else
   in `secrets.yaml`. Nothing is written then.
 - When another program changed or removed `secrets.yaml` since the load, saving
   raises `YAMLRocksIncludeError` and writes no file at all. Load the document
-  again and repeat the edit.
+  again and repeat the edit. The file is not locked: a program that writes it
+  in the moment between that check and the write still loses its change.
 - Assigning a whole new value to the key replaces the directive in the document,
   and leaves `secrets.yaml` alone.
 - With `OPT_UPGRADE_1_1`, a `secrets.yaml` you did not edit is not rewritten,

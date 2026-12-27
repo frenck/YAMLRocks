@@ -1492,6 +1492,7 @@ pub fn compute_include_changes(
 ) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
     let mut collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
         .map_err(|edit| unstorable_edit(&edit))?;
+    yield_to_secret_edits(&mut collected, file_map, file_sources, secrets);
     collected.extend(secrets.written(file_map)?);
     one_version_of_each(collected, file_map, |_| true)
 }
@@ -1525,8 +1526,36 @@ pub fn compute_include_contents(
 ) -> Result<HashMap<PathBuf, Vec<u8>>, IncludeError> {
     let mut collected = crate::roundtrip::emit::collect_include_changes(nodes, file_sources)
         .map_err(|edit| unstorable_edit(&edit))?;
+    yield_to_secret_edits(&mut collected, file_map, file_sources, secrets);
     collected.extend(secrets.written(file_map)?);
     one_version_of_each(collected, file_map, |path| paths.contains(&path))
+}
+
+/// Drop the files in `collected` that are a `secrets.yaml` with a secret edit
+/// in `secrets`, where the include that read them left them as they were. A
+/// file read both by an `!include` and by a `!secret` is in the tree twice,
+/// and only an edit through the include is one to hold against the secret's.
+fn yield_to_secret_edits(
+    collected: &mut Vec<RenderedFile>,
+    file_map: &[PathBuf],
+    file_sources: &[Option<String>],
+    secrets: &SecretEdits,
+) {
+    collected.retain(|(file_id, written)| {
+        // The include registered the file on its own, so the two meet in
+        // its path.
+        let path = file_map.get(*file_id as usize);
+        if !path.is_some_and(|path| secrets.has_file(path, file_map)) {
+            return true;
+        }
+        let source = file_sources
+            .get(*file_id as usize)
+            .and_then(Option::as_deref);
+        match (written, source) {
+            (Ok(written), Some(source)) => written.bytes != source.as_bytes(),
+            _ => true,
+        }
+    });
 }
 
 /// The contents of every included file `wanted` takes, each from all its
@@ -1649,6 +1678,7 @@ pub fn compute_changed_include_changes(
     let mut collected =
         crate::roundtrip::emit::collect_changed_include_changes(nodes, file_sources)
             .map_err(|edit| unstorable_edit(&edit))?;
+    yield_to_secret_edits(&mut collected, file_map, file_sources, secrets);
     collected.extend(secrets.written(file_map)?);
     for (file_id, written) in collected {
         let Some(path) = file_map.get(file_id as usize) else {

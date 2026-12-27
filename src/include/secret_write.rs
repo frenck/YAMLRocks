@@ -8,6 +8,7 @@
 
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -123,6 +124,17 @@ impl SecretEdits {
         self.0
             .values()
             .any(|edited| path_of(&edited.file, file_map) == path)
+    }
+
+    /// Take over what `written` holds for the `secrets.yaml` at `path`, which
+    /// was just written from it. Each file is taken over as it is written,
+    /// so a write that fails further on does not leave this one behind.
+    pub fn keep_written(&mut self, written: &Self, path: &Path, file_map: &[PathBuf]) {
+        for (file_id, edited) in &written.0 {
+            if path_of(&edited.file, file_map) == path {
+                self.0.insert(*file_id, edited.clone());
+            }
+        }
     }
 
     /// Refuse to write over a `secrets.yaml` among `targets` that another
@@ -363,36 +375,41 @@ fn roots_entry(roots: &[YamlNode], entry: usize) -> &YamlNode {
     }
 }
 
-/// Where the last definition of each anchor name inside `value` sits: the
-/// keys and indexes that lead to it. The anchor on `value` itself stays on
-/// its position, so it is left out.
-fn last_definitions(value: &YamlNode) -> BTreeMap<String, Vec<String>> {
-    fn collect(
-        node: &YamlNode,
-        place: &mut Vec<String>,
-        found: &mut BTreeMap<String, Vec<String>>,
-    ) {
+/// Where the last definition of each anchor name inside `value` sits, as a
+/// hash of the keys and indexes that lead to it: a file can hold an anchor on
+/// every node, so the way to each is not kept. The anchor on `value` itself
+/// stays on its position, so it is left out.
+fn last_definitions(value: &YamlNode) -> BTreeMap<String, u64> {
+    fn collect(node: &YamlNode, place: u64, found: &mut BTreeMap<String, u64>) {
         // Grow the native stack on demand. See [`crate::stack`].
         crate::stack::guard(|| {
-            let mut visit = |step: String, child: &YamlNode| {
-                place.push(step);
+            let mut visit = |step: (&str, Option<&str>, usize), child: &YamlNode| {
+                let mut hasher = DefaultHasher::new();
+                (place, step).hash(&mut hasher);
+                let place = hasher.finish();
+
                 if let Some(anchor) = child.anchor() {
-                    found.insert(anchor.to_owned(), place.clone());
+                    found.insert(anchor.to_owned(), place);
                 }
                 collect(child, place, found);
-                place.pop();
             };
             match &node.kind {
                 YamlNodeKind::Mapping(pairs) => {
                     for (index, (key, value)) in pairs.iter().enumerate() {
-                        let name = super::scalar_text(key).unwrap_or_else(|| index.to_string());
-                        visit(format!("key {name}"), key);
-                        visit(format!("value {name}"), value);
+                        // By its text, so that removing another key does not
+                        // move this one. A key that is no scalar has none.
+                        let name = match &key.kind {
+                            YamlNodeKind::Scalar(text, _) => Some(text.as_str()),
+                            _ => None,
+                        };
+                        let index = if name.is_some() { 0 } else { index };
+                        visit(("key", name, index), key);
+                        visit(("value", name, index), value);
                     }
                 }
                 YamlNodeKind::Sequence(items) => {
                     for (index, item) in items.iter().enumerate() {
-                        visit(index.to_string(), item);
+                        visit(("item", None, index), item);
                     }
                 }
                 _ => {}
@@ -401,7 +418,7 @@ fn last_definitions(value: &YamlNode) -> BTreeMap<String, Vec<String>> {
     }
 
     let mut found = BTreeMap::new();
-    collect(value, &mut Vec::new(), &mut found);
+    collect(value, 0, &mut found);
     found
 }
 

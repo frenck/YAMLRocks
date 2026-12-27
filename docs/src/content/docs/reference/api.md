@@ -530,8 +530,9 @@ def dump_includes_map(doc: YAMLRocksDocument, /) -> dict[str, bytes]: ...
 
 Return a mapping of `{source-file path: new contents}` without writing anything.
 Useful for previewing a change, staging it in a buffer, or routing the bytes
-somewhere other than the filesystem. A `secrets.yaml` is in it only when a secret
-in it was edited, and then with all of its content.
+somewhere other than the filesystem. A `secrets.yaml` is in it when a secret in
+it was edited, or when the document also reads that file with `!include`, and
+then with all of its content.
 
 ## Types
 

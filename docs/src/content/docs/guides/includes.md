@@ -313,7 +313,8 @@ check: it reports the paths the files were read from. See
 A `secrets.yaml` is written the same way when you edit inside the content of a
 mapping or list `!secret`: the edit goes to the file the secret came from, and
 the directive stays. `dump_includes_map()` lists a `secrets.yaml` only when a
-secret in it was edited. See
+secret in it was edited, unless the document also reads that file with
+`!include`. See
 [secrets and environment variables](/guides/round-trip/#secrets-and-environment-variables).
 
 ### Directory includes

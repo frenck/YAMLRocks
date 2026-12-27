@@ -738,3 +738,20 @@ def test_an_anchor_that_moves_inside_a_secret_is_refused(load, secrets_file, edi
     with pytest.raises(yamlrocks.YAMLRocksIncludeError, match=r"alias '\*x'"):
         doc.save()
     assert secrets_file.read_text() == secrets
+
+
+def test_a_secrets_file_that_is_included_as_well_saves_twice(load, secrets_file):
+    """The include left the file alone, so it does not speak against the edit."""
+    doc = load(FLOW, b"all: !include secrets.yaml\nkey: !secret login\n")
+    doc["key"]["port"] = 2
+    assert doc.save() == [str(secrets_file)]
+    assert doc.save() == []
+    assert secrets_file.read_text() == FLOW.replace("1", "2")
+
+
+def test_a_merge_key_without_an_alias_is_written(load, secrets_file):
+    """A mapping merged in place belongs to the secret alone, so it can be edited."""
+    doc = load("login: {<<: {user: guest}, port: 1}\n")
+    doc["key"]["port"] = 2
+    doc.save()
+    assert secrets_file.read_text() == "login: {<<: {user: guest}, port: 2}\n"

@@ -176,13 +176,17 @@ directive.
 A `!secret` can hold a mapping or a list. When you edit inside that content,
 `save()` and `dump_includes()` write the edit to the `secrets.yaml` it was read
 from. The document keeps the directive, so the content does not end up there. A
-`secrets.yaml` you did not edit a secret of is never written, and the write is
-held to `include_dir` like that of an included file, as described below.
+`secrets.yaml` you did not edit a secret of is not written for its secrets, and
+the write is held to `include_dir` like that of an included file, as described
+below. A `secrets.yaml` that a document also reads with `!include` is an
+included file there, and written and listed like any other.
 
 Right before writing, YAMLRocks reads the file again and compares it with what
 it loaded, or wrote itself since. If another program changed or removed it, the
-call raises `YAMLRocksIncludeError` and writes nothing, so a secret added in the
-meantime is not lost.
+call raises `YAMLRocksIncludeError` and writes nothing, so a secret added
+before the call is not lost. The file is not locked. A program that writes it
+between that check and the write still loses its change, so programs that write
+the same `secrets.yaml` have to take turns. An included file has no such check.
 
 `dump_includes_map()` does not look at the disk. It returns the full text of an
 edited `secrets.yaml`, every other secret in it included, so do not log what it

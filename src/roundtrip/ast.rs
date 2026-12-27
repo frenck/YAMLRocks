@@ -541,9 +541,11 @@ impl YamlNode {
         let below = alias.starts_below_introducer();
         self.set_starts_below_introducer(below);
         self.set_properties_below_introducer(below);
+        // An alias on the line of its introducer has none behind it, and the
+        // ones of the target's own introducer do not come along.
+        self.set_blanks_behind_introducer(alias.blanks_behind_introducer().into());
         if below {
             self.set_blank_below_introducer(alias.blank_below_introducer());
-            self.set_blanks_behind_introducer(alias.blanks_behind_introducer().into());
         }
     }
 

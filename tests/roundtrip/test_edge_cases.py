@@ -984,6 +984,15 @@ def test_a_detached_alias_keeps_the_blanks_of_its_own_line() -> None:
     assert reemit.emit_both_ways(doc) == b"a: &x 1  \nb: 1\t\n"
 
 
+def test_a_detached_alias_leaves_the_blanks_behind_the_anchor_there() -> None:
+    """A copy of a block mapping does not take the blanks behind the key it was anchored at."""
+    doc = yamlrocks.loads(b"a: &x  \n  k: 1\nb: *x\n", option=RT)
+
+    doc.node["b"].detach()
+
+    assert reemit.emit_both_ways(doc) == b"a: &x  \n  k: 1\nb:\n  k: 1\n"
+
+
 def test_a_comment_set_back_gets_its_blanks_back() -> None:
     """Setting a changed comment back to its loaded text restores the whole line."""
     source = b"# h  \na: 1 # n  \n"

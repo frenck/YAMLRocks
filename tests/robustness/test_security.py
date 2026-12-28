@@ -3097,6 +3097,51 @@ def test_secrets_of_one_file_are_each_free_the_first_time(tmp_path):
         )
 
 
+def test_secrets_that_alias_one_anchor_are_each_charged(tmp_path):
+    """Secrets that are aliases of one anchor repeat it, each used only once."""
+    # Ten times leaves 17,992 nodes of the budget.
+    (tmp_path / "big.yaml").write_text(_repeating_file(1107))
+    aliases = "".join(f"s{n}: *a\n" for n in range(18))
+    (tmp_path / "secrets.yaml").write_text("base: &a\n" + "  - 1\n" * 999 + aliases)
+    used = _include_many("big.yaml", 10)
+    option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS
+
+    def root(secrets: int) -> str:
+        return used + "".join(f"u{n}: !secret s{n}\n" for n in range(secrets))
+
+    document = yamlrocks.loads(root(17), option=option, include_dir=tmp_path)
+    assert document.to_yaml().decode() == root(17)
+
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match=_ALIAS_BUDGET):
+        yamlrocks.loads(root(18), option=option, include_dir=tmp_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_links_to_one_secrets_file_are_the_same_secrets(tmp_path):
+    """A secret read through links to one secrets.yaml is one secret used again."""
+    # Ten times leaves 17,992 nodes of the budget.
+    (tmp_path / "big.yaml").write_text(_repeating_file(1107))
+    _write_secrets(tmp_path, small=1000)
+    for number in range(19):
+        (tmp_path / f"d{number}").mkdir()
+        (tmp_path / f"d{number}" / "secrets.yaml").symlink_to("../secrets.yaml")
+        (tmp_path / f"d{number}" / "uses.yaml").write_text("x: !secret small\n")
+    used = _include_many("big.yaml", 10)
+    option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS
+
+    def root(directories: int) -> str:
+        return used + "".join(
+            f"u{n}: !include d{n}/uses.yaml\n" for n in range(directories)
+        )
+
+    # The first use is free, so these are 17 repeats.
+    document = yamlrocks.loads(root(18), option=option, include_dir=tmp_path)
+    assert document.to_yaml().decode() == root(18)
+
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match=_ALIAS_BUDGET):
+        yamlrocks.loads(root(19), option=option, include_dir=tmp_path)
+
+
 @_REPEAT_LOADS
 def test_a_small_secret_used_many_times_loads(tmp_path, option):
     """Hundreds of uses of an ordinary secret load, each with its value."""

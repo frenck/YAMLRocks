@@ -92,9 +92,12 @@ file, an `!include_dir_*`, or a symlink. Past the budget, the load raises
 over it. This holds for a round-trip load too.
 
 A secret that is used more than once is counted the same way, against that same
-budget. The first `!secret` of a name is free, and every use after that adds all the
-nodes of its value. A load that goes over the budget this way raises the alias error
-above, at the `!secret` that went over it.
+budget. The first use of a secret is free, and every use after that adds all the
+nodes of its value. A secret is an entry in one `secrets.yaml`: the same name in
+two files is two secrets, and links to one file are that one file. A secret whose
+value holds an alias is counted from its first use on, because other secrets can
+repeat the same anchor. A load that goes over the budget this way raises the alias
+error above, at the `!secret` that went over it.
 
 The budget counts nodes, not bytes. A repeated file or secret that holds one very
 long string is only a few nodes, so cap the size of your input files as well when you do not

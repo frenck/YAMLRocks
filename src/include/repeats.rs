@@ -9,13 +9,14 @@
 //!
 //! A secret used many times is no different, and is charged the same way.
 
-use std::path::Path;
+use std::collections::hash_map::Entry;
+use std::path::{Path, PathBuf};
 
 use crate::decode::too_many_nodes;
 use crate::display::shown_path;
 use crate::limits::MAX_NODES;
 use crate::roundtrip::anchors::build_anchor_map;
-use crate::roundtrip::ast::YamlNode;
+use crate::roundtrip::ast::{SecretOrigin, YamlNode};
 use crate::scanner::Span;
 
 use super::{IncludeError, IncludeErrorKind, IncludeResolver, Inclusion};
@@ -27,7 +28,7 @@ use super::{IncludeError, IncludeErrorKind, IncludeResolver, Inclusion};
 /// here for that would need to know which documents a read comes by, and the
 /// ones it skips (a later document that is only kept, a root a directory
 /// drops) would then go uncharged. So a repeat is charged in full.
-pub(super) fn expanded_nodes(root: &YamlNode) -> usize {
+fn expanded_nodes(root: &YamlNode) -> usize {
     build_anchor_map(std::slice::from_ref(root)).expanded_size(root)
 }
 
@@ -99,16 +100,34 @@ impl IncludeResolver {
         self.check_node_budget(self.repeated, path, span, stack)
     }
 
-    /// Charge a use of a secret that repeats `nodes` nodes, at the `!secret`
-    /// directive at `directive`. A secret is an alias in all but name, so one
-    /// past the budget raises what an alias past it does.
+    /// Charge a use of the secret at `origin` in the `secrets.yaml` read from
+    /// `file`, which resolved to `value`, at the `!secret` directive at
+    /// `directive`. A secret is an alias in all but name, so one past the
+    /// budget raises what an alias past it does.
     pub(super) fn charge_secret(
         &mut self,
-        nodes: usize,
+        file: PathBuf,
+        origin: &SecretOrigin,
+        value: &YamlNode,
         directive: Span,
         stack: &[Inclusion],
     ) -> Result<(), IncludeError> {
-        self.repeated = self.repeated.saturating_add(nodes);
+        let repeated = match self.used_secrets.entry((file, origin.entry)) {
+            // The first use of a secret is real input, but for what its
+            // aliases repeat: other secrets can name the same anchors, each
+            // of them for the first time. So a secret that holds an alias is
+            // charged in full from its first use on.
+            Entry::Vacant(first_use) => {
+                let charged = origin.has_alias.then(|| expanded_nodes(value));
+                first_use.insert(charged);
+                charged.unwrap_or_default()
+            }
+            // Counted at the second use and kept for the next ones, so a
+            // secret used once never pays for a count.
+            Entry::Occupied(used) => *used.into_mut().get_or_insert_with(|| expanded_nodes(value)),
+        };
+
+        self.repeated = self.repeated.saturating_add(repeated);
         if self.repeated <= MAX_NODES {
             return Ok(());
         }
@@ -206,14 +225,50 @@ mod tests {
         let secrets = "list: [1, 2, 3]\ntext: hunter2\nboth: [&a [1, 2], *a]\n";
         let files = [("secrets.yaml", secrets)];
 
-        let once = "a: !secret list\nb: !secret text\nc: !secret both\n";
+        let once = "a: !secret list\nb: !secret text\n";
         assert_eq!(charged("secret-once", &files, once), 0);
 
         let thrice = "[!secret list, !secret list, !secret list, !secret text]\n";
         assert_eq!(charged("secret-thrice", &files, thrice), 8);
 
+        // A secret that holds an alias is charged from its first use on.
         let aliased = "[!secret both, !secret both]\n";
-        assert_eq!(charged("secret-aliased", &files, aliased), 7);
+        assert_eq!(charged("secret-aliased", &files, aliased), 14);
+    }
+
+    #[test]
+    fn secrets_that_name_one_anchor_are_each_charged() {
+        // Each of them is the sequence and its three items, for an alias.
+        let secrets = "base: &a [1, 2, 3]\none: *a\ntwo: *a\n";
+        let files = [("secrets.yaml", secrets)];
+
+        let each_once = "[!secret one, !secret two, !secret base]\n";
+        assert_eq!(charged("secret-anchor", &files, each_once), 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_to_one_secrets_file_hold_the_same_secrets() {
+        let dir =
+            std::env::temp_dir().join(format!("yamlrocks-repeats-links-{}", std::process::id()));
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::write(dir.join("secrets.yaml"), "list: [1, 2, 3]\n").unwrap();
+        fs::write(dir.join("a/uses.yaml"), "x: !secret list\n").unwrap();
+        std::os::unix::fs::symlink("../secrets.yaml", dir.join("a/secrets.yaml")).unwrap();
+
+        let tags = ResolveTags {
+            includes: true,
+            secrets: true,
+            ..ResolveTags::default()
+        };
+        let mut resolver = IncludeResolver::new(&dir, tags);
+        let loaded = resolver.load_str("[!secret list, !include a/uses.yaml]\n", None);
+        fs::remove_dir_all(&dir).ok();
+        loaded.unwrap();
+
+        // The file is read through the link and by its own name: one secret,
+        // used twice.
+        assert_eq!(resolver.repeated, 4);
     }
 
     #[test]

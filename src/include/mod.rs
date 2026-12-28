@@ -139,7 +139,8 @@ pub struct IncludeResolver {
     /// Every file this load has expanded, by its canonical path, with what a
     /// repeat of it expands to.
     expanded_files: HashMap<PathBuf, FileCounts>,
-    /// What the repeats of those files have charged so far (see [`repeats`]).
+    /// What the repeats of those files, and of secrets, have charged so far
+    /// (see [`repeats`]).
     repeated: usize,
     /// Non-fatal diagnostics gathered during resolution (e.g. a non-`debug`
     /// `logger:` value in a `secrets.yaml`), surfaced to the caller to emit

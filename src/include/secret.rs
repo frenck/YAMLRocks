@@ -7,6 +7,7 @@
 //! behavior matches home-assistant-libs/annotatedyaml, the de facto reference.
 
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use crate::roundtrip::ast::{
 use crate::roundtrip::composer::compose_with_file_id;
 use crate::scanner::{invalid_utf8_error, ScanErrorKind, Span};
 
+use super::repeats::expanded_nodes;
 use super::{
     directive_comments, directive_tag, read_inside, scalar_text, target_style, IncludeError,
     IncludeErrorKind, IncludeResolver, Inclusion, ReadError,
@@ -67,6 +69,14 @@ impl IncludeResolver {
                     .and_then(|file| file.secret(&name, &secrets_path));
                 if let Some(value) = found {
                     let (mut resolved, origin) = value?;
+
+                    // A secret used again repeats its value, as an alias does.
+                    let repeated = self
+                        .secrets_cache
+                        .get_mut(&secrets_path)
+                        .map_or(0, |file| file.repeat_of(origin.entry, &resolved));
+                    self.charge_secret(repeated, node.span, stack)?;
+
                     // The value stands where its directive is, and that position
                     // is what tells it apart from another item of its sequence:
                     // two directives to one aliased secret share its expanded
@@ -256,6 +266,9 @@ pub(super) struct SecretsFile {
     /// Each secret that holds an alias, by its position, once asked for:
     /// its expansion, or `None` when that runs past the budget.
     expanded: HashMap<usize, Option<YamlNode>>,
+    /// Each secret the load used, by its position: `None` after its first
+    /// use, and how many nodes it holds once it was used again.
+    used: HashMap<usize, Option<usize>>,
 }
 
 impl SecretsFile {
@@ -295,6 +308,23 @@ impl SecretsFile {
         });
         let expanded = expanded.clone().map(|value| (value, origin));
         Some(expanded.ok_or_else(|| alias_bomb(path, value.span)))
+    }
+}
+
+impl SecretsFile {
+    /// How many nodes this use of the secret at `entry` repeats, `value` being
+    /// what it resolved to. The first use of a secret repeats nothing: that is
+    /// real input. Every use after it repeats the whole value.
+    fn repeat_of(&mut self, entry: usize, value: &YamlNode) -> usize {
+        match self.used.entry(entry) {
+            Entry::Vacant(first_use) => {
+                first_use.insert(None);
+                0
+            }
+            // Counted at the second use and kept for the next ones, so a
+            // secret used once never pays for a count.
+            Entry::Occupied(used) => *used.into_mut().get_or_insert_with(|| expanded_nodes(value)),
+        }
     }
 }
 

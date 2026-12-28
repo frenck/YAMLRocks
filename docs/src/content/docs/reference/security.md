@@ -91,8 +91,13 @@ file, an `!include_dir_*`, or a symlink. Past the budget, the load raises
 `YAMLRocksIncludeDepthError`, or the alias error above when an alias is what goes
 over it. This holds for a round-trip load too.
 
-The budget counts nodes, not bytes. A repeated file that holds one very long string
-is only a few nodes, so cap the size of your input files as well when you do not
+A secret that is used more than once is counted the same way, against that same
+budget. The first `!secret` of a name is free, and every use after that adds all the
+nodes of its value. A load that goes over the budget this way raises the alias error
+above, at the `!secret` that went over it.
+
+The budget counts nodes, not bytes. A repeated file or secret that holds one very
+long string is only a few nodes, so cap the size of your input files as well when you do not
 trust them.
 
 Deeply nested input hits the depth cap instead of overflowing the stack:

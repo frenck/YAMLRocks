@@ -371,6 +371,11 @@ With `OPT_ROUND_TRIP`, a `!secret` or `!env_var` is written back as the directiv
 What an edit does to it is in
 [secrets and environment variables](/guides/round-trip/#secrets-and-environment-variables).
 
+You can use the same secret as often as you like, up to a point: every use after
+the first counts against the load's
+[node budget](/reference/security/#denial-of-service-protections), ten million nodes
+in all. That only matters for a secret that holds a large mapping or list.
+
 ### Handling a missing secret
 
 By default a `!secret` that names something no `secrets.yaml` defines is a hard

@@ -1,13 +1,17 @@
-//! The node budget of files a load includes more than once.
+//! The node budget of files a load includes, and secrets it uses, more than
+//! once.
 //!
 //! A file included many times is an alias used many times: a few bytes of
 //! input repeat everything the file holds. So it is charged like one, to the
 //! same [`MAX_NODES`] budget. The first time a load expands a file is free, as
 //! an anchor's definition is: that is real input. Every time after that is
 //! charged all it expands to, its own includes and aliases written out.
+//!
+//! A secret used many times is no different, and is charged the same way.
 
 use std::path::Path;
 
+use crate::decode::too_many_nodes;
 use crate::display::shown_path;
 use crate::limits::MAX_NODES;
 use crate::roundtrip::anchors::build_anchor_map;
@@ -23,7 +27,7 @@ use super::{IncludeError, IncludeErrorKind, IncludeResolver, Inclusion};
 /// here for that would need to know which documents a read comes by, and the
 /// ones it skips (a later document that is only kept, a root a directory
 /// drops) would then go uncharged. So a repeat is charged in full.
-fn expanded_nodes(root: &YamlNode) -> usize {
+pub(super) fn expanded_nodes(root: &YamlNode) -> usize {
     build_anchor_map(std::slice::from_ref(root)).expanded_size(root)
 }
 
@@ -95,8 +99,30 @@ impl IncludeResolver {
         self.check_node_budget(self.repeated, path, span, stack)
     }
 
-    /// The nodes the repeats of a file were charged, for a read of the resolved
-    /// tree to continue the budget from (see
+    /// Charge a use of a secret that repeats `nodes` nodes, at the `!secret`
+    /// directive at `directive`. A secret is an alias in all but name, so one
+    /// past the budget raises what an alias past it does.
+    pub(super) fn charge_secret(
+        &mut self,
+        nodes: usize,
+        directive: Span,
+        stack: &[Inclusion],
+    ) -> Result<(), IncludeError> {
+        self.repeated = self.repeated.saturating_add(nodes);
+        if self.repeated <= MAX_NODES {
+            return Ok(());
+        }
+
+        Err(self.error_at(
+            IncludeErrorKind::Parse,
+            too_many_nodes(directive).message,
+            directive,
+            stack,
+        ))
+    }
+
+    /// The nodes the repeats of a file or a secret were charged, for a read of
+    /// the resolved tree to continue the budget from (see
     /// [`AnchorMap::with_expanded`](crate::roundtrip::anchors::AnchorMap::with_expanded)).
     pub fn repeated_nodes(&self) -> usize {
         self.repeated
@@ -137,8 +163,9 @@ mod tests {
     use super::IncludeResolver;
     use crate::include::ResolveTags;
 
-    /// What loading `root` next to `files` charges for repeats. `test` names
-    /// the directory the files are written to.
+    /// What loading `root` next to `files` charges for repeats, its includes
+    /// and secrets resolved. `test` names the directory the files are written
+    /// to.
     fn charged(test: &str, files: &[(&str, &str)], root: &str) -> usize {
         let dir: PathBuf =
             std::env::temp_dir().join(format!("yamlrocks-repeats-{test}-{}", std::process::id()));
@@ -150,6 +177,7 @@ mod tests {
 
         let tags = ResolveTags {
             includes: true,
+            secrets: true,
             ..ResolveTags::default()
         };
         let mut resolver = IncludeResolver::new(&dir, tags);
@@ -169,6 +197,36 @@ mod tests {
 
         let thrice = "[!include four.yaml, !include four.yaml, !include four.yaml]\n";
         assert_eq!(charged("thrice", &files, thrice), 8);
+    }
+
+    #[test]
+    fn only_the_repeats_of_a_secret_are_charged() {
+        // `list` is a sequence and its three items, `text` a single node.
+        // `both` is the three nodes of `&a` and its alias written out.
+        let secrets = "list: [1, 2, 3]\ntext: hunter2\nboth: [&a [1, 2], *a]\n";
+        let files = [("secrets.yaml", secrets)];
+
+        let once = "a: !secret list\nb: !secret text\nc: !secret both\n";
+        assert_eq!(charged("secret-once", &files, once), 0);
+
+        let thrice = "[!secret list, !secret list, !secret list, !secret text]\n";
+        assert_eq!(charged("secret-thrice", &files, thrice), 8);
+
+        let aliased = "[!secret both, !secret both]\n";
+        assert_eq!(charged("secret-aliased", &files, aliased), 7);
+    }
+
+    #[test]
+    fn a_secret_in_a_repeated_file_is_charged_on_top() {
+        let files = [
+            ("secrets.yaml", "list: [1, 2, 3]\n"),
+            ("uses.yaml", "x: !secret list\n"),
+        ];
+
+        // The repeat of the file is its mapping, its key and the four nodes of
+        // the secret. The second use of the secret is charged its four as well.
+        let twice = "[!include uses.yaml, !include uses.yaml]\n";
+        assert_eq!(charged("secret-in-file", &files, twice), 10);
     }
 
     #[test]

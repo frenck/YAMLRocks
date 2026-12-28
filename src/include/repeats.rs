@@ -9,7 +9,6 @@
 //!
 //! A secret used many times is no different, and is charged the same way.
 
-use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 
 use crate::decode::too_many_nodes;
@@ -112,19 +111,19 @@ impl IncludeResolver {
         directive: Span,
         stack: &[Inclusion],
     ) -> Result<(), IncludeError> {
-        let repeated = match self.used_secrets.entry((file, origin.entry)) {
-            // The first use of a secret is real input, but for what its
-            // aliases repeat: other secrets can name the same anchors, each
-            // of them for the first time. So a secret that holds an alias is
-            // charged in full from its first use on.
-            Entry::Vacant(first_use) => {
-                let charged = origin.has_alias.then(|| expanded_nodes(value));
-                first_use.insert(charged);
-                charged.unwrap_or_default()
-            }
-            // Counted at the second use and kept for the next ones, so a
-            // secret used once never pays for a count.
-            Entry::Occupied(used) => *used.into_mut().get_or_insert_with(|| expanded_nodes(value)),
+        // The first use of a secret is real input, but for what its aliases
+        // repeat: other secrets can name the same anchors, each of them for
+        // the first time. So a secret that holds an alias is charged in full
+        // from its first use on.
+        //
+        // Every use is counted for what it resolved to. A file replaced while
+        // the load runs can be read again through a link, and a count kept
+        // from the first read would not be the size of this value.
+        let first_use = self.used_secrets.insert((file, origin.entry));
+        let repeated = if first_use && !origin.has_alias {
+            0
+        } else {
+            expanded_nodes(value)
         };
 
         self.repeated = self.repeated.saturating_add(repeated);

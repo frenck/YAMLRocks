@@ -7006,12 +7006,16 @@ fn remove_entries(
     let snapshot =
         document_has_aliases(std::slice::from_ref(document_root)).then(|| document_root.clone());
     let node = descend_mut(document_root, inner).ok_or_else(stale)?;
-    let leading_blank_lines = blank_above_first_entry(node);
     let was_block = node.is_filled_block_collection();
     let removes_first = match &removal {
         Removal::Pairs(positions) => positions.first() == Some(&0),
         Removal::Item(index) => *index == 0,
     };
+    // Copied for a removal of the first entry alone: every other one leaves
+    // these lines where they are.
+    let leading_blank_lines = removes_first
+        .then(|| blank_above_first_entry(node))
+        .flatten();
     // The root of an included file keeps its place in that file, which is
     // written on its own.
     let unedited = node.loaded_text();

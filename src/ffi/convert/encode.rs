@@ -99,15 +99,30 @@ pub(crate) fn dict_entries<'py>(
 /// thread can change it.
 ///
 /// A set is walked through its Python iterator, which raises when the set
-/// changes size under it, and PyO3's own set iterator panics on that, as it
-/// does when the `__iter__` of a subclass raises. So the snapshot is Python's
-/// own `list(set)`: it copies a plain set inside the set's critical section,
-/// where no other thread can change it, and hands back what the iterator of a
-/// subclass raises as the error it is. The list is Python's to allocate, so
-/// running out of memory for it is a `MemoryError` as well.
+/// changes size under it, and PyO3's own set iterator panics on that. So the
+/// snapshot of a plain set is Python's own `list(set)`, which copies it
+/// inside the set's critical section, where no other thread can change it.
+///
+/// A subclass can have an `__iter__` of its own, and that is Python code no
+/// critical section holds off. It is walked item by item, so what it raises
+/// comes back as the error it is. Not through `list()`, which would ask the
+/// subclass for its length first and run code the walk never ran before.
+///
+/// Either way the list is Python's to allocate, so running out of memory for
+/// it is a `MemoryError`.
 pub(crate) fn set_items<'py>(set: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
-    let items = set.py().get_type::<PyList>().call1((set,))?;
-    Ok(items.cast_into::<PyList>()?)
+    let py = set.py();
+
+    if set.is_exact_instance_of::<PySet>() || set.is_exact_instance_of::<PyFrozenSet>() {
+        let items = py.get_type::<PyList>().call1((set,))?;
+        return Ok(items.cast_into::<PyList>()?);
+    }
+
+    let items = PyList::empty(py);
+    for item in set.try_iter()? {
+        items.append(item?)?;
+    }
+    Ok(items)
 }
 
 /// Borrow a Python `str` as UTF-8, rejecting unpaired surrogates rather than

@@ -429,6 +429,23 @@ def test_a_set_whose_iterator_raises_hands_back_that_error(write, kind):
 
 
 @_SET_WRITERS
+@pytest.mark.parametrize("kind", [set, frozenset])
+def test_a_set_is_not_asked_for_its_length(write, kind):
+    """A set subclass is written from its iterator alone, whatever its length says."""
+
+    class NoLength(kind):
+        def __len__(self):
+            raise ValueError("no length for you")
+
+        def __length_hint__(self):
+            raise ValueError("no hint either")
+
+    written = write({"items": NoLength([1])})
+
+    assert yamlrocks.loads(written) == {"items": [1]}
+
+
+@_SET_WRITERS
 def test_a_set_a_callback_changes_is_written_as_it_stood(write):
     """A set that grows while its items are written is written as it was."""
 

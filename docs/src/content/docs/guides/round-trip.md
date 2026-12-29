@@ -1407,6 +1407,10 @@ Round-trip mode keeps the parts of a document that carry human intent:
   value that is replaced. A new entry gets the separator the others have between
   them, or `, ` where those differ. A value that would run on into its key
   without a space gets one.
+- A flow mapping key written without a `:` (`{a, b}`), which reads as a key
+  without a value. A template placeholder like `{{ name }}` is one such mapping
+  inside another, and stays as it is. A key gets its `:` once you give it a
+  value.
 - Anchors (`&name`), aliases (`*name`), and merge keys (`<<`)
 - Custom tags and `!include` directives (see [includes](/guides/includes/)).
   A custom tag stays as written, so a round-trip load takes no `tags` or

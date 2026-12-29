@@ -121,6 +121,8 @@ struct NodeExtras {
     blank_below_introducer: u32,
     /// See [`YamlNode::leading_bom`].
     leading_bom: bool,
+    /// See [`YamlNode::colon_left_out`].
+    colon_left_out: bool,
     /// The blanks its lines end in. `None` until one of them has any.
     line_end_blanks: Option<Box<LineEndBlanks>>,
     /// The blanks around it in a flow collection, and inside its brackets.
@@ -642,6 +644,24 @@ impl YamlNode {
     pub fn set_leading_bom(&mut self, leading_bom: bool) {
         if let Some(extras) = self.extras_for(leading_bom) {
             extras.leading_bom = leading_bom;
+        }
+    }
+
+    /// Whether this node is the value of a flow mapping key written without
+    /// its `:` (`{a, b}`, `[? a]`), which leaves the value out with it.
+    /// Preserved so a rebuild does not write a `:` the source never had: a
+    /// template placeholder like `{{ name }}` is two such mappings.
+    pub fn colon_left_out(&self) -> bool {
+        self.extras
+            .as_ref()
+            .is_some_and(|extras| extras.colon_left_out)
+    }
+
+    /// Record that the key of this value was written without its `:`. See
+    /// [`colon_left_out`](Self::colon_left_out).
+    pub fn set_colon_left_out(&mut self, colon_left_out: bool) {
+        if let Some(extras) = self.extras_for(colon_left_out) {
+            extras.colon_left_out = colon_left_out;
         }
     }
 

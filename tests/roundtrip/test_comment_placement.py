@@ -286,7 +286,7 @@ COMMENTED_EMPTY_ENTRIES = [
         b"&x k: 1\n*x : # c\nz: 2\n",
         id="alias-key",
     ),
-    pytest.param(b"{a}: # c\nz: 1\n", ["z"], b"{a: }: # c\nz: 2\n", id="flow-key"),
+    pytest.param(b"{a}: # c\nz: 1\n", ["z"], b"{a}: # c\nz: 2\n", id="flow-key"),
     pytest.param(
         b"a :  # note\n  v\nz: 1\n",
         ["z"],
@@ -342,7 +342,7 @@ def test_commented_empty_value_owns_its_comment() -> None:
             b"x: 1\nq: {a:   # note\n  , b: 1}\n", b"    a:   # note\n", id="padded"
         ),
         pytest.param(
-            b"x: 1\nq: {a, # note\n  b: 1}\n", b"    a: # note\n", id="key-only"
+            b"x: 1\nq: {a, # note\n  b: 1}\n", b"    a # note\n", id="key-only"
         ),
     ],
 )
@@ -1081,7 +1081,7 @@ def test_a_flow_pair_with_comments_stays_without_braces(
     ("source", "expected"),
     [
         pytest.param(b"[: v]\n", b"[{: v}]\n", id="empty-key"),
-        pytest.param(b"[? ]\n", b"[{? : }]\n", id="explicit-empty-key"),
+        pytest.param(b"[? ]\n", b"[{? }]\n", id="explicit-empty-key"),
     ],
 )
 def test_a_flow_pair_with_an_empty_key_gets_braces(

@@ -400,3 +400,58 @@ _STRINGS_REPLACED_DURING_EMIT_SCRIPT = """
 def test_strings_replaced_by_another_thread_during_emit_stay_intact():
     """Strings another thread replaces while dumps emits are still written whole."""
     _assert_ok(_run_script(_STRINGS_REPLACED_DURING_EMIT_SCRIPT, timeout=120))
+
+
+# -- Sets ----------------------------------------------------------------------
+
+_SET_WRITERS = pytest.mark.parametrize(
+    "write",
+    [
+        yamlrocks.dumps,
+        yamlrocks.to_json,
+        lambda value: yamlrocks.dumps(value, represent=lambda _: None),
+    ],
+    ids=["dumps", "to_json", "represent"],
+)
+
+
+@_SET_WRITERS
+@pytest.mark.parametrize("kind", [set, frozenset])
+def test_a_set_whose_iterator_raises_hands_back_that_error(write, kind):
+    """A set subclass with an `__iter__` that raises gives that error, not a panic."""
+
+    class Broken(kind):
+        def __iter__(self):
+            raise ValueError("no items for you")
+
+    with pytest.raises(ValueError, match="no items for you"):
+        write({"items": Broken([1, 2])})
+
+
+@_SET_WRITERS
+def test_a_set_a_callback_changes_is_written_as_it_stood(write):
+    """A set that grows while its items are written is written as it was."""
+
+    class Grows:
+        def __init__(self, target):
+            self.target = target
+
+        def __str__(self):
+            self.target.update(range(100, 200))
+            return "x"
+
+    shared: set = set()
+    shared.add(Grows(shared))
+
+    def default(value):
+        return str(value)
+
+    if write is yamlrocks.to_json:
+        written = yamlrocks.to_json(shared, default=default)
+    elif write is yamlrocks.dumps:
+        written = yamlrocks.dumps(shared, default=default)
+    else:
+        written = yamlrocks.dumps(shared, default=default, represent=lambda _: None)
+
+    assert yamlrocks.loads(written) == ["x"]
+    assert len(shared) == 101

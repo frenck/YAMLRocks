@@ -95,14 +95,18 @@ pub(crate) fn dict_entries<'py>(
     with_dict_locked(dict, || dict.iter().collect())
 }
 
-/// The items of `set`, snapshotted while no other thread can change it.
+/// The items of `set`, a set or a frozenset, snapshotted while no other
+/// thread can change it.
 ///
 /// A set is walked through its Python iterator, which raises when the set
-/// changes size under it, and PyO3's own set iterator panics on that. As with
-/// a dict (see [`with_dict_locked`]), a snapshot rules out Python code doing
-/// it mid-walk, and the set's critical section rules out another thread.
-pub(crate) fn set_items<'py>(set: &Bound<'py, PySet>) -> Vec<Bound<'py, PyAny>> {
-    pyo3::sync::critical_section::with_critical_section(set, || set.iter().collect())
+/// changes size under it, and PyO3's own set iterator panics on that, as it
+/// does when the `__iter__` of a subclass raises. So the snapshot is Python's
+/// own `list(set)`: it copies a plain set inside the set's critical section,
+/// where no other thread can change it, and hands back what the iterator of a
+/// subclass raises as the error it is.
+pub(crate) fn set_items<'py>(set: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let items = set.py().get_type::<PyList>().call1((set,))?;
+    Ok(items.cast::<PyList>()?.iter().collect())
 }
 
 /// Borrow a Python `str` as UTF-8, rejecting unpaired surrogates rather than
@@ -237,7 +241,7 @@ fn python_to_value_inner<'a, 'py>(
         return Ok(Value::Mapping(dict_to_pairs(py, obj, arena, ctx)?));
     }
     if let Ok(set) = obj.cast::<PySet>() {
-        let snapshot = set_items(set).into_iter().map(Ok);
+        let snapshot = set_items(set.as_any())?.into_iter().map(Ok);
         let items = seq_to_values(py, snapshot, arena, ctx)?;
         return Ok(Value::Sequence(items));
     }

@@ -670,10 +670,24 @@ impl<'py> Lower<'py, '_, '_> {
             return self.sequence_node(tuple.iter().collect(), depth, None, None, in_flow, in_key);
         }
         if let Ok(set) = obj.cast::<PySet>() {
-            return self.sequence_node(set_items(set), depth, None, None, in_flow, in_key);
+            return self.sequence_node(
+                set_items(set.as_any())?,
+                depth,
+                None,
+                None,
+                in_flow,
+                in_key,
+            );
         }
         if let Ok(set) = obj.cast::<PyFrozenSet>() {
-            return self.sequence_node(set.iter().collect(), depth, None, None, in_flow, in_key);
+            return self.sequence_node(
+                set_items(set.as_any())?,
+                depth,
+                None,
+                None,
+                in_flow,
+                in_key,
+            );
         }
         // A load-side custom-tagged value (`OPT_PASSTHROUGH_TAG` output). The
         // wrapper owns the tagged node it produces (the inner value's identity

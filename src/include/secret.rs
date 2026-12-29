@@ -8,7 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::decode::LoadWarning;
@@ -67,6 +67,15 @@ impl IncludeResolver {
                     .and_then(|file| file.secret(&name, &secrets_path));
                 if let Some(value) = found {
                     let (mut resolved, origin) = value?;
+
+                    // A secret used again repeats its value, as an alias does.
+                    let read_from = self
+                        .secrets_cache
+                        .get(&secrets_path)
+                        .and_then(|file| file.read_from.clone())
+                        .unwrap_or_else(|| secrets_path.clone());
+                    self.charge_secret(read_from, &origin, &resolved, node.span, stack)?;
+
                     // The value stands where its directive is, and that position
                     // is what tells it apart from another item of its sequence:
                     // two directives to one aliased secret share its expanded
@@ -122,6 +131,7 @@ impl IncludeResolver {
         let mut names = HashMap::new();
         let mut roots = Vec::new();
         let mut file = None;
+        let mut read_from = None;
         // Only read a secrets.yaml that canonicalizes inside the base tree. A
         // missing file is absent, so the upward search continues. A path that
         // is there and does not resolve, like a symlink to itself, is not
@@ -160,6 +170,7 @@ impl IncludeResolver {
                 }
             };
             if let Some(content) = content {
+                read_from = Some(canonical.clone());
                 let file_id = self.register_file(path.to_path_buf(), Some(content.clone()));
                 let nodes =
                     compose_with_file_id(&content, file_id, self.parse_options).map_err(|e| {
@@ -230,6 +241,7 @@ impl IncludeResolver {
             path.to_path_buf(),
             SecretsFile {
                 file,
+                read_from,
                 roots,
                 names,
                 ..SecretsFile::default()
@@ -244,6 +256,10 @@ impl IncludeResolver {
 pub(super) struct SecretsFile {
     /// The text of the file, for write-back. `None` when there is no file.
     file: Option<Arc<SecretsText>>,
+    /// The file that was read, links in its path followed. Several
+    /// `secrets.yaml` can be links to one file, and its secrets are then the
+    /// same secrets. `None` when there is no file.
+    read_from: Option<PathBuf>,
     /// The file's documents, kept as composed, so a secret that is an alias
     /// (`two: *pw`) resolves against the anchors of the file.
     roots: Vec<YamlNode>,

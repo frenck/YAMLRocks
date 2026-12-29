@@ -41,8 +41,9 @@ pub(crate) const MAX_IMPLICIT_KEY_CHARS: usize = 1024;
 ///
 /// A file included more than once repeats its nodes the same way, so every
 /// expansion of it after the first is charged to this budget as well (see
-/// `include::repeats`). Unlike an alias, a repeat is built in full, so a load
-/// that uses up the budget this way holds a gigabyte or more.
+/// `include::repeats`), and so is every use of a secret after its first.
+/// Unlike an alias, such a repeat is built in full, so a load that uses up
+/// the budget this way holds a few gigabytes.
 pub(crate) const MAX_NODES: usize = 10_000_000;
 
 /// Total nodes a copy that expands aliases may hold: a detached alias, or a

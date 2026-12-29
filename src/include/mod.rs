@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
@@ -139,8 +139,12 @@ pub struct IncludeResolver {
     /// Every file this load has expanded, by its canonical path, with what a
     /// repeat of it expands to.
     expanded_files: HashMap<PathBuf, FileCounts>,
-    /// What the repeats of those files have charged so far (see [`repeats`]).
+    /// What the repeats of those files, and of secrets, have charged so far
+    /// (see [`repeats`]).
     repeated: usize,
+    /// Each secret the load used, by the file it was read from and its
+    /// position there (see [`repeats`]).
+    used_secrets: HashSet<(PathBuf, usize)>,
     /// Non-fatal diagnostics gathered during resolution (e.g. a non-`debug`
     /// `logger:` value in a `secrets.yaml`), surfaced to the caller to emit
     /// through Python logging.
@@ -209,6 +213,7 @@ impl IncludeResolver {
             listed_entries: 0,
             expanded_files: HashMap::new(),
             repeated: 0,
+            used_secrets: HashSet::new(),
             warnings: Vec::new(),
             collect_missing_secrets: false,
             missing_secrets: Vec::new(),

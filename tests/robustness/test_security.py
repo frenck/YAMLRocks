@@ -3007,6 +3007,157 @@ def test_symlinks_to_one_file_in_a_directory_are_repeats(tmp_path, option):
         _load_included(tmp_path, "k: !include_dir_named t", option)
 
 
+# -- Secrets used more than once ----------------------------------------------
+
+
+def _use_secret(name: str, times: int) -> str:
+    """Block mapping entries that use the secret `name` `times` times."""
+    return "".join(f"u{n}: !secret {name}\n" for n in range(times))
+
+
+def _write_secrets(base, **secrets: int) -> None:
+    """A secrets.yaml in `base` with each named secret a list of that many nodes."""
+    text = "".join(
+        f"{name}:\n" + "  - 1\n" * (nodes - 1) for name, nodes in secrets.items()
+    )
+    (base / "secrets.yaml").write_text(text)
+
+
+@pytest.mark.parametrize("option", [0, yamlrocks.OPT_ANNOTATED])
+def test_repeated_secrets_and_aliases_share_one_budget(tmp_path, option):
+    """What the root's aliases expand to and what a secret used again repeats add up."""
+    # The aliases leave 19,021 nodes of the budget.
+    ones = ", ".join(["1"] * 1000)
+    used = (
+        f"a: &a [{ones}]\n"
+        f"b: &b [{', '.join(['*a'] * 999)}]\n"
+        f"c: [{', '.join(['*b'] * 8)}]\n"
+        f"d: [{', '.join(['*a'] * 980)}]\n"
+    )
+    _write_secrets(tmp_path, small=1000, large=20_000)
+    option |= yamlrocks.OPT_SECRETS
+
+    # The first use is free, so these are 19 repeats.
+    within = yamlrocks.loads(
+        used + _use_secret("small", 20), option=option, include_dir=tmp_path
+    )
+    assert within["u19"] == [1] * 999
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match=_ALIAS_BUDGET):
+        yamlrocks.loads(
+            used + _use_secret("small", 21), option=option, include_dir=tmp_path
+        )
+
+    # A secret larger than what is left is real input the first time.
+    once = yamlrocks.loads(
+        used + _use_secret("large", 1), option=option, include_dir=tmp_path
+    )
+    assert len(once["u0"]) == 19_999
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match=_ALIAS_BUDGET):
+        yamlrocks.loads(
+            used + _use_secret("large", 2), option=option, include_dir=tmp_path
+        )
+
+
+def test_a_secret_used_again_counts_on_a_round_trip_load(tmp_path):
+    """A round-trip load charges a secret used again to the budget of repeated files."""
+    # Ten times leaves 17,992 nodes of the budget.
+    (tmp_path / "big.yaml").write_text(_repeating_file(1107))
+    _write_secrets(tmp_path, small=1000)
+    used = _include_many("big.yaml", 10)
+    option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS
+
+    # The first use is free, so these are 17 repeats.
+    within = used + _use_secret("small", 18)
+    document = yamlrocks.loads(within, option=option, include_dir=tmp_path)
+    assert document.to_yaml().decode() == within
+
+    beyond = used + _use_secret("small", 19)
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match=_ALIAS_BUDGET) as error:
+        yamlrocks.loads(beyond, option=option, include_dir=tmp_path)
+    # The use that goes over the budget is the one reported.
+    assert error.value.line == 29
+
+
+def test_secrets_of_one_file_are_each_free_the_first_time(tmp_path):
+    """Two secrets used once each repeat nothing, however large they are."""
+    (tmp_path / "big.yaml").write_text(_repeating_file(1107))
+    _write_secrets(tmp_path, one=15_000, two=15_000)
+    used = _include_many("big.yaml", 10)
+    option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS
+
+    once = used + "a: !secret one\nb: !secret two\n"
+    document = yamlrocks.loads(once, option=option, include_dir=tmp_path)
+    assert document.to_yaml().decode() == once
+
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match=_ALIAS_BUDGET):
+        yamlrocks.loads(
+            once + "c: !secret one\nd: !secret two\n",
+            option=option,
+            include_dir=tmp_path,
+        )
+
+
+def test_secrets_that_alias_one_anchor_are_each_charged(tmp_path):
+    """Secrets that are aliases of one anchor repeat it, each used only once."""
+    # Ten times leaves 17,992 nodes of the budget.
+    (tmp_path / "big.yaml").write_text(_repeating_file(1107))
+    aliases = "".join(f"s{n}: *a\n" for n in range(18))
+    (tmp_path / "secrets.yaml").write_text("base: &a\n" + "  - 1\n" * 999 + aliases)
+    used = _include_many("big.yaml", 10)
+    option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS
+
+    def root(secrets: int) -> str:
+        return used + "".join(f"u{n}: !secret s{n}\n" for n in range(secrets))
+
+    document = yamlrocks.loads(root(17), option=option, include_dir=tmp_path)
+    assert document.to_yaml().decode() == root(17)
+
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match=_ALIAS_BUDGET):
+        yamlrocks.loads(root(18), option=option, include_dir=tmp_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_links_to_one_secrets_file_are_the_same_secrets(tmp_path):
+    """A secret read through links to one secrets.yaml is one secret used again."""
+    # Ten times leaves 17,992 nodes of the budget.
+    (tmp_path / "big.yaml").write_text(_repeating_file(1107))
+    _write_secrets(tmp_path, small=1000)
+    for number in range(19):
+        (tmp_path / f"d{number}").mkdir()
+        (tmp_path / f"d{number}" / "secrets.yaml").symlink_to("../secrets.yaml")
+        (tmp_path / f"d{number}" / "uses.yaml").write_text("x: !secret small\n")
+    used = _include_many("big.yaml", 10)
+    option = yamlrocks.OPT_ROUND_TRIP | yamlrocks.OPT_INCLUDES | yamlrocks.OPT_SECRETS
+
+    def root(directories: int) -> str:
+        return used + "".join(
+            f"u{n}: !include d{n}/uses.yaml\n" for n in range(directories)
+        )
+
+    # The first use is free, so these are 17 repeats.
+    document = yamlrocks.loads(root(18), option=option, include_dir=tmp_path)
+    assert document.to_yaml().decode() == root(18)
+
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match=_ALIAS_BUDGET):
+        yamlrocks.loads(root(19), option=option, include_dir=tmp_path)
+
+
+@_REPEAT_LOADS
+def test_a_small_secret_used_many_times_loads(tmp_path, option):
+    """Hundreds of uses of an ordinary secret load, each with its value."""
+    (tmp_path / "secrets.yaml").write_text("login: {user: me, hosts: [a, b]}\n")
+
+    loaded = yamlrocks.loads(
+        _use_secret("login", 500),
+        option=option | yamlrocks.OPT_SECRETS,
+        include_dir=tmp_path,
+    )
+
+    if option == yamlrocks.OPT_ROUND_TRIP:
+        loaded = loaded.to_dict()
+    assert loaded == {f"u{n}": {"user": "me", "hosts": ["a", "b"]} for n in range(500)}
+
+
 def test_schema_validation_resolves_aliases():
     """The schema validator still sees an alias as its referent, not null."""
     src = b"defaults: &d {port: 80}\nserver: *d\n"

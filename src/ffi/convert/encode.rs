@@ -136,27 +136,23 @@ pub(crate) fn dict_entries<'py>(
 /// comes back as the error it is. Not through `list()`, which would ask the
 /// subclass for its length first and run code the walk never ran before.
 ///
-/// The snapshot is handed out as a tuple. A list is something a callback can
-/// get hold of through the garbage collector and empty while its items are
-/// still being written. Every object here is Python's to allocate, by a call
-/// that can fail, so running out of memory for one is a `MemoryError`.
-pub(crate) fn set_items<'py>(set: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyTuple>> {
-    let py = set.py();
-    let list = py.get_type::<PyList>();
+/// The snapshot is handed out as handles of our own, which no Python code
+/// can get hold of. A list is something a callback, or the iterator of a
+/// subclass, can find through the garbage collector and empty while its items
+/// are still being written. The list of a plain set is copied out before any
+/// Python code runs.
+pub(crate) fn set_items<'py>(set: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    if set.is_exact_instance_of::<PySet>() || set.is_exact_instance_of::<PyFrozenSet>() {
+        let copied = set.py().get_type::<PyList>().call1((set,))?;
+        let copied = copied.cast_into::<PyList>()?;
+        return Ok(fallible::gather(copied.iter())?);
+    }
 
-    let items = if set.is_exact_instance_of::<PySet>() || set.is_exact_instance_of::<PyFrozenSet>()
-    {
-        list.call1((set,))?
-    } else {
-        let items = list.call0()?.cast_into::<PyList>()?;
-        for item in set.try_iter()? {
-            items.append(item?)?;
-        }
-        items.into_any()
-    };
-
-    let snapshot = py.get_type::<PyTuple>().call1((items,))?;
-    Ok(snapshot.cast_into::<PyTuple>()?)
+    let mut items = Vec::new();
+    for item in set.try_iter()? {
+        fallible::push(&mut items, item?)?;
+    }
+    Ok(items)
 }
 
 /// Borrow a Python `str` as UTF-8, rejecting unpaired surrogates rather than
@@ -291,8 +287,8 @@ fn python_to_value_inner<'a, 'py>(
         return Ok(Value::Mapping(dict_to_pairs(py, obj, arena, ctx)?));
     }
     if let Ok(set) = obj.cast::<PySet>() {
-        let snapshot = set_items(set.as_any())?;
-        let items = seq_to_values(py, snapshot.iter().map(Ok), arena, ctx)?;
+        let snapshot = set_items(set.as_any())?.into_iter().map(Ok);
+        let items = seq_to_values(py, snapshot, arena, ctx)?;
         return Ok(Value::Sequence(items));
     }
     if let Ok(set) = obj.cast::<PyFrozenSet>() {

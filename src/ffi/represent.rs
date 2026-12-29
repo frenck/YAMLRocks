@@ -679,11 +679,11 @@ impl<'py> Lower<'py, '_, '_> {
             return self.sequence_node(tuple.iter().collect(), depth, None, None, in_flow, in_key);
         }
         if let Ok(set) = obj.cast::<PySet>() {
-            let items = set_items(set.as_any())?.iter().collect();
+            let items = set_items(set.as_any())?;
             return self.sequence_node(items, depth, None, None, in_flow, in_key);
         }
         if let Ok(set) = obj.cast::<PyFrozenSet>() {
-            let items = set_items(set.as_any())?.iter().collect();
+            let items = set_items(set.as_any())?;
             return self.sequence_node(items, depth, None, None, in_flow, in_key);
         }
         // A load-side custom-tagged value (`OPT_PASSTHROUGH_TAG` output). The

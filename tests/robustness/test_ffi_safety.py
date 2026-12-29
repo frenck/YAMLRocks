@@ -501,3 +501,28 @@ def test_the_snapshot_of_a_set_is_out_of_reach_of_a_callback(write):
         written = yamlrocks.dumps(shared, default=default, represent=lambda _: None)
 
     assert yamlrocks.loads(written) == ["x"] * 5
+
+
+@_SET_WRITERS
+@pytest.mark.parametrize("kind", [set, frozenset])
+def test_the_snapshot_of_a_set_is_out_of_reach_of_its_iterator(write, kind):
+    """A set subclass whose iterator empties every list of its items is still written whole."""
+
+    def empty_lists_of_items():
+        for candidate in gc.get_objects():
+            if (
+                type(candidate) is list
+                and candidate
+                and all(member in (7, 8, 9) for member in candidate)
+            ):
+                candidate.clear()
+
+    class Sabotage(kind):
+        def __iter__(self):
+            for item in (7, 8, 9):
+                empty_lists_of_items()
+                yield item
+
+    written = write({"items": Sabotage([7, 8, 9])})
+
+    assert yamlrocks.loads(written) == {"items": [7, 8, 9]}

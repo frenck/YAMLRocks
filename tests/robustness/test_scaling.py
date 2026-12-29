@@ -282,6 +282,11 @@ def whitespace_only_lines(count: int) -> bytes:
     return b"first: 1\n" + b"  \n" * count + b"list:\n" + b"- item\n \n" * count
 
 
+def documents_between_blank_lines(count: int) -> bytes:
+    """Many small documents, with blank lines above and below each `---`."""
+    return b"---\n\na: 1\n\n" * count
+
+
 def anchors_and_aliases(count: int) -> bytes:
     """Many anchors, each referenced by an alias right after it."""
     return b"".join(
@@ -429,6 +434,11 @@ def round_trip_mapping(count: int) -> object:
 def whitespace_only_document(count: int) -> object:
     """A round-trip document full of blank lines that hold a space."""
     return round_trip_load(whitespace_only_lines(count))
+
+
+def documents_between_blank_lines_document(count: int) -> object:
+    """A round-trip document of many documents with blank lines around each."""
+    return round_trip_load(documents_between_blank_lines(count))
 
 
 def anchored_mapping(count: int) -> object:
@@ -671,6 +681,18 @@ LINEAR_CASES = [
         reemit.emit_from_tree,
         10000,
         id="round-trip-rebuild-whitespace-only-lines",
+    ),
+    pytest.param(
+        documents_between_blank_lines,
+        round_trip_load,
+        2500,
+        id="round-trip-documents-between-blank-lines",
+    ),
+    pytest.param(
+        documents_between_blank_lines_document,
+        reemit.emit_from_tree,
+        5000,
+        id="round-trip-rebuild-documents-between-blank-lines",
     ),
     pytest.param(anchors_and_aliases, round_trip_load, 1000, id="round-trip-anchors"),
     pytest.param(deep_flow_nesting, round_trip_load, 120, id="round-trip-deep-flow"),

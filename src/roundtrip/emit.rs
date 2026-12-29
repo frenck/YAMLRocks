@@ -10,8 +10,8 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 use super::ast::{
-    Comments, CommentsView, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout,
-    DocumentText, EmptyDocument, FlowGap, FootComment, HeadComment, IncludeSource,
+    BlankRun, Comments, CommentsView, DirectoryChange, DirectoryForm, DirectoryMember,
+    DocumentLayout, DocumentText, EmptyDocument, FlowGap, FootComment, HeadComment, IncludeSource,
     IncludedDirectory, IncludedStream, MemberDocument, NodeStyle, SecretOrigin, SourcePlace,
     YamlNode, YamlNodeKind, FLOW_SPACE,
 };
@@ -342,13 +342,34 @@ enum BlockScalarEnd {
 }
 
 /// How the block scalar ends that is the last thing written for `roots`, if
-/// one is. `written` is all of it up to the blank lines at its end.
+/// one is. See [`written_last_block_scalar`].
 ///
 /// Read back here, a clipped text (`|`) has its line break without it too, but
 /// other readers go by what is there. So only a text that has no line break at
 /// its end (`|-`), or is empty, can do without. So can one that ended its source
 /// without a line break, as it reads the way it did there.
 fn block_scalar_at_end(roots: &[YamlNode], written: &[u8]) -> Option<BlockScalarEnd> {
+    let last = written_last_block_scalar(roots, written)?;
+
+    // A value set in its place has no source text of its own, and one restyled
+    // into a block has that of a quoted or plain text. One that ends in only
+    // blanks has a line break above those.
+    let ended_source = last.comments().raw.is_some_and(|raw| {
+        raw.starts_with(['|', '>']) && !raw.trim_end_matches([' ', '\t']).ends_with(['\n', '\r'])
+    });
+
+    let ends_in_line_break =
+        matches!(&last.kind, YamlNodeKind::Scalar(text, _) if text.ends_with('\n'));
+    Some(if ends_in_line_break && !ended_source {
+        BlockScalarEnd::LineBreak
+    } else {
+        BlockScalarEnd::Text
+    })
+}
+
+/// The block scalar that is the last thing written for `roots`, if one is.
+/// `written` is all of it up to the blank lines at its end.
+fn written_last_block_scalar<'a>(roots: &'a [YamlNode], written: &[u8]) -> Option<&'a YamlNode> {
     let mut last = roots.last()?;
     if last
         .empty_documents()
@@ -382,24 +403,8 @@ fn block_scalar_at_end(roots: &[YamlNode], written: &[u8]) -> Option<BlockScalar
                 &items[items.len() - 1]
             }
             YamlNodeKind::Scalar(text, ScalarStyle::Literal | ScalarStyle::Folded) => {
-                // A value set in its place has no source text of its own, and
-                // one restyled into a block has that of a quoted or plain text.
-                // One that ends in only blanks has a line break above those.
-                let ended_source = last.comments().raw.is_some_and(|raw| {
-                    raw.starts_with(['|', '>'])
-                        && !raw.trim_end_matches([' ', '\t']).ends_with(['\n', '\r'])
-                });
-
                 // A text a block scalar cannot hold is quoted.
-                if !fits_block_scalar(text, keeps_raw_yaml_11_breaks(last)) {
-                    return None;
-                }
-
-                return Some(if text.ends_with('\n') && !ended_source {
-                    BlockScalarEnd::LineBreak
-                } else {
-                    BlockScalarEnd::Text
-                });
+                return fits_block_scalar(text, keeps_raw_yaml_11_breaks(last)).then_some(last);
             }
             _ => return None,
         };
@@ -587,6 +592,8 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
 
     let mut stream_end = StreamEnd::Nothing;
     let mut changed_before: Option<&YamlNode> = None;
+    // The document before, and whether its source text was written.
+    let mut previous: Option<(&YamlNode, bool)> = None;
     for node in nodes {
         let text = match rebuild {
             Rebuild::Changed | Rebuild::ChangedInPlace => node.document_text().and_then(|text| {
@@ -644,7 +651,18 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
         }
 
         let empty_documents = node.empty_documents();
-        for document in empty_documents.map_or(&[][..], |empty| &empty.before) {
+        let empty_before = empty_documents.map_or(&[][..], |empty| &empty.before);
+        // The lead of a source text holds the blank lines above it. Behind the
+        // `...` that directives need above them, they are not kept.
+        let opens_with_directives = empty_before
+            .first()
+            .map_or(!node.directives().is_empty(), |empty| empty.has_directives);
+        if text.is_none() && !opens_with_directives {
+            if let Some((previous, as_text)) = previous {
+                emitter.emit_closing_blank_lines(previous, as_text);
+            }
+        }
+        for document in empty_before {
             stream_end = emitter.emit_empty_document(document, stream_end);
         }
 
@@ -668,10 +686,20 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
             None => emitter.emit_document(node),
         };
 
-        for document in empty_documents.map_or(&[][..], |empty| &empty.after) {
+        // Only the last root has empty documents behind it, and its source text
+        // runs up to them.
+        let empty_after = empty_documents.map_or(&[][..], |empty| &empty.after);
+        let space_below = empty_after
+            .first()
+            .is_some_and(|empty| text.is_none() && !empty.has_directives);
+        if space_below {
+            emitter.emit_closing_blank_lines(node, false);
+        }
+        for document in empty_after {
             stream_end = emitter.emit_empty_document(document, stream_end);
         }
         changed_before = (text.is_none() || place_modified(node)).then_some(node);
+        previous = Some((node, text.is_some()));
     }
 }
 
@@ -1110,6 +1138,10 @@ impl RoundTripEmitter {
     /// Write one document and return how the stream ends after it: open,
     /// unless the document had to be closed with a `...`.
     fn emit_document(&mut self, node: &YamlNode) -> StreamEnd {
+        let spacing = node.document_spacing();
+        if let Some(spacing) = spacing {
+            self.emit_blank_run(&spacing.above_marker);
+        }
         // Directives precede the `---` that opens their document. A `%TAG` handle
         // is in scope only for this document, so replaying it keeps a tagged node
         // (`!e!foo`) resolvable when the edited document reloads.
@@ -1126,6 +1158,9 @@ impl RoundTripEmitter {
                 self.buf.extend_from_slice(blanks.as_bytes());
             }
             self.buf.push(b'\n');
+        }
+        if let Some(spacing) = spacing {
+            self.emit_blank_run(&spacing.opening);
         }
         self.emit_head(written_comments(node), 0);
         if let Some(source) = node.source() {
@@ -1266,6 +1301,54 @@ impl RoundTripEmitter {
             self.keep_scalar_ends_within_text();
         }
         self.emit_blank_lines(count, whitespace);
+    }
+
+    /// Emit a run of blank lines at the edge of a document, as
+    /// [`emit_blank_before`](Self::emit_blank_before) does.
+    fn emit_blank_run(&mut self, blank_lines: &BlankRun) {
+        self.emit_blank_before(blank_lines.count, &blank_lines.whitespace);
+    }
+
+    /// Emit the blank lines the document `node`, just written, ends with,
+    /// above the next one. `as_text` says its source text was written.
+    fn emit_closing_blank_lines(&mut self, node: &YamlNode, as_text: bool) {
+        let Some(spacing) = node.document_spacing() else {
+            return;
+        };
+        if spacing.closing.count == 0 {
+            return;
+        }
+
+        if as_text {
+            self.note_block_scalar_at_end(node);
+        }
+        self.emit_blank_run(&spacing.closing);
+    }
+
+    /// Note where the block scalar ends that the source text of `node`, just
+    /// written, ends in. The emitter did not write that scalar itself, and the
+    /// blank lines below it may not become part of it (see
+    /// [`emit_blank_before`](Self::emit_blank_before)).
+    fn note_block_scalar_at_end(&mut self, node: &YamlNode) {
+        let written = self.buf.trim_ascii_end();
+        let Some(scalar) = written_last_block_scalar(std::slice::from_ref(node), written) else {
+            return;
+        };
+
+        let text_end = Some(self.buf.len());
+        self.block_scalar_end = text_end;
+        // The text has the header it was loaded with, also below a comment an
+        // edit set. A text restyled into a block has the source of a plain or
+        // quoted one, which is no header to read.
+        let header_keeps = scalar
+            .comments()
+            .raw
+            .is_some_and(|raw| raw.starts_with(['|', '>']) && block_header_keeps(raw));
+        if header_keeps || keeps_line_breaks(scalar) {
+            self.keep_chomped_end = text_end;
+        } else {
+            self.replayed_scalar_end = text_end;
+        }
     }
 
     /// Emit the blank lines above the entry that `comments` are of.
@@ -3623,12 +3706,14 @@ fn apply_stream(root: &mut YamlNode, stream: Option<&IncludedStream>) {
         root.set_empty_documents(None);
         root.set_directives(Box::default());
         root.explicit_start = false;
+        root.set_document_spacing(None);
         return;
     };
 
     root.set_empty_documents(stream.empty_documents.clone());
     root.set_directives(stream.directives.clone());
     root.explicit_start = stream.explicit_start;
+    root.set_document_spacing(stream.document_spacing.clone());
 }
 
 /// An edit to a directory include's content that none of the files it read
@@ -5075,6 +5160,53 @@ mod tests {
             let written = with_blank_lines_above_second_key(input, 2, "      \n\t");
             assert_eq!(written, input.replace("b: 2", "\n\nb: 2"));
             assert!(same_value(input, &written), "{input:?} -> {written:?}");
+        }
+    }
+
+    /// Write the documents of `input` with one blank line of a few spaces at
+    /// the end of each: all of them from the tree, or all but the first as
+    /// their source text.
+    fn with_closing_blank_lines(input: &str) -> String {
+        let mut nodes = crate::roundtrip::composer::compose(input).unwrap();
+        for node in &mut nodes {
+            node.document_spacing_or_default().closing = BlankRun {
+                count: 1,
+                whitespace: "    ".into(),
+            };
+        }
+
+        let from_tree = super::emit_roundtrip_all_with(&nodes, NullStyle::Null).unwrap();
+
+        // The first document stays its source text, and the second is rebuilt.
+        nodes[1].set_document_text(None);
+        let from_text = super::emit_changed_documents_with(&nodes, NullStyle::Null).unwrap();
+        assert_eq!(from_tree, from_text);
+        String::from_utf8(from_tree).unwrap()
+    }
+
+    /// The blank lines a document ends with go above the next one. The last
+    /// document has none written.
+    #[test]
+    fn closing_blank_lines_are_written_between_two_documents() {
+        assert_eq!(
+            with_closing_blank_lines("a: 1\n---\nb: 2\n"),
+            "a: 1\n    \n---\nb: 2\n"
+        );
+    }
+
+    /// Below a block scalar they never become part of its value, also where
+    /// the scalar was written as part of the document's source text.
+    #[test]
+    fn closing_blank_lines_never_join_a_block_scalar() {
+        for (input, expected) in [
+            ("a: |\n  x\n---\nb: 2\n", "a: |\n  x\n\n---\nb: 2\n"),
+            ("a: >-\n  x\n---\nb: 2\n", "a: >-\n  x\n\n---\nb: 2\n"),
+            ("- |+\n  x\n---\nb: 2\n", "- |+\n  x\n---\nb: 2\n"),
+            ("|+\n  x\n---\nb: 2\n", "|+\n  x\n---\nb: 2\n"),
+            // The source holds one blank line, and one is asked for.
+            ("a: |\n  x\n\n---\nb: 2\n", "a: |\n  x\n\n---\nb: 2\n"),
+        ] {
+            assert_eq!(with_closing_blank_lines(input), expected);
         }
     }
 

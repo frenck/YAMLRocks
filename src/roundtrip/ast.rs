@@ -137,6 +137,7 @@ struct NodeExtras {
     directives: Box<[String]>,
     empty_documents: Option<Box<EmptyDocuments>>,
     document_text: Option<Box<DocumentText>>,
+    document_spacing: Option<Box<DocumentSpacing>>,
     serial: u64,
     source_place: Option<Box<SourcePlace>>,
 }
@@ -177,6 +178,26 @@ pub struct BlankRun {
     /// are empty. So the text is empty, and not allocated, when no line has
     /// any, which is nearly always.
     pub whitespace: Box<str>,
+}
+
+/// The blank lines at the edges of a document in its stream.
+///
+/// They belong to the document's place, not to its root value: the same node
+/// can go elsewhere, as an item of a list, and those lines do not go with it.
+/// So they are apart from [`YamlNode::blank_before`].
+#[derive(Debug, Clone, Default)]
+pub struct DocumentSpacing {
+    /// The blank lines at the start of the stream, above the `---` of its
+    /// first document or the directives in front of that. Empty for every
+    /// other document.
+    pub above_marker: BlankRun,
+    /// The blank lines the document opens with: right below its `---`, or at
+    /// the start of a stream whose first document has none.
+    pub opening: BlankRun,
+    /// The blank lines the document ends with, above the `---` of the next.
+    /// Only written with a document below it. How the last one ends is up to
+    /// the end of the source.
+    pub closing: BlankRun,
 }
 
 /// The spaces and tabs around a node on a line of a flow collection, as
@@ -1154,6 +1175,32 @@ impl YamlNode {
     /// Take the document's source text off this root.
     pub fn take_document_text(&mut self) -> Option<Box<DocumentText>> {
         self.extras.as_mut()?.document_text.take()
+    }
+
+    /// The blank lines at the edges of this document. Only set on a document
+    /// root, and only when it has any. See [`DocumentSpacing`].
+    pub fn document_spacing(&self) -> Option<&DocumentSpacing> {
+        self.extras.as_ref()?.document_spacing.as_deref()
+    }
+
+    /// The blank lines at the edges of this document, for a write that stores
+    /// some: there are none to start with.
+    pub fn document_spacing_or_default(&mut self) -> &mut DocumentSpacing {
+        self.extras_mut()
+            .document_spacing
+            .get_or_insert_with(Box::default)
+    }
+
+    /// Set or clear the blank lines at the edges of this document.
+    pub fn set_document_spacing(&mut self, spacing: Option<Box<DocumentSpacing>>) {
+        if let Some(extras) = self.extras_for(spacing.is_some()) {
+            extras.document_spacing = spacing;
+        }
+    }
+
+    /// Take the blank lines at the edges of this document off its root.
+    pub fn take_document_spacing(&mut self) -> Option<Box<DocumentSpacing>> {
+        self.extras.as_mut()?.document_spacing.take()
     }
 
     /// A number no other node shares, for a scalar or null created after
@@ -2721,7 +2768,8 @@ impl IncludeSource {
 }
 
 /// The parts of an included file's stream that sit around its root: the empty
-/// documents, the `%YAML` and `%TAG` directives, and the `---` that opens it.
+/// documents, the `%YAML` and `%TAG` directives, the `---` that opens it, and
+/// the blank lines at its edges.
 /// When the file's root is itself a directive, that directive is kept here too,
 /// and so is the anchor on the root.
 ///
@@ -2756,6 +2804,9 @@ pub struct IncludedStream {
     pub document_text: Option<Box<DocumentText>>,
     /// Whether the file opens its root with a `---`.
     pub explicit_start: bool,
+    /// The blank lines at the edges of the file's first document, as
+    /// [`YamlNode::document_spacing`] holds them.
+    pub document_spacing: Option<Box<DocumentSpacing>>,
     /// The directive that is the file's root, when its root is one.
     pub root_directive: Option<IncludeSource>,
     /// The anchor on the file's root, such as `&base` in a file that opens
@@ -2792,6 +2843,7 @@ impl IncludedStream {
             directives: root.take_directives(),
             explicit_start: std::mem::take(&mut root.explicit_start),
             document_text: root.take_document_text(),
+            document_spacing: root.take_document_spacing(),
             ..Self::default()
         }
     }
@@ -2804,6 +2856,7 @@ impl IncludedStream {
         self.empty_documents.is_none()
             && self.directives.is_empty()
             && !self.explicit_start
+            && self.document_spacing.is_none()
             && self.root_directive.is_none()
             && self.root_anchor.is_none()
             && self.later_documents.is_empty()

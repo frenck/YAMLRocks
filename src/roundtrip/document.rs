@@ -6666,7 +6666,8 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
 
 /// Move the parts of a document root that belong to its place in the stream
 /// from `target` to `replacement`: the empty documents around it, its
-/// `%YAML`/`%TAG` directives and its `---`. A nested node has none of them.
+/// `%YAML`/`%TAG` directives, its `---` and the blank lines at its edges. A
+/// nested node has none of them.
 ///
 /// The directives must stay with the document: its `%YAML` picks the schema
 /// the replacement was converted under, so dropping it would have the new
@@ -6676,6 +6677,7 @@ fn keep_document_header(target: &mut YamlNode, replacement: &mut YamlNode) {
     replacement.set_empty_documents(target.take_empty_documents());
     replacement.set_directives(target.take_directives());
     replacement.explicit_start = target.explicit_start;
+    replacement.set_document_spacing(target.take_document_spacing());
 
     // A value an include directive resolved to has the blanks of its own
     // file's `---`, which are not the ones behind this document's.

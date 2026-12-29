@@ -508,21 +508,28 @@ def test_the_snapshot_of_a_set_is_out_of_reach_of_a_callback(write):
 def test_the_snapshot_of_a_set_is_out_of_reach_of_its_iterator(write, kind):
     """A set subclass whose iterator empties every list of its items is still written whole."""
 
+    # A type of this test's own, so no list of anyone else is ever a match.
+    class Item(str):
+        __slots__ = ()
+
+    # In a tuple: a list here would be emptied as well.
+    items = (Item("a"), Item("b"), Item("c"))
+
     def empty_lists_of_items():
         for candidate in gc.get_objects():
             if (
                 type(candidate) is list
                 and candidate
-                and all(member in (7, 8, 9) for member in candidate)
+                and all(type(member) is Item for member in candidate)
             ):
                 candidate.clear()
 
     class Sabotage(kind):
         def __iter__(self):
-            for item in (7, 8, 9):
+            for item in items:
                 empty_lists_of_items()
                 yield item
 
-    written = write({"items": Sabotage([7, 8, 9])})
+    written = write({"items": Sabotage(items)})
 
-    assert yamlrocks.loads(written) == {"items": [7, 8, 9]}
+    assert yamlrocks.loads(written) == {"items": ["a", "b", "c"]}

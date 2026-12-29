@@ -11,8 +11,11 @@ use typed_arena::Arena;
 use crate::decode::Value;
 use crate::fallible;
 use crate::ffi::errors;
+use crate::ffi::represent::written_key;
 use crate::ffi::types::YAMLRocksTag;
+use crate::key_text::Reading;
 use crate::limits::MAX_OBJECT_DEPTH;
+use crate::roundtrip::composer::repeated_written_key;
 use crate::typeref;
 
 use super::EncodeCtx;
@@ -34,6 +37,20 @@ use super::EncodeCtx;
 pub(crate) struct ObjectArena<'py> {
     objects: OnceCell<Arena<Bound<'py, PyAny>>>,
     entries: OnceCell<Arena<(Bound<'py, PyAny>, Bound<'py, PyAny>)>>,
+    /// Refuse a mapping with two keys that are written as the same key. `None`
+    /// leaves the keys unchecked.
+    ///
+    /// Kept here and not in the [`EncodeCtx`], which every level copies.
+    unique_keys: Option<UniqueKeys>,
+}
+
+/// What decides whether two keys are written as the same key.
+#[derive(Clone, Copy)]
+struct UniqueKeys {
+    /// How the output reads.
+    reading: Reading,
+    /// Whether a mapping inside a key is written sorted.
+    sort_keys: bool,
 }
 
 impl<'py> ObjectArena<'py> {
@@ -44,6 +61,17 @@ impl<'py> ObjectArena<'py> {
         Self {
             objects: OnceCell::new(),
             entries: OnceCell::new(),
+            unique_keys: None,
+        }
+    }
+
+    /// An empty arena for a tree whose mappings may not have two keys that are
+    /// written as the same key, as the output reads under `reading`. With
+    /// `sort_keys`, that output has the keys of every mapping sorted.
+    pub(crate) fn with_unique_keys(reading: Reading, sort_keys: bool) -> Self {
+        Self {
+            unique_keys: Some(UniqueKeys { reading, sort_keys }),
+            ..Self::new()
         }
     }
 
@@ -442,7 +470,62 @@ fn dict_to_pairs<'a, 'py>(
         let key = python_to_value(py, key, arena, ctx)?;
         pairs.push((key, python_to_value(py, val, arena, ctx)?));
     }
-    Ok(pairs)
+
+    match arena.unique_keys {
+        Some(unique) if can_repeat_a_key(snapshot) => refuse_repeated_keys(pairs, unique),
+        _ => Ok(pairs),
+    }
+}
+
+/// Whether two keys of a `dict` with these `entries` can be written as the same
+/// key, which is rare: a plain `str` or number that differs from another is
+/// written differently too.
+///
+/// Any other key can be written as its neighbor is: `Decimal("0.1")` as `0.1`,
+/// a `Path`, a `UUID` or an `Enum` as the string it holds.
+#[inline]
+fn can_repeat_a_key(entries: &[(Bound<'_, PyAny>, Bound<'_, PyAny>)]) -> bool {
+    entries.len() > 1
+        && !entries.iter().all(|(key, _)| {
+            typeref::is_exact_scalar(key) || typeref::is_str_that_compares_by_text(key)
+        })
+}
+
+/// The `pairs`, or an error when two of their keys are written as the same key:
+/// the second would hide the first when the output is read.
+///
+/// The keys are compared as the nodes the represent lowering makes of them, so
+/// both ways to dump refuse the same mappings. Out of line, to keep the
+/// recursive frame of [`dict_to_pairs`] small.
+#[cold]
+#[inline(never)]
+fn refuse_repeated_keys<'a>(
+    pairs: Vec<(Value<'a>, Value<'a>)>,
+    unique: UniqueKeys,
+) -> PyResult<Vec<(Value<'a>, Value<'a>)>> {
+    let UniqueKeys { reading, sort_keys } = unique;
+    let mut keys = fallible::with_capacity(pairs.len())?;
+    keys.extend(
+        pairs
+            .iter()
+            .map(|(key, _)| written_key(key, reading.schema, sort_keys)),
+    );
+
+    match repeated_written_key(&keys, reading)? {
+        Some(key) => {
+            crate::stack::drop_value_tree(Value::Mapping(pairs));
+            Err(repeated_key_error(&key))
+        }
+        None => Ok(pairs),
+    }
+}
+
+/// The error for a mapping with two keys that are written as `key`. One
+/// constructor shared by the fast path and the represent lowering.
+pub(crate) fn repeated_key_error(key: &str) -> PyErr {
+    errors::encode_error(format!(
+        "two keys of a mapping are written as the same key: {key}"
+    ))
 }
 
 /// Convert a `datetime`/`date`/`time` to an ISO 8601 string, applying the

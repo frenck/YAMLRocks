@@ -954,6 +954,15 @@ impl DumpOptions {
         }
     }
 
+    /// How the output reads: under the schema it is written for, with a plain
+    /// timestamp as a date where that schema has one.
+    pub(crate) fn written_reading(&self) -> Reading {
+        Reading {
+            schema: self.schema,
+            resolve_timestamps: self.schema.is_yaml_11(),
+        }
+    }
+
     /// The options of the fast emitter. `width` 0 leaves lines unwrapped.
     pub fn emit_options(&self, width: usize) -> EmitOptions {
         EmitOptions {

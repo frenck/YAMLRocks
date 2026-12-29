@@ -331,6 +331,10 @@ yamlrocks.dumps({"key": "value", "list": [1, 2]})
 # b'key: value\nlist:\n  - 1\n  - 2\n'
 ```
 
+A `dict` with two keys that are written as the same key, like `Decimal("0.1")`
+next to `0.1`, raises `YAMLRocksEncodeError`. See
+[keys that are written the same](/guides/dumping/#keys-that-are-written-the-same).
+
 See the [dumping guide](/guides/dumping/) for type mappings, the `default` hook,
 and emit styles.
 

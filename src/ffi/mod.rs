@@ -783,7 +783,7 @@ pub fn dumps(
 
     // Best-effort line wrapping; 0 (the default) leaves lines unwrapped.
     let emit_options = options.emit_options(width.unwrap_or(0));
-    let arena = ObjectArena::new();
+    let arena = ObjectArena::with_unique_keys(options.written_reading(), options.sort_keys);
     let value = python_to_value(py, obj, &arena, ctx)?;
     // Emission is pure Rust over the value tree, so release the GIL for it; this
     // is what makes `async_dumps` non-blocking on the event loop. The tree's

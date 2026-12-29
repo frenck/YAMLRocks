@@ -181,6 +181,16 @@ class Name(str):
         return self is other
 
 
+class NumberedName(str):
+    """A string that compares as one, but is an integer to the document."""
+
+    __slots__ = ()
+
+    def __index__(self) -> int:
+        """The integer it is written as."""
+        return 1
+
+
 @pytest.mark.parametrize("nested", [False, True], ids=["mapping", "nested"])
 @pytest.mark.parametrize(
     "entries",
@@ -195,6 +205,7 @@ class Name(str):
         {AsFloat(1.5): 1, 1.5: 2},
         {Fraction(1, 3): 1, 1 / 3: 2},
         {Name("a"): 1, "a": 2},
+        {NumberedName("a"): 1, 1: 2},
     ],
     ids=[
         "decimal",
@@ -207,6 +218,7 @@ class Name(str):
         "float",
         "fraction",
         "str-subclass",
+        "str-with-index",
     ],
 )
 def test_two_keys_that_are_written_the_same_are_refused(entries, nested):

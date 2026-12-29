@@ -339,6 +339,29 @@ assert out == b"? " + key.encode() + b"\n: 1\n"
 assert yamlrocks.loads(out) == {key: 1}
 ```
 
+### Keys that are written the same
+
+A `dict` can hold two keys that Python tells apart but YAML cannot, like
+`Decimal("0.1")` next to `0.1`, or a `Path`, `UUID`, `Enum`, or `date` next to
+the string it is written as. Reading the output back would keep only the last of
+the two, so `dumps` raises `YAMLRocksEncodeError` instead:
+
+<!-- verify: raises YAMLRocksEncodeError -->
+
+```python
+import yamlrocks
+from pathlib import Path
+
+yamlrocks.dumps({Path("config"): 1, "config": 2})
+# yamlrocks.YAMLRocksEncodeError: two keys of a mapping are written as the same key: config
+```
+
+The same goes for keys a `represent` callback makes the same. Several NaN keys
+are fine: Python keeps each of them apart, also after reading them back. Under
+`OPT_YAML_1_1` a `date` and its text are two keys, as the text is quoted there.
+Load that output with `OPT_TIMESTAMPS` to get both back: without it every date
+reads as a string.
+
 ## Supported types
 
 Beyond the core YAML types, YAMLRocks serializes a set of common Python types

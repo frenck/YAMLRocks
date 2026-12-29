@@ -86,13 +86,7 @@ impl<'input> Composition<'input> {
         had_bom: bool,
     ) -> Result<Self, OutOfMemory> {
         retain_node_comments(&mut comments, &state.empty_document_ranges);
-        let claimed = attach_comments(
-            &mut nodes,
-            &comments,
-            state.input,
-            &state.line_starts,
-            &state.dash_positions,
-        )?;
+        let claimed = attach_comments(&mut nodes, &comments, &state)?;
         // Only a round-trip document is ever written back. A read that hands
         // the documents over as data has no use for their text.
         if state.data.is_none() {
@@ -923,10 +917,16 @@ impl<'tree> KeySigner<'tree> {
 fn attach_comments(
     nodes: &mut [YamlNode],
     comments: &[Comment],
-    input: &str,
-    line_starts: &[usize],
-    dash_positions: &std::collections::HashSet<(u32, u32)>,
+    composed: &ComposeState<'_>,
 ) -> Result<Vec<std::ops::Range<usize>>, OutOfMemory> {
+    let ComposeState {
+        input,
+        line_starts,
+        dash_positions,
+        document_extents: extents,
+        ..
+    } = composed;
+
     // Unlike comment attachment, blank-line spacing must be recorded even for a
     // document with no comments at all, so this walk always runs.
     //
@@ -955,11 +955,19 @@ fn attach_comments(
         out_of_memory: false,
     };
     let mut claimed = fallible::with_capacity(nodes.len())?;
-    for node in nodes.iter_mut() {
+    for (index, node) in nodes.iter_mut().enumerate() {
         let first = state.cursor;
+        if let Some(extent) = extents.get(index) {
+            record_opening_blank_lines(node, extent, &context, &mut state);
+        }
+
         visit_for_comments(node, &context, &mut state, true, Intro::None);
         record_blanks_behind_value(node, Intro::None, &context, &mut state);
         claimed.push(first..state.cursor);
+
+        if let Some(next) = extents.get(index + 1) {
+            record_closing_blank_lines(node, &extents[index], next.lead_end, &context, &mut state);
+        }
     }
     // The comments after the last root are its own, as its foot.
     if let Some(last) = claimed.last_mut() {
@@ -975,11 +983,138 @@ fn attach_comments(
             let target = foot_target(&mut *last, comment.span.column);
             attach_comment_below(target, comment, &context, &mut state);
         }
+
+        // The empty documents that end the stream are below it.
+        let next_start = composed.stream_tail;
+        if let Some(extent) = extents.last().filter(|_| next_start < input.len()) {
+            record_closing_blank_lines(last, extent, next_start, &context, &mut state);
+        }
     }
     if state.out_of_memory {
         return Err(OutOfMemory);
     }
     Ok(claimed)
+}
+
+/// The blank lines at the start of the stream, above the `---` of the first
+/// document, `extent`, or the directives in front of that.
+///
+/// None above a comment line: the emitter writes that below the `---`.
+fn blank_lines_above_marker(
+    extent: &DocumentExtent,
+    context: &CommentContext<'_>,
+    state: &mut WalkState,
+) -> BlankRun {
+    match extent.marker {
+        Some(marker) if extent.opens_stream && !has_comment_above(marker.line, context, state) => {
+            blank_run_from(0, marker.line, context, state)
+        }
+        _ => BlankRun::default(),
+    }
+}
+
+/// The blank lines the document `extent` opens with, above whatever is written
+/// first in it: a comment, the anchor or tag of its `root`, or its content.
+///
+/// None where something follows the `---` on its line, or a comment stands
+/// above it: the emitter writes both below the `---`, so the blank lines are
+/// not the first there. Neither for a document behind a `...` without a `---`
+/// of its own, as that `...` is not kept.
+fn opening_blank_lines(
+    extent: &DocumentExtent,
+    root: &YamlNode,
+    context: &CommentContext<'_>,
+    state: &mut WalkState,
+) -> BlankRun {
+    let first_line = match extent.marker {
+        Some(marker) => {
+            let behind = &context.input[marker.offset + "---".len()..];
+            let alone = behind
+                .trim_start_matches([' ', '\t'])
+                .starts_with(['\n', '\r']);
+            if !alone || has_comment_above(marker.line, context, state) {
+                return BlankRun::default();
+            }
+            marker.line + 1
+        }
+        None if extent.opens_stream => 0,
+        None => return BlankRun::default(),
+    };
+    blank_run_from(first_line, root.span.line, context, state)
+}
+
+/// Record the blank lines at the start of the document `extent`, whose root is
+/// `node`: those above its `---` and those it opens with. Called before the
+/// walk takes the comments above the root.
+fn record_opening_blank_lines(
+    node: &mut YamlNode,
+    extent: &DocumentExtent,
+    context: &CommentContext<'_>,
+    state: &mut WalkState,
+) {
+    let above_marker = blank_lines_above_marker(extent, context, state);
+    let opening = opening_blank_lines(extent, node, context, state);
+
+    if above_marker.count > 0 || opening.count > 0 {
+        let spacing = node.document_spacing_or_default();
+        spacing.above_marker = above_marker;
+        spacing.opening = opening;
+    }
+}
+
+/// Record the blank lines at the end of the document `extent`, whose root is
+/// `node`, above the document that starts at `next_start`. Called once the
+/// walk is past the document and its foot comments.
+fn record_closing_blank_lines(
+    node: &mut YamlNode,
+    extent: &DocumentExtent,
+    next_start: usize,
+    context: &CommentContext<'_>,
+    state: &mut WalkState,
+) {
+    let closing = closing_blank_lines(extent, next_start, context, state);
+    if closing.count > 0 {
+        node.document_spacing_or_default().closing = closing;
+    }
+}
+
+/// The blank lines the document `extent` ends with, right above the document
+/// that starts at `next_start`.
+///
+/// The ones a block scalar at its end holds in its source are not counted
+/// again. None around a `...`, which is not kept, and none next to a comment,
+/// which goes to the next document.
+fn closing_blank_lines(
+    extent: &DocumentExtent,
+    next_start: usize,
+    context: &CommentContext<'_>,
+    state: &mut WalkState,
+) -> BlankRun {
+    let next_line = context
+        .line_starts
+        .partition_point(|&line_start| line_start < next_start) as u32;
+    if extent.explicit_end || has_comment_above(next_line, context, state) {
+        return BlankRun::default();
+    }
+
+    let below_content = state.prev_line.map_or(0, |line| line + 1);
+    let first_line = (below_content..next_line)
+        .rev()
+        .take_while(|line| context.blank_lines.contains(line))
+        .last();
+    match first_line {
+        Some(first_line) => state.copy_blank_lines(first_line..next_line, context),
+        None => BlankRun::default(),
+    }
+}
+
+/// Whether the next comment of the walk is on a line above the source line
+/// `line`.
+fn has_comment_above(line: u32, context: &CommentContext<'_>, state: &WalkState) -> bool {
+    context
+        .comments
+        .get(state.cursor)
+        .is_some_and(|comment| comment.span.line < line)
 }
 
 /// Attach `comment`, the next one of the walk, to `node` as a foot comment,
@@ -1290,7 +1425,18 @@ fn blank_run_below(
     context: &CommentContext<'_>,
     state: &mut WalkState,
 ) -> BlankRun {
-    let lines = ((line + 1)..end_line).take_while(|below| context.blank_lines.contains(below));
+    blank_run_from(line + 1, end_line, context, state)
+}
+
+/// The run of blank source lines that starts with `first_line`, above
+/// `end_line`.
+fn blank_run_from(
+    first_line: u32,
+    end_line: u32,
+    context: &CommentContext<'_>,
+    state: &mut WalkState,
+) -> BlankRun {
+    let lines = (first_line..end_line).take_while(|line| context.blank_lines.contains(line));
     state.copy_blank_lines(lines, context)
 }
 
@@ -2277,6 +2423,11 @@ struct DocumentExtent {
     content_end: usize,
     /// Whether a `...` closed the document.
     explicit_end: bool,
+    /// Where the `---` of the document is, when it has one.
+    marker: Option<Span>,
+    /// Whether nothing comes before the document in the stream, not even an
+    /// empty one.
+    opens_stream: bool,
 }
 
 /// An empty document whose end is not known yet: it runs until the next
@@ -2381,16 +2532,18 @@ impl<'input> ComposeState<'input> {
     }
 
     /// Record where the root about to join `documents` lies. `start` is
-    /// where its document begins, and `run` holds the empty documents before
-    /// it, not yet handed to it.
+    /// where its document begins, `marker` its `---`, and `run` holds the
+    /// empty documents before it, not yet handed to it.
     fn push_document_extent(
         &mut self,
         documents: &[YamlNode],
         run: &[PendingEmptyDocument],
         start: usize,
+        marker: Option<Span>,
         explicit_end: bool,
     ) -> Result<(), OutOfMemory> {
-        let own_start = if documents.is_empty() && run.is_empty() {
+        let opens_stream = documents.is_empty() && run.is_empty();
+        let own_start = if opens_stream {
             // Past a byte order mark, which the emitter writes itself.
             self.line_starts[0]
         } else {
@@ -2401,6 +2554,8 @@ impl<'input> ComposeState<'input> {
             own_start,
             content_end: self.content_end,
             explicit_end,
+            marker,
+            opens_stream,
         };
         fallible::push(&mut self.document_extents, extent)
     }
@@ -2815,6 +2970,7 @@ impl<'input> Composer<'input> {
                         &documents,
                         &empty_run,
                         line_start,
+                        None,
                         explicit_end,
                     )?;
                     self.state
@@ -2840,6 +2996,7 @@ impl<'input> Composer<'input> {
                         &documents,
                         &empty_run,
                         document_start,
+                        Some(marker_span),
                         explicit_end,
                     )?;
                     self.state
@@ -2857,6 +3014,7 @@ impl<'input> Composer<'input> {
                         &documents,
                         &empty_run,
                         document_start,
+                        Some(marker_span),
                         explicit_end,
                     )?;
                     self.state.push_document_start(&documents, document_start)?;
@@ -4284,6 +4442,82 @@ mod tests {
         assert_eq!(flow_blanks(&items[0]), ("", "", "", None));
         assert_eq!(flow_blanks(&items[1]), ("", "", "", None));
         assert_eq!(flow_blanks(&items[2]), ("", "", "", Some("")));
+    }
+
+    /// The blank lines above the `---` of the first document of `source`, the
+    /// ones each document opens with, and the ones each ends with.
+    fn blank_lines_at_the_edges(source: &str) -> (u32, Vec<u32>, Vec<u32>) {
+        let roots = compose(source).expect("valid YAML");
+        let spacings: Vec<_> = roots
+            .iter()
+            .map(|root| root.document_spacing().cloned().unwrap_or_default())
+            .collect();
+        assert!(spacings[1..]
+            .iter()
+            .all(|spacing| spacing.above_marker.count == 0));
+
+        (
+            spacings[0].above_marker.count,
+            spacings
+                .iter()
+                .map(|spacing| spacing.opening.count)
+                .collect(),
+            spacings
+                .iter()
+                .map(|spacing| spacing.closing.count)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn records_the_blank_lines_at_the_edges_of_a_document() {
+        for (source, expected) in [
+            ("a: 1\n", (0, vec![0], vec![0])),
+            ("\n\na: 1\n", (0, vec![2], vec![0])),
+            ("\n---\n\n\na: 1\n", (1, vec![2], vec![0])),
+            ("\n%YAML 1.2\n---\na: 1\n", (1, vec![0], vec![0])),
+            ("---\n\n# c\n\na: 1\n", (0, vec![1], vec![0])),
+            // Above an anchor on its own line, not below it.
+            ("---\n\n&x\n\n\na: 1\n", (0, vec![1], vec![0])),
+            ("a: 1\n\n---\n\n\nb: 2\n\n", (0, vec![0, 2], vec![1, 0])),
+            // The empty document between the two has its own as its text.
+            ("a: 1\n\n---\n\n\n---\nb: 2\n", (0, vec![0, 0], vec![1, 0])),
+            ("a: 1\n\n---\n\n", (0, vec![0], vec![1])),
+            // Below a comment, which the last root holds as its foot.
+            ("a: 1\n# c\n\n---\n", (0, vec![0], vec![1])),
+            // The block scalar has the one below its text.
+            ("a: |\n  x\n\n---\nb: 2\n", (0, vec![0, 0], vec![0, 0])),
+            // Only the ones right above the `---` end the document.
+            ("? a\n\n:\n\n---\nb: 2\n", (0, vec![0, 0], vec![1, 0])),
+        ] {
+            for line_break in ["\n", "\r\n", "\r"] {
+                let source = source.replace('\n', line_break);
+                assert_eq!(blank_lines_at_the_edges(&source), expected, "{source:?}");
+            }
+        }
+    }
+
+    /// A rebuild moves these comments below the `---`, and leaves the `...`
+    /// out, so the blank lines around them have no place to go back to.
+    #[test]
+    fn records_no_blank_lines_next_to_what_a_rebuild_moves() {
+        for source in [
+            "\n# c\n---\na: 1\n",
+            "# c\n---\n\na: 1\n",
+            "--- # c\n\na: 1\n",
+            "--- &x\n\na: 1\n",
+            "%YAML 1.2\n\n---\na: 1\n",
+            "a: 1\n# c\n\n---\nb: 2\n",
+            "a: 1\n\n# c\n---\nb: 2\n",
+            "a: 1\n\n...\n\n---\nb: 2\n",
+            "a: 1\n...\n\nb: 2\n",
+        ] {
+            let roots = compose(source).expect("valid YAML");
+            assert!(
+                roots.iter().all(|root| root.document_spacing().is_none()),
+                "{source:?}"
+            );
+        }
     }
 
     #[test]

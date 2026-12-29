@@ -2001,3 +2001,270 @@ def test_includes_keep_the_blanks_on_blank_lines(tmp_path: pathlib.Path) -> None
     doc["b"] = 5
     expected = b"a: !include x.yaml\n   \nb:\n\t\n  5\n \nc: 1\n"
     assert reemit.emit_both_ways(doc) == expected
+
+
+# -- Blank lines at the edges of a document ----------------------------------
+
+
+@pytest.mark.parametrize("line_break", LINE_BREAKS)
+@pytest.mark.parametrize(
+    "src",
+    [
+        # At the start of the file.
+        pytest.param("\na: 1\n", id="start"),
+        pytest.param("\n\n\na: 1\n", id="start-several"),
+        pytest.param("  \n\n\t\na: 1\n", id="start-with-blanks"),
+        pytest.param("\n# c\na: 1\n", id="start-above-a-comment"),
+        pytest.param("\n# c\n\na: 1\n", id="start-around-a-comment"),
+        pytest.param("\n- 1\n", id="start-above-a-list"),
+        pytest.param("\nx\n", id="start-above-a-scalar"),
+        pytest.param("\n|\n  x\n", id="start-above-a-block-scalar"),
+        pytest.param("\n&x\na: 1\n", id="start-above-an-anchor"),
+        pytest.param("\ufeff\na: 1\n", id="start-behind-a-byte-order-mark"),
+        pytest.param("\n---\na: 1\n", id="start-above-a-marker"),
+        pytest.param(" \n---\n\t\na: 1\n", id="around-the-first-marker"),
+        pytest.param("\n%YAML 1.2\n---\n\na: 1\n", id="start-above-a-directive"),
+        # Below a `---`.
+        pytest.param("---\n\na: 1\n", id="below-a-marker"),
+        pytest.param("---  \n \n\n\t\na: 1\n", id="below-a-marker-several"),
+        pytest.param("---\n\n# c\na: 1\n", id="below-a-marker-above-a-comment"),
+        pytest.param("---\n\n- 1\n", id="below-a-marker-above-a-list"),
+        pytest.param("---\n\nx\n", id="below-a-marker-above-a-scalar"),
+        pytest.param("---\n\n[1]\n", id="below-a-marker-above-a-flow-list"),
+        pytest.param("---\n\n!t\na: 1\n", id="below-a-marker-above-a-tag"),
+        pytest.param("---\n\n&x\n- 1\n", id="below-a-marker-above-an-anchor"),
+        # Above the next `---`.
+        pytest.param("a: 1\n\n---\nb: 2\n", id="above-a-marker"),
+        pytest.param("a: 1\n\n  \n\n---\nb: 2\n", id="above-a-marker-several"),
+        pytest.param("- 1\n\n---\n- 2\n", id="above-a-marker-below-a-list"),
+        pytest.param("a:\n  b: 1\n\n---\nc: 2\n", id="above-a-marker-below-nested"),
+        pytest.param("x\n\n---\ny\n", id="above-a-marker-below-a-scalar"),
+        pytest.param("[1]\n\n---\n{}\n", id="above-a-marker-below-a-flow-list"),
+        pytest.param("a: 1 # c\n\n---\nb: 2\n", id="above-a-marker-below-a-comment"),
+        pytest.param("a:\n\n---\nb: 2\n", id="above-a-marker-below-an-empty-value"),
+        pytest.param("a: 1\n\n---\n\nb: 2\n", id="around-a-marker"),
+        pytest.param("a: 1\n  \n---\n\t\nb: 2\n", id="around-a-marker-with-blanks"),
+        pytest.param(
+            "\na: 1\n\n---\n\nb: 2\n\n\n---\n\n\nc: 3\n\n", id="three-documents"
+        ),
+        # Next to an empty document, which is written as its text.
+        pytest.param("a: 1\n\n---\n\n---\n\nb: 2\n", id="around-an-empty-document"),
+        pytest.param("\na: 1\n\n---\n\n", id="above-an-empty-document-at-the-end"),
+        pytest.param("a: 1\n# c\n\n---\n", id="below-a-comment-at-the-end"),
+        # Below a block scalar, whose text has the blank lines.
+        pytest.param("a: |\n  x\n\n---\nb: 2\n", id="below-a-clipped-scalar"),
+        pytest.param("a: |-\n  x\n\n\n---\nb: 2\n", id="below-a-stripped-scalar"),
+        pytest.param("a: |+\n  x\n\n---\n\nb: 2\n", id="below-a-kept-scalar"),
+        pytest.param(">\n  x\n\n---\n|+\n  y\n\n---\nz\n", id="below-root-scalars"),
+    ],
+)
+def test_a_rebuild_keeps_the_blank_lines_at_the_edges_of_a_document(
+    src: str, line_break: str
+) -> None:
+    """The blank lines at the start of a file and around a `---` are rebuilt."""
+    source = src.replace("\n", line_break).encode()
+    doc = yamlrocks.loads(source, option=RT)
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    ("src", "expected"),
+    [
+        pytest.param("a: 1\n\n...\n", "a: 1\n", id="above-an-end-marker"),
+        pytest.param(
+            "a: 1\n...\n\n---\nb: 2\n", "a: 1\n---\nb: 2\n", id="below-an-end-marker"
+        ),
+        pytest.param(
+            "a: 1\n# c\n\n---\nb: 2\n", "a: 1\n---\n# c\n\nb: 2\n", id="below-a-comment"
+        ),
+        pytest.param(
+            "a: 1\n\n# c\n---\nb: 2\n", "a: 1\n---\n# c\nb: 2\n", id="above-a-comment"
+        ),
+        pytest.param(
+            "--- # c\n\na: 1\n", "---\n# c\n\na: 1\n", id="below-a-commented-marker"
+        ),
+        pytest.param(
+            "%YAML 1.2\n\n---\na: 1\n", "%YAML 1.2\n---\na: 1\n", id="below-a-directive"
+        ),
+    ],
+)
+def test_the_blank_lines_a_rebuild_does_not_keep(src: str, expected: str) -> None:
+    """Next to a `...` or a comment that moves, a blank line is not written anywhere else."""
+    doc = yamlrocks.loads(src.encode(), option=RT)
+    assert reemit.emit_from_tree(doc) == expected.encode()
+
+
+#: Edits to a mapping, each with what is left of `a: 1`, a blank line and `b: 2`.
+EDGE_EDITS = [
+    pytest.param(lambda doc: doc.__setitem__("a", 9), "a: 9\n\nb: 2\n", id="first"),
+    pytest.param(lambda doc: doc.__setitem__("b", 9), "a: 1\n\nb: 9\n", id="last"),
+    pytest.param(
+        lambda doc: doc.__setitem__("b", [9]), "a: 1\n\nb:\n- 9\n", id="last-to-a-list"
+    ),
+    pytest.param(lambda doc: doc.__delitem__("a"), "b: 2\n", id="delete-first"),
+    pytest.param(lambda doc: doc.__delitem__("b"), "a: 1\n", id="delete-last"),
+    pytest.param(
+        lambda doc: doc.insert("n", 9, before="a"),
+        "n: 9\na: 1\n\nb: 2\n",
+        id="insert-first",
+    ),
+    pytest.param(
+        lambda doc: doc.__setitem__("n", 9), "a: 1\n\nb: 2\nn: 9\n", id="add-last"
+    ),
+    pytest.param(
+        lambda doc: setattr(doc.node["a"], "comment_before", "c"),
+        "# c\na: 1\n\nb: 2\n",
+        id="comment-above-first",
+    ),
+    pytest.param(
+        lambda doc: setattr(doc.node["b"], "comment", "c"),
+        "a: 1\n\nb: 2 # c\n",
+        id="comment-behind-last",
+    ),
+]
+
+
+@pytest.mark.parametrize("line_break", LINE_BREAKS)
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize(("edit", "expected"), EDGE_EDITS)
+def test_an_edit_and_the_blank_lines_at_the_edges_of_its_document(
+    edit: Callable[[Any], None], expected: str, position: int, line_break: str
+) -> None:
+    """The blank lines around the `---` markers stay with their document, on both output paths."""
+    layout = "\n---\n \n{}\n---\n\n\n{}  \n\n---\n{}\n"
+    documents = ["a: 1\n\nb: 2\n"] * 3
+    source = layout.format(*documents).replace("\n", line_break)
+    doc = yamlrocks.loads(source.encode(), option=RT)
+
+    edit(doc[position])
+
+    documents[position] = expected
+    wanted = layout.format(*documents).replace("\n", line_break).encode()
+    assert reemit.emit_both_ways(doc) == wanted
+
+
+def test_an_edit_and_the_blank_lines_at_the_start_of_a_file() -> None:
+    """The blank lines a file starts with stay above whatever comes first in it."""
+    source = b"\n \n# c\na: 1\nb: 2\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    doc.node["a"].comment_before = None
+    assert reemit.emit_both_ways(doc) == b"\n \na: 1\nb: 2\n"
+
+    del doc["a"]
+    assert reemit.emit_both_ways(doc) == b"\n \nb: 2\n"
+
+
+@pytest.mark.parametrize("value", [9, [9], {"n": 9}, None], ids=repr)
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_a_replaced_root_keeps_the_blank_lines_of_its_document(
+    value: object, position: int
+) -> None:
+    """A new root goes between the blank lines the old one had around it."""
+    layout = "\n---\n\n{}\n---\n \n{}\n\n---\n\n{}"
+    documents = ["a: 1\n", "- 1\n", "x\n"]
+    doc = yamlrocks.loads(layout.format(*documents).encode(), option=RT)
+
+    doc[position] = value
+
+    documents[position] = yamlrocks.dumps(value).decode()
+    assert reemit.emit_both_ways(doc) == layout.format(*documents).encode()
+
+
+@pytest.mark.parametrize(
+    ("position", "expected"),
+    [
+        pytest.param(0, "---\n\nb: 2\n\n\n---\nc: 3\n", id="first"),
+        pytest.param(1, "\na: 1\n \n---\nc: 3\n", id="middle"),
+        pytest.param(2, "\na: 1\n \n---\n\nb: 2\n", id="last"),
+    ],
+)
+def test_a_deleted_document_takes_its_blank_lines_along(
+    position: int, expected: str
+) -> None:
+    """The documents that are left keep their own blank lines, and the last ends the file."""
+    source = b"\na: 1\n \n---\n\nb: 2\n\n\n---\nc: 3\n"
+    doc = yamlrocks.loads(source, option=RT)
+
+    del doc[position]
+
+    assert reemit.emit_both_ways(doc) == expected.encode()
+
+
+@pytest.mark.parametrize(
+    ("src", "edit", "expected"),
+    [
+        pytest.param(
+            "a: 1\n    \n---\nb: 2\n",
+            lambda doc: doc[0].__setitem__("a", "x\ny\n"),
+            "a: |\n  x\n  y\n\n---\nb: 2\n",
+            id="new-clipped",
+        ),
+        pytest.param(
+            "a: 1\n    \n---\nb: 2\n",
+            lambda doc: doc[0].__setitem__("a", "x\ny"),
+            "a: |-\n  x\n  y\n\n---\nb: 2\n",
+            id="new-stripped",
+        ),
+        pytest.param(
+            "a: 1\n    \n---\nb: 2\n",
+            lambda doc: doc[0].__setitem__("a", "x\n\n"),
+            "a: |+\n  x\n\n---\nb: 2\n",
+            id="new-kept",
+        ),
+        pytest.param(
+            "a: |\n  x\nb: 1\n    \n---\nc: 2\n",
+            lambda doc: doc[0].__delitem__("b"),
+            "a: |\n  x\n\n---\nc: 2\n",
+            id="clipped-comes-last",
+        ),
+        pytest.param(
+            "a: |+\n  x\nb: 1\n    \n---\nc: 2\n",
+            lambda doc: doc[0].__delitem__("b"),
+            "a: |+\n  x\n---\nc: 2\n",
+            id="kept-comes-last",
+        ),
+        pytest.param(
+            "a: |+\n  x\n\n---\nc: 2\n",
+            lambda doc: doc[0].__setitem__("b", 1),
+            "a: |+\n  x\n\nb: 1\n---\nc: 2\n",
+            id="kept-no-longer-last",
+        ),
+    ],
+)
+def test_the_blank_lines_above_a_marker_never_join_a_block_scalar(
+    src: str, edit: Callable[[Any], None], expected: str
+) -> None:
+    """A block scalar an edit puts at the end of a document keeps its value."""
+    doc = yamlrocks.loads(src.encode(), option=RT)
+
+    edit(doc)
+
+    # The next document is rebuilt as well, below the text of the first.
+    doc[1] = {"d": 3}
+
+    wanted = expected[: expected.index("---\n")].encode() + b"---\nd: 3\n"
+    output = doc.to_yaml()
+    assert reemit.emit_from_tree(doc) == wanted
+    assert yamlrocks.loads_all(output) == doc.to_dict()
+    assert yamlrocks.loads_all(wanted) == doc.to_dict()
+
+
+def test_includes_keep_the_blank_lines_at_the_edges_of_their_documents(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The blank lines around a directive that is a whole document are not those of its file."""
+    child = b"\n\n---\n \nk: 1\n\n---\n\nl: 2\n"
+    (tmp_path / "x.yaml").write_bytes(child)
+    source = b"---\n\n\n!include x.yaml\n  \n---\n\na: 1\n"
+    option = RT | yamlrocks.OPT_INCLUDES
+    doc = yamlrocks.loads(source, option=option, include_dir=str(tmp_path))
+
+    doc[0]["k"] = 5
+
+    assert reemit.emit_from_tree(doc) == source
+    written = child.replace(b"k: 1", b"k: 5")
+    assert list(reemit.emit_includes_from_tree(doc).values()) == [written]
+
+    doc[0] = 7
+    assert reemit.emit_from_tree(doc) == source.replace(b"!include x.yaml", b"7")

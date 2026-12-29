@@ -354,15 +354,17 @@ impl IncludeResolver {
             let directives = node.take_directives();
             let explicit_start = node.explicit_start;
             let document_text = node.take_document_text();
+            let document_spacing = node.take_document_spacing();
             let mut root = self.resolve_node(node, &[])?;
             root.set_empty_documents(empty_documents);
 
-            // So do the root's `%YAML` and `%TAG` directives and its `---`:
-            // without them a `!e!secret` root is written back with a handle
+            // So do the root's `%YAML` and `%TAG` directives, its `---` and the
+            // blank lines at the document's edges: without the directives a `!e!secret` root is written back with a handle
             // nothing defines. An included file's own are on its include
             // source, so they do not collide.
             root.set_directives(directives);
             root.explicit_start = explicit_start;
+            root.set_document_spacing(document_spacing);
 
             // And the document's own text, which writes the directive as the
             // source does while the document is left alone.

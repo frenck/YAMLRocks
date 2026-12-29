@@ -1263,6 +1263,7 @@ impl RoundTripEmitter {
 
         if self.replayed_scalar_end == Some(self.buf.len()) {
             self.drop_blank_lines_at_end();
+            self.keep_scalar_ends_within_text();
         }
         self.emit_blank_lines(count, whitespace);
     }
@@ -1284,6 +1285,18 @@ impl RoundTripEmitter {
                 return;
             }
             self.buf.truncate(without_last);
+        }
+    }
+
+    /// Move the ends kept of the last block scalars back to where the text
+    /// ends now, after blank lines were dropped from the end of one. An end
+    /// left past the text would count everything written up to it as the line
+    /// break that closes the scalar.
+    fn keep_scalar_ends_within_text(&mut self) {
+        let text_end = self.buf.len();
+
+        for end in [&mut self.block_scalar_end, &mut self.keep_chomped_end] {
+            *end = end.map(|end| end.min(text_end));
         }
     }
 

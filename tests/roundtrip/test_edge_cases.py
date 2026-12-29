@@ -1953,6 +1953,16 @@ def test_a_blank_line_that_comes_below_a_block_scalar_is_written_empty(
     assert yamlrocks.loads(output) == doc.to_dict()
 
 
+def test_blank_lines_dropped_below_a_block_scalar_leave_later_blanks_alone() -> None:
+    """Blank lines trimmed off a block scalar do not cost the entries below it their blanks."""
+    src = b"a: |\n  x\n\n\n\n\n\n\n\n\nz: 0\n\nb: 2\n  \nc: 3\n"
+    doc = yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP)
+
+    del doc["z"]
+
+    assert reemit.emit_both_ways(doc) == b"a: |\n  x\n\nb: 2\n  \nc: 3\n"
+
+
 def test_a_comment_set_back_gets_the_blanks_on_its_blank_lines_back() -> None:
     """Setting changed comments back to their loaded text restores the blank lines around them."""
     source = b"# c\n  \n# d\n \nk:\n  a: 1\n \n  # f\n  \n  # g\n"

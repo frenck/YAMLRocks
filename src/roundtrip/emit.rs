@@ -1338,8 +1338,12 @@ impl RoundTripEmitter {
         let text_end = Some(self.buf.len());
         self.block_scalar_end = text_end;
         // The text has the header it was loaded with, also below a comment an
-        // edit set.
-        let header_keeps = scalar.comments().raw.is_some_and(block_header_keeps);
+        // edit set. A text restyled into a block has the source of a plain or
+        // quoted one, which is no header to read.
+        let header_keeps = scalar
+            .comments()
+            .raw
+            .is_some_and(|raw| raw.starts_with(['|', '>']) && block_header_keeps(raw));
         if header_keeps || keeps_line_breaks(scalar) {
             self.keep_chomped_end = text_end;
         } else {

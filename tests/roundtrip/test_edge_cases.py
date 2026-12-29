@@ -2268,3 +2268,14 @@ def test_includes_keep_the_blank_lines_at_the_edges_of_their_documents(
 
     doc[0] = 7
     assert reemit.emit_from_tree(doc) == source.replace(b"!include x.yaml", b"7")
+
+
+def test_a_plus_in_a_restyled_text_keeps_the_blank_lines_below_it() -> None:
+    """A plain text with a `+` in it, restyled into a block, is not read as keep-chomped."""
+    src = b"a: x+y\n  z\n\n---\nb: 2\n"
+    doc = yamlrocks.loads(src, option=yamlrocks.OPT_ROUND_TRIP)
+
+    doc[0].node["a"].style = "literal"
+    doc[1] = {"c": 3}
+
+    assert reemit.emit_both_ways(doc) == b"a: |-\n  x+y z\n\n---\nc: 3\n"

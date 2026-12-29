@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDate, PyDict, PyFloat, PyInt, PyList, PyString};
+use pyo3::types::{PyDate, PyDict, PyFloat, PyInt, PyList, PyString};
 
 use crate::display::shown;
 use crate::ffi::errors::too_deep_to_assign;
@@ -23,6 +23,7 @@ use crate::roundtrip::key::KeyIdentity;
 use crate::roundtrip::restyle;
 use crate::scalar_key::KeyEquality;
 use crate::scanner::ScalarStyle;
+use crate::typeref;
 
 /// Whether a mapping key is a real YAML merge key (`<<`), as written or
 /// through an alias: `? *m` is a merge key when `&m` anchors one. The fast
@@ -262,7 +263,9 @@ fn python_to_node_depth_inner(
         // `YAMLRocksScalar("x")` and `"x"`, `Decimal("0.1")` and `0.1`, or one
         // moment in the hour a daylight saving change repeats, with a named
         // zone and with its offset.
-        let check_keys = !snapshot.iter().all(|(key, _)| is_builtin_scalar(key));
+        let check_keys = !snapshot
+            .iter()
+            .all(|(key, _)| typeref::is_exact_scalar(key));
         let pairs = mapping_pairs(py, &snapshot, target, place, place.in_flow, check_keys)?;
         return Ok(YamlNode::new(YamlNodeKind::Mapping(pairs), span).with_fresh_serial());
     }
@@ -296,20 +299,9 @@ fn is_plain_data(obj: &Bound<'_, PyAny>) -> bool {
         || obj.is_exact_instance_of::<PyDict>()
 }
 
-/// Whether `obj` is a scalar of a built-in type itself, not of a subclass. Two
-/// of these that Python tells apart are two keys to YAML as well, or two NaNs,
-/// which hide nothing. Any other object compares by rules of its own.
-fn is_builtin_scalar(obj: &Bound<'_, PyAny>) -> bool {
-    obj.is_exact_instance_of::<PyString>()
-        || obj.is_exact_instance_of::<PyInt>()
-        || obj.is_exact_instance_of::<PyFloat>()
-        || obj.is_exact_instance_of::<PyBool>()
-        || obj.is_none()
-}
-
 /// Convert the entries of a mapping, the keys on one line, and inside a flow
 /// collection when `in_flow`. With `check_keys`, refuse two keys that read as
-/// one: pass it unless every key [`is_builtin_scalar`].
+/// one: pass it unless every key is a [`typeref::is_exact_scalar`].
 fn mapping_pairs(
     py: Python<'_>,
     entries: &[(Bound<'_, PyAny>, Bound<'_, PyAny>)],

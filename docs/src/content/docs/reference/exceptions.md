@@ -182,7 +182,9 @@ points at the undefined name, and one from a
 ## Writing errors
 
 `YAMLRocksEncodeError` (a `TypeError`) is raised by `dumps`/`dump` when a value has
-no YAML representation. The concrete class is `YAMLRocksUnserializableError`:
+no YAML representation, or when
+[two keys are written as the same key](/guides/dumping/#keys-that-are-written-the-same).
+For a type it cannot write, the concrete class is `YAMLRocksUnserializableError`:
 
 <!-- verify: raises YAMLRocksUnserializableError -->
 

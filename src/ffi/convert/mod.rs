@@ -31,7 +31,7 @@ pub use decode::{value_to_python_stream, value_to_python_with};
 pub use encode::python_to_value;
 pub(crate) use encode::{
     bad_serializer_result, datetime_to_value, dict_entries, is_enum, nested_tag_error, numpy_child,
-    set_items, validate_tag, ObjectArena,
+    repeated_key_error, set_items, validate_tag, ObjectArena,
 };
 
 /// Build a Python `int` from a big integer literal (see

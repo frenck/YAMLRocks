@@ -1423,6 +1423,46 @@ def test_schema_frees_deeply_nested_merge_leftovers_on_a_small_thread_stack():
     assert proc.stdout.strip() == b"OK"
 
 
+# Two keys nested 900 tuples deep that are written alike, and two that are not:
+# comparing them copies, reads and frees every level.
+_DEEP_KEYS_SCRIPT = """
+import threading, yamlrocks
+def deep(leaf):
+    for _ in range(900):
+        leaf = (leaf,)
+    return leaf
+distinct = {deep(1): 1, deep(2): 2}
+repeated = {deep("a"): 1, deep(b"a"): 2}
+results = []
+def run():
+    results.append(yamlrocks.dumps(distinct).count(b"["))
+    try:
+        yamlrocks.dumps(repeated)
+    except yamlrocks.YAMLRocksEncodeError as error:
+        results.append("same key" in str(error))
+threading.stack_size(128 * 1024)
+t = threading.Thread(target=run)
+t.start()
+t.join()
+print(results)
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX thread stack sizing")
+def test_dumps_compares_deeply_nested_keys_on_a_small_thread_stack():
+    """Keys nested 900 deep are compared, written or refused on a 128 KB thread stack."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _DEEP_KEYS_SCRIPT],
+        capture_output=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, (
+        f"comparing deep keys crashed on a 128 KB thread stack: "
+        f"rc={proc.returncode} stderr={proc.stderr.decode()[:400]}"
+    )
+    assert proc.stdout.strip() == b"[1800, True]"
+
+
 # Merge sources written inside one another, 200 deep around 10,000 entries.
 # Each level merges every entry, and keeping each level's entries took memory
 # for 2,000,000 of them, some 200 MB. Only the mapping read keeps its own.

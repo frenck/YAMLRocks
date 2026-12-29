@@ -136,21 +136,27 @@ pub(crate) fn dict_entries<'py>(
 /// comes back as the error it is. Not through `list()`, which would ask the
 /// subclass for its length first and run code the walk never ran before.
 ///
-/// Either way the list is Python's to allocate, so running out of memory for
-/// it is a `MemoryError`.
-pub(crate) fn set_items<'py>(set: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
+/// The snapshot is handed out as a tuple. A list is something a callback can
+/// get hold of through the garbage collector and empty while its items are
+/// still being written. Every object here is Python's to allocate, by a call
+/// that can fail, so running out of memory for one is a `MemoryError`.
+pub(crate) fn set_items<'py>(set: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyTuple>> {
     let py = set.py();
+    let list = py.get_type::<PyList>();
 
-    if set.is_exact_instance_of::<PySet>() || set.is_exact_instance_of::<PyFrozenSet>() {
-        let items = py.get_type::<PyList>().call1((set,))?;
-        return Ok(items.cast_into::<PyList>()?);
-    }
+    let items = if set.is_exact_instance_of::<PySet>() || set.is_exact_instance_of::<PyFrozenSet>()
+    {
+        list.call1((set,))?
+    } else {
+        let items = list.call0()?.cast_into::<PyList>()?;
+        for item in set.try_iter()? {
+            items.append(item?)?;
+        }
+        items.into_any()
+    };
 
-    let items = PyList::empty(py);
-    for item in set.try_iter()? {
-        items.append(item?)?;
-    }
-    Ok(items)
+    let snapshot = py.get_type::<PyTuple>().call1((items,))?;
+    Ok(snapshot.cast_into::<PyTuple>()?)
 }
 
 /// Borrow a Python `str` as UTF-8, rejecting unpaired surrogates rather than

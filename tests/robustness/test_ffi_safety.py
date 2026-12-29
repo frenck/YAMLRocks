@@ -472,3 +472,32 @@ def test_a_set_a_callback_changes_is_written_as_it_stood(write):
 
     assert yamlrocks.loads(written) == ["x"]
     assert len(shared) == 101
+
+
+@_SET_WRITERS
+def test_the_snapshot_of_a_set_is_out_of_reach_of_a_callback(write):
+    """A callback that empties every list holding the items of a set drops none of them."""
+
+    class Item:
+        pass
+
+    def default(value):
+        for candidate in gc.get_objects():
+            if (
+                type(candidate) is list
+                and candidate
+                and all(type(member) is Item for member in candidate)
+            ):
+                candidate.clear()
+        return "x"
+
+    shared = {Item() for _ in range(5)}
+
+    if write is yamlrocks.to_json:
+        written = yamlrocks.to_json(shared, default=default)
+    elif write is yamlrocks.dumps:
+        written = yamlrocks.dumps(shared, default=default)
+    else:
+        written = yamlrocks.dumps(shared, default=default, represent=lambda _: None)
+
+    assert yamlrocks.loads(written) == ["x"] * 5

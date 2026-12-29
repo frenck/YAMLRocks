@@ -414,7 +414,7 @@ impl IncludeResolver {
             let below = node.properties_below_introducer();
             resolved.set_starts_below_introducer(node.starts_below_introducer() && below);
             resolved.set_properties_below_introducer(below);
-            resolved.set_blank_below_introducer(node.blank_below_introducer());
+            resolved.set_blank_below_introducer(node.blank_run_below_introducer());
             resolved.set_blanks_behind_introducer(node.blanks_behind_introducer().into());
             resolved.take_flow_place_of(node);
             *node = resolved;

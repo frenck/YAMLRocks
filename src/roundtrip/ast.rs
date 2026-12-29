@@ -144,6 +144,10 @@ struct NodeExtras {
 /// The spaces and tabs a node's lines end in, as written: each empty where the
 /// line ends right behind what it holds. The ones behind a comment line are
 /// with that comment.
+///
+/// The ones on the blank lines around the node are here as well, each run as
+/// [`BlankRun::whitespace`] holds it, so a node without any pays nothing for
+/// them.
 #[derive(Debug, Clone, Default)]
 struct LineEndBlanks {
     /// See [`YamlNode::blanks_behind_start_marker`].
@@ -156,6 +160,23 @@ struct LineEndBlanks {
     value: Box<str>,
     /// See [`Comments::blanks_behind_inline`].
     inline_comment: Box<str>,
+    /// See [`Comments::whitespace_before`].
+    lines_before: Box<str>,
+    /// See [`YamlNode::whitespace_below_introducer`].
+    lines_below_introducer: Box<str>,
+}
+
+/// A run of blank source lines, the way an edit carries it from one place to
+/// another: how many there are, and what is on them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BlankRun {
+    /// The number of blank lines.
+    pub count: u32,
+    /// The spaces and tabs on each line, joined by `\n` whatever the source
+    /// ends its lines with. It can hold fewer lines than there are: the rest
+    /// are empty. So the text is empty, and not allocated, when no line has
+    /// any, which is nearly always.
+    pub whitespace: Box<str>,
 }
 
 /// The spaces and tabs around a node on a line of a flow collection, as
@@ -505,6 +526,7 @@ impl YamlNode {
             if let Some(blanks) = &extras.line_end_blanks {
                 view.blanks_behind_value = &blanks.value;
                 view.blanks_behind_inline = &blanks.inline_comment;
+                view.whitespace_before = &blanks.lines_before;
             }
             view.storage = std::ptr::from_ref::<NodeExtras>(extras).cast();
         }
@@ -611,7 +633,7 @@ impl YamlNode {
         // ones of the target's own introducer do not come along.
         self.set_blanks_behind_introducer(alias.blanks_behind_introducer().into());
         if below {
-            self.set_blank_below_introducer(alias.blank_below_introducer());
+            self.set_blank_below_introducer(alias.blank_run_below_introducer());
         }
         self.take_flow_place_of(alias);
     }
@@ -628,6 +650,23 @@ impl YamlNode {
         self.extras
             .as_ref()
             .map_or(0, |extras| extras.blank_below_introducer)
+    }
+
+    /// The spaces and tabs on the blank lines below the introducer, as
+    /// [`BlankRun::whitespace`] holds them. See
+    /// [`blank_below_introducer`](Self::blank_below_introducer).
+    pub fn whitespace_below_introducer(&self) -> &str {
+        self.line_end_blanks()
+            .map_or("", |blanks| &blanks.lines_below_introducer)
+    }
+
+    /// A copy of the blank lines below the introducer, for another node to
+    /// take. See [`blank_below_introducer`](Self::blank_below_introducer).
+    pub fn blank_run_below_introducer(&self) -> BlankRun {
+        BlankRun {
+            count: self.blank_below_introducer(),
+            whitespace: self.whitespace_below_introducer().into(),
+        }
     }
 
     /// Whether the stream began with a UTF-8 byte order mark. Only the first
@@ -667,9 +706,35 @@ impl YamlNode {
 
     /// Record the blank lines below the introducer. See
     /// [`blank_below_introducer`](Self::blank_below_introducer).
-    pub fn set_blank_below_introducer(&mut self, blank_lines: u32) {
-        if let Some(extras) = self.extras_for(blank_lines != 0) {
-            extras.blank_below_introducer = blank_lines;
+    pub fn set_blank_below_introducer(&mut self, blank_lines: BlankRun) {
+        let BlankRun { count, whitespace } = blank_lines;
+        if let Some(extras) = self.extras_for(count != 0) {
+            extras.blank_below_introducer = count;
+        }
+        if let Some(blanks) = self.line_end_blanks_for(!whitespace.is_empty()) {
+            blanks.lines_below_introducer = whitespace;
+        }
+    }
+
+    /// Record the blank lines above this node's leading block. See
+    /// [`blank_before`](Self::blank_before).
+    pub fn set_blank_before(&mut self, blank_lines: BlankRun) {
+        self.blank_before = blank_lines.count;
+        self.set_whitespace_before(blank_lines.whitespace);
+    }
+
+    /// Take the blank lines above this node's leading block off it.
+    pub fn take_blank_before(&mut self) -> BlankRun {
+        let blank_lines = self.comments().blank_run_before();
+        self.set_blank_before(BlankRun::default());
+        blank_lines
+    }
+
+    /// Record the spaces and tabs on the blank lines above this node. See
+    /// [`Comments::whitespace_before`].
+    fn set_whitespace_before(&mut self, whitespace: Box<str>) {
+        if let Some(blanks) = self.line_end_blanks_for(!whitespace.is_empty()) {
+            blanks.lines_before = whitespace;
         }
     }
 
@@ -910,6 +975,7 @@ impl YamlNode {
             modified,
             blanks_behind_value,
             blanks_behind_inline,
+            whitespace_before,
         } = comments;
 
         self.blank_before = blank_before;
@@ -926,6 +992,7 @@ impl YamlNode {
         self.set_foot_comments(foot);
         self.set_blanks_behind_value(blanks_behind_value);
         self.set_blanks_behind_inline(blanks_behind_inline);
+        self.set_whitespace_before(whitespace_before);
     }
 
     /// Take this node's comments and spacing out, leaving it with none, as a
@@ -949,6 +1016,7 @@ impl YamlNode {
             if let Some(blanks) = &mut extras.line_end_blanks {
                 comments.blanks_behind_value = std::mem::take(&mut blanks.value);
                 comments.blanks_behind_inline = std::mem::take(&mut blanks.inline_comment);
+                comments.whitespace_before = std::mem::take(&mut blanks.lines_before);
             }
         }
         comments
@@ -1540,6 +1608,9 @@ impl YamlNode {
             if set_back {
                 for (comment, loaded) in side.iter_mut().zip(&loaded_side) {
                     comment.blank_after = loaded.blank_after;
+                    comment
+                        .whitespace_after
+                        .clone_from(&loaded.whitespace_after);
                     comment.line_end_blanks.clone_from(&loaded.line_end_blanks);
                     comment.unspaced = loaded.unspaced;
                 }
@@ -1547,7 +1618,7 @@ impl YamlNode {
             }
 
             if let (Some(last), Some(last_loaded)) = (side.last_mut(), loaded_side.last()) {
-                last.blank_after = last_loaded.blank_after;
+                last.set_blank_after(last_loaded.blank_run_after());
             }
         }
     }
@@ -1566,7 +1637,7 @@ impl YamlNode {
         if set_back {
             foot.clone_from_slice(loaded);
         } else if let Some(first) = foot.iter_mut().find(|comment| !comment.in_brackets) {
-            first.blank_before = blank_above_foot(loaded);
+            first.set_blank_before(blank_above_foot(loaded));
         }
     }
 
@@ -1948,6 +2019,10 @@ pub struct Comments {
     /// The spaces and tabs [`inline`](Self::inline) ends in, which are no part
     /// of its text.
     pub blanks_behind_inline: Box<str>,
+    /// The spaces and tabs on the blank lines counted in
+    /// [`blank_before`](Self::blank_before), as [`BlankRun::whitespace`] holds
+    /// them.
+    pub whitespace_before: Box<str>,
 }
 
 /// A standalone comment line above a node, and which side of the node's
@@ -1988,6 +2063,9 @@ pub struct HeadComment {
     ///
     /// Not written inside a flow collection, whose blank lines are not kept.
     pub blank_after: u32,
+    /// The spaces and tabs on those blank lines, as [`BlankRun::whitespace`]
+    /// holds them.
+    pub whitespace_after: Box<str>,
     /// The spaces and tabs the line ends in, which are no part of its text.
     pub line_end_blanks: Box<str>,
 }
@@ -2003,6 +2081,7 @@ impl HeadComment {
             behind_header: false,
             header_spaces: 0,
             blank_after: 0,
+            whitespace_after: Box::default(),
             line_end_blanks: Box::default(),
         }
     }
@@ -2017,7 +2096,24 @@ impl HeadComment {
             behind_header: false,
             header_spaces: 0,
             blank_after: 0,
+            whitespace_after: Box::default(),
             line_end_blanks: Box::default(),
+        }
+    }
+
+    /// Record the blank lines right below this line. See
+    /// [`blank_after`](Self::blank_after).
+    pub fn set_blank_after(&mut self, blank_lines: BlankRun) {
+        self.blank_after = blank_lines.count;
+        self.whitespace_after = blank_lines.whitespace;
+    }
+
+    /// A copy of the blank lines right below this line, for another comment to
+    /// take.
+    pub fn blank_run_after(&self) -> BlankRun {
+        BlankRun {
+            count: self.blank_after,
+            whitespace: self.whitespace_after.clone(),
         }
     }
 
@@ -2052,6 +2148,9 @@ pub struct FootComment {
     ///
     /// Always `0` inside a flow collection, whose blank lines are not kept.
     pub blank_before: u32,
+    /// The spaces and tabs on those blank lines, as [`BlankRun::whitespace`]
+    /// holds them.
+    pub whitespace_before: Box<str>,
     /// The spaces and tabs the line ends in, which are no part of its text.
     pub line_end_blanks: Box<str>,
 }
@@ -2064,6 +2163,7 @@ impl FootComment {
             unspaced: false,
             in_brackets: false,
             blank_before: 0,
+            whitespace_before: Box::default(),
             line_end_blanks: Box::default(),
         }
     }
@@ -2076,7 +2176,24 @@ impl FootComment {
             unspaced: false,
             in_brackets: true,
             blank_before: 0,
+            whitespace_before: Box::default(),
             line_end_blanks: Box::default(),
+        }
+    }
+
+    /// Record the blank lines right above this line. See
+    /// [`blank_before`](Self::blank_before).
+    pub fn set_blank_before(&mut self, blank_lines: BlankRun) {
+        self.blank_before = blank_lines.count;
+        self.whitespace_before = blank_lines.whitespace;
+    }
+
+    /// A copy of the blank lines right above this line, for another comment to
+    /// take.
+    pub fn blank_run_before(&self) -> BlankRun {
+        BlankRun {
+            count: self.blank_before,
+            whitespace: self.whitespace_before.clone(),
         }
     }
 
@@ -2121,11 +2238,12 @@ pub(super) fn same_foot_lines(a: &[FootComment], b: &[FootComment]) -> bool {
 
 /// The blank lines above the first of `comments` that stands below the node,
 /// not inside its brackets. Lines that take the place of these go below them.
-pub(super) fn blank_above_foot(comments: &[FootComment]) -> u32 {
+pub(super) fn blank_above_foot(comments: &[FootComment]) -> BlankRun {
     comments
         .iter()
         .find(|comment| !comment.in_brackets)
-        .map_or(0, |comment| comment.blank_before)
+        .map(FootComment::blank_run_before)
+        .unwrap_or_default()
 }
 
 impl Comments {
@@ -2136,13 +2254,13 @@ impl Comments {
     /// Each field is decided on purpose, and the destructuring below lists them
     /// all, so a new field fails to compile here until someone decides for it:
     ///
-    /// - The surroundings of the slot are inherited: the blank lines above it,
-    ///   its comments before, inline and after, the run of spaces before that
-    ///   inline comment (so its column stays put), whether it has a space behind
-    ///   its `#`, the blanks behind it, whether that comment sits on the
-    ///   introducer line (`key: # note`), the gap between the `:` or `-` and the
-    ///   value, and the blanks that end the value's line. None of these is part
-    ///   of the value's own text.
+    /// - The surroundings of the slot are inherited: the blank lines above it
+    ///   with the white space on them, its comments before, inline and after,
+    ///   the run of spaces before that inline comment (so its column stays put),
+    ///   whether it has a space behind its `#`, the blanks behind it, whether
+    ///   that comment sits on the introducer line (`key: # note`), the gap
+    ///   between the `:` or `-` and the value, and the blanks that end the
+    ///   value's line. None of these is part of the value's own text.
     /// - What describes the old value's own text is not: its verbatim source
     ///   (`raw`), which would replay the old value, the compact `- - 1`
     ///   layout of an old nested sequence, and the comments inside the brackets
@@ -2164,9 +2282,11 @@ impl Comments {
             modified: _,
             blanks_behind_value,
             blanks_behind_inline,
+            whitespace_before,
         } = replaced;
 
         self.blank_before = blank_before;
+        self.whitespace_before = whitespace_before;
         self.head = head;
         self.inline = inline;
         self.inline_spaces = inline_spaces;
@@ -2177,6 +2297,21 @@ impl Comments {
         self.foot.retain(|comment| !comment.in_brackets);
         self.blanks_behind_value = blanks_behind_value;
         self.blanks_behind_inline = blanks_behind_inline;
+    }
+
+    /// Record the blank lines above the node. See
+    /// [`blank_before`](Self::blank_before).
+    pub fn set_blank_before(&mut self, blank_lines: BlankRun) {
+        self.blank_before = blank_lines.count;
+        self.whitespace_before = blank_lines.whitespace;
+    }
+
+    /// Take the blank lines above the node, leaving none.
+    pub fn take_blank_before(&mut self) -> BlankRun {
+        BlankRun {
+            count: std::mem::take(&mut self.blank_before),
+            whitespace: std::mem::take(&mut self.whitespace_before),
+        }
     }
 
     /// A read view of these comments, the shape a node's own read as (see
@@ -2196,6 +2331,7 @@ impl Comments {
             modified: self.modified,
             blanks_behind_value: &self.blanks_behind_value,
             blanks_behind_inline: &self.blanks_behind_inline,
+            whitespace_before: &self.whitespace_before,
             storage: std::ptr::from_ref(self).cast(),
         }
     }
@@ -2246,6 +2382,9 @@ pub struct CommentsView<'a> {
     /// The blanks [`inline`](Self::inline) ends in. See
     /// [`Comments::blanks_behind_inline`].
     pub blanks_behind_inline: &'a str,
+    /// The spaces and tabs on the blank lines before the node. See
+    /// [`Comments::whitespace_before`].
+    pub whitespace_before: &'a str,
     /// Where the comment lines are stored: a node's extras, or a directive's
     /// [`Comments`]. Tells the comments of two nodes apart by address, as
     /// long as nothing moves (see [`identity`](Self::identity)).
@@ -2268,8 +2407,18 @@ impl<'a> CommentsView<'a> {
         modified: false,
         blanks_behind_value: "",
         blanks_behind_inline: "",
+        whitespace_before: "",
         storage: std::ptr::null(),
     };
+
+    /// A copy of the blank lines before the node's leading block, for another
+    /// node to take.
+    pub fn blank_run_before(self) -> BlankRun {
+        BlankRun {
+            count: self.blank_before,
+            whitespace: self.whitespace_before.into(),
+        }
+    }
 
     /// The comment behind the value as it is written, from its `#` on.
     pub fn inline_written(self) -> Option<CommentText<'a>> {
@@ -2345,6 +2494,7 @@ impl<'a> CommentsView<'a> {
             modified: self.modified,
             blanks_behind_value: self.blanks_behind_value.into(),
             blanks_behind_inline: self.blanks_behind_inline.into(),
+            whitespace_before: self.whitespace_before.into(),
         }
     }
 }
@@ -3101,6 +3251,7 @@ mod tests {
             modified: false,
             blanks_behind_value: "  ".into(),
             blanks_behind_inline: "\t".into(),
+            whitespace_before: "\n ".into(),
         };
         let mut replacement = Comments {
             raw: Some("new".to_owned()),
@@ -3111,6 +3262,7 @@ mod tests {
 
         // The surroundings of the slot carry over.
         assert_eq!(replacement.blank_before, 2);
+        assert_eq!(&*replacement.whitespace_before, "\n ");
         assert_eq!(replacement.head[0].text.as_ref(), "section");
         assert_eq!(replacement.inline.as_deref(), Some("note"));
         assert_eq!(replacement.inline_spaces, 4);

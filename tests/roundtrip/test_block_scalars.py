@@ -322,3 +322,63 @@ def test_keep_chomped_scalar_gains_no_blank_line(src: str):
     expected = yamlrocks.loads(src)
     expected[2] = "edited"
     assert yamlrocks.loads(reemit.emit_from_tree(doc)) == expected
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r\n"])
+@pytest.mark.parametrize("text", ["x\n", "x\n\n", "x\n\n\n"])
+@pytest.mark.parametrize(
+    ("src", "edit", "expected"),
+    [
+        pytest.param(
+            "a: 1\nb: 2\n\n",
+            lambda doc, text: (doc.__delitem__("b"), doc.__setitem__("a", text)),
+            lambda text: {"a": text},
+            id="last-pair-removed",
+        ),
+        pytest.param(
+            "a: 1\nb: 2\nc: 3\n\n\n",
+            lambda doc, text: (
+                doc.__setitem__("a", text),
+                doc.__delitem__("b"),
+                doc.__delitem__("c"),
+            ),
+            lambda text: {"a": text},
+            id="pairs-below-removed",
+        ),
+        pytest.param(
+            "- 1\n- 2\n\n",
+            lambda doc, text: (doc.__delitem__(1), doc.__setitem__(0, text)),
+            lambda text: [text],
+            id="last-item-removed",
+        ),
+        pytest.param(
+            "k:\n  a: 1\nb: 2\n\n",
+            lambda doc, text: (doc["k"].__setitem__("a", text), doc.__delitem__("b")),
+            lambda text: {"k": {"a": text}},
+            id="pair-below-its-parent-removed",
+        ),
+        pytest.param(
+            "a: 1\nb: 2\n\n",
+            lambda doc, text: (
+                doc.__setitem__("a", {"q": [1, text]}),
+                doc.__delitem__("b"),
+            ),
+            lambda text: {"a": {"q": [1, text]}},
+            id="inside-a-new-collection",
+        ),
+    ],
+)
+def test_a_new_block_scalar_takes_no_blank_lines_of_a_removed_entry(
+    src: str, edit, expected, text: str, line_break: str
+):
+    """A value set to a block scalar keeps its text when the entries below it go.
+
+    The blank lines that stood below the removed entries are right below the
+    new text then, and would read as line breaks of its own.
+    """
+    doc = yamlrocks.loads(src.replace("\n", line_break), option=RT)
+
+    edit(doc, text)
+
+    assert yamlrocks.loads(doc.to_yaml()) == expected(text)
+    assert yamlrocks.loads(reemit.emit_from_tree(doc)) == expected(text)

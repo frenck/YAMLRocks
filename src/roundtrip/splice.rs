@@ -3567,12 +3567,19 @@ fn last_block_scalar_text(node: &YamlNode) -> Option<&str> {
     }
 }
 
-/// Whether `node` ends in an entry an edit added, at any depth, whose text
-/// ends in a block scalar. A copy of a `|+` text is written as its source
-/// was, and its last line breaks would take in the blank lines below it.
+/// Whether `node` ends in an entry an edit added or a value an edit put in
+/// the place of another, at any depth, whose text ends in a block scalar. A
+/// copy of a `|+` text is written as its source was, and its last line breaks
+/// would take in the blank lines below it.
 fn ends_in_added_block_scalar(node: &YamlNode) -> bool {
     let mut last = node;
     loop {
+        // A value an edit put in the place of another is as new as an entry
+        // an edit added: the source says nothing about how its text ends.
+        if matches!(last.source_place(), Some(SourcePlace::Replacing(_))) {
+            return reads_on_behind_it(last);
+        }
+
         let (marked, next) = match &last.kind {
             YamlNodeKind::Mapping(pairs) => match pairs.last() {
                 Some(pair) => (pair.0.is_added(), pair_end(pair)),

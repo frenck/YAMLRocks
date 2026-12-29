@@ -103,10 +103,11 @@ pub(crate) fn dict_entries<'py>(
 /// does when the `__iter__` of a subclass raises. So the snapshot is Python's
 /// own `list(set)`: it copies a plain set inside the set's critical section,
 /// where no other thread can change it, and hands back what the iterator of a
-/// subclass raises as the error it is.
-pub(crate) fn set_items<'py>(set: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+/// subclass raises as the error it is. The list is Python's to allocate, so
+/// running out of memory for it is a `MemoryError` as well.
+pub(crate) fn set_items<'py>(set: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyList>> {
     let items = set.py().get_type::<PyList>().call1((set,))?;
-    Ok(items.cast::<PyList>()?.iter().collect())
+    Ok(items.cast_into::<PyList>()?)
 }
 
 /// Borrow a Python `str` as UTF-8, rejecting unpaired surrogates rather than
@@ -241,8 +242,8 @@ fn python_to_value_inner<'a, 'py>(
         return Ok(Value::Mapping(dict_to_pairs(py, obj, arena, ctx)?));
     }
     if let Ok(set) = obj.cast::<PySet>() {
-        let snapshot = set_items(set.as_any())?.into_iter().map(Ok);
-        let items = seq_to_values(py, snapshot, arena, ctx)?;
+        let snapshot = set_items(set.as_any())?;
+        let items = seq_to_values(py, snapshot.iter().map(Ok), arena, ctx)?;
         return Ok(Value::Sequence(items));
     }
     if let Ok(set) = obj.cast::<PyFrozenSet>() {

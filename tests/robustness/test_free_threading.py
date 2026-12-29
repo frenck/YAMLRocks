@@ -85,7 +85,7 @@ _PRELUDE = """
         # or the scenario never raced at all.
         assert overlapped or not FREE_THREADED
 
-    def read_set_while_resized(shared, read):
+    def read_set_while_resized(shared, read, check):
         stop = threading.Event()
         resizes = [0] * THREADS
         writer_errors = []
@@ -108,8 +108,9 @@ _PRELUDE = """
         try:
             for _ in range(ROUNDS):
                 before = sum(resizes)
-                read()
+                result = read()
                 overlapped = overlapped or sum(resizes) > before
+                check(result)
         finally:
             stop.set()
             for writer in writers:
@@ -201,18 +202,40 @@ def test_dumps_with_represent_of_a_dict_another_thread_resizes_succeeds():
 
 
 def test_dumps_of_a_set_another_thread_resizes_succeeds():
-    """dumps and to_json of a set that other threads add to and remove from always succeed."""
+    """dumps of a set that other threads add to and remove from always succeeds."""
     _run_scenario(
         """
         shared = {(0, n) for n in range(200)}
 
         def read():
-            # Every item is a pair, whatever moment the set is read at.
-            for written in yamlrocks.loads(yamlrocks.dumps(shared)):
-                assert len(written) == 2, written
-            yamlrocks.to_json({"items": shared})
+            return yamlrocks.dumps(shared)
 
-        read_set_while_resized(shared, read)
+        def check(result):
+            # Every item is a pair, whatever moment the set was read at.
+            for written in yamlrocks.loads(result):
+                assert len(written) == 2, written
+
+        read_set_while_resized(shared, read, check)
+        """
+    )
+
+
+def test_to_json_of_a_set_another_thread_resizes_succeeds():
+    """to_json of a set that other threads add to and remove from always succeeds."""
+    _run_scenario(
+        """
+        import json
+
+        shared = {(0, n) for n in range(200)}
+
+        def read():
+            return yamlrocks.to_json({"items": shared})
+
+        def check(result):
+            for written in json.loads(result)["items"]:
+                assert len(written) == 2, written
+
+        read_set_while_resized(shared, read, check)
         """
     )
 
@@ -224,11 +247,13 @@ def test_dumps_with_represent_of_a_set_another_thread_resizes_succeeds():
         shared = {(0, n) for n in range(200)}
 
         def read():
-            written = yamlrocks.dumps({"items": shared}, represent=lambda value: None)
-            for item in yamlrocks.loads(written)["items"]:
-                assert len(item) == 2, item
+            return yamlrocks.dumps({"items": shared}, represent=lambda value: None)
 
-        read_set_while_resized(shared, read)
+        def check(result):
+            for written in yamlrocks.loads(result)["items"]:
+                assert len(written) == 2, written
+
+        read_set_while_resized(shared, read, check)
         """
     )
 

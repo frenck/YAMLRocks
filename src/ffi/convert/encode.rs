@@ -95,6 +95,16 @@ pub(crate) fn dict_entries<'py>(
     with_dict_locked(dict, || dict.iter().collect())
 }
 
+/// The items of `set`, snapshotted while no other thread can change it.
+///
+/// A set is walked through its Python iterator, which raises when the set
+/// changes size under it, and PyO3's own set iterator panics on that. As with
+/// a dict (see [`with_dict_locked`]), a snapshot rules out Python code doing
+/// it mid-walk, and the set's critical section rules out another thread.
+pub(crate) fn set_items<'py>(set: &Bound<'py, PySet>) -> Vec<Bound<'py, PyAny>> {
+    pyo3::sync::critical_section::with_critical_section(set, || set.iter().collect())
+}
+
 /// Borrow a Python `str` as UTF-8, rejecting unpaired surrogates rather than
 /// silently replacing them with U+FFFD. PyO3's `Display` (`to_string`) is lossy;
 /// `to_str` is strict. This keeps any data loss visible, matching the strict
@@ -227,7 +237,8 @@ fn python_to_value_inner<'a, 'py>(
         return Ok(Value::Mapping(dict_to_pairs(py, obj, arena, ctx)?));
     }
     if let Ok(set) = obj.cast::<PySet>() {
-        let items = seq_to_values(py, set.try_iter()?, arena, ctx)?;
+        let snapshot = set_items(set).into_iter().map(Ok);
+        let items = seq_to_values(py, snapshot, arena, ctx)?;
         return Ok(Value::Sequence(items));
     }
     if let Ok(set) = obj.cast::<PyFrozenSet>() {

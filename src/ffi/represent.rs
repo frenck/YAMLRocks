@@ -31,7 +31,7 @@ use pyo3::types::{
 use crate::decode::Value;
 use crate::ffi::convert::{
     bad_serializer_result, dict_entries, is_enum, nested_tag_error, numpy_child, python_to_value,
-    validate_tag, EncodeCtx, ObjectArena,
+    set_items, validate_tag, EncodeCtx, ObjectArena,
 };
 use crate::ffi::options::DumpOptions;
 use crate::ffi::YAMLRocksTag;
@@ -670,7 +670,7 @@ impl<'py> Lower<'py, '_, '_> {
             return self.sequence_node(tuple.iter().collect(), depth, None, None, in_flow, in_key);
         }
         if let Ok(set) = obj.cast::<PySet>() {
-            return self.sequence_node(set.iter().collect(), depth, None, None, in_flow, in_key);
+            return self.sequence_node(set_items(set), depth, None, None, in_flow, in_key);
         }
         if let Ok(set) = obj.cast::<PyFrozenSet>() {
             return self.sequence_node(set.iter().collect(), depth, None, None, in_flow, in_key);

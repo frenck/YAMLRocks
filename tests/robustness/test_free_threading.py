@@ -21,6 +21,7 @@ import textwrap
 # for the dict scenarios: one thread makes the call under test (`read`) while the
 # others keep resizing the dict, until the reader is done. `check` looks at what
 # each call returned, outside the window in which a resize counts as overlap.
+# `read_set_while_resized` is the same for a set.
 _PRELUDE = """
     import sys
     import threading
@@ -82,6 +83,39 @@ _PRELUDE = """
 
         # Without the GIL the writers must have got in while a read was running,
         # or the scenario never raced at all.
+        assert overlapped or not FREE_THREADED
+
+    def read_set_while_resized(shared, read):
+        stop = threading.Event()
+        resizes = [0] * THREADS
+        writer_errors = []
+        overlapped = False
+
+        def resize(number):
+            round_number = 0
+            try:
+                while not stop.is_set():
+                    shared.add((number, round_number % 50))
+                    shared.discard((number, (round_number - 7) % 50))
+                    round_number += 1
+                    resizes[number] = round_number
+            except BaseException as error:
+                writer_errors.append(f"{type(error).__name__}: {error}")
+
+        writers = [threading.Thread(target=resize, args=(n,)) for n in range(1, THREADS)]
+        for writer in writers:
+            writer.start()
+        try:
+            for _ in range(ROUNDS):
+                before = sum(resizes)
+                read()
+                overlapped = overlapped or sum(resizes) > before
+        finally:
+            stop.set()
+            for writer in writers:
+                writer.join()
+
+        assert not writer_errors, writer_errors[:3]
         assert overlapped or not FREE_THREADED
 
     def run(work, allowed=()):
@@ -162,6 +196,39 @@ def test_dumps_with_represent_of_a_dict_another_thread_resizes_succeeds():
             return yamlrocks.dumps(shared, represent=represent)
 
         read_while_resized(shared, read, value=Point)
+        """
+    )
+
+
+def test_dumps_of_a_set_another_thread_resizes_succeeds():
+    """dumps and to_json of a set that other threads add to and remove from always succeed."""
+    _run_scenario(
+        """
+        shared = {(0, n) for n in range(200)}
+
+        def read():
+            # Every item is a pair, whatever moment the set is read at.
+            for written in yamlrocks.loads(yamlrocks.dumps(shared)):
+                assert len(written) == 2, written
+            yamlrocks.to_json({"items": shared})
+
+        read_set_while_resized(shared, read)
+        """
+    )
+
+
+def test_dumps_with_represent_of_a_set_another_thread_resizes_succeeds():
+    """dumps with a represent function walks a set other threads resize."""
+    _run_scenario(
+        """
+        shared = {(0, n) for n in range(200)}
+
+        def read():
+            written = yamlrocks.dumps({"items": shared}, represent=lambda value: None)
+            for item in yamlrocks.loads(written)["items"]:
+                assert len(item) == 2, item
+
+        read_set_while_resized(shared, read)
         """
     )
 

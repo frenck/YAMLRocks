@@ -27,9 +27,10 @@ use super::anchors::{
     AnchorMap, Binding, EntrySteps, ReboundAlias,
 };
 use super::ast::{
-    blank_above_foot, Comments, CommentsView, DirectoryForm, DocumentLayout, EmptyDocument,
-    EmptyDocuments, FootComment, HeadComment, IncludeSource, Included, IncludedDirectory, ItemId,
-    MemberDocument, NodeStyle, NodeTag, RemovedEntry, SourcePlace, YamlNode, YamlNodeKind,
+    blank_above_foot, BlankRun, Comments, CommentsView, DirectoryForm, DocumentLayout,
+    EmptyDocument, EmptyDocuments, FootComment, HeadComment, IncludeSource, Included,
+    IncludedDirectory, ItemId, MemberDocument, NodeStyle, NodeTag, RemovedEntry, SourcePlace,
+    YamlNode, YamlNodeKind,
 };
 use super::emit;
 use super::emit::{
@@ -2345,25 +2346,23 @@ impl YAMLRocksNode {
             HeadScope::AboveDash => current.head_above_introducer().last(),
             HeadScope::BelowDash => current.head_below_introducer().last(),
         }
-        .map_or(0, |comment| comment.blank_after);
-        let last = lines.len().saturating_sub(1);
-        let written = lines
+        .map(HeadComment::blank_run_after)
+        .unwrap_or_default();
+        let mut written: Vec<HeadComment> = lines
             .into_iter()
-            .enumerate()
-            .map(|(position, text)| HeadComment {
-                text: text.into_boxed_str(),
-                unspaced: false,
+            .map(|text| HeadComment {
                 below_introducer,
-                behind_header: false,
-                header_spaces: 0,
-                blank_after: if position == last { blank_below } else { 0 },
-                line_end_blanks: Box::default(),
-            });
+                ..HeadComment::above(text)
+            })
+            .collect();
+        if let Some(last) = written.last_mut() {
+            last.set_blank_after(blank_below);
+        }
         // Source order: everything above the dash, then everything below it.
         let head: Vec<HeadComment> = if scope == HeadScope::BelowDash {
             kept.into_iter().chain(written).collect()
         } else {
-            written.chain(kept).collect()
+            written.into_iter().chain(kept).collect()
         };
 
         let loaded = node.to_comments();
@@ -2449,7 +2448,7 @@ impl YAMLRocksNode {
         let blank_above = blank_above_foot(written);
         let mut foot = foot_comments(foot, in_brackets);
         if let Some(first) = foot.first_mut().filter(|_| !in_brackets) {
-            first.blank_before = blank_above;
+            first.set_blank_before(blank_above);
         }
 
         let loaded = node.to_comments();
@@ -3266,6 +3265,7 @@ pub(crate) fn foot_comments(
             unspaced: false,
             in_brackets,
             blank_before: 0,
+            whitespace_before: Box::default(),
             line_end_blanks: Box::default(),
         })
         .collect()
@@ -5713,10 +5713,8 @@ fn insert_items(
         // sequence, as the item that moves up does when the first is deleted.
         if position == 0 {
             if let Some(first) = items.first_mut() {
-                let blank_lines = change_place_comments(first, |comments| {
-                    std::mem::take(&mut comments.blank_before)
-                });
-                node.blank_before = blank_lines;
+                let blank_lines = change_place_comments(first, Comments::take_blank_before);
+                node.set_blank_before(blank_lines);
             }
         }
         items.insert(position, added_item(node));
@@ -5872,7 +5870,7 @@ fn insert_pair(
     // as the pair that moves up does when the first is deleted.
     if position == 0 {
         if let Some((first, _)) = pairs.first_mut() {
-            new_key.blank_before = std::mem::take(&mut first.blank_before);
+            new_key.set_blank_before(first.take_blank_before());
         }
     }
     pairs.insert(position, (new_key, new_val));
@@ -6068,21 +6066,21 @@ fn first_entry(kind: &mut YamlNodeKind) -> Option<&mut YamlNode> {
     }
 }
 
-/// The number of blank lines above the first entry of the collection `node`,
-/// or `None` for a node without entries.
-fn blank_above_first_entry(node: &mut YamlNode) -> Option<u32> {
-    first_entry(&mut node.kind).map(|entry| emit::written_comments(entry).blank_before)
+/// The blank lines above the first entry of the collection `node`, or `None`
+/// for a node without entries.
+fn blank_above_first_entry(node: &mut YamlNode) -> Option<BlankRun> {
+    first_entry(&mut node.kind).map(|entry| emit::written_comments(entry).blank_run_before())
 }
 
-/// Set the number of blank lines above the first entry of the collection
-/// `node`. Any other node has no such place, so nothing changes.
-pub(super) fn set_blank_above_first_entry(node: &mut YamlNode, blank_lines: u32) {
+/// Set the blank lines above the first entry of the collection `node`. Any
+/// other node has no such place, so nothing changes.
+pub(super) fn set_blank_above_first_entry(node: &mut YamlNode, blank_lines: BlankRun) {
     let Some(entry) = first_entry(&mut node.kind) else {
         return;
     };
 
-    if emit::written_comments(entry).blank_before != blank_lines {
-        change_place_comments(entry, |comments| comments.blank_before = blank_lines);
+    if emit::written_comments(entry).blank_run_before() != blank_lines {
+        change_place_comments(entry, |comments| comments.set_blank_before(blank_lines));
     }
 }
 
@@ -6096,12 +6094,12 @@ fn has_properties_below_introducer(node: &YamlNode) -> bool {
 /// for its first entry while it is a block collection (see
 /// [`HeadComment::blank_after`]). Nothing changes without a comment or blank
 /// lines.
-fn set_blank_below_head(node: &mut YamlNode, blank_lines: u32) {
-    if blank_lines == 0 {
+fn set_blank_below_head(node: &mut YamlNode, blank_lines: BlankRun) {
+    if blank_lines.count == 0 {
         return;
     }
     if let Some(last) = node.head_comments_mut().last_mut() {
-        last.blank_after = blank_lines;
+        last.set_blank_after(blank_lines);
     }
 }
 
@@ -6584,7 +6582,7 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     };
     let properties_below = target.properties_below_introducer()
         && (has_properties || !new_val.is_filled_block_collection());
-    let blank_below = target.blank_below_introducer();
+    let blank_below = target.blank_run_below_introducer();
     let blanks_behind_introducer = target.blanks_behind_introducer().into();
     let blanks_behind_properties = target.blanks_behind_properties().into();
 
@@ -6612,7 +6610,7 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     // of a block collection stay as well. The entries of an include
     // directive's value are in another file, with their blank lines.
     if target.source().is_none() && target.is_filled_block_collection() {
-        let blank_lines = blank_above_first_entry(target).unwrap_or(0);
+        let blank_lines = blank_above_first_entry(target).unwrap_or_default();
         if new_val.is_filled_block_collection() {
             set_blank_above_first_entry(&mut new_val, blank_lines);
         } else if !(properties_below && has_properties) {
@@ -7062,7 +7060,7 @@ fn remove_entries(
     // line the author never wrote there.
     if removes_first {
         if let Some(blank_lines) = leading_blank_lines {
-            set_blank_above_first_entry(node, blank_lines);
+            set_blank_above_first_entry(node, blank_lines.clone());
 
             // Without an entry left, they stay below the comment lines that
             // stood above the first one.

@@ -1396,7 +1396,9 @@ Round-trip mode keeps the parts of a document that carry human intent:
   document. A file ends the way it was loaded: without a line break, or with
   the blank lines it has at its end. Below block scalar text (`|` or `>`) the
   end is left as written, since a line there can be part of the value.
-- Blank lines and indentation
+- Blank lines and indentation. A blank line keeps the spaces and tabs it holds,
+  unless an edit puts a block scalar (`|` or `>`) right above it: it is written
+  empty there, so it never becomes part of that text.
 - Spaces and tabs at the end of a line. They stay behind a value that is
   replaced, and go with a value or comment that is removed.
 - The space behind the `#` of a comment, or the lack of it: `#note`, `###` and

@@ -18,8 +18,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::ast::{
-    blank_above_foot, pair_end, same_foot_lines, same_head_lines, Comments, CommentsView, FlowGap,
-    FootComment, HeadComment, NodeStyle, NodeTag, RemovedEntry, ReplacedText, SourcePlace,
+    blank_above_foot, pair_end, same_foot_lines, same_head_lines, BlankRun, Comments, CommentsView,
+    FlowGap, FootComment, HeadComment, NodeStyle, NodeTag, RemovedEntry, ReplacedText, SourcePlace,
     YamlNode, YamlNodeKind,
 };
 use super::document::set_blank_above_first_entry;
@@ -1917,7 +1917,7 @@ impl Splicer<'_> {
             .collect();
         // Without the comments, the blank lines above them go as well, but for
         // those the source of a block scalar ends in.
-        let blank_lines_go = comments.is_empty() && blank_above_foot(&loaded.foot) > 0;
+        let blank_lines_go = comments.is_empty() && blank_above_foot(&loaded.foot).count > 0;
 
         // Those stay here, above the blank lines of whatever follows, where
         // the rebuild writes only the latter. So that writes this one.
@@ -4111,9 +4111,9 @@ fn first_line_before(source: &str, offset: usize) -> &str {
 /// Take the blanks and blank lines between the key or dash of `entry` and its
 /// value off it: they stay in the source, so its text goes without them.
 fn drop_blanks_above_value(entry: &mut YamlNode) {
-    entry.set_blank_below_introducer(0);
+    entry.set_blank_below_introducer(BlankRun::default());
     entry.set_blanks_behind_introducer(Box::default());
-    set_blank_above_first_entry(entry, 0);
+    set_blank_above_first_entry(entry, BlankRun::default());
 }
 
 /// How long the run of blank lines at `offset` is, through the line break of

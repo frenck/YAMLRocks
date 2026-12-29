@@ -19,7 +19,7 @@ use std::sync::Arc;
 use crate::key_text::Reading;
 use crate::limits::MAX_ALIAS_NODES;
 use crate::roundtrip::ast::{
-    DocumentLayout, IncludeSource, IncludedDirectory, YamlNode, YamlNodeKind,
+    BlankRun, DocumentLayout, IncludeSource, IncludedDirectory, YamlNode, YamlNodeKind,
 };
 use crate::roundtrip::key::KeyStep;
 use crate::scanner::Span;
@@ -441,7 +441,7 @@ fn detached_clone_budgeted_inner(
                     // A collection copied in as a key starts at its `?`. The
                     // blank lines above its first entry stood below a key or
                     // a dash.
-                    set_blank_above_first_entry(&mut key, 0);
+                    set_blank_above_first_entry(&mut key, BlankRun::default());
                     Some((key, detached_clone_budgeted(v, refs, nodes_left)?))
                 })
                 .collect::<Option<_>>()?,
@@ -459,7 +459,7 @@ fn detached_clone_budgeted_inner(
     out.set_comments(node.to_comments());
     out.set_starts_below_introducer(node.starts_below_introducer());
     out.set_properties_below_introducer(node.properties_below_introducer());
-    out.set_blank_below_introducer(node.blank_below_introducer());
+    out.set_blank_below_introducer(node.blank_run_below_introducer());
     out.set_blanks_behind_introducer(node.blanks_behind_introducer().into());
     out.set_blanks_behind_properties(node.blanks_behind_properties().into());
     out.take_flow_place_of(node);

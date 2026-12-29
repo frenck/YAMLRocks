@@ -31,6 +31,7 @@ from typing import Any
 
 import pytest
 
+import reemit
 import yamlrocks
 
 pytestmark = pytest.mark.skipif(
@@ -276,6 +277,11 @@ def flow_entries_between_blanks(count: int) -> bytes:
     return b"{" + b" " * (count * 20) + b"? : a , " * count + b"}\n"
 
 
+def whitespace_only_lines(count: int) -> bytes:
+    """Lines of only spaces: a run of them, then as many with an item in between."""
+    return b"first: 1\n" + b"  \n" * count + b"list:\n" + b"- item\n \n" * count
+
+
 def anchors_and_aliases(count: int) -> bytes:
     """Many anchors, each referenced by an alias right after it."""
     return b"".join(
@@ -418,6 +424,11 @@ def round_trip_mapping(count: int) -> object:
     return round_trip_load(
         b"".join(b"k%d: %d\n" % (index, index) for index in range(count))
     )
+
+
+def whitespace_only_document(count: int) -> object:
+    """A round-trip document full of blank lines that hold a space."""
+    return round_trip_load(whitespace_only_lines(count))
 
 
 def anchored_mapping(count: int) -> object:
@@ -648,6 +659,18 @@ LINEAR_CASES = [
         round_trip_load,
         2500,
         id="round-trip-flow-entries-between-blanks",
+    ),
+    pytest.param(
+        whitespace_only_lines,
+        round_trip_load,
+        5000,
+        id="round-trip-whitespace-only-lines",
+    ),
+    pytest.param(
+        whitespace_only_document,
+        reemit.emit_from_tree,
+        10000,
+        id="round-trip-rebuild-whitespace-only-lines",
     ),
     pytest.param(anchors_and_aliases, round_trip_load, 1000, id="round-trip-anchors"),
     pytest.param(deep_flow_nesting, round_trip_load, 120, id="round-trip-deep-flow"),

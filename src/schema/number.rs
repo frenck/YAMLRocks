@@ -62,6 +62,11 @@ impl Number {
     /// A float that is not a NaN. A whole one past the `i128` range is the
     /// integer it holds, so it compares exactly with another such integer.
     fn of_float(float: f64) -> Self {
+        // An `i128` reaches one further below zero than above it.
+        if float == -I128_RANGE {
+            return Self::Int(i128::MIN);
+        }
+
         let past_i128 = float.abs() >= I128_RANGE;
         if past_i128 && float.is_finite() {
             let identity = bigint::float_identity(float);
@@ -74,8 +79,8 @@ impl Number {
     }
 }
 
-/// 2^127, the first magnitude an `i128` cannot hold. Every float from there on
-/// is a whole number.
+/// 2^127, the first positive number an `i128` cannot hold. Every float from
+/// there on is a whole number.
 const I128_RANGE: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
 
 /// How `value` orders against `bound`, exactly. `None` when one of them is
@@ -205,6 +210,22 @@ mod tests {
             ordered(&int("0x10000000000000000000000000000000000000000"), &huge),
             Some(Ordering::Less)
         );
+    }
+
+    #[test]
+    fn the_edges_of_the_i128_range_compare_exactly() {
+        let lowest = int("-170141183460469231731687303715884105728");
+        let below = int("-170141183460469231731687303715884105729");
+        let lowest_float = Value::Float(-I128_RANGE);
+        assert_eq!(ordered(&lowest, &lowest_float), Some(Ordering::Equal));
+        assert_eq!(ordered(&below, &lowest_float), Some(Ordering::Less));
+        assert_eq!(ordered(&int("0"), &lowest_float), Some(Ordering::Greater));
+
+        let highest = int("170141183460469231731687303715884105727");
+        let above = int("170141183460469231731687303715884105728");
+        let above_float = Value::Float(I128_RANGE);
+        assert_eq!(ordered(&highest, &above_float), Some(Ordering::Less));
+        assert_eq!(ordered(&above, &above_float), Some(Ordering::Equal));
     }
 
     #[test]

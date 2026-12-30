@@ -607,6 +607,8 @@ TWO_TO_200 = 2**200
         (-TWO_TO_200 - 1, {"minimum": -TWO_TO_200}),
         (TWO_TO_200, {"maximum": TWO_TO_64}),
         (TWO_TO_200, {"exclusiveMaximum": float(TWO_TO_200)}),
+        (-(2**127) - 1, {"minimum": float(-(2**127))}),
+        (2**127, {"exclusiveMaximum": float(2**127)}),
     ],
 )
 def test_a_bound_compares_a_large_integer_exactly(value, schema):
@@ -626,6 +628,8 @@ def test_a_bound_compares_a_large_integer_exactly(value, schema):
         (TWO_TO_200 + 1, {"exclusiveMinimum": float(TWO_TO_200)}),
         (-TWO_TO_200, {"maximum": 0, "minimum": -math.inf}),
         (5, {"maximum": 5.5, "exclusiveMinimum": 4.5}),
+        (-(2**127), {"maximum": float(-(2**127)), "minimum": float(-(2**127))}),
+        (2**127, {"maximum": float(2**127), "minimum": float(2**127)}),
     ],
 )
 def test_a_large_integer_within_its_bounds_passes(value, schema):

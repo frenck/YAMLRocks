@@ -21,6 +21,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use smallvec::SmallVec;
 
+mod block;
 mod copy;
 
 use copy::Slot;
@@ -3000,7 +3001,7 @@ impl YAMLRocksNode {
         Ok(())
     }
 
-    /// Write this scalar in another style: `"plain"`, `"single"`,
+    /// Write this node in another style. For a scalar: `"plain"`, `"single"`,
     /// `"double"`, `"literal"`, `"folded"`, or `"auto"` (the style the value
     /// gets as a new value, whatever style is there now: `"literal"` for a
     /// text over more lines where a block scalar can stand, else plain where
@@ -3014,9 +3015,24 @@ impl YAMLRocksNode {
     /// collection) is refused with a `ValueError`. So is an unknown style
     /// name. A collection, or an alias, has no scalar style: setting one is
     /// a `TypeError`.
+    ///
+    /// A mapping or a sequence takes `"block"`, which writes it and every flow
+    /// collection inside it over lines of their own. An empty collection, a
+    /// flow collection used as a key, a template placeholder (`{{ name }}`)
+    /// and the content of an include stay as they are. Refused with a
+    /// `ValueError` are `"block"` inside another flow collection, and `"flow"`
+    /// on a block collection.
     #[setter]
     fn set_style(&self, py: Python<'_>, style: String) -> PyResult<()> {
         self.writable()?;
+        if matches!(style.as_str(), "block" | "flow") {
+            let mut doc = write_document(self.root.bind(py))?;
+            let node = resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
+            if is_collection(node) {
+                return set_collection_style(&mut doc, &self.path, &style);
+            }
+        }
+
         // `"null"` is the style an empty value reads as, which only a node
         // can go back to: a value object always has a text.
         let empty = style == "null";
@@ -6625,6 +6641,55 @@ fn rewrite_scalar(node: &mut YamlNode, kind: YamlNodeKind) {
     node.mark_modified();
     node.set_source_place(place.map(Box::new));
     node.restore_if_unedited();
+}
+
+/// Write the collection at `path` of `doc` in `style`, `"block"` or `"flow"`,
+/// for `node.style = ...`. In block style, so are the flow collections inside
+/// it (see [`block`]). Flow style is only for one that has it already.
+fn set_collection_style(
+    doc: &mut YAMLRocksDocument,
+    path: &[PathSeg],
+    style: &str,
+) -> PyResult<()> {
+    let node = resolve_path(&doc.nodes, path).ok_or_else(stale_node)?;
+    refuse_in_key(path, "style")?;
+    if let Some(source) = node.source() {
+        return Err(directive_property_refusal(source, "style"));
+    }
+
+    // A collection assigned inside a flow one is written in flow style as
+    // well, whatever style it holds itself.
+    let around_is_flow = written_context(&doc.nodes, path, false, None).in_flow;
+    if style == "flow" {
+        if around_is_flow || node.style == NodeStyle::Flow {
+            return Ok(());
+        }
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "cannot write a block collection in flow style: only a flow collection can take \
+             the other style",
+        ));
+    }
+
+    if around_is_flow {
+        // One that keeps its brackets in either style has nothing to refuse.
+        if block::keeps_brackets(node) {
+            return Ok(());
+        }
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "cannot write this node in block style: it is inside a flow collection, so set \
+             the style of the outermost one instead",
+        ));
+    }
+
+    // A file a directory include read has its root here as an entry.
+    let is_root = split_document(&doc.nodes, path).is_some_and(|split| {
+        split.inner.is_empty()
+            || entry_at(&split.document[0], split.inner)
+                .is_some_and(|(container, position)| is_member_document(container, position))
+    });
+    let node = resolve_path_mut(&mut doc.nodes, path).ok_or_else(stale_node)?;
+    block::set_block_style(node, is_root);
+    Ok(())
 }
 
 /// Fail when `path` leads to a mapping key, or into one: a key with another

@@ -1168,6 +1168,15 @@ impl YamlNode {
         }
     }
 
+    /// Forget the blanks inside the brackets of this collection, which is no
+    /// longer written with any, and those around it in a flow collection.
+    pub fn forget_flow_layout(&mut self) {
+        self.behind_indicator = BehindIndicator::default();
+        if let Some(extras) = self.extras_for(false) {
+            extras.flow_blanks = None;
+        }
+    }
+
     /// Set the verbatim source of this scalar, which the emitter replays while
     /// the node is unmodified (see [`Comments::raw`]).
     pub fn set_raw(&mut self, raw: Option<String>) {

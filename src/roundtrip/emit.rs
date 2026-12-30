@@ -1945,7 +1945,9 @@ impl RoundTripEmitter {
                     }
                 } else if let Some(offset) = self.loaded_indentation(val) {
                     indent + offset
-                } else if (val.span.column as usize) <= indent {
+                } else if val.serial() != 0 || (val.span.column as usize) <= indent {
+                    // So does one an edit added to a document without lists.
+                    // Its own column, if it has one, is that of a bracket.
                     indent
                 } else {
                     child
@@ -2397,7 +2399,8 @@ impl RoundTripEmitter {
                         if block {
                             self.replay_block_scalar(node, raw);
                         } else {
-                            self.buf.extend_from_slice(raw.as_bytes());
+                            let floor = self.continuation_floor;
+                            push_continuation_lines_at(&mut self.buf, raw, floor);
                         }
                         if block && block_header_keeps(raw) {
                             self.keep_chomped_end = Some(self.buf.len());
@@ -2483,21 +2486,20 @@ impl RoundTripEmitter {
     }
 
     /// Whether a scalar's verbatim source can be replayed at the current output
-    /// position. A multi-line plain or quoted scalar keeps its continuation
-    /// lines at their source columns, so it fits only where each of them still
-    /// continues the scalar, and never as a key: an implicit key must stay on
-    /// one line, and an explicit one is rebuilt from its value rather than
-    /// threading the key's position through here. The checks the plain arms of
+    /// position. A multi-line plain or quoted scalar fits anywhere, with its
+    /// continuation lines moved in where they have to be (see
+    /// [`push_continuation_lines_at`]), but never as a key: an implicit key
+    /// must stay on one line, and an explicit one is rebuilt from its value
+    /// rather than threading the key's position through here. The checks the plain arms of
     /// [`emit_scalar`](Self::emit_scalar) make before writing a value verbatim
     /// apply to its source just the same: a leading BOM, flow-unsafe text
     /// inside a flow collection, and text that does not read back as plain
     /// where it is written ([`plain_reads_back`], with the same column-0 rule;
     /// never before a key's `:` here, since keys are not replayed). Two of its
     /// arms have no counterpart: a line break in the value is what the
-    /// replayed source lines hold, checked by [`continuation_lines_fit`]
-    /// instead, and the dump width only shapes synthetic nodes, which have no
-    /// source to replay. A quoted scalar's quotes protect its content, so only
-    /// its continuation lines are checked.
+    /// replayed source lines hold, and the dump width only shapes synthetic
+    /// nodes, which have no source to replay. A quoted scalar's quotes protect
+    /// its content, so it always fits.
     ///
     /// A block scalar keeps its body lines at their source columns too, and
     /// what they mean depends on the indentation of the node holding it: the
@@ -2551,7 +2553,7 @@ impl RoundTripEmitter {
             {
                 false
             }
-            _ => continuation_lines_fit(raw, self.continuation_floor),
+            _ => true,
         }
     }
 
@@ -5029,22 +5031,37 @@ fn is_loaded_empty_key(key: &YamlNode) -> bool {
     matches!(key.kind, YamlNodeKind::Null) && !key.synthetic
 }
 
-/// Whether the continuation lines of a multi-line plain or quoted scalar's
-/// source (`raw`, every line after its first) still continue it when replayed
-/// with `floor` as the lowest column they may start at. Blank and space-only
-/// lines are empty lines of the scalar, which need no indentation. A line at
-/// column 0 must also not start like a `---`/`...` document marker; the source
-/// could not have held one there, but the check costs nothing and keeps the
-/// replay from ever writing one.
-fn continuation_lines_fit(raw: &str, floor: usize) -> bool {
-    raw.split(['\n', '\r']).skip(1).all(|line| {
-        let indent = line.bytes().take_while(|&byte| byte == b' ').count();
-        if indent == line.len() {
-            return true;
-        }
+/// Write the source of a plain or quoted scalar over several lines (`raw`), with
+/// every line after its first at column `floor` or further in, which is where
+/// they continue the scalar. Lines that already are stay as they are. Others
+/// move by the same number of columns, all of them, so they keep their
+/// distance to each other. The blanks a line starts with are no part of the
+/// value.
+///
+/// Blank lines, with or without tabs on them, need no indentation and stay as
+/// they are. A line at column 0 cannot be a `---` or
+/// `...` document marker, as the source could not have held one there.
+fn push_continuation_lines_at(output: &mut Output, raw: &str, floor: usize) {
+    let is_blank = |line: &str| line.trim_matches([' ', '\t', '\n', '\r']).is_empty();
+    let indentation = |line: &str| line.bytes().take_while(|&byte| byte == b' ').count();
+    let lowest = raw
+        .split(['\n', '\r'])
+        .skip(1)
+        .filter(|line| !is_blank(line))
+        .map(indentation)
+        .min();
+    let missing = lowest.map_or(0, |lowest| floor.saturating_sub(lowest));
+    if missing == 0 {
+        output.push_str(raw);
+        return;
+    }
 
-        indent >= floor && !(indent == 0 && (line.starts_with("---") || line.starts_with("...")))
-    })
+    for (index, line) in raw.split_inclusive(['\n', '\r']).enumerate() {
+        if index > 0 && !is_blank(line) {
+            output.push_spaces(missing);
+        }
+        output.push_str(line);
+    }
 }
 
 /// The column a reader detects a block scalar's indentation at, from its
@@ -5511,22 +5528,28 @@ mod tests {
         }
     }
 
-    /// Where a scalar's source lines would no longer sit past its key, or the
-    /// scalar is a key, the source is not replayed. A value holding a line
-    /// break is then double-quoted, which keeps it on one line; one without
-    /// stays in its own style, folded onto one line.
+    /// Where a scalar's source lines would no longer sit past its key, they
+    /// move in with it.
     #[test]
-    fn multiline_flow_scalars_rebuild_where_their_source_does_not_fit() {
+    fn multiline_flow_scalars_move_in_with_their_key() {
         // The emitter moves the nested mapping two columns in, past the source's
         // continuation lines at column 2.
-        assert_eq!(reemit_moved("a:\n b: x\n\n  y\n"), "a:\n  b: \"x\\ny\"\n");
-        assert_eq!(reemit_moved("a:\n b: 'x\n\n  y'\n"), "a:\n  b: \"x\\ny\"\n");
-        assert_eq!(reemit_moved("a:\n b: 'x\n  y'\n"), "a:\n  b: 'x y'\n");
+        assert_eq!(reemit_moved("a:\n b: x\n\n  y\n"), "a:\n  b: x\n\n   y\n");
         assert_eq!(
-            reemit_moved("a:\n b: \"x\n\n  y\"\n"),
-            "a:\n  b: \"x\\ny\"\n"
+            reemit_moved("a:\n b: 'x\n\n  y'\n"),
+            "a:\n  b: 'x\n\n   y'\n"
         );
+        assert_eq!(
+            reemit_moved("a:\n b: \"x\\\n  y\"\n"),
+            "a:\n  b: \"x\\\n   y\"\n"
+        );
+    }
 
+    /// Where the scalar is a key, or its lines would read otherwise, the
+    /// source is not replayed. A value holding a line break is then
+    /// double-quoted, which keeps it on one line.
+    #[test]
+    fn multiline_flow_scalars_rebuild_where_their_source_does_not_fit() {
         // Keys are rebuilt from their value: an implicit key must stay on one
         // line, so the replay is never tried there.
         assert_eq!(reemit("? x\n\n  y\n: v\n"), "? \"x\\ny\"\n: v\n");
@@ -5928,22 +5951,28 @@ mod tests {
         assert_eq!(detected_block_indent("|+\n\n  \n"), None);
     }
 
-    /// The fit rule itself: every continuation line that holds content must
-    /// start at or past the floor, blank lines are free, and a column-0 line
-    /// never starts like a document marker.
+    /// Every continuation line that holds content starts at or past the
+    /// floor. When one does not, they all move in by what that one misses.
+    /// Blank lines need no indentation.
     #[test]
-    fn continuation_lines_fit_the_floor() {
-        use super::continuation_lines_fit;
+    fn continuation_lines_move_in_to_the_floor() {
+        use super::{push_continuation_lines_at, Output};
 
-        assert!(continuation_lines_fit("x\n\n  y", 1));
-        assert!(continuation_lines_fit("x\n\n  y", 2));
-        assert!(!continuation_lines_fit("x\n\n  y", 3));
-        assert!(continuation_lines_fit("'x\n   \n  y'", 2));
-        assert!(continuation_lines_fit("x\r\n\r\n  y", 2));
-        assert!(!continuation_lines_fit("x\n\t y", 1));
-        assert!(continuation_lines_fit("x\ny", 0));
-        assert!(!continuation_lines_fit("x\n...", 0));
-        assert!(!continuation_lines_fit("'x\n---'", 0));
+        let at = |raw, floor| {
+            let mut output = Output::default();
+            push_continuation_lines_at(&mut output, raw, floor);
+            String::from_utf8(output.into_bytes().unwrap()).unwrap()
+        };
+        assert_eq!(at("x\n\n  y", 1), "x\n\n  y");
+        assert_eq!(at("x\n\n  y", 2), "x\n\n  y");
+        assert_eq!(at("x\n\n  y", 3), "x\n\n   y");
+        assert_eq!(at("'x\n   \n y\n   z'", 3), "'x\n   \n   y\n     z'");
+        assert_eq!(at("x\r\n\r\n  y", 4), "x\r\n\r\n    y");
+        assert_eq!(at("x\n\ty", 2), "x\n  \ty");
+        assert_eq!(at("x\n\t\n  y", 2), "x\n\t\n  y");
+        assert_eq!(at("x\n \t\n y", 2), "x\n \t\n  y");
+        assert_eq!(at("x\ny", 0), "x\ny");
+        assert_eq!(at("x", 4), "x");
     }
 
     /// A node written as its tag or anchor alone, with no content, re-emits

@@ -2533,7 +2533,14 @@ impl RoundTripEmitter {
                         .map(|reread| reread.is_some_and(|reread| reread == value)),
                 ),
             },
-            _ if self.emitting_key => false,
+            // A key without a `?` is on one line, and so is its source when
+            // it is kept for the escapes it writes (`"\u00C4": 1`).
+            _ if self.emitting_key
+                && (raw.contains(['\n', '\r'])
+                    || crate::emit_util::contains_yaml_11_line_break(raw)) =>
+            {
+                false
+            }
             ScalarStyle::Plain if value.starts_with('\u{feff}') => false,
             ScalarStyle::Plain if self.flow_depth > 0 && plain_unsafe_in_flow(value) => false,
             ScalarStyle::Plain if !plain_reads_back(value, false, self.at_line_start()) => false,

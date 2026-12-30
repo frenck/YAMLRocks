@@ -838,3 +838,22 @@ def test_an_edited_copy_of_a_text_is_written_anew():
     assert 'style: "one two"' in written
     assert "comment: >- # because\n" in written
     assert yamlrocks.loads(written) == doc.to_dict()
+
+
+def test_an_alias_inside_a_written_out_definition_is_written_out():
+    """The copy of an alias holds no alias to a part of what it was written out from."""
+    source = b"base: &b {a: &x [1], ref: *x, far: *y}\nto: &t 0\nsrc: *b\n"
+    doc = yamlrocks.loads(b"y: &y 2\n" + source, option=RT)
+    doc["to"] = doc.node["src"]
+    assert b"to: &t {a: [1], ref: [1], far: *y}\n" in doc.to_yaml()
+
+    doc["base"]["a"].append(9)
+    assert doc["to"].to_dict() == {"a": [1], "ref": [1], "far": 2}
+
+
+def test_only_the_written_out_part_drops_its_anchors():
+    """An alias next to a written out definition can still name a part of the original."""
+    origin = b"x: &t [0]\nin: {base: &b {a: &x [1], ref: *x}}\n"
+    doc = yamlrocks.loads(origin + b"src: [*b, *x]\nto: &b 5\n", option=RT)
+    doc["last"] = doc.node["src"]
+    assert doc.to_yaml().endswith(b"last: [{a: [1], ref: [1]}, *x]\n")

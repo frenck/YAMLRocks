@@ -700,9 +700,10 @@ struct Copier<'a, 'd, 'py> {
     /// Where each anchored node of the original's document is written. Only
     /// looked up to write an alias out.
     places: OnceCell<HashMap<usize, DefinitionPlace>>,
-    /// The anchored nodes inside the original, whose anchors the copy does
-    /// not have. Only looked up once it has an alias.
-    dropped: OnceCell<HashSet<*const YamlNode>>,
+    /// The nodes whose anchors the copy does not have: those inside the
+    /// original, and inside each definition being written out. Only looked up
+    /// once it has an alias.
+    dropped: OnceCell<RefCell<HashSet<*const YamlNode>>>,
 }
 
 impl Copier<'_, '_, '_> {
@@ -868,15 +869,21 @@ impl Copier<'_, '_, '_> {
                 shown(name)
             ))
         })?;
-        let dropped = self.dropped.get_or_init(|| {
+        let is_dropped = self
+            .dropped_nodes()
+            .borrow()
+            .contains(&std::ptr::from_ref(definition));
+        let stays = !write_out && !is_dropped && self.landing.names(self.to, name, definition)?;
+        Ok((!stays).then_some(definition))
+    }
+
+    /// See [`dropped`](Self::dropped).
+    fn dropped_nodes(&self) -> &RefCell<HashSet<*const YamlNode>> {
+        self.dropped.get_or_init(|| {
             let mut dropped = HashSet::new();
             collect_edited_nodes(self.original.node, &mut dropped);
-            dropped
-        });
-        let stays = !write_out
-            && !dropped.contains(&std::ptr::from_ref(definition))
-            && self.landing.names(self.to, name, definition)?;
-        Ok((!stays).then_some(definition))
+            RefCell::new(dropped)
+        })
     }
 
     /// A copy of `definition` in the place of `alias`, which is a `role`
@@ -901,7 +908,19 @@ impl Copier<'_, '_, '_> {
                 file_id: definition.span.file_id,
                 is_item: false,
             });
+
+        // The anchors inside the definition are dropped as well, so an alias
+        // in it to one of those is written out too. Any other alias to them
+        // still names what it did.
+        let mut inside = HashSet::new();
+        collect_edited_nodes(definition, &mut inside);
+        inside.retain(|node| self.dropped_nodes().borrow_mut().insert(*node));
         let mut copy = self.copy(definition, place.file_id, role, in_flow)?;
+        let mut dropped = self.dropped_nodes().borrow_mut();
+        for node in &inside {
+            dropped.remove(node);
+        }
+        drop(dropped);
 
         let mut around = alias.to_comments();
         let is_filled = copy.is_filled_block_collection();

@@ -2696,6 +2696,11 @@ pub struct IncludeSource {
     /// included file holds, so the directive's are kept here, apart. `None`
     /// for the usual directive, which has none, so it allocates nothing.
     pub comments: Option<Box<Comments>>,
+    /// Which copy of the directive this is: zero as a file holds it, and a
+    /// number of its own for each copy `detach()` made of it. The position
+    /// of a copy is the one it was copied from, and its node's serial becomes
+    /// that of a sequence item it replaces, so neither tells two copies apart.
+    pub copy_id: u64,
 }
 
 impl IncludeSource {

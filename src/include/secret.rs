@@ -84,6 +84,7 @@ impl IncludeResolver {
                     resolved.set_serial(0);
                     renew_item_identities(&mut resolved);
                     resolved.set_source(Some(Box::new(IncludeSource {
+                        copy_id: 0,
                         tag: directive_tag(node, "!secret"),
                         target: name.into_boxed_str(),
                         target_style: target_style(node),

@@ -638,6 +638,7 @@ impl IncludeResolver {
 
         // Remember the directive so it can be rewritten into its parent file.
         resolved.set_source(Some(Box::new(IncludeSource {
+            copy_id: 0,
             tag: directive_tag(node, "!include"),
             target: filename.into_boxed_str(),
             target_style: target_style(node),
@@ -1924,6 +1925,7 @@ impl DirectoryTarget {
 
         let mut node = YamlNode::new(content, directive.span);
         node.set_source(Some(Box::new(IncludeSource {
+            copy_id: 0,
             tag: directive_tag(directive, self.form.directive()),
             target: self.dirname.into_boxed_str(),
             target_style: self.target_style,

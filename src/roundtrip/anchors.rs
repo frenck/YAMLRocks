@@ -562,17 +562,19 @@ fn detached_directive(
     };
     spend_on_all(node, nodes_left)?;
 
-    let mut directive = directive.clone();
-    directive.tag = tag;
-
-    let mut out = node.clone();
-    out.set_source(Some(Box::new(directive)));
+    let mut out = node.clone().with_fresh_serial();
     // The anchor is the one of the definition.
     out.set_anchor(None);
 
-    // The serial also tells the uses of a secret apart, where the position
-    // is the same (see `SecretUse::place`).
-    Ok(out.with_fresh_serial())
+    let mut directive = directive.clone();
+    directive.tag = tag;
+    // The position is the one of the definition, so the copy is told from
+    // the other uses of a secret by a number no other node has (see
+    // `SecretUse::place`). The serial the node has now is one.
+    directive.copy_id = out.serial();
+    out.set_source(Some(Box::new(directive)));
+
+    Ok(out)
 }
 
 /// `tag` as a document whose `%TAG` directives define `handles` writes it, so

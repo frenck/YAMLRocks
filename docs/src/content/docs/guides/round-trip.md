@@ -1203,7 +1203,13 @@ The copy is written in the file of the alias, and a `!secret` is looked up from
 the folder of the file it is in. When a secret from an included file could read
 as another secret there, `detach()` raises `YAMLRocksIncludeError` and changes
 nothing. The same goes for a secret whose entries an `!include_dir_merge_*`
-merged with others.
+merged with others, and for a directive whose tag the `%TAG` directives of the
+alias's document leave no way to write.
+
+A secret or environment variable that was missing when the document was loaded
+is the exception. Where `on_missing_secret`, `on_missing_env_var` or one of the
+`NOT_FOUND_WARN` options let the load go on, it reads as null, and `detach()`
+writes that null instead of the directive, in the copy and in the definition.
 
 ### Creating anchors and aliases
 

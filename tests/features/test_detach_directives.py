@@ -151,6 +151,25 @@ def test_an_edit_inside_either_use_is_saved(load, tmp_path, definition, edited):
     assert (tmp_path / "main.yaml").read_bytes().decode().count("!secret login") == 2
 
 
+def test_a_second_copy_in_one_item_leaves_a_saved_edit_alone(load, tmp_path):
+    """A copy that takes the place of an edited one is a use of its own."""
+    doc = load("a: &o !secret login\nb: [*o]\n")
+    doc.node["b"][0].detach()
+    doc["b"][0]["pass"] = "changed"
+    doc.save()
+
+    doc.node["b"][0].value = 0
+    doc.node["b"][0].make_alias("o")
+    doc.node["b"][0].detach()
+    doc.save()
+
+    written = SECRETS.replace("pass: hunter2", "pass: changed")
+    assert (tmp_path / "secrets.yaml").read_bytes().decode() == written
+    assert (tmp_path / "main.yaml").read_bytes().decode() == (
+        "a: &o !secret login\nb: [!secret login]\n"
+    )
+
+
 def test_an_edit_inside_a_copy_in_a_new_item_is_saved(load, tmp_path):
     """The copy of an alias an edit added writes its edit like any other."""
     doc = load("a: &o !secret login\nb: [1]\n")

@@ -64,6 +64,7 @@ impl IncludeResolver {
             node.span,
         );
         resolved.set_source(Some(Box::new(IncludeSource {
+            copy_id: 0,
             tag: directive_tag(node, "!env_var"),
             target: text.into_boxed_str(),
             target_style: target_style(node),

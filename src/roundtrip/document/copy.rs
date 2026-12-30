@@ -1390,8 +1390,7 @@ struct ReadFiles<'d> {
     /// The number of files in the longest chain of includes.
     longest_chain: usize,
     /// The number of files that were read and directories that were listed,
-    /// each as often as it was. The directories inside a listed one are not
-    /// among them, as nothing records those.
+    /// each as often as it was.
     expansions: usize,
     /// The address of a node to leave out.
     left_out: Option<usize>,
@@ -1456,7 +1455,7 @@ impl<'d> ReadFiles<'d> {
             Some(Included::File(stream)) => self.add_stream(stream, doc, depth),
             Some(Included::Directory(directory)) => {
                 self.reads_directory = true;
-                self.expansions += 1 + directory.members.len();
+                self.expansions += 1 + directory.members.len() + directory.unrecorded_reads;
                 self.paths.insert(&directory.path);
                 let mut deepest = depth;
                 for member in &directory.members {

@@ -742,11 +742,18 @@ impl IncludeResolver {
         self.check_include_depth(node.span, stack)?;
         let path = self.resolve_path(&dirname, node.span, stack)?;
         let mut files = Vec::new();
+        let mut unrecorded_reads = 0;
 
         if path.is_dir() {
             let every_document = matches!(form, DirectoryForm::List | DirectoryForm::MergeList);
 
-            for (stem, file_path) in self.collect_dir_files(&path, node.span, stack)? {
+            let listed_before = self.listed_directories;
+            let found = self.collect_dir_files(&path, node.span, stack)?;
+            // The directory itself is on record, those below it are not.
+            unrecorded_reads = (self.listed_directories - listed_before).saturating_sub(1);
+
+            for (stem, file_path) in found {
+                let reads_before = self.reads();
                 let IncludedFile {
                     file_id,
                     nodes,
@@ -789,6 +796,7 @@ impl IncludeResolver {
                     file_id,
                     documents,
                     rootless_text,
+                    reads: self.reads() - reads_before,
                 });
             }
         }
@@ -798,8 +806,15 @@ impl IncludeResolver {
             dirname,
             target_style: target_style(node),
             path,
+            unrecorded_reads,
         };
         Ok((target, files))
+    }
+
+    /// How many files and directories this load has read so far, which
+    /// [`MAX_INCLUDE_EXPANSIONS`] bounds.
+    fn reads(&self) -> usize {
+        self.expansions + self.listed_directories
     }
 
     /// Enumerate the YAML files a `!include_dir_*` tag should load from `dir`,
@@ -987,7 +1002,7 @@ impl IncludeResolver {
         node: &YamlNode,
         stack: &[Inclusion],
     ) -> Result<YamlNode, IncludeError> {
-        let (directory, files) = self.read_directory(node, DirectoryForm::MergeNamed, stack)?;
+        let (mut directory, files) = self.read_directory(node, DirectoryForm::MergeNamed, stack)?;
         let mut pairs = Vec::new();
         let mut members = Vec::new();
 
@@ -995,9 +1010,11 @@ impl IncludeResolver {
             // Only a file whose root is a mapping has pairs to merge. Any
             // other file contributes nothing, so nothing is written back to it.
             let Some((mut root, stream)) = file.documents.into_iter().next() else {
+                directory.unrecorded_reads += file.reads;
                 continue;
             };
             let YamlNodeKind::Mapping(file_pairs) = &mut root.kind else {
+                directory.unrecorded_reads += file.reads;
                 continue;
             };
 
@@ -1903,6 +1920,8 @@ struct DirectoryTarget {
     target_style: ScalarStyle,
     /// The directory it resolved to.
     path: PathBuf,
+    /// See [`IncludedDirectory::unrecorded_reads`].
+    unrecorded_reads: usize,
 }
 
 impl DirectoryTarget {
@@ -1921,6 +1940,7 @@ impl DirectoryTarget {
             members,
             change: None,
             added_entries: 0,
+            unrecorded_reads: self.unrecorded_reads,
         };
 
         let mut node = YamlNode::new(content, directive.span);
@@ -1949,6 +1969,9 @@ struct DirectoryFile {
     /// The file's text, when it holds no document root. See
     /// [`IncludedStream::rootless_text`].
     rootless_text: Option<String>,
+    /// How many files and directories reading it took, itself and what the
+    /// directives in it read.
+    reads: usize,
 }
 
 /// Error during include resolution.

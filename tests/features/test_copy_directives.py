@@ -516,3 +516,47 @@ def test_deleted_entries_of_an_included_file_count_against_the_limit(config):
         doc["more"] = [doc.node["inc"]] * 60
 
     assert "more" not in doc
+
+
+@pytest.mark.parametrize(
+    ("directive", "files", "reads"),
+    [
+        # A file that is no mapping is read and then dropped, with what it includes.
+        (
+            "!include_dir_merge_named",
+            {"a.yaml": "1\n", "b.yaml": "!include ../one.yaml\n"},
+            4,
+        ),
+        # Every directory below it is listed too.
+        (
+            "!include_dir_list",
+            {"a.yaml": "1\n", "x/b.yaml": "2\n", "x/y/z/none.txt": ""},
+            6,
+        ),
+    ],
+)
+def test_everything_a_directory_include_reads_is_counted(
+    config, directive, files, reads
+):
+    """Copies of a directory include stop where a load stops, dropped files and all."""
+    options = OPTIONS | yamlrocks.OPT_INCLUDE_DIR_RECURSIVE
+    (config / "one.yaml").write_bytes(b"1\n")
+    for name, text in files.items():
+        path = config / "many" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode())
+    text = f"inc: {directive} many\n".encode()
+    (config / "main.yaml").write_bytes(text)
+
+    doc = load(config, options=options)
+    include = doc.node["inc"]
+    fits = 10_000 // reads - 1
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeError, match="more files than a load allows"
+    ):
+        doc["more"] = [include] * (fits + 1)
+    assert doc.to_yaml() == text
+
+    doc["more"] = [include] * fits
+    doc.save()
+    assert load(config, options=options).to_dict() == doc.to_dict()

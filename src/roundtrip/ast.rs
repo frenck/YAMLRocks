@@ -3060,6 +3060,11 @@ pub struct IncludedDirectory {
     /// but each can be taken out again, so they are counted rather than
     /// recorded in [`change`](Self::change).
     pub added_entries: usize,
+    /// How many files and directories the load read for this directive that
+    /// nothing else here records: the directories below this one, and the
+    /// files a `_merge_named` dropped as they hold no mapping. A copy of the
+    /// directive makes a load read those again.
+    pub unrecorded_reads: usize,
 }
 
 /// Whether the entry at `index` of `collection` is one an edit added: an item

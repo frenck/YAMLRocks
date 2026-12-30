@@ -110,6 +110,8 @@ struct NodeExtras {
     tag: Option<NodeTag>,
     /// See [`YamlNode::tagged_start`].
     tagged_at: Option<Span>,
+    /// See [`YamlNode::properties_as_written`].
+    properties_text: Option<Box<str>>,
     /// Comments on their own line(s) before this node.
     head_comments: Vec<HeadComment>,
     /// Comment on the same line after this node's value.
@@ -582,6 +584,22 @@ impl YamlNode {
     /// which is another file.
     pub fn tagged_start(&self) -> Option<Span> {
         self.extras.as_ref()?.tagged_at
+    }
+
+    /// Record the anchor and tag of this node the way its source writes them,
+    /// with the blanks between them and up to a value on their line. See
+    /// [`properties_as_written`](Self::properties_as_written).
+    pub fn set_properties_text(&mut self, text: Box<str>) {
+        self.extras_mut().properties_text = Some(text);
+    }
+
+    /// The anchor and tag of this node as its source writes them, where that
+    /// is not the way the emitter does: in another order (`&a !t`), further
+    /// apart (`!t  &a`), or further from the value on their line (`!t  value`,
+    /// with those blanks at the end). At most one of each, with the names the
+    /// source had: the emitter writes the ones the node has now in their place.
+    pub fn properties_text(&self) -> Option<&str> {
+        self.extras.as_ref()?.properties_text.as_deref()
     }
 
     /// This node under the tag of `original`, which it is a copy of.

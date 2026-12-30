@@ -3418,7 +3418,16 @@ impl RoundTripEmitter {
 
     // -- Anchors & tags --
 
+    /// Emit a node's tag and anchor in front of its value on their line, with
+    /// the blanks its source has up to that value, or a space.
     fn emit_anchor_tag(&mut self, node: &YamlNode) {
+        if self.emit_properties_as_written(node) {
+            if !self.buf.ends_with(b" ") && !self.buf.ends_with(b"\t") {
+                self.buf.push(b' ');
+            }
+            return;
+        }
+
         if let Some(tag) = node.tag() {
             self.buf.extend_from_slice(tag.as_bytes());
             self.buf.push(b' ');
@@ -3430,18 +3439,64 @@ impl RoundTripEmitter {
         }
     }
 
+    /// Write the tag and anchor of `node` laid out as its source has them (see
+    /// [`YamlNode::properties_text`]): in that order, with those blanks between
+    /// and behind them. Returns whether it did.
+    ///
+    /// The names are the ones the node has now, so a renamed anchor or another
+    /// tag stays in its place. One that was removed goes with the blanks behind
+    /// it. One that was added has no place there: the caller writes both the
+    /// usual way then, as it does for a node without such a text.
+    fn emit_properties_as_written(&mut self, node: &YamlNode) -> bool {
+        let Some(written) = node.properties_text() else {
+            return false;
+        };
+
+        let (tag, anchor) = (node.tag(), node.anchor());
+        let tokens = written.split([' ', '\t']);
+        let names_anchor = tokens.clone().any(|token| token.starts_with('&'));
+        let names_tag = tokens.clone().any(|token| token.starts_with('!'));
+        let has_added = (anchor.is_some() && !names_anchor) || (tag.is_some() && !names_tag);
+        if has_added || (anchor.is_none() && tag.is_none()) {
+            return false;
+        }
+
+        let mut rest = written;
+        while !rest.is_empty() {
+            let token_end = rest.find([' ', '\t']).unwrap_or(rest.len());
+            let (token, behind) = rest.split_at(token_end);
+            let blanks_end = behind
+                .find(|character| character != ' ' && character != '\t')
+                .unwrap_or(behind.len());
+            let (blanks, after) = behind.split_at(blanks_end);
+            rest = after;
+
+            let is_written = match (token.starts_with('&'), anchor, tag) {
+                (true, Some(anchor), _) => {
+                    self.buf.push(b'&');
+                    self.buf.extend_from_slice(anchor.as_bytes());
+                    true
+                }
+                (false, _, Some(tag)) => {
+                    self.buf.extend_from_slice(tag.as_bytes());
+                    true
+                }
+                _ => false,
+            };
+            if is_written {
+                self.buf.extend_from_slice(blanks.as_bytes());
+            }
+        }
+        true
+    }
+
     /// Emit a node's tag/anchor inline before a block body that follows on the
     /// next line, e.g. the `&a` in `base: &a`. Adds a leading space and no
     /// trailing space so a newline can follow cleanly.
     fn emit_anchor_tag_compact(&mut self, node: &YamlNode) {
-        if let Some(tag) = node.tag() {
+        if node.anchor().is_some() || node.tag().is_some() {
             self.buf.push(b' ');
-            self.buf.extend_from_slice(tag.as_bytes());
-        }
-        if let Some(anchor) = node.anchor() {
-            self.buf.push(b' ');
-            self.buf.push(b'&');
-            self.buf.extend_from_slice(anchor.as_bytes());
+            self.emit_properties(node);
         }
     }
 
@@ -3474,8 +3529,16 @@ impl RoundTripEmitter {
         self.buf.push(b'\n');
     }
 
-    /// Emit a node's tag and anchor (`!t &a`) with no space before or after.
+    /// Emit a node's tag and anchor (`!t &a`) with no space before or after,
+    /// in the order and as far apart as its source has them.
     fn emit_properties(&mut self, node: &YamlNode) {
+        if self.emit_properties_as_written(node) {
+            while self.buf.ends_with(b" ") || self.buf.ends_with(b"\t") {
+                self.buf.truncate(self.buf.len() - 1);
+            }
+            return;
+        }
+
         if let Some(tag) = node.tag() {
             self.buf.extend_from_slice(tag.as_bytes());
             if node.anchor().is_some() {

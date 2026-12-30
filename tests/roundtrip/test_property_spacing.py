@@ -1,0 +1,114 @@
+"""An anchor and a tag keep their order and the blanks around them on a rebuild."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+import reemit
+import yamlrocks
+
+RT = yamlrocks.OPT_ROUND_TRIP
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(b"key:  !t value\n", id="padding-before-a-tag"),
+        pytest.param(b"key:   &a value\n", id="padding-before-an-anchor"),
+        pytest.param(b"key: !t  value\n", id="blanks-behind-a-tag"),
+        pytest.param(b"key: &a  value\n", id="blanks-behind-an-anchor"),
+        pytest.param(b"key: !t\tvalue\n", id="tab-behind-a-tag"),
+        pytest.param(b"key: &a !t value\n", id="anchor-first"),
+        pytest.param(b"key: !t  &a value\n", id="blanks-between"),
+        pytest.param(b"key:  &a  !t  value\n", id="blanks-everywhere"),
+        pytest.param(b"-  !t value\n- !t  value\n", id="list-items"),
+        pytest.param(b"key: !t  |\n  text\n", id="block-scalar"),
+        pytest.param(b"key: !t  'quoted'\n", id="quoted"),
+        pytest.param(b"key: !t  [1, 2]\nmap:  &a  {b: 1}\n", id="flow-collections"),
+        pytest.param(b"key: [!t  a, &a  b]\n", id="flow-items"),
+        pytest.param(b"key: {!t  a: &a !u  b}\n", id="flow-pair"),
+        pytest.param(b"!t  key: 1\n&a  other: 2\n", id="keys"),
+        pytest.param(b"? !t  key\n: &a !u  value\n", id="key-with-a-mark"),
+        pytest.param(b"key: &a !t\n  inner: 1\n", id="above-a-mapping"),
+        pytest.param(b"key: &a  !t\n  - 1\n", id="above-a-list"),
+        pytest.param(b"key: &a !t # note\n  inner: 1\n", id="in-front-of-a-comment"),
+        pytest.param(b"&a  !t\nkey: 1\n", id="on-a-line-above-the-root"),
+        pytest.param(b"!t  value\n", id="root-scalar"),
+    ],
+)
+def test_a_rebuild_keeps_properties_as_written(source: bytes) -> None:
+    """The order of an anchor and a tag and the blanks around them come back as written."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    ("edit", "expected"),
+    [
+        pytest.param(
+            lambda doc: doc.__setitem__("other", 2),
+            b"key:  &a  !t  value\nother: 2\n",
+            id="another-value-set",
+        ),
+        pytest.param(
+            lambda doc: setattr(doc.node["key"], "comment", "note"),
+            b"key:  &a  !t  value # note\nother: 1\n",
+            id="a-comment-set",
+        ),
+        pytest.param(
+            lambda doc: setattr(doc.node["key"], "anchor", "b"),
+            b"key:  &b  !t  value\nother: 1\n",
+            id="the-anchor-renamed",
+        ),
+        pytest.param(
+            lambda doc: setattr(doc.node["key"], "anchor", None),
+            b"key:  !t  value\nother: 1\n",
+            id="the-anchor-removed",
+        ),
+        pytest.param(
+            lambda doc: setattr(doc.node["key"], "tag", "!u"),
+            b"key:  &a  !u  value\nother: 1\n",
+            id="another-tag",
+        ),
+        pytest.param(
+            lambda doc: setattr(doc.node["key"], "tag", None),
+            b"key:  &a  value\nother: 1\n",
+            id="the-tag-removed",
+        ),
+    ],
+)
+def test_an_edit_and_the_properties(
+    edit: Callable[[Any], None], expected: bytes
+) -> None:
+    """A renamed anchor or another tag stays in its place; a removed one goes with its blanks."""
+    doc = yamlrocks.loads(b"key:  &a  !t  value\nother: 1\n", option=RT)
+
+    edit(doc)
+
+    assert reemit.emit_both_ways(doc) == expected
+    assert yamlrocks.loads(expected) == doc.to_dict()
+
+
+def test_a_copy_keeps_the_tag_spacing_without_the_anchor() -> None:
+    """A copy has no anchor, so its tag is written the usual way."""
+    doc = yamlrocks.loads(b"key: &a  !t  value\n", option=RT)
+
+    doc["copy"] = doc.node["key"]
+
+    output = reemit.emit_both_ways(doc)
+    assert output == b"key: &a  !t  value\ncopy: !t value\n"
+
+
+def test_an_added_property_is_written_the_usual_way() -> None:
+    """An anchor the source has no place for is written behind the tag, a space apart."""
+    doc = yamlrocks.loads(b"key: !t  value\n", option=RT)
+
+    doc.node["key"].anchor = "a"
+
+    output = reemit.emit_from_tree(doc)
+    assert output == b"key: !t &a value\n"
+    assert yamlrocks.loads(output) == doc.to_dict()

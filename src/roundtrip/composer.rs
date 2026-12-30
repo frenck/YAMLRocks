@@ -1040,6 +1040,7 @@ fn attach_comments(
     let mut state = WalkState {
         cursor: 0,
         prev_line: None,
+        text_end_line: None,
         out_of_memory: false,
     };
     let mut claimed = fallible::with_capacity(nodes.len())?;
@@ -1374,37 +1375,37 @@ struct HeadColumns {
 ///
 /// A `? key` pair can have its `?` and its `:` on lines of their own, with the
 /// key or the value below them. The comments above such a node, the first of
-/// them on `first_comment_line`, are written above the `?` of a key (`is_key`)
-/// and above the `:` of a value, in line with it. So that is what to count
-/// from: the marker right above the comments, or else the first line below
-/// them that holds something.
+/// them on `first_comment_line`, are written above that marker, in line with
+/// it. So that is what to count from: the marker right above the comments, at
+/// `marker_column` (see [`marker_above`]), or else the first line below them
+/// that holds something.
 ///
-/// Not for a value that is a block collection (`is_block_collection`), which
-/// starts at `column`: its comments are written below the `:`, in line with
-/// its entries.
+/// Not for a value that is a block collection (`is_block_collection_value`),
+/// which starts at `column`: its comments are written below the `:`, in line
+/// with its entries.
 fn head_columns(
     (line, column): (u32, u32),
-    is_key: bool,
-    is_block_collection: bool,
+    marker_column: Option<u32>,
+    is_block_collection_value: bool,
     first_comment_line: u32,
     introducer_line: Option<u32>,
     intro: Intro,
     context: &CommentContext<'_>,
 ) -> HeadColumns {
-    let below_marker = |marker: u8| {
-        marker_alone_above(first_comment_line, marker, context).unwrap_or_else(|| {
-            indentation_of(
-                first_line_with_content(first_comment_line, line, context),
-                context,
-            )
-        })
-    };
-    let indentation = match intro {
-        Intro::AfterKey(..) | Intro::AfterDash(_) => indentation_of(line, context),
-        Intro::None if is_key => below_marker(b'?'),
-        Intro::None if is_block_collection && follows_a_colon(line, column, context) => column,
-        Intro::None if is_block_collection => indentation_of(line, context),
-        Intro::None => below_marker(b':'),
+    let indentation = match (intro, marker_column) {
+        (Intro::AfterKey(..) | Intro::AfterDash(_), _) => indentation_of(line, context),
+        (Intro::None, Some(marker_column)) => marker_column,
+        (Intro::None, None) if is_block_collection_value => {
+            if follows_a_colon(line, column, context) {
+                column
+            } else {
+                indentation_of(line, context)
+            }
+        }
+        (Intro::None, None) => indentation_of(
+            first_line_with_content(first_comment_line, line, context),
+            context,
+        ),
     };
 
     let above_introducer = match (intro, introducer_line) {
@@ -1427,28 +1428,60 @@ fn indentation_of(line: u32, context: &CommentContext<'_>) -> u32 {
         .count() as u32
 }
 
-/// The column of `marker` (`?` or `:`) when it stands alone on the last line
-/// with anything on it above the source line `line`: nothing but the dashes
-/// of list items in front of it, nothing but an anchor and a tag behind it.
-fn marker_alone_above(line: u32, marker: u8, context: &CommentContext<'_>) -> Option<u32> {
+/// The column of the `?` (for a key, `is_key`) or the `:` (for a value) of a
+/// `? key` pair, when it stands alone right above the comments of that node,
+/// the first of them on `first_comment_line`. `None` for a node with an
+/// introducer of its own, and for a value that is a block collection.
+fn marker_above(
+    node: &YamlNode,
+    is_key: bool,
+    intro: Intro,
+    first_comment_line: u32,
+    context: &CommentContext<'_>,
+    state: &WalkState,
+) -> Option<u32> {
+    let marker = match intro {
+        Intro::None if is_key => '?',
+        Intro::None if !is_block_collection(node) => ':',
+        Intro::None | Intro::AfterKey(..) | Intro::AfterDash(_) => return None,
+    };
+
+    // The text of a scalar above can hold such a line as well, which is no
+    // marker: only the lines below that text are looked at.
+    let first_line = state.text_end_line.map_or(0, |end| end + 1);
+
+    marker_alone_above(first_line..first_comment_line, marker, context)
+}
+
+/// The column of `marker` (`?` or `:`) when it stands alone on the last of
+/// the source lines `lines` with anything on it: nothing but the dashes of
+/// list items in front of it, nothing but an anchor and a tag behind it.
+fn marker_alone_above(
+    lines: std::ops::Range<u32>,
+    marker: char,
+    context: &CommentContext<'_>,
+) -> Option<u32> {
     let text_of = |line: u32| {
         let start = context.line_starts[line as usize];
         let rest = &context.input[start..];
 
         &rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())]
     };
-    let text = (0..line)
+    let text = lines
         .rev()
         .map(text_of)
         .find(|text| !text.trim_matches([' ', '\t']).is_empty())?;
 
     let column = text.find(|character| !matches!(character, ' ' | '-'))?;
-    let behind = text[column..].strip_prefix(marker as char)?;
+    let behind = text[column..].strip_prefix(marker)?;
+
+    // `?&x` is a plain scalar: a marker has white space behind it.
+    let is_marker = behind.is_empty() || behind.starts_with([' ', '\t']);
     let alone = behind
         .split([' ', '\t'])
         .all(|property| property.is_empty() || property.starts_with(['&', '!']));
 
-    alone.then_some(column as u32)
+    (is_marker && alone).then_some(column as u32)
 }
 
 /// Whether the `:` of a `? key` pair opens the source line `line`, in front
@@ -1541,6 +1574,9 @@ struct WalkState {
     /// The last source line seen, or `None` before the first node, so the blank
     /// gap before a node can be measured.
     prev_line: Option<u32>,
+    /// The last source line with text of a scalar or a flow collection on it,
+    /// of the nodes seen so far. `None` before the first of those.
+    text_end_line: Option<u32>,
     /// Whether a text did not fit in memory. The walk goes on without it, and
     /// its caller reports the error, so the recursion does not carry one.
     out_of_memory: bool,
@@ -1589,6 +1625,12 @@ impl WalkState {
             count,
             whitespace: whitespace.into_boxed_str(),
         }
+    }
+
+    /// Raise the last line with text on it (see
+    /// [`text_end_line`](Self::text_end_line)) to at least `line`.
+    fn pass_text(&mut self, line: u32) {
+        self.text_end_line = Some(self.text_end_line.map_or(line, |end| end.max(line)));
     }
 
     /// Raise the running "last source line seen" to at least `line`.
@@ -2196,15 +2238,12 @@ fn visit_for_comments_inner(
     // introduced it trails this entry, the rest are standalone lines above it.
     if has_comment_above(line, context, state) {
         let first_comment_line = context.comments[state.cursor].span.line;
-        let is_block_collection = style == NodeStyle::Block
-            && matches!(
-                &node.kind,
-                YamlNodeKind::Mapping(..) | YamlNodeKind::Sequence(..)
-            );
+        let marker_column =
+            marker_above(node, !is_value, intro, first_comment_line, context, state);
         let columns = head_columns(
             (line, column),
-            !is_value,
-            is_block_collection,
+            marker_column,
+            is_value && is_block_collection(node),
             first_comment_line,
             introducer_line,
             intro,
@@ -2221,6 +2260,11 @@ fn visit_for_comments_inner(
         }
     }
     state.bump(content_line);
+    if !is_block_collection(node) {
+        // A block scalar ends at the start of the line below its text.
+        let ends_below_its_text = node.end_column == 0 && node.end_line > line;
+        state.pass_text(node.end_line - u32::from(ends_below_its_text));
+    }
 
     // Recurse into children in document order.
     match &mut node.kind {

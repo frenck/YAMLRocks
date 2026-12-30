@@ -1881,3 +1881,24 @@ def test_a_comment_at_a_marker_with_properties_keeps_its_column(
     doc = yamlrocks.loads(source, option=RT)
 
     assert reemit.emit_from_tree(doc) == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            b"k:\n  a: |\n    ?\n  # c\n  b: 1\n", id="question-mark-in-a-literal"
+        ),
+        pytest.param(
+            b"k:\n  a:\n    ?&x\n  # c\n  b: 2\n",
+            id="plain-scalar-like-a-question-mark",
+        ),
+        pytest.param(b"k:\n  ? |\n    :\n  # c\n  : v\n", id="colon-in-a-literal-key"),
+        pytest.param(b"k:\n  ? :!x\n  # c\n  : v\n", id="plain-key-like-a-colon"),
+    ],
+)
+def test_a_marker_in_the_text_of_a_scalar_is_no_marker(source: bytes) -> None:
+    """A `?` or `:` in the text of a scalar above a comment does not change what the comment is counted from."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source

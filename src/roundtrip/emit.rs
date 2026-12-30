@@ -4770,6 +4770,29 @@ fn reads_only_before_colon(key: &YamlNode) -> bool {
     }
 }
 
+/// Whether `node`, a flow collection or a scalar, is written over several
+/// lines because it holds comments, or a scalar that was read over several
+/// lines and is written back as it was. A block scalar is not among those.
+pub(super) fn is_kept_over_lines(node: &YamlNode) -> bool {
+    // Grow the native stack on demand. See [`crate::stack`].
+    crate::stack::guard(|| match &node.kind {
+        YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) => false,
+        YamlNodeKind::Mapping(pairs) => {
+            flow_holds_comments(node)
+                || pairs
+                    .iter()
+                    .any(|(key, value)| is_kept_over_lines(key) || is_kept_over_lines(value))
+        }
+        YamlNodeKind::Sequence(items) => {
+            flow_holds_comments(node) || items.iter().any(is_kept_over_lines)
+        }
+        _ => node
+            .comments()
+            .raw
+            .is_some_and(|raw| raw.contains(['\n', '\r'])),
+    })
+}
+
 /// Whether a flow collection, at any depth, holds a comment inside its
 /// brackets. The emitter gives each commented entry a line of its own, so such
 /// a collection is written over several lines.

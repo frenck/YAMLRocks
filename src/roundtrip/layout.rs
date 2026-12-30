@@ -6,7 +6,7 @@
 //! way the document already does: the first nested mapping and the first list
 //! under a key, in source order, say how.
 
-use super::ast::{NodeStyle, YamlNode, YamlNodeKind};
+use super::ast::{NodeStyle, SourcePlace, YamlNode, YamlNodeKind};
 
 /// A key, and the column of the block mapping it is in.
 #[derive(Clone, Copy)]
@@ -30,6 +30,9 @@ pub struct Layout {
 impl Layout {
     /// The layout of the documents `roots`, read from the collections they
     /// were loaded with.
+    ///
+    /// Those that were deleted count where no other is left: a file whose only
+    /// list was moved to another key still indents that list as it did.
     pub fn of(roots: &[YamlNode]) -> Self {
         let mut layout = Self::default();
 
@@ -38,7 +41,8 @@ impl Layout {
         // it is reached, so the first example in source order counts.
         let mut pending: Vec<(Option<Entry<'_>>, &YamlNode)> =
             roots.iter().rev().map(|root| (None, root)).collect();
-        while let Some((entry, node)) = pending.pop() {
+        let mut deleted: Vec<(Option<Entry<'_>>, &YamlNode)> = Vec::new();
+        while let Some((entry, node)) = pending.pop().or_else(|| deleted.pop()) {
             if layout.step.is_some() && layout.sequence_offset.is_some() {
                 break;
             }
@@ -50,9 +54,16 @@ impl Layout {
                 layout.learn_from(entry, node);
             }
 
+            let column = node.span.column as usize;
+            if let Some(SourcePlace::WithoutEntries { removed, .. }) = node.source_place() {
+                deleted.extend(removed.iter().rev().map(|gone| {
+                    let entry = gone.key.as_ref().map(|key| Entry { key, column });
+                    (entry, &gone.node)
+                }));
+            }
+
             match &node.kind {
                 YamlNodeKind::Mapping(pairs) => {
-                    let column = node.span.column as usize;
                     pending.extend(
                         pairs
                             .iter()

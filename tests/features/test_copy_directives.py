@@ -1,0 +1,366 @@
+"""Copying a parsed node that is, or holds, an include, a secret or an environment variable."""
+
+import pytest
+
+import yamlrocks
+
+OPTIONS = (
+    yamlrocks.OPT_ROUND_TRIP
+    | yamlrocks.OPT_INCLUDES
+    | yamlrocks.OPT_SECRETS
+    | yamlrocks.OPT_ENV_VAR
+)
+FILES = {
+    "secrets.yaml": "pw: hunter2\ndb:\n  user: u\n  password: topsecret\n",
+    "main.yaml": (
+        "a: !secret pw # pp\n"
+        "db: !secret db\n"
+        "inc: !include part.yaml # ii\n"
+        "sub: !include sub/deep.yaml\n"
+        "named: !include_dir_named dir\n"
+        "merged: !include_dir_merge_named dir\n"
+        "env: !env_var COPIED\n"
+        "one: {a: 1}\n"
+        "list:\n"
+        "  - 1\n"
+    ),
+    "part.yaml": "p: 1 # p\nq: !secret pw\nr:\n  - 'x'\n",
+    "sub/deep.yaml": "d: !secret pw\ninc: !include leaf.yaml\n",
+    "sub/leaf.yaml": "leaf: 1\n",
+    "dir/one.yaml": "aa: 1\n",
+    "dir/two.yaml": "!secret db\n",
+}
+MAIN = FILES["main.yaml"]
+
+
+@pytest.fixture
+def config(tmp_path, monkeypatch):
+    """A directory with the files of a small configuration."""
+    monkeypatch.setenv("COPIED", "from the environment")
+    for name, text in FILES.items():
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(text.encode())
+    return tmp_path
+
+
+def load(config, name="main.yaml", options=OPTIONS):
+    """The file `name` of `config`, as a round-trip document."""
+    return yamlrocks.load(config / name, option=options)
+
+
+def assert_saves(doc, config):
+    """Once saved, the files load as the data `doc` holds."""
+    data = doc.to_dict()
+    doc.save()
+    assert load(config).to_dict() == data
+
+
+@pytest.mark.parametrize(
+    ("key", "written"),
+    [
+        ("a", "!secret pw # pp"),
+        ("db", "!secret db"),
+        ("inc", "!include part.yaml # ii"),
+        ("sub", "!include sub/deep.yaml"),
+        ("named", "!include_dir_named dir"),
+        ("merged", "!include_dir_merge_named dir"),
+        ("env", "!env_var COPIED"),
+    ],
+)
+def test_a_copied_directive_stays_a_directive(config, key, written):
+    """In the same file a directive is copied as it is written, and no other file changes."""
+    doc = load(config)
+    doc["new"] = doc.node[key]
+
+    assert doc.to_yaml().decode() == f"{MAIN}new: {written}\n"
+    assert doc.to_dict()["new"] == doc.to_dict()[key]
+    assert_saves(doc, config)
+    for name in set(FILES) - {"main.yaml"}:
+        assert (config / name).read_text() == FILES[name]
+
+
+def test_a_directive_is_copied_to_every_kind_of_place(config):
+    """Over a value, over another directive, into a list, and into a flow collection."""
+    doc = load(config)
+    doc["one"]["n"] = doc.node["env"]
+    doc["db"] = doc.node["a"]
+    doc["list"].extend([doc["inc"], doc.node["a"]])
+    doc["list"][0] = doc["inc"]
+    text = doc.to_yaml().decode()
+
+    assert "db: !secret pw\n" in text
+    assert "one: {a: 1, n: !env_var COPIED}\n" in text
+    assert text.endswith(
+        "list:\n  - !include part.yaml\n  - !include part.yaml # ii\n  - !secret pw # pp\n"
+    )
+    assert_saves(doc, config)
+
+
+def test_a_part_of_an_included_file_is_copied_as_text(config):
+    """What stands inside an included file is a plain node, and a secret in it stays one."""
+    doc = load(config)
+    doc["n"] = doc["inc"]["r"]
+    doc["m"] = doc.node["inc"]["q"]
+    doc["o"] = doc.node["inc"]["p"]
+
+    assert doc.to_yaml().decode() == f"{MAIN}n:\n  - 'x'\nm: !secret pw\no: 1 # p\n"
+    assert_saves(doc, config)
+
+
+def test_a_copy_into_an_included_file_is_written_there(config):
+    """A node assigned inside an included file ends up in that file."""
+    doc = load(config)
+    doc["inc"]["new"] = doc["one"]
+    doc["inc"]["env"] = doc.node["env"]
+
+    assert doc.to_yaml().decode() == MAIN
+    assert_saves(doc, config)
+    assert (config / "part.yaml").read_text() == (
+        FILES["part.yaml"] + "new: {a: 1}\nenv: !env_var COPIED\n"
+    )
+
+
+def test_a_copied_include_is_its_own_use_of_the_file(config):
+    """An edit in the copy is written to the file, and does not show in the original."""
+    doc = load(config)
+    doc["new"] = doc["inc"]
+    doc["new"]["p"] = 2
+
+    assert doc["inc"]["p"] == 1
+    doc.save()
+    assert (config / "part.yaml").read_text() == FILES["part.yaml"].replace(
+        "p: 1", "p: 2"
+    )
+
+
+def test_two_uses_of_a_file_edited_differently_are_refused(config):
+    """As for two includes that were loaded, one file cannot hold both, and none is dropped."""
+    doc = load(config)
+    doc["new"] = doc["inc"]
+    doc["new"]["p"] = 2
+    doc["inc"]["p"] = 3
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match="conflicting edits"):
+        doc.save()
+    assert (config / "part.yaml").read_text() == FILES["part.yaml"]
+
+
+def test_an_edit_inside_a_copied_secret_goes_to_the_secrets_file(config):
+    """A copy of a secret is one more use of it, also for an edit inside it."""
+    doc = load(config)
+    doc["new"] = doc["db"]
+    doc["new"]["user"] = "other"
+    doc["db"]["user"] = "other"
+    doc.save()
+
+    assert "user: other\n" in (config / "secrets.yaml").read_text()
+    assert load(config)["new"].to_dict() == {"user": "other", "password": "topsecret"}
+
+
+# Refused: the directive would not point to the same thing, or a secret would show.
+
+
+def assert_refused(doc, assign, *words):
+    """`assign` raises an include error with `words` in it, and `doc` stays as it was."""
+    before, data = doc.to_yaml(), doc.to_dict()
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError) as refusal:
+        assign()
+    for word in words:
+        assert word in str(refusal.value)
+    assert "hunter2" not in str(refusal.value)
+    assert "topsecret" not in str(refusal.value)
+    assert doc.to_yaml() == before
+    assert doc.to_dict() == data
+
+
+def test_an_include_that_would_read_another_file_is_refused(config):
+    """An include is relative to its file, so in another folder it names something else."""
+    doc = load(config)
+    assert_refused(
+        doc,
+        lambda: doc.__setitem__("n", doc["sub"]["inc"]),
+        "'!include leaf.yaml'",
+        "deep.yaml",
+        "would read another file",
+    )
+    assert_refused(
+        doc, lambda: doc["sub"].__setitem__("n", [doc["inc"]]), "'!include part.yaml'"
+    )
+
+
+def test_a_copy_that_holds_such_an_include_is_refused(config):
+    """The directive can be anywhere in what is copied."""
+    doc = load(config)
+    doc["sub"]["new"] = {"deep": [1]}
+    doc["sub"]["new"]["deep"].append(doc["sub"]["inc"])
+    assert_refused(
+        doc, lambda: doc.__setitem__("n", doc["sub"]["new"]), "'!include leaf.yaml'"
+    )
+
+
+def test_a_secret_from_another_folder_is_refused(config):
+    """In another folder a nearer `secrets.yaml` could hold another value under that name."""
+    (config / "sub" / "secrets.yaml").write_text("pw: nearer\n")
+    doc = load(config)
+    assert_refused(
+        doc,
+        lambda: doc.__setitem__("n", doc.node["sub"]["d"]),
+        "'!secret pw'",
+        "could read another secret",
+    )
+
+
+def test_an_include_into_the_file_it_reads_is_refused(config):
+    """A file cannot include itself."""
+    doc = load(config)
+    assert_refused(
+        doc,
+        lambda: doc["inc"].__setitem__("n", doc["inc"]),
+        "'!include part.yaml'",
+        "file that it reads",
+    )
+
+
+def test_an_include_into_a_file_read_further_on_is_refused(config):
+    """A file is not given an include of one that includes it in turn."""
+    (config / "main.yaml").write_bytes(
+        b"outer: !include outer.yaml\ninner: !include inner.yaml\n"
+    )
+    (config / "outer.yaml").write_bytes(b"deep:\n  - !include inner.yaml\n")
+    (config / "inner.yaml").write_bytes(b"k: 1\n")
+    doc = load(config)
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeError, match="in a file that it reads"
+    ):
+        doc["inner"]["loop"] = doc["outer"]
+    assert_saves(doc, config)
+
+
+def load_part(config, base, text):
+    """`text`, as the file `sub/main.yaml` of a load that reads inside `base`."""
+    path = config / "sub/main.yaml"
+    path.write_bytes(text)
+    return yamlrocks.loads(
+        text,
+        option=OPTIONS,
+        include_dir=base,
+        root_path=path,
+        on_missing_secret=lambda name, file, line: None,
+    )
+
+
+@pytest.mark.parametrize("directive", ["!include ../out.yaml", "!secret above"])
+def test_an_include_that_reads_outside_the_base_further_on_is_refused(
+    config, directive
+):
+    """What the files in an include read is inside the base of the other document too."""
+    (config / "out.yaml").write_bytes(b"k: 1\n")
+    (config / "secrets.yaml").write_bytes(b"above: hunter2\n")
+    (config / "sub/part.yaml").write_bytes(f"x: {directive}\n".encode())
+    wide = load_part(config, config, b"i: !include part.yaml\n")
+    narrow = load_part(config, config / "sub", b"z: 1\n")
+
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeError, match="outside the include base"
+    ):
+        narrow["n"] = wide["i"]
+    assert narrow.to_yaml() == b"z: 1\n"
+
+
+def test_an_include_with_a_missing_secret_is_refused_under_another_base(config):
+    """A secret one document did not find is not found through the other one."""
+    (config / "secrets.yaml").write_bytes(b"above: hunter2\n")
+    (config / "sub/part.yaml").write_bytes(b"x: !secret above\n")
+    narrow = load_part(config, config / "sub", b"i: !include part.yaml\n")
+    wide = load_part(config, config, b"z: 1\n")
+
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match="secret that is missing"):
+        wide["n"] = narrow["i"]
+
+    same = load_part(config, config / "sub", b"z: 1\n")
+    same["n"] = narrow["i"]
+    assert same.to_yaml() == b"z: 1\nn: !include part.yaml\n"
+
+
+@pytest.mark.parametrize("path", [("db", "password"), ("merged", "password")])
+def test_a_part_of_a_secret_is_refused(config, path):
+    """No directive names a part of a secret, so it would land in the file as plain text."""
+    doc = load(config)
+    part = doc.node[path[0]][path[1]]
+    assert_refused(
+        doc, lambda: doc.__setitem__("n", part), "'!secret db'", "part of that secret"
+    )
+    assert_refused(doc, lambda: doc["list"].append([part]), "'!secret db'")
+
+
+@pytest.mark.parametrize("key", ["a", "db", "inc", "named", "env"])
+def test_a_document_that_does_not_read_directives_refuses_them(config, key):
+    """Loaded without the option, the directive would be a tag there, and its value lost."""
+    origin = load(config)
+    doc = yamlrocks.loads("x: 1\n", option=yamlrocks.OPT_ROUND_TRIP)
+    assert_refused(
+        doc,
+        lambda: doc.__setitem__("n", origin.node[key]),
+        "without the option that reads it",
+    )
+
+
+@pytest.mark.parametrize("options", [yamlrocks.OPT_YAML_1_1, yamlrocks.OPT_TIMESTAMPS])
+def test_a_document_loaded_with_other_options_refuses_an_include(config, options):
+    """The same file could read as other data there."""
+    origin = load(config)
+    doc = load(config, options=OPTIONS | options)
+    assert_refused(doc, lambda: doc.__setitem__("n", origin["inc"]), "other options")
+
+
+# Between documents.
+
+
+def test_a_directive_is_copied_to_another_document_of_the_folder(config):
+    """Where it names the same thing, a directive stays one in another document too."""
+    (config / "other.yaml").write_text("x: 1\n")
+    origin = load(config)
+    doc = load(config, "other.yaml")
+    for key in ("a", "db", "inc", "sub", "named", "merged", "env"):
+        doc[key] = origin.node[key]
+
+    text = "".join(f"{line}\n" for line in MAIN.splitlines()[:7])
+    assert doc.to_yaml().decode() == "x: 1\n" + text
+    doc["inc"]["p"] = 5
+    doc["db"]["user"] = "other"
+    data = doc.to_dict()
+    doc.save()
+
+    assert origin.to_yaml().decode() == MAIN
+    assert origin["inc"]["p"] == 1
+    assert (config / "part.yaml").read_text() == FILES["part.yaml"].replace(
+        "p: 1", "p: 5"
+    )
+    assert "user: other\n" in (config / "secrets.yaml").read_text()
+    again = load(config, "other.yaml").to_dict()
+    assert again["inc"] == data["inc"]
+    assert again["db"] == data["db"]
+
+
+def test_an_error_in_a_copied_include_names_its_file(config):
+    """A node of a copied include still knows the file and line it is written at."""
+    (config / "other.yaml").write_text("x: 1\n")
+    origin = load(config)
+    doc = load(config, "other.yaml")
+    doc["inc"] = origin["inc"]
+
+    assert doc.node["inc"]["q"].line == 2
+    assert doc.node["inc"]["q"].file == str(config / "part.yaml")
+
+
+def test_an_edited_include_is_refused_in_another_document(config):
+    """The other document would write the file from before the edit, or lose the edit."""
+    (config / "other.yaml").write_text("x: 1\n")
+    origin = load(config)
+    origin["inc"]["p"] = 9
+    doc = load(config, "other.yaml")
+    assert_refused(
+        doc, lambda: doc.__setitem__("n", origin["inc"]), "edited since it was loaded"
+    )

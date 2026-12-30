@@ -144,6 +144,13 @@ class YAMLRocksDocumentView:
     string over a quoted one keeps the quotes that can hold it. An edit inside
     the content of a ``!secret`` keeps the directive and goes to the
     ``secrets.yaml`` it was read from.
+
+    Assigning a view, a ``YAMLRocksNode`` or a ``YAMLRocksDocument``, also inside
+    a list or dict, writes an independent copy of it with its comments, tags,
+    quotes and number text. An alias whose anchor does not apply at the new place
+    is written out, and an anchor inside the copy is dropped. A directive stays
+    one, or raises ``YAMLRocksIncludeError`` where it would not read the same.
+
     Iterating a mapping view yields its keys, a sequence view its items, and a
     negative index counts from the end, as for a ``list``.
     """
@@ -202,7 +209,11 @@ class YAMLRocksDocumentView:
         """
 
     def extend(self, values: Iterable[Any]) -> None:
-        """Append every value of ``values``; when one cannot be converted, none is added."""
+        """Append every value of ``values``; when one cannot be converted, none is added.
+
+        The items of a sequence view, cursor or document are copied with their
+        comments and quotes.
+        """
 
     def pop(self, index: SupportsIndex = -1, /) -> Any:
         """Remove the item at ``index`` (the last by default) and return it as data.
@@ -232,6 +243,9 @@ class YAMLRocksNode:
     Indexing follows aliases, and a change through the cursor lands in the
     anchored definition. It reads keys a merge key (``<<``) brings in too, but a
     cursor reached that way refuses every change with ``ValueError``.
+
+    Assigned as a value, a cursor writes a copy of its node, a scalar included
+    (see ``YAMLRocksDocumentView``).
     """
 
     value: Any
@@ -367,7 +381,11 @@ class YAMLRocksDocument:
         """
 
     def extend(self, values: Iterable[Any]) -> None:
-        """Append every value of ``values``; when one cannot be converted, none is added."""
+        """Append every value of ``values``; when one cannot be converted, none is added.
+
+        The items of a sequence view, cursor or document are copied with their
+        comments and quotes.
+        """
 
     def pop(self, index: SupportsIndex = -1, /) -> Any:
         """Remove the item at ``index`` (the last by default) and return it as data.

@@ -584,14 +584,15 @@ fn detached_directive(
 /// that still reads the same, else in full (`!secret`), else through a handle
 /// of that document (`!e!secret`). `None` where none of them does, as under
 /// a `%TAG !` that gives `!` another meaning and no handle to write it with.
-fn tag_written_under(tag: &NodeTag, handles: &TagHandles) -> Option<NodeTag> {
+pub(crate) fn tag_written_under(tag: &NodeTag, handles: &TagHandles) -> Option<NodeTag> {
     let resolved = tag.resolved();
     let names_it = |written: &str| expand_tag(written, handles) == resolved;
 
     if names_it(tag.written()) {
         return Some(NodeTag::resolving(tag.written().to_owned(), handles));
     }
-    if names_it(resolved) {
+    // What a handle expands to is no tag by itself.
+    if resolved.starts_with('!') && names_it(resolved) {
         return Some(NodeTag::resolving(resolved.to_owned(), handles));
     }
 
@@ -780,6 +781,137 @@ fn anchor_file(node: &YamlNode, written_in: u32) -> u32 {
         Some(_) => written_in,
         None => node.span.file_id,
     }
+}
+
+/// The definition each anchor name stands for at one place of the document
+/// `root`, by the name: what an alias written there would refer to.
+///
+/// `trail` leads to that place, as the position of the entry to go into at
+/// each level. `before` is where a new entry goes among those of the
+/// collection the trail ends at, in front of the entry at that position.
+/// Without it, the place is that of the last node of the trail itself.
+///
+/// The names are those defined before the place and in its scope, as for any
+/// alias (see [`walk_bindings`]). So one on a node around the place is not
+/// among them: it only stands for that node once all of it is written.
+pub(crate) fn definitions_before<'a>(
+    root: &'a YamlNode,
+    trail: &[usize],
+    before: Option<usize>,
+) -> HashMap<&'a str, &'a YamlNode> {
+    let mut defined: HashMap<(AnchorScope, &str), &YamlNode> = HashMap::new();
+    let mut visit = |event: AnchorEvent<'a>| {
+        if let AnchorEvent::Defined(node, name, scope) = event {
+            defined.insert((scope, name), node);
+        }
+    };
+
+    let mut holder = root;
+    let mut scope = AnchorScope::root(root);
+    let levels = trail
+        .iter()
+        .map(|&position| (position, true))
+        .chain(before.map(|position| (position, false)));
+    for (position, goes_in) in levels {
+        let entries = match &holder.kind {
+            YamlNodeKind::Mapping(pairs) => pairs.len(),
+            YamlNodeKind::Sequence(items) => items.len(),
+            _ => break,
+        };
+        let entry_scopes = EntryScopes::of(holder, entries, scope);
+        let around = AnchorScope::of_file(holder.content_file_id(), scope);
+
+        match &holder.kind {
+            YamlNodeKind::Mapping(pairs) => {
+                for (index, (key, value)) in pairs.iter().enumerate().take(position) {
+                    walk_anchor_events(key, entry_scopes.get(index), &mut visit, 0);
+                    walk_anchor_events(value, entry_scopes.get(index), &mut visit, 0);
+                }
+                if let Some((key, value)) = pairs.get(position).filter(|_| goes_in) {
+                    walk_anchor_events(key, entry_scopes.get(position), &mut visit, 0);
+                    holder = value;
+                }
+            }
+            YamlNodeKind::Sequence(items) => {
+                for (index, item) in items.iter().enumerate().take(position) {
+                    walk_anchor_events(item, entry_scopes.get(index), &mut visit, 0);
+                }
+                if let Some(item) = items.get(position).filter(|_| goes_in) {
+                    holder = item;
+                }
+            }
+            _ => {}
+        }
+
+        // A new entry is written where the collection is, also between the
+        // ones a directory include read from files of their own.
+        scope = if goes_in && position < entries {
+            entry_scopes.get(position)
+        } else {
+            around
+        };
+    }
+
+    defined
+        .into_iter()
+        .filter(|((defined_in, _), _)| *defined_in == scope)
+        .map(|((_, name), node)| (name, node))
+        .collect()
+}
+
+/// Where a node with an anchor is written.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DefinitionPlace {
+    /// The file its anchor is written in. For the content of an include
+    /// directive, that is the file that holds the directive.
+    pub file_id: u32,
+    /// Whether it is an item of a sequence.
+    pub is_item: bool,
+}
+
+/// Where each node with an anchor in the document `root` is written, by the
+/// address of the node.
+pub(crate) fn definition_places(root: &YamlNode) -> HashMap<usize, DefinitionPlace> {
+    fn anchored_items(node: &YamlNode, places: &mut HashMap<usize, DefinitionPlace>) {
+        // Grow the native stack on demand. See [`crate::stack`].
+        crate::stack::guard(|| match &node.kind {
+            YamlNodeKind::Mapping(pairs) => {
+                for (key, value) in pairs {
+                    anchored_items(key, places);
+                    anchored_items(value, places);
+                }
+            }
+            YamlNodeKind::Sequence(items) => {
+                for item in items {
+                    if let Some(place) = places.get_mut(&node_address(item).addr()) {
+                        place.is_item = true;
+                    }
+                    anchored_items(item, places);
+                }
+            }
+            _ => {}
+        });
+    }
+
+    let mut places = HashMap::new();
+    walk_anchor_events(
+        root,
+        AnchorScope::root(root),
+        &mut |event| {
+            if let AnchorEvent::Defined(node, _, scope) = event {
+                let place = DefinitionPlace {
+                    file_id: scope.file_id,
+                    is_item: false,
+                };
+                places.insert(node_address(node).addr(), place);
+            }
+        },
+        0,
+    );
+    if !places.is_empty() {
+        anchored_items(root, &mut places);
+    }
+    places
 }
 
 /// Which definition an alias refers to, in terms that hold across an edit.

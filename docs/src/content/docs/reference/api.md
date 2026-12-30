@@ -641,6 +641,16 @@ as a string, so there it raises `TypeError`. A `datetime` no YAML timestamp can
 hold, with seconds in its offset, raises `ValueError`. See
 [assigning a date](/guides/round-trip/#assigning-a-date).
 
+A `YAMLRocksDocumentView`, a `YAMLRocksNode`, or a `YAMLRocksDocument`, on its own
+or inside a `list` or `dict`, is written as an independent copy of the node it
+stands for, through every way of writing a value. The copy keeps comments, tags,
+quotes, and number text. An alias whose anchor does not apply at the new place is
+written out, and anchors inside the copy are dropped. A directive stays a
+directive, or raises `YAMLRocksIncludeError` where it would not read the same. A
+copy that holds too many nodes raises like an alias bomb, one nested too deep
+raises `ValueError`, and a parsed node used as a mapping key raises `TypeError`.
+See [copying and moving a part](/guides/round-trip/#copying-and-moving-a-part).
+
 A `dict` with two keys that would be written as the same key, like
 `Decimal("0.1")` next to `0.1`, raises `ValueError`: the second would hide the
 first when the document is read back.

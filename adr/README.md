@@ -27,3 +27,4 @@ Each record captures what was chosen, the alternatives considered, and why.
 | [ADR-021](021-emitter-represent-protocol-for-dumps.md)                          | Emitter `represent` protocol for `dumps`                                |
 | [ADR-022](022-one-pull-parser-for-every-reader.md)                              | One pull parser for every reader                                        |
 | [ADR-023](023-one-reading-of-data.md)                                           | One reading of data                                                     |
+| [ADR-024](024-assigning-a-parsed-node-writes-a-copy.md)                         | Assigning a parsed node writes a copy                                   |

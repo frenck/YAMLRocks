@@ -225,7 +225,8 @@ view.keys()  # ['host', 'ports']
 :::note[Views are windows, not copies]
 A `YAMLRocksDocumentView` stays attached to its parent `YAMLRocksDocument`. Read through it to
 inspect a sub-tree, and assign through it to edit in place. When you want a
-detached, formatting-free copy instead, call `unwrap()` or `to_dict()`.
+detached, formatting-free copy instead, call `unwrap()` or `to_dict()`. Assigning
+the view itself writes [a copy with its formatting](#copying-and-moving-a-part).
 :::
 
 ### Reading through aliases and merge keys
@@ -278,32 +279,119 @@ there is no entry of its own to delete. A write into a value the merge brings
 in (`doc["m"]["nested"]["k"] = 1`, with `nested` merged in) raises too, as it
 would land in the mapping merged in; assign the whole key instead.
 
-### Assigning plain data, not views
+### Copying and moving a part
 
-A view or node cursor is a live handle onto its document, not data, so it
-cannot be assigned as a value; doing so raises `TypeError`. Assign its plain
-data instead: `to_dict()` of a view, or `.value` of a cursor.
+Assign a view, a node cursor, or a whole document, and an independent copy of it
+is written at the new place, with its comments, tags, quotes, and the text of
+its numbers:
 
 ```python
 import yamlrocks
 
 doc = yamlrocks.loads(
-    b"staging:\n  host: test.local\n  ports: [80]\n",
+    b"# Where we test\n"
+    b"staging:  # shared box\n"
+    b"  host: 'test.local'  # internal\n"
+    b"  mask: 0x1F\n"
+    b"port: 80\n",
     option=yamlrocks.OPT_ROUND_TRIP,
 )
 
-doc["production"] = doc["staging"].to_dict()
+doc["production"] = doc["staging"]
 doc["production"]["host"] = "example.com"
 
 print(doc.to_yaml().decode())
-# staging:
-#   host: test.local
-#   ports: [80]
-# production:
-#   host: example.com
-#   ports:
-#   - 80
+# # Where we test
+# staging:  # shared box
+#   host: 'test.local'  # internal
+#   mask: 0x1F
+# port: 80
+# # Where we test
+# production:  # shared box
+#   host: 'example.com'  # internal
+#   mask: 0x1F
 ```
+
+The original stays, and an edit to one of the two does not change the other. So a
+move is a copy and a delete:
+
+```python
+doc["test"] = doc["staging"]
+del doc["staging"]
+
+list(doc)  # ['port', 'production', 'test']
+```
+
+It works for every way to write a value: `doc[key] = ...`, `node.value = ...`,
+`append`, `insert`, `extend`, and inside a plain list or dict. The copy is made
+before the old value goes, so a part can be wrapped in something new:
+
+```python
+doc = yamlrocks.loads(
+    b"hosts:\n  - web\nsteps:\n  - name: 'Build'  # quoted\n",
+    option=yamlrocks.OPT_ROUND_TRIP,
+)
+doc["steps"] = [{"when": "tagged", "run": doc["steps"]}]
+
+print(doc.to_yaml().decode())
+# hosts:
+#   - web
+# steps:
+#   - when: tagged
+#     run:
+#       - name: 'Build'  # quoted
+```
+
+Reading a scalar gives its plain value, so `doc["b"] = doc["a"]` copies just that
+value when `a` is a scalar. Assign `doc.node["a"]` to bring its quotes and
+comments along. When you want the data without how it was written, assign
+`to_dict()` of a view or `.value` of a cursor.
+
+**Comments.** To a new key or a new list item, the comment above the original and
+the one behind it come along. For the first key of a mapping that is up to the
+nearest blank line above it, so the header of the file stays where it is. A key
+that exists keeps its own comments, and only the ones inside the copy come along.
+
+**Layout.** The copy gets the indentation and the line endings of its new place.
+Inside a flow collection (`[...]`, `{...}`) it is written in flow style, as no
+block can stand there.
+
+**Anchors and aliases.** An alias stays `*name` where that name stands for the
+same definition: below it, in the same document. Everywhere else its value is
+written out. An anchor inside the copied part is dropped from the copy, and the
+aliases to it in the copy are written out.
+
+**Includes and secrets.** An `!include`, `!secret`, or `!env_var` stays the
+directive it is. Where it could mean something else, the assignment raises
+`YAMLRocksIncludeError` and changes nothing: an `!include` copied to a file in
+another folder, a `!secret` where a nearer `secrets.yaml` could answer, or a
+document that was loaded without the option that reads it. A part of what a
+`!secret` holds raises too: no directive stands for a part, and it is never
+written out as plain text.
+
+```python
+import yamlrocks
+
+base = yamlrocks.loads(
+    b"base: &b {retries: 3}\nuse: [*b]\n", option=yamlrocks.OPT_ROUND_TRIP
+)
+other = yamlrocks.loads(b"name: app\n", option=yamlrocks.OPT_ROUND_TRIP)
+
+base["same"] = base["use"]
+other["copied"] = base["use"]
+
+base.to_yaml()
+# b'base: &b {retries: 3}\nuse: [*b]\nsame: [*b]\n'
+other.to_yaml()
+# b'name: app\ncopied: [{retries: 3}]\n'
+```
+
+A copy between two documents reads the same in both: a `yes` that is a boolean in
+a YAML 1.1 document is written as `true` in a 1.2 one. A date only goes where
+dates are read, and raises `TypeError` elsewhere, as [an assigned
+date](#assigning-a-date) does. A view or cursor cannot be a mapping key, which is
+plain data, and an object that holds several documents is no one value: both
+raise `TypeError`.
 
 ### Assigning the value it already has
 
@@ -779,6 +867,10 @@ with an index past its end, raises `IndexError`. Assigning one past the end
 (`doc["hosts"][4] = "x"`) stays an `IndexError` too; `append` is how a list
 grows. A handle on an item follows it when an item is inserted in front of it,
 and goes stale once `pop` takes the item.
+
+A view or cursor among the new items is [copied](#copying-and-moving-a-part) with
+its comments and quotes, and so are the items of a sequence view or cursor given
+to `extend`.
 
 ## Deleting keys
 

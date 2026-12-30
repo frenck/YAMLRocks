@@ -418,9 +418,9 @@ Untrusted input is bounded at several points (see
   per anchor (`src/roundtrip/anchors.rs`), but still charges every alias it
   reads what the alias expands to, as the decoder does, so it refuses what
   `loads()` refuses. What it copies (`<<` merges, collection keys) is charged
-  to the same bound. `detach()` and `secrets.yaml`, which write a copy
-  out, are held to `MAX_ALIAS_NODES = 1_000_000`. Past a budget, a call raises;
-  none hands back partial data.
+  to the same bound. `detach()`, `secrets.yaml` and the assignment of a parsed
+  node, which write a copy out, are held to `MAX_ALIAS_NODES = 1_000_000`. Past
+  a budget, a call raises; none hands back partial data.
 - **Includes**: cycles are rejected, a chain of includes is at most
   `MAX_INCLUDE_DEPTH = 50` files deep, and one load expands at most
   `MAX_INCLUDE_EXPANSIONS = 10_000` files, which stops a lattice of files that

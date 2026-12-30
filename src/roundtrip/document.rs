@@ -20,6 +20,11 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDateTime, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use smallvec::SmallVec;
 
+mod copy;
+
+use copy::Slot;
+pub(crate) use copy::{copied_node, Landing};
+
 use super::anchors::{
     alias_bindings, alias_bindings_and_use_of, alias_paths_of, alias_resolves, alias_target_path,
     build_anchor_map, collect_anchor_paths, collect_edited_nodes, detached_clone, entry_file,
@@ -46,8 +51,8 @@ use super::read::{
 use super::restyle;
 use super::splice::replace_in_source;
 use super::value::{
-    alias_bomb_error, assigned_scalar, is_ast_merge_key, mapping_has_merge_key, own_style,
-    python_to_key_node, python_to_node, OwnStyle, ScalarTarget,
+    alias_bomb_error, assigned_scalar, holds_parsed_node, is_ast_merge_key, mapping_has_merge_key,
+    own_style, python_to_key_node, python_to_node, OwnStyle, ScalarTarget, ValueTarget,
 };
 use crate::display::{shown, shown_path};
 use crate::encode::NullStyle;
@@ -279,6 +284,9 @@ pub struct YAMLRocksDocument {
     /// `OPT_ENV_VAR`). Such a tag decides what a node is, so a tag edit
     /// neither sets nor removes one.
     resolve_tags: ResolveTags,
+    /// Whether the directory includes of the load read the directories below
+    /// theirs too (`OPT_INCLUDE_DIR_RECURSIVE`).
+    include_dir_recursive: bool,
     /// Advances with every write borrow of the tree (see [`write_document`]).
     /// An operation that must run Python code between finding its target and
     /// writing it records this first and checks it again under the write
@@ -445,13 +453,16 @@ impl YAMLRocksDocument {
         // removed or changed meanwhile, so the index still means the same one.
         let idx = sequence_position(key, documents)?;
         // The value is written the way the document it replaces reads.
-        let target = read_unchanged(slf, revision)?
-            .scalar_target_in_place_of(&document_prefix(documents, idx));
+        let path = document_prefix(documents, idx);
+        let target = read_unchanged(slf, revision)?.scalar_target_in_place_of(&path);
+        let target = Self::landing_target(slf, &path, Slot::Itself, revision, value, target);
         let mut new_root = python_to_node(py, value, &target)?;
+        if is_own_place(&target) {
+            return Ok(());
+        }
         let own = own_style(value, &target);
 
         let mut this = write_unchanged(slf, revision)?;
-        let path = document_prefix(documents, idx);
         if keep_restated(py, &this, &path, None, &target, &mut new_root) {
             return Ok(());
         }
@@ -466,7 +477,8 @@ impl YAMLRocksDocument {
         }
         keep_document_header(node, &mut new_root);
         *node = new_root;
-        node.mark_modified();
+        mark_place_modified(node);
+        finish_landing(&mut this, &target);
         Ok(())
     }
 
@@ -543,7 +555,7 @@ impl YAMLRocksDocument {
     /// document, as `list.extend` does.
     fn extend(slf: &Bound<'_, Self>, values: &Bound<'_, PyAny>) -> PyResult<()> {
         read_document(slf)?.single_sequence("extend")?;
-        let values = values.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+        let values = values_to_add(values)?;
         insert_items(slf.py(), slf, &[], "extend", None, &values, stale_view)
     }
 
@@ -1141,6 +1153,7 @@ impl YAMLRocksDocument {
             schema: Schema::Yaml12,
             resolve_timestamps: false,
             resolve_tags: ResolveTags::default(),
+            include_dir_recursive: false,
             revision: 0,
             directive_edited: false,
             options_schema: None,
@@ -1177,6 +1190,7 @@ impl YAMLRocksDocument {
             schema: Schema::Yaml12,
             resolve_timestamps: false,
             resolve_tags: ResolveTags::default(),
+            include_dir_recursive: false,
             revision: 0,
             directive_edited: false,
             options_schema: None,
@@ -1279,6 +1293,13 @@ impl YAMLRocksDocument {
     /// without a directive (see [`Self::root_schema`]).
     pub fn with_options_schema(mut self, options_schema: Schema) -> Self {
         self.options_schema = Some(options_schema);
+        self
+    }
+
+    /// Set whether directory includes read the directories below theirs too
+    /// (`OPT_INCLUDE_DIR_RECURSIVE`).
+    pub fn with_include_dir_recursive(mut self, recursive: bool) -> Self {
+        self.include_dir_recursive = recursive;
         self
     }
 
@@ -1582,26 +1603,26 @@ impl YAMLRocksDocument {
     /// How a value freshly assigned into the collection at `path` must be
     /// written, so that it reads back as what was assigned. See
     /// [`Self::write_schema_at`].
-    fn scalar_target_at(&self, path: &[PathSeg]) -> ScalarTarget {
+    fn scalar_target_at(&self, path: &[PathSeg]) -> ValueTarget {
         self.scalar_target(path, true)
     }
 
     /// How a value freshly assigned in place of the node at `path` must be
     /// written, see [`Self::scalar_target_at`].
-    fn scalar_target_in_place_of(&self, path: &[PathSeg]) -> ScalarTarget {
+    fn scalar_target_in_place_of(&self, path: &[PathSeg]) -> ValueTarget {
         self.scalar_target(path, false)
     }
 
     /// How a value assigned at `path` is written, into the node there
     /// (`inside`) or in its place.
-    fn scalar_target(&self, path: &[PathSeg], inside: bool) -> ScalarTarget {
+    fn scalar_target(&self, path: &[PathSeg], inside: bool) -> ValueTarget {
         self.scalar_target_with(path, inside, None)
     }
 
     /// How a value assigned as the entry at `entry` of the collection at
     /// `path` is written. Only the content of a directory include tells its
     /// entries apart: each is written in the file it came from.
-    fn scalar_target_for_entry(&self, path: &[PathSeg], entry: Option<usize>) -> ScalarTarget {
+    fn scalar_target_for_entry(&self, path: &[PathSeg], entry: Option<usize>) -> ValueTarget {
         self.scalar_target_with(path, true, entry)
     }
 
@@ -1612,9 +1633,9 @@ impl YAMLRocksDocument {
         path: &[PathSeg],
         inside: bool,
         entry: Option<usize>,
-    ) -> ScalarTarget {
+    ) -> ValueTarget {
         let context = written_context(&self.nodes, path, inside, entry);
-        ScalarTarget {
+        let scalars = ScalarTarget {
             double_quotes: self.double_quotes,
             schema: self.write_schema_at(path),
             reading_schemas: self.reading_schemas(path, &context),
@@ -1622,7 +1643,28 @@ impl YAMLRocksDocument {
             tag_handles: context.tag_handles(),
             resolve_tags: self.resolve_tags,
             in_flow: context.in_flow,
+        };
+        ValueTarget {
+            scalars,
+            landing: None,
         }
+    }
+
+    /// `target`, how `value` is written at `slot` of `path` of `root`, with
+    /// where that is when `value` holds parsed nodes to copy. The document
+    /// stands at `revision`.
+    fn landing_target(
+        root: &Bound<'_, Self>,
+        path: &[PathSeg],
+        slot: Slot,
+        revision: u64,
+        value: &Bound<'_, PyAny>,
+        mut target: ValueTarget,
+    ) -> ValueTarget {
+        if holds_parsed_node(root.py(), value) {
+            target.landing = Some(Rc::new(Landing::new(root, path, slot, revision)));
+        }
+        target
     }
 
     /// The schemas a value written where `context` says is read under: the
@@ -1995,7 +2037,7 @@ impl YAMLRocksDocumentView {
     /// `list.extend` does. All of them are converted first, so one that
     /// cannot be leaves the sequence as it was.
     fn extend(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<()> {
-        let values = values.try_iter()?.collect::<PyResult<Vec<_>>>()?;
+        let values = values_to_add(values)?;
         insert_items(
             py,
             self.root.bind(py),
@@ -2239,25 +2281,45 @@ impl YAMLRocksNode {
             resolve_path(&doc.nodes, &self.path).ok_or_else(stale_node)?;
             (doc.revision, doc.scalar_target_in_place_of(&self.path))
         };
+        // A key is plain data, so no parsed node lands there.
+        let is_key = matches!(self.path.last(), Some(PathSeg::KeyNode(_)));
+        let target = match is_key {
+            true => target,
+            false => YAMLRocksDocument::landing_target(
+                root,
+                &self.path,
+                Slot::Itself,
+                revision,
+                value,
+                target,
+            ),
+        };
         // Converting the value runs its own Python code, which may read this
         // document (or copy it, when the value is a view of it), so it happens
         // with no borrow held.
         // A key stays on one line, so a string written there is no block
         // scalar, and keeps none.
-        let is_key = matches!(self.path.last(), Some(PathSeg::KeyNode(_)));
         let own = own_style(value, &target);
         let mut new_val = if is_key && own.is_some() {
             python_to_key_node(py, value, &target)?
         } else {
             python_to_node(py, value, &target)?
         };
+        if is_own_place(&target) {
+            return Ok(());
+        }
         let own = own.filter(|_| !is_key);
 
         let mut guard = write_unchanged(root, revision)?;
         if keep_restated(py, &guard, &self.path, None, &target, &mut new_val) {
             return Ok(());
         }
-        replace_node_at(&mut guard, &self.path, new_val, own)
+        if target.landing.is_some() {
+            refuse_too_deep_at(&guard, &self.path, &new_val)?;
+        }
+        replace_node_at(&mut guard, &self.path, new_val, own, &target)?;
+        finish_landing(&mut guard, &target);
+        Ok(())
     }
 
     /// The node's 1-based source line.
@@ -4823,7 +4885,7 @@ fn wrap_node(
 /// borrow: the document's settings and revision, and what the container is.
 struct Inspection<'k> {
     revision: u64,
-    target: ScalarTarget,
+    target: ValueTarget,
     /// Whether the container is the content of a directory include, whose
     /// entries are each written in a file of their own.
     of_directory: bool,
@@ -4894,7 +4956,7 @@ fn inspect<'k>(
 fn new_key_node(
     py: Python<'_>,
     key: &Bound<'_, PyAny>,
-    target: &ScalarTarget,
+    target: &ValueTarget,
 ) -> PyResult<YamlNode> {
     // A list or dict is refused before its contents are converted, so a
     // self-containing one raises the same `TypeError` and not the
@@ -4961,20 +5023,15 @@ fn replace_entry(
     steps: &[PathSeg],
     position: usize,
     new_val: YamlNode,
-    own: Option<OwnStyle>,
+    styling: Styling,
     stale: fn() -> PyErr,
 ) -> PyResult<()> {
-    replace_in_document(
-        document_root,
-        files,
-        new_val,
-        own,
-        stale,
-        |root| match &mut descend_mut(root, steps)?.kind {
+    replace_in_document(document_root, files, new_val, styling, stale, |root| {
+        match &mut descend_mut(root, steps)?.kind {
             YamlNodeKind::Mapping(pairs) => pairs.get_mut(position).map(|(_, value)| value),
             _ => None,
-        },
-    )
+        }
+    })
 }
 
 /// Replace the node `locate` finds below `document_root` with `new_val`,
@@ -4994,13 +5051,13 @@ fn replace_in_document(
     document_root: &mut YamlNode,
     files: &[PathBuf],
     new_val: YamlNode,
-    own: Option<OwnStyle>,
+    styling: Styling,
     stale: fn() -> PyErr,
     locate: impl for<'a> Fn(&'a mut YamlNode) -> Option<&'a mut YamlNode>,
 ) -> PyResult<()> {
     let target = locate(document_root).ok_or_else(stale)?;
     if !holds_nested_anchor(target) {
-        replace_keeping_metadata(target, new_val, own);
+        replace_keeping_metadata(target, new_val, styling);
         return Ok(());
     }
 
@@ -5012,7 +5069,7 @@ fn replace_in_document(
     let before = alias_bindings(document_root, &replaced);
     let target = locate(document_root).ok_or_else(stale)?;
     let old = target.clone();
-    replace_keeping_metadata(target, new_val, own);
+    replace_keeping_metadata(target, new_val, styling);
 
     let target = locate(document_root).ok_or_else(stale)?;
     let replacing = edited_below(target);
@@ -5057,7 +5114,7 @@ fn plan_slot<'k>(
     path: &[PathSeg],
     key: &Bound<'_, PyAny>,
     lookup: KeyLookup<'k>,
-    target: &ScalarTarget,
+    target: &ValueTarget,
     revision: u64,
     stale: fn() -> PyErr,
 ) -> PyResult<PlannedSlot<'k>> {
@@ -5262,19 +5319,28 @@ fn set_child(
         Container::Mapping(lookup) => {
             // An entry of a directory's content is written in the file it
             // came from, under that file's directives: the slot comes first.
-            let (mut new_val, target, slot) = if of_directory {
+            // So it does for a parsed node: what an alias in it refers to
+            // depends on where the copy goes.
+            let (mut new_val, target, slot) = if of_directory || holds_parsed_node(py, value) {
                 let slot = plan_slot(py, root, path, key, lookup, &target, revision, stale)?;
-                let target = {
-                    let doc = read_document(root)?;
+                let (target, position) = {
+                    let doc = read_unchanged(root, revision)?;
                     let position = slot_position(&doc, path, &slot, reading, stale)?;
-                    doc.scalar_target_for_entry(path, position)
+                    (doc.scalar_target_for_entry(path, position), position)
                 };
+                let lands_at = position.map_or(Slot::New(usize::MAX), Slot::Entry);
+                let target = YAMLRocksDocument::landing_target(
+                    root, path, lands_at, revision, value, target,
+                );
                 (python_to_node(py, value, &target)?, target, slot)
             } else {
                 let new_val = python_to_node(py, value, &target)?;
                 let slot = plan_slot(py, root, path, key, lookup, &target, revision, stale)?;
                 (new_val, target, slot)
             };
+            if is_own_place(&target) {
+                return Ok(());
+            }
             let own = own_style(value, &target);
 
             let mut guard = write_unchanged(root, revision)?;
@@ -5304,17 +5370,22 @@ fn set_child(
                         steps,
                         position,
                         new_val,
-                        own,
+                        Styling::of(own, &target),
                         stale,
-                    )
+                    )?;
                 }
-                MappingSlot::Add(new_key) => {
-                    pairs.push((added_key(*new_key), marked_modified(new_val)));
+                MappingSlot::Add(mut new_key) => {
+                    if let Some(landing) = &target.landing {
+                        landing.settle_pair(&mut new_key, &new_val);
+                    }
+                    mark_place_modified(&mut new_val);
+                    pairs.push((added_key(*new_key), new_val));
                     note_entries_added(container, 1);
                     place_added_entry_in_file(container);
-                    Ok(())
                 }
             }
+            finish_landing(doc, &target);
+            Ok(())
         }
         Container::Sequence { len } => {
             let index = sequence_position(key, len)?;
@@ -5322,7 +5393,18 @@ fn set_child(
                 true => read_document(root)?.scalar_target_for_entry(path, Some(index)),
                 false => target,
             };
+            let target = YAMLRocksDocument::landing_target(
+                root,
+                path,
+                Slot::Entry(index),
+                revision,
+                value,
+                target,
+            );
             let mut new_val = python_to_node(py, value, &target)?;
+            if is_own_place(&target) {
+                return Ok(());
+            }
             let own = own_style(value, &target);
 
             let mut guard = write_unchanged(root, revision)?;
@@ -5336,16 +5418,20 @@ fn set_child(
             refuse_too_deep(document_root, steps, index, &new_val).ok_or_else(stale)??;
             let container = descend_mut(document_root, steps).ok_or_else(stale)?;
             place_in_file(&mut new_val, entry_file(container, index));
+            let styling = Styling::of_item(own, &target, &mut new_val);
             if let YamlNodeKind::Sequence(items) = &container.kind {
                 let replaced = items.get(index).ok_or_else(stale)?;
                 new_val.take_over_item_id(replaced.item_id());
             }
-            replace_in_document(document_root, &doc.file_map, new_val, own, stale, |root| {
+            let files = &doc.file_map;
+            replace_in_document(document_root, files, new_val, styling, stale, |root| {
                 match &mut descend_mut(root, steps)?.kind {
                     YamlNodeKind::Sequence(items) => items.get_mut(index),
                     _ => None,
                 }
-            })
+            })?;
+            finish_landing(doc, &target);
+            Ok(())
         }
         Container::Leaf => Err(not_a_container()),
     }
@@ -5370,9 +5456,14 @@ fn keep_restated(
     doc: &YAMLRocksDocument,
     path: &[PathSeg],
     entry: Option<usize>,
-    target: &ScalarTarget,
+    target: &ValueTarget,
     new_val: &mut YamlNode,
 ) -> bool {
+    // A copy of a parsed node says itself how it is written.
+    let is_copy = |landing: &Rc<Landing>| landing.is_copy(new_val);
+    if target.landing.as_ref().is_some_and(is_copy) {
+        return false;
+    }
     let Some(split) = split_document(&doc.nodes, path) else {
         return false;
     };
@@ -5407,6 +5498,7 @@ fn keep_restated(
         doc,
         reading: doc.reading_at(path),
         style_context,
+        landing: target.landing.as_deref(),
         anchors: split.anchors(),
         repeated_anchors: match has_directive {
             true => repeated_anchors(node),
@@ -5478,6 +5570,9 @@ struct RestatedKeeper<'py, 'a> {
     reading: Reading,
     /// How a scalar of the assigned value reads where it is written.
     style_context: restyle::StyleContext<'a>,
+    /// Which nodes of the assigned value are copies of parsed nodes, which say
+    /// themselves how they are written.
+    landing: Option<&'a Landing>,
     anchors: AnchorMap<'a>,
     /// The anchor names the replaced node defines more than once, where it
     /// holds a directive. An alias further down means the last of them, and
@@ -5621,6 +5716,9 @@ impl<'a> RestatedKeeper<'_, 'a> {
     /// else keep the text or what is inside `old` that `new` restates.
     /// Whether `old` as a whole was kept.
     fn keep(&self, old: &'a YamlNode, new: &mut YamlNode) -> bool {
+        if self.landing.is_some_and(|landing| landing.is_copy(new)) {
+            return false;
+        }
         let restated = self.is_restated(old, new) && !self.repeats_an_anchor(old);
         if restated {
             *new = old.clone();
@@ -5637,7 +5735,11 @@ impl<'a> RestatedKeeper<'_, 'a> {
     /// and `"1"` are four values. A custom tag does not show in what a node
     /// reads as, so one that `new_val` brings along has to be there already.
     fn is_restated(&self, node: &'a YamlNode, new_val: &YamlNode) -> bool {
-        if !is_directive_value(node) {
+        if !is_directive_value(node)
+            || self
+                .landing
+                .is_some_and(|landing| landing.holds_copy(new_val))
+        {
             return false;
         }
 
@@ -5792,6 +5894,33 @@ fn key_spelling(key: &Bound<'_, PyAny>) -> PyResult<String> {
     Ok(key.repr()?.to_string())
 }
 
+/// The values `extend` adds, given what it was called with.
+///
+/// Iterating a view gives its scalars as plain data. Its cursor gives a cursor
+/// for each item, so the items of a parsed sequence are all copied with what
+/// is written around them, as they are when added one by one.
+fn values_to_add<'py>(values: &Bound<'py, PyAny>) -> PyResult<Vec<Bound<'py, PyAny>>> {
+    let cursor = if let Ok(view) = values.cast::<YAMLRocksDocumentView>() {
+        let view = view.get();
+        let root = view.root.bind(values.py());
+        let is_sequence = {
+            let doc = read_document(root)?;
+            let contents = Contents::of(values.py(), &doc, &view.path, stale_view)?;
+            matches!(contents.node.kind, YamlNodeKind::Sequence(_))
+        };
+        is_sequence.then(|| values.getattr("node")).transpose()?
+    } else if let Ok(doc) = values.cast::<YAMLRocksDocument>() {
+        let is_sequence = matches!(
+            read_document(doc)?.nodes.as_slice(),
+            [root] if matches!(root.kind, YamlNodeKind::Sequence(_))
+        );
+        is_sequence.then(|| values.getattr("node")).transpose()?
+    } else {
+        None
+    };
+    cursor.as_ref().unwrap_or(values).try_iter()?.collect()
+}
+
 /// Insert `values` into the sequence at `path` of `root`, the first in front
 /// of the item `index` addresses (`None` for behind the last), the rest
 /// behind it in order. `method` names the call in an error.
@@ -5829,9 +5958,20 @@ fn insert_items(
         Some(index) => insert_position(index, len)?,
         None => len,
     };
+    let mut target = target;
+    if values.iter().any(|value| holds_parsed_node(py, value)) {
+        let landing = Landing::new(root, path, Slot::New(at), revision);
+        target.landing = Some(Rc::new(landing));
+    }
     let nodes = values
         .iter()
-        .map(|value| python_to_node(py, value, &target))
+        .map(|value| {
+            let mut node = python_to_node(py, value, &target)?;
+            if let Some(landing) = &target.landing {
+                landing.settle_item(&mut node);
+            }
+            Ok(node)
+        })
         .collect::<PyResult<Vec<_>>>()?;
     // Nothing to add, as for `extend([])`, changes nothing.
     if nodes.is_empty() {
@@ -5867,6 +6007,7 @@ fn insert_items(
         items.insert(position, added_item(node));
     }
     note_entries_added(container, count);
+    finish_landing(doc, &target);
     Ok(())
 }
 
@@ -5912,6 +6053,14 @@ impl<'py> Neighbour<'py> {
     fn key(&self) -> &Bound<'py, PyAny> {
         match self {
             Self::Before(key) | Self::After(key) => key,
+        }
+    }
+
+    /// Where the new pair goes, for a neighbour at the position `neighbour`.
+    fn position(&self, neighbour: usize) -> usize {
+        match self {
+            Self::Before(_) => neighbour,
+            Self::After(_) => neighbour + 1,
         }
     }
 }
@@ -5972,14 +6121,36 @@ fn insert_pair(
         PairsFor::Insert,
     )?;
     let slot = plan_slot(py, root, path, key, key_lookup, &target, revision, stale)?;
-    let new_val = python_to_node(py, value, &target)?;
+    // A copied alias refers to what is written before it, so where the pair
+    // goes is settled for a parsed node before it is copied.
+    let target = if holds_parsed_node(py, value) {
+        let doc = read_unchanged(root, revision)?;
+        let positions = settle_own_pairs(
+            &doc,
+            path,
+            &neighbour_pairs,
+            reading,
+            neighbour_key,
+            stale,
+            PairsFor::Insert,
+        )?;
+        let position = positions
+            .first()
+            .map_or(0, |&first| neighbour.position(first));
+        drop(doc);
+        let slot = Slot::New(position);
+        YAMLRocksDocument::landing_target(root, path, slot, revision, value, target)
+    } else {
+        target
+    };
+    let mut new_val = python_to_node(py, value, &target)?;
 
     let mut guard = write_unchanged(root, revision)?;
     let doc = &mut *guard;
     let positions = settle_own_pairs(
         doc,
         path,
-        neighbour_pairs,
+        &neighbour_pairs,
         reading,
         neighbour_key,
         stale,
@@ -5990,14 +6161,14 @@ fn insert_pair(
             .clone()
             .unbind(),)));
     };
-    let new_key = match settle_slot(doc, path, slot, reading, stale)? {
+    let mut new_key = match settle_slot(doc, path, slot, reading, stale)? {
         MappingSlot::Add(new_key) => *new_key,
         MappingSlot::Replace(_) => return Err(key_present_refusal(key)),
     };
-    let position = match neighbour {
-        Neighbour::Before(_) => neighbour_position,
-        Neighbour::After(_) => neighbour_position + 1,
-    };
+    let position = neighbour.position(neighbour_position);
+    if let Some(landing) = &target.landing {
+        landing.settle_pair(&mut new_key, &new_val);
+    }
 
     let (document_root, steps) = split_document_mut(&mut doc.nodes, path).ok_or_else(stale)?;
     refuse_too_deep(document_root, steps, usize::MAX, &new_val).ok_or_else(stale)??;
@@ -6005,7 +6176,7 @@ fn insert_pair(
     // A new pair is written in the file its mapping is.
     let file_id = container.content_file_id();
     let mut new_key = added_key(new_key);
-    let mut new_val = marked_modified(new_val);
+    mark_place_modified(&mut new_val);
     place_in_file(&mut new_key, file_id);
     place_in_file(&mut new_val, file_id);
 
@@ -6022,6 +6193,7 @@ fn insert_pair(
     }
     pairs.insert(position, (new_key, new_val));
     note_entries_added(container, 1);
+    finish_landing(doc, &target);
     Ok(())
 }
 
@@ -6397,7 +6569,12 @@ fn replace_node_at(
     path: &[PathSeg],
     mut new_val: YamlNode,
     own: Option<OwnStyle>,
+    target: &ValueTarget,
 ) -> PyResult<()> {
+    let styling = match path.last() {
+        Some(PathSeg::Index(_)) => Styling::of_item(own, target, &mut new_val),
+        _ => Styling::of(own, target),
+    };
     let (document_root, steps) = split_document_mut(&mut doc.nodes, path).ok_or_else(stale_node)?;
     if let Some(file_id) = file_at(document_root, steps) {
         place_in_file(&mut new_val, file_id);
@@ -6409,7 +6586,7 @@ fn replace_node_at(
         document_root,
         &doc.file_map,
         new_val,
-        own,
+        styling,
         stale_node,
         |root| descend_mut(root, steps),
     )
@@ -6434,8 +6611,8 @@ fn added_key(key: YamlNode) -> YamlNode {
 
 /// `node`, marked as an item an edit added to a sequence (see
 /// [`SourcePlace::Added`]).
-fn added_item(node: YamlNode) -> YamlNode {
-    let mut node = marked_modified(node);
+fn added_item(mut node: YamlNode) -> YamlNode {
+    mark_place_modified(&mut node);
     node.set_source_place(Some(Box::new(SourcePlace::Added)));
     node
 }
@@ -6485,15 +6662,20 @@ fn refuse_too_deep(
     let enclosing =
         holders_in_file(document_root, steps, file_id) + usize::from(held) + usize::from(wrapped);
 
-    let depth = enclosing + nesting_depth(value);
+    Some(too_deep(enclosing + nesting_depth(value)))
+}
+
+/// Fail when a value nested `depth` levels deep, what holds it included, is
+/// past what the parser reads back.
+fn too_deep(depth: usize) -> PyResult<()> {
     if depth <= crate::limits::MAX_DEPTH {
-        return Some(Ok(()));
+        return Ok(());
     }
-    Some(Err(pyo3::exceptions::PyValueError::new_err(format!(
+    Err(pyo3::exceptions::PyValueError::new_err(format!(
         "value is too deeply nested to write here: {depth} levels deep with what \
          holds it, past the maximum nesting depth ({}) the document is read back with",
         crate::limits::MAX_DEPTH
-    ))))
+    )))
 }
 
 /// How many of the collections holding the node `steps` below
@@ -6627,11 +6809,15 @@ fn place_in_file(value: &mut YamlNode, file_id: u32) {
     // Grow the native stack on demand: a value is as deep as the Python object
     // it was built from. See [`crate::stack`].
     crate::stack::guard(|| {
-        value.span.file_id = file_id;
-        // The content of a directive kept in the value is in its own file.
-        if value.source().is_some() {
+        // The content of a directive kept in the value is in its own file. A
+        // secret and an environment variable are where the directive is.
+        if let Some(source) = value.source() {
+            if matches!(source.tag.resolved(), "!secret" | "!env_var") {
+                value.span.file_id = file_id;
+            }
             return;
         }
+        value.span.file_id = file_id;
         match &mut value.kind {
             YamlNodeKind::Mapping(pairs) => {
                 for (key, entry) in pairs {
@@ -6715,12 +6901,83 @@ fn is_member_document(container: &YamlNode, position: usize) -> bool {
         .is_some_and(|document| matches!(document.layout, DocumentLayout::Whole))
 }
 
+/// Whether the value converted for `target` is the very node it would replace,
+/// so the assignment changes nothing.
+fn is_own_place(target: &ValueTarget) -> bool {
+    target
+        .landing
+        .as_ref()
+        .is_some_and(|landing| landing.is_own_place())
+}
+
+/// Record in `doc` what the parsed nodes copied into the value of `target`
+/// bring along, once that value is written.
+fn finish_landing(doc: &mut YAMLRocksDocument, target: &ValueTarget) {
+    if let Some(landing) = &target.landing {
+        landing.finish(doc);
+    }
+}
+
+/// How the value an edit puts in the place of another is styled.
+#[derive(Clone, Copy)]
+enum Styling {
+    /// As an assigned value: under the tag of the one it replaces, and where
+    /// it picks its own style, in the quotes or the block style of that one.
+    Assigned(Option<OwnStyle>),
+    /// As an assigned value that holds a copy of the one it replaces, and
+    /// the comments inside that one with it.
+    Wrapping { is_item: bool },
+    /// As the parsed node it is a copy of.
+    Copied,
+}
+
+impl Styling {
+    /// The styling of the value converted for `target`.
+    fn of(own: Option<OwnStyle>, target: &ValueTarget) -> Self {
+        match &target.landing {
+            Some(landing) if landing.is_whole_copy() => Self::Copied,
+            Some(landing) if landing.wraps_replaced() => Self::Wrapping { is_item: false },
+            _ => Self::Assigned(own),
+        }
+    }
+
+    /// The styling of `item`, the value converted for `target` in the place of
+    /// a sequence item. The comments inside a copy go below its dash.
+    fn of_item(own: Option<OwnStyle>, target: &ValueTarget, item: &mut YamlNode) -> Self {
+        if let Some(landing) = &target.landing {
+            landing.settle_inside_item(item);
+        }
+        match Self::of(own, target) {
+            Self::Wrapping { .. } => Self::Wrapping { is_item: true },
+            styling => styling,
+        }
+    }
+}
+
+/// Fail when `value`, about to take the place of the node at `path` of `doc`,
+/// would nest deeper than the parser reads back (see [`refuse_too_deep`]).
+fn refuse_too_deep_at(doc: &YAMLRocksDocument, path: &[PathSeg], value: &YamlNode) -> PyResult<()> {
+    let split = split_document(&doc.nodes, path).ok_or_else(stale_node)?;
+    let root = &split.document[0];
+    match entry_at(root, split.inner) {
+        Some((_, position)) => {
+            let holder = &split.inner[..split.inner.len() - 1];
+            refuse_too_deep(root, holder, position, value).ok_or_else(stale_node)?
+        }
+        None => too_deep(nesting_depth(value)),
+    }
+}
+
 /// Replace `target` with `new_val`, keeping the metadata attached to the
 /// position rather than to the value: its blank lines and comments, anchor,
 /// and tag. An edit then does not silently drop nearby spacing, comments or
 /// markup. [`Comments::adopt_position_from`] says which trivia moves over. A
 /// value that carries a tag of its own, a value object's, keeps that one.
-fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: Option<OwnStyle>) {
+///
+/// A copy of a parsed node brings its tag, or that it has none, and the
+/// comments inside it.
+fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, styling: Styling) {
+    let is_copy = matches!(styling, Styling::Copied);
     // An item an edit added has no text to write over, and its replacement
     // is as new as it was.
     let added = target.is_added();
@@ -6743,11 +7000,18 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     // A value an include directive resolved to carries the comments of the
     // file it was read from. The position's own are the directive's: those
     // around `!include x.yaml` here, which the new value takes over.
-    let position_comments = match target.source() {
+    let mut position_comments = match target.source() {
         Some(source) => source.comments.as_deref().cloned().unwrap_or_default(),
         None => target.take_comments(),
     };
-    new_val.adopt_position_from(position_comments);
+    if let Styling::Wrapping { is_item } = styling {
+        copy::drop_inside_comments(&mut position_comments, is_item);
+    }
+    if is_copy {
+        copy::adopt_place_comments(&mut new_val, position_comments);
+    } else {
+        new_val.adopt_position_from(position_comments);
+    }
     new_val.set_starts_below_introducer(starts_below);
     new_val.set_properties_below_introducer(properties_below);
     new_val.set_blank_below_introducer(blank_below);
@@ -6777,7 +7041,7 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     // the file it was read from, and does not carry over to a value written
     // here.
     new_val.set_anchor(target.take_anchor());
-    if target.source().is_none() && new_val.tag().is_none() {
+    if target.source().is_none() && new_val.tag().is_none() && !is_copy {
         new_val.set_tag(target.take_tag());
     }
     // A null under the tag it keeps has one spelling that reads back as
@@ -6792,7 +7056,9 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     // A string in the place of a quoted or block scalar keeps its style, under
     // the tag it took over. A block scalar is never inside a flow collection,
     // and quotes are written the same there.
-    if let (Some(own), YamlNodeKind::Scalar(old_text, old_style)) = (own, &target.kind) {
+    if let (Styling::Assigned(Some(own)), YamlNodeKind::Scalar(old_text, old_style)) =
+        (styling, &target.kind)
+    {
         if target.source().is_none() {
             let context = restyle::StyleContext {
                 schemas: &own.schemas,
@@ -6804,15 +7070,19 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     }
     // Only a scalar has a line of its own to keep the comment behind a block
     // scalar's header on. Any other value gets it on a line above it.
-    if !matches!(new_val.kind, YamlNodeKind::Scalar(..)) {
+    if !matches!(new_val.kind, YamlNodeKind::Scalar(..)) && new_val.source().is_none() {
         for comment in new_val.head_comments_mut() {
             comment.behind_header = false;
         }
     }
     keep_document_header(target, &mut new_val);
-    new_val.mark_modified();
+    mark_place_modified(&mut new_val);
     new_val.set_source_place(if added {
         Some(Box::new(SourcePlace::Added))
+    } else if new_val.source().is_some() {
+        // The place of a directive's value is one in the file it reads, and
+        // that text is in this one. A new directive rebuilds this file.
+        None
     } else {
         replaced.map(|text| Box::new(SourcePlace::Replacing(text)))
     });
@@ -7049,7 +7319,7 @@ fn plan_own_pairs<'k>(
 fn settle_own_pairs(
     doc: &YAMLRocksDocument,
     path: &[PathSeg],
-    pairs: PlannedPairs<'_>,
+    pairs: &PlannedPairs<'_>,
     reading: Reading,
     key: &Bound<'_, PyAny>,
     stale: fn() -> PyErr,
@@ -7057,7 +7327,7 @@ fn settle_own_pairs(
 ) -> PyResult<Vec<usize>> {
     let known = match pairs {
         PlannedPairs::Known(known) => known,
-        PlannedPairs::Settled(positions) => return Ok(positions),
+        PlannedPairs::Settled(positions) => return Ok(positions.clone()),
     };
 
     let split = split_document(&doc.nodes, path).ok_or_else(stale)?;
@@ -7071,7 +7341,7 @@ fn settle_own_pairs(
         }
         _ => known.all_in(pairs, reading, &anchors),
     };
-    if positions.is_empty() && merges_in(&known, pairs, reading, &anchors) {
+    if positions.is_empty() && merges_in(known, pairs, reading, &anchors) {
         return Err(purpose.merged_refusal(key));
     }
     Ok(positions)
@@ -7128,7 +7398,7 @@ fn del_child(
         PlannedRemoval::Pairs(pairs) => Removal::Pairs(settle_own_pairs(
             &doc,
             path,
-            pairs,
+            &pairs,
             reading,
             key,
             stale,

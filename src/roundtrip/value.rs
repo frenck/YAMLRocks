@@ -5,6 +5,7 @@
 //! themselves are [`crate::roundtrip::read`].
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDate, PyDict, PyFloat, PyInt, PyList, PyString};
@@ -19,6 +20,9 @@ use crate::parser::TagHandles;
 use crate::resolver::{ResolvedValue, Schema};
 use crate::roundtrip::anchors::AnchorMap;
 use crate::roundtrip::ast::{NodeStyle, NodeTag, YamlNode, YamlNodeKind};
+use crate::roundtrip::document::{
+    copied_node, Landing, YAMLRocksDocument, YAMLRocksDocumentView, YAMLRocksNode,
+};
 use crate::roundtrip::key::KeyIdentity;
 use crate::roundtrip::restyle;
 use crate::scalar_key::KeyEquality;
@@ -108,12 +112,30 @@ pub(crate) struct ScalarTarget {
     pub in_flow: bool,
 }
 
+/// How an assigned value is written: as [`ScalarTarget`] says, and for one that
+/// holds parsed nodes, with where it goes.
+#[derive(Clone)]
+pub(crate) struct ValueTarget {
+    pub scalars: ScalarTarget,
+    /// Where the value goes, for one that holds a parsed node to copy (see
+    /// [`holds_parsed_node`]). Without it, a parsed node is refused.
+    pub landing: Option<Rc<Landing>>,
+}
+
+impl std::ops::Deref for ValueTarget {
+    type Target = ScalarTarget;
+
+    fn deref(&self) -> &ScalarTarget {
+        &self.scalars
+    }
+}
+
 /// Where in the value being converted a node sits.
 #[derive(Clone, Copy)]
-struct Place {
-    depth: u32,
+pub(crate) struct Place {
+    pub(crate) depth: u32,
     /// Inside a flow collection.
-    in_flow: bool,
+    pub(crate) in_flow: bool,
     /// The key of a mapping entry, which a value object must keep on one line.
     in_key: bool,
 }
@@ -132,8 +154,8 @@ impl Place {
 /// Build a fresh AST node from a plain Python value (for assignment) into a
 /// document read the way `target` describes.
 ///
-/// A round-trip object (a document, view, or node cursor) is not plain data
-/// and is refused (see [`round_trip_object_error`]).
+/// A parsed node in it (a document, view, or node cursor) becomes a copy of
+/// that node, see [`copied_node`].
 ///
 /// Every node gets a serial of its own, so a path step can tell it apart from
 /// another assigned key in the same mapping.
@@ -144,7 +166,7 @@ impl Place {
 pub(crate) fn python_to_node(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
-    target: &ScalarTarget,
+    target: &ValueTarget,
 ) -> PyResult<YamlNode> {
     let place = Place {
         depth: 0,
@@ -159,7 +181,7 @@ pub(crate) fn python_to_node(
 pub(crate) fn python_to_key_node(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
-    target: &ScalarTarget,
+    target: &ValueTarget,
 ) -> PyResult<YamlNode> {
     let place = Place {
         depth: 0,
@@ -172,7 +194,7 @@ pub(crate) fn python_to_key_node(
 fn python_to_node_depth(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
-    target: &ScalarTarget,
+    target: &ValueTarget,
     place: Place,
 ) -> PyResult<YamlNode> {
     // Grow the native stack on demand so assigning a deeply nested object
@@ -184,7 +206,7 @@ fn python_to_node_depth(
 fn python_to_node_depth_inner(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
-    target: &ScalarTarget,
+    target: &ValueTarget,
     place: Place,
 ) -> PyResult<YamlNode> {
     use crate::scanner::Span;
@@ -201,8 +223,18 @@ fn python_to_node_depth_inner(
     }
     // Any other object is asked for its value by a method of its own, such as
     // `__index__` or `__float__`, or for the `repr` the error names.
-    if crate::stack::on_grown_segment() && !is_plain_data(obj) && !is_value_object(obj) {
+    if crate::stack::on_grown_segment()
+        && !is_plain_data(obj)
+        && !is_value_object(obj)
+        && !is_parsed_node(obj)
+    {
         return Err(too_deep_to_assign());
+    }
+    if is_parsed_node(obj) {
+        return match &target.landing {
+            Some(landing) if !place.in_key => copied_node(py, obj, target, landing, place),
+            _ => Err(parsed_key_error(obj)),
+        };
     }
 
     if let Ok(b) = obj.extract::<bool>() {
@@ -246,7 +278,7 @@ fn python_to_node_depth_inner(
         let mut items = Vec::with_capacity(snapshot.len());
         for item in &snapshot {
             let item_place = place.child(place.in_flow, false);
-            items.push(python_to_node_depth(py, item, target, item_place)?);
+            items.push(converted_item(py, item, target, item_place)?);
         }
         return Ok(YamlNode::new(YamlNodeKind::Sequence(items), span).with_fresh_serial());
     }
@@ -275,10 +307,6 @@ fn python_to_node_depth_inner(
     if obj.is_instance_of::<PyDate>() {
         return timestamp_node(py, obj, target);
     }
-    if let Some(error) = round_trip_object_error(obj) {
-        return Err(error);
-    }
-
     let repr = obj.repr()?.to_string();
     Err(pyo3::exceptions::PyTypeError::new_err(format!(
         "cannot convert {repr} to a YAML node"
@@ -299,23 +327,79 @@ fn is_plain_data(obj: &Bound<'_, PyAny>) -> bool {
         || obj.is_exact_instance_of::<PyDict>()
 }
 
+/// Whether `obj` is a live handle onto a node of a round-trip document, which
+/// is assigned as a copy of that node.
+fn is_parsed_node(obj: &Bound<'_, PyAny>) -> bool {
+    obj.is_instance_of::<YAMLRocksDocumentView>()
+        || obj.is_instance_of::<YAMLRocksNode>()
+        || obj.is_instance_of::<YAMLRocksDocument>()
+}
+
+/// Whether `obj` is a parsed node, or a list, dict or value object with one
+/// somewhere in it: a write needs to know where such a value goes before it
+/// converts it. Runs none of the caller's code.
+///
+/// What cannot be told counts as well: a value nested past what can be
+/// assigned, which the conversion refuses, and one behind an iterator.
+pub(crate) fn holds_parsed_node(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
+    fn holds(py: Python<'_>, obj: &Bound<'_, PyAny>, depth: u32) -> bool {
+        if is_parsed_node(obj) || depth >= MAX_OBJECT_DEPTH {
+            return true;
+        }
+
+        let holds = |child: &Bound<'_, PyAny>| crate::stack::guard(|| holds(py, child, depth + 1));
+        if let Ok(list) = obj.cast::<PyList>() {
+            return list.iter().any(|item| holds(&item));
+        }
+        if let Ok(dict) = obj.cast::<PyDict>() {
+            return crate::ffi::convert::dict_entries(dict)
+                .iter()
+                .any(|(_, value)| holds(value));
+        }
+        if let Ok(tagged) = obj.cast::<YAMLRocksTag>() {
+            return holds(tagged.get().value.bind(py));
+        }
+        // What these hold can be any iterable, which gives its items once.
+        obj.is_instance_of::<YAMLRocksSequence>() || obj.is_instance_of::<YAMLRocksMapping>()
+    }
+
+    holds(py, obj, 0)
+}
+
+/// `item`, an item of a list, converted. The comments a parsed node brings
+/// along go above the dash.
+fn converted_item(
+    py: Python<'_>,
+    item: &Bound<'_, PyAny>,
+    target: &ValueTarget,
+    place: Place,
+) -> PyResult<YamlNode> {
+    let mut node = python_to_node_depth(py, item, target, place)?;
+    if let Some(landing) = &target.landing {
+        landing.settle_item(&mut node);
+    }
+    Ok(node)
+}
+
 /// Convert the entries of a mapping, the keys on one line, and inside a flow
 /// collection when `in_flow`. With `check_keys`, refuse two keys that read as
 /// one: pass it unless every key is a [`typeref::is_exact_scalar`].
 fn mapping_pairs(
     py: Python<'_>,
     entries: &[(Bound<'_, PyAny>, Bound<'_, PyAny>)],
-    target: &ScalarTarget,
+    target: &ValueTarget,
     place: Place,
     in_flow: bool,
     check_keys: bool,
 ) -> PyResult<Vec<(YamlNode, YamlNode)>> {
     let mut pairs = Vec::with_capacity(entries.len());
     for (key, value) in entries {
-        pairs.push((
-            python_to_node_depth(py, key, target, place.child(in_flow, true))?,
-            python_to_node_depth(py, value, target, place.child(in_flow, false))?,
-        ));
+        let mut key = python_to_node_depth(py, key, target, place.child(in_flow, true))?;
+        let value = python_to_node_depth(py, value, target, place.child(in_flow, false))?;
+        if let Some(landing) = &target.landing {
+            landing.settle_pair(&mut key, &value);
+        }
+        pairs.push((key, value));
     }
     if check_keys {
         refuse_duplicate_keys(&pairs, target)?;
@@ -326,7 +410,7 @@ fn mapping_pairs(
 /// Fail when two of the keys of `pairs` read as the same key in a document
 /// read the way `target` describes, or in the file it is written in, read on
 /// its own: the second would hide the first.
-fn refuse_duplicate_keys(pairs: &[(YamlNode, YamlNode)], target: &ScalarTarget) -> PyResult<()> {
+fn refuse_duplicate_keys(pairs: &[(YamlNode, YamlNode)], target: &ValueTarget) -> PyResult<()> {
     let [document_schema, _] = target.reading_schemas;
     for schema in target.reading_schemas {
         let reading = Reading {
@@ -391,7 +475,7 @@ fn is_value_object(obj: &Bound<'_, PyAny>) -> bool {
 fn value_object_node(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
-    target: &ScalarTarget,
+    target: &ValueTarget,
     place: Place,
 ) -> PyResult<Option<YamlNode>> {
     if let Ok(tagged) = obj.cast::<YAMLRocksTag>() {
@@ -405,6 +489,14 @@ fn value_object_node(
         )?;
         if node.tag().is_some() {
             return Err(crate::ffi::convert::nested_tag_error());
+        }
+        if let Some(source) = node.source() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "cannot write tag {} on this value: it is written as a '{}' directive, \
+                 which is its tag",
+                shown(&tagged.tag),
+                source.tag.resolved()
+            )));
         }
         node.set_tag(Some(NodeTag::from(restyle::value_object_tag(
             tagged.tag.clone(),
@@ -474,12 +566,8 @@ fn value_object_node(
             .collect::<PyResult<_>>()?;
         let mut items = Vec::with_capacity(values.len());
         for value in &values {
-            items.push(python_to_node_depth(
-                py,
-                value,
-                target,
-                place.child(in_flow, false),
-            )?);
+            let item_place = place.child(in_flow, false);
+            items.push(converted_item(py, value, target, item_place)?);
         }
         let node = collection_node(YamlNodeKind::Sequence(items), sequence.flow, tag, target)?;
         return Ok(Some(node));
@@ -568,7 +656,7 @@ fn collection_node(
     kind: YamlNodeKind,
     flow: Option<bool>,
     tag: Option<String>,
-    target: &ScalarTarget,
+    target: &ValueTarget,
 ) -> PyResult<YamlNode> {
     let mut node = YamlNode::new(kind, crate::scanner::Span::default()).with_fresh_serial();
     if flow == Some(true) {
@@ -583,7 +671,7 @@ fn collection_node(
 /// handles where it is written, and fail when that tag does not fit it (see
 /// [`restyle::tag_refusal`]). A null under a tag is no longer one the null
 /// style spells, but the tag alone, as a load of `key: !t` gives.
-fn settle_tag(node: &mut YamlNode, target: &ScalarTarget) -> PyResult<()> {
+fn settle_tag(node: &mut YamlNode, target: &ValueTarget) -> PyResult<()> {
     let Some(tag) = node.take_tag() else {
         return Ok(());
     };
@@ -615,7 +703,7 @@ fn settle_tag(node: &mut YamlNode, target: &ScalarTarget) -> PyResult<()> {
 fn timestamp_node(
     py: Python<'_>,
     obj: &Bound<'_, PyAny>,
-    target: &ScalarTarget,
+    target: &ValueTarget,
 ) -> PyResult<YamlNode> {
     if !target.resolve_timestamps {
         let repr = obj.repr()?;
@@ -645,28 +733,21 @@ fn timestamp_node(
     Ok(fresh_scalar(text, ScalarStyle::Plain))
 }
 
-/// The error for assigning a round-trip object, or `None` for anything else.
-///
-/// A document, view, or node cursor is a live handle onto a document, not data,
-/// so it cannot be assigned as a value; its plain data can. The message names
-/// the type alone: a handle's `repr()` reads its document, and the error must
-/// not depend on that document being readable.
-fn round_trip_object_error(obj: &Bound<'_, PyAny>) -> Option<PyErr> {
-    use crate::roundtrip::document::{YAMLRocksDocument, YAMLRocksDocumentView, YAMLRocksNode};
-
+/// The error for a parsed node, `obj`, as a mapping key: a key is plain data.
+/// The message names the type alone: a handle's `repr()` reads its document,
+/// and the error must not depend on that document being readable.
+fn parsed_key_error(obj: &Bound<'_, PyAny>) -> PyErr {
     let (name, plain_data) = if obj.is_instance_of::<YAMLRocksDocumentView>() {
         ("YAMLRocksDocumentView", "view.to_dict()")
     } else if obj.is_instance_of::<YAMLRocksNode>() {
         ("YAMLRocksNode", "node.value")
-    } else if obj.is_instance_of::<YAMLRocksDocument>() {
-        ("YAMLRocksDocument", "doc.to_dict()")
     } else {
-        return None;
+        ("YAMLRocksDocument", "doc.to_dict()")
     };
-    Some(pyo3::exceptions::PyTypeError::new_err(format!(
-        "cannot convert a {name} to a YAML node; assign its plain data instead, \
+    pyo3::exceptions::PyTypeError::new_err(format!(
+        "cannot write a {name} as a mapping key; use its plain data instead, \
          such as {plain_data}"
-    )))
+    ))
 }
 
 /// A freshly assigned null. It is marked synthetic so re-emission applies the
@@ -743,7 +824,7 @@ pub(crate) struct OwnStyle {
 /// its own style: a `str`, or a `YAMLRocksScalar` with neither a style nor a
 /// tag, which is the string it holds. `None` for any other value, whose style
 /// is its own or not a scalar's.
-pub(crate) fn own_style(obj: &Bound<'_, PyAny>, target: &ScalarTarget) -> Option<OwnStyle> {
+pub(crate) fn own_style(obj: &Bound<'_, PyAny>, target: &ValueTarget) -> Option<OwnStyle> {
     let picks_its_own = obj.is_instance_of::<pyo3::types::PyString>()
         || obj
             .cast::<YAMLRocksScalar>()

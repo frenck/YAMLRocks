@@ -2568,6 +2568,9 @@ impl Splicer<'_> {
         in_flow: bool,
     ) -> Option<()> {
         let old = self.old_value(node, replaced, place, in_flow)?;
+        if !in_flow && self.needs_all_lines(node, &old, place) {
+            return self.write_all_lines(node, &old, place);
+        }
         if !self.foot_comments_stay(node, &old, place) {
             return None;
         }
@@ -2653,6 +2656,49 @@ impl Splicer<'_> {
         }
     }
 
+    /// Whether `node` brings what only a copy of a parsed node has: a text over
+    /// several lines, or comments of its own that end it, further than those
+    /// the source has below the old value.
+    fn needs_all_lines(&self, node: &YamlNode, old: &OldValue, place: Place<'_>) -> bool {
+        if !node.is_filled_block_collection() {
+            return emit::is_kept_over_lines(node);
+        }
+        let own = below_foot_comments(node).count();
+        own > 0 && own > comment_lines_in(self.foot_lines_in_source(old, place))
+    }
+
+    /// Write `node` as a whole entry over all lines of the old value, with the
+    /// comments that end it: `node` took those over.
+    fn write_all_lines(&mut self, node: &YamlNode, old: &OldValue, place: Place<'_>) -> Option<()> {
+        let (start, column) = self.entry_text_start(old, place)?;
+        let mut entry = node.clone();
+        self.keep_comments_around(start, old, place, &mut entry)?;
+
+        let text = self.emitted_entry(&entry, place, column)?;
+        let foot = self.foot_lines_in_source(old, place);
+        let end = match foot.trim_end_matches(['\n', '\r']).len() {
+            0 => old.range.end,
+            foot_length => self.line_after(old) + foot_length,
+        };
+        self.write_over_lines(&text, start, end)
+    }
+
+    /// The text of a block entry that holds `node`, from behind its `key:` or
+    /// from its dash on.
+    fn emitted_entry(&self, node: &YamlNode, place: Place<'_>, column: usize) -> Option<Vec<u8>> {
+        let layout = self.layout();
+        self.emitted(match place {
+            Place::Item { .. } => emit::emit_item(node, self.null_style, layout, column),
+            _ => emit::emit_mapping_value(
+                node,
+                place.has_explicit_key(),
+                self.null_style,
+                layout,
+                column,
+            ),
+        })
+    }
+
     /// Where the line after the last line of `old` starts, or the end of the
     /// source when that is its last line, with no line break.
     fn line_after(&self, old: &OldValue) -> usize {
@@ -2672,7 +2718,6 @@ impl Splicer<'_> {
         let (Place::Value { column, .. } | Place::Item { column }) = place else {
             return true;
         };
-        let source = self.source;
 
         // A comment is in place by its column and its text: the source can
         // write it without the blank behind its `#`. So is a blank line, by
@@ -2686,17 +2731,9 @@ impl Splicer<'_> {
             (column, content)
         };
 
-        let after = self.line_after(old);
-        let in_source = if old.form == OldForm::BlockCollection {
-            let line_start = source[..old.range.start]
-                .rfind(['\n', '\r'])
-                .map_or(0, |at| at + 1);
-            let floor = (column + 1).max(old.range.start - line_start);
-            &source[after..after + indented_comment_lines(source, after, floor, usize::MAX)]
-        } else {
-            ""
-        };
-        let in_source: Vec<_> = lines_of(in_source).map(placed).collect();
+        let in_source: Vec<_> = lines_of(self.foot_lines_in_source(old, place))
+            .map(placed)
+            .collect();
 
         let own = below_foot_comments(node).count();
         let comments_in_source = in_source
@@ -2710,17 +2747,7 @@ impl Splicer<'_> {
             return true;
         }
 
-        let text = match place {
-            Place::Item { .. } => emit::emit_item(node, self.null_style, self.layout(), column),
-            _ => emit::emit_mapping_value(
-                node,
-                place.has_explicit_key(),
-                self.null_style,
-                self.layout(),
-                column,
-            ),
-        };
-        let Some(text) = self.emitted(text) else {
+        let Some(text) = self.emitted_entry(node, place, column) else {
             return false;
         };
         let Ok(text) = std::str::from_utf8(&text) else {
@@ -2728,6 +2755,21 @@ impl Splicer<'_> {
         };
         let written: Vec<_> = lines_of(text).map(placed).collect();
         written.ends_with(&in_source)
+    }
+
+    /// The lines of the source with the comments that end the old value: only
+    /// a block collection has any.
+    fn foot_lines_in_source(&self, old: &OldValue, place: Place<'_>) -> &str {
+        let source = self.source;
+        if old.form != OldForm::BlockCollection {
+            return "";
+        }
+        let after = self.line_after(old);
+        let line_start = source[..old.range.start]
+            .rfind(['\n', '\r'])
+            .map_or(0, |at| at + 1);
+        let floor = (Self::entry_column(place) + 1).max(old.range.start - line_start);
+        &source[after..after + indented_comment_lines(source, after, floor, usize::MAX)]
     }
 
     /// The column of the entry at `place`: its key's, its dash's, or 0.
@@ -3070,18 +3112,10 @@ impl Splicer<'_> {
         Some(())
     }
 
-    /// Write `node` as the emitter lays out a whole entry, over the lines of
-    /// the old value: from behind its `key:`, or from its dash, through the
-    /// end of its last line.
-    fn write_lines(
-        &mut self,
-        node: &YamlNode,
-        replaced: &ReplacedText,
-        old: &OldValue,
-        place: Place<'_>,
-    ) -> Option<()> {
+    /// Where an entry is written over from, behind its `key:` or at its dash,
+    /// and its column. `None` when more than the old value is on its line.
+    fn entry_text_start(&self, old: &OldValue, place: Place<'_>) -> Option<(usize, usize)> {
         let source = self.source;
-        let explicit_key = place.has_explicit_key();
         let (start, column) = match place {
             Place::Root => return None,
             Place::Value { key, column } => {
@@ -3111,6 +3145,55 @@ impl Splicer<'_> {
         if !follows.is_empty() && !follows.starts_with('#') {
             return None;
         }
+        Some((start, column))
+    }
+
+    /// Have `entry` hold the comments on the lines written over from `start`
+    /// through the end of `old`. `None` when they have no place in it.
+    fn keep_comments_around(
+        &self,
+        start: usize,
+        old: &OldValue,
+        place: Place<'_>,
+        entry: &mut YamlNode,
+    ) -> Option<()> {
+        // A comment between the dash and the item that is not on the dash's
+        // line is written above the dash, which is out of reach here.
+        let between = &self.source[start..old.range.start];
+        let comments = entry.comments();
+        if matches!(place, Place::Item { .. })
+            && !comments.inline_before_value
+            && !comments.head.is_empty()
+            && between.contains('#')
+        {
+            return None;
+        }
+
+        // A comment behind the `:` or the dash can also be one the tree gave
+        // to the key (`[a]: # note`).
+        keep_comment_of(first_line(between), entry)?;
+        let commented_line = match old.form {
+            OldForm::BlockCollection => "",
+            OldForm::BlockScalar => first_line(&self.source[old.range.clone()]),
+            OldForm::Empty | OldForm::Inline => first_line(&self.source[old.range.end..]),
+        };
+        keep_comment_of(commented_line, entry)
+    }
+
+    /// Write `node` as the emitter lays out a whole entry, over the lines of
+    /// the old value: from behind its `key:`, or from its dash, through the
+    /// end of its last line.
+    fn write_lines(
+        &mut self,
+        node: &YamlNode,
+        replaced: &ReplacedText,
+        old: &OldValue,
+        place: Place<'_>,
+    ) -> Option<()> {
+        let source = self.source;
+        let explicit_key = place.has_explicit_key();
+        let (start, column) = self.entry_text_start(old, place)?;
+        let rest_of_line = first_line(&source[old.range.end..]);
 
         // The comments below the last entry stay in the source.
         let mut entry = node.clone();
@@ -3227,40 +3310,8 @@ impl Splicer<'_> {
             return self.write_over_lines(text, old.range.start, old.range.end);
         }
 
-        // A comment between the dash and the item that is not on the dash's
-        // line is written above the dash, which is out of reach here.
-        let comments = node.comments();
-        if matches!(place, Place::Item { .. })
-            && !comments.inline_before_value
-            && !comments.head.is_empty()
-            && between.contains('#')
-        {
-            return None;
-        }
-
-        // A comment behind the `:` or the dash can also be one the tree gave
-        // to the key (`[a]: # note`).
-        let introducer_line = first_line(&source[start..old.range.start]);
-        keep_comment_of(introducer_line, &mut entry)?;
-        let commented_line = match old.form {
-            OldForm::BlockCollection => "",
-            OldForm::BlockScalar => first_line(&source[old.range.clone()]),
-            OldForm::Empty | OldForm::Inline => rest_of_line,
-        };
-        keep_comment_of(commented_line, &mut entry)?;
-
-        let text = match place {
-            Place::Item { .. } => emit::emit_item(&entry, self.null_style, self.layout(), column),
-            _ => emit::emit_mapping_value(
-                &entry,
-                explicit_key,
-                self.null_style,
-                self.layout(),
-                column,
-            ),
-        };
-        let text = self.emitted(text)?;
-
+        self.keep_comments_around(start, old, place, &mut entry)?;
+        let text = self.emitted_entry(&entry, place, column)?;
         self.write_over_lines(&text, start, old.range.end)
     }
 
@@ -3759,6 +3810,11 @@ fn comment_lines_above(source: &str, line_start: usize) -> Vec<(Range<usize>, &s
     }
     lines.reverse();
     lines
+}
+
+/// How many comment lines `lines` holds, which are comment or blank lines.
+fn comment_lines_in(lines: &str) -> usize {
+    lines_of(lines).filter(|line| line.contains('#')).count()
 }
 
 /// The comments below `node` that are not inside a flow collection's brackets.

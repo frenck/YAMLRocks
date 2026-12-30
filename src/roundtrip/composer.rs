@@ -1372,14 +1372,16 @@ struct HeadColumns {
 /// have a `?` or an anchor in front of it, and an item its dash, which the
 /// comment lines up with. Only a dash on a line of its own is not found there.
 ///
-/// The value of a `? key` pair can start below the line of its `:`. The
-/// comments above that `:`, the first of them on `first_comment_line`, are
-/// written in line with it, so that line is the one to count from. Not for a
-/// block collection (`is_block_collection`), which starts at `column`: its
-/// comments are written below the `:`, in line with its entries.
+/// A `? key` pair can have its `?` and its `:` on lines of their own, with the
+/// key or the value below them. The comments above such a node, the first of
+/// them on `first_comment_line`, are written above the `?` of a key (`is_key`)
+/// and above the `:` of a value, in line with it. So that is what to count
+/// from: the marker right above the comments, or else the first line below
+/// them that holds something.
 ///
-/// A key (`is_key`) can start below a `?` on a line of its own. The comments
-/// between the two are written above that `?`, in line with it.
+/// Not for a value that is a block collection (`is_block_collection`), which
+/// starts at `column`: its comments are written below the `:`, in line with
+/// its entries.
 fn head_columns(
     (line, column): (u32, u32),
     is_key: bool,
@@ -1389,21 +1391,20 @@ fn head_columns(
     intro: Intro,
     context: &CommentContext<'_>,
 ) -> HeadColumns {
-    let below_question_mark = match intro {
-        Intro::None if is_key => bare_question_mark_above(first_comment_line, context),
-        Intro::None | Intro::AfterKey(..) | Intro::AfterDash(_) => None,
+    let below_marker = |marker: u8| {
+        marker_alone_above(first_comment_line, marker, context).unwrap_or_else(|| {
+            indentation_of(
+                first_line_with_content(first_comment_line, line, context),
+                context,
+            )
+        })
     };
-    let indentation = match (below_question_mark, intro) {
-        (Some(question_mark_column), _) => question_mark_column,
-        (None, Intro::None) if is_block_collection && follows_a_colon(line, column, context) => {
-            column
-        }
-        (None, Intro::None) if is_block_collection => indentation_of(line, context),
-        (None, Intro::None) => indentation_of(
-            first_line_with_content(first_comment_line, line, context),
-            context,
-        ),
-        (None, Intro::AfterKey(..) | Intro::AfterDash(_)) => indentation_of(line, context),
+    let indentation = match intro {
+        Intro::AfterKey(..) | Intro::AfterDash(_) => indentation_of(line, context),
+        Intro::None if is_key => below_marker(b'?'),
+        Intro::None if is_block_collection && follows_a_colon(line, column, context) => column,
+        Intro::None if is_block_collection => indentation_of(line, context),
+        Intro::None => below_marker(b':'),
     };
 
     let above_introducer = match (intro, introducer_line) {
@@ -1426,18 +1427,28 @@ fn indentation_of(line: u32, context: &CommentContext<'_>) -> u32 {
         .count() as u32
 }
 
-/// The column of a `?` on a line of its own, when that is the last line with
-/// anything on it above the source line `line`.
-fn bare_question_mark_above(line: u32, context: &CommentContext<'_>) -> Option<u32> {
+/// The column of `marker` (`?` or `:`) when it stands alone on the last line
+/// with anything on it above the source line `line`: nothing but the dashes
+/// of list items in front of it, nothing but an anchor and a tag behind it.
+fn marker_alone_above(line: u32, marker: u8, context: &CommentContext<'_>) -> Option<u32> {
     let text_of = |line: u32| {
         let start = context.line_starts[line as usize];
         let rest = &context.input[start..];
 
-        rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())].trim_matches([' ', '\t'])
+        &rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())]
     };
-    let above = (0..line).rev().find(|&above| !text_of(above).is_empty())?;
+    let text = (0..line)
+        .rev()
+        .map(text_of)
+        .find(|text| !text.trim_matches([' ', '\t']).is_empty())?;
 
-    (text_of(above) == "?").then(|| indentation_of(above, context))
+    let column = text.find(|character| !matches!(character, ' ' | '-'))?;
+    let behind = text[column..].strip_prefix(marker as char)?;
+    let alone = behind
+        .split([' ', '\t'])
+        .all(|property| property.is_empty() || property.starts_with(['&', '!']));
+
+    alone.then_some(column as u32)
 }
 
 /// Whether the `:` of a `? key` pair opens the source line `line`, in front

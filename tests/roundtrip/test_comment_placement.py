@@ -1818,3 +1818,66 @@ def test_a_comment_below_an_empty_explicit_key_keeps_its_column(
     doc = yamlrocks.loads(source, option=RT)
 
     assert reemit.emit_from_tree(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"k:\n  ? a\n  :\n  # c\n    v\n",
+            b"k:\n  ? a\n  # c\n  : v\n",
+            id="below-the-colon-in-line-with-it",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n  :\n    # c\n    v\n",
+            b"k:\n  ? a\n    # c\n  : v\n",
+            id="below-the-colon-in-line-with-the-value",
+        ),
+        pytest.param(
+            b"k:\n  x: 1\n  # c\n  ?\n    - a\n  : v\n",
+            b"k:\n  x: 1\n  # c\n  ?\n    - a\n  : v\n",
+            id="above-the-question-mark-of-a-list-key",
+        ),
+        pytest.param(
+            b"- ?\n  # c\n    a\n  : v\n",
+            b"-\n  # c\n  ? a\n  : v\n",
+            id="below-a-question-mark-behind-a-dash",
+        ),
+    ],
+)
+def test_a_comment_at_a_marker_of_its_own_line_keeps_its_column(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment at a `?` or `:` on a line of its own is counted from that marker."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"k:\n  ? &x\n  # c\n    a\n  : v\n",
+            b"k:\n  # c\n  ? &x a\n  : v\n",
+            id="below-a-question-mark-with-an-anchor",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n  : !!str\n  # c\n    v\n",
+            b"k:\n  ? a\n  # c\n  : !!str v\n",
+            id="below-a-colon-with-a-tag",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n  : !!str &y\n    # c\n    v\n",
+            b"k:\n  ? a\n    # c\n  : !!str &y v\n",
+            id="below-a-colon-with-a-tag-and-an-anchor",
+        ),
+    ],
+)
+def test_a_comment_at_a_marker_with_properties_keeps_its_column(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment below a `?` or `:` with only an anchor or a tag behind it is counted from that marker."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == expected

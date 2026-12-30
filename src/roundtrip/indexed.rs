@@ -11,7 +11,9 @@
 //! - where each key of a large mapping is ([`OwnKeys`]);
 //! - which entries a mapping has through its merge keys ([`MergedKeys`]);
 //! - where each node hangs in the tree ([`Parents`]), for a cursor on a node an
-//!   alias or a merge key led to.
+//!   alias or a merge key led to;
+//! - where each anchored node is written ([`DefinitionPlace`]), from the first
+//!   copy that writes an alias out.
 //!
 //! # Why an index is never stale
 //!
@@ -27,7 +29,7 @@ use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::anchors::{AnchorIndex, AnchorMap};
+use super::anchors::{definition_places, AnchorIndex, AnchorMap, DefinitionPlace};
 use super::key::KeyIdentity;
 use super::value::mapping_has_merge_key;
 use super::{YamlNode, YamlNodeKind};
@@ -83,6 +85,8 @@ struct Indexes {
     merged_entries: usize,
     /// By position of the document.
     parents: HashMap<usize, Slot<Parents>>,
+    /// By position of the document.
+    places: HashMap<usize, Arc<HashMap<usize, DefinitionPlace>>>,
 }
 
 /// An index, or how often it was asked for so far.
@@ -343,6 +347,28 @@ impl DocumentTree {
             .anchors
             .insert(document, kept);
         index
+    }
+
+    /// Where each anchored node of the document at `document` is written, by
+    /// the address of the node.
+    pub(crate) fn definition_places(
+        &self,
+        document: usize,
+    ) -> Arc<HashMap<usize, DefinitionPlace>> {
+        if let Some(places) = self
+            .lock()
+            .as_ref()
+            .and_then(|indexes| indexes.places.get(&document))
+        {
+            return Arc::clone(places);
+        }
+
+        let places = Arc::new(definition_places(&self.roots[document]));
+        self.lock()
+            .get_or_insert_default()
+            .places
+            .insert(document, Arc::clone(&places));
+        places
     }
 
     /// The index of the keys of the mapping `pairs` of this tree, read under

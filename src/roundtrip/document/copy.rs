@@ -36,8 +36,7 @@ use crate::include::{
 use crate::limits::{MAX_ALIAS_NODES, MAX_INCLUDE_DEPTH};
 use crate::resolver::Schema;
 use crate::roundtrip::anchors::{
-    collect_edited_nodes, definition_places, definitions_before, entry_file, AnchorMap,
-    DefinitionPlace,
+    collect_edited_nodes, definitions_before, entry_file, AnchorMap, DefinitionPlace,
 };
 use crate::roundtrip::ast::{
     same_foot_lines, same_head_lines, BlankRun, Comments, DocumentLayout, HeadComment,
@@ -349,8 +348,8 @@ enum Role {
 /// The parsed node an assignment copies.
 struct Original<'d> {
     doc: &'d YAMLRocksDocument,
-    /// The root of the document it is in.
-    document: &'d YamlNode,
+    /// The position of the document it is in.
+    document: usize,
     node: &'d YamlNode,
     /// The collections it is in, outermost first, each with the position of
     /// the entry that leads to it.
@@ -377,12 +376,12 @@ impl<'d> Original<'d> {
             if contents.shared.is_none() {
                 return Self::at(doc, path).ok_or_else(stale_view);
             }
-            let document = &doc.nodes[contents.document];
+            let root = &doc.nodes[contents.document];
             let mut holders = Vec::new();
-            let role = find(document, contents.node, &mut holders).ok_or_else(stale_view)?;
+            let role = find(root, contents.node, &mut holders).ok_or_else(stale_view)?;
             return Ok(Self {
                 doc,
-                document,
+                document: contents.document,
                 node: contents.node,
                 holders,
                 role,
@@ -407,8 +406,7 @@ impl<'d> Original<'d> {
     /// The node written at `path` of `doc`.
     fn at(doc: &'d YAMLRocksDocument, path: &[PathSeg]) -> Option<Self> {
         let split = split_document(&doc.nodes, path)?;
-        let document = split.document.first()?;
-        let mut node = document;
+        let mut node = split.document.first()?;
         let mut holders = Vec::with_capacity(split.inner.len());
         for step in split.inner {
             holders.push((node, step_position(node, step)?));
@@ -423,7 +421,7 @@ impl<'d> Original<'d> {
         };
         Some(Self {
             doc,
-            document,
+            document: split.index,
             node,
             holders,
             role,
@@ -655,7 +653,6 @@ pub(crate) fn copied_node(
         target,
         landing,
         site,
-        places: OnceCell::new(),
         dropped: OnceCell::new(),
     };
     copier.refuse_part_of_secret()?;
@@ -697,9 +694,6 @@ struct Copier<'a, 'd, 'py> {
     target: &'a ValueTarget,
     landing: &'a Landing,
     site: &'a Site,
-    /// Where each anchored node of the original's document is written. Only
-    /// looked up to write an alias out.
-    places: OnceCell<HashMap<usize, DefinitionPlace>>,
     /// The nodes whose anchors the copy does not have: those inside the
     /// original, and inside each definition being written out. Only looked up
     /// once it has an alias.
@@ -873,7 +867,12 @@ impl Copier<'_, '_, '_> {
             .dropped_nodes()
             .borrow()
             .contains(&std::ptr::from_ref(definition));
-        let stays = !write_out && !is_dropped && self.landing.names(self.to, name, definition)?;
+        // No name in another document stands for a node of this one.
+        let same_document = std::ptr::eq(self.original.doc, self.to);
+        let stays = !write_out
+            && same_document
+            && !is_dropped
+            && self.landing.names(self.to, name, definition)?;
         Ok((!stays).then_some(definition))
     }
 
@@ -900,8 +899,10 @@ impl Copier<'_, '_, '_> {
         // comes to an end too.
         self.spend()?;
         let place = self
-            .places
-            .get_or_init(|| definition_places(self.original.document))
+            .original
+            .doc
+            .nodes
+            .definition_places(self.original.document)
             .get(&address(definition))
             .copied()
             .unwrap_or(DefinitionPlace {

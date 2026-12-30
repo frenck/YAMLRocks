@@ -320,9 +320,9 @@ def test_random_copies_and_edits_match_plain_data(seed):
             continue
 
         if action == "delete" and isinstance(plain_holder, dict) and here[-1] in holder:
-            # The value a merge key brings in shows again.
-            break
-        if action in ("assign", "node"):
+            # The value the merge key brings in shows again.
+            plain_holder[here[-1]] = copy.deepcopy(data["map"][here[-1]])
+        elif action in ("assign", "node"):
             plain_holder[here[-1]] = value
         elif action == "add" and isinstance(plain_holder, dict):
             plain_holder[f"added{step}"] = value

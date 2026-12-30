@@ -208,7 +208,7 @@ class YAMLRocksDocumentView:
         ``key`` already, and ``TypeError`` on a sequence.
         """
 
-    def extend(self, values: Iterable[Any]) -> None:
+    def extend(self, values: Iterable[Any] | YAMLRocksNode) -> None:
         """Append every value of ``values``; when one cannot be converted, none is added.
 
         The items of a sequence view, cursor or document are copied with their
@@ -380,7 +380,7 @@ class YAMLRocksDocument:
         ``key`` already, and ``TypeError`` on a sequence.
         """
 
-    def extend(self, values: Iterable[Any]) -> None:
+    def extend(self, values: Iterable[Any] | YAMLRocksNode) -> None:
         """Append every value of ``values``; when one cannot be converted, none is added.
 
         The items of a sequence view, cursor or document are copied with their

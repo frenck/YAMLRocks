@@ -4774,18 +4774,19 @@ fn reads_only_before_colon(key: &YamlNode) -> bool {
 /// lines because it holds comments, or a scalar that was read over several
 /// lines and is written back as it was. A block scalar is not among those.
 pub(super) fn is_kept_over_lines(node: &YamlNode) -> bool {
+    flow_holds_comments(node) || holds_text_over_lines(node)
+}
+
+/// Whether `node` is, or holds at any depth, a scalar that is written back over
+/// several lines as it was read. A block scalar is not among those.
+fn holds_text_over_lines(node: &YamlNode) -> bool {
     // Grow the native stack on demand. See [`crate::stack`].
     crate::stack::guard(|| match &node.kind {
         YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) => false,
-        YamlNodeKind::Mapping(pairs) => {
-            flow_holds_comments(node)
-                || pairs
-                    .iter()
-                    .any(|(key, value)| is_kept_over_lines(key) || is_kept_over_lines(value))
-        }
-        YamlNodeKind::Sequence(items) => {
-            flow_holds_comments(node) || items.iter().any(is_kept_over_lines)
-        }
+        YamlNodeKind::Mapping(pairs) => pairs
+            .iter()
+            .any(|(key, value)| holds_text_over_lines(key) || holds_text_over_lines(value)),
+        YamlNodeKind::Sequence(items) => items.iter().any(holds_text_over_lines),
         _ => node
             .comments()
             .raw

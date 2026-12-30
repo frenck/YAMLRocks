@@ -194,8 +194,9 @@ def test_assigning_a_stale_view_raises_key_error():
     assert reread(doc) == {"a": [1]}
 
 
-def test_a_value_that_changes_the_document_next_to_a_copy_writes_nothing():
-    """A copy made before the conversion of the next value changed the document is not written."""
+@pytest.mark.parametrize("copy_first", [True, False])
+def test_a_value_that_changes_the_document_next_to_a_copy_writes_nothing(copy_first):
+    """No copy is written when converting the value before or behind it changed the document."""
     doc = load()
 
     class Writes:
@@ -203,10 +204,9 @@ def test_a_value_that_changes_the_document_next_to_a_copy_writes_nothing():
             del doc["b"]
             return 1.0
 
+    values = [doc["b"], Writes()] if copy_first else [Writes(), doc["b"]]
     with pytest.raises(RuntimeError, match="changed while"):
-        doc["c"] = [doc["b"], Writes()]
-    with pytest.raises(KeyError):
-        doc["c"] = [Writes(), doc["b"]]
+        doc["c"] = values
     assert reread(doc) == {"a": [1]}
 
 

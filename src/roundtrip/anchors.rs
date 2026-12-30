@@ -18,8 +18,10 @@ use std::sync::Arc;
 
 use crate::key_text::Reading;
 use crate::limits::MAX_ALIAS_NODES;
+use crate::parser::{expand_tag, TagHandles};
 use crate::roundtrip::ast::{
-    BlankRun, DocumentLayout, IncludeSource, IncludedDirectory, YamlNode, YamlNodeKind,
+    BlankRun, DocumentLayout, IncludeSource, IncludedDirectory, NodeTag, SecretOrigin, YamlNode,
+    YamlNodeKind,
 };
 use crate::roundtrip::key::KeyStep;
 use crate::scanner::Span;
@@ -396,40 +398,92 @@ pub(crate) fn for_each_child(
     }
 }
 
+/// Why [`detached_clone`] made no copy.
+#[derive(Debug)]
+pub(crate) enum DetachRefusal {
+    /// It would hold more than [`MAX_ALIAS_NODES`] nodes.
+    TooManyNodes,
+    /// It holds the `!secret` named `name`, written in the file `file_id`,
+    /// which cannot be written as that directive in the file of the copy.
+    Secret {
+        name: Box<str>,
+        file_id: u32,
+        /// Whether a directory include merged the entries of the secret with
+        /// others, so no node stands for the directive.
+        merged: bool,
+    },
+    /// It holds a directive written in the file `file_id` whose tag, `tag`,
+    /// the `%TAG` directives of the copy's document leave no way to write.
+    Tag { tag: Box<str>, file_id: u32 },
+}
+
+/// Where a detached copy is written, which decides the directives it can hold.
+pub(crate) struct DetachedPlace<'a> {
+    /// The `%TAG` handles of the document the copy is written in.
+    pub handles: TagHandles,
+    /// Whether a `!secret` written in the file with the given `file_id` still
+    /// reads the same secret when it is written in the file of the copy.
+    pub reads_same_secret: &'a dyn Fn(u32, &SecretOrigin) -> bool,
+}
+
 /// Deep-clone `node` into an independent subtree: anchors stripped and inner
 /// aliases expanded to copies of their targets, but styles and comments kept.
 /// Used by `YAMLRocksNode.detach`. `refs` resolves each alias to its (real)
 /// definition node.
 ///
-/// `None` when the copy would hold more than [`MAX_ALIAS_NODES`] nodes: the
-/// caller refuses the edit instead of writing a copy with holes in it.
-pub(crate) fn detached_clone(node: &YamlNode, refs: &AnchorIndex<'_>) -> Option<YamlNode> {
+/// An include is written out in full, but a `!secret` or `!env_var` stays the
+/// directive it is: its value never goes into the file of the copy.
+///
+/// Refused when the copy would hold more than [`MAX_ALIAS_NODES`] nodes, or a
+/// secret that cannot stay a directive: the caller refuses the edit instead of
+/// writing a copy with holes in it, or one that gives a secret away.
+pub(crate) fn detached_clone(
+    node: &YamlNode,
+    refs: &AnchorIndex<'_>,
+    place: &DetachedPlace<'_>,
+) -> Result<YamlNode, DetachRefusal> {
     let mut nodes_left = MAX_ALIAS_NODES;
-    detached_clone_budgeted(node, refs, &mut nodes_left)
+    detached_clone_budgeted(node, refs, place, &mut nodes_left)
 }
 
 fn detached_clone_budgeted(
     node: &YamlNode,
     refs: &AnchorIndex<'_>,
+    place: &DetachedPlace<'_>,
     nodes_left: &mut usize,
-) -> Option<YamlNode> {
-    crate::stack::guard(|| detached_clone_budgeted_inner(node, refs, nodes_left))
+) -> Result<YamlNode, DetachRefusal> {
+    crate::stack::guard(|| detached_clone_budgeted_inner(node, refs, place, nodes_left))
 }
 
 fn detached_clone_budgeted_inner(
     node: &YamlNode,
     refs: &AnchorIndex<'_>,
+    place: &DetachedPlace<'_>,
     nodes_left: &mut usize,
-) -> Option<YamlNode> {
+) -> Result<YamlNode, DetachRefusal> {
+    if let Some(source) = node.source() {
+        if source.is_secret_or_env_var() {
+            return detached_directive(node, source, place, nodes_left);
+        }
+        if let Some((name, file_id)) = merged_secret(source) {
+            return Err(DetachRefusal::Secret {
+                name: name.into(),
+                file_id,
+                merged: true,
+            });
+        }
+    }
+
     // Every node copied, an alias hop included, is paid for. That bounds an
     // alias bomb, and a cycle (which the composer refuses) as well.
-    *nodes_left = nodes_left.checked_sub(1)?;
+    spend(nodes_left)?;
+    let mut copy = |node| detached_clone_budgeted(node, refs, place, nodes_left);
     let kind = match &node.kind {
         YamlNodeKind::Alias(_) => match refs.target(node) {
             Some(target) => {
-                let mut copy = detached_clone_budgeted(target, refs, nodes_left)?;
+                let mut copy = copy(target)?;
                 copy.start_in_place_of(node);
-                return Some(copy);
+                return Ok(copy);
             }
             None => YamlNodeKind::Null,
         },
@@ -437,21 +491,18 @@ fn detached_clone_budgeted_inner(
             pairs
                 .iter()
                 .map(|(k, v)| {
-                    let mut key = detached_clone_budgeted(k, refs, nodes_left)?;
+                    let mut key = copy(k)?;
                     // A collection copied in as a key starts at its `?`. The
                     // blank lines above its first entry stood below a key or
                     // a dash.
                     set_blank_above_first_entry(&mut key, BlankRun::default());
-                    Some((key, detached_clone_budgeted(v, refs, nodes_left)?))
+                    Ok((key, copy(v)?))
                 })
-                .collect::<Option<_>>()?,
+                .collect::<Result<_, _>>()?,
         ),
-        YamlNodeKind::Sequence(items) => YamlNodeKind::Sequence(
-            items
-                .iter()
-                .map(|item| detached_clone_budgeted(item, refs, nodes_left))
-                .collect::<Option<_>>()?,
-        ),
+        YamlNodeKind::Sequence(items) => {
+            YamlNodeKind::Sequence(items.iter().map(copy).collect::<Result<_, _>>()?)
+        }
         other => other.clone(),
     };
     let mut out = YamlNode::new(kind, node.span).with_tag_of(node);
@@ -471,7 +522,143 @@ fn detached_clone_budgeted_inner(
     // at the default span) and keys merged from several included files (each
     // at its own file's offsets) can end up with the same span. A serial of
     // its own keeps every key of the copy apart.
-    Some(out.with_fresh_serial())
+    Ok(out.with_fresh_serial())
+}
+
+/// Pay for one node of a copy.
+fn spend(nodes_left: &mut usize) -> Result<(), DetachRefusal> {
+    *nodes_left = nodes_left
+        .checked_sub(1)
+        .ok_or(DetachRefusal::TooManyNodes)?;
+    Ok(())
+}
+
+/// A copy of `node`, the value of the `!secret` or `!env_var` at the end of
+/// `source`, that is written as that directive: one more use of it. The
+/// content is copied as it is, edits included, since it stays in its own file.
+fn detached_directive(
+    node: &YamlNode,
+    source: &IncludeSource,
+    place: &DetachedPlace<'_>,
+    nodes_left: &mut usize,
+) -> Result<YamlNode, DetachRefusal> {
+    let (directive, file_id) = last_directive(source, node.span.file_id);
+    if let Some(origin) = directive.secret() {
+        if !(place.reads_same_secret)(file_id, origin) {
+            return Err(DetachRefusal::Secret {
+                name: directive.target.clone(),
+                file_id,
+                merged: false,
+            });
+        }
+    }
+    // A tag is read under the `%TAG` directives of the document it is
+    // written in, so the copy spells it as its own document reads it.
+    let Some(tag) = tag_written_under(&directive.tag, &place.handles) else {
+        return Err(DetachRefusal::Tag {
+            tag: directive.tag.resolved().into(),
+            file_id,
+        });
+    };
+    spend_on_all(node, nodes_left)?;
+
+    let mut out = node.clone().with_fresh_serial();
+    // The anchor is the one of the definition.
+    out.set_anchor(None);
+
+    let mut directive = directive.clone();
+    directive.tag = tag;
+    // The position is the one of the definition, so the copy is told from
+    // the other uses of a secret by a number no other node has (see
+    // `SecretUse::place`). The serial the node has now is one.
+    directive.copy_id = out.serial();
+    out.set_source(Some(Box::new(directive)));
+
+    Ok(out)
+}
+
+/// `tag` as a document whose `%TAG` directives define `handles` writes it, so
+/// it names there what it names where it was read: as it is written, where
+/// that still reads the same, else in full (`!secret`), else through a handle
+/// of that document (`!e!secret`). `None` where none of them does, as under
+/// a `%TAG !` that gives `!` another meaning and no handle to write it with.
+fn tag_written_under(tag: &NodeTag, handles: &TagHandles) -> Option<NodeTag> {
+    let resolved = tag.resolved();
+    let names_it = |written: &str| expand_tag(written, handles) == resolved;
+
+    if names_it(tag.written()) {
+        return Some(NodeTag::resolving(tag.written().to_owned(), handles));
+    }
+    if names_it(resolved) {
+        return Some(NodeTag::resolving(resolved.to_owned(), handles));
+    }
+
+    // The shortest spelling, and the first of those, so the pick does not
+    // depend on the order of a hash map.
+    handles
+        .iter()
+        .filter(|(handle, _)| handle.as_str() != "!")
+        .filter_map(|(handle, prefix)| {
+            let suffix = resolved.strip_prefix(prefix.as_str())?;
+            let writable = !suffix.is_empty() && !suffix.contains('!');
+            writable.then(|| format!("{handle}{suffix}"))
+        })
+        .filter(|written| names_it(written))
+        .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        .map(|written| NodeTag::resolving(written, handles))
+}
+
+/// The directive at the end of the include chain that starts at `source`,
+/// written in the file `file_id`, and the file that last one is written in.
+fn last_directive(source: &IncludeSource, file_id: u32) -> (&IncludeSource, u32) {
+    let mut last = (source, file_id);
+    while let Some(inner) = last.0.root_directive() {
+        last = (inner, last.0.target_file().unwrap_or(last.1));
+    }
+    last
+}
+
+/// Pay for `node` and every node in it, as they are written.
+fn spend_on_all(node: &YamlNode, nodes_left: &mut usize) -> Result<(), DetachRefusal> {
+    // Grow the native stack on demand. See [`crate::stack`].
+    crate::stack::guard(|| {
+        spend(nodes_left)?;
+        match &node.kind {
+            YamlNodeKind::Mapping(pairs) => pairs.iter().try_for_each(|(key, value)| {
+                spend_on_all(key, nodes_left)?;
+                spend_on_all(value, nodes_left)
+            }),
+            YamlNodeKind::Sequence(items) => items
+                .iter()
+                .try_for_each(|item| spend_on_all(item, nodes_left)),
+            _ => Ok(()),
+        }
+    })
+}
+
+/// The name and the file of the first `!secret` whose entries `source`, a
+/// directory include, merged into its content: a file it read is only that
+/// directive. The entries no longer show that they are a secret's.
+fn merged_secret(source: &IncludeSource) -> Option<(&str, u32)> {
+    let directory = source.content_source().directory()?;
+    let mut documents = directory.members.iter().flat_map(|member| {
+        member
+            .documents
+            .iter()
+            .map(move |document| (member, document))
+    });
+
+    documents.find_map(|(member, document)| {
+        let DocumentLayout::Merged { shell, entries } = &document.layout else {
+            return None;
+        };
+        let source = shell.source().filter(|_| *entries > 0)?;
+        let (directive, file_id) = last_directive(source, member.file_id);
+        match directive.secret() {
+            Some(_) => Some((&*directive.target, file_id)),
+            None => crate::stack::guard(|| merged_secret(directive)),
+        }
+    })
 }
 
 /// One anchor definition's position among all definitions an [`AnchorIndex`]
@@ -1533,8 +1720,9 @@ fn expand_aliases_inner<'r>(
 mod tests {
     use super::{
         alias_bindings, alias_paths_of, alias_target_path, build_anchor_map, collect_anchor_paths,
-        detached_clone, expand_aliases, find_anchor_path, first_rebound_alias, path_precedes,
-        resolve_path, AnchorIndex, Binding, EntrySteps, ItemStep, PathSeg, MAX_ALIAS_NODES,
+        detached_clone as detached_clone_at, expand_aliases, find_anchor_path, first_rebound_alias,
+        path_precedes, resolve_path, AnchorIndex, Binding, DetachRefusal, DetachedPlace,
+        EntrySteps, ItemStep, PathSeg, MAX_ALIAS_NODES,
     };
     use crate::key_text::Reading;
     use crate::roundtrip::ast::{YamlNode, YamlNodeKind};
@@ -1542,6 +1730,15 @@ mod tests {
     use crate::roundtrip::key::{KeyId, KeyStep, StepKey};
     use crate::scanner::Span;
     use std::collections::HashSet;
+
+    /// A copy of `node` for a place in its own file.
+    fn detached_clone(node: &YamlNode, refs: &AnchorIndex<'_>) -> Result<YamlNode, DetachRefusal> {
+        let place = DetachedPlace {
+            handles: crate::parser::TagHandles::new(),
+            reads_same_secret: &|_, _| true,
+        };
+        detached_clone_at(node, refs, &place)
+    }
 
     fn roots(src: &str) -> Vec<YamlNode> {
         compose(src).expect("valid YAML")
@@ -1915,7 +2112,7 @@ mod tests {
         assert_eq!(nested, Some(None));
 
         let refs = AnchorIndex::build(std::slice::from_ref(&node));
-        assert!(detached_clone(&node, &refs).is_none());
+        assert!(detached_clone(&node, &refs).is_err());
         let target = |alias: &YamlNode| refs.target(alias);
         assert!(expand_aliases(&node, &target, &mut { MAX_ALIAS_NODES }).is_none());
     }
@@ -2019,7 +2216,7 @@ mod tests {
         let r = roots(&format!("{}top: *a8\n", billion_laughs(9)));
         let refs = AnchorIndex::build(&r);
         let top = at(&r, &[key("top")]);
-        assert!(detached_clone(top, &refs).is_none());
+        assert!(detached_clone(top, &refs).is_err());
         let target = |alias: &YamlNode| refs.target(alias);
         assert!(expand_aliases(top, &target, &mut { MAX_ALIAS_NODES }).is_none());
 

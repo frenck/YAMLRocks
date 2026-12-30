@@ -647,7 +647,18 @@ impl YamlNode {
     /// blanks that end the alias's line are the ones of this place, not those
     /// behind the target where it is defined.
     pub fn start_in_place_of(&mut self, alias: &YamlNode) {
-        self.set_blanks_behind_value(alias.comments().blanks_behind_value.into());
+        let blanks: Box<str> = alias.comments().blanks_behind_value.into();
+        match self.source_mut() {
+            // The line is the directive's: the content is in another file.
+            Some(source) if source.comments.is_some() || !blanks.is_empty() => {
+                source
+                    .comments
+                    .get_or_insert_with(Box::default)
+                    .blanks_behind_value = blanks;
+            }
+            Some(_) => {}
+            None => self.set_blanks_behind_value(blanks),
+        }
 
         let below = alias.starts_below_introducer();
         self.set_starts_below_introducer(below);
@@ -2704,6 +2715,11 @@ pub struct IncludeSource {
     /// included file holds, so the directive's are kept here, apart. `None`
     /// for the usual directive, which has none, so it allocates nothing.
     pub comments: Option<Box<Comments>>,
+    /// Which copy of the directive this is: zero as a file holds it, and a
+    /// number of its own for each copy `detach()` made of it. The position
+    /// of a copy is the one it was copied from, and its node's serial becomes
+    /// that of a sequence item it replaces, so neither tells two copies apart.
+    pub copy_id: u64,
 }
 
 impl IncludeSource {

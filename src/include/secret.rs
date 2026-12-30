@@ -84,6 +84,7 @@ impl IncludeResolver {
                     resolved.set_serial(0);
                     renew_item_identities(&mut resolved);
                     resolved.set_source(Some(Box::new(IncludeSource {
+                        copy_id: 0,
                         tag: directive_tag(node, "!secret"),
                         target: name.into_boxed_str(),
                         target_style: target_style(node),
@@ -249,6 +250,19 @@ impl IncludeResolver {
         );
         Ok(())
     }
+}
+
+/// Whether a `!secret` that was found in the `secrets.yaml` at `secrets`, by a
+/// lookup from the directory `from`, is found there from the directory `to` as
+/// well. Both directories are canonical, as those of the lookup are.
+///
+/// That is certain only for a `to` the first lookup climbed past: it went
+/// through every directory from there up to the secret, and none of them gave
+/// the name another value. Whether one does on another way up is unknown, so
+/// that is no.
+pub fn finds_same_secret(secrets: &Path, from: &Path, to: &Path) -> bool {
+    let found_in = secrets.parent();
+    from.starts_with(to) && found_in.is_some_and(|found_in| to.starts_with(found_in))
 }
 
 /// A loaded `secrets.yaml`: its document, and where each secret is in it.

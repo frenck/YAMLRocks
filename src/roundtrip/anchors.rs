@@ -422,8 +422,10 @@ pub(crate) struct DetachedPlace<'a> {
     /// The `%TAG` handles of the document the copy is written in.
     pub handles: TagHandles,
     /// Whether a `!secret` written in the file with the given `file_id` still
-    /// reads the same secret when it is written in the file of the copy.
-    pub reads_same_secret: &'a dyn Fn(u32, &SecretOrigin) -> bool,
+    /// reads the same secret when it is written in the file of the copy. The
+    /// origin is where the secret was found, or `None` for one that was
+    /// missing at the load.
+    pub reads_same_secret: &'a dyn Fn(u32, Option<&SecretOrigin>) -> bool,
 }
 
 /// Deep-clone `node` into an independent subtree: anchors stripped and inner
@@ -543,14 +545,14 @@ fn detached_directive(
     nodes_left: &mut usize,
 ) -> Result<YamlNode, DetachRefusal> {
     let (directive, file_id) = last_directive(source, node.span.file_id);
-    if let Some(origin) = directive.secret() {
-        if !(place.reads_same_secret)(file_id, origin) {
-            return Err(DetachRefusal::Secret {
-                name: directive.target.clone(),
-                file_id,
-                merged: false,
-            });
-        }
+    // Without an origin, the secret was missing at the load.
+    let is_secret = directive.tag.resolved() == "!secret";
+    if is_secret && !(place.reads_same_secret)(file_id, directive.secret()) {
+        return Err(DetachRefusal::Secret {
+            name: directive.target.clone(),
+            file_id,
+            merged: false,
+        });
     }
     // A tag is read under the `%TAG` directives of the document it is
     // written in, so the copy spells it as its own document reads it.

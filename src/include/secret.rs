@@ -109,11 +109,23 @@ impl IncludeResolver {
         // faults already returned via `?` above and still raise.
         if self.collect_missing_secrets {
             self.missing_secrets.push(super::MissingReference {
-                name,
+                name: name.clone(),
                 file: requester,
                 span: node.span,
             });
-            return Ok(YamlNode::new(YamlNodeKind::Null, node.span));
+            // The null stands for the directive, which a rebuild of the file
+            // writes again: the secret can be there on the next load.
+            let mut missing = YamlNode::new(YamlNodeKind::Null, node.span);
+            missing.set_source(Some(Box::new(IncludeSource {
+                copy_id: 0,
+                tag: directive_tag(node, "!secret"),
+                target: name.into_boxed_str(),
+                target_style: target_style(node),
+                target_file_id: None,
+                included: None,
+                comments: directive_comments(node),
+            })));
+            return Ok(missing);
         }
 
         let message = format!(

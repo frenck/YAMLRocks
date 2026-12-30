@@ -25,7 +25,7 @@ def load(tmp_path, monkeypatch):
     """Load a source as ``main.yaml``, next to ``SECRETS`` and the given files."""
     monkeypatch.setenv("DB_PASSWORD", "hunter2")
 
-    def load_source(source, files=None):
+    def load_source(source, files=None, **options):
         for name, text in {
             "secrets.yaml": SECRETS,
             **(files or {}),
@@ -34,7 +34,7 @@ def load(tmp_path, monkeypatch):
             path = tmp_path / name
             path.parent.mkdir(exist_ok=True)
             path.write_text(text, newline="\n")
-        return yamlrocks.load(tmp_path / "main.yaml", option=OPTIONS)
+        return yamlrocks.load(tmp_path / "main.yaml", **{"option": OPTIONS, **options})
 
     return load_source
 
@@ -248,3 +248,103 @@ def test_a_document_from_bytes_looks_from_the_include_dir(load, tmp_path):
     doc = yamlrocks.loads(source.encode(), option=OPTIONS, include_dir=tmp_path)
     doc.node["b"].detach()
     assert doc.to_yaml().endswith(b"b:\n  p: !secret pw\n")
+
+
+MISSING = "a: &o !secret nope  # note\nb: *o\ne: !env_var NOPE_X\nc: 1\n"
+
+
+@pytest.fixture
+def load_missing(load):
+    """Load a source in which a missing secret or variable reads as null."""
+
+    def load_source(source, files=None):
+        return load(
+            source,
+            files,
+            on_missing_secret=lambda *_: None,
+            on_missing_env_var=lambda *_: None,
+        )
+
+    return load_source
+
+
+def written_by(doc, tmp_path):
+    """What a save writes to ``main.yaml``."""
+    doc.save()
+    return (tmp_path / "main.yaml").read_bytes().decode()
+
+
+def test_a_missing_directive_is_written_again_on_a_rebuild(load_missing, tmp_path):
+    """It read as null, and the file still asks for the secret and the variable."""
+    doc = load_missing(MISSING)
+    assert doc.to_dict() == {"a": None, "b": None, "e": None, "c": 1}
+
+    doc["z"] = 1
+    assert written_by(doc, tmp_path) == MISSING + "z: 1\n"
+
+
+def test_a_missing_directive_is_written_again_with_the_warning_options(load, tmp_path):
+    """The options that warn about a missing one keep the directive as the callbacks do."""
+    warn = yamlrocks.OPT_SECRET_NOT_FOUND_WARN | yamlrocks.OPT_ENV_VAR_NOT_FOUND_WARN
+    doc = load(MISSING, option=OPTIONS | warn)
+
+    doc["z"] = 1
+    assert written_by(doc, tmp_path) == MISSING + "z: 1\n"
+
+
+def test_a_detached_copy_keeps_a_missing_directive(load_missing, tmp_path):
+    """The copy and the definition both stay the directive."""
+    doc = load_missing(MISSING)
+    doc.node["b"].detach()
+    assert written_by(doc, tmp_path) == MISSING.replace(
+        "b: *o", "b: !secret nope  # note"
+    )
+
+
+def test_a_missing_directive_in_a_flow_collection_is_written_again(
+    load_missing, tmp_path
+):
+    """A flow collection that is written anew keeps them as well."""
+    doc = load_missing("a: {p: !secret nope, q: [!env_var NOPE_X]}\n")
+    doc["a"]["z"] = 1
+    assert written_by(doc, tmp_path) == (
+        "a: {p: !secret nope, q: [!env_var NOPE_X], z: 1}\n"
+    )
+
+
+def test_null_over_a_missing_directive_changes_nothing(load_missing):
+    """Assigning what it reads as leaves the directive, another value replaces it."""
+    doc = load_missing(MISSING)
+    doc["a"] = None
+    doc["e"] = None
+    assert doc.save() == []
+
+    doc["a"] = "plain"
+    assert doc.to_yaml().decode() == MISSING.replace("!secret nope", "plain")
+
+
+def test_a_missing_secret_that_another_folder_could_have_is_refused(load_missing):
+    """Written in a folder the lookup never went through, it could find a secret."""
+    doc = load_missing(
+        "a: !include y/j.yaml\n",
+        {
+            "y/j.yaml": "a: &o !include ../x/i.yaml\nb: *o\n",
+            "x/i.yaml": "p: !secret nope\n",
+            "y/secrets.yaml": "nope: found\n",
+        },
+    )
+    with pytest.raises(yamlrocks.YAMLRocksIncludeError, match="!secret nope"):
+        doc.node["a"]["b"].detach()
+
+    assert doc.node["a"]["b"].is_alias
+    assert doc.save() == []
+
+
+def test_a_missing_secret_stays_missing_in_a_folder_the_lookup_passed(
+    load_missing, tmp_path
+):
+    """The lookup from the included file went through the folder of the alias."""
+    source = "a: &o !include x/i.yaml\nb: *o\n"
+    doc = load_missing(source, {"x/i.yaml": "p: !secret nope\n"})
+    doc.node["b"].detach()
+    assert written_by(doc, tmp_path) == source.replace(" *o", "\n  p: !secret nope")

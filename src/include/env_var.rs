@@ -41,7 +41,20 @@ impl IncludeResolver {
                         file: self.source_file(node.span),
                         span: node.span,
                     });
-                    return Ok(YamlNode::new(YamlNodeKind::Null, node.span));
+                    // The null stands for the directive, which a rebuild of
+                    // the file writes again: the variable can be set on the
+                    // next load.
+                    let mut missing = YamlNode::new(YamlNodeKind::Null, node.span);
+                    missing.set_source(Some(Box::new(IncludeSource {
+                        copy_id: 0,
+                        tag: directive_tag(node, "!env_var"),
+                        target: text.clone().into_boxed_str(),
+                        target_style: target_style(node),
+                        target_file_id: None,
+                        included: None,
+                        comments: directive_comments(node),
+                    })));
+                    return Ok(missing);
                 }
                 Err(_) => {
                     let message = format!("environment variable {} is not defined", shown(name));

@@ -427,6 +427,7 @@ def test_a_removed_closing_comment_leaves_the_text_above_it_alone(
     node.comment_after = None
 
     expected = yamlrocks.loads(source)
-    assert yamlrocks.loads(doc.to_yaml()) == expected
-    assert yamlrocks.loads(reemit.emit_from_tree(doc)) == expected
-    assert b"# d" in doc.to_yaml()
+    for output in (doc.to_yaml(), reemit.emit_from_tree(doc)):
+        assert yamlrocks.loads(output) == expected
+        assert b"# c" not in output
+        assert b"# d" in output

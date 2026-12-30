@@ -324,6 +324,18 @@ def test_a_text_over_more_lines_keeps_its_quotes():
     assert yamlrocks.loads(doc.to_yaml()) == before
 
 
+@pytest.mark.parametrize("quote", ["", "'", '"'], ids=["plain", "single", "double"])
+def test_a_blank_line_with_a_tab_does_not_move_a_text(quote):
+    """The lines of a text stay where they are when the ones with text on them fit."""
+    text = f"{quote}x\n\t\n    y{quote}"
+    doc = yamlrocks.loads(f"a: [{text}]\n", option=RT)
+    before = doc.to_dict()
+    doc.node["a"].style = "block"
+
+    assert doc.to_yaml().decode() == f"a:\n- {text}\n"
+    assert yamlrocks.loads(doc.to_yaml()) == before
+
+
 @pytest.mark.parametrize(
     "value",
     [

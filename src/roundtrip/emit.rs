@@ -5002,14 +5002,16 @@ fn is_loaded_empty_key(key: &YamlNode) -> bool {
 /// distance to each other. The blanks a line starts with are no part of the
 /// value.
 ///
-/// Blank lines need no indentation. A line at column 0 cannot be a `---` or
+/// Blank lines, with or without tabs on them, need no indentation and stay as
+/// they are. A line at column 0 cannot be a `---` or
 /// `...` document marker, as the source could not have held one there.
 fn push_continuation_lines_at(output: &mut Output, raw: &str, floor: usize) {
+    let is_blank = |line: &str| line.trim_matches([' ', '\t', '\n', '\r']).is_empty();
     let indentation = |line: &str| line.bytes().take_while(|&byte| byte == b' ').count();
     let lowest = raw
         .split(['\n', '\r'])
         .skip(1)
-        .filter(|line| !line.trim_start_matches(' ').is_empty())
+        .filter(|line| !is_blank(line))
         .map(indentation)
         .min();
     let missing = lowest.map_or(0, |lowest| floor.saturating_sub(lowest));
@@ -5019,8 +5021,7 @@ fn push_continuation_lines_at(output: &mut Output, raw: &str, floor: usize) {
     }
 
     for (index, line) in raw.split_inclusive(['\n', '\r']).enumerate() {
-        let is_blank = line.trim_matches([' ', '\n', '\r']).is_empty();
-        if index > 0 && !is_blank {
+        if index > 0 && !is_blank(line) {
             output.push_spaces(missing);
         }
         output.push_str(line);
@@ -5932,6 +5933,8 @@ mod tests {
         assert_eq!(at("'x\n   \n y\n   z'", 3), "'x\n   \n   y\n     z'");
         assert_eq!(at("x\r\n\r\n  y", 4), "x\r\n\r\n    y");
         assert_eq!(at("x\n\ty", 2), "x\n  \ty");
+        assert_eq!(at("x\n\t\n  y", 2), "x\n\t\n  y");
+        assert_eq!(at("x\n \t\n y", 2), "x\n \t\n  y");
         assert_eq!(at("x\ny", 0), "x\ny");
         assert_eq!(at("x", 4), "x");
     }

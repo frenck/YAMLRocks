@@ -74,6 +74,21 @@ def test_a_rebuild_keeps_the_escapes(layout: bytes, text: bytes) -> None:
             id="copied",
         ),
         pytest.param(
+            lambda doc: setattr(doc.node["A"], "comment", "note"),
+            b'"\\x41": "\\u00C4" # note\nother: 1\n',
+            id="given-a-comment",
+        ),
+        pytest.param(
+            lambda doc: setattr(doc.node["A"], "tag", "!t"),
+            b'"\\x41": !t "\\u00C4"\nother: 1\n',
+            id="given-a-tag",
+        ),
+        pytest.param(
+            lambda doc: setattr(doc.node["A"], "anchor", "name"),
+            b'"\\x41": &name "\\u00C4"\nother: 1\n',
+            id="given-an-anchor",
+        ),
+        pytest.param(
             lambda doc: setattr(doc.node["A"], "style", "single"),
             b"\"\\x41\": '\xc3\x84'\nother: 1\n",
             id="given-single-quotes",
@@ -96,3 +111,38 @@ def test_a_text_with_the_emitters_own_escapes_keeps_no_source() -> None:
     doc = yamlrocks.loads(source, option=RT)
 
     assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "expected"),
+    [
+        pytest.param(
+            b'key: ["\\u00C4"]\n',
+            lambda doc: setattr(doc.node["key"][0], "comment", "note"),
+            b'key: [\n    "\\u00C4" # note\n  ]\n',
+            id="a-comment-on-a-flow-item",
+        ),
+        pytest.param(
+            b'key: "\\u00C4"\nflow: []\n',
+            lambda doc: doc["flow"].append(doc.node["key"]),
+            b'key: "\\u00C4"\nflow: ["\\u00C4"]\n',
+            id="copied-into-a-flow-list",
+        ),
+        pytest.param(
+            b'key: "\\u00C4"\nflow: {}\n',
+            lambda doc: doc["flow"].__setitem__("copy", doc.node["key"]),
+            b'key: "\\u00C4"\nflow: {copy: "\\u00C4"}\n',
+            id="copied-into-a-flow-mapping",
+        ),
+    ],
+)
+def test_the_escapes_in_a_flow_collection(
+    source: bytes, edit: Callable[[Any], None], expected: bytes
+) -> None:
+    """A commented or copied text in a flow collection keeps its escapes too."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    edit(doc)
+
+    assert reemit.emit_both_ways(doc) == expected
+    assert yamlrocks.loads(expected) == doc.to_dict()

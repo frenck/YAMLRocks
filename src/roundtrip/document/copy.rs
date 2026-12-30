@@ -1060,7 +1060,10 @@ impl Copier<'_, '_, '_> {
         // the line breaks of the document it goes in. After an edit, like to
         // another style, it is no longer the text of the original.
         if let Some(raw) = copy.comments().raw {
-            let fits = !in_flow || self.original.node.style == NodeStyle::Flow;
+            // In a flow collection its further lines may not be deep
+            // enough; a source on one line has none.
+            let on_one_line = !raw.contains(['\n', '\r']);
+            let fits = !in_flow || on_one_line || self.original.node.style == NodeStyle::Flow;
             // Another comment, anchor or tag leaves the text itself as it was.
             let is_retouched = matches!(node.source_place(), Some(SourcePlace::Retouched { .. }));
             let is_current = node.replays_raw() || is_retouched;

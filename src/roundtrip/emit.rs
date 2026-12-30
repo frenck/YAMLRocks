@@ -2388,7 +2388,7 @@ impl RoundTripEmitter {
                 // scalar the author spread over several lines. Either only as
                 // long as those lines still hold it where it is written.
                 if let Some(raw) = node.comments().raw {
-                    if node.replays_raw() && self.raw_replay_fits(raw, value, *style) {
+                    if replays_its_source(node, raw) && self.raw_replay_fits(raw, value, *style) {
                         // Only a block scalar's source ends in its own line
                         // break; a flow scalar's always stops at its last
                         // character, and the line break after it is the
@@ -4928,6 +4928,20 @@ fn gained_properties(value: &YamlNode) -> bool {
 
     let had_none = text.anchor.is_none() && text.tag.is_none();
     had_none && (value.anchor().is_some() || value.tag().is_some())
+}
+
+/// Whether the scalar `node` is written as the source `raw` kept for it. It
+/// is as long as that source is its text. A source on one line, kept for the
+/// escapes it writes, stays so too once the node got another comment, anchor
+/// or tag, which leave the text as it was. One over several lines is written
+/// anew then, as the comment would land behind its last line.
+fn replays_its_source(node: &YamlNode, raw: &str) -> bool {
+    if node.replays_raw() {
+        return true;
+    }
+
+    let on_one_line = !raw.contains(['\n', '\r']);
+    on_one_line && matches!(node.source_place(), Some(SourcePlace::Retouched { .. }))
 }
 
 /// Whether the plain key `key` only reads as itself with its `:` right behind

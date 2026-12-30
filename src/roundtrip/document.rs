@@ -449,7 +449,7 @@ impl YAMLRocksDocument {
 
         let mut this = write_unchanged(slf, revision)?;
         let path = document_prefix(documents, idx);
-        if keep_directives(py, &this, &path, None, &mut new_root) {
+        if keep_restated(py, &this, &path, None, &target, &mut new_root) {
             return Ok(());
         }
         let node = this.nodes.get_mut(idx).ok_or_else(index_out_of_range)?;
@@ -2145,7 +2145,7 @@ impl YAMLRocksNode {
         let own = own.filter(|_| !is_key);
 
         let mut guard = write_unchanged(root, revision)?;
-        if keep_directives(py, &guard, &self.path, None, &mut new_val) {
+        if keep_restated(py, &guard, &self.path, None, &target, &mut new_val) {
             return Ok(());
         }
         replace_node_at(&mut guard, &self.path, new_val, own)
@@ -5144,20 +5144,20 @@ fn set_child(
         Container::Mapping(lookup) => {
             // An entry of a directory's content is written in the file it
             // came from, under that file's directives: the slot comes first.
-            let (mut new_val, own, slot) = if of_directory {
+            let (mut new_val, target, slot) = if of_directory {
                 let slot = plan_slot(py, root, path, key, lookup, &target, revision, stale)?;
                 let target = {
                     let doc = read_document(root)?;
                     let position = slot_position(&doc, path, &slot, reading, stale)?;
                     doc.scalar_target_for_entry(path, position)
                 };
-                let new_val = python_to_node(py, value, &target)?;
-                (new_val, own_style(value, &target), slot)
+                (python_to_node(py, value, &target)?, target, slot)
             } else {
                 let new_val = python_to_node(py, value, &target)?;
                 let slot = plan_slot(py, root, path, key, lookup, &target, revision, stale)?;
-                (new_val, own_style(value, &target), slot)
+                (new_val, target, slot)
             };
+            let own = own_style(value, &target);
 
             let mut guard = write_unchanged(root, revision)?;
             let doc = &mut *guard;
@@ -5166,7 +5166,7 @@ fn set_child(
                 MappingSlot::Replace(position) => *position,
                 MappingSlot::Add(_) => usize::MAX,
             };
-            if keep_directives(py, doc, path, Some(position), &mut new_val) {
+            if keep_restated(py, doc, path, Some(position), &target, &mut new_val) {
                 return Ok(());
             }
 
@@ -5209,7 +5209,7 @@ fn set_child(
 
             let mut guard = write_unchanged(root, revision)?;
             let doc = &mut *guard;
-            if keep_directives(py, doc, path, Some(index), &mut new_val) {
+            if keep_restated(py, doc, path, Some(index), &target, &mut new_val) {
                 return Ok(());
             }
 
@@ -5233,21 +5233,24 @@ fn set_child(
     }
 }
 
-/// Keep the `!secret` and `!env_var` directives that `new_val` only states the
-/// value of, where it is about to replace a node of `doc`: the entry at
-/// `entry` of the collection at `path`, or without one the node at `path`
-/// itself. Whether that node as a whole is such a directive, so there is
-/// nothing to replace.
+/// Keep what `new_val` only states the value of, where it is about to replace
+/// a node of `doc`: the entry at `entry` of the collection at `path`, or
+/// without one the node at `path` itself. Whether `new_val` states that node
+/// as a whole, so there is nothing to replace. `target` is how `new_val` was
+/// converted.
 ///
-/// Writing `new_val` as it is would put the value of a secret in the document
-/// in place of the directive, for an assignment that does not change it
-/// (`doc["pw"] = doc["pw"]`). In a collection, the directives are looked for
+/// What is kept is a `!secret` or `!env_var` directive, and the spelling of a
+/// number, bool, null or date (see [`restyle::restates`]). Writing `new_val`
+/// as it is would put the value of a secret in the document in place of the
+/// directive, or `31` in place of `0x1F`, for an assignment that does not
+/// change it (`doc["pw"] = doc["pw"]`). In a collection, both are looked for
 /// under the same keys and indexes, and moved into `new_val`.
-fn keep_directives(
+fn keep_restated(
     py: Python<'_>,
     doc: &YAMLRocksDocument,
     path: &[PathSeg],
     entry: Option<usize>,
+    target: &ScalarTarget,
     new_val: &mut YamlNode,
 ) -> bool {
     let Some(split) = split_document(&doc.nodes, path) else {
@@ -5261,16 +5264,33 @@ fn keep_directives(
         },
         (node, _) => node,
     };
-    // Most values replace no directive, and need no comparing.
-    let Some(node) = node.filter(|node| holds_directive(node)) else {
+    let Some(node) = node else {
         return false;
     };
 
-    let keeper = DirectiveKeeper {
+    let style_context = restyle::StyleContext {
+        schemas: &target.reading_schemas,
+        resolve_timestamps: target.resolve_timestamps,
+        in_flow: target.in_flow,
+    };
+    if restyle::restates(node, node.resolved_tag(), new_val, style_context) {
+        return true;
+    }
+    // Most values replace no directive, and a scalar has nothing inside it.
+    let has_directive = holds_directive(node);
+    if !has_directive && !(is_collection(node) && is_collection(new_val)) {
+        return false;
+    }
+
+    let keeper = RestatedKeeper {
         py,
         reading: doc.reading_at(path),
+        style_context,
         anchors: split.anchors(),
-        repeated_anchors: repeated_anchors(node),
+        repeated_anchors: match has_directive {
+            true => repeated_anchors(node),
+            false => HashSet::new(),
+        },
     };
     if keeper.is_restated(node, new_val) {
         return true;
@@ -5327,22 +5347,24 @@ fn is_nan_key(key: &KeyId) -> bool {
     matches!(key, KeyIdentity::Scalar(key) if key.is_nan())
 }
 
-/// Finds the directives an assigned value states the value of again, see
-/// [`keep_directives`].
-struct DirectiveKeeper<'py, 'a> {
+/// Finds the directives and scalars an assigned value states the value of
+/// again, see [`keep_restated`].
+struct RestatedKeeper<'py, 'a> {
     py: Python<'py>,
     /// How the document assigned into reads.
     reading: Reading,
+    /// How a scalar of the assigned value reads where it is written.
+    style_context: restyle::StyleContext<'a>,
     anchors: AnchorMap<'a>,
-    /// The anchor names the replaced node defines more than once. An alias
-    /// further down means the last of them, and would mean another one when
-    /// only some of them stay.
+    /// The anchor names the replaced node defines more than once, where it
+    /// holds a directive. An alias further down means the last of them, and
+    /// would mean another one when only some of them stay.
     repeated_anchors: HashSet<&'a str>,
 }
 
-impl<'a> DirectiveKeeper<'_, 'a> {
-    /// Put the directives inside the collection `old` in place of the values
-    /// in `new` that restate them.
+impl<'a> RestatedKeeper<'_, 'a> {
+    /// Put the directives and the spellings inside the collection `old` in
+    /// place of the values in `new` that restate them.
     fn keep_inside(&self, old: &'a YamlNode, new: &mut YamlNode) {
         if old.source().is_some() {
             return;
@@ -5472,13 +5494,15 @@ impl<'a> DirectiveKeeper<'_, 'a> {
         })
     }
 
-    /// Put `old` in place of `new` when `new` restates it, or else keep what
-    /// `new` restates inside it. Whether `old` as a whole was kept.
+    /// Put the directive `old` in place of `new` when `new` restates it, or
+    /// else keep the text or what is inside `old` that `new` restates.
+    /// Whether `old` as a whole was kept.
     fn keep(&self, old: &'a YamlNode, new: &mut YamlNode) -> bool {
         let restated = self.is_restated(old, new) && !self.repeats_an_anchor(old);
         if restated {
             *new = old.clone();
         } else {
+            restyle::keep_text(old, new, self.style_context);
             self.keep_inside(old, new);
         }
         restated

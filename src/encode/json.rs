@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use crate::decode::Value;
+use crate::display::shown;
 use crate::fallible::{self, OutOfMemory, Output};
 
 /// Formatting options for JSON output.
@@ -35,7 +36,9 @@ pub enum JsonError {
     /// It holds something JSON cannot represent, like a collection used as a
     /// mapping key. The message says what.
     Unsupported(&'static str),
-    /// Two keys of one mapping are written as this same JSON key.
+    /// Two keys of one mapping are written as this same JSON key. The key is
+    /// kept as a message shows it, cut short: a copy of a huge one could fail
+    /// for lack of memory.
     RepeatedKey(String),
     /// There was no memory left for it.
     OutOfMemory,
@@ -154,7 +157,7 @@ fn write_object(
         entries.sort_by(|a, b| a.0.cmp(&b.0));
     }
     if let Some(key) = repeated_key(&entries, options.sort_keys)? {
-        return Err(JsonError::RepeatedKey(key.to_owned()));
+        return Err(JsonError::RepeatedKey(shown(key).into_owned()));
     }
 
     out.push(b'{');

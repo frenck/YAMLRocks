@@ -114,6 +114,16 @@ def test_a_document_with_keys_that_become_one_json_key_is_rejected():
             yamlrocks.to_json(doc)
 
 
+def test_a_huge_repeated_json_key_is_cut_short_in_the_message():
+    """The error shows the start of the key, not a copy of all of it."""
+    key = "k" * 1_000_000
+    with pytest.raises(yamlrocks.YAMLRocksEncodeError) as raised:
+        yamlrocks.to_json({key: 1, key.encode(): 2})
+
+    assert "JSON key: kkk" in str(raised.value)
+    assert len(str(raised.value)) < 1000
+
+
 def test_equal_keys_in_different_mappings_are_fine():
     """Only the keys of one mapping can hide each other."""
     obj = {"a": {"k": 1}, "b": [{"k": 2}, {1: 3}, {"1": 4}]}

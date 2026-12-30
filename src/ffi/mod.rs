@@ -849,8 +849,7 @@ pub fn to_json(
     let bytes = bytes.map_err(|error| match error {
         JsonError::Unsupported(message) => errors::encode_error(message.to_owned()),
         JsonError::RepeatedKey(key) => errors::encode_error(format!(
-            "two keys of a mapping are written as the same JSON key: {}",
-            crate::display::shown(&key)
+            "two keys of a mapping are written as the same JSON key: {key}"
         )),
         JsonError::OutOfMemory => OutOfMemory.into(),
     })?;

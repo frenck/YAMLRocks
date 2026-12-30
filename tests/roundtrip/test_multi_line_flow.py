@@ -381,3 +381,77 @@ def test_an_appended_item_gets_the_blanks_before_the_trailing_comma(
     target.append(3)
 
     assert reemit.emit_both_ways(doc) == expected
+
+
+def pop_all(target: Any) -> None:
+    """Remove every item of a list."""
+    while len(target):
+        target.pop()
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "expected"),
+    [
+        pytest.param(
+            b"[1, 2 , ]\n",
+            lambda doc: doc.append(3),
+            b"[1, 2, 3 , ]\n",
+            id="append-behind-other-blanks",
+        ),
+        pytest.param(
+            b"[1, 2 , ]\n",
+            lambda doc: doc.pop(),
+            b"[1 , ]\n",
+            id="delete-the-last-item",
+        ),
+        pytest.param(
+            b"[1 , 2 , ]\n",
+            lambda doc: (pop_all(doc), doc.append(3)),
+            b"[3 , ]\n",
+            id="replace-every-item",
+        ),
+        pytest.param(
+            b"{a: 1 , b: 2 , }\n",
+            lambda doc: doc.__setitem__("x", 3),
+            b"{a: 1 , b: 2 , x: 3 , }\n",
+            id="add-a-key",
+        ),
+        pytest.param(
+            b"{a: 1, b: 2 , }\n",
+            lambda doc: doc.__delitem__("b"),
+            b"{a: 1 , }\n",
+            id="delete-the-last-key",
+        ),
+    ],
+)
+def test_the_blanks_before_a_trailing_comma_stay_in_their_place(
+    source: bytes, edit: Callable[[Any], object], expected: bytes
+) -> None:
+    """The blanks in front of the comma behind the last entry are those of the place, on both paths."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    edit(doc)
+
+    assert reemit.emit_both_ways(doc) == expected
+
+
+def test_a_deleted_item_takes_the_blank_line_above_it_along() -> None:
+    """An item on a line of its own goes with the blank line above it, on both paths."""
+    doc = yamlrocks.loads(b"a: [\n  b,\n\n  c,\n  d\n  ]\n", option=RT)
+
+    del doc["a"][1]
+
+    assert reemit.emit_both_ways(doc) == b"a: [\n  b,\n  d\n  ]\n"
+
+
+def test_new_items_behind_a_tab_are_laid_out_the_same_on_both_paths() -> None:
+    """A list whose items are all replaced, behind a tab that opens a line, is rebuilt."""
+    doc = yamlrocks.loads(b"[\n\t[1],\n\t[2],\n\t[3]]\n", option=RT)
+
+    pop_all(doc)
+    doc.append([4])
+
+    output = reemit.emit_both_ways(doc)
+    # A new item can be a scalar, so the line gets a space in front of its tab.
+    assert output == b"[\n \t[4]]\n"
+    assert yamlrocks.loads(output) == [[4]]

@@ -243,6 +243,8 @@ struct FlowBlanks {
     entry_line: Box<str>,
     /// See [`YamlNode::has_trailing_comma`].
     trailing_comma: bool,
+    /// See [`YamlNode::blanks_before_trailing_comma`].
+    before_trailing_comma: Box<str>,
     /// Whether the collection was loaded without entries.
     loaded_empty: bool,
     /// See [`YamlNode::blanks_before_indicator`].
@@ -1022,10 +1024,41 @@ impl YamlNode {
             .is_some_and(|blanks| blanks.trailing_comma)
     }
 
-    /// Record whether the last entry has a `,` behind it.
+    /// Record whether the last entry has a `,` behind it. The blanks in front
+    /// of that comma, recorded with the last entry, move to the collection.
+    /// See [`blanks_before_trailing_comma`](Self::blanks_before_trailing_comma).
     pub fn set_trailing_comma(&mut self, trailing_comma: bool) {
+        let before = match (trailing_comma, self.flow_entry_end_mut()) {
+            (true, Some(last)) => {
+                let before = last.blanks_before_indicator().into();
+                last.set_blanks_before_indicator(Box::default());
+                before
+            }
+            _ => Box::default(),
+        };
+
         if let Some(blanks) = self.flow_blanks_for(trailing_comma) {
             blanks.trailing_comma = trailing_comma;
+            blanks.before_trailing_comma = before;
+        }
+    }
+
+    /// The blanks in front of the `,` behind the last entry (`[1, 2 ,]`). They
+    /// are those of the place, not of the entry: they stay where the last
+    /// entry is removed, or gets another behind it, as they do in an edit of
+    /// the source.
+    pub fn blanks_before_trailing_comma(&self) -> &str {
+        self.flow_blanks()
+            .map_or("", |blanks| &blanks.before_trailing_comma)
+    }
+
+    /// The node the last entry of this collection ends with: the value of its
+    /// last pair, or its last item.
+    fn flow_entry_end_mut(&mut self) -> Option<&mut Self> {
+        match &mut self.kind {
+            YamlNodeKind::Mapping(pairs) => pairs.last_mut().map(|(_, value)| value),
+            YamlNodeKind::Sequence(items) => items.last_mut(),
+            _ => None,
         }
     }
 
@@ -1086,6 +1119,16 @@ impl YamlNode {
         if self.behind_indicator != BehindIndicator::EntryLine {
             self.set_blanks_behind_indicator(None);
         }
+    }
+
+    /// Whether this entry of a flow collection has a line break between it
+    /// and the `,` in front of it.
+    fn opens_a_line(&self) -> bool {
+        self.behind_indicator == BehindIndicator::EntryLine
+            || self
+                .flow_blanks()
+                .and_then(|blanks| blanks.behind_indicator.as_deref())
+                .is_some_and(|blanks| blanks.contains('\n'))
     }
 
     /// Swap what is in front of this node with what is in front of `other`,
@@ -1663,7 +1706,12 @@ impl YamlNode {
                 continue;
             };
 
+            // An entry on a line of its own goes with that line, and with
+            // the blank lines above it. The next one stays on its own.
             let gone = gone.key.as_mut().unwrap_or(&mut gone.node);
+            if gone.opens_a_line() && next.opens_a_line() {
+                continue;
+            }
             gone.swap_blanks_behind_indicator(next);
         }
     }

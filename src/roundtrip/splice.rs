@@ -167,8 +167,9 @@ struct FlowLayout<'a> {
     /// next, like `, ` or `,`. It holds a line break only where every item is
     /// on a line of its own.
     separator: &'a str,
-    /// Whether its last item has a comma behind it as well.
-    trailing_comma: bool,
+    /// The blanks its last item has between it and the comma behind it, or
+    /// `None` without such a comma.
+    trailing_comma: Option<&'a str>,
     /// For a list with an item to a line, the column of those items.
     indentation: Option<usize>,
 }
@@ -190,7 +191,9 @@ impl<'a> FlowLayout<'a> {
 
         Self {
             separator,
-            trailing_comma: items.last().is_some_and(|last| last.comma.is_some()),
+            trailing_comma: items
+                .last()
+                .and_then(|last| Some(&source[last.end..last.comma?])),
             indentation: an_item_to_a_line(source, items, close),
         }
     }
@@ -729,7 +732,7 @@ impl Splicer<'_> {
                             .extend_from_slice(layout.blanks_before_comma().as_bytes());
                         self.output.push(b',');
                     }
-                    Some(comma) if last && !layout.trailing_comma => {
+                    Some(comma) if last && layout.trailing_comma.is_none() => {
                         self.copy_up_to(comma)?;
                         self.copied = comma + 1;
                     }
@@ -768,9 +771,13 @@ impl Splicer<'_> {
                 self.copy_up_to(at)?;
                 self.output.push_spaces(indentation);
                 self.output.extend_from_slice(&text);
-                if followed || layout.trailing_comma {
-                    self.output
-                        .extend_from_slice(layout.blanks_before_comma().as_bytes());
+                // The last item gets the comma the list ends with.
+                let before_comma = match layout.trailing_comma {
+                    _ if followed => Some(layout.blanks_before_comma()),
+                    trailing => trailing,
+                };
+                if let Some(before_comma) = before_comma {
+                    self.output.extend_from_slice(before_comma.as_bytes());
                     self.output.push(b',');
                 }
                 self.output.extend_from_slice(self.line_break.as_bytes());
@@ -847,6 +854,11 @@ impl Splicer<'_> {
             && is_padding(lead)
             && is_padding(trail)
             && (is_emptied || !opens_line_with_tab(lead));
+        // New items behind a tab that opens a line: the tree lays that out.
+        let behind_tab = replaces_inner && !is_emptied && opens_line_with_tab(lead);
+        if behind_tab && is_padding(lead) && is_padding(trail) {
+            return None;
+        }
         let (lead, trail) = if is_padded { (lead, trail) } else { ("", "") };
 
         let mut text = Vec::new();
@@ -866,10 +878,12 @@ impl Splicer<'_> {
             self.room_for(&mut text, lead.len())?;
             text.extend_from_slice(lead.as_bytes());
         } else {
-            self.room_for(&mut text, trail.len() + 1)?;
-            if layout.trailing_comma {
+            if let Some(before_comma) = layout.trailing_comma {
+                self.room_for(&mut text, before_comma.len() + 1)?;
+                text.extend_from_slice(before_comma.as_bytes());
                 text.push(b',');
             }
+            self.room_for(&mut text, trail.len())?;
             text.extend_from_slice(trail.as_bytes());
         }
 

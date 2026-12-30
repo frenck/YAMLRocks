@@ -2799,27 +2799,19 @@ impl RoundTripEmitter {
         }
     }
 
-    /// Write what the flow collection `node` has behind its last entry, `last`:
-    /// its trailing comma, and the blanks in front of its closing bracket. An
-    /// empty one has nothing there.
+    /// Write what the flow collection `node` has behind its last entry: its
+    /// trailing comma, and the blanks in front of its closing bracket. One
+    /// that does not `holds_entries` has nothing there.
     ///
     /// Kept out of line, as [`emit_flow_separator`](Self::emit_flow_separator).
     #[inline(never)]
-    fn emit_flow_end(&mut self, node: &YamlNode, last: Option<&YamlNode>) {
-        let Some(last) = last else {
+    fn emit_flow_end(&mut self, node: &YamlNode, holds_entries: bool) {
+        if !holds_entries {
             return;
-        };
+        }
 
         if node.has_trailing_comma() {
-            // An entry an edit added has no blanks of its own: it gets the
-            // ones new entries have in front of their comma, as it does when
-            // it is written into the source.
-            let before_comma = if last.is_added() {
-                flow_gap_for_added(node).before_comma
-            } else {
-                last.blanks_before_indicator()
-            };
-            self.emit_flow_blanks(self.fitting(before_comma, ""));
+            self.emit_flow_blanks(self.fitting(node.blanks_before_trailing_comma(), ""));
             self.buf.push(b',');
         }
         let (_, before_closer) = node.blanks_inside_brackets(true);
@@ -2920,7 +2912,7 @@ impl RoundTripEmitter {
             }
         }
         self.flow_depth -= 1;
-        self.emit_flow_end(node, items.last());
+        self.emit_flow_end(node, !items.is_empty());
         self.buf.push(b']');
     }
 
@@ -2951,7 +2943,7 @@ impl RoundTripEmitter {
             self.emit_flow_pair(key, val, Braces::Written, indent);
         }
         self.flow_depth -= 1;
-        self.emit_flow_end(node, pairs.last().map(|(_, value)| value));
+        self.emit_flow_end(node, !pairs.is_empty());
         self.buf.push(b'}');
     }
 

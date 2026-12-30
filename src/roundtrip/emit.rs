@@ -790,7 +790,7 @@ fn last_block_scalar(node: &YamlNode) -> Option<&YamlNode> {
 /// more than one, or nothing but line breaks.
 fn keeps_line_breaks(node: &YamlNode) -> bool {
     if let Some(raw) = node.comments().raw {
-        if !node.modified && block_header_keeps(raw) {
+        if node.replays_raw() && block_header_keeps(raw) {
             return true;
         }
     }
@@ -2378,13 +2378,13 @@ impl RoundTripEmitter {
                 }
             }
             YamlNodeKind::Scalar(value, style) => {
-                // An unmodified block scalar replays its verbatim source, which
+                // An unedited block scalar replays its verbatim source, which
                 // keeps the author's layout: where a folded block's lines broke
                 // cannot be rebuilt from its value. So does a plain or quoted
                 // scalar the author spread over several lines. Either only as
                 // long as those lines still hold it where it is written.
                 if let Some(raw) = node.comments().raw {
-                    if !node.modified && self.raw_replay_fits(raw, value, *style) {
+                    if node.replays_raw() && self.raw_replay_fits(raw, value, *style) {
                         // Only a block scalar's source ends in its own line
                         // break; a flow scalar's always stops at its last
                         // character, and the line break after it is the
@@ -4631,6 +4631,25 @@ fn yaml_11_line_breaks_in(text: &str) -> usize {
         .count()
 }
 
+/// The source `raw` of a block scalar without the comment behind its header,
+/// when it has one there and that is not `comment`. `None` otherwise.
+pub(super) fn without_other_header_comment(raw: &str, comment: Option<&str>) -> Option<String> {
+    if !raw.starts_with(['|', '>']) {
+        return None;
+    }
+
+    let header_end = raw.find(['\n', '\r']).unwrap_or(raw.len());
+    let (header, body) = raw.split_at(header_end);
+    let (indicators, written) = header.split_once('#')?;
+    if comment.map(str::trim) == Some(written.trim()) {
+        return None;
+    }
+    Some(format!(
+        "{}{body}",
+        indicators.trim_end_matches([' ', '\t'])
+    ))
+}
+
 /// The style the verbatim source `raw` of a scalar is written in, which its
 /// first character tells.
 fn written_style(raw: &str) -> ScalarStyle {
@@ -4909,6 +4928,30 @@ fn reads_only_before_colon(key: &YamlNode) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether `node`, a flow collection or a scalar, is written over several
+/// lines because it holds comments, or a scalar that was read over several
+/// lines and is written back as it was. A block scalar is not among those.
+pub(super) fn is_kept_over_lines(node: &YamlNode) -> bool {
+    flow_holds_comments(node) || holds_text_over_lines(node)
+}
+
+/// Whether `node` is, or holds at any depth, a scalar that is written back over
+/// several lines as it was read. A block scalar is not among those.
+fn holds_text_over_lines(node: &YamlNode) -> bool {
+    // Grow the native stack on demand. See [`crate::stack`].
+    crate::stack::guard(|| match &node.kind {
+        YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) => false,
+        YamlNodeKind::Mapping(pairs) => pairs
+            .iter()
+            .any(|(key, value)| holds_text_over_lines(key) || holds_text_over_lines(value)),
+        YamlNodeKind::Sequence(items) => items.iter().any(holds_text_over_lines),
+        _ => node
+            .comments()
+            .raw
+            .is_some_and(|raw| raw.contains(['\n', '\r'])),
+    })
 }
 
 /// Whether a flow collection, at any depth, holds a comment inside its

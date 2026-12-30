@@ -10,10 +10,12 @@
 
 use crate::display::shown;
 use crate::include::ResolveTags;
+use crate::key_text;
 use crate::parser::{named_tag_handle, tag_directive_handle, TagHandles};
 use crate::resolver::bigint;
 use crate::resolver::timestamp::Timestamp;
 use crate::resolver::{ResolvedValue, ScalarKind, Schema};
+use crate::roundtrip::anchors::tag_written_under;
 use crate::roundtrip::ast::{is_include_tag, NodeTag, SourcePlace, YamlNode, YamlNodeKind};
 use crate::roundtrip::value::is_written_merge_key;
 use crate::scanner::ScalarStyle;
@@ -93,10 +95,34 @@ pub(crate) fn node_tag(tag: String, handles: &TagHandles) -> Result<NodeTag, Str
     Ok(NodeTag::resolving(tag, handles))
 }
 
+/// `tag`, read in one document, as a document whose `%TAG` directives define
+/// `handles` writes it so that it names the same there. `None` where nothing
+/// does, for a tag that cannot be written in full.
+///
+/// Written as it is where that still names it, else through a handle of that
+/// document, else in full (`!<tag:example.com,2000:x>`).
+pub(crate) fn tag_naming(tag: &NodeTag, handles: &TagHandles) -> Option<NodeTag> {
+    let resolved = tag.resolved();
+    let spelled = tag_written_under(tag, handles);
+    if spelled.is_some() {
+        return spelled;
+    }
+
+    // `!!str` is short for a URI, and names it in every document.
+    let uri = match resolved.strip_prefix("!!") {
+        Some(suffix) => format!("{CORE_PREFIX}{suffix}"),
+        None => resolved.to_owned(),
+    };
+    // The brackets stay on an application tag that is written in full. It names
+    // the same one, and a tag handler finds it by either.
+    let writable = !uri.is_empty() && !uri.contains(['<', '>']);
+    writable.then(|| NodeTag::resolving(format!("!<{uri}>"), handles))
+}
+
 /// Whether the tag `resolved` stands for what an option resolves, rather
 /// than for a type: an include, a secret, or an environment variable, read
 /// by `OPT_INCLUDES`, `OPT_SECRETS` or `OPT_ENV_VAR`.
-fn is_resolved_by(resolved: &str, resolve_tags: ResolveTags) -> bool {
+pub(crate) fn is_resolved_by(resolved: &str, resolve_tags: ResolveTags) -> bool {
     (resolve_tags.includes && is_include_tag(Some(resolved)))
         || (resolve_tags.secrets && resolved == "!secret")
         || (resolve_tags.env_var && resolved == "!env_var")
@@ -632,6 +658,57 @@ fn quoted_as_new_string(node: &YamlNode, schema: Schema, context: StyleContext<'
     quoted && style_refusal(node, ScalarStyle::DoubleQuoted, context).is_none()
 }
 
+/// The value the scalar or empty `node` reads as in the document it is copied
+/// from, which reads as `original` says, when it would read as another one
+/// where `context` says it goes. `None` when it reads as the same there, and
+/// for a date (see [`is_date_unread`]).
+pub(crate) fn reads_otherwise(
+    node: &YamlNode,
+    original: key_text::Reading,
+    context: StyleContext<'_>,
+) -> Option<ResolvedValue> {
+    let value = Reading::of_node(node, original.schema, original.resolve_timestamps)?;
+    let alike = context.schemas.iter().all(|&schema| {
+        Reading::of_node(node, schema, context.resolve_timestamps)
+            .is_some_and(|there| there.same_as(&value))
+    });
+    match value {
+        Reading::Value(value) if !alike => Some(value),
+        _ => None,
+    }
+}
+
+/// Whether the scalar `node` is a date in the document it is copied from, which
+/// reads as `original` says, and a string where `context` says it goes.
+pub(crate) fn is_date_unread(
+    node: &YamlNode,
+    original: key_text::Reading,
+    context: StyleContext<'_>,
+) -> bool {
+    !context.resolve_timestamps
+        && matches!(
+            Reading::of_node(node, original.schema, original.resolve_timestamps),
+            Some(Reading::Timestamp(_))
+        )
+}
+
+/// Whether `copy` reads as the same value where `context` says it goes as
+/// `node` does in its own document, which reads as `original` says.
+pub(crate) fn reads_as_original(
+    copy: &YamlNode,
+    node: &YamlNode,
+    original: key_text::Reading,
+    context: StyleContext<'_>,
+) -> bool {
+    let Some(value) = Reading::of_node(node, original.schema, original.resolve_timestamps) else {
+        return true;
+    };
+    context.schemas.iter().all(|&schema| {
+        Reading::of_node(copy, schema, context.resolve_timestamps)
+            .is_some_and(|there| there.same_as(&value))
+    })
+}
+
 /// What a scalar reads as: a timestamp, where the document reads plain ones,
 /// or a resolved value.
 enum Reading {
@@ -654,6 +731,18 @@ impl Reading {
             return Self::Timestamp(timestamp);
         }
         Self::Value(schema.resolve(text, style, tag))
+    }
+
+    /// What the scalar or empty `node` reads as. `None` for any other node.
+    fn of_node(node: &YamlNode, schema: Schema, resolve_timestamps: bool) -> Option<Self> {
+        let tag = node.resolved_tag();
+        match &node.kind {
+            YamlNodeKind::Scalar(text, style) => {
+                Some(Self::of(text, *style, tag, schema, resolve_timestamps))
+            }
+            YamlNodeKind::Null => Some(Self::of_empty(tag, schema)),
+            _ => None,
+        }
     }
 
     /// What an empty value under `tag` reads as: the empty string, for a

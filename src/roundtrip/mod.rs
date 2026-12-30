@@ -8,6 +8,7 @@ pub mod indexed;
 pub(crate) mod key;
 pub mod layout;
 pub(crate) mod read;
+pub(crate) mod read_files;
 pub(crate) mod restyle;
 pub mod splice;
 pub mod tree;

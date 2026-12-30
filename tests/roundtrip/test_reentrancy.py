@@ -93,104 +93,120 @@ class CountingIndex:
 
 # -- Assigning views, cursors and documents ------------------------------------
 #
-# A view, cursor, or document is a live handle, not data, so it cannot be
-# assigned; its plain data can. The refusal raises before the document is
-# written, wherever the handle comes from and however deep it sits in the value.
+# A view, cursor, or document is a live handle onto a tree that is about to be
+# written. What is assigned is a copy, made before anything changes. What the
+# copies look like is tested in `test_copy_nodes.py`.
 
 STREAM = b"a: 0\n---\nb: [1]\n"
 
 
-def refused(target, key, value, plain_data):
-    """Assign `value` to `target[key]`, expecting the round-trip `TypeError`."""
-    with pytest.raises(
-        TypeError, match=f"assign its plain data instead, such as {plain_data}"
-    ):
-        target[key] = value
-
-
-def test_assigning_a_view_of_the_same_document_raises():
-    """`doc["c"] = doc["b"]` raises `TypeError` and writes nothing."""
+def test_assigning_a_view_of_the_same_document_copies_it():
+    """`doc["c"] = doc["b"]` writes a copy of what the view stands for."""
     doc = load()
-    refused(doc, "c", doc["b"], r"view\.to_dict\(\)")
-    assert doc.to_yaml() == SOURCE
+    doc["c"] = doc["b"]
+    assert doc.to_yaml() == SOURCE + b"c: {x: 1}\n"
 
 
-def test_assigning_a_view_of_another_document_raises():
-    """A view of an unrelated document is refused the same way."""
+def test_assigning_a_view_of_another_document_copies_it():
+    """A view of an unrelated document is copied, and that document stays as it was."""
     other = load(b"settings: {debug: true}\n")
     doc = load()
-    refused(doc, "c", other["settings"], r"view\.to_dict\(\)")
-    assert doc.to_yaml() == SOURCE
+    doc["c"] = other["settings"]
+    assert doc.to_yaml() == SOURCE + b"c: {debug: true}\n"
+    assert other.to_yaml() == b"settings: {debug: true}\n"
 
 
-def test_assigning_a_view_nested_in_a_list_or_dict_raises():
-    """A view inside an assigned list or dict is refused, and nothing is written."""
+def test_assigning_a_view_nested_in_a_list_or_dict_copies_it():
+    """A view inside an assigned list or dict is copied there."""
     doc = load()
-    refused(doc, "c", [1, doc["b"]], r"view\.to_dict\(\)")
-    refused(doc, "c", {"inner": {"deeper": doc["b"]}}, r"view\.to_dict\(\)")
-    refused(doc["a"], 0, [doc["b"]], r"view\.to_dict\(\)")
-    assert doc.to_yaml() == SOURCE
+    doc["c"] = [1, doc["b"]]
+    doc["d"] = {"inner": {"deeper": doc["b"]}}
+    doc["a"][0] = [doc["b"]]
+    assert reread(doc) == {
+        "a": [[{"x": 1}]],
+        "b": {"x": 1},
+        "c": [1, {"x": 1}],
+        "d": {"inner": {"deeper": {"x": 1}}},
+    }
 
 
-def test_assigning_a_cursor_raises():
-    """A node cursor, as an item value or as `node.value`, is refused."""
+def test_assigning_a_cursor_copies_its_node():
+    """A node cursor is copied, as an item value and as `node.value`."""
     doc = load()
-    refused(doc, "c", doc.node, r"node\.value")
-    refused(doc, "c", doc.node["a"][0], r"node\.value")
-    with pytest.raises(TypeError, match=r"such as view\.to_dict\(\)"):
-        doc.node["a"].value = doc["b"]
-    assert doc.to_yaml() == SOURCE
+    doc["c"] = doc.node["a"][0]
+    doc.node["a"].value = doc["b"]
+    assert reread(doc) == {"a": {"x": 1}, "b": {"x": 1}, "c": 1}
 
 
-def test_assigning_a_whole_document_raises():
-    """A whole round-trip document, of one document or a stream, is refused."""
+def test_assigning_a_whole_document_copies_it():
+    """A document is copied, itself included. A stream is several nodes, so it is refused."""
     doc = load()
-    refused(doc, "c", load(), r"doc\.to_dict\(\)")
-    refused(doc, "c", load(STREAM), r"doc\.to_dict\(\)")
-    refused(doc, "c", doc, r"doc\.to_dict\(\)")
+    with pytest.raises(TypeError, match="holds 2 documents"):
+        doc["c"] = load(STREAM)
     assert doc.to_yaml() == SOURCE
 
+    doc["c"] = doc
+    assert reread(doc) == {"a": [1], "b": {"x": 1}, "c": {"a": [1], "b": {"x": 1}}}
 
-def test_assigning_a_view_into_its_own_child_raises():
-    """A view assigned below itself is refused rather than nested."""
+
+def test_assigning_a_view_into_its_own_child_ends():
+    """A view assigned below itself gives a copy of how it was, not an endless one."""
     doc = load()
-    refused(doc["b"], "self", doc["b"], r"view\.to_dict\(\)")
-    assert doc.to_yaml() == SOURCE
+    doc["b"]["self"] = doc["b"]
+    assert reread(doc) == {"a": [1], "b": {"x": 1, "self": {"x": 1}}}
 
 
-def test_assigning_into_a_stream_raises():
-    """Views of a stream's documents are refused within it and as a whole document."""
+def test_assigning_within_a_stream_copies():
+    """A document of a stream is copied into another one, and over it as a whole."""
     stream = load(STREAM)
-    refused(stream[1], "copy", stream[0], r"view\.to_dict\(\)")
-    refused(stream, 0, stream[1], r"view\.to_dict\(\)")
-    assert stream.to_yaml() == STREAM
+    stream[1]["copy"] = stream[0]
+    stream[0] = stream[1]
+    assert yamlrocks.loads_all(stream.to_yaml()) == [{"b": [1], "copy": {"a": 0}}] * 2
 
 
-def test_the_document_stays_usable_and_plain_data_assigns():
-    """After a refused assignment the document reads, writes, and emits normally."""
+def test_the_document_stays_usable_after_a_copy():
+    """After copies, plain data assigns, and the document reads, writes and emits normally."""
     doc = load()
-    refused(doc, "c", doc["b"], r"view\.to_dict\(\)")
-    doc["c"] = doc["b"].to_dict()
+    doc["c"] = doc["b"]
+    doc["c"] = doc["c"].to_dict()
     doc["d"] = doc.node["a"][0].value
     assert reread(doc) == {"a": [1], "b": {"x": 1}, "c": {"x": 1}, "d": 1}
 
 
-def test_a_refused_assignment_is_an_ordinary_exception():
-    """The refusal is caught by `except Exception`, never a `BaseException`."""
+def test_a_parsed_node_that_cannot_be_assigned_is_an_ordinary_exception():
+    """A refusal is caught by `except Exception`, never a `BaseException`."""
     doc = load()
     try:
-        doc["c"] = [doc["b"], doc.node, doc]
+        doc["c"] = [doc["b"], doc.node, {doc.node: 1}]
     except Exception as error:
         caught = error
     assert isinstance(caught, TypeError)
+    assert doc.to_yaml() == SOURCE
 
 
-def test_assigning_a_stale_view_raises_type_error():
-    """A view whose node is gone is refused like any other view."""
+def test_assigning_a_stale_view_raises_key_error():
+    """A view whose node is gone raises as reading through it does, and nothing is written."""
     doc = load()
     view = doc["b"]
     del doc["b"]
-    refused(doc, "c", view, r"view\.to_dict\(\)")
+    with pytest.raises(KeyError):
+        doc["c"] = view
+    assert reread(doc) == {"a": [1]}
+
+
+@pytest.mark.parametrize("copy_first", [True, False])
+def test_a_value_that_changes_the_document_next_to_a_copy_writes_nothing(copy_first):
+    """No copy is written when converting the value before or behind it changed the document."""
+    doc = load()
+
+    class Writes:
+        def __float__(self):
+            del doc["b"]
+            return 1.0
+
+    values = [doc["b"], Writes()] if copy_first else [Writes(), doc["b"]]
+    with pytest.raises(RuntimeError, match="changed while"):
+        doc["c"] = values
     assert reread(doc) == {"a": [1]}
 
 

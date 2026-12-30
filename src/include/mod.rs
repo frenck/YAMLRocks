@@ -10,11 +10,12 @@ use crate::limits::{MAX_INCLUDE_DEPTH, MAX_INCLUDE_DIR_ENTRIES, MAX_INCLUDE_EXPA
 use crate::parser::ParseOptions;
 use crate::roundtrip::ast::{
     is_include_tag, Comments, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout,
-    IncludeSource, Included, IncludedDirectory, IncludedStream, MemberDocument, NodeTag, YamlNode,
-    YamlNodeKind,
+    IncludeSource, Included, IncludedDirectory, IncludedStream, MemberDocument, NodeTag,
+    UnrecordedReads, YamlNode, YamlNodeKind,
 };
 use crate::roundtrip::composer::compose_with_file_id;
 use crate::roundtrip::emit::{RenderedFile, UnstorableEdit, WrittenFile};
+use crate::roundtrip::read_files::LoadCost;
 use crate::scanner::{invalid_utf8_error, ScalarStyle, ScanError, ScanErrorKind, Span};
 
 // `!env_var` and `!secret` are two distinct, independently gated tag features;
@@ -742,11 +743,21 @@ impl IncludeResolver {
         self.check_include_depth(node.span, stack)?;
         let path = self.resolve_path(&dirname, node.span, stack)?;
         let mut files = Vec::new();
+        let mut unrecorded = UnrecordedReads::default();
 
         if path.is_dir() {
             let every_document = matches!(form, DirectoryForm::List | DirectoryForm::MergeList);
 
-            for (stem, file_path) in self.collect_dir_files(&path, node.span, stack)? {
+            let entries_before = self.listed_entries;
+            let mut subdirectories = Vec::new();
+            let found = self.collect_dir_files(&path, node.span, stack, &mut subdirectories)?;
+            unrecorded.cost = LoadCost {
+                expansions: 1 + subdirectories.len(),
+                listed_entries: self.listed_entries - entries_before,
+            };
+            unrecorded.paths = subdirectories;
+
+            for (stem, file_path) in found {
                 let IncludedFile {
                     file_id,
                     nodes,
@@ -798,6 +809,7 @@ impl IncludeResolver {
             dirname,
             target_style: target_style(node),
             path,
+            unrecorded,
         };
         Ok((target, files))
     }
@@ -823,11 +835,14 @@ impl IncludeResolver {
     /// directory is charged to the budget of the whole load that the files
     /// read share ([`MAX_INCLUDE_EXPANSIONS`]), and every entry looked at to
     /// one of its own ([`MAX_INCLUDE_DIR_ENTRIES`]).
+    ///
+    /// Every directory listed below `dir` is added to `subdirectories`.
     fn collect_dir_files(
         &mut self,
         dir: &Path,
         span: Span,
         stack: &[Inclusion],
+        subdirectories: &mut Vec<PathBuf>,
     ) -> Result<Vec<(String, PathBuf)>, IncludeError> {
         // At most `limit` entries are collected, so a directory far beyond
         // the budget is not read to its end first.
@@ -856,6 +871,9 @@ impl IncludeResolver {
             // of the chain up to this depth leads to this one.
             chain.truncate(depth);
             chain.push(current.clone());
+            if depth > 0 {
+                subdirectories.push(current.clone());
+            }
 
             self.listed_directories += 1;
             self.check_walk_budget(out.len() + dirs.len(), &current, span, stack)?;
@@ -987,17 +1005,24 @@ impl IncludeResolver {
         node: &YamlNode,
         stack: &[Inclusion],
     ) -> Result<YamlNode, IncludeError> {
-        let (directory, files) = self.read_directory(node, DirectoryForm::MergeNamed, stack)?;
+        let (mut directory, files) = self.read_directory(node, DirectoryForm::MergeNamed, stack)?;
         let mut pairs = Vec::new();
         let mut members = Vec::new();
 
         for file in files {
             // Only a file whose root is a mapping has pairs to merge. Any
             // other file contributes nothing, so nothing is written back to it.
+            let mut dropped = |document| {
+                directory
+                    .unrecorded
+                    .add_dropped_file(file.file_id, document, &self.file_map);
+            };
             let Some((mut root, stream)) = file.documents.into_iter().next() else {
+                dropped(None);
                 continue;
             };
             let YamlNodeKind::Mapping(file_pairs) = &mut root.kind else {
+                dropped(Some((&root, &stream)));
                 continue;
             };
 
@@ -1903,6 +1928,8 @@ struct DirectoryTarget {
     target_style: ScalarStyle,
     /// The directory it resolved to.
     path: PathBuf,
+    /// See [`IncludedDirectory::unrecorded`].
+    unrecorded: UnrecordedReads,
 }
 
 impl DirectoryTarget {
@@ -1921,6 +1948,7 @@ impl DirectoryTarget {
             members,
             change: None,
             added_entries: 0,
+            unrecorded: self.unrecorded,
         };
 
         let mut node = YamlNode::new(content, directive.span);
@@ -2031,7 +2059,7 @@ mod tests {
             };
             let files = IncludeResolver::new(dir.clone(), tags)
                 .with_dir_recursive(true)
-                .collect_dir_files(&dir, Span::new(0, 0, 0, 0), &[])
+                .collect_dir_files(&dir, Span::new(0, 0, 0, 0), &[], &mut Vec::new())
                 .unwrap();
             files.into_iter().map(|(stem, _)| stem).collect()
         })
@@ -2089,7 +2117,7 @@ mod tests {
             };
             IncludeResolver::new(walk.clone(), tags)
                 .with_dir_recursive(true)
-                .collect_dir_files(&walk, Span::new(0, 0, 0, 0), &[])
+                .collect_dir_files(&walk, Span::new(0, 0, 0, 0), &[], &mut Vec::new())
                 .unwrap_err()
         });
         assert!(error

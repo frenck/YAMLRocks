@@ -1538,6 +1538,11 @@ fn loads_roundtrip(
         // directive, as the checks above read it, not under the first one's.
         .with_options_schema(options_schema)
         .with_resolve_timestamps(options.resolve_timestamps)
+        .with_include_dir_recursive(options.include_dir_recursive)
+        .with_missing_kept(
+            source.missing.secret.collect(),
+            source.missing.env_var.collect(),
+        )
         .with_resolve_tags(tags);
     Ok(Py::new(py, doc)?.into_any())
 }

@@ -622,6 +622,34 @@ def unique_items_validation(data: bytes) -> object:
     return yamlrocks.loads(data, schema={"type": "array", "uniqueItems": True})
 
 
+def aliases_and_their_anchors(count: int) -> bytes:
+    """A list of ``count`` anchored items, each with an alias to it below."""
+    items = "- &x {a: 1}\n- *x\n" * count
+    return f"src:\n{items}".encode()
+
+
+def items_behind_an_alias(count: int) -> bytes:
+    """``src`` is an alias of a list of ``count`` items above it."""
+    items = "- {a: 1}\n" * count
+    return f"base: &b\n{items}src: *b\n".encode()
+
+
+def extend_with_parsed_items(data: bytes) -> None:
+    """Copy all items of a list into another document at once."""
+    origin = yamlrocks.loads(data, option=yamlrocks.OPT_ROUND_TRIP)
+    doc = yamlrocks.loads(b"l: [0]\n", option=yamlrocks.OPT_ROUND_TRIP)
+    doc["l"].extend(origin["src"])
+
+
+def append_parsed_items(data: bytes) -> None:
+    """Copy the items of a list to the end of one in another document, one by one."""
+    origin = yamlrocks.loads(data, option=yamlrocks.OPT_ROUND_TRIP)
+    items = origin.node["src"]
+    doc = yamlrocks.loads(b"l: [0]\n", option=yamlrocks.OPT_ROUND_TRIP)
+    for position in range(data.count(b"- ")):
+        doc["l"].append(items[position])
+
+
 # -- Guards for shapes that are linear today -----------------------------------
 
 # Sizes are the small input; the large one is eight times that. They put the
@@ -898,6 +926,24 @@ LINEAR_CASES = [
         fast_load_warning_on_duplicate_keys,
         125000,
         id="loads-duplicate-keys-warn-big-hex-keys",
+    ),
+    pytest.param(
+        aliases_and_their_anchors,
+        extend_with_parsed_items,
+        500,
+        id="extend-with-aliases-of-another-document",
+    ),
+    pytest.param(
+        aliases_and_their_anchors,
+        append_parsed_items,
+        500,
+        id="append-aliases-of-another-document",
+    ),
+    pytest.param(
+        items_behind_an_alias,
+        extend_with_parsed_items,
+        500,
+        id="extend-with-items-behind-an-alias",
     ),
 ]
 

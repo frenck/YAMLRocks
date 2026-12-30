@@ -430,12 +430,25 @@ def test_edits_to_two_secrets_of_one_file_are_saved_together(config):
     origin = load(config)
     other = load(config, "other.yaml")
     other["one"] = origin["one"]
-    other["more"] = [origin["two"]]
+    other["more"] = [other["three"], origin["two"]]
     other["one"]["k"] = 11
-    other["more"][0]["k"] = 22
+    other["more"][1]["k"] = 22
     other["three"]["k"] = 33
+    other["more"][0]["k"] = 33
     other.save()
 
     saved = (config / "secrets.yaml").read_bytes()
     assert saved == b"one: {k: 11}\ntwo: {k: 22}\nthree: {k: 33}\n"
     assert load(config, "other.yaml").to_dict() == other.to_dict()
+
+
+def test_every_document_of_an_included_file_counts_against_the_limit(config):
+    """An include keeps all documents of its file, so copies of it are charged for all of them."""
+    later = "---\n[" + "1, " * 20_000 + "1]\n"
+    (config / "main.yaml").write_bytes(b"inc: !include streams.yaml\n")
+    (config / "streams.yaml").write_bytes(b"a: 1\n" + later.encode())
+    doc = load(config)
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match="too many nodes"):
+        doc["more"] = [doc.node["inc"]] * 60
+
+    assert doc.to_yaml() == b"inc: !include streams.yaml\n"

@@ -262,6 +262,43 @@ def test_an_existing_key_keeps_its_own_comments():
     )
 
 
+def test_a_copy_under_another_tag_is_still_a_copy():
+    """A tag around a parsed node adds that tag and changes nothing else."""
+    doc = load("""\
+        src:
+          # First
+          a: 1  # one
+          # Last
+        old: 1  # old
+        same: {x: 1}  # same
+        """)
+    doc["old"] = yamlrocks.YAMLRocksTag("!t", doc["src"])
+    doc["same"] = yamlrocks.YAMLRocksTag("!t", doc["same"])
+
+    assert_text(
+        doc,
+        """\
+        src:
+          # First
+          a: 1  # one
+          # Last
+        old: !t  # old
+          # First
+          a: 1  # one
+          # Last
+        same: !t {x: 1}  # same
+        """,
+    )
+
+
+def test_an_alias_under_a_tag_is_written_out_at_an_anchored_place():
+    """An anchored place keeps its anchor, which an alias cannot carry, tagged or not."""
+    doc = load("base: &b [1]\nto: &t 1\nsrc: *b\nuse: *t\n")
+    doc["to"] = yamlrocks.YAMLRocksTag("!t", doc.node["src"])
+
+    assert_text(doc, "base: &b [1]\nto: !t &t [1]\nsrc: *b\nuse: *t\n")
+
+
 def test_assigning_twice_does_not_repeat_the_comments():
     """The comments inside a copy are not written again by a second assignment of the same node."""
     doc = load("src:\n  # in\n  a: 1\n  # end\nto: 5\n")

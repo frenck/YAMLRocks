@@ -134,6 +134,8 @@ impl std::ops::Deref for ValueTarget {
 #[derive(Clone, Copy)]
 pub(crate) struct Place {
     pub(crate) depth: u32,
+    /// The value as a whole, also under a `YAMLRocksTag`, which only tags it.
+    pub(crate) is_whole: bool,
     /// Inside a flow collection.
     pub(crate) in_flow: bool,
     /// The key of a mapping entry, which a value object must keep on one line.
@@ -145,6 +147,7 @@ impl Place {
     fn child(self, in_flow: bool, in_key: bool) -> Self {
         Self {
             depth: self.depth + 1,
+            is_whole: false,
             in_flow,
             in_key,
         }
@@ -170,6 +173,7 @@ pub(crate) fn python_to_node(
 ) -> PyResult<YamlNode> {
     let place = Place {
         depth: 0,
+        is_whole: true,
         in_flow: target.in_flow,
         in_key: false,
     };
@@ -185,6 +189,7 @@ pub(crate) fn python_to_key_node(
 ) -> PyResult<YamlNode> {
     let place = Place {
         depth: 0,
+        is_whole: true,
         in_flow: target.in_flow,
         in_key: true,
     };
@@ -485,7 +490,10 @@ fn value_object_node(
             py,
             tagged.value.bind(py),
             target,
-            place.child(place.in_flow, place.in_key),
+            Place {
+                depth: place.depth + 1,
+                ..place
+            },
         )?;
         if node.tag().is_some() {
             return Err(crate::ffi::convert::nested_tag_error());

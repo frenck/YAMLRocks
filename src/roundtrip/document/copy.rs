@@ -643,6 +643,7 @@ pub(crate) fn copied_node(
     let site = landing.site(&to)?;
 
     let stays_in_place = site.replaced == Some(address(original.node));
+    // Under a tag it does change: it gets that tag.
     if stays_in_place && place.depth == 0 {
         landing.own_place.set(true);
         return Ok(assigned_null());
@@ -661,9 +662,9 @@ pub(crate) fn copied_node(
     copier.refuse_part_of_secret()?;
 
     // An anchor stays on its place, and an alias cannot carry one.
-    let write_out = site.has_anchor && place.depth == 0;
+    let write_out = site.has_anchor && place.is_whole;
     let mut copy = copier.copy_whole(place.in_flow, write_out)?;
-    if place.depth == 0 {
+    if place.is_whole {
         landing.is_whole_copy.set(true);
         landing.is_directive.set(copy.source().is_some());
     }
@@ -1075,6 +1076,15 @@ impl Copier<'_, '_, '_> {
         };
         self.spend_on_all(node)?;
 
+        let (from, to) = (self.original.doc, self.to);
+        let mut known_here = self.landing.secrets.borrow_mut();
+        let mut not_needed = SecretsFiles::new();
+        let secrets = if std::ptr::eq(from, to) {
+            &mut not_needed
+        } else {
+            known_here.get_or_insert_with(|| known_secrets(to))
+        };
+
         let mut copy = node.clone().with_fresh_serial();
         copy.set_anchor(None);
         copy.set_source_place(None);
@@ -1086,17 +1096,13 @@ impl Copier<'_, '_, '_> {
         copy.set_leading_bom(false);
 
         Rebase {
-            from: self.original.doc,
-            to: self.to,
+            from,
+            to,
             written_in,
             lands_in: self.site.file_id,
             new_files: &mut self.landing.new_files.borrow_mut(),
             file_ids: HashMap::new(),
-            secrets: self
-                .landing
-                .secrets
-                .borrow_mut()
-                .get_or_insert_with(|| known_secrets(self.original.doc, self.to)),
+            secrets,
         }
         .node(&mut copy);
         if let Some(source) = copy.source_mut() {
@@ -1232,6 +1238,9 @@ impl Copier<'_, '_, '_> {
         // Grow the native stack on demand. See [`crate::stack`].
         crate::stack::guard(|| {
             self.spend()?;
+            if let Some(source) = node.source() {
+                self.spend_on_source(source)?;
+            }
             match &node.kind {
                 YamlNodeKind::Mapping(pairs) => pairs.iter().try_for_each(|(key, value)| {
                     self.spend_on_all(key)?;
@@ -1243,6 +1252,37 @@ impl Copier<'_, '_, '_> {
                 _ => Ok(()),
             }
         })
+    }
+
+    /// Pay for what the directive `source` holds next to its content: the
+    /// other documents of its files, and the roots of merged ones.
+    fn spend_on_source(&self, source: &IncludeSource) -> PyResult<()> {
+        match source.included.as_deref() {
+            Some(Included::File(stream)) => self.spend_on_stream(stream),
+            Some(Included::Directory(directory)) => directory
+                .members
+                .iter()
+                .flat_map(|member| &member.documents)
+                .try_for_each(|document| {
+                    self.spend_on_stream(&document.stream)?;
+                    match &document.layout {
+                        DocumentLayout::Merged { shell, .. } => self.spend_on_all(shell),
+                        DocumentLayout::Whole | DocumentLayout::Removed => self.spend(),
+                    }
+                }),
+            Some(Included::Secret(_)) | None => Ok(()),
+        }
+    }
+
+    fn spend_on_stream(&self, stream: &IncludedStream) -> PyResult<()> {
+        if let Some(inner) = &stream.root_directive {
+            self.spend()?;
+            crate::stack::guard(|| self.spend_on_source(inner))?;
+        }
+        stream
+            .later_documents
+            .iter()
+            .try_for_each(|document| self.spend_on_all(document))
     }
 }
 
@@ -1436,24 +1476,21 @@ struct Rebase<'a> {
     new_files: &'a mut Vec<(PathBuf, Option<String>)>,
     /// The ids given to the files so far.
     file_ids: HashMap<u32, u32>,
-    /// See [`Landing::secrets`].
+    /// See [`Landing::secrets`]. Not used within one document, where a secret
+    /// keeps the file it has.
     secrets: &'a mut SecretsFiles,
 }
 
-/// Each `secrets.yaml` that `to` holds secrets of, for the copy of a node of
-/// `from`. None within one document, where a secret keeps the file it has.
-fn known_secrets(from: &YAMLRocksDocument, to: &YAMLRocksDocument) -> SecretsFiles {
+/// Each `secrets.yaml` that `doc` holds secrets of.
+fn known_secrets(doc: &YAMLRocksDocument) -> SecretsFiles {
     let mut known = SecretsFiles::new();
-    if std::ptr::eq(from, to) {
-        return known;
-    }
     // A tree no write-back can store holds no secrets it could mix up.
-    for secret in collect_secret_uses(&to.nodes).unwrap_or_default() {
+    for secret in collect_secret_uses(&doc.nodes).unwrap_or_default() {
         let file = &secret.origin.file;
         if known.iter().any(|(_, one)| one.file_id == file.file_id) {
             continue;
         }
-        if let Some(path) = to.file_map.get(file.file_id as usize) {
+        if let Some(path) = doc.file_map.get(file.file_id as usize) {
             known.push((path.clone(), Arc::clone(file)));
         }
     }

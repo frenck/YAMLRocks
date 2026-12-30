@@ -1858,6 +1858,16 @@ def test_a_comment_below_an_empty_explicit_key_keeps_its_column(
             b"- :\n    # c\n    ? a\n    : v\n",
             id="below-a-question-mark-behind-a-colon-without-a-key",
         ),
+        pytest.param(
+            b"- ? # n\n  # c\n    a\n  : v\n",
+            b"-\n  # n\n  # c\n  ? a\n  : v\n",
+            id="below-a-question-mark-with-a-comment-behind-a-dash",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n  : &y # n\n    # c\n    v\n",
+            b"k:\n  ? a\n  # n\n    # c\n  : &y v\n",
+            id="below-a-colon-with-an-anchor-and-a-comment",
+        ),
     ],
 )
 def test_a_comment_at_a_marker_of_its_own_line_keeps_its_column(

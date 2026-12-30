@@ -1450,14 +1450,15 @@ fn marker_above(
     // marker: only the lines below that text are looked at.
     let first_line = state.text_end_line.map_or(0, |end| end + 1);
 
-    marker_alone_above(first_line..first_comment_line, marker, context)
+    // The first comment can trail the marker (`? # note`), so its line counts.
+    marker_alone_above(first_line..first_comment_line + 1, marker, context)
 }
 
 /// The column of `marker` (`?` or `:`) when it stands alone on the last of
 /// the source lines `lines` with anything on it: nothing but the dashes of
 /// list items and the `?` and `:` of outer pairs in front of it (`- ?`, `? ?`,
 /// `: ?`), nothing but an anchor and a tag behind it, on its line or the lines
-/// below it.
+/// below it. Comments do not count.
 fn marker_alone_above(
     lines: std::ops::Range<u32>,
     marker: char,
@@ -1467,7 +1468,7 @@ fn marker_alone_above(
         let start = context.line_starts[line as usize];
         let rest = &context.input[start..];
 
-        &rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())]
+        without_comment(&rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())])
     };
     // An anchor and a tag can have lines of their own below the marker.
     let is_blank = |character: char| matches!(character, ' ' | '\t');
@@ -1497,6 +1498,18 @@ fn marker_alone_above(
     let parted = in_front.is_empty() || in_front.ends_with(' ');
 
     (alone && parted).then_some(in_front.len() as u32)
+}
+
+/// The text of a source line in front of its comment: a `#` that opens the
+/// line or has white space in front of it. Only for a line outside the text of
+/// a scalar, where such a `#` is no comment.
+fn without_comment(text: &str) -> &str {
+    let comment_start = text
+        .match_indices('#')
+        .map(|(index, _)| index)
+        .find(|&index| index == 0 || matches!(text.as_bytes()[index - 1], b' ' | b'\t'));
+
+    &text[..comment_start.unwrap_or(text.len())]
 }
 
 /// Whether the `:` of a `? key` pair opens the source line `line`, in front

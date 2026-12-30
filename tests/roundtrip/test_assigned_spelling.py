@@ -210,6 +210,13 @@ def test_a_collection_drops_the_tag_and_so_the_text_that_needs_it() -> None:
     assert doc.to_yaml() == b"m:\n  a: 1.0\n"
 
 
+def test_a_collection_keeps_no_text_that_was_another_value_under_its_tag() -> None:
+    """`!!str 0x1F` is a string, so the integer 31 does not take its text."""
+    doc = load("m:\n  a: !!str 0x1F\n")
+    doc["m"] = {"a": 31}
+    assert doc.to_yaml() == b"m:\n  a: 31\n"
+
+
 # -- Any other value ------------------------------------------------------------
 
 

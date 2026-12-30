@@ -439,9 +439,11 @@ pub(crate) fn restates(
 /// `old`, the scalar at its place in the collection that one replaces, when
 /// it states the same value (see [`restates`]). Only the text stays: the tag,
 /// the anchor and the comments of `old` go with the collection it was in, so
-/// its text has to read as that value without them.
+/// its text has to read as that value with its tag and without.
 pub(crate) fn keep_text(old: &YamlNode, new: &mut YamlNode, context: StyleContext<'_>) {
-    if restates(old, None, new, context) {
+    // Without its tag, `!!str 0x1F` would read as `31`, which it never was.
+    let was_the_value = restates(old, old.resolved_tag(), new, context);
+    if was_the_value && restates(old, None, new, context) {
         new.kind = old.kind.clone();
     }
 }

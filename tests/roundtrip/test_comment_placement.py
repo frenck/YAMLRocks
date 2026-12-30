@@ -1759,3 +1759,32 @@ def test_a_comment_above_a_colon_with_a_block_collection_keeps_its_column(
     doc = yamlrocks.loads(source, option=RT)
 
     assert reemit.emit_from_tree(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"k:\n  ?\n  # c\n    a\n  : v\n",
+            b"k:\n  # c\n  ? a\n  : v\n",
+            id="scalar-in-line-with-the-question-mark",
+        ),
+        pytest.param(
+            b"k:\n  ?\n    # c\n    a\n  : v\n",
+            b"k:\n    # c\n  ? a\n  : v\n",
+            id="scalar-in-line-with-the-key",
+        ),
+        pytest.param(
+            b"k:\n  ?\n    # c\n    - a\n  : v\n",
+            b"k:\n    # c\n  ?\n    - a\n  : v\n",
+            id="list-in-line-with-its-items",
+        ),
+    ],
+)
+def test_a_comment_below_a_question_mark_of_its_own_line_keeps_its_column(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment between a `?` and its key is written above the `?`, at its own column."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == expected

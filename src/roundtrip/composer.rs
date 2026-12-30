@@ -1377,6 +1377,9 @@ struct HeadColumns {
 /// written in line with it, so that line is the one to count from. Not for a
 /// block collection (`is_block_collection`), which starts at `column`: its
 /// comments are written below the `:`, in line with its entries.
+///
+/// A key can start below a `?` on a line of its own. The comments between the
+/// two are written above that `?`, in line with it.
 fn head_columns(
     (line, column): (u32, u32),
     is_block_collection: bool,
@@ -1385,14 +1388,21 @@ fn head_columns(
     intro: Intro,
     context: &CommentContext<'_>,
 ) -> HeadColumns {
-    let indentation = match intro {
-        Intro::None if is_block_collection && follows_a_colon(line, column, context) => column,
-        Intro::None if is_block_collection => indentation_of(line, context),
-        Intro::None => indentation_of(
+    let below_question_mark = match intro {
+        Intro::None => bare_question_mark_above(first_comment_line, context),
+        Intro::AfterKey(..) | Intro::AfterDash(_) => None,
+    };
+    let indentation = match (below_question_mark, intro) {
+        (Some(question_mark_column), _) => question_mark_column,
+        (None, Intro::None) if is_block_collection && follows_a_colon(line, column, context) => {
+            column
+        }
+        (None, Intro::None) if is_block_collection => indentation_of(line, context),
+        (None, Intro::None) => indentation_of(
             first_line_with_content(first_comment_line, line, context),
             context,
         ),
-        Intro::AfterKey(..) | Intro::AfterDash(_) => indentation_of(line, context),
+        (None, Intro::AfterKey(..) | Intro::AfterDash(_)) => indentation_of(line, context),
     };
 
     let above_introducer = match (intro, introducer_line) {
@@ -1413,6 +1423,20 @@ fn indentation_of(line: u32, context: &CommentContext<'_>) -> u32 {
         .iter()
         .take_while(|&&byte| byte == b' ')
         .count() as u32
+}
+
+/// The column of a `?` on a line of its own, when that is the last line with
+/// anything on it above the source line `line`.
+fn bare_question_mark_above(line: u32, context: &CommentContext<'_>) -> Option<u32> {
+    let text_of = |line: u32| {
+        let start = context.line_starts[line as usize];
+        let rest = &context.input[start..];
+
+        rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())].trim_matches([' ', '\t'])
+    };
+    let above = (0..line).rev().find(|&above| !text_of(above).is_empty())?;
+
+    (text_of(above) == "?").then(|| indentation_of(above, context))
 }
 
 /// Whether the `:` of a `? key` pair opens the source line `line`, in front

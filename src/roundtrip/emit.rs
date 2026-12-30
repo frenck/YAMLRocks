@@ -41,6 +41,7 @@ pub fn emit_roundtrip_with(node: &YamlNode, null_style: NullStyle) -> Result<Vec
         if node.leading_bom() {
             emitter.buf.extend_from_slice(BOM);
         }
+        emitter.emit_above_marker(node);
         emitter.emit_document(node, 0);
     })
 }
@@ -653,15 +654,29 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
 
         let empty_documents = node.empty_documents();
         let empty_before = empty_documents.map_or(&[][..], |empty| &empty.before);
-        // The lead of a source text holds the blank lines above it. Behind the
-        // `...` that directives need above them, they are not kept.
+        // The lead of a source text holds the blank lines and the comments
+        // above it. Behind the `...` that directives need above them, the blank
+        // lines are not kept.
         let opens_with_directives = empty_before
             .first()
             .map_or(!node.directives().is_empty(), |empty| empty.has_directives);
-        if text.is_none() && !opens_with_directives {
+        if text.is_none() {
             if let Some((previous, as_text)) = previous {
-                emitter.emit_closing_blank_lines(previous, as_text);
+                if as_text {
+                    emitter.note_block_scalar_at_end(previous);
+                }
+                if !opens_with_directives {
+                    emitter.emit_closing_blank_lines(previous);
+                }
+
+                let ends_document = opens_with_directives
+                    || emitter.first_comment_joins_root_block_scalar(node, previous);
+                if stream_end == StreamEnd::OpenDocument && ends_document {
+                    emitter.buf.extend_from_slice(b"...\n");
+                    stream_end = StreamEnd::ClosedDocument;
+                }
             }
+            emitter.emit_above_marker(node);
         }
         for document in empty_before {
             stream_end = emitter.emit_empty_document(document, stream_end);
@@ -683,7 +698,14 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
             }
         }
         stream_end = match text {
-            Some(text) => emit_document_text(emitter, text),
+            Some(text) => {
+                // An edit leaves what is in front of the content as it was.
+                let start = node
+                    .document_text()
+                    .and_then(|loaded| content_start(node, loaded));
+                emitter.root_content_start = emitter.buf.len() + start.unwrap_or_default();
+                emit_document_text(emitter, text)
+            }
             None => emitter.emit_document(node, emitter.root_column(node)),
         };
 
@@ -694,7 +716,7 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
             .first()
             .is_some_and(|empty| text.is_none() && !empty.has_directives);
         if space_below {
-            emitter.emit_closing_blank_lines(node, false);
+            emitter.emit_closing_blank_lines(node);
         }
         for document in empty_after {
             stream_end = emitter.emit_empty_document(document, stream_end);
@@ -776,12 +798,8 @@ fn with_replacements(
     text: &DocumentText,
     null_style: NullStyle,
 ) -> Result<Option<DocumentText>, OutOfMemory> {
-    let content_start = text
-        .own_end
-        .checked_sub(node.span.offset)
-        .and_then(|content_length| text.own.len().checked_sub(content_length));
     let Some((content_start, before_content)) =
-        content_start.and_then(|start| Some((start, text.own.get(..start)?)))
+        content_start(node, text).and_then(|start| Some((start, text.own.get(..start)?)))
     else {
         return Ok(None);
     };
@@ -812,6 +830,12 @@ fn with_replacements(
         own,
         ..*text
     }))
+}
+
+/// Where in `text`, the source text of `node`, its content starts.
+fn content_start(node: &YamlNode, text: &DocumentText) -> Option<usize> {
+    let content_length = text.own_end.checked_sub(node.span.offset)?;
+    text.own.len().checked_sub(content_length)
 }
 
 /// Write a document that did not change as its source text, and return how
@@ -908,6 +932,7 @@ pub fn emit_roundtrip_dump(
         if node.leading_bom() {
             emitter.buf.extend_from_slice(BOM);
         }
+        emitter.emit_above_marker(node);
         let stream_end = emitter.emit_document(node, 0);
         if dump.explicit_end && stream_end != StreamEnd::ClosedDocument {
             emitter.buf.extend_from_slice(b"...\n");
@@ -927,6 +952,21 @@ struct ReadsOn {
     column: usize,
     /// Whether it is a block collection, not a block scalar.
     is_collection: bool,
+    /// The lowest column the text of the block scalar can be in that this is,
+    /// or that ends this block collection. `None` for one that ends in
+    /// anything else.
+    text_column: Option<usize>,
+}
+
+impl ReadsOn {
+    /// The block scalar this is or ends in, without the collection around it.
+    fn text_at_end(self) -> Option<Self> {
+        self.text_column.map(|column| Self {
+            column,
+            is_collection: false,
+            ..self
+        })
+    }
 }
 
 struct RoundTripEmitter {
@@ -997,6 +1037,10 @@ struct RoundTripEmitter {
     /// The block scalar or block collection written last, which a comment line
     /// right below it can be read as part of.
     reads_on: Option<ReadsOn>,
+    /// Where the content of the document written last starts in the buffer,
+    /// behind its `---`, anchor and tag. Only for a root that is no block
+    /// collection.
+    root_content_start: usize,
     /// Where the last comment line ended that was kept out of what is above
     /// it. The deeper ones right below that line stay in line with it.
     kept_out_end: Option<usize>,
@@ -1030,6 +1074,7 @@ impl RoundTripEmitter {
             replayed_scalar_end: None,
             block_scalar_end: None,
             reads_on: None,
+            root_content_start: 0,
             kept_out_end: None,
             continuation_floor: 0,
         }
@@ -1202,14 +1247,26 @@ impl RoundTripEmitter {
         self.loaded_indentation(node).unwrap_or(0)
     }
 
+    /// Write what stands above the `---` of the document `node`, and above the
+    /// directives and the empty documents in front of that: the blank lines at
+    /// the start of the stream, and the comments that were loaded there.
+    fn emit_above_marker(&mut self, node: &YamlNode) {
+        if let Some(spacing) = node.document_spacing() {
+            self.emit_blank_run(&spacing.above_marker);
+        }
+
+        // No comment here is read as one of the document above, however deep
+        // it stands. The text of a block scalar there does take it in.
+        self.reads_on = self.reads_on.and_then(ReadsOn::text_at_end);
+        self.emit_head_lines(written_comments(node), 0, |comment| {
+            goes_above_marker(node, comment)
+        });
+    }
+
     /// Write one document, with a block collection for its root at
     /// `root_column`, and return how the stream ends after it: open, unless the
     /// document had to be closed with a `...`.
     fn emit_document(&mut self, node: &YamlNode, root_column: usize) -> StreamEnd {
-        let spacing = node.document_spacing();
-        if let Some(spacing) = spacing {
-            self.emit_blank_run(&spacing.above_marker);
-        }
         // Directives precede the `---` that opens their document. A `%TAG` handle
         // is in scope only for this document, so replaying it keeps a tagged node
         // (`!e!foo`) resolvable when the edited document reloads.
@@ -1227,10 +1284,12 @@ impl RoundTripEmitter {
             }
             self.buf.push(b'\n');
         }
-        if let Some(spacing) = spacing {
+        if let Some(spacing) = node.document_spacing() {
             self.emit_blank_run(&spacing.opening);
         }
-        self.emit_head(written_comments(node), root_column);
+        self.emit_head_lines(written_comments(node), root_column, |comment| {
+            !goes_above_marker(node, comment)
+        });
         if let Some(source) = node.source() {
             self.emit_directive(node, source);
             self.emit_behind_value(written_comments(node));
@@ -1283,14 +1342,16 @@ impl RoundTripEmitter {
             _ => {
                 self.emit_anchor_tag(node);
                 self.continuation_floor = 0;
-                let content_start = self.buf.len();
+                self.root_content_start = self.buf.len();
                 // A root block scalar's body sits one step in, matching the fast
                 // encoder's `emit_literal_block(s, step())`.
                 self.emit_inline_content(node, self.step());
                 self.emit_behind_value(node.comments());
                 self.end_line();
 
-                if self.foot_joins_root_block_scalar(node, content_start) {
+                let first_foot = node.comments().foot.first();
+                if first_foot.is_some_and(|foot| self.joins_root_block_scalar(node, foot.written()))
+                {
                     self.buf.extend_from_slice(b"...\n");
                     self.emit_foot(node.comments(), 0);
                     return StreamEnd::ClosedDocument;
@@ -1301,32 +1362,44 @@ impl RoundTripEmitter {
         StreamEnd::OpenDocument
     }
 
-    /// Whether the first foot comment of a root block scalar, written right
-    /// after it, would be read as a line of its content. At the root a block
+    /// Whether the first comment line that `node` has above its `---` would be
+    /// read as a line of the content of `previous`, the document above it.
+    fn first_comment_joins_root_block_scalar(&self, node: &YamlNode, previous: &YamlNode) -> bool {
+        written_comments(node)
+            .head
+            .iter()
+            .find(|comment| goes_above_marker(node, comment))
+            .is_some_and(|comment| self.joins_root_block_scalar(previous, comment.written()))
+    }
+
+    /// Whether `comment`, written right after the root block scalar `node` in
+    /// column 0, would be read as a line of its content. At the root a block
     /// scalar's lines may start at column 0, where its source ended it with a
     /// `...` that the tree does not keep; an empty one takes its indentation
-    /// from the first line that follows. The scalar was written from
-    /// `content_start` on.
-    fn foot_joins_root_block_scalar(&self, node: &YamlNode, content_start: usize) -> bool {
+    /// from the first line that follows. The scalar is the document written
+    /// last, so it starts at `root_content_start`.
+    fn joins_root_block_scalar(&self, node: &YamlNode, comment: CommentText<'_>) -> bool {
         let YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded) = node.kind else {
             return false;
         };
-        let Some(first_foot) = node.comments().foot.first() else {
+        // An included one is written as its directive.
+        if node.source().is_some() {
             return false;
-        };
-        let Ok(written) = std::str::from_utf8(&self.buf[content_start..]) else {
+        }
+        let content = self.buf.get(self.root_content_start..).unwrap_or_default();
+        let Ok(written) = std::str::from_utf8(content) else {
             return false;
         };
 
         let joins = || {
             let mut followed = fallible::copy_text(written)?;
-            fallible::push_text(&mut followed, first_foot.written().sign())?;
-            fallible::push_text(&mut followed, &first_foot.text)?;
+            fallible::push_text(&mut followed, comment.sign())?;
+            fallible::push_text(&mut followed, comment.text)?;
             fallible::push_char(&mut followed, '\n')?;
 
             let alone = crate::scanner::reread_block_scalar(written, -1)?;
-            let with_foot = crate::scanner::reread_block_scalar(&followed, -1)?;
-            Ok(alone.is_some() && alone != with_foot)
+            let with_comment = crate::scanner::reread_block_scalar(&followed, -1)?;
+            Ok(alone.is_some() && alone != with_comment)
         };
         self.answered(joins())
     }
@@ -1382,25 +1455,17 @@ impl RoundTripEmitter {
     }
 
     /// Emit the blank lines the document `node`, just written, ends with,
-    /// above the next one. `as_text` says its source text was written.
-    fn emit_closing_blank_lines(&mut self, node: &YamlNode, as_text: bool) {
-        let Some(spacing) = node.document_spacing() else {
-            return;
-        };
-        if spacing.closing.count == 0 {
-            return;
+    /// above the next one.
+    fn emit_closing_blank_lines(&mut self, node: &YamlNode) {
+        if let Some(spacing) = node.document_spacing() {
+            self.emit_blank_run(&spacing.closing);
         }
-
-        if as_text {
-            self.note_block_scalar_at_end(node);
-        }
-        self.emit_blank_run(&spacing.closing);
     }
 
     /// Note where the block scalar ends that the source text of `node`, just
     /// written, ends in. The emitter did not write that scalar itself, and the
     /// blank lines below it may not become part of it (see
-    /// [`emit_blank_before`](Self::emit_blank_before)).
+    /// [`emit_blank_before`](Self::emit_blank_before)), nor the comment lines.
     fn note_block_scalar_at_end(&mut self, node: &YamlNode) {
         let written = self.buf.trim_ascii_end();
         let Some(scalar) = written_last_block_scalar(std::slice::from_ref(node), written) else {
@@ -1409,6 +1474,11 @@ impl RoundTripEmitter {
 
         let text_end = Some(self.buf.len());
         self.block_scalar_end = text_end;
+        // The comments below a text that did not change are where they were. A
+        // new text can be in any column but the first, so none goes deeper.
+        if place_modified(node) {
+            self.note_block_scalar(1);
+        }
         // The text has the header it was loaded with, also below a comment an
         // edit set. A text restyled into a block has the source of a plain or
         // quoted one, which is no header to read.
@@ -2986,7 +3056,21 @@ impl RoundTripEmitter {
     // -- Comments --
 
     fn emit_head(&mut self, comments: CommentsView<'_>, indent: usize) {
-        for comment in comments.head {
+        self.emit_head_lines(comments, indent, |_| true);
+    }
+
+    /// Emit the comment lines above a node that `is_written_here` picks.
+    fn emit_head_lines(
+        &mut self,
+        comments: CommentsView<'_>,
+        indent: usize,
+        is_written_here: impl Fn(&HeadComment) -> bool,
+    ) {
+        for comment in comments
+            .head
+            .iter()
+            .filter(|comment| is_written_here(comment))
+        {
             self.emit_head_comment(comment, indent);
 
             // Written as a line here, so not behind the header again.
@@ -3013,6 +3097,7 @@ impl RoundTripEmitter {
             if let Some(collection) = last_entry {
                 self.reads_on = Some(ReadsOn {
                     end: self.buf.len(),
+                    text_column: None,
                     ..collection
                 });
             }
@@ -3066,6 +3151,7 @@ impl RoundTripEmitter {
             end: self.buf.len(),
             column,
             is_collection: false,
+            text_column: Some(column),
         });
     }
 
@@ -3086,10 +3172,16 @@ impl RoundTripEmitter {
             return;
         };
 
+        let end = self.buf.len();
+        let text_column = self
+            .reads_on
+            .filter(|last| last.end == end)
+            .and_then(|last| last.text_column);
         self.reads_on = Some(ReadsOn {
-            end: self.buf.len(),
+            end,
             column,
             is_collection: true,
+            text_column,
         });
     }
 
@@ -4770,6 +4862,12 @@ fn node_has_comments(node: &YamlNode) -> bool {
     !comments.head.is_empty() || comments.inline.is_some() || !comments.foot.is_empty()
 }
 
+/// Whether `comment`, a line above the document root `node`, is written above
+/// the `---` of that document. Without a `---` it goes with the others.
+fn goes_above_marker(node: &YamlNode, comment: &HeadComment) -> bool {
+    node.explicit_start && comment.above_marker
+}
+
 /// The comments a node carries in the file being written. A node an include
 /// directive resolved to holds the comments of the file it was read from:
 /// they are written back with that file, so here it has the directive's own,
@@ -5510,9 +5608,12 @@ mod tests {
         for (input, expected) in [
             ("--- >\nx\n...\n# c\n", "---\n>\nx\n...\n# c\n"),
             ("--- |\n...\n# c\n", "---\n|\n...\n# c\n"),
-            // Between documents the comment opens the next one, whose `---`
-            // ends the scalar.
-            ("--- >\nx\n...\n# c\n--- y\n", "---\n>\nx\n---\n# c\ny\n"),
+            // Between documents too, where it stands above the next `---`.
+            (
+                "--- >\nx\n...\n# c\n--- y\n",
+                "---\n>\nx\n...\n# c\n---\ny\n",
+            ),
+            ("--- >\n  x\n# c\n--- y\n", "---\n>\n  x\n# c\n---\ny\n"),
             ("--- >\nx\n...\n# c\n", "---\n>\nx\n...\n# c\n"),
             ("|\n  x\n# c\n", "|\n  x\n# c\n"),
         ] {

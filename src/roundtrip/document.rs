@@ -6214,14 +6214,16 @@ fn has_properties_below_introducer(node: &YamlNode) -> bool {
 
 /// Leave `blank_lines` below the last head comment of `node`, which are there
 /// for its first entry while it is a block collection (see
-/// [`HeadComment::blank_after`]). Nothing changes without a comment or blank
-/// lines.
+/// [`HeadComment::blank_after`]). Nothing changes without blank lines or a
+/// comment between them and the `---` of the document.
 fn set_blank_below_head(node: &mut YamlNode, blank_lines: BlankRun) {
     if blank_lines.count == 0 {
         return;
     }
     if let Some(last) = node.head_comments_mut().last_mut() {
-        last.set_blank_after(blank_lines);
+        if !last.above_marker {
+            last.set_blank_after(blank_lines);
+        }
     }
 }
 

@@ -195,13 +195,14 @@ pub struct BlankRun {
 #[derive(Debug, Clone, Default)]
 pub struct DocumentSpacing {
     /// The blank lines at the start of the stream, above the `---` of its
-    /// first document or the directives in front of that. Empty for every
-    /// other document.
+    /// first document, or the directives or comments in front of that. Empty
+    /// for every other document.
     pub above_marker: BlankRun,
     /// The blank lines the document opens with: right below its `---`, or at
     /// the start of a stream whose first document has none.
     pub opening: BlankRun,
-    /// The blank lines the document ends with, above the `---` of the next.
+    /// The blank lines the document ends with, above the `---` of the next or
+    /// the comments in front of that.
     /// Only written with a document below it. How the last one ends is up to
     /// the end of the source.
     pub closing: BlankRun,
@@ -1687,8 +1688,9 @@ impl YamlNode {
     /// Take the blank lines below the head comments from `loaded`, the ones the
     /// source holds there: an edit written in the source leaves them where they
     /// are. Lines set back to those loaded have all of them, the blanks at the
-    /// ends of the lines, and the form and column of their `#`. Any others stand
-    /// in the place of the loaded ones, above the blank lines below the last.
+    /// ends of the lines, the form and column of their `#`, and their side of a
+    /// `---`. Any others stand in the place of the loaded ones, above the blank
+    /// lines below the last.
     ///
     /// The lines above an introducer and those below it are told apart: an
     /// edit changes one side at a time, and the other keeps what it had.
@@ -1719,6 +1721,7 @@ impl YamlNode {
                     comment.line_end_blanks.clone_from(&loaded.line_end_blanks);
                     comment.unspaced = loaded.unspaced;
                     comment.column_offset = loaded.column_offset;
+                    comment.above_marker = loaded.above_marker;
                 }
                 continue;
             }
@@ -2183,8 +2186,13 @@ pub struct HeadComment {
     ///
     /// Zero for a comment an edit set, for one with a tab in front of it, and
     /// for one written behind something else on its line. Not used inside a
-    /// flow collection, whose lines are not kept.
+    /// flow collection, whose lines are not kept. Counted from column 0 for a
+    /// line [above the marker](Self::above_marker) of its document.
     pub column_offset: i16,
+    /// Whether it stood above the `---` of the document whose root it belongs
+    /// to, where it is written back when that `---` is. Always `false` for a
+    /// comment an edit set, which goes below the `---`.
+    pub above_marker: bool,
 }
 
 impl HeadComment {
@@ -2201,6 +2209,7 @@ impl HeadComment {
             whitespace_after: Box::default(),
             line_end_blanks: Box::default(),
             column_offset: 0,
+            above_marker: false,
         }
     }
 
@@ -2217,6 +2226,7 @@ impl HeadComment {
             whitespace_after: Box::default(),
             line_end_blanks: Box::default(),
             column_offset: 0,
+            above_marker: false,
         }
     }
 

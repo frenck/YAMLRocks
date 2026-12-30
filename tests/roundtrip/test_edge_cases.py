@@ -1525,12 +1525,11 @@ def test_a_rebuild_keeps_the_space_behind_a_sign_as_written(
 
 @pytest.mark.parametrize("line_break", LINE_BREAKS)
 def test_a_comment_above_the_first_marker_keeps_its_sign(line_break: str) -> None:
-    """A comment above the first `---` goes below it on a rebuild, written the same."""
+    """A comment above the first `---` stays there on a rebuild, written the same."""
     source = "#a\n# b\n---\nk: 1\n".replace("\n", line_break).encode()
     doc = yamlrocks.loads(source, option=RT)
 
-    expected = "---\n#a\n# b\nk: 1\n".replace("\n", line_break).encode()
-    assert reemit.emit_from_tree(doc) == expected
+    assert reemit.emit_from_tree(doc) == source
 
 
 def test_a_comment_reads_the_same_with_and_without_the_space() -> None:
@@ -2051,6 +2050,10 @@ def test_includes_keep_the_blanks_on_blank_lines(tmp_path: pathlib.Path) -> None
         pytest.param("a: 1\n\n---\n\n---\n\nb: 2\n", id="around-an-empty-document"),
         pytest.param("\na: 1\n\n---\n\n", id="above-an-empty-document-at-the-end"),
         pytest.param("a: 1\n# c\n\n---\n", id="below-a-comment-at-the-end"),
+        # Around a comment above the `---`.
+        pytest.param("a: 1\n# c\n\n---\nb: 2\n", id="below-a-comment"),
+        pytest.param("a: 1\n\n# c\n---\nb: 2\n", id="above-a-comment"),
+        pytest.param("\n# c\n\n---\n\na: 1\n", id="around-a-comment-at-the-start"),
         # Below a block scalar, whose text has the blank lines.
         pytest.param("a: |\n  x\n\n---\nb: 2\n", id="below-a-clipped-scalar"),
         pytest.param("a: |-\n  x\n\n\n---\nb: 2\n", id="below-a-stripped-scalar"),
@@ -2073,12 +2076,6 @@ def test_a_rebuild_keeps_the_blank_lines_at_the_edges_of_a_document(
         pytest.param("a: 1\n\n...\n", "a: 1\n", id="above-an-end-marker"),
         pytest.param(
             "a: 1\n...\n\n---\nb: 2\n", "a: 1\n---\nb: 2\n", id="below-an-end-marker"
-        ),
-        pytest.param(
-            "a: 1\n# c\n\n---\nb: 2\n", "a: 1\n---\n# c\n\nb: 2\n", id="below-a-comment"
-        ),
-        pytest.param(
-            "a: 1\n\n# c\n---\nb: 2\n", "a: 1\n---\n# c\nb: 2\n", id="above-a-comment"
         ),
         pytest.param(
             "--- # c\n\na: 1\n", "---\n# c\n\na: 1\n", id="below-a-commented-marker"

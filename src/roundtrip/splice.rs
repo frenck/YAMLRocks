@@ -194,6 +194,12 @@ impl<'a> FlowLayout<'a> {
             indentation: an_item_to_a_line(source, items, close),
         }
     }
+
+    /// The blanks its items have between them and their comma (`1 ,`).
+    fn blanks_before_comma(&self) -> &'a str {
+        let comma = self.separator.find(',').unwrap_or_default();
+        &self.separator[..comma]
+    }
 }
 
 /// The gap a new entry of the flow collection `node` gets, read from the blanks
@@ -719,6 +725,8 @@ impl Splicer<'_> {
                 match item.comma {
                     None if !last => {
                         self.copy_up_to(item.end)?;
+                        self.output
+                            .extend_from_slice(layout.blanks_before_comma().as_bytes());
                         self.output.push(b',');
                     }
                     Some(comma) if last && !layout.trailing_comma => {
@@ -761,6 +769,8 @@ impl Splicer<'_> {
                 self.output.push_spaces(indentation);
                 self.output.extend_from_slice(&text);
                 if followed || layout.trailing_comma {
+                    self.output
+                        .extend_from_slice(layout.blanks_before_comma().as_bytes());
                     self.output.push(b',');
                 }
                 self.output.extend_from_slice(self.line_break.as_bytes());
@@ -853,6 +863,7 @@ impl Splicer<'_> {
         }
 
         if is_emptied {
+            self.room_for(&mut text, lead.len())?;
             text.extend_from_slice(lead.as_bytes());
         } else {
             self.room_for(&mut text, trail.len() + 1)?;

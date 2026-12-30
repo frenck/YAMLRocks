@@ -589,6 +589,18 @@ pub fn emit_rootless_stream(
     emitter.finish()
 }
 
+/// Whether `node`, an entry of a flow collection, is written with a bracket
+/// first: a flow collection of its own with nothing in front of it. A pair
+/// without braces (`[a: 1]`) starts with its key.
+fn opens_with_bracket(node: &YamlNode) -> bool {
+    node.is_flow_collection()
+        && bare_pair(node).is_none()
+        && !node.explicit_key
+        && node.anchor().is_none()
+        && node.tag().is_none()
+        && node.source().is_none()
+}
+
 /// Which documents [`write_stream`] rebuilds from the tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rebuild {
@@ -2709,7 +2721,8 @@ impl RoundTripEmitter {
             self.buf.push(b'\n');
             self.write_indent(indent.max(1));
         } else {
-            self.emit_blanks_in_front(self.fitting(gap.behind_comma, FLOW_SPACE));
+            let next = entries.start_of(index);
+            self.emit_blanks_in_front(self.fitting(gap.behind_comma, FLOW_SPACE), next);
         }
     }
 
@@ -2739,15 +2752,15 @@ impl RoundTripEmitter {
         self.push_flow_blanks(blanks);
     }
 
-    /// Write `blanks`, which stand in front of a key, value or item of a flow
-    /// collection. A line that opens with a tab can hold a bracket, but not a
-    /// scalar, an anchor or a tag, which an edit can put there. So that line
-    /// gets a space in front of the tab.
-    fn emit_blanks_in_front(&mut self, blanks: &str) {
+    /// Write `blanks`, which stand in front of `next`, a key, value or item of
+    /// a flow collection. A line that opens with a tab can hold a bracket, but
+    /// not a scalar, an anchor or a tag, which an edit can put there. So such
+    /// a line gets a space in front of the tab.
+    fn emit_blanks_in_front(&mut self, blanks: &str, next: &YamlNode) {
         let last_line = blanks.rfind('\n').map(|end| &blanks[end + 1..]);
         let opens_with_tab =
             self.continuation_floor == 0 && last_line.is_some_and(|line| line.starts_with('\t'));
-        if !opens_with_tab {
+        if !opens_with_tab || opens_with_bracket(next) {
             self.push_flow_blanks(blanks);
             return;
         }
@@ -2777,13 +2790,12 @@ impl RoundTripEmitter {
     ///
     /// Kept out of line, as [`emit_flow_separator`](Self::emit_flow_separator).
     #[inline(never)]
-    fn emit_flow_start(&mut self, node: &YamlNode, holds_entries: bool) {
-        let (behind_opener, _) = node.blanks_inside_brackets(holds_entries);
+    fn emit_flow_start(&mut self, node: &YamlNode, first: Option<&YamlNode>) {
+        let (behind_opener, _) = node.blanks_inside_brackets(first.is_some());
         let behind_opener = self.fitting(behind_opener, "");
-        if holds_entries {
-            self.emit_blanks_in_front(behind_opener);
-        } else {
-            self.push_flow_blanks(behind_opener);
+        match first {
+            Some(first) => self.emit_blanks_in_front(behind_opener, first),
+            None => self.push_flow_blanks(behind_opener),
         }
     }
 
@@ -2799,7 +2811,15 @@ impl RoundTripEmitter {
         };
 
         if node.has_trailing_comma() {
-            self.emit_flow_blanks(self.fitting(last.blanks_before_indicator(), ""));
+            // An entry an edit added has no blanks of its own: it gets the
+            // ones new entries have in front of their comma, as it does when
+            // it is written into the source.
+            let before_comma = if last.is_added() {
+                flow_gap_for_added(node).before_comma
+            } else {
+                last.blanks_before_indicator()
+            };
+            self.emit_flow_blanks(self.fitting(before_comma, ""));
             self.buf.push(b',');
         }
         let (_, before_closer) = node.blanks_inside_brackets(true);
@@ -2887,7 +2907,7 @@ impl RoundTripEmitter {
             return;
         }
         self.buf.push(b'[');
-        self.emit_flow_start(node, !items.is_empty());
+        self.emit_flow_start(node, items.first());
         self.flow_depth += 1;
         let mut for_added = None;
         for (i, item) in items.iter().enumerate() {
@@ -2921,7 +2941,7 @@ impl RoundTripEmitter {
             return;
         }
         self.buf.push(b'{');
-        self.emit_flow_start(node, !pairs.is_empty());
+        self.emit_flow_start(node, pairs.first().map(|(key, _)| key));
         self.flow_depth += 1;
         let mut for_added = None;
         for (i, (key, val)) in pairs.iter().enumerate() {
@@ -2959,7 +2979,7 @@ impl RoundTripEmitter {
             Some(blanks) => self.fitting(blanks, FLOW_SPACE),
             None => FLOW_SPACE,
         };
-        self.emit_blanks_in_front(behind_colon);
+        self.emit_blanks_in_front(behind_colon, value);
         self.emit_flow_value(value, indent);
     }
 

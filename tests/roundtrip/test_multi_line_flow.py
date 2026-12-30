@@ -344,3 +344,40 @@ def test_a_comment_taken_off_leaves_the_lines() -> None:
     doc.node["a"][0].comment = None
 
     assert reemit.emit_both_ways(doc) == b"a: [\n    b,\n    c]\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"[\n\t[1],\n\t[2]]\n",
+        b"[\n\t{a: 1},\n\t[2]\n]\n",
+        b"[\n\t[\n\t\t[1]]]\n",
+    ],
+)
+def test_a_tab_in_front_of_a_bracket_stays_as_it_is(source: bytes) -> None:
+    """A line that opens with a tab and then a bracket is valid, and gets no space."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"[1 , 2 , ]\n", b"[1 , 2 , 3 , ]\n"),
+        (b"a: [1 , 2 ,\n  ]\n", b"a: [1 , 2 , 3 ,\n  ]\n"),
+        (b"a: [1, 2,]\n", b"a: [1, 2, 3,]\n"),
+        (b"a: [\n  1 ,\n  2\n  ]\nz: 1\n", b"a: [\n  1 ,\n  2 ,\n  3\n  ]\nz: 1\n"),
+        (b"a: [\n  1 ,\n  2 ,\n  ]\nz: 1\n", b"a: [\n  1 ,\n  2 ,\n  3 ,\n  ]\nz: 1\n"),
+    ],
+)
+def test_an_appended_item_gets_the_blanks_before_the_trailing_comma(
+    source: bytes, expected: bytes
+) -> None:
+    """A new last item has the blanks in front of its comma that the others have, on both paths."""
+    doc = yamlrocks.loads(source, option=RT)
+    target = doc if isinstance(doc.to_dict(), list) else doc["a"]
+
+    target.append(3)
+
+    assert reemit.emit_both_ways(doc) == expected

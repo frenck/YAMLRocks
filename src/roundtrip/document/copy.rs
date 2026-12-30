@@ -395,8 +395,19 @@ impl<'d> Original<'d> {
                 return Self::at(doc, path).ok_or_else(stale_view);
             }
             let root = &doc.nodes[contents.document];
-            let mut holders = Vec::new();
-            let role = find(root, contents.node, &mut holders).ok_or_else(stale_view)?;
+            // Copying many of them does not search the document for each.
+            let hangs_at = doc
+                .nodes
+                .parents(contents.document)
+                .and_then(|parents| parents.positions_to(contents.node));
+            let (holders, role) = match hangs_at {
+                Some(positions) => holders_at(root, &positions),
+                None => {
+                    let mut holders = Vec::new();
+                    find(root, contents.node, &mut holders).map(|role| (holders, role))
+                }
+            }
+            .ok_or_else(stale_view)?;
             return Ok(Self {
                 doc,
                 document: contents.document,
@@ -589,6 +600,25 @@ fn secret_holding<'a>(
 /// the header of its block scalar: with the item, not above it.
 fn is_inside_item(comment: &HeadComment) -> bool {
     comment.below_introducer || comment.behind_header
+}
+
+/// The collections on the way from `root` down through the value or item at each
+/// of `positions`, each with that position, and what the node there is.
+fn holders_at<'d>(
+    root: &'d YamlNode,
+    positions: &[usize],
+) -> Option<(Vec<(&'d YamlNode, usize)>, Role)> {
+    let mut holders = Vec::with_capacity(positions.len());
+    let (mut node, mut role) = (root, Role::Root);
+    for &position in positions {
+        holders.push((node, position));
+        (node, role) = match &node.kind {
+            YamlNodeKind::Mapping(pairs) => (&pairs.get(position)?.1, Role::Value),
+            YamlNodeKind::Sequence(items) => (items.get(position)?, Role::Item),
+            _ => return None,
+        };
+    }
+    Some((holders, role))
 }
 
 /// Find `wanted` in `node`, by its address. Its holders are left in `holders`,

@@ -628,6 +628,12 @@ def aliases_and_their_anchors(count: int) -> bytes:
     return f"src:\n{items}".encode()
 
 
+def items_behind_an_alias(count: int) -> bytes:
+    """``src`` is an alias of a list of ``count`` items above it."""
+    items = "- {a: 1}\n" * count
+    return f"base: &b\n{items}src: *b\n".encode()
+
+
 def extend_with_parsed_items(data: bytes) -> None:
     """Copy all items of a list into another document at once."""
     origin = yamlrocks.loads(data, option=yamlrocks.OPT_ROUND_TRIP)
@@ -932,6 +938,12 @@ LINEAR_CASES = [
         append_parsed_items,
         500,
         id="append-aliases-of-another-document",
+    ),
+    pytest.param(
+        items_behind_an_alias,
+        extend_with_parsed_items,
+        500,
+        id="extend-with-items-behind-an-alias",
     ),
 ]
 

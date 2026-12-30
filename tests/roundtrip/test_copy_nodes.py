@@ -412,6 +412,19 @@ def test_every_comment_line_between_a_key_and_its_value_comes_along(value):
 # Aliases and anchors.
 
 
+@pytest.mark.parametrize("count", [3, 100])
+def test_items_reached_through_an_alias_keep_their_comments(count):
+    """However many are copied, each comes with the comments around it where it is written."""
+    items = "".join(f"  # above {i}\n  - k: {i} # behind {i}\n" for i in range(count))
+    origin = load(f"base: &b\n  - 0\n{items}use: *b\n")
+    views = origin["use"]
+    doc = load("l:\n  - 0\n")
+    for position in range(1, count + 1):
+        doc["l"].append(views[position])
+
+    assert text_of(doc) == f"l:\n  - 0\n{items}"
+
+
 def test_an_alias_stays_where_its_anchor_is_valid():
     """Below its anchor, a copied alias is still the alias."""
     doc = load("base: &b [1]\nsrc: {use: *b}\n")

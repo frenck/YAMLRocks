@@ -26,13 +26,18 @@ use crate::scanner::Span;
 
 /// Whether `node` is a flow collection to write in block style: an empty one
 /// has no block form, and a template placeholder stays one.
-pub(super) fn has_block_form(node: &YamlNode) -> bool {
-    node.is_flow_collection()
-        && match &node.kind {
-            YamlNodeKind::Mapping(pairs) => !pairs.is_empty() && !is_placeholder(node),
-            YamlNodeKind::Sequence(items) => !items.is_empty(),
-            _ => false,
-        }
+fn has_block_form(node: &YamlNode) -> bool {
+    node.is_flow_collection() && !keeps_brackets(node)
+}
+
+/// Whether `node`, a mapping or a sequence, is written with its brackets in
+/// either style: an empty one, or a template placeholder.
+pub(super) fn keeps_brackets(node: &YamlNode) -> bool {
+    match &node.kind {
+        YamlNodeKind::Mapping(pairs) => pairs.is_empty() || is_placeholder(node),
+        YamlNodeKind::Sequence(items) => items.is_empty(),
+        _ => false,
+    }
 }
 
 /// Whether the flow mapping `node` is written as `{{ ... }}`: its one entry is

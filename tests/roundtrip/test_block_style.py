@@ -428,6 +428,19 @@ def test_a_refused_style_leaves_the_document_as_it_was(path, style, error, messa
     assert doc.to_yaml().decode() == source
 
 
+@pytest.mark.parametrize("value", [{"k": 1}, [1]], ids=["mapping", "sequence"])
+def test_an_assigned_collection_inside_a_flow_one_is_in_flow_style(value):
+    """It is written with brackets, so `block` raises there and `flow` is no edit."""
+    doc = load("a: [1, 2]\n")
+    doc["a"][0] = value
+    written = doc.to_yaml()
+
+    doc.node["a"][0].style = "flow"
+    with pytest.raises(ValueError, match="inside a flow collection"):
+        doc.node["a"][0].style = "block"
+    assert doc.to_yaml() == written
+
+
 def test_a_merged_collection_is_refused():
     """A collection a merge key brings in is written elsewhere, so it raises."""
     source = "a: &a {b: [1]}\nc:\n  <<: *a\n"

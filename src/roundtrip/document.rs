@@ -6646,8 +6646,11 @@ fn set_collection_style(
         return Err(directive_property_refusal(source, "style"));
     }
 
+    // A collection assigned inside a flow one is written in flow style as
+    // well, whatever style it holds itself.
+    let around_is_flow = written_context(&doc.nodes, path, false, None).in_flow;
     if style == "flow" {
-        if node.style == NodeStyle::Flow {
+        if around_is_flow || node.style == NodeStyle::Flow {
             return Ok(());
         }
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -6656,9 +6659,9 @@ fn set_collection_style(
         ));
     }
 
-    if written_context(&doc.nodes, path, false, None).in_flow {
+    if around_is_flow {
         // One that keeps its brackets in either style has nothing to refuse.
-        if !block::has_block_form(node) {
+        if block::keeps_brackets(node) {
             return Ok(());
         }
         return Err(pyo3::exceptions::PyValueError::new_err(

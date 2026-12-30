@@ -662,8 +662,11 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
             .map_or(!node.directives().is_empty(), |empty| empty.has_directives);
         if text.is_none() {
             if let Some((previous, as_text)) = previous {
+                // A root that was replaced no longer has its source text, nor
+                // what that says about a `...` above it.
+                let source_known = node.document_text().is_some();
                 if as_text {
-                    emitter.note_block_scalar_at_end(previous);
+                    emitter.note_block_scalar_at_end(previous, source_known);
                 }
                 if !opens_with_directives {
                     emitter.emit_closing_blank_lines(previous);
@@ -1474,7 +1477,10 @@ impl RoundTripEmitter {
     /// written, ends in. The emitter did not write that scalar itself, and the
     /// blank lines below it may not become part of it (see
     /// [`emit_blank_before`](Self::emit_blank_before)), nor the comment lines.
-    fn note_block_scalar_at_end(&mut self, node: &YamlNode) {
+    ///
+    /// `below_known` says whether the source of the document below it is there
+    /// to tell that a `...` stood between the two.
+    fn note_block_scalar_at_end(&mut self, node: &YamlNode, below_known: bool) {
         let written = self.buf.trim_ascii_end();
         let Some(scalar) = written_last_block_scalar(std::slice::from_ref(node), written) else {
             return;
@@ -1482,9 +1488,11 @@ impl RoundTripEmitter {
 
         let text_end = Some(self.buf.len());
         self.block_scalar_end = text_end;
-        // The comments below a text that did not change are where they were. A
-        // new text can be in any column but the first, so none goes deeper.
-        if place_modified(node) {
+        // The comments below a text that did not change are where they were,
+        // behind a `...` that is written back where one stood. A new text can
+        // be in any column but the first, so none goes deeper. Neither where
+        // a `...` could have stood that nothing tells of anymore.
+        if place_modified(node) || !below_known {
             self.note_block_scalar(1);
         }
         // The text has the header it was loaded with, also below a comment an

@@ -254,6 +254,30 @@ def test_a_document_end_marker_keeps_a_comment_out_of_the_text_above(
     assert yamlrocks.loads_all(reemit.emit_from_tree(doc)) == doc.to_dict()
 
 
+@pytest.mark.parametrize(
+    "first",
+    [
+        pytest.param(b"a: |\n  t\n", id="literal"),
+        pytest.param(b"a:\n  b: |+\n    t\n\n", id="nested-keep-scalar"),
+        pytest.param(b"|\n  t\n", id="root-literal"),
+        pytest.param(b"---\n|\nt\n", id="unindented-root-literal"),
+    ],
+)
+@pytest.mark.parametrize("comment", [b"# c\n", b"  # c\n", b"    # c\n  # d\n"])
+@pytest.mark.parametrize("value", [{"c": 2}, None, "x"])
+def test_a_replaced_root_keeps_its_comment_out_of_the_text_above(
+    first: bytes, comment: bytes, value: object
+) -> None:
+    """A root set anew has no source to tell of the `...` above it, and its comment stays one."""
+    doc = yamlrocks.loads(first + b"...\n" + comment + b"---\nb: 1\n", option=RT)
+
+    doc[1].node.value = value
+
+    for output in (doc.to_yaml(), reemit.emit_from_tree(doc)):
+        assert yamlrocks.loads_all(output) == doc.to_dict()
+        assert b"# c\n" in output
+
+
 @pytest.mark.parametrize("text", ["x\ny\n", "x\n\n", "\n", "x"])
 @pytest.mark.parametrize("position", ["value", "root"])
 def test_a_new_text_above_a_marker_takes_no_comment_in(

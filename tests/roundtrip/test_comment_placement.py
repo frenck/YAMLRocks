@@ -277,10 +277,13 @@ COMMENTED_EMPTY_ENTRIES = [
         id="mapping-in-sequence",
     ),
     pytest.param(
-        b"a :  # note\nz: 1\n", ["z"], b"a:  # note\nz: 2\n", id="space-before-colon"
+        b"a :  # note\nz: 1\n", ["z"], b"a :  # note\nz: 2\n", id="space-before-colon"
     ),
     pytest.param(
-        b"a   :  # note\nz: 1\n", ["z"], b"a:  # note\nz: 2\n", id="spaces-before-colon"
+        b"a   :  # note\nz: 1\n",
+        ["z"],
+        b"a   :  # note\nz: 2\n",
+        id="spaces-before-colon",
     ),
     pytest.param(
         b"&x k: 1\n*x : # c\nz: 1\n",
@@ -292,7 +295,7 @@ COMMENTED_EMPTY_ENTRIES = [
     pytest.param(
         b"a :  # note\n  v\nz: 1\n",
         ["z"],
-        b"a:  # note\n  v\nz: 2\n",
+        b"a :  # note\n  v\nz: 2\n",
         id="value-below-the-key",
     ),
     pytest.param(

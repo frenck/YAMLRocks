@@ -1665,7 +1665,7 @@ impl RoundTripEmitter {
 
         let key_start = self.buf.len();
         let outer = std::mem::replace(&mut self.on_one_line, true);
-        self.emit_inline_key(key, "", indent);
+        self.emit_inline_key(key, key.blanks_before_indicator(), indent);
         self.on_one_line = outer;
         if self.key_too_long(key_start) {
             self.buf.truncate(key_start);
@@ -1760,8 +1760,8 @@ impl RoundTripEmitter {
     /// W5VH), so a glued `*id001:` would scan as the alias "id001:" and the
     /// document could not reload.
     ///
-    /// `before_colon` are the blanks a flow collection has in front of the `:`
-    /// (`{a : 1}`), empty in a block mapping.
+    /// `before_colon` are the blanks the source has in front of the `:`
+    /// (`a : 1`, `{a : 1}`).
     fn emit_inline_key(&mut self, key: &YamlNode, before_colon: &str, indent: usize) {
         self.emit_inline_key_alone(key, indent);
 

@@ -1200,6 +1200,26 @@ impl YAMLRocksDocument {
         Ok(self)
     }
 
+    /// The scalar `node` as its file has it, or `None` for one an edit wrote.
+    ///
+    /// An edit can leave a node with the place of a text that is no longer its
+    /// own, so check that this is the text of `node`.
+    fn source_of<'a>(&'a self, node: &'a YamlNode) -> Option<&'a str> {
+        if let Some(raw) = node.comments().raw {
+            return Some(raw);
+        }
+
+        let (start, end) = (node.span.offset, node.end_offset);
+        if start == end {
+            return None;
+        }
+        let (source, source_start) = match node.span.file_id {
+            ROOT_FILE_ID => (self.source.as_ref()?, self.source_start),
+            file_id => (self.file_sources.get(file_id as usize)?.as_ref()?, 0),
+        };
+        source.get(start.checked_sub(source_start)?..end.checked_sub(source_start)?)
+    }
+
     /// Keep the empty documents of a stream that has no root, and whether it
     /// started with a byte order mark, so the stream re-emits from the tree
     /// with every document its source had.
@@ -5384,6 +5404,7 @@ fn keep_restated(
 
     let keeper = RestatedKeeper {
         py,
+        doc,
         reading: doc.reading_at(path),
         style_context,
         anchors: split.anchors(),
@@ -5451,6 +5472,8 @@ fn is_nan_key(key: &KeyId) -> bool {
 /// again, see [`keep_restated`].
 struct RestatedKeeper<'py, 'a> {
     py: Python<'py>,
+    /// The document assigned into.
+    doc: &'a YAMLRocksDocument,
     /// How the document assigned into reads.
     reading: Reading,
     /// How a scalar of the assigned value reads where it is written.
@@ -5602,7 +5625,7 @@ impl<'a> RestatedKeeper<'_, 'a> {
         if restated {
             *new = old.clone();
         } else {
-            restyle::keep_text(old, new, self.style_context);
+            restyle::keep_text(old, self.doc.source_of(old), new, self.style_context);
             self.keep_inside(old, new);
         }
         restated

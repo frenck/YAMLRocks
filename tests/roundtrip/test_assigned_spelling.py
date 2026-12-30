@@ -375,6 +375,66 @@ def test_an_equal_string_keeps_its_escapes_and_lines(text: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        '"\\x41\\u00e9"',
+        '"a\\\n     b"',
+        "'a\n\n    b'",
+        '"\u00e9\\t"',
+        "'it''s'",
+        '"a\tb"',
+    ],
+)
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_an_equal_string_in_an_assigned_collection_keeps_its_escapes_and_lines(
+    text: str, newline: str
+) -> None:
+    """Also where the mapping or list around it is written again."""
+    source = f"m:\n  a: {text}\n  l:\n  - {text}\n  n: 1\n".replace("\n", newline)
+    doc = load(source)
+    changed = {**doc["m"].to_dict(), "n": 2}
+    expected = source.replace("n: 1", "n: 2").encode()
+
+    doc["m"] = changed
+    assert doc.to_yaml() == expected
+
+    # The text is still there for the next assignment.
+    doc["m"] = changed
+    assert doc.to_yaml() == expected
+
+
+def test_an_equal_string_keeps_its_escapes_in_every_file(tmp_path: Any) -> None:
+    """The text comes from the file or the document of the stream it is in."""
+    (tmp_path / "part.yaml").write_text('m: ["\\x42", 1]\n')
+    main = tmp_path / "main.yaml"
+    main.write_text('m: ["\\x41", 1]\npart: !include part.yaml\n')
+    doc = yamlrocks.load(main, option=RT | yamlrocks.OPT_INCLUDES)
+    doc["m"] = ["A", 2]
+    doc["part"]["m"] = ["B", 2]
+    doc.save()
+    assert main.read_text() == 'm:\n- "\\x41"\n- 2\npart: !include part.yaml\n'
+    assert (tmp_path / "part.yaml").read_text() == 'm:\n- "\\x42"\n- 2\n'
+
+    _, second = yamlrocks.loads_all(b'a: 1\n---\nm: ["\\x41"]\n', option=RT)
+    second["m"] = ["A", 2]
+    assert b'\nm:\n- "\\x41"\n- 2\n' in second.to_yaml()
+
+
+def test_a_string_that_was_edited_has_no_escapes_to_keep() -> None:
+    """The text in the file is not that of a value or a style set since."""
+    doc = load('m:\n  a: "\\x41"\n  b: "\\x41"\n')
+    doc["m"]["a"] = "B"
+    doc.node["m"]["b"].style = "single"
+    doc["m"] = {"a": "B", "b": "A"}
+    assert doc.to_yaml() == b"m:\n  a: \"B\"\n  b: 'A'\n"
+
+    doc = load('m:\n  a: "\\x41"\n')
+    doc["m"] = {"a": "A"}
+    doc["m"]["a"] = "C"
+    assert doc.to_yaml() == b'm:\n  a: "C"\n'
+
+
+@pytest.mark.parametrize(
     ("source", "value", "expected"),
     [
         ("a: x\n", "z", "a: z\n"),

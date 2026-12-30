@@ -389,8 +389,8 @@ old one was in double quotes and had a line break as well (`"a\nb"`). A
 that style.
 
 Assigning the string that is already there leaves it as it is written, escapes
-included. In a mapping or list you assign as a whole, a string takes the quotes
-of the one under the same key or index.
+included. In a mapping or list you assign as a whole, both go by the string that
+was under the same key or index.
 
 ### Assigning a date
 

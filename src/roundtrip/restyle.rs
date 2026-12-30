@@ -442,11 +442,23 @@ pub(crate) fn restates(
 /// quotes of `old`. Only the text and the quotes stay: the tag, the anchor
 /// and the comments of `old` go with the collection it was in, so its text
 /// has to read as that value with its tag and without.
-pub(crate) fn keep_text(old: &YamlNode, new: &mut YamlNode, context: StyleContext<'_>) {
+///
+/// `source` is `old` as the file has it, if that is known. A quoted scalar
+/// takes its escapes and line breaks from there: its node holds the text they
+/// stand for.
+pub(crate) fn keep_text(
+    old: &YamlNode,
+    source: Option<&str>,
+    new: &mut YamlNode,
+    context: StyleContext<'_>,
+) {
     // Without its tag, `!!str 0x1F` would read as `31`, which it never was.
     let was_the_value = restates(old, old.resolved_tag(), new, context);
     if was_the_value && restates(old, None, new, context) {
         new.kind = old.kind.clone();
+        if let Some(source) = source.filter(|source| is_source_to_keep(source, old)) {
+            new.set_raw(Some(source.to_owned()));
+        }
         return;
     }
 
@@ -456,6 +468,35 @@ pub(crate) fn keep_text(old: &YamlNode, new: &mut YamlNode, context: StyleContex
             keep_quotes(old_text, *old_style, new, context);
         }
     }
+}
+
+/// Whether `source` is what the quoted scalar `node` was read from, and the
+/// emitter could write it another way.
+///
+/// An edit can leave a node with the place of a text that is no longer its
+/// own, so `source` is read again and has to give the same text.
+fn is_source_to_keep(source: &str, node: &YamlNode) -> bool {
+    let YamlNodeKind::Scalar(text, style) = &node.kind else {
+        return false;
+    };
+    let quote = match style {
+        ScalarStyle::SingleQuoted => '\'',
+        ScalarStyle::DoubleQuoted => '"',
+        _ => return false,
+    };
+    // Most strings hold nothing to escape or fold, and are rebuilt as they are.
+    let is_rebuilt_the_same =
+        source.len() == text.len() + 2 && text.bytes().all(|byte| matches!(byte, b' '..=b'~'));
+    if is_rebuilt_the_same || !source.starts_with(quote) {
+        return false;
+    }
+
+    // Without the memory to read it, the text is written anew, which is right
+    // as well.
+    crate::scanner::reread_quoted_scalar(source)
+        .ok()
+        .flatten()
+        .is_some_and(|reread| reread == *text)
 }
 
 /// Whether `style` is one of the two quoted ones.

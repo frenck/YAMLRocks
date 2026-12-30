@@ -370,16 +370,10 @@ def test_an_edited_include_is_refused_in_another_document(config):
 def test_a_directive_is_refused_in_a_secret(config, key):
     """No directive is read in a `secrets.yaml`, so none is written there."""
     doc = load(config)
-    with pytest.raises(
-        yamlrocks.YAMLRocksIncludeError, match=r"a secrets\.yaml is plain data"
-    ):
-        doc["db"]["again"] = doc.node[key]
-    with pytest.raises(
-        yamlrocks.YAMLRocksIncludeError, match=r"a secrets\.yaml is plain data"
-    ):
-        doc["db"]["user"] = [doc.node[key]]
+    plain = "a secrets.yaml is plain data"
+    assert_refused(doc, lambda: doc["db"].__setitem__("again", doc.node[key]), plain)
+    assert_refused(doc, lambda: doc["db"].__setitem__("user", [doc.node[key]]), plain)
 
-    assert doc.to_yaml() == MAIN.encode()
     assert_saves(doc, config)
 
 
@@ -560,3 +554,70 @@ def test_everything_a_directory_include_reads_is_counted(
     doc["more"] = [include] * fits
     doc.save()
     assert load(config, options=options).to_dict() == doc.to_dict()
+
+
+def merge_dropped(config, dropped):
+    """`main.yaml` includes a directory of which `dropped` is a file that adds nothing."""
+    (config / "many").mkdir()
+    (config / "many" / "a.yaml").write_bytes(b"x: 1\n")
+    (config / "many" / "b.yaml").write_bytes(dropped)
+    (config / "main.yaml").write_bytes(b"inc: !include_dir_merge_named many\n")
+
+
+@pytest.mark.parametrize("dropped", [b"!env_var COPY_NOT_SET\n", b"[!secret nope]\n"])
+def test_a_missing_reference_in_a_dropped_file_is_refused(config, dropped):
+    """A file that adds nothing to the directory is read all the same, so it can raise."""
+    merge_dropped(config, dropped)
+    (config / "other.yaml").write_bytes(b"z: 1\n")
+    origin = load(config, options=OPTIONS | KEEP_MISSING)
+
+    strict = load(config, "other.yaml")
+    assert_refused(
+        strict,
+        lambda: strict.__setitem__("n", origin.node["inc"]),
+        "what it names is missing",
+    )
+
+    lenient = load(config, "other.yaml", options=OPTIONS | KEEP_MISSING)
+    lenient["n"] = origin.node["inc"]
+    lenient.save()
+    again = load(config, "other.yaml", options=OPTIONS | KEEP_MISSING)
+    assert again.to_dict() == {"z": 1, "n": {"x": 1}}
+
+
+def test_a_dropped_file_that_reads_the_target_is_refused(config):
+    """The copy would make the file include itself, through a file that adds nothing."""
+    merge_dropped(config, b"- !include ../other.yaml\n")
+    (config / "other.yaml").write_bytes(b"z: 1\n")
+    origin = load(config)
+    doc = load(config, "other.yaml")
+    assert_refused(
+        doc,
+        lambda: doc.__setitem__("n", origin.node["inc"]),
+        "written in a file that it reads",
+    )
+
+
+@pytest.mark.parametrize(("length", "fits"), [(28, True), (29, False)])
+def test_a_chain_in_a_dropped_file_stays_within_the_limit(config, length, fits):
+    """The includes a dropped file leads to count for the depth of a copy."""
+    merge_dropped(config, b"- !include ../two1.yaml\n")
+    for name, count in (("one", 20), ("two", length)):
+        for number in range(1, count):
+            text = f"n: !include {name}{number + 1}.yaml\n"
+            (config / f"{name}{number}.yaml").write_bytes(text.encode())
+        (config / f"{name}{count}.yaml").write_bytes(b"end: 1\n")
+    with (config / "main.yaml").open("ab") as main:
+        main.write(b"one: !include one1.yaml\n")
+
+    doc = load(config)
+    end = doc["one"]
+    for _ in range(19):
+        end = end["n"]
+    if fits:
+        end["more"] = doc.node["inc"]
+        assert_saves(doc, config)
+    else:
+        assert_refused(
+            doc, lambda: end.__setitem__("more", doc.node["inc"]), "chain of includes"
+        )

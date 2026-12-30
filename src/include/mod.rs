@@ -10,8 +10,8 @@ use crate::limits::{MAX_INCLUDE_DEPTH, MAX_INCLUDE_DIR_ENTRIES, MAX_INCLUDE_EXPA
 use crate::parser::ParseOptions;
 use crate::roundtrip::ast::{
     is_include_tag, Comments, DirectoryChange, DirectoryForm, DirectoryMember, DocumentLayout,
-    IncludeSource, Included, IncludedDirectory, IncludedStream, MemberDocument, NodeTag, YamlNode,
-    YamlNodeKind,
+    IncludeSource, Included, IncludedDirectory, IncludedStream, MemberDocument, NodeTag,
+    UnrecordedReads, YamlNode, YamlNodeKind,
 };
 use crate::roundtrip::composer::compose_with_file_id;
 use crate::roundtrip::emit::{RenderedFile, UnstorableEdit, WrittenFile};
@@ -742,7 +742,7 @@ impl IncludeResolver {
         self.check_include_depth(node.span, stack)?;
         let path = self.resolve_path(&dirname, node.span, stack)?;
         let mut files = Vec::new();
-        let mut unrecorded_reads = 0;
+        let mut unrecorded = UnrecordedReads::default();
 
         if path.is_dir() {
             let every_document = matches!(form, DirectoryForm::List | DirectoryForm::MergeList);
@@ -750,10 +750,9 @@ impl IncludeResolver {
             let listed_before = self.listed_directories;
             let found = self.collect_dir_files(&path, node.span, stack)?;
             // The directory itself is on record, those below it are not.
-            unrecorded_reads = (self.listed_directories - listed_before).saturating_sub(1);
+            unrecorded.expansions = (self.listed_directories - listed_before).saturating_sub(1);
 
             for (stem, file_path) in found {
-                let reads_before = self.reads();
                 let IncludedFile {
                     file_id,
                     nodes,
@@ -796,7 +795,6 @@ impl IncludeResolver {
                     file_id,
                     documents,
                     rootless_text,
-                    reads: self.reads() - reads_before,
                 });
             }
         }
@@ -806,15 +804,9 @@ impl IncludeResolver {
             dirname,
             target_style: target_style(node),
             path,
-            unrecorded_reads,
+            unrecorded,
         };
         Ok((target, files))
-    }
-
-    /// How many files and directories this load has read so far, which
-    /// [`MAX_INCLUDE_EXPANSIONS`] bounds.
-    fn reads(&self) -> usize {
-        self.expansions + self.listed_directories
     }
 
     /// Enumerate the YAML files a `!include_dir_*` tag should load from `dir`,
@@ -1009,12 +1001,17 @@ impl IncludeResolver {
         for file in files {
             // Only a file whose root is a mapping has pairs to merge. Any
             // other file contributes nothing, so nothing is written back to it.
+            let mut dropped = |document| {
+                directory
+                    .unrecorded
+                    .add_dropped_file(file.file_id, document, &self.file_map);
+            };
             let Some((mut root, stream)) = file.documents.into_iter().next() else {
-                directory.unrecorded_reads += file.reads;
+                dropped(None);
                 continue;
             };
             let YamlNodeKind::Mapping(file_pairs) = &mut root.kind else {
-                directory.unrecorded_reads += file.reads;
+                dropped(Some((&root, &stream)));
                 continue;
             };
 
@@ -1920,8 +1917,8 @@ struct DirectoryTarget {
     target_style: ScalarStyle,
     /// The directory it resolved to.
     path: PathBuf,
-    /// See [`IncludedDirectory::unrecorded_reads`].
-    unrecorded_reads: usize,
+    /// See [`IncludedDirectory::unrecorded`].
+    unrecorded: UnrecordedReads,
 }
 
 impl DirectoryTarget {
@@ -1940,7 +1937,7 @@ impl DirectoryTarget {
             members,
             change: None,
             added_entries: 0,
-            unrecorded_reads: self.unrecorded_reads,
+            unrecorded: self.unrecorded,
         };
 
         let mut node = YamlNode::new(content, directive.span);
@@ -1969,9 +1966,6 @@ struct DirectoryFile {
     /// The file's text, when it holds no document root. See
     /// [`IncludedStream::rootless_text`].
     rootless_text: Option<String>,
-    /// How many files and directories reading it took, itself and what the
-    /// directives in it read.
-    reads: usize,
 }
 
 /// Error during include resolution.

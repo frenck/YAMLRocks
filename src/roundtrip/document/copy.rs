@@ -46,6 +46,7 @@ use crate::roundtrip::ast::{
 };
 use crate::roundtrip::emit::{collect_secret_uses, written_comments};
 use crate::roundtrip::key::is_collection;
+use crate::roundtrip::read_files::{address, ReadFiles};
 use crate::roundtrip::restyle::{self, StyleContext};
 use crate::roundtrip::value::{
     alias_bomb_error, assigned_null, assigned_scalar, Place, ScalarTarget, ValueTarget,
@@ -335,11 +336,6 @@ impl Landing {
         self.nodes_left.set(self.nodes_left.get().checked_sub(1)?);
         Some(())
     }
-}
-
-/// The address a node is told apart by while nothing moves.
-fn address(node: &YamlNode) -> usize {
-    std::ptr::from_ref(node).addr()
 }
 
 /// How a node hangs in what holds it, which says where its comments are.
@@ -1153,7 +1149,7 @@ impl Copier<'_, '_, '_> {
                 return Some("what it reads was edited since it was loaded");
             }
             let mut read = ReadFiles::default();
-            read.add_node(node, from, 0);
+            read.add_node(node, &from.file_map, 0);
             if (read.misses_secret && !to.keeps_missing_secrets)
                 || (read.misses_env_var && !to.keeps_missing_env_vars)
             {
@@ -1228,7 +1224,7 @@ impl Copier<'_, '_, '_> {
         // The files it reads can hold directives themselves, which are read
         // from the new place too.
         let mut read = ReadFiles::default();
-        read.add_node(node, from, 0);
+        read.add_node(node, &from.file_map, 0);
         if read.reads_directory && from.include_dir_recursive != to.include_dir_recursive {
             return Some(OTHER_OPTIONS);
         }
@@ -1254,7 +1250,7 @@ impl Copier<'_, '_, '_> {
     /// value `node` in it.
     fn stays_loadable(&self, node: &YamlNode) -> bool {
         let mut read = ReadFiles::default();
-        read.add_node(node, self.original.doc, 0);
+        read.add_node(node, &self.original.doc.file_map, 0);
         if read.expansions == 0 {
             return true;
         }
@@ -1265,7 +1261,7 @@ impl Copier<'_, '_, '_> {
                 ..ReadFiles::default()
             };
             for document in self.to.nodes.iter() {
-                held.add_node(document, self.to, 0);
+                held.add_node(document, &self.to.file_map, 0);
             }
             held.expansions
         });
@@ -1376,131 +1372,6 @@ fn write_in_flow(copy: &mut YamlNode) {
 /// Why a directive is refused in a document that could read it differently.
 const OTHER_OPTIONS: &str =
     "this document was loaded with other options, or reads another YAML version";
-
-/// The files a directive read, with those the directives in them read.
-#[derive(Default)]
-struct ReadFiles<'d> {
-    paths: HashSet<&'d PathBuf>,
-    /// Whether a `!secret` among them was not found.
-    misses_secret: bool,
-    /// Whether an `!env_var` among them was not set.
-    misses_env_var: bool,
-    /// Whether an `!include_dir_*` is among them.
-    reads_directory: bool,
-    /// The number of files in the longest chain of includes.
-    longest_chain: usize,
-    /// The number of files that were read and directories that were listed,
-    /// each as often as it was.
-    expansions: usize,
-    /// The address of a node to leave out.
-    left_out: Option<usize>,
-}
-
-impl<'d> ReadFiles<'d> {
-    /// Add what `node` and every node in it read. `depth` is the number of
-    /// includes that lead to it.
-    fn add_node(&mut self, node: &'d YamlNode, doc: &'d YAMLRocksDocument, depth: usize) {
-        if self.left_out == Some(address(node)) {
-            return;
-        }
-        // Grow the native stack on demand. See [`crate::stack`].
-        crate::stack::guard(|| {
-            let depth = match node.source() {
-                Some(source) => {
-                    // A variable that is set gives a string, an empty one too.
-                    self.misses_env_var |= source.content_source().tag.resolved() == "!env_var"
-                        && matches!(node.kind, YamlNodeKind::Null);
-                    self.add_source(source, doc, depth)
-                }
-                None => depth,
-            };
-            match &node.kind {
-                YamlNodeKind::Mapping(pairs) => {
-                    for (key, value) in pairs {
-                        self.add_node(key, doc, depth);
-                        self.add_node(value, doc, depth);
-                    }
-                }
-                YamlNodeKind::Sequence(items) => {
-                    for item in items {
-                        self.add_node(item, doc, depth);
-                    }
-                }
-                _ => {}
-            }
-        });
-    }
-
-    /// Add what `source` read. Returns the number of includes that lead to
-    /// its content, for a directory the most that lead to a part of it.
-    fn add_source(
-        &mut self,
-        source: &'d IncludeSource,
-        doc: &'d YAMLRocksDocument,
-        depth: usize,
-    ) -> usize {
-        self.add_file(source.target_file(), doc);
-        self.expansions += usize::from(source.target_file().is_some());
-        let is_secret = source.tag.resolved() == "!secret";
-        self.misses_secret |= is_secret && source.secret().is_none();
-
-        let depth = if matches!(source.tag.resolved(), "!secret" | "!env_var") {
-            depth
-        } else {
-            depth + 1
-        };
-        self.longest_chain = self.longest_chain.max(depth);
-
-        match source.included.as_deref() {
-            Some(Included::File(stream)) => self.add_stream(stream, doc, depth),
-            Some(Included::Directory(directory)) => {
-                self.reads_directory = true;
-                self.expansions += 1 + directory.members.len() + directory.unrecorded_reads;
-                self.paths.insert(&directory.path);
-                let mut deepest = depth;
-                for member in &directory.members {
-                    self.add_file(Some(member.file_id), doc);
-                    for document in &member.documents {
-                        deepest = deepest.max(self.add_stream(&document.stream, doc, depth));
-                        let DocumentLayout::Merged { shell, .. } = &document.layout else {
-                            continue;
-                        };
-                        if let Some(inner) = shell.source() {
-                            let inner = crate::stack::guard(|| self.add_source(inner, doc, depth));
-                            deepest = deepest.max(inner);
-                        }
-                    }
-                }
-                deepest
-            }
-            Some(Included::Secret(origin)) => {
-                self.add_file(Some(origin.file.file_id), doc);
-                depth
-            }
-            None => depth,
-        }
-    }
-
-    fn add_stream(
-        &mut self,
-        stream: &'d IncludedStream,
-        doc: &'d YAMLRocksDocument,
-        depth: usize,
-    ) -> usize {
-        for document in &stream.later_documents {
-            self.add_node(document, doc, depth);
-        }
-        match &stream.root_directive {
-            Some(inner) => crate::stack::guard(|| self.add_source(inner, doc, depth)),
-            None => depth,
-        }
-    }
-
-    fn add_file(&mut self, file_id: Option<u32>, doc: &'d YAMLRocksDocument) {
-        self.paths
-            .extend(file_id.and_then(|file_id| doc.file_map.get(file_id as usize)));
-    }
-}
 
 /// Whether an edit changed `node`, the value of a directive, or anything in it.
 fn holds_edit(node: &YamlNode) -> bool {

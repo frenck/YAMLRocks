@@ -3060,11 +3060,26 @@ pub struct IncludedDirectory {
     /// but each can be taken out again, so they are counted rather than
     /// recorded in [`change`](Self::change).
     pub added_entries: usize,
-    /// How many files and directories the load read for this directive that
-    /// nothing else here records: the directories below this one, and the
-    /// files a `_merge_named` dropped as they hold no mapping. A copy of the
-    /// directive makes a load read those again.
-    pub unrecorded_reads: usize,
+    /// What the load read for this directive that nothing else here records.
+    pub unrecorded: UnrecordedReads,
+}
+
+/// What a load read for a directory include and left out of the tree: the
+/// directories below the one it names, and the files a `_merge_named` dropped
+/// as they hold no mapping. A copy of the directive makes the next load read
+/// those again, so what that takes is kept.
+#[derive(Debug, Clone, Default)]
+pub struct UnrecordedReads {
+    /// The dropped files, and those the directives in them read.
+    pub paths: Vec<std::path::PathBuf>,
+    /// Whether a `!secret` in them was not found.
+    pub misses_secret: bool,
+    /// Whether an `!env_var` in them was not set.
+    pub misses_env_var: bool,
+    /// The number of files in the longest chain of includes that starts in one.
+    pub longest_chain: usize,
+    /// The number of files that were read and directories that were listed.
+    pub expansions: usize,
 }
 
 /// Whether the entry at `index` of `collection` is one an edit added: an item

@@ -4,7 +4,7 @@
 //! value for assignment back into a `YAMLRocksDocument`. The reads
 //! themselves are [`crate::roundtrip::read`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use pyo3::prelude::*;
@@ -347,28 +347,45 @@ fn is_parsed_node(obj: &Bound<'_, PyAny>) -> bool {
 /// What cannot be told counts as well: a value nested past what can be
 /// assigned, which the conversion refuses, and one behind an iterator.
 pub(crate) fn holds_parsed_node(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
-    fn holds(py: Python<'_>, obj: &Bound<'_, PyAny>, depth: u32) -> bool {
+    /// `seen` holds the containers looked into so far, by address. Each is
+    /// looked into once: a few lists that each hold the next one twice have
+    /// more ways through them than can ever be walked.
+    fn holds<'py>(
+        py: Python<'py>,
+        obj: &Bound<'py, PyAny>,
+        depth: u32,
+        seen: &mut HashMap<usize, Bound<'py, PyAny>>,
+    ) -> bool {
         if is_parsed_node(obj) || depth >= MAX_OBJECT_DEPTH {
             return true;
         }
 
-        let holds = |child: &Bound<'_, PyAny>| crate::stack::guard(|| holds(py, child, depth + 1));
-        if let Ok(list) = obj.cast::<PyList>() {
+        let list = obj.cast::<PyList>();
+        let dict = obj.cast::<PyDict>();
+        let tagged = obj.cast::<YAMLRocksTag>();
+        if list.is_err() && dict.is_err() && tagged.is_err() {
+            // What these hold can be any iterable, which gives its items once.
+            return obj.is_instance_of::<YAMLRocksSequence>()
+                || obj.is_instance_of::<YAMLRocksMapping>();
+        }
+        if seen.insert(obj.as_ptr().addr(), obj.clone()).is_some() {
+            return false;
+        }
+
+        let mut holds =
+            |child: &Bound<'py, PyAny>| crate::stack::guard(|| holds(py, child, depth + 1, seen));
+        if let Ok(list) = list {
             return list.iter().any(|item| holds(&item));
         }
-        if let Ok(dict) = obj.cast::<PyDict>() {
+        if let Ok(dict) = dict {
             return crate::ffi::convert::dict_entries(dict)
                 .iter()
                 .any(|(_, value)| holds(value));
         }
-        if let Ok(tagged) = obj.cast::<YAMLRocksTag>() {
-            return holds(tagged.get().value.bind(py));
-        }
-        // What these hold can be any iterable, which gives its items once.
-        obj.is_instance_of::<YAMLRocksSequence>() || obj.is_instance_of::<YAMLRocksMapping>()
+        tagged.is_ok_and(|tagged| holds(tagged.get().value.bind(py)))
     }
 
-    holds(py, obj, 0)
+    holds(py, obj, 0, &mut HashMap::new())
 }
 
 /// `item`, an item of a list, converted. The comments a parsed node brings

@@ -900,3 +900,26 @@ def test_a_text_that_becomes_a_document_keeps_its_lines():
     stream = yamlrocks.loads(b"--- 1\n--- 2\n", option=RT)
     stream[0] = origin.node["src"]
     assert stream.to_yaml() == b"---\n>-\n  one\n  two\n--- 2\n"
+
+
+def test_lists_that_hold_each_other_twice_are_looked_into_once():
+    """A value that is refused is refused at once, however often its parts are shared."""
+    doc = yamlrocks.loads(b"a: 1\n", option=RT)
+    shared = [None]
+    for _ in range(60):
+        shared = [shared, {"k": shared}]
+    with pytest.raises(TypeError, match="cannot convert"):
+        doc["x"] = [object(), shared]
+    with pytest.raises(TypeError, match="cannot convert"):
+        doc["x"] = [object(), shared, doc.node["a"]]
+    assert doc.to_yaml() == b"a: 1\n"
+
+
+def test_a_list_that_holds_itself_is_refused():
+    """A cycle has no end to copy, with a parsed node in it or without one."""
+    doc = yamlrocks.loads(b"a: 1\n", option=RT)
+    for items in ([], [doc.node["a"]]):
+        items.append(items)
+        with pytest.raises(ValueError, match="too deeply nested"):
+            doc["x"] = items
+    assert doc.to_yaml() == b"a: 1\n"

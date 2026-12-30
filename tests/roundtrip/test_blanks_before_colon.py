@@ -35,6 +35,12 @@ RT = yamlrocks.OPT_ROUND_TRIP
         pytest.param(b"a  : # c\n  b: 1\n", id="comment-behind-the-colon"),
         pytest.param(b"a : [1, 2]\nb : {c : 3}\n", id="flow-values"),
         pytest.param(b"[a, b] : 1\n{c: d}  : 2\n", id="collection-keys"),
+        pytest.param(
+            b"m:\n  --- : 1\n  ...  : 2\n", id="marker-like-keys-off-column-0"
+        ),
+        pytest.param(
+            b"&a --- : 1\n!t ... : 2\n", id="marker-like-keys-behind-a-property"
+        ),
         pytest.param(b"r: &r v\n*r  : 1\n", id="alias-key"),
         pytest.param(b"r: &r v\n*r : 1\n", id="alias-key-with-its-one-space"),
     ],
@@ -92,3 +98,18 @@ def test_a_key_with_a_mark_keeps_its_colon_on_its_own_line() -> None:
     doc = yamlrocks.loads(source, option=RT)
 
     assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize("key", [b"---", b"..."])
+@pytest.mark.parametrize("blanks", [b" ", b"  ", b"\t"])
+def test_a_key_that_reads_as_a_document_marker_loses_its_blanks(
+    key: bytes, blanks: bytes
+) -> None:
+    """A bare `---` or `...` key at the start of a line keeps its `:` right behind it."""
+    doc = yamlrocks.loads(b"&a " + key + blanks + b": value\nb: 1\n", option=RT)
+    doc.anchors["a"][0].anchor = None
+
+    output = reemit.emit_both_ways(doc)
+
+    assert output == key + b": value\nb: 1\n"
+    assert yamlrocks.loads(output) == {key.decode(): "value", "b": 1}

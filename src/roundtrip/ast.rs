@@ -1029,11 +1029,11 @@ impl YamlNode {
     /// See [`blanks_before_trailing_comma`](Self::blanks_before_trailing_comma).
     pub fn set_trailing_comma(&mut self, trailing_comma: bool) {
         let before = match (trailing_comma, self.flow_entry_end_mut()) {
-            (true, Some(last)) => {
-                let before = last.blanks_before_indicator().into();
-                last.set_blanks_before_indicator(Box::default());
-                before
-            }
+            // Moved, not copied: the text can be as long as the source.
+            (true, Some(last)) => last
+                .flow_blanks_for(false)
+                .map(|blanks| std::mem::take(&mut blanks.before_indicator))
+                .unwrap_or_default(),
             _ => Box::default(),
         };
 

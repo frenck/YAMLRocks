@@ -1378,10 +1378,11 @@ struct HeadColumns {
 /// block collection (`is_block_collection`), which starts at `column`: its
 /// comments are written below the `:`, in line with its entries.
 ///
-/// A key can start below a `?` on a line of its own. The comments between the
-/// two are written above that `?`, in line with it.
+/// A key (`is_key`) can start below a `?` on a line of its own. The comments
+/// between the two are written above that `?`, in line with it.
 fn head_columns(
     (line, column): (u32, u32),
+    is_key: bool,
     is_block_collection: bool,
     first_comment_line: u32,
     introducer_line: Option<u32>,
@@ -1389,8 +1390,8 @@ fn head_columns(
     context: &CommentContext<'_>,
 ) -> HeadColumns {
     let below_question_mark = match intro {
-        Intro::None => bare_question_mark_above(first_comment_line, context),
-        Intro::AfterKey(..) | Intro::AfterDash(_) => None,
+        Intro::None if is_key => bare_question_mark_above(first_comment_line, context),
+        Intro::None | Intro::AfterKey(..) | Intro::AfterDash(_) => None,
     };
     let indentation = match (below_question_mark, intro) {
         (Some(question_mark_column), _) => question_mark_column,
@@ -2191,6 +2192,7 @@ fn visit_for_comments_inner(
             );
         let columns = head_columns(
             (line, column),
+            !is_value,
             is_block_collection,
             first_comment_line,
             introducer_line,

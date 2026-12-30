@@ -1788,3 +1788,33 @@ def test_a_comment_below_a_question_mark_of_its_own_line_keeps_its_column(
     doc = yamlrocks.loads(source, option=RT)
 
     assert reemit.emit_from_tree(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"?\n  # c\n:\n  b: 1\n",
+            b"?\n:\n  # c\n  b: 1\n",
+            id="mapping-in-line-with-its-keys",
+        ),
+        pytest.param(
+            b"?\n# c\n:\n  b: 1\n",
+            b"?\n:\n# c\n  b: 1\n",
+            id="mapping-in-line-with-the-colon",
+        ),
+        pytest.param(
+            b"k:\n  ?\n    # c\n  :\n    - 1\n",
+            b"k:\n  ?\n  :\n    # c\n    - 1\n",
+            id="list-in-line-with-its-items",
+        ),
+        pytest.param(b"?\n  # c\n: v\n", b"?\n  # c\n: v\n", id="scalar"),
+    ],
+)
+def test_a_comment_below_an_empty_explicit_key_keeps_its_column(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment below a `?` without a key belongs to the value, and is counted as one above its `:`."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == expected

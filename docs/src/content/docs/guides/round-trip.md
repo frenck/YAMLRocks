@@ -746,7 +746,8 @@ A flow list (`[a, b]`) takes a new item between its commas, with the separator
 its items have between them: `[a,b]` becomes `[a,b,c]`, and `[ a, b ]` keeps the
 spaces inside its brackets. Where its items differ in that, a new one gets `, `.
 A flow list laid out an item to a line gets a new item on a line of its own, in
-the column of the others, with the comma after it that the list's items have. A
+the column of the others, with the comma after it that the list's items have. So
+does one whose first item is on the line of its bracket (`[a,` with `b]` below). A
 removed item takes the separator next to it along, or its own lines, and taking
 out the last one leaves `[]`, or `[ ]` where the brackets had spaces inside. The
 comments behind and inside the list stay:
@@ -1491,7 +1492,8 @@ Round-trip mode keeps the parts of a document that carry human intent:
   an `!include_dir_*` directory include reads. A file a plain `!include` reads
   takes your edit into its own text the same way. Rebuilding keeps all of the
   above, but normalizes
-  the finer layout, like the line breaks inside a flow collection.
+  the finer layout, like the line breaks inside a flow collection that holds
+  comments.
 - The documents of a stream you did not edit keep their source text: only the
   ones you changed are rebuilt. Deleting a document rebuilds the whole stream.
   So does a change that rebuilds a document in a stream that mixes line
@@ -1523,11 +1525,16 @@ Round-trip mode keeps the parts of a document that carry human intent:
   entry. So does one that a rebuild would otherwise write into the text of the
   block scalar (`|` or `>`) right above it. A comment with a tab in front of it
   is not kept in its column, and neither is one inside a flow collection.
-- Spaces and tabs within a line of a flow collection: inside the brackets
-  (`[ a ]`) and around every `,` and `:` (`[a,b]`, `{"a":1}`). They stay around a
-  value that is replaced. A new entry gets the separator the others have between
-  them, or `, ` where those differ. A value that would run on into its key
-  without a space gets one.
+- Spaces and tabs in a flow collection: inside the brackets (`[ a ]`) and around
+  every `,` and `:` (`[a,b]`, `{"a":1}`). They stay around a value that is
+  replaced. A new entry gets the separator the others have between them, or `, `
+  where those differ. A value that would run on into its key without a space gets
+  one. A comma behind the last entry (`[a, b,]`) stays as well.
+- The lines of a flow collection that is written over more than one, blank lines
+  included. Their indentation counts from the key or dash the collection belongs
+  to, so they move along with it. A flow collection that is a key without a `?` is
+  joined onto one line, and so is what stands below a `?`, an anchor or a tag. One
+  that holds comments gets a line per entry.
 - A flow mapping key written without a `:` (`{a, b}`), which reads as a key
   without a value. A template placeholder like `{{ name }}` is one such mapping
   inside another, and stays as it is. A key gets its `:` once you give it a

@@ -514,7 +514,7 @@ def test_comment_after_on_a_flow_root_ends_the_document():
     assert doc.node.comment_after == "in\nafter"
 
     doc.node.comment_after = "end"
-    assert doc.to_yaml() == b"[1]\n# end\n"
+    assert doc.to_yaml() == b"[1,\n]\n# end\n"
 
 
 # -- Value editing -----------------------------------------------------------
@@ -3756,7 +3756,7 @@ def test_deleting_from_a_flow_sequence_leaves_the_comment_above_it_alone():
 
     del doc["k"][0]
 
-    assert reemit.emit_from_tree(doc) == b"k:\n  # c\n  [2]\n"
+    assert reemit.emit_from_tree(doc) == b"k:\n  # c\n  [\n\n   2]\n"
 
 
 @pytest.mark.parametrize(

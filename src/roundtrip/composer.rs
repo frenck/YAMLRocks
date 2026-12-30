@@ -1455,7 +1455,8 @@ fn marker_above(
 
 /// The column of `marker` (`?` or `:`) when it stands alone on the last of
 /// the source lines `lines` with anything on it: nothing but the dashes of
-/// list items in front of it, nothing but an anchor and a tag behind it.
+/// list items and the `?` of outer keys in front of it (`- ?`, `? ?`), nothing
+/// but an anchor and a tag behind it.
 fn marker_alone_above(
     lines: std::ops::Range<u32>,
     marker: char,
@@ -1472,16 +1473,24 @@ fn marker_alone_above(
         .map(text_of)
         .find(|text| !text.trim_matches([' ', '\t']).is_empty())?;
 
-    let column = text.find(|character| !matches!(character, ' ' | '-'))?;
-    let behind = text[column..].strip_prefix(marker)?;
+    // The anchor and the tag go first, which leaves the marker as the last
+    // word. White space parts the words: `?&x` and `-?` are plain scalars.
+    let is_blank = |character: char| matches!(character, ' ' | '\t');
+    let mut upto_marker = text.trim_end_matches(is_blank);
+    while let Some((in_front, property)) = upto_marker.rsplit_once(is_blank) {
+        if !property.starts_with(['&', '!']) {
+            break;
+        }
+        upto_marker = in_front.trim_end_matches(is_blank);
+    }
 
-    // `?&x` is a plain scalar: a marker has white space behind it.
-    let is_marker = behind.is_empty() || behind.starts_with([' ', '\t']);
-    let alone = behind
-        .split([' ', '\t'])
-        .all(|property| property.is_empty() || property.starts_with(['&', '!']));
+    let in_front = upto_marker.strip_suffix(marker)?;
+    let alone = in_front
+        .split(' ')
+        .all(|word| matches!(word, "" | "-" | "?"));
+    let parted = in_front.is_empty() || in_front.ends_with(' ');
 
-    (is_marker && alone).then_some(column as u32)
+    (alone && parted).then_some(in_front.len() as u32)
 }
 
 /// Whether the `:` of a `? key` pair opens the source line `line`, in front

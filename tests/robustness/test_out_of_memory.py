@@ -71,6 +71,12 @@ print(failures)
 # is small enough to build quickly, and large enough that the call takes far more
 # than the first limit leaves.
 _CASES = {
+    "moves in the lines of a long text": (
+        "text = b'a: {b: {c: \"' + (b'x' * 1_000_000 + b'\\n ') * 5 + b'y\"}}\\n'\n"
+        "doc = yamlrocks.loads(text, option=RT)\n"
+        "doc.node.style = 'block'",
+        "doc.to_yaml()",
+    ),
     "loads a sequence": (
         "source = b'- a\\n' * 400_000",
         "yamlrocks.loads(source)",

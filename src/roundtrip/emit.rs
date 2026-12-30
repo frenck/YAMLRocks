@@ -2400,8 +2400,7 @@ impl RoundTripEmitter {
                             self.replay_block_scalar(node, raw);
                         } else {
                             let floor = self.continuation_floor;
-                            let raw = with_continuation_lines_at(raw, floor);
-                            self.buf.extend_from_slice(raw.as_bytes());
+                            push_continuation_lines_at(&mut self.buf, raw, floor);
                         }
                         if block && block_header_keeps(raw) {
                             self.keep_chomped_end = Some(self.buf.len());
@@ -2489,9 +2488,9 @@ impl RoundTripEmitter {
     /// Whether a scalar's verbatim source can be replayed at the current output
     /// position. A multi-line plain or quoted scalar fits anywhere, with its
     /// continuation lines moved in where they have to be (see
-    /// [`with_continuation_lines_at`]), but never as a key: an implicit key must stay on
-    /// one line, and an explicit one is rebuilt from its value rather than
-    /// threading the key's position through here. The checks the plain arms of
+    /// [`push_continuation_lines_at`]), but never as a key: an implicit key
+    /// must stay on one line, and an explicit one is rebuilt from its value
+    /// rather than threading the key's position through here. The checks the plain arms of
     /// [`emit_scalar`](Self::emit_scalar) make before writing a value verbatim
     /// apply to its source just the same: a leading BOM, flow-unsafe text
     /// inside a flow collection, and text that does not read back as plain
@@ -4996,7 +4995,7 @@ fn is_loaded_empty_key(key: &YamlNode) -> bool {
     matches!(key.kind, YamlNodeKind::Null) && !key.synthetic
 }
 
-/// The source of a plain or quoted scalar over several lines (`raw`), with
+/// Write the source of a plain or quoted scalar over several lines (`raw`), with
 /// every line after its first at column `floor` or further in, which is where
 /// they continue the scalar. Lines that already are stay as they are. Others
 /// move by the same number of columns, all of them, so they keep their
@@ -5005,7 +5004,7 @@ fn is_loaded_empty_key(key: &YamlNode) -> bool {
 ///
 /// Blank lines need no indentation. A line at column 0 cannot be a `---` or
 /// `...` document marker, as the source could not have held one there.
-fn with_continuation_lines_at(raw: &str, floor: usize) -> Cow<'_, str> {
+fn push_continuation_lines_at(output: &mut Output, raw: &str, floor: usize) {
     let indentation = |line: &str| line.bytes().take_while(|&byte| byte == b' ').count();
     let lowest = raw
         .split(['\n', '\r'])
@@ -5013,22 +5012,19 @@ fn with_continuation_lines_at(raw: &str, floor: usize) -> Cow<'_, str> {
         .filter(|line| !line.trim_start_matches(' ').is_empty())
         .map(indentation)
         .min();
-    let Some(missing) = lowest.and_then(|lowest| floor.checked_sub(lowest)) else {
-        return Cow::Borrowed(raw);
-    };
+    let missing = lowest.map_or(0, |lowest| floor.saturating_sub(lowest));
     if missing == 0 {
-        return Cow::Borrowed(raw);
+        output.push_str(raw);
+        return;
     }
 
-    let mut shifted = String::with_capacity(raw.len() + missing);
     for (index, line) in raw.split_inclusive(['\n', '\r']).enumerate() {
         let is_blank = line.trim_matches([' ', '\n', '\r']).is_empty();
         if index > 0 && !is_blank {
-            shifted.extend(std::iter::repeat_n(' ', missing));
+            output.push_spaces(missing);
         }
-        shifted.push_str(line);
+        output.push_str(line);
     }
-    Cow::Owned(shifted)
 }
 
 /// The column a reader detects a block scalar's indentation at, from its
@@ -5923,9 +5919,13 @@ mod tests {
     /// Blank lines need no indentation.
     #[test]
     fn continuation_lines_move_in_to_the_floor() {
-        use super::with_continuation_lines_at;
+        use super::{push_continuation_lines_at, Output};
 
-        let at = |raw, floor| with_continuation_lines_at(raw, floor).into_owned();
+        let at = |raw, floor| {
+            let mut output = Output::default();
+            push_continuation_lines_at(&mut output, raw, floor);
+            String::from_utf8(output.into_bytes().unwrap()).unwrap()
+        };
         assert_eq!(at("x\n\n  y", 1), "x\n\n  y");
         assert_eq!(at("x\n\n  y", 2), "x\n\n  y");
         assert_eq!(at("x\n\n  y", 3), "x\n\n   y");

@@ -262,6 +262,48 @@ def test_an_existing_key_keeps_its_own_comments():
     )
 
 
+OLD_VALUES = {
+    "scalar": " 0\n",
+    "mapping": "\n    k: 0\n",
+    "list": "\n    - 0\n",
+    "commented mapping": "\n    # own\n    k: 0\n    # own closing\n",
+    "commented flow list": "\n    # own\n    [0]\n",
+    "mapping below a note": " # note\n    k: 0\n",
+    "commented text below a note": " # note\n    # own\n    text\n",
+    "block scalar": " |\n    text\n",
+}
+
+
+@pytest.mark.parametrize("value", ["k: 1", "- 1", "[1]", "text", "!t [1]"])
+@pytest.mark.parametrize("old", OLD_VALUES.values(), ids=OLD_VALUES)
+@pytest.mark.parametrize("prefixes", [("to:", "src:"), ("-", "-")], ids=["key", "item"])
+def test_the_lines_above_the_first_entry_come_along(prefixes, old, value):
+    """Comment lines above what a copy starts with are written over any old value, below its own."""
+    to, src = prefixes
+    source = f"{src}\n    # first\n    # second\n    {value}\n"
+    doc = load(f"{to}{old}{source}")
+    if to == "-":
+        doc[0] = doc.node[1]
+    else:
+        doc["to"] = doc.node["src"]
+
+    text = text_of(doc)
+    assert text.endswith(source)
+    copied = text.removesuffix(source)
+    comments = [
+        line.strip().replace("!t ", "") for line in copied.splitlines() if "#" in line
+    ]
+    own = ["# own"] if "# own\n" in old else []
+    closing = ["# own closing"] if "# own closing" in old else []
+    note = [f"{to} # note"] if "# note" in old else []
+    assert comments == [*note, *own, "# first", "# second", *closing]
+
+    # The same node again does not write them twice.
+    if to != "-":
+        doc["to"] = doc.node["src"]
+        assert text_of(doc) == text
+
+
 def test_a_copy_under_another_tag_is_still_a_copy():
     """A tag around a parsed node adds that tag and changes nothing else."""
     doc = load("""\

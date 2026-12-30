@@ -1621,10 +1621,19 @@ pub(super) fn drop_inside_comments(comments: &mut Comments, is_item: bool) {
 /// A line the copy brings that stands there already, from an earlier
 /// assignment of the same node, is not written twice.
 pub(super) fn adopt_place_comments(copy: &mut YamlNode, replaced: Comments) {
+    let starts_with_entry = copy.is_filled_block_collection();
     change_place_comments(copy, |comments| {
-        let head = std::mem::take(&mut comments.head);
+        let mut head = std::mem::take(&mut comments.head);
         let foot = std::mem::take(&mut comments.foot);
         comments.adopt_position_from(replaced);
+
+        // Below the `key: # note` that stays, the lines above a value on a
+        // line of its own are marked.
+        if comments.inline_before_value && !starts_with_entry {
+            for comment in &mut head {
+                comment.below_introducer = !comment.behind_header;
+            }
+        }
 
         let kept = comments.head.len();
         let has_head =

@@ -43,7 +43,7 @@ struct EditedSecrets {
     values: BTreeMap<usize, YamlNode>,
     /// The uses each of those values was taken from, by
     /// [`SecretUse::place`].
-    edited_at: BTreeMap<usize, Vec<(u32, usize)>>,
+    edited_at: BTreeMap<usize, Vec<(u32, usize, u64)>>,
     /// Whether an `!include` of this file was edited as well, now or when
     /// an earlier save wrote it. That include has a say in what the file
     /// holds from then on, also once its edit is set back.

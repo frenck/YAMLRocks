@@ -1195,6 +1195,16 @@ print(doc.to_yaml().decode())
 now-independent `staging` block changed. Calling `detach()` on a node that is not
 an alias raises `TypeError`.
 
+An `!include` inside the copy is written out in full. A `!secret` or `!env_var`
+stays a directive, so its value does not end up in the file. An edit inside the
+copy of a secret goes to its `secrets.yaml`, like an edit inside the original.
+
+The copy is written in the file of the alias, and a `!secret` is looked up from
+the folder of the file it is in. When a secret from an included file could read
+as another secret there, `detach()` raises `YAMLRocksIncludeError` and changes
+nothing. The same goes for a secret whose entries an `!include_dir_merge_*`
+merged with others.
+
 ### Creating anchors and aliases
 
 `anchor` is writable, and `make_alias(name)` turns a node into a reference to an

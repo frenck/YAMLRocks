@@ -208,7 +208,9 @@ mapping or list you assign as a whole, as long as the key or index is the same.
 The value you read is plain data, and it is written plain where you assign it to
 anything else: another key, another place in a list, an alias of the secret, a
 key that a merge key brings in, or in place of an `!include` whose file has the
-directive.
+directive. Detaching an alias does keep the directive, or raises
+`YAMLRocksIncludeError` when it cannot: see [Detaching an
+alias](/guides/round-trip/#detaching-an-alias).
 
 A `!secret` can hold a mapping or a list. When you edit inside that content,
 `save()` and `dump_includes()` write the edit to the `secrets.yaml` it was read

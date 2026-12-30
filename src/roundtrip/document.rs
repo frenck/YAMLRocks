@@ -24,13 +24,13 @@ use super::anchors::{
     alias_bindings, alias_bindings_and_use_of, alias_paths_of, alias_resolves, alias_target_path,
     build_anchor_map, collect_anchor_paths, collect_edited_nodes, detached_clone, entry_file,
     find_anchor_path, first_rebound_alias, node_path, path_precedes, path_within, AnchorIndex,
-    AnchorMap, Binding, EntrySteps, ReboundAlias,
+    AnchorMap, Binding, DetachRefusal, DetachedPlace, EntrySteps, ReboundAlias,
 };
 use super::ast::{
     blank_above_foot, BlankRun, Comments, CommentsView, DirectoryForm, DocumentLayout,
     EmptyDocument, EmptyDocuments, FootComment, HeadComment, IncludeSource, Included,
-    IncludedDirectory, ItemId, MemberDocument, NodeStyle, NodeTag, RemovedEntry, SourcePlace,
-    YamlNode, YamlNodeKind,
+    IncludedDirectory, ItemId, MemberDocument, NodeStyle, NodeTag, RemovedEntry, SecretOrigin,
+    SourcePlace, YamlNode, YamlNodeKind,
 };
 use super::emit;
 use super::emit::{
@@ -53,7 +53,10 @@ use crate::display::{shown, shown_path};
 use crate::encode::NullStyle;
 use crate::fallible::{self, OutOfMemory};
 use crate::ffi::output_bytes;
-use crate::include::{IncludeError, ResolveTags, SecretEdits, WriteBackError, ROOT_FILE_ID};
+use crate::include::{
+    finds_same_secret, IncludeError, IncludeErrorKind, ResolveTags, SecretEdits, WriteBackError,
+    ROOT_FILE_ID,
+};
 use crate::key_text::Reading;
 use crate::merge_plan::{
     ranked_entries, Kept, MergeSource, RankedEntries, RankedEntry, WalkSource, WalkTree,
@@ -62,7 +65,7 @@ use crate::parser::TagHandles;
 use crate::resolver::bigint::{self, Identity};
 use crate::resolver::{ResolvedValue, Schema};
 use crate::scalar_key::{KeyEquality, ScalarKey};
-use crate::scanner::ScalarStyle;
+use crate::scanner::{ScalarStyle, Span};
 use crate::version::declared_version;
 
 /// A single step along a path into the AST: a mapping value (by key), a sequence
@@ -1271,6 +1274,72 @@ impl YAMLRocksDocument {
     pub fn with_root_is_a_file(mut self, root_is_a_file: bool) -> Self {
         self.root_is_a_file = root_is_a_file;
         self
+    }
+
+    /// The directory the lookup of a `!secret` written in the file `file_id`
+    /// starts in, the way the load finds it. `None` when the file is gone.
+    fn secret_lookup_directory(&self, file_id: u32) -> Option<PathBuf> {
+        if file_id == ROOT_FILE_ID && !self.root_is_a_file {
+            return self.include_base.clone();
+        }
+        let file = dunce::canonicalize(self.file_map.get(file_id as usize)?).ok()?;
+        file.parent().map(Path::to_path_buf)
+    }
+
+    /// Whether the `!secret` that read `origin` from the file `from` surely
+    /// reads the same secret from the file `to`. See [`finds_same_secret`].
+    fn reads_same_secret(&self, origin: &SecretOrigin, from: u32, to: u32) -> bool {
+        if from == to {
+            return true;
+        }
+        let secrets = self.file_map.get(origin.file.file_id as usize);
+        let directories = self
+            .secret_lookup_directory(from)
+            .zip(self.secret_lookup_directory(to));
+        secrets
+            .zip(directories)
+            .is_some_and(|(secrets, (from, to))| finds_same_secret(secrets, &from, &to))
+    }
+
+    /// The error for an alias `*name` at `span` that cannot be detached.
+    fn detach_refusal(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        span: Span,
+        refusal: &DetachRefusal,
+    ) -> PyErr {
+        let DetachRefusal::Secret {
+            name: secret,
+            file_id,
+            merged,
+        } = refusal
+        else {
+            return alias_bomb_error(py, span, &self.file_map);
+        };
+
+        let path_of = |file_id: u32| self.file_map.get(file_id as usize);
+        let reason = if *merged {
+            "a directory include merged its entries with others, so the copy cannot be \
+             written with the directive"
+        } else {
+            "written in the file of the alias, the directive could read another secret"
+        };
+        let message = format!(
+            "cannot detach *{}: it holds the '!secret {}' of '{}', and {reason}",
+            shown(name),
+            shown(secret),
+            path_of(*file_id).map_or_else(String::new, shown_path),
+        );
+        let in_memory = span.file_id == ROOT_FILE_ID && !self.root_is_a_file;
+        let error = IncludeError {
+            kind: IncludeErrorKind::Invalid,
+            message,
+            path: path_of(span.file_id).filter(|_| !in_memory).cloned(),
+            include_stack: Vec::new(),
+            span: Some(span),
+        };
+        crate::ffi::errors::include_error(py, &error)
     }
 
     /// Keep the canonical include base of the load, the boundary for write-back.
@@ -3003,9 +3072,11 @@ impl YAMLRocksNode {
     /// Replace an alias (`*name`) with an independent deep copy of the anchor it
     /// points at, returning the new `YAMLRocksNode`. The copy carries the anchored node's
     /// styles and comments but no anchor of its own, and any aliases inside it
-    /// are expanded, so editing it no longer affects the original. Raises if
-    /// this node is not an alias, and raises the alias bomb error when the
-    /// copy would hold more than a million nodes.
+    /// are expanded, so editing it no longer affects the original. A `!secret`
+    /// or `!env_var` in it stays a directive. Raises if this node is not an
+    /// alias, raises the alias bomb error when the copy would hold more than a
+    /// million nodes, and refuses a `!secret` that could read another secret
+    /// from the alias's file.
     fn detach(&self, py: Python<'_>) -> PyResult<Py<YAMLRocksNode>> {
         self.writable()?;
 
@@ -3027,13 +3098,17 @@ impl YAMLRocksNode {
         })?;
         // A copy is written out node by node, so one that aliases repeat past
         // the budget is refused, as `loads()` refuses an alias bomb.
-        let mut clone = detached_clone(target, &refs)
-            .ok_or_else(|| alias_bomb_error(py, node.span, &doc.file_map))?;
+        let file_id = node.span.file_id;
+        let place = DetachedPlace {
+            file_id,
+            reads_same_secret: &|from, origin| doc.reads_same_secret(origin, from, file_id),
+        };
+        let mut clone = detached_clone(target, &refs, &place)
+            .map_err(|refusal| doc.detach_refusal(py, &name, node.span, &refusal))?;
         // The copy nests inside every collection around the alias in the
         // file it is written in, and aliases in it can nest it deeper than
         // anything written. Refuse what the parser would refuse to read back
         // from that file, before the document changes.
-        let file_id = node.span.file_id;
         let split = split_document(&doc.nodes, &self.path).ok_or_else(stale_node)?;
         let enclosing = holders_in_file(&split.document[0], split.inner, file_id);
         if enclosing + nesting_depth(&clone) > crate::limits::MAX_DEPTH {
@@ -3046,8 +3121,9 @@ impl YAMLRocksNode {
         // The copy is written where the alias is, whichever file the
         // definition came from: an anchor set on it, or an alias made inside
         // it, belongs to that file.
-        place_in_file(&mut clone, node.span.file_id);
-        clone.mark_modified();
+        place_in_file(&mut clone, file_id);
+        let directive_edited =
+            mark_place_modified(&mut clone) && written_in_root(&doc.nodes, &self.path);
 
         // An alias used as a key is stepped to by its own key node; the copy
         // replacing it is a key node of its own, so the cursor returned steps
@@ -3072,6 +3148,7 @@ impl YAMLRocksNode {
             clone.set_source_place(Some(Box::new(SourcePlace::Added)));
         }
         *slot = clone;
+        doc.directive_edited |= directive_edited;
         Py::new(py, YAMLRocksNode::at(self.root.clone_ref(py), path))
     }
 

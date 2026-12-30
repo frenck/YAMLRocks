@@ -645,7 +645,18 @@ impl YamlNode {
     /// blanks that end the alias's line are the ones of this place, not those
     /// behind the target where it is defined.
     pub fn start_in_place_of(&mut self, alias: &YamlNode) {
-        self.set_blanks_behind_value(alias.comments().blanks_behind_value.into());
+        let blanks: Box<str> = alias.comments().blanks_behind_value.into();
+        match self.source_mut() {
+            // The line is the directive's: the content is in another file.
+            Some(source) if source.comments.is_some() || !blanks.is_empty() => {
+                source
+                    .comments
+                    .get_or_insert_with(Box::default)
+                    .blanks_behind_value = blanks;
+            }
+            Some(_) => {}
+            None => self.set_blanks_behind_value(blanks),
+        }
 
         let below = alias.starts_below_introducer();
         self.set_starts_below_introducer(below);

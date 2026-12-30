@@ -3880,13 +3880,14 @@ pub struct SecretUse<'a> {
 
 impl SecretUse<'_> {
     /// The file and the offset of the `!secret` the content stands at, which
-    /// tells this use from every other one of its secret.
-    pub fn place(&self) -> (u32, usize) {
-        let span = match self.content {
-            FileContent::Node(node) => node.span,
-            FileContent::Merged { shell, .. } => shell.span,
+    /// tells this use from every other one of its secret. A detached copy
+    /// has the position it was copied from, and a serial of its own.
+    pub fn place(&self) -> (u32, usize, u64) {
+        let node = match self.content {
+            FileContent::Node(node) => node,
+            FileContent::Merged { shell, .. } => shell,
         };
-        (span.file_id, span.offset)
+        (node.span.file_id, node.span.offset, node.serial())
     }
 
     /// Whether an edit changed the content.
@@ -3908,6 +3909,10 @@ impl SecretUse<'_> {
         value.take_flow_place_of(loaded);
         apply_stream(&mut value, None);
         value.set_document_text(None);
+        // It is the directive that an edit added, not the entry.
+        if value.is_added() {
+            value.set_source_place(None);
+        }
 
         // The text it lost entries of was measured from the `!secret`.
         if let Some(SourcePlace::WithoutEntries { text, .. }) = value.source_place_mut() {

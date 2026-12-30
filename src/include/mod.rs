@@ -34,6 +34,7 @@ mod real_path;
 
 use confined_read::{read_inside, ReadError};
 use repeats::{FileCounts, FileExpansion};
+pub use secret::finds_same_secret;
 pub use secret_write::{secret_edits, SecretEdits};
 
 /// The text of the file at `path` when the file that opens there is inside the

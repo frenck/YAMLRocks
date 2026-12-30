@@ -226,6 +226,34 @@ def test_a_comment_above_a_marker_never_joins_the_text_above(
     assert rebuild(output) == output
 
 
+@pytest.mark.parametrize(
+    "first",
+    [
+        pytest.param(b"a: |\n  t\n", id="literal"),
+        pytest.param(b"a: |+\n  t\n\n", id="keep-scalar"),
+        pytest.param(b"a:\n  b: |\n    t\n", id="nested-literal"),
+        pytest.param(b"- |\n  t\n", id="list-item"),
+        pytest.param(b"|\n  t\n", id="root-literal"),
+        pytest.param(b"---\n|\nt\n", id="unindented-root-literal"),
+    ],
+)
+@pytest.mark.parametrize("comment", [b"# c\n", b"  # c\n", b"    # c\n      # d\n"])
+def test_a_document_end_marker_keeps_a_comment_out_of_the_text_above(
+    first: bytes, comment: bytes
+) -> None:
+    """The `...` below an untouched text is written back when the document below it is rebuilt."""
+    doc = yamlrocks.loads(
+        first + b"...\n" + comment + b"---\nb: {k: [1,\n  2]}\n", option=RT
+    )
+
+    # A key in a flow mapping has the second document rebuilt.
+    doc[1]["b"]["n"] = 1
+
+    assert doc.to_yaml() == first + b"...\n" + comment + b"---\nb: {k: [1, 2], n: 1}\n"
+    # A rebuild of both leaves the `...` out, and moves the comment where needed.
+    assert yamlrocks.loads_all(reemit.emit_from_tree(doc)) == doc.to_dict()
+
+
 @pytest.mark.parametrize("text", ["x\ny\n", "x\n\n", "\n", "x"])
 @pytest.mark.parametrize("position", ["value", "root"])
 def test_a_new_text_above_a_marker_takes_no_comment_in(

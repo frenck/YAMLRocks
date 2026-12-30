@@ -669,7 +669,15 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
                     emitter.emit_closing_blank_lines(previous);
                 }
 
+                // The source text above ended with a `...` that this document
+                // held. Without it, a comment that stood below it can be read
+                // as text of a block scalar above it.
+                let closed_in_source = as_text
+                    && node
+                        .document_text()
+                        .is_some_and(|loaded| loaded.lead_ends_document);
                 let ends_document = opens_with_directives
+                    || closed_in_source
                     || emitter.first_comment_joins_root_block_scalar(node, previous);
                 if stream_end == StreamEnd::OpenDocument && ends_document {
                     emitter.buf.extend_from_slice(b"...\n");

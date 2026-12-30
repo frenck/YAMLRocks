@@ -730,6 +730,17 @@ def test_a_tag_is_not_cut_short_by_a_handle_of_the_other_document(
     assert f"new: !<{source}name> hi" in text_of(doc)
 
 
+@pytest.mark.parametrize("prefix", ["!other!", "!o!x", "!a!b!", "!s!"])
+@pytest.mark.parametrize("target", ["", "%TAG !d! tag:example.com,2000:\n---\n"])
+def test_a_tag_that_looks_like_it_has_a_handle_is_written_in_full(prefix, target):
+    """What a prefix expands to can start like a handle, which the other document does not have."""
+    origin = load(f"%TAG !s! {prefix}\n---\nsrc: !s!name hi\n")
+    doc = load(f"{target}a: 1\n")
+    doc["a"] = origin.node["src"]
+
+    assert text_of(doc) == f"{target}a: !<{prefix}name> hi\n"
+
+
 @pytest.mark.parametrize("target", ["a: 1\n", "a: {b: 1}\n"])
 def test_a_tag_nothing_can_write_is_refused(target):
     """A tag that ends early in every spelling is refused, and nothing is written."""

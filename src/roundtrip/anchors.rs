@@ -19,7 +19,7 @@ use std::sync::Arc;
 use crate::encode::has_flow_indicator;
 use crate::key_text::Reading;
 use crate::limits::MAX_ALIAS_NODES;
-use crate::parser::{expand_tag, TagHandles};
+use crate::parser::{expand_tag, named_tag_handle, TagHandles};
 use crate::roundtrip::ast::{
     BlankRun, DocumentLayout, IncludeSource, IncludedDirectory, NodeTag, SecretOrigin, YamlNode,
     YamlNodeKind,
@@ -583,7 +583,11 @@ fn detached_directive(
 /// a `%TAG !` that gives `!` another meaning and no handle to write it with.
 pub(crate) fn tag_written_under(tag: &NodeTag, handles: &TagHandles) -> Option<NodeTag> {
     let resolved = tag.resolved();
-    let names_it = |written: &str| expand_tag(written, handles) == resolved;
+    // A tag under a handle that is not defined expands to itself, and cannot be
+    // read at all.
+    let is_defined =
+        |written: &str| named_tag_handle(written).is_none_or(|handle| handles.contains_key(handle));
+    let names_it = |written: &str| is_defined(written) && expand_tag(written, handles) == resolved;
 
     if names_it(tag.written()) {
         return Some(NodeTag::resolving(tag.written().to_owned(), handles));

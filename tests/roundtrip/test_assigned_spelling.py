@@ -403,6 +403,14 @@ def test_an_equal_string_in_an_assigned_collection_keeps_its_escapes_and_lines(
     assert doc.to_yaml() == expected
 
 
+@pytest.mark.parametrize("text", ['"a\nb"', "'a\nb'"])
+def test_a_line_break_that_folds_into_one_space_stays(text: str) -> None:
+    """The text is as long as the value then, but it is not the same."""
+    doc = load(f"[{text}, 1]\n")
+    doc.node.value = yamlrocks.YAMLRocksSequence(["a b", 2], flow=True)
+    assert doc.to_yaml() == f"[{text}, 2]\n".encode()
+
+
 def test_an_equal_string_keeps_its_escapes_in_every_file(tmp_path: Any) -> None:
     """The text comes from the file or the document of the stream it is in."""
     (tmp_path / "part.yaml").write_text('m: ["\\x42", 1]\n')

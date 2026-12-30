@@ -484,10 +484,14 @@ fn is_source_to_keep(source: &str, node: &YamlNode) -> bool {
         ScalarStyle::DoubleQuoted => '"',
         _ => return false,
     };
+    if !source.starts_with(quote) {
+        return false;
+    }
+
     // Most strings hold nothing to escape or fold, and are rebuilt as they are.
-    let is_rebuilt_the_same =
-        source.len() == text.len() + 2 && text.bytes().all(|byte| matches!(byte, b' '..=b'~'));
-    if is_rebuilt_the_same || !source.starts_with(quote) {
+    let is_rebuilt_the_same = source.get(1..source.len() - 1) == Some(text.as_str())
+        && text.bytes().all(|byte| matches!(byte, b' '..=b'~'));
+    if is_rebuilt_the_same {
         return false;
     }
 

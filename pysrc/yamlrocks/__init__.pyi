@@ -535,8 +535,19 @@ class YAMLRocksTag:
 
 # Node descriptors returned by a ``dumps(represent=...)`` callback.
 _Style = Literal["auto", "plain", "single", "double", "literal", "folded"]
-# A node can also go back to an empty value, which a value object never is.
-_NodeStyle = Literal["auto", "plain", "single", "double", "literal", "folded", "null"]
+# A node can also go back to an empty value, which a value object never is. The
+# last two are for a mapping or a sequence.
+_NodeStyle = Literal[
+    "auto",
+    "plain",
+    "single",
+    "double",
+    "literal",
+    "folded",
+    "null",
+    "block",
+    "flow",
+]
 
 class YAMLRocksScalar:
     @property

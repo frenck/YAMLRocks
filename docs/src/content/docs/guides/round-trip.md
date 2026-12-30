@@ -1195,7 +1195,7 @@ node.
 
 `tag` and `style` are writable too. A new tag goes into the source in front of
 the value, and the data follows it: `!!str` on `2.0` makes it the string
-`"2.0"`. A new style rewrites only the scalar's text. Set `tag` to `None` to
+`"2.0"`. A new style on a scalar rewrites only its text. Set `tag` to `None` to
 remove it, and `style` to `"auto"` for the style the value gets as a new
 value, whatever style is there now (see
 [a text over more lines](#a-text-over-more-lines)). Assigning a string over a
@@ -1225,9 +1225,63 @@ A change that would not read back as the same value is refused with
 the string `"5"` (it would read as a number), `single` on a text with a line
 break, or a block style inside a flow collection. In an included file that
 reads under another YAML version on its own, the change has to read back the
-same both ways. A style only applies to a scalar, so setting one on a mapping,
-a sequence, or an alias raises `TypeError`. Setting the old tag or style back
-writes the source exactly as it was, also after a comment changed in between.
+same both ways. These styles only apply to a scalar, so setting one on a
+mapping, a sequence, or an alias raises `TypeError`. Setting the old tag or style
+back writes the source exactly as it was, also after a comment changed in
+between.
+
+### From flow to block style
+
+A mapping or a sequence takes the style `"block"`. It is then written over lines
+of its own, and so is every flow collection inside it:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"""\
+web: {image: 'nginx', ports: [80, 443]}  # front end
+env: [
+  DEBUG=1,  # only in test
+  # Set by the host
+  TZ,
+  ]
+""",
+    option=yamlrocks.OPT_ROUND_TRIP,
+)
+
+doc.node["web"].style = "block"
+doc.node["env"].style = "block"
+
+print(doc.to_yaml().decode())
+# web:  # front end
+#   image: 'nginx'
+#   ports:
+#   - 80
+#   - 443
+# env:
+# - DEBUG=1  # only in test
+# # Set by the host
+# - TZ
+```
+
+Only the layout changes. The data stays the same, and so do the quotes, number
+text, tags, anchors, aliases, and comments. The new lines follow the indentation
+the document already uses. On a collection that is in block style already, it
+converts the flow collections inside, so `doc.node.style = "block"` does a whole
+document. The rest of the source stays as it is.
+
+Some things keep their brackets:
+
+- An empty `[]` or `{}`, which has no block form.
+- A flow collection used as a key (`[a, b]: 1`).
+- An unquoted template placeholder (`{{ name }}`), which YAML reads as two
+  mappings.
+- The content of an included file. Set the style in that file instead.
+
+Setting `"block"` inside another flow collection raises `ValueError`: set it on
+the outermost one. There is no way back: `"flow"` on a block collection raises
+`ValueError` too.
 
 An empty value reads its style as `"null"`. Setting `"null"` on a tagged empty
 text writes it as no text again: `key: !!str ""` goes back to `key: !!str`.

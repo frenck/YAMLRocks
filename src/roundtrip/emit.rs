@@ -126,6 +126,8 @@ pub fn emit_changed_documents_in_place(
 /// The text of `node` without its anchor and tag, as written within a line:
 /// empty for a value that is written as nothing (`key:`).
 ///
+/// A flow collection loaded over several lines is joined onto that line.
+///
 /// `in_flow` says the line is inside a flow collection, and `opens_line` that
 /// nothing is in front of the value on it, which a plain scalar can need
 /// quotes for.
@@ -140,6 +142,7 @@ pub fn emit_inline_value(
         return Ok(Vec::new());
     }
 
+    emitter.on_one_line = true;
     emitter.flow_depth = usize::from(in_flow);
     // Only the value: the comments on its line are the caller's to write.
     emitter.header_comments_settled = Some(node.comments().identity());
@@ -161,6 +164,7 @@ pub fn emit_flow_item(
     opens_line: bool,
 ) -> Result<Vec<u8>, OutOfMemory> {
     let mut emitter = RoundTripEmitter::new(null_style, DumpConfig::default());
+    emitter.on_one_line = true;
     emitter.flow_depth = 1;
     if opens_line {
         emitter.emit_flow_node(node, 0);
@@ -458,6 +462,7 @@ pub fn emit_key_text(
     in_flow: bool,
 ) -> Result<Vec<u8>, OutOfMemory> {
     let mut emitter = RoundTripEmitter::new(null_style, DumpConfig::default());
+    emitter.on_one_line = true;
     emitter.flow_depth = usize::from(in_flow);
     emitter.key_before_colon = Some(key as *const YamlNode);
     emitter.emit_key(key, 0);
@@ -1074,6 +1079,10 @@ struct RoundTripEmitter {
     /// start at it too, and its indentation indicator counts from the column
     /// just left of it (see [`parent_indent`](Self::parent_indent)).
     continuation_floor: usize,
+    /// Whether what is written has to stay on one line: the content of a key
+    /// without a `?`, and a value a caller writes into a line of its own. The
+    /// line breaks a flow collection was loaded with are left out there.
+    on_one_line: bool,
 }
 
 impl RoundTripEmitter {
@@ -1098,6 +1107,7 @@ impl RoundTripEmitter {
             root_content_start: 0,
             kept_out_end: None,
             continuation_floor: 0,
+            on_one_line: false,
         }
     }
 
@@ -1126,8 +1136,8 @@ impl RoundTripEmitter {
         self.dump.layout
     }
 
-    /// How far the loaded block collection `node` stood from what introduces
-    /// it (see [`YamlNode::indentation`]). `None` for one an edit added, which
+    /// How far the loaded collection `node` stood from what introduces it
+    /// (see [`YamlNode::indentation`]). `None` for one an edit added, which
     /// follows [`laid_out`](Self::laid_out), and on the dump path, where the
     /// options say how everything is indented.
     fn loaded_indentation(&self, node: &YamlNode) -> Option<usize> {
@@ -1146,8 +1156,9 @@ impl RoundTripEmitter {
     }
 
     /// The same for a place that needs the collection further in than its
-    /// introducer: a mapping below a key, and any collection below a dash. A
-    /// list in the column of its key can end up there.
+    /// introducer: a mapping below a key, a flow collection on a line of its
+    /// own, and any collection below a dash. A list in the column of its key
+    /// can end up there.
     fn loaded_step(&self, node: &YamlNode) -> Option<usize> {
         self.loaded_indentation(node).filter(|&step| step > 0)
     }
@@ -1641,7 +1652,9 @@ impl RoundTripEmitter {
         }
 
         let key_start = self.buf.len();
+        let outer = std::mem::replace(&mut self.on_one_line, true);
         self.emit_inline_key(key, "", indent);
+        self.on_one_line = outer;
         if self.key_too_long(key_start) {
             self.buf.truncate(key_start);
             self.emit_explicit_key_pair(key, val, indent);
@@ -1690,7 +1703,7 @@ impl RoundTripEmitter {
     /// the comment lines between the two. The cursor sits just past the `:`.
     /// Its anchor and tag stay on the line they were written on.
     fn emit_value_below_key(&mut self, val: &YamlNode, indent: usize) {
-        let child = indent + self.step();
+        let child = indent + self.loaded_step(val).unwrap_or(self.step());
         let empty = self.is_empty_entry(val);
         self.emit_properties_on_introducer(val);
         // An empty value has nothing below the comments to carry its own.
@@ -1950,6 +1963,7 @@ impl RoundTripEmitter {
             // comment past the value would move it onto a line it was never on.
             _ if val.inline_before_value => {
                 self.continuation_floor = indent + 1;
+                let child = indent + self.loaded_step(val).unwrap_or(self.step());
                 self.emit_value_below_introducer(val, child);
             }
             _ => {
@@ -2312,6 +2326,7 @@ impl RoundTripEmitter {
             // the mapping-value arm).
             _ if item.comments().opens_below_introducer() || item.starts_below_introducer() => {
                 self.continuation_floor = indent + 1;
+                let child = indent + self.loaded_step(item).unwrap_or(STEP);
                 self.emit_value_below_introducer(item, child);
             }
             _ => {
@@ -2681,11 +2696,11 @@ impl RoundTripEmitter {
                 .find(|entry| !entry.is_added())
         };
         let gap = match next_loaded {
-            Some(next) => FlowGap::between(entries.end_of(index - 1), next),
+            Some(next) => FlowGap::between(node, entries.end_of(index - 1), next),
             None => *for_added.get_or_insert_with(|| flow_gap_for_added(node)),
         };
 
-        self.emit_flow_blanks(gap.before_comma);
+        self.emit_flow_blanks(self.fitting(gap.before_comma, ""));
         self.buf.push(b',');
         if self.dump.width > 0
             && !self.emitting_key
@@ -2694,17 +2709,101 @@ impl RoundTripEmitter {
             self.buf.push(b'\n');
             self.write_indent(indent.max(1));
         } else {
-            self.buf.extend_from_slice(gap.behind_comma.as_bytes());
+            self.emit_blanks_in_front(self.fitting(gap.behind_comma, FLOW_SPACE));
+        }
+    }
+
+    /// `blanks` of a flow collection, or `joined` where they hold a line break
+    /// and what is written has to stay on one line.
+    fn fitting<'a>(&self, blanks: &'a str, joined: &'a str) -> &'a str {
+        if self.on_one_line && blanks.contains('\n') {
+            joined
+        } else {
+            blanks
         }
     }
 
     /// Write `blanks`, which stand in front of a `,`, a `:` or a closing
     /// bracket of a flow collection. A value or key written as nothing, or as
-    /// its anchor or tag alone, already has a blank behind it.
+    /// its anchor or tag alone, already has a blank behind it, which a line
+    /// break takes the place of.
     fn emit_flow_blanks(&mut self, blanks: &str) {
-        if !self.buf.ends_with(b" ") && !self.buf.ends_with(b"\t") {
-            self.buf.extend_from_slice(blanks.as_bytes());
+        let has_blank = self.buf.ends_with(b" ") || self.buf.ends_with(b"\t");
+        if has_blank && !blanks.contains('\n') {
+            return;
         }
+
+        while self.buf.ends_with(b" ") || self.buf.ends_with(b"\t") {
+            self.buf.pop();
+        }
+        self.push_flow_blanks(blanks);
+    }
+
+    /// Write `blanks`, which stand in front of a key, value or item of a flow
+    /// collection. A line that opens with a tab can hold a bracket, but not a
+    /// scalar, an anchor or a tag, which an edit can put there. So that line
+    /// gets a space in front of the tab.
+    fn emit_blanks_in_front(&mut self, blanks: &str) {
+        let last_line = blanks.rfind('\n').map(|end| &blanks[end + 1..]);
+        let opens_with_tab =
+            self.continuation_floor == 0 && last_line.is_some_and(|line| line.starts_with('\t'));
+        if !opens_with_tab {
+            self.push_flow_blanks(blanks);
+            return;
+        }
+
+        let (lines, tabs) = blanks.split_at(blanks.len() - last_line.map_or(0, str::len));
+        self.push_flow_blanks(lines);
+        self.buf.push(b' ');
+        self.buf.extend_from_slice(tabs.as_bytes());
+    }
+
+    /// Write `blanks` of a flow collection. The indentation behind a line
+    /// break in them counts from the lowest column a line can start in here.
+    fn push_flow_blanks(&mut self, blanks: &str) {
+        let Some(last_break) = blanks.rfind('\n') else {
+            self.buf.extend_from_slice(blanks.as_bytes());
+            return;
+        };
+
+        let (lines, indentation) = blanks.split_at(last_break + 1);
+        self.buf.extend_from_slice(lines.as_bytes());
+        self.write_indent(self.continuation_floor);
+        self.buf.extend_from_slice(indentation.as_bytes());
+    }
+
+    /// Write the blanks the flow collection `node` has behind its opening
+    /// bracket, for one that `holds_entries` or not.
+    ///
+    /// Kept out of line, as [`emit_flow_separator`](Self::emit_flow_separator).
+    #[inline(never)]
+    fn emit_flow_start(&mut self, node: &YamlNode, holds_entries: bool) {
+        let (behind_opener, _) = node.blanks_inside_brackets(holds_entries);
+        let behind_opener = self.fitting(behind_opener, "");
+        if holds_entries {
+            self.emit_blanks_in_front(behind_opener);
+        } else {
+            self.push_flow_blanks(behind_opener);
+        }
+    }
+
+    /// Write what the flow collection `node` has behind its last entry, `last`:
+    /// its trailing comma, and the blanks in front of its closing bracket. An
+    /// empty one has nothing there.
+    ///
+    /// Kept out of line, as [`emit_flow_separator`](Self::emit_flow_separator).
+    #[inline(never)]
+    fn emit_flow_end(&mut self, node: &YamlNode, last: Option<&YamlNode>) {
+        let Some(last) = last else {
+            return;
+        };
+
+        if node.has_trailing_comma() {
+            self.emit_flow_blanks(self.fitting(last.blanks_before_indicator(), ""));
+            self.buf.push(b',');
+        }
+        let (_, before_closer) = node.blanks_inside_brackets(true);
+        self.emit_flow_blanks(self.fitting(before_closer, ""));
     }
 
     /// Write a block scalar from its value, in its own style, with the body
@@ -2788,8 +2887,7 @@ impl RoundTripEmitter {
             return;
         }
         self.buf.push(b'[');
-        self.buf
-            .extend_from_slice(node.blanks_behind_opener().as_bytes());
+        self.emit_flow_start(node, !items.is_empty());
         self.flow_depth += 1;
         let mut for_added = None;
         for (i, item) in items.iter().enumerate() {
@@ -2802,9 +2900,7 @@ impl RoundTripEmitter {
             }
         }
         self.flow_depth -= 1;
-        if !items.is_empty() {
-            self.emit_flow_blanks(node.blanks_before_closer());
-        }
+        self.emit_flow_end(node, items.last());
         self.buf.push(b']');
     }
 
@@ -2825,8 +2921,7 @@ impl RoundTripEmitter {
             return;
         }
         self.buf.push(b'{');
-        self.buf
-            .extend_from_slice(node.blanks_behind_opener().as_bytes());
+        self.emit_flow_start(node, !pairs.is_empty());
         self.flow_depth += 1;
         let mut for_added = None;
         for (i, (key, val)) in pairs.iter().enumerate() {
@@ -2836,9 +2931,7 @@ impl RoundTripEmitter {
             self.emit_flow_pair(key, val, Braces::Written, indent);
         }
         self.flow_depth -= 1;
-        if !pairs.is_empty() {
-            self.emit_flow_blanks(node.blanks_before_closer());
-        }
+        self.emit_flow_end(node, pairs.last().map(|(_, value)| value));
         self.buf.push(b'}');
     }
 
@@ -2850,14 +2943,23 @@ impl RoundTripEmitter {
             return;
         }
 
-        self.emit_flow_key(key, Some(key.blanks_before_indicator()), indent);
+        // A pair without braces is only one with its `:` on the line of its
+        // key, unless that has a `?`.
+        let before_colon = key.blanks_before_indicator();
+        let needs_one_line = braces == Braces::LeftOut && !key.explicit_key;
+        let before_colon = if needs_one_line && before_colon.contains('\n') {
+            ""
+        } else {
+            self.fitting(before_colon, "")
+        };
+        self.emit_flow_key(key, Some(before_colon), indent);
 
         let behind_colon = match value.blanks_behind_indicator() {
             Some("") if !can_touch_colon(key, value) => FLOW_SPACE,
-            Some(blanks) => blanks,
+            Some(blanks) => self.fitting(blanks, FLOW_SPACE),
             None => FLOW_SPACE,
         };
-        self.buf.extend_from_slice(behind_colon.as_bytes());
+        self.emit_blanks_in_front(behind_colon);
         self.emit_flow_value(value, indent);
     }
 
@@ -2911,6 +3013,9 @@ impl RoundTripEmitter {
             }
         }
 
+        // Other parsers take a key without a `?` on one line only.
+        let outer = self.on_one_line;
+        self.on_one_line |= !explicit;
         let key_start = self.buf.len();
         match before_colon {
             Some(before_colon) => self.emit_inline_key(key, before_colon, indent),
@@ -2925,6 +3030,8 @@ impl RoundTripEmitter {
                 }
             }
         }
+        self.on_one_line = outer;
+
         // Only a key with a `:` behind it has a length limit.
         if !explicit && before_colon.is_some() && self.key_too_long(key_start) {
             self.buf.insert(key_start, b"? ");

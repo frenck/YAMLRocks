@@ -45,7 +45,7 @@ pub struct YamlNode {
     /// like `example:      true` or `-    item`. `0` means "not captured" (a
     /// synthetic or block-positioned value), which emits as a single space.
     pub value_pad: u16,
-    /// How far a loaded block collection stood from what introduces it, plus
+    /// How far a loaded collection stood from what introduces it, plus
     /// one; `0` when that is not recorded. See
     /// [`indentation`](Self::indentation).
     indentation_plus_one: u8,
@@ -84,11 +84,10 @@ pub struct YamlNode {
     /// re-emission (after an edit, or when writing an included file) keeps the
     /// marker instead of silently dropping it.
     pub explicit_start: bool,
-    /// Whether this node stands right behind the `,` or `:` in front of it in
-    /// a flow collection (`[1,2]`, `{"a":1}`). Kept here and not with the
-    /// other blanks in the extras: a minified document has it on most of its
-    /// nodes. See [`blanks_behind_indicator`](Self::blanks_behind_indicator).
-    touches_indicator: bool,
+    /// What is between this node and the `,` or `:` in front of it in a flow
+    /// collection. Kept here and not with the other blanks in the extras: a
+    /// JSON document has the same on most of its nodes.
+    behind_indicator: BehindIndicator,
     /// The fields few nodes use. `None` until one of them is set.
     extras: Option<Box<NodeExtras>>,
 }
@@ -208,17 +207,44 @@ pub struct DocumentSpacing {
     pub closing: BlankRun,
 }
 
-/// The spaces and tabs around a node on a line of a flow collection, as
-/// written. Only written back inside a flow collection.
+/// What a node of a flow collection has between it and the `,` or `:` in front
+/// of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum BehindIndicator {
+    /// What is recorded with the other blanks around it, or without any the
+    /// one space the emitter writes.
+    #[default]
+    Recorded,
+    /// Nothing: it stands right behind it (`[1,2]`, `{"a":1}`).
+    Nothing,
+    /// The line break its collection has between most of its entries. See
+    /// [`YamlNode::entry_line`].
+    EntryLine,
+}
+
+/// What is around a node in a flow collection: spaces, tabs and line breaks,
+/// as written. Only written back inside a flow collection.
 ///
-/// A place that holds a line break or a comment has nothing recorded: it is
-/// written the way the emitter lays it out.
+/// A line break is a `\n`, whatever the source ends its lines with. The spaces
+/// behind the last one are those past the lowest column the line can start in:
+/// one past the block mapping or list the collection is in, or column 0
+/// without one. So the text holds wherever the collection goes, and moves
+/// along with it.
+///
+/// Of a place that holds a comment, only the line break in front of what
+/// follows it is recorded. The comment is with a node.
 #[derive(Debug, Clone, Default)]
 struct FlowBlanks {
-    /// See [`YamlNode::blanks_behind_opener`].
+    /// See [`YamlNode::blanks_inside_brackets`].
     behind_opener: Box<str>,
-    /// See [`YamlNode::blanks_before_closer`].
+    /// See [`YamlNode::blanks_inside_brackets`].
     before_closer: Box<str>,
+    /// See [`YamlNode::entry_line`].
+    entry_line: Box<str>,
+    /// See [`YamlNode::has_trailing_comma`].
+    trailing_comma: bool,
+    /// Whether the collection was loaded without entries.
+    loaded_empty: bool,
     /// See [`YamlNode::blanks_before_indicator`].
     before_indicator: Box<str>,
     /// See [`YamlNode::blanks_behind_indicator`].
@@ -241,13 +267,23 @@ impl<'a> FlowGap<'a> {
         behind_comma: FLOW_SPACE,
     };
 
-    /// The gap in front of an entry that starts with `next` (its key, or the
-    /// item), behind one that ends with `previous` (its value, or the item).
-    pub fn between(previous: &'a YamlNode, next: &'a YamlNode) -> Self {
+    /// The gap in `collection` in front of an entry that starts with `next`
+    /// (its key, or the item), behind one that ends with `previous` (its
+    /// value, or the item).
+    pub fn between(collection: &'a YamlNode, previous: &'a YamlNode, next: &'a YamlNode) -> Self {
+        let behind_comma = match next.behind_indicator {
+            BehindIndicator::EntryLine => collection.entry_line(),
+            _ => next.blanks_behind_indicator(),
+        };
         Self {
             before_comma: previous.blanks_before_indicator(),
-            behind_comma: next.blanks_behind_indicator().unwrap_or(FLOW_SPACE),
+            behind_comma: behind_comma.unwrap_or(FLOW_SPACE),
         }
+    }
+
+    /// Whether the two entries are on different lines.
+    pub fn breaks_line(&self) -> bool {
+        self.before_comma.contains('\n') || self.behind_comma.contains('\n')
     }
 }
 
@@ -456,7 +492,7 @@ impl YamlNode {
             compact: false,
             inline_before_value: false,
             explicit_start: false,
-            touches_indicator: false,
+            behind_indicator: BehindIndicator::default(),
             extras: None,
         }
     }
@@ -477,19 +513,19 @@ impl YamlNode {
         }
     }
 
-    /// How far a loaded block collection stood from what introduces it: the
-    /// column of its first key or dash, counted from the column of the entry
+    /// How far a loaded collection stood from what introduces it: the column
+    /// of its first key or dash, or of its opening bracket, counted from the column of the entry
     /// that holds it (its key, `?` or dash), or from column 0 for a document
     /// root. The emitter writes it as far from where that entry is now.
     ///
     /// `None` for a collection that did not stand below its key or `:` but on
-    /// its line (`? - a`), one further in than anyone indents, one an edit
+    /// its line (`? - a`, `a: [1]`), one further in than anyone indents, one an edit
     /// added, and every other node.
     pub fn indentation(&self) -> Option<usize> {
         self.indentation_plus_one.checked_sub(1).map(usize::from)
     }
 
-    /// Record how far this block collection stands from what introduces it.
+    /// Record how far this collection stands from what introduces it.
     /// See [`indentation`](Self::indentation). A distance that does not fit
     /// is not recorded.
     pub fn set_indentation(&mut self, columns: u32) {
@@ -929,30 +965,67 @@ impl YamlNode {
         self.extras.as_ref()?.flow_blanks.as_deref()
     }
 
-    /// The blanks behind the opening bracket of this flow collection (`[ 1]`).
-    /// An empty one (`[ ]`) is written with these alone. It has its blanks in
-    /// front of its closing bracket as well, so a first entry gets them on
+    /// The blanks behind the opening bracket of this flow collection and those
+    /// in front of its closing one (`[ 1 ]`), for one that `holds_entries` or
+    /// not. An empty one (`[ ]`) is written with the first alone. It has them
+    /// in front of its closing bracket as well, so a first entry gets them on
     /// both sides.
-    pub fn blanks_behind_opener(&self) -> &str {
-        self.flow_blanks()
-            .map_or("", |blanks| &blanks.behind_opener)
+    ///
+    /// Line breaks are those of the entries, or of there being none: a
+    /// collection that was emptied, or got its first entry, has none.
+    pub fn blanks_inside_brackets(&self, holds_entries: bool) -> (&str, &str) {
+        let Some(blanks) = self.flow_blanks() else {
+            return ("", "");
+        };
+
+        let breaks_line =
+            blanks.behind_opener.contains('\n') || blanks.before_closer.contains('\n');
+        if blanks.loaded_empty == holds_entries && breaks_line {
+            return ("", "");
+        }
+        (&blanks.behind_opener, &blanks.before_closer)
     }
 
-    /// The blanks in front of the closing bracket of this flow collection
-    /// (`[1 ]`).
-    pub fn blanks_before_closer(&self) -> &str {
-        self.flow_blanks()
-            .map_or("", |blanks| &blanks.before_closer)
-    }
-
-    /// Record the blanks inside the brackets of this flow collection. See
-    /// [`blanks_behind_opener`](Self::blanks_behind_opener) and
-    /// [`blanks_before_closer`](Self::blanks_before_closer).
+    /// Record the blanks inside the brackets of this flow collection, which is
+    /// as it was loaded. See
+    /// [`blanks_inside_brackets`](Self::blanks_inside_brackets).
     pub fn set_blanks_inside_brackets(&mut self, behind_opener: Box<str>, before_closer: Box<str>) {
         let needed = !behind_opener.is_empty() || !before_closer.is_empty();
+        let is_empty = self.flow_entry_count() == 0;
         if let Some(blanks) = self.flow_blanks_for(needed) {
             blanks.behind_opener = behind_opener;
             blanks.before_closer = before_closer;
+            blanks.loaded_empty = is_empty;
+        }
+    }
+
+    /// The line break this flow collection has between a `,` and the entry
+    /// behind it, with the indentation of that entry. The first one, where
+    /// they differ: an entry with another has that recorded itself.
+    pub fn entry_line(&self) -> Option<&str> {
+        self.flow_blanks()
+            .map(|blanks| &*blanks.entry_line)
+            .filter(|line| !line.is_empty())
+    }
+
+    /// Record the line break between the entries. See
+    /// [`entry_line`](Self::entry_line).
+    pub fn set_entry_line(&mut self, line: Box<str>) {
+        if let Some(blanks) = self.flow_blanks_for(!line.is_empty()) {
+            blanks.entry_line = line;
+        }
+    }
+
+    /// Whether this flow collection has a `,` behind its last entry (`[1,]`).
+    pub fn has_trailing_comma(&self) -> bool {
+        self.flow_blanks()
+            .is_some_and(|blanks| blanks.trailing_comma)
+    }
+
+    /// Record whether the last entry has a `,` behind it.
+    pub fn set_trailing_comma(&mut self, trailing_comma: bool) {
+        if let Some(blanks) = self.flow_blanks_for(trailing_comma) {
+            blanks.trailing_comma = trailing_comma;
         }
     }
 
@@ -973,10 +1046,11 @@ impl YamlNode {
 
     /// The blanks between this node and the `,` or `:` in front of it in a
     /// flow collection (`[1,2]`, `{a:  1}`). `None` for what the emitter
-    /// writes itself, one space. For a value left out (`{a:, b: 1}`) these are
-    /// all the blanks behind its `:`.
+    /// writes itself, one space, and for the line break its collection has
+    /// between entries, which [`FlowGap::between`] knows. For a value left out
+    /// (`{a:, b: 1}`) these are all the blanks behind its `:`.
     pub fn blanks_behind_indicator(&self) -> Option<&str> {
-        if self.touches_indicator {
+        if self.behind_indicator == BehindIndicator::Nothing {
             return Some("");
         }
 
@@ -986,13 +1060,47 @@ impl YamlNode {
     /// Record the blanks behind the `,` or `:` in front of this node. See
     /// [`blanks_behind_indicator`](Self::blanks_behind_indicator).
     pub fn set_blanks_behind_indicator(&mut self, behind: Option<Box<str>>) {
-        self.touches_indicator = behind.as_deref() == Some("");
+        self.behind_indicator = match behind.as_deref() {
+            Some("") => BehindIndicator::Nothing,
+            _ => BehindIndicator::Recorded,
+        };
+        self.store_blanks_behind_indicator(behind.filter(|blanks| !blanks.is_empty()));
+    }
 
-        // No blanks at all is the flag alone.
-        let stored = behind.filter(|blanks| !blanks.is_empty());
+    /// Record that the `,` in front of this entry has the line break behind it
+    /// that is the [`entry_line`](Self::entry_line) of its collection.
+    pub fn set_on_entry_line(&mut self) {
+        self.behind_indicator = BehindIndicator::EntryLine;
+        self.store_blanks_behind_indicator(None);
+    }
+
+    fn store_blanks_behind_indicator(&mut self, stored: Option<Box<str>>) {
         if let Some(blanks) = self.flow_blanks_for(stored.is_some()) {
             blanks.behind_indicator = stored;
         }
+    }
+
+    /// Forget the blanks behind the `:` of a value left out (`{a:, b: 1}`),
+    /// which part that `:` from what follows, for a value written there.
+    pub fn forget_blanks_of_left_out_value(&mut self) {
+        if self.behind_indicator != BehindIndicator::EntryLine {
+            self.set_blanks_behind_indicator(None);
+        }
+    }
+
+    /// Swap what is in front of this node with what is in front of `other`,
+    /// both entries of one flow collection.
+    fn swap_blanks_behind_indicator(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.behind_indicator, &mut other.behind_indicator);
+
+        let own = self.take_stored_behind_indicator();
+        let others = other.take_stored_behind_indicator();
+        self.store_blanks_behind_indicator(others);
+        other.store_blanks_behind_indicator(own);
+    }
+
+    fn take_stored_behind_indicator(&mut self) -> Option<Box<str>> {
+        self.flow_blanks_for(false)?.behind_indicator.take()
     }
 
     /// Take the place of `replaced` in its flow collection: the blanks in front
@@ -1002,6 +1110,16 @@ impl YamlNode {
     pub fn take_flow_place_of(&mut self, replaced: &Self) {
         self.set_blanks_before_indicator(replaced.blanks_before_indicator().into());
         self.set_blanks_behind_indicator(replaced.blanks_behind_indicator().map(Box::from));
+        self.behind_indicator = replaced.behind_indicator;
+    }
+
+    /// Take over all blanks of `original`, which this node is a copy of: those
+    /// of its place, and those inside its brackets.
+    pub fn copy_flow_layout_of(&mut self, original: &Self) {
+        self.behind_indicator = original.behind_indicator;
+        if let Some(blanks) = original.flow_blanks() {
+            self.extras_mut().flow_blanks = Some(Box::new(blanks.clone()));
+        }
     }
 
     /// Set the verbatim source of this scalar, which the emitter replays while
@@ -1546,9 +1664,7 @@ impl YamlNode {
             };
 
             let gone = gone.key.as_mut().unwrap_or(&mut gone.node);
-            let own = gone.blanks_behind_indicator().map(Box::from);
-            gone.set_blanks_behind_indicator(next.blanks_behind_indicator().map(Box::from));
-            next.set_blanks_behind_indicator(own);
+            gone.swap_blanks_behind_indicator(next);
         }
     }
 
@@ -1836,6 +1952,15 @@ impl YamlNode {
                 YamlNodeKind::Sequence(items) => !items.is_empty(),
                 _ => false,
             }
+    }
+
+    /// Whether this is a mapping or sequence between brackets.
+    pub fn is_flow_collection(&self) -> bool {
+        self.style == NodeStyle::Flow
+            && matches!(
+                self.kind,
+                YamlNodeKind::Mapping(_) | YamlNodeKind::Sequence(_)
+            )
     }
 
     /// Whether the text of this node ends in a keep-chomped block scalar.

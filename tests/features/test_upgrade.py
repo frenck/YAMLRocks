@@ -438,7 +438,11 @@ LATER_DOCUMENT_ROOTS = {
     ("later", "upgraded", "option"),
     [
         ("on: yes\n", "true: true\n", 0),
-        ("values: [\n  'a'\n]\n", "values: ['a']\n", yamlrocks.OPT_PYYAML_COMPAT),
+        (
+            "values: [\n  'a'\n]\n",
+            "values: [\n  'a'\n ]\n",
+            yamlrocks.OPT_PYYAML_COMPAT,
+        ),
     ],
     ids=["1.1 scalars", "lenient layout"],
 )
@@ -627,7 +631,7 @@ def test_upgrade_rewrites_a_lenient_later_document_behind_a_directive(tmp_path):
 
     assert {os.path.basename(path) for path in doc.save()} == {"m.yaml"}
     written = (tmp_path / "d" / "m.yaml").read_bytes()
-    assert written == b"!include ../leaf.yaml\n---\nvalues: ['a']\n"
+    assert written == b"!include ../leaf.yaml\n---\nvalues: [\n  'a'\n ]\n"
     assert len(yamlrocks.loads_all(written)) == 2
     reloaded = yamlrocks.load(tmp_path / "root.yaml", option=yamlrocks.OPT_INCLUDES)
     assert reloaded == {"a": {"m": {"x": 1}}}

@@ -566,16 +566,11 @@ FLOW_TRAILING = [
     pytest.param(b"a: !t [1, 2] # c\n", ["a"], None, id="tagged"),
     pytest.param(b"[1, 2] # c\n", [], None, id="root-sequence"),
     pytest.param(b"{x: 1} # c\n", [], None, id="root-mapping"),
+    pytest.param(b"a: [1,\n  2] # c\nz: 1\n", ["a"], None, id="two-lines"),
     pytest.param(
-        b"a: [1,\n  2] # c\nz: 1\n", ["a"], b"a: [1, 2] # c\nz: 1\n", id="two-lines"
+        b"a: {\n  x: 1\n  }  # c\nz: 1\n", ["a"], None, id="bracket-on-its-own-line"
     ),
-    pytest.param(
-        b"a: {\n  x: 1\n  }  # c\nz: 1\n",
-        ["a"],
-        b"a: {x: 1}  # c\nz: 1\n",
-        id="bracket-on-its-own-line",
-    ),
-    pytest.param(b"[1,\n 2\n] # c\n", [], b"[1, 2] # c\n", id="multi-line-root"),
+    pytest.param(b"[1,\n 2\n] # c\n", [], None, id="multi-line-root"),
 ]
 
 
@@ -660,27 +655,21 @@ def test_comment_behind_a_flow_key_stays_out_of_the_key(
 
 
 @pytest.mark.parametrize(
-    ("source", "expected"),
+    "source",
     [
-        pytest.param(
-            b"a: [1\n\n  ] # c\n\nz: 1\n", b"a: [1] # c\n\nz: 1\n", id="commented"
-        ),
-        pytest.param(b"a: [1\n\n  ]\n\nz: 1\n", b"a: [1]\n\nz: 1\n", id="plain"),
-        pytest.param(
-            b"a: {x: 1,\n\n  y: 2}\n\n\nz: 1\n",
-            b"a: {x: 1, y: 2}\n\n\nz: 1\n",
-            id="mapping",
-        ),
-        pytest.param(b"- [1\n\n  ]\n\n- 2\n", b"- [1]\n\n- 2\n", id="item"),
+        pytest.param(b"a: [1\n\n  ] # c\n\nz: 1\n", id="commented"),
+        pytest.param(b"a: [1\n\n  ]\n\nz: 1\n", id="plain"),
+        pytest.param(b"a: {x: 1,\n\n  y: 2}\n\n\nz: 1\n", id="mapping"),
+        pytest.param(b"- [1\n\n  ]\n\n- 2\n", id="item"),
     ],
 )
 def test_blank_lines_inside_a_flow_collection_are_not_the_next_entry_s(
-    source: bytes, expected: bytes
+    source: bytes,
 ) -> None:
     """Only the blank lines past the closing bracket stand before the next entry."""
     doc = yamlrocks.loads(source, option=RT)
 
-    assert reemit.emit_from_tree(doc) == expected
+    assert reemit.emit_from_tree(doc) == source
 
 
 @pytest.mark.parametrize(

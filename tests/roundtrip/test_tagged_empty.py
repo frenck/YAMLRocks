@@ -120,7 +120,7 @@ def test_tagged_empty_node_reemits_as_written(src: str, option: int) -> None:
         ),
         pytest.param(
             "a: 2\nw: {\n  foo : !!str,\n  !!str : bar,\n  }\n",
-            "a: 2\nw: {foo : !!str , !!str : bar}\n",
+            "a: 2\nw: {\n  foo : !!str ,\n  !!str : bar,\n  }\n",
             id="yaml-test-suite-WZ62",
         ),
     ],

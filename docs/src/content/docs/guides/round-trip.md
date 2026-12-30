@@ -355,6 +355,43 @@ print(doc.to_yaml().decode())
 Comments, tags and anchors inside such a mapping or list go with the old one.
 Assign to the entry itself (`doc["limits"]["ratio"] = 2.5`) to keep them.
 
+### A string over a quoted string
+
+A string you assign over a quoted one keeps its quotes, single or double, where
+they can hold the new text. Over an unquoted string it is quoted only when it has
+to be:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"name: \"app\"\nmode: 'dev'\nport: \"8080\"\nhost: local\n",
+    option=yamlrocks.OPT_ROUND_TRIP,
+)
+
+doc["name"] = "web"
+doc["mode"] = "it's live"
+doc["port"] = 8443
+doc["host"] = "remote"
+
+print(doc.to_yaml().decode())
+# name: "web"
+# mode: 'it''s live'
+# port: 8443
+# host: remote
+```
+
+As `port` shows, only a string takes the quotes: a number stays a number. Single
+quotes cannot hold a control character, so a text with one gets double quotes. A
+text with a line break becomes [a block](#a-text-over-more-lines), unless the
+old one was in double quotes and had a line break as well (`"a\nb"`). A
+[`YAMLRocksScalar`](/reference/api/#yamlrocksscalar) with a style is written in
+that style.
+
+Assigning the string that is already there leaves it as it is written, escapes
+included. In a mapping or list you assign as a whole, a string takes the quotes
+of the one under the same key or index.
+
 ### Assigning a date
 
 A document loaded with [`OPT_TIMESTAMPS`](/reference/options/#timestamps) (or
@@ -1067,8 +1104,8 @@ the value, and the data follows it: `!!str` on `2.0` makes it the string
 remove it, and `style` to `"auto"` for the style the value gets as a new
 value, whatever style is there now (see
 [a text over more lines](#a-text-over-more-lines)). Assigning a string over a
-block scalar keeps its style, `auto` does not: on `a: >\n  x\n` it gives `|`,
-and on `a: |-\n  x` it gives plain `x`:
+quoted or block scalar keeps its style, `auto` does not: on `a: "x"` it gives
+plain `x`, and on `a: >\n  x\n` it gives `|`:
 
 ```python
 import yamlrocks

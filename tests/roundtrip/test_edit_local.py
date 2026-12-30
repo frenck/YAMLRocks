@@ -4163,6 +4163,8 @@ def test_auto_style_is_the_style_of_a_new_value(
     # root.
     fresh = edits.load(source)
     if not path:
+        # Over the quoted root it would keep its quotes.
+        fresh = edits.load(b"--- x\n")
         fresh.node.value = text
         added = fresh.node
     elif isinstance(path[-1], int):

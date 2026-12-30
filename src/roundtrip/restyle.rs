@@ -397,8 +397,9 @@ pub(crate) fn unwritable_in(text: &str, style: ScalarStyle, in_flow: bool) -> Op
 }
 
 /// Whether `new`, a value assigned in the place of `old`, is the very value
-/// `old` reads as under `tag`, and no string: a number, a bool, a null or a
-/// date, which a document can spell in more ways than one (`0x1F` and `31`).
+/// `old` reads as under `tag`, which a document can spell in more ways than
+/// one: `0x1F` and `31`, or `"\x41"` and `"A"`. A string counts only over a
+/// quoted one: over any other it is written as a changed one is.
 ///
 /// Both are compared as they read, so `1`, `1.0` and `true` are three values,
 /// and `-0.0` is not `0.0`. They have to agree under each of the schemas in
@@ -431,20 +432,80 @@ pub(crate) fn restates(
             _ => return false,
         };
         let is_string = matches!(assigned, Reading::Value(ResolvedValue::String(_)));
-        !is_string && read(old_text, *old_style, tag).same_as(&assigned)
+        (!is_string || is_quoted(*old_style)) && read(old_text, *old_style, tag).same_as(&assigned)
     })
 }
 
 /// Write `new`, a scalar inside an assigned collection, with the text of
 /// `old`, the scalar at its place in the collection that one replaces, when
-/// it states the same value (see [`restates`]). Only the text stays: the tag,
-/// the anchor and the comments of `old` go with the collection it was in, so
-/// its text has to read as that value with its tag and without.
+/// it states the same value (see [`restates`]), and another string in the
+/// quotes of `old`. Only the text and the quotes stay: the tag, the anchor
+/// and the comments of `old` go with the collection it was in, so its text
+/// has to read as that value with its tag and without.
 pub(crate) fn keep_text(old: &YamlNode, new: &mut YamlNode, context: StyleContext<'_>) {
     // Without its tag, `!!str 0x1F` would read as `31`, which it never was.
     let was_the_value = restates(old, old.resolved_tag(), new, context);
     if was_the_value && restates(old, None, new, context) {
         new.kind = old.kind.clone();
+        return;
+    }
+
+    let picks_its_own = new.tag().is_none() && !new.style_chosen();
+    if let (true, YamlNodeKind::Scalar(old_text, old_style)) = (picks_its_own, &old.kind) {
+        if old.source().is_none() && is_quoted(*old_style) {
+            keep_quotes(old_text, *old_style, new, context);
+        }
+    }
+}
+
+/// Whether `style` is one of the two quoted ones.
+fn is_quoted(style: ScalarStyle) -> bool {
+    matches!(style, ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted)
+}
+
+/// Give `node`, a string assigned in the place of the scalar `old_text`
+/// written in `old_style`, the style of that one where it can be written so
+/// (see [`keep_block_style`] and [`keep_quotes`]). A string over a plain
+/// scalar keeps the style it was given.
+pub(crate) fn keep_style(
+    old_text: &str,
+    old_style: ScalarStyle,
+    node: &mut YamlNode,
+    context: StyleContext<'_>,
+) {
+    if is_quoted(old_style) {
+        keep_quotes(old_text, old_style, node, context);
+    } else {
+        keep_block_style(old_style, node, context);
+    }
+}
+
+/// Give `node`, a string assigned in the place of the quoted scalar
+/// `old_text`, the quotes of that one, `old_style`, where they can hold it.
+///
+/// A text over more lines that would be a block scalar stays one, unless the
+/// old text held a line break too: its author chose to escape it.
+fn keep_quotes(
+    old_text: &str,
+    old_style: ScalarStyle,
+    node: &mut YamlNode,
+    context: StyleContext<'_>,
+) {
+    let is_block = matches!(&node.kind, YamlNodeKind::Scalar(_, ScalarStyle::Literal));
+    if is_block && !old_text.contains('\n') {
+        return;
+    }
+    restyle(node, old_style, context);
+}
+
+/// Write the scalar `node` in `style`, if it reads back as the same value
+/// that way (see [`style_refusal`]).
+fn restyle(node: &mut YamlNode, wanted: ScalarStyle, context: StyleContext<'_>) {
+    if style_refusal(node, wanted, context).is_some() {
+        return;
+    }
+    if let YamlNodeKind::Scalar(_, style) = &mut node.kind {
+        *style = wanted;
     }
 }
 
@@ -456,11 +517,7 @@ pub(crate) fn keep_text(old: &YamlNode, new: &mut YamlNode, context: StyleContex
 /// Where neither holds the text, it keeps the style it was given, and so
 /// does an empty text, which a block scalar would write as a header over an
 /// empty line.
-pub(crate) fn keep_block_style(
-    old_style: ScalarStyle,
-    node: &mut YamlNode,
-    context: StyleContext<'_>,
-) {
+fn keep_block_style(old_style: ScalarStyle, node: &mut YamlNode, context: StyleContext<'_>) {
     let YamlNodeKind::Scalar(text, _) = &node.kind else {
         return;
     };
@@ -473,17 +530,12 @@ pub(crate) fn keep_block_style(
         ScalarStyle::Folded => ScalarStyle::Folded,
         _ => return,
     };
-    if style_refusal(node, wanted, context).is_some() {
-        return;
-    }
-    if let YamlNodeKind::Scalar(_, style) = &mut node.kind {
-        *style = wanted;
-    }
+    restyle(node, wanted, context);
 }
 
 /// The style a text takes for the style `auto`: the one it gets as a new
-/// value, whatever style it has now (an assignment over a block scalar keeps
-/// that, see [`keep_block_style`]). A literal block for a text over more
+/// value, whatever style it has now (an assignment over a quoted or block
+/// scalar keeps that, see [`keep_style`]). A literal block for a text over more
 /// lines that `dumps` writes so, where a block scalar can stand; else plain
 /// where `dumps` writes it plain, else in quotes, single ones where
 /// the document prefers them (`double_quotes` off) and they can hold it.

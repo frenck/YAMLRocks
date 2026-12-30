@@ -1425,8 +1425,10 @@ Round-trip mode keeps the parts of a document that carry human intent:
 - Inline-comment alignment (`x: 1      # note`) and `key:` / `-` to value
   padding (`example:    true`)
 - Single- and double-quoting, and literal (`|`) / folded (`>`) block scalars
-- Flow (`[a, b]`, `{a: 1}`) versus block collection layout, and a block
-  sequence's indentation (`-` at the key's column versus indented a step)
+- Flow (`[a, b]`, `{a: 1}`) versus block collection layout
+- The indentation of every block mapping and list, counted from the key or dash it
+  belongs to, also in a file that mixes steps. A document that starts further in
+  than the first column stays there.
 - An explicit `---` document-start marker
 - Empty documents in a stream (a bare `---`, or one holding only comments),
   comments included, so an edit never changes how many documents the stream
@@ -1462,13 +1464,15 @@ Round-trip mode keeps the parts of a document that carry human intent:
   document. A file ends the way it was loaded: without a line break, or with
   the blank lines it has at its end. Below block scalar text (`|` or `>`) the
   end is left as written, since a line there can be part of the value.
-- Blank lines and indentation. A blank line between entries or comment lines, at
+- Blank lines. A blank line between entries or comment lines, at
   the start of the file, or above or below a `---` keeps the spaces and tabs it
   holds. Right below a block scalar (`|` or `>`) a rebuild writes it empty, so
   it never becomes part of that text. The ones around a `---` stay with their
   document, and go when you delete it. A rebuild does not keep a blank line
   around a `...`, directly below a directive, or below an anchor or tag that has
   a line of its own above the document.
+- One exception to the indentation: a mapping or list on the line of a `?`, or of
+  the `:` below it (`: - a`), goes to a line of its own on a rebuild, two spaces in.
 - Spaces and tabs at the end of a line. They stay behind a value that is
   replaced, and go with a value or comment that is removed.
 - The space behind the `#` of a comment, or the lack of it: `#note`, `###` and

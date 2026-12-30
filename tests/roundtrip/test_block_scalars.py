@@ -49,30 +49,37 @@ def test_modified_scalar_keeps_its_indentation_indicator():
     assert yamlrocks.loads(out) == {"a": 1, "b": " x\ny\n"}
 
 
+# The first mapping of a document says how far in a copy goes. The one copied
+# below stands one column in, so the copy of it moves.
+IN_STEPS_OF_TWO = "first:\n  k: 1\n"
+
+
 def test_reindented_block_scalar_is_rewritten():
     """A block scalar whose source no longer sits past its moved key is rewritten."""
-    doc = yamlrocks.loads("a:\n b: |\n  x\n", option=RT)
-    doc["z"] = 1
-    out = reemit.emit_from_tree(doc)
-    assert out == b"a:\n  b: |\n    x\nz: 1\n"
-    assert yamlrocks.loads(out) == {"a": {"b": "x\n"}, "z": 1}
+    doc = yamlrocks.loads(IN_STEPS_OF_TWO + "a: &a\n b: |\n  x\nz: *a\n", option=RT)
+    doc.node["z"].detach()
+    out = reemit.emit_both_ways(doc)
+    assert out.endswith(b"a: &a\n b: |\n  x\nz:\n  b: |\n    x\n")
+    assert yamlrocks.loads(out)["z"] == {"b": "x\n"}
 
 
 def test_reindented_indentation_indicator_is_recounted():
     """A moved block scalar with ``|1`` gets the indicator its new parent needs."""
-    doc = yamlrocks.loads("a:\n b: |1\n   x\n", option=RT)
-    doc["z"] = 1
-    out = reemit.emit_from_tree(doc)
-    assert out == b"a:\n  b: |2\n     x\nz: 1\n"
-    assert yamlrocks.loads(out) == {"a": {"b": " x\n"}, "z": 1}
+    src = IN_STEPS_OF_TWO + "a: &a\n b: |1\n   x\nz: *a\n"
+    doc = yamlrocks.loads(src, option=RT)
+    doc.node["z"].detach()
+    out = reemit.emit_both_ways(doc)
+    assert out.endswith(b"a: &a\n b: |1\n   x\nz:\n  b: |2\n     x\n")
+    assert yamlrocks.loads(out)["z"] == {"b": " x\n"}
 
 
 def test_unmodified_block_scalar_replays_where_it_still_fits():
     """A block scalar the emitter moves keeps its source if it still reads back."""
-    src = "a:\n b: >\n   folded\n   text\n"
+    src = IN_STEPS_OF_TWO + "a: &a\n b: >\n   folded\n   text\nz: *a\n"
     doc = yamlrocks.loads(src, option=RT)
-    doc["z"] = 1
-    assert reemit.emit_from_tree(doc) == b"a:\n  b: >\n   folded\n   text\nz: 1\n"
+    doc.node["z"].detach()
+    out = reemit.emit_both_ways(doc)
+    assert out.endswith(b"z:\n  b: >\n   folded\n   text\n")
 
 
 @pytest.mark.parametrize("case", ["K527", "93WF", "TS54", "F6MC"])

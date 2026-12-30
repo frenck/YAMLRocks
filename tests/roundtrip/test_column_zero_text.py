@@ -62,12 +62,18 @@ def test_root_scalar_at_column_zero(src: str, expected: bytes):
 )
 def test_root_mapping_key_at_column_zero(src: str, expected: bytes):
     """A root mapping key that would open a directive or marker is quoted."""
-    doc = yamlrocks.loads(src, option=RT)
-    first_key = next(iter(doc.to_dict()))
-    doc[first_key] = 2
-    out = reemit.emit_from_tree(doc)
+    # The text of a value on its own starts in column 0, whatever its column was.
+    nested = yamlrocks.loads("k:\n" + src, option=RT)
+    first_key = next(iter(nested["k"].to_dict()))
+    nested["k"][first_key] = 2
+    out = nested["k"].to_yaml()
     assert out == expected
     assert yamlrocks.loads(out) == {**yamlrocks.loads(src), first_key: 2}
+
+    # A document keeps its root where it was, and so its keys as they were.
+    doc = yamlrocks.loads(src, option=RT)
+    doc[first_key] = 2
+    assert reemit.emit_both_ways(doc) == src.replace("1", "2").encode()
 
 
 @pytest.mark.parametrize(

@@ -1462,36 +1462,49 @@ def test_a_rebuild_keeps_the_column_of_a_comment(
     [
         pytest.param(
             b"k:\n    a: 1\n        # c1\n    b: 2\n",
-            b"k:\n  a: 1\n      # c1\n  b: 2\n",
-            id="four-spaces",
+            b"a: 1\n    # c1\nb: 2\n",
+            id="further-in",
         ),
         pytest.param(
             b"k:\n    a: 1\n    # c1\n    b: 2\n",
-            b"k:\n  a: 1\n  # c1\n  b: 2\n",
-            id="four-spaces-in-line",
+            b"a: 1\n# c1\nb: 2\n",
+            id="in-line",
         ),
         pytest.param(
             b"k:\n    a: 1\n# c1\n    b: 2\n",
-            b"k:\n  a: 1\n# c1\n  b: 2\n",
+            b"a: 1\n# c1\nb: 2\n",
             id="never-left-of-the-first-column",
         ),
         pytest.param(
-            b"k:\n    a: 1\n  # c1\nz: 2\n",
-            b"k:\n  a: 1\n# c1\nz: 2\n",
-            id="not-into-the-block-above",
-        ),
-        pytest.param(
             b"k:\n  a: 1\n\t# c1\n  b: 2\n",
-            b"k:\n  a: 1\n  # c1\n  b: 2\n",
+            b"a: 1\n# c1\nb: 2\n",
             id="behind-a-tab",
         ),
     ],
 )
 def test_a_comment_moves_along_with_its_entry(source: bytes, expected: bytes) -> None:
-    """A rebuild that moves an entry keeps the distance of the comments around it."""
+    """Text that moves an entry keeps the distance of the comments around it."""
     doc = yamlrocks.loads(source, option=RT)
+    assert doc["k"].to_yaml() == expected
+    assert yamlrocks.loads(expected) == yamlrocks.loads(source)["k"]
+
+
+def test_a_comment_behind_a_tab_goes_in_line_with_its_entry() -> None:
+    """A tab is no indentation, so a rebuild writes the comment with spaces."""
+    doc = yamlrocks.loads(b"k:\n  a: 1\n\t# c1\n  b: 2\n", option=RT)
+    assert reemit.emit_from_tree(doc) == b"k:\n  a: 1\n  # c1\n  b: 2\n"
+
+
+def test_a_comment_stays_out_of_a_block_that_moved_below_it() -> None:
+    """A comment left of the block above it stays out of one that is less far in."""
+    source = b"f:\n  g: 1\nk:\n    a: 1\n  # c1\nz: 2\n"
+    doc = yamlrocks.loads(source, option=RT)
+    assert reemit.emit_from_tree(doc) == source
+
+    # The new mapping goes two columns in, as the first one of the document.
+    doc["k"] = {"a": 3}
+    expected = b"f:\n  g: 1\nk:\n  a: 3\n# c1\nz: 2\n"
     assert reemit.emit_from_tree(doc) == expected
-    assert reemit.data_of(expected) == reemit.data_of(source)
 
 
 @pytest.mark.parametrize("chomping", ["", "-", "+"])

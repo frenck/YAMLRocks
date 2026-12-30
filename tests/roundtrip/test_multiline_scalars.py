@@ -144,18 +144,21 @@ def test_root_multiline_plain_scalar_survives_a_forced_re_emit() -> None:
 @pytest.mark.parametrize(
     "src",
     [
-        pytest.param("z: 1\na:\n b: x\n\n  y\n", id="plain"),
-        pytest.param("z: 1\na:\n b: 'x\n\n  y'\n", id="single-quoted"),
+        pytest.param("a: &a\n b: x\n\n  y\n", id="plain"),
+        pytest.param("a: &a\n b: 'x\n\n  y'\n", id="single-quoted"),
     ],
 )
 def test_multiline_scalar_too_shallow_for_its_new_indent_is_rebuilt(src: str) -> None:
     """A scalar whose source lines no longer clear its key is double-quoted."""
-    # The emitter writes nested mappings two columns in, so the source's
-    # continuation line at column 2 no longer sits past the re-indented key.
-    emitted = edited(src, key="z")
+    # The copy goes two columns in, as the first mapping of the document does,
+    # so the source's continuation line at column 2 no longer sits past its key.
+    source = "first:\n  k: 1\n" + src
+    doc = yamlrocks.loads(source + "z: *a\n", option=RT)
+    doc.node["z"].detach()
+    emitted = reemit.emit_both_ways(doc)
 
-    assert emitted == b'z: 2\na:\n  b: "x\\ny"\n'
-    assert yamlrocks.loads(emitted) == expected(src, key="z")
+    assert emitted == source.encode() + b'z:\n  b: "x\\ny"\n'
+    assert yamlrocks.loads(emitted)["z"] == {"b": "x\ny"}
 
 
 @pytest.mark.parametrize(

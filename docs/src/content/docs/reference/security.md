@@ -211,7 +211,7 @@ key that a merge key brings in, or in place of an `!include` whose file has the
 directive. Detaching an alias does keep the directive, or raises
 `YAMLRocksIncludeError` when it cannot: see [Detaching an
 alias](/guides/round-trip/#detaching-an-alias). A directive that was missing
-at load has no value to keep out of the file, and is written as null there.
+at load reads as null, and is written as the directive as well.
 
 A `!secret` can hold a mapping or a list. When you edit inside that content,
 `save()` and `dump_includes()` write the edit to the `secrets.yaml` it was read

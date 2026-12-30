@@ -1288,17 +1288,28 @@ impl YAMLRocksDocument {
 
     /// Whether the `!secret` that read `origin` from the file `from` surely
     /// reads the same secret from the file `to`. See [`finds_same_secret`].
-    fn reads_same_secret(&self, origin: &SecretOrigin, from: u32, to: u32) -> bool {
+    /// Without an origin the secret was missing, and the question is whether
+    /// it surely still is.
+    fn reads_same_secret(&self, origin: Option<&SecretOrigin>, from: u32, to: u32) -> bool {
         if from == to {
             return true;
         }
-        let secrets = self.file_map.get(origin.file.file_id as usize);
-        let directories = self
+        let Some((from, to)) = self
             .secret_lookup_directory(from)
-            .zip(self.secret_lookup_directory(to));
-        secrets
-            .zip(directories)
-            .is_some_and(|(secrets, (from, to))| finds_same_secret(secrets, &from, &to))
+            .zip(self.secret_lookup_directory(to))
+        else {
+            return false;
+        };
+
+        match origin {
+            Some(origin) => self
+                .file_map
+                .get(origin.file.file_id as usize)
+                .is_some_and(|secrets| finds_same_secret(secrets, &from, &to)),
+            // The lookup that found nothing went through every directory a
+            // lookup from one it climbed past goes through.
+            None => from.starts_with(&to),
+        }
     }
 
     /// The error for an alias `*name` at `span` that cannot be detached.

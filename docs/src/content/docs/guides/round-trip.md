@@ -1257,9 +1257,9 @@ merged with others, and for a directive whose tag the `%TAG` directives of the
 alias's document leave no way to write.
 
 A secret or environment variable that was missing when the document was loaded
-is the exception. Where `on_missing_secret`, `on_missing_env_var` or one of the
-`NOT_FOUND_WARN` options let the load go on, it reads as null, and `detach()`
-writes that null instead of the directive, in the copy and in the definition.
+stays a directive too. Where `on_missing_secret`, `on_missing_env_var` or one
+of the `NOT_FOUND_WARN` options let the load go on, it reads as null, and it is
+written as the directive it is, so it resolves once the value is there.
 
 ### Creating anchors and aliases
 

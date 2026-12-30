@@ -1695,3 +1695,28 @@ def test_includes_keep_the_columns_of_comments(tmp_path: pathlib.Path) -> None:
 
     assert reemit.emit_from_tree(doc) == source
     assert list(reemit.emit_includes_from_tree(doc).values()) == [child]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"k:\n  ? a\n  # c\n  :\n    v\n",
+            b"k:\n  ? a\n  # c\n  : v\n",
+            id="in-line-with-the-colon",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n    # c\n  :\n    v\n",
+            b"k:\n  ? a\n    # c\n  : v\n",
+            id="deeper-than-the-colon",
+        ),
+        pytest.param(b"? a\n# c\n:\n  v\n", b"? a\n# c\n: v\n", id="at-the-root"),
+    ],
+)
+def test_a_comment_above_a_colon_of_its_own_line_keeps_its_column(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment above the `:` of a `? key` pair is counted from that `:`, not from the value below it."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == expected

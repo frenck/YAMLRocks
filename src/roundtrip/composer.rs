@@ -1371,17 +1371,22 @@ struct HeadColumns {
 /// That is where the line of the node starts, not the node itself: a key can
 /// have a `?` or an anchor in front of it, and an item its dash, which the
 /// comment lines up with. Only a dash on a line of its own is not found there.
+///
+/// The value of a `? key` pair can start below the line of its `:`. The
+/// comments above that `:`, the first of them on `first_comment_line`, are
+/// written in line with it, so that line is the one to count from.
 fn head_columns(
     line: u32,
+    first_comment_line: u32,
     introducer_line: Option<u32>,
     intro: Intro,
     context: &CommentContext<'_>,
 ) -> HeadColumns {
-    let line_start = context.line_starts[line as usize];
-    let indentation = context.input.as_bytes()[line_start..]
-        .iter()
-        .take_while(|&&byte| byte == b' ')
-        .count() as u32;
+    let line = match intro {
+        Intro::None => first_line_with_content(first_comment_line, line, context),
+        Intro::AfterKey(..) | Intro::AfterDash(_) => line,
+    };
+    let indentation = indentation_of(line, context);
 
     let above_introducer = match (intro, introducer_line) {
         (Intro::AfterDash(dash_column), Some(_)) => dash_column,
@@ -1391,6 +1396,29 @@ fn head_columns(
         above_introducer,
         below_introducer: indentation,
     }
+}
+
+/// The number of spaces the source line `line` starts with.
+fn indentation_of(line: u32, context: &CommentContext<'_>) -> u32 {
+    let line_start = context.line_starts[line as usize];
+
+    context.input.as_bytes()[line_start..]
+        .iter()
+        .take_while(|&&byte| byte == b' ')
+        .count() as u32
+}
+
+/// The first source line from `first` on, above `end`, that holds something
+/// other than a comment. `end` itself when there is none.
+fn first_line_with_content(first: u32, end: u32, context: &CommentContext<'_>) -> u32 {
+    let holds_content = |line: &u32| {
+        let start = context.line_starts[*line as usize];
+        let text = context.input[start..].trim_start_matches([' ', '\t']);
+
+        !text.starts_with(['#', '\n', '\r']) && !text.is_empty()
+    };
+
+    (first..end).find(holds_content).unwrap_or(end)
 }
 
 /// How far right of `column` the `#` of `comment` stands, negative when it is
@@ -2115,7 +2143,8 @@ fn visit_for_comments_inner(
     // The comments above this node's own line: the one written on the line that
     // introduced it trails this entry, the rest are standalone lines above it.
     if has_comment_above(line, context, state) {
-        let columns = head_columns(line, introducer_line, intro, context);
+        let first_comment_line = context.comments[state.cursor].span.line;
+        let columns = head_columns(line, first_comment_line, introducer_line, intro, context);
         while let Some(comment) = context.comments.get(state.cursor) {
             if comment.span.line >= line {
                 break;

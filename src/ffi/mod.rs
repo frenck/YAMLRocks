@@ -25,7 +25,7 @@ use crate::roundtrip::document::{
     read_document, write_document, YAMLRocksDocument, YAMLRocksDocumentView,
 };
 use crate::roundtrip::{composer, YamlNode};
-use crate::schema::CheckedSchema;
+use crate::schema::{Budget as SchemaBudget, CheckedSchema};
 
 use convert::{
     annotate_node, node_to_python_with_tags, python_to_value, value_to_python_stream,
@@ -1244,6 +1244,7 @@ fn validate_schema(
         options,
         handled,
         &[],
+        &mut SchemaBudget::new(),
     )
 }
 
@@ -1266,7 +1267,8 @@ fn first_document(nodes: &[YamlNode]) -> Option<&YamlNode> {
 /// directive when it has one. `handled` are the custom tags the load hands to
 /// the caller. `files` are the paths of the files the load read, by
 /// `file_id`, to name the one an error is in. An empty document has no root,
-/// and nothing to validate.
+/// and nothing to validate. `budget` is the load's: a load that validates
+/// several documents passes the same one for each.
 fn validate_schema_root(
     py: Python<'_>,
     root: Option<&YamlNode>,
@@ -1274,6 +1276,7 @@ fn validate_schema_root(
     options: Reading,
     handled: decode::HandledTags<'_>,
     files: &[PathBuf],
+    budget: &mut SchemaBudget,
 ) -> PyResult<()> {
     let (Some(root), Some(schema)) = (root, schema) else {
         return Ok(());
@@ -1282,7 +1285,7 @@ fn validate_schema_root(
         schema: root.document_schema(options.schema),
         ..options
     };
-    validate_schema_node(py, root, schema, reading, handled, files)
+    validate_schema_node(py, root, schema, reading, handled, files, budget)
 }
 
 fn validate_schema_node(
@@ -1292,8 +1295,9 @@ fn validate_schema_node(
     reading: Reading,
     handled: decode::HandledTags<'_>,
     files: &[PathBuf],
+    budget: &mut SchemaBudget,
 ) -> PyResult<()> {
-    let validated = crate::schema::validate(root, schema, reading, handled);
+    let validated = crate::schema::validate(root, schema, reading, handled, budget);
     let schema_errors = validated.map_err(|e| errors::decode_error(py, &e, files))?;
     if let Some(e) = schema_errors.first() {
         return Err(errors::schema_error(py, e, files));
@@ -1489,16 +1493,23 @@ fn loads_roundtrip(
     // A round-trip document runs no tag handler (see
     // [`prepare_roundtrip_nodes`]).
     let handled = decode::HandledTags::None;
-    // The document's root is its first one with content, so that is the one
-    // validated, also behind an empty document.
-    validate_schema_root(
-        py,
-        nodes.first(),
-        schema,
-        options.reading(),
-        handled,
-        &file_map,
-    )?;
+    // A round-trip document holds every document of the stream, and writes
+    // them all back, so the schema checks each of them. An empty document has
+    // no root, and nothing to check. They share one budget, or a stream of
+    // documents that each take long to check would take that long each.
+    let mut schema_budget = SchemaBudget::new();
+
+    for root in &nodes {
+        validate_schema_root(
+            py,
+            Some(root),
+            schema,
+            options.reading(),
+            handled,
+            &file_map,
+            &mut schema_budget,
+        )?;
+    }
     // The schema governs how an edited-in scalar is quoted, so it must match what
     // the document re-emits as. An upgraded document is rewritten to canonical
     // YAML 1.2 (and stamped `%YAML 1.2`), so its edits quote by 1.2 rules even
@@ -1696,7 +1707,15 @@ fn loads_via_ast(
     }
 
     let root = first_document(&nodes);
-    validate_schema_root(py, root, schema, options.reading(), handled, &file_map)?;
+    validate_schema_root(
+        py,
+        root,
+        schema,
+        options.reading(),
+        handled,
+        &file_map,
+        &mut SchemaBudget::new(),
+    )?;
 
     // The first document is the one returned. An empty one reads as `None`.
     let Some(root) = root else {

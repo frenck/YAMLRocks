@@ -1065,6 +1065,30 @@ def test_alias_bomb_in_an_included_file_names_that_file(tmp_path):
     assert error.value.file == str(tmp_path / "inc.yaml")
 
 
+def test_round_trip_schema_holds_a_stream_to_the_bound_of_one_document():
+    """A schema check takes the aliases of every document of a stream from one budget."""
+    # About 600,000 nodes written out, far below the 10 million a load takes.
+    levels = ["a0: &a0 [1, 1, 1, 1, 1, 1, 1, 1, 1]"]
+    levels += [
+        f"a{level}: &a{level} [{', '.join([f'*a{level - 1}'] * 9)}]"
+        for level in range(1, 6)
+    ]
+    document = "\n".join(levels) + "\n"
+    option = yamlrocks.OPT_ROUND_TRIP
+
+    few = "---\n".join([document] * 4)
+    assert yamlrocks.loads(few, option=option, schema={}) is not None
+
+    # Twenty of them take more than the budget, though none does alone.
+    many = "---\n".join([document] * 20)
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match="alias bomb") as raised:
+        yamlrocks.loads(many, option=option, schema={})
+    assert raised.value.line > document.count("\n")
+
+    # Without a schema nothing reads the aliases, and the stream loads.
+    assert yamlrocks.loads(many, option=option) is not None
+
+
 # Merges nest as deep as the input does, through aliases or written out, and
 # the schema validator merges each level before the one that merges it.
 _DEEP_MERGE_SCHEMA_SCRIPT = """

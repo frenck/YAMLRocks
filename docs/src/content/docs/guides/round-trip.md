@@ -365,7 +365,7 @@ to be:
 import yamlrocks
 
 doc = yamlrocks.loads(
-    b"name: \"app\"\nmode: 'dev'\nport: \"8080\"\nhost: local\n",
+    b'name: "app"\nmode: \'dev\'\nport: "8080"\nhost: local\n',
     option=yamlrocks.OPT_ROUND_TRIP,
 )
 

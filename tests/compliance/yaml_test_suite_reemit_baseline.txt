@@ -5,7 +5,6 @@
 # byte-for-byte. This is a burn-down list: test_valid_case_reemits_from_tree
 # fails for a case on it that becomes byte-identical (remove it) and for a
 # case not on it that differs. One case id per line, sorted.
-26DV
 27NA
 2G84/02
 2G84/03
@@ -24,13 +23,10 @@
 6HB6
 6JQW
 6LVF
-735Y
 753E
-7FWL
 7TMG
 7W2P
 7Z25
-87E4
 8KB6
 93WF
 96L6
@@ -38,7 +34,6 @@
 9KAX
 9MQT/00
 9SA2
-9U5K
 A2M4
 A984
 B3HG
@@ -57,10 +52,8 @@ F8F9
 FP8R
 FTA2
 G4RS
-HMQ5
 J3BT
 J7PZ
-JQ4R
 JTV5
 K3WX
 K54U
@@ -69,8 +62,6 @@ KH5V/02
 KK5P
 KSS4
 L383
-L9U5
-LQZ7
 M29M
 M2N8/00
 M2N8/01
@@ -85,7 +76,6 @@ Q9WF
 RTP8
 RZP5
 S4T7
-S9E8
 SKE5
 T26H
 T5N4

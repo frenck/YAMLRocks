@@ -1556,6 +1556,8 @@ Round-trip mode keeps the parts of a document that carry human intent:
 - Head, inline, and trailing comments
 - Inline-comment alignment (`x: 1      # note`) and `key:` / `-` to value
   padding (`example:    true`)
+- The spaces and tabs between a key and its colon (`name    : value`), as in a
+  file that lines its colons up
 - Single- and double-quoting, and literal (`|`) / folded (`>`) block scalars
 - Flow (`[a, b]`, `{a: 1}`) versus block collection layout
 - The indentation of every block mapping and list, counted from the key or dash it

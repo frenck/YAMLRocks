@@ -1665,7 +1665,7 @@ impl RoundTripEmitter {
 
         let key_start = self.buf.len();
         let outer = std::mem::replace(&mut self.on_one_line, true);
-        self.emit_inline_key(key, "", indent);
+        self.emit_inline_key(key, key.blanks_before_indicator(), indent);
         self.on_one_line = outer;
         if self.key_too_long(key_start) {
             self.buf.truncate(key_start);
@@ -1760,27 +1760,31 @@ impl RoundTripEmitter {
     /// W5VH), so a glued `*id001:` would scan as the alias "id001:" and the
     /// document could not reload.
     ///
-    /// `before_colon` are the blanks a flow collection has in front of the `:`
-    /// (`{a : 1}`), empty in a block mapping.
+    /// `before_colon` are the blanks the source has in front of the `:`
+    /// (`a : 1`, `{a : 1}`).
     fn emit_inline_key(&mut self, key: &YamlNode, before_colon: &str, indent: usize) {
-        self.emit_inline_key_alone(key, indent);
+        let opens_line = self.emit_inline_key_alone(key, indent);
 
         if before_colon.is_empty() && matches!(key.kind, YamlNodeKind::Alias(_)) {
             self.buf.push(b' ');
-        } else if !reads_only_before_colon(key) {
+        } else if !reads_only_before_colon(key, opens_line) {
             self.emit_flow_blanks(before_colon);
         }
         self.buf.push(b':');
     }
 
-    /// Write a mapping key on its line, without the `:` behind it.
-    fn emit_inline_key_alone(&mut self, key: &YamlNode, indent: usize) {
+    /// Write a mapping key on its line, without the `:` behind it. Returns
+    /// whether its text, behind its anchor and tag, starts a line at column 0.
+    fn emit_inline_key_alone(&mut self, key: &YamlNode, indent: usize) -> bool {
         self.emit_anchor_tag(key);
+        let opens_line = self.at_line_start();
         if !is_loaded_empty_key(key) {
             let outer = self.key_before_colon.replace(key as *const YamlNode);
             self.emit_key(key, indent);
             self.key_before_colon = outer;
         }
+
+        opens_line
     }
 
     /// Emit one mapping pair in explicit `?`/`:` block form, for a complex key
@@ -4904,7 +4908,7 @@ fn goes_without_colon(key: &YamlNode, value: &YamlNode, braces: Braces) -> bool 
 
     // A `?` alone holds the place of a key that writes nothing.
     let writes_nothing = is_loaded_empty_key(key) && key.anchor().is_none() && key.tag().is_none();
-    (key.explicit_key || !writes_nothing) && !reads_only_before_colon(key)
+    (key.explicit_key || !writes_nothing) && !reads_only_before_colon(key, false)
 }
 
 /// Whether `value` was loaded without an anchor and without a tag, and an edit
@@ -4920,11 +4924,13 @@ fn gained_properties(value: &YamlNode) -> bool {
 }
 
 /// Whether the plain key `key` only reads as itself with its `:` right behind
-/// it: a lone `-`, or one that ends in a `:` (see [`plain_reads_back`]).
-fn reads_only_before_colon(key: &YamlNode) -> bool {
+/// it: a lone `-`, or one that ends in a `:` (see [`plain_reads_back`]). With
+/// `line_start`, the key is written at column 0, where a bare `---` or `...`
+/// with a blank behind it is a document marker.
+fn reads_only_before_colon(key: &YamlNode, line_start: bool) -> bool {
     match &key.kind {
         YamlNodeKind::Scalar(text, ScalarStyle::Plain) => {
-            plain_reads_back(text, true, false) && !plain_reads_back(text, false, false)
+            plain_reads_back(text, true, line_start) && !plain_reads_back(text, false, line_start)
         }
         _ => false,
     }

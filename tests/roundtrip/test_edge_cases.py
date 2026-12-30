@@ -252,17 +252,17 @@ def test_edit_preserves_inline_comment_spacing_and_padding():
 @pytest.mark.parametrize(
     ("src", "edited"),
     [
-        (b"k : 1\nb: 2\n", b"k: 1\nb: 3\n"),
-        (b"!t k : 1\nb: 2\n", b"!t k: 1\nb: 3\n"),
-        (b"&a k : 1\nb: 2\n", b"&a k: 1\nb: 3\n"),
-        (b"!include leaf.yaml : 1\nb: 2\n", b"!include leaf.yaml: 1\nb: 3\n"),
-        (b"k :   1\nb: 2\n", b"k:   1\nb: 3\n"),
+        (b"k : 1\nb: 2\n", b"k : 1\nb: 3\n"),
+        (b"!t k : 1\nb: 2\n", b"!t k : 1\nb: 3\n"),
+        (b"&a k : 1\nb: 2\n", b"&a k : 1\nb: 3\n"),
+        (b"!include leaf.yaml : 1\nb: 2\n", b"!include leaf.yaml : 1\nb: 3\n"),
+        (b"k :   1\nb: 2\n", b"k :   1\nb: 3\n"),
         (b'"k":   1\nb: 2\n', b'"k":   1\nb: 3\n'),
     ],
     ids=["plain", "tagged", "anchored", "include", "padded", "quoted"],
 )
 def test_edit_measures_the_value_gap_from_the_colon(src, edited):
-    """The gap kept after a key's colon is the one written after it, not the space in front of it."""
+    """The gap kept after a key's colon is measured from the colon, apart from the blanks in front of it."""
     doc = yamlrocks.loads(src, option=RT)
     doc["b"] = 3
     assert reemit.emit_from_tree(doc) == edited

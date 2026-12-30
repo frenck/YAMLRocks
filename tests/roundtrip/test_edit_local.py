@@ -37,7 +37,7 @@ UNUSUAL_LAYOUTS = [
     pytest.param(b"a: [1,\n\n  2]\nb: 2\n", id="multi-line-flow"),
     pytest.param(b"#top\na: 1\nb: 2\n", id="tight-comment"),
     pytest.param(b"a: \n  x: 1\nb: 2\n", id="trailing-space"),
-    pytest.param(b"a :  1\nb: 2\n", id="space-before-colon"),
+    pytest.param(b"a:\t1\nb: 2\n", id="space-before-colon"),
     pytest.param(b"a:\n    x: 1\nb: 2\n", id="four-space-indent"),
     pytest.param(b"a:\n  1\nb: 2\n", id="value-below-its-key"),
     pytest.param(b"a:\n\n  x: 1\nb: 2\n", id="blank-below-a-key"),
@@ -131,45 +131,45 @@ def test_a_comment_behind_a_root_value(source: bytes, expected: bytes) -> None:
     ("source", "path", "comment", "expected"),
     [
         pytest.param(
-            b"a :  1\ns:  # old\n  x: 1\n",
+            b"a:\t1\ns:  # old\n  x: 1\n",
             ["s"],
             "new",
-            b"a :  1\ns: # new\n  x: 1\n",
+            b"a:\t1\ns: # new\n  x: 1\n",
             id="replaced",
         ),
         pytest.param(
-            b"a :  1\ns:\n  x: 1\n",
+            b"a:\t1\ns:\n  x: 1\n",
             ["s"],
             "new",
-            b"a :  1\ns: # new\n  x: 1\n",
+            b"a:\t1\ns: # new\n  x: 1\n",
             id="new",
         ),
         pytest.param(
-            b"a :  1\ns: # old\n  x: 1\n",
+            b"a:\t1\ns: # old\n  x: 1\n",
             ["s"],
             None,
-            b"a :  1\ns:\n  x: 1\n",
+            b"a:\t1\ns:\n  x: 1\n",
             id="removed",
         ),
         pytest.param(
-            b"a :  1\ns: &a !t # old\n  x: 1\n",
+            b"a:\t1\ns: &a !t # old\n  x: 1\n",
             ["s"],
             "new",
-            b"a :  1\ns: &a !t # new\n  x: 1\n",
+            b"a:\t1\ns: &a !t # new\n  x: 1\n",
             id="behind-its-properties",
         ),
         pytest.param(
-            b"- # old\n  x :  1\n- 3\n",
+            b"- # old\n  x:\t1\n- 3\n",
             [0],
             "new",
-            b"- # new\n  x :  1\n- 3\n",
+            b"- # new\n  x:\t1\n- 3\n",
             id="behind-a-dash",
         ),
         pytest.param(
-            b"a :  1\nk: # old\n  value\n",
+            b"a:\t1\nk: # old\n  value\n",
             ["k"],
             "new",
-            b"a :  1\nk: # new\n  value\n",
+            b"a:\t1\nk: # new\n  value\n",
             id="above-its-value",
         ),
     ],
@@ -190,44 +190,42 @@ def test_a_comment_on_the_line_above_a_value(
     ("source", "path", "comment", "expected"),
     [
         pytest.param(
-            b"a :  1\n\n# about b\n\nb: 2\n",
+            b"a:\t1\n\n# about b\n\nb: 2\n",
             ["b"],
             "x\ny",
-            b"a :  1\n\n# x\n# y\n\nb: 2\n",
+            b"a:\t1\n\n# x\n# y\n\nb: 2\n",
             id="replaced",
         ),
         pytest.param(
-            b"a :  1\n# one\n\n# two\nb: 2\n",
+            b"a:\t1\n# one\n\n# two\nb: 2\n",
             ["b"],
             None,
-            b"a :  1\nb: 2\n",
+            b"a:\t1\nb: 2\n",
             id="removed",
         ),
+        pytest.param(b"a:\t1\nb: 2\n", ["b"], "new", b"a:\t1\n# new\nb: 2\n", id="new"),
         pytest.param(
-            b"a :  1\nb: 2\n", ["b"], "new", b"a :  1\n# new\nb: 2\n", id="new"
-        ),
-        pytest.param(
-            b"# top\n\na: 1\nb :  2\n",
+            b"# top\n\na: 1\nb:\t2\n",
             ["a"],
             "new",
-            b"# new\n\na: 1\nb :  2\n",
+            b"# new\n\na: 1\nb:\t2\n",
             id="first-key",
         ),
         pytest.param(
-            b"s:\n  # old\n  x: 1\nb :  2\n",
+            b"s:\n  # old\n  x: 1\nb:\t2\n",
             ["s", "x"],
             "new",
-            b"s:\n  # new\n  x: 1\nb :  2\n",
+            b"s:\n  # new\n  x: 1\nb:\t2\n",
             id="nested",
         ),
         pytest.param(
-            b"- a :  1\n# old\n- b\n", [1], "new", b"- a :  1\n# new\n- b\n", id="item"
+            b"- a:\t1\n# old\n- b\n", [1], "new", b"- a:\t1\n# new\n- b\n", id="item"
         ),
         pytest.param(
-            b"a :  1\r\nb: 2\r\n",
+            b"a:\t1\r\nb: 2\r\n",
             ["b"],
             "new",
-            b"a :  1\r\n# new\r\nb: 2\r\n",
+            b"a:\t1\r\n# new\r\nb: 2\r\n",
             id="crlf",
         ),
     ],
@@ -247,17 +245,17 @@ def test_comment_lines_above_an_entry(
 @pytest.mark.parametrize(
     ("source", "path", "comment", "expected"),
     [
-        pytest.param(b"a :  1\n", [], "end", b"a :  1\n# end\n", id="new"),
-        pytest.param(b"a :  1", [], "end", b"a :  1\n# end", id="no-final-line-break"),
+        pytest.param(b"a:\t1\n", [], "end", b"a:\t1\n# end\n", id="new"),
+        pytest.param(b"a:\t1", [], "end", b"a:\t1\n# end", id="no-final-line-break"),
         pytest.param(
-            b"a :  1\n\n# old\n", [], "new", b"a :  1\n\n# new\n", id="replaced"
+            b"a:\t1\n\n# old\n", [], "new", b"a:\t1\n\n# new\n", id="replaced"
         ),
-        pytest.param(b"a :  1\n# old\n", [], None, b"a :  1\n", id="removed"),
+        pytest.param(b"a:\t1\n# old\n", [], None, b"a:\t1\n", id="removed"),
         pytest.param(
-            b"a :  1\n# old",
+            b"a:\t1\n# old",
             [],
             "new",
-            b"a :  1\n# new",
+            b"a:\t1\n# new",
             id="replaced-without-a-final-line-break",
         ),
         pytest.param(
@@ -268,10 +266,10 @@ def test_comment_lines_above_an_entry(
             id="above-a-line-of-blanks-without-a-block-scalar",
         ),
         pytest.param(
-            b"s:\n  x :  1\nz: 3\n",
+            b"s:\n  x:\t1\nz: 3\n",
             ["s"],
             "end",
-            b"s:\n  x :  1\n  # end\nz: 3\n",
+            b"s:\n  x:\t1\n  # end\nz: 3\n",
             id="nested",
         ),
     ],
@@ -746,9 +744,9 @@ def test_deleting_entries_next_to_each_other() -> None:
 
 def test_deleting_from_one_document_of_a_stream() -> None:
     """The others are copied as they are, around it."""
-    doc = edits.load(b"a :  1\n---\nb: 2\nc :  3\nd: 4\n")
+    doc = edits.load(b"a:\t1\n---\nb: 2\nc:\t3\nd: 4\n")
     del doc[1]["c"]
-    assert doc.to_yaml() == b"a :  1\n---\nb: 2\nd: 4\n"
+    assert doc.to_yaml() == b"a:\t1\n---\nb: 2\nd: 4\n"
 
 
 @pytest.mark.parametrize(
@@ -791,11 +789,11 @@ def test_deleting_a_replaced_value_takes_the_comments_in_its_text(
 
 def test_deleting_and_replacing() -> None:
     """Both edits are written into the source."""
-    doc = edits.load(b"a :  1\nb: 2\nc :  3\nd:\n  x: 1\n  y: 2\n")
+    doc = edits.load(b"a:\t1\nb: 2\nc:\t3\nd:\n  x: 1\n  y: 2\n")
     del doc["b"]
     doc["c"] = 5
     del doc["d"]["x"]
-    assert doc.to_yaml() == b"a :  1\nc :  5\nd:\n  y: 2\n"
+    assert doc.to_yaml() == b"a:\t1\nc:\t5\nd:\n  y: 2\n"
 
 
 # Each level deletes the entry that holds the level below, after that one lost
@@ -844,7 +842,7 @@ def test_deleting_inside_out_on_a_small_stack() -> None:
 # deleted entry each time, it would take hundreds of megabytes.
 _ADDED_AND_DELETED = """
 import resource, yamlrocks
-doc = yamlrocks.loads(b"a :  1\\nb: 2\\n", option=yamlrocks.OPT_ROUND_TRIP)
+doc = yamlrocks.loads(b"a:\t1\\nb: 2\\n", option=yamlrocks.OPT_ROUND_TRIP)
 def peak():
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 doc["tmp"] = list(range(20000))
@@ -871,11 +869,11 @@ def test_an_added_entry_is_not_kept_once_deleted() -> None:
 
 def test_deleting_an_added_entry() -> None:
     """A key added and deleted again leaves no trace: the other edits stay in place."""
-    doc = edits.load(b"a :  1\nb: 2\nc: 3\n")
+    doc = edits.load(b"a:\t1\nb: 2\nc: 3\n")
     del doc["c"]
     doc["t"] = 1
     del doc["t"]
-    assert doc.to_yaml() == b"a :  1\nb: 2\n"
+    assert doc.to_yaml() == b"a:\t1\nb: 2\n"
 
 
 @pytest.mark.parametrize(
@@ -1080,12 +1078,12 @@ def test_adding_below_a_kept_text_without_its_line_break() -> None:
 
 def test_adding_next_to_other_edits() -> None:
     """Each edit is written into the source, around the others."""
-    doc = edits.load(b"a :  1\nb: 2\nc :  3\nd: 4\n")
+    doc = edits.load(b"a:\t1\nb: 2\nc:\t3\nd: 4\n")
     doc["a"] = 5
     del doc["d"]
     doc["n"] = 1
     doc["m"] = [1, 2]
-    assert doc.to_yaml() == b"a :  5\nb: 2\nc :  3\nn: 1\nm:\n- 1\n- 2\n"
+    assert doc.to_yaml() == b"a:\t5\nb: 2\nc:\t3\nn: 1\nm:\n- 1\n- 2\n"
 
 
 @pytest.mark.parametrize(
@@ -1428,18 +1426,18 @@ def test_a_copied_text_keeps_its_carriage_returns() -> None:
 
 def test_several_values_replaced() -> None:
     """Each goes in its own place, and one replaced twice is written once."""
-    doc = edits.load(b"a :  1\n---\nb: {x: 1,y: 2}\nc:\n    - 1\n")
+    doc = edits.load(b"a:\t1\n---\nb: {x: 1,y: 2}\nc:\n    - 1\n")
     doc[1]["c"] = {"k": 1}
     doc[1]["c"] = 5
     doc[1]["b"]["y"] = [1]
     doc[0]["a"] = "x"
-    assert doc.to_yaml() == b"a :  x\n---\nb: {x: 1,y: [1]}\nc: 5\n"
+    assert doc.to_yaml() == b"a:\tx\n---\nb: {x: 1,y: [1]}\nc: 5\n"
 
 
 @pytest.mark.parametrize("lead", [b"", b"\xef\xbb\xbf"])
 def test_a_document_of_a_stream_on_its_own(lead: bytes) -> None:
     """Each document `loads_all` gives holds its own part of the source."""
-    source = lead + b"a :  1\n---\nb:\nc : [1,2]  # n\nd: |\n  x\n---\n-  - 1\n"
+    source = lead + b"a:\t1\n---\nb:\nc : [1,2]  # n\nd: |\n  x\n---\n-  - 1\n"
     docs = yamlrocks.loads_all(source, option=yamlrocks.OPT_ROUND_TRIP)
     docs[0]["a"] = 5
     docs[1]["b"] = 5
@@ -1447,7 +1445,7 @@ def test_a_document_of_a_stream_on_its_own(lead: bytes) -> None:
     docs[1]["d"] = [5]
     docs[2][0][0] = {"k": 5}
 
-    assert docs[0].to_yaml() == lead + b"a :  5\n"
+    assert docs[0].to_yaml() == lead + b"a:\t5\n"
     assert docs[1].to_yaml() == b"---\nb: 5\nc : [1,5]  # n\nd:\n- 5\n"
     assert docs[2].to_yaml() == b"---\n-  - k: 5\n"
 
@@ -1473,24 +1471,24 @@ def test_replacing_a_value_around_a_replaced_one() -> None:
 
 def test_editing_a_new_value() -> None:
     """Keys added to a value that took the place of another are written with it."""
-    doc = edits.load(b"a :  1\nb: 2\nc :  1\n")
+    doc = edits.load(b"a:\t1\nb: 2\nc:\t1\n")
     doc["b"] = {}
     doc["b"]["x"] = 1
     doc["b"]["x"] = 2
-    assert doc.to_yaml() == b"a :  1\nb:\n  x: 2\nc :  1\n"
+    assert doc.to_yaml() == b"a:\t1\nb:\n  x: 2\nc:\t1\n"
 
 
 @pytest.mark.parametrize("replace_first", [True, False])
 def test_a_comment_next_to_a_replaced_value(replace_first: bool) -> None:
     """The whole document is written from its tree then, with both edits."""
-    doc = edits.load(b"a :  1\nb: 2\nc: 3\n")
+    doc = edits.load(b"a:\t1\nb: 2\nc: 3\n")
     if replace_first:
         doc["a"] = 5
     doc.node["a"].comment = "n"
     doc["a"] = 5
     doc["b"] = 6
 
-    expected = edits.load(b"a:  5\nb: 6\nc: 3\n")
+    expected = edits.load(b"a: 5\nb: 6\nc: 3\n")
     expected.node["a"].comment = "n"
     assert doc.to_yaml() == expected.to_yaml()
 
@@ -1498,21 +1496,21 @@ def test_a_comment_next_to_a_replaced_value(replace_first: bool) -> None:
 @pytest.mark.parametrize("replace_first", [True, False])
 def test_an_anchor_next_to_a_replaced_value(replace_first: bool) -> None:
     """The replaced value knows the anchor the source holds, so the anchor is written in."""
-    doc = edits.load(b"a :  1\nb: 2\nc: 3\n")
+    doc = edits.load(b"a:\t1\nb: 2\nc: 3\n")
     if replace_first:
         doc["a"] = 5
     doc.node["a"].anchor = "n"
     doc["a"] = 5
     doc["b"] = 6
-    assert doc.to_yaml() == b"a :  &n 5\nb: 6\nc: 3\n"
+    assert doc.to_yaml() == b"a:\t&n 5\nb: 6\nc: 3\n"
 
 
 # -- Items added to a block sequence --------------------------------------------
 #
-# Every source ends in `k :  1`, which a rebuild from the tree writes as `k:  1`:
+# Every source ends in `k:\t1`, which a rebuild from the tree writes as `k: 1`:
 # the line still being there shows the item went into the source.
 
-ITEMS = b"s:\n  - a   # one\n\n  # about b\n  - b\nk :  1\n"
+ITEMS = b"s:\n  - a   # one\n\n  # about b\n  - b\nk:\t1\n"
 
 
 def _sequence_at(doc: Any, path: tuple[Any, ...]) -> Any:
@@ -1528,42 +1526,42 @@ def _sequence_at(doc: Any, path: tuple[Any, ...]) -> Any:
             ITEMS,
             ("s",),
             lambda seq: seq.append("c"),
-            b"s:\n  - a   # one\n\n  # about b\n  - b\n  - c\nk :  1\n",
+            b"s:\n  - a   # one\n\n  # about b\n  - b\n  - c\nk:\t1\n",
             id="appended-to-an-indented-list",
         ),
         pytest.param(
-            b"s:\n- a\n- b   # bee\nk :  1\n",
+            b"s:\n- a\n- b   # bee\nk:\t1\n",
             ("s",),
             lambda seq: seq.append("c"),
-            b"s:\n- a\n- b   # bee\n- c\nk :  1\n",
+            b"s:\n- a\n- b   # bee\n- c\nk:\t1\n",
             id="appended-to-a-list-in-the-column-of-its-key",
         ),
         pytest.param(
             ITEMS,
             ("s",),
             lambda seq: seq.insert(1, "c"),
-            b"s:\n  - a   # one\n  - c\n\n  # about b\n  - b\nk :  1\n",
+            b"s:\n  - a   # one\n  - c\n\n  # about b\n  - b\nk:\t1\n",
             id="inserted-above-the-comment-and-blank-line-of-the-next",
         ),
         pytest.param(
             ITEMS,
             ("s",),
             lambda seq: seq.insert(0, "c"),
-            b"s:\n  - c\n  - a   # one\n\n  # about b\n  - b\nk :  1\n",
+            b"s:\n  - c\n  - a   # one\n\n  # about b\n  - b\nk:\t1\n",
             id="inserted-first",
         ),
         pytest.param(
-            b"# top\ns:\n\n  # about a\n  - a\nk :  1\n",
+            b"# top\ns:\n\n  # about a\n  - a\nk:\t1\n",
             ("s",),
             lambda seq: seq.insert(0, "c"),
-            b"# top\ns:\n\n  # about a\n  - c\n  - a\nk :  1\n",
+            b"# top\ns:\n\n  # about a\n  - c\n  - a\nk:\t1\n",
             id="inserted-first-below-the-lines-above-the-old-first",
         ),
         pytest.param(
             ITEMS,
             ("s",),
             lambda seq: seq.insert(-1, "c"),
-            b"s:\n  - a   # one\n  - c\n\n  # about b\n  - b\nk :  1\n",
+            b"s:\n  - a   # one\n  - c\n\n  # about b\n  - b\nk:\t1\n",
             id="inserted-at-a-negative-index",
         ),
         pytest.param(
@@ -1571,70 +1569,70 @@ def _sequence_at(doc: Any, path: tuple[Any, ...]) -> Any:
             ("s",),
             lambda seq: seq.extend(["c", {"d": 1, "e": [1, 2]}]),
             b"s:\n  - a   # one\n\n  # about b\n  - b\n  - c\n  - d: 1\n"
-            b"    e:\n      - 1\n      - 2\nk :  1\n",
+            b"    e:\n      - 1\n      - 2\nk:\t1\n",
             id="extended-with-a-collection-laid-out-like-the-list",
         ),
         pytest.param(
-            b"s:\n  - |\n    text\n  - b\nk :  1\n",
+            b"s:\n  - |\n    text\n  - b\nk:\t1\n",
             ("s",),
             lambda seq: seq.insert(1, "c"),
-            b"s:\n  - |\n    text\n  - c\n  - b\nk :  1\n",
+            b"s:\n  - |\n    text\n  - c\n  - b\nk:\t1\n",
             id="below-a-block-text",
         ),
         pytest.param(
-            b"s:\n  - a\n  # end of s\nk :  1\n",
+            b"s:\n  - a\n  # end of s\nk:\t1\n",
             ("s",),
             lambda seq: seq.append("c"),
-            b"s:\n  - a\n  - c\n  # end of s\nk :  1\n",
+            b"s:\n  - a\n  - c\n  # end of s\nk:\t1\n",
             id="above-a-comment-at-the-end",
         ),
         pytest.param(
-            b"s:\n  - name: x\n    list:\n      - 1\n  - name: y\nk :  1\n",
+            b"s:\n  - name: x\n    list:\n      - 1\n  - name: y\nk:\t1\n",
             ("s", 0, "list"),
             lambda seq: seq.append(2),
-            b"s:\n  - name: x\n    list:\n      - 1\n      - 2\n  - name: y\nk :  1\n",
+            b"s:\n  - name: x\n    list:\n      - 1\n      - 2\n  - name: y\nk:\t1\n",
             id="in-the-mapping-of-an-item",
         ),
         pytest.param(
-            b"s:\n- - a\n- b\nk :  1\n",
+            b"s:\n- - a\n- b\nk:\t1\n",
             ("s",),
             lambda seq: seq.insert(1, "c"),
-            b"s:\n- - a\n- c\n- b\nk :  1\n",
+            b"s:\n- - a\n- c\n- b\nk:\t1\n",
             id="below-a-list-on-the-line-of-its-dash",
         ),
         pytest.param(
-            b"s:\n- - a\n- b\nk :  1\n",
+            b"s:\n- - a\n- b\nk:\t1\n",
             ("s",),
             lambda seq: seq.insert(0, "c"),
-            b"s:\n- c\n- - a\n- b\nk :  1\n",
+            b"s:\n- c\n- - a\n- b\nk:\t1\n",
             id="above-a-list-on-the-line-of-its-dash",
         ),
         pytest.param(
-            b"k :  1\ns:\n  - a",
+            b"k:\t1\ns:\n  - a",
             ("s",),
             lambda seq: seq.append("c"),
-            b"k :  1\ns:\n  - a\n  - c",
+            b"k:\t1\ns:\n  - a\n  - c",
             id="no-final-line-break",
         ),
         pytest.param(
-            b"s:\n  - a\nk :  1\n",
+            b"s:\n  - a\nk:\t1\n",
             ("s",),
             lambda seq: (seq.pop(), seq.append("c")),
-            b"s:\n  - c\nk :  1\n",
+            b"s:\n  - c\nk:\t1\n",
             id="appended-to-an-emptied-list",
         ),
         pytest.param(
             ITEMS,
             ("s",),
             lambda seq: seq.pop(),
-            b"s:\n  - a   # one\nk :  1\n",
+            b"s:\n  - a   # one\nk:\t1\n",
             id="last-popped",
         ),
         pytest.param(
             ITEMS,
             ("s",),
             lambda seq: seq.pop(0),
-            b"s:\n  # about b\n  - b\nk :  1\n",
+            b"s:\n  # about b\n  - b\nk:\t1\n",
             id="first-popped",
         ),
     ],
@@ -1661,11 +1659,11 @@ def test_an_item_is_written_in_the_line_ending_of_the_file(
     line_break: bytes, index: int
 ) -> None:
     """The new line ends like the lines of the file, wherever it goes."""
-    source = b"s:\n  - a\n  - b\nk :  1\n".replace(b"\n", line_break)
+    source = b"s:\n  - a\n  - b\nk:\t1\n".replace(b"\n", line_break)
     doc = edits.load(source)
     doc["s"].insert(index, {"c": [1]})
 
-    lines = [b"s:", b"  - a", b"  - b", b"k :  1", b""]
+    lines = [b"s:", b"  - a", b"  - b", b"k:\t1", b""]
     lines[1 + index : 1 + index] = [b"  - c:", b"      - 1"]
     assert doc.to_yaml() == line_break.join(lines)
 
@@ -1695,47 +1693,47 @@ def test_a_document_that_is_a_list() -> None:
         ),
         pytest.param(
             lambda seq: (seq.append("c"), seq.append("d")),
-            b"s:\n  - a   # one\n\n  # about b\n  - b\n  - c\n  - d\nk :  1\n",
+            b"s:\n  - a   # one\n\n  # about b\n  - b\n  - c\n  - d\nk:\t1\n",
             id="appended-twice",
         ),
         pytest.param(
             lambda seq: (seq.insert(0, "c"), seq.insert(0, "d")),
-            b"s:\n  - d\n  - c\n  - a   # one\n\n  # about b\n  - b\nk :  1\n",
+            b"s:\n  - d\n  - c\n  - a   # one\n\n  # about b\n  - b\nk:\t1\n",
             id="inserted-first-twice",
         ),
         pytest.param(
             lambda seq: (seq.insert(1, "c"), seq.__setitem__(1, {"x": 1})),
-            b"s:\n  - a   # one\n  - x: 1\n\n  # about b\n  - b\nk :  1\n",
+            b"s:\n  - a   # one\n  - x: 1\n\n  # about b\n  - b\nk:\t1\n",
             id="inserted-and-replaced",
         ),
         pytest.param(
             lambda seq: (seq.__delitem__(1), seq.insert(1, "c")),
-            b"s:\n  - a   # one\n  - c\nk :  1\n",
+            b"s:\n  - a   # one\n  - c\nk:\t1\n",
             id="deleted-and-inserted-in-its-place",
         ),
         pytest.param(
             lambda seq: (seq.__delitem__(0), seq.insert(0, "c")),
-            b"s:\n  - c\n\n  # about b\n  - b\nk :  1\n",
+            b"s:\n  - c\n\n  # about b\n  - b\nk:\t1\n",
             id="first-deleted-and-inserted-in-its-place",
         ),
         pytest.param(
             lambda seq: (seq.insert(0, "c"), seq.pop(1)),
-            b"s:\n  - c\n\n  # about b\n  - b\nk :  1\n",
+            b"s:\n  - c\n\n  # about b\n  - b\nk:\t1\n",
             id="inserted-first-and-the-old-first-popped",
         ),
         pytest.param(
             lambda seq: (seq.pop(), seq.append("c")),
-            b"s:\n  - a   # one\n  - c\nk :  1\n",
+            b"s:\n  - a   # one\n  - c\nk:\t1\n",
             id="appended-after-popping-the-last",
         ),
         pytest.param(
             lambda seq: (seq.append({"x": 1}), seq[2].__setitem__("y", 2)),
-            b"s:\n  - a   # one\n\n  # about b\n  - b\n  - x: 1\n    y: 2\nk :  1\n",
+            b"s:\n  - a   # one\n\n  # about b\n  - b\n  - x: 1\n    y: 2\nk:\t1\n",
             id="key-added-to-a-new-item",
         ),
         pytest.param(
             lambda seq: (seq.append([1]), seq[2].append(2)),
-            b"s:\n  - a   # one\n\n  # about b\n  - b\n  -\n    - 1\n    - 2\nk :  1\n",
+            b"s:\n  - a   # one\n\n  # about b\n  - b\n  -\n    - 1\n    - 2\nk:\t1\n",
             id="appended-to-a-new-item",
         ),
     ],
@@ -1776,10 +1774,10 @@ def test_a_new_item_given_a_comment_or_anchor(
     doc = edits.load(ITEMS)
     doc["s"].append("c")
     edit(doc.node["s"][2])
-    assert doc.to_yaml() == ITEMS.replace(b"k :", expected + b"k :")
+    assert doc.to_yaml() == ITEMS.replace(b"k:", expected + b"k:")
 
 
-ALIASED = b"base: &x {v: 1}\ns:\n  - a   # one\n  - b\nk :  1\n"
+ALIASED = b"base: &x {v: 1}\ns:\n  - a   # one\n  - b\nk:\t1\n"
 
 
 @pytest.mark.parametrize(
@@ -1796,7 +1794,7 @@ def test_a_new_item_made_an_alias(detach: bool, expected: bytes) -> None:
     doc.node["s"][2].make_alias("x")
     if detach:
         doc.node["s"][2].detach()
-    assert doc.to_yaml() == ALIASED.replace(b"k :", expected + b"k :")
+    assert doc.to_yaml() == ALIASED.replace(b"k:", expected + b"k:")
 
     # Popped again, the source is back as it was.
     doc["s"].pop()
@@ -1853,17 +1851,17 @@ def test_a_new_text_over_lines_reads_back_as_itself(gap: bytes) -> None:
     ("source", "edit"),
     [
         pytest.param(
-            b"s: [a, # about a\n  b]\nk :  1\n",
+            b"s: [a, # about a\n  b]\nk:\t1\n",
             lambda seq: seq.pop(),
             id="flow-list-item-next-to-a-comment-of-another",
         ),
         pytest.param(
-            b"s:\n  - |+\n    x\n\n  - b\nk :  1\n",
+            b"s:\n  - |+\n    x\n\n  - b\nk:\t1\n",
             lambda seq: seq.insert(1, "c"),
             id="below-a-kept-text",
         ),
         pytest.param(
-            b"s:\n  - b\n  - |+\n    x\n\nk :  1\n",
+            b"s:\n  - b\n  - |+\n    x\n\nk:\t1\n",
             lambda seq: seq.append("c"),
             id="below-a-kept-text-at-the-end",
         ),
@@ -1877,15 +1875,15 @@ def test_an_item_the_source_has_no_place_for(
     edit(doc["s"])
     output = doc.to_yaml()
     assert output == reemit.emit_from_tree(doc)
-    assert b"k :  1" not in output
+    assert b"k:\t1" not in output
     assert yamlrocks.loads(output) == doc.to_dict()
 
 
 # -- Keys inserted into a block mapping ----------------------------------------
 #
-# Every source ends in `k :  1` again: still there, the key went into the source.
+# Every source ends in `k:\t1` again: still there, the key went into the source.
 
-PAIRS = b"m:\n  a: 1   # one\n\n  # about b\n  b: 2\nk :  1\n"
+PAIRS = b"m:\n  a: 1   # one\n\n  # about b\n  b: 2\nk:\t1\n"
 
 
 @pytest.mark.parametrize(
@@ -1895,35 +1893,35 @@ PAIRS = b"m:\n  a: 1   # one\n\n  # about b\n  b: 2\nk :  1\n"
             PAIRS,
             ("m",),
             lambda m: m.insert("n", 9, after="a"),
-            b"m:\n  a: 1   # one\n  n: 9\n\n  # about b\n  b: 2\nk :  1\n",
+            b"m:\n  a: 1   # one\n  n: 9\n\n  # about b\n  b: 2\nk:\t1\n",
             id="after-a-key",
         ),
         pytest.param(
             PAIRS,
             ("m",),
             lambda m: m.insert("n", 9, before="b"),
-            b"m:\n  a: 1   # one\n  n: 9\n\n  # about b\n  b: 2\nk :  1\n",
+            b"m:\n  a: 1   # one\n  n: 9\n\n  # about b\n  b: 2\nk:\t1\n",
             id="before-a-key-is-after-the-one-above",
         ),
         pytest.param(
             PAIRS,
             ("m",),
             lambda m: m.insert("n", 9, after="b"),
-            b"m:\n  a: 1   # one\n\n  # about b\n  b: 2\n  n: 9\nk :  1\n",
+            b"m:\n  a: 1   # one\n\n  # about b\n  b: 2\n  n: 9\nk:\t1\n",
             id="after-the-last",
         ),
         pytest.param(
             PAIRS,
             ("m",),
             lambda m: m.insert("n", 9, before="a"),
-            b"m:\n  n: 9\n  a: 1   # one\n\n  # about b\n  b: 2\nk :  1\n",
+            b"m:\n  n: 9\n  a: 1   # one\n\n  # about b\n  b: 2\nk:\t1\n",
             id="before-the-first",
         ),
         pytest.param(
-            b"# top\nm:\n\n  # about a\n  a: 1\nk :  1\n",
+            b"# top\nm:\n\n  # about a\n  a: 1\nk:\t1\n",
             ("m",),
             lambda m: m.insert("n", 9, before="a"),
-            b"# top\nm:\n\n  # about a\n  n: 9\n  a: 1\nk :  1\n",
+            b"# top\nm:\n\n  # about a\n  n: 9\n  a: 1\nk:\t1\n",
             id="before-the-first-below-the-lines-above-it",
         ),
         pytest.param(
@@ -1931,127 +1929,127 @@ PAIRS = b"m:\n  a: 1   # one\n\n  # about b\n  b: 2\nk :  1\n"
             ("m",),
             lambda m: m.insert("n", {"x": [1, 2]}, after="a"),
             b"m:\n  a: 1   # one\n  n:\n    x:\n    - 1\n    - 2\n\n  # about b\n"
-            b"  b: 2\nk :  1\n",
+            b"  b: 2\nk:\t1\n",
             id="a-collection",
         ),
         pytest.param(
-            b"s:\n  - a: 1\n    b: 2\nk :  1\n",
+            b"s:\n  - a: 1\n    b: 2\nk:\t1\n",
             ("s", 0),
             lambda m: m.insert("n", 9, before="a"),
-            b"s:\n  - n: 9\n    a: 1\n    b: 2\nk :  1\n",
+            b"s:\n  - n: 9\n    a: 1\n    b: 2\nk:\t1\n",
             id="first-takes-the-dash-line",
         ),
         pytest.param(
-            b"s:\n  - &x a: 1\n    b: 2\nk :  1\n",
+            b"s:\n  - &x a: 1\n    b: 2\nk:\t1\n",
             ("s", 0),
             lambda m: m.insert("n", 9, before="a"),
-            b"s:\n  - n: 9\n    &x a: 1\n    b: 2\nk :  1\n",
+            b"s:\n  - n: 9\n    &x a: 1\n    b: 2\nk:\t1\n",
             id="first-takes-the-dash-line-from-an-anchored-key",
         ),
         pytest.param(
-            b"s:\n- - a: 1\nk :  1\n",
+            b"s:\n- - a: 1\nk:\t1\n",
             ("s", 0, 0),
             lambda m: m.insert("n", 9, before="a"),
-            b"s:\n- - n: 9\n    a: 1\nk :  1\n",
+            b"s:\n- - n: 9\n    a: 1\nk:\t1\n",
             id="first-takes-a-line-of-two-dashes",
         ),
         pytest.param(
-            b"s:\n  - a: 1\n    b: 2\nk :  1\n",
+            b"s:\n  - a: 1\n    b: 2\nk:\t1\n",
             ("s", 0),
             lambda m: m.insert("n", 9, after="a"),
-            b"s:\n  - a: 1\n    n: 9\n    b: 2\nk :  1\n",
+            b"s:\n  - a: 1\n    n: 9\n    b: 2\nk:\t1\n",
             id="below-the-dash-line",
         ),
         pytest.param(
-            b"m:\n  a: |\n    text\n      # not a comment\n    # comment\n  b: 2\nk :  1\n",
+            b"m:\n  a: |\n    text\n      # not a comment\n    # comment\n  b: 2\nk:\t1\n",
             ("m",),
             lambda m: m.insert("n", 9, after="a"),
             b"m:\n  a: |\n    text\n      # not a comment\n    # comment\n  n: 9\n"
-            b"  b: 2\nk :  1\n",
+            b"  b: 2\nk:\t1\n",
             id="below-a-block-text-and-the-deeper-lines-under-it",
         ),
         pytest.param(
-            b"m:\n  a: one\n    two\n  b: 2\nk :  1\n",
+            b"m:\n  a: one\n    two\n  b: 2\nk:\t1\n",
             ("m",),
             lambda m: m.insert("n", 9, after="a"),
-            b"m:\n  a: one\n    two\n  n: 9\n  b: 2\nk :  1\n",
+            b"m:\n  a: one\n    two\n  n: 9\n  b: 2\nk:\t1\n",
             id="below-a-plain-text-over-lines",
         ),
         pytest.param(
-            b"m:\n  a:\n  b: 2\nk :  1\n",
+            b"m:\n  a:\n  b: 2\nk:\t1\n",
             ("m",),
             lambda m: m.insert("n", 9, after="a"),
-            b"m:\n  a:\n  n: 9\n  b: 2\nk :  1\n",
+            b"m:\n  a:\n  n: 9\n  b: 2\nk:\t1\n",
             id="below-an-empty-value",
         ),
         pytest.param(
-            b"m:\n  a: 1\n  b: |+\n    x\n\nk :  1\n",
+            b"m:\n  a: 1\n  b: |+\n    x\n\nk:\t1\n",
             ("m",),
             lambda m: m.insert("n", 9, after="a"),
-            b"m:\n  a: 1\n  n: 9\n  b: |+\n    x\n\nk :  1\n",
+            b"m:\n  a: 1\n  n: 9\n  b: |+\n    x\n\nk:\t1\n",
             id="above-a-kept-text",
         ),
         pytest.param(
-            b"m:\n  a: 1\n  # end of m\nk :  1\n",
+            b"m:\n  a: 1\n  # end of m\nk:\t1\n",
             ("m",),
             lambda m: m.insert("n", 9, after="a"),
-            b"m:\n  a: 1\n  n: 9\n  # end of m\nk :  1\n",
+            b"m:\n  a: 1\n  n: 9\n  # end of m\nk:\t1\n",
             id="above-a-comment-at-the-end",
         ),
         pytest.param(
-            b"k :  1\nm:\n  a: 1",
+            b"k:\t1\nm:\n  a: 1",
             ("m",),
             lambda m: m.insert("n", 9, after="a"),
-            b"k :  1\nm:\n  a: 1\n  n: 9",
+            b"k:\t1\nm:\n  a: 1\n  n: 9",
             id="no-final-line-break",
         ),
         pytest.param(
-            b"# head\n\na: 1\nk :  1\n",
+            b"# head\n\na: 1\nk:\t1\n",
             (),
             lambda m: m.insert("n", 9, before="a"),
-            b"# head\n\nn: 9\na: 1\nk :  1\n",
+            b"# head\n\nn: 9\na: 1\nk:\t1\n",
             id="first-of-a-document",
         ),
         pytest.param(
-            b"--- # c\na: 1\nk :  1\n",
+            b"--- # c\na: 1\nk:\t1\n",
             (),
             lambda m: m.insert("n", 9, before="a"),
-            b"--- # c\nn: 9\na: 1\nk :  1\n",
+            b"--- # c\nn: 9\na: 1\nk:\t1\n",
             id="first-below-the-document-start",
         ),
         pytest.param(
-            b"a: 1\nk :  1\n...\n",
+            b"a: 1\nk:\t1\n...\n",
             (),
             lambda m: m.insert("n", 9, after="k"),
-            b"a: 1\nk :  1\nn: 9\n...\n",
+            b"a: 1\nk:\t1\nn: 9\n...\n",
             id="last-above-the-document-end",
         ),
         pytest.param(
             PAIRS,
             ("m",),
             lambda m: m.insert(None, 9, after="a"),
-            b"m:\n  a: 1   # one\n  null: 9\n\n  # about b\n  b: 2\nk :  1\n",
+            b"m:\n  a: 1   # one\n  null: 9\n\n  # about b\n  b: 2\nk:\t1\n",
             id="the-null-key",
         ),
         pytest.param(
             PAIRS,
             ("m",),
             lambda m: m.insert("- x: y", "# z", after="a"),
-            b'm:\n  a: 1   # one\n  "- x: y": "# z"\n\n  # about b\n  b: 2\nk :  1\n',
+            b'm:\n  a: 1   # one\n  "- x: y": "# z"\n\n  # about b\n  b: 2\nk:\t1\n',
             id="a-key-and-value-that-look-like-indicators",
         ),
         pytest.param(
-            b"base: &b {x: 1}\nm:\n  <<: *b\n  a: 1\nk :  1\n",
+            b"base: &b {x: 1}\nm:\n  <<: *b\n  a: 1\nk:\t1\n",
             ("m",),
             lambda m: m.insert("n", 9, before="<<"),
-            b"base: &b {x: 1}\nm:\n  n: 9\n  <<: *b\n  a: 1\nk :  1\n",
+            b"base: &b {x: 1}\nm:\n  n: 9\n  <<: *b\n  a: 1\nk:\t1\n",
             id="before-the-merge-key",
         ),
         pytest.param(
-            b"m:\n  a: 1\nk :  1\n",
+            b"m:\n  a: 1\nk:\t1\n",
             ("m",),
             lambda m: m.insert("<<", 9, after="a"),
-            b'm:\n  a: 1\n  "<<": 9\nk :  1\n',
+            b'm:\n  a: 1\n  "<<": 9\nk:\t1\n',
             id="a-merge-key-string",
         ),
     ],
@@ -2072,11 +2070,11 @@ def test_a_key_is_written_into_the_mapping(
 
 def test_a_key_into_each_document_of_a_stream() -> None:
     """A key goes into its own document, around the markers between them."""
-    source = b"a: 1\nk :  1\n...\n---\nb: 2\n"
+    source = b"a: 1\nk:\t1\n...\n---\nb: 2\n"
     doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP)
     doc[0].insert("n", 9, after="k")
     doc[1].insert("c", 3, before="b")
-    assert doc.to_yaml() == b"a: 1\nk :  1\nn: 9\n...\n---\nc: 3\nb: 2\n"
+    assert doc.to_yaml() == b"a: 1\nk:\t1\nn: 9\n...\n---\nc: 3\nb: 2\n"
 
 
 @pytest.mark.parametrize(
@@ -2087,12 +2085,12 @@ def test_a_key_is_written_in_the_line_ending_of_the_file(
     line_break: bytes, position: int
 ) -> None:
     """The new lines end like the lines of the file, wherever they go."""
-    source = b"m:\n  a: 1\n  b: 2\nk :  1\n".replace(b"\n", line_break)
+    source = b"m:\n  a: 1\n  b: 2\nk:\t1\n".replace(b"\n", line_break)
     doc = edits.load(source)
     neighbour = {"before": "a"} if position == 0 else {"after": "ab"[position - 1]}
     doc["m"].insert("n", {"x": [1]}, **neighbour)
 
-    lines = [b"m:", b"  a: 1", b"  b: 2", b"k :  1", b""]
+    lines = [b"m:", b"  a: 1", b"  b: 2", b"k:\t1", b""]
     lines[1 + position : 1 + position] = [b"  n:", b"    x:", b"    - 1"]
     assert doc.to_yaml() == line_break.join(lines)
 
@@ -2126,27 +2124,27 @@ def test_a_key_is_written_in_the_line_ending_of_the_file(
         ),
         pytest.param(
             lambda m: (m.__delitem__("b"), m.insert("n", 9, after="a")),
-            b"m:\n  a: 1   # one\n  n: 9\nk :  1\n",
+            b"m:\n  a: 1   # one\n  n: 9\nk:\t1\n",
             id="deleted-and-inserted-in-its-place",
         ),
         pytest.param(
             lambda m: (m.__delitem__("a"), m.insert("n", 9, before="b")),
-            b"m:\n  n: 9\n\n  # about b\n  b: 2\nk :  1\n",
+            b"m:\n  n: 9\n\n  # about b\n  b: 2\nk:\t1\n",
             id="first-deleted-and-inserted-in-its-place",
         ),
         pytest.param(
             lambda m: (m.insert("n", 9, before="a"), m.__delitem__("a")),
-            b"m:\n  n: 9\n\n  # about b\n  b: 2\nk :  1\n",
+            b"m:\n  n: 9\n\n  # about b\n  b: 2\nk:\t1\n",
             id="inserted-first-and-the-old-first-deleted",
         ),
         pytest.param(
             lambda m: (m.insert("n", 9, before="a"), m.insert("o", 8, before="n")),
-            b"m:\n  o: 8\n  n: 9\n  a: 1   # one\n\n  # about b\n  b: 2\nk :  1\n",
+            b"m:\n  o: 8\n  n: 9\n  a: 1   # one\n\n  # about b\n  b: 2\nk:\t1\n",
             id="inserted-first-twice",
         ),
         pytest.param(
             lambda m: (m.insert("n", 9, after="a"), m.insert("o", 8, after="n")),
-            b"m:\n  a: 1   # one\n  n: 9\n  o: 8\n\n  # about b\n  b: 2\nk :  1\n",
+            b"m:\n  a: 1   # one\n  n: 9\n  o: 8\n\n  # about b\n  b: 2\nk:\t1\n",
             id="inserted-next-to-a-new-key",
         ),
         pytest.param(
@@ -2155,7 +2153,7 @@ def test_a_key_is_written_in_the_line_ending_of_the_file(
                 m["n"].insert("y", 2, after="x"),
             ),
             b"m:\n  a: 1   # one\n  n:\n    x: 1\n    y: 2\n\n  # about b\n"
-            b"  b: 2\nk :  1\n",
+            b"  b: 2\nk:\t1\n",
             id="inserted-into-a-new-value",
         ),
         pytest.param(
@@ -2164,7 +2162,7 @@ def test_a_key_is_written_in_the_line_ending_of_the_file(
                 m.__delitem__("a"),
                 m.__delitem__("b"),
             ),
-            b"m:\n  n: 9\nk :  1\n",
+            b"m:\n  n: 9\nk:\t1\n",
             id="every-loaded-key-deleted",
         ),
     ],
@@ -2180,7 +2178,7 @@ def test_keys_inserted_next_to_other_edits(
     assert reemit.data_of(output) == reemit.data_of(reemit.emit_from_tree(doc))
 
 
-ALIASED_PAIRS = b"base: &x {v: 1}\nm:\n  a: 1\n  b: 2\nk :  1\n"
+ALIASED_PAIRS = b"base: &x {v: 1}\nm:\n  a: 1\n  b: 2\nk:\t1\n"
 
 
 @pytest.mark.parametrize(
@@ -2208,25 +2206,25 @@ def test_a_new_key_made_an_alias(detach: bool, expected: bytes) -> None:
     ("source", "path", "edit"),
     [
         pytest.param(
-            b"m: {a: 1, b: 2}\nk :  1\n",
+            b"m: {a: 1, b: 2}\nk:\t1\n",
             ("m",),
             lambda m: m.insert("n", 9, after="a"),
             id="flow-mapping",
         ),
         pytest.param(
-            b"m:\n  a: |+\n    x\n\n  b: 2\nk :  1\n",
+            b"m:\n  a: |+\n    x\n\n  b: 2\nk:\t1\n",
             ("m",),
             lambda m: m.insert("n", 9, after="a"),
             id="below-a-kept-text",
         ),
         pytest.param(
-            b"? a\n: 1\nk :  1\n",
+            b"? a\n: 1\nk:\t1\n",
             (),
             lambda m: m.insert("n", 9, after="a"),
             id="next-to-an-explicit-key",
         ),
         pytest.param(
-            b"s:\n  - a: 1\n    b: 2\nk :  1\n",
+            b"s:\n  - a: 1\n    b: 2\nk:\t1\n",
             ("s", 0),
             lambda m: (m.insert("n", 9, before="a"), m.__delitem__("a")),
             id="first-of-a-dash-line-and-the-old-first-deleted",
@@ -2241,251 +2239,251 @@ def test_a_key_the_source_has_no_place_for(
     edit(_sequence_at(doc, path))
     output = doc.to_yaml()
     assert output == reemit.emit_from_tree(doc)
-    assert b"k :  1" not in output
+    assert b"k:\t1" not in output
     assert yamlrocks.loads(output) == doc.to_dict()
     assert list(yamlrocks.loads(output)) == list(doc.to_dict())
 
 
 # -- Items added to and removed from a flow sequence ---------------------------
 #
-# Every source ends in `k :  1` again, which a rebuild writes as `k:  1`.
+# Every source ends in `k:\t1` again, which a rebuild writes as `k: 1`.
 
 #: A flow list laid out an item to a line, with comments around its items.
-FLOW_LINES = b"s: [\n    a,   # one\n\n    # about b\n    b\n  ]   # behind\nk :  1\n"
+FLOW_LINES = b"s: [\n    a,   # one\n\n    # about b\n    b\n  ]   # behind\nk:\t1\n"
 
 
 @pytest.mark.parametrize(
     ("source", "path", "edit", "expected"),
     [
         pytest.param(
-            b"s: [a, b]\nk :  1\n",
+            b"s: [a, b]\nk:\t1\n",
             ("s",),
             lambda seq: seq.append("c"),
-            b"s: [a, b, c]\nk :  1\n",
+            b"s: [a, b, c]\nk:\t1\n",
             id="appended",
         ),
         pytest.param(
-            b"s: [a,b]\nk :  1\n",
+            b"s: [a,b]\nk:\t1\n",
             ("s",),
             lambda seq: seq.append("c"),
-            b"s: [a,b,c]\nk :  1\n",
+            b"s: [a,b,c]\nk:\t1\n",
             id="appended-to-a-tight-list",
         ),
         pytest.param(
-            b"s: [ a , b ]\nk :  1\n",
+            b"s: [ a , b ]\nk:\t1\n",
             ("s",),
             lambda seq: seq.append("c"),
-            b"s: [ a , b , c ]\nk :  1\n",
+            b"s: [ a , b , c ]\nk:\t1\n",
             id="appended-to-a-padded-list",
         ),
         pytest.param(
-            b"s: [a,b,  c]\nk :  1\n",
+            b"s: [a,b,  c]\nk:\t1\n",
             ("s",),
             lambda seq: seq.append("d"),
-            b"s: [a,b,  c, d]\nk :  1\n",
+            b"s: [a,b,  c, d]\nk:\t1\n",
             id="appended-to-a-list-of-mixed-separators",
         ),
         pytest.param(
-            b"s: [a, b]\nk :  1\n",
+            b"s: [a, b]\nk:\t1\n",
             ("s",),
             lambda seq: seq.insert(0, "c"),
-            b"s: [c, a, b]\nk :  1\n",
+            b"s: [c, a, b]\nk:\t1\n",
             id="inserted-first",
         ),
         pytest.param(
-            b"s: [ a, b ]\nk :  1\n",
+            b"s: [ a, b ]\nk:\t1\n",
             ("s",),
             lambda seq: seq.insert(1, "c"),
-            b"s: [ a, c, b ]\nk :  1\n",
+            b"s: [ a, c, b ]\nk:\t1\n",
             id="inserted-in-the-middle",
         ),
         pytest.param(
-            b"s: [a, b,]\nk :  1\n",
+            b"s: [a, b,]\nk:\t1\n",
             ("s",),
             lambda seq: seq.append("c"),
-            b"s: [a, b, c,]\nk :  1\n",
+            b"s: [a, b, c,]\nk:\t1\n",
             id="appended-before-a-trailing-comma",
         ),
         pytest.param(
-            b"s: []\nk :  1\n",
+            b"s: []\nk:\t1\n",
             ("s",),
             lambda seq: seq.extend(["a", "b"]),
-            b"s: [a, b]\nk :  1\n",
+            b"s: [a, b]\nk:\t1\n",
             id="extended-an-empty-list",
         ),
         pytest.param(
-            b"s: [  # note\n  ]\nk :  1\n",
+            b"s: [  # note\n  ]\nk:\t1\n",
             ("s",),
             lambda seq: seq.append("a"),
-            b"s: [a  # note\n  ]\nk :  1\n",
+            b"s: [a  # note\n  ]\nk:\t1\n",
             id="appended-to-an-empty-list-holding-a-comment",
         ),
         pytest.param(
-            b"s: [a, b, c]\nk :  1\n",
+            b"s: [a, b, c]\nk:\t1\n",
             ("s",),
             lambda seq: seq.pop(1),
-            b"s: [a, c]\nk :  1\n",
+            b"s: [a, c]\nk:\t1\n",
             id="popped-from-the-middle",
         ),
         pytest.param(
-            b"s: [a, b, c]\nk :  1\n",
+            b"s: [a, b, c]\nk:\t1\n",
             ("s",),
             lambda seq: seq.pop(0),
-            b"s: [b, c]\nk :  1\n",
+            b"s: [b, c]\nk:\t1\n",
             id="first-popped",
         ),
         pytest.param(
-            b"s: [a, b, c]\nk :  1\n",
+            b"s: [a, b, c]\nk:\t1\n",
             ("s",),
             lambda seq: seq.pop(),
-            b"s: [a, b]\nk :  1\n",
+            b"s: [a, b]\nk:\t1\n",
             id="last-popped",
         ),
         pytest.param(
-            b"s: [ a ]\nk :  1\n",
+            b"s: [ a ]\nk:\t1\n",
             ("s",),
             lambda seq: seq.pop(),
-            b"s: [ ]\nk :  1\n",
+            b"s: [ ]\nk:\t1\n",
             id="only-item-popped",
         ),
         pytest.param(
-            b"s: [a, b,]\nk :  1\n",
+            b"s: [a, b,]\nk:\t1\n",
             ("s",),
             lambda seq: seq.pop(),
-            b"s: [a,]\nk :  1\n",
+            b"s: [a,]\nk:\t1\n",
             id="popped-before-a-trailing-comma",
         ),
         pytest.param(
-            b"s: [a,  b]   # c\nk :  1\n",
+            b"s: [a,  b]   # c\nk:\t1\n",
             ("s",),
             lambda seq: seq.pop(0),
-            b"s: [b]   # c\nk :  1\n",
+            b"s: [b]   # c\nk:\t1\n",
             id="comment-behind-the-list-stays",
         ),
         pytest.param(
-            b"s: [a, b]   # c\nk :  1\n",
+            b"s: [a, b]   # c\nk:\t1\n",
             ("s",),
             lambda seq: (seq.pop(), seq.pop(), seq.append("x")),
-            b"s: [x]   # c\nk :  1\n",
+            b"s: [x]   # c\nk:\t1\n",
             id="emptied-and-appended-to",
         ),
         pytest.param(
             FLOW_LINES,
             ("s",),
             lambda seq: seq.append("c"),
-            b"s: [\n    a,   # one\n\n    # about b\n    b,\n    c\n  ]   # behind\nk :  1\n",
+            b"s: [\n    a,   # one\n\n    # about b\n    b,\n    c\n  ]   # behind\nk:\t1\n",
             id="appended-on-a-line-of-its-own",
         ),
         pytest.param(
             FLOW_LINES,
             ("s",),
             lambda seq: seq.insert(0, "c"),
-            b"s: [\n    c,\n    a,   # one\n\n    # about b\n    b\n  ]   # behind\nk :  1\n",
+            b"s: [\n    c,\n    a,   # one\n\n    # about b\n    b\n  ]   # behind\nk:\t1\n",
             id="inserted-first-on-a-line-of-its-own",
         ),
         pytest.param(
             FLOW_LINES,
             ("s",),
             lambda seq: seq.insert(1, "c"),
-            b"s: [\n    a,   # one\n    c,\n\n    # about b\n    b\n  ]   # behind\nk :  1\n",
+            b"s: [\n    a,   # one\n    c,\n\n    # about b\n    b\n  ]   # behind\nk:\t1\n",
             id="inserted-above-the-comment-of-the-next",
         ),
         pytest.param(
             FLOW_LINES,
             ("s",),
             lambda seq: seq.pop(),
-            b"s: [\n    a   # one\n  ]   # behind\nk :  1\n",
+            b"s: [\n    a   # one\n  ]   # behind\nk:\t1\n",
             id="last-popped-with-its-lines-and-the-comma-before",
         ),
         pytest.param(
             FLOW_LINES,
             ("s",),
             lambda seq: seq.pop(0),
-            b"s: [\n\n    # about b\n    b\n  ]   # behind\nk :  1\n",
+            b"s: [\n\n    # about b\n    b\n  ]   # behind\nk:\t1\n",
             id="first-popped-with-its-line",
         ),
         pytest.param(
-            b"s: [\n    a,\n    b,\n  ]\nk :  1\n",
+            b"s: [\n    a,\n    b,\n  ]\nk:\t1\n",
             ("s",),
             lambda seq: (seq.pop(), seq.append("c")),
-            b"s: [\n    a,\n    c,\n  ]\nk :  1\n",
+            b"s: [\n    a,\n    c,\n  ]\nk:\t1\n",
             id="lines-with-a-trailing-comma",
         ),
         pytest.param(
-            b"s: [\n    a\n    # end\n  ]\nk :  1\n",
+            b"s: [\n    a\n    # end\n  ]\nk:\t1\n",
             ("s",),
             lambda seq: seq.pop(),
-            b"s: [\n    # end\n  ]\nk :  1\n",
+            b"s: [\n    # end\n  ]\nk:\t1\n",
             id="emptied-keeping-a-comment-of-its-own",
         ),
         pytest.param(
-            b"t: |\n  x\n\ns: [\n    a\n  ]\nk :  1\n",
+            b"t: |\n  x\n\ns: [\n    a\n  ]\nk:\t1\n",
             ("s",),
             lambda seq: (seq.insert(0, "b"), seq.append("c")),
-            b"t: |\n  x\n\ns: [\n    b,\n    a,\n    c\n  ]\nk :  1\n",
+            b"t: |\n  x\n\ns: [\n    b,\n    a,\n    c\n  ]\nk:\t1\n",
             id="lines-below-a-block-text",
         ),
         pytest.param(
-            b"s: [a, b,\n    c]\nk :  1\n",
+            b"s: [a, b,\n    c]\nk:\t1\n",
             ("s",),
             lambda seq: seq.append("d"),
-            b"s: [a, b,\n    c, d]\nk :  1\n",
+            b"s: [a, b,\n    c, d]\nk:\t1\n",
             id="appended-to-a-wrapped-list",
         ),
         pytest.param(
-            b"s: [[a, b], [c]]\nk :  1\n",
+            b"s: [[a, b], [c]]\nk:\t1\n",
             ("s",),
             lambda seq: (seq[0].append("x"), seq[1].pop(), seq.append(["y"])),
-            b"s: [[a, b, x], [], [y]]\nk :  1\n",
+            b"s: [[a, b, x], [], [y]]\nk:\t1\n",
             id="nested-lists",
         ),
         pytest.param(
-            b"s: {x: [a, b]}\nk :  1\n",
+            b"s: {x: [a, b]}\nk:\t1\n",
             ("s", "x"),
             lambda seq: seq.insert(1, "c"),
-            b"s: {x: [a, c, b]}\nk :  1\n",
+            b"s: {x: [a, c, b]}\nk:\t1\n",
             id="in-a-flow-mapping",
         ),
         pytest.param(
-            b"s:\n  - [a, b]\n  - c\nk :  1\n",
+            b"s:\n  - [a, b]\n  - c\nk:\t1\n",
             ("s", 0),
             lambda seq: seq.append({"d": 1}),
-            b"s:\n  - [a, b, {d: 1}]\n  - c\nk :  1\n",
+            b"s:\n  - [a, b, {d: 1}]\n  - c\nk:\t1\n",
             id="an-item-of-a-block-list",
         ),
         pytest.param(
-            b"s: &list [&x a, *x]\nk :  1\n",
+            b"s: &list [&x a, *x]\nk:\t1\n",
             ("s",),
             lambda seq: (seq.insert(0, "c"), seq.append("d")),
-            b"s: &list [c, &x a, *x, d]\nk :  1\n",
+            b"s: &list [c, &x a, *x, d]\nk:\t1\n",
             id="anchors-and-aliases",
         ),
         pytest.param(
-            b"s: [!t a, !!str 1]\nk :  1\n",
+            b"s: [!t a, !!str 1]\nk:\t1\n",
             ("s",),
             lambda seq: seq.pop(0),
-            b"s: [!!str 1]\nk :  1\n",
+            b"s: [!!str 1]\nk:\t1\n",
             id="tagged-item-popped",
         ),
         pytest.param(
-            b"s: ['a, b', \"c ] # d\", e]\nk :  1\n",
+            b"s: ['a, b', \"c ] # d\", e]\nk:\t1\n",
             ("s",),
             lambda seq: (seq.pop(0), seq.append("f, ]#")),
-            b's: ["c ] # d", e, "f, ]#"]\nk :  1\n',
+            b's: ["c ] # d", e, "f, ]#"]\nk:\t1\n',
             id="quoted-items",
         ),
         pytest.param(
-            b"s: [a: 1, {b: 2}]\nk :  1\n",
+            b"s: [a: 1, {b: 2}]\nk:\t1\n",
             ("s",),
             lambda seq: (seq.pop(0), seq.append({"c": [3]})),
-            b"s: [{b: 2}, {c: [3]}]\nk :  1\n",
+            b"s: [{b: 2}, {c: [3]}]\nk:\t1\n",
             id="pairs-and-mappings",
         ),
         pytest.param(
-            b"s: [a]\nk :  1\n",
+            b"s: [a]\nk:\t1\n",
             ("s",),
             lambda seq: seq.append("two\nlines"),
-            b's: [a, "two\\nlines"]\nk :  1\n',
+            b's: [a, "two\\nlines"]\nk:\t1\n',
             id="text-over-lines-written-in-quotes",
         ),
     ],
@@ -2543,9 +2541,9 @@ def test_a_document_that_is_a_flow_list(source: bytes, expected: bytes) -> None:
 @pytest.mark.parametrize(
     "source",
     [
-        b"s: [a,b]\nk :  1\n",
-        b"s: [\n    a\n  ]\nk :  1\n",
-        b"s: []\nk :  1\n",
+        b"s: [a,b]\nk:\t1\n",
+        b"s: [\n    a\n  ]\nk:\t1\n",
+        b"s: []\nk:\t1\n",
     ],
     ids=["one-line", "lines", "empty"],
 )
@@ -2555,7 +2553,7 @@ def test_a_new_flow_list_item_reads_back_as_itself(source: bytes, value: Any) ->
         doc = edits.load(source)
         doc["s"].insert(index, value)
         output = doc.to_yaml()
-        assert b"k :  1" in output
+        assert b"k:\t1" in output
         assert yamlrocks.loads(output) == doc.to_dict()
 
 
@@ -2568,13 +2566,13 @@ def _inserted_and_deleted(seq: Any, index: int) -> None:
 @pytest.mark.parametrize(
     "source",
     [
-        b"s: [a,  b]   # c\nk :  1\n",
-        b"s: [ a ]\nk :  1\n",
-        b"s: []\nk :  1\n",
-        b"s: [a, b,]\nk :  1\n",
+        b"s: [a,  b]   # c\nk:\t1\n",
+        b"s: [ a ]\nk:\t1\n",
+        b"s: []\nk:\t1\n",
+        b"s: [a, b,]\nk:\t1\n",
         FLOW_LINES,
-        b"s: [\n    a,\n    b,\n  ]\nk :  1\n",
-        b"s: [a, # about a\n  b]\nk :  1\n",
+        b"s: [\n    a,\n    b,\n  ]\nk:\t1\n",
+        b"s: [a, # about a\n  b]\nk:\t1\n",
     ],
 )
 @pytest.mark.parametrize(
@@ -2603,21 +2601,21 @@ def test_a_flow_list_item_added_and_taken_out_again(
     ("source", "edit", "expected"),
     [
         pytest.param(
-            b"s: [a, b]  # c\nk :  1\n",
+            b"s: [a, b]  # c\nk:\t1\n",
             lambda seq: (seq.pop(0), seq.append("d")),
-            b"s: [b, d]  # c\nk :  1\n",
+            b"s: [b, d]  # c\nk:\t1\n",
             id="one-line",
         ),
         pytest.param(
-            b"s: [\n    a,  # one\n    b\n  ]\nk :  1\n",
+            b"s: [\n    a,  # one\n    b\n  ]\nk:\t1\n",
             lambda seq: (seq.insert(1, "c"), seq.append("d")),
-            b"s: [\n    a,  # one\n    c,\n    b,\n    d\n  ]\nk :  1\n",
+            b"s: [\n    a,  # one\n    c,\n    b,\n    d\n  ]\nk:\t1\n",
             id="lines",
         ),
         pytest.param(
-            b"s: [\n    a,  # one\n    b\n  ]\nk :  1\n",
+            b"s: [\n    a,  # one\n    b\n  ]\nk:\t1\n",
             lambda seq: seq.pop(),
-            b"s: [\n    a  # one\n  ]\nk :  1\n",
+            b"s: [\n    a  # one\n  ]\nk:\t1\n",
             id="lines-popped",
         ),
     ],
@@ -2643,7 +2641,7 @@ def test_a_flow_list_edit_is_written_in_the_line_ending_of_the_file(
 )
 def test_a_new_flow_list_item_made_an_alias(anchored: bytes, detached: bytes) -> None:
     """A new item turned into an alias, or its copy, is written between the commas."""
-    source = b"base: &x " + anchored + b"\ns: [a, b]\nk :  1\n"
+    source = b"base: &x " + anchored + b"\ns: [a, b]\nk:\t1\n"
     doc = edits.load(source)
     doc["s"].append(0)
     doc.node["s"][2].make_alias("x")
@@ -2659,7 +2657,7 @@ def test_a_new_flow_list_item_made_an_alias(anchored: bytes, detached: bytes) ->
 
 def test_a_new_flow_list_item_given_a_comment() -> None:
     """A comment needs a line of its own: the document is written from its tree."""
-    doc = edits.load(b"s: [a,  b]\nk :  1\n")
+    doc = edits.load(b"s: [a,  b]\nk:\t1\n")
     doc["s"].append("c")
     doc.node["s"][2].comment = "new"
     output = doc.to_yaml()
@@ -2670,7 +2668,7 @@ def test_a_new_flow_list_item_given_a_comment() -> None:
 
 def test_a_refused_delete_from_a_flow_list_changes_nothing() -> None:
     """An anchor an alias still uses stays, and so does the text of the document."""
-    source = b"s: [&x a,  b]\nt: *x\nk :  1\n"
+    source = b"s: [&x a,  b]\nt: *x\nk:\t1\n"
     doc = edits.load(source)
     with pytest.raises(ValueError, match="alias"):
         doc["s"].pop(0)
@@ -2679,11 +2677,11 @@ def test_a_refused_delete_from_a_flow_list_changes_nothing() -> None:
 
 def test_many_items_popped_from_a_flow_list() -> None:
     """A long run of removals is written in one pass, and nothing else changes."""
-    source = b"s: [" + b", ".join(b"%d" % i for i in range(20_000)) + b"]\nk :  1\n"
+    source = b"s: [" + b", ".join(b"%d" % i for i in range(20_000)) + b"]\nk:\t1\n"
     doc = edits.load(source)
     for _ in range(19_999):
         doc["s"].pop(0)
-    assert doc.to_yaml() == b"s: [19999]\nk :  1\n"
+    assert doc.to_yaml() == b"s: [19999]\nk:\t1\n"
 
 
 # -- The checks themselves -----------------------------------------------------
@@ -2879,11 +2877,11 @@ def test_only_comment_above_set(source: bytes, output: bytes, is_local: bool) ->
 
 def test_comment_lines_above_an_item_and_on_its_dash() -> None:
     """Both are written in the order of the source: above the dash, then on it."""
-    doc = edits.load(b"-\n  x :  1\n")
+    doc = edits.load(b"-\n  x:\t1\n")
     item = doc.node[0]
     item.comment_before = "above"
     item.comment = "on"
-    assert doc.to_yaml() == b"# above\n- # on\n  x :  1\n"
+    assert doc.to_yaml() == b"# above\n- # on\n  x:\t1\n"
 
 
 @pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"\r"])
@@ -3016,9 +3014,9 @@ def test_a_new_flow_item_that_opens_with_a_document_marker() -> None:
 
 def test_a_flow_item_removed_next_to_text_that_only_starts_like_a_marker() -> None:
     """`---x` is no document marker, so a removal next to it stays in place."""
-    doc = edits.load(b"k :  1\ns: [---x, a, ...y]\n")
+    doc = edits.load(b"k:\t1\ns: [---x, a, ...y]\n")
     doc["s"].pop(1)
-    assert doc.to_yaml() == b"k :  1\ns: [---x, ...y]\n"
+    assert doc.to_yaml() == b"k:\t1\ns: [---x, ...y]\n"
     assert yamlrocks.loads(doc.to_yaml()) == {"k": 1, "s": ["---x", "...y"]}
 
 
@@ -3050,10 +3048,10 @@ def test_a_flow_list_with_an_indicator_at_the_edge_of_an_item(
 
 def test_a_flow_list_of_pairs_is_edited_in_place() -> None:
     """A `key: value` item is no reason to rebuild: the source stays around the edit."""
-    doc = edits.load(b"k :  1\ns: [a: 1, {b: 2}]\n")
+    doc = edits.load(b"k:\t1\ns: [a: 1, {b: 2}]\n")
     doc["s"].append(9)
     doc["s"].pop(1)
-    assert doc.to_yaml() == b"k :  1\ns: [a: 1, 9]\n"
+    assert doc.to_yaml() == b"k:\t1\ns: [a: 1, 9]\n"
 
 
 @pytest.mark.parametrize(
@@ -3087,18 +3085,18 @@ def test_a_flow_list_of_pairs_is_edited_in_place() -> None:
             id="crlf-item",
         ),
         pytest.param(
-            b"k :  1\nm:\n  a: 1",
+            b"k:\t1\nm:\n  a: 1",
             lambda doc: (
                 doc["m"].insert("n", 9, after="a"),
                 doc["m"].insert("o", 8, after="n"),
             ),
-            b"k :  1\nm:\n  a: 1\n  n: 9\n  o: 8",
+            b"k:\t1\nm:\n  a: 1\n  n: 9\n  o: 8",
             id="keys-in-a-row",
         ),
         pytest.param(
-            b"k :  1\ns:\n  - a",
+            b"k:\t1\ns:\n  - a",
             lambda doc: (doc["s"].append(1), doc["s"].append(2)),
-            b"k :  1\ns:\n  - a\n  - 1\n  - 2",
+            b"k:\t1\ns:\n  - a\n  - 1\n  - 2",
             id="items-in-a-row",
         ),
     ],
@@ -3116,11 +3114,11 @@ def test_a_file_without_a_last_line_break_keeps_going_without_one(
 def test_a_kept_text_copied_into_the_place_of_the_last_entry(kind: str) -> None:
     """A copied `|+` text in the place of the last entry, ahead of blanks, reloads."""
     if kind == "mapping":
-        doc = edits.load(b"k :  1\nm:\n  b: &x |+\n    kept\n\n  ")
+        doc = edits.load(b"k:\t1\nm:\n  b: &x |+\n    kept\n\n  ")
         doc["m"].insert("n", 0, after="b")
         new_value = doc.node["m"]["n"]
     else:
-        doc = edits.load(b"k :  1\ns:\n  - &x |+\n    kept\n\n  ")
+        doc = edits.load(b"k:\t1\ns:\n  - &x |+\n    kept\n\n  ")
         doc["s"].append(0)
         new_value = doc.node["s"][1]
     new_value.make_alias("x")
@@ -3143,33 +3141,33 @@ BYTE_ORDER_MARK = b"\xef\xbb\xbf"
     ("source", "edit", "expected"),
     [
         pytest.param(
-            b"a: 1\nk :  1\n",
+            b"a: 1\nk:\t1\n",
             lambda doc: doc.insert("n", 9, before="a"),
-            b"n: 9\na: 1\nk :  1\n",
+            b"n: 9\na: 1\nk:\t1\n",
             id="new-first-key",
         ),
         pytest.param(
-            b"- a\n- k :  1\n",
+            b"- a\n- k:\t1\n",
             lambda doc: doc.insert(0, "x"),
-            b"- x\n- a\n- k :  1\n",
+            b"- x\n- a\n- k:\t1\n",
             id="new-first-item",
         ),
         pytest.param(
-            b"# c\n\na: 1\nk :  1\n",
+            b"# c\n\na: 1\nk:\t1\n",
             lambda doc: doc.insert("n", 9, before="a"),
-            b"# c\n\nn: 9\na: 1\nk :  1\n",
+            b"# c\n\nn: 9\na: 1\nk:\t1\n",
             id="behind-comment-lines",
         ),
         pytest.param(
-            b"a: 1\nk :  1\n",
+            b"a: 1\nk:\t1\n",
             lambda doc: (doc.insert("n", 9, before="a"), doc.__delitem__("a")),
-            b"n: 9\nk :  1\n",
+            b"n: 9\nk:\t1\n",
             id="new-first-key-and-the-old-one-deleted",
         ),
         pytest.param(
-            b"a: 1\nk :  1\n",
+            b"a: 1\nk:\t1\n",
             lambda doc: doc.__delitem__("a"),
-            b"k :  1\n",
+            b"k:\t1\n",
             id="first-key-deleted",
         ),
     ],
@@ -3188,16 +3186,16 @@ def test_a_byte_order_mark_stays_first_through_an_edit_up_front(
 @pytest.mark.parametrize(
     ("source", "path"),
     [
-        pytest.param(b"s:\n  - &x-y a: 1\n    k :  1\n", ("s", 0), id="anchor"),
-        pytest.param(b"s:\n  - !t-u a: 1\n    k :  1\n", ("s", 0), id="tag"),
+        pytest.param(b"s:\n  - &x-y a: 1\n    k:\t1\n", ("s", 0), id="anchor"),
+        pytest.param(b"s:\n  - !t-u a: 1\n    k:\t1\n", ("s", 0), id="tag"),
         pytest.param(
-            b"s:\n  - - &a-b a: 1\n      k :  1\n", ("s", 0, 0), id="nested-dash"
+            b"s:\n  - - &a-b a: 1\n      k:\t1\n", ("s", 0, 0), id="nested-dash"
         ),
         pytest.param(
-            b"s:\n  - !t-u &x a: 1\n    k :  1\n", ("s", 0), id="tag-and-anchor"
+            b"s:\n  - !t-u &x a: 1\n    k:\t1\n", ("s", 0), id="tag-and-anchor"
         ),
-        pytest.param(b"s:\n  - 'x - y': 1\n    k :  1\n", ("s", 0), id="quoted-key"),
-        pytest.param(b"s:\n  - x - y: 1\n    k :  1\n", ("s", 0), id="plain-key"),
+        pytest.param(b"s:\n  - 'x - y': 1\n    k:\t1\n", ("s", 0), id="quoted-key"),
+        pytest.param(b"s:\n  - x - y: 1\n    k:\t1\n", ("s", 0), id="plain-key"),
     ],
 )
 def test_a_new_first_key_on_a_dash_line_with_a_dash_further_in(
@@ -3208,7 +3206,7 @@ def test_a_new_first_key_on_a_dash_line_with_a_dash_further_in(
     mapping = _sequence_at(doc, path)
     mapping.insert("n", 9, before=next(iter(mapping)))
     output = doc.to_yaml()
-    assert b"k :  1" in output
+    assert b"k:\t1" in output
     assert b"- n: 9\n" in output
     assert yamlrocks.loads(output) == doc.to_dict()
 
@@ -3223,7 +3221,7 @@ def _kept_text_copied_into(node: Any) -> None:
     ("source", "edit"),
     [
         pytest.param(
-            b"m:\n  a: x\nb: y\n\nk :  1\n",
+            b"m:\n  a: x\nb: y\n\nk:\t1\n",
             lambda doc: (
                 doc["m"].__setitem__("n", 0),
                 _kept_text_copied_into(doc.node["m"]["n"]),
@@ -3232,7 +3230,7 @@ def _kept_text_copied_into(node: Any) -> None:
             id="added-pair",
         ),
         pytest.param(
-            b"m:\n  a: x\nb: y\n\nk :  1\n",
+            b"m:\n  a: x\nb: y\n\nk:\t1\n",
             lambda doc: (
                 doc["m"].insert("n", {"z": 0}, after="a"),
                 _kept_text_copied_into(doc.node["m"]["n"]["z"]),
@@ -3241,7 +3239,7 @@ def _kept_text_copied_into(node: Any) -> None:
             id="inserted-pair-nested",
         ),
         pytest.param(
-            b"s:\n  - x\nb: y\n\nk :  1\n",
+            b"s:\n  - x\nb: y\n\nk:\t1\n",
             lambda doc: (
                 doc["s"].append(0),
                 _kept_text_copied_into(doc.node["s"][1]),
@@ -3250,7 +3248,7 @@ def _kept_text_copied_into(node: Any) -> None:
             id="added-item",
         ),
         pytest.param(
-            b"s:\n  - - x\n  - y\n\n  - k :  1\n",
+            b"s:\n  - - x\n  - y\n\n  - k:\t1\n",
             lambda doc: (
                 doc["s"][0].append(0),
                 _kept_text_copied_into(doc.node["s"][0][1]),
@@ -3297,10 +3295,10 @@ def test_a_new_only_entry_behind_a_byte_order_mark(
 
 # -- Tags and styles set on a node ------------------------------------------------
 #
-# Every source ends in `k :  1`, which a rebuild from the tree writes as `k:  1`:
+# Every source ends in `k:\t1`, which a rebuild from the tree writes as `k: 1`:
 # the line still being there shows the edit went into the source.
 
-KEPT = b"k :  1\n"
+KEPT = b"k:\t1\n"
 
 
 def _set_on_node(path: tuple[Any, ...], name: str, value: Any) -> Callable[[Any], None]:
@@ -3423,9 +3421,9 @@ def test_a_tag_set_on_a_node(
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
-        pytest.param(b"a: 5\r\nk :  1\r\n", b"a: !!str 5\r\nk :  1\r\n", id="crlf"),
-        pytest.param(b"a: 5\rk :  1\r", b"a: !!str 5\rk :  1\r", id="cr"),
-        pytest.param(b"a: 5\nk :  1", b"a: !!str 5\nk :  1", id="no-final-line-break"),
+        pytest.param(b"a: 5\r\nk:\t1\r\n", b"a: !!str 5\r\nk:\t1\r\n", id="crlf"),
+        pytest.param(b"a: 5\rk:\t1\r", b"a: !!str 5\rk:\t1\r", id="cr"),
+        pytest.param(b"a: 5\nk:\t1", b"a: !!str 5\nk:\t1", id="no-final-line-break"),
     ],
 )
 def test_a_tag_set_keeps_the_line_breaks(source: bytes, expected: bytes) -> None:
@@ -3968,7 +3966,7 @@ def test_a_literal_block_holds_any_printable_text(text: str, expected: bytes) ->
             id="flow-append",
         ),
         pytest.param(
-            b"a: 1\n", _assign((TEXT,), 1), b'a: 1\nk :  1\n"x\\ny\\n": 1\n', id="key"
+            b"a: 1\n", _assign((TEXT,), 1), b'a: 1\nk:\t1\n"x\\ny\\n": 1\n', id="key"
         ),
         pytest.param(
             b"a: 1\n",
@@ -4459,52 +4457,52 @@ def test_a_value_below_a_comment_line_keeps_the_comment_behind_it(
     ("source", "path", "text", "expected"),
     [
         pytest.param(
-            b"a :   1\nkey: 1",
+            b"a:\t1\nkey: 1",
             ("key",),
             TEXT,
-            b"a :   1\nkey: |\n  x\n  y\n",
+            b"a:\t1\nkey: |\n  x\n  y\n",
             id="value",
         ),
         pytest.param(
-            b"a :   1\nkey: [1]   # t",
+            b"a:\t1\nkey: [1]   # t",
             ("key",),
             TEXT,
-            b"a :   1\nkey: |   # t\n  x\n  y\n",
+            b"a:\t1\nkey: |   # t\n  x\n  y\n",
             id="with-a-comment",
         ),
         pytest.param(
-            b"a :   1\r\nkey: [1]   # t",
+            b"a:\t1\r\nkey: [1]   # t",
             ("key",),
             TEXT,
-            b"a :   1\r\nkey: |   # t\r\n  x\r\n  y\r\n",
+            b"a:\t1\r\nkey: |   # t\r\n  x\r\n  y\r\n",
             id="crlf",
         ),
         pytest.param(
-            b"s:\n- a :   1\n- 1   # t",
+            b"s:\n- a:\t1\n- 1   # t",
             ("s", 1),
             TEXT,
-            b"s:\n- a :   1\n- |   # t\n  x\n  y\n",
+            b"s:\n- a:\t1\n- |   # t\n  x\n  y\n",
             id="item",
         ),
         pytest.param(
-            b"a :   1\n? key\n: 1   # t",
+            b"a:\t1\n? key\n: 1   # t",
             ("key",),
             TEXT,
-            b"a :   1\n? key\n: |   # t\n  x\n  y\n",
+            b"a:\t1\n? key\n: |   # t\n  x\n  y\n",
             id="explicit-key",
         ),
         pytest.param(
-            b"a :   1\nkey: |\n  old",
+            b"a:\t1\nkey: |\n  old",
             ("key",),
             "one\n",
-            b"a :   1\nkey: |\n  one\n",
+            b"a:\t1\nkey: |\n  one\n",
             id="over-a-block",
         ),
         pytest.param(
-            b"a :   1\nkey: 1",
+            b"a:\t1\nkey: 1",
             ("key",),
             "x\n\n",
-            b"a :   1\nkey: |+\n  x\n\n",
+            b"a:\t1\nkey: |+\n  x\n\n",
             id="keep",
         ),
     ],
@@ -4523,13 +4521,13 @@ def test_a_literal_block_replacing_the_last_value_of_a_file_without_a_line_break
     ("source", "expected"),
     [
         pytest.param(
-            b"a :   1\n? |\n  bk\n: [1]   # t\nz: 1\n",
-            b"a :   1\n? |\n  bk\n: |   # t\n  x\n  y\nz: 1\n",
+            b"a:\t1\n? |\n  bk\n: [1]   # t\nz: 1\n",
+            b"a:\t1\n? |\n  bk\n: |   # t\n  x\n  y\nz: 1\n",
             id="comment",
         ),
         pytest.param(
-            b"a :   1\r\n? |\r\n  bk\r\n: [1]\r\nz: 1\r\n",
-            b"a :   1\r\n? |\r\n  bk\r\n: |\r\n  x\r\n  y\r\nz: 1\r\n",
+            b"a:\t1\r\n? |\r\n  bk\r\n: [1]\r\nz: 1\r\n",
+            b"a:\t1\r\n? |\r\n  bk\r\n: |\r\n  x\r\n  y\r\nz: 1\r\n",
             id="crlf",
         ),
     ],

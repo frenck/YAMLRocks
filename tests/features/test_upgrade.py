@@ -260,7 +260,7 @@ def test_upgrade_leaves_an_untagged_quoted_scalar_alone():
             "d: !<tag:yaml.org,2002:str> 0o17\n",
             id="verbatim",
         ),
-        pytest.param("!!int 0o17 : a\n", "!!str 0o17: a\n", id="key"),
+        pytest.param("!!int 0o17 : a\n", "!!str 0o17 : a\n", id="key"),
     ],
 )
 def test_upgrade_keeps_a_tagged_string_a_string(src, expected):

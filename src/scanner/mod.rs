@@ -1003,12 +1003,14 @@ impl<'input> Scanner<'input> {
         Ok(())
     }
 
-    /// Check if ':' (value indicator) follows the current position, skipping spaces.
-    /// Used after scanning a scalar to detect mapping keys.
-    /// Only skips spaces on the same line; does not cross line boundaries.
+    /// Check if ':' (value indicator) follows the current position, skipping
+    /// spaces and tabs (`"key"\t: value`). Used after scanning a scalar to
+    /// detect mapping keys. Does not cross line boundaries.
     fn check_value_after_scalar(&mut self) -> bool {
         let saved = self.reader.save();
-        self.reader.skip_spaces();
+        while !self.reader.is_eof() && matches!(self.reader.peek(), ' ' | '\t') {
+            self.reader.advance();
+        }
         if !self.reader.is_eof() && self.reader.peek() == ':' {
             let next = self.reader.peek_next();
             if next.is_none_or(is_whitespace_or_break)

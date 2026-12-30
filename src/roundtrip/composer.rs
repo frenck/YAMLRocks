@@ -1769,6 +1769,29 @@ fn pad_after_colon(input: &str, key_end: usize, value_start: usize) -> Option<u1
     u16::try_from(between.len() - colon - 1).ok()
 }
 
+/// Record the spaces and tabs a key of a block mapping has between it and its
+/// `:` (`key : value`), which the emitter writes back there.
+///
+/// Not for a key with a `?`, whose `:` is on a line of its own, nor for one
+/// without text: what is in front of its `:` is its indentation. Nor for the
+/// one space an alias needs there (`*name : value`): the emitter writes that
+/// one itself, and a copy that takes the place of the alias has no use for it.
+fn record_blanks_before_colon(key: &mut YamlNode, input: &str, state: &mut WalkState) {
+    if key.explicit_key || key.end_offset <= key.span.offset {
+        return;
+    }
+
+    let behind_key = input.get(key.end_offset..).unwrap_or_default();
+    let blanks_end = behind_key
+        .find(|character| character != ' ' && character != '\t')
+        .unwrap_or(behind_key.len());
+    let (blanks, rest) = behind_key.split_at(blanks_end);
+    let needed_by_alias = blanks == " " && matches!(key.kind, YamlNodeKind::Alias(_));
+    if !blanks.is_empty() && !needed_by_alias && rest.starts_with(':') {
+        key.set_blanks_before_indicator(state.copy_blanks(blanks));
+    }
+}
+
 /// The blank source lines strictly between `prev` and `block_start`.
 fn blanks_between(
     prev: u32,
@@ -2370,10 +2393,13 @@ fn visit_for_comments_inner(
 
                 let (key, val) = &mut pairs[index];
                 visit_for_comments(key, context, state, false, Intro::None);
+                if style == NodeStyle::Block {
+                    record_blanks_before_colon(key, context.input, state);
+                }
                 // Padding between the key's `:` and an inline value sharing its
                 // line (`example:      true`). Measured from the colon itself,
                 // not from the key's end: `key : value` has a space in front of
-                // its colon, which the emitter does not write, and counting it
+                // its colon, which is recorded with the key, and counting it
                 // after the colon would move it there. Restricted to a scalar key
                 // whose value carries no anchor or tag (those are emitted between
                 // the colon and the value, overcounting the gap).

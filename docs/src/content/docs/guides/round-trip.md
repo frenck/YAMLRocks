@@ -871,7 +871,9 @@ and goes stale once `pop` takes the item.
 
 A view or cursor among the new items is [copied](#copying-and-moving-a-part) with
 its comments and quotes, and so are the items of a sequence view or cursor given
-to `extend`.
+to `extend`. To copy many items that hold aliases within one document, give them
+to one `extend`: every separate `append` looks through the document again to see
+what its aliases stand for.
 
 ## Deleting keys
 

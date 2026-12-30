@@ -467,6 +467,26 @@ def test_a_document_stays_within_the_files_a_load_reads(config):
     assert_saves(doc, config)
 
 
+def test_a_directive_that_is_kept_counts_with_the_copies(config):
+    """An include the new value restates stays, so it leaves room for one copy less."""
+    before = b"a:\n  x: !include pw.yaml\nb: !include one.yaml\n"
+    (config / "main.yaml").write_bytes(before)
+    (config / "pw.yaml").write_bytes(b"!secret pw\n")
+    (config / "secrets.yaml").write_bytes(b"pw: value\n")
+    (config / "one.yaml").write_bytes(b"1\n")
+    doc = load(config)
+    include = doc.node["b"]
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeError, match="more files than a load allows"
+    ):
+        doc["a"] = {"x": "value", "copies": [include] * 9_999}
+    assert doc.to_yaml() == before
+
+    doc["a"] = {"x": "value", "copies": [include] * 9_998}
+    assert b"x: !include pw.yaml" in doc.to_yaml()
+    assert_saves(doc, config)
+
+
 KEEP_MISSING = (
     yamlrocks.OPT_SECRET_NOT_FOUND_WARN | yamlrocks.OPT_ENV_VAR_NOT_FOUND_WARN
 )

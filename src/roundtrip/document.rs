@@ -10,6 +10,7 @@
 //! re-navigates from the root, so views never hold stale references.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -48,6 +49,7 @@ use super::read::{
     key_is_collection, node_to_python_cached, node_to_python_entry_key, node_to_python_key,
     node_to_python_with, Entry, NodeReader, ObjectCache, Plain,
 };
+use super::read_files::{LoadCost, ReadFiles};
 use super::restyle;
 use super::splice::replace_in_source;
 use super::value::{
@@ -471,7 +473,7 @@ impl YAMLRocksDocument {
         let own = own_style(value, &target);
 
         let mut this = write_unchanged(slf, revision)?;
-        if keep_restated(py, &this, &path, None, &target, &mut new_root) {
+        if keep_restated(py, &this, &path, None, &target, &mut new_root)? {
             return Ok(());
         }
         refuse_too_deep_at(&this, &path, &new_root)?;
@@ -2341,7 +2343,7 @@ impl YAMLRocksNode {
         let own = own.filter(|_| !is_key);
 
         let mut guard = write_unchanged(root, revision)?;
-        if keep_restated(py, &guard, &self.path, None, &target, &mut new_val) {
+        if keep_restated(py, &guard, &self.path, None, &target, &mut new_val)? {
             return Ok(());
         }
         if target.landing.is_some() {
@@ -5380,7 +5382,7 @@ fn set_child(
                 MappingSlot::Replace(position) => *position,
                 MappingSlot::Add(_) => usize::MAX,
             };
-            if keep_restated(py, doc, path, Some(position), &target, &mut new_val) {
+            if keep_restated(py, doc, path, Some(position), &target, &mut new_val)? {
                 return Ok(());
             }
 
@@ -5439,7 +5441,7 @@ fn set_child(
 
             let mut guard = write_unchanged(root, revision)?;
             let doc = &mut *guard;
-            if keep_restated(py, doc, path, Some(index), &target, &mut new_val) {
+            if keep_restated(py, doc, path, Some(index), &target, &mut new_val)? {
                 return Ok(());
             }
 
@@ -5481,6 +5483,9 @@ fn set_child(
 /// `0x1F`, for an assignment that does not change it (`doc["pw"] =
 /// doc["pw"]`). In a collection, they are looked for under the same keys and
 /// indexes, and moved into `new_val`.
+///
+/// Raises when `new_val` copies includes, and they are too many for a load with
+/// the directives that were kept.
 fn keep_restated(
     py: Python<'_>,
     doc: &YAMLRocksDocument,
@@ -5488,14 +5493,14 @@ fn keep_restated(
     entry: Option<usize>,
     target: &ValueTarget,
     new_val: &mut YamlNode,
-) -> bool {
+) -> PyResult<bool> {
     // A copy of a parsed node says itself how it is written.
     let is_copy = |landing: &Rc<Landing>| landing.is_copy(new_val);
     if target.landing.as_ref().is_some_and(is_copy) {
-        return false;
+        return Ok(false);
     }
     let Some(split) = split_document(&doc.nodes, path) else {
-        return false;
+        return Ok(false);
     };
     let node = match (split.node(), entry) {
         (Some(container), Some(position)) => match &container.kind {
@@ -5506,7 +5511,7 @@ fn keep_restated(
         (node, _) => node,
     };
     let Some(node) = node else {
-        return false;
+        return Ok(false);
     };
 
     let style_context = restyle::StyleContext {
@@ -5515,12 +5520,12 @@ fn keep_restated(
         in_flow: target.in_flow,
     };
     if restyle::restates(node, node.resolved_tag(), new_val, style_context) {
-        return true;
+        return Ok(true);
     }
     // Most values replace no directive, and a scalar has nothing inside it.
     let has_directive = holds_directive(node);
     if !has_directive && !(is_collection(node) && is_collection(new_val)) {
-        return false;
+        return Ok(false);
     }
 
     let keeper = RestatedKeeper {
@@ -5529,6 +5534,7 @@ fn keep_restated(
         reading: doc.reading_at(path),
         style_context,
         landing: target.landing.as_deref(),
+        kept: Cell::default(),
         anchors: split.anchors(),
         repeated_anchors: match has_directive {
             true => repeated_anchors(node),
@@ -5536,10 +5542,13 @@ fn keep_restated(
         },
     };
     if keeper.is_restated(node, new_val) {
-        return true;
+        return Ok(true);
     }
     keeper.keep_inside(node, new_val);
-    false
+    if let Some(landing) = &target.landing {
+        landing.refuse_too_many_files(py, keeper.kept.get())?;
+    }
+    Ok(false)
 }
 
 /// Whether `node` is what a `!secret` or an `!env_var` resolved to.
@@ -5603,6 +5612,9 @@ struct RestatedKeeper<'py, 'a> {
     /// Which nodes of the assigned value are copies of parsed nodes, which say
     /// themselves how they are written.
     landing: Option<&'a Landing>,
+    /// What a load reads for the directives that were kept: one can be an
+    /// include of a file that is a `!secret`.
+    kept: Cell<LoadCost>,
     anchors: AnchorMap<'a>,
     /// The anchor names the replaced node defines more than once, where it
     /// holds a directive. An alias further down means the last of them, and
@@ -5751,6 +5763,11 @@ impl<'a> RestatedKeeper<'_, 'a> {
         }
         let restated = self.is_restated(old, new) && !self.repeats_an_anchor(old);
         if restated {
+            let mut read = ReadFiles::default();
+            read.add_node(old, &self.doc.file_map, 0);
+            read.cost += self.kept.get();
+            self.kept.set(read.cost);
+
             *new = old.clone();
         } else {
             restyle::keep_text(old, self.doc.source_of(old), new, self.style_context);

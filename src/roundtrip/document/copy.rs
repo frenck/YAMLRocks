@@ -236,6 +236,24 @@ impl Landing {
         doc.directive_edited |= in_root && self.is_directive.get();
     }
 
+    /// Refuse the value when a load of the document would read or list more
+    /// than it may, with what `kept` took over from the value it replaces.
+    /// [`stays_loadable`](Copier::stays_loadable) left that whole value out.
+    pub(super) fn refuse_too_many_files(&self, py: Python<'_>, kept: LoadCost) -> PyResult<()> {
+        let Some(mut cost) = self.load_cost.get() else {
+            // No include was copied, so there are no more than there were.
+            return Ok(());
+        };
+        cost += kept;
+        if cost.is_allowed() {
+            return Ok(());
+        }
+        Err(copy_error(
+            py,
+            format!("cannot copy an include here: {TOO_MANY_FILES}"),
+        ))
+    }
+
     /// What `doc`, the document the value goes in, holds at the slot.
     fn site(&self, doc: &YAMLRocksDocument) -> PyResult<&Site> {
         if let Some(site) = self.site.get() {
@@ -1073,17 +1091,13 @@ impl Copier<'_, '_, '_> {
             .get(written_in as usize)
             .filter(|_| !in_memory)
             .map_or_else(String::new, |path| format!(" of '{}'", shown_path(path)));
-        let error = IncludeError {
-            kind: IncludeErrorKind::Invalid,
-            message: format!(
+        copy_error(
+            self.py,
+            format!(
                 "cannot copy this node here: it holds the '{tag} {}'{file}, and {reason}",
                 shown(target)
             ),
-            path: None,
-            include_stack: Vec::new(),
-            span: None,
-        };
-        crate::ffi::errors::include_error(self.py, &error)
+        )
     }
 
     /// A copy of `node`, the value of the directive `source` written in the
@@ -1106,7 +1120,7 @@ impl Copier<'_, '_, '_> {
             return refuse("the %TAG directives of this document leave no way to write that tag");
         };
         if !self.stays_loadable(node) {
-            return refuse("this document would read or list more files than a load allows");
+            return refuse(TOO_MANY_FILES);
         }
         self.spend_on_all(node)?;
 
@@ -1415,6 +1429,21 @@ fn write_in_flow(copy: &mut YamlNode) {
             comment.in_brackets = true;
         }
     }
+}
+
+/// Why an include is refused in a document that holds too many.
+const TOO_MANY_FILES: &str = "this document would read or list more files than a load allows";
+
+/// The error for a directive that cannot be copied, with `message`.
+fn copy_error(py: Python<'_>, message: String) -> PyErr {
+    let error = IncludeError {
+        kind: IncludeErrorKind::Invalid,
+        message,
+        path: None,
+        include_stack: Vec::new(),
+        span: None,
+    };
+    crate::ffi::errors::include_error(py, &error)
 }
 
 /// Why a directive is refused in a document that could read it differently.

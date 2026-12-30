@@ -2,7 +2,8 @@
 
 A number, bool, null or date can be spelled in more ways than one (``0x1F`` and
 ``31``). Assigning the value a scalar already has changes nothing, so the text
-in the file stays. Any other value gets the spelling a new value gets.
+in the file stays. Any other value gets the spelling a new value gets, except
+that a string over a quoted one keeps the quotes, where they can hold it.
 
 See ``test_directive_assignment`` for the same rule on a ``!secret``, and
 ``test_block_scalars`` for a string assigned over a block scalar.
@@ -277,6 +278,205 @@ def test_a_style_the_caller_chose_wins(whole: bool) -> None:
     assert doc.to_yaml() == b"m:\n  a: 31\n"
 
 
+# -- A string over a quoted one -------------------------------------------------
+
+
+@pytest.mark.parametrize("option", READINGS.values(), ids=list(READINGS))
+@pytest.mark.parametrize(
+    ("old", "value", "new"),
+    [
+        ('"x"', "z", '"z"'),
+        ("'y'", "z", "'z'"),
+        ('"x"', "", '""'),
+        ("'y'", "", "''"),
+        ('"x"', "true", '"true"'),
+        ("'y'", "12", "'12'"),
+        ('"x"', "it's", '"it\'s"'),
+        ("'y'", "it's", "'it''s'"),
+        ("'y'", 'say "hi"', "'say \"hi\"'"),
+        ('"x"', "2001-01-02", '"2001-01-02"'),
+        ("'y'", "<<", "'<<'"),
+        pytest.param('"x"', "\x07", '"\\x07"', id="control-in-double"),
+        pytest.param("'y'", "\x07", '"\\x07"', id="control-in-single"),
+        pytest.param("'y'", "\u2028", '"\\L"', id="separator-in-single"),
+    ],
+)
+@pytest.mark.parametrize("whole", [False, True], ids=["entry", "whole"])
+def test_a_string_over_a_quoted_one_keeps_the_quotes(
+    old: str, value: str, new: str, option: int, whole: bool
+) -> None:
+    """The quote character stays, unless it cannot hold the new text."""
+    source = f"m:\n  a: {old}\n  l:\n  - {old}\n"
+    doc = load(source, option)
+    if whole:
+        doc["m"] = {"a": value, "l": [value]}
+    else:
+        doc["m"]["a"] = value
+        doc.node["m"]["l"][0].value = value
+
+    assert reemit.emit_both_ways(doc) == source.replace(old, new).encode()
+
+
+def test_quotes_stay_inside_a_flow_collection() -> None:
+    """In a flow collection a quoted item is replaced by one in the same quotes."""
+    doc = load("a: ['x', \"y\", {k: 'v'}, w]\n")
+    doc["a"][0] = "1"
+    doc["a"][1] = "2"
+    doc["a"][2]["k"] = "a, b"
+    doc["a"][3] = "a, b"
+    assert doc.to_yaml() == b"a: ['1', \"2\", {k: 'a, b'}, \"a, b\"]\n"
+
+
+def test_quotes_stay_in_a_document_of_a_stream() -> None:
+    """A document that is one quoted string keeps its quotes."""
+    doc = load("'x'\n---\n\"y\"\n")
+    doc[0] = doc[1] = "z"
+    assert doc.to_yaml() == b"'z'\n---\n\"z\"\n"
+
+
+def test_the_quotes_there_win_over_the_quote_preference() -> None:
+    """`OPT_SINGLE_QUOTES` is for strings that have no quotes to keep."""
+    doc = load('a: "x"\nb: x\n', yamlrocks.OPT_SINGLE_QUOTES)
+    doc["a"] = doc["b"] = "1"
+    assert doc.to_yaml() == b"a: \"1\"\nb: '1'\n"
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('"Welcome"', "|\n  Hi\n  there"),
+        ("'Welcome'", "|\n  Hi\n  there"),
+        ('"one\\ntwo"', '"Hi\\nthere\\n"'),
+        ("'one\n\n  two'", "|\n  Hi\n  there"),
+    ],
+)
+@pytest.mark.parametrize("whole", [False, True], ids=["entry", "whole"])
+def test_a_text_over_more_lines_is_a_block_unless_its_break_was_escaped(
+    old: str, new: str, whole: bool
+) -> None:
+    """Double quotes that held a line break before hold the new one as well."""
+    doc = load(f"motd: {old}\nz: 1\n")
+    if whole:
+        doc.node.value = {"motd": "Hi\nthere\n", "z": 1}
+    else:
+        doc["motd"] = "Hi\nthere\n"
+    assert doc.to_yaml() == f"motd: {new}\nz: 1\n".encode()
+
+
+@pytest.mark.parametrize(
+    "text", ['"\\x41\\u00e9"', '"a\\\n   b"', "'a\n\n  b'", '!t "x"', "!!str '5'"]
+)
+def test_an_equal_string_keeps_its_escapes_and_lines(text: str) -> None:
+    """A quoted string assigned its own value is not written again at all."""
+    source = f"a: {text}  # note\nz: 1\n"
+    doc = load(source)
+    doc["a"] = doc["a"]
+    assert doc.to_yaml() == source.encode()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"\\x41\\u00e9"',
+        '"a\\\n     b"',
+        "'a\n\n    b'",
+        '"\u00e9\\t"',
+        "'it''s'",
+        '"a\tb"',
+    ],
+)
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_an_equal_string_in_an_assigned_collection_keeps_its_escapes_and_lines(
+    text: str, newline: str
+) -> None:
+    """Also where the mapping or list around it is written again."""
+    source = f"m:\n  a: {text}\n  l:\n  - {text}\n  n: 1\n".replace("\n", newline)
+    doc = load(source)
+    changed = {**doc["m"].to_dict(), "n": 2}
+    expected = source.replace("n: 1", "n: 2").encode()
+
+    doc["m"] = changed
+    assert doc.to_yaml() == expected
+
+    # The text is still there for the next assignment.
+    doc["m"] = changed
+    assert doc.to_yaml() == expected
+
+
+@pytest.mark.parametrize("text", ['"a\nb"', "'a\nb'"])
+def test_a_line_break_that_folds_into_one_space_stays(text: str) -> None:
+    """The text is as long as the value then, but it is not the same."""
+    doc = load(f"[{text}, 1]\n")
+    doc.node.value = yamlrocks.YAMLRocksSequence(["a b", 2], flow=True)
+    assert doc.to_yaml() == f"[{text}, 2]\n".encode()
+
+
+def test_an_equal_string_keeps_its_escapes_in_every_file(tmp_path: Any) -> None:
+    """The text comes from the file or the document of the stream it is in."""
+    (tmp_path / "part.yaml").write_text('m: ["\\x42", 1]\n')
+    main = tmp_path / "main.yaml"
+    main.write_text('m: ["\\x41", 1]\npart: !include part.yaml\n')
+    doc = yamlrocks.load(main, option=RT | yamlrocks.OPT_INCLUDES)
+    doc["m"] = ["A", 2]
+    doc["part"]["m"] = ["B", 2]
+    doc.save()
+    assert main.read_text() == 'm:\n- "\\x41"\n- 2\npart: !include part.yaml\n'
+    assert (tmp_path / "part.yaml").read_text() == 'm:\n- "\\x42"\n- 2\n'
+
+    _, second = yamlrocks.loads_all(b'a: 1\n---\nm: ["\\x41"]\n', option=RT)
+    second["m"] = ["A", 2]
+    assert b'\nm:\n- "\\x41"\n- 2\n' in second.to_yaml()
+
+
+def test_a_string_that_was_edited_has_no_escapes_to_keep() -> None:
+    """The text in the file is not that of a value or a style set since."""
+    doc = load('m:\n  a: "\\x41"\n  b: "\\x41"\n')
+    doc["m"]["a"] = "B"
+    doc.node["m"]["b"].style = "single"
+    doc["m"] = {"a": "B", "b": "A"}
+    assert doc.to_yaml() == b"m:\n  a: \"B\"\n  b: 'A'\n"
+
+    doc = load('m:\n  a: "\\x41"\n')
+    doc["m"] = {"a": "A"}
+    doc["m"]["a"] = "C"
+    assert doc.to_yaml() == b'm:\n  a: "C"\n'
+
+
+@pytest.mark.parametrize(
+    ("source", "value", "expected"),
+    [
+        ("a: x\n", "z", "a: z\n"),
+        ("a: x\n", "1", 'a: "1"\n'),
+        ('a: "1"\n', 1, "a: 1\n"),
+        ("a: 'x'\n", True, "a: true\n"),
+        ("a: 'x'\n", None, "a:\n"),
+        ("a: 'x'\n", yamlrocks.YAMLRocksScalar("z"), "a: 'z'\n"),
+        ("a: 'x'\n", yamlrocks.YAMLRocksScalar("z", style="plain"), "a: z\n"),
+        ("a: 'x'\n", yamlrocks.YAMLRocksScalar("x", style="double"), 'a: "x"\n'),
+    ],
+)
+def test_only_a_string_that_picks_no_style_takes_the_quotes(
+    source: str, value: Any, expected: str
+) -> None:
+    """A plain scalar has no quotes to give, and a number or a set style takes none."""
+    doc = load(source)
+    doc["a"] = value
+    assert doc.to_yaml() == expected.encode()
+
+    # Inside a mapping assigned as a whole it goes the same way.
+    doc = load(source)
+    doc.node.value = {"a": value}
+    assert doc.to_yaml() == expected.encode()
+
+
+def test_a_style_set_after_the_assignment_wins() -> None:
+    """`node.style` changes the quotes an assignment kept."""
+    doc = load("a: 'x'\n")
+    doc["a"] = "z"
+    doc.node["a"].style = "auto"
+    assert doc.to_yaml() == b"a: z\n"
+
+
 # -- Files that read another way ------------------------------------------------
 
 
@@ -341,8 +541,8 @@ PLACES: dict[str, tuple[Any, ...]] = {
 def test_every_assigned_value_reads_back(name: str, option: int) -> None:
     """Whatever it replaces and however it goes in, the value reads back as itself.
 
-    The text of the old value stays when it reads as the new one, and is a
-    number, bool, null or date.
+    The text of the old value stays when it reads as the new one, and is quoted
+    or no string. A string on one line keeps the quotes that can hold it.
     """
     generator = random.Random(name)
     reads_dates = bool(
@@ -379,5 +579,9 @@ def test_every_assigned_value_reads_back(name: str, option: int) -> None:
                 node = node[key]
             assert same(node.value, value), (case, written)
 
-        if text and not isinstance(value, str) and same(old, value):
+        quoted = text[:1] in ("'", '"')
+        if text and (quoted or not isinstance(value, str)) and same(old, value):
             assert text.encode() in written, (case, written)
+        if quoted and isinstance(value, str) and value.isprintable():
+            style = "single" if text[0] == "'" else "double"
+            assert node.style == style, (case, written)

@@ -280,6 +280,25 @@ pub(crate) fn reread_block_scalar(
     }
 }
 
+/// Read a quoted scalar from its source text alone, from its opening quote
+/// through its closing one, wherever its lines start. Returns `None` when that
+/// text is not one whole quoted scalar, and an error when there was no memory
+/// to read it.
+pub(crate) fn reread_quoted_scalar(source: &str) -> Result<Option<String>, OutOfMemory> {
+    let mut reader = Reader::new(source);
+    let value = match source.as_bytes().first() {
+        Some(b'"') => scalar::scan_double_quoted(&mut reader, i32::MIN),
+        Some(b'\'') => scalar::scan_single_quoted(&mut reader, i32::MIN),
+        _ => return Ok(None),
+    };
+
+    match value {
+        Ok(value) if reader.is_eof() => Ok(Some(fallible::into_owned(value)?)),
+        Err(error) if error.kind == ScanErrorKind::OutOfMemory => Err(OutOfMemory),
+        _ => Ok(None),
+    }
+}
+
 /// YAML scanner: converts a byte stream into a sequence of tokens.
 ///
 /// The scanner handles indentation tracking, block/flow context management,
@@ -2016,6 +2035,18 @@ fn unkeyed_property_error(span: Span) -> ScanError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reread_quoted_scalar_takes_one_whole_quoted_scalar() {
+        let reread = |source| reread_quoted_scalar(source).unwrap();
+        assert_eq!(reread(r#""\x41b""#).as_deref(), Some("Ab"));
+        assert_eq!(reread("'it''s\n\nb'").as_deref(), Some("it's\nb"));
+        assert_eq!(reread("\"a\nb\"").as_deref(), Some("a b"));
+
+        for not_one in ["", "a", "\"a", "'a' ", "\"a\": 'b'", r#""\q""#] {
+            assert_eq!(reread(not_one), None, "{not_one:?}");
+        }
+    }
 
     /// Scan `input` to the end, returning the first error.
     fn scan(input: &str) -> Result<(), ScanError> {

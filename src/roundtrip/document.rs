@@ -456,13 +456,13 @@ impl YAMLRocksDocument {
             return Ok(());
         }
         let node = this.nodes.get_mut(idx).ok_or_else(index_out_of_range)?;
-        if let (Some(own), YamlNodeKind::Scalar(_, old_style)) = (own, &node.kind) {
+        if let (Some(own), YamlNodeKind::Scalar(old_text, old_style)) = (own, &node.kind) {
             let context = restyle::StyleContext {
                 schemas: &own.schemas,
                 resolve_timestamps: own.resolve_timestamps,
                 in_flow: false,
             };
-            restyle::keep_block_style(*old_style, &mut new_root, context);
+            restyle::keep_style(old_text, *old_style, &mut new_root, context);
         }
         keep_document_header(node, &mut new_root);
         *node = new_root;
@@ -1198,6 +1198,26 @@ impl YAMLRocksDocument {
         self.source = Some(source);
         self.source_start = start;
         Ok(self)
+    }
+
+    /// The scalar `node` as its file has it, or `None` for one an edit wrote.
+    ///
+    /// An edit can leave a node with the place of a text that is no longer its
+    /// own, so check that this is the text of `node`.
+    fn source_of<'a>(&'a self, node: &'a YamlNode) -> Option<&'a str> {
+        if let Some(raw) = node.comments().raw {
+            return Some(raw);
+        }
+
+        let (start, end) = (node.span.offset, node.end_offset);
+        if start == end {
+            return None;
+        }
+        let (source, source_start) = match node.span.file_id {
+            ROOT_FILE_ID => (self.source.as_ref()?, self.source_start),
+            file_id => (self.file_sources.get(file_id as usize)?.as_ref()?, 0),
+        };
+        source.get(start.checked_sub(source_start)?..end.checked_sub(source_start)?)
     }
 
     /// Keep the empty documents of a stream that has no root, and whether it
@@ -5338,11 +5358,13 @@ fn set_child(
 /// converted.
 ///
 /// What is kept is a `!secret` or `!env_var` directive, and the spelling of a
-/// number, bool, null or date (see [`restyle::restates`]). Writing `new_val`
-/// as it is would put the value of a secret in the document in place of the
-/// directive, or `31` in place of `0x1F`, for an assignment that does not
-/// change it (`doc["pw"] = doc["pw"]`). In a collection, both are looked for
-/// under the same keys and indexes, and moved into `new_val`.
+/// number, bool, null, date or quoted string (see [`restyle::restates`]).
+/// Inside a collection, a changed string keeps its quotes too (see
+/// [`restyle::keep_text`]). Writing `new_val` as it is would put the value of
+/// a secret in the document in place of the directive, or `31` in place of
+/// `0x1F`, for an assignment that does not change it (`doc["pw"] =
+/// doc["pw"]`). In a collection, they are looked for under the same keys and
+/// indexes, and moved into `new_val`.
 fn keep_restated(
     py: Python<'_>,
     doc: &YAMLRocksDocument,
@@ -5382,6 +5404,7 @@ fn keep_restated(
 
     let keeper = RestatedKeeper {
         py,
+        doc,
         reading: doc.reading_at(path),
         style_context,
         anchors: split.anchors(),
@@ -5449,6 +5472,8 @@ fn is_nan_key(key: &KeyId) -> bool {
 /// again, see [`keep_restated`].
 struct RestatedKeeper<'py, 'a> {
     py: Python<'py>,
+    /// The document assigned into.
+    doc: &'a YAMLRocksDocument,
     /// How the document assigned into reads.
     reading: Reading,
     /// How a scalar of the assigned value reads where it is written.
@@ -5600,7 +5625,7 @@ impl<'a> RestatedKeeper<'_, 'a> {
         if restated {
             *new = old.clone();
         } else {
-            restyle::keep_text(old, new, self.style_context);
+            restyle::keep_text(old, self.doc.source_of(old), new, self.style_context);
             self.keep_inside(old, new);
         }
         restated
@@ -6762,16 +6787,17 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, own: O
     if new_val.tag().is_some() && matches!(new_val.kind, YamlNodeKind::Null) {
         new_val.synthetic = false;
     }
-    // A string in the place of a block scalar keeps its block style, under
-    // the tag it took over. A block scalar is never inside a flow collection.
-    if let (Some(own), YamlNodeKind::Scalar(_, old_style)) = (own, &target.kind) {
+    // A string in the place of a quoted or block scalar keeps its style, under
+    // the tag it took over. A block scalar is never inside a flow collection,
+    // and quotes are written the same there.
+    if let (Some(own), YamlNodeKind::Scalar(old_text, old_style)) = (own, &target.kind) {
         if target.source().is_none() {
             let context = restyle::StyleContext {
                 schemas: &own.schemas,
                 resolve_timestamps: own.resolve_timestamps,
                 in_flow: false,
             };
-            restyle::keep_block_style(*old_style, &mut new_val, context);
+            restyle::keep_style(old_text, *old_style, &mut new_val, context);
         }
     }
     // Only a scalar has a line of its own to keep the comment behind a block

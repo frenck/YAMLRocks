@@ -729,8 +729,8 @@ fn fresh_scalar(text: String, style: ScalarStyle) -> YamlNode {
 }
 
 /// How a value that picks its own style reads where it is written, which the
-/// block style of the scalar it replaces is kept by (see
-/// [`restyle::keep_block_style`]).
+/// quotes or the block style of the scalar it replaces are kept by (see
+/// [`restyle::keep_style`]).
 #[derive(Clone, Copy)]
 pub(crate) struct OwnStyle {
     /// The schemas it is read under, as [`ScalarTarget::reading_schemas`].

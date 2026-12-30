@@ -621,3 +621,65 @@ def test_a_chain_in_a_dropped_file_stays_within_the_limit(config, length, fits):
         assert_refused(
             doc, lambda: end.__setitem__("more", doc.node["inc"]), "chain of includes"
         )
+
+
+def test_a_directory_below_that_is_outside_the_base_is_refused(tmp_path):
+    """An empty directory is no file, but a load refuses a link to one outside its base."""
+    many = tmp_path / "sub" / "many"
+    many.mkdir(parents=True)
+    (tmp_path / "outside").mkdir()
+    try:
+        (many / "link").symlink_to(tmp_path / "outside", target_is_directory=True)
+    except OSError:
+        pytest.skip("this system does not allow symlinks")
+    text = b"inc: !include_dir_list many\n"
+    (tmp_path / "sub" / "one.yaml").write_bytes(text)
+    (tmp_path / "sub" / "two.yaml").write_bytes(b"z: 1\n")
+
+    options = OPTIONS | yamlrocks.OPT_INCLUDE_DIR_RECURSIVE
+    origin = yamlrocks.loads(
+        b"sub: !include sub/one.yaml\n", option=options, include_dir=tmp_path
+    )
+    doc = load(tmp_path / "sub", "two.yaml", options=options)
+    assert_refused(
+        doc,
+        lambda: doc.__setitem__("n", origin["sub"].node["inc"]),
+        "outside the include base",
+    )
+
+
+def test_the_entries_a_directory_include_lists_are_counted(config):
+    """A load looks at every entry of a directory, also at those that are not YAML."""
+    (config / "many").mkdir()
+    for number in range(1_000):
+        (config / "many" / f"{number}.txt").touch()
+    (config / "main.yaml").write_bytes(b"inc: !include_dir_list many\n")
+
+    doc = load(config)
+    include = doc.node["inc"]
+    assert_refused(
+        doc,
+        lambda: doc.__setitem__("more", [include] * 1_000),
+        "more files than a load allows",
+    )
+    doc["more"] = [include] * 999
+
+
+@pytest.mark.parametrize("form", ["!include_dir_merge_named", "!include_dir_named"])
+def test_chains_from_two_files_of_a_directory_are_not_added_up(config, form):
+    """Each file of a directory starts a chain of its own, so a copy of both fits."""
+    (config / "many").mkdir()
+    (config / "many" / "a.yaml").write_bytes(b"!include ../one1.yaml\n")
+    (config / "many" / "b.yaml").write_bytes(b"right: !include ../two1.yaml\n")
+    for name in ("one", "two"):
+        for number in range(1, 30):
+            text = f"!include {name}{number + 1}.yaml\n"
+            (config / f"{name}{number}.yaml").write_bytes(text.encode())
+        (config / f"{name}30.yaml").write_bytes(b"left: 1\n")
+    (config / "main.yaml").write_bytes(f"inc: {form} many\n".encode())
+    (config / "other.yaml").write_bytes(b"z: 1\n")
+
+    doc = load(config, "other.yaml")
+    doc["n"] = load(config).node["inc"]
+    doc.save()
+    assert load(config, "other.yaml").to_dict() == doc.to_dict()

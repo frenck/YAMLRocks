@@ -798,3 +798,43 @@ def test_a_copy_nested_too_deep_is_refused():
     with pytest.raises(ValueError, match="nest"):
         node.append(doc["a"])
     assert doc.to_yaml().decode() == "a: " + "[" * 600 + "]" * 600 + "\n"
+
+
+FOLDED = [
+    b">-\n  one\n  two\n",
+    b">- # why\n  one\n  two\n",
+    b"!t >\n  one\n  two\n\n  three\n",
+    b"one\n  two\n",
+    b'"one\n  two" # why\n',
+    b"'one\n\n  two'\n",
+]
+
+
+@pytest.mark.parametrize("text", FOLDED)
+def test_a_copied_text_keeps_its_lines(text):
+    """A text over more lines is copied line for line, also as the value of a key."""
+    doc = yamlrocks.loads(b"src: " + text + b"old: 1\n", option=RT)
+    doc["new"] = doc.node["src"]
+    doc["old"] = doc.node["src"]
+    plain = text.replace(b" # why", b"")
+    assert doc.to_yaml() in (
+        b"src: " + text + b"old: " + text + b"new: " + text,
+        b"src: " + text + b"old: " + plain + b"new: " + text,
+    )
+    assert yamlrocks.loads(doc.to_yaml(), option=RT).to_dict() == doc.to_dict()
+
+
+def test_an_edited_copy_of_a_text_is_written_anew():
+    """The lines a text was copied with are not those of what an edit makes of it."""
+    doc = yamlrocks.loads(b"src: >- # why\n  one\n  two\n", option=RT)
+    for key in ("value", "style", "comment"):
+        doc[key] = doc.node["src"]
+    doc["value"] = "three"
+    doc.node["style"].style = "double"
+    doc.node["comment"].comment = "because"
+
+    written = doc.to_yaml().decode()
+    assert "value: >- # why\n  three\n" in written
+    assert 'style: "one two"' in written
+    assert "comment: >- # because\n" in written
+    assert yamlrocks.loads(written) == doc.to_dict()

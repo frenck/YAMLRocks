@@ -5408,7 +5408,7 @@ fn set_child(
                     if let Some(landing) = &target.landing {
                         landing.settle_pair(&mut new_key, &new_val);
                     }
-                    mark_place_modified(&mut new_val);
+                    mark_placed(&mut new_val);
                     pairs.push((added_key(*new_key), new_val));
                     note_entries_added(container, 1);
                     place_added_entry_in_file(container);
@@ -6206,7 +6206,7 @@ fn insert_pair(
     // A new pair is written in the file its mapping is.
     let file_id = container.content_file_id();
     let mut new_key = added_key(new_key);
-    mark_place_modified(&mut new_val);
+    mark_placed(&mut new_val);
     place_in_file(&mut new_key, file_id);
     place_in_file(&mut new_val, file_id);
 
@@ -6491,6 +6491,29 @@ fn mark_place_modified(node: &mut YamlNode) -> bool {
     }
 }
 
+/// Mark the new value `node` as the edit it is where it now stands, as
+/// [`mark_place_modified`] does. The text of a copied scalar stays the one it
+/// was copied with. Where the place has a comment of its own, the one behind
+/// the header of a copied block scalar goes.
+fn mark_placed(node: &mut YamlNode) {
+    let mut keeps_raw = node.raw_was_copied();
+    let comments = node.comments();
+
+    let other_header = comments
+        .raw
+        .filter(|_| keeps_raw)
+        .and_then(|raw| emit::without_other_header_comment(raw, comments.inline));
+    if let Some(raw) = other_header {
+        // Two comments, on the introducer and behind the header, are more than
+        // the header alone can tell apart.
+        keeps_raw = !comments.head.iter().any(|comment| comment.behind_header);
+        node.set_raw(Some(raw));
+    }
+
+    mark_place_modified(node);
+    node.set_raw_was_copied(keeps_raw);
+}
+
 /// Mark the comments of `node` changed, as [`mark_place_modified`] does.
 /// `loaded` are its comments from before the edit. A node still as it was
 /// loaded keeps its text, so only its comments are written anew (see
@@ -6642,7 +6665,7 @@ fn added_key(key: YamlNode) -> YamlNode {
 /// `node`, marked as an item an edit added to a sequence (see
 /// [`SourcePlace::Added`]).
 fn added_item(mut node: YamlNode) -> YamlNode {
-    mark_place_modified(&mut node);
+    mark_placed(&mut node);
     node.set_source_place(Some(Box::new(SourcePlace::Added)));
     node
 }
@@ -7106,7 +7129,7 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
         }
     }
     keep_document_header(target, &mut new_val);
-    mark_place_modified(&mut new_val);
+    mark_placed(&mut new_val);
     new_val.set_source_place(if added {
         Some(Box::new(SourcePlace::Added))
     } else if new_val.source().is_some() {

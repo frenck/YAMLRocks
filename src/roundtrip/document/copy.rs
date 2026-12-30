@@ -33,7 +33,7 @@ use crate::display::{shown, shown_path};
 use crate::include::{
     finds_same_secret, IncludeError, IncludeErrorKind, ResolveTags, ROOT_FILE_ID,
 };
-use crate::limits::{MAX_ALIAS_NODES, MAX_INCLUDE_DEPTH, MAX_INCLUDE_EXPANSIONS};
+use crate::limits::{MAX_ALIAS_NODES, MAX_INCLUDE_DEPTH};
 use crate::resolver::Schema;
 use crate::roundtrip::anchors::{
     collect_edited_nodes, definition_places, definitions_before, entry_file, AnchorMap,
@@ -46,7 +46,7 @@ use crate::roundtrip::ast::{
 };
 use crate::roundtrip::emit::{collect_secret_uses, written_comments};
 use crate::roundtrip::key::is_collection;
-use crate::roundtrip::read_files::{address, ReadFiles};
+use crate::roundtrip::read_files::{address, LoadCost, ReadFiles};
 use crate::roundtrip::restyle::{self, StyleContext};
 use crate::roundtrip::value::{
     alias_bomb_error, assigned_null, assigned_scalar, Place, ScalarTarget, ValueTarget,
@@ -81,9 +81,8 @@ pub(crate) struct Landing {
     names: OnceCell<HashMap<String, usize>>,
     /// The nodes the copies of this one assignment may still hold.
     nodes_left: Cell<usize>,
-    /// How many files and directories a load of the document will read, the
-    /// copies included. Only counted to copy an include.
-    expansions: Cell<Option<usize>>,
+    /// What a load of the document will take, the copies included. Only counted to copy an include.
+    load_cost: Cell<Option<LoadCost>>,
     /// The copies made, by their serial, each with the comments that stood
     /// above the key or the dash of its original.
     copied: RefCell<HashMap<u64, Vec<HeadComment>>>,
@@ -142,7 +141,7 @@ impl Landing {
             site: OnceCell::new(),
             names: OnceCell::new(),
             nodes_left: Cell::new(MAX_ALIAS_NODES),
-            expansions: Cell::new(None),
+            load_cost: Cell::new(None),
             copied: RefCell::default(),
             new_files: RefCell::default(),
             secrets: RefCell::default(),
@@ -995,12 +994,16 @@ impl Copier<'_, '_, '_> {
             let keeps = !in_flow || self.original.node.style == NodeStyle::Flow;
             let raw = keeps.then(|| raw.replace("\r\n", "\n").replace('\r', "\n"));
             copy.set_raw(raw);
+            copy.set_raw_was_copied(keeps && node.replays_raw());
         }
 
         let YamlNodeKind::Scalar(text, style) = &copy.kind else {
             return Ok(());
         };
-        if restyle::unwritable_in(text, *style, in_flow).is_some() {
+        // Its own lines hold what its style cannot from the text alone, like
+        // the line break in a single-quoted one.
+        let has_lines = copy.raw_was_copied();
+        if !has_lines && restyle::unwritable_in(text, *style, in_flow).is_some() {
             let fitting =
                 restyle::auto_style(copy, self.target.double_quotes, self.target.schema, context);
             if let Some(fitting) = fitting {
@@ -1075,7 +1078,7 @@ impl Copier<'_, '_, '_> {
             return refuse("the %TAG directives of this document leave no way to write that tag");
         };
         if !self.stays_loadable(node) {
-            return refuse("this document would read more files than a load allows");
+            return refuse("this document would read or list more files than a load allows");
         }
         self.spend_on_all(node)?;
 
@@ -1245,17 +1248,17 @@ impl Copier<'_, '_, '_> {
         around.then_some("it would be written in a file that it reads")
     }
 
-    /// Whether a load of the document still reads no more files than it may
-    /// (see [`MAX_INCLUDE_EXPANSIONS`]) with one more copy of the directive
+    /// Whether a load of the document still reads no more than it may (see
+    /// [`LoadCost`]) with one more copy of the directive
     /// value `node` in it.
     fn stays_loadable(&self, node: &YamlNode) -> bool {
         let mut read = ReadFiles::default();
         read.add_node(node, &self.original.doc.file_map, 0);
-        if read.expansions == 0 {
+        if read.cost.expansions == 0 {
             return true;
         }
 
-        let expansions = self.landing.expansions.get().unwrap_or_else(|| {
+        let mut cost = self.landing.load_cost.get().unwrap_or_else(|| {
             let mut held = ReadFiles {
                 left_out: self.site.replaced,
                 ..ReadFiles::default()
@@ -1263,11 +1266,11 @@ impl Copier<'_, '_, '_> {
             for document in self.to.nodes.iter() {
                 held.add_node(document, &self.to.file_map, 0);
             }
-            held.expansions
+            held.cost
         });
-        let expansions = expansions + read.expansions;
-        self.landing.expansions.set(Some(expansions));
-        expansions <= MAX_INCLUDE_EXPANSIONS
+        cost += read.cost;
+        self.landing.load_cost.set(Some(cost));
+        cost.is_allowed()
     }
 
     /// Pay for `node` and every node in it.

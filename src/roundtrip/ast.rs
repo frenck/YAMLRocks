@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::resolver::Schema;
+use crate::roundtrip::read_files::LoadCost;
 use crate::scanner::{CommentText, ScalarStyle, Span};
 
 /// A rich YAML node that preserves all structural information for round-tripping.
@@ -137,6 +138,8 @@ struct NodeExtras {
     flow_blanks: Option<Box<FlowBlanks>>,
     /// The verbatim source of a scalar whose layout its value cannot rebuild.
     raw: Option<Box<str>>,
+    /// See [`YamlNode::replays_raw`].
+    raw_was_copied: bool,
     /// Comments on their own line(s) that end this node. See
     /// [`Comments::foot`].
     foot_comments: Vec<FootComment>,
@@ -1012,6 +1015,30 @@ impl YamlNode {
         }
     }
 
+    /// Whether the verbatim source of this scalar ([`Comments::raw`]) still is
+    /// its text. An edit ends that. A copy of a parsed scalar counts as an
+    /// edit where it is written, but its text is the one it was copied with
+    /// until an edit changes the copy itself.
+    pub fn replays_raw(&self) -> bool {
+        !self.modified || self.raw_was_copied()
+    }
+
+    /// Whether the verbatim source of this scalar was copied along with its
+    /// text, and no edit changed it since.
+    pub fn raw_was_copied(&self) -> bool {
+        self.extras
+            .as_deref()
+            .is_some_and(|extras| extras.raw_was_copied)
+    }
+
+    /// Say whether the verbatim source of this scalar was copied along with
+    /// its text (see [`replays_raw`](Self::replays_raw)).
+    pub fn set_raw_was_copied(&mut self, was_copied: bool) {
+        if let Some(extras) = self.extras_for(was_copied) {
+            extras.raw_was_copied = was_copied;
+        }
+    }
+
     /// The comment lines below this node, to change in place.
     pub fn foot_comments_mut(&mut self) -> &mut Vec<FootComment> {
         &mut self.extras_mut().foot_comments
@@ -1402,6 +1429,7 @@ impl YamlNode {
     /// its collection write it into the source, or forget it again.
     pub fn mark_modified(&mut self) {
         self.modified = true;
+        self.set_raw_was_copied(false);
         if !self.is_added() {
             self.set_source_place(None);
         }
@@ -3070,7 +3098,8 @@ pub struct IncludedDirectory {
 /// those again, so what that takes is kept.
 #[derive(Debug, Clone, Default)]
 pub struct UnrecordedReads {
-    /// The dropped files, and those the directives in them read.
+    /// The directories below, the dropped files, and those the directives in
+    /// these read.
     pub paths: Vec<std::path::PathBuf>,
     /// Whether a `!secret` in them was not found.
     pub misses_secret: bool,
@@ -3078,8 +3107,8 @@ pub struct UnrecordedReads {
     pub misses_env_var: bool,
     /// The number of files in the longest chain of includes that starts in one.
     pub longest_chain: usize,
-    /// The number of files that were read and directories that were listed.
-    pub expansions: usize,
+    /// What reading all this took, with the entries of the directory itself.
+    pub cost: LoadCost,
 }
 
 /// Whether the entry at `index` of `collection` is one an edit added: an item

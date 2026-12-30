@@ -1061,8 +1061,10 @@ impl Copier<'_, '_, '_> {
         // another style, it is no longer the text of the original.
         if let Some(raw) = copy.comments().raw {
             // In a flow collection its further lines may not be deep
-            // enough; a source on one line has none.
-            let on_one_line = !raw.contains(['\n', '\r']);
+            // enough; a source on one line has none. One with a YAML 1.1
+            // line break is written anew there, with that escaped.
+            let on_one_line =
+                !raw.contains(['\n', '\r']) && !crate::emit_util::contains_yaml_11_line_break(raw);
             let fits = !in_flow || on_one_line || self.original.node.style == NodeStyle::Flow;
             // Another comment, anchor or tag leaves the text itself as it was.
             let is_retouched = matches!(node.source_place(), Some(SourcePlace::Retouched { .. }));

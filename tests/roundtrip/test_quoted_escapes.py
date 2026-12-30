@@ -146,3 +146,44 @@ def test_the_escapes_in_a_flow_collection(
 
     assert reemit.emit_both_ways(doc) == expected
     assert yamlrocks.loads(expected) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(lambda node: setattr(node, "comment", "note"), id="comment"),
+        pytest.param(lambda node: setattr(node, "anchor", "name"), id="anchor"),
+        pytest.param(lambda node: setattr(node, "tag", "!t"), id="tag"),
+    ],
+)
+def test_a_copy_keeps_the_escapes_below_a_new_comment_or_property(
+    edit: Callable[[Any], None],
+) -> None:
+    """A copied text that gets a comment, anchor or tag still has the text it was copied with."""
+    doc = yamlrocks.loads(b'key: "\\u00C4"\n', option=RT)
+    doc["copy"] = doc.node["key"]
+
+    edit(doc.node["copy"])
+
+    output = reemit.emit_both_ways(doc)
+    assert b'"\\u00C4"' in output.split(b"\n")[1]
+    assert yamlrocks.loads(output) == doc.to_dict()
+
+
+@pytest.mark.parametrize(
+    ("comment", "expected"),
+    [
+        pytest.param("new", b"key: |- # new", id="replaced"),
+        pytest.param(None, b"key: |-", id="removed"),
+    ],
+)
+def test_a_block_scalar_header_at_the_end_takes_its_new_comment(
+    comment: str | None, expected: bytes
+) -> None:
+    """The one line of source of an empty block scalar is not written back with its old comment."""
+    doc = yamlrocks.loads(b"key: | # old", option=RT)
+
+    doc.node["key"].comment = comment
+
+    assert reemit.emit_from_tree(doc) == expected
+    assert yamlrocks.loads(reemit.emit_from_tree(doc)) == {"key": ""}

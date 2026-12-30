@@ -4934,14 +4934,29 @@ fn gained_properties(value: &YamlNode) -> bool {
 /// is as long as that source is its text. A source on one line, kept for the
 /// escapes it writes, stays so too once the node got another comment, anchor
 /// or tag, which leave the text as it was. One over several lines is written
-/// anew then, as the comment would land behind its last line.
+/// anew then, as the comment would land behind its last line, and so is a
+/// block scalar, whose source holds the comment behind its header.
 fn replays_its_source(node: &YamlNode, raw: &str) -> bool {
     if node.replays_raw() {
         return true;
     }
 
-    let on_one_line = !raw.contains(['\n', '\r']);
-    on_one_line && matches!(node.source_place(), Some(SourcePlace::Retouched { .. }))
+    one_line_source_outlasts_retouching(node, raw)
+        && matches!(node.source_place(), Some(SourcePlace::Retouched { .. }))
+}
+
+/// Whether `raw`, the source kept for the scalar `node`, still is its text
+/// after an edit of its comments, anchor or tag: one line of a plain or quoted
+/// scalar (see [`replays_its_source`]).
+///
+/// Not one with a YAML 1.1 line break in it (NEL, LS, PS): a scalar an edit
+/// touched is written with those escaped (see [`keeps_raw_yaml_11_breaks`]).
+pub(crate) fn one_line_source_outlasts_retouching(node: &YamlNode, raw: &str) -> bool {
+    let is_block = matches!(
+        node.kind,
+        YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded)
+    );
+    !is_block && !raw.contains(['\n', '\r']) && !crate::emit_util::contains_yaml_11_line_break(raw)
 }
 
 /// Whether the plain key `key` only reads as itself with its `:` right behind

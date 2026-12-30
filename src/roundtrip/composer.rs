@@ -1455,8 +1455,9 @@ fn marker_above(
 
 /// The column of `marker` (`?` or `:`) when it stands alone on the last of
 /// the source lines `lines` with anything on it: nothing but the dashes of
-/// list items and the `?` of outer keys in front of it (`- ?`, `? ?`), nothing
-/// but an anchor and a tag behind it, on its line or the lines below it.
+/// list items and the `?` and `:` of outer pairs in front of it (`- ?`, `? ?`,
+/// `: ?`), nothing but an anchor and a tag behind it, on its line or the lines
+/// below it.
 fn marker_alone_above(
     lines: std::ops::Range<u32>,
     marker: char,
@@ -1492,7 +1493,7 @@ fn marker_alone_above(
     let in_front = upto_marker.strip_suffix(marker)?;
     let alone = in_front
         .split(' ')
-        .all(|word| matches!(word, "" | "-" | "?"));
+        .all(|word| matches!(word, "" | "-" | "?" | ":"));
     let parted = in_front.is_empty() || in_front.ends_with(' ');
 
     (alone && parted).then_some(in_front.len() as u32)
@@ -2274,7 +2275,8 @@ fn visit_for_comments_inner(
         }
     }
     state.bump(content_line);
-    if !is_block_collection(node) {
+    // A node without text, like the missing key of `: value`, passes no line.
+    if !is_block_collection(node) && node.end_offset > node.span.offset {
         // A block scalar ends at the start of the line below its text.
         let ends_below_its_text = node.end_column == 0 && node.end_line > line;
         state.pass_text(node.end_line - u32::from(ends_below_its_text));

@@ -1052,6 +1052,9 @@ fn attach_comments(
 
         visit_for_comments(node, &context, &mut state, true, Intro::None);
         record_blanks_behind_value(node, Intro::None, &context, &mut state);
+        if let Some(marker) = extents.get(index).and_then(|extent| extent.marker) {
+            mark_comments_above_marker(node, marker, &comments[first..], &context);
+        }
         claimed.push(first..state.cursor);
 
         if let Some(next) = extents.get(index + 1) {
@@ -1085,19 +1088,43 @@ fn attach_comments(
     Ok(claimed)
 }
 
+/// Mark the comments above the root `node` that stand above its `---`, at
+/// `marker`, so they are written back there. `comments` starts with the first
+/// one the walk gave to the root: those above it are its head comments, in the
+/// same order. Nothing introduces a root, so none of them is anything else.
+fn mark_comments_above_marker(
+    node: &mut YamlNode,
+    marker: Span,
+    comments: &[Comment],
+    context: &CommentContext<'_>,
+) {
+    let above_marker = comments
+        .iter()
+        .take_while(|comment| comment.span.line < marker.line)
+        .count();
+    if above_marker == 0 {
+        return;
+    }
+
+    for (head, comment) in node
+        .head_comments_mut()
+        .iter_mut()
+        .zip(&comments[..above_marker])
+    {
+        head.above_marker = true;
+        head.column_offset = column_offset(comment, 0, context);
+    }
+}
+
 /// The blank lines at the start of the stream, above the `---` of the first
-/// document, `extent`, or the directives in front of that.
-///
-/// None above a comment line: the emitter writes that below the `---`.
+/// document, `extent`, or the directives or comments in front of that.
 fn blank_lines_above_marker(
     extent: &DocumentExtent,
     context: &CommentContext<'_>,
     state: &mut WalkState,
 ) -> BlankRun {
     match extent.marker {
-        Some(marker) if extent.opens_stream && !has_comment_above(marker.line, context, state) => {
-            blank_run_from(0, marker.line, context, state)
-        }
+        Some(marker) if extent.opens_stream => blank_run_from(0, marker.line, context, state),
         _ => BlankRun::default(),
     }
 }
@@ -1105,10 +1132,10 @@ fn blank_lines_above_marker(
 /// The blank lines the document `extent` opens with, above whatever is written
 /// first in it: a comment, the anchor or tag of its `root`, or its content.
 ///
-/// None where something follows the `---` on its line, or a comment stands
-/// above it: the emitter writes both below the `---`, so the blank lines are
-/// not the first there. Neither for a document behind a `...` without a `---`
-/// of its own, as that `...` is not kept.
+/// None where something follows the `---` on its line: the emitter writes that
+/// below the `---`, so the blank lines are not the first there. Neither for a
+/// document behind a `...` without a `---` of its own, as that `...` is not
+/// kept.
 fn opening_blank_lines(
     extent: &DocumentExtent,
     root: &YamlNode,
@@ -1121,7 +1148,7 @@ fn opening_blank_lines(
             let alone = behind
                 .trim_start_matches([' ', '\t'])
                 .starts_with(['\n', '\r']);
-            if !alone || has_comment_above(marker.line, context, state) {
+            if !alone {
                 return BlankRun::default();
             }
             marker.line + 1
@@ -1168,24 +1195,30 @@ fn record_closing_blank_lines(
 }
 
 /// The blank lines the document `extent` ends with, right above the document
-/// that starts at `next_start`.
+/// that starts at `next_start` or the comments in front of that.
 ///
 /// The ones a block scalar at its end holds in its source are not counted
-/// again. None around a `...`, which is not kept, and none next to a comment,
-/// which goes to the next document.
+/// again. None around a `...`, which is not kept.
 fn closing_blank_lines(
     extent: &DocumentExtent,
     next_start: usize,
     context: &CommentContext<'_>,
     state: &mut WalkState,
 ) -> BlankRun {
-    let next_line = context
-        .line_starts
-        .partition_point(|&line_start| line_start < next_start) as u32;
-    if extent.explicit_end || has_comment_above(next_line, context, state) {
+    if extent.explicit_end {
         return BlankRun::default();
     }
 
+    let next_document = context
+        .line_starts
+        .partition_point(|&line_start| line_start < next_start) as u32;
+    // The next comment of the walk belongs to the next document.
+    let next_line = context
+        .comments
+        .get(state.cursor)
+        .map_or(next_document, |comment| {
+            next_document.min(comment.span.line)
+        });
     let below_content = state.prev_line.map_or(0, |line| line + 1);
     let first_line = (below_content..next_line)
         .rev()
@@ -2227,6 +2260,7 @@ fn attach_comment_above(
         blank_after: blank_after.count,
         whitespace_after: blank_after.whitespace,
         line_end_blanks: state.copy_blanks(&comment.line_end_blanks),
+        above_marker: false,
     });
 }
 
@@ -2425,6 +2459,7 @@ fn visit_for_comments_inner(
                 blank_after: 0,
                 whitespace_after: Box::default(),
                 line_end_blanks,
+                above_marker: false,
             });
         }
     }
@@ -2467,6 +2502,7 @@ fn visit_for_comments_inner(
                             blank_after: 0,
                             whitespace_after: Box::default(),
                             line_end_blanks: state.copy_blanks(&comment.line_end_blanks),
+                            above_marker: false,
                         });
                     } else {
                         node.set_inline_spaces(blanks_before(comment, context.input));
@@ -4891,6 +4927,10 @@ mod tests {
             // Above an anchor on its own line, not below it.
             ("---\n\n&x\n\n\na: 1\n", (0, vec![1], vec![0])),
             ("a: 1\n\n---\n\n\nb: 2\n\n", (0, vec![0, 2], vec![1, 0])),
+            // Around the comments above a `---`, which go back there.
+            ("\n# c\n\n---\n\n\na: 1\n", (1, vec![2], vec![0])),
+            ("a: 1\n\n# c\n\n\n---\nb: 2\n", (0, vec![0, 0], vec![1, 0])),
+            ("a: 1\n# c\n\n---\nb: 2\n", (0, vec![0, 0], vec![0, 0])),
             // The empty document between the two has its own as its text.
             ("a: 1\n\n---\n\n\n---\nb: 2\n", (0, vec![0, 0], vec![1, 0])),
             ("a: 1\n\n---\n\n", (0, vec![0], vec![1])),
@@ -4908,18 +4948,14 @@ mod tests {
         }
     }
 
-    /// A rebuild moves these comments below the `---`, and leaves the `...`
-    /// out, so the blank lines around them have no place to go back to.
+    /// A rebuild moves what is on the line of a `---` below it, and leaves the
+    /// `...` out, so the blank lines around them have no place to go back to.
     #[test]
     fn records_no_blank_lines_next_to_what_a_rebuild_moves() {
         for source in [
-            "\n# c\n---\na: 1\n",
-            "# c\n---\n\na: 1\n",
             "--- # c\n\na: 1\n",
             "--- &x\n\na: 1\n",
             "%YAML 1.2\n\n---\na: 1\n",
-            "a: 1\n# c\n\n---\nb: 2\n",
-            "a: 1\n\n# c\n---\nb: 2\n",
             "a: 1\n\n...\n\n---\nb: 2\n",
             "a: 1\n...\n\nb: 2\n",
         ] {
@@ -4928,6 +4964,34 @@ mod tests {
                 roots.iter().all(|root| root.document_spacing().is_none()),
                 "{source:?}"
             );
+        }
+    }
+
+    #[test]
+    fn records_which_comments_stand_above_the_marker() {
+        let source = "  # a\n# b\n---\n  # c\n  k: 1\n# d\n--- # e\n# f\n- 1\n...\n# g\nx\n";
+        for line_break in ["\n", "\r\n", "\r"] {
+            let roots = compose(&source.replace('\n', line_break)).expect("valid YAML");
+            let heads: Vec<Vec<_>> = roots
+                .iter()
+                .map(|root| {
+                    let head = root.comments().head.iter();
+                    head.map(|line| (&*line.text, line.above_marker, line.column_offset))
+                        .collect()
+                })
+                .collect();
+
+            // Above the marker a column is counted from the start of the line,
+            // below it from the entries of the root.
+            assert_eq!(
+                heads[0],
+                [("a", true, 2), ("b", true, 0), ("c", false, 0)],
+                "{line_break:?}"
+            );
+            assert_eq!(heads[1][0], ("d", true, 0));
+            assert!(heads[1][1..].iter().all(|line| !line.1));
+            // Without a `---` there is nothing to stand above.
+            assert_eq!(heads[2], [("g", false, 0)]);
         }
     }
 
@@ -5646,7 +5710,7 @@ seq 0:0@0..5:3@28 Block | start false directives [] bom false None
   seq 1:2@4..1:5@7 Block Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
     "a" Plain 1:4@6..1:5@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
   "b" Plain 2:4@12..2:5@13 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 3, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
-  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", unspaced: false, below_introducer: true, behind_header: false, header_spaces: 0, blank_after: 0, whitespace_after: "", line_end_blanks: "", column_offset: 0 }], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
+  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", unspaced: false, below_introducer: true, behind_header: false, header_spaces: 0, blank_after: 0, whitespace_after: "", line_end_blanks: "", column_offset: 0, above_marker: false }], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
 emits "-\n- - a\n-   b\n-\n  # note\n  c\n""#,
             ),
             (

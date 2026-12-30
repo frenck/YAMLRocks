@@ -1466,7 +1466,9 @@ Round-trip mode keeps the parts of a document that carry human intent:
 - The indentation of every block mapping and list, counted from the key or dash it
   belongs to, also in a file that mixes steps. A document that starts further in
   than the first column stays there.
-- An explicit `---` document-start marker
+- An explicit `---` document-start marker, and which comments stand above it.
+  Those belong to the document the `---` opens. A comment you set goes below
+  the `---`.
 - Empty documents in a stream (a bare `---`, or one holding only comments),
   comments included, so an edit never changes how many documents the stream
   holds. Indexing, `len()`, and `to_dict()` skip them and see only the

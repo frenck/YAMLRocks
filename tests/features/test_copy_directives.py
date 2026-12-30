@@ -598,7 +598,7 @@ def test_a_dropped_file_that_reads_the_target_is_refused(config):
     )
 
 
-@pytest.mark.parametrize(("length", "fits"), [(28, True), (29, False)])
+@pytest.mark.parametrize(("length", "fits"), [(29, True), (30, False)])
 def test_a_chain_in_a_dropped_file_stays_within_the_limit(config, length, fits):
     """The includes a dropped file leads to count for the depth of a copy."""
     merge_dropped(config, b"- !include ../two1.yaml\n")

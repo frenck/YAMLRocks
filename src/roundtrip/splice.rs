@@ -1906,8 +1906,8 @@ impl Splicer<'_> {
         }
 
         let indentation = match place {
-            Place::Root => 0,
-            Place::Value { .. } | Place::Item { .. } => node.span.column as usize,
+            Place::Root if !node.is_filled_block_collection() => 0,
+            _ => node.span.column as usize,
         };
         let comments: Vec<_> = node
             .comments()

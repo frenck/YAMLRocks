@@ -1667,16 +1667,23 @@ impl WalkState {
     }
 }
 
-/// Flag a block-sequence item that opened on its parent's dash line (`- - 1`),
-/// the compact nested form, so the emitter keeps it on that line instead of
-/// breaking to the next. `dash_line` is the source line of the parent `-`; a
-/// block sequence whose own first `-` shares that line was written compactly.
-fn mark_compact_nested_sequence(node: &mut YamlNode, dash_line: u32) {
-    if matches!(node.kind, YamlNodeKind::Sequence(_))
-        && node.style == NodeStyle::Block
-        && node.span.line == dash_line
-    {
-        node.compact = true;
+/// Record how a block collection that is a sequence item stands to its dash,
+/// `dash`: how far in, and whether it opened on the line of that dash (`- - 1`,
+/// `- a: 1`), the compact form, so the emitter keeps it on that line instead of
+/// breaking to the next.
+fn record_place_after_dash(node: &mut YamlNode, dash: Span) {
+    if node.is_filled_block_collection() {
+        node.set_indentation(node.span.column.saturating_sub(dash.column));
+        node.compact = node.span.line == dash.line;
+    }
+}
+
+/// Record how far the block collection `node` stands from `column`, that of the
+/// entry it is the key or the value of, or 0 for a document root. Not for one
+/// on the line of its `?` or `:` (`? - a`), which is written below it.
+fn record_indentation(node: &mut YamlNode, column: u32, input: &str) {
+    if node.is_filled_block_collection() && open_their_line(node.span.offset, input) {
+        node.set_indentation(node.span.column.saturating_sub(column));
     }
 }
 
@@ -1693,18 +1700,19 @@ fn mark_dash_pad(node: &mut YamlNode, dash_span: Span) {
         && node.anchor().is_none()
         && node.tag().is_none()
     {
-        node.value_pad = node.span.column - dash_span.column - 1;
+        let pad = node.span.column - dash_span.column - 1;
+        node.value_pad = u16::try_from(pad).unwrap_or(0);
     }
 }
 
 /// The spaces between a mapping key's `:` and its value written on the same
 /// line, read from the source between the key's end, `key_end`, and the
 /// value's start, `value_start` (both byte offsets into `input`). `None`
-/// when that text holds no `:` to measure from.
-fn pad_after_colon(input: &str, key_end: usize, value_start: usize) -> Option<u32> {
+/// when that text holds no `:` to measure from, or more spaces than are kept.
+fn pad_after_colon(input: &str, key_end: usize, value_start: usize) -> Option<u16> {
     let between = input.get(key_end..value_start)?;
     let colon = between.find(':')?;
-    u32::try_from(between.len() - colon - 1).ok()
+    u16::try_from(between.len() - colon - 1).ok()
 }
 
 /// The blank source lines strictly between `prev` and `block_start`.
@@ -3277,7 +3285,9 @@ impl<'input> Composer<'input> {
             let root = if is_missing_node(&root_event) {
                 None
             } else {
-                Some(self.compose_node(root_event)?)
+                let mut root = self.compose_node(root_event)?;
+                record_indentation(&mut root, 0, self.state.input);
+                Some(root)
             };
 
             let end = self.next_event()?;
@@ -3409,7 +3419,7 @@ impl<'input> Composer<'input> {
             EventKind::MappingStart {
                 properties, flow, ..
             } => {
-                let (pairs, end) = self.compose_mapping(flow)?;
+                let (pairs, end) = self.compose_mapping(flow, span.column)?;
                 let mut node = YamlNode::new(YamlNodeKind::Mapping(pairs), span)
                     .with_style(collection_style(flow));
                 if flow {
@@ -3466,9 +3476,9 @@ impl<'input> Composer<'input> {
         Ok(node)
     }
 
-    /// The entries of a mapping, up to and including its `MappingEnd`, and
-    /// where its source ends (see [`collection_end`]). Keys and values
-    /// alternate.
+    /// The entries of a mapping that starts at `column`, up to and including
+    /// its `MappingEnd`, and where its source ends (see [`collection_end`]).
+    /// Keys and values alternate.
     ///
     /// A key or value the source leaves out is a null placed where the
     /// composer always placed it: an empty implicit key (`: v`) at its `:`,
@@ -3479,6 +3489,7 @@ impl<'input> Composer<'input> {
     fn compose_mapping(
         &mut self,
         flow: bool,
+        column: u32,
     ) -> Result<(Vec<(YamlNode, YamlNode)>, usize), DecodeError> {
         let mut pairs = Vec::new();
         let mut entries_end = 0;
@@ -3516,11 +3527,12 @@ impl<'input> Composer<'input> {
             // Remember an author-written `?` so re-emission after an edit keeps
             // the explicit-key form instead of collapsing it.
             key.explicit_key = explicit.is_some();
+            record_indentation(&mut key, column, self.state.input);
             let inline_key_end =
                 inline_key_end.or((key.style == NodeStyle::Flow).then_some(key.end_offset));
 
             let value_event = self.next_event()?;
-            let value = if is_missing_node(&value_event) {
+            let mut value = if is_missing_node(&value_event) {
                 // The parser places a value left out after a `:` just past it
                 // (`key:`, `{a: , b: 1}`). With no `:` at all it stands at the
                 // next token. A `,` there still ends this entry (`{a, b}`), so
@@ -3544,6 +3556,7 @@ impl<'input> Composer<'input> {
             } else {
                 self.compose_node(value_event)?
             };
+            record_indentation(&mut value, column, self.state.input);
 
             self.state.check_key(&key, key_span)?;
             entries_end = entries_end
@@ -3589,7 +3602,7 @@ impl<'input> Composer<'input> {
             };
 
             if let Some(dash) = dash {
-                mark_compact_nested_sequence(&mut node, dash.line);
+                record_place_after_dash(&mut node, dash);
                 mark_dash_pad(&mut node, dash);
                 self.state.record_detached_dash(&node, dash);
             }

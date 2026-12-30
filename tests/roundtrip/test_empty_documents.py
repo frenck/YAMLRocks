@@ -173,7 +173,7 @@ def test_included_file_keeps_its_empty_documents_to_itself(tmp_path):
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
-        (b"---\n...\n  a: 1\n  b: 2\n", b"---\n...\na: edited\nb: 2\n"),
+        (b"---\n...\n  a: 1\n  b: 2\n", b"---\n...\n  a: edited\n  b: 2\n"),
         (b"---\n...\n&x key: value\na: 1\n", b"---\n...\n&x key: edited\na: 1\n"),
         (b"---\n...\n!!map\na: 1\n", b"---\n...\n!!map\na: edited\n"),
         (b"---\n...\n# between\na: 1\n", b"---\n...\n# between\na: edited\n"),
@@ -226,7 +226,7 @@ def test_bare_root_after_a_closed_empty_document_with_crlf():
 
     output = reemit.emit_from_tree(doc)
 
-    assert output.startswith(b"---\r\n...\r\na: 2")
+    assert output.startswith(b"---\r\n...\r\n  a: 2")
     assert yamlrocks.loads_all(output) == [None, {"a": 2}]
 
 

@@ -159,7 +159,7 @@ def test_core_tags_on_empty_nodes_keep_their_meaning() -> None:
         pytest.param("---\n!\n", "---\n!\n", id="yaml-test-suite-UKK6-02"),
         pytest.param(
             "---\n- !!str\n-\n  !!null : a\n  b: !!str\n- !!str : !!null\n",
-            "---\n- !!str\n- !!null : a\n  b: !!str\n- !!str : !!null\n",
+            "---\n- !!str\n-\n  !!null : a\n  b: !!str\n- !!str : !!null\n",
             id="yaml-test-suite-FH7J",
         ),
     ],

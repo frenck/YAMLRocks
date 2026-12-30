@@ -44,7 +44,11 @@ pub struct YamlNode {
     /// sequence `-`) and an inline value sharing its line, preserving alignment
     /// like `example:      true` or `-    item`. `0` means "not captured" (a
     /// synthetic or block-positioned value), which emits as a single space.
-    pub value_pad: u32,
+    pub value_pad: u16,
+    /// How far a loaded block collection stood from what introduces it, plus
+    /// one; `0` when that is not recorded. See
+    /// [`indentation`](Self::indentation).
+    indentation_plus_one: u8,
     pub style: NodeStyle,
     /// Whether this node was created from a Python value (an edit) rather than
     /// parsed from source. A *synthetic* null follows the document's null style on
@@ -60,9 +64,10 @@ pub struct YamlNode {
     pub explicit_key: bool,
     /// Whether this node was modified since loading (for diff-based emission).
     pub modified: bool,
-    /// For a block sequence that is itself a sequence item: whether it was
-    /// written compactly on its parent's dash line (`- - 1`) rather than broken
-    /// to the next line. Preserved so the compact layout survives a re-emit.
+    /// For a block collection that is a sequence item: whether it was written
+    /// compactly on its parent's dash line (`- - 1`, `- a: 1`) rather than broken
+    /// to the next line. Preserved so the compact layout survives a re-emit. A
+    /// mapping an edit added is compact without this.
     ///
     /// For a flow mapping that is a flow sequence item: whether it was written
     /// as a pair without braces (`[a: 1]`).
@@ -442,6 +447,7 @@ impl YamlNode {
             span,
             blank_before: 0,
             value_pad: 0,
+            indentation_plus_one: 0,
             style: NodeStyle::Block,
             synthetic: false,
             explicit_key: false,
@@ -468,6 +474,28 @@ impl YamlNode {
         } else {
             self.extras.as_deref_mut()
         }
+    }
+
+    /// How far a loaded block collection stood from what introduces it: the
+    /// column of its first key or dash, counted from the column of the entry
+    /// that holds it (its key, `?` or dash), or from column 0 for a document
+    /// root. The emitter writes it as far from where that entry is now.
+    ///
+    /// `None` for a collection that did not stand below its key or `:` but on
+    /// its line (`? - a`), one further in than anyone indents, one an edit
+    /// added, and every other node.
+    pub fn indentation(&self) -> Option<usize> {
+        self.indentation_plus_one.checked_sub(1).map(usize::from)
+    }
+
+    /// Record how far this block collection stands from what introduces it.
+    /// See [`indentation`](Self::indentation). A distance that does not fit
+    /// is not recorded.
+    pub fn set_indentation(&mut self, columns: u32) {
+        self.indentation_plus_one = u8::try_from(columns)
+            .ok()
+            .and_then(|columns| columns.checked_add(1))
+            .unwrap_or(0);
     }
 
     /// The anchor written on this node (`&name`), without its `&`.
@@ -2069,10 +2097,11 @@ pub struct Comments {
     /// sequence `-`) and an inline value sharing its line, preserving alignment
     /// like `example:      true` or `-    item`. `0` means "not captured" (a
     /// synthetic or block-positioned value), which emits as a single space.
-    pub value_pad: u32,
-    /// For a block sequence that is itself a sequence item: whether it was
-    /// written compactly on its parent's dash line (`- - 1`) rather than broken
-    /// to the next line. Preserved so the compact layout survives a re-emit.
+    pub value_pad: u16,
+    /// For a block collection that is a sequence item: whether it was written
+    /// compactly on its parent's dash line (`- - 1`, `- a: 1`) rather than broken
+    /// to the next line. Preserved so the compact layout survives a re-emit. A
+    /// mapping an edit added is compact without this.
     ///
     /// For a flow mapping that is a flow sequence item: whether it was written
     /// as a pair without braces (`[a: 1]`).
@@ -2460,8 +2489,8 @@ pub struct CommentsView<'a> {
     pub inline_before_value: bool,
     /// Spaces between the node's introducer and a value on its line. See
     /// [`Comments::value_pad`].
-    pub value_pad: u32,
-    /// Whether a nested block sequence was written on its parent's dash line
+    pub value_pad: u16,
+    /// Whether a nested block collection was written on its parent's dash line
     /// (`- - 1`). See [`Comments::compact`].
     pub compact: bool,
     /// The verbatim source of a scalar whose layout its value cannot rebuild.

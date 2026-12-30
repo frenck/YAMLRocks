@@ -33,14 +33,15 @@ const STEP: usize = 2;
 const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 /// Emit a single document AST to YAML bytes, rendering synthetic (edited-in)
-/// nulls in `null_style`.
+/// nulls in `null_style`. It starts in column 0: `node` can be a value from
+/// further down a document, which says how far it stood from its key.
 pub fn emit_roundtrip_with(node: &YamlNode, null_style: NullStyle) -> Result<Vec<u8>, OutOfMemory> {
     let dump = DumpConfig::laid_out_like(std::slice::from_ref(node));
     run_emitter(null_style, dump, |emitter| {
         if node.leading_bom() {
             emitter.buf.extend_from_slice(BOM);
         }
-        emitter.emit_document(node);
+        emitter.emit_document(node, 0);
     })
 }
 
@@ -683,7 +684,7 @@ fn write_stream(emitter: &mut RoundTripEmitter, nodes: &[YamlNode], rebuild: Reb
         }
         stream_end = match text {
             Some(text) => emit_document_text(emitter, text),
-            None => emitter.emit_document(node),
+            None => emitter.emit_document(node, emitter.root_column(node)),
         };
 
         // Only the last root has empty documents behind it, and its source text
@@ -907,7 +908,7 @@ pub fn emit_roundtrip_dump(
         if node.leading_bom() {
             emitter.buf.extend_from_slice(BOM);
         }
-        let stream_end = emitter.emit_document(node);
+        let stream_end = emitter.emit_document(node, 0);
         if dump.explicit_end && stream_end != StreamEnd::ClosedDocument {
             emitter.buf.extend_from_slice(b"...\n");
         }
@@ -1049,10 +1050,6 @@ impl RoundTripEmitter {
                 .is_some_and(|end| self.buf.len() > end + 1)
     }
 
-    /// Spaces per nesting level for mappings and block scalars under a key: the
-    /// dump config's indent when set (four for `OPT_INDENT_4`), else the default
-    /// [`STEP`] of two. Block-sequence item content is always `+2` past the dash
-    /// (the fast encoder's fixed offset) and does not go through here.
     /// The layout `node` follows: the document's, for a collection an edit
     /// added, which has no columns of its own. One that was loaded keeps its
     /// own.
@@ -1063,6 +1060,44 @@ impl RoundTripEmitter {
         self.dump.layout
     }
 
+    /// How far the loaded block collection `node` stood from what introduces
+    /// it (see [`YamlNode::indentation`]). `None` for one an edit added, which
+    /// follows [`laid_out`](Self::laid_out), and on the dump path, where the
+    /// options say how everything is indented.
+    fn loaded_indentation(&self, node: &YamlNode) -> Option<usize> {
+        if !self.keeps_loaded_layout(node) {
+            return None;
+        }
+        node.indentation()
+    }
+
+    /// Whether `node` is written where it was loaded: not one an edit added,
+    /// and not on the dump path.
+    fn keeps_loaded_layout(&self, node: &YamlNode) -> bool {
+        let is_dump = self.dump.indent > 0 || self.dump.indent_sequences;
+
+        !is_dump && node.serial() == 0
+    }
+
+    /// The same for a place that needs the collection further in than its
+    /// introducer: a mapping below a key, and any collection below a dash. A
+    /// list in the column of its key can end up there.
+    fn loaded_step(&self, node: &YamlNode) -> Option<usize> {
+        self.loaded_indentation(node).filter(|&step| step > 0)
+    }
+
+    /// Whether the block collection `item` was loaded on a line below its
+    /// dash, where it stays. That holds without a recorded distance too: one
+    /// further in than is recorded moves, but not onto the line of its dash.
+    fn loaded_below_its_dash(&self, item: &YamlNode) -> bool {
+        self.keeps_loaded_layout(item) && !item.compact
+    }
+
+    /// Spaces per nesting level for mappings and block scalars under a key: the
+    /// dump config's indent when set (four for `OPT_INDENT_4`), else the default
+    /// [`STEP`] of two. Block-sequence item content is always `+2` past the dash
+    /// (the fast encoder's fixed offset) and does not go through here. Neither
+    /// does a collection that keeps the indentation it was loaded with.
     fn step(&self) -> usize {
         if self.dump.indent > 0 {
             self.dump.indent
@@ -1157,9 +1192,20 @@ impl RoundTripEmitter {
         }
     }
 
-    /// Write one document and return how the stream ends after it: open,
-    /// unless the document had to be closed with a `...`.
-    fn emit_document(&mut self, node: &YamlNode) -> StreamEnd {
+    /// The column the document root `node` goes in: the one it was loaded at,
+    /// for a block collection. What an include directive resolved to stands so
+    /// in its own file, and the directive itself in column 0.
+    fn root_column(&self, node: &YamlNode) -> usize {
+        if node.source().is_some() || !node.is_filled_block_collection() {
+            return 0;
+        }
+        self.loaded_indentation(node).unwrap_or(0)
+    }
+
+    /// Write one document, with a block collection for its root at
+    /// `root_column`, and return how the stream ends after it: open, unless the
+    /// document had to be closed with a `...`.
+    fn emit_document(&mut self, node: &YamlNode, root_column: usize) -> StreamEnd {
         let spacing = node.document_spacing();
         if let Some(spacing) = spacing {
             self.emit_blank_run(&spacing.above_marker);
@@ -1184,7 +1230,7 @@ impl RoundTripEmitter {
         if let Some(spacing) = spacing {
             self.emit_blank_run(&spacing.opening);
         }
-        self.emit_head(written_comments(node), 0);
+        self.emit_head(written_comments(node), root_column);
         if let Some(source) = node.source() {
             self.emit_directive(node, source);
             self.emit_behind_value(written_comments(node));
@@ -1196,12 +1242,16 @@ impl RoundTripEmitter {
         // the tag on its own line, then its body indented one step under it, so
         // the tag binds to the collection on reload, matching the fast encoder's
         // `!tag` + `emit_value_after_colon(inner, 0)`. A loaded collection keeps
-        // its source column (body at 0 here), and an untagged root sits flush.
+        // its source column, and any other untagged root sits flush.
         let tagged_root = node.synthetic && node.tag().is_some();
         match &node.kind {
             YamlNodeKind::Mapping(pairs) if node.style == NodeStyle::Block && !pairs.is_empty() => {
                 self.emit_anchor_tag_line(node, 0);
-                let body = if tagged_root { self.step() } else { 0 };
+                let body = if tagged_root {
+                    self.step()
+                } else {
+                    root_column
+                };
                 self.emit_block_mapping(pairs, body);
             }
             YamlNodeKind::Sequence(items)
@@ -1213,7 +1263,7 @@ impl RoundTripEmitter {
                 let body = if tagged_root && !self.dump.indentless {
                     self.step()
                 } else {
-                    0
+                    root_column
                 };
                 self.emit_block_sequence(items, body);
             }
@@ -1247,7 +1297,7 @@ impl RoundTripEmitter {
                 }
             }
         }
-        self.emit_foot(node.comments(), 0);
+        self.emit_foot(node.comments(), root_column);
         StreamEnd::OpenDocument
     }
 
@@ -1632,14 +1682,18 @@ impl RoundTripEmitter {
             YamlNodeKind::Mapping(m) if key.style == NodeStyle::Block && !m.is_empty() => {
                 self.emit_anchor_tag_compact(key);
                 self.buf.push(b'\n');
-                self.emit_block_mapping(m, child);
+                let map_indent = indent + self.loaded_step(key).unwrap_or(self.step());
+                self.emit_block_mapping(m, map_indent);
             }
             YamlNodeKind::Sequence(s) if key.style == NodeStyle::Block && !s.is_empty() => {
-                // A loaded key whose dashes sit at the `?`'s own column keeps
-                // them there, as a mapping value's sequence does: YAML allows
-                // both (test-suite case 6PBE). A key built in code, or one
-                // emitted with indented sequences asked for, goes one step in.
-                let seq_indent = if !key.synthetic
+                // A loaded key keeps its dashes where they were, also at the
+                // `?`'s own column, as a mapping value's sequence does: YAML
+                // allows both (test-suite case 6PBE). A key built in code, or
+                // one emitted with indented sequences asked for, goes one step
+                // in.
+                let seq_indent = if let Some(offset) = self.loaded_indentation(key) {
+                    indent + offset
+                } else if !key.synthetic
                     && !self.dump.indent_sequences
                     && (key.span.column as usize) <= indent
                 {
@@ -1718,11 +1772,10 @@ impl RoundTripEmitter {
         }
         match &val.kind {
             YamlNodeKind::Mapping(m) if val.style == NodeStyle::Block && !m.is_empty() => {
-                // A mapping an edit added is indented as the document's own are.
-                let child = match self.laid_out(val).step {
-                    Some(step) => indent + step,
-                    None => child,
-                };
+                // A loaded mapping is indented as it was, and one an edit added
+                // as the document's own are.
+                let step = self.loaded_step(val).or(self.laid_out(val).step);
+                let child = indent + step.unwrap_or(self.step());
                 self.emit_properties_on_introducer(val);
                 self.emit_inline_comment(val.comments());
                 self.end_introducer_line(val);
@@ -1741,9 +1794,9 @@ impl RoundTripEmitter {
                 // Preserve the source's block-sequence indentation. YAML allows a
                 // sequence under a key to sit at the key's own column (the
                 // "compact" style, ubiquitous in Home Assistant configs) or
-                // indented a step further. The composer records the `-` column on
-                // the sequence node's span, so re-emit it where it was written
-                // instead of always indenting (which would reflow every list).
+                // indented any distance further. The composer records that
+                // distance, so re-emit it as written instead of always
+                // indenting (which would reflow every list).
                 // On the dump path (`represent`), synthetic sequences have no
                 // source column, so indent a step under the key (the PyYAML style)
                 // instead of the flush default, unless indentless is requested
@@ -1765,15 +1818,22 @@ impl RoundTripEmitter {
                     } else {
                         indent + offset
                     }
+                } else if let Some(offset) = self.loaded_indentation(val) {
+                    indent + offset
                 } else if (val.span.column as usize) <= indent {
                     indent
                 } else {
                     child
                 };
                 self.emit_head(val.comments(), seq_indent);
-                // Properties bind to the list from further in than its key,
-                // also when the dashes stand in the key's column.
-                self.emit_properties_below_introducer(val, child);
+                // Properties stand above the dashes, and bind to the list from
+                // further in than its key when those are in the key's column.
+                let properties_indent = if seq_indent > indent {
+                    seq_indent
+                } else {
+                    child
+                };
+                self.emit_properties_below_introducer(val, properties_indent);
                 self.emit_block_sequence(s, seq_indent);
                 // A trailing comment block at the end of the sequence, aligned
                 // with its dashes.
@@ -2068,7 +2128,10 @@ impl RoundTripEmitter {
         }
         match &item.kind {
             YamlNodeKind::Mapping(m) if item.style == NodeStyle::Block && !m.is_empty() => {
-                if item.anchor().is_some() || item.tag().is_some() {
+                let has_properties = item.anchor().is_some() || item.tag().is_some();
+                let default_step = if has_properties { self.step() } else { STEP };
+                let child = indent + self.loaded_step(item).unwrap_or(default_step);
+                if has_properties {
                     // An anchored/tagged block mapping carries its marker on the
                     // dash line, then breaks to the indented keys. Emitting it
                     // inline (`- &a key: value`) would bind the marker to the
@@ -2079,21 +2142,21 @@ impl RoundTripEmitter {
                     self.emit_properties_on_introducer(item);
                     self.emit_inline_comment(item.comments());
                     self.end_introducer_line(item);
-                    self.emit_head_below_dash(item, indent + self.step());
-                    self.emit_properties_below_introducer(item, indent + self.step());
-                    self.emit_block_mapping(m, indent + self.step());
+                    self.emit_head_below_dash(item, child);
+                    self.emit_properties_below_introducer(item, child);
+                    self.emit_block_mapping(m, child);
                 } else if item.comments().inline.is_some()
                     || item.comments().opens_below_introducer()
                     || item.blank_below_introducer() > 0
-                    || (item.serial() == 0 && !item.blanks_behind_introducer().is_empty())
+                    || self.loaded_below_its_dash(item)
                 {
                     // A comment closing the dash line (`- # note`) keeps the
                     // first key off it, so the mapping opens on the next line at
                     // the item indent instead of sharing the dash. The placement
                     // flag holds this open after the comment itself is cleared,
                     // so the head comments below the dash keep their home. Blank
-                    // lines below a bare dash hold it open as well, and for a
-                    // mapping that was loaded there, blanks behind the dash.
+                    // lines below a bare dash hold it open as well, and a
+                    // mapping that was loaded below one stays there.
                     self.emit_inline_comment(item.comments());
                     self.end_introducer_line(item);
                     self.emit_head_below_dash(item, child);
@@ -2110,7 +2173,7 @@ impl RoundTripEmitter {
                     self.buf.push(b'\n');
                     self.emit_block_mapping(m, child);
                 } else {
-                    self.buf.push(b' ');
+                    self.write_indent(child - indent - 1);
                     self.emit_block_mapping_after_dash(m, child);
                 }
                 // A trailing comment block at the end of this item's mapping.
@@ -2118,12 +2181,13 @@ impl RoundTripEmitter {
                 self.note_block_collection(item, indent, child);
             }
             YamlNodeKind::Sequence(s) if item.style == NodeStyle::Block && !s.is_empty() => {
+                let child = indent + self.loaded_step(item).unwrap_or(STEP);
                 if item.anchor().is_some() || item.tag().is_some() {
                     // An anchored/tagged nested block sequence carries its marker
                     // on the dash line, then breaks to the indented items (the
-                    // compact `- -` form cannot hold a leading `&anchor`/tag). A
-                    // nested sequence's items sit two columns past the dash (the
-                    // fast path's fixed offset), unlike a mapping item above.
+                    // compact `- -` form cannot hold a leading `&anchor`/tag).
+                    // New items sit two columns past the dash (the fast path's
+                    // fixed offset), unlike a mapping item above.
                     self.emit_properties_on_introducer(item);
                     self.emit_inline_comment(item.comments());
                     self.end_introducer_line(item);
@@ -2133,7 +2197,7 @@ impl RoundTripEmitter {
                 } else if item.compact {
                     // A compact nested sequence (`- - 1`) keeps its first item on
                     // this dash line; otherwise it breaks to the next, indented.
-                    self.buf.push(b' ');
+                    self.write_indent(child - indent - 1);
                     self.emit_block_sequence_after_dash(s, child);
                 } else {
                     // As for a mapping item, a comment closing the dash line
@@ -4722,7 +4786,7 @@ pub(crate) fn written_comments(node: &YamlNode) -> CommentsView<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{emit_roundtrip_with, line_break_of, with_line_break, NullStyle};
+    use super::{emit_roundtrip_with, line_break_of, with_line_break, ComposedStream, NullStyle};
     use crate::roundtrip::ast::{BlankRun, NodeStyle, YamlNode, YamlNodeKind};
     use crate::scanner::{ScalarStyle, Span};
 
@@ -4788,9 +4852,39 @@ mod tests {
     /// Re-emit the round-trip AST of `input` and return the re-emitted bytes as
     /// text, asserting the result re-composes (is valid YAML).
     fn reemit(input: &str) -> String {
-        let stream =
-            crate::roundtrip::composer::compose_stream_with(input, Default::default()).unwrap();
-        let out = super::emit_stream_with(&stream, NullStyle::Null).unwrap();
+        reemit_stream(input, &compose_stream(input))
+    }
+
+    /// Like [`reemit`], with every block collection moved to where the emitter
+    /// puts one that has no column of its own: a step in, and the root in
+    /// column 0.
+    fn reemit_moved(input: &str) -> String {
+        fn forget_indentation(node: &mut YamlNode) {
+            // Too far to be recorded.
+            node.set_indentation(u32::MAX);
+            match &mut node.kind {
+                YamlNodeKind::Mapping(pairs) => {
+                    for (key, value) in pairs {
+                        forget_indentation(key);
+                        forget_indentation(value);
+                    }
+                }
+                YamlNodeKind::Sequence(items) => items.iter_mut().for_each(forget_indentation),
+                _ => {}
+            }
+        }
+
+        let mut stream = compose_stream(input);
+        stream.roots.iter_mut().for_each(forget_indentation);
+        reemit_stream(input, &stream)
+    }
+
+    fn compose_stream(input: &str) -> ComposedStream {
+        crate::roundtrip::composer::compose_stream_with(input, Default::default()).unwrap()
+    }
+
+    fn reemit_stream(input: &str, stream: &ComposedStream) -> String {
+        let out = super::emit_stream_with(stream, NullStyle::Null).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(
             crate::roundtrip::composer::compose(&text).is_ok(),
@@ -5050,12 +5144,15 @@ mod tests {
     /// stays in its own style, folded onto one line.
     #[test]
     fn multiline_flow_scalars_rebuild_where_their_source_does_not_fit() {
-        // The emitter indents a nested mapping two columns, past the source's
+        // The emitter moves the nested mapping two columns in, past the source's
         // continuation lines at column 2.
-        assert_eq!(reemit("a:\n b: x\n\n  y\n"), "a:\n  b: \"x\\ny\"\n");
-        assert_eq!(reemit("a:\n b: 'x\n\n  y'\n"), "a:\n  b: \"x\\ny\"\n");
-        assert_eq!(reemit("a:\n b: 'x\n  y'\n"), "a:\n  b: 'x y'\n");
-        assert_eq!(reemit("a:\n b: \"x\n\n  y\"\n"), "a:\n  b: \"x\\ny\"\n");
+        assert_eq!(reemit_moved("a:\n b: x\n\n  y\n"), "a:\n  b: \"x\\ny\"\n");
+        assert_eq!(reemit_moved("a:\n b: 'x\n\n  y'\n"), "a:\n  b: \"x\\ny\"\n");
+        assert_eq!(reemit_moved("a:\n b: 'x\n  y'\n"), "a:\n  b: 'x y'\n");
+        assert_eq!(
+            reemit_moved("a:\n b: \"x\n\n  y\"\n"),
+            "a:\n  b: \"x\\ny\"\n"
+        );
 
         // Keys are rebuilt from their value: an implicit key must stay on one
         // line, so the replay is never tried there.
@@ -5126,7 +5223,7 @@ mod tests {
 
         // A key the emitter moves keeps its scalar's source as long as that
         // still reads back the same there.
-        assert_eq!(reemit("a:\n b: |\n   x\n"), "a:\n  b: |\n   x\n");
+        assert_eq!(reemit_moved("a:\n b: |\n   x\n"), "a:\n  b: |\n   x\n");
     }
 
     /// Where a block scalar's source would read back as something else, it is
@@ -5134,14 +5231,17 @@ mod tests {
     /// key, or its indentation indicator would count from a parent that moved.
     #[test]
     fn block_scalars_rebuild_where_their_source_does_not_fit() {
-        // The emitter indents the nested mapping two columns, onto the source's
+        // The emitter moves the nested mapping two columns in, onto the source's
         // body lines at column 2.
-        assert_eq!(reemit("a:\n b: |\n  x\n"), "a:\n  b: |\n    x\n");
-        assert_eq!(reemit("a:\n b: >\n  x\n  y\n"), "a:\n  b: >\n    x y\n");
+        assert_eq!(reemit_moved("a:\n b: |\n  x\n"), "a:\n  b: |\n    x\n");
+        assert_eq!(
+            reemit_moved("a:\n b: >\n  x\n  y\n"),
+            "a:\n  b: >\n    x y\n"
+        );
 
         // `|1` under a key at column 1 means column 2; under the key moved to
         // column 2 it would mean column 3.
-        assert_eq!(reemit("a:\n b: |1\n   x\n"), "a:\n  b: |2\n     x\n");
+        assert_eq!(reemit_moved("a:\n b: |1\n   x\n"), "a:\n  b: |2\n     x\n");
     }
 
     /// A modified block scalar is rewritten in its own style with a header and
@@ -5737,10 +5837,13 @@ mod tests {
             ("&a ... x\n", "&a ... x\n"),
             ("k: %x\n", "k: %x\n"),
         ] {
-            let out = reemit(input);
+            let out = reemit_moved(input);
             assert_eq!(out, expected, "{input:?}");
             assert!(same_value(input, &out), "{input:?} -> {out:?}");
         }
+
+        // A mapping that stays further in starts no line at column 0.
+        assert_eq!(reemit(" %x: 1\n %y: 2\n"), " %x: 1\n %y: 2\n");
     }
 
     /// A multi-line root plain scalar keeps its source lines where none of

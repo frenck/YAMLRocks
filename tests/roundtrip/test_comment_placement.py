@@ -1873,6 +1873,16 @@ def test_a_comment_at_a_marker_of_its_own_line_keeps_its_column(
             id="below-a-colon-with-a-tag",
         ),
         pytest.param(
+            b"k:\n  ?\n    &x\n  # c\n    a\n  : v\n",
+            b"k:\n  # c\n  ? &x a\n  : v\n",
+            id="below-an-anchor-on-the-line-below-a-question-mark",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n  :\n    !!str\n  # c\n    v\n",
+            b"k:\n  ? a\n  # c\n  : !!str v\n",
+            id="below-a-tag-on-the-line-below-a-colon",
+        ),
+        pytest.param(
             b"k:\n  ? a\n  : !!str &y\n    # c\n    v\n",
             b"k:\n  ? a\n    # c\n  : !!str &y v\n",
             id="below-a-colon-with-a-tag-and-an-anchor",

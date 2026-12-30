@@ -1456,7 +1456,7 @@ fn marker_above(
 /// The column of `marker` (`?` or `:`) when it stands alone on the last of
 /// the source lines `lines` with anything on it: nothing but the dashes of
 /// list items and the `?` of outer keys in front of it (`- ?`, `? ?`), nothing
-/// but an anchor and a tag behind it.
+/// but an anchor and a tag behind it, on its line or the lines below it.
 fn marker_alone_above(
     lines: std::ops::Range<u32>,
     marker: char,
@@ -1468,14 +1468,19 @@ fn marker_alone_above(
 
         &rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())]
     };
+    // An anchor and a tag can have lines of their own below the marker.
+    let is_blank = |character: char| matches!(character, ' ' | '\t');
+    let holds_properties_only = |text: &&str| {
+        text.split(is_blank)
+            .all(|word| word.is_empty() || word.starts_with(['&', '!']))
+    };
     let text = lines
         .rev()
         .map(text_of)
-        .find(|text| !text.trim_matches([' ', '\t']).is_empty())?;
+        .find(|text| !holds_properties_only(text))?;
 
     // The anchor and the tag go first, which leaves the marker as the last
     // word. White space parts the words: `?&x` and `-?` are plain scalars.
-    let is_blank = |character: char| matches!(character, ' ' | '\t');
     let mut upto_marker = text.trim_end_matches(is_blank);
     while let Some((in_front, property)) = upto_marker.rsplit_once(is_blank) {
         if !property.starts_with(['&', '!']) {

@@ -390,6 +390,10 @@ Two things follow from the draft-7 rules:
 - Names under `properties` and `patternProperties` are strings. Write the
   property `8080` as `"8080"`.
 
+The bounds compare exactly, whatever the size of the number: an integer too
+large for a float, like `9007199254740993`, does not pass a `maximum` of
+`9007199254740992`. A `.nan` is within no bound, so it fails each of them.
+
 What sits under a keyword YAMLRocks does not implement is not checked, unless a
 `$ref` points into it.
 

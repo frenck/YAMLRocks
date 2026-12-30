@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 
@@ -584,6 +585,71 @@ def test_schema_bigint_is_integer_and_bounded():
                 "properties": {"n": {"type": "integer", "maximum": 100}},
             },
         )
+
+
+TWO_TO_53 = 2**53
+TWO_TO_64 = 2**64
+TWO_TO_200 = 2**200
+
+
+@pytest.mark.parametrize(
+    ("value", "schema"),
+    [
+        (TWO_TO_53 + 1, {"maximum": TWO_TO_53}),
+        (TWO_TO_53 + 1, {"maximum": float(TWO_TO_53)}),
+        (TWO_TO_53 + 1, {"exclusiveMaximum": TWO_TO_53 + 1}),
+        (TWO_TO_53 + 1, {"minimum": TWO_TO_53 + 2}),
+        (-TWO_TO_53 - 1, {"minimum": -TWO_TO_53}),
+        (-TWO_TO_53 - 1, {"exclusiveMinimum": -TWO_TO_53 - 1}),
+        (TWO_TO_64 + 1, {"maximum": TWO_TO_64}),
+        (TWO_TO_200 + 1, {"maximum": TWO_TO_200}),
+        (TWO_TO_200 + 1, {"maximum": float(TWO_TO_200)}),
+        (-TWO_TO_200 - 1, {"minimum": -TWO_TO_200}),
+        (TWO_TO_200, {"maximum": TWO_TO_64}),
+        (TWO_TO_200, {"exclusiveMaximum": float(TWO_TO_200)}),
+    ],
+)
+def test_a_bound_compares_a_large_integer_exactly(value, schema):
+    """An integer past what a float holds is not rounded onto its bound."""
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match=f"value {value} "):
+        yamlrocks.loads(str(value).encode(), schema=schema)
+
+
+@pytest.mark.parametrize(
+    ("value", "schema"),
+    [
+        (TWO_TO_53 + 1, {"maximum": TWO_TO_53 + 1, "minimum": TWO_TO_53 + 1}),
+        (TWO_TO_53 + 1, {"exclusiveMaximum": TWO_TO_53 + 2}),
+        (TWO_TO_53 + 1, {"exclusiveMinimum": TWO_TO_53}),
+        (TWO_TO_200 + 1, {"minimum": TWO_TO_200 + 1, "maximum": TWO_TO_200 + 1}),
+        (TWO_TO_200, {"maximum": float(TWO_TO_200), "minimum": float(TWO_TO_200)}),
+        (TWO_TO_200 + 1, {"exclusiveMinimum": float(TWO_TO_200)}),
+        (-TWO_TO_200, {"maximum": 0, "minimum": -math.inf}),
+        (5, {"maximum": 5.5, "exclusiveMinimum": 4.5}),
+    ],
+)
+def test_a_large_integer_within_its_bounds_passes(value, schema):
+    """The exact comparison lets through what is within the bounds."""
+    assert yamlrocks.loads(str(value).encode(), schema=schema) == value
+
+
+@pytest.mark.parametrize(
+    "keyword", ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]
+)
+@pytest.mark.parametrize("option", [0, yamlrocks.OPT_ROUND_TRIP])
+def test_a_nan_is_within_no_bound(keyword, option):
+    """A NaN is neither below nor above a bound, so it fails each of them."""
+    message = f"value NaN cannot be compared with {keyword} 0"
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match=message):
+        yamlrocks.loads(b".nan", option=option, schema={keyword: 0})
+
+
+def test_an_infinity_is_checked_against_a_bound():
+    """An infinity is past every bound on its side, and within one on the other."""
+    schema = {"minimum": 0}
+    assert yamlrocks.loads(b".inf", schema=schema) == math.inf
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError, match="value -inf is less"):
+        yamlrocks.loads(b"-.inf", schema=schema)
 
 
 def test_schema_accepts_integer_valued_float_bounds():

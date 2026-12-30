@@ -1720,3 +1720,42 @@ def test_a_comment_above_a_colon_of_its_own_line_keeps_its_column(
     doc = yamlrocks.loads(source, option=RT)
 
     assert reemit.emit_from_tree(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"k:\n  ? a\n    # c\n  :\n    b: 1\n",
+            b"k:\n  ? a\n  :\n    # c\n    b: 1\n",
+            id="mapping-in-line-with-its-keys",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n  # c\n  :\n    b: 1\n",
+            b"k:\n  ? a\n  :\n  # c\n    b: 1\n",
+            id="mapping-in-line-with-the-colon",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n    # c\n  :\n    - 1\n",
+            b"k:\n  ? a\n  :\n    # c\n    - 1\n",
+            id="list-in-line-with-its-items",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n  # c\n  :\n    - 1\n",
+            b"k:\n  ? a\n  :\n  # c\n    - 1\n",
+            id="list-in-line-with-the-colon",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n    # c\n  : b: 1\n",
+            b"k:\n  ? a\n  :\n    # c\n    b: 1\n",
+            id="mapping-on-the-line-of-the-colon",
+        ),
+    ],
+)
+def test_a_comment_above_a_colon_with_a_block_collection_keeps_its_column(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment above the `:` of a `? key` pair is written below it for a block collection, at its own column."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == expected

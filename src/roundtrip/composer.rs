@@ -1374,19 +1374,26 @@ struct HeadColumns {
 ///
 /// The value of a `? key` pair can start below the line of its `:`. The
 /// comments above that `:`, the first of them on `first_comment_line`, are
-/// written in line with it, so that line is the one to count from.
+/// written in line with it, so that line is the one to count from. Not for a
+/// block collection (`is_block_collection`), which starts at `column`: its
+/// comments are written below the `:`, in line with its entries.
 fn head_columns(
-    line: u32,
+    (line, column): (u32, u32),
+    is_block_collection: bool,
     first_comment_line: u32,
     introducer_line: Option<u32>,
     intro: Intro,
     context: &CommentContext<'_>,
 ) -> HeadColumns {
-    let line = match intro {
-        Intro::None => first_line_with_content(first_comment_line, line, context),
-        Intro::AfterKey(..) | Intro::AfterDash(_) => line,
+    let indentation = match intro {
+        Intro::None if is_block_collection && follows_a_colon(line, column, context) => column,
+        Intro::None if is_block_collection => indentation_of(line, context),
+        Intro::None => indentation_of(
+            first_line_with_content(first_comment_line, line, context),
+            context,
+        ),
+        Intro::AfterKey(..) | Intro::AfterDash(_) => indentation_of(line, context),
     };
-    let indentation = indentation_of(line, context);
 
     let above_introducer = match (intro, introducer_line) {
         (Intro::AfterDash(dash_column), Some(_)) => dash_column,
@@ -1406,6 +1413,15 @@ fn indentation_of(line: u32, context: &CommentContext<'_>) -> u32 {
         .iter()
         .take_while(|&&byte| byte == b' ')
         .count() as u32
+}
+
+/// Whether the `:` of a `? key` pair opens the source line `line`, in front
+/// of the node at `column`.
+fn follows_a_colon(line: u32, column: u32, context: &CommentContext<'_>) -> bool {
+    let colon_column = indentation_of(line, context);
+    let colon_offset = context.line_starts[line as usize] + colon_column as usize;
+
+    colon_column < column && context.input.as_bytes().get(colon_offset) == Some(&b':')
 }
 
 /// The first source line from `first` on, above `end`, that holds something
@@ -2144,7 +2160,19 @@ fn visit_for_comments_inner(
     // introduced it trails this entry, the rest are standalone lines above it.
     if has_comment_above(line, context, state) {
         let first_comment_line = context.comments[state.cursor].span.line;
-        let columns = head_columns(line, first_comment_line, introducer_line, intro, context);
+        let is_block_collection = style == NodeStyle::Block
+            && matches!(
+                &node.kind,
+                YamlNodeKind::Mapping(..) | YamlNodeKind::Sequence(..)
+            );
+        let columns = head_columns(
+            (line, column),
+            is_block_collection,
+            first_comment_line,
+            introducer_line,
+            intro,
+            context,
+        );
         while let Some(comment) = context.comments.get(state.cursor) {
             if comment.span.line >= line {
                 break;

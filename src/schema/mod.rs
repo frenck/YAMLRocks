@@ -21,11 +21,13 @@
 
 mod check;
 mod directive;
+mod number;
 
 pub use check::{CheckedSchema, MalformedSchema};
 pub use directive::find_schema_ref;
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -832,56 +834,63 @@ fn check_numeric(
     errors: &mut Vec<SchemaError>,
 ) {
     let Some(num) = as_f64(resolved) else { return };
-    if let Some(min) = get(schema, "minimum").and_then(as_f64) {
-        if num < min {
-            errors.push(err(
-                node,
-                path,
-                &format!("value {num} is less than minimum {min}"),
-            ));
-        }
+    let value = shown_number(resolved);
+
+    // Each bound, with the orderings of the value against it that it accepts
+    // and what the value is when it has another one. A NaN orders with
+    // nothing, so it is within no bound.
+    let bounds: [(&str, &[Ordering], &str); 4] = [
+        (
+            "minimum",
+            &[Ordering::Greater, Ordering::Equal],
+            "is less than minimum",
+        ),
+        (
+            "maximum",
+            &[Ordering::Less, Ordering::Equal],
+            "is greater than maximum",
+        ),
+        (
+            "exclusiveMinimum",
+            &[Ordering::Greater],
+            "is not greater than",
+        ),
+        ("exclusiveMaximum", &[Ordering::Less], "is not less than"),
+    ];
+    for (keyword, accepted, failure) in bounds {
+        let Some(bound) = get(schema, keyword).filter(|bound| as_f64(bound).is_some()) else {
+            continue;
+        };
+        let bound_shown = shown_number(bound);
+        let message = match number::compare(resolved, bound) {
+            Some(ordering) if accepted.contains(&ordering) => continue,
+            Some(_) => format!("value {value} {failure} {bound_shown}"),
+            None => format!("value {value} cannot be compared with {keyword} {bound_shown}"),
+        };
+        errors.push(err(node, path, &message));
     }
-    if let Some(max) = get(schema, "maximum").and_then(as_f64) {
-        if num > max {
-            errors.push(err(
-                node,
-                path,
-                &format!("value {num} is greater than maximum {max}"),
-            ));
-        }
-    }
-    if let Some(v) = get(schema, "exclusiveMinimum") {
-        if let Some(min) = as_f64(v) {
-            if num <= min {
-                errors.push(err(
-                    node,
-                    path,
-                    &format!("value {num} is not greater than {min}"),
-                ));
-            }
-        }
-    }
-    if let Some(v) = get(schema, "exclusiveMaximum") {
-        if let Some(max) = as_f64(v) {
-            if num >= max {
-                errors.push(err(
-                    node,
-                    path,
-                    &format!("value {num} is not less than {max}"),
-                ));
-            }
-        }
-    }
+
     if let Some(mult_value) = get(schema, "multipleOf") {
         if let Some(mult) = as_f64(mult_value) {
             if mult > 0.0 && !is_multiple_of(resolved, mult_value, num, mult) {
+                let mult = shown_number(mult_value);
                 errors.push(err(
                     node,
                     path,
-                    &format!("value {num} is not a multiple of {mult}"),
+                    &format!("value {value} is not a multiple of {mult}"),
                 ));
             }
         }
+    }
+}
+
+/// A number as an error message shows it: an integer by its own digits, which
+/// a float would round past 2^53, and cut short when it is very long.
+fn shown_number(value: &Value) -> String {
+    match value {
+        Value::Int(int) => int.to_string(),
+        Value::BigInt(literal) => shown(literal).into_owned(),
+        _ => as_f64(value).map_or_else(String::new, |float| float.to_string()),
     }
 }
 
@@ -1421,8 +1430,8 @@ fn as_f64(value: &Value) -> Option<f64> {
     match value {
         Value::Int(i) => Some(*i as f64),
         Value::Float(f) => Some(*f),
-        // A big integer is compared lossily against `minimum`/`maximum`, matching
-        // how a JSON Schema validator coerces it to a number for bound checks.
+        // The nearest float, which says a big integer is a number. The bound
+        // checks compare it exactly, see [`number::compare`].
         Value::BigInt(s) => Some(crate::resolver::bigint::to_f64(s)),
         _ => None,
     }

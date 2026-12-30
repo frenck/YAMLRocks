@@ -30,6 +30,10 @@ SOURCES = {
     "empty mapping": "src: {}\n",
     "flow list": "src: [a, 'b', [0x1F, {c: d}]] # behind\n",
     "flow over lines": "src: [\n    a, # first\n    # second\n    b,\n  ]\n",
+    "flow over lines without comments": (
+        "src: [\n    a,\n\n    {b: 1,\n     c: [2,\n      3]},\n  ]\n"
+    ),
+    "flow below its key": "src:\n   [a,\n    b\n   ]\n",
     "flow mapping": 'src: {a: 1, "b": [x, y]}\n',
     "block list": "src: # behind\n  # head\n  - a # first\n  # second\n  - 'b'\n  # foot\n",
     "indentless list": "src:\n- a\n- b: 1\n  c: 2\n- - x\n  - y\n",

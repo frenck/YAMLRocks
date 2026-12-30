@@ -1719,18 +1719,24 @@ impl WalkState {
 /// `dash`: how far in, and whether it opened on the line of that dash (`- - 1`,
 /// `- a: 1`), the compact form, so the emitter keeps it on that line instead of
 /// breaking to the next.
-fn record_place_after_dash(node: &mut YamlNode, dash: Span) {
+///
+/// Of a flow collection only how far in it stands, for one below its dash.
+fn record_place_after_dash(node: &mut YamlNode, dash: Span, input: &str) {
     if node.is_filled_block_collection() {
         node.set_indentation(node.span.column.saturating_sub(dash.column));
         node.compact = node.span.line == dash.line;
+    } else {
+        record_indentation(node, dash.column, input);
     }
 }
 
-/// Record how far the block collection `node` stands from `column`, that of the
-/// entry it is the key or the value of, or 0 for a document root. Not for one
-/// on the line of its `?` or `:` (`? - a`), which is written below it.
+/// Record how far the block or flow collection `node` stands from `column`,
+/// that of the entry it is the key or the value of, or 0 for a document root.
+/// Not for one on the line of its `?` or `:` (`? - a`), which is written below
+/// it.
 fn record_indentation(node: &mut YamlNode, column: u32, input: &str) {
-    if node.is_filled_block_collection() && open_their_line(node.span.offset, input) {
+    let is_collection = node.is_filled_block_collection() || node.is_flow_collection();
+    if is_collection && open_their_line(node.span.offset, input) {
         node.set_indentation(node.span.column.saturating_sub(column));
     }
 }
@@ -3230,6 +3236,11 @@ struct Composer<'input> {
     /// [`Self::compose_sequence`]).
     peeked: Option<Event<'input>>,
     state: ComposeState<'input>,
+    /// The lowest column a line of a flow collection can start in where the
+    /// composer is: one past the column of the block mapping or sequence
+    /// around it, or 0 without one. The emitter calls it the continuation
+    /// floor.
+    line_floor: u32,
 }
 
 impl<'input> Composer<'input> {
@@ -3245,6 +3256,7 @@ impl<'input> Composer<'input> {
         Ok(Self {
             parser,
             peeked: None,
+            line_floor: 0,
             state: ComposeState::new(input, data)?,
         })
     }
@@ -3470,11 +3482,17 @@ impl<'input> Composer<'input> {
             EventKind::MappingStart {
                 properties, flow, ..
             } => {
+                let outer_floor = self.line_floor;
+                if !flow {
+                    self.line_floor = span.column + 1;
+                }
                 let (pairs, end) = self.compose_mapping(flow, span.column)?;
+                self.line_floor = outer_floor;
+
                 let mut node = YamlNode::new(YamlNodeKind::Mapping(pairs), span)
                     .with_style(collection_style(flow));
                 if flow {
-                    record_flow_blanks(&mut node, end, self.state.input)?;
+                    record_flow_blanks(&mut node, end, self.state.input, self.line_floor)?;
                 }
                 (properties, node, end)
             }
@@ -3482,11 +3500,14 @@ impl<'input> Composer<'input> {
             EventKind::SequenceStart {
                 properties, flow, ..
             } => {
+                let outer_floor = self.line_floor;
                 let (items, end) = self.compose_sequence(flow)?;
+                self.line_floor = outer_floor;
+
                 let mut node = YamlNode::new(YamlNodeKind::Sequence(items), span)
                     .with_style(collection_style(flow));
                 if flow {
-                    record_flow_blanks(&mut node, end, self.state.input)?;
+                    record_flow_blanks(&mut node, end, self.state.input, self.line_floor)?;
                 }
                 (properties, node, end)
             }
@@ -3646,6 +3667,9 @@ impl<'input> Composer<'input> {
             // An empty block entry (`-` alone) is a null at its `-`.
             let dash = dash_of(&item_event);
             let key_span = node_start(&item_event);
+            if let Some(dash) = dash {
+                self.line_floor = dash.column + 1;
+            }
             let mut node = if is_missing_node(&item_event) {
                 YamlNode::new(YamlNodeKind::Null, dash.unwrap_or(item_event.span))
             } else {
@@ -3653,7 +3677,7 @@ impl<'input> Composer<'input> {
             };
 
             if let Some(dash) = dash {
-                record_place_after_dash(&mut node, dash);
+                record_place_after_dash(&mut node, dash, self.state.input);
                 mark_dash_pad(&mut node, dash);
                 self.state.record_detached_dash(&node, dash);
             }
@@ -3793,10 +3817,11 @@ fn collection_end(flow: bool, end_event: &Event<'_>, entries_end: usize) -> usiz
     }
 }
 
-/// Record the spaces and tabs in `node`, a flow collection that opens at its
-/// span and ends at `end`, on the entries they stand next to: those inside its
-/// brackets, and those around every `,` and `:` between them. The entries of
-/// this collection only: a nested one has recorded its own.
+/// Record the spaces, tabs and line breaks in `node`, a flow collection that
+/// opens at its span and ends at `end`, on the entries they stand next to:
+/// those inside its brackets, and those around every `,` and `:` between them.
+/// The entries of this collection only: a nested one has recorded its own.
+/// `line_floor` is the lowest column its lines can start in.
 ///
 /// Only what differs from the layout the emitter writes itself (`[a, b]`,
 /// `{a: 1}`) is stored, so a collection in that layout allocates nothing. The
@@ -3805,14 +3830,21 @@ fn collection_end(flow: bool, end_event: &Event<'_>, entries_end: usize) -> usiz
 /// Kept out of line: the frame of its caller is on the stack once per level of
 /// nesting.
 #[inline(never)]
-fn record_flow_blanks(node: &mut YamlNode, end: usize, input: &str) -> Result<(), OutOfMemory> {
+fn record_flow_blanks(
+    node: &mut YamlNode,
+    end: usize,
+    input: &str,
+    line_floor: u32,
+) -> Result<(), OutOfMemory> {
     let closer = end - 1;
     let mut reader = FlowBlankReader {
         input,
+        line_floor: line_floor as usize,
         at: node.span.offset + 1,
         behind_comma: false,
+        entry_line: None,
     };
-    let behind_opener = reader.blanks_on_line().unwrap_or_default();
+    let behind_opener = reader.gap();
 
     let is_empty = match &mut node.kind {
         YamlNodeKind::Mapping(pairs) => {
@@ -3840,90 +3872,167 @@ fn record_flow_blanks(node: &mut YamlNode, end: usize, input: &str) -> Result<()
         _ => return Ok(()),
     };
 
-    let last = reader.blanks_on_line().unwrap_or_default();
-    let before_closer = if reader.at + last.len() != closer {
-        ""
-    } else if is_empty {
+    let before_closer = if is_empty {
         behind_opener
-    } else if reader.behind_comma && behind_opener.is_empty() {
-        // The blanks behind a trailing comma (`[1, ]`) come with that comma,
-        // which a rebuild leaves out, unless the brackets are padded too.
-        ""
     } else {
-        last
+        reader.gap()
     };
-    if !behind_opener.is_empty() || !before_closer.is_empty() {
+    let reaches_closer = is_empty || reader.at + before_closer.text.len() == closer;
+    debug_assert!(reaches_closer, "only blanks stand between the entries");
+
+    // A comment in an empty collection is written behind its brackets, which
+    // then have nothing left to stand on lines of their own for.
+    let is_emptied = is_empty && behind_opener.holds_comment;
+    let has_blanks = !behind_opener.text.is_empty() || !before_closer.text.is_empty();
+    if has_blanks && !is_emptied {
         node.set_blanks_inside_brackets(
-            fallible::copy_text(behind_opener)?.into_boxed_str(),
-            fallible::copy_text(before_closer)?.into_boxed_str(),
+            behind_opener.recorded(reader.line_floor)?,
+            before_closer.recorded(reader.line_floor)?,
         );
+    }
+    node.set_trailing_comma(reader.behind_comma);
+    if let Some(line) = reader.entry_line {
+        node.set_entry_line(line.recorded);
     }
     Ok(())
 }
 
-/// Reads the blanks between the entries of a flow collection, front to back.
+/// What stands between two parts of a flow collection in the source: spaces,
+/// tabs, line breaks and comments.
+#[derive(Clone, Copy)]
+struct FlowText<'a> {
+    text: &'a str,
+    holds_comment: bool,
+}
+
+impl FlowText<'_> {
+    fn breaks_line(self) -> bool {
+        self.text.contains(['\n', '\r'])
+    }
+
+    /// This text the way a node holds it, in a collection whose lines can
+    /// start at `line_floor`: with a `\n` for every line break, the
+    /// indentation behind the last one counted from there, and no comments.
+    ///
+    /// A line indented less has tabs for the rest, which are no indentation.
+    /// They stay, and the emitter puts the spaces that are missing in front.
+    fn recorded(self, line_floor: usize) -> Result<Box<str>, OutOfMemory> {
+        let Some(last_break) = self.text.rfind(['\n', '\r']) else {
+            return Ok(fallible::copy_text(self.text)?.into_boxed_str());
+        };
+        let (lines, last_line) = self.text.split_at(last_break + 1);
+        let spaces = last_line.len() - last_line.trim_start_matches(' ').len();
+        let last_line = &last_line[spaces.min(line_floor)..];
+        let lines = if self.holds_comment { "\n" } else { lines };
+
+        let mut recorded = String::new();
+        let mut rest = lines;
+        while let Some(end) = rest.find(['\n', '\r']) {
+            fallible::push_text(&mut recorded, &rest[..end])?;
+            fallible::push_char(&mut recorded, '\n')?;
+            let behind = &rest[end..];
+            rest = behind.strip_prefix("\r\n").unwrap_or(&behind[1..]);
+        }
+        fallible::push_text(&mut recorded, last_line)?;
+        Ok(recorded.into_boxed_str())
+    }
+}
+
+/// The line break a flow collection has behind its commas (see
+/// [`YamlNode::entry_line`]).
+struct EntryLine<'a> {
+    /// The text it was first read as.
+    text: &'a str,
+    recorded: Box<str>,
+}
+
+/// Reads what is between the entries of a flow collection, front to back.
 struct FlowBlankReader<'a> {
     input: &'a str,
+    /// The lowest column a line of the collection can start in.
+    line_floor: usize,
     /// Where the part not read yet starts.
     at: usize,
     /// Whether that is right behind the `,` that ends an entry.
     behind_comma: bool,
+    /// The first line break behind such a `,`.
+    entry_line: Option<EntryLine<'a>>,
 }
 
 impl<'a> FlowBlankReader<'a> {
-    /// The spaces and tabs from here on.
-    fn blanks(&self) -> &'a str {
-        let rest = &self.input[self.at..];
-        &rest[..rest.len() - rest.trim_start_matches([' ', '\t']).len()]
-    }
-
-    /// The spaces and tabs from here on, when what they are in front of is on
-    /// the same line. `None` in front of a line break or a comment.
-    fn blanks_on_line(&self) -> Option<&'a str> {
-        let blanks = self.blanks();
-        let next = self.input.as_bytes().get(self.at + blanks.len());
-        (!matches!(next, None | Some(b'\n' | b'\r' | b'#'))).then_some(blanks)
-    }
-
-    /// Go past the blanks, line breaks and comments from here on, to the next
-    /// character of the collection itself, and past that if it is `indicator`.
-    /// Returns whether it was.
-    fn skip_past(&mut self, indicator: char) -> bool {
-        let mut rest = &self.input[self.at..];
+    /// The blanks, line breaks and comments from here on, up to the next
+    /// character of the collection itself.
+    fn gap(&self) -> FlowText<'a> {
+        let from_here = &self.input[self.at..];
+        let mut rest = from_here;
+        let mut holds_comment = false;
         loop {
             rest = rest.trim_start_matches([' ', '\t', '\n', '\r']);
             if !rest.starts_with('#') {
                 break;
             }
+            holds_comment = true;
             rest = rest.find(['\n', '\r']).map_or("", |end| &rest[end..]);
         }
 
-        let behind = rest.strip_prefix(indicator);
-        self.at = self.input.len() - behind.unwrap_or(rest).len();
-        behind.is_some()
+        FlowText {
+            text: &from_here[..from_here.len() - rest.len()],
+            holds_comment,
+        }
     }
 
-    /// Record the blanks behind the `,` this reader is at on `entry`, the key
-    /// or item that follows it. The first entry has none in front of it.
+    /// Whether `gap`, which starts here, ends in front of `indicator`.
+    fn is_followed_by(&self, gap: FlowText<'_>, indicator: u8) -> bool {
+        self.input.as_bytes().get(self.at + gap.text.len()) == Some(&indicator)
+    }
+
+    /// Record what is behind the `,` this reader is at on `entry`, the key or
+    /// item that follows it. The first entry has none in front of it.
     fn record_behind_comma(&mut self, entry: &mut YamlNode) -> Result<(), OutOfMemory> {
-        if self.behind_comma {
-            self.record_behind_indicator(entry)?;
+        if !self.behind_comma {
+            return Ok(());
+        }
+
+        let gap = self.gap();
+        if !gap.breaks_line() {
+            return self.record_behind_indicator(entry, gap);
+        }
+
+        // Most entries have the same line break in front of them, which is
+        // kept once.
+        if let Some(line) = &self.entry_line {
+            if line.text != gap.text {
+                let recorded = gap.recorded(self.line_floor)?;
+                if line.recorded != recorded {
+                    entry.set_blanks_behind_indicator(Some(recorded));
+                    return Ok(());
+                }
+            }
+        } else {
+            self.entry_line = Some(EntryLine {
+                text: gap.text,
+                recorded: gap.recorded(self.line_floor)?,
+            });
+        }
+        entry.set_on_entry_line();
+        Ok(())
+    }
+
+    /// Record `gap` as what is behind the indicator in front of `node`, unless
+    /// it is the one space the emitter writes.
+    fn record_behind_indicator(
+        &self,
+        node: &mut YamlNode,
+        gap: FlowText<'_>,
+    ) -> Result<(), OutOfMemory> {
+        if gap.text != FLOW_SPACE {
+            node.set_blanks_behind_indicator(Some(gap.recorded(self.line_floor)?));
         }
         Ok(())
     }
 
-    /// Record the blanks from here on as those behind the indicator in front of
-    /// `node`, unless they are the one space the emitter writes.
-    fn record_behind_indicator(&self, node: &mut YamlNode) -> Result<(), OutOfMemory> {
-        if let Some(blanks) = self.blanks_on_line().filter(|blanks| *blanks != FLOW_SPACE) {
-            let blanks = fallible::copy_text(blanks)?.into_boxed_str();
-            node.set_blanks_behind_indicator(Some(blanks));
-        }
-        Ok(())
-    }
-
-    /// Record the blanks on both sides of the `:` between `key` and `value`,
-    /// and go to the end of the value. Without a `:` (`{a, b}`) there are none.
+    /// Record what is on both sides of the `:` between `key` and `value`, and
+    /// go to the end of the value. Without a `:` (`{a, b}`) there is nothing.
     fn record_around_colon(
         &mut self,
         key: &mut YamlNode,
@@ -3932,53 +4041,57 @@ impl<'a> FlowBlankReader<'a> {
         let is_mark_alone = key.explicit_key && is_bare_empty(key);
         if is_mark_alone {
             // It has no place of its own in the source, only its `?`.
-            self.skip_past('?');
+            let gap = self.gap();
+            if self.is_followed_by(gap, b'?') {
+                self.at += gap.text.len() + 1;
+            }
         } else {
             self.at = self.at.max(key.end_offset);
         }
 
-        let before = self.blanks();
-        let behind_colon = self.at + before.len() + 1;
-        if self.input.as_bytes().get(behind_colon - 1) != Some(&b':') {
-            // On another line, or not there at all. The blanks behind a `?`
-            // alone (`[? ]`) are what makes it one, so they are its own.
-            if is_mark_alone {
-                self.at += before.len();
+        let before = self.gap();
+        if !self.is_followed_by(before, b':') {
+            // The blanks behind a `?` alone (`[? ]`) are what makes it one, so
+            // they are its own.
+            if is_mark_alone && !before.breaks_line() {
+                self.at += before.text.len();
             }
 
             // Left out with its `:`, a value has no place of its own: what
             // follows the key is read as what follows the entry.
-            let key_end = self.at;
-            if is_bare_empty(value) && !self.skip_past(':') {
+            if is_bare_empty(value) {
                 value.set_colon_left_out(true);
-                self.at = key_end;
-                return Ok(());
+            } else {
+                self.at = self.at.max(value.end_offset);
             }
-
-            self.at = key_end.max(value.end_offset);
             return Ok(());
         }
 
         // The emitter writes one space behind an alias itself.
         let is_default = match key.kind {
-            YamlNodeKind::Alias(_) => before == FLOW_SPACE,
-            _ => before.is_empty(),
+            YamlNodeKind::Alias(_) => before.text == FLOW_SPACE,
+            _ => before.text.is_empty(),
         };
         if !is_default {
-            key.set_blanks_before_indicator(fallible::copy_text(before)?.into_boxed_str());
+            key.set_blanks_before_indicator(before.recorded(self.line_floor)?);
         }
 
-        self.at = behind_colon;
-        self.record_behind_indicator(value)?;
-        if is_bare_empty(value) {
-            // All that is behind the `:` are those blanks.
-            self.at += self.blanks().len();
+        self.at += before.text.len() + 1;
+        let behind = self.gap();
+        let is_left_out = is_bare_empty(value);
+        // A line break behind a value left out is read as what is in front of
+        // the `,` or bracket below it.
+        if !(is_left_out && behind.breaks_line()) {
+            self.record_behind_indicator(value, behind)?;
+            if is_left_out {
+                self.at += behind.text.len();
+            }
         }
         self.at = self.at.max(value.end_offset);
         Ok(())
     }
 
-    /// Record the blanks between `node`, the value or item that ends an entry,
+    /// Record what is between `node`, the value or item that ends an entry,
     /// and the `,` behind it, and go past that. Without a `,` the reader stays
     /// at the end of `node`.
     fn record_before_comma(&mut self, node: &mut YamlNode) -> Result<(), OutOfMemory> {
@@ -3986,17 +4099,19 @@ impl<'a> FlowBlankReader<'a> {
             self.at = self.at.max(node.end_offset);
         }
 
-        let blanks = self.blanks();
-        let end = self.at;
-        self.behind_comma = self.skip_past(',');
+        let gap = self.gap();
+        self.behind_comma = self.is_followed_by(gap, b',');
         if !self.behind_comma {
-            self.at = end;
-        } else if matches!(node.kind, YamlNodeKind::Null) && !node.colon_left_out() {
-            // What parts an anchor or a tag alone from the `,` (`[!t , a]`) is
-            // written with that. A value left out with its `:` stands in for
-            // its key here (`{a , b}`).
-        } else if !blanks.is_empty() && self.at == end + blanks.len() + 1 {
-            node.set_blanks_before_indicator(fallible::copy_text(blanks)?.into_boxed_str());
+            return Ok(());
+        }
+        self.at += gap.text.len() + 1;
+
+        // What parts an anchor or a tag alone from the `,` (`[!t , a]`) is
+        // written with that. A value left out with its `:` stands in for its
+        // key here (`{a , b}`).
+        let has_own_blank = matches!(node.kind, YamlNodeKind::Null) && !node.colon_left_out();
+        if !gap.text.is_empty() && (!has_own_blank || gap.breaks_line()) {
+            node.set_blanks_before_indicator(gap.recorded(self.line_floor)?);
         }
         Ok(())
     }
@@ -4018,7 +4133,8 @@ mod tests {
     use crate::parser::ParseOptions;
     use crate::resolver::Schema;
     use crate::roundtrip::ast::{
-        BlankRun, Comments, FootComment, HeadComment, NodeStyle, NodeTag, YamlNode, YamlNodeKind,
+        BlankRun, Comments, FlowGap, FootComment, HeadComment, NodeStyle, NodeTag, YamlNode,
+        YamlNodeKind,
     };
     use crate::roundtrip::emit::emit_stream_with;
     use crate::scanner::ScalarStyle;
@@ -4857,12 +4973,40 @@ mod tests {
     /// The blanks recorded on `node`: inside its brackets, then in front of the
     /// indicator behind it and behind the one in front of it.
     fn flow_blanks(node: &YamlNode) -> (&str, &str, &str, Option<&str>) {
+        let holds_entries = match &node.kind {
+            YamlNodeKind::Mapping(pairs) => !pairs.is_empty(),
+            YamlNodeKind::Sequence(items) => !items.is_empty(),
+            _ => false,
+        };
+        let (behind_opener, before_closer) = node.blanks_inside_brackets(holds_entries);
         (
-            node.blanks_behind_opener(),
-            node.blanks_before_closer(),
+            behind_opener,
+            before_closer,
             node.blanks_before_indicator(),
             node.blanks_behind_indicator(),
         )
+    }
+
+    /// The items of the list `node`.
+    fn items(node: &YamlNode) -> &[YamlNode] {
+        let YamlNodeKind::Sequence(items) = &node.kind else {
+            panic!("a list: {node:?}");
+        };
+        items
+    }
+
+    /// The pairs of the mapping `node`.
+    fn pairs(node: &YamlNode) -> &[(YamlNode, YamlNode)] {
+        let YamlNodeKind::Mapping(pairs) = &node.kind else {
+            panic!("a mapping: {node:?}");
+        };
+        pairs
+    }
+
+    /// What `list` has behind the comma in front of its item at `index`.
+    fn behind_comma(list: &YamlNode, index: usize) -> &str {
+        let items = items(list);
+        FlowGap::between(list, &items[index - 1], &items[index]).behind_comma
     }
 
     #[test]
@@ -4893,17 +5037,96 @@ mod tests {
     }
 
     #[test]
-    fn records_no_blanks_next_to_a_line_break_or_a_comment() {
-        let r = root("a: [ # n\n  1,\n  2 # m\n  ,3\n  ]\n");
+    fn records_the_line_breaks_in_a_flow_collection() {
+        let r = root("a: [\n    1,\n    2 ,\n\n  3, 4\n  ]\nb: [1, 2,\n ]\n");
+
+        // Indentation counts from column 1, one past the key.
+        let list = get(&r, "a");
+        assert_eq!(flow_blanks(list), ("\n   ", "\n ", "", None));
+        assert_eq!(list.entry_line(), Some("\n   "));
+        assert!(!list.has_trailing_comma());
+        assert_eq!(behind_comma(list, 1), "\n   ");
+        assert_eq!(items(list)[1].blanks_before_indicator(), " ");
+        assert_eq!(behind_comma(list, 2), "\n\n ");
+        assert_eq!(behind_comma(list, 3), " ");
+
+        // Only one with another line break holds that itself.
+        assert_eq!(flow_blanks(&items(list)[1]).3, None);
+        assert_eq!(flow_blanks(&items(list)[2]).3, Some("\n\n "));
+
+        let list = get(&r, "b");
+        assert_eq!(flow_blanks(list), ("", "\n", "", None));
+        assert_eq!(list.entry_line(), None);
+        assert!(list.has_trailing_comma());
+    }
+
+    #[test]
+    fn counts_the_indentation_of_a_flow_line_from_its_block() {
+        let shapes = [
+            "[\n  1]\n",
+            "a: [\n   1]\n",
+            "- [\n   1]\n",
+            "- a: [\n     1]\n",
+            "a:\n  - [\n     1]\n",
+            "a:\n  b:\n    [\n     1]\n",
+            "&x a: [\n   1]\n",
+            "a: {b: 1}\nc: [\n   1]\n",
+        ];
+        for source in shapes {
+            let r = root(source);
+            let mut node = &r;
+            while node.style == NodeStyle::Block {
+                node = match &node.kind {
+                    YamlNodeKind::Mapping(pairs) => &pairs.last().unwrap().1,
+                    _ => &items(node)[0],
+                };
+            }
+            assert_eq!(flow_blanks(node).0, "\n  ", "{source:?}");
+        }
+    }
+
+    #[test]
+    fn records_every_line_break_as_a_line_feed() {
+        for line_break in ["\n", "\r\n", "\r"] {
+            let source = "a: [1, \n \t\n  2]\n".replace('\n', line_break);
+            let r = root(&source);
+            assert_eq!(behind_comma(get(&r, "a"), 1), " \n \t\n ");
+        }
+    }
+
+    #[test]
+    fn records_the_line_breaks_around_a_colon() {
+        let r = root("a: {b\n  : 1, c:\n   2, d:\n }\n");
+
+        let [(b, one), (_, two), (_, left_out)] = pairs(get(&r, "a")) else {
+            panic!("three pairs: {r:?}");
+        };
+        assert_eq!(b.blanks_before_indicator(), "\n ");
+        assert_eq!(one.blanks_behind_indicator(), None);
+        assert_eq!(two.blanks_behind_indicator(), Some("\n  "));
+
+        // Behind a value left out it is in front of the bracket.
+        assert_eq!(left_out.blanks_behind_indicator(), None);
+        assert_eq!(flow_blanks(get(&r, "a")).1, "\n");
+    }
+
+    #[test]
+    fn records_only_the_line_break_of_a_place_with_a_comment() {
+        let r = root("a: [ # n\n  1,\n\n  2 # m\n  ,3\n  ]\n");
 
         let list = get(&r, "a");
-        assert_eq!(flow_blanks(list), ("", "", "", None));
-        let YamlNodeKind::Sequence(items) = &list.kind else {
-            panic!("a list: {list:?}");
-        };
-        assert_eq!(flow_blanks(&items[0]), ("", "", "", None));
-        assert_eq!(flow_blanks(&items[1]), ("", "", "", None));
-        assert_eq!(flow_blanks(&items[2]), ("", "", "", Some("")));
+        assert_eq!(flow_blanks(list), ("\n ", "\n ", "", None));
+        assert_eq!(behind_comma(list, 1), "\n\n ");
+        assert_eq!(items(list)[1].blanks_before_indicator(), "\n ");
+        assert_eq!(behind_comma(list, 2), "");
+    }
+
+    #[test]
+    fn an_empty_flow_collection_with_a_comment_records_nothing() {
+        // The comment goes behind the brackets, which close on one line then.
+        let r = root("a: [ # n\n  ]\nb: [\n  ]\n");
+        assert_eq!(flow_blanks(get(&r, "a")).0, "");
+        assert_eq!(flow_blanks(get(&r, "b")).0, "\n ");
     }
 
     /// The blank lines above the `---` of the first document of `source`, the
@@ -5706,7 +5929,7 @@ seq 0:0@0..1:14@26 Flow | start false directives [] bom false None
   map 1:5@17..1:13@25 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
     null 1:9@21..1:9@21 "!t" explicit-key
     "z" Plain 1:12@24..1:13@25
-emits "[{!t : x}, {&a : y}, {? !t : z}]\n""#,
+emits "[{!t : x}, {&a\n: y}, {? !t : z}]\n""#,
             ),
             (
                 "[!:\r:]\n",
@@ -5715,7 +5938,7 @@ seq 0:0@0..1:2@6 Flow | start false directives [] bom false None
   map 0:3@3..1:1@5 Flow Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
     null 0:3@3..0:3@3 "!:"
     null 1:1@5..1:1@5
-emits "[{!: : }]\n""#,
+emits "[{!:\n:}]\n""#,
             ),
             (
                 "-\n- - a\n-   b\n-\n  # note\n  c\n",

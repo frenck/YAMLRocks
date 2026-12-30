@@ -249,7 +249,9 @@ def test_a_document_end_marker_keeps_a_comment_out_of_the_text_above(
     # A key in a flow mapping has the second document rebuilt.
     doc[1]["b"]["n"] = 1
 
-    assert doc.to_yaml() == first + b"...\n" + comment + b"---\nb: {k: [1, 2], n: 1}\n"
+    assert doc.to_yaml() == first + b"...\n" + comment + (
+        b"---\nb: {k: [1,\n  2], n: 1}\n"
+    )
     # A rebuild of both leaves the `...` out, and moves the comment where needed.
     assert yamlrocks.loads_all(reemit.emit_from_tree(doc)) == doc.to_dict()
 
@@ -298,7 +300,7 @@ def test_a_new_text_above_a_marker_takes_no_comment_in(
     for output in (doc.to_yaml(), reemit.emit_from_tree(doc)):
         assert yamlrocks.loads_all(output) == doc.to_dict()
         assert yamlrocks.loads(output, option=RT)[1].node.comment_before == "c\nd"
-        assert output.endswith(b"# c\n# d\n---\nb: {k: [1, 2], n: 1}\n")
+        assert output.endswith(b"# c\n# d\n---\nb: {k: [1,\n  2], n: 1}\n")
 
 
 def test_a_comment_set_above_a_document_goes_below_its_marker() -> None:

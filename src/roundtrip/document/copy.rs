@@ -811,11 +811,7 @@ impl Copier<'_, '_, '_> {
         copy.set_blank_below_introducer(node.blank_run_below_introducer());
         copy.set_blanks_behind_introducer(node.blanks_behind_introducer().into());
         copy.set_blanks_behind_properties(node.blanks_behind_properties().into());
-        copy.take_flow_place_of(node);
-        copy.set_blanks_inside_brackets(
-            node.blanks_behind_opener().into(),
-            node.blanks_before_closer().into(),
-        );
+        copy.copy_flow_layout_of(node);
         if let Some(tag) = node.tag() {
             copy.set_tag(Some(self.tag(tag)?));
         }

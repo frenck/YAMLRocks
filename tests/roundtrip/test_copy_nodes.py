@@ -923,3 +923,19 @@ def test_a_list_that_holds_itself_is_refused():
         with pytest.raises(ValueError, match="too deeply nested"):
             doc["x"] = items
     assert doc.to_yaml() == b"a: 1\n"
+
+
+def test_a_flow_collection_over_lines_keeps_them():
+    """A copied flow collection keeps its lines and last comma, indented for its new place."""
+    text = "deep:\n  er:\n    src: [\n        a,\n\n        b,\n      ]\nlist:\n  - 1\n"
+    doc = yamlrocks.loads(text, option=RT)
+    node = doc.node["deep"]["er"]["src"]
+
+    doc["top"] = node
+    doc["list"].append(node)
+
+    assert doc.to_yaml().decode() == (
+        text
+        + "  - [\n      a,\n\n      b,\n    ]\n"
+        + "top: [\n    a,\n\n    b,\n  ]\n"
+    )

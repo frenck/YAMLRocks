@@ -163,11 +163,13 @@ struct FlowItem {
 
 /// How a flow sequence lays out its items, which new ones follow.
 struct FlowLayout<'a> {
-    /// What stands between two items on one line, from the end of one to the
-    /// start of the next, like `, ` or `,`.
+    /// What stands between two items, from the end of one to the start of the
+    /// next, like `, ` or `,`. It holds a line break only where every item is
+    /// on a line of its own.
     separator: &'a str,
-    /// Whether its last item has a comma behind it as well.
-    trailing_comma: bool,
+    /// The blanks its last item has between it and the comma behind it, or
+    /// `None` without such a comma.
+    trailing_comma: Option<&'a str>,
     /// For a list with an item to a line, the column of those items.
     indentation: Option<usize>,
 }
@@ -176,31 +178,37 @@ impl<'a> FlowLayout<'a> {
     /// How the flow sequence with `items`, in `source`, whose closing
     /// bracket is at `close`, lays them out.
     ///
-    /// The separator is the one every two items on one line have between
-    /// them. Without such items, or when they differ, it is `, `, as the
-    /// emitter writes it.
+    /// The separator is [`the_one_gap`] between them. It is `, `, as the
+    /// emitter writes it, when they differ, or when a new item cannot stand
+    /// behind it: it holds a comment, or ends in a line that opens with a tab.
     fn of(source: &'a str, items: &[FlowItem], close: usize) -> Self {
-        let mut on_one_line = items
+        let gaps = items
             .windows(2)
-            .map(|pair| &source[pair[0].end..pair[1].start])
-            .filter(|gap| !gap.contains(['\n', '\r']));
-        let separator = match on_one_line.next() {
-            Some(first) if on_one_line.all(|gap| gap == first) => first,
-            _ => ", ",
-        };
+            .map(|pair| &source[pair[0].end..pair[1].start]);
+        let separator = the_one_gap(gaps, |gap| gap.contains(['\n', '\r']))
+            .filter(|gap| !gap.contains('#') && !opens_line_with_tab(gap))
+            .unwrap_or(", ");
 
         Self {
             separator,
-            trailing_comma: items.last().is_some_and(|last| last.comma.is_some()),
+            trailing_comma: items
+                .last()
+                .and_then(|last| Some(&source[last.end..last.comma?])),
             indentation: an_item_to_a_line(source, items, close),
         }
+    }
+
+    /// The blanks its items have between them and their comma (`1 ,`).
+    fn blanks_before_comma(&self) -> &'a str {
+        let comma = self.separator.find(',').unwrap_or_default();
+        &self.separator[..comma]
     }
 }
 
 /// The gap a new entry of the flow collection `node` gets, read from the blanks
-/// the tree recorded: what [`FlowLayout::of`] reads from the source. The gap
-/// between every two entries it was loaded with, the ones an edit removed
-/// among them, or the default when there are none, or they differ.
+/// the tree recorded: what [`FlowLayout::of`] reads from the source. It is
+/// [`the_one_gap`] between the entries it was loaded with, the ones an edit
+/// removed among them, or the default when there is none.
 pub(super) fn flow_gap_for_added(node: &YamlNode) -> FlowGap<'_> {
     let removed = match node.source_place() {
         Some(SourcePlace::WithoutEntries { removed, .. }) => removed.as_slice(),
@@ -211,13 +219,48 @@ pub(super) fn flow_gap_for_added(node: &YamlNode) -> FlowGap<'_> {
     };
     entries.retain(|entry| !is_added_entry(*entry));
 
-    let mut gaps = entries
-        .windows(2)
-        .map(|pair| FlowGap::between(pair[0].node, pair[1].key.unwrap_or(pair[1].node)));
-    match gaps.next() {
-        Some(first) if gaps.all(|gap| gap == first) => first,
+    let gaps = entries.windows(2).map(|pair| {
+        let next = pair[1].key.unwrap_or(pair[1].node);
+        FlowGap::between(node, pair[0].node, next)
+    });
+    if let Some(gap) = the_one_gap(gaps, FlowGap::breaks_line) {
+        return gap;
+    }
+
+    // The only entry of a collection can be on a line of its own as well.
+    let (behind_opener, before_closer) = node.blanks_inside_brackets(true);
+    match behind_opener.rfind('\n') {
+        Some(last_break) if entries.len() == 1 && before_closer.contains('\n') => FlowGap {
+            before_comma: "",
+            behind_comma: &behind_opener[last_break..],
+        },
         _ => FlowGap::DEFAULT,
     }
+}
+
+/// The one gap among `gaps`, those between the entries of a flow collection,
+/// that a new entry gets: the one that every two entries on one line have
+/// between them, or without such entries, the one all of them have, line break
+/// included. `None` when they differ, or when there are none.
+fn the_one_gap<G: PartialEq + Copy>(
+    gaps: impl Iterator<Item = G>,
+    breaks_line: impl Fn(&G) -> bool,
+) -> Option<G> {
+    let mut found: Option<G> = None;
+    let mut differs = false;
+    for gap in gaps {
+        let on_other_line = breaks_line(&gap);
+        match found {
+            Some(first) if breaks_line(&first) == on_other_line => differs |= gap != first,
+            // One within a line counts over any line break.
+            Some(_) if on_other_line => {}
+            _ => {
+                found = Some(gap);
+                differs = false;
+            }
+        }
+    }
+    found.filter(|_| !differs)
 }
 
 /// The column of the items of a flow sequence laid out an item to a line, in
@@ -685,9 +728,11 @@ impl Splicer<'_> {
                 match item.comma {
                     None if !last => {
                         self.copy_up_to(item.end)?;
+                        self.output
+                            .extend_from_slice(layout.blanks_before_comma().as_bytes());
                         self.output.push(b',');
                     }
-                    Some(comma) if last && !layout.trailing_comma => {
+                    Some(comma) if last && layout.trailing_comma.is_none() => {
                         self.copy_up_to(comma)?;
                         self.copied = comma + 1;
                     }
@@ -726,7 +771,13 @@ impl Splicer<'_> {
                 self.copy_up_to(at)?;
                 self.output.push_spaces(indentation);
                 self.output.extend_from_slice(&text);
-                if followed || layout.trailing_comma {
+                // The last item gets the comma the list ends with.
+                let before_comma = match layout.trailing_comma {
+                    _ if followed => Some(layout.blanks_before_comma()),
+                    trailing => trailing,
+                };
+                if let Some(before_comma) = before_comma {
+                    self.output.extend_from_slice(before_comma.as_bytes());
                     self.output.push(b',');
                 }
                 self.output.extend_from_slice(self.line_break.as_bytes());
@@ -740,6 +791,9 @@ impl Splicer<'_> {
                         .next_back()
                         .is_none_or(|before| matches!(before, '\n' | '\r'));
                     let text = self.flow_item_text(entry, opens_line)?;
+                    if stands_behind_line_tab(source, next.start) {
+                        return None;
+                    }
                     self.copy_up_to(next.start)?;
                     self.output.extend_from_slice(&text);
                     self.output.extend_from_slice(layout.separator.as_bytes());
@@ -747,7 +801,8 @@ impl Splicer<'_> {
                 // Behind the item before it, and behind the items a delete
                 // left out there.
                 None => {
-                    let text = self.flow_item_text(entry, false)?;
+                    let opens_line = layout.separator.ends_with(['\n', '\r']);
+                    let text = self.flow_item_text(entry, opens_line)?;
                     self.copy_up_to(self.copied.max(before?.end))?;
                     self.output.extend_from_slice(layout.separator.as_bytes());
                     self.output.extend_from_slice(&text);
@@ -772,20 +827,12 @@ impl Splicer<'_> {
         replaces_inner: bool,
     ) -> Option<()> {
         let source = self.source;
-        let mut text = Vec::new();
-        for entry in entries.iter().filter(|entry| !entry.removed) {
-            let item = self.flow_item_text(*entry, false)?;
-            self.room_for(&mut text, layout.separator.len() + item.len())?;
-            if !text.is_empty() {
-                text.extend_from_slice(layout.separator.as_bytes());
-            }
-            text.extend_from_slice(&item);
-        }
+        let ends_line = |text: &str| text.ends_with(['\n', '\r']);
 
-        // The spaces inside the brackets stay around the new items, as long
-        // as the list had them on one line (`[ a ]`). An empty list has the
-        // same ones on both sides of a new item (`[ ]`), and one that is
-        // emptied keeps those behind its opening bracket.
+        // The spaces inside the brackets stay around the new items (`[ a ]`),
+        // and so do the line breaks. An empty list has the same spaces on both
+        // sides of a new item (`[ ]`), and one that is emptied keeps those
+        // behind its opening bracket. Neither has its line breaks.
         let (lead, trail) = match (items.first(), items.last()) {
             (Some(first), Some(last)) => {
                 let last_end = last.comma.map_or(last.end, |comma| comma + 1);
@@ -794,19 +841,50 @@ impl Splicer<'_> {
             _ => (inner.clone(), inner.clone()),
         };
         let (lead, trail) = (&source[lead], &source[trail]);
-        let is_padding = |text: &str| text.bytes().all(|byte| matches!(byte, b' ' | b'\t'));
-        let is_padded = replaces_inner && is_padding(lead) && is_padding(trail);
-
-        let is_emptied = text.is_empty();
-        if !is_emptied && layout.trailing_comma {
-            text.push(b',');
+        let is_emptied = entries.iter().all(|entry| entry.removed);
+        let keeps_line_breaks = !is_emptied && !items.is_empty();
+        let is_padding = |text: &str| {
+            text.bytes().all(|byte| match byte {
+                b' ' | b'\t' => true,
+                b'\n' | b'\r' => keeps_line_breaks,
+                _ => false,
+            })
+        };
+        let is_padded = replaces_inner
+            && is_padding(lead)
+            && is_padding(trail)
+            && (is_emptied || !opens_line_with_tab(lead));
+        // New items behind a tab that opens a line: the tree lays that out.
+        let behind_tab = replaces_inner && !is_emptied && opens_line_with_tab(lead);
+        if behind_tab && is_padding(lead) && is_padding(trail) {
+            return None;
         }
-        if is_padded {
-            self.room_for(&mut text, lead.len() + trail.len())?;
-            text.splice(0..0, lead.bytes());
-            if !is_emptied {
-                text.extend_from_slice(trail.as_bytes());
+        let (lead, trail) = if is_padded { (lead, trail) } else { ("", "") };
+
+        let mut text = Vec::new();
+        for entry in entries.iter().filter(|entry| !entry.removed) {
+            let in_front = if text.is_empty() {
+                lead
+            } else {
+                layout.separator
+            };
+            let item = self.flow_item_text(*entry, ends_line(in_front))?;
+            self.room_for(&mut text, in_front.len() + item.len())?;
+            text.extend_from_slice(in_front.as_bytes());
+            text.extend_from_slice(&item);
+        }
+
+        if is_emptied {
+            self.room_for(&mut text, lead.len())?;
+            text.extend_from_slice(lead.as_bytes());
+        } else {
+            if let Some(before_comma) = layout.trailing_comma {
+                self.room_for(&mut text, before_comma.len() + 1)?;
+                text.extend_from_slice(before_comma.as_bytes());
+                text.push(b',');
             }
+            self.room_for(&mut text, trail.len())?;
+            text.extend_from_slice(trail.as_bytes());
         }
 
         self.copy_up_to(inner.start)?;
@@ -2977,6 +3055,10 @@ impl Splicer<'_> {
             return None;
         }
 
+        if in_flow && stands_behind_line_tab(self.source, start) {
+            return None;
+        }
+
         // Another entry on the line of an empty one (`: &x ? a: b`) can have
         // been told apart by there being nothing in front of it.
         let after = self.source[start..].trim_start_matches([' ', '\t']);
@@ -4166,6 +4248,19 @@ fn skip_flow_blanks(source: &str, mut offset: usize) -> usize {
         }
     }
     offset
+}
+
+/// Whether `text`, up to an item of a flow collection, puts that item on a line
+/// that opens with a tab. A bracket can stand there, but no scalar, anchor or
+/// tag: to those the tab is indentation.
+fn opens_line_with_tab(text: &str) -> bool {
+    text.rfind(['\n', '\r'])
+        .is_some_and(|line_break| text[line_break + 1..].starts_with('\t'))
+}
+
+/// Whether what is at `offset` in `source` stands on such a line, first on it.
+fn stands_behind_line_tab(source: &str, offset: usize) -> bool {
+    starts_line(source, offset) && first_line_before(source, offset).starts_with('\t')
 }
 
 /// Where the line `offset` is on starts.

@@ -1084,6 +1084,10 @@ def test_a_replaced_root_include_leaves_the_blanks_of_its_file_there(
         pytest.param("[ 1, 2 ]: x\n{ a: 1 }: y\n", id="keys"),
         pytest.param("? [ 1, 2 ]\n: { a: 1 }\n", id="explicit-key-in-a-block"),
         pytest.param("a: [ 1 ] # n\n", id="in-front-of-a-comment"),
+        # A comma behind the last entry.
+        pytest.param("a: [1, 2,]\n", id="trailing-comma"),
+        pytest.param("a: [ 1, 2, ]\n", id="padded-trailing-comma"),
+        pytest.param("a: {b: 1 , }\n", id="blanks-around-a-trailing-comma"),
     ],
 )
 def test_a_rebuild_keeps_the_blanks_in_a_flow_collection(src: str) -> None:
@@ -1093,29 +1097,13 @@ def test_a_rebuild_keeps_the_blanks_in_a_flow_collection(src: str) -> None:
     assert reemit.emit_from_tree(doc) == source
 
 
-@pytest.mark.parametrize(
-    ("src", "expected"),
-    [
-        pytest.param("a: [ 1,\n  2 ]\n", "a: [ 1, 2 ]\n", id="behind-a-comma"),
-        pytest.param("a: [\n  1 ,2\n  ]\n", "a: [1 ,2]\n", id="inside-the-brackets"),
-        pytest.param("a: {b :\n  1}\n", "a: {b : 1}\n", id="behind-a-colon"),
-        pytest.param("a: [ 1, 2, ]\n", "a: [ 1, 2 ]\n", id="padded-trailing-comma"),
-        pytest.param("a: [1, 2, ]\n", "a: [1, 2]\n", id="trailing-comma"),
-        pytest.param(
-            "a: [ 1 ,2 # n\n  ,3 ]\n",
-            "a: [\n    1,\n    2, # n\n    3\n  ]\n",
-            id="commented",
-        ),
-    ],
-)
-def test_a_rebuild_lays_out_a_gap_with_a_line_break_itself(
-    src: str, expected: str
-) -> None:
-    """Only blanks within a line are kept, and a list with comments has a line per item."""
-    doc = yamlrocks.loads(src.encode(), option=RT)
+def test_a_rebuild_gives_every_item_of_a_commented_list_a_line() -> None:
+    """A list with a comment on one of its items has a line per item."""
+    source = b"a: [ 1 ,2 # n\n  ,3 ]\n"
+    doc = yamlrocks.loads(source, option=RT)
     rebuilt = reemit.emit_from_tree(doc)
-    assert rebuilt == expected.encode()
-    assert reemit.data_of(rebuilt) == reemit.data_of(src.encode())
+    assert rebuilt == b"a: [\n    1,\n    2, # n\n    3\n  ]\n"
+    assert reemit.data_of(rebuilt) == reemit.data_of(source)
 
 
 @pytest.mark.parametrize(

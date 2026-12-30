@@ -164,7 +164,7 @@ def test_a_rebuilt_included_file_of_the_lenient_reader_keeps_its_end(tmp_path):
     doc["a"]["v"] = [1]
 
     written = reemit.emit_includes_from_tree(doc)
-    assert list(written.values()) == [b"a: [x, y]\nv:\n- 1\n\n"]
+    assert list(written.values()) == [b"a: [\n x,\n y\n ]\nv:\n- 1\n\n"]
 
 
 def test_a_key_added_to_a_directory_member_keeps_its_end(tmp_path):

@@ -569,13 +569,15 @@ impl Reading {
     }
 
     /// Whether the two read as the same value. A float is compared by its
-    /// bits, so the same text reads as the same `nan`, and a big integer by
-    /// its value, as its literal keeps the base it was written in.
+    /// bits, which tells `-0.0` from `0.0`, but one `nan` is any other: YAML
+    /// has no sign for it, though `!!float -NaN` reads as a negative one. A
+    /// big integer is compared by its value, as its literal keeps the base it
+    /// was written in.
     fn same_as(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Timestamp(a), Self::Timestamp(b)) => a == b,
             (Self::Value(ResolvedValue::Float(a)), Self::Value(ResolvedValue::Float(b))) => {
-                a.to_bits() == b.to_bits()
+                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
             }
             (Self::Value(ResolvedValue::BigInt(a)), Self::Value(ResolvedValue::BigInt(b))) => {
                 a == b || bigint::identity(a) == bigint::identity(b)

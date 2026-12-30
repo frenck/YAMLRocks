@@ -192,6 +192,7 @@ def test_an_anchor_and_its_aliases_stay() -> None:
         ("a: !!float 1\n", 1.0),
         ('a: !!int "0x1F"\n', 31),
         ("a: !!null ~\n", None),
+        ("a: !!float -NaN\n", math.nan),
     ],
 )
 def test_a_core_tag_counts_in_what_the_old_text_reads_as(

@@ -439,6 +439,7 @@ fn value_object_node(
                 )?
                 .with_fresh_serial();
                 node.synthetic = false;
+                node.set_style_chosen(style.is_some());
 
                 // `dumps` leaves out a core tag the text reads as without it.
                 // Here it stays: it overrides the tag of the value it replaces,

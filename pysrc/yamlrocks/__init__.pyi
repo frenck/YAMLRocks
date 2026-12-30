@@ -139,8 +139,10 @@ class YAMLRocksDocumentView:
     deleting one raises ``ValueError``. Assigning a ``!secret`` or ``!env_var``
     the value it already resolved to keeps the directive, also under the same
     key or index of a mapping or list assigned as a whole; a different value
-    replaces it. An edit inside the content of a ``!secret`` keeps the directive
-    and goes to the ``secrets.yaml`` it was read from.
+    replaces it. A number, bool, null or date assigned the value it already has
+    keeps its text (``0x1F``) by the same rules. An edit inside the content of a
+    ``!secret`` keeps the directive and goes to the ``secrets.yaml`` it was read
+    from.
     Iterating a mapping view yields its keys, a sequence view its items, and a
     negative index counts from the end, as for a ``list``.
     """

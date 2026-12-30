@@ -305,6 +305,56 @@ print(doc.to_yaml().decode())
 #   - 80
 ```
 
+### Assigning the value it already has
+
+A number, a boolean, a null, or a date can be written in more ways than one:
+`0x1F` is `31`, and `1.50` is `1.5`. Assigning the value that is already there
+keeps the text in the file, so code that writes every field back changes only
+what is different. Another value gets the normal spelling:
+
+```python
+import yamlrocks
+
+doc = yamlrocks.loads(
+    b"mask: 0x1F\nratio: 1.50\nstep: 0x10\n", option=yamlrocks.OPT_ROUND_TRIP
+)
+
+for key in doc.keys():
+    doc[key] = doc[key]
+doc["step"] = 32
+
+doc.to_yaml()
+# b'mask: 0x1F\nratio: 1.50\nstep: 32\n'
+```
+
+Only an equal value of the same type counts: `1`, `1.0` and `True` are three
+different ones, and so are `0.0` and `-0.0`. What a text in the file stands for
+depends on how the document reads it: `010` is `8` under YAML 1.1. In an included
+file that reads under another YAML version on its own, the text stays only when
+it is that value there too. An empty value (`key:`) has no text to keep, so
+`None` over it follows the null style of the document.
+
+In a mapping or list you assign as a whole, the text stays where the same key or
+the same index gets the value it already has:
+
+```python
+doc = yamlrocks.loads(
+    b"limits:\n  mask: 0x1F\n  ratio: 1.50\n", option=yamlrocks.OPT_ROUND_TRIP
+)
+
+limits = doc["limits"].to_dict()
+limits["ratio"] = 2.5
+doc["limits"] = limits
+
+print(doc.to_yaml().decode())
+# limits:
+#   mask: 0x1F
+#   ratio: 2.5
+```
+
+Comments, tags and anchors inside such a mapping or list go with the old one.
+Assign to the entry itself (`doc["limits"]["ratio"] = 2.5`) to keep them.
+
 ### Assigning a date
 
 A document loaded with [`OPT_TIMESTAMPS`](/reference/options/#timestamps) (or

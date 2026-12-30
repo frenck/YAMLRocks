@@ -1,0 +1,383 @@
+"""How a value assigned over a scalar is written in round-trip mode.
+
+A number, bool, null or date can be spelled in more ways than one (``0x1F`` and
+``31``). Assigning the value a scalar already has changes nothing, so the text
+in the file stays. Any other value gets the spelling a new value gets.
+
+See ``test_directive_assignment`` for the same rule on a ``!secret``, and
+``test_block_scalars`` for a string assigned over a block scalar.
+"""
+
+from __future__ import annotations
+
+import datetime
+import math
+import random
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+
+import reemit
+import yamlrocks
+
+RT = yamlrocks.OPT_ROUND_TRIP
+
+#: The ways a document can read its scalars.
+READINGS = {
+    "default": 0,
+    "yaml-1.1": yamlrocks.OPT_YAML_1_1,
+    "compat": yamlrocks.OPT_PYYAML_COMPAT,
+    "timestamps": yamlrocks.OPT_TIMESTAMPS,
+}
+
+#: Spellings that no reading writes itself, by the readings where the text is
+#: a string and so not covered here.
+SPELLINGS = {
+    "1.50": (),
+    "+1.5": (),
+    "1.5E+3": (),
+    "1.0e-7": (),
+    "0x1F": (),
+    "-0": (),
+    "+1": (),
+    "0o17": ("yaml-1.1", "compat"),
+    "010": ("default", "timestamps"),
+    "0b101": ("default", "timestamps"),
+    "1_000": ("default", "timestamps"),
+    "1:30": ("default", "timestamps"),
+    "+12345678901234567890123": (),
+    "0x1FFFFFFFFFFFFFFFFFFFF": (),
+    ".NaN": (),
+    "-.INF": (),
+    "True": (),
+    "FALSE": (),
+    "yes": ("default", "timestamps"),
+    "Off": ("default", "timestamps"),
+    "~": (),
+    "null": (),
+    "NULL": (),
+    "2001-1-2 3:04:05 Z": ("default", "yaml-1.1"),
+    "2001-12-14t21:59:43.10-05:00": ("default", "yaml-1.1"),
+    "2001-12-14 21:59:43.10": ("default", "yaml-1.1"),
+}
+
+KEPT = [
+    pytest.param(text, option, id=f"{name}-{text}")
+    for text, strings in SPELLINGS.items()
+    for name, option in READINGS.items()
+    if name not in strings
+]
+
+
+def load(source: str, option: int = 0) -> Any:
+    """`source` as a round-trip document."""
+    return yamlrocks.loads(source, option=RT | option)
+
+
+def same(one: Any, other: Any) -> bool:
+    """Whether two scalars are one value: of one type, and spelled the same."""
+    return type(one) is type(other) and repr(one) == repr(other)
+
+
+# -- The value the scalar already has ------------------------------------------
+
+
+def assign_item(doc: Any) -> None:
+    """Assign a mapping value to itself."""
+    doc["map"]["x"] = doc["map"]["x"]
+
+
+def assign_list_item(doc: Any) -> None:
+    """Assign a list item to itself, by a negative index."""
+    doc["list"][-1] = doc["list"][-1]
+
+
+def assign_in_flow(doc: Any) -> None:
+    """Assign the values inside flow collections to themselves."""
+    doc["flow"][0] = doc["flow"][0]
+    doc["flow"][1]["x"] = doc["flow"][1]["x"]
+
+
+def assign_node_value(doc: Any) -> None:
+    """Assign through the node cursor."""
+    node = doc.node["map"]["x"]
+    node.value = node.value
+
+
+@pytest.mark.parametrize(("text", "option"), KEPT)
+@pytest.mark.parametrize(
+    "assign", [assign_item, assign_list_item, assign_in_flow, assign_node_value]
+)
+def test_assigning_a_scalar_its_own_value_changes_nothing(
+    assign: Callable[[Any], None], text: str, option: int
+) -> None:
+    """The document stays as it was, whichever way the value goes in."""
+    source = (
+        f"map:\n  x:   {text}  # note\n"
+        f"list:\n- a\n- {text}\n"
+        f"flow: [ {text}, {{x: {text}}} ]\n"
+    )
+    doc = load(source, option)
+
+    assign(doc)
+
+    assert doc.to_yaml() == source.encode()
+
+
+@pytest.mark.parametrize(("text", "option"), KEPT)
+def test_a_whole_collection_keeps_the_spelling_of_equal_values(
+    text: str, option: int
+) -> None:
+    """Assigning `to_dict()` with one leaf changed keeps the text of the others."""
+    doc = load(f"m:\n  x: {text}\n  port: 1\n  l:\n  - {text}\n  - 2\n", option)
+    data = doc["m"].to_dict()
+    data["port"] = 5
+
+    doc["m"] = data
+
+    expected = f"m:\n  x: {text}\n  port: 5\n  l:\n  - {text}\n  - 2\n"
+    assert reemit.emit_both_ways(doc) == expected.encode()
+
+
+def test_a_whole_flow_collection_keeps_the_spelling_inside_it() -> None:
+    """Items of a flow list assigned as a whole are matched by index."""
+    doc = load("m: [0x1F, {x: 1.50}, ~]\nz: 1\n")
+    doc["m"] = doc["m"].to_dict()
+
+    text = doc.to_yaml().decode()
+    assert "0x1F" in text
+    assert "1.50" in text
+    assert "~" in text
+
+
+def test_a_spelling_stays_with_its_place_in_a_collection() -> None:
+    """Under another key or index, a value is written as any new one."""
+    doc = load("l:\n- 0x1F\n- 0x20\nm:\n  a: 1.50\n")
+    doc["l"] = [0, *doc["l"].to_dict()]
+    doc["m"] = {"b": 1.5}
+
+    assert doc.to_yaml() == b"l:\n- 0\n- 31\n- 32\nm:\n  b: 1.5\n"
+
+
+def test_keys_of_different_types_do_not_share_a_spelling() -> None:
+    """`1`, `1.0` and `true` are three keys, also inside an assigned mapping."""
+    doc = load("m:\n  1: 0x1F\n")
+    doc["m"] = {True: 31}
+    assert doc.to_yaml() == b"m:\n  true: 31\n"
+
+
+def test_a_scalar_document_keeps_its_spelling() -> None:
+    """The root of a document, alone or in a stream, is covered as well."""
+    doc = load("0x1F\n")
+    doc.node.value = 31
+    assert doc.to_yaml() == b"0x1F\n"
+
+    stream = load("0x1F\n---\n1.50\n")
+    stream[1] = 1.5
+    assert stream.to_yaml() == b"0x1F\n---\n1.50\n"
+
+
+def test_an_anchor_and_its_aliases_stay() -> None:
+    """An anchored number assigned its own value is still what its alias reads."""
+    source = "a: &n 0x1F\nb: *n\n"
+    doc = load(source)
+    doc["a"] = 31
+    assert doc.to_yaml() == source.encode()
+
+
+@pytest.mark.parametrize(
+    ("source", "value"),
+    [
+        ("a: !!float 1\n", 1.0),
+        ('a: !!int "0x1F"\n', 31),
+        ("a: !!null ~\n", None),
+        ("a: !!float -NaN\n", math.nan),
+    ],
+)
+def test_a_core_tag_counts_in_what_the_old_text_reads_as(
+    source: str, value: Any
+) -> None:
+    """The text is compared under the tag it has, which stays with it."""
+    doc = load(source)
+    doc["a"] = value
+    assert doc.to_yaml() == source.encode()
+
+
+def test_a_collection_drops_the_tag_and_so_the_text_that_needs_it() -> None:
+    """Without its `!!float`, `1` would read back as an integer."""
+    doc = load("m:\n  a: !!float 1\n")
+    doc["m"] = {"a": 1.0}
+    assert doc.to_yaml() == b"m:\n  a: 1.0\n"
+
+
+def test_a_collection_keeps_no_text_that_was_another_value_under_its_tag() -> None:
+    """`!!str 0x1F` is a string, so the integer 31 does not take its text."""
+    doc = load("m:\n  a: !!str 0x1F\n")
+    doc["m"] = {"a": 31}
+    assert doc.to_yaml() == b"m:\n  a: 31\n"
+
+
+# -- Any other value ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "value", "written"),
+    [
+        ("0x1F", 32, "32"),
+        ("1.50", 1.25, "1.25"),
+        ("0x1", 1.0, "1.0"),
+        ("0x1", True, "true"),
+        ("+1.0", 1, "1"),
+        ("True", 1, "1"),
+        ("0.00", -0.0, "-0.0"),
+        ("-0.00", 0.0, "0.0"),
+        ("0x1F", "31", '"31"'),
+        ("0x1F", "0x1F", '"0x1F"'),
+        ("~", False, "false"),
+        ('"0x1F"', 31, "31"),
+        ("'~'", None, ""),
+    ],
+)
+def test_another_value_gets_the_normal_spelling(
+    text: str, value: Any, written: str
+) -> None:
+    """Equal in Python is not enough: the type and the sign have to match too."""
+    doc = load(f"a: {text}\n")
+    doc["a"] = value
+
+    assert doc.to_yaml() == f"a: {written}".rstrip().encode() + b"\n"
+    assert same(doc["a"], value)
+
+
+def test_the_same_moment_in_another_zone_is_another_value() -> None:
+    """Two datetimes Python calls equal are written with their own offset."""
+    doc = load("a: 2001-1-2 3:04:05 Z\n", yamlrocks.OPT_TIMESTAMPS)
+    zone = datetime.timezone(datetime.timedelta(hours=1))
+    doc["a"] = datetime.datetime(2001, 1, 2, 4, 4, 5, tzinfo=zone)
+    assert doc.to_yaml() == b"a: 2001-01-02T04:04:05+01:00\n"
+
+
+def test_an_empty_value_follows_the_null_style() -> None:
+    """An empty value has no text to keep, while a `~` does."""
+    doc = load("a:\nb: ~\nc: 1\n", yamlrocks.OPT_NULL_AS_KEYWORD)
+    doc["a"] = doc["b"] = doc["c"] = None
+    assert doc.to_yaml() == b"a: null\nb: ~\nc: null\n"
+
+
+@pytest.mark.parametrize("whole", [False, True])
+def test_a_style_the_caller_chose_wins(whole: bool) -> None:
+    """A `YAMLRocksScalar` with a style is written as it says."""
+    scalar = yamlrocks.YAMLRocksScalar("31", style="plain")
+    doc = load("m:\n  a: 0x1F\n")
+    if whole:
+        doc["m"] = {"a": scalar}
+    else:
+        doc["m"]["a"] = scalar
+    assert doc.to_yaml() == b"m:\n  a: 31\n"
+
+
+# -- Files that read another way ------------------------------------------------
+
+
+def test_an_upgraded_document_keeps_the_upgraded_spelling() -> None:
+    """After an upgrade to 1.2, the text compared is the upgraded one."""
+    doc = load("a: 010\nb: yes\nc: 0x1F\n", yamlrocks.OPT_UPGRADE_1_1)
+    before = doc.to_yaml()
+    for key in "abc":
+        doc[key] = doc[key]
+    assert doc.to_yaml() == before
+
+
+def test_an_included_file_keeps_only_what_it_reads_the_same(tmp_path: Any) -> None:
+    """`010` is 8 to a 1.1 document, and no 8 to the 1.2 file it is written in."""
+    (tmp_path / "part.yaml").write_text("%YAML 1.2\n---\na: 010\nb: 0x1F\n")
+    main = tmp_path / "main.yaml"
+    main.write_text("part: !include part.yaml\n")
+    doc = yamlrocks.load(
+        main, option=RT | yamlrocks.OPT_YAML_1_1 | yamlrocks.OPT_INCLUDES
+    )
+    assert doc["part"]["a"] == 8
+
+    doc["part"]["a"] = 8
+    doc["part"]["b"] = 31
+    doc.save()
+
+    assert (tmp_path / "part.yaml").read_text() == "%YAML 1.2\n---\na: 8\nb: 0x1F\n"
+
+
+# -- Every old text by every new value ------------------------------------------
+
+OLD_TEXTS = [
+    *SPELLINGS,
+    *("1", "1.0", "true", "0", "0.0", "-0.0", "31", "x", "a b", "2001-01-02", ""),
+    *('"1"', "'1'", '"x"', "'x'", "'it''s'", '"a\\tb"', "'~'", '"2001-01-02"', '""'),
+]
+
+NEW_VALUES: list[Any] = [
+    *(None, True, False, 0, 1, 31, 8, -7, 10**22, 0x1FFFFFFFFFFFFFFFFFFFF),
+    *(0.0, -0.0, 1.0, 1.5, 1e-7, math.inf, -math.inf, math.nan),
+    *("", "x", "1", "31", "true", "yes", "~", "null", "it's", 'say "hi"', "a: b"),
+    *("a, b", "[x]", "#x", " x ", "x #y", "a\tb", "a\\b", "2001-01-02", "1:30"),
+    *("a\nb", "a\nb\n", "\n", "a\rb", "\x07", "\x85", "\u2028", "\u00e9", "<<", "="),
+]
+
+DATES: list[Any] = [
+    datetime.date(2001, 1, 2),
+    datetime.datetime(2001, 12, 14, 21, 59, 43, 100000),
+]
+
+#: Where the scalar is written, and the path to it.
+PLACES: dict[str, tuple[Any, ...]] = {
+    "k: {}\nz: 1\n": ("k",),
+    "- 0\n- {} # note\n": (1,),
+    "k: [{}, 2]\n": ("k", 0),
+    "k: {{a: {}, b: 2}}\n": ("k", "a"),
+    "k:\n  a: {}\n  b: 1\n": ("k", "a"),
+}
+
+
+@pytest.mark.parametrize(("name", "option"), READINGS.items(), ids=list(READINGS))
+def test_every_assigned_value_reads_back(name: str, option: int) -> None:
+    """Whatever it replaces and however it goes in, the value reads back as itself.
+
+    The text of the old value stays when it reads as the new one, and is a
+    number, bool, null or date.
+    """
+    generator = random.Random(name)
+    reads_dates = bool(
+        option & (yamlrocks.OPT_TIMESTAMPS | yamlrocks.OPT_PYYAML_COMPAT)
+    )
+    values = NEW_VALUES + DATES if reads_dates else NEW_VALUES
+    cases = [(text, value) for text in OLD_TEXTS for value in values]
+
+    for text, value in cases:
+        # An empty value cannot be an item of a flow list.
+        places = [place for place in PLACES.items() if text or "[" not in place[0]]
+        template, path = generator.choice(places)
+        whole = generator.random() < 0.3
+        source = template.format(text)
+        doc = load(source, option)
+        *parents, last = path
+        container = doc
+        for key in parents:
+            container = container[key]
+        old = container[last]
+
+        if whole and parents:
+            data = container.to_dict()
+            data[last] = value
+            doc[parents[0]] = data
+        else:
+            container[last] = value
+
+        case = (name, source, value, whole)
+        written = reemit.emit_both_ways(doc)
+        for emitted in (doc, load(written.decode(), option)):
+            node = emitted.node
+            for key in path:
+                node = node[key]
+            assert same(node.value, value), (case, written)
+
+        if text and not isinstance(value, str) and same(old, value):
+            assert text.encode() in written, (case, written)

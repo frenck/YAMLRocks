@@ -123,6 +123,8 @@ struct NodeExtras {
     leading_bom: bool,
     /// See [`YamlNode::colon_left_out`].
     colon_left_out: bool,
+    /// See [`YamlNode::style_chosen`].
+    style_chosen: bool,
     /// The blanks its lines end in. `None` until one of them has any.
     line_end_blanks: Option<Box<LineEndBlanks>>,
     /// The blanks around it in a flow collection, and inside its brackets.
@@ -722,6 +724,23 @@ impl YamlNode {
     pub fn set_colon_left_out(&mut self, colon_left_out: bool) {
         if let Some(extras) = self.extras_for(colon_left_out) {
             extras.colon_left_out = colon_left_out;
+        }
+    }
+
+    /// Whether the caller chose the style of this assigned scalar, with a
+    /// `YAMLRocksScalar`, so the one it replaces has no say in how it is
+    /// written.
+    pub fn style_chosen(&self) -> bool {
+        self.extras
+            .as_ref()
+            .is_some_and(|extras| extras.style_chosen)
+    }
+
+    /// Record that the caller chose the style of this scalar. See
+    /// [`style_chosen`](Self::style_chosen).
+    pub fn set_style_chosen(&mut self, style_chosen: bool) {
+        if let Some(extras) = self.extras_for(style_chosen) {
+            extras.style_chosen = style_chosen;
         }
     }
 

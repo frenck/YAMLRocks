@@ -11,6 +11,7 @@
 use crate::display::shown;
 use crate::include::ResolveTags;
 use crate::parser::{named_tag_handle, tag_directive_handle, TagHandles};
+use crate::resolver::bigint;
 use crate::resolver::timestamp::Timestamp;
 use crate::resolver::{ResolvedValue, ScalarKind, Schema};
 use crate::roundtrip::ast::{is_include_tag, NodeTag, SourcePlace, YamlNode, YamlNodeKind};
@@ -395,6 +396,58 @@ pub(crate) fn unwritable_in(text: &str, style: ScalarStyle, in_flow: bool) -> Op
     }
 }
 
+/// Whether `new`, a value assigned in the place of `old`, is the very value
+/// `old` reads as under `tag`, and no string: a number, a bool, a null or a
+/// date, which a document can spell in more ways than one (`0x1F` and `31`).
+///
+/// Both are compared as they read, so `1`, `1.0` and `true` are three values,
+/// and `-0.0` is not `0.0`. They have to agree under each of the schemas in
+/// `context`: a file that reads `010` as another number on its own is written
+/// a spelling it reads as the assigned one.
+///
+/// An empty value has no spelling to keep. A new value with a tag or a style
+/// of its own says how it is written, and a value a directive resolved to is
+/// written as that directive.
+pub(crate) fn restates(
+    old: &YamlNode,
+    tag: Option<&str>,
+    new: &YamlNode,
+    context: StyleContext<'_>,
+) -> bool {
+    let YamlNodeKind::Scalar(old_text, old_style) = &old.kind else {
+        return false;
+    };
+    if old.source().is_some() || new.tag().is_some() || new.style_chosen() {
+        return false;
+    }
+
+    context.schemas.iter().all(|&schema| {
+        let read = |text: &str, style, tag| {
+            Reading::of(text, style, tag, schema, context.resolve_timestamps)
+        };
+        let assigned = match &new.kind {
+            YamlNodeKind::Scalar(text, style) => read(text, *style, None),
+            YamlNodeKind::Null => Reading::of_empty(None, schema),
+            _ => return false,
+        };
+        let is_string = matches!(assigned, Reading::Value(ResolvedValue::String(_)));
+        !is_string && read(old_text, *old_style, tag).same_as(&assigned)
+    })
+}
+
+/// Write `new`, a scalar inside an assigned collection, with the text of
+/// `old`, the scalar at its place in the collection that one replaces, when
+/// it states the same value (see [`restates`]). Only the text stays: the tag,
+/// the anchor and the comments of `old` go with the collection it was in, so
+/// its text has to read as that value with its tag and without.
+pub(crate) fn keep_text(old: &YamlNode, new: &mut YamlNode, context: StyleContext<'_>) {
+    // Without its tag, `!!str 0x1F` would read as `31`, which it never was.
+    let was_the_value = restates(old, old.resolved_tag(), new, context);
+    if was_the_value && restates(old, None, new, context) {
+        new.kind = old.kind.clone();
+    }
+}
+
 /// Give `node`, a string assigned in the place of a block scalar written in
 /// `old_style`, that block style where it can be written so: a literal one
 /// stays literal, also for a text on one line. A folded one stays folded for
@@ -516,12 +569,18 @@ impl Reading {
     }
 
     /// Whether the two read as the same value. A float is compared by its
-    /// bits, so the same text reads as the same `nan`.
+    /// bits, which tells `-0.0` from `0.0`, but one `nan` is any other: YAML
+    /// has no sign for it, though `!!float -NaN` reads as a negative one. A
+    /// big integer is compared by its value, as its literal keeps the base it
+    /// was written in.
     fn same_as(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Timestamp(a), Self::Timestamp(b)) => a == b,
             (Self::Value(ResolvedValue::Float(a)), Self::Value(ResolvedValue::Float(b))) => {
-                a.to_bits() == b.to_bits()
+                a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+            }
+            (Self::Value(ResolvedValue::BigInt(a)), Self::Value(ResolvedValue::BigInt(b))) => {
+                a == b || bigint::identity(a) == bigint::identity(b)
             }
             (Self::Value(a), Self::Value(b)) => a == b,
             _ => false,

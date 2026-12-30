@@ -184,6 +184,37 @@ pub struct SchemaError {
     pub schema_fault: bool,
 }
 
+/// The alias copies one load may read while validating, over all the
+/// documents it checks.
+///
+/// Validating reads an alias as the value it refers to, so a small document
+/// can take long to check. Each document on its own budget would let a stream
+/// of such documents multiply that time by their number.
+///
+/// The `$ref`s a schema follows are not in here. Those are bounded for each
+/// document: how many a check follows is up to the schema, which is the
+/// caller's own, and a stream of many small documents may well need more of
+/// them than one document does.
+pub struct Budget {
+    /// The nodes the aliases may still repeat, as written out.
+    nodes_left: usize,
+}
+
+impl Budget {
+    /// The budget of one load: the fast path's `MAX_NODES`.
+    pub fn new() -> Self {
+        Self {
+            nodes_left: crate::limits::MAX_NODES,
+        }
+    }
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Validate `node` against `schema`, returning all collected errors.
 ///
 /// `reading` is how the load reads the scalars of the document, so a YAML 1.1
@@ -204,16 +235,20 @@ pub struct SchemaError {
 /// is the bound `loads()` holds a document to, and a node is counted no more
 /// often than `loads()` counts it, so whatever `loads()` takes validates in
 /// full.
+///
+/// `budget` is what the aliases take from. A caller that validates every
+/// document of a stream passes the same one for each, so the stream as a whole
+/// is held to the bound of one document.
 pub fn validate(
     node: &YamlNode,
     schema: &CheckedSchema<'_>,
     reading: Reading,
     handled: HandledTags<'_>,
+    budget: &mut Budget,
 ) -> Result<Vec<SchemaError>, DecodeError> {
     let roots = std::slice::from_ref(node);
     let anchors = build_anchor_map(roots);
-    let mut nodes_left = crate::limits::MAX_NODES;
-    check_alias_copies(node, &anchors, &mut nodes_left)?;
+    check_alias_copies(node, &anchors, &mut budget.nodes_left)?;
 
     let schema = schema.value();
     let mut errors = Vec::new();
@@ -1731,7 +1766,13 @@ mod tests {
     }
     fn validate(node: &YamlNode, schema: &Value) -> Result<Vec<SchemaError>, DecodeError> {
         let schema = CheckedSchema::new(schema.clone()).expect("a well-formed schema");
-        super::validate(node, &schema, Reading::default(), HandledTags::None)
+        super::validate(
+            node,
+            &schema,
+            Reading::default(),
+            HandledTags::None,
+            &mut super::Budget::new(),
+        )
     }
     fn errors(src: &str, schema: &Value) -> usize {
         validate(&node(src), schema).expect("no alias bomb").len()

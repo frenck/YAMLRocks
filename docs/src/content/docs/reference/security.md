@@ -80,7 +80,8 @@ A round-trip document (`OPT_ROUND_TRIP`) keeps each alias as a reference, so
 the same bomb still loads and writes back byte for byte. Reading it as data is
 held to the same budget: `to_dict()`, a view, `.value`, `walk()`, `to_json()`,
 and `dumps()` of a view raise the same error, instead of handing back something
-no encoder can write out.
+no encoder can write out. A `schema=` reads the aliases too, in every document of
+the stream, so the documents of a round-trip load share one budget for that check.
 
 A file that is included more than once repeats its content just like an alias
 does, so it counts against the same budget of ten million nodes. The first

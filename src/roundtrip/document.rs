@@ -6670,7 +6670,12 @@ fn set_collection_style(
         ));
     }
 
-    let is_root = split_document(&doc.nodes, path).is_some_and(|split| split.inner.is_empty());
+    // A file a directory include read has its root here as an entry.
+    let is_root = split_document(&doc.nodes, path).is_some_and(|split| {
+        split.inner.is_empty()
+            || entry_at(&split.document[0], split.inner)
+                .is_some_and(|(container, position)| is_member_document(container, position))
+    });
     let node = resolve_path_mut(&mut doc.nodes, path).ok_or_else(stale_node)?;
     block::set_block_style(node, is_root);
     Ok(())

@@ -534,6 +534,28 @@ def test_a_collection_in_an_included_file_takes_block_style(tmp_path):
     assert part.read_bytes() == b"x:\n- 1\n"
 
 
+@pytest.mark.parametrize(
+    ("directive", "entry"),
+    [
+        pytest.param("!include_dir_list", 0, id="list"),
+        pytest.param("!include_dir_named", "part", id="named"),
+    ],
+)
+def test_the_root_of_a_file_in_an_included_directory(tmp_path, directive, entry):
+    """It is a document root in its file, so the comment behind it goes above it."""
+    main = tmp_path / "main.yaml"
+    part = tmp_path / "parts" / "part.yaml"
+    part.parent.mkdir()
+    main.write_bytes(f"a: {directive} parts\n".encode())
+    part.write_bytes(b"# top\n[1, {x: 2}]  # tail\n# after\n")
+    doc = yamlrocks.load(main, option=RT | yamlrocks.OPT_INCLUDES)
+
+    doc.node["a"][entry].style = "block"
+    doc.save()
+    assert part.read_bytes() == b"# top\n# tail\n- 1\n- x: 2\n# after\n"
+    assert main.read_bytes() == f"a: {directive} parts\n".encode()
+
+
 def test_one_document_of_a_stream():
     """The other documents of a stream stay as they are."""
     doc = yamlrocks.loads(b"[1]\n---\n[2,3]\n", option=RT)

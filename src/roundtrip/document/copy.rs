@@ -33,7 +33,7 @@ use crate::display::{shown, shown_path};
 use crate::include::{
     finds_same_secret, IncludeError, IncludeErrorKind, ResolveTags, ROOT_FILE_ID,
 };
-use crate::limits::{MAX_ALIAS_NODES, MAX_INCLUDE_DEPTH};
+use crate::limits::{MAX_ALIAS_NODES, MAX_INCLUDE_DEPTH, MAX_INCLUDE_EXPANSIONS};
 use crate::resolver::Schema;
 use crate::roundtrip::anchors::{
     collect_edited_nodes, definition_places, definitions_before, entry_file, AnchorMap,
@@ -80,6 +80,9 @@ pub(crate) struct Landing {
     names: OnceCell<HashMap<String, usize>>,
     /// The nodes the copies of this one assignment may still hold.
     nodes_left: Cell<usize>,
+    /// How many files and directories a load of the document will read, the
+    /// copies included. Only counted to copy an include.
+    expansions: Cell<Option<usize>>,
     /// The copies made, by their serial, each with the comments that stood
     /// above the key or the dash of its original.
     copied: RefCell<HashMap<u64, Vec<HeadComment>>>,
@@ -138,6 +141,7 @@ impl Landing {
             site: OnceCell::new(),
             names: OnceCell::new(),
             nodes_left: Cell::new(MAX_ALIAS_NODES),
+            expansions: Cell::new(None),
             copied: RefCell::default(),
             new_files: RefCell::default(),
             secrets: RefCell::default(),
@@ -1074,6 +1078,9 @@ impl Copier<'_, '_, '_> {
         let Some(tag) = crate::roundtrip::anchors::tag_written_under(&source.tag, handles) else {
             return refuse("the %TAG directives of this document leave no way to write that tag");
         };
+        if !self.stays_loadable(node) {
+            return refuse("this document would read more files than a load allows");
+        }
         self.spend_on_all(node)?;
 
         let (from, to) = (self.original.doc, self.to);
@@ -1233,6 +1240,31 @@ impl Copier<'_, '_, '_> {
         around.then_some("it would be written in a file that it reads")
     }
 
+    /// Whether a load of the document still reads no more files than it may
+    /// (see [`MAX_INCLUDE_EXPANSIONS`]) with one more copy of the directive
+    /// value `node` in it.
+    fn stays_loadable(&self, node: &YamlNode) -> bool {
+        let mut read = ReadFiles::default();
+        read.add_node(node, self.original.doc, 0);
+        if read.expansions == 0 {
+            return true;
+        }
+
+        let expansions = self.landing.expansions.get().unwrap_or_else(|| {
+            let mut held = ReadFiles {
+                left_out: self.site.replaced,
+                ..ReadFiles::default()
+            };
+            for document in self.to.nodes.iter() {
+                held.add_node(document, self.to, 0);
+            }
+            held.expansions
+        });
+        let expansions = expansions + read.expansions;
+        self.landing.expansions.set(Some(expansions));
+        expansions <= MAX_INCLUDE_EXPANSIONS
+    }
+
     /// Pay for `node` and every node in it.
     fn spend_on_all(&self, node: &YamlNode) -> PyResult<()> {
         // Grow the native stack on demand. See [`crate::stack`].
@@ -1335,12 +1367,21 @@ struct ReadFiles<'d> {
     reads_directory: bool,
     /// The number of files in the longest chain of includes.
     longest_chain: usize,
+    /// The number of files that were read and directories that were listed,
+    /// each as often as it was. The directories inside a listed one are not
+    /// among them, as nothing records those.
+    expansions: usize,
+    /// The address of a node to leave out.
+    left_out: Option<usize>,
 }
 
 impl<'d> ReadFiles<'d> {
     /// Add what `node` and every node in it read. `depth` is the number of
     /// includes that lead to it.
     fn add_node(&mut self, node: &'d YamlNode, doc: &'d YAMLRocksDocument, depth: usize) {
+        if self.left_out == Some(address(node)) {
+            return;
+        }
         // Grow the native stack on demand. See [`crate::stack`].
         crate::stack::guard(|| {
             let depth = match node.source() {
@@ -1373,6 +1414,7 @@ impl<'d> ReadFiles<'d> {
         depth: usize,
     ) -> usize {
         self.add_file(source.target_file(), doc);
+        self.expansions += usize::from(source.target_file().is_some());
         let is_secret = source.tag.resolved() == "!secret";
         self.misses_secret |= is_secret && source.secret().is_none();
 
@@ -1387,6 +1429,7 @@ impl<'d> ReadFiles<'d> {
             Some(Included::File(stream)) => self.add_stream(stream, doc, depth),
             Some(Included::Directory(directory)) => {
                 self.reads_directory = true;
+                self.expansions += 1 + directory.members.len();
                 self.paths.insert(&directory.path);
                 let mut deepest = depth;
                 for member in &directory.members {

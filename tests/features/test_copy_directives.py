@@ -452,3 +452,22 @@ def test_every_document_of_an_included_file_counts_against_the_limit(config):
         doc["more"] = [doc.node["inc"]] * 60
 
     assert doc.to_yaml() == b"inc: !include streams.yaml\n"
+
+
+def test_a_document_stays_within_the_files_a_load_reads(config):
+    """Copies of an include stop at the number of files one load reads."""
+    (config / "main.yaml").write_bytes(
+        b"inc: !include one.yaml\nold: !include one.yaml\n"
+    )
+    (config / "one.yaml").write_bytes(b"1\n")
+    doc = load(config)
+    include = doc.node["inc"]
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeError, match="more files than a load allows"
+    ):
+        doc["old"] = [include] * 10_000
+    assert doc.to_yaml() == b"inc: !include one.yaml\nold: !include one.yaml\n"
+
+    # The one that is replaced does not count.
+    doc["old"] = [include] * 9_999
+    assert_saves(doc, config)

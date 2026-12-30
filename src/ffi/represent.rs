@@ -32,7 +32,7 @@ use crate::decode::Value;
 use crate::encode::compare_keys;
 use crate::ffi::convert::{
     bad_serializer_result, dict_entries, is_enum, nested_tag_error, numpy_child, python_to_value,
-    repeated_key_error, validate_tag, EncodeCtx, ObjectArena,
+    repeated_key_error, set_items, validate_tag, EncodeCtx, ObjectArena,
 };
 use crate::ffi::options::DumpOptions;
 use crate::ffi::YAMLRocksTag;
@@ -679,10 +679,12 @@ impl<'py> Lower<'py, '_, '_> {
             return self.sequence_node(tuple.iter().collect(), depth, None, None, in_flow, in_key);
         }
         if let Ok(set) = obj.cast::<PySet>() {
-            return self.sequence_node(set.iter().collect(), depth, None, None, in_flow, in_key);
+            let items = set_items(set.as_any())?;
+            return self.sequence_node(items, depth, None, None, in_flow, in_key);
         }
         if let Ok(set) = obj.cast::<PyFrozenSet>() {
-            return self.sequence_node(set.iter().collect(), depth, None, None, in_flow, in_key);
+            let items = set_items(set.as_any())?;
+            return self.sequence_node(items, depth, None, None, in_flow, in_key);
         }
         // A load-side custom-tagged value (`OPT_PASSTHROUGH_TAG` output). The
         // wrapper owns the tagged node it produces (the inner value's identity

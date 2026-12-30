@@ -33,7 +33,7 @@ def load(tmp_path, monkeypatch):
         }.items():
             path = tmp_path / name
             path.parent.mkdir(exist_ok=True)
-            path.write_text(text)
+            path.write_text(text, newline="\n")
         return yamlrocks.load(tmp_path / "main.yaml", option=OPTIONS)
 
     return load_source
@@ -44,8 +44,8 @@ def assert_writes(doc, tmp_path, written):
     data = doc.to_dict()
     assert yamlrocks.dumps(doc).decode() == written
     assert doc.save() == [str(tmp_path / "main.yaml")]
-    assert (tmp_path / "main.yaml").read_text() == written
-    assert (tmp_path / "secrets.yaml").read_text() == SECRETS
+    assert (tmp_path / "main.yaml").read_bytes().decode() == written
+    assert (tmp_path / "secrets.yaml").read_bytes().decode() == SECRETS
     assert yamlrocks.load(doc.origin, option=OPTIONS).to_dict() == data
 
 
@@ -93,8 +93,8 @@ def test_an_edit_inside_either_use_is_saved(load, tmp_path, definition, edited):
         login["pass"] = value
         assert str(tmp_path / "secrets.yaml") in doc.save()
         written = SECRETS.replace("pass: hunter2", f"pass: {value}")
-        assert (tmp_path / "secrets.yaml").read_text() == written
-    assert (tmp_path / "main.yaml").read_text().count("!secret login") == 2
+        assert (tmp_path / "secrets.yaml").read_bytes().decode() == written
+    assert (tmp_path / "main.yaml").read_bytes().decode().count("!secret login") == 2
 
 
 def test_an_edit_inside_a_copy_in_a_new_item_is_saved(load, tmp_path):
@@ -107,7 +107,7 @@ def test_an_edit_inside_a_copy_in_a_new_item_is_saved(load, tmp_path):
 
     doc.save()
     written = SECRETS.replace("pass: hunter2", "pass: new")
-    assert (tmp_path / "secrets.yaml").read_text() == written
+    assert (tmp_path / "secrets.yaml").read_bytes().decode() == written
     assert doc.to_yaml() == b"a: &o !secret login\nb: [1, !secret login]\n"
 
 

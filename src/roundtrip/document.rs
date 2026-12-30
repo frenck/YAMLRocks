@@ -466,6 +466,7 @@ impl YAMLRocksDocument {
         if keep_restated(py, &this, &path, None, &target, &mut new_root) {
             return Ok(());
         }
+        refuse_too_deep_at(&this, &path, &new_root)?;
         let node = this.nodes.get_mut(idx).ok_or_else(index_out_of_range)?;
         if let (Some(own), YamlNodeKind::Scalar(old_text, old_style)) = (own, &node.kind) {
             let context = restyle::StyleContext {

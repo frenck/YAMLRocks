@@ -592,9 +592,14 @@ pub(crate) fn tag_written_under(tag: &NodeTag, handles: &TagHandles) -> Option<N
     if names_it(tag.written()) {
         return Some(NodeTag::resolving(tag.written().to_owned(), handles));
     }
-    // What a handle expands to can hold a `,` or a bracket, where a tag that is
-    // not in `!<...>` ends.
-    let is_read_whole = |written: &str| written.starts_with("!<") || !has_flow_indicator(written);
+    // What a handle expands to can hold anything a tag ends at: a `,` or a
+    // bracket, and for one in `!<...>` the first `>`.
+    let is_read_whole = |written: &str| match written.strip_prefix("!<") {
+        Some(rest) => rest
+            .strip_suffix('>')
+            .is_some_and(|uri| !uri.is_empty() && !uri.contains('>')),
+        None => !has_flow_indicator(written),
+    };
 
     // And it is no tag by itself.
     if resolved.starts_with('!') && is_read_whole(resolved) && names_it(resolved) {

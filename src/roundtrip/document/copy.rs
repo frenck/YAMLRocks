@@ -33,7 +33,7 @@ use crate::display::{shown, shown_path};
 use crate::include::{
     finds_same_secret, IncludeError, IncludeErrorKind, ResolveTags, ROOT_FILE_ID,
 };
-use crate::limits::MAX_ALIAS_NODES;
+use crate::limits::{MAX_ALIAS_NODES, MAX_INCLUDE_DEPTH};
 use crate::resolver::Schema;
 use crate::roundtrip::anchors::{
     collect_edited_nodes, definition_places, definitions_before, entry_file, AnchorMap,
@@ -44,7 +44,7 @@ use crate::roundtrip::ast::{
     IncludeSource, Included, IncludedDirectory, IncludedStream, NodeStyle, NodeTag, SecretOrigin,
     SecretsText, YamlNode, YamlNodeKind,
 };
-use crate::roundtrip::emit::written_comments;
+use crate::roundtrip::emit::{collect_secret_uses, written_comments};
 use crate::roundtrip::key::is_collection;
 use crate::roundtrip::restyle::{self, StyleContext};
 use crate::roundtrip::value::{
@@ -86,6 +86,9 @@ pub(crate) struct Landing {
     /// The files the copied includes read, which the document registers once
     /// the value is written.
     new_files: RefCell<Vec<(PathBuf, Option<String>)>>,
+    /// Each `secrets.yaml` the document holds secrets of, the copied ones
+    /// included. Only looked up to copy a secret of another document.
+    secrets: RefCell<Option<SecretsFiles>>,
     /// Whether the assigned value is the very node it would replace.
     own_place: Cell<bool>,
     /// Whether the assigned value as a whole is a copy of a parsed node.
@@ -95,6 +98,9 @@ pub(crate) struct Landing {
     /// Whether the copy is written as a directive.
     is_directive: Cell<bool>,
 }
+
+/// Each `secrets.yaml` of a document, by its path.
+type SecretsFiles = Vec<(PathBuf, Arc<SecretsText>)>;
 
 /// What the document holds at the slot of a [`Landing`].
 struct Site {
@@ -110,6 +116,11 @@ struct Site {
     /// The files written around the slot. An include of one of them there
     /// would include itself.
     around: Vec<PathBuf>,
+    /// The number of includes that lead to the slot.
+    include_depth: usize,
+    /// Whether the slot is in the content of a `!secret`, so in a
+    /// `secrets.yaml`.
+    in_secret: bool,
 }
 
 impl Landing {
@@ -129,6 +140,7 @@ impl Landing {
             nodes_left: Cell::new(MAX_ALIAS_NODES),
             copied: RefCell::default(),
             new_files: RefCell::default(),
+            secrets: RefCell::default(),
             own_place: Cell::new(false),
             is_whole_copy: Cell::new(false),
             wraps_replaced: Cell::new(false),
@@ -236,10 +248,17 @@ impl Landing {
         let mut file_id = ROOT_FILE_ID;
         let mut trail = Vec::with_capacity(split.inner.len() + 1);
         let mut file_ids = vec![ROOT_FILE_ID];
+        let mut in_secret = false;
+        let mut enter = |node: &YamlNode, position: Option<usize>, file_ids: &mut Vec<u32>| {
+            let in_file = |directory: &IncludedDirectory| directory.file_position(node, position?);
+            in_secret |= node.source().is_some_and(|source| {
+                secret_holding(source, ROOT_FILE_ID, &in_file, file_ids).is_some()
+            });
+        };
 
         for step in split.inner {
             let position = step_position(node, step)?;
-            read_files(node, &mut file_ids);
+            enter(node, Some(position), &mut file_ids);
             file_id = entry_file(node, position);
             file_ids.push(file_id);
             trail.push(position);
@@ -249,12 +268,12 @@ impl Landing {
         let replaced = match self.slot {
             Slot::Itself => Some(node),
             Slot::New(_) => {
-                read_files(node, &mut file_ids);
+                enter(node, None, &mut file_ids);
                 file_id = node.content_file_id();
                 None
             }
             Slot::Entry(position) => {
-                read_files(node, &mut file_ids);
+                enter(node, Some(position), &mut file_ids);
                 file_id = entry_file(node, position);
                 trail.push(position);
                 Some(match &node.kind {
@@ -265,8 +284,12 @@ impl Landing {
             }
         };
         file_ids.push(file_id);
+        file_ids.sort_unstable();
+        file_ids.dedup();
 
         let in_memory = |file_id: u32| file_id == ROOT_FILE_ID && !doc.root_is_a_file;
+        // Every file but the root's was entered through an include.
+        let include_depth = file_ids.len() - 1;
         let around = file_ids
             .into_iter()
             .filter(|&file_id| !in_memory(file_id))
@@ -278,6 +301,8 @@ impl Landing {
             replaced: replaced.map(address),
             has_anchor: replaced.is_some_and(|node| node.anchor().is_some()),
             around,
+            include_depth,
+            in_secret,
         })
     }
 
@@ -311,16 +336,6 @@ impl Landing {
 /// The address a node is told apart by while nothing moves.
 fn address(node: &YamlNode) -> usize {
     std::ptr::from_ref(node).addr()
-}
-
-/// Add the files `node` was read from by its directive, if it is one's value,
-/// to `file_ids`: the ones along its chain, not those of a directory.
-fn read_files(node: &YamlNode, file_ids: &mut Vec<u32>) {
-    let mut source = node.source();
-    while let Some(directive) = source {
-        file_ids.extend(directive.target_file());
-        source = directive.root_directive();
-    }
 }
 
 /// How a node hangs in what holds it, which says where its comments are.
@@ -503,9 +518,9 @@ impl<'d> Original<'d> {
                     Some((above, position)) => entry_file(above, *position),
                     None => ROOT_FILE_ID,
                 };
-                secret_holding(holder.source()?, written_in, &|directory| {
-                    directory.file_position(holder, *position)
-                })
+                let in_file =
+                    |directory: &IncludedDirectory| directory.file_position(holder, *position);
+                secret_holding(holder.source()?, written_in, &in_file, &mut Vec::new())
             })
     }
 }
@@ -513,17 +528,21 @@ impl<'d> Original<'d> {
 /// The `!secret` that holds an entry of the content `source` read, with the
 /// file of its value and the file it is written in. `position` gives where the
 /// entry is among those of a directory include's files: such a file can be a
-/// secret, of which no node is left.
+/// secret, of which no node is left. The files that lead to the entry are
+/// added to `file_ids`.
 fn secret_holding<'a>(
     source: &'a IncludeSource,
     written_in: u32,
     position: &dyn Fn(&IncludedDirectory) -> Option<usize>,
+    file_ids: &mut Vec<u32>,
 ) -> Option<(&'a str, u32, u32)> {
     let mut written_in = written_in;
     let mut directive = source;
+    file_ids.extend(directive.target_file());
     while let Some(inner) = directive.root_directive() {
         written_in = directive.target_file().unwrap_or(written_in);
         directive = inner;
+        file_ids.extend(directive.target_file());
     }
     if let Some(origin) = directive.secret() {
         return Some((&directive.target, origin.file.file_id, written_in));
@@ -538,12 +557,13 @@ fn secret_holding<'a>(
                 position -= entries;
                 continue;
             }
+            file_ids.push(member.file_id);
             let DocumentLayout::Merged { shell, .. } = &document.layout else {
                 return None;
             };
             let source = shell.source()?;
             return crate::stack::guard(|| {
-                secret_holding(source, member.file_id, &|_| Some(position))
+                secret_holding(source, member.file_id, &|_| Some(position), file_ids)
             });
         }
     }
@@ -1072,7 +1092,11 @@ impl Copier<'_, '_, '_> {
             lands_in: self.site.file_id,
             new_files: &mut self.landing.new_files.borrow_mut(),
             file_ids: HashMap::new(),
-            secrets: HashMap::new(),
+            secrets: self
+                .landing
+                .secrets
+                .borrow_mut()
+                .get_or_insert_with(|| known_secrets(self.original.doc, self.to)),
         }
         .node(&mut copy);
         if let Some(source) = copy.source_mut() {
@@ -1099,18 +1123,17 @@ impl Copier<'_, '_, '_> {
         if !restyle::is_resolved_by(name, to.resolve_tags) {
             return Some("this document was loaded without the option that reads it");
         }
+        if self.site.in_secret {
+            return Some("a secrets.yaml is plain data, in which no directive is read");
+        }
 
         let target_schema = to.schema_at(&self.landing.path);
-        let is_directory = source.directory().is_some();
         let read_alike = self.original.schema == target_schema
             && from.options_schema == to.options_schema
             && from.resolve_timestamps == to.resolve_timestamps
-            && same_tags(from.resolve_tags, to.resolve_tags)
-            && (!is_directory || from.include_dir_recursive == to.include_dir_recursive);
+            && same_tags(from.resolve_tags, to.resolve_tags);
         if name != "!env_var" && !read_alike {
-            return Some(
-                "this document was loaded with other options, or reads another YAML version",
-            );
+            return Some(OTHER_OPTIONS);
         }
         if !same_document && holds_edit(node) {
             return Some("what it reads was edited since it was loaded");
@@ -1183,7 +1206,13 @@ impl Copier<'_, '_, '_> {
         // The files it reads can hold directives themselves, which are read
         // from the new place too.
         let mut read = ReadFiles::default();
-        read.add_node(node, from);
+        read.add_node(node, from, 0);
+        if read.reads_directory && from.include_dir_recursive != to.include_dir_recursive {
+            return Some(OTHER_OPTIONS);
+        }
+        if self.site.include_depth + read.longest_chain > MAX_INCLUDE_DEPTH {
+            return Some("the chain of includes would be longer than a load follows");
+        }
         if !same_document && !read.paths.iter().all(|path| is_inside_base(path, to)) {
             return Some("what it reads is outside the include base of this document");
         }
@@ -1252,32 +1281,42 @@ fn write_in_flow(copy: &mut YamlNode) {
     }
 }
 
+/// Why a directive is refused in a document that could read it differently.
+const OTHER_OPTIONS: &str =
+    "this document was loaded with other options, or reads another YAML version";
+
 /// The files a directive read, with those the directives in them read.
 #[derive(Default)]
 struct ReadFiles<'d> {
     paths: HashSet<&'d PathBuf>,
     /// Whether a `!secret` among them was not found.
     misses_secret: bool,
+    /// Whether an `!include_dir_*` is among them.
+    reads_directory: bool,
+    /// The number of files in the longest chain of includes.
+    longest_chain: usize,
 }
 
 impl<'d> ReadFiles<'d> {
-    /// Add what `node` and every node in it read.
-    fn add_node(&mut self, node: &'d YamlNode, doc: &'d YAMLRocksDocument) {
+    /// Add what `node` and every node in it read. `depth` is the number of
+    /// includes that lead to it.
+    fn add_node(&mut self, node: &'d YamlNode, doc: &'d YAMLRocksDocument, depth: usize) {
         // Grow the native stack on demand. See [`crate::stack`].
         crate::stack::guard(|| {
-            if let Some(source) = node.source() {
-                self.add_source(source, doc);
-            }
+            let depth = match node.source() {
+                Some(source) => self.add_source(source, doc, depth),
+                None => depth,
+            };
             match &node.kind {
                 YamlNodeKind::Mapping(pairs) => {
                     for (key, value) in pairs {
-                        self.add_node(key, doc);
-                        self.add_node(value, doc);
+                        self.add_node(key, doc, depth);
+                        self.add_node(value, doc, depth);
                     }
                 }
                 YamlNodeKind::Sequence(items) => {
                     for item in items {
-                        self.add_node(item, doc);
+                        self.add_node(item, doc, depth);
                     }
                 }
                 _ => {}
@@ -1285,37 +1324,66 @@ impl<'d> ReadFiles<'d> {
         });
     }
 
-    fn add_source(&mut self, source: &'d IncludeSource, doc: &'d YAMLRocksDocument) {
+    /// Add what `source` read. Returns the number of includes that lead to
+    /// its content, for a directory the most that lead to a part of it.
+    fn add_source(
+        &mut self,
+        source: &'d IncludeSource,
+        doc: &'d YAMLRocksDocument,
+        depth: usize,
+    ) -> usize {
         self.add_file(source.target_file(), doc);
-        if source.tag.resolved() == "!secret" {
-            self.misses_secret |= source.secret().is_none();
-        }
+        let is_secret = source.tag.resolved() == "!secret";
+        self.misses_secret |= is_secret && source.secret().is_none();
+
+        let depth = if matches!(source.tag.resolved(), "!secret" | "!env_var") {
+            depth
+        } else {
+            depth + 1
+        };
+        self.longest_chain = self.longest_chain.max(depth);
 
         match source.included.as_deref() {
-            Some(Included::File(stream)) => self.add_stream(stream, doc),
+            Some(Included::File(stream)) => self.add_stream(stream, doc, depth),
             Some(Included::Directory(directory)) => {
+                self.reads_directory = true;
                 self.paths.insert(&directory.path);
+                let mut deepest = depth;
                 for member in &directory.members {
                     self.add_file(Some(member.file_id), doc);
                     for document in &member.documents {
-                        self.add_stream(&document.stream, doc);
-                        if let DocumentLayout::Merged { shell, .. } = &document.layout {
-                            self.add_node(shell, doc);
+                        deepest = deepest.max(self.add_stream(&document.stream, doc, depth));
+                        let DocumentLayout::Merged { shell, .. } = &document.layout else {
+                            continue;
+                        };
+                        if let Some(inner) = shell.source() {
+                            let inner = crate::stack::guard(|| self.add_source(inner, doc, depth));
+                            deepest = deepest.max(inner);
                         }
                     }
                 }
+                deepest
             }
-            Some(Included::Secret(origin)) => self.add_file(Some(origin.file.file_id), doc),
-            None => {}
+            Some(Included::Secret(origin)) => {
+                self.add_file(Some(origin.file.file_id), doc);
+                depth
+            }
+            None => depth,
         }
     }
 
-    fn add_stream(&mut self, stream: &'d IncludedStream, doc: &'d YAMLRocksDocument) {
-        if let Some(inner) = &stream.root_directive {
-            crate::stack::guard(|| self.add_source(inner, doc));
-        }
+    fn add_stream(
+        &mut self,
+        stream: &'d IncludedStream,
+        doc: &'d YAMLRocksDocument,
+        depth: usize,
+    ) -> usize {
         for document in &stream.later_documents {
-            self.add_node(document, doc);
+            self.add_node(document, doc, depth);
+        }
+        match &stream.root_directive {
+            Some(inner) => crate::stack::guard(|| self.add_source(inner, doc, depth)),
+            None => depth,
         }
     }
 
@@ -1354,8 +1422,8 @@ fn holds_edit(node: &YamlNode) -> bool {
 ///
 /// Every file it read gets a new id there: the copy is one more include of
 /// that file, and two uses that are edited differently are only told apart by
-/// their ids. A `secrets.yaml` has one id for all its uses, so it keeps the one
-/// it has in its own document. And every directive in the copy gets a number
+/// their ids. A `secrets.yaml` has one id for all its uses in a document, so it
+/// keeps that one. And every directive in the copy gets a number
 /// of its own, which tells the uses of one secret apart (see
 /// [`IncludeSource::copy_id`]).
 struct Rebase<'a> {
@@ -1368,9 +1436,28 @@ struct Rebase<'a> {
     new_files: &'a mut Vec<(PathBuf, Option<String>)>,
     /// The ids given to the files so far.
     file_ids: HashMap<u32, u32>,
-    /// The `secrets.yaml` texts, by the address of the one they are copied
-    /// from.
-    secrets: HashMap<usize, Arc<SecretsText>>,
+    /// See [`Landing::secrets`].
+    secrets: &'a mut SecretsFiles,
+}
+
+/// Each `secrets.yaml` that `to` holds secrets of, for the copy of a node of
+/// `from`. None within one document, where a secret keeps the file it has.
+fn known_secrets(from: &YAMLRocksDocument, to: &YAMLRocksDocument) -> SecretsFiles {
+    let mut known = SecretsFiles::new();
+    if std::ptr::eq(from, to) {
+        return known;
+    }
+    // A tree no write-back can store holds no secrets it could mix up.
+    for secret in collect_secret_uses(&to.nodes).unwrap_or_default() {
+        let file = &secret.origin.file;
+        if known.iter().any(|(_, one)| one.file_id == file.file_id) {
+            continue;
+        }
+        if let Some(path) = to.file_map.get(file.file_id as usize) {
+            known.push((path.clone(), Arc::clone(file)));
+        }
+    }
+    known
 }
 
 impl Rebase<'_> {
@@ -1464,9 +1551,18 @@ impl Rebase<'_> {
             return;
         }
 
-        let known = Arc::as_ptr(&origin.file).addr();
-        let file = match self.secrets.get(&known) {
-            Some(file) => Arc::clone(file),
+        // Edits to the secrets of one file are put together by its id, so the
+        // copy takes the one the file has here, when both read the same text.
+        let path = self.from.file_map.get(origin.file.file_id as usize);
+        let known = self
+            .secrets
+            .iter()
+            .find(|(known_path, known)| Some(known_path) == path && known.text == origin.file.text);
+        let file = match known {
+            Some((_, known)) => {
+                self.file_ids.insert(origin.file.file_id, known.file_id);
+                Arc::clone(known)
+            }
             None => {
                 let file = Arc::new(SecretsText {
                     file_id: self.file_id(origin.file.file_id),
@@ -1474,7 +1570,8 @@ impl Rebase<'_> {
                     options: origin.file.options,
                     directives: origin.file.directives.clone(),
                 });
-                self.secrets.insert(known, Arc::clone(&file));
+                self.secrets
+                    .push((path.cloned().unwrap_or_default(), Arc::clone(&file)));
                 file
             }
         };

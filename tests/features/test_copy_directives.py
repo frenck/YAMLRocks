@@ -201,7 +201,7 @@ def test_a_copy_that_holds_such_an_include_is_refused(config):
 
 def test_a_secret_from_another_folder_is_refused(config):
     """In another folder a nearer `secrets.yaml` could hold another value under that name."""
-    (config / "sub" / "secrets.yaml").write_text("pw: nearer\n")
+    (config / "sub" / "secrets.yaml").write_bytes(b"pw: nearer\n")
     doc = load(config)
     assert_refused(
         doc,
@@ -320,7 +320,7 @@ def test_a_document_loaded_with_other_options_refuses_an_include(config, options
 
 def test_a_directive_is_copied_to_another_document_of_the_folder(config):
     """Where it names the same thing, a directive stays one in another document too."""
-    (config / "other.yaml").write_text("x: 1\n")
+    (config / "other.yaml").write_bytes(b"x: 1\n")
     origin = load(config)
     doc = load(config, "other.yaml")
     for key in ("a", "db", "inc", "sub", "named", "merged", "env"):
@@ -346,7 +346,7 @@ def test_a_directive_is_copied_to_another_document_of_the_folder(config):
 
 def test_an_error_in_a_copied_include_names_its_file(config):
     """A node of a copied include still knows the file and line it is written at."""
-    (config / "other.yaml").write_text("x: 1\n")
+    (config / "other.yaml").write_bytes(b"x: 1\n")
     origin = load(config)
     doc = load(config, "other.yaml")
     doc["inc"] = origin["inc"]
@@ -357,10 +357,85 @@ def test_an_error_in_a_copied_include_names_its_file(config):
 
 def test_an_edited_include_is_refused_in_another_document(config):
     """The other document would write the file from before the edit, or lose the edit."""
-    (config / "other.yaml").write_text("x: 1\n")
+    (config / "other.yaml").write_bytes(b"x: 1\n")
     origin = load(config)
     origin["inc"]["p"] = 9
     doc = load(config, "other.yaml")
     assert_refused(
         doc, lambda: doc.__setitem__("n", origin["inc"]), "edited since it was loaded"
     )
+
+
+@pytest.mark.parametrize("key", ["a", "inc", "env"])
+def test_a_directive_is_refused_in_a_secret(config, key):
+    """No directive is read in a `secrets.yaml`, so none is written there."""
+    doc = load(config)
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeError, match=r"a secrets\.yaml is plain data"
+    ):
+        doc["db"]["again"] = doc.node[key]
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeError, match=r"a secrets\.yaml is plain data"
+    ):
+        doc["db"]["user"] = [doc.node[key]]
+
+    assert doc.to_yaml() == MAIN.encode()
+    assert_saves(doc, config)
+
+
+@pytest.mark.parametrize(("second", "fits"), [(20, True), (21, False)])
+def test_a_chain_of_includes_stays_within_the_limit(config, second, fits):
+    """A copy cannot make a chain of includes that is too long to load again."""
+    for name, length in (("one", 30), ("two", second)):
+        for number in range(1, length):
+            text = f"next: !include {name}{number + 1}.yaml\n"
+            (config / f"{name}{number}.yaml").write_bytes(text.encode())
+        (config / f"{name}{length}.yaml").write_bytes(b"end: 1\n")
+    (config / "main.yaml").write_bytes(
+        b"one: !include one1.yaml\ntwo: !include two1.yaml\n"
+    )
+    doc = load(config)
+    last = doc["one"]
+    for _ in range(29):
+        last = last["next"]
+
+    if fits:
+        last["more"] = doc["two"]
+    else:
+        with pytest.raises(yamlrocks.YAMLRocksIncludeError, match="chain of includes"):
+            last["more"] = doc["two"]
+    assert_saves(doc, config)
+
+
+def test_a_directory_read_further_on_needs_the_same_options(config):
+    """An include of a file that includes a directory reads that the same way, or is refused."""
+    (config / "main.yaml").write_bytes(b"i: !include lists.yaml\n")
+    (config / "lists.yaml").write_bytes(b"all: !include_dir_list dir\n")
+    (config / "other.yaml").write_bytes(b"x: 1\n")
+    origin = load(config, options=OPTIONS | yamlrocks.OPT_INCLUDE_DIR_RECURSIVE)
+    other = load(config, "other.yaml")
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeError, match="loaded with other options"
+    ):
+        other["i"] = origin["i"]
+
+    assert other.to_yaml() == b"x: 1\n"
+
+
+def test_edits_to_two_secrets_of_one_file_are_saved_together(config):
+    """A secret copied from another document is one of the same `secrets.yaml` as those here."""
+    (config / "secrets.yaml").write_bytes(b"one: {k: 1}\ntwo: {k: 2}\nthree: {k: 3}\n")
+    (config / "main.yaml").write_bytes(b"one: !secret one\ntwo: !secret two\n")
+    (config / "other.yaml").write_bytes(b"three: !secret three\n")
+    origin = load(config)
+    other = load(config, "other.yaml")
+    other["one"] = origin["one"]
+    other["more"] = [origin["two"]]
+    other["one"]["k"] = 11
+    other["more"][0]["k"] = 22
+    other["three"]["k"] = 33
+    other.save()
+
+    saved = (config / "secrets.yaml").read_bytes()
+    assert saved == b"one: {k: 11}\ntwo: {k: 22}\nthree: {k: 33}\n"
+    assert load(config, "other.yaml").to_dict() == other.to_dict()

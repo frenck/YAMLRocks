@@ -1,5 +1,7 @@
 """Assigning a parsed node (a view, a cursor or a document) writes a copy of it."""
 
+import subprocess
+import sys
 import textwrap
 
 import pytest
@@ -548,6 +550,18 @@ def test_a_document_that_holds_several_is_refused():
     assert_text(doc, "a: 1\nnew:\n  c: 1\n")
 
 
+def test_a_document_of_a_stream_cannot_nest_too_deep():
+    """What replaces a whole document counts the levels around a copy and those in it."""
+    doc = load("a: 1\n---\nb: 1\n")
+    value = load("[" * 600 + "]" * 600 + "\n")
+    for _ in range(600):
+        value = [value]
+    with pytest.raises(ValueError, match="too deeply nested"):
+        doc[1] = value
+
+    assert doc.to_yaml() == b"a: 1\n---\nb: 1\n"
+
+
 def test_a_document_of_a_stream_can_be_replaced_by_a_copy():
     """An item of a stream is a document, which a parsed node can take the place of."""
     stream = load("a: 1\n---\n# mine\nb: 1\n")
@@ -624,6 +638,18 @@ def test_a_tag_is_not_cut_short_by_a_handle_of_the_other_document(
     assert f"new: !<{source}name> hi" in text_of(doc)
 
 
+@pytest.mark.parametrize("target", ["a: 1\n", "a: {b: 1}\n"])
+def test_a_tag_nothing_can_write_is_refused(target):
+    """A tag that ends early in every spelling is refused, and nothing is written."""
+    origin = load("%TAG !s! !<x>,\n---\nsrc: !s!name hi\n")
+    doc = load(target)
+    into = doc["a"] if "{" in target else doc
+    with pytest.raises(ValueError, match="no way to write its tag"):
+        into["new"] = origin.node["src"]
+
+    assert doc.to_yaml() == target.encode()
+
+
 def test_a_copy_leaves_its_document_alone():
     """The document the copy was taken from is not changed, nor by edits to the copy."""
     origin = load("src: {a: 1}\n")
@@ -676,28 +702,54 @@ def test_a_refused_assignment_changes_nothing():
     assert doc["a"].to_dict() == {"b": 1}
 
 
+def run_alone(script):
+    """Run `script` in a process of its own.
+
+    It fills a document up to a limit of a million nodes. The suite itself runs
+    close to its memory cap, so in the same process that would end it.
+    """
+    setup = "import yamlrocks\nRT = yamlrocks.OPT_ROUND_TRIP\n"
+    result = subprocess.run(
+        [sys.executable, "-c", setup + textwrap.dedent(script)],
+        capture_output=True,
+        check=False,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr.decode()[-800:]
+
+
 def test_copies_that_double_each_time_stop_at_a_limit():
     """Repeating `doc["a"]["b"] = doc["a"]` ends in an error, not in all the memory there is."""
-    doc = load("a: {x: 1, l: [" + "1, " * 200 + "1]}\n")
-    with pytest.raises(ValueError):
+    run_alone("""
+        items = ", ".join(["1"] * 250)
+        doc = yamlrocks.loads(f"a: {{l: [{items}]}}\\n", option=RT)
         for number in range(60):
-            doc["a"][f"k{number}"] = doc["a"]
-
-    assert number < 25
-    yamlrocks.loads(doc.to_yaml())
+            try:
+                doc["a"][f"k{number}"] = doc["a"]
+            except ValueError as error:
+                assert "too many nodes" in str(error), error
+                break
+        assert 5 < number < 25, number
+        assert f"k{number}" not in doc["a"]
+        """)
 
 
 def test_written_out_aliases_count_against_the_limit():
     """A small part that expands to millions of nodes is refused when copied to another document."""
-    levels = "".join(
-        f"a{n}: &a{n} [{', '.join([f'*a{n - 1}'] * 10)}]\n" for n in range(1, 9)
-    )
-    origin = load("a0: &a0 1\n" + levels)
-    doc = load("b: 1\n")
-    with pytest.raises(yamlrocks.YAMLRocksParseError):
-        doc["new"] = origin["a8"]
-
-    assert doc.to_yaml() == b"b: 1\n"
+    run_alone("""
+        levels = "".join(
+            f"a{n}: &a{n} [{', '.join([f'*a{n - 1}'] * 10)}]\\n" for n in range(1, 9)
+        )
+        origin = yamlrocks.loads("a0: &a0 1\\n" + levels, option=RT)
+        doc = yamlrocks.loads("b: 1\\n", option=RT)
+        try:
+            doc["new"] = origin["a8"]
+        except yamlrocks.YAMLRocksParseError as error:
+            assert "too many nodes" in str(error), error
+        else:
+            raise AssertionError("not refused")
+        assert doc.to_yaml() == b"b: 1\\n"
+        """)
 
 
 def test_a_copy_nested_too_deep_is_refused():

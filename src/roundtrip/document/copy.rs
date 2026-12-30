@@ -1265,7 +1265,12 @@ impl Copier<'_, '_, '_> {
         if self.site.include_depth + read.longest_chain > MAX_INCLUDE_DEPTH {
             return Some("the chain of includes would be longer than a load follows");
         }
-        if !same_document && !read.paths.iter().all(|path| is_inside_base(path, to)) {
+        let is_all_inside = read.paths.iter().all(|path| is_inside_base(path, to))
+            && read
+                .missing_directories
+                .iter()
+                .all(|path| is_missing_inside_base(path, to));
+        if !same_document && !is_all_inside {
             return Some("what it reads is outside the include base of this document");
         }
         if read.misses_secret && from.include_base != to.include_base {
@@ -1380,6 +1385,18 @@ fn is_inside_base(path: &Path, doc: &YAMLRocksDocument) -> bool {
         return false;
     };
     dunce::canonicalize(path).is_ok_and(|path| path.starts_with(base))
+}
+
+/// Whether a load of `doc` still reads the directory at `path`, which did not
+/// exist, as an empty one, or as the one it is by now: its path has to stay
+/// inside the include base, and a link that leads nowhere is refused.
+fn is_missing_inside_base(path: &Path, doc: &YAMLRocksDocument) -> bool {
+    if path.symlink_metadata().is_ok() {
+        return is_inside_base(path, doc);
+    }
+    doc.include_base
+        .as_ref()
+        .is_some_and(|base| path.starts_with(base))
 }
 
 /// Write `copy`, which goes inside a flow collection, in flow style. What it

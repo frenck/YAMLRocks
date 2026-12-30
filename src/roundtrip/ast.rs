@@ -3092,6 +3092,13 @@ pub struct IncludedDirectory {
     pub unrecorded: UnrecordedReads,
 }
 
+impl IncludedDirectory {
+    /// Whether the directory did not exist, so it was never listed.
+    pub fn was_missing(&self) -> bool {
+        self.unrecorded.cost.expansions == 0
+    }
+}
+
 /// What a load read for a directory include and left out of the tree: the
 /// directories below the one it names, and the files a `_merge_named` dropped
 /// as they hold no mapping. A copy of the directive makes the next load read
@@ -3101,13 +3108,17 @@ pub struct UnrecordedReads {
     /// The directories below, the dropped files, and those the directives in
     /// these read.
     pub paths: Vec<std::path::PathBuf>,
+    /// The directories that directives in these files name and that did not
+    /// exist.
+    pub missing_directories: Vec<std::path::PathBuf>,
     /// Whether a `!secret` in them was not found.
     pub misses_secret: bool,
     /// Whether an `!env_var` in them was not set.
     pub misses_env_var: bool,
     /// The number of files in the longest chain of includes that starts in one.
     pub longest_chain: usize,
-    /// What reading all this took, with the entries of the directory itself.
+    /// What reading all this took, and listing the directory itself. That one
+    /// is not listed when it does not exist.
     pub cost: LoadCost,
 }
 

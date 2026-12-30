@@ -816,11 +816,9 @@ def test_a_copied_text_keeps_its_lines(text):
     doc = yamlrocks.loads(b"src: " + text + b"old: 1\n", option=RT)
     doc["new"] = doc.node["src"]
     doc["old"] = doc.node["src"]
+    # The key that was there keeps its own comment, which is none.
     plain = text.replace(b" # why", b"")
-    assert doc.to_yaml() in (
-        b"src: " + text + b"old: " + text + b"new: " + text,
-        b"src: " + text + b"old: " + plain + b"new: " + text,
-    )
+    assert doc.to_yaml() == b"src: " + text + b"old: " + plain + b"new: " + text
     assert yamlrocks.loads(doc.to_yaml(), option=RT).to_dict() == doc.to_dict()
 
 
@@ -894,3 +892,11 @@ def test_a_written_out_block_text_has_the_comment_of_the_alias(own, kept):
     doc = yamlrocks.loads(b"z: 1\n", option=RT)
     doc["n"] = origin.node["src"]
     assert doc.to_yaml().decode() == f"z: 1\nn:\n- >-{kept}\n  one\n  two\n"
+
+
+def test_a_text_that_becomes_a_document_keeps_its_lines():
+    """The document of a stream takes a copied text line for line, like any other place."""
+    origin = yamlrocks.loads(b"src: >-\n  one\n  two\n", option=RT)
+    stream = yamlrocks.loads(b"--- 1\n--- 2\n", option=RT)
+    stream[0] = origin.node["src"]
+    assert stream.to_yaml() == b"---\n>-\n  one\n  two\n--- 2\n"

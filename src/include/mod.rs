@@ -751,9 +751,8 @@ impl IncludeResolver {
             let entries_before = self.listed_entries;
             let mut subdirectories = Vec::new();
             let found = self.collect_dir_files(&path, node.span, stack, &mut subdirectories)?;
-            // The directory itself is on record, those below it are not.
             unrecorded.cost = LoadCost {
-                expansions: subdirectories.len(),
+                expansions: 1 + subdirectories.len(),
                 listed_entries: self.listed_entries - entries_before,
             };
             unrecorded.paths = subdirectories;

@@ -73,6 +73,9 @@ pub(crate) fn address(node: &YamlNode) -> usize {
 #[derive(Default)]
 pub(crate) struct ReadFiles<'d> {
     pub paths: HashSet<&'d PathBuf>,
+    /// The directories of an `!include_dir_*` that did not exist, which reads
+    /// as an empty one.
+    pub missing_directories: Vec<&'d PathBuf>,
     /// Whether a `!secret` among them was not found.
     pub misses_secret: bool,
     /// Whether an `!env_var` among them was not set.
@@ -148,9 +151,13 @@ impl<'d> ReadFiles<'d> {
             Some(Included::File(stream)) => self.add_stream(stream, file_map, depth),
             Some(Included::Directory(directory)) => {
                 self.reads_directory = true;
-                self.cost.expansions += 1 + directory.members.len();
+                self.cost.expansions += directory.members.len();
                 self.add_unrecorded(&directory.unrecorded, depth);
-                self.paths.insert(&directory.path);
+                if directory.was_missing() {
+                    self.missing_directories.push(&directory.path);
+                } else {
+                    self.paths.insert(&directory.path);
+                }
                 let mut content = ContentDepth::all_at(depth);
                 for member in &directory.members {
                     self.add_file(Some(member.file_id), file_map);
@@ -184,6 +191,8 @@ impl<'d> ReadFiles<'d> {
     /// the number of includes that lead to its content.
     fn add_unrecorded(&mut self, unrecorded: &'d UnrecordedReads, depth: usize) {
         self.paths.extend(&unrecorded.paths);
+        self.missing_directories
+            .extend(&unrecorded.missing_directories);
         self.misses_secret |= unrecorded.misses_secret;
         self.misses_env_var |= unrecorded.misses_env_var;
         self.longest_chain = self.longest_chain.max(depth + unrecorded.longest_chain);
@@ -229,6 +238,8 @@ impl UnrecordedReads {
         }
 
         self.paths.extend(read.paths.into_iter().cloned());
+        self.missing_directories
+            .extend(read.missing_directories.into_iter().cloned());
         self.misses_secret |= read.misses_secret;
         self.misses_env_var |= read.misses_env_var;
         self.longest_chain = self.longest_chain.max(read.longest_chain);

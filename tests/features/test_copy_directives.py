@@ -683,3 +683,34 @@ def test_chains_from_two_files_of_a_directory_are_not_added_up(config, form):
     doc["n"] = load(config).node["inc"]
     doc.save()
     assert load(config, "other.yaml").to_dict() == doc.to_dict()
+
+
+def test_a_missing_directory_takes_nothing_of_the_limit(config):
+    """A directory that does not exist is not listed, so a load allows any number of them."""
+    (config / "main.yaml").write_bytes(b"inc: !include_dir_list missing\n")
+    (config / "other.yaml").write_bytes(b"z: 1\n")
+    doc = load(config)
+    include = doc.node["inc"]
+    doc["more"] = [include] * 10_000
+    assert_saves(doc, config)
+
+    other = load(config, "other.yaml")
+    other["n"] = load(config).node["inc"]
+    other.save()
+    assert load(config, "other.yaml").to_dict() == {"z": 1, "n": []}
+
+
+def test_a_missing_directory_outside_the_base_is_refused(tmp_path):
+    """A load refuses a path outside its base, also when nothing is there."""
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "one.yaml").write_bytes(b"inc: !include_dir_list ../missing\n")
+    (tmp_path / "sub" / "two.yaml").write_bytes(b"z: 1\n")
+    origin = yamlrocks.loads(
+        b"sub: !include sub/one.yaml\n", option=OPTIONS, include_dir=tmp_path
+    )
+    doc = load(tmp_path / "sub", "two.yaml")
+    assert_refused(
+        doc,
+        lambda: doc.__setitem__("n", origin["sub"].node["inc"]),
+        "outside the include base",
+    )

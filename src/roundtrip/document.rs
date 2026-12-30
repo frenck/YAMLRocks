@@ -486,7 +486,7 @@ impl YAMLRocksDocument {
         }
         keep_document_header(node, &mut new_root);
         *node = new_root;
-        mark_place_modified(node);
+        mark_placed(node);
         finish_landing(&mut this, &target);
         Ok(())
     }

@@ -1489,16 +1489,19 @@ fn loads_roundtrip(
     // A round-trip document runs no tag handler (see
     // [`prepare_roundtrip_nodes`]).
     let handled = decode::HandledTags::None;
-    // The document's root is its first one with content, so that is the one
-    // validated, also behind an empty document.
-    validate_schema_root(
-        py,
-        nodes.first(),
-        schema,
-        options.reading(),
-        handled,
-        &file_map,
-    )?;
+    // A round-trip document holds every document of the stream, and writes
+    // them all back, so the schema checks each of them. An empty document has
+    // no root, and nothing to check.
+    for root in &nodes {
+        validate_schema_root(
+            py,
+            Some(root),
+            schema,
+            options.reading(),
+            handled,
+            &file_map,
+        )?;
+    }
     // The schema governs how an edited-in scalar is quoted, so it must match what
     // the document re-emits as. An upgraded document is rewritten to canonical
     // YAML 1.2 (and stamped `%YAML 1.2`), so its edits quote by 1.2 rules even

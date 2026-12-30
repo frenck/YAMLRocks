@@ -11,8 +11,9 @@ precise source location and a JSON path to the offending node.
 
 In a stream of several documents, the schema checks the first one, the document
 `loads` returns. An empty document has no value to check, so it passes and loads
-as `None`. With [`OPT_ROUND_TRIP`](/guides/round-trip/), the schema checks the
-first document that is not empty.
+as `None`. With [`OPT_ROUND_TRIP`](/guides/round-trip/), what you get back holds
+every document of the stream, so the schema checks each of them, and the first
+that does not fit raises.
 
 Validation runs against the rich syntax tree (the same structure that powers
 round-trip mode), so every node still knows its source line and column. That is

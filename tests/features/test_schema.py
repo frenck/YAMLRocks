@@ -1357,6 +1357,48 @@ def test_round_trip_schema_checks_the_first_document_with_content():
         )
 
 
+@pytest.mark.parametrize(
+    ("source", "line"),
+    [
+        pytest.param("a: x\n---\na: 1\n", 3, id="second"),
+        pytest.param("a: x\n---\na: y\n---\n[a]\n", 5, id="third"),
+        pytest.param("a: x\n---\n---\na: 1\n", 4, id="behind-an-empty-one"),
+        pytest.param("a: &v x\n---\nb: &v 1\na: *v\n", 4, id="own-anchors"),
+    ],
+)
+def test_round_trip_schema_checks_every_document(source, line):
+    """A round-trip document holds the whole stream, so the schema checks all of it."""
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError) as raised:
+        yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP, schema=schema)
+    assert raised.value.line == line
+
+    # A plain load returns the first document only, and checks that one.
+    assert yamlrocks.loads(source, schema=schema) == {"a": "x"}
+
+
+def test_round_trip_schema_passes_a_stream_that_fits_it():
+    """Every document fits, empty ones included, and the stream stays as written."""
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+    source = "a: x\n---\n---\na: y\n...\n---\n"
+
+    doc = yamlrocks.loads(source, option=yamlrocks.OPT_ROUND_TRIP, schema=schema)
+    assert doc.to_yaml().decode() == source
+
+
+def test_round_trip_schema_checks_every_document_of_a_file(tmp_path):
+    """A file is checked the same way, and the error names it."""
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+    path = tmp_path / "stream.yaml"
+    path.write_text("a: x\n---\na: 1\n", newline="\n")
+
+    with pytest.raises(yamlrocks.YAMLRocksSchemaError) as raised:
+        yamlrocks.load(path, option=yamlrocks.OPT_ROUND_TRIP, schema=schema)
+    assert raised.value.line == 3
+    assert raised.value.file == str(path)
+
+
 # -- Malformed schemas -------------------------------------------------------
 
 

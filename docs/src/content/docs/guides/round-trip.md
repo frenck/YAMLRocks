@@ -1613,6 +1613,8 @@ Round-trip mode keeps the parts of a document that carry human intent:
 - The spaces and tabs between a key and its colon (`name    : value`), as in a
   file that lines its colons up
 - Single- and double-quoting, and literal (`|`) / folded (`>`) block scalars
+- The escapes of a double-quoted text (`"\u00C4"`, `"\x41"`), as they are
+  written
 - Flow (`[a, b]`, `{a: 1}`) versus block collection layout
 - The indentation of every block mapping and list, counted from the key or dash it
   belongs to, also in a file that mixes steps. A document that starts further in

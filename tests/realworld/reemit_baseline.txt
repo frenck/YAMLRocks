@@ -5,10 +5,6 @@
 # byte-for-byte. This is a burn-down list: test_reemits_from_tree fails for a
 # file on it that becomes byte-identical (remove it) and for a file not on it
 # that differs. One ecosystem/repo/path per line, sorted.
-argo-workflows/argo-cd/resource_customizations/argoproj.io/CronWorkflow/actions/testdata/cronworkflow-without-label.yaml
-argo-workflows/argo-cd/resource_customizations/argoproj.io/CronWorkflow/actions/testdata/cronworkflow.yaml
-argo-workflows/argo-cd/resource_customizations/argoproj.io/CronWorkflow/actions/testdata/workflow-without-label.yaml
-argo-workflows/argo-cd/resource_customizations/argoproj.io/CronWorkflow/actions/testdata/workflow.yaml
 circleci/docs/docs/guides/modules/ROOT/examples/expression-examples/job-filters/multiple-or.yml
 cloud-init/cloud-init/tests/data/filter_cloud_multipart.yaml
 dbt/dbt-core/crates/dbt-cloud-api/openapi-v3.yaml
@@ -19,30 +15,20 @@ docker-compose/haxxnet-examples/examples/jetbrains-youtrack/docker-compose.yml
 docker-compose/haxxnet-examples/examples/mirotalk/docker-compose.yml
 docker-compose/haxxnet-examples/examples/whoogle/docker-compose.yml
 esphome/esphome-core/tests/component_tests/mipi_dsi/fixtures/mipi_dsi.yaml
-esphome/esphome-core/tests/components/font/common.yaml
-esphome/esphome-core/tests/components/font/test.host.yaml
-esphome/esphome-core/tests/components/lvgl/lvgl-package.yaml
 esphome/esphome-core/tests/unit_tests/fixtures/substitutions/06-remote_packages.input.yaml
 esphome/esphome-core/tests/unit_tests/fixtures/substitutions/10-dynamic_packages.input.yaml
 helm/helm-tool/pkg/provenance/testdata/msgblock.yaml
-home-assistant/arsaboo/automations.yaml
-home-assistant/arsaboo/ui-lovelace.yaml
 home-assistant/dshokouhi/automations.yaml
 home-assistant/dshokouhi/groupsold.yaml
 home-assistant/dshokouhi/sensorsold.yaml
 home-assistant/dshokouhi/ui-lovelace.yaml
-home-assistant/hmmbob/dashboards/common/uix-roomcard-foundries.yaml
 home-assistant/renemarc/.github/stale.yml
 kubernetes/kubespray/roles/kubernetes/node-label/tasks/main.yml
-openapi/oas-examples/3.0/yaml/readme.yaml
-openapi/oas-examples/3.0/yaml/security.yaml
-openapi/oas-examples/3.1/yaml/security.yaml
 openapi/stripe/latest/openapi.spec3.sdk.yaml
 openapi/stripe/latest/openapi.spec3.yaml
 openapi/stripe/preview/openapi.private_preview.spec3.sdk.yaml
 openapi/stripe/preview/openapi.spec3.sdk.yaml
 opentelemetry/collector-contrib/exporter/datadogexporter/examples/collector.yaml
-opentelemetry/demo/.github/security-insights.yml
 serverless/serverless-patterns/apigw-ec2/template.yaml
 serverless/serverless-patterns/apigw-http-api-lambda-rds-proxy-java/template-rds-proxy.yaml
 serverless/serverless-patterns/apigw-http-api-lambda-rds-proxy/template-rds-proxy.yaml
@@ -69,6 +55,3 @@ serverless/serverless-patterns/lambda-eventbridge-sns-sam/template.yaml
 serverless/serverless-patterns/s3-eventbridge/template.yaml
 serverless/serverless-patterns/s3-lambda-bedrock-aoss/template.yaml
 serverless/serverless-patterns/step-functions-athena-glue-sam/template.yml
-tekton/pipeline/.pre-commit-config.yaml
-woodpecker/woodpecker/.github/ISSUE_TEMPLATE/bug_report.yaml
-woodpecker/woodpecker/.github/ISSUE_TEMPLATE/feature_request.yaml

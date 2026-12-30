@@ -3174,18 +3174,56 @@ impl<'input> ComposeState<'input> {
         // keep the source to replay, and to tell it the author wrote them raw:
         // an unedited scalar keeps its bytes (see `keeps_raw_yaml_11_breaks`
         // in the emitter).
+        //
+        // Another: a double-quoted scalar that writes a character another way
+        // than the emitter would (`"\u00C4"`, `"\x41"`, `"\/"`, a raw tab).
         if let YamlNodeKind::Scalar(
-            _,
-            ScalarStyle::Plain | ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted,
+            value,
+            style @ (ScalarStyle::Plain | ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted),
         ) = &node.kind
         {
             let raw = self.input.get(start..source_end).filter(|raw| {
-                raw.contains(['\n', '\r']) || crate::emit_util::contains_yaml_11_line_break(raw)
+                raw.contains(['\n', '\r'])
+                    || crate::emit_util::contains_yaml_11_line_break(raw)
+                    || (*style == ScalarStyle::DoubleQuoted && !rebuilds_as_written(raw, value))
             });
             node.set_raw(raw.map(fallible::copy_text).transpose()?);
         }
         Ok(())
     }
+}
+
+/// Whether the emitter writes `value` in double quotes the way its one-line
+/// source `raw` has it. It does not where the source escapes a character the
+/// emitter writes as itself (`\u00C4`, `\x41`, `\/`), picks another escape
+/// than the emitter does (`\e` for `\x1b`), or has a tab the emitter escapes.
+///
+/// A source with only the escapes the emitter writes too (`\n`, `\"`, `\\`)
+/// is settled by a look at its bytes, which covers nearly every scalar. The
+/// rest is written out and compared.
+fn rebuilds_as_written(raw: &str, value: &str) -> bool {
+    let mut bytes = raw.bytes();
+    let mut only_escapes_the_emitter_writes = true;
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\t' => return false,
+            b'\\' => {
+                let escaped = bytes.next();
+                only_escapes_the_emitter_writes &= matches!(
+                    escaped,
+                    Some(b'"' | b'\\' | b'n' | b'r' | b't' | b'0' | b'N' | b'L' | b'P')
+                );
+            }
+            _ => {}
+        }
+    }
+    if only_escapes_the_emitter_writes {
+        return true;
+    }
+
+    let mut rebuilt = fallible::Output::default();
+    crate::emit_util::push_double_quoted(&mut rebuilt, value);
+    *rebuilt == *raw.as_bytes()
 }
 
 /// Whether `event` is an empty node with no properties: the parser's

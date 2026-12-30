@@ -2390,7 +2390,7 @@ impl RoundTripEmitter {
                 // scalar the author spread over several lines. Either only as
                 // long as those lines still hold it where it is written.
                 if let Some(raw) = node.comments().raw {
-                    if node.replays_raw() && self.raw_replay_fits(raw, value, *style) {
+                    if replays_its_source(node, raw) && self.raw_replay_fits(raw, value, *style) {
                         // Only a block scalar's source ends in its own line
                         // break; a flow scalar's always stops at its last
                         // character, and the line break after it is the
@@ -2535,7 +2535,14 @@ impl RoundTripEmitter {
                         .map(|reread| reread.is_some_and(|reread| reread == value)),
                 ),
             },
-            _ if self.emitting_key => false,
+            // A key without a `?` is on one line, and so is its source when
+            // it is kept for the escapes it writes (`"\u00C4": 1`).
+            _ if self.emitting_key
+                && (raw.contains(['\n', '\r'])
+                    || crate::emit_util::contains_yaml_11_line_break(raw)) =>
+            {
+                false
+            }
             ScalarStyle::Plain if value.starts_with('\u{feff}') => false,
             ScalarStyle::Plain if self.flow_depth > 0 && plain_unsafe_in_flow(value) => false,
             ScalarStyle::Plain if !plain_reads_back(value, false, self.at_line_start()) => false,
@@ -4923,6 +4930,35 @@ fn gained_properties(value: &YamlNode) -> bool {
 
     let had_none = text.anchor.is_none() && text.tag.is_none();
     had_none && (value.anchor().is_some() || value.tag().is_some())
+}
+
+/// Whether the scalar `node` is written as the source `raw` kept for it. It
+/// is as long as that source is its text. A source on one line, kept for the
+/// escapes it writes, stays so too once the node got another comment, anchor
+/// or tag, which leave the text as it was. One over several lines is written
+/// anew then, as the comment would land behind its last line, and so is a
+/// block scalar, whose source holds the comment behind its header.
+fn replays_its_source(node: &YamlNode, raw: &str) -> bool {
+    if node.replays_raw() {
+        return true;
+    }
+
+    one_line_source_outlasts_retouching(node, raw)
+        && matches!(node.source_place(), Some(SourcePlace::Retouched { .. }))
+}
+
+/// Whether `raw`, the source kept for the scalar `node`, still is its text
+/// after an edit of its comments, anchor or tag: one line of a plain or quoted
+/// scalar (see [`replays_its_source`]).
+///
+/// Not one with a YAML 1.1 line break in it (NEL, LS, PS): a scalar an edit
+/// touched is written with those escaped (see [`keeps_raw_yaml_11_breaks`]).
+pub(crate) fn one_line_source_outlasts_retouching(node: &YamlNode, raw: &str) -> bool {
+    let is_block = matches!(
+        node.kind,
+        YamlNodeKind::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded)
+    );
+    !is_block && !raw.contains(['\n', '\r']) && !crate::emit_util::contains_yaml_11_line_break(raw)
 }
 
 /// Whether the plain key `key` only reads as itself with its `:` right behind

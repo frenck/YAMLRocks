@@ -6604,9 +6604,20 @@ fn mark_retouched(
         }),
     };
 
+    // A copy written with the one line of source it was copied with keeps
+    // that: its text is as it was.
+    let keeps_copied_source = node.raw_was_copied()
+        && node
+            .comments()
+            .raw
+            .is_some_and(|raw| emit::one_line_source_outlasts_retouching(node, raw));
+
     let in_directive = mark_place_modified(node);
     if node.source().is_none() {
         node.set_source_place(place.map(Box::new));
+    }
+    if keeps_copied_source {
+        node.set_raw_was_copied(true);
     }
     node.restore_if_unedited();
     in_directive

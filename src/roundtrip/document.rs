@@ -6496,22 +6496,29 @@ fn mark_place_modified(node: &mut YamlNode) -> bool {
 /// was copied with. Where the place has a comment of its own, the one behind
 /// the header of a copied block scalar goes.
 fn mark_placed(node: &mut YamlNode) {
-    let mut keeps_raw = node.raw_was_copied();
-    let comments = node.comments();
-
-    let other_header = comments
-        .raw
-        .filter(|_| keeps_raw)
-        .and_then(|raw| emit::without_other_header_comment(raw, comments.inline));
-    if let Some(raw) = other_header {
-        // Two comments, on the introducer and behind the header, are more than
-        // the header alone can tell apart.
-        keeps_raw = !comments.head.iter().any(|comment| comment.behind_header);
-        node.set_raw(Some(raw));
-    }
-
+    let keeps_raw = node.raw_was_copied() && settle_header_comment(node);
     mark_place_modified(node);
     node.set_raw_was_copied(keeps_raw);
+}
+
+/// Take the comment behind the header out of the source of the block scalar
+/// `node`, when the node has another one. Returns whether that source can be
+/// written: with two comments, on the introducer and behind the header, the
+/// header alone does not tell which is which.
+fn settle_header_comment(node: &mut YamlNode) -> bool {
+    let comments = node.comments();
+    let has_two = comments.head.iter().any(|comment| comment.behind_header);
+    let settled = comments
+        .raw
+        .and_then(|raw| emit::without_other_header_comment(raw, comments.inline));
+
+    match settled {
+        Some(raw) => {
+            node.set_raw(Some(raw));
+            !has_two
+        }
+        None => true,
+    }
 }
 
 /// Mark the comments of `node` changed, as [`mark_place_modified`] does.

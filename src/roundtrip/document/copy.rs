@@ -25,9 +25,9 @@ use std::sync::Arc;
 use pyo3::prelude::*;
 
 use super::{
-    change_place_comments, child_ref, read_document, read_unchanged, split_document, stale_node,
-    stale_view, step_position, Contents, PathSeg, YAMLRocksDocument, YAMLRocksDocumentView,
-    YAMLRocksNode,
+    change_place_comments, child_ref, read_document, read_unchanged, settle_header_comment,
+    split_document, stale_node, stale_view, step_position, Contents, PathSeg, YAMLRocksDocument,
+    YAMLRocksDocumentView, YAMLRocksNode,
 };
 use crate::display::{shown, shown_path};
 use crate::include::{
@@ -941,6 +941,10 @@ impl Copier<'_, '_, '_> {
             around.inline_before_value |= around.inline.is_some() && is_filled;
             *comments = around;
         });
+        // The comment behind the header of a block scalar is around it as well.
+        if !settle_header_comment(&mut copy) {
+            copy.set_raw(None);
+        }
         copy.start_in_place_of(alias);
         copy.explicit_key = alias.explicit_key;
         Ok(copy)
@@ -1008,12 +1012,20 @@ impl Copier<'_, '_, '_> {
         }
 
         // The source of a scalar over more lines is written as it is, with
-        // the line breaks of the document it goes in.
+        // the line breaks of the document it goes in. After an edit, like to
+        // another style, it is no longer the text of the original.
         if let Some(raw) = copy.comments().raw {
-            let keeps = !in_flow || self.original.node.style == NodeStyle::Flow;
+            let fits = !in_flow || self.original.node.style == NodeStyle::Flow;
+            // Another comment, anchor or tag leaves the text itself as it was.
+            let is_retouched = matches!(node.source_place(), Some(SourcePlace::Retouched { .. }));
+            let is_current = node.replays_raw() || is_retouched;
+            let keeps = fits && is_current;
             let raw = keeps.then(|| raw.replace("\r\n", "\n").replace('\r', "\n"));
             copy.set_raw(raw);
-            copy.set_raw_was_copied(keeps && node.replays_raw());
+            if is_retouched && !settle_header_comment(copy) {
+                copy.set_raw(None);
+            }
+            copy.set_raw_was_copied(copy.comments().raw.is_some());
         }
 
         let YamlNodeKind::Scalar(text, style) = &copy.kind else {

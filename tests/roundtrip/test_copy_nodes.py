@@ -857,3 +857,40 @@ def test_only_the_written_out_part_drops_its_anchors():
     doc = yamlrocks.loads(origin + b"src: [*b, *x]\nto: &b 5\n", option=RT)
     doc["last"] = doc.node["src"]
     assert doc.to_yaml().endswith(b"last: [{a: [1], ref: [1]}, *x]\n")
+
+
+@pytest.mark.parametrize("holder", ["[*b]", "{k: *b}", "\n- *b", "*b"])
+@pytest.mark.parametrize("style", ["double", "folded"])
+def test_a_restyled_text_is_copied_in_its_new_style(holder, style):
+    """The lines a text had before it got another style do not come back in a copy."""
+    source = f"base: &b |\n  one\n  two\nsrc: {holder}\n"
+    origin = yamlrocks.loads(source, option=RT)
+    origin.node["base"].style = style
+    doc = yamlrocks.loads(b"z: 1\n", option=RT)
+    doc["n"] = origin.node["src"]
+
+    assert b"|" not in doc.to_yaml()
+    assert yamlrocks.loads(doc.to_yaml()) == {"z": 1, "n": origin.to_dict()["src"]}
+
+
+@pytest.mark.parametrize("text", [">- # old\n  one\n  two", "'one\n\n  two' # old"])
+def test_a_text_with_another_comment_is_copied_with_its_lines(text):
+    """A new comment leaves the text as it was, so the copy has its lines and that comment."""
+    doc = yamlrocks.loads(f"src: {text}\n", option=RT)
+    doc.node["src"].comment = "new"
+    doc["n"] = doc.node["src"]
+    doc["l"] = [doc.node["src"]]
+
+    text = text.replace("old", "new")
+    assert doc.to_yaml().decode().endswith(f"\nn: {text}\nl:\n- {text}\n")
+
+
+@pytest.mark.parametrize(("own", "kept"), [(" # own", " # own"), ("", "")])
+def test_a_written_out_block_text_has_the_comment_of_the_alias(own, kept):
+    """The comment behind the header is around the definition, so it stays there."""
+    origin = yamlrocks.loads(
+        f"base: &b >- # base\n  one\n  two\nsrc:\n- *b{own}\n", option=RT
+    )
+    doc = yamlrocks.loads(b"z: 1\n", option=RT)
+    doc["n"] = origin.node["src"]
+    assert doc.to_yaml().decode() == f"z: 1\nn:\n- >-{kept}\n  one\n  two\n"

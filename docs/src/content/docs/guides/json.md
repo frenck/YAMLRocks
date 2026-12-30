@@ -122,6 +122,7 @@ when they have no JSON equivalent. `to_json` does this consistently:
 | `NaN`, `Infinity`, `-Infinity`                   | `null` (not valid JSON numbers)          |
 | Non-string scalar key (`1:`, `true:`, `null:`)   | stringified: `"1"`, `"true"`, `"null"`   |
 | A collection used as a key (`[a, b]: v`)         | error (no JSON representation)           |
+| Two keys that become one JSON key (`1`, `"1"`)   | error (a reader would keep only one)     |
 | `datetime`, `uuid`, `Decimal`, `Enum`, sets, ... | the same form `dumps` uses               |
 
 Stringifying non-string keys matches the canonical YAML-to-JSON mapping used by
@@ -136,6 +137,20 @@ import yamlrocks
 # A sequence key has no JSON form.
 yamlrocks.to_json({(1, 2): "value"})
 # yamlrocks.YAMLRocksEncodeError: a collection cannot be a JSON object key
+```
+
+Stringifying can also make two keys the same. `1` and `"1"` are two keys in
+YAML and in a Python `dict`, but one key in JSON, and a reader of the output
+would keep only one of the two values. So that raises as well:
+
+<!-- verify: raises YAMLRocksEncodeError -->
+
+```python
+import yamlrocks
+
+# Both keys are written as "1".
+yamlrocks.to_json({1: "number", "1": "text"})
+# yamlrocks.YAMLRocksEncodeError: two keys of a mapping are written as the same JSON key: 1
 ```
 
 ## Off the event loop

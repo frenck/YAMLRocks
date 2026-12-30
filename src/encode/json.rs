@@ -9,9 +9,12 @@
 //!   (`1` -> `"1"`, `true` -> `"true"`, `null` -> `"null"`), matching the
 //!   canonical projection the YAML test suite uses;
 //! * a collection used as a mapping key has no JSON representation and is an
-//!   error.
+//!   error;
+//! * two keys of one mapping that become the same JSON key (`1` and `"1"`) are
+//!   an error: a reader of the output would keep only one of them.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use crate::decode::Value;
@@ -32,6 +35,8 @@ pub enum JsonError {
     /// It holds something JSON cannot represent, like a collection used as a
     /// mapping key. The message says what.
     Unsupported(&'static str),
+    /// Two keys of one mapping are written as this same JSON key.
+    RepeatedKey(String),
     /// There was no memory left for it.
     OutOfMemory,
 }
@@ -148,6 +153,9 @@ fn write_object(
     if options.sort_keys {
         entries.sort_by(|a, b| a.0.cmp(&b.0));
     }
+    if let Some(key) = repeated_key(&entries, options.sort_keys)? {
+        return Err(JsonError::RepeatedKey(key.to_owned()));
+    }
 
     out.push(b'{');
     for (i, (key, val)) in entries.iter().enumerate() {
@@ -165,6 +173,38 @@ fn write_object(
     newline_indent(out, options, depth);
     out.push(b'}');
     Ok(())
+}
+
+/// Up to this many keys are compared with each other, which beats hashing them.
+const FEW_KEYS: usize = 8;
+
+/// A key string that two of `entries` share, if any. Keys that differ in
+/// YAML can be one key in JSON: `1` and `"1"`, or `null` and `.nan`.
+///
+/// `sorted` says the entries are in the order of their keys, so that equal
+/// ones are next to each other.
+fn repeated_key<'k, V>(
+    entries: &'k [(Cow<'_, str>, V)],
+    sorted: bool,
+) -> Result<Option<&'k str>, OutOfMemory> {
+    if sorted {
+        let repeated = entries.windows(2).find(|pair| pair[0].0 == pair[1].0);
+        return Ok(repeated.map(|pair| &*pair[0].0));
+    }
+
+    if entries.len() <= FEW_KEYS {
+        let repeated = entries.iter().enumerate().find(|(position, (key, _))| {
+            entries[..*position]
+                .iter()
+                .any(|(earlier, _)| earlier == key)
+        });
+        return Ok(repeated.map(|(_, (key, _))| &**key));
+    }
+
+    let mut seen: HashSet<&str, ahash::RandomState> = HashSet::default();
+    seen.try_reserve(entries.len()).map_err(|_| OutOfMemory)?;
+    let repeated = entries.iter().find(|(key, _)| !seen.insert(key));
+    Ok(repeated.map(|(key, _)| &**key))
 }
 
 /// The JSON object-key string for a mapping key. Scalars stringify to their JSON

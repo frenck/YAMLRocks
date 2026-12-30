@@ -1065,11 +1065,18 @@ impl RoundTripEmitter {
     /// follows [`laid_out`](Self::laid_out), and on the dump path, where the
     /// options say how everything is indented.
     fn loaded_indentation(&self, node: &YamlNode) -> Option<usize> {
-        let is_dump = self.dump.indent > 0 || self.dump.indent_sequences;
-        if is_dump || node.serial() != 0 {
+        if !self.keeps_loaded_layout(node) {
             return None;
         }
         node.indentation()
+    }
+
+    /// Whether `node` is written where it was loaded: not one an edit added,
+    /// and not on the dump path.
+    fn keeps_loaded_layout(&self, node: &YamlNode) -> bool {
+        let is_dump = self.dump.indent > 0 || self.dump.indent_sequences;
+
+        !is_dump && node.serial() == 0
     }
 
     /// The same for a place that needs the collection further in than its
@@ -1077,6 +1084,13 @@ impl RoundTripEmitter {
     /// list in the column of its key can end up there.
     fn loaded_step(&self, node: &YamlNode) -> Option<usize> {
         self.loaded_indentation(node).filter(|&step| step > 0)
+    }
+
+    /// Whether the block collection `item` was loaded on a line below its
+    /// dash, where it stays. That holds without a recorded distance too: one
+    /// further in than is recorded moves, but not onto the line of its dash.
+    fn loaded_below_its_dash(&self, item: &YamlNode) -> bool {
+        self.keeps_loaded_layout(item) && !item.compact
     }
 
     /// Spaces per nesting level for mappings and block scalars under a key: the
@@ -2134,7 +2148,7 @@ impl RoundTripEmitter {
                 } else if item.comments().inline.is_some()
                     || item.comments().opens_below_introducer()
                     || item.blank_below_introducer() > 0
-                    || (self.loaded_indentation(item).is_some() && !item.compact)
+                    || self.loaded_below_its_dash(item)
                 {
                     // A comment closing the dash line (`- # note`) keeps the
                     // first key off it, so the mapping opens on the next line at

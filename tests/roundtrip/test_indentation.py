@@ -85,6 +85,16 @@ def test_a_rebuild_keeps_the_indentation(source: bytes, line_break: bytes) -> No
         pytest.param(
             b"-" + b" " * 300 + b"a: 1\n", b"- a: 1\n", id="too-far-behind-a-dash"
         ),
+        pytest.param(
+            b"- \n" + b" " * 300 + b"a: 1\n",
+            b"- \n  a: 1\n",
+            id="too-far-below-a-dash",
+        ),
+        pytest.param(
+            b"-\n" + b" " * 300 + b"- 1\n",
+            b"-\n  - 1\n",
+            id="list-too-far-below-a-dash",
+        ),
     ],
 )
 def test_a_collection_without_a_kept_distance_goes_a_step_in(

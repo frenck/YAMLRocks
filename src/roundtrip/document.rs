@@ -300,6 +300,9 @@ pub struct YAMLRocksDocument {
     /// Whether a stream without a root started with a byte order mark. A root
     /// records that itself ([`YamlNode::leading_bom`]).
     rootless_leading_bom: bool,
+    /// The source of a stream without a single document, behind its byte order
+    /// mark: comment lines and blank lines, which no node is there to carry.
+    text_without_documents: String,
 }
 
 /// Borrow a round-trip document for reading.
@@ -1146,6 +1149,7 @@ impl YAMLRocksDocument {
             options_schema: None,
             rootless_empty_documents: Vec::new(),
             rootless_leading_bom: false,
+            text_without_documents: String::new(),
         }
     }
 
@@ -1182,6 +1186,7 @@ impl YAMLRocksDocument {
             options_schema: None,
             rootless_empty_documents: Vec::new(),
             rootless_leading_bom: false,
+            text_without_documents: String::new(),
         }
     }
 
@@ -1222,13 +1227,16 @@ impl YAMLRocksDocument {
 
     /// Keep the empty documents of a stream that has no root, and whether it
     /// started with a byte order mark, so the stream re-emits from the tree
-    /// with every document its source had.
+    /// with every document its source had. And the text of a stream without
+    /// any document, so its comments are written back too.
     pub fn with_rootless_stream(
         mut self,
         empty_documents: Vec<EmptyDocument>,
+        text_without_documents: String,
         leading_bom: bool,
     ) -> Self {
         self.rootless_empty_documents = empty_documents;
+        self.text_without_documents = text_without_documents;
         self.rootless_leading_bom = leading_bom;
         self
     }
@@ -1701,7 +1709,11 @@ impl YAMLRocksDocument {
     /// are part of the stream, not of the root.
     fn emit_nodes(&self) -> Result<Vec<u8>, OutOfMemory> {
         if self.nodes.is_empty() {
-            return emit_rootless_stream(&self.rootless_empty_documents, self.rootless_leading_bom);
+            return emit_rootless_stream(
+                &self.rootless_empty_documents,
+                &self.text_without_documents,
+                self.rootless_leading_bom,
+            );
         }
 
         emit_roundtrip_all_with(&self.nodes, self.null_style)
@@ -8800,7 +8812,11 @@ mod tests {
         YAMLRocksDocument::new(stream.roots)
             .with_source(input.to_owned(), 0)
             .unwrap()
-            .with_rootless_stream(stream.empty_documents, stream.leading_bom)
+            .with_rootless_stream(
+                stream.empty_documents,
+                stream.text_without_documents,
+                stream.leading_bom,
+            )
             .with_upgraded(upgraded)
     }
 

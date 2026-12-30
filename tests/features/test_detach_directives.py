@@ -81,6 +81,60 @@ def test_a_detached_copy_keeps_the_spelling_of_the_tag(load, tmp_path):
     assert_writes(doc, tmp_path, "a: &o !include i.yaml\nb: !secret pw\n")
 
 
+@pytest.mark.parametrize(
+    ("directive", "copy"),
+    [
+        ("!secret pw", "!e!secret pw"),
+        ("!env_var DB_PASSWORD", "!e!env_var DB_PASSWORD"),
+    ],
+)
+def test_a_detached_copy_is_spelled_as_its_document_reads_tags(
+    load, tmp_path, directive, copy
+):
+    """Where ``%TAG`` gives ``!`` another meaning, a handle of the document names the tag."""
+    head = "%TAG ! !local-\n%TAG !e! !\n---\n"
+    doc = load(f"{head}a: &o !e!include i.yaml\nb: *o\n", {"i.yaml": f"{directive}\n"})
+    doc.node["b"].detach()
+    assert doc["b"] == "hunter2"
+    assert_writes(doc, tmp_path, f"{head}a: &o !e!include i.yaml\nb: {copy}\n")
+
+
+def test_a_tag_the_document_cannot_write_is_refused(load):
+    """Without a handle that names the tag, the copy would read as another tag."""
+    source = "%TAG ! !local-\n%TAG !e! !inc\n---\na: &o !e!lude i.yaml\nb: *o\n"
+    doc = load(source, {"i.yaml": "!secret pw\n"})
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeError, match="'!secret' of "
+    ) as raised:
+        doc.node["b"].detach()
+
+    assert raised.value.line == 5
+    assert "hunter2" not in str(raised.value)
+    assert doc.node["b"].is_alias
+    assert doc.to_yaml().decode() == source
+    assert doc.save() == []
+
+
+def test_a_deep_secret_counts_as_one_level_where_the_copy_is_written(load, tmp_path):
+    """What the directive reads nests in ``secrets.yaml``, not in the file of the copy."""
+    deep, around = 900, 200
+    secrets = f"pw: {'[' * deep}hunter2{']' * deep}\n"
+    written = f"a: &o !secret pw\nb: {'[' * around}{{}}{']' * around}\n"
+    doc = load(written.format("*o"), {"secrets.yaml": secrets})
+
+    alias = doc.node["b"]
+    for _ in range(around):
+        alias = alias[0]
+    alias.detach()
+
+    assert doc.save() == [str(tmp_path / "main.yaml")]
+    assert (tmp_path / "main.yaml").read_bytes().decode() == written.format(
+        "!secret pw"
+    )
+    assert (tmp_path / "secrets.yaml").read_bytes().decode() == secrets
+    yamlrocks.load(tmp_path / "main.yaml", option=OPTIONS)
+
+
 @pytest.mark.parametrize("edited", ["a", "b"])
 @pytest.mark.parametrize("definition", ["&o !secret login", "&o\n  x: !secret login"])
 def test_an_edit_inside_either_use_is_saved(load, tmp_path, definition, edited):

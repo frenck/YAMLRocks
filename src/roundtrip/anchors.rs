@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::key_text::Reading;
 use crate::limits::MAX_ALIAS_NODES;
+use crate::parser::{expand_tag, TagHandles};
 use crate::roundtrip::ast::{
     BlankRun, DocumentLayout, IncludeSource, IncludedDirectory, NodeTag, SecretOrigin, YamlNode,
     YamlNodeKind,
@@ -411,12 +412,15 @@ pub(crate) enum DetachRefusal {
         /// others, so no node stands for the directive.
         merged: bool,
     },
+    /// It holds a directive written in the file `file_id` whose tag, `tag`,
+    /// the `%TAG` directives of the copy's document leave no way to write.
+    Tag { tag: Box<str>, file_id: u32 },
 }
 
 /// Where a detached copy is written, which decides the directives it can hold.
 pub(crate) struct DetachedPlace<'a> {
-    /// The `file_id` of the file the copy is written in.
-    pub file_id: u32,
+    /// The `%TAG` handles of the document the copy is written in.
+    pub handles: TagHandles,
     /// Whether a `!secret` written in the file with the given `file_id` still
     /// reads the same secret when it is written in the file of the copy.
     pub reads_same_secret: &'a dyn Fn(u32, &SecretOrigin) -> bool,
@@ -548,13 +552,18 @@ fn detached_directive(
             });
         }
     }
+    // A tag is read under the `%TAG` directives of the document it is
+    // written in, so the copy spells it as its own document reads it.
+    let Some(tag) = tag_written_under(&directive.tag, &place.handles) else {
+        return Err(DetachRefusal::Tag {
+            tag: directive.tag.resolved().into(),
+            file_id,
+        });
+    };
     spend_on_all(node, nodes_left)?;
 
     let mut directive = directive.clone();
-    // A `%TAG` handle means something only in the file that declares it.
-    if file_id != place.file_id && directive.tag.written() != directive.tag.resolved() {
-        directive.tag = NodeTag::from(directive.tag.resolved());
-    }
+    directive.tag = tag;
 
     let mut out = node.clone();
     out.set_source(Some(Box::new(directive)));
@@ -564,6 +573,37 @@ fn detached_directive(
     // The serial also tells the uses of a secret apart, where the position
     // is the same (see `SecretUse::place`).
     Ok(out.with_fresh_serial())
+}
+
+/// `tag` as a document whose `%TAG` directives define `handles` writes it, so
+/// it names there what it names where it was read: as it is written, where
+/// that still reads the same, else in full (`!secret`), else through a handle
+/// of that document (`!e!secret`). `None` where none of them does, as under
+/// a `%TAG !` that gives `!` another meaning and no handle to write it with.
+fn tag_written_under(tag: &NodeTag, handles: &TagHandles) -> Option<NodeTag> {
+    let resolved = tag.resolved();
+    let names_it = |written: &str| expand_tag(written, handles) == resolved;
+
+    if names_it(tag.written()) {
+        return Some(NodeTag::resolving(tag.written().to_owned(), handles));
+    }
+    if names_it(resolved) {
+        return Some(NodeTag::resolving(resolved.to_owned(), handles));
+    }
+
+    // The shortest spelling, and the first of those, so the pick does not
+    // depend on the order of a hash map.
+    handles
+        .iter()
+        .filter(|(handle, _)| handle.as_str() != "!")
+        .filter_map(|(handle, prefix)| {
+            let suffix = resolved.strip_prefix(prefix.as_str())?;
+            let writable = !suffix.is_empty() && !suffix.contains('!');
+            writable.then(|| format!("{handle}{suffix}"))
+        })
+        .filter(|written| names_it(written))
+        .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+        .map(|written| NodeTag::resolving(written, handles))
 }
 
 /// The directive at the end of the include chain that starts at `source`,
@@ -1692,7 +1732,7 @@ mod tests {
     /// A copy of `node` for a place in its own file.
     fn detached_clone(node: &YamlNode, refs: &AnchorIndex<'_>) -> Result<YamlNode, DetachRefusal> {
         let place = DetachedPlace {
-            file_id: node.span.file_id,
+            handles: crate::parser::TagHandles::new(),
             reads_same_secret: &|_, _| true,
         };
         detached_clone_at(node, refs, &place)

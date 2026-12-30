@@ -1309,28 +1309,37 @@ impl YAMLRocksDocument {
         span: Span,
         refusal: &DetachRefusal,
     ) -> PyErr {
-        let DetachRefusal::Secret {
-            name: secret,
-            file_id,
-            merged,
-        } = refusal
-        else {
-            return alias_bomb_error(py, span, &self.file_map);
-        };
-
         let path_of = |file_id: u32| self.file_map.get(file_id as usize);
-        let reason = if *merged {
-            "a directory include merged its entries with others, so the copy cannot be \
-             written with the directive"
-        } else {
-            "written in the file of the alias, the directive could read another secret"
+        let file_of = |file_id: u32| path_of(file_id).map_or_else(String::new, shown_path);
+
+        let message = match refusal {
+            DetachRefusal::TooManyNodes => return alias_bomb_error(py, span, &self.file_map),
+            DetachRefusal::Secret {
+                name: secret,
+                file_id,
+                merged,
+            } => {
+                let reason = if *merged {
+                    "a directory include merged its entries with others, so the copy cannot \
+                     be written with the directive"
+                } else {
+                    "written in the file of the alias, the directive could read another secret"
+                };
+                format!(
+                    "cannot detach *{}: it holds the '!secret {}' of '{}', and {reason}",
+                    shown(name),
+                    shown(secret),
+                    file_of(*file_id),
+                )
+            }
+            DetachRefusal::Tag { tag, file_id } => format!(
+                "cannot detach *{}: it holds a '{}' of '{}', and the %TAG directives of the \
+                 alias's document leave no way to write that tag",
+                shown(name),
+                shown(tag),
+                file_of(*file_id),
+            ),
         };
-        let message = format!(
-            "cannot detach *{}: it holds the '!secret {}' of '{}', and {reason}",
-            shown(name),
-            shown(secret),
-            path_of(*file_id).map_or_else(String::new, shown_path),
-        );
         let in_memory = span.file_id == ROOT_FILE_ID && !self.root_is_a_file;
         let error = IncludeError {
             kind: IncludeErrorKind::Invalid,
@@ -3100,7 +3109,7 @@ impl YAMLRocksNode {
         // the budget is refused, as `loads()` refuses an alias bomb.
         let file_id = node.span.file_id;
         let place = DetachedPlace {
-            file_id,
+            handles: written_context(&doc.nodes, &self.path, false, None).tag_handles(),
             reads_same_secret: &|from, origin| doc.reads_same_secret(origin, from, file_id),
         };
         let mut clone = detached_clone(target, &refs, &place)
@@ -6523,9 +6532,14 @@ fn merged_root_file(directory: &IncludedDirectory, position: usize) -> Option<u3
     None
 }
 
-/// How many nodes deep `node` nests, itself included: a scalar is one, and a
-/// collection one more than its deepest child.
+/// How many nodes deep `node` nests where it is written, itself included: a
+/// scalar is one, and a collection one more than its deepest child. A
+/// directive kept in it is one as well, since what it read is in its own file.
 fn nesting_depth(node: &YamlNode) -> usize {
+    if node.source().is_some() {
+        return 1;
+    }
+
     // As deep as aliases nested the copy, past what the parser reads.
     crate::stack::guard(|| {
         let deepest_child = match &node.kind {

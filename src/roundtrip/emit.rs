@@ -543,24 +543,34 @@ pub fn emit_stream_with(
         return emit_roundtrip_all_with(&stream.roots, null_style);
     }
 
-    emit_rootless_stream(&stream.empty_documents, stream.leading_bom)
+    emit_rootless_stream(
+        &stream.empty_documents,
+        &stream.text_without_documents,
+        stream.leading_bom,
+    )
 }
 
 /// Emit a stream that has no root, only `empty_documents` (see
 /// [`ComposedStream`]), behind a byte order mark when `leading_bom` says the
 /// source had one. Their verbatim text holds nothing to render a null in, so
 /// no null style is needed.
+///
+/// A stream without any document is `text_without_documents`: its comment
+/// lines and blank lines, or nothing at all.
 pub fn emit_rootless_stream(
     empty_documents: &[EmptyDocument],
+    text_without_documents: &str,
     leading_bom: bool,
 ) -> Result<Vec<u8>, OutOfMemory> {
     // A stream of nothing but a byte order mark still has that mark.
     if empty_documents.is_empty() {
-        return Ok(if leading_bom {
-            BOM.to_vec()
-        } else {
-            Vec::new()
-        });
+        let mut output = Vec::new();
+        output.try_reserve_exact(BOM.len() + text_without_documents.len())?;
+        if leading_bom {
+            output.extend_from_slice(BOM);
+        }
+        output.extend_from_slice(text_without_documents.as_bytes());
+        return Ok(output);
     }
 
     let mut emitter = RoundTripEmitter::new(NullStyle::default(), DumpConfig::default());
@@ -3900,7 +3910,7 @@ impl<'a> MemberFile<'a> {
         after_rootless_text(rootless_text, roots, |roots| {
             // With no document left, the stream is only its empty documents.
             if roots.is_empty() {
-                return emit_rootless_stream(&carried, false);
+                return emit_rootless_stream(&carried, "", false);
             }
             let bytes = emit_changed_documents_with(&roots, NullStyle::Null)?;
             with_ending_of(bytes, source, &roots)
@@ -5099,6 +5109,39 @@ mod tests {
         ] {
             assert_eq!(reemit(input), input);
             assert!(same_value(input, &reemit(input)), "{input:?}");
+        }
+    }
+
+    /// A stream without any document is only comment lines and blank lines,
+    /// which no node carries; the composed stream keeps its text.
+    #[test]
+    fn a_stream_without_a_document_keeps_its_text() {
+        for input in [
+            "",
+            "# c\n",
+            "# c",
+            "\n# c\n\n  # d\n \t\n",
+            "#\n#c\n",
+            "# c\r\n# d\r\n",
+            "# c\r# d\r",
+            "\n\n",
+            "# c\n...\n",
+            "\u{FEFF}",
+            "\u{FEFF}# c\n",
+        ] {
+            let stream = compose_stream(input);
+
+            assert!(stream.roots.is_empty() && stream.empty_documents.is_empty());
+            assert_eq!(reemit_stream(input, &stream), input);
+        }
+    }
+
+    #[test]
+    fn a_stream_with_a_document_keeps_no_text_of_its_own() {
+        for input in ["a: 1\n", "# c\na: 1\n", "---\n", "# c\n---\n# d\n"] {
+            let stream = compose_stream(input);
+
+            assert!(stream.text_without_documents.is_empty(), "{input:?}");
         }
     }
 

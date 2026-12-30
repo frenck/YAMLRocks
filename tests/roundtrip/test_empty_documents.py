@@ -129,6 +129,32 @@ def test_single_content_document_keeps_its_api(source):
 
 
 @pytest.mark.parametrize(
+    "source",
+    [
+        b"",
+        b"# c\n",
+        b"# c",
+        b"\n# c\n\n  # d\n \t\n",
+        b"#\n#c\n",
+        b"# c\r\n# d\r\n",
+        b"\n\n",
+        b"# c\n...\n",
+        b"\xef\xbb\xbf",
+        b"\xef\xbb\xbf# c\n",
+    ],
+)
+@pytest.mark.parametrize("upgrade", [0, yamlrocks.OPT_UPGRADE_1_1])
+def test_stream_without_a_document_keeps_its_comments(source, upgrade):
+    """A stream of only comments and blank lines is written back as it was, also from its tree."""
+    doc = yamlrocks.loads(source, option=RT | upgrade)
+
+    assert doc.to_dict() == []
+    assert len(doc) == 0
+    assert reemit.emit_both_ways(doc) == source
+    assert yamlrocks.loads_all(source) == []
+
+
+@pytest.mark.parametrize(
     ("source", "documents"),
     [
         (b"---", 1),

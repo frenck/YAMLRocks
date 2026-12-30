@@ -602,6 +602,28 @@ def test_a_tag_names_the_same_in_the_other_document():
     assert doc.to_yaml() == b"%TAG !o! tag:example.com,2000:\n---\na: 1\nnew: !o!x 1\n"
 
 
+@pytest.mark.parametrize("target", ["a: 1\n", "a: {b: 1}\n"])
+@pytest.mark.parametrize(
+    ("source", "prefix"),
+    [
+        ("tag:x,2000:", "tag:x"),
+        ("tag:x[2]", "tag:x"),
+        ("tag:x{2}", "tag:x"),
+        ("!x,y", "!x"),
+    ],
+)
+def test_a_tag_is_not_cut_short_by_a_handle_of_the_other_document(
+    source, prefix, target
+):
+    """What follows a handle cannot hold a `,` or a bracket, so such a tag is written in full."""
+    origin = load(f"%TAG !s! {source}\n---\nsrc: !s!name hi\n")
+    doc = load(f"%TAG !d! {prefix}\n---\n{target}")
+    into = doc["a"] if "{" in target else doc
+    into["new"] = origin.node["src"]
+
+    assert f"new: !<{source}name> hi" in text_of(doc)
+
+
 def test_a_copy_leaves_its_document_alone():
     """The document the copy was taken from is not changed, nor by edits to the copy."""
     origin = load("src: {a: 1}\n")

@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::encode::has_flow_indicator;
 use crate::key_text::Reading;
 use crate::limits::MAX_ALIAS_NODES;
 use crate::parser::{expand_tag, TagHandles};
@@ -591,8 +592,12 @@ pub(crate) fn tag_written_under(tag: &NodeTag, handles: &TagHandles) -> Option<N
     if names_it(tag.written()) {
         return Some(NodeTag::resolving(tag.written().to_owned(), handles));
     }
-    // What a handle expands to is no tag by itself.
-    if resolved.starts_with('!') && names_it(resolved) {
+    // What a handle expands to can hold a `,` or a bracket, where a tag that is
+    // not in `!<...>` ends.
+    let is_read_whole = |written: &str| written.starts_with("!<") || !has_flow_indicator(written);
+
+    // And it is no tag by itself.
+    if resolved.starts_with('!') && is_read_whole(resolved) && names_it(resolved) {
         return Some(NodeTag::resolving(resolved.to_owned(), handles));
     }
 
@@ -606,7 +611,7 @@ pub(crate) fn tag_written_under(tag: &NodeTag, handles: &TagHandles) -> Option<N
             let writable = !suffix.is_empty() && !suffix.contains('!');
             writable.then(|| format!("{handle}{suffix}"))
         })
-        .filter(|written| names_it(written))
+        .filter(|written| is_read_whole(written) && names_it(written))
         .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
         .map(|written| NodeTag::resolving(written, handles))
 }

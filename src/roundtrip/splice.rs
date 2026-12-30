@@ -2611,6 +2611,15 @@ impl Splicer<'_> {
             }
         }
         if new_is_block || needs_own_lines {
+            // Below a block scalar, comment lines move out to the column of the
+            // entry, where they are read as the next one's. The rebuild keeps
+            // the ones that end this value, also in a column of their own.
+            let has_shifted_foot =
+                below_foot_comments(node).any(|comment| comment.column_offset != 0);
+            if has_shifted_foot && last_block_scalar_text(node).is_some() {
+                return None;
+            }
+
             // A block scalar at its end reads on through the lines below.
             let after = self.line_after(&old);
             let below = match last_block_scalar_text(node) {

@@ -1040,6 +1040,7 @@ fn attach_comments(
     let mut state = WalkState {
         cursor: 0,
         prev_line: None,
+        text_end_line: None,
         out_of_memory: false,
     };
     let mut claimed = fallible::with_capacity(nodes.len())?;
@@ -1219,7 +1220,16 @@ fn attach_comment_below(
         .map(|prev| blanks_between(prev, line, context, state))
         .unwrap_or_default();
 
+    // The emitter writes these at the column of the collection's entries, and
+    // those below any other root at column 0.
+    let entry_column = if is_block_collection(node) {
+        node.span.column
+    } else {
+        0
+    };
+
     node.foot_comments_mut().push(FootComment {
+        column_offset: column_offset(comment, entry_column, context),
         blank_before: blank_lines.count,
         whitespace_before: blank_lines.whitespace,
         line_end_blanks: state.copy_blanks(&comment.line_end_blanks),
@@ -1345,6 +1355,199 @@ fn on_own_line(comment: &Comment, input: &str) -> bool {
     opens_line && !input[line_start..comment.span.offset].contains('\t')
 }
 
+/// The columns the comment lines above a node are counted from (see
+/// [`HeadComment::column_offset`]).
+#[derive(Clone, Copy)]
+struct HeadColumns {
+    /// For a line above the introducer of the node, or above a node that
+    /// shares its line with that.
+    above_introducer: u32,
+    /// For a line between the introducer and the node.
+    below_introducer: u32,
+}
+
+/// The columns for the comments above a node that starts on `line`, below its
+/// introducer when that is on `introducer_line`.
+///
+/// That is where the line of the node starts, not the node itself: a key can
+/// have a `?` or an anchor in front of it, and an item its dash, which the
+/// comment lines up with. Only a dash on a line of its own is not found there.
+///
+/// A `? key` pair can have its `?` and its `:` on lines of their own, with the
+/// key or the value below them. The comments above such a node, the first of
+/// them on `first_comment_line`, are written above that marker, in line with
+/// it. So that is what to count from: the marker right above the comments, at
+/// `marker_column` (see [`marker_above`]), or else the first line below them
+/// that holds something.
+///
+/// Not for a value that is a block collection (`is_block_collection_value`),
+/// which starts at `column`: its comments are written below the `:`, in line
+/// with its entries.
+fn head_columns(
+    (line, column): (u32, u32),
+    marker_column: Option<u32>,
+    is_block_collection_value: bool,
+    first_comment_line: u32,
+    introducer_line: Option<u32>,
+    intro: Intro,
+    context: &CommentContext<'_>,
+) -> HeadColumns {
+    let indentation = match (intro, marker_column) {
+        (Intro::AfterKey(..) | Intro::AfterDash(_), _) => indentation_of(line, context),
+        (Intro::None, Some(marker_column)) => marker_column,
+        (Intro::None, None) if is_block_collection_value => {
+            if follows_a_colon(line, column, context) {
+                column
+            } else {
+                indentation_of(line, context)
+            }
+        }
+        (Intro::None, None) => indentation_of(
+            first_line_with_content(first_comment_line, line, context),
+            context,
+        ),
+    };
+
+    let above_introducer = match (intro, introducer_line) {
+        (Intro::AfterDash(dash_column), Some(_)) => dash_column,
+        _ => indentation,
+    };
+    HeadColumns {
+        above_introducer,
+        below_introducer: indentation,
+    }
+}
+
+/// The number of spaces the source line `line` starts with.
+fn indentation_of(line: u32, context: &CommentContext<'_>) -> u32 {
+    let line_start = context.line_starts[line as usize];
+
+    context.input.as_bytes()[line_start..]
+        .iter()
+        .take_while(|&&byte| byte == b' ')
+        .count() as u32
+}
+
+/// The column of the `?` (for a key, `is_key`) or the `:` (for a value) of a
+/// `? key` pair, when it stands alone right above the comments of that node,
+/// the first of them on `first_comment_line`. `None` for a node with an
+/// introducer of its own, and for a value that is a block collection.
+fn marker_above(
+    node: &YamlNode,
+    is_key: bool,
+    intro: Intro,
+    first_comment_line: u32,
+    context: &CommentContext<'_>,
+    state: &WalkState,
+) -> Option<u32> {
+    let marker = match intro {
+        Intro::None if is_key => '?',
+        Intro::None if !is_block_collection(node) => ':',
+        Intro::None | Intro::AfterKey(..) | Intro::AfterDash(_) => return None,
+    };
+
+    // The text of a scalar above can hold such a line as well, which is no
+    // marker: only the lines below that text are looked at.
+    let first_line = state.text_end_line.map_or(0, |end| end + 1);
+
+    // The first comment can trail the marker (`? # note`), so its line counts.
+    marker_alone_above(first_line..first_comment_line + 1, marker, context)
+}
+
+/// The column of `marker` (`?` or `:`) when it stands alone on the last of
+/// the source lines `lines` with anything on it: nothing but the dashes of
+/// list items and the `?` and `:` of outer pairs in front of it (`- ?`, `? ?`,
+/// `: ?`), nothing but an anchor and a tag behind it, on its line or the lines
+/// below it. Comments do not count.
+fn marker_alone_above(
+    lines: std::ops::Range<u32>,
+    marker: char,
+    context: &CommentContext<'_>,
+) -> Option<u32> {
+    let text_of = |line: u32| {
+        let start = context.line_starts[line as usize];
+        let rest = &context.input[start..];
+
+        without_comment(&rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())])
+    };
+    // An anchor and a tag can have lines of their own below the marker.
+    let is_blank = |character: char| matches!(character, ' ' | '\t');
+    let holds_properties_only = |text: &&str| {
+        text.split(is_blank)
+            .all(|word| word.is_empty() || word.starts_with(['&', '!']))
+    };
+    let text = lines
+        .rev()
+        .map(text_of)
+        .find(|text| !holds_properties_only(text))?;
+
+    // The anchor and the tag go first, which leaves the marker as the last
+    // word. White space parts the words: `?&x` and `-?` are plain scalars.
+    let mut upto_marker = text.trim_end_matches(is_blank);
+    while let Some((in_front, property)) = upto_marker.rsplit_once(is_blank) {
+        if !property.starts_with(['&', '!']) {
+            break;
+        }
+        upto_marker = in_front.trim_end_matches(is_blank);
+    }
+
+    let in_front = upto_marker.strip_suffix(marker)?;
+    let alone = in_front
+        .split(' ')
+        .all(|word| matches!(word, "" | "-" | "?" | ":"));
+    let parted = in_front.is_empty() || in_front.ends_with(' ');
+
+    (alone && parted).then_some(in_front.len() as u32)
+}
+
+/// The text of a source line in front of its comment: a `#` that opens the
+/// line or has white space in front of it. Only for a line outside the text of
+/// a scalar, where such a `#` is no comment.
+fn without_comment(text: &str) -> &str {
+    let comment_start = text
+        .match_indices('#')
+        .map(|(index, _)| index)
+        .find(|&index| index == 0 || matches!(text.as_bytes()[index - 1], b' ' | b'\t'));
+
+    &text[..comment_start.unwrap_or(text.len())]
+}
+
+/// Whether the `:` of a `? key` pair opens the source line `line`, in front
+/// of the node at `column`.
+fn follows_a_colon(line: u32, column: u32, context: &CommentContext<'_>) -> bool {
+    let colon_column = indentation_of(line, context);
+    let colon_offset = context.line_starts[line as usize] + colon_column as usize;
+
+    colon_column < column && context.input.as_bytes().get(colon_offset) == Some(&b':')
+}
+
+/// The first source line from `first` on, above `end`, that holds something
+/// other than a comment. `end` itself when there is none.
+fn first_line_with_content(first: u32, end: u32, context: &CommentContext<'_>) -> u32 {
+    let holds_content = |line: &u32| {
+        let start = context.line_starts[*line as usize];
+        let text = context.input[start..].trim_start_matches([' ', '\t']);
+
+        !text.starts_with(['#', '\n', '\r']) && !text.is_empty()
+    };
+
+    (first..end).find(holds_content).unwrap_or(end)
+}
+
+/// How far right of `column` the `#` of `comment` stands, negative when it is
+/// left of it. Zero, so it is written at that column, for a comment with
+/// anything but spaces in front of it: a tab is no indentation. Zero as well
+/// for a distance that does not fit, which no one lines a comment up by.
+fn column_offset(comment: &Comment, column: u32, context: &CommentContext<'_>) -> i16 {
+    let line_start = context.line_starts[comment.span.line as usize];
+    let before = &context.input.as_bytes()[line_start..comment.span.offset];
+    if !before.iter().all(|&byte| byte == b' ') {
+        return 0;
+    }
+
+    i16::try_from(before.len() as i64 - i64::from(column)).unwrap_or(0)
+}
+
 /// The node a trailing comment at `column` belongs to: the deepest block
 /// collection reachable by descending through last children whose own column is
 /// no greater than the comment's. A comment aligned with a nested block's
@@ -1399,6 +1602,9 @@ struct WalkState {
     /// The last source line seen, or `None` before the first node, so the blank
     /// gap before a node can be measured.
     prev_line: Option<u32>,
+    /// The last source line with text of a scalar or a flow collection on it,
+    /// of the nodes seen so far. `None` before the first of those.
+    text_end_line: Option<u32>,
     /// Whether a text did not fit in memory. The walk goes on without it, and
     /// its caller reports the error, so the recursion does not carry one.
     out_of_memory: bool,
@@ -1447,6 +1653,12 @@ impl WalkState {
             count,
             whitespace: whitespace.into_boxed_str(),
         }
+    }
+
+    /// Raise the last line with text on it (see
+    /// [`text_end_line`](Self::text_end_line)) to at least `line`.
+    fn pass_text(&mut self, line: u32) {
+        self.text_end_line = Some(self.text_end_line.map_or(line, |end| end.max(line)));
     }
 
     /// Raise the running "last source line seen" to at least `line`.
@@ -1932,12 +2144,14 @@ fn blanks_behind_properties(properties_start: usize, input: &str) -> &str {
 /// `-`, the dash's own comment, then more lines below it.
 ///
 /// `blank_after` are the blank lines below the comment, which only a
-/// standalone line keeps (see [`blank_lines_after`]).
+/// standalone line keeps (see [`blank_lines_after`]). `columns` are the ones
+/// its own column is counted from.
 fn attach_comment_above(
     node: &mut YamlNode,
     comment: &Comment,
     blank_after: BlankRun,
     intro: Intro,
+    columns: HeadColumns,
     context: &CommentContext<'_>,
     state: &mut WalkState,
 ) {
@@ -1990,9 +2204,15 @@ fn attach_comment_above(
     if first_below_dash && has_properties && directly_below_bare_dash(comment, context.input) {
         node.set_properties_below_introducer(true);
     }
+    let own_column = if below_introducer {
+        columns.below_introducer
+    } else {
+        columns.above_introducer
+    };
     node.head_comments_mut().push(HeadComment {
         text: comment.text.as_str().into(),
         unspaced: comment.unspaced,
+        column_offset: column_offset(comment, own_column, context),
         below_introducer,
         behind_header: false,
         header_spaces: 0,
@@ -2044,16 +2264,36 @@ fn visit_for_comments_inner(
 
     // The comments above this node's own line: the one written on the line that
     // introduced it trails this entry, the rest are standalone lines above it.
-    while let Some(comment) = context.comments.get(state.cursor) {
-        if comment.span.line >= line {
-            break;
+    if has_comment_above(line, context, state) {
+        let first_comment_line = context.comments[state.cursor].span.line;
+        let marker_column =
+            marker_above(node, !is_value, intro, first_comment_line, context, state);
+        let columns = head_columns(
+            (line, column),
+            marker_column,
+            is_value && is_block_collection(node),
+            first_comment_line,
+            introducer_line,
+            intro,
+            context,
+        );
+        while let Some(comment) = context.comments.get(state.cursor) {
+            if comment.span.line >= line {
+                break;
+            }
+            let blank_after = blank_lines_after(comment, line, content_line, context, state);
+            attach_comment_above(node, comment, blank_after, intro, columns, context, state);
+            state.bump(comment.span.line);
+            state.cursor += 1;
         }
-        let blank_after = blank_lines_after(comment, line, content_line, context, state);
-        attach_comment_above(node, comment, blank_after, intro, context, state);
-        state.bump(comment.span.line);
-        state.cursor += 1;
     }
     state.bump(content_line);
+    // A node without text, like the missing key of `: value`, passes no line.
+    if !is_block_collection(node) && node.end_offset > node.span.offset {
+        // A block scalar ends at the start of the line below its text.
+        let ends_below_its_text = node.end_column == 0 && node.end_line > line;
+        state.pass_text(node.end_line - u32::from(ends_below_its_text));
+    }
 
     // Recurse into children in document order.
     match &mut node.kind {
@@ -2172,6 +2412,7 @@ fn visit_for_comments_inner(
                 unspaced,
                 below_introducer: true,
                 behind_header: true,
+                column_offset: 0,
                 header_spaces: spaces,
                 blank_after: 0,
                 whitespace_after: Box::default(),
@@ -2212,6 +2453,7 @@ fn visit_for_comments_inner(
                             text: comment.text.as_str().into(),
                             unspaced: comment.unspaced,
                             below_introducer: introduced,
+                            column_offset: 0,
                             behind_header: false,
                             header_spaces: 0,
                             blank_after: 0,
@@ -4351,6 +4593,74 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_line_says_how_far_from_its_entry_it_stands() {
+        // The offsets of the lines above and below every node, in the order
+        // the tree has them: those above a node, its entries, those below it.
+        fn collect(node: &YamlNode, offsets: &mut Vec<i16>) {
+            offsets.extend(node.comments().head.iter().map(|line| line.column_offset));
+            match &node.kind {
+                YamlNodeKind::Mapping(pairs) => {
+                    for (key, value) in pairs {
+                        collect(key, offsets);
+                        collect(value, offsets);
+                    }
+                }
+                YamlNodeKind::Sequence(items) => {
+                    for item in items {
+                        collect(item, offsets);
+                    }
+                }
+                _ => {}
+            }
+            offsets.extend(node.comments().foot.iter().map(|line| line.column_offset));
+        }
+
+        for (source, expected) in [
+            // From the entry below, whatever stands in front of its key.
+            (
+                "k:\n  a: 1\n# c\n    # d\n  # e\n  &x b: 2\n",
+                vec![-2, 2, 0],
+            ),
+            ("k:\n  a: 1\n    # c\n  ? b\n   # d\n  : 2\n", vec![2, 1]),
+            // From the first entry, a value, or a directive below a key.
+            ("k:\n    # c\n  a: 1\n", vec![2]),
+            ("k:\n# c\n  &x v\n", vec![-2]),
+            ("k:\n   # c\n  !include f\n", vec![1]),
+            // Above a dash from the dash, below it from what follows.
+            ("- 1\n  # c\n-\n   # d\n  a: 1\n", vec![2, 1]),
+            ("- 1\n  # c\n- # n\n   # d\n  a: 1\n", vec![2, 1]),
+            // From the entries of the block it ends, and from column 0 below a
+            // document that has none.
+            ("k:\n  a: 1\n    # c\nz: 1\n", vec![2]),
+            ("  v\n # c\n", vec![1]),
+            // As far in as the entry in a file with another indentation.
+            ("k:\n    a: 1\n      # c\n    b: 2\n", vec![2]),
+            // Line breaks and a byte order mark do not count.
+            ("\u{feff} # c\r\na: 1\r\n", vec![1]),
+            // A tab is no indentation, and a comment behind something else on
+            // its line has no column of its own.
+            ("k:\n  a: 1\n\t# c\n  b: 2\n", vec![0]),
+            ("k: # n\n  v # c\n", vec![0]),
+            ("k: # n\n  | # c\n  t\n", vec![0]),
+        ] {
+            let mut offsets = Vec::new();
+            collect(&root(source), &mut offsets);
+            assert_eq!(offsets, expected, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_column_too_far_off_is_not_kept() {
+        let far = " ".repeat(40_000);
+        let r = root(&format!("a: 1\n{far}# c\nb: 2\n"));
+        let YamlNodeKind::Mapping(pairs) = &r.kind else {
+            panic!("expected a mapping");
+        };
+
+        assert_eq!(pairs[1].0.comments().head[0].column_offset, 0);
+    }
+
+    #[test]
     fn a_comment_line_in_a_block_scalar_is_no_header_comment() {
         for source in ["k: |\n  # text\n", "k: |\n  x\n# below\n", "k: |-\n"] {
             assert_eq!(get(&root(source), "k").comments().inline, None, "{source}");
@@ -5323,7 +5633,7 @@ seq 0:0@0..5:3@28 Block | start false directives [] bom false None
   seq 1:2@4..1:5@7 Block Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: true, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
     "a" Plain 1:4@6..1:5@7 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 1, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
   "b" Plain 2:4@12..2:5@13 Comments { blank_before: 0, head: [], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 3, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
-  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", unspaced: false, below_introducer: true, behind_header: false, header_spaces: 0, blank_after: 0, whitespace_after: "", line_end_blanks: "" }], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
+  "c" Plain 5:2@27..5:3@28 Comments { blank_before: 0, head: [HeadComment { text: "note", unspaced: false, below_introducer: true, behind_header: false, header_spaces: 0, blank_after: 0, whitespace_after: "", line_end_blanks: "", column_offset: 0 }], inline: None, inline_spaces: 0, inline_unspaced: false, inline_before_value: false, value_pad: 0, compact: false, raw: None, foot: [], modified: false, blanks_behind_value: "", blanks_behind_inline: "", whitespace_before: "" }
 emits "-\n- - a\n-   b\n-\n  # note\n  c\n""#,
             ),
             (

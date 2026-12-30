@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import pathlib
 import re
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 import yaml
@@ -1398,3 +1400,540 @@ def test_a_new_comment_that_ends_a_block_goes_below_a_spaced_one_further_in() ->
     reloaded = yamlrocks.loads(output, option=RT)
     assert reloaded.node["a"].comment_after == "outer"
     assert reloaded.node["a"]["b"].comment_after == "note"
+
+
+# Comment lines in a column that is not the one of their entry.
+SHIFTED = {
+    "deeper-below-a-value": b"a: {}\n  # c1\n  # c2\nb: 1\n",
+    "deeper-in-a-block": b"k:\n  a: {}\n    # c1\n  b: 1\n",
+    "deeper-at-the-end-of-a-block": b"k:\n  a: {}\n    # c1\nz: 1\n",
+    "deeper-at-the-end-of-the-file": b"k:\n  a: 1\n      # c1\n",
+    "deeper-above-a-blank-line": b"k:\n  a: 1\n    # c1\n\n",
+    "deeper-below-a-key": b"k:\n      # c1\n  a: 1\n",
+    "deeper-below-a-key-of-a-scalar": b"k:\n      # c1\n  v\n",
+    "deeper-below-a-commented-key": b"k: # c1\n    # c2\n  a: 1\n",
+    "deeper-below-a-dash": b"-\n      # c1\n  a: 1\n",
+    "deeper-above-an-anchor-line": b"k:\n    # c1\n  &x\n  a: 1\n",
+    "deeper-in-a-list": b"- a\n    # c1\n- b\n",
+    "deeper-in-a-list-at-its-keys-column": b"k:\n- a\n  # c1\n- b\n",
+    "deeper-below-a-list-at-its-keys-column": b"k:\n- a\n  # c1\nz: 1\n",
+    "deeper-in-a-nested-list": b"- - a\n    # c1\n  - b\n   # c2\n- c\n",
+    "first-column-below-a-key": b"k:\n# c1\n  a: 1\n  b: 2\n",
+    "first-column-between-entries": b"k:\n  a: 1\n# c1\n  b: 2\n",
+    "first-column-between-items": b"k:\n  - a\n# c1\n  - b\n",
+    "first-column-below-a-block": b"k:\n  j:\n    a: 1\n# c1\n  l: 2\n",
+    "first-column-below-blank-lines": b"k:\n\n# c1\n\n# c2\n  a: 1\n",
+    "shallower-in-an-item": b"k:\n  - a: 1\n  # c1\n    b: 2\n",
+    "one-column-off": b"k:\n  a: 1\n # c1\n  b: 2\n",
+    "every-line-its-own": b"k:\n  a: 1\n# c1\n    # c2\n  # c3\n  b: 2\n",
+    "above-the-document": b"  # c1\na: 1\n",
+    "below-the-document": b"a: 1\n  # c1\n",
+    "below-a-scalar-document": b"v\n  # c1\n",
+    "in-every-document": b"---\n  # c1\na: 1\n---\n  # c2\nb: 1\n   # c3\n",
+    "between-a-key-and-its-colon": b"? a\n    # c1\n: 1\n",
+    "below-a-folded-plain-scalar": b"k:\n  a: x\n    y\n      # c1\n  b: 1\n",
+    "below-a-folded-quoted-scalar": b'k:\n  a: "x\n    y"\n      # c1\n  b: 1\n',
+    "left-of-a-block-scalar": b"k:\n  a: |\n    t\n # c1\n  b: 2\n",
+    "first-column-below-a-block-scalar": b"k:\n  a: |+\n    t\n\n# c1\n  b: 2\n",
+    "deeper-below-a-shallower-one-below-a-block-scalar": (
+        b"k:\n  a: |\n    t\n # c1\n      # c2\n  b: 2\n"
+    ),
+    "deeper-than-the-next-entry-but-not-the-block-scalar": (
+        b"k:\n  a:\n    b: |\n      t\n   # c1\n  c: 2\n"
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "line_break", [b"\n", b"\r\n", b"\r"], ids=["lf", "crlf", "cr"]
+)
+@pytest.mark.parametrize("source", SHIFTED.values(), ids=SHIFTED)
+def test_a_rebuild_keeps_the_column_of_a_comment(
+    source: bytes, line_break: bytes
+) -> None:
+    """A comment line stays in the column it was written in."""
+    source = source.replace(b"\n", line_break)
+    doc = yamlrocks.loads(source, option=RT)
+    assert reemit.emit_from_tree(doc) == source
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"k:\n    a: 1\n        # c1\n    b: 2\n",
+            b"k:\n  a: 1\n      # c1\n  b: 2\n",
+            id="four-spaces",
+        ),
+        pytest.param(
+            b"k:\n    a: 1\n    # c1\n    b: 2\n",
+            b"k:\n  a: 1\n  # c1\n  b: 2\n",
+            id="four-spaces-in-line",
+        ),
+        pytest.param(
+            b"k:\n    a: 1\n# c1\n    b: 2\n",
+            b"k:\n  a: 1\n# c1\n  b: 2\n",
+            id="never-left-of-the-first-column",
+        ),
+        pytest.param(
+            b"k:\n    a: 1\n  # c1\nz: 2\n",
+            b"k:\n  a: 1\n# c1\nz: 2\n",
+            id="not-into-the-block-above",
+        ),
+        pytest.param(
+            b"k:\n  a: 1\n\t# c1\n  b: 2\n",
+            b"k:\n  a: 1\n  # c1\n  b: 2\n",
+            id="behind-a-tab",
+        ),
+    ],
+)
+def test_a_comment_moves_along_with_its_entry(source: bytes, expected: bytes) -> None:
+    """A rebuild that moves an entry keeps the distance of the comments around it."""
+    doc = yamlrocks.loads(source, option=RT)
+    assert reemit.emit_from_tree(doc) == expected
+    assert reemit.data_of(expected) == reemit.data_of(source)
+
+
+@pytest.mark.parametrize("chomping", ["", "-", "+"])
+@pytest.mark.parametrize("column", range(7))
+@pytest.mark.parametrize(
+    "above", [b"", b"\n", b"# x\n"], ids=["none", "blank", "comment"]
+)
+def test_a_comment_near_a_block_scalar_never_becomes_its_text(
+    above: bytes, column: int, chomping: str
+) -> None:
+    """Whatever column a line below a block scalar is in, the text stays the same."""
+    for style in "|>":
+        header = f"  a: {style}{chomping}\n".encode()
+        line = b" " * column + b"# c1\n"
+        source = b"k:\n" + header + b"    t\n" + above + line + b"  b: 2\n"
+
+        doc = yamlrocks.loads(source, option=RT)
+        output = reemit.emit_from_tree(doc)
+        assert reemit.data_of(output) == reemit.data_of(source)
+        assert output.count(b"# c1") == 1
+
+
+@pytest.mark.parametrize(
+    ("source", "edit", "expected"),
+    [
+        pytest.param(
+            b"a: 1\n    # c1\n# c2\nb: 2\n",
+            lambda doc: doc.__setitem__("a", 3),
+            b"a: 3\n    # c1\n# c2\nb: 2\n",
+            id="replace-the-value-above",
+        ),
+        pytest.param(
+            b"k:\n  a: 1\n    # c1\n# c2\n  b: 2\n",
+            lambda doc: doc["k"].__setitem__("b", 3),
+            b"k:\n  a: 1\n    # c1\n# c2\n  b: 3\n",
+            id="replace-the-value-below",
+        ),
+        pytest.param(
+            b"a: 1\n    # c1\n  # c2\nb: 2\n",
+            lambda doc: doc.__setitem__("a", "x\ny\n"),
+            b"a: |\n  x\n  y\n# c1\n# c2\nb: 2\n",
+            id="block-scalar-above",
+        ),
+        pytest.param(
+            b"a: 1\n    # c1\n# c2\n    # c3\nb: 2\n",
+            lambda doc: doc.__setitem__("a", "x\ny\n"),
+            b"a: |\n  x\n  y\n# c1\n# c2\n    # c3\nb: 2\n",
+            id="block-scalar-above-mixed-columns",
+        ),
+        pytest.param(
+            b"- 1\n    # c1\n- 2\n",
+            lambda doc: doc.__setitem__(0, "x\ny\n"),
+            b"- |\n  x\n  y\n# c1\n- 2\n",
+            id="block-scalar-item-above",
+        ),
+        pytest.param(
+            b"k:\n  a: 1\n    # c1\nz: 2\n",
+            lambda doc: doc["k"].__setitem__("a", "x\ny\n"),
+            b"k:\n  a: |\n    x\n    y\n  # c1\nz: 2\n",
+            id="block-scalar-above-the-end-of-a-block",
+        ),
+        pytest.param(
+            b"a: 1\n    # c1\nb: 2\n",
+            lambda doc: doc.__setitem__("a", {"n": 1}),
+            b"a:\n  n: 1\n# c1\nb: 2\n",
+            id="mapping-above",
+        ),
+        pytest.param(
+            b"a: 1\n    # c1\nb: 2\n",
+            lambda doc: doc.__setitem__("a", [1]),
+            b"a:\n- 1\n# c1\nb: 2\n",
+            id="list-above",
+        ),
+        pytest.param(
+            b"k:\n  a: 1\n   # c1\nz: 2\n",
+            lambda doc: doc.__setitem__("k", {"n": 1}),
+            b"k:\n  n: 1\n   # c1\nz: 2\n",
+            id="another-block-in-the-place-of-the-one-it-ends",
+        ),
+        pytest.param(
+            b"k:\n  a: 1\n   # c1\nz: 2\n",
+            lambda doc: doc.__setitem__("k", {"n": "x\ny\n"}),
+            b"k:\n  n: |\n    x\n    y\n  # c1\nz: 2\n",
+            id="another-block-that-ends-in-a-block-scalar",
+        ),
+        pytest.param(
+            b"a: 1\nb: 2\n    # c1\nc: 3\n",
+            lambda doc: doc.__delitem__("b"),
+            b"a: 1\n    # c1\nc: 3\n",
+            id="delete-above",
+        ),
+        pytest.param(
+            b"a: |\n  x\nb: 2\n    # c1\nc: 3\n",
+            lambda doc: doc.__delitem__("b"),
+            b"a: |\n  x\n# c1\nc: 3\n",
+            id="delete-between-a-block-scalar-and-a-comment",
+        ),
+        pytest.param(
+            b"a:\n  x: 1\nb: 2\n    # c1\nc: 3\n",
+            lambda doc: doc.__delitem__("b"),
+            b"a:\n  x: 1\n# c1\nc: 3\n",
+            id="delete-between-a-block-and-a-comment",
+        ),
+        pytest.param(
+            b"a: 1\n    # c1\nb: 2\n",
+            lambda doc: doc.__delitem__("b"),
+            b"a: 1\n",
+            id="delete-below",
+        ),
+        pytest.param(
+            b"k:\n  a: 1\n    # c1\nz: 2\n",
+            lambda doc: doc["k"].__setitem__("b", 3),
+            b"k:\n  a: 1\n  b: 3\n    # c1\nz: 2\n",
+            id="add-above-the-end-of-a-block",
+        ),
+        pytest.param(
+            b"k:\n  a: 1\n    # c1\nz: 2\n",
+            lambda doc: doc["k"].__setitem__("b", "x\ny\n"),
+            b"k:\n  a: 1\n  b: |\n    x\n    y\n  # c1\nz: 2\n",
+            id="add-a-block-scalar-above-the-end-of-a-block",
+        ),
+        pytest.param(
+            b"k:\n- 1\n  # c1\n- 2\n",
+            lambda doc: doc["k"].insert(1, "x\ny\n"),
+            b"k:\n- 1\n- |\n  x\n  y\n# c1\n- 2\n",
+            id="insert-a-block-scalar-item",
+        ),
+        pytest.param(
+            b"a: 1\n    # c1\nb: 2\n",
+            lambda doc: setattr(doc.node["b"], "comment_before", "new"),
+            b"a: 1\n# new\nb: 2\n",
+            id="set-a-comment",
+        ),
+        pytest.param(
+            b"k:\n  a: 1\n    # c1\nz: 2\n",
+            lambda doc: setattr(doc.node["k"], "comment_after", "new"),
+            b"k:\n  a: 1\n  # new\nz: 2\n",
+            id="set-a-closing-comment",
+        ),
+        pytest.param(
+            b"a: 1\n    # c1\nb: 2\n",
+            lambda doc: setattr(doc.node["b"], "comment_before", None),
+            b"a: 1\nb: 2\n",
+            id="clear-a-comment",
+        ),
+        pytest.param(
+            b"k:\n  a: 1\n    # c1\nz: 2\n",
+            lambda doc: setattr(doc.node["k"], "comment_after", None),
+            b"k:\n  a: 1\nz: 2\n",
+            id="clear-a-closing-comment",
+        ),
+    ],
+)
+@pytest.mark.parametrize("line_break", [b"\n", b"\r\n"], ids=["lf", "crlf"])
+def test_an_edit_and_the_columns_of_comments(
+    source: bytes, edit: Callable[[Any], None], expected: bytes, line_break: bytes
+) -> None:
+    """Comments keep their columns next to an edit, unless that would hand them to what is above."""
+    doc = yamlrocks.loads(source.replace(b"\n", line_break), option=RT)
+
+    edit(doc)
+
+    output = reemit.emit_both_ways(doc)
+    assert output == expected.replace(b"\n", line_break)
+    assert yamlrocks.loads(output) == doc.to_dict()
+
+
+def test_comments_set_back_get_their_columns_back() -> None:
+    """Setting changed comment lines back to their loaded text restores their columns."""
+    source = b"k:\n  a: 1\n# c1\n      # c2\n  b: 2\n    # c3\nz: 1\n"
+    doc = yamlrocks.loads(source, option=RT)
+    above, block = doc.node["k"]["b"], doc.node["k"]
+
+    above.comment_before = "new"
+    block.comment_after = None
+    assert reemit.emit_from_tree(doc) == b"k:\n  a: 1\n  # new\n  b: 2\nz: 1\n"
+
+    above.comment_before = "c1\nc2"
+    block.comment_after = "c3"
+    assert reemit.emit_both_ways(doc) == source
+
+
+def test_a_new_value_can_part_a_comment_from_its_column() -> None:
+    """Where a value of another kind takes a list's place, only the rebuild moves the comment along."""
+    doc = yamlrocks.loads(b"k:\n  # c1\n- 1\n", option=RT)
+
+    doc["k"] = 2
+
+    assert doc.to_yaml() == b"k:\n  # c1\n  2\n"
+    assert reemit.emit_from_tree(doc) == b"k:\n    # c1\n  2\n"
+
+
+def test_includes_keep_the_columns_of_comments(tmp_path: pathlib.Path) -> None:
+    """The comments around a directive and those in the file it reads keep their columns."""
+    child = b"  # c1\nk:\n    # c2\n  a: 1\n# c3\n  b: 2\n   # c4\n"
+    (tmp_path / "x.yaml").write_bytes(child)
+    source = b"a:\n    # c5\n  !include x.yaml\n  # c6\nl:\n  - !include x.yaml\n    # c7\n  - 1\n"
+    doc = yamlrocks.loads(
+        source, option=RT | yamlrocks.OPT_INCLUDES, include_dir=str(tmp_path)
+    )
+
+    assert reemit.emit_from_tree(doc) == source
+    assert list(reemit.emit_includes_from_tree(doc).values()) == [child]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"k:\n  ? a\n  # c\n  :\n    v\n",
+            b"k:\n  ? a\n  # c\n  : v\n",
+            id="in-line-with-the-colon",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n    # c\n  :\n    v\n",
+            b"k:\n  ? a\n    # c\n  : v\n",
+            id="deeper-than-the-colon",
+        ),
+        pytest.param(b"? a\n# c\n:\n  v\n", b"? a\n# c\n: v\n", id="at-the-root"),
+    ],
+)
+def test_a_comment_above_a_colon_of_its_own_line_keeps_its_column(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment above the `:` of a `? key` pair is counted from that `:`, not from the value below it."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"k:\n  ? a\n    # c\n  :\n    b: 1\n",
+            b"k:\n  ? a\n  :\n    # c\n    b: 1\n",
+            id="mapping-in-line-with-its-keys",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n  # c\n  :\n    b: 1\n",
+            b"k:\n  ? a\n  :\n  # c\n    b: 1\n",
+            id="mapping-in-line-with-the-colon",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n    # c\n  :\n    - 1\n",
+            b"k:\n  ? a\n  :\n    # c\n    - 1\n",
+            id="list-in-line-with-its-items",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n  # c\n  :\n    - 1\n",
+            b"k:\n  ? a\n  :\n  # c\n    - 1\n",
+            id="list-in-line-with-the-colon",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n    # c\n  : b: 1\n",
+            b"k:\n  ? a\n  :\n    # c\n    b: 1\n",
+            id="mapping-on-the-line-of-the-colon",
+        ),
+    ],
+)
+def test_a_comment_above_a_colon_with_a_block_collection_keeps_its_column(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment above the `:` of a `? key` pair is written below it for a block collection, at its own column."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"k:\n  ?\n  # c\n    a\n  : v\n",
+            b"k:\n  # c\n  ? a\n  : v\n",
+            id="scalar-in-line-with-the-question-mark",
+        ),
+        pytest.param(
+            b"k:\n  ?\n    # c\n    a\n  : v\n",
+            b"k:\n    # c\n  ? a\n  : v\n",
+            id="scalar-in-line-with-the-key",
+        ),
+        pytest.param(
+            b"k:\n  ?\n    # c\n    - a\n  : v\n",
+            b"k:\n    # c\n  ?\n    - a\n  : v\n",
+            id="list-in-line-with-its-items",
+        ),
+    ],
+)
+def test_a_comment_below_a_question_mark_of_its_own_line_keeps_its_column(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment between a `?` and its key is written above the `?`, at its own column."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"?\n  # c\n:\n  b: 1\n",
+            b"?\n:\n  # c\n  b: 1\n",
+            id="mapping-in-line-with-its-keys",
+        ),
+        pytest.param(
+            b"?\n# c\n:\n  b: 1\n",
+            b"?\n:\n# c\n  b: 1\n",
+            id="mapping-in-line-with-the-colon",
+        ),
+        pytest.param(
+            b"k:\n  ?\n    # c\n  :\n    - 1\n",
+            b"k:\n  ?\n  :\n    # c\n    - 1\n",
+            id="list-in-line-with-its-items",
+        ),
+        pytest.param(b"?\n  # c\n: v\n", b"?\n  # c\n: v\n", id="scalar"),
+    ],
+)
+def test_a_comment_below_an_empty_explicit_key_keeps_its_column(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment below a `?` without a key belongs to the value, and is counted as one above its `:`."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"k:\n  ? a\n  :\n  # c\n    v\n",
+            b"k:\n  ? a\n  # c\n  : v\n",
+            id="below-the-colon-in-line-with-it",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n  :\n    # c\n    v\n",
+            b"k:\n  ? a\n    # c\n  : v\n",
+            id="below-the-colon-in-line-with-the-value",
+        ),
+        pytest.param(
+            b"k:\n  x: 1\n  # c\n  ?\n    - a\n  : v\n",
+            b"k:\n  x: 1\n  # c\n  ?\n    - a\n  : v\n",
+            id="above-the-question-mark-of-a-list-key",
+        ),
+        pytest.param(
+            b"- ?\n  # c\n    a\n  : v\n",
+            b"-\n  # c\n  ? a\n  : v\n",
+            id="below-a-question-mark-behind-a-dash",
+        ),
+        pytest.param(
+            b"? ?\n  # c\n    a\n  : v\n: z\n",
+            b"?\n  # c\n  ? a\n  : v\n: z\n",
+            id="below-a-question-mark-behind-a-question-mark",
+        ),
+        pytest.param(
+            b"? outer\n: ?\n  # c\n    a\n  : v\n",
+            b"? outer\n:\n  # c\n  ? a\n  : v\n",
+            id="below-a-question-mark-behind-a-colon",
+        ),
+        pytest.param(
+            b"- : ?\n    # c\n      a\n    : v\n",
+            b"- :\n    # c\n    ? a\n    : v\n",
+            id="below-a-question-mark-behind-a-colon-without-a-key",
+        ),
+        pytest.param(
+            b"- ? # n\n  # c\n    a\n  : v\n",
+            b"-\n  # n\n  # c\n  ? a\n  : v\n",
+            id="below-a-question-mark-with-a-comment-behind-a-dash",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n  : &y # n\n    # c\n    v\n",
+            b"k:\n  ? a\n  # n\n    # c\n  : &y v\n",
+            id="below-a-colon-with-an-anchor-and-a-comment",
+        ),
+    ],
+)
+def test_a_comment_at_a_marker_of_its_own_line_keeps_its_column(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment at a `?` or `:` on a line of its own is counted from that marker."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param(
+            b"k:\n  ? &x\n  # c\n    a\n  : v\n",
+            b"k:\n  # c\n  ? &x a\n  : v\n",
+            id="below-a-question-mark-with-an-anchor",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n  : !!str\n  # c\n    v\n",
+            b"k:\n  ? a\n  # c\n  : !!str v\n",
+            id="below-a-colon-with-a-tag",
+        ),
+        pytest.param(
+            b"k:\n  ?\n    &x\n  # c\n    a\n  : v\n",
+            b"k:\n  # c\n  ? &x a\n  : v\n",
+            id="below-an-anchor-on-the-line-below-a-question-mark",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n  :\n    !!str\n  # c\n    v\n",
+            b"k:\n  ? a\n  # c\n  : !!str v\n",
+            id="below-a-tag-on-the-line-below-a-colon",
+        ),
+        pytest.param(
+            b"k:\n  ? a\n  : !!str &y\n    # c\n    v\n",
+            b"k:\n  ? a\n    # c\n  : !!str &y v\n",
+            id="below-a-colon-with-a-tag-and-an-anchor",
+        ),
+    ],
+)
+def test_a_comment_at_a_marker_with_properties_keeps_its_column(
+    source: bytes, expected: bytes
+) -> None:
+    """A comment below a `?` or `:` with only an anchor or a tag behind it is counted from that marker."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            b"k:\n  a: |\n    ?\n  # c\n  b: 1\n", id="question-mark-in-a-literal"
+        ),
+        pytest.param(
+            b"k:\n  a:\n    ?&x\n  # c\n  b: 2\n",
+            id="plain-scalar-like-a-question-mark",
+        ),
+        pytest.param(b"k:\n  ? |\n    :\n  # c\n  : v\n", id="colon-in-a-literal-key"),
+        pytest.param(b"k:\n  ? :!x\n  # c\n  : v\n", id="plain-key-like-a-colon"),
+    ],
+)
+def test_a_marker_in_the_text_of_a_scalar_is_no_marker(source: bytes) -> None:
+    """A `?` or `:` in the text of a scalar above a comment does not change what the comment is counted from."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    assert reemit.emit_from_tree(doc) == source

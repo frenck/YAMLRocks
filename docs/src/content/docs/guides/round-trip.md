@@ -1474,6 +1474,12 @@ Round-trip mode keeps the parts of a document that carry human intent:
 - The space behind the `#` of a comment, or the lack of it: `#note`, `###` and
   `#!shebang` stay as they are. Both `#note` and `# note` read as `note`. A
   comment you set is written with the space.
+- The column of a comment on a line of its own, counted from the entry it belongs
+  to: a commented-out setting stays as deep as it was, and a `####` banner at the
+  start of the line stays there. A comment you add or change lines up with its
+  entry. So does one that a rebuild would otherwise write into the text of the
+  block scalar (`|` or `>`) right above it. A comment with a tab in front of it
+  is not kept in its column, and neither is one inside a flow collection.
 - Spaces and tabs within a line of a flow collection: inside the brackets
   (`[ a ]`) and around every `,` and `:` (`[a,b]`, `{"a":1}`). They stay around a
   value that is replaced. A new entry gets the separator the others have between

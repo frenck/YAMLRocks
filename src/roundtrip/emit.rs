@@ -914,6 +914,20 @@ pub fn emit_roundtrip_dump(
     })
 }
 
+/// Something written that reads on into the comment lines right below it, those
+/// from a column on.
+#[derive(Clone, Copy)]
+struct ReadsOn {
+    /// Where it ends in the buffer.
+    end: usize,
+    /// The lowest column it reads on from. For a block scalar, the lowest one
+    /// its text can be in: a comment there is a line of that text. For a block
+    /// collection, that of its entries: a comment there is one that ends it.
+    column: usize,
+    /// Whether it is a block collection, not a block scalar.
+    is_collection: bool,
+}
+
 struct RoundTripEmitter {
     buf: Output,
     /// Dump-shaping options for a synthetic tree (the `represent` path). Default
@@ -979,6 +993,12 @@ struct RoundTripEmitter {
     /// so the blank lines right after it are written without spaces or tabs
     /// (see [`emit_blank_before`](Self::emit_blank_before)).
     block_scalar_end: Option<usize>,
+    /// The block scalar or block collection written last, which a comment line
+    /// right below it can be read as part of.
+    reads_on: Option<ReadsOn>,
+    /// Where the last comment line ended that was kept out of what is above
+    /// it. The deeper ones right below that line stay in line with it.
+    kept_out_end: Option<usize>,
     /// The lowest column a continuation line of a multi-line plain or quoted
     /// scalar may start at in the block position being written: one past the
     /// column of the mapping key or sequence dash that holds it, zero at the
@@ -1008,6 +1028,8 @@ impl RoundTripEmitter {
             keep_chomped_end: None,
             replayed_scalar_end: None,
             block_scalar_end: None,
+            reads_on: None,
+            kept_out_end: None,
             continuation_floor: 0,
         }
     }
@@ -1381,6 +1403,9 @@ impl RoundTripEmitter {
         for end in [&mut self.block_scalar_end, &mut self.keep_chomped_end] {
             *end = end.map(|end| end.min(text_end));
         }
+        if let Some(above) = &mut self.reads_on {
+            above.end = above.end.min(text_end);
+        }
     }
 
     /// Write `count` blank lines, each with its line of `whitespace` while that
@@ -1707,6 +1732,7 @@ impl RoundTripEmitter {
                 // A trailing comment block at the end of the mapping, indented
                 // with its keys.
                 self.emit_foot(val.comments(), child);
+                self.note_block_collection(val, indent, child);
             }
             YamlNodeKind::Sequence(s) if val.style == NodeStyle::Block && !s.is_empty() => {
                 self.emit_properties_on_introducer(val);
@@ -1752,6 +1778,7 @@ impl RoundTripEmitter {
                 // A trailing comment block at the end of the sequence, aligned
                 // with its dashes.
                 self.emit_foot(val.comments(), seq_indent);
+                self.note_block_collection(val, indent, seq_indent);
             }
             // A `key:` with no value (see [`is_empty_entry`](Self::is_empty_entry)).
             // A synthetic null styled `null`/`~` falls through to the inline arm
@@ -2088,6 +2115,7 @@ impl RoundTripEmitter {
                 }
                 // A trailing comment block at the end of this item's mapping.
                 self.emit_foot(item.comments(), child);
+                self.note_block_collection(item, indent, child);
             }
             YamlNodeKind::Sequence(s) if item.style == NodeStyle::Block && !s.is_empty() => {
                 if item.anchor().is_some() || item.tag().is_some() {
@@ -2117,6 +2145,7 @@ impl RoundTripEmitter {
                 }
                 // A trailing comment block at the end of this item's sequence.
                 self.emit_foot(item.comments(), child);
+                self.note_block_collection(item, indent, child);
             }
             // An item written below its `-`, perhaps with a comment left on the
             // dash line or comment lines in between; all keep their place (see
@@ -2186,6 +2215,7 @@ impl RoundTripEmitter {
                         }
                         if block {
                             self.block_scalar_end = Some(self.buf.len());
+                            self.note_block_scalar(self.continuation_floor);
                         }
                         if block && !raw.ends_with(['\n', '\r']) {
                             // Tracking this one replaces the previous one, so
@@ -2571,6 +2601,7 @@ impl RoundTripEmitter {
         crate::emit_util::push_block_scalar_body(&mut self.buf, value, marker, body_indent);
 
         self.block_scalar_end = Some(self.buf.len());
+        self.note_block_scalar(self.continuation_floor);
         if keeps {
             self.keep_chomped_end = Some(self.buf.len());
         }
@@ -2905,9 +2936,22 @@ impl RoundTripEmitter {
     /// ones above a closing bracket are written with the flow collection they
     /// are in.
     fn emit_foot(&mut self, comments: CommentsView<'_>, indent: usize) {
+        // Read again, each of these goes to the deepest collection it is
+        // indented into, whatever comments are above it. So the one the last
+        // entry holds stays the one to keep out of, below every line.
+        let last_entry = self
+            .reads_on
+            .filter(|above| above.is_collection && above.end == self.buf.len());
+
         for comment in comments.foot.iter().filter(|comment| !comment.in_brackets) {
             self.emit_blank_before(comment.blank_before, &comment.whitespace_before);
-            self.emit_comment_line(comment.written(), indent);
+            self.emit_comment_line_offset(comment.written(), indent, comment.column_offset);
+            if let Some(collection) = last_entry {
+                self.reads_on = Some(ReadsOn {
+                    end: self.buf.len(),
+                    ..collection
+                });
+            }
         }
     }
 
@@ -2916,7 +2960,7 @@ impl RoundTripEmitter {
     /// never read as the end of a block scalar (compare
     /// [`emit_blank_before`](Self::emit_blank_before)).
     fn emit_head_comment(&mut self, comment: &HeadComment, indent: usize) {
-        self.emit_comment_line(comment.written(), indent);
+        self.emit_comment_line_offset(comment.written(), indent, comment.column_offset);
         if self.flow_depth == 0 {
             self.emit_blank_lines(comment.blank_after, &comment.whitespace_after);
         }
@@ -2927,6 +2971,75 @@ impl RoundTripEmitter {
         self.write_indent(indent);
         push_comment(&mut self.buf, comment);
         self.buf.push(b'\n');
+    }
+
+    /// Write a comment on a line of its own, `offset` columns from `indent`,
+    /// the column of the entry it belongs to. A flow collection does not keep
+    /// the columns its lines were in.
+    ///
+    /// Where the line would be read as part of what is above it, it goes to
+    /// `indent` instead. So do the deeper lines right below it, which keeps a
+    /// block of comments in one piece, as an edit in the source does.
+    fn emit_comment_line_offset(&mut self, comment: CommentText<'_>, indent: usize, offset: i16) {
+        let offset = if self.flow_depth == 0 { offset } else { 0 };
+        let column = indent.saturating_add_signed(isize::from(offset));
+
+        // At `indent` or left of it a line is never part of what is above.
+        let kept_out = column > indent
+            && (self.kept_out_end == Some(self.buf.len()) || self.is_read_on_into(column));
+        if !kept_out {
+            self.emit_comment_line(comment, column);
+            return;
+        }
+        self.emit_comment_line(comment, indent);
+        self.kept_out_end = Some(self.buf.len());
+    }
+
+    /// Note that a block scalar was just written, with its text in `column` or
+    /// further in.
+    fn note_block_scalar(&mut self, column: usize) {
+        self.reads_on = Some(ReadsOn {
+            end: self.buf.len(),
+            column,
+            is_collection: false,
+        });
+    }
+
+    /// Note that the block collection `node` was just written, with its entries
+    /// at `column`, in an entry at `indent`. It takes the place of the block
+    /// scalar it may end in, as the text of that is further in.
+    ///
+    /// A comment below a list in the column of its key is one above the next
+    /// entry, whatever column it is in, so such a list reads on into nothing.
+    /// Below a collection where none was, every deeper comment line moves out,
+    /// as an edit in the source does with them.
+    fn note_block_collection(&mut self, node: &YamlNode, indent: usize, column: usize) {
+        let column = if is_new_collection(node) {
+            indent + 1
+        } else if column > indent {
+            column
+        } else {
+            return;
+        };
+
+        self.reads_on = Some(ReadsOn {
+            end: self.buf.len(),
+            column,
+            is_collection: true,
+        });
+    }
+
+    /// Whether a comment line at `column`, written next, would be read as part
+    /// of the block scalar or collection above it.
+    ///
+    /// Only blank lines may stand between the two. Whatever the answer, it is
+    /// given once: with this comment written, something else does. So the blank
+    /// lines are looked through once too, not for every comment line below.
+    fn is_read_on_into(&mut self, column: usize) -> bool {
+        self.reads_on.take().is_some_and(|above| {
+            let written_since = self.buf.get(above.end..).unwrap_or_default();
+            above.column <= column && written_since.trim_ascii().is_empty()
+        })
     }
 
     /// Write the comment `node` had behind its block scalar header while its
@@ -4364,6 +4477,15 @@ fn comment_behind_key(key: &YamlNode) -> Option<CommentText<'_>> {
     key.comments().inline_written()
 }
 
+/// Whether the block collection `node` stands where the source has none: an
+/// edit added it, or put it in the place of another kind of value.
+fn is_new_collection(node: &YamlNode) -> bool {
+    match node.source_place() {
+        Some(SourcePlace::Replacing(text)) => !text.is_block_collection,
+        _ => node.serial() != 0,
+    }
+}
+
 /// Whether `foot`, of a flow collection, holds a comment above its closing
 /// bracket.
 fn holds_closing_comment(foot: &[FootComment]) -> bool {
@@ -5168,6 +5290,68 @@ mod tests {
             let written = with_blank_lines_above_second_key(input, 2, "      \n\t");
             assert_eq!(written, input.replace("b: 2", "\n\nb: 2"));
             assert!(same_value(input, &written), "{input:?} -> {written:?}");
+        }
+    }
+
+    /// Write `input` with every comment line above or below an entry of its
+    /// root mapping `offset` columns right of where it belongs.
+    fn with_comments_shifted_by(input: &str, offset: i16) -> String {
+        let mut roots = crate::roundtrip::composer::compose(input).unwrap();
+        let root = &mut roots[0];
+        for comment in root.foot_comments_mut() {
+            comment.column_offset = offset;
+        }
+        let YamlNodeKind::Mapping(pairs) = &mut root.kind else {
+            panic!("expected a mapping");
+        };
+        for (key, _) in pairs {
+            for comment in key.head_comments_mut() {
+                comment.column_offset = offset;
+            }
+        }
+
+        let out = emit_roundtrip_with(&roots[0], NullStyle::Null).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// A line right below a block scalar, or below a collection it is indented
+    /// into, is read as part of that. A comment that would be stays in line
+    /// with its entry, and so do the ones right below it.
+    #[test]
+    fn a_comment_never_moves_into_what_is_above_it() {
+        for (input, expected) in [
+            ("a: |\n  x\n# c\n# d\nb: 2\n", None),
+            ("a: |+\n  x\n\n# c\nb: 2\n", None),
+            ("a: >-\n# c\nb: 2\n", None),
+            ("a:\n  - |\n    x\n# c\nb: 2\n", None),
+            ("a:\n  k: 1\n\n# c\nb: 2\n", None),
+            ("b: 2\na: |\n  x\n# c\n", None),
+            // Below a blank line the comment above has ended the text.
+            (
+                "a: |\n  x\n# c\n\n# d\nb: 2\n",
+                Some("a: |\n  x\n# c\n\n   # d\nb: 2\n"),
+            ),
+            // These end by themselves.
+            ("a: 1\n# c\nb: 2\n", Some("a: 1\n   # c\nb: 2\n")),
+            ("a:\n- 1\n# c\nb: 2\n", Some("a:\n- 1\n   # c\nb: 2\n")),
+            ("a: {}\n# c\nb: 2\n", Some("a: {}\n   # c\nb: 2\n")),
+        ] {
+            let written = with_comments_shifted_by(input, 3);
+            assert_eq!(written, expected.unwrap_or(input), "{input:?}");
+            assert!(same_value(input, &written), "{input:?} -> {written:?}");
+        }
+    }
+
+    /// Nothing reads a comment line left of its entry as its own, and no line
+    /// starts left of column 0.
+    #[test]
+    fn a_comment_moves_left_up_to_the_first_column() {
+        for input in [
+            "a: 1\n# c\nb: 2\n",
+            "a: |\n  x\n# c\nb: 2\n",
+            "a: |\n  x\n# c\n",
+        ] {
+            assert_eq!(with_comments_shifted_by(input, -3), input);
         }
     }
 

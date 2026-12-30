@@ -81,6 +81,18 @@ def test_tab_cannot_indent_a_block_collection(src):
         pytest.param(b"-\tvalue\n", ["value"], id="tab-after-dash"),
         pytest.param(b"foo:\n \tbar\n", {"foo": "bar"}, id="tab-before-plain-value"),
         pytest.param(b"[ a,\tb ]\n", ["a", "b"], id="tab-as-flow-separation"),
+        pytest.param(b"key\t: value\n", {"key": "value"}, id="tab-before-colon"),
+        pytest.param(
+            b'"key"\t: value\n', {"key": "value"}, id="tab-behind-a-double-quoted-key"
+        ),
+        pytest.param(
+            b"'key' \t : value\n",
+            {"key": "value"},
+            id="blanks-behind-a-single-quoted-key",
+        ),
+        pytest.param(
+            b'- "key"\t:\n', [{"key": None}], id="tab-behind-a-quoted-key-without-value"
+        ),
     ],
 )
 def test_tab_is_valid_separation_before_a_scalar(src, expected):

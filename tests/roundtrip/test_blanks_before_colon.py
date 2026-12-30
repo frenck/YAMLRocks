@@ -23,6 +23,7 @@ RT = yamlrocks.OPT_ROUND_TRIP
         pytest.param(b"name    : x\nlong_key: y\nk       : z\n", id="aligned"),
         pytest.param(b"a\t: 1\n", id="tab"),
         pytest.param(b"'a' : 1\n\"b\"  : 2\n", id="quoted-keys"),
+        pytest.param(b"'a'\t: 1\n\"b\" \t: 2\n", id="tab-behind-quoted-keys"),
         pytest.param(b"a b  : 1\n", id="key-with-a-space"),
         pytest.param(b"a :   1\n", id="padding-on-both-sides"),
         pytest.param(b"a :\n  b  : 1\n  cc : 2\n", id="nested"),
@@ -113,3 +114,13 @@ def test_a_key_that_reads_as_a_document_marker_loses_its_blanks(
 
     assert output == key + b": value\nb: 1\n"
     assert yamlrocks.loads(output) == {key.decode(): "value", "b": 1}
+
+
+def test_a_key_that_gets_quotes_keeps_a_tab_before_its_colon() -> None:
+    """A key a rebuild has to quote still reads as a key with a tab behind it."""
+    doc = yamlrocks.loads(b" \xef\xbb\xbf\t:", option=RT)
+
+    output = reemit.emit_from_tree(doc)
+
+    assert output == b' "\xef\xbb\xbf"\t:'
+    assert yamlrocks.loads(output) == {"\ufeff": None}

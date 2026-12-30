@@ -42,7 +42,7 @@ use crate::roundtrip::anchors::{
 use crate::roundtrip::ast::{
     same_foot_lines, same_head_lines, BlankRun, Comments, DocumentLayout, HeadComment,
     IncludeSource, Included, IncludedDirectory, IncludedStream, NodeStyle, NodeTag, SecretOrigin,
-    SecretsText, YamlNode, YamlNodeKind,
+    SecretsText, SourcePlace, YamlNode, YamlNodeKind,
 };
 use crate::roundtrip::emit::{collect_secret_uses, written_comments};
 use crate::roundtrip::key::is_collection;
@@ -1148,8 +1148,17 @@ impl Copier<'_, '_, '_> {
         if name != "!env_var" && !read_alike {
             return Some(OTHER_OPTIONS);
         }
-        if !same_document && holds_edit(node) {
-            return Some("what it reads was edited since it was loaded");
+        if !same_document {
+            if holds_edit(node) {
+                return Some("what it reads was edited since it was loaded");
+            }
+            let mut read = ReadFiles::default();
+            read.add_node(node, from, 0);
+            if (read.misses_secret && !to.keeps_missing_secrets)
+                || (read.misses_env_var && !to.keeps_missing_env_vars)
+            {
+                return Some("what it names is missing, which a load of this document refuses");
+            }
         }
 
         match name {
@@ -1273,6 +1282,17 @@ impl Copier<'_, '_, '_> {
             if let Some(source) = node.source() {
                 self.spend_on_source(source)?;
             }
+            // What was deleted from it is still held, to write the rest as it
+            // was, and is copied along.
+            if let Some(SourcePlace::WithoutEntries { removed, .. }) = node.source_place() {
+                for entry in removed.iter() {
+                    entry
+                        .key
+                        .iter()
+                        .try_for_each(|key| self.spend_on_all(key))?;
+                    self.spend_on_all(&entry.node)?;
+                }
+            }
             match &node.kind {
                 YamlNodeKind::Mapping(pairs) => pairs.iter().try_for_each(|(key, value)| {
                     self.spend_on_all(key)?;
@@ -1363,6 +1383,8 @@ struct ReadFiles<'d> {
     paths: HashSet<&'d PathBuf>,
     /// Whether a `!secret` among them was not found.
     misses_secret: bool,
+    /// Whether an `!env_var` among them was not set.
+    misses_env_var: bool,
     /// Whether an `!include_dir_*` is among them.
     reads_directory: bool,
     /// The number of files in the longest chain of includes.
@@ -1385,7 +1407,12 @@ impl<'d> ReadFiles<'d> {
         // Grow the native stack on demand. See [`crate::stack`].
         crate::stack::guard(|| {
             let depth = match node.source() {
-                Some(source) => self.add_source(source, doc, depth),
+                Some(source) => {
+                    // A variable that is set gives a string, an empty one too.
+                    self.misses_env_var |= source.content_source().tag.resolved() == "!env_var"
+                        && matches!(node.kind, YamlNodeKind::Null);
+                    self.add_source(source, doc, depth)
+                }
                 None => depth,
             };
             match &node.kind {

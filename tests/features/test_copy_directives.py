@@ -471,3 +471,48 @@ def test_a_document_stays_within_the_files_a_load_reads(config):
     # The one that is replaced does not count.
     doc["old"] = [include] * 9_999
     assert_saves(doc, config)
+
+
+KEEP_MISSING = (
+    yamlrocks.OPT_SECRET_NOT_FOUND_WARN | yamlrocks.OPT_ENV_VAR_NOT_FOUND_WARN
+)
+
+
+@pytest.mark.parametrize("key", ["env", "secret", "file", "inside"])
+def test_a_missing_reference_goes_only_where_it_may_be_missing(config, key):
+    """A copy that would make the next load raise is refused; one that reads as null is not."""
+    (config / "main.yaml").write_bytes(
+        b"env: !env_var COPY_NOT_SET\nsecret: !secret nope\n"
+        b"file: !include env.yaml\ninside: !include inside.yaml\n"
+    )
+    (config / "env.yaml").write_bytes(b"!env_var COPY_NOT_SET\n")
+    (config / "inside.yaml").write_bytes(b"x: !secret nope\n")
+    (config / "other.yaml").write_bytes(b"z: 1\n")
+    origin = load(config, options=OPTIONS | KEEP_MISSING)
+
+    strict = load(config, "other.yaml")
+    with pytest.raises(
+        yamlrocks.YAMLRocksIncludeError, match="what it names is missing"
+    ):
+        strict["n"] = origin.node[key]
+    assert strict.to_yaml() == b"z: 1\n"
+
+    other = load(config, "other.yaml", OPTIONS | KEEP_MISSING)
+    other["n"] = origin.node[key]
+    other.save()
+    assert (
+        load(config, "other.yaml", OPTIONS | KEEP_MISSING).to_dict() == other.to_dict()
+    )
+
+
+def test_deleted_entries_of_an_included_file_count_against_the_limit(config):
+    """What was deleted from an include is still held by it, so its copies are charged for it."""
+    (config / "main.yaml").write_bytes(b"inc: !include big.yaml\n")
+    big = "a: 1\nnested:\n  big: [" + "1, " * 20_000 + "1]\n  b: 1\n"
+    (config / "big.yaml").write_bytes(big.encode())
+    doc = load(config)
+    del doc["inc"]["nested"]["big"]
+    with pytest.raises(yamlrocks.YAMLRocksParseError, match="too many nodes"):
+        doc["more"] = [doc.node["inc"]] * 60
+
+    assert "more" not in doc

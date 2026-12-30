@@ -287,6 +287,11 @@ pub struct YAMLRocksDocument {
     /// Whether the directory includes of the load read the directories below
     /// theirs too (`OPT_INCLUDE_DIR_RECURSIVE`).
     include_dir_recursive: bool,
+    /// Whether the load reads a `!secret` that is not defined as null, where it
+    /// is an error without `OPT_SECRET_NOT_FOUND_WARN` or a callback.
+    keeps_missing_secrets: bool,
+    /// The same for an `!env_var` that is not set.
+    keeps_missing_env_vars: bool,
     /// Advances with every write borrow of the tree (see [`write_document`]).
     /// An operation that must run Python code between finding its target and
     /// writing it records this first and checks it again under the write
@@ -1155,6 +1160,8 @@ impl YAMLRocksDocument {
             resolve_timestamps: false,
             resolve_tags: ResolveTags::default(),
             include_dir_recursive: false,
+            keeps_missing_secrets: false,
+            keeps_missing_env_vars: false,
             revision: 0,
             directive_edited: false,
             options_schema: None,
@@ -1192,6 +1199,8 @@ impl YAMLRocksDocument {
             resolve_timestamps: false,
             resolve_tags: ResolveTags::default(),
             include_dir_recursive: false,
+            keeps_missing_secrets: false,
+            keeps_missing_env_vars: false,
             revision: 0,
             directive_edited: false,
             options_schema: None,
@@ -1301,6 +1310,14 @@ impl YAMLRocksDocument {
     /// (`OPT_INCLUDE_DIR_RECURSIVE`).
     pub fn with_include_dir_recursive(mut self, recursive: bool) -> Self {
         self.include_dir_recursive = recursive;
+        self
+    }
+
+    /// Set whether the load reads a missing `!secret`, and a missing
+    /// `!env_var`, as null instead of raising.
+    pub fn with_missing_kept(mut self, secrets: bool, env_vars: bool) -> Self {
+        self.keeps_missing_secrets = secrets;
+        self.keeps_missing_env_vars = env_vars;
         self
     }
 

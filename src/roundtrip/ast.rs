@@ -1629,8 +1629,8 @@ impl YamlNode {
     /// Take the blank lines below the head comments from `loaded`, the ones the
     /// source holds there: an edit written in the source leaves them where they
     /// are. Lines set back to those loaded have all of them, the blanks at the
-    /// ends of the lines, and the form of their `#`. Any others stand in the
-    /// place of the loaded ones, above the blank lines below the last.
+    /// ends of the lines, and the form and column of their `#`. Any others stand
+    /// in the place of the loaded ones, above the blank lines below the last.
     ///
     /// The lines above an introducer and those below it are told apart: an
     /// edit changes one side at a time, and the other keeps what it had.
@@ -1660,6 +1660,7 @@ impl YamlNode {
                         .clone_from(&loaded.whitespace_after);
                     comment.line_end_blanks.clone_from(&loaded.line_end_blanks);
                     comment.unspaced = loaded.unspaced;
+                    comment.column_offset = loaded.column_offset;
                 }
                 continue;
             }
@@ -2115,6 +2116,16 @@ pub struct HeadComment {
     pub whitespace_after: Box<str>,
     /// The spaces and tabs the line ends in, which are no part of its text.
     pub line_end_blanks: Box<str>,
+    /// How many columns right of the node it belongs to the `#` stands, or
+    /// left of it when negative: of the node's dash for a line above that, and
+    /// else of the line the node starts on. The emitter writes the line that
+    /// far from the column it has for it, so the comment keeps its distance
+    /// when the node is written in another column.
+    ///
+    /// Zero for a comment an edit set, for one with a tab in front of it, and
+    /// for one written behind something else on its line. Not used inside a
+    /// flow collection, whose lines are not kept.
+    pub column_offset: i16,
 }
 
 impl HeadComment {
@@ -2130,6 +2141,7 @@ impl HeadComment {
             blank_after: 0,
             whitespace_after: Box::default(),
             line_end_blanks: Box::default(),
+            column_offset: 0,
         }
     }
 
@@ -2145,6 +2157,7 @@ impl HeadComment {
             blank_after: 0,
             whitespace_after: Box::default(),
             line_end_blanks: Box::default(),
+            column_offset: 0,
         }
     }
 
@@ -2200,6 +2213,10 @@ pub struct FootComment {
     pub whitespace_before: Box<str>,
     /// The spaces and tabs the line ends in, which are no part of its text.
     pub line_end_blanks: Box<str>,
+    /// How many columns right of the entries of the node the `#` stands, as
+    /// [`HeadComment::column_offset`] is for a line above one. Below a document
+    /// that is no block collection it is counted from column 0.
+    pub column_offset: i16,
 }
 
 impl FootComment {
@@ -2212,6 +2229,7 @@ impl FootComment {
             blank_before: 0,
             whitespace_before: Box::default(),
             line_end_blanks: Box::default(),
+            column_offset: 0,
         }
     }
 
@@ -2225,6 +2243,7 @@ impl FootComment {
             blank_before: 0,
             whitespace_before: Box::default(),
             line_end_blanks: Box::default(),
+            column_offset: 0,
         }
     }
 
@@ -3440,6 +3459,14 @@ mod tests {
     fn a_node_stays_small() {
         // A document holds one node per key and value; anything rare belongs in `NodeExtras`.
         assert!(std::mem::size_of::<YamlNode>() <= 96);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_comment_line_stays_small() {
+        // A file can be mostly comments, each with one of these.
+        assert!(std::mem::size_of::<HeadComment>() <= 64);
+        assert!(std::mem::size_of::<FootComment>() <= 56);
     }
 
     /// A tree far deeper than the nesting cap, alternating mappings and

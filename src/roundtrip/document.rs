@@ -3267,6 +3267,7 @@ pub(crate) fn foot_comments(
             blank_before: 0,
             whitespace_before: Box::default(),
             line_end_blanks: Box::default(),
+            column_offset: 0,
         })
         .collect()
 }

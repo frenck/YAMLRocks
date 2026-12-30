@@ -90,12 +90,12 @@ def test_tagged_empty_node_reemits_as_written(src: str, option: int) -> None:
     [
         pytest.param(
             "a: 2\nk: !t # note\n  # below\nz: 1\n",
-            "a: 2\nk: !t # note\n# below\nz: 1\n",
+            "a: 2\nk: !t # note\n  # below\nz: 1\n",
             id="mapping-value-comment-below",
         ),
         pytest.param(
             "a: 2\ns:\n- !t # note\n  # below\n- 2\n",
-            "a: 2\ns:\n- !t # note\n# below\n- 2\n",
+            "a: 2\ns:\n- !t # note\n  # below\n- 2\n",
             id="sequence-item-comment-below",
         ),
         pytest.param(

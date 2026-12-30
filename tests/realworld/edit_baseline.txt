@@ -7,4 +7,3 @@
 # per line, sorted by path.
 comment_above helm/helm-tool/internal/chart/v3/loader/testdata/frobnitz_with_bom/charts/alpine/values.yaml
 comment_above helm/helm-tool/pkg/chart/v2/loader/testdata/frobnitz_with_bom/charts/alpine/values.yaml
-comment_above opentelemetry/collector/cmd/mdatagen/metadata-schema.yaml

@@ -267,6 +267,21 @@ def comments(count: int) -> bytes:
     )
 
 
+def comment_lines_at_odd_columns(count: int) -> bytes:
+    """Comment lines in every column, above, between and below nested entries."""
+    lines = [b"k:\n  t: |\n    x\n" + b"\n" * count]
+    for index in range(count):
+        lines.append(b" " * (index % 7) + b"# note\n")
+        if index % 4 == 0:
+            lines.append(b"  k%d:\n    a: 1\n" % index)
+    return b"".join(lines)
+
+
+def comment_lines_at_odd_columns_document(count: int) -> object:
+    """A round-trip document full of comment lines in columns of their own."""
+    return round_trip_load(comment_lines_at_odd_columns(count))
+
+
 def empty_explicit_keys_below_comments(count: int) -> bytes:
     """Comment lines, then as many entries whose explicit key is left empty."""
     return b"# note\n" * count + b"- ?\n  : value\n" * count
@@ -658,6 +673,18 @@ LINEAR_CASES = [
         id="round-trip-multi-line-plain",
     ),
     pytest.param(comments, round_trip_load, 2500, id="round-trip-comments"),
+    pytest.param(
+        comment_lines_at_odd_columns,
+        round_trip_load,
+        5000,
+        id="round-trip-comment-lines-at-odd-columns",
+    ),
+    pytest.param(
+        comment_lines_at_odd_columns_document,
+        reemit.emit_from_tree,
+        20000,
+        id="round-trip-rebuild-comment-lines-at-odd-columns",
+    ),
     pytest.param(
         empty_explicit_keys_below_comments,
         round_trip_load,

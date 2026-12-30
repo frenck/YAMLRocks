@@ -1930,6 +1930,16 @@ impl Splicer<'_> {
             (Some((first, _)), Some((last, _))) => first.start..last.end,
             _ => own_start..own_start,
         };
+        // With its comments gone, what the node ends in has the line below
+        // them right below it. Block scalar text takes in a comment there
+        // that is indented further than the removed ones were.
+        let bares_last_line = comments.is_empty() && !written.is_empty();
+        if bares_last_line
+            && may_end_in_block_scalar(node)
+            && comment_indented_past(&source[written.end..], indentation)
+        {
+            return None;
+        }
         self.copy_up_to(written.start)?;
 
         // A file can end without a line break: the comment then comes on a

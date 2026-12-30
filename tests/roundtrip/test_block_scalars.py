@@ -382,3 +382,51 @@ def test_a_new_block_scalar_takes_no_blank_lines_of_a_removed_entry(
 
     assert yamlrocks.loads(doc.to_yaml()) == expected(text)
     assert yamlrocks.loads(reemit.emit_from_tree(doc)) == expected(text)
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+@pytest.mark.parametrize(
+    ("src", "path"),
+    [
+        pytest.param(
+            "k:\n  m:\n    a: |\n      t\n  # c\n        # d\n",
+            ["k"],
+            id="deeper-than-the-text",
+        ),
+        pytest.param(
+            "k:\n  m:\n    a: |\n      t\n  # c\n      # d\nz: 1\n",
+            ["k"],
+            id="as-deep-as-the-text",
+        ),
+        pytest.param(
+            "k:\n  m:\n    a: >\n      t\n  # c\n\t# d\n",
+            ["k"],
+            id="behind-a-tab",
+        ),
+        pytest.param(
+            "k:\n- m:\n    a: |\n      t\n# c\n        # d\n",
+            ["k"],
+            id="below-a-list-at-the-column-of-its-key",
+        ),
+    ],
+)
+def test_a_removed_closing_comment_leaves_the_text_above_it_alone(
+    src: str, path: list, line_break: str
+):
+    """A block scalar keeps its text when the comment that closed it off is removed.
+
+    The comment line below the removed one is right below the text then, and
+    indented far enough to read as a line of it.
+    """
+    source = src.replace("\n", line_break)
+    doc = yamlrocks.loads(source, option=RT)
+    node = doc.node
+    for step in path:
+        node = node[step]
+
+    node.comment_after = None
+
+    expected = yamlrocks.loads(source)
+    assert yamlrocks.loads(doc.to_yaml()) == expected
+    assert yamlrocks.loads(reemit.emit_from_tree(doc)) == expected
+    assert b"# d" in doc.to_yaml()

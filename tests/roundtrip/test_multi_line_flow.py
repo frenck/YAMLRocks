@@ -455,3 +455,21 @@ def test_new_items_behind_a_tab_are_laid_out_the_same_on_both_paths() -> None:
     # A new item can be a scalar, so the line gets a space in front of its tab.
     assert output == b"[\n \t[4]]\n"
     assert yamlrocks.loads(output) == [[4]]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        b"{\n\t[a, # c\n   b]: v}\n",
+        b"{\n\t{a: 1, # c\n   b: 2}: v}\n",
+        b"{x: 1,\n\t[a, # c\n   b]: v}\n",
+    ],
+)
+def test_a_key_behind_a_tab_that_gets_a_mark_still_reads(source: bytes) -> None:
+    """A key written with a `?` for its comments does not stand right behind a tab that opens a line."""
+    doc = yamlrocks.loads(source, option=RT)
+
+    output = reemit.emit_from_tree(doc)
+
+    assert yamlrocks.loads(output, option=RT).to_dict() == doc.to_dict()
+    assert reemit.emit_from_tree(yamlrocks.loads(output, option=RT)) == output

@@ -589,9 +589,9 @@ pub fn emit_rootless_stream(
     emitter.finish()
 }
 
-/// Whether `node`, an entry of a flow collection, is written with a bracket
-/// first: a flow collection of its own with nothing in front of it. A pair
-/// without braces (`[a: 1]`) starts with its key.
+/// Whether `node`, an item or value of a flow collection, is written with a
+/// bracket first: a flow collection of its own with nothing in front of it. A
+/// pair without braces (`[a: 1]`) starts with its key.
 fn opens_with_bracket(node: &YamlNode) -> bool {
     node.is_flow_collection()
         && bare_pair(node).is_none()
@@ -2721,8 +2721,8 @@ impl RoundTripEmitter {
             self.buf.push(b'\n');
             self.write_indent(indent.max(1));
         } else {
-            let next = entries.start_of(index);
-            self.emit_blanks_in_front(self.fitting(gap.behind_comma, FLOW_SPACE), next);
+            let bracket_follows = entries.starts_with_bracket(index);
+            self.emit_blanks_in_front(self.fitting(gap.behind_comma, FLOW_SPACE), bracket_follows);
         }
     }
 
@@ -2752,15 +2752,16 @@ impl RoundTripEmitter {
         self.push_flow_blanks(blanks);
     }
 
-    /// Write `blanks`, which stand in front of `next`, a key, value or item of
-    /// a flow collection. A line that opens with a tab can hold a bracket, but
-    /// not a scalar, an anchor or a tag, which an edit can put there. So such
-    /// a line gets a space in front of the tab.
-    fn emit_blanks_in_front(&mut self, blanks: &str, next: &YamlNode) {
+    /// Write `blanks`, which stand in front of a key, value or item of a flow
+    /// collection. A line that opens with a tab can hold a bracket, but not a
+    /// scalar, an anchor, a tag or a `?`, which an edit can put there. So
+    /// unless a `bracket_follows`, such a line gets a space in front of the
+    /// tab.
+    fn emit_blanks_in_front(&mut self, blanks: &str, bracket_follows: bool) {
         let last_line = blanks.rfind('\n').map(|end| &blanks[end + 1..]);
         let opens_with_tab =
             self.continuation_floor == 0 && last_line.is_some_and(|line| line.starts_with('\t'));
-        if !opens_with_tab || opens_with_bracket(next) {
+        if !opens_with_tab || bracket_follows {
             self.push_flow_blanks(blanks);
             return;
         }
@@ -2790,12 +2791,14 @@ impl RoundTripEmitter {
     ///
     /// Kept out of line, as [`emit_flow_separator`](Self::emit_flow_separator).
     #[inline(never)]
-    fn emit_flow_start(&mut self, node: &YamlNode, first: Option<&YamlNode>) {
-        let (behind_opener, _) = node.blanks_inside_brackets(first.is_some());
+    fn emit_flow_start(&mut self, node: &YamlNode, entries: Entries<'_>) {
+        let holds_entries = entries.len() > 0;
+        let (behind_opener, _) = node.blanks_inside_brackets(holds_entries);
         let behind_opener = self.fitting(behind_opener, "");
-        match first {
-            Some(first) => self.emit_blanks_in_front(behind_opener, first),
-            None => self.push_flow_blanks(behind_opener),
+        if holds_entries {
+            self.emit_blanks_in_front(behind_opener, entries.starts_with_bracket(0));
+        } else {
+            self.push_flow_blanks(behind_opener);
         }
     }
 
@@ -2899,7 +2902,7 @@ impl RoundTripEmitter {
             return;
         }
         self.buf.push(b'[');
-        self.emit_flow_start(node, items.first());
+        self.emit_flow_start(node, Entries::Items(items));
         self.flow_depth += 1;
         let mut for_added = None;
         for (i, item) in items.iter().enumerate() {
@@ -2933,7 +2936,7 @@ impl RoundTripEmitter {
             return;
         }
         self.buf.push(b'{');
-        self.emit_flow_start(node, pairs.first().map(|(key, _)| key));
+        self.emit_flow_start(node, Entries::Pairs(pairs));
         self.flow_depth += 1;
         let mut for_added = None;
         for (i, (key, val)) in pairs.iter().enumerate() {
@@ -2971,7 +2974,7 @@ impl RoundTripEmitter {
             Some(blanks) => self.fitting(blanks, FLOW_SPACE),
             None => FLOW_SPACE,
         };
-        self.emit_blanks_in_front(behind_colon, value);
+        self.emit_blanks_in_front(behind_colon, opens_with_bracket(value));
         self.emit_flow_value(value, indent);
     }
 
@@ -3884,6 +3887,15 @@ impl<'a> Entries<'a> {
         match self {
             Self::Pairs(pairs) => &pairs[index].0,
             Self::Items(items) => &items[index],
+        }
+    }
+
+    /// Whether the entry at `index` is written with a bracket first. A key is
+    /// not counted as such: it can get a `?` in front of it.
+    fn starts_with_bracket(self, index: usize) -> bool {
+        match self {
+            Self::Pairs(_) => false,
+            Self::Items(items) => opens_with_bracket(&items[index]),
         }
     }
 

@@ -53,6 +53,10 @@ pub struct ComposedStream {
     /// Whether a stream without a root started with a byte order mark. A root
     /// records that itself ([`YamlNode::leading_bom`]).
     pub leading_bom: bool,
+    /// The source of a stream without a single document, behind its byte order
+    /// mark: comment lines and blank lines, which no node is there to carry.
+    /// Empty for any other stream.
+    pub text_without_documents: String,
 }
 
 /// Like [`compose_with`], keeping the empty documents of a stream that has no
@@ -64,8 +68,9 @@ pub fn compose_stream_with(
     Composer::new(input, 0, options, None)
         .map_err(ScanError::from)?
         .compose(false)
-        .map(Composition::into_stream)
-        .map_err(grammar_error)
+        .map_err(grammar_error)?
+        .into_stream()
+        .map_err(ScanError::from)
 }
 
 /// A composed stream with what the composer learned on the way, for each
@@ -100,13 +105,23 @@ impl<'input> Composition<'input> {
         })
     }
 
-    /// The stream with the empty documents of a stream without a root.
-    fn into_stream(self) -> ComposedStream {
-        ComposedStream {
+    /// The stream with the empty documents of a stream without a root, or
+    /// the text of one without any document.
+    fn into_stream(self) -> Result<ComposedStream, OutOfMemory> {
+        let empty_documents = self.state.rootless_empty_documents;
+        let text_without_documents = if self.nodes.is_empty() && empty_documents.is_empty() {
+            let text = self.state.input;
+            fallible::copy_text(text.strip_prefix('\u{FEFF}').unwrap_or(text))?
+        } else {
+            String::new()
+        };
+
+        Ok(ComposedStream {
             leading_bom: self.nodes.is_empty() && self.had_bom,
             roots: self.nodes,
-            empty_documents: self.state.rootless_empty_documents,
-        }
+            empty_documents,
+            text_without_documents,
+        })
     }
 
     /// Each document with its verbatim source slice, which runs up to where

@@ -1525,7 +1525,11 @@ fn loads_roundtrip(
         .with_root_is_a_file(source.root_path.is_some())
         .with_include_base(include_base)
         .with_source(input.to_owned(), 0)?
-        .with_rootless_stream(rootless.empty_documents, rootless.leading_bom)
+        .with_rootless_stream(
+            rootless.empty_documents,
+            rootless.text_without_documents,
+            rootless.leading_bom,
+        )
         .with_null_style(null_style)
         .with_double_quotes(options.double_quotes)
         .with_upgraded(upgrade)

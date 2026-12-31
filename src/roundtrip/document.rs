@@ -7199,8 +7199,13 @@ fn replace_keeping_metadata(target: &mut YamlNode, mut new_val: YamlNode, stylin
     // not ones in front of a value (`[ &a  ]`).
     if target.source().is_none() {
         if let Some(written) = target.properties_text() {
-            let is_left_out = matches!(target.kind, YamlNodeKind::Null)
-                && target.end_offset <= target.span.offset;
+            // A null an edit put there has no text either: what tells is the
+            // text it stands in the place of.
+            let has_no_text = match &replaced {
+                Some(loaded) => loaded.range.is_empty(),
+                None => !target.modified && target.end_offset <= target.span.offset,
+            };
+            let is_left_out = matches!(target.kind, YamlNodeKind::Null) && has_no_text;
             let written = if is_left_out {
                 written.trim_end_matches([' ', '\t'])
             } else {

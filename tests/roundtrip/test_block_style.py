@@ -135,7 +135,7 @@ def at(doc, path):
             """,
             ("a",),
             """\
-            a: !t &x
+            a: &x !t
             - &y
               b: 1
             - !u 'v'

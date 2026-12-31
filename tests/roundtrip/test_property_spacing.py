@@ -130,3 +130,20 @@ def test_properties_on_two_lines_are_written_once() -> None:
     doc.node.anchor = None
 
     assert reemit.emit_from_tree(doc) == b"!t value\n"
+
+
+def test_a_colon_in_the_comment_of_a_key_is_not_measured() -> None:
+    """The padding in front of a tag is read behind the key's own colon only."""
+    doc = yamlrocks.loads(b"? key # example:   &fake\n: !t\n  inner: 1\n", option=RT)
+
+    assert b"\n: !t\n" in reemit.emit_from_tree(doc)
+
+
+def test_a_value_assigned_twice_keeps_the_blanks_behind_the_tag() -> None:
+    """A null assigned in between does not pass for a value the source left out."""
+    doc = yamlrocks.loads(b"key: !t  value\nother: 1\n", option=RT)
+
+    doc["key"] = None
+    doc["key"] = "changed"
+
+    assert reemit.emit_from_tree(doc) == b"key: !t  changed\nother: 1\n"

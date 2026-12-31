@@ -1784,7 +1784,8 @@ fn pad_before_properties(input: &str, key_end: usize, value: &YamlNode) -> Optio
 
     let behind_key = input.get(key_end..)?;
     let key_line = &behind_key[..behind_key.find(['\n', '\r']).unwrap_or(behind_key.len())];
-    let behind_colon = &key_line[key_line.find(':')? + 1..];
+    // Right behind the key: a `:` further on is in a comment (`? key # a: b`).
+    let behind_colon = key_line.trim_start_matches([' ', '\t']).strip_prefix(':')?;
     let blanks = blanks_at_start(behind_colon);
 
     if behind_colon[blanks..].starts_with(['&', '!']) {

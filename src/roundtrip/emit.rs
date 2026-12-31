@@ -1924,7 +1924,8 @@ impl RoundTripEmitter {
                 self.emit_inline_comment(val.comments());
                 self.end_introducer_line(val);
                 self.emit_head(val.comments(), child);
-                self.emit_properties_below_introducer(val, child);
+                let properties_indent = self.loaded_properties_column(val, child);
+                self.emit_properties_below_introducer(val, properties_indent.unwrap_or(child));
                 self.emit_block_mapping(m, child);
                 // A trailing comment block at the end of the mapping, indented
                 // with its keys.
@@ -1974,10 +1975,10 @@ impl RoundTripEmitter {
                 self.emit_head(val.comments(), seq_indent);
                 // Properties stand above the dashes, and bind to the list from
                 // further in than its key when those are in the key's column.
-                let properties_indent = if seq_indent > indent {
-                    seq_indent
-                } else {
-                    child
+                let properties_indent = match self.loaded_properties_column(val, seq_indent) {
+                    Some(column) => column,
+                    None if seq_indent > indent => seq_indent,
+                    None => child,
                 };
                 self.emit_properties_below_introducer(val, properties_indent);
                 self.emit_block_sequence(s, seq_indent);
@@ -1994,7 +1995,10 @@ impl RoundTripEmitter {
             // reloads as the string "null" rather than an empty value); this
             // matches the fast path and keeps a shared tagged empty value
             // lossless under aliasing.
-            _ if self.is_empty_entry(val) => self.emit_empty_entry(val, child),
+            _ if self.is_empty_entry(val) => {
+                let properties_indent = self.loaded_step(val).map_or(child, |step| indent + step);
+                self.emit_empty_entry(val, child, properties_indent);
+            }
             // A value the author wrote below its key, with a comment left on the
             // key line (`key: # note`). Keep both where they were: pushing the
             // comment past the value would move it onto a line it was never on.
@@ -2112,8 +2116,9 @@ impl RoundTripEmitter {
     /// Finish an empty entry (`key: !t # note`, `- &a`) on its introducer's
     /// line. The cursor sits just past the `:` or `-`. Head comments the author
     /// wrote below that line follow it at `indent`, where the value would have
-    /// started.
-    fn emit_empty_entry(&mut self, node: &YamlNode, indent: usize) {
+    /// started, and an anchor and tag on a line of their own at
+    /// `properties_indent`.
+    fn emit_empty_entry(&mut self, node: &YamlNode, indent: usize, properties_indent: usize) {
         self.emit_properties_on_introducer(node);
         self.emit_inline_comment(node.comments());
         self.close_introducer_line(node);
@@ -2131,7 +2136,7 @@ impl RoundTripEmitter {
         for comment in node.comments().head_behind_header() {
             self.emit_comment_line(comment.written(), indent);
         }
-        self.emit_properties_below_introducer(node, indent);
+        self.emit_properties_below_introducer(node, properties_indent);
 
         // With nothing written below them, the blank lines would be the next
         // entry's.
@@ -2270,7 +2275,8 @@ impl RoundTripEmitter {
         // an empty value); this matches the fast path and keeps a shared tagged
         // empty item lossless under aliasing.
         if self.is_empty_entry(item) {
-            self.emit_empty_entry(item, child);
+            let properties_indent = self.loaded_step(item).map_or(child, |step| indent + step);
+            self.emit_empty_entry(item, child, properties_indent);
             return;
         }
         match &item.kind {
@@ -2290,7 +2296,8 @@ impl RoundTripEmitter {
                     self.emit_inline_comment(item.comments());
                     self.end_introducer_line(item);
                     self.emit_head_below_dash(item, child);
-                    self.emit_properties_below_introducer(item, child);
+                    let properties_indent = self.loaded_properties_column(item, child);
+                    self.emit_properties_below_introducer(item, properties_indent.unwrap_or(child));
                     self.emit_block_mapping(m, child);
                 } else if item.comments().inline.is_some()
                     || item.comments().opens_below_introducer()
@@ -2339,7 +2346,8 @@ impl RoundTripEmitter {
                     self.emit_inline_comment(item.comments());
                     self.end_introducer_line(item);
                     self.emit_head_below_dash(item, child);
-                    self.emit_properties_below_introducer(item, child);
+                    let properties_indent = self.loaded_properties_column(item, child);
+                    self.emit_properties_below_introducer(item, properties_indent.unwrap_or(child));
                     self.emit_block_sequence(s, child);
                 } else if item.compact {
                     // A compact nested sequence (`- - 1`) keeps its first item on
@@ -3562,6 +3570,18 @@ impl RoundTripEmitter {
         if node.properties_below_introducer() {
             self.emit_anchor_tag_line(node, indent);
         }
+    }
+
+    /// The column for the anchor and tag that the block collection `node`,
+    /// written at `column`, has on a line of their own: as far from it as they
+    /// were loaded (see [`YamlNode::properties_offset`]). `None` for a
+    /// collection that is not where it was loaded, which has them at its
+    /// entries.
+    fn loaded_properties_column(&self, node: &YamlNode, column: usize) -> Option<usize> {
+        self.loaded_indentation(node)?;
+        let offset = node.properties_offset()?;
+
+        column.checked_add_signed(isize::from(offset))
     }
 
     /// Emit an anchor/tag for a block collection on its own preceding line.

@@ -1821,6 +1821,7 @@ fn record_place_after_dash(node: &mut YamlNode, dash: Span, input: &str) {
         node.compact = node.span.line == dash.line;
     } else {
         record_indentation(node, dash.column, input);
+        record_line_indentation(node, dash.column, input);
     }
 }
 
@@ -1832,6 +1833,41 @@ fn record_indentation(node: &mut YamlNode, column: u32, input: &str) {
     let is_collection = node.is_filled_block_collection() || node.is_flow_collection();
     if is_collection && open_their_line(node.span.offset, input) {
         node.set_indentation(node.span.column.saturating_sub(column));
+    }
+}
+
+/// Record how far the line of `node`, a scalar, an alias or an empty value,
+/// stands from `column`, that of the entry it is the value or the item of,
+/// when it is written on a line below its key or dash:
+///
+/// ```yaml
+/// key:
+///     further in than the usual two
+/// ```
+///
+/// That line starts with its anchor and tag, when it has them there. An empty
+/// value has nothing else on it.
+fn record_line_indentation(node: &mut YamlNode, column: u32, input: &str) {
+    if matches!(
+        node.kind,
+        YamlNodeKind::Sequence(_) | YamlNodeKind::Mapping(_)
+    ) {
+        return;
+    }
+
+    let line_column = if node.properties_below_introducer() {
+        let Some(offset) = node.properties_offset() else {
+            return;
+        };
+        node.span.column.saturating_add_signed(i32::from(offset))
+    } else if open_their_line(node.span.offset, input) {
+        node.span.column
+    } else {
+        return;
+    };
+
+    if line_column > column {
+        node.set_indentation(line_column - column);
     }
 }
 
@@ -3787,6 +3823,10 @@ impl<'input> Composer<'input> {
                 }
                 let on_own_line = open_their_line(span.offset, self.state.input);
                 node.set_properties_below_introducer(on_own_line);
+                if on_own_line {
+                    let offset = i64::from(span.column) - i64::from(node.span.column);
+                    node.set_properties_offset(offset);
+                }
                 if on_own_line && (empty || node.is_filled_block_collection()) {
                     let blanks = blanks_behind_properties(span.offset, self.state.input);
                     let blanks = fallible::copy_text(blanks)?;
@@ -3881,6 +3921,9 @@ impl<'input> Composer<'input> {
                 self.compose_node(value_event)?
             };
             record_indentation(&mut value, column, self.state.input);
+            if !flow {
+                record_line_indentation(&mut value, column, self.state.input);
+            }
 
             self.state.check_key(&key, key_span)?;
             entries_end = entries_end

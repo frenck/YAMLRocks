@@ -122,6 +122,8 @@ struct NodeExtras {
     inline_unspaced: bool,
     /// See [`YamlNode::properties_below_introducer`].
     properties_below_introducer: bool,
+    /// See [`YamlNode::properties_offset`].
+    properties_offset: Option<i16>,
     /// See [`YamlNode::starts_below_introducer`].
     starts_below_introducer: bool,
     /// See [`YamlNode::blank_below_introducer`].
@@ -713,6 +715,28 @@ impl YamlNode {
         self.extras
             .as_ref()
             .is_some_and(|extras| extras.properties_below_introducer)
+    }
+
+    /// How far right of the node's own column its anchor and tag start, for
+    /// ones on a line of their own. Negative when they are left of it, as above
+    /// a block collection that is further in:
+    ///
+    /// ```yaml
+    /// key:
+    ///   !t
+    ///     - item
+    /// ```
+    ///
+    /// `None` for ones behind a `key:` or `-`, and for a distance that does
+    /// not fit.
+    pub fn properties_offset(&self) -> Option<i16> {
+        self.extras.as_ref()?.properties_offset
+    }
+
+    /// Record where the anchor and tag on a line of their own start. See
+    /// [`properties_offset`](Self::properties_offset).
+    pub fn set_properties_offset(&mut self, columns: i64) {
+        self.extras_mut().properties_offset = i16::try_from(columns).ok();
     }
 
     /// Record where the anchor and tag were written. See

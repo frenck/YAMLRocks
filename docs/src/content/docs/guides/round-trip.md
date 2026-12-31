@@ -1623,6 +1623,9 @@ Round-trip mode keeps the parts of a document that carry human intent:
 - The indentation of every block mapping and list, counted from the key or dash it
   belongs to, also in a file that mixes steps. A document that starts further in
   than the first column stays there.
+- The column of a value on the line below its key or dash (`key:`, then the
+  text further in), and of an anchor or tag on a line of its own above a block
+  mapping or list
 - An explicit `---` document-start marker, and which comments stand above it.
   Those belong to the document the `---` opens. A comment you set goes below
   the `---`.
